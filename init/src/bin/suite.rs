@@ -15556,7 +15556,11 @@ fn backstops_follow_the_ram_of_the_machine() -> Outcome {
     let want = [
         (120, (ram / 4096).max(16384), "objects: RAM / 4096"),
         (121, (ram / 32).max(2 << 20), "queued IPC bytes: RAM / 32"),
-        (122, 64, "processes: RAM / 1 MiB, held to 64 until T214"),
+        (
+            122,
+            (ram >> 20).clamp(64, 1 << 20),
+            "processes: RAM / 1 MiB, at most 2^20",
+        ),
         (
             123,
             (ram >> 16).min(slots).max(4096),
@@ -38723,6 +38727,315 @@ fn scale_kill(n: u64) -> Result<Figures, Detail> {
     r
 }
 
+/// T335 check 4 (ASC5): many processes, and the calls that took every process's address space until the lift (a limit of 64 processes). N = min(3000,
+/// backstop - 64) processes (192 at 256 MiB, 3000 at the 4 GiB of `os-ktest-big`), each with no thread, one page of a shared VMO mapped and a PRIVATE child
+/// of a second VMO mapped. Then the calls, each checked for its answer and its effect: the mapping calls on the first and the last process, a clone of the
+/// shared region (SHARE and SNAPSHOT: the walk over N mappers), a started process that gets another thread, a SNAPSHOT child of the shared VMO (a later write
+/// is not seen by it), a write to the PRIVATE parent (every child reads it), a pager's supply and writeback over N mappers, and a shared PI futex whose owner
+/// dies (`shared_pi_owner_death`, with the N processes alive). Fails before the lift at the 65th `process_create`.
+fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
+    const T: &str = "many_processes_and_the_calls_that_once_locked_every_space";
+    let backstop = sys::debug_stat(122);
+    let n = backstop.saturating_sub(64).min(3000) as usize;
+    ensure!(
+        n >= 64,
+        "the process backstop is {backstop}: RAM / 1 MiB is at least 128 here"
+    );
+    let shared = vmo(1)?;
+    let base = vmo(1)?;
+    ok(
+        sys::vmo_write(shared, 0, [7u8].as_ptr(), 1),
+        "fill the shared page",
+    )?;
+    ok(
+        sys::vmo_write(base, 0, [1u8].as_ptr(), 1),
+        "fill the parent",
+    )?;
+    let mut held = Closing(vec![shared, base]);
+    // (process, its mapping of the shared page, its mapping of its private child, the child)
+    let mut procs: Vec<(u64, u64, u64, u64)> = Vec::new();
+    for i in 0..n {
+        let p = proc_create()?;
+        held.0.push(p);
+        let a = map_anywhere(
+            p,
+            shared,
+            4096,
+            PF_R | PF_W,
+            "a process maps the shared page",
+        )?;
+        let c = ok(
+            sys::vmo_create_child(base, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
+            "a private child",
+        )?
+        .a1 as u64;
+        held.0.push(c);
+        let b = map_anywhere(p, c, 4096, PF_R, "a process maps its private child")?;
+        procs.push((p, a, b, c));
+        if i % 512 == 511 {
+            progress(T, format_args!("{} processes", i + 1));
+        }
+    }
+    let (first, last) = (procs[0], procs[n - 1]);
+    let map_base = |p: u64, at: u64| -> Result<u64, Detail> {
+        let mut rec = [0u64; 8];
+        let r = sys::process_map_info(p, at, &mut rec);
+        Ok(if r.status == 0 { rec[0] } else { 0 })
+    };
+    // the mapping calls, on the first and the last
+    for &(p, a, _, _) in &[first, last] {
+        let extra = vmo(1)?;
+        held.0.push(extra);
+        let at = map_anywhere(p, extra, 4096, PF_R | PF_W, "map a page into a process")?;
+        ensure_eq!(
+            map_base(p, at)?,
+            at,
+            "process_map_info names the new mapping"
+        );
+        ensure_eq!(
+            st(sys::process_protect(p, at, 4096, PF_R)),
+            Some(S::Ok),
+            "process_protect"
+        );
+        let mut rec = [0u64; 8];
+        ok(sys::process_map_info(p, at, &mut rec), "map_info")?;
+        ensure_eq!(rec[2] & 7, PF_R, "the protection took effect");
+        ensure_eq!(st(sys::process_unmap(p, at)), Some(S::Ok), "process_unmap");
+        ensure!(map_base(p, at)? != at, "the mapping is gone");
+        ensure_eq!(map_base(p, a)?, a, "the shared page is still mapped there");
+    }
+    // a clone of the shared region: SHARE and SNAPSHOT (the walk over every mapper of the shared VMO)
+    let (t1, t2) = (proc_create()?, proc_create()?);
+    held.0.extend([t1, t2]);
+    ensure_eq!(
+        st(sys::process_clone_region(
+            last.0,
+            t1,
+            last.1,
+            rt::abi::clone_mode::SHARE
+        )),
+        Some(S::Ok),
+        "process_clone_region SHARE"
+    );
+    ensure_eq!(map_base(t1, last.1)?, last.1, "the share is mapped");
+    ensure_eq!(
+        st(sys::process_clone_region(
+            first.0,
+            t2,
+            first.1,
+            rt::abi::clone_mode::SNAPSHOT
+        )),
+        Some(S::Ok),
+        "process_clone_region SNAPSHOT of a region N processes map"
+    );
+    ensure_eq!(map_base(t2, first.1)?, first.1, "the snapshot is mapped");
+    // a SNAPSHOT child of the shared VMO: a later write is not seen by it
+    let snap = ok(
+        sys::vmo_create_child(shared, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+        "a SNAPSHOT of a VMO N processes map",
+    )?
+    .a1 as u64;
+    held.0.push(snap);
+    ok(
+        sys::vmo_write(shared, 0, [9u8].as_ptr(), 1),
+        "write the source",
+    )?;
+    let (mut x, mut y) = ([0u8; 1], [0u8; 1]);
+    ok(
+        sys::vmo_read(snap, 0, x.as_mut_ptr(), 1),
+        "read the snapshot",
+    )?;
+    ok(
+        sys::vmo_read(shared, 0, y.as_mut_ptr(), 1),
+        "read the source",
+    )?;
+    ensure_eq!(
+        (x[0], y[0]),
+        (7, 9),
+        "the snapshot kept the contents, the source has the write"
+    );
+    // a write to the PRIVATE parent: every child reads it
+    ok(
+        sys::vmo_write(base, 0, [5u8].as_ptr(), 1),
+        "write the parent",
+    )?;
+    for &(_, _, _, c) in &[first, procs[n / 2], last] {
+        let mut z = [0u8; 1];
+        ok(sys::vmo_read(c, 0, z.as_mut_ptr(), 1), "read a child")?;
+        ensure_eq!(z[0], 5, "a private child reads the parent's new contents");
+    }
+    // a started process that gets another thread, while N others exist
+    let (cp, cm) = launch(16)?;
+    held.0.extend([cp, cm]);
+    let th = child_thread(cp, 0, 16)?;
+    held.0.push(th);
+    ensure_eq!(
+        st(sys::object_wait(cp, sig::TERMINATED, sys::clock_get() + 4)),
+        Some(S::TimedOut),
+        "both threads are blocked"
+    );
+    ensure_eq!(st(sys::process_kill(cp, -3)), Some(S::Ok), "kill it");
+    wait_ended(cp, 500)?;
+    // a pager's supply and writeback over N mappers
+    let (pager, ch, pv) = pager_vmo()?;
+    held.0.extend([pager, ch, pv]);
+    for &(p, ..) in &procs {
+        map_anywhere(p, pv, 4096, PF_R | PF_W, "a process maps the pager's page")?;
+    }
+    let src = vmo(1)?;
+    held.0.push(src);
+    ok(sys::vmo_write(src, 0, [3u8].as_ptr(), 1), "fill the source")?;
+    ensure_eq!(
+        st(sys::pager_supply(pager, pv, 0, 4096, src, 0)),
+        Some(S::Ok),
+        "pager_supply over N mappers"
+    );
+    ok(
+        sys::vmo_read(pv, 0, x.as_mut_ptr(), 1),
+        "read the supplied page",
+    )?;
+    ensure_eq!(x[0], 3, "the supplied page");
+    ok(sys::vmo_write(pv, 0, [4u8].as_ptr(), 1), "dirty the page")?;
+    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 1),
+        "the dirty page goes in transit over N mappers"
+    );
+    drop(held);
+    // a shared PI futex locked across two processes, its owner's end told to the waiter
+    shared_pi_owner_death()
+}
+
+/// T335 check 5, the `idle_processes` row: `n` processes that map nothing the operations below touch, a fixed target process and the operations that once
+/// took every process's address space. None may cost more for more processes.
+fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(proc_create()?);
+    }
+    let t = proc_create()?;
+    held.0.push(t);
+    let (cp, cm) = launch(16)?;
+    held.0.extend([cp, cm]);
+    let v = vmo(1)?;
+    held.0.push(v);
+    let unmapped = vmo(1)?;
+    held.0.push(unmapped);
+    let (pi, pi_at) = shared_page()?;
+    held.0.push(pi);
+    let word = pi_at as *const u32;
+    let mut out: Figures = Vec::new();
+    out.push((
+        "map_unmap",
+        instr_per_op(8, || {
+            let at = map_anywhere(t, v, 4096, PF_R | PF_W, "map")?;
+            ok(sys::process_unmap(t, at), "unmap")?;
+            Ok(())
+        })?,
+    ));
+    let at = map_anywhere(t, v, 4096, PF_R | PF_W, "map")?;
+    out.push((
+        "protect",
+        instr_per_op(8, || {
+            ok(sys::process_protect(t, at, 4096, PF_R), "protect")?;
+            ok(sys::process_protect(t, at, 4096, PF_R | PF_W), "protect")?;
+            Ok(())
+        })?,
+    ));
+    out.push((
+        "map_info",
+        instr_per_op(8, || {
+            let mut rec = [0u64; 8];
+            ok(sys::process_map_info(t, at, &mut rec), "map_info")?;
+            Ok(())
+        })?,
+    ));
+    out.push((
+        "thread_spawn",
+        instr_per_op(4, || {
+            held.0.push(child_thread(cp, 0, 16)?);
+            Ok(())
+        })?,
+    ));
+    out.push((
+        "snapshot_child",
+        instr_per_op(8, || {
+            let c = ok(
+                sys::vmo_create_child(unmapped, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+                "snapshot",
+            )?
+            .a1 as u64;
+            sys::handle_close(c);
+            Ok(())
+        })?,
+    ));
+    out.push((
+        "cow_fault",
+        instr_per_op(4, || {
+            let w = vmo(1)?;
+            let mine = map_anywhere(me()?, w, 4096, PF_R | PF_W, "map")?;
+            // SAFETY: the page was just mapped read-write here.
+            unsafe { core::ptr::write_volatile(mine as *mut u8, 1) };
+            let c = ok(
+                sys::vmo_create_child(w, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+                "snapshot",
+            )?
+            .a1 as u64;
+            let other = map_anywhere(t, c, 4096, PF_R, "map the child")?;
+            // SAFETY: as above.
+            unsafe { core::ptr::write_volatile(mine as *mut u8, 2) };
+            sys::process_unmap(t, other);
+            sys::process_unmap(me()?, mine);
+            sys::handle_close(c);
+            sys::handle_close(w);
+            Ok(())
+        })?,
+    ));
+    out.push((
+        "shared_pi",
+        instr_per_op(8, || {
+            ok(
+                sys::futex_lock_pi_flags(word, sys::clock_get() + 1000, FUTEX_SHARED),
+                "lock",
+            )?;
+            ok(sys::futex_unlock_pi_flags(word, FUTEX_SHARED), "unlock")?;
+            Ok(())
+        })?,
+    ));
+    Ok(out)
+}
+
+/// T335 check 5, the `mappers` row: `n` processes map one VMO; a walk over its mappings costs per mapper (the figure is per mapper, and may not double).
+fn scale_mappers(n: u64) -> Result<Figures, Detail> {
+    let v = vmo(1)?;
+    let mut held = Closing(vec![v]);
+    ok(sys::vmo_write(v, 0, [1u8].as_ptr(), 1), "fill")?;
+    for _ in 0..n {
+        let p = proc_create()?;
+        held.0.push(p);
+        map_anywhere(p, v, 4096, PF_R | PF_W, "a mapper")?;
+    }
+    let snap = instr_per_op(2, || {
+        let c = ok(
+            sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+            "snapshot",
+        )?
+        .a1 as u64;
+        sys::handle_close(c);
+        Ok(())
+    })?;
+    let decommit = instr_per_op(2, || {
+        ok(sys::vmo_decommit(v, 0, 4096), "decommit")?;
+        ok(sys::vmo_write(v, 0, [1u8].as_ptr(), 1), "commit again")?;
+        Ok(())
+    })?;
+    Ok(vec![
+        ("snapshot_per_mapper", snap / n),
+        ("decommit_per_mapper", decommit / n),
+    ])
+}
+
 /// T192 (part 2): the cost of an operation at n = 64 and n = 1024 of what it involves must not grow by more than a few instructions for each object more (`MAX_GROWTH_PER_OBJECT`; the kill's per-thread figure may not double) (judged where the counter is exact, `counter_is_exact`;
 /// `make os-count`). The CPU timers are bounded by the kernel's 256, so their row is 16 and 128; the kill is 100 and 800.
 fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
@@ -38750,10 +39063,10 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
-    // (at most 64 live processes in the system: `AS_HELD_MOST`)
+    // (the process backstop is RAM / 1 MiB: 256 at the suite's 256 MiB; `os-ktest-big` has 4096)
     scaling_row(
         "process_children",
-        (4, 48),
+        (16, 192),
         scale_process_children,
         false,
         exact,
@@ -38785,6 +39098,16 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
+    // (T335 check 5: nothing an operation does visits the other processes; a walk over a VMO's mappers costs per mapper)
+    scaling_row(
+        "idle_processes",
+        (16, 192),
+        scale_idle_processes,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row("mappers", (16, 192), scale_mappers, true, exact, &mut bad)?;
     scaling_row("kill", (100, 800), scale_kill, true, exact, &mut bad)?;
     for b in &bad {
         println!("scaling: {b}");
@@ -39668,6 +39991,10 @@ pub fn app_main() -> i32 {
         (
             "pager_supply_and_writeback_take_windows_in_slices",
             pager_supply_and_writeback_take_windows_in_slices,
+        ),
+        (
+            "many_processes_and_the_calls_that_once_locked_every_space",
+            many_processes_and_the_calls_that_once_locked_every_space,
         ),
         (
             "a_store_and_a_copy_during_a_snapshot_walk_wait_for_it",

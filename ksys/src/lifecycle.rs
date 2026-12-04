@@ -68,7 +68,7 @@ pub fn job_kill_begin(
 }
 
 /// The next process inside `job` (and below it) other than `me`, after process id `after` (ids are never reused: a cursor by id survives the
-/// teardown each kill may start). `None` when there is none, **or when `jh` no longer names `job` with KILL for the caller** (job ids are reused
+/// teardown each kill may start), from the job's index of its processes (`Jobs::next_member`, T335 F). `None` when there is none, **or when `jh` no longer names `job` with KILL for the caller** (job ids are reused
 /// once a job is gone, so the loop must not outlive the caller's authority).
 pub fn job_kill_next(
     objs: &Kobjs,
@@ -83,10 +83,12 @@ pub fn job_kill_next(
     if ipc::job_of(objs, &caller.handles, jh, JobRights::KILL).ok() != Some(job) {
         return None;
     }
-    procs
-        .range(after.saturating_add(1)..)
-        .find(|(&pid, p)| pid != me && jobs.is_within(p.job, job))
-        .map(|(&pid, _)| pid)
+    // (the job's index of its processes: a search from the cursor, and at most one step past the caller's own id, whatever the number of processes)
+    let next = jobs.next_member(job, after)?;
+    if next != me {
+        return Some(next);
+    }
+    jobs.next_member(job, next)
 }
 
 /// The kernel thread behind a thread handle with `need`, and the process it belongs to. Handle 0 is the calling thread.

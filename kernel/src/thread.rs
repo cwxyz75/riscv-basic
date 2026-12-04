@@ -311,6 +311,15 @@ pub fn init(boot_prio: Prio) {
             .collect(),
         table: klock::Spin::new(klock::Class::Tt, 1, Table::new()), // (instance 1: the kernel's own table, `KERNEL`, is instance 0 and comes first)
     })
+    .with_process_clocks({
+        // (T335 F: a clock record for every process the backstop allows, and for the slots a dead process's threads still hold: at most one each, the thread
+        // backstop's count; the same figures `user::fresh_state` derives)
+        let b = kcore::limits::Backstops::for_ram(
+            crate::kmem::stats().memory_frames.saturating_mul(4096),
+            crate::kstack::MAX_SLOTS as usize,
+        );
+        b.processes.saturating_add(b.user_threads)
+    })
     .with_clock(crate::timer::now_ns); // (charge the running thread at every settle: no tick does it)
                                        // a wake never switches: the hart looks at its queues at its next defined point (`preempt_point`, SCHED-SMP-SPEC X7)
     let job_table = alloc::sync::Arc::new(kcore::jobsched::JobSchedTable::new());

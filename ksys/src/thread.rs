@@ -79,9 +79,10 @@ pub fn initial_general(entry: u64, sp: u64, arg: u64, tp: u64, a1: u64) -> [u64;
     w
 }
 
-/// User threads alive in the whole system.
+/// User threads alive in the whole system: the registry's own count (`UserState::register_thread` and `unregister_thread` are the only ways in and out, and
+/// each keeps its process's `live_tids` in the same step), so a spawn or a start asks in O(1) however many processes there are (T335 F).
 pub fn total_threads(us: &UserState) -> usize {
-    us.procs.values().map(|p| p.threads_alive()).sum()
+    us.threads.len()
 }
 
 /// What one more thread costs a job (slice T, T1, OD152): a thread slot, the frames of its kernel stack as kernel bytes that also take the

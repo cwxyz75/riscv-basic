@@ -89,7 +89,7 @@ pub struct UserState {
     pub procs: crate::ProcTable,
     /// Vacant address-space cells, made at boot (KT9, T177: an `Arc` cannot be made fallibly, so `process_create` arms one of these and teardown gives it
     /// back). Its capacity never changes after `fill_as_pool`.
-    pub as_pool: Vec<alloc::sync::Arc<klock::aslock::AsCell>>,
+    pub as_pool: kcore::chunkvec::ChunkVec<alloc::sync::Arc<klock::aslock::AsCell>>,
     /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
     /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
     pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
@@ -157,9 +157,12 @@ pub struct UserState {
 
 impl UserState {
     /// Make `n` vacant address-space cells for `process_create` (boot, and the host tests' worlds: an allocation failure there is a failure to start).
+    #[allow(clippy::expect_used)] // INVARIANT: boot and test setup only: allocation failure there is a failure to start
     pub fn fill_as_pool(&mut self, n: usize) {
+        // (in blocks of the stated order: one run for every process the backstop allows would pass it, T335 F)
         self.as_pool
-            .reserve_exact(n.saturating_sub(self.as_pool.len()));
+            .try_reserve(n.saturating_sub(self.as_pool.len()))
+            .expect("memory for the address-space cells");
         while self.as_pool.len() < n {
             self.as_pool
                 .push(alloc::sync::Arc::new(klock::aslock::AsCell::vacant()));
@@ -276,7 +279,7 @@ impl UserState {
         let mut s = UserState {
             objs: Kobjs::new(),
             procs: kcore::fmap::FMap::new(),
-            as_pool: Vec::new(),
+            as_pool: kcore::chunkvec::ChunkVec::new(),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             next_call: 1,
             asids: kcore::asid::Asids::new(16),

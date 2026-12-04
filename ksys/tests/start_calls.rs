@@ -547,15 +547,15 @@ fn every_refusal_changes_nothing() {
     assert_eq!((w.threads(tight), w.threads(JobId::ROOT)), (0, before.0));
     // the system-wide thread limit
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
+    let mut fake = Vec::new();
     for t in 0..abi::limits::MAX_USER_THREADS as u64 {
-        w.us.procs
-            .get_mut(&1)
-            .unwrap()
-            .live_tids
-            .insert_reserved(1_000_000 + t);
+        w.us.add_thread(1_000_000 + t, 1, None).unwrap();
+        fake.push(1_000_000 + t);
     }
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::NoMemory));
-    w.us.procs.get_mut(&1).unwrap().live_tids.clear();
+    for t in fake {
+        w.us.unregister_thread(t, &mut w.jobs).unwrap();
+    }
     assert_eq!(
         snapshot(&w),
         before,

@@ -214,8 +214,8 @@ A process holds as many handles as its job's object quota and memory allow (up t
 there is no per-process thread constant (the job's thread level and the system-wide user-thread backstop bound the threads). The system-wide **backstops** are derived from the RAM the machine has (PL8, KERNEL-V1-SPEC 2.5) and are
 never below the figures these constants had (16384 objects, 2 MiB of queued IPC bytes, 64 processes, 4096 user threads, 1024 DMA pages):
 kernel objects alive at once, RAM / 4096 (creating more is NO_MEMORY); queued channel and socket data (message bytes, headers, queued
-handles, port bindings), RAM / 32; processes, RAM / 1 MiB, at most 2^20 and, until the calls that lock every address space at once are gone (T214), 64; user threads, RAM / 64 KiB, at most the slots of the
-kernel-stack window; pages held by DMA VMOs, RAM / 16. A test reads them through `debug_stat` 120 to 124. They sit behind the job quotas,
+handles, port bindings), RAM / 32; processes, RAM / 1 MiB, at most 2^20, never below 64 (256 at the suite's 256 MiB, 4096 at 4 GiB: no call takes every process's address space, so the figure is not held to what one hart may lock, T335); user threads, RAM / 64 KiB, at most the slots of the
+kernel-stack window (**a separate ceiling, 32768 user threads: the window is 1 GiB of 32 KiB slots (`abi::layout::KSTACK_WINDOW_SIZE`), so at most 32768 processes have a thread at once, whatever the process backstop; growing the window is a separate change**); pages held by DMA VMOs, RAM / 16. A test reads them through `debug_stat` 120 to 124. They sit behind the job quotas,
 which a program meets first.
 
 These keep the kernel from panicking and from running out of heap (OD50; the heap's frames are charged against the commit, T255 and T271, so the caps also bound it); they are
@@ -1375,7 +1375,7 @@ ACCESS_DENIED; INVALID_ARGS (priority 0 or above 63, a reserved flag bit); BAD_S
 
 Needs KILL. Sets the job's process and thread limits to 0 (nothing new may start in it or below
 it) and ends every process in the job and its descendants with exit code `code`, as `process_kill`
-does (a caller inside the job ends too, last). Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED.
+does (a caller inside the job ends too, last). The victims come from the job's index of its processes (each job keeps the ids of the processes of it and of the jobs below it, in id order, T335 F), one at a time by a cursor on the process id, so a step costs the same however many other processes exist. Errors: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED.
 
 ## Threads (S3c-2b)
 

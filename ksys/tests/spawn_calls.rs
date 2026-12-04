@@ -374,12 +374,9 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     assert!(w.us.procs[&2].stacks.is_empty());
     // (no per-process constant any more, PL8: the job's thread level and the system-wide backstop bound the threads)
+    // (the system's count of threads is the registry's own, kept with each process's `live_tids`: T335 F)
     for t in 0..w.us.backstops.user_threads as u64 {
-        w.us.procs
-            .get_mut(&2)
-            .unwrap()
-            .live_tids
-            .insert_reserved(1_000_000 + t);
+        w.us.add_thread(1_000_000 + t, 2, None).unwrap();
     }
     assert_eq!(w.spawn(w.plain()), Err(Status::NoMemory));
 }

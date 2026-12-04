@@ -73,6 +73,10 @@ fault-skip-cow-protect = []
 # MM6/MM7: a decommit, or a protect that takes a permission away, leaves the other harts' translations alone; the sibling-thread tests must then fail
 fault-decommit-no-shootdown = []
 fault-protect-no-shootdown = []
+# T335 F, check 6 (tier 2, standing): `process_map` takes every process's address space again, as before the lift. The lock-order checker panics on the third `AS` lock
+# in the debug kernel; in a release kernel `many_processes_and_the_calls_that_once_locked_every_space` and the `idle_processes` row of the cost-growth harness fail
+# (`make os-boot-test-smp-neg`, soak tier).
+fault-as-take-all = []
 # T303 (OD210, TLB2): a trim of kernel-stack slots unmaps their pages and frees the frames with this hart's flush only, no shootdown; the self-test
 # `a_trimmed_kernel_stack_is_gone_from_every_hart` (a sibling hart reads a stack page through the translation it cached) must then fail
 # (`make os-boot-test-smp-neg`, soak tier).

@@ -2,7 +2,7 @@
 //!
 //! * [`Class`] is the planned hierarchy: a hart holding class *n* may take only classes numbered above *n*. A class
 //!   may be taken twice only where the table says so ([`Class::allows_two`]), in ascending instance order.
-//! * [`Held`] is the checker's per-hart stack (`MAX_HELD` deep: enough for every process's address space and the locks after them) of what the hart holds, and the pure rule
+//! * [`Held`] is the checker's per-hart stack (`MAX_HELD` deep: the sum of the classes' limits) of what the hart holds, and the pure rule
 //!   [`Held::check`] that the kernel's lock sites call through [`Machine::acquired`]. A release of a lock the hart does not hold
 //!   panics ([`Held::pop`]), for every class but the console's.
 //! * [`Spin`] is a fair (ticket) spinlock over [`kcore::ticket`] that saves and restores the interrupt state through a
@@ -100,11 +100,11 @@ impl Class {
         )
     }
 
-    /// How many locks of this class one hart may hold at once, when `allows_two`: two run queues, and as many address spaces as there are
-    /// processes (a call that touches all of them takes them ascending, SCHED-SMP-SPEC 3.3).
-    pub fn most_at_once(self) -> usize {
+    /// How many locks of this class one hart may hold at once, when `allows_two`: two run queues, two address spaces (a call that names a
+    /// target process takes the caller's and the target's, ascending by process id; no call takes more, however many processes there are:
+    /// SCHED-SMP-SPEC 3.3 and its amendment of 2026-12-04 (a), T335), two futex buckets, and so on.
+    pub const fn most_at_once(self) -> usize {
         match self {
-            Class::As => 64,
             Class::Kstack => 3, // (the slots, the kernel page table's edits, the kernel's address space: T224)
             _ => 2,
         }
@@ -126,9 +126,19 @@ pub struct Violation {
     pub instance: u32,
 }
 
-/// The most locks one hart may hold at once.
+/// The most locks one hart may hold at once: the sum of every class's limit (a bound: most classes allow one, and the order forbids holding more
+/// than the classes in a chain).
 #[cfg(not(kani))]
-pub const MAX_HELD: usize = 72;
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // INVARIANT: evaluated at build time: `i` is below `ALL`'s length and the sum is a few dozen
+pub const MAX_HELD: usize = {
+    let mut n = 0;
+    let mut i = 0;
+    while i < Class::ALL.len() {
+        n += Class::ALL[i].most_at_once();
+        i += 1;
+    }
+    n
+};
 /// (Under Kani the stack is 8 deep: the proofs' sequences hold at most five locks, so the capacity never decides an outcome, and
 /// the smaller array keeps every symbolic index into it small.)
 #[cfg(kani)]
