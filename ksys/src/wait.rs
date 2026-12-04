@@ -584,7 +584,7 @@ pub fn futex_pi_word_present<M: PhysMem>(
 
 /// The word of the **shared** PI futex `(vmo, offset)` whose owner, a thread of process `pid`, has ended (T335 slice D, F5): found through `pid`'s own
 /// writable mapping of it with its page present (the caller holds `pid`'s space, and no other), or, when `pid` maps it no longer (it unmapped it before
-/// the end, or its space is being torn down), in the VMO itself: the page at `offset`, present and **owned by that VMO** (`Vmos::own_frame_for_write`,
+/// the end, or its space is being torn down), in the VMO itself: the page at `offset`, present and **owned by that VMO** (`Vmos::owned_word_frame`,
 /// under the family's lock; a child made since the lock may have made the page inherited, and an inherited page is not written). `None`: neither, and
 /// the word is not poisoned (the waiters still get BAD_STATE from the record, and the next lock finds the owner gone and poisons it). Nothing is
 /// allocated or faulted in.
@@ -604,12 +604,58 @@ pub fn futex_pi_word_of_owner<M: PhysMem>(
             return Some(PiWord { addr, pa, key });
         }
     }
-    let pfn = mem.fam(vmo).vmos.own_frame_for_write(vmo, offset / 4096)?;
+    let pfn = mem.fam(vmo).vmos.owned_word_frame(vmo, offset / 4096)?;
     Some(PiWord {
         addr: 0,
         pa: pfn.saturating_mul(4096) | (offset & 0xfff),
         key,
     })
+}
+
+/// The kernel is about to poison the word `w` that `futex_pi_word_of_owner` found **in the VMO** (`w.addr` 0: no mapping): its page is written
+/// (`Vmos::word_written`: a write-out of it to swap ends, a pager's page is dirty). A word found through a mapping needs nothing: its translation is
+/// writable, so its page was written or made dirty already.
+pub fn futex_pi_word_poisoned<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &PiWord) {
+    if let (0, Key::Shared { vmo, offset }) = (w.addr, w.key) {
+        mem.fam(vmo).vmos.word_written(vmo, offset / 4096);
+    }
+}
+
+/// How many times a shared `futex_lock_pi` starts again because the word named an owner of a process whose space it did not hold (T335 slice D, OD283):
+/// the 8th such recheck answers RETRY (as `process_map` after `MAP_ATTEMPTS`). Only a process that maps the word writable, and so shares the lock,
+/// can rewrite it so.
+pub const PI_RECHECKS: u32 = 8;
+
+/// One try of a shared `futex_lock_pi` (`pi_lock_rechecking`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PiTry<T> {
+    /// The step ran: its outcome.
+    Done(T),
+    /// The word named an owner whose process's space the try did not hold: nothing changed; try again holding this process's (`None`: the owner names
+    /// no live thread, and the caller's space alone is held).
+    Recheck(Option<u64>),
+}
+
+/// The loop of a shared `futex_lock_pi` (T335 slice D): `attempt(owner)` holds the caller's space and process `owner`'s (read from the word before the
+/// locks, `first`) as a pair and runs the step; a recheck starts again with the process it names; the `PI_RECHECKS`th recheck answers RETRY.
+pub fn pi_lock_rechecking<T>(
+    first: Option<u64>,
+    mut attempt: impl FnMut(Option<u64>) -> Result<PiTry<T>, Status>,
+) -> Result<T, Status> {
+    let mut owner = first;
+    let mut rechecks = 0u32;
+    loop {
+        match attempt(owner)? {
+            PiTry::Done(t) => return Ok(t),
+            PiTry::Recheck(next) => {
+                rechecks = rechecks.saturating_add(1);
+                if rechecks >= PI_RECHECKS {
+                    return Err(Status::Retry);
+                }
+                owner = next;
+            }
+        }
+    }
 }
 
 /// Does `space` (a process's, held by the caller) map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a

@@ -129,9 +129,10 @@ impl KernelMachine {
 }
 
 impl Drop for KernelMachine {
+    #[allow(clippy::panic)] // INVARIANT: every path that makes a SNAPSHOT takes its walk (`take_snapshot`); one that did not would leave the source and the child fenced for good, a kernel bug the first run finds
     fn drop(&mut self) {
         // (a SNAPSHOT's walk left here and never run would leave its source and child fenced for good)
-        debug_assert!(
+        assert!(
             !matches!(self.after, After::Snapshot(..)),
             "a SNAPSHOT's walk was left in the machine and never run"
         );
@@ -517,6 +518,8 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
     }
     if w.end != ksys::WalkEnd::Supply {
         let _ = range_section(false, None, |ctx| ksys::walks::walk_end_in(ctx, &w));
+        // (the threads the walk held off look again)
+        super::fence::ended();
     }
 }
 
@@ -1739,22 +1742,25 @@ pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
 }
 
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)` (MM9). A partly done supply still ends the waits of the pages it moved.
-#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 ///
 /// Three parts (T335 C, `ksys::walks`): the first section checks everything and marks the source (from here a fault on it waits, and a call that would
 /// change it answers RETRY); the walk takes the source's pages out of every space that maps them, a space at a time with a switch point between; the
 /// last section moves the frames and takes the mark down, whatever became of the caller meanwhile.
+#[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn pager_supply_call(a: [u64; 6]) -> Reply {
     let mut call = ksys::pager::SupplyCall::EMPTY;
     let r = match locked_state(|s| pager_supply_first(s, a, &mut call)) {
         Ok(()) => {
             walk_run(call.walk);
-            match locked_state(|s| {
+            let r = match locked_state(|s| {
                 ksys::pager::pager_supply_finish(s, &mut crate::vmofam::Session::call(), &call)
             }) {
                 Ok(()) => Ok((None, None)),
                 Err(e) => bad(e),
-            }
+            };
+            // (the source's mark is down: the threads it held off look again)
+            super::fence::ended();
+            r
         }
         Err(e) => bad(e),
     };

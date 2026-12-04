@@ -268,11 +268,6 @@ fn pi_owner_live(s: &UserState, held: &ksys::Spaces, t: Tid, me: u64, key: Key) 
     }
 }
 
-/// How many times `futex_lock_pi` of a shared word starts again because the word named an owner other than the one whose space it held (a process
-/// rewriting the word: T335 slice D); the next time answers RETRY (as `process_map` after `MAP_ATTEMPTS`). Only a process that shares the lock (it
-/// maps the word writable) can cause it.
-const PI_RECHECKS: u32 = 8;
-
 /// The lock word of a PI futex, resolved for writing and made resident (the caller holds the big lock and the `AS` lock or locks; a frame of its own: the memory
 /// locks' guards are let go on return, `FUTEX` is before them, and the caller stays within the frame budget).
 #[inline(never)]
@@ -358,7 +353,7 @@ fn pi_unlock_step(w: &ksys::PiWord, who: Tid) -> Result<(), Status> {
 /// owner is a thread of the caller's process: the caller's space alone. A shared one's may be a thread of another process, whose mapping of the word
 /// the step asks about (F5): the word's owner is read first through the caller's space, then the caller's space and the owner's process's are held as
 /// a pair, ascending (T335 slice D, SCHED-SMP-SPEC amendment of 2026-12-04 (a)); if under the bucket lock the word names an owner of a third process,
-/// the step changes nothing and the call starts again with that one, at most `PI_RECHECKS` times, then answers RETRY.
+/// the step changes nothing and the call starts again with that one; the `ksys::PI_RECHECKS`th such recheck answers RETRY (`ksys::pi_lock_rechecking`).
 #[inline(never)]
 fn pi_lock_section(
     s: &mut UserState,
@@ -376,7 +371,7 @@ fn pi_lock_section(
     pi_lock_shared(s, me, a, who)
 }
 
-/// `pi_lock_section` of a shared futex: the owner read first, then the pair, at most `PI_RECHECKS` rechecks (a frame of its own: KT13).
+/// `pi_lock_section` of a shared futex: the owner read first, then the pair, the `ksys::PI_RECHECKS`th recheck answers RETRY (a frame of its own: KT13).
 #[inline(never)]
 fn pi_lock_shared(
     s: &mut UserState,
@@ -384,20 +379,13 @@ fn pi_lock_shared(
     a: [u64; 6],
     who: Tid,
 ) -> Result<(Key, Option<bool>), Status> {
-    let mut owner = pi_owner_now(s, me, a)?;
-    let mut rechecks = 0u32;
-    loop {
-        match pi_lock_pair(s, (me, owner), a, who)? {
-            (key, PiStep::Done(o)) => return Ok((key, o)),
-            (_, PiStep::Recheck(t)) => {
-                rechecks = rechecks.saturating_add(1);
-                if rechecks >= PI_RECHECKS {
-                    return Err(Status::Retry);
-                }
-                owner = s.pid_of(t);
-            }
-        }
-    }
+    let owner = pi_owner_now(s, me, a)?;
+    ksys::pi_lock_rechecking(owner, |o| {
+        Ok(match pi_lock_pair(s, (me, o), a, who)? {
+            (key, PiStep::Done(x)) => ksys::PiTry::Done((key, x)),
+            (_, PiStep::Recheck(t)) => ksys::PiTry::Recheck(s.pid_of(t)),
+        })
+    })
 }
 
 /// One try of a shared PI futex's lock: the caller's space and the owner's process's (`None`: the caller's alone) held as a pair, ascending, then the
@@ -538,13 +526,8 @@ pub(super) fn pi_thread_gone(s: &mut UserState, tid: Tid, pid: u64) {
             let Some(key) = next else {
                 break;
             };
-            let (pa, value) = match pi_word_of(s, pid, key) {
-                Some(w) => (
-                    Some(w.pa),
-                    Some(kcore::pifutex::Word::load(&kmem::PhysWord(w.pa))),
-                ),
-                None => (None, None),
-            };
+            let word = pi_word_of(s, pid, key);
+            let value = word.map(|w| kcore::pifutex::Word::load(&kmem::PhysWord(w.pa)));
             let mut poison = false;
             futex_table().for_each_bucket(|f| {
                 if f.pi.first_owned_key(tid) == Some(key) {
@@ -553,8 +536,11 @@ pub(super) fn pi_thread_gone(s: &mut UserState, tid: Tid, pid: u64) {
                 }
             });
             if poison {
-                if let Some(pa) = pa {
-                    kcore::pifutex::PiFutexes::poison(&kmem::PhysWord(pa));
+                if let Some(w) = word {
+                    // (a word found in the VMO, with no mapping, has its page written first: a write-out ends, a pager's page is dirty. The big lock
+                    // is held from the lookup to here, so the frame is the one looked up)
+                    ksys::futex_pi_word_poisoned(&mut crate::vmofam::Session::local(), &w);
+                    kcore::pifutex::PiFutexes::poison(&kmem::PhysWord(w.pa));
                 }
             }
         }
@@ -660,6 +646,11 @@ pub(super) fn wake_pager_waiters() {
 /// (the caller tries again) or the wait was cut short by a kill or an interrupt (the return to user mode ends the process, or the access is
 /// tried again); `Err` with the pager's status when the page cannot be had.
 pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
+    // (T335 C: not a pager's page but a walk's fence: sleep until a walk has ended, then try again)
+    if need.pager == kcore::aspace::FENCE_PAGER {
+        super::fence::wait(need.page, in_call);
+        return Ok(());
+    }
     let me = thread::current();
     // (the room for this thread's wait was made when it was: T248; a pager found dead while registering ends the others' waits too)
     let begun = any_state(|s| {

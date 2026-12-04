@@ -591,13 +591,23 @@ pub fn visit_owner<M: PhysMem, X: Machine>(
     shoot: Shoot,
     apply: impl FnOnce(&mut AddressSpace, &mut Mm<M>) -> u64,
 ) -> u64 {
-    let PCtx {
-        procs,
-        mem,
-        machine,
-        spaces,
-        ..
-    } = c;
+    visit_in(
+        (&*c.procs, &mut *c.spaces),
+        &mut *c.mem,
+        &mut *c.machine,
+        (visit, shoot),
+        apply,
+    )
+}
+
+/// `visit_owner` over the parts of a context (the pager calls' walks have no `PCtx`: `crate::walks::walk_visit`).
+pub(crate) fn visit_in<M: PhysMem, X: Machine>(
+    (procs, spaces): (&ProcTable, &mut crate::Spaces),
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut X,
+    (visit, shoot): (&Visit, Shoot),
+    apply: impl FnOnce(&mut AddressSpace, &mut Mm<M>) -> u64,
+) -> u64 {
     let mm = mem.fam(visit.node).mm;
     if !procs.contains_key(&visit.owner) {
         return 0;

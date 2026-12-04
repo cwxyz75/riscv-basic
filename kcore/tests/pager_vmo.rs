@@ -201,27 +201,27 @@ fn a_private_child_asks_the_parents_pager_and_a_snapshot_is_refused() {
     assert_eq!(b, [7; 4]);
 }
 
-/// T305 B: a supply runs in two families' sections with each family's lock let go between them, so from `supply_begin` to `supply_end` the
+/// T305 B: a supply runs in two families' sections with each family's lock let go between them, so from `supply_hold` to `supply_end` the
 /// source is refused to `commit` (`Busy`, RETRY at the call) and to a second supply: what a batch finds in it is what the check found.
 #[test]
 fn a_source_being_supplied_is_refused_to_commit_and_to_a_second_supply() {
     let (mut mm, mut vmos, mut jobs, _a) = world();
     let src = vmos.create(&mut jobs, 4);
     vmos.commit(&mut mm, &mut jobs, src, 0, 2).unwrap();
-    vmos.supply_begin(&mm, src, 0, 2).unwrap();
+    vmos.supply_hold(src, 0, 2).unwrap();
     assert_eq!(
         vmos.commit(&mut mm, &mut jobs, src, 2, 2),
         Err(VmoError::Busy),
         "a commit of the source while it is supplied"
     );
     assert_eq!(
-        vmos.supply_begin(&mm, src, 0, 2),
+        vmos.supply_hold(src, 0, 2),
         Err(VmoError::Busy),
         "a second supply from it"
     );
     vmos.supply_end(src);
     vmos.commit(&mut mm, &mut jobs, src, 2, 2).unwrap();
-    vmos.supply_begin(&mm, src, 0, 4).unwrap();
+    vmos.supply_hold(src, 0, 4).unwrap();
     vmos.supply_end(src);
 }
 

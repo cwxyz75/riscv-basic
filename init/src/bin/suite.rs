@@ -5964,6 +5964,195 @@ fn vmo_decommit_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
+/// How many processes map the VMO the walks below go over (T335 C): each is a visit of its own, with a preemption point between two.
+const KW1_MAPPERS: u64 = 8;
+
+/// `KW1_MAPPERS` processes (no threads), each mapping the first page of `v` with `flags`. The process handles (closing them ends the processes).
+fn kw1_mappers(v: u64, flags: u64) -> Result<Vec<u64>, Detail> {
+    let mut procs = Vec::new();
+    for _ in 0..KW1_MAPPERS {
+        let p = proc_create()?;
+        procs.push(p);
+        map_anywhere(p, v, 4096, flags, "a mapper maps the page")?;
+    }
+    Ok(procs)
+}
+
+fn kw1_mappers_end(procs: Vec<u64>) {
+    for p in procs {
+        sys::handle_close(p);
+    }
+}
+
+/// `vmo_create_child` with SNAPSHOT takes the write permission off the source's mappings one address space at a time, with a preemption point between
+/// two (T335 C, `sliced(mappings, 1)`).
+fn vmo_create_child_takes_windows_in_slices() -> Outcome {
+    let v = vmo(1)?;
+    let procs = kw1_mappers(v, PF_R | PF_W)?;
+    let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+    let got = windows_of_last_call();
+    ensure_eq!(
+        st(r),
+        Some(S::Ok),
+        "a SNAPSHOT of a VMO eight processes map"
+    );
+    at_least_between_slices("vmo_create_child", got, KW1_MAPPERS, 1)?;
+    sys::handle_close(r.a1 as u64);
+    kw1_mappers_end(procs);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `process_clone_region` with SNAPSHOT: the walk over the source VMO's other mappers, one address space at a time (T335 C).
+fn process_clone_region_takes_windows_in_slices() -> Outcome {
+    let v = vmo(1)?;
+    let me = me()?;
+    let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the page here")?;
+    let procs = kw1_mappers(v, PF_R | PF_W)?;
+    let target = proc_create()?;
+    let r = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "clone the region with SNAPSHOT");
+    at_least_between_slices("process_clone_region", got, KW1_MAPPERS, 1)?;
+    sys::handle_close(target);
+    kw1_mappers_end(procs);
+    unmap_here(at);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `pager_supply` takes the source's pages out of its mappings one address space at a time (T335 C), and `pager_writeback_begin` the write permission
+/// off the pager VMO's.
+fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
+    let (pager, ch, pv) = pager_vmo()?;
+    let src = vmo(1)?;
+    ok(sys::vmo_write(src, 0, [7u8].as_ptr(), 1), "fill the source")?;
+    let procs = kw1_mappers(src, PF_R)?;
+    let r = sys::pager_supply(pager, pv, 0, 4096, src, 0);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "supply a page eight processes map");
+    at_least_between_slices("pager_supply", got, KW1_MAPPERS, 1)?;
+    kw1_mappers_end(procs);
+    let procs = kw1_mappers(pv, PF_R | PF_W)?;
+    ok(
+        sys::vmo_write(pv, 0, [9u8].as_ptr(), 1),
+        "make the page dirty",
+    )?;
+    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
+    let got = windows_of_last_call();
+    ensure_eq!((r.status, r.a1), (0, 1), "the dirty page goes in transit");
+    at_least_between_slices("pager_writeback_begin", got, KW1_MAPPERS, 1)?;
+    kw1_mappers_end(procs);
+    for h in [src, pv, ch, pager] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+static FENCE_AT: AtomicU64 = AtomicU64::new(0);
+static FENCE_SRC: AtomicU64 = AtomicU64::new(0);
+static FENCE_STOP: AtomicU32 = AtomicU32::new(0);
+static FENCE_STORES: AtomicU64 = AtomicU64::new(0);
+static FENCE_READS: AtomicU64 = AtomicU64::new(0);
+static FENCE_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// A store loop into the first word of the page at `FENCE_AT` (the source of the SNAPSHOTs below).
+extern "C" fn fence_writer(_: usize) -> ! {
+    let at = FENCE_AT.load(Ordering::SeqCst) as *mut u64;
+    let mut n = 1u64;
+    while FENCE_STOP.load(Ordering::SeqCst) == 0 {
+        // SAFETY: the test mapped the page read-write here and unmaps it only after this thread ended.
+        unsafe { core::ptr::write_volatile(at, n) };
+        n += 1;
+        FENCE_STORES.store(n, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// A loop of `vmo_read`s into the second word of the same page: a kernel copy into a page a SNAPSHOT's walk holds off.
+extern "C" fn fence_reader(_: usize) -> ! {
+    let at = (FENCE_AT.load(Ordering::SeqCst) + 8) as *mut u8;
+    let src = FENCE_SRC.load(Ordering::SeqCst);
+    while FENCE_STOP.load(Ordering::SeqCst) == 0 {
+        let r = sys::vmo_read(src, 0, at, 8);
+        if r.status != 0 {
+            FENCE_BAD.store(r.status as i64 as u64, Ordering::SeqCst);
+        }
+        FENCE_READS.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// T335 C (OD283): while SNAPSHOTs of a VMO walk its mappers, a thread keeps storing to it and another keeps copying into it with `vmo_read`. A store
+/// that would copy the page waits for the walk and goes on (the thread neither ends nor takes a fault exception), and a call whose copy meets the
+/// fence is made again by the kernel: `vmo_read` never answers RETRY. Each SNAPSHOT holds a value the writer stored, and a later store is not seen in it.
+fn a_store_and_a_copy_during_a_snapshot_walk_wait_for_it() -> Outcome {
+    let v = vmo(1)?;
+    let other = vmo(1)?;
+    let me = me()?;
+    let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the page here")?;
+    let procs = kw1_mappers(v, PF_R | PF_W)?;
+    FENCE_AT.store(at, Ordering::SeqCst);
+    FENCE_SRC.store(other, Ordering::SeqCst);
+    FENCE_STOP.store(0, Ordering::SeqCst);
+    FENCE_STORES.store(0, Ordering::SeqCst);
+    FENCE_READS.store(0, Ordering::SeqCst);
+    FENCE_BAD.store(0, Ordering::SeqCst);
+    let writer = new_thread(fence_writer, 0)?;
+    let reader = new_thread(fence_reader, 0)?;
+    let mut children = Vec::new();
+    let mut result = Ok(());
+    for _ in 0..50 {
+        let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+        if r.status != 0 {
+            result = Err(detail(&format!("a SNAPSHOT answered {}", r.status)));
+            break;
+        }
+        let after = FENCE_STORES.load(Ordering::SeqCst);
+        let mut word = [0u8; 8];
+        ok(
+            sys::vmo_read(r.a1 as u64, 0, word.as_mut_ptr(), 8),
+            "read the child",
+        )?;
+        let got = u64::from_le_bytes(word);
+        if got > after {
+            result = Err(detail(&format!(
+                "the child holds {got}, a store made after the call ({after} when it returned)"
+            )));
+            break;
+        }
+        children.push(r.a1 as u64);
+        nap(1)?;
+    }
+    FENCE_STOP.store(1, Ordering::SeqCst);
+    for t in [writer, reader] {
+        ensure_eq!(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000).status,
+            0,
+            "the writer and the reader end by themselves"
+        );
+        sys::handle_close(t);
+    }
+    for c in children {
+        sys::handle_close(c);
+    }
+    kw1_mappers_end(procs);
+    unmap_here(at);
+    sys::handle_close(v);
+    sys::handle_close(other);
+    result?;
+    ensure_eq!(
+        FENCE_BAD.load(Ordering::SeqCst),
+        0,
+        "a vmo_read into the walked page answered an error"
+    );
+    ensure!(
+        FENCE_STORES.load(Ordering::SeqCst) > 0 && FENCE_READS.load(Ordering::SeqCst) > 0,
+        "the writer and the reader ran"
+    );
+    Ok(())
+}
+
 /// A 1 GiB RESERVE VMO (charged as it is committed, so it costs nothing until touched) mapped where the kernel chooses: the mapping the next four tests
 /// change, and its address. A RESERVE VMO's mapping costs its page tables only.
 const KW1_MAP_BYTES: u64 = 1 << 30;
@@ -32738,17 +32927,23 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
     );
     // the first peer rewrites the word with the two ids by turns while this process polls the lock (the word names an owner before the first poll:
     // a free word would be taken)
+    let stop = (base + 260) as *mut u32;
     // SAFETY: the page is mapped here read-write.
-    unsafe { core::ptr::write_volatile(w as *mut u32, tids[0]) };
+    unsafe {
+        core::ptr::write_volatile(w as *mut u32, tids[0]);
+        core::ptr::write_volatile(stop, 0);
+    }
     // (this thread at the top of the normal band, above the peers: the rewriter, woken by the command, does not take this thread's hart but an idle
     // one, so the two run at once; the word can change under a call only then)
     ok(
         sys::thread_set_sched(0, 31, 0),
         "main to the top of the normal band",
     )?;
-    p1.send(b'F', 0, [256, 0, tids[0], 3000, tids[1]])?;
+    p1.send(b'F', 0, [256, 260, tids[0], 20_000, tids[1]])?;
     let (mut retries, mut held, mut polls) = (0u32, 0u32, 0u32);
-    let until = sys::clock_get() + 2500;
+    // (RETRY needs eight rewrites in a row to land between a try's look and its step: about one poll in 256 with the two running at once; a loaded
+    // host runs them at once less often, so the polls may go on for up to 15 s, and the rewriter is told to stop as soon as one is seen)
+    let until = sys::clock_get() + 15_000;
     while retries == 0 && sys::clock_get() < until {
         polls += 1;
         match st(sys::futex_lock_pi_flags(w, 0, FUTEX_SHARED)) {
@@ -32756,6 +32951,8 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
             Some(S::TimedOut) => held += 1,
             other => {
                 let _ = sys::thread_set_sched(0, 10, 0);
+                // SAFETY: as above.
+                unsafe { core::ptr::write_volatile(stop, 1) };
                 p1.end();
                 p2.end();
                 return Err(detail(&format!(
@@ -32765,7 +32962,9 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
         }
     }
     ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
-    let flips = p1.reply(10_000)?.1;
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(stop, 1) };
+    let flips = p1.reply(30_000)?.1;
     p1.end();
     p2.end();
     unmap_here(base);
@@ -39161,6 +39360,22 @@ pub fn app_main() -> i32 {
         (
             "vmo_decommit_takes_windows_in_slices",
             vmo_decommit_takes_windows_in_slices,
+        ),
+        (
+            "vmo_create_child_takes_windows_in_slices",
+            vmo_create_child_takes_windows_in_slices,
+        ),
+        (
+            "process_clone_region_takes_windows_in_slices",
+            process_clone_region_takes_windows_in_slices,
+        ),
+        (
+            "pager_supply_and_writeback_take_windows_in_slices",
+            pager_supply_and_writeback_take_windows_in_slices,
+        ),
+        (
+            "a_store_and_a_copy_during_a_snapshot_walk_wait_for_it",
+            a_store_and_a_copy_during_a_snapshot_walk_wait_for_it,
         ),
         (
             "process_map_takes_windows_in_slices",

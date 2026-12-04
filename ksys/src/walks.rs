@@ -96,26 +96,26 @@ pub fn walk_visit<M: PhysMem, X: Machine>(
     w: &VmoWalk,
     v: Visit,
 ) -> u64 {
-    if !procs.contains_key(&v.owner) {
-        return 0;
-    }
     // (MM8's negative control `fault-skip-cow-protect`: a SNAPSHOT that leaves its source's mappings writable)
     if matches!(w.end, WalkEnd::Snapshot { .. }) && machine.skip_cow_protect() {
         return 0;
     }
     let (first, count) = v.span();
-    let mm = mem.fam(v.node).mm;
-    let (cell, space) = spaces.parts(v.owner);
-    let changed = if w.protects() {
-        space.write_protect_vmo_range(mm, v.node, first, count)
-    } else {
-        space.unmap_vmo_pages(mm, v.node, first, count)
-    };
-    if changed > 0 {
-        // (this space's harts and ASIDs, read after its entries were changed, and the pages that changed: OD158 (1), T312)
-        machine.shootdown_of((cell, space));
-    }
-    changed
+    let protects = w.protects();
+    // (this space's harts and ASIDs, read after its entries were changed, and the pages that changed: OD158 (1), T312)
+    crate::proc::visit_in(
+        (procs, spaces),
+        mem,
+        machine,
+        (&v, crate::Shoot::Sweep),
+        |space, mm| {
+            if protects {
+                space.write_protect_vmo_range(mm, v.node, first, count)
+            } else {
+                space.unmap_vmo_pages(mm, v.node, first, count)
+            }
+        },
+    )
 }
 
 /// The walk's last section (holding no `AS` lock): the mark goes. A supply's is `pager::pager_supply_finish`, which moves the frames first.
