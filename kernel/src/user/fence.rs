@@ -4,47 +4,33 @@
 //! VMO's id in `UserState::walkers` in the section that put the fence up), through the donation graph, as a PI futex's waiter lends to the owner (`ksys::fence`): a walker of low priority that a busier thread would
 //! keep off its hart runs at the priority of the best thread it holds off, so the wait is bounded by the walk (KW1), not by the busy thread.
 //!
-//! No table and no timed look: a sleeper is one of the walker's donors with its record marked (`UThread::fence`), woken by tid when the walk's last
-//! section has run (`ended`), which takes every such donor off. A sleeper whose lend the graph refused (a chain of lends into it already as long as
-//! the graph allows) is not a donor: it sleeps on the kernel's fence queue instead, woken whole at every walk's end, and looks again.
+//! No table, no cap and no timed look: the sleepers are an intrusive list through their own thread records, by the fenced VMO (`ksys::fence`), woken
+//! by id when the walk's last section has run (`ended`); a sleeper whose lend the graph refused is on the list all the same.
 
 use super::*;
-use core::sync::atomic::{AtomicUsize, Ordering};
-
-/// The wait queue of the sleepers whose lend was refused (`thread::new_queue`, made at boot by `init`).
-static UNLENT: AtomicUsize = AtomicUsize::new(usize::MAX);
-
-/// Make the fence's wait queue (once, at boot).
-pub fn init() {
-    UNLENT.store(thread::new_queue(), Ordering::SeqCst);
-}
+use core::sync::atomic::Ordering;
 
 /// Sleep until the walk that fences the VMO the fence's need names has ended (`need.vmo` the fenced VMO, `need.page` the value of `WALKS_ENDED` when
-/// the access was refused), lending the walker this thread's priority, or until the thread is killed. An interrupt does not end it (the walk is bounded). Whether
-/// the walk ended (false: the thread was killed, and the caller gives up).
+/// the access was refused), lending the walker this thread's priority, or until the thread is killed. An interrupt does not end it (the walk is
+/// bounded). Whether the walk ended (false: the thread was killed, and the caller gives up).
 pub(super) fn wait(need: kcore::aspace::PagerNeed) -> bool {
     let me = thread::current();
     let (vmo, seen) = (need.vmo, need.page);
     let ended = move || kcore::aspace::WALKS_ENDED.load(Ordering::SeqCst) != seen;
     loop {
-        match enter(me, vmo, ended) {
-            Enter::Ended => return true,
-            Enter::Killed => return false,
-            Enter::Unlent => {
-                // (the lend was refused: wait on the queue every walk's end wakes, then look again)
-                crate::bkl::released(|| thread::wait_until(UNLENT.load(Ordering::SeqCst), ended));
-                continue;
-            }
-            Enter::Lent => {}
+        if let Some(r) = enter(me, vmo, ended) {
+            return r;
         }
         thread::wait_deadline_private(
             || with_state(|s| !ksys::fence::is_fenced(&s.threads, me) || killed_in(s).is_some()),
             u64::MAX,
         );
-        // (woken by the walk's end, which took the mark and the lend, or killed: then they go here)
+        // (woken by the walk's end, or killed: the thread leaves the walk, and its lend goes if the end has not taken it back already)
         let killed = any_state(|s| {
             irq::off(|| {
-                thread::pi_op(|d, sink| ksys::fence::fence_leave(&mut s.threads, d, me, sink))
+                thread::pi_op(|d, sink| {
+                    ksys::fence::fence_leave((&mut s.threads, &mut s.walkers), d, me, sink)
+                })
             });
             killed_in(s).is_some()
         });
@@ -57,85 +43,74 @@ pub(super) fn wait(need: kcore::aspace::PagerNeed) -> bool {
     }
 }
 
-/// How `enter` left the thread.
-enum Enter {
-    /// The walk has ended already.
-    Ended,
-    /// The thread was killed.
-    Killed,
-    /// Marked and lending to the walker: sleep until the walk's end takes it off.
-    Lent,
-    /// The graph refused the lend, or no walker is registered for the VMO (no mark is left): sleep on the fence queue.
-    Unlent,
-}
-
-/// The look, the mark and the lend, in one hold of the object lock (the walk's end takes its sleepers off under it). A frame of its own (KT13).
+/// The look and the joining, in one hold of the object lock (the walk's end takes its sleepers off under it): `Some` when the thread does not sleep
+/// (the walk has ended or no walk fences the VMO: true; killed: false). A frame of its own (KT13).
 #[inline(never)]
-fn enter(me: u64, vmo: u64, ended: impl Fn() -> bool) -> Enter {
+fn enter(me: u64, vmo: u64, ended: impl Fn() -> bool) -> Option<bool> {
     any_state(|s| {
         if ended() {
-            return Enter::Ended;
+            return Some(true);
         }
         if killed_in(s).is_some() {
-            return Enter::Killed;
+            return Some(false);
         }
-        let Some(&walker) = s.walkers.get(&vmo) else {
-            return Enter::Unlent;
-        };
-        let lent = irq::off(|| {
+        let entered = irq::off(|| {
             thread::pi_op(|d, sink| {
-                let lent = ksys::fence::fence_enter(&mut s.threads, d, (me, walker), sink);
-                if !lent {
-                    ksys::fence::fence_leave(&mut s.threads, d, me, sink);
-                }
-                lent
+                ksys::fence::fence_enter((&mut s.threads, &mut s.walkers), d, (me, vmo), sink)
             })
         });
-        if lent {
-            Enter::Lent
-        } else {
-            Enter::Unlent
+        match entered {
+            ksys::fence::Entered::NoWalk => Some(true),
+            ksys::fence::Entered::Lent => None,
+            ksys::fence::Entered::Unlent => {
+                // (SCHED-SMP-SPEC 4.8's diagnostic: a lend the graph refused; the thread is still woken at the walk's end)
+                thread::DONATIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
+                None
+            }
         }
     })
 }
 
-/// Room for `n` more walkers (before the call that puts a fence up: NO_MEMORY, nothing changed).
-pub(super) fn reserve(walkers: &mut kcore::fmap::FMap<u64, u64>, n: usize) -> Result<(), Status> {
+/// Room for `n` more walk records (before the call that puts a fence up: NO_MEMORY, nothing changed).
+pub(super) fn reserve(walkers: &mut ksys::fence::Walkers, n: usize) -> Result<(), Status> {
     walkers.reserve(n).map_err(|_| Status::NoMemory)
 }
 
 /// The calling thread walks the VMOs `vmos` fence (in the section that put the fence up, after `reserve`).
-pub(super) fn register(walkers: &mut kcore::fmap::FMap<u64, u64>, vmos: &[u64]) {
-    let me = thread::current();
-    for &v in vmos {
-        walkers.insert_reserved(v, me);
-    }
+pub(super) fn register(walkers: &mut ksys::fence::Walkers, vmos: &[u64]) {
+    ksys::fence::register(walkers, vmos, thread::current());
 }
 
-/// The walk the calling thread ran over the VMOs `vmos` has ended (after its last section, with no lock held): they have no walker any more, every
-/// thread asleep on the walk is taken off (its mark and its lend) and woken, and the sleepers whose lend was refused look again.
+/// The walk the calling thread ran over the VMOs `vmos` has ended (after its last section, with no lock held): its sleepers are taken off, 16 at a
+/// time, woken, and then their lends to this thread taken back with no lock held but the graph's (so that this thread, back at its own priority, is
+/// not preempted holding the object lock the woken threads need); then the records go.
 pub(super) fn ended(vmos: &[u64]) {
     let walker = thread::current();
-    any_state(|s| {
-        for v in vmos {
-            if s.walkers.get(v) == Some(&walker) {
-                s.walkers.remove(v);
-            }
-        }
-    });
     loop {
         let mut batch = [0u64; 16];
         let n = any_state(|s| {
-            irq::off(|| {
-                thread::pi_op(|d, sink| {
-                    ksys::fence::fence_wake(&mut s.threads, d, walker, &mut batch, sink)
-                })
-            })
+            let mut n = 0usize;
+            for &v in vmos {
+                let rest = batch.get_mut(n..).unwrap_or(&mut []);
+                n = n.saturating_add(ksys::fence::fence_wake(
+                    (&mut s.threads, &mut s.walkers),
+                    v,
+                    rest,
+                ));
+            }
+            n
         });
         let Some(w) = batch.get(..n).filter(|w| !w.is_empty()) else {
             break;
         };
         irq::off(|| crate::heap::nofail(|| thread::wake_many_quiet(w)));
+        irq::off(|| {
+            thread::pi_op(|d, sink| {
+                for &t in w {
+                    ksys::fence::fence_unlend(d, t, walker, sink);
+                }
+            })
+        });
     }
-    thread::wake_all(UNLENT.load(Ordering::SeqCst));
+    any_state(|s| ksys::fence::unregister(&mut s.walkers, vmos, walker));
 }

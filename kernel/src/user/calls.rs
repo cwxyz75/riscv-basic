@@ -522,7 +522,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
         if let ksys::WalkEnd::Snapshot { source, child } = w.end {
             super::fence::ended(&[source, child]);
         } else {
-            super::fence::ended(&[]);
+            super::fence::ended(&[w.vmo()]);
         }
     }
 }
@@ -1848,7 +1848,19 @@ pub(super) fn pager_writeback_begin_call(a: [u64; 6]) -> Reply {
     let mut w = ksys::VmoWalk::EMPTY;
     let started = locked_state(|s| {
         let me = caller_pid(s)?;
-        ksys::pager::pager_writeback_start(s, &mut crate::vmofam::Session::call(), me, a, &mut w)
+        // (room for the VMO's walker first: a call the walk refuses meanwhile lends to this thread and waits, OD284)
+        super::fence::reserve(&mut s.walkers, 1)?;
+        let n = ksys::pager::pager_writeback_start(
+            s,
+            &mut crate::vmofam::Session::call(),
+            me,
+            a,
+            &mut w,
+        )?;
+        if n > 0 {
+            super::fence::register(&mut s.walkers, &[w.vmo()]);
+        }
+        Ok(n)
     });
     match started {
         Ok(n) => {

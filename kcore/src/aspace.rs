@@ -3093,7 +3093,7 @@ impl Vmos {
         let end = Self::pager_window(v, first, count)?;
         // (T335 C: a writeback's walk, or a supply's, is under way: the pages it is taking write from must not change state under it)
         if Self::walking(v) {
-            return Err(VmoError::Busy);
+            return Err(self.walk_refused(id));
         }
         Ok(v.committed.begin_writeback(first, end))
     }
@@ -3106,7 +3106,7 @@ impl Vmos {
         // (T335 C: a writeback's begin is still taking the write permission away: a page made clean now could be stored to through a translation the
         // walk has not reached, and the store would be lost)
         if Self::walking(v) {
-            return Err(VmoError::Busy);
+            return Err(self.walk_refused(id));
         }
         let cleaned = v.committed.end_writeback(first, end);
         if cleaned > 0 {
@@ -3324,7 +3324,7 @@ impl Vmos {
         self.supply_swap_ready(src, spage, count)?;
         let s = self.vmo(src).ok_or(VmoError::Gone)?;
         if s.busy.is_some() || Self::walking(s) {
-            return Err(VmoError::Busy);
+            return Err(self.walk_refused(src));
         }
         let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
         if send > s.pages {
@@ -3709,7 +3709,10 @@ impl Vmos {
         mode: ChildMode,
         writable: bool,
     ) -> Result<u64, VmoError> {
-        let reuse = self.child_check(source, offset, pages, job, mode)?;
+        let reuse = match self.child_check(source, offset, pages, job, mode) {
+            Err(VmoError::Busy) => return Err(self.walk_refused(source)),
+            r => r?,
+        };
         let stash = self.child_reserve(source, mode, reuse)?;
         // The child is charged its whole size now, whatever it will write: each of its pages may need a private copy (OD192 point 4), with the index
         // leaves it can need. A SNAPSHOT that makes a hidden node pays that node's leaves too (the attach cannot fail), and a RESERVE source's index is
@@ -5482,6 +5485,27 @@ impl Vmos {
     /// Was the VMO made resizable?
     pub fn is_resizable(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.resizable)
+    }
+
+    /// A call on VMO `id` is refused `Busy` (a range call, or a walk over its mappings, holds it): when a walk does (T335 C, OD284), the fence's need is
+    /// posted, so the kernel sleeps the caller until the walk ends, lending the walker its priority, and makes the call again, instead of handing RETRY
+    /// to a caller whose loop could keep a walker of lower priority off its hart.
+    #[inline(never)]
+    #[cold]
+    fn walk_refused(&mut self, id: u64) -> VmoError {
+        if self.vmo(id).is_some_and(Self::walking) {
+            self.post_fence(id);
+        }
+        VmoError::Busy
+    }
+
+    /// `is_busy`, for a call it refuses: a walk's fence need is posted (`walk_refused`).
+    pub fn busy_for_call(&mut self, id: u64) -> bool {
+        let busy = self.is_busy(id);
+        if busy {
+            let _ = self.walk_refused(id);
+        }
+        busy
     }
 
     /// Is a chunked decommit or shrink of the VMO under way, or a walk over its mappings (a supply, a SNAPSHOT, a writeback's begin: T335 C)?
