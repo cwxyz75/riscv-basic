@@ -202,7 +202,6 @@ impl UserState {
         }
         if self.objs.sweep_active() && self.objs.roots_are_pending() {
             // (T206: at most `budget` slots of one table per slice, the cursor kept between slices; a table with thousands of slots is not one section)
-            let from = self.root_cursor;
             match self
                 .procs
                 .range(self.root_scan_next..)
@@ -210,6 +209,13 @@ impl UserState {
                 .map(|(&p, _)| p)
             {
                 Some(pid) => {
+                    // (the slot offset belongs to the process it was made for: `root_scan_next` names that process while its table is part-way; if it went between
+                    // slices, the next process starts at its first slot)
+                    let from = if pid == self.root_scan_next {
+                        self.root_cursor
+                    } else {
+                        0
+                    };
                     let len = self.procs.get(&pid).map_or(0, |q| q.handles.slot_count());
                     let to = len.min(from.saturating_add(budget));
                     if let Some(q) = self.procs.get(&pid) {
@@ -221,10 +227,18 @@ impl UserState {
                         self.root_scan_next = pid.saturating_add(1);
                         self.root_cursor = 0;
                     } else {
+                        self.root_scan_next = pid;
                         self.root_cursor = to;
                     }
                 }
                 None => {
+                    // (the kernel's own table: `u64::MAX`, which no process id is, owns the offset)
+                    let from = if self.root_scan_next == u64::MAX {
+                        self.root_cursor
+                    } else {
+                        0
+                    };
+                    self.root_scan_next = u64::MAX;
                     let len = self.ktable.slot_count();
                     let to = len.min(from.saturating_add(budget));
                     for o in self.ktable.objects_in(from, to) {
