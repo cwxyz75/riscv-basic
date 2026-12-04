@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: object-finish
-blocked_by: [OF4]
+blocked_by: []
 refs: [OBJ0, OD265, OF4, T74, T244, S11-MMAP, S11-FORK, LIBC2]
 ---
 
@@ -34,3 +34,11 @@ runs a forked child and its parent on a shared mutex and a shared semaphore at `
 **Acceptance.** Every listed Open POSIX test passes or is listed in `libc/tests/c/*.skipped` with its reason (a skip for "needs a
 feature the OS refuses by design" only); the shell-test line; no `ENOSYS` left for `pshared`; T244's test (two threads started at the
 entry with different arguments each read their own). Docs: `docs/records/LIBC-GAPS.md` and the libc header comments.
+
+**Status at the epic's landing (built in #784; open for the oracle only).** The libc half is built and merged: process-shared mutex,
+condvar, barrier, rwlock and semaphore, `sem_open`, robust mutexes, requeue broadcast, T244 (see OD273 and `LIBC-GAPS.md`). Left,
+and the reason this item stays open: the Open POSIX Test Suite oracle was never run, because its sources are not fetched in the
+engineer's checkout and fetching needs the owner's permission. To finish: `FETCH_ONLY=posixtest make fetch-third-party`, then
+`scripts/posix_tests.py --pshared-write` to commit `libc/tests/c/pts.pshared.expected`, list any skips in `pts.pshared.skipped` with
+reasons, and fix what fails. Until then CI runs no Open POSIX test for this group. Also note: `pthread_cond_t` grew from 4 to 16
+bytes (requeue needs the mutex address), against this item's "sizes unchanged" (OD273).
