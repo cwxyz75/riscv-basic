@@ -357,7 +357,7 @@ impl W {
         let mut result = Ok(());
         if self.vmos.swap_transit_frame(top, page) == Some(pfn) {
             if !visited.is_empty() {
-                LIVE_SWAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                LIVE_SWAPS.with(|c| c.set(c.get() + 1));
             }
             if let Some(e) = self.stale(&HashSet::from([pfn])) {
                 result = Err(format!("swap-out of {top:#x} page {page}: {e}"));
@@ -545,8 +545,11 @@ impl W {
     }
 }
 
-/// Swap-outs whose page was still in transit at the end of a walk that visited someone: the runs where the stale check had something to catch.
-static LIVE_SWAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// Swap-outs whose page was still in transit at the end of a walk that visited someone: the runs where the stale check had something to catch.
+    /// Per thread, so each test (a thread of its own) counts its own.
+    static LIVE_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// One visit, as the apply takes it: the owner, the node and the walk's pages as pages of the node.
 struct Step {
@@ -670,15 +673,14 @@ fn run(seed: u64, walker: Walker) -> Result<(), String> {
 
 #[test]
 fn the_walker_visits_every_owner_of_every_node_and_leaves_nothing_stale() {
-    let before = LIVE_SWAPS.load(std::sync::atomic::Ordering::Relaxed);
+    let before = LIVE_SWAPS.with(|c| c.get());
     for seed in 0..SEEDS {
         if let Err(e) = run(seed, Walker::Real) {
             panic!("{e}");
         }
     }
-    // (the swap-out's stale check is live in enough runs: its page still in transit after a walk that visited someone. Other tests of this file add to
-    // the count, never take from it)
-    let live = LIVE_SWAPS.load(std::sync::atomic::Ordering::Relaxed) - before;
+    // (the swap-out's stale check is live in enough runs: its page still in transit after a walk that visited someone)
+    let live = LIVE_SWAPS.with(|c| c.get()) - before;
     eprintln!("swap-outs with a live stale check: {live} in {SEEDS} seeds");
     assert!(
         live >= SEEDS as usize / 4,
