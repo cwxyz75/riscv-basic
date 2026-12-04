@@ -1246,7 +1246,11 @@ impl<N: Class> HartRq<N> {
     pub fn reap(&mut self, tid: Tid) -> Result<(), Error> {
         match self.threads.get(&tid) {
             Some(t) if t.state == State::Exited => {
-                self.threads.remove(&tid);
+                if let (Some(t), Some(c)) = (self.threads.remove(&tid), self.clocks.as_ref()) {
+                    if t.pclock != 0 {
+                        c.thread_unref(t.pclock);
+                    }
+                }
                 Ok(())
             }
             Some(_) => Err(Error::NotExited),
@@ -1407,6 +1411,9 @@ impl<N: Class> HartRq<N> {
             .get_mut(&tid)
             .ok_or(Error::NoSuchThread)?
             .pclock = clock;
+        if let Some(c) = self.clocks.as_ref() {
+            c.thread_ref(clock); // (the slot is held while this record can charge it)
+        }
         Ok(())
     }
 

@@ -760,6 +760,87 @@ fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), Str
         table.thread_ended(tag);
     }
     table.free(tag);
+    r.and_then(|()| {
+        if n >= 2 {
+            a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late()
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// OF2, review finding 1: a process timer is armed for the time left divided by the threads running it then; a thread that joins the process meanwhile, on
+/// another hart, makes the clock run faster than that, and the timer must still fire within the latency of the instant the clock reaches the deadline (not at
+/// the instant the arming computed). One thread runs, the timer is set for 40 ms of the process's CPU time, a second thread joins after about 10 ms: the clock
+/// reaches the deadline after about 25 ms of wall time (the arming said 40), so a timer that waited for the arming's time would be 15 ms late in wall time and
+/// the two threads would have run 30 ms more than the deadline between them.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late() -> Result<(), String> {
+    use crate::user::timers::probe;
+    use kcore::timer::CpuSubject;
+    let table = thread::clock_table();
+    let tag = table
+        .alloc()
+        .ok_or_else(|| String::from("no clock record"))?;
+    CPU_STOP.store(false, Ordering::SeqCst);
+    CPU_WATCH.store(false, Ordering::SeqCst);
+    for slot in CPU_SEEN.iter() {
+        slot.store(0, Ordering::SeqCst);
+    }
+    let mut tids = alloc::vec::Vec::new();
+    let r = (|| {
+        let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+        table.thread_started(tag);
+        tids.push(thread::spawn_free_clocked(
+            "cpu_spin",
+            20,
+            cpu_spinner,
+            0,
+            tag,
+        ));
+        thread::sleep_ns(2 * MS);
+        CPU_FIRED_BASE.store(fired_total(smp::started()), Ordering::SeqCst);
+        CPU_WATCH.store(true, Ordering::SeqCst);
+        thread::charge_running();
+        let deadline = thread::cpu_source().process_cpu(tag).unwrap_or(0) + 40 * MS;
+        let armed = probe::arm_cpu(t, CpuSubject::Process(tag), deadline);
+        thread::sleep_ns(10 * MS);
+        table.thread_started(tag);
+        tids.push(thread::spawn_free_clocked(
+            "cpu_spin",
+            20,
+            cpu_spinner,
+            1,
+            tag,
+        ));
+        let both = wait_for(200, || {
+            (0..2).all(|h| CPU_SEEN[h].load(Ordering::SeqCst) != 0)
+        });
+        CPU_STOP.store(true, Ordering::SeqCst);
+        probe::close(t);
+        armed.map_err(|e| format!("timer_set on a process CPU clock: {e:?}"))?;
+        if !both {
+            return Err(String::from(
+                "the process's timer did not fire in 200 ms with a thread that joined mid-wait",
+            ));
+        }
+        let total: u64 = (0..2).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).sum();
+        if total < deadline || total - deadline > 2 * CPU_TIMER_LATE_MAX {
+            return Err(format!(
+                "the process had run {total} ns across its two threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {} ns late)",
+                total.abs_diff(deadline),
+                if total < deadline { "early" } else { "late" },
+                2 * CPU_TIMER_LATE_MAX
+            ));
+        }
+        Ok(())
+    })();
+    CPU_STOP.store(true, Ordering::SeqCst);
+    for tid in tids {
+        thread::join(tid);
+        table.thread_ended(tag);
+    }
+    table.free(tag);
     r
 }
 
