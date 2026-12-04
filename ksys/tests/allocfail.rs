@@ -632,11 +632,11 @@ fn pprocess(
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job: kcore::job::JobId::ROOT,
         stacks: Default::default(),
         stack_hint: 0,
         libsys: Default::default(),
+        clock: 0,
     }
 }
 
@@ -802,6 +802,46 @@ fn pscenarios() -> Vec<PScenario> {
                 w.call(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, RWX])
                     .unwrap();
                 let _ = go(w, nr::PROCESS_MAP_INFO, [ph, BASE_OUT, 4, 0, 0, 0]);
+            },
+        },
+        // (OF6: the name is copied in from the caller's own mapped buffer (a vector), and a VMO's name takes a cell of its own: NO_MEMORY if either is refused, and the
+        // old name stays; the process's name is in its record and takes nothing)
+        PScenario {
+            name: "object_set_name",
+            run: |w, go| {
+                let (ph, v) = w.handles(2);
+                let me = {
+                    let p = w.procs.get_mut(&1).unwrap();
+                    kcore::ipc::process_object_create_in(
+                        &mut w.objs,
+                        &mut p.handles,
+                        1,
+                        false,
+                        &mut PW::quota(&mut w.jobs),
+                    )
+                    .unwrap()
+                    .0
+                     .0
+                };
+                w.call(nr::PROCESS_MAP, [me, v, VA, 0, 2 * 4096, RWX])
+                    .unwrap();
+                {
+                    let aspace = w.procs.get(&1).unwrap().aspace.clone();
+                    kcore::usercopy::copy_to_user(
+                        aspace.held_mut(),
+                        &mut w.mm,
+                        &mut w.vmos,
+                        &mut w.jobs,
+                        VA,
+                        b"a vmo name",
+                    )
+                    .unwrap();
+                }
+                let _ = go(w, nr::OBJECT_SET_NAME, [v, VA, 10, 0, 0, 0]);
+                let _ = go(w, nr::OBJECT_SET_NAME, [ph, VA, 10, 0, 0, 0]);
+                // (replacing a name in place takes no new cell; the empty name frees it)
+                let _ = go(w, nr::OBJECT_SET_NAME, [v, VA, 4, 0, 0, 0]);
+                let _ = go(w, nr::OBJECT_SET_NAME, [v, VA, 0, 0, 0, 0]);
             },
         },
         // (AC5: the record is built in place, and its copy to the caller's own mapped buffer reserves its page list: NO_MEMORY if refused)

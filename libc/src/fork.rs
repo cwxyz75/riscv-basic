@@ -205,8 +205,9 @@ fn regions(me: u64, out: &mut Vec<Region>) -> Result<(), c_int> {
     };
     let mut at = 0u64;
     loop {
-        let mut rec = [0u64; 6];
-        let r = sys::process_map_info(me, at, rec.as_mut_ptr());
+        // (the layout only: six words, so the kernel counts no committed pages, T208)
+        let mut rec = [0u64; 8];
+        let r = sys::process_map_info_raw(me, at, rec.as_mut_ptr() as usize, 48);
         if r.status != 0 {
             return Err(mem_errno(r.status));
         }
@@ -512,6 +513,8 @@ unsafe extern "C" fn os_fork_child_main(ctx: *mut Ctx, _a1: usize, lib: usize) -
         core::slice::from_raw_parts(p as *const (u64, u64), n)
     };
     rt::heap::HEAP.after_fork();
+    // (the thread control block is the parent's copy, with the parent's thread's kernel id in it)
+    crate::thread::forget_tid();
     crate::compat::fork_child_fix(remap);
     crate::sig::fork_child(pid, ppid);
     let prefix = prefix_of(pid);

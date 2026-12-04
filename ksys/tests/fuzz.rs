@@ -248,8 +248,13 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
                     Handle(p),
                     &mut io.w.jobs,
                     1 + i % 4,
+                    true,
                 ) {
-                    if got.len() > 1 + i % 4 || got.iter().any(|&(_, seen)| seen == 0) {
+                    if got.len() > 1 + i % 4
+                        || got.iter().any(
+                            |g| matches!(g, ipc::PortItem::Signal { observed, .. } if *observed == 0),
+                        )
+                    {
                         return Err(format!(
                             "seed {seed}, call {i}: a batch poll of port {p} gave {got:?}"
                         ));

@@ -26,6 +26,7 @@ use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::aspace::{Access, AddressSpace};
 use kcore::elf;
+use kcore::futex::Key;
 use kcore::handle::HandleTable;
 use kcore::handle::MAX_SLOTS as MAX_HANDLES;
 use kcore::ipc::{self, ReadError};
@@ -204,6 +205,8 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         crate::kstack::MAX_SLOTS as usize,
     );
     s.backstops = b;
+    // (OF2) the processes' CPU clocks are the scheduler's table: its accounting of a thread adds to the record of the thread's process
+    s.clocks = thread::clock_table();
     // (KT9, T177: the address-space cells `process_create` arms, one per process the backstop allows)
     s.fill_as_pool(b.processes);
     s.objs.set_caps(b.objects, b.ipc_bytes);
@@ -227,6 +230,7 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     if let Some(n) = crate::dtb::ff_value("handlegen") {
         s.first_handle_gen = n;
     }
+    timers::init(&mut s.objs);
     USER_READY.store(true, Ordering::Release);
     slot.insert(s)
 }
@@ -281,7 +285,7 @@ pub fn sweep_epoch() -> u64 {
 }
 
 /// The kinds of kernel object a leak report counts, by [`kind_index`] (the last: a handle whose object is gone).
-const KIND_NAMES: [&str; 17] = [
+const KIND_NAMES: [&str; 18] = [
     "channel",
     "event",
     "vmo",
@@ -298,11 +302,12 @@ const KIND_NAMES: [&str; 17] = [
     "debug",
     "pressure",
     "swap",
+    "timer",
     "gone",
 ];
 
 /// [`KIND_NAMES`]'s index for a handle whose object is gone.
-const KIND_GONE: usize = 16;
+const KIND_GONE: usize = 17;
 
 fn kind_index(o: &ipc::KObj) -> usize {
     use ipc::KObj as K;
@@ -323,6 +328,7 @@ fn kind_index(o: &ipc::KObj) -> usize {
         K::Debug => 13,
         K::Pressure(_) => 14,
         K::Swap => 15,
+        K::Timer(_) => 16,
     }
 }
 
@@ -374,15 +380,17 @@ pub fn report_processes() {
                     .filter(|&(_, n)| n > 0)
                     .map(|(&k, n)| (k, n))
                     .collect();
+                // (OF6: the name the program gave it, if any; display only)
+                let name = process_name(s, *pid);
                 alloc::format!(
-                    "leak: proc {pid}: state {:?} detached {} killed {:?} exit {:?} stopped {} threads alive {} live {:?} \
+                    "leak: proc {pid} named {name:?}: state {:?} detached {} killed {:?} exit {:?} stopped {} threads alive {} live {:?} \
                      handles {} {held:?} vmos {} job {:?} object {:?} bootstrap end {:?} exception channel {:?} entry {:#x}",
                     p.state,
                     p.detached,
                     p.killed,
                     p.exit_code,
                     p.stopped,
-                    p.threads_alive,
+                    p.threads_alive(),
                     p.live_tids.iter().collect::<alloc::vec::Vec<_>>(),
                     p.handles.len(),
                     p.vmos.len(),
@@ -434,13 +442,47 @@ fn stall_waits(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
     }
 }
 
+/// The display name of process `pid`, from its own object (empty when it has none or none was set). For the dumps; **display only (NM1)**.
+fn process_name(s: &UserState, pid: u64) -> kcore::name::DisplayName {
+    s.procs
+        .get(&pid)
+        .and_then(|p| p.obj)
+        .and_then(|o| s.objs.get(o))
+        .and_then(ipc::KObj::display_name)
+        .copied()
+        .unwrap_or_default()
+}
+
+/// The display name of process `pid` for the panic report: only when the object lock is free now and this hart does not hold it (a closure up this stack
+/// may hold the state), so it never waits and never reads state another reference is changing. `None` otherwise. **Display only (NM1).**
+pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
+    // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when this hart holds no lock at all)
+    if crate::bkl::holds() || !crate::percpu::this().held.with(|h| h.is_empty()) {
+        return None;
+    }
+    let was = irq::save_and_disable();
+    let name = if crate::bkl::try_lock() {
+        // (the object lock is ours, taken just above, and this hart did not hold it before, so no closure up this stack has the state open)
+        let n = Some(locked_state(|s| process_name(s, pid)));
+        crate::bkl::unlock();
+        n
+    } else {
+        None
+    };
+    irq::restore(was);
+    name
+}
+
 /// `report_stall`'s lines for the user threads that are parked, suspended, interrupted or stopped for an exception (a frame of its own, KT13).
 #[inline(never)]
 fn stall_threads(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
     for (tid, t) in s.threads.iter() {
         if t.parked || t.suspend.is_some() || t.interrupt || t.exc_pending.is_some() {
             v.push(alloc::format!(
-                "thread {tid}: parked {} suspended {} interrupt {} exc_pending {:?}",
+                "thread {tid} named {:?} of process {} named {:?}: parked {} suspended {} interrupt {} exc_pending {:?}",
+                thread::user_name(*tid).unwrap_or_default(),
+                t.pid,
+                process_name(s, t.pid),
                 t.parked,
                 t.suspend.is_some(),
                 t.interrupt,
@@ -485,6 +527,7 @@ mod kobjects;
 mod lifecycle;
 mod loader;
 mod syslib;
+pub mod timers;
 mod trap;
 mod waits;
 mod wake;

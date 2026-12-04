@@ -26,7 +26,7 @@ fn every_pair_of_classes_follows_the_hierarchy() {
 
 /// The classes of SCHED-SMP-SPEC 3.3 that may be held twice (ascending instance), and the two that are reentrant, written out here
 /// rather than read from `Class`: the table below is the oracle the checker is held to.
-const TWO: [Class; 4] = [Class::As, Class::Tt, Class::Rq, Class::Kstack];
+const TWO: [Class; 5] = [Class::As, Class::Tt, Class::Rq, Class::Kstack, Class::Futex];
 const REENTRANT: [Class; 2] = [Class::Obj, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
@@ -205,6 +205,7 @@ fn the_run_queue_class_may_be_taken_twice_in_ascending_instance_order() {
             && c != Class::As
             && c != Class::Tt
             && c != Class::Kstack
+            && c != Class::Futex
             && !c.reentrant()
         {
             let h = held_with(&[(c, 1)]);
@@ -417,4 +418,20 @@ fn the_store_lock_is_after_a_family_and_before_the_ledger() {
     h.pop(Class::Frame, 0);
     h.pop(Class::Jobs, 0);
     assert!(h.check(Class::VmoStore, 0).is_ok());
+}
+
+#[test]
+fn two_futex_buckets_are_held_in_ascending_order_for_a_requeue() {
+    // OF4: `futex_requeue` takes the lower bucket, then the higher; never the same bucket twice, never the higher first, never a third
+    let h = held_with(&[(Class::Futex, 5)]);
+    assert!(h.check(Class::Futex, 6).is_ok(), "ascending");
+    assert!(h.check(Class::Futex, 63).is_ok());
+    assert!(h.check(Class::Futex, 5).is_err(), "the same bucket again");
+    assert!(h.check(Class::Futex, 4).is_err(), "descending");
+    let h = held_with(&[(Class::Futex, 5), (Class::Futex, 9)]);
+    assert!(h.check(Class::Futex, 10).is_err(), "a third bucket");
+    // and the class's neighbours are as before: AS and PROCS before it, VMO and PI after
+    assert!(h.check(Class::Vmo, 0).is_ok() && h.check(Class::Pi, 0).is_ok());
+    let h = held_with(&[(Class::Futex, 5)]);
+    assert!(h.check(Class::Procs, 0).is_err() && h.check(Class::As, 0).is_err());
 }

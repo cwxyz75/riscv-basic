@@ -10,7 +10,7 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::futex::{Buckets, FutexTable};
+use kcore::futex::{Buckets, FutexTable, Key, Mapped};
 use kcore::ipc::{self, ReadError};
 use kcore::job::Jobs;
 use kcore::pagetable::PhysMem;
@@ -73,19 +73,27 @@ pub fn object_wait_report(
 
 // ---- port_wait_many (`port_wait` is the system library's wrapper of it, OD158 (3)) ----
 
-/// `port_wait_many(port, buffer, capacity, deadline)` (AB4): the handle and deadline, after the capacity (1 to `PORT_PACKETS_MAX`) is checked.
-pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64), Status> {
+/// `port_wait_many(port, buffer, capacity, deadline, record_size)` (AB4, OF3): the handle, the buffer, the capacity (1 to `PORT_PACKETS_MAX`), the deadline and the
+/// record size (`PORT_PACKET_MIN` to `PORT_PACKET_MAX_RECORD`: the versioned record's size, the stride of the records in the buffer), after the capacity and the size
+/// are checked (INVALID_ARGS).
+pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64, usize), Status> {
     let cap = usize::try_from(a[2]).map_err(|_| Status::InvalidArgs)?;
     if cap == 0 || cap > abi::limits::PORT_PACKETS_MAX {
         return Err(Status::InvalidArgs);
     }
-    Ok((Handle(a[0]), a[1], cap, a[3]))
+    let rec = usize::try_from(a[4]).map_err(|_| Status::InvalidArgs)?;
+    if !(abi::limits::PORT_PACKET_MIN..=abi::limits::PORT_PACKET_MAX_RECORD).contains(&rec) {
+        return Err(Status::InvalidArgs);
+    }
+    Ok((Handle(a[0]), a[1], cap, a[3], rec))
 }
 
-/// One poll of the port for up to `cap` ready bindings, written as records at `buf` (`key: u64`, `observed: u32`, four zero bytes). The buffer
-/// is verified writable before anything is dequeued (INVALID_ARGS, nothing changes), and the records are written in the same locked step that
-/// dequeues them, so a packet is never taken and then lost. The number of records written (0: nothing ready).
-#[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX (checked by `port_wait_many_check`)
+/// One poll of the port for up to `cap` items, written as records of `rec` bytes at `buf` (`abi::port_packet`: the key, the signals observed, the kind and the
+/// payload; the 48 bytes the kernel knows, then zeros up to `rec`). A record shorter than a user packet's (below `PORT_PACKET_BYTES`) has no room for its payload:
+/// the call takes the signal packets before it and stops at a user packet, which stays queued (BUFFER_TOO_SMALL when it is the first). The buffer is verified
+/// writable before anything is dequeued (INVALID_ARGS, nothing changes), and the records are written in the same locked step that dequeues them, so a packet
+/// is never taken and then lost. The number of records written (0: nothing ready).
+#[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX and rec at most PORT_PACKET_MAX_RECORD (checked by `port_wait_many_check`)
 pub fn port_poll_many<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
@@ -93,9 +101,10 @@ pub fn port_poll_many<M: PhysMem>(
     h: Handle,
     buf: u64,
     cap: usize,
+    rec: usize,
 ) -> Result<usize, Status> {
     let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    let len = cap * abi::limits::PORT_PACKET_BYTES;
+    let len = cap * rec;
     verify_writable_in(p.aspace.held_mut(), mem, buf, len).map_err(|e| match e {
         // (MM9) a page of a pager's VMO that is not there: the kernel waits for it and the call says RETRY
         Status::Retry => Status::Retry,
@@ -103,65 +112,138 @@ pub fn port_poll_many<M: PhysMem>(
     })?;
     // (one record, the system library's `port_wait`: no allocation, so never NO_MEMORY; T313)
     if cap == 1 {
-        port_poll_one(us, mem, me, h, buf)
+        port_poll_one(us, mem, me, h, buf, rec)
     } else {
-        port_poll_records(us, mem, me, h, buf, len)
+        port_poll_records(us, mem, me, h, buf, cap, rec)
     }
 }
 
 /// `port_poll_many` of more than one record, after the buffer was verified (a frame of its own: KT13).
 #[inline(never)]
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: len is cap records, cap at most PORT_PACKETS_MAX
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: cap records of rec bytes, as above
 fn port_poll_records<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     h: Handle,
     buf: u64,
-    len: usize,
+    cap: usize,
+    rec: usize,
 ) -> Result<usize, Status> {
-    let cap = len / abi::limits::PORT_PACKET_BYTES;
     let UserState { objs, procs, .. } = us;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     // (the buffer is reserved before the poll takes anything: NO_MEMORY consumes no packet, T248)
     let mut bytes: Vec<u8> = Vec::new();
-    bytes.try_reserve_exact(len).map_err(|_| Status::NoMemory)?;
-    let got = ipc::port_poll_many_in(objs, &p.handles, h, mem.jobs(), cap)?;
-    packet_records(&mut bytes, &got);
+    bytes
+        .try_reserve_exact(
+            cap.min(ipc::port_listed_in(objs, &p.handles, h)?)
+                .saturating_mul(rec),
+        )
+        .map_err(|_| Status::NoMemory)?;
+    let got = ipc::port_poll_many_in(
+        objs,
+        &p.handles,
+        h,
+        mem.jobs(),
+        cap,
+        rec >= abi::limits::PORT_PACKET_BYTES,
+    )?;
+    packet_records(&mut bytes, &got, rec);
     copy_to_user_verified(p.aspace.held_mut(), mem.mm(), buf, &bytes)?;
     Ok(got.len())
 }
 
-/// `port_poll_many` of one record (the system library's `port_wait`, T313), after the buffer was verified: `port_poll_in` gives what a poll of
-/// one would, and the record is written from the stack, so nothing is allocated and the call is never NO_MEMORY (a frame of its own: KT13).
+/// `port_poll_many` of one record (the system library's `port_wait`, T313), after the buffer was verified: `port_poll_one_in` gives what a poll of one would, and
+/// the record is written from the stack, so nothing is allocated and the call is never NO_MEMORY (a frame of its own: KT13).
 #[inline(never)]
-#[allow(clippy::indexing_slicing)] // INVARIANT: a record's fields are constant ranges of its 16 bytes
 fn port_poll_one<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     h: Handle,
     buf: u64,
+    rec: usize,
 ) -> Result<usize, Status> {
     let UserState { objs, procs, .. } = us;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let Some((key, observed)) = ipc::port_poll_in(objs, &p.handles, h, mem.jobs())? else {
+    let Some(item) = ipc::port_poll_one_in(
+        objs,
+        &p.handles,
+        h,
+        mem.jobs(),
+        rec >= abi::limits::PORT_PACKET_BYTES,
+    )?
+    else {
         return Ok(0);
     };
-    let mut rec = [0u8; abi::limits::PORT_PACKET_BYTES];
-    rec[..8].copy_from_slice(&key.to_le_bytes());
-    rec[8..12].copy_from_slice(&observed.to_le_bytes());
-    copy_to_user_verified(p.aspace.held_mut(), mem.mm(), buf, &rec)?;
+    let mut bytes = [0u8; abi::limits::PORT_PACKET_BYTES];
+    encode_record(&mut bytes, &item);
+    // (the known part, or the first `rec` bytes of it; a longer record's tail is written as zeros from a fixed buffer, which allocates nothing)
+    let known = rec.min(abi::limits::PORT_PACKET_BYTES);
+    copy_to_user_verified(
+        p.aspace.held_mut(),
+        mem.mm(),
+        buf,
+        bytes.get(..known).unwrap_or(&bytes),
+    )?;
+    zero_tail(us, mem, me, buf, known, rec)?;
     Ok(1)
 }
 
-/// `port_poll_many`'s records, into `bytes` (room for them was reserved): `key: u64`, `observed: u32`, four zero bytes each.
+/// A record longer than the 48 bytes the kernel knows: its tail is written as zeros, from a fixed buffer (nothing is allocated; a frame of its own: KT13).
 #[inline(never)]
-fn packet_records(bytes: &mut Vec<u8>, got: &[(u64, u32)]) {
-    for &(key, observed) in got {
-        bytes.extend_from_slice(&key.to_le_bytes());
-        bytes.extend_from_slice(&observed.to_le_bytes());
-        bytes.extend_from_slice(&[0; 4]);
+fn zero_tail<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    buf: u64,
+    known: usize,
+    rec: usize,
+) -> Result<(), Status> {
+    let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
+    let zeros = [0u8; 64];
+    let mut at = known;
+    while at < rec {
+        let n = rec.saturating_sub(at).min(zeros.len());
+        copy_to_user_verified(
+            p.aspace.held_mut(),
+            mem.mm(),
+            buf.wrapping_add(at as u64),
+            zeros.get(..n).unwrap_or(&zeros),
+        )?;
+        at = at.saturating_add(n);
+    }
+    Ok(())
+}
+
+/// One item as the 48-byte record the kernel knows (`abi::port_packet`).
+#[allow(clippy::indexing_slicing)] // INVARIANT: the fields are constant ranges of the 48 bytes
+fn encode_record(out: &mut [u8; abi::limits::PORT_PACKET_BYTES], item: &ipc::PortItem) {
+    use abi::port_packet as pp;
+    match item {
+        ipc::PortItem::Signal { key, observed } => {
+            out[pp::OFF_KEY..pp::OFF_KEY + 8].copy_from_slice(&key.to_le_bytes());
+            out[pp::OFF_OBSERVED..pp::OFF_OBSERVED + 4].copy_from_slice(&observed.to_le_bytes());
+            out[pp::OFF_KIND..pp::OFF_KIND + 4].copy_from_slice(&pp::SIGNAL.to_le_bytes());
+        }
+        ipc::PortItem::User { key, payload } => {
+            out[pp::OFF_KEY..pp::OFF_KEY + 8].copy_from_slice(&key.to_le_bytes());
+            out[pp::OFF_KIND..pp::OFF_KIND + 4].copy_from_slice(&pp::USER.to_le_bytes());
+            out[pp::OFF_PAYLOAD..pp::OFF_PAYLOAD + pp::PAYLOAD_BYTES].copy_from_slice(payload);
+        }
+    }
+}
+
+/// `port_poll_many`'s records, into `bytes` (room for them was reserved): each `rec` bytes, the 48 the kernel knows and zeros after (or the first `rec` of them,
+/// for a record below 48: only signal packets are written to one, and their payload is zero).
+#[inline(never)]
+fn packet_records(bytes: &mut Vec<u8>, got: &[ipc::PortItem], rec: usize) {
+    for item in got {
+        let mut one = [0u8; abi::limits::PORT_PACKET_BYTES];
+        encode_record(&mut one, item);
+        let n = rec.min(one.len());
+        bytes.extend_from_slice(one.get(..n).unwrap_or(&one));
+        bytes.resize(bytes.len().saturating_add(rec.saturating_sub(n)), 0);
     }
 }
 
@@ -185,24 +267,127 @@ pub fn port_wait_many_report(
 /// What `futex_wait` decided before sleeping.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FutexCheck {
-    /// The thread is on the futex's queue: sleep until it is removed, a kill, an interrupt or the deadline.
-    Sleep,
+    /// The thread is on the futex's queue: sleep until it is removed, a kill, an interrupt or the deadline. The key and the mark are what
+    /// `futex_wait_report` and the sleep's test need (a requeue may have moved the thread to another futex: the table finds it by the mark).
+    Sleep { key: Key, mark: u64 },
     /// Do not sleep: the call's result.
     Done(Status),
+}
+
+/// The flags word of a futex call, parsed (`abi::futex_flags`).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct FutexFlags {
+    /// SHARED: the futex is the VMO and the offset, not the process and the address.
+    pub shared: bool,
+    /// The bitset: every bit unless the call said BITSET.
+    pub mask: u32,
+}
+
+/// Parse a flags word. A bit that is not defined (or BITSET where the call has no bitset) is INVALID_ARGS; with BITSET, `bitset` is a non-zero 32-bit
+/// number, else it is not looked at.
+pub fn futex_flags(flags: u64, bitset: u64, bitset_allowed: bool) -> Result<FutexFlags, Status> {
+    use abi::futex_flags as f;
+    if flags & !f::ALL != 0 || (!bitset_allowed && flags & f::BITSET != 0) {
+        return Err(Status::InvalidArgs);
+    }
+    let shared = flags & f::SHARED != 0;
+    if flags & f::BITSET == 0 {
+        return Ok(FutexFlags {
+            shared,
+            mask: kcore::futex::ALL_BITS,
+        });
+    }
+    if bitset == 0 || bitset > u64::from(u32::MAX) {
+        return Err(Status::InvalidArgs);
+    }
+    Ok(FutexFlags {
+        shared,
+        mask: bitset as u32,
+    })
+}
+
+/// The word's address is 4-aligned and in the user range (every futex call).
+fn check_word_addr(addr: u64) -> Result<(), Status> {
+    if addr & 3 != 0 || addr < abi::user::BASE || addr.saturating_add(4) > abi::user::TOP {
+        return Err(Status::InvalidArgs);
+    }
+    Ok(())
+}
+
+/// What a call needs of the mapping of a **shared** futex word (OF4).
+#[derive(Clone, Copy)]
+struct Need {
+    /// The word is read by the call (INVALID_ARGS if it cannot be).
+    read: bool,
+    /// The word may be written by the caller: a wake, a requeue, a PI lock or unlock (ACCESS_DENIED: only a process that can write the word may wake the
+    /// sleepers of it, OD151).
+    write: bool,
+    /// The call compares or stores the word through its frame: the VMO's pages must be its own (BAD_STATE: a private, SNAPSHOT or copy-on-write mapping can
+    /// have a frame replaced under the word, so that a sleeper and a waker would be on two words). A wake names the sleepers by the key and needs no frame, so
+    /// a child made of the VMO after a sleeper queued can never strand it.
+    stable: bool,
+}
+
+/// The mapping a shared futex word at `addr` lies in: there is one (INVALID_ARGS).
+#[inline(never)]
+fn shared_region(
+    space: &kcore::aspace::AddressSpace,
+    addr: u64,
+) -> Result<kcore::aspace::FutexMap, Status> {
+    check_word_addr(addr)?;
+    space.futex_region(addr).ok_or(Status::InvalidArgs)
+}
+
+/// The mapping `m` of a shared futex word, checked against what the call `need`s of it, in the order the arguments, the rights, the state.
+#[inline(never)] // (a frame of its own: the family's section is held for the one question, and the callers stay within the frame budget)
+fn shared_check<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    m: &kcore::aspace::FutexMap,
+    need: Need,
+) -> Result<(), Status> {
+    if need.read && !m.perms.read {
+        return Err(Status::InvalidArgs);
+    }
+    if need.write && !m.perms.write {
+        return Err(Status::AccessDenied);
+    }
+    if need.stable && !mem.fam_keyed(m.vmo, m.fam).vmos.futex_stable(m.vmo) {
+        return Err(Status::BadState);
+    }
+    Ok(())
+}
+
+fn shared_mapping<M: PhysMem>(
+    space: &kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    addr: u64,
+    need: Need,
+) -> Result<Mapped, Status> {
+    let r = shared_region(space, addr)?;
+    shared_check(mem, &r, need)?;
+    Ok(Mapped {
+        vmo: r.vmo,
+        vmo_page: r.vmo_page,
+        start: r.start,
+    })
 }
 
 /// The word `futex_wait` is about: where it is in physical memory, resolved and made resident (L14).
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub struct FutexWord {
-    /// The user address (the futex's key, with the process).
+    /// The user address.
     pub addr: u64,
+    /// The futex: the process and the address, or (SHARED) the VMO and the offset.
+    pub key: Key,
     /// The physical address of the word's 32 bits.
     pub pa: u64,
     pub expected: u32,
     pub deadline: u64,
+    /// The bits the sleeper answers to (`futex_wake`'s bitset).
+    pub mask: u32,
 }
 
-/// First half of `futex_wait(addr, expected, deadline)` (the big kernel lock held, and the memory locks, which are let go before the second
+/// First half of `futex_wait(addr, expected, deadline, flags, bitset)` (the big kernel lock held, and the memory locks, which are let go before the second
 /// half): validate the arguments and translate the word, committing a lazily backed page, so that the word is in a frame. The frame cannot
 /// go while the big lock is held (every unmap, decommit and teardown takes it), which is what keeps it from the second half's read.
 pub fn futex_wait_resolve<M: PhysMem>(
@@ -212,7 +397,7 @@ pub fn futex_wait_resolve<M: PhysMem>(
     a: [u64; 6],
 ) -> Result<FutexWord, Status> {
     let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    futex_wait_resolve_in(p.aspace.held_mut(), mem, a)
+    futex_wait_resolve_in(p.aspace.held_mut(), mem, me, a)
 }
 
 /// `futex_wait_resolve` on an address space the caller holds the lock of (the quiet path of L19 has no `UserState`: it reaches the space through
@@ -220,18 +405,40 @@ pub fn futex_wait_resolve<M: PhysMem>(
 pub fn futex_wait_resolve_in<M: PhysMem>(
     space: &mut kcore::aspace::AddressSpace,
     mem: &mut dyn MemAccess<M>,
+    me: u64,
     a: [u64; 6],
 ) -> Result<FutexWord, Status> {
     let (addr, expected, deadline) = (a[0], a[1], a[2]);
+    let fl = futex_flags(a[3], a[4], true)?;
     if expected > u64::from(u32::MAX) {
         return Err(Status::InvalidArgs);
     }
+    let mapped = if fl.shared {
+        shared_mapping(
+            space,
+            mem,
+            addr,
+            Need {
+                read: true,
+                write: false,
+                stable: true,
+            },
+        )?
+    } else {
+        Mapped {
+            vmo: 0,
+            vmo_page: 0,
+            start: 0,
+        }
+    };
     let pa = kcore::usercopy::resolve_user_word_in(space, mem, addr)?;
     Ok(FutexWord {
         addr,
+        key: kcore::futex::key_of(fl.shared, me, addr, &mapped),
         pa,
         expected: expected as u32,
         deadline,
+        mask: fl.mask,
     })
 }
 
@@ -260,9 +467,11 @@ pub fn futex_wait_enqueue<M: PhysMem, B: Buckets>(
             },
         );
     }
-    match table.wait_if((me, w.addr), who, || read_word(mem, w.pa) == w.expected) {
-        Ok(true) => FutexCheck::Sleep,
-        Ok(false) => FutexCheck::Done(Status::ShouldWait), // the word changed: do not sleep
+    match table.enqueue_if(w.key, (me, w.mask), who, || {
+        read_word(mem, w.pa) == w.expected
+    }) {
+        Ok(Some(mark)) => FutexCheck::Sleep { key: w.key, mark },
+        Ok(None) => FutexCheck::Done(Status::ShouldWait), // the word changed: do not sleep
         // (KT9: the queue entry could not be made, so the thread is not asleep: a call that decides to sleep is where running out is reported)
         Err(_) => FutexCheck::Done(Status::NoMemory),
     }
@@ -285,11 +494,12 @@ pub fn futex_wait_check<M: PhysMem, B: Buckets>(
 /// How `futex_wait` reports once the sleep is over: still in the table means the deadline (or a kill or an interrupt) ended it.
 pub fn futex_wait_report<B: Buckets>(
     table: &FutexTable<B>,
-    key: (u64, u64),
+    key: Key,
+    mark: u64,
     who: u64,
     take_interrupt: impl FnOnce() -> bool,
 ) -> Reply {
-    let timed_out = table.forget(key, who);
+    let timed_out = table.leave(key, mark, who);
     if timed_out && take_interrupt() {
         fail(Status::Interrupted)
     } else if timed_out {
@@ -304,20 +514,49 @@ pub fn futex_wait_report<B: Buckets>(
 pub struct PiWord {
     pub addr: u64,
     pub pa: u64,
+    /// The futex (the process and the address, or the VMO and the offset of a SHARED one).
+    pub key: Key,
 }
 
 /// First half of `futex_lock_pi` and `futex_unlock_pi` (the big kernel lock held, and the caller's `AS` lock and the memory locks, which are let go
 /// before the second half): translate the word for writing, committing a page that is lazily backed or copy-on-write. The frame cannot go while
-/// the big lock is held.
+/// the big lock is held. `flags` is the call's flags word: only SHARED is defined for it (the word must then be in a writable mapping; a lock, which reads the word through its frame, also needs the VMO's pages to be its own, an unlock, which names
+/// its sleepers by the key, does not). `lock` is whether the call is `futex_lock_pi`.
 pub fn futex_pi_resolve<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     addr: u64,
+    flags: u64,
+    lock: bool,
 ) -> Result<PiWord, Status> {
+    let fl = futex_flags(flags, 0, false)?;
     let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    let pa = kcore::usercopy::resolve_user_word_for_write_in(p.aspace.held_mut(), mem, addr)?;
-    Ok(PiWord { addr, pa })
+    let space = p.aspace.held_mut();
+    let mapped = if fl.shared {
+        shared_mapping(
+            space,
+            mem,
+            addr,
+            Need {
+                read: false,
+                write: true,
+                stable: lock,
+            },
+        )?
+    } else {
+        Mapped {
+            vmo: 0,
+            vmo_page: 0,
+            start: 0,
+        }
+    };
+    let pa = kcore::usercopy::resolve_user_word_for_write_in(space, mem, addr)?;
+    Ok(PiWord {
+        addr,
+        pa,
+        key: kcore::futex::key_of(fl.shared, me, addr, &mapped),
+    })
 }
 
 /// `futex_pi_resolve` for a word whose page is mapped and writable now, or `None`: a lookup that allocates nothing and faults nothing in (T257: the
@@ -330,31 +569,292 @@ pub fn futex_pi_word_present<M: PhysMem>(
 ) -> Option<PiWord> {
     let p = us.procs.get(&me)?;
     let pa = kcore::usercopy::resolve_user_word_present(p.aspace.held_ref(), mm, addr)?;
-    Some(PiWord { addr, pa })
+    Some(PiWord {
+        addr,
+        pa,
+        key: Key::private(me, addr),
+    })
 }
 
-/// The arguments of `futex_wake(addr, count)`, checked: the word's address and how many to wake. Nothing here touches shared state (L14: the
-/// call runs without the big kernel lock).
-pub fn futex_wake_args(a: [u64; 6]) -> Result<(u64, u64), Status> {
+/// The word of the **shared** PI futex `(vmo, offset)`, found in whichever process maps it writable and has its page present (the owner has died, and the
+/// word is a place in the VMO: any process that maps it names it). Nothing is allocated or faulted in. The caller holds every address space's lock
+/// (`AsLocks::all`).
+pub fn futex_pi_word_present_shared<M: PhysMem>(
+    us: &UserState,
+    mm: &kcore::Mm<M>,
+    vmo: u64,
+    offset: u64,
+) -> Option<PiWord> {
+    us.procs.values().find_map(|p| {
+        let space = p.aspace.held_ref();
+        let addr = space.address_of_writable(vmo, offset)?;
+        let pa = kcore::usercopy::resolve_user_word_present(space, mm, addr)?;
+        Some(PiWord {
+            addr,
+            pa,
+            key: Key::shared(vmo, offset),
+        })
+    })
+}
+
+/// Does process `pid` map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a thread of such a process.) The
+/// caller holds the process's address-space lock.
+pub fn futex_pi_maps_shared(us: &UserState, pid: u64, vmo: u64, offset: u64) -> bool {
+    us.procs
+        .get(&pid)
+        .is_some_and(|p| p.aspace.held_ref().maps_writable(vmo, offset))
+}
+
+/// The arguments of `futex_wake(addr, count, flags, bitset)`, checked. Nothing here touches shared state (L14: the call runs without the big kernel
+/// lock when it is private).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct WakeArgs {
+    pub addr: u64,
+    pub count: u64,
+    pub flags: FutexFlags,
+}
+
+pub fn futex_wake_args(a: [u64; 6]) -> Result<WakeArgs, Status> {
     let (addr, count) = (a[0], a[1]);
-    if addr & 3 != 0 || addr < abi::user::BASE || addr.saturating_add(4) > abi::user::TOP {
-        return Err(Status::InvalidArgs);
-    }
-    Ok((addr, count))
+    check_word_addr(addr)?;
+    Ok(WakeArgs {
+        addr,
+        count,
+        flags: futex_flags(a[2], a[3], true)?,
+    })
 }
 
-/// `futex_wake(addr, count)`: wake up to `count` sleepers on `addr` in process `me`, oldest first. `wake` is run on the thread ids taken from the
-/// queue with the bucket lock still held. Returns how many.
+/// The futex a wake names. A shared one needs the caller's address space (the mapping of the word, which must be writable: OD151).
+pub fn futex_wake_key<M: PhysMem>(
+    space: &kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    w: &WakeArgs,
+) -> Result<Key, Status> {
+    if !w.flags.shared {
+        return Ok(Key::private(me, w.addr));
+    }
+    let m = shared_mapping(
+        space,
+        mem,
+        w.addr,
+        Need {
+            read: false,
+            write: true,
+            stable: false,
+        },
+    )?;
+    Ok(kcore::futex::key_of(true, me, w.addr, &m))
+}
+
+/// `futex_wake(addr, count)` of a private futex: wake up to `count` sleepers on `addr` in process `me` (that answer to the bitset), oldest first. `wake` is
+/// run on the thread ids taken from the queue with the bucket lock still held. Returns how many. A SHARED wake needs the address space: `futex_wake_in`.
 pub fn futex_wake<B: Buckets>(
     table: &FutexTable<B>,
     me: u64,
     a: [u64; 6],
     wake: impl FnMut(&[u64]),
 ) -> Result<usize, Status> {
-    let (addr, count) = futex_wake_args(a)?;
-    table
-        .wake_with((me, addr), count, wake)
-        .map_err(|_| Status::NoMemory)
+    let w = futex_wake_args(a)?;
+    if w.flags.shared {
+        return Err(Status::BadState);
+    }
+    Ok(table.wake_with(Key::private(me, w.addr), w.count, w.flags.mask, wake))
+}
+
+/// First half of `futex_wake` of either kind, in the full path (the big kernel lock held and the caller's `AS` lock; the memory locks the lookup of a
+/// shared word's VMO takes are let go before the second half): the arguments and the futex they name.
+pub fn futex_wake_resolve<M: PhysMem>(
+    space: &kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<(Key, WakeArgs), Status> {
+    let w = futex_wake_args(a)?;
+    let key = futex_wake_key(space, mem, me, &w)?;
+    Ok((key, w))
+}
+
+/// Second half: wake up to the call's `count` sleepers of `key` that answer to its bitset, with the bucket lock held while `wake` runs. Returns how many.
+pub fn futex_wake_keyed<B: Buckets>(
+    table: &FutexTable<B>,
+    key: Key,
+    w: &WakeArgs,
+    wake: impl FnMut(&[u64]),
+) -> usize {
+    table.wake_with(key, w.count, w.flags.mask, wake)
+}
+
+/// `futex_wake` of either kind in one call, for the host tests.
+pub fn futex_wake_in<M: PhysMem, B: Buckets>(
+    table: &FutexTable<B>,
+    space: &kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+    wake: impl FnMut(&[u64]),
+) -> Result<usize, Status> {
+    let (key, w) = futex_wake_resolve(space, mem, me, a)?;
+    Ok(futex_wake_keyed(table, key, &w, wake))
+}
+
+/// What `futex_requeue` resolved before it takes the buckets.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct RequeueWord {
+    pub keys: (Key, Key),
+    /// The physical address of the first word's 32 bits.
+    pub pa: u64,
+    pub expected: u32,
+    pub wake: u64,
+    pub requeue: u64,
+}
+
+/// The arguments of a `futex_requeue` that name no memory, checked: whether the call is SHARED (the flags word is that or 0), `expected` fits 32 bits, both
+/// addresses are words in user memory.
+#[inline(never)]
+fn requeue_args(a: [u64; 6]) -> Result<bool, Status> {
+    let fl = futex_flags(a[5], 0, false)?;
+    if a[4] > u64::from(u32::MAX) {
+        return Err(Status::InvalidArgs);
+    }
+    check_word_addr(a[0])?;
+    check_word_addr(a[1])?;
+    Ok(fl.shared)
+}
+
+/// The shared key of the word in the mapping `r` (as a caller `me` at `addr` names it).
+#[inline(never)]
+fn shared_key_of(me: u64, addr: u64, r: &kcore::aspace::FutexMap) -> Key {
+    kcore::futex::key_of(
+        true,
+        me,
+        addr,
+        &Mapped {
+            vmo: r.vmo,
+            vmo_page: r.vmo_page,
+            start: r.start,
+        },
+    )
+}
+
+/// The two keys of a SHARED requeue: both words are looked up before either is judged (the arguments, then the rights, then the state); the first is
+/// compared through its frame (its VMO's pages must be its own), the second is only a key.
+#[inline(never)]
+fn shared_requeue_keys<M: PhysMem>(
+    space: &kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    (addr1, addr2): (u64, u64),
+) -> Result<(Key, Key), Status> {
+    let r1 = shared_region(space, addr1)?;
+    let r2 = shared_region(space, addr2)?;
+    let (k1, k2) = (shared_key_of(me, addr1, &r1), shared_key_of(me, addr2, &r2));
+    if k1 == k2 {
+        return Err(Status::InvalidArgs);
+    }
+    let need1 = Need {
+        read: true,
+        write: true,
+        stable: true,
+    };
+    let need2 = Need {
+        read: false,
+        write: true,
+        stable: false,
+    };
+    shared_check(mem, &r1, need1)?;
+    shared_check(mem, &r2, need2)?;
+    Ok((k1, k2))
+}
+
+/// The two futexes of a `futex_requeue`: the keys of the two addresses, each checked (a shared one: a writable mapping of a VMO of its own; a private one:
+/// the second address is mapped).
+#[inline(never)]
+fn requeue_keys<M: PhysMem>(
+    space: &kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    (addr1, addr2): (u64, u64),
+    shared: bool,
+) -> Result<(Key, Key), Status> {
+    let keys = if shared {
+        return shared_requeue_keys(space, mem, me, (addr1, addr2));
+    } else {
+        if space.futex_region(addr2).is_none() {
+            return Err(Status::InvalidArgs);
+        }
+        (Key::private(me, addr1), Key::private(me, addr2))
+    };
+    // (one futex twice: two addresses of one process, or two of a VMO that name the same byte)
+    if keys.0 == keys.1 {
+        return Err(Status::InvalidArgs);
+    }
+    Ok(keys)
+}
+
+/// The physical address of the first word of a requeue, its page made resident (a frame of its own).
+#[inline(never)]
+fn requeue_word<M: PhysMem>(
+    space: &mut kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    addr: u64,
+) -> Result<u64, Status> {
+    kcore::usercopy::resolve_user_word_in(space, mem, addr)
+}
+
+/// First half of `futex_requeue(addr1, addr2, wake, requeue, expected, flags)` (the same locks as `futex_wait_resolve`): the flags (SHARED only: both words
+/// then lie in writable mappings of VMOs whose pages are their own, OD151), the two futexes (which must differ: INVALID_ARGS) and the first word's
+/// frame. The second word is not read (it must be mapped).
+pub fn futex_requeue_resolve<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<RequeueWord, Status> {
+    let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
+    futex_requeue_resolve_in(p.aspace.held_mut(), mem, me, a)
+}
+
+/// `futex_requeue_resolve` on an address space the caller holds the lock of.
+#[inline(never)]
+pub fn futex_requeue_resolve_in<M: PhysMem>(
+    space: &mut kcore::aspace::AddressSpace,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<RequeueWord, Status> {
+    let shared = requeue_args(a)?;
+    let keys = requeue_keys(space, mem, me, (a[0], a[1]), shared)?;
+    let pa = requeue_word(space, mem, a[0])?;
+    Ok(RequeueWord {
+        keys,
+        pa,
+        expected: a[4] as u32,
+        wake: a[2],
+        requeue: a[3],
+    })
+}
+
+/// Second half: with both buckets locked (in key order), if the first word still holds `expected`, wake up to `wake` sleepers of the first futex and move
+/// up to `requeue` of the rest to the second (they keep their bitsets and their places in line). Returns `(woken, requeued)`; SHOULD_WAIT when the word
+/// has changed (nothing is done: the caller's view of the futex is out of date); NO_MEMORY when the destination could not take them (those that did
+/// move stay moved, and the call's count says how many: nothing is lost).
+pub fn futex_requeue<M: PhysMem, B: Buckets>(
+    table: &FutexTable<B>,
+    mem: &M,
+    w: &RequeueWord,
+    wake: impl FnMut(&[u64]),
+) -> Result<(usize, usize), Status> {
+    match table.requeue(
+        w.keys,
+        (w.wake, w.requeue),
+        || read_word(mem, w.pa) == w.expected,
+        wake,
+    ) {
+        Ok(Some(counts)) => Ok(counts),
+        Ok(None) => Err(Status::ShouldWait),
+        Err(_) => Err(Status::NoMemory),
+    }
 }
 
 // ---- channel_call ----

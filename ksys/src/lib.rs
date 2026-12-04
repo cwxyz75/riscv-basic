@@ -44,14 +44,15 @@ pub use lifecycle::{
 };
 pub use proc::{
     call_holds_caller_space_only, call_holds_no_space, cow_sync, lib_map, lib_unmap,
-    place_anywhere, proc_call, proc_call_prebuilt, process_protect_begin, process_protect_end,
-    process_protect_step, process_replace_abort, process_replace_begin, process_replace_end,
-    process_replace_step, process_unmap_begin, process_unmap_end, process_unmap_end_step,
-    process_unmap_step, put_process, tables_current, tables_prepare, tables_step, tables_undo_step,
-    vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner,
-    LibRange, LibSeg, Machine, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch,
-    RangeCall, ReplaceCall, SpawnStack, StartMap, TablePlan, UnmapCall, REPLACE_RESTARTS,
-    TABLE_CHUNK_PAGES,
+    map_info_begin, map_info_count, map_info_finish, place_anywhere, proc_call, proc_call_prebuilt,
+    process_protect_begin, process_protect_end, process_protect_step, process_replace_abort,
+    process_replace_begin, process_replace_end, process_replace_step, process_unmap_begin,
+    process_unmap_end, process_unmap_end_step, process_unmap_step, put_process, tables_current,
+    tables_prepare, tables_step, tables_undo_step, vmo_range_begin, vmo_range_finish,
+    vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner, LibRange, LibSeg, Machine,
+    MapInfoCall, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall,
+    ReplaceCall, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES,
+    REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
 pub use state::{set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, UserState};
 pub use thread::{
@@ -67,10 +68,13 @@ pub use vmo::{
 };
 pub use wait::{
     channel_call_ready, channel_call_reply, channel_call_reply_deferred, channel_call_send,
-    channel_call_send_staged, futex_pi_resolve, futex_pi_word_present, futex_wait_check,
-    futex_wait_enqueue, futex_wait_report, futex_wait_resolve, futex_wait_resolve_in, futex_wake,
-    futex_wake_args, object_wait_check, object_wait_report, port_poll_many, port_wait_many_check,
-    port_wait_many_report, signals_of, Call, FutexCheck, FutexWord, ObjectWait, PiWord,
+    channel_call_send_staged, futex_flags, futex_pi_maps_shared, futex_pi_resolve,
+    futex_pi_word_present, futex_pi_word_present_shared, futex_requeue, futex_requeue_resolve,
+    futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
+    futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
+    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report, port_poll_many,
+    port_wait_many_check, port_wait_many_report, signals_of, Call, FutexCheck, FutexFlags,
+    FutexWord, ObjectWait, PiWord, RequeueWord, WakeArgs,
 };
 
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
@@ -84,7 +88,7 @@ use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs, ReadError};
 use kcore::job::{JobId, Jobs, Payer};
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::{copy_from_user_in, copy_to_user_in, verify_writable_in};
+use kcore::usercopy::{copy_from_user_in, copy_to_user_in, read_versioned_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
 
 /// The failure half of a syscall's reply: the status and the two result registers some errors carry.
@@ -108,6 +112,8 @@ pub struct ObjCtx<'a> {
     /// The job the process's new objects are charged to (read only: a call here charges nothing).
     pub job: JobId,
     pub faults: Faults,
+    /// What the timer calls need of the machine: the time now, the hart, the calling thread's timer slack (OF1; read inside the section the call runs in).
+    pub timer: kcore::timer::Env,
 }
 
 /// The calls that touch the job ledger and no memory (T304): [`ObjCtx`] plus the ledger. The kernel runs them
@@ -129,6 +135,8 @@ pub struct Ctx<'a, M: PhysMem> {
     /// The VMOs (a family at a time, T305 B), the job ledger and the frames.
     pub mem: &'a mut dyn MemAccess<M>,
     pub faults: Faults,
+    /// What the timer calls need of the machine (OF1): see [`ObjCtx::timer`].
+    pub timer: kcore::timer::Env,
     /// Each job's scheduling slot (SCHED-SMP-SPEC 4.10): `job_create` resets the new job's and syncs the budgets.
     pub job_sched: &'a kcore::jobsched::JobSchedTable,
     /// The device windows a physical VMO may name (page-aligned `(start, end)` byte ranges, built from the device tree at boot: PL5).
@@ -214,6 +222,12 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         nr::HANDLE_DUPLICATE => ipc_handle_duplicate(a, c),
         nr::HANDLE_REPLACE => ipc_handle_replace(a, c),
         nr::SOCKET_SHUTDOWN | nr::EVENT_SIGNAL | nr::OBJECT_SIGNALS => ipc_simple(n, a, c),
+        nr::TIMER_CANCEL => {
+            status_reply(ipc::timer_cancel_in(c.objs, c.handles, h(a, 0)).map(|()| (None, None)))
+        }
+        nr::TIMER_TAKE => status_reply(
+            ipc::timer_take_in(c.objs, c.handles, h(a, 0), &c.timer).map(|n| (Some(n), None)),
+        ),
         _ => return None,
     })
 }
@@ -221,9 +235,9 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
 /// A call that needs the job ledger and no memory (T304), decoded by [`ledger_call_of`] before the kernel takes `JOBS`: every variant is run by
 /// [`ledger_call`] (the match is exhaustive), so a call decoded here never reaches for memory and never falls through.
 pub enum LedgerCall {
-    /// `channel_create`, `socket_create`, `port_create`, `event_create` (the syscall number): an object charged to the caller's job.
+    /// `channel_create`, `socket_create`, `port_create`, `event_create`, `timer_create` (the syscall number): an object charged to the caller's job.
     Create(usize),
-    /// `port_bind`, `port_rearm`, `port_unbind` (the syscall number): a binding charged or credited, dead bindings pruned and credited.
+    /// `port_bind`, `port_rearm`, `port_unbind`, `port_queue` (the syscall number): a binding or a packet charged or credited, dead bindings pruned and credited.
     Port(usize),
     /// A `channel_write` (`channel`) or `socket_write` whose bytes the caller copied in before it took the object lock (T215).
     StagedWrite { channel: bool, st: Staged },
@@ -236,10 +250,17 @@ pub enum LedgerCall {
 /// staged bytes and copies a small write itself.
 pub fn ledger_call_of(n: usize, staged: Option<Staged>) -> Option<LedgerCall> {
     match (n, staged) {
-        (nr::CHANNEL_CREATE | nr::SOCKET_CREATE | nr::PORT_CREATE | nr::EVENT_CREATE, _) => {
-            Some(LedgerCall::Create(n))
+        (
+            nr::CHANNEL_CREATE
+            | nr::SOCKET_CREATE
+            | nr::PORT_CREATE
+            | nr::EVENT_CREATE
+            | nr::TIMER_CREATE,
+            _,
+        ) => Some(LedgerCall::Create(n)),
+        (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE, _) => {
+            Some(LedgerCall::Port(n))
         }
-        (nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND, _) => Some(LedgerCall::Port(n)),
         (nr::CHANNEL_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: true, st }),
         (nr::SOCKET_WRITE, Some(st)) => Some(LedgerCall::StagedWrite { channel: false, st }),
         (nr::JOB_SET_NONPAGED, _) => Some(LedgerCall::Job(n)),
@@ -272,6 +293,7 @@ pub fn ipc_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
         nr::SOCKET_READ => ipc_socket_read(a, c),
         nr::CHANNEL_WRITE => ipc_channel_write(a, c),
         nr::CHANNEL_READ | nr::CHANNEL_READ_TXID => ipc_channel_read(n, a, c),
+        nr::TIMER_SET => ipc_timer_set(a, c),
         _ => return None,
     })
 }
@@ -321,6 +343,7 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         nr::SOCKET_CREATE => abi::deny::SOCKET,
         nr::PORT_CREATE => abi::deny::PORT,
         nr::EVENT_CREATE => abi::deny::EVENT,
+        nr::TIMER_CREATE => abi::deny::TIMER,
         // (not reached: `ledger_call_of` decodes only these as `Create`)
         _ => return fail(Status::BadSyscall),
     };
@@ -332,6 +355,8 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let (objs, handles) = (&mut *c.o.objs, &mut *c.o.handles);
     let r =
         match n {
+            nr::TIMER_CREATE => ipc::timer_create_in(objs, handles, &c.o.timer, &mut quota)
+                .map(|t| (Some(t.0), None)),
             nr::CHANNEL_CREATE => ipc::channel_create_in(objs, handles, &mut quota)
                 .map(|(x, y)| (Some(x.0), Some(y.0))),
             nr::SOCKET_CREATE => ipc::socket_create_in(objs, handles, &mut quota)
@@ -342,6 +367,60 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
             _ => ipc::event_create_in(objs, handles, &mut quota).map(|e| (Some(e.0), None)),
         };
     status_reply(r)
+}
+
+/// `timer_set(timer, ptr, size)` (OF1, OF2): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without SET), then the versioned record (`abi::timer`:
+/// INVALID_ARGS for a size outside it or a bad pointer, NOT_SUPPORTED for a non-zero tail past it), then its fields (INVALID_ARGS for an unknown `flags` bit or
+/// clock), then the subject handle of a CPU clock. Nothing changes on an error; on success whatever armed the timer before is replaced, and its signal and count
+/// are cleared, in one step. Two parts, because the first needs the caller's memory and the second the scheduler's run-queue locks, which come before the memory
+/// locks in the order (OF2): [`timer_set_read`] under the memory locks, [`timer_set_apply`] with none held. The kernel runs them apart; this is both.
+#[inline(never)]
+fn ipc_timer_set<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    let r = timer_set_read(a, c)
+        .and_then(|rec| timer_set_apply(c.objs, c.handles, h(a, 0), &c.timer, rec));
+    status_reply(r.map(|()| (None, None)))
+}
+
+/// The record of a `timer_set`, read and checked (the handle's checks and the record's: see `ipc_timer_set`); nothing changes.
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::expect_used,
+    clippy::indexing_slicing
+)]
+// INVARIANT: `read_versioned_in` returns exactly `abi::timer::BYTES` (48) bytes, read at word indices below 6, so the slices are inside it and `try_into` of eight bytes cannot fail
+#[inline(never)]
+pub fn timer_set_read<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+) -> Result<(kcore::timer::Spec, u64), Status> {
+    use abi::timer as tm;
+    const _: () = assert!(tm::V2_WORDS == 6);
+    ipc::timer_set_check(c.objs, c.handles, h(a, 0))?;
+    let raw = read_versioned_in(c.aspace, &mut *c.mem, a[1], a[2], tm::MIN_BYTES, tm::BYTES)?;
+    let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    if w(4) & !tm::FLAGS_KNOWN != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let spec = kcore::timer::Spec {
+        clock: w(0),
+        deadline: w(1),
+        period: w(2),
+        slack: (w(3) != tm::SLACK_KEEP).then_some(w(3)),
+    };
+    Ok((spec, w(5)))
+}
+
+/// The arming of a `timer_set` whose record [`timer_set_read`] returned: the clock and the subject, the quota of CPU timers, the arming itself. Needs no memory
+/// of the caller's; it may take the scheduler's locks.
+#[inline(never)]
+pub fn timer_set_apply(
+    objs: &mut Kobjs,
+    handles: &HandleTable,
+    timer: Handle,
+    env: &kcore::timer::Env,
+    rec: (kcore::timer::Spec, u64),
+) -> Result<(), Status> {
+    ipc::timer_set_in(objs, handles, timer, env, rec)
 }
 
 /// The job a creating call charges, and whether its creation policy lets the call make an object of `kind` (AC4, SYSCALLS.md P5): `value` is a job handle with
@@ -482,7 +561,27 @@ fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     }
 }
 
-/// A port's bind, re-arm and unbind: each charges or credits a binding, and prunes (and credits) the bindings whose object has gone.
+/// `port_queue` (OF3): the four payload words, `a2` to `a5`, are the packet's 32 bytes, little endian (a frame of its own: KT13).
+#[inline(never)]
+fn ipc_port_queue(
+    a: &[u64; 6],
+    objs: &mut ipc::Kobjs,
+    handles: &mut kcore::handle::HandleTable,
+    jobs: &mut kcore::job::Jobs,
+) -> Result<(), Status> {
+    let mut payload = [0u8; abi::port_packet::PAYLOAD_BYTES];
+    for (d, w) in payload
+        .as_chunks_mut::<8>()
+        .0
+        .iter_mut()
+        .zip(a[2..6].iter())
+    {
+        *d = w.to_le_bytes();
+    }
+    ipc::port_queue_in(objs, handles, h(a, 0), a[1], payload, jobs)
+}
+
+/// A port's bind, re-arm, unbind and queue: each charges or credits a binding or a packet, and prunes (and credits) the bindings whose object has gone.
 #[inline(never)]
 fn ipc_port(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     let (objs, handles, jobs) = (&mut *c.o.objs, &mut *c.o.handles, &mut *c.jobs);
@@ -492,6 +591,7 @@ fn ipc_port(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         }
         nr::PORT_REARM => ipc::port_rearm_in(objs, handles, h(a, 0), a[1], jobs),
         nr::PORT_UNBIND => ipc::port_unbind_in(objs, handles, h(a, 0), a[1], jobs),
+        nr::PORT_QUEUE => ipc_port_queue(a, objs, handles, jobs),
         // (not reached: `ledger_call_of` decodes only these as `Port`)
         _ => Err(Status::BadSyscall),
     };

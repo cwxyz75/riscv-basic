@@ -23,6 +23,7 @@ pub mod heap;
 pub mod io;
 #[cfg(feature = "heap")]
 pub mod launch;
+pub mod name;
 #[cfg(feature = "heap")]
 pub mod net;
 pub mod random;
@@ -113,14 +114,18 @@ pub struct SpawnArgs {
     pub sp: u64,
 }
 
-/// One record of `port_wait_many` (SYSCALLS.md): a ready binding's key and the signals observed under its mask.
+/// One record of `port_wait_many` (SYSCALLS.md, `abi::port_packet`): 48 bytes. A signal packet (`kind` 0) is a ready binding's key and the signals observed
+/// under its mask, with a zero payload; a user packet (`kind` 1) is what `port_queue` posted: its key, `observed` 0 and the 32 bytes of payload.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PortPacket {
     pub key: u64,
     pub observed: u32,
-    pub zero: u32,
+    pub kind: u32,
+    pub payload: [u64; 4],
 }
+
+const _: () = assert!(core::mem::size_of::<PortPacket>() == abi::limits::PORT_PACKET_BYTES);
 
 /// The result of a raw syscall: the status code and the two result registers.
 #[derive(Debug, Clone, Copy)]
@@ -268,7 +273,8 @@ pub mod library {
         crate::call(nonzero(ABI_VERSION.load(Ordering::Relaxed)), 0, [0; 6])
     }
 
-    /// `port_wait(port, deadline_ns)`: the library's wrapper of one `port_wait_many` record (`a1` the key, `a2` the observed signals).
+    /// `port_wait(port, deadline_ns)`: the library's wrapper of one `port_wait_many` record of 16 bytes (`a1` the key, `a2` the observed signals): for a port that has
+    /// signal packets only. A user packet at its head stays queued and the call is BUFFER_TOO_SMALL (a thread that takes user packets uses `port_wait_many`).
     pub fn port_wait(port: usize, deadline_ns: usize) -> crate::Ret {
         crate::call(
             nonzero(PORT_WAIT.load(Ordering::Relaxed)),
@@ -452,6 +458,10 @@ pub mod sys {
     pub fn port_create_in(job: u64) -> Ret {
         syscall(PORT_CREATE, [job as usize, 0, 0, 0, 0, 0])
     }
+    /// `timer_create` charged to `job` (OF1).
+    pub fn timer_create_in(job: u64) -> Ret {
+        syscall(TIMER_CREATE, [job as usize, 0, 0, 0, 0, 0])
+    }
     /// `pager_create` charged to `job`.
     pub fn pager_create_in(job: u64) -> Ret {
         syscall(PAGER_CREATE, [job as usize, 0, 0, 0, 0, 0])
@@ -579,6 +589,50 @@ pub mod sys {
     pub fn event_create() -> Ret {
         syscall(EVENT_CREATE, [0; 6])
     }
+    /// A timer (OF1), charged to the caller's job: returns its handle. Its slack starts as the calling thread's.
+    pub fn timer_create() -> Ret {
+        syscall(TIMER_CREATE, [0; 6])
+    }
+    /// Arm a timer from a record (`abi::timer`: clock, absolute deadline (nanoseconds on the `clock_ns` clock, or the subject's CPU time on a CPU
+    /// clock), period (0: one-shot), slack (`abi::timer::SLACK_KEEP`: keep it), flags, subject (a handle of the thread or process whose CPU
+    /// clock it is, with INSPECT; 0 on the monotonic clock)), replacing any earlier arming and clearing its signal and count. Needs SET.
+    pub fn timer_set_record(timer: u64, record: &[u64; 6]) -> Ret {
+        syscall(
+            TIMER_SET,
+            [
+                timer as usize,
+                record.as_ptr() as usize,
+                core::mem::size_of_val(record),
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `timer_set_record` for the monotonic clock: fire at `deadline` (ns), then every `period` ns (0: once), no later than `slack` ns after.
+    pub fn timer_set(timer: u64, deadline: u64, period: u64, slack: u64) -> Ret {
+        timer_set_record(
+            timer,
+            &[abi::timer::CLOCK_MONOTONIC, deadline, period, slack, 0, 0],
+        )
+    }
+    /// Arm a timer on the CPU clock of `subject` (OF2): `clock` is `abi::timer::CLOCK_THREAD_CPU` (a thread handle) or `CLOCK_PROCESS_CPU` (a
+    /// process handle), `deadline` an absolute CPU time of the subject in nanoseconds (what `cpu_ns` of its `object_get_info` shows).
+    pub fn timer_set_cpu(timer: u64, clock: u64, subject: u64, deadline: u64, period: u64) -> Ret {
+        timer_set_record(timer, &[clock, deadline, period, 0, 0, subject])
+    }
+    /// `timer_set` with a record of any pointer and size (for the tests of its errors).
+    pub fn timer_set_raw(timer: u64, ptr: usize, size: usize) -> Ret {
+        syscall(TIMER_SET, [timer as usize, ptr, size, 0, 0, 0])
+    }
+    /// Disarm a timer, clearing its signal and count (needs SET).
+    pub fn timer_cancel(timer: u64) -> Ret {
+        syscall(TIMER_CANCEL, [timer as usize, 0, 0, 0, 0, 0])
+    }
+    /// The expirations since the last set or take, cleared (the signal goes down); `a1` of the result (needs SET).
+    pub fn timer_take(timer: u64) -> Ret {
+        syscall(TIMER_TAKE, [timer as usize, 0, 0, 0, 0, 0])
+    }
     pub fn event_signal(ev: u64, clear: u32, set: u32) -> Ret {
         syscall(
             EVENT_SIGNAL,
@@ -639,6 +693,28 @@ pub mod sys {
     /// The JOB topic (INSPECT).
     pub fn job_record(h: u64) -> Result<abi::info::JobInfo, Ret> {
         record(h, abi::info::JOB).map(|b| abi::info::JobInfo::from_bytes(&b))
+    }
+    /// `object_set_name(handle, bytes)` (OF6): replace the object's display name (SET_NAME; handle 0 names the calling thread and needs no right). **A name is for
+    /// display only (NM1)**: see [`crate::name`].
+    pub fn object_set_name(h: u64, name: &[u8]) -> Ret {
+        object_set_name_raw(h, name.as_ptr() as usize, name.len())
+    }
+    /// `object_set_name` with any pointer and length (the tests of the error rows).
+    pub fn object_set_name_raw(h: u64, ptr: usize, len: usize) -> Ret {
+        syscall(OBJECT_SET_NAME, [h as usize, ptr, len, 0, 0, 0])
+    }
+    /// The NAME topic (INSPECT; handle 0 is the calling thread): the display name. **For display only (NM1).**
+    pub fn name_record(h: u64) -> Result<abi::info::NameInfo, Ret> {
+        let mut b = [0u8; abi::info::NameInfo::BYTES];
+        let r = object_get_info(h, abi::info::NAME, &mut b);
+        if r.status != 0 {
+            return Err(r);
+        }
+        Ok(abi::info::NameInfo::from_bytes(&b))
+    }
+    /// The TIMER topic (INSPECT; OF1).
+    pub fn timer_record(h: u64) -> Result<abi::info::TimerInfo, Ret> {
+        record(h, abi::info::TIMER).map(|b| abi::info::TimerInfo::from_bytes(&b))
     }
     fn ok(a1: u64, a2: u64) -> Ret {
         Ret {
@@ -895,9 +971,68 @@ pub mod sys {
             [addr as usize, expected as usize, deadline as usize, 0, 0, 0],
         )
     }
+    /// `futex_wait` with the flags word (`abi::futex_flags`: SHARED, BITSET) and the bitset (used with BITSET; else 0). The deadline is in milliseconds as
+    /// `futex_wait`'s (OF4).
+    pub fn futex_wait_ext(
+        addr: *const u32,
+        expected: u32,
+        deadline: u64,
+        flags: u64,
+        bitset: u32,
+    ) -> Ret {
+        syscall(
+            FUTEX_WAIT,
+            [
+                addr as usize,
+                expected as usize,
+                deadline_ns(deadline) as usize,
+                flags as usize,
+                bitset as usize,
+                0,
+            ],
+        )
+    }
     /// Wake up to `count` threads of this process sleeping on `addr`; returns how many.
     pub fn futex_wake(addr: *const u32, count: u32) -> Ret {
         syscall(FUTEX_WAKE, [addr as usize, count as usize, 0, 0, 0, 0])
+    }
+    /// `futex_wake` with the flags word and the bitset (OF4). With SHARED the futex is the VMO and the offset of `addr`, and the caller's mapping of it
+    /// must be writable (ACCESS_DENIED otherwise); with BITSET only the sleepers whose bitset shares a bit with `bitset` wake.
+    pub fn futex_wake_ext(addr: *const u32, count: u32, flags: u64, bitset: u32) -> Ret {
+        syscall(
+            FUTEX_WAKE,
+            [
+                addr as usize,
+                count as usize,
+                flags as usize,
+                bitset as usize,
+                0,
+                0,
+            ],
+        )
+    }
+    /// `futex_requeue` (OF4): if the word at `addr1` still equals `expected`, wake up to `wake` of its sleepers and move up to `requeue` of the rest to
+    /// `addr2`. `a1` is how many woke and `a2` how many moved. SHOULD_WAIT when the word differed (nothing was done); INVALID_ARGS for one futex twice
+    /// or a flag not SHARED; with SHARED both words must be in writable mappings (ACCESS_DENIED) of VMOs of their own (BAD_STATE).
+    pub fn futex_requeue(
+        addr1: *const u32,
+        addr2: *const u32,
+        wake: u32,
+        requeue: u32,
+        expected: u32,
+        flags: u64,
+    ) -> Ret {
+        syscall(
+            FUTEX_REQUEUE,
+            [
+                addr1 as usize,
+                addr2 as usize,
+                wake as usize,
+                requeue as usize,
+                expected as usize,
+                flags as usize,
+            ],
+        )
     }
     /// Take the priority-inheritance futex at `addr` (the slow path: user code first tries a compare-and-swap of 0 to its tid, bits 0 to 29 of the
     /// word); `deadline` in milliseconds as `futex_wait`. OK when the caller owns it. While it waits the owner runs at least at the caller's priority.
@@ -912,9 +1047,28 @@ pub mod sys {
             [addr as usize, deadline as usize, 0, 0, 0, 0],
         )
     }
+    /// `futex_lock_pi` with the flags word (SHARED: the futex is the VMO and the offset, and the owner may be a thread of another process that maps the
+    /// word writable, OF4). The deadline is in milliseconds as `futex_lock_pi`'s.
+    pub fn futex_lock_pi_flags(addr: *const u32, deadline: u64, flags: u64) -> Ret {
+        syscall(
+            FUTEX_LOCK_PI,
+            [
+                addr as usize,
+                deadline_ns(deadline) as usize,
+                flags as usize,
+                0,
+                0,
+                0,
+            ],
+        )
+    }
     /// Release the priority-inheritance futex at `addr` (the slow path): the lock goes to the highest-priority waiter, or the word becomes 0.
     pub fn futex_unlock_pi(addr: *const u32) -> Ret {
         syscall(FUTEX_UNLOCK_PI, [addr as usize, 0, 0, 0, 0, 0])
+    }
+    /// `futex_unlock_pi` with the flags word (SHARED, OF4).
+    pub fn futex_unlock_pi_flags(addr: *const u32, flags: u64) -> Ret {
+        syscall(FUTEX_UNLOCK_PI, [addr as usize, flags as usize, 0, 0, 0, 0])
     }
     pub fn interrupt_create(resource: u64, irq: u32) -> Ret {
         syscall(
@@ -1129,11 +1283,25 @@ pub mod sys {
             flags | abi::map_flags::ANYWHERE,
         )
     }
-    /// The mapping at or after `vaddr`: six words in `buf` (base, length, permissions, ceiling, VMO id, VMO offset); `a1` is the next base or 0 (MM7).
-    pub fn process_map_info(process: u64, vaddr: u64, buf: *mut u64) -> Ret {
+    /// The mapping at or after `vaddr` (MM7, T208): the record ([`abi::info::MapInfo`], eight words) in `rec`; `a1` is the next base or 0, `a2` the bytes written.
+    pub fn process_map_info(process: u64, vaddr: u64, rec: &mut [u64; 8]) -> Ret {
+        process_map_info_raw(process, vaddr, rec.as_mut_ptr() as usize, 64)
+    }
+    /// `process_map_info` for a record of `size` bytes at any pointer: the first `min(size, 64)` bytes are written (a `size` of 56 or less stops short of the committed
+    /// pages, which are then not counted: the cheap form, for a walk that wants the layout only). `size` is 8 to 4096.
+    pub fn process_map_info_raw(process: u64, vaddr: u64, buf: usize, size: usize) -> Ret {
         syscall(
             PROCESS_MAP_INFO,
-            [process as usize, vaddr as usize, buf as usize, 0, 0, 0],
+            [process as usize, vaddr as usize, buf, size, 0, 0],
+        )
+    }
+    /// `process_sync_icache(process, vaddr, length)` (T208): after writing code through one mapping and before running it through another, make the instruction
+    /// fetches of every hart that ran `process`'s space agree with memory (Linux's `riscv_flush_icache`). MAP_INTO. The range must be in the user half; it need not be
+    /// mapped.
+    pub fn process_sync_icache(process: u64, vaddr: u64, length: u64) -> Ret {
+        syscall(
+            PROCESS_SYNC_ICACHE,
+            [process as usize, vaddr as usize, length as usize, 0, 0, 0],
         )
     }
     /// Map the region of `source` that starts at `vaddr` into `target` at the same address: `clone_mode::SHARE` or `SNAPSHOT` (MM8).
@@ -1242,8 +1410,8 @@ pub mod sys {
     pub fn port_wait(port: u64, deadline: u64) -> Ret {
         port_wait_ns(port, deadline_ns(deadline))
     }
-    /// Wait for bindings to be ready and take up to `buf.len()` (1 to 64) of them at once; `deadline` as for `port_wait`. `a1` of the
-    /// result is how many records were written.
+    /// Wait for something to be ready (a binding, or a user packet) and take up to `buf.len()` (1 to 64) items at once, oldest first, as 48-byte records
+    /// (`PortPacket`); `deadline` as for `port_wait`. `a1` of the result is how many records were written.
     pub fn port_wait_many(port: u64, buf: &mut [super::PortPacket], deadline: u64) -> Ret {
         syscall(
             PORT_WAIT_MANY,
@@ -1252,8 +1420,43 @@ pub mod sys {
                 buf.as_mut_ptr() as usize,
                 buf.len(),
                 deadline_ns(deadline) as usize,
+                core::mem::size_of::<super::PortPacket>(),
                 0,
+            ],
+        )
+    }
+    /// `port_wait_many` with the record size given (the versioned record, `abi::limits::PORT_PACKET_MIN` to `PORT_PACKET_MAX_RECORD`) over raw memory:
+    /// `capacity` records of `record_size` bytes at `buffer`.
+    pub fn port_wait_many_sized(
+        port: u64,
+        buffer: *mut u8,
+        capacity: usize,
+        record_size: usize,
+        deadline: u64,
+    ) -> Ret {
+        syscall(
+            PORT_WAIT_MANY,
+            [
+                port as usize,
+                buffer as usize,
+                capacity,
+                deadline_ns(deadline) as usize,
+                record_size,
                 0,
+            ],
+        )
+    }
+    /// `port_queue(port, key, payload)` (OF3): post a user packet, the key and 32 bytes of payload (four words, little endian), charged to the port's job.
+    pub fn port_queue(port: u64, key: u64, payload: [u64; 4]) -> Ret {
+        syscall(
+            PORT_QUEUE,
+            [
+                port as usize,
+                key as usize,
+                payload[0] as usize,
+                payload[1] as usize,
+                payload[2] as usize,
+                payload[3] as usize,
             ],
         )
     }
@@ -1675,10 +1878,43 @@ extern "C" fn rt_start(arg: usize, _bootstrap: usize, library_base: usize) -> ! 
             sys::exit(EXIT_ABI_MISMATCH);
         }
     }
-    START_ARG.store(arg, core::sync::atomic::Ordering::Relaxed);
+    // (T244: the argument is the thread's own: kept in a block on its stack, which `tp` points to unless the creator gave the thread a `tp` of its own)
+    let block = ThreadBlock {
+        magic: THREAD_BLOCK_MAGIC,
+        start_arg: arg,
+    };
+    if thread_pointer() == 0 {
+        set_thread_pointer(&block as *const ThreadBlock as usize);
+    }
+    core::hint::black_box(&block);
     // SAFETY: `app_main` is defined by the program being linked, with this signature.
     let code = unsafe { app_main() };
     sys::exit(code)
+}
+
+/// What `tp` points to in a thread that entered at `rt_start` (T244): the start argument the kernel passed in `a0`, per thread. A C library that takes `tp` over for its
+/// own thread control block begins that block with these two words (`oslibc`'s `Tcb`), so `start_arg` goes on answering for the thread that was started at the entry.
+#[repr(C)]
+pub struct ThreadBlock {
+    /// [`THREAD_BLOCK_MAGIC`]: what says the block is one (a `tp` a creator chose for its own purposes is not read).
+    pub magic: usize,
+    /// The start argument.
+    pub start_arg: usize,
+}
+
+/// The first word of a [`ThreadBlock`].
+pub const THREAD_BLOCK_MAGIC: usize = 0x7274_5f74_6862_6c6b;
+
+fn thread_pointer() -> usize {
+    let tp: usize;
+    // SAFETY: reads the thread pointer register.
+    unsafe { core::arch::asm!("mv {}, tp", out(reg) tp, options(nomem, nostack)) };
+    tp
+}
+
+fn set_thread_pointer(tp: usize) {
+    // SAFETY: writes the thread pointer register, which nothing in Rust code here uses; the kernel saves and restores it for each thread.
+    unsafe { core::arch::asm!("mv tp, {}", in(reg) tp, options(nomem, nostack)) };
 }
 
 /// The exit code of a program whose ABI does not fit the kernel it runs on, found by `rt_start` (AC1b, P10). Outside the range libc reads as "killed by a signal" (-2001 to -2064: -2003 is Ctrl-\\) and the fault range (-1000 to -1100).
@@ -1693,11 +1929,23 @@ struct AbiNote([u8; abi::version::NOTE_BYTES]);
 #[link_section = ".note.sysabi"]
 static ABI_NOTE: AbiNote = AbiNote(abi::version::note(abi::version::MAJOR, abi::version::MINOR));
 
-static START_ARG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-/// The start argument the kernel passed in `a0`.
+/// The start argument the kernel passed in `a0` to the calling thread when it entered at the program's entry (`rt_start`): each thread's own, however many were
+/// started with other arguments (T244). 0 for a thread that did not enter there, or that was started with a `tp` of its own.
 pub fn start_arg() -> usize {
-    START_ARG.load(core::sync::atomic::Ordering::Relaxed)
+    let tp = thread_pointer();
+    if tp == 0 {
+        return 0;
+    }
+    // SAFETY: a `tp` that is not 0 is a block `rt_start` made on this thread's stack (alive for as long as `app_main` runs), a C library's control block, which begins with
+    // the same two words, or a value its creator chose for the thread (checked by the magic word: a creator that gives a thread a `tp` points it at memory of its own).
+    unsafe {
+        let block = tp as *const ThreadBlock;
+        if core::ptr::read_volatile(&(*block).magic) == THREAD_BLOCK_MAGIC {
+            core::ptr::read_volatile(&(*block).start_arg)
+        } else {
+            0
+        }
+    }
 }
 
 #[panic_handler]

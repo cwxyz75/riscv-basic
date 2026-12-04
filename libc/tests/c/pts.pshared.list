@@ -1,0 +1,14 @@
+# The directories of the Open POSIX Test Suite (LTP 20240524, `testcases/open_posix_testsuite/conformance/interfaces`) that `ctest pts pshared` runs (OF5): every `.c`
+# in a directory is a case (`DIR/NAME`), except those `pts.pshared.skipped` names. A name with a `?` in front is optional: a suite without that directory has no such case.
+# One directory a line; `scripts/posix_tests.py` (`pshared_cases`) and `init/build.rs` (`pts_group`) read this the same way.
+pthread_mutexattr_setpshared
+pthread_condattr_setpshared
+pthread_barrierattr_setpshared
+pthread_rwlockattr_setpshared
+sem_init
+?sem_open
+?sem_close
+?sem_unlink
+?pthread_mutexattr_setrobust
+?pthread_mutexattr_getrobust
+?pthread_mutex_consistent

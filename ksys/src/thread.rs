@@ -81,7 +81,7 @@ pub fn initial_general(entry: u64, sp: u64, arg: u64, tp: u64, a1: u64) -> [u64;
 
 /// User threads alive in the whole system.
 pub fn total_threads(us: &UserState) -> usize {
-    us.procs.values().map(|p| p.threads_alive).sum()
+    us.procs.values().map(|p| p.threads_alive()).sum()
 }
 
 /// What one more thread costs a job (slice T, T1, OD152): a thread slot, the frames of its kernel stack as kernel bytes that also take the
@@ -691,7 +691,7 @@ fn fill_start(
     st.suspended = args.flags & sp::SUSPENDED != 0;
 }
 
-/// The end of `thread_spawn` (nothing can fail): the thread counted in its process, its start registered (with the system library's base in
+/// The end of `thread_spawn` (nothing can fail): its start registered (the thread joins its process's set when its spawner has the tid: `thread_registered_by_spawner`) (with the system library's base in
 /// `a2`: AB7, every thread of a process starts with it so that code that starts at the program's entry finds it), a SUSPENDED thread's object
 /// marked, and its register image filled.
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)]
@@ -706,10 +706,6 @@ fn spawn_register(
 ) -> Spawn {
     use abi::spawn as sp;
     let (tpid, flags) = (args.tpid, args.flags);
-    us.procs
-        .get_mut(&tpid)
-        .expect("target exists")
-        .threads_alive += 1;
     let suspended = flags & sp::SUSPENDED != 0;
     let token = spawn_start(us, args, made, stack, &mut image);
     Spawn {
@@ -823,6 +819,10 @@ fn start_rest<M: PhysMem>(
             return Err(e);
         }
     };
+    // (T208: the region the first thread's stack pointer ends is the main stack; ANYWHERE keeps its gap from it, whichever arena the spawner put it in)
+    if let Some(p) = us.procs.get_mut(&tpid) {
+        p.aspace.held_mut().note_main_stack(a[2]);
+    }
     Ok(start_register(
         us,
         mem.jobs(),
@@ -1031,7 +1031,6 @@ fn started(target: &mut crate::Process, a: &[u64; 6], lib: crate::LibRange) {
     target.start_sp = a[2];
     target.libsys = lib;
     target.state = crate::ProcState::Running;
-    target.threads_alive = 1;
 }
 
 /// Undo `start_lib`: the library unmapped (and its tables), the thread's charge credited.

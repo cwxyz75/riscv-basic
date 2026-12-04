@@ -69,6 +69,8 @@ fn random_walk_against_the_reference() {
         let mut acc = Accounts::new(pool);
         let mut table: ConnTable<u32> = ConnTable::new();
         let mut m = Model::default();
+        // (an independent reference for the hold index: when each held connection was first held)
+        let mut since: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         m.accts.push((None, pool, true));
         for step in 0..300 {
             let live: Vec<u32> = (0..m.accts.len() as u32)
@@ -122,6 +124,7 @@ fn random_walk_against_the_reference() {
                     let i = rng.below(m.conns.len() as u64) as usize;
                     let (k, ..) = m.conns.swap_remove(i);
                     assert!(table.remove(&mut acc, k).is_some());
+                    since.remove(&k);
                 }
                 5 if !m.conns.is_empty() => {
                     let i = rng.below(m.conns.len() as u64) as usize;
@@ -135,6 +138,7 @@ fn random_walk_against_the_reference() {
                         assert_eq!(r.is_ok(), want, "seed {seed} step {step}: held charge");
                         if r.is_ok() {
                             m.conns[i].2 = Some(n);
+                            since.insert(k, step);
                         }
                     }
                 }
@@ -145,6 +149,7 @@ fn random_walk_against_the_reference() {
                     let h = table.take_held(&mut acc, k);
                     assert_eq!(h.as_ref().map(|h| h.bytes.len()), was);
                     m.conns[i].2 = None;
+                    let first = since.remove(&k);
                     // sometimes put it back (the queue was still full): it must fit again, it just left
                     if let Some(h) = h {
                         if rng.below(2) == 0 {
@@ -152,6 +157,7 @@ fn random_walk_against_the_reference() {
                                 .rehold(&mut acc, k, h)
                                 .expect("what was just released fits again");
                             m.conns[i].2 = was;
+                            since.insert(k, first.unwrap());
                         }
                     }
                 }
@@ -160,9 +166,36 @@ fn random_walk_against_the_reference() {
                     let now = step + 50;
                     let mut got = table.expired(now, 30);
                     got.sort_unstable();
+                    let want: Vec<u64> = since
+                        .iter()
+                        .filter(|(_, &s)| now - s >= 30)
+                        .map(|(&k, _)| k)
+                        .collect();
+                    assert_eq!(got, want, "seed {seed} step {step}: the expired holds");
+                    assert_eq!(
+                        table.next_expiry(30),
+                        since.values().min().map(|s| s + 30),
+                        "seed {seed} step {step}: the first expiry"
+                    );
+                    assert_eq!(
+                        table.held_keys().len(),
+                        since.len(),
+                        "seed {seed} step {step}: the holds"
+                    );
                     assert!(got.iter().all(|k| table.is_held(*k)));
                     let held_keys = table.held_keys();
                     assert!(got.iter().all(|k| held_keys.contains(k)));
+                    // the loop's deadline for ending connections: the first instant at which something has expired
+                    match table.next_expiry(30) {
+                        None => assert!(held_keys.is_empty(), "seed {seed} step {step}"),
+                        Some(t) => {
+                            assert!(!table.expired(t, 30).is_empty(), "seed {seed} step {step}");
+                            assert!(
+                                table.expired(t - 1, 30).is_empty(),
+                                "seed {seed} step {step}"
+                            );
+                        }
+                    }
                 }
                 8 if live.len() > 1 => {
                     let a = live[1 + rng.below(live.len() as u64 - 1) as usize];

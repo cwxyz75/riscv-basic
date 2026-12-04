@@ -23,11 +23,13 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
-        | nr::PROCESS_MAP_INFO
+        | nr::PROCESS_SYNC_ICACHE
         | nr::VMO_CREATE_CHILD
         | nr::PROCESS_CLONE_HANDLES
-        | nr::OBJECT_GET_INFO => process_table_call(n, a),
+        | nr::OBJECT_GET_INFO
+        | nr::OBJECT_SET_NAME => process_table_call(n, a),
         nr::PROCESS_MAP | nr::PROCESS_CLONE_REGION => process_map_call(n, a),
+        nr::PROCESS_MAP_INFO => map_info_call(a),
         nr::PROCESS_UNMAP => process_unmap_call(a),
         nr::PROCESS_PROTECT => process_protect_call(n, a),
         nr::VMO_DECOMMIT | nr::VMO_SET_SIZE => vmo_range_call(n, a),
@@ -84,6 +86,10 @@ pub(super) struct KernelMachine {
     sched: Option<(kcore::sched::Tid, ksys::SchedReading)>,
     /// `read_cpu` found no memory for the list: the call is NO_MEMORY (T150).
     no_memory: bool,
+    /// A thread's display name (OF6), which lives in the scheduler's record under `TT`, a lock ordered before the frame ledger's that a call holds: for the NAME
+    /// topic the name of the thread asked about, read with the CPU times (`read_cpu`); for `object_set_name` the name the call gave a thread, written to the record
+    /// after the call has dropped the memory locks (`process_table_locked`). **For display only (NM1).**
+    label: Option<(kcore::sched::Tid, kcore::name::DisplayName)>,
 }
 
 impl KernelMachine {
@@ -96,6 +102,13 @@ impl KernelMachine {
         };
         let h = abi::Handle(a[0]);
         match a[1] {
+            // (OF6: the NAME topic of handle 0 names the calling thread too)
+            abi::info::NAME if a[0] == 0 => {
+                let tid = thread::current();
+                self.current_tid = tid;
+                self.label = thread::user_name(tid).map(|n| (tid, n));
+            }
+            abi::info::NAME => self.read_thread_label(s, &caller.handles, h),
             abi::info::THREAD if a[0] == 0 => {
                 let tid = thread::current();
                 self.current = thread::cpu_ns(tid);
@@ -125,6 +138,27 @@ impl KernelMachine {
             }
             self.cpu.push((t, thread::cpu_ns(t)));
             self.sched = sched_of(s, t).map(|r| (t, r));
+        }
+    }
+
+    /// `read_cpu` for the NAME topic on a handle: the display name of the thread it names, if it names a live one. A frame of its own (KT13).
+    #[inline(never)]
+    fn read_thread_label(
+        &mut self,
+        s: &UserState,
+        handles: &kcore::handle::HandleTable,
+        h: Handle,
+    ) {
+        let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
+            return;
+        };
+        let tid = match s.objs.get(obj) {
+            Some(ipc::KObj::Thread(t)) => t.tid,
+            _ => None,
+        }
+        .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        if let Some(t) = tid {
+            self.label = thread::user_name(t).map(|n| (t, n));
         }
     }
 
@@ -165,6 +199,9 @@ fn sched_of(s: &UserState, tid: kcore::sched::Tid) -> Option<ksys::SchedReading>
 }
 
 impl ksys::Machine for KernelMachine {
+    fn now_ns(&self) -> u64 {
+        thread::now_ns()
+    }
     fn shootdown_batch(
         &mut self,
         cell: &klock::aslock::AsCell,
@@ -175,6 +212,9 @@ impl ksys::Machine for KernelMachine {
     }
     fn icache_sync(&mut self, pages: u64) {
         crate::smp::icache_sync(pages);
+    }
+    fn icache_sync_space(&mut self, cell: &klock::aslock::AsCell) {
+        crate::smp::icache_sync_space(cell);
     }
     fn skip_shootdown(&self, call: usize) -> bool {
         (call == nr::VMO_DECOMMIT && cfg!(feature = "fault-decommit-no-shootdown"))
@@ -195,8 +235,20 @@ impl ksys::Machine for KernelMachine {
     fn current_thread_cpu_ns(&self) -> u64 {
         self.current
     }
+    fn process_clock_ns(&self, tag: kcore::cpuclock::ClockTag) -> Option<u64> {
+        thread::cpu_source().process_cpu(tag) // (the accounts were brought up to date before the read, with the threads' own)
+    }
     fn current_tid(&self) -> kcore::sched::Tid {
         self.current_tid
+    }
+    fn thread_name(&self, tid: kcore::sched::Tid) -> Option<kcore::name::DisplayName> {
+        // (read before the memory locks, `read_cpu`: the scheduler's lock is not taken under them)
+        self.label.filter(|(t, _)| *t == tid).map(|(_, n)| n)
+    }
+    fn set_thread_name(&mut self, tid: kcore::sched::Tid, name: kcore::name::DisplayName) -> bool {
+        // (written after the call, `process_table_locked`, for the same reason)
+        self.label = Some((tid, name));
+        true
     }
     fn thread_sched(&self, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
         self.sched.filter(|(t, _)| *t == tid).map(|(_, r)| r)
@@ -213,6 +265,63 @@ impl ksys::Machine for KernelMachine {
     fn random_below(&mut self, n: u64) -> u64 {
         // (a pool that is not seeded yet gives nothing: the placement is then the first fit, which is still a valid place)
         crate::entropy::placement_below(n)
+    }
+}
+
+/// `process_map_info` (T208): the record of the mapping at or after an address, with the count of its committed pages made in slices (KW1). Three kinds of section, each
+/// under the locks it needs and no lock between them: the first reads the target's space (every address-space lock, as the call took before) and the handle; each
+/// slice counts at most `MAP_INFO_SLICE_LEAVES` leaves of the VMO's page index under its family's lock alone, and is followed by a switch point (`irq::window`);
+/// the last writes the record to the caller's buffer under the caller's space lock. A mapping unmapped between slices ends the count with what it had (the VMO's id
+/// is never valid again): the answer is a statistic and is not one instant's.
+#[inline(never)]
+fn map_info_call(a: [u64; 6]) -> Reply {
+    fn section<R>(
+        own: impl FnOnce(&UserState) -> Result<AsLocks, Status>,
+        f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+    ) -> Result<R, Status> {
+        locked_state(|s| -> Result<R, Status> {
+            let me = caller_pid(s)?;
+            let mut machine = KernelMachine::default();
+            let _as = own(s)?;
+            let mut mem = crate::vmofam::Session::call();
+            let mut ctx = ksys::PCtx {
+                objs: &mut s.objs,
+                procs: &mut s.procs,
+                me,
+                mem: &mut mem,
+                machine: &mut machine,
+            };
+            Ok(f(&mut ctx))
+        })
+    }
+    let mut call = ksys::MapInfoCall::default();
+    let begun = section(AsLocks::all, |ctx| {
+        let r = ksys::map_info_begin(ctx, &a, &mut call);
+        if r.is_ok() {
+            // (the pending copy-on-write synchronisation reaches every space: it is run while every lock is held, as every call that reads another's space does)
+            ksys::cow_sync(ctx.procs, &mut *ctx.mem, &mut *ctx.machine);
+        }
+        r
+    });
+    if let Ok(Err(e)) | Err(e) = begun {
+        return bad(e);
+    }
+    loop {
+        match section(
+            |_| Ok(AsLocks::none()),
+            |ctx| ksys::map_info_count(ctx, &mut call),
+        ) {
+            Ok(true) => break,
+            Ok(false) => irq::window(), // (the switch point: nothing is held)
+            Err(e) => return bad(e),
+        }
+    }
+    match section(
+        |s| Ok(AsLocks::caller(s)),
+        |ctx| ksys::map_info_finish(ctx, &call),
+    ) {
+        Ok(Ok((a1, a2))) => Ok((a1, a2)),
+        Ok(Err(e)) | Err(e) => bad(e),
     }
 }
 
@@ -1110,12 +1219,31 @@ pub(super) fn process_table_call(n: usize, a: [u64; 6]) -> Reply {
 fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
     let mut machine = KernelMachine::default();
+    if n == nr::OBJECT_SET_NAME {
+        machine.current_tid = thread::current(); // (handle 0 names the calling thread, OF6)
+    }
     if n == nr::OBJECT_GET_INFO {
         machine.read_cpu(s, me, a); // (before the memory lock: AB6)
         if machine.no_memory {
             return Err((Status::NoMemory, None, None));
         }
     }
+    let r = table_call_in_spaces(s, me, &mut machine, n, a);
+    match machine.label {
+        Some(label) if n == nr::OBJECT_SET_NAME && r.is_ok() => give_label(label),
+        _ => r,
+    }
+}
+
+/// The address spaces the call needs, then the call (a frame of its own, KT13: the space guards are dropped when it returns, before a thread's name is written).
+#[inline(never)]
+fn table_call_in_spaces(
+    s: &mut UserState,
+    me: u64,
+    machine: &mut KernelMachine,
+    n: usize,
+    a: [u64; 6],
+) -> Reply {
     // (the calls that name a process, or all of them: every address space, before the memory locks; these touch none, or only the caller's)
     let _as = if ksys::call_holds_no_space(n) {
         AsLocks::none()
@@ -1124,7 +1252,18 @@ fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
     } else {
         AsLocks::all(s).map_err(|e| (e, None, None))?
     };
-    proc_call_in(s, me, &mut machine, n, a)
+    proc_call_in(s, me, machine, n, a)
+}
+
+/// `object_set_name` of a thread, after the call (OF6): the name goes into the scheduler's record now that the memory locks are dropped. BAD_STATE if the scheduler has
+/// forgotten the thread (nothing else changed). A frame of its own (KT13).
+#[inline(never)]
+fn give_label((tid, name): (kcore::sched::Tid, kcore::name::DisplayName)) -> Reply {
+    if thread::set_user_name(tid, name) {
+        Ok((None, None))
+    } else {
+        Err((Status::BadState, None, None))
+    }
 }
 
 /// `ksys::proc_call` over this machine's memory (the locks are the caller's).
@@ -1351,6 +1490,7 @@ fn spawn_registered(
     mut spawn: ksys::Spawn,
     pin: Option<usize>,
 ) -> Tid {
+    let clock = s.procs.get(&spawn.pid).map_or(0, |p| p.clock);
     let tid = thread::spawn_prepared(
         prepared,
         "user",
@@ -1358,7 +1498,9 @@ fn spawn_registered(
         user_thread_main,
         spawn.token,
         pin,
+        clock,
     );
+    s.clocks.thread_started(clock); // (OF2: how many threads can run the process's clock at once, for its alarm's arming)
     ksys::thread_registered_by_spawner(s, tid, &mut spawn);
     thread::pi_register(tid); // (the donation graph, L23: its room was reserved by `prepare_user_thread`)
     if spawn.suspended {

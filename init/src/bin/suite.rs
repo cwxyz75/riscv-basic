@@ -44,8 +44,8 @@ fn ok(r: Ret, what: &str) -> Result<Ret, Detail> {
 fn my_stack_top() -> usize {
     let local = 0u8;
     let me = sys::process_self().a1 as u64;
-    let mut rec = [0u64; 6];
-    let _ = sys::process_map_info(me, core::ptr::addr_of!(local) as u64, rec.as_mut_ptr());
+    let mut rec = [0u64; 8];
+    let _ = sys::process_map_info(me, core::ptr::addr_of!(local) as u64, &mut rec);
     (rec[0] + rec[1]) as usize
 }
 
@@ -53,14 +53,14 @@ fn my_stack_top() -> usize {
 fn print_mappings(process: u64, lo: u64, hi: u64) {
     let mut at = lo;
     for _ in 0..4096 {
-        let mut rec = [0u64; 6];
-        let r = sys::process_map_info(process, at, rec.as_mut_ptr());
+        let mut rec = [0u64; 8];
+        let r = sys::process_map_info(process, at, &mut rec);
         if r.status != 0 || rec[1] == 0 || rec[0] >= hi {
             break;
         }
         if rec[0] + rec[1] > lo {
             println!(
-                "  mapping {:#x}..{:#x} ({} pages) perms {:#b} vmo {} offset {:#x}",
+                "  mapping {:#x}..{:#x} ({} pages) perms {:#b} vmo koid {} offset {:#x}",
                 rec[0],
                 rec[0] + rec[1],
                 rec[1] / 4096,
@@ -1001,6 +1001,1119 @@ fn job_denying(parent: u64, deny: u64) -> Result<u64, Detail> {
     .a1 as u64)
 }
 
+// ---- OF1: the timer object (SYSCALLS.md "Timers"; INVARIANTS TM1) ----
+
+const NEVER_NS: u64 = u64::MAX;
+
+/// A timer made with `timer_create` (the caller's job).
+fn timer() -> Result<u64, Detail> {
+    Ok(ok(sys::timer_create(), "timer_create")?.a1 as u64)
+}
+
+/// Arm `t` on the monotonic clock: absolute `deadline` ns, `period` ns (0 once), `slack` ns.
+fn arm(t: u64, deadline: u64, period: u64, slack: u64) -> Outcome {
+    ok(sys::timer_set(t, deadline, period, slack), "timer_set")?;
+    Ok(())
+}
+
+/// Is `t` signalled now?
+fn signalled(t: u64) -> Result<bool, Detail> {
+    Ok(ok(sys::object_signals(t), "object_signals")?.a1 as u32 & sig::SIGNALED != 0)
+}
+
+/// OF1 (SYSCALLS.md `timer_set`, `timer_take`): a timer fires at its absolute deadline and not before; the firing is a level (`SIGNALED`) that waits, a port
+/// binding and the TIMER topic all see; `timer_take` returns the expiry and puts the level down; a deadline in the past fires in the call; a set starts clean
+/// (it clears a signal that was up) and a cancel clears it too; a deadline of `u64::MAX` is never.
+fn timer_fires_after_its_deadline() -> Outcome {
+    use rt::abi::info;
+    let t = timer()?;
+    let r = (|| {
+        // a new timer: disarmed, quiet, nothing counted
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (
+                rec.clock,
+                rec.deadline,
+                rec.period,
+                rec.armed,
+                rec.expirations
+            ),
+            (0, NEVER_NS, 0, 0, 0),
+            "a new timer"
+        );
+        ensure!(!signalled(t)?, "a new timer is not signalled");
+        ensure_eq!(st(sys::timer_take(t)), Some(S::Ok), "take of a quiet timer");
+        ensure_eq!(sys::timer_take(t).a1, 0, "nothing to take");
+        // a deadline in the future: never early (the clock read after a signalled look is at or past the deadline), then fired
+        let deadline = sys::clock_ns() + 30_000_000;
+        arm(t, deadline, 0, 0)?;
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (rec.deadline, rec.period, rec.slack, rec.armed),
+            (deadline, 0, 0, 1),
+            "the record says what was set"
+        );
+        let early = signalled(t)?;
+        ensure!(
+            !early || sys::clock_ns() >= deadline,
+            "the timer was signalled before its deadline"
+        );
+        wait_signal(t, sig::SIGNALED, 2000, "the timer fired")?;
+        ensure!(
+            sys::clock_ns() >= deadline,
+            "wait returned SIGNALED before the deadline"
+        );
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (rec.armed, rec.expirations),
+            (0, 1),
+            "a one-shot that fired is not armed and has one expiry"
+        );
+        ensure!(signalled(t)?, "the level stays up until taken");
+        ensure_eq!(sys::timer_take(t).a1, 1, "take returns the expiry");
+        ensure!(!signalled(t)?, "and puts the level down");
+        ensure_eq!(sys::timer_take(t).a1, 0, "and a second take finds none");
+        // a deadline in the past fires in the call
+        arm(t, 1, 0, 0)?;
+        ensure!(signalled(t)?, "a deadline in the past fired in the call");
+        // a set starts clean
+        arm(t, sys::clock_ns() + 60_000_000_000, 0, 0)?;
+        ensure!(!signalled(t)?, "a set cleared the level");
+        ensure_eq!(sys::timer_take(t).a1, 0, "and the count");
+        // a cancel clears too, and the timer does not fire after it
+        let soon = sys::clock_ns() + 20_000_000;
+        arm(t, soon, 0, 0)?;
+        wait_signal(t, sig::SIGNALED, 2000, "the timer fired again")?;
+        ensure_eq!(st(sys::timer_cancel(t)), Some(S::Ok), "cancel");
+        ensure!(!signalled(t)?, "a cancel cleared the level");
+        ensure_eq!(sys::timer_take(t).a1, 0, "and the count");
+        ensure_eq!(
+            st(sys::timer_cancel(t)),
+            Some(S::Ok),
+            "a second cancel is fine"
+        );
+        let soon = sys::clock_ns() + 20_000_000;
+        arm(t, soon, 0, 0)?;
+        ensure_eq!(
+            st(sys::timer_cancel(t)),
+            Some(S::Ok),
+            "cancel before the deadline"
+        );
+        nap(80)?;
+        ensure!(!signalled(t)?, "a cancelled timer did not fire");
+        // a deadline of never disarms
+        arm(t, 1, 0, 0)?;
+        arm(t, NEVER_NS, 0, 0)?;
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (rec.armed, rec.deadline, rec.expirations),
+            (0, NEVER_NS, 0),
+            "never"
+        );
+        ensure!(!signalled(t)?, "never clears the level");
+        // a port binding sees the level
+        let p = port()?;
+        let r = (|| {
+            ok(sys::port_bind(p, t, sig::SIGNALED, 7), "port_bind")?;
+            arm(t, sys::clock_ns() + 10_000_000, 0, 0)?;
+            let w = ok(sys::port_wait(p, sys::clock_get() + 2000), "port_wait")?;
+            ensure_eq!(
+                (w.a1, w.a2 as u32 & sig::SIGNALED),
+                (7, sig::SIGNALED),
+                "the port saw the timer"
+            );
+            Ok(())
+        })();
+        sys::handle_close(p);
+        r?;
+        // the topic of another kind is refused, and the record is the topic's size
+        let mut buf = [0u8; 64];
+        ensure_eq!(
+            sys::object_get_info(t, info::TIMER, &mut buf).a1,
+            info::TimerInfo::BYTES,
+            "the TIMER record's size"
+        );
+        Ok(())
+    })();
+    sys::handle_close(t);
+    r
+}
+
+/// OF1 (SYSCALLS.md `timer_take`, CNT1): a periodic timer fires once and does not fire again while it is signalled; the periods that pass meanwhile are
+/// counted, exactly, when the count is taken: `floor((now - deadline) / period) + 1` at the take (the clock reads before and after bound it), and the
+/// deadline moves on to the next period of the grid, so the count of the next take starts from there.
+fn a_periodic_timer_counts_missed_expiries() -> Outcome {
+    let t = timer()?;
+    let r = (|| {
+        const PERIOD: u64 = 10_000_000;
+        let first = sys::clock_ns() + PERIOD;
+        arm(t, first, PERIOD, 0)?;
+        wait_signal(t, sig::SIGNALED, 2000, "the periodic timer fired")?;
+        // (it stays signalled; the periods pass uncounted)
+        nap(120)?;
+        ensure!(signalled(t)?, "still signalled");
+        let before = sys::clock_ns();
+        let n = ok(sys::timer_take(t), "take")?.a1 as u64;
+        let after = sys::clock_ns();
+        let (lo, hi) = ((before - first) / PERIOD + 1, (after - first) / PERIOD + 1);
+        ensure!(
+            n >= lo && n <= hi && n >= 10,
+            "the count {n} is outside [{lo}, {hi}] for a take between {before} and {after} (first deadline {first})"
+        );
+        // (the level is down unless the timer fired again: its next deadline is on the grid, so a clock read after the look that is still before
+        // it proves the timer had not; a host that stalls the guest for the rest of a 10 ms period between the take and the look makes it legitimate)
+        let level = signalled(t)?;
+        let looked = sys::clock_ns();
+        let next = first + n * PERIOD;
+        ensure!(
+            !level || looked >= next,
+            "the take put the level down: it is up with the clock at {looked}, before the next deadline {next}"
+        );
+        // the deadline moved to the next period of the grid, past the take
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(rec.period, PERIOD, "the period");
+        ensure_eq!(rec.armed, 1, "a periodic timer stays armed");
+        ensure_eq!(
+            (rec.deadline - first) % PERIOD,
+            0,
+            "the deadline stayed on its grid"
+        );
+        ensure_eq!(rec.deadline, next, "and moved past the periods counted");
+        // it fires again, once, and the next take counts from there
+        wait_signal(t, sig::SIGNALED, 2000, "the periodic timer fired again")?;
+        let again = ok(sys::timer_take(t), "take again")?.a1;
+        ensure!(again >= 1, "the second take counted the new expiry");
+        // a huge backlog saturates rather than wraps: a period of 1 ns that has run for a while counts a lot, and a set clears it
+        arm(t, sys::clock_ns(), 1, 0)?;
+        nap(20)?;
+        ensure!(
+            sys::timer_take(t).a1 > 1_000_000,
+            "a 1 ns period counts every ns"
+        );
+        ok(sys::timer_cancel(t), "cancel")?;
+        Ok(())
+    })();
+    sys::handle_close(t);
+    r
+}
+
+/// `h` names nothing now.
+fn ensure_gone(h: u64) -> Outcome {
+    ensure_eq!(
+        st(sys::timer_take(h)),
+        Some(S::BadHandle),
+        "the handle is gone"
+    );
+    Ok(())
+}
+
+/// OF1 (INVARIANTS TM1): a timer whose last handle is closed is in no queue and never fires; the port bound to it gets nothing, the job gets its object back,
+/// and a duplicate keeps it alive until it too is closed.
+fn a_closed_timer_never_fires() -> Outcome {
+    let p = port()?;
+    let root = root_job()?;
+    let r = (|| {
+        let objects = objects_of(root)?;
+        let t = timer()?;
+        ok(sys::port_bind(p, t, sig::SIGNALED, 9), "port_bind")?;
+        arm(t, sys::clock_ns() + 30_000_000, 0, 0)?;
+        sys::handle_close(t);
+        nap(120)?;
+        ensure_eq!(
+            st(sys::port_wait(p, 0)),
+            Some(S::TimedOut),
+            "a closed timer fired into its port"
+        );
+        ensure_gone(t)?;
+        usage_settles(root, R::Objects, objects, 1000)?;
+        // a duplicate keeps it alive: it fires while one handle is left, and not after the last is closed
+        let t = timer()?;
+        let d = ok(sys::handle_duplicate(t, Rights::SAME.0), "duplicate")?.a1 as u64;
+        arm(t, sys::clock_ns() + 20_000_000, 0, 0)?;
+        sys::handle_close(t);
+        wait_signal(d, sig::SIGNALED, 2000, "a duplicate kept the timer alive")?;
+        ensure_eq!(sys::timer_take(d).a1, 1, "and it fired once");
+        arm(d, sys::clock_ns() + 20_000_000, 0, 0)?;
+        ok(
+            sys::port_bind(p, d, sig::SIGNALED, 10),
+            "bind the duplicate",
+        )?;
+        sys::handle_close(d);
+        nap(100)?;
+        ensure_eq!(
+            st(sys::port_wait(p, 0)),
+            Some(S::TimedOut),
+            "the timer fired after its last handle was closed"
+        );
+        usage_settles(root, R::Objects, objects, 1000)?;
+        Ok(())
+    })();
+    sys::handle_close(root);
+    sys::handle_close(p);
+    r
+}
+
+/// OF1 (INVARIANTS TM1): a process that ends with armed timers (one bound to a port, one periodic) leaves nothing behind: its job has no object once it is gone,
+/// and the kernel's timer queues hold nothing (a timer that outlived it would fire into a freed object).
+fn a_process_that_ends_with_armed_timers_leaves_nothing() -> Outcome {
+    let root = root_job()?;
+    let r = (|| {
+        let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+        let kb = job_use(j, R::KernelBytes)?.0;
+        let (p, _mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 86, j)?;
+        wait_ended(p, 2000)?;
+        ensure_eq!(
+            sys::process_exit_code(p).a1 as i64,
+            0,
+            "the program made its timers"
+        );
+        sys::handle_close(p);
+        nap(80)?; // (past the timers' deadlines: a timer that outlived its process fires now)
+        usage_settles(j, R::Objects, 0, 2000)?;
+        usage_settles(j, R::KernelBytes, kb, 2000)?;
+        sys::handle_close(j);
+        Ok(())
+    })();
+    sys::handle_close(root);
+    r
+}
+
+// ---- OF6: display names (SYSCALLS.md `object_set_name`, the NAME topic; INVARIANTS NM1) ----
+
+/// The display name of `h`, as the NAME topic gives it (for the test to compare: a program may print or compare what it read, NM1 forbids it of the kernel and the OS).
+fn name_of(h: u64) -> Result<alloc::vec::Vec<u8>, Detail> {
+    match rt::name::get(h) {
+        Ok(n) => Ok(n.as_bytes().to_vec()),
+        Err(e) => Err(detail(&alloc::format!("NAME topic: {e:?}"))),
+    }
+}
+
+/// `object_set_name` that must succeed.
+fn setn(h: u64, name: &str) -> Outcome {
+    ok(sys::object_set_name(h, name.as_bytes()), "object_set_name")?;
+    Ok(())
+}
+
+/// OF6 (SYSCALLS.md `object_set_name`): a process, VMO, job, channel, port, timer and thread each have a name: empty at first, set, read back by the NAME topic, replaced
+/// whole, and cleared by the empty name; a second handle to the object sees it; two objects can have the same name (a name is not an identity); naming an object
+/// does not name the object it was made with (the other end of a channel).
+fn names_are_set_and_read() -> Outcome {
+    let root = root_job()?;
+    let (c0, c1) = channel()?;
+    let objects = [
+        ("vmo", vmo(1)?),
+        ("process", proc_create()?),
+        ("job", job_denying(root, 0)?),
+        ("channel", c0),
+        ("port", port()?),
+        ("timer", timer()?),
+    ];
+    let r = (|| {
+        for (what, h) in objects {
+            ensure_eq!(
+                name_of(h)?,
+                b"".to_vec(),
+                "{what}: a name is empty until it is set"
+            );
+            setn(h, "alpha")?;
+            ensure_eq!(
+                name_of(h)?,
+                b"alpha".to_vec(),
+                "{what}: the name reads back"
+            );
+            let d = ok(sys::handle_duplicate(h, Rights::SAME.0), "duplicate")?.a1 as u64;
+            ensure_eq!(
+                name_of(d)?,
+                b"alpha".to_vec(),
+                "{what}: a duplicate sees the name"
+            );
+            setn(d, "a-name-of-exactly-thirty-two-by!")?;
+            ensure_eq!(
+                name_of(h)?,
+                b"a-name-of-exactly-thirty-two-by!".to_vec(),
+                "{what}: replaced whole, seen through the other handle"
+            );
+            setn(h, "")?;
+            ensure_eq!(
+                name_of(d)?,
+                b"".to_vec(),
+                "{what}: the empty name clears it"
+            );
+            sys::handle_close(d);
+        }
+        // not an identity: two objects share one name, and the other end of a channel is another object
+        setn(objects[0].1, "same")?;
+        let other = vmo(1)?;
+        let same = setn(other, "same").and_then(|()| Ok(name_of(objects[0].1)? == name_of(other)?));
+        sys::handle_close(other);
+        ensure!(same?, "two objects, one name");
+        setn(c0, "this end")?;
+        ensure_eq!(name_of(c1)?, b"".to_vec(), "the peer end has its own name");
+        Ok(())
+    })();
+    for (_, h) in objects {
+        sys::handle_close(h);
+    }
+    sys::handle_close(c1);
+    r
+}
+
+/// OF6 (SYSCALLS.md `object_set_name`, NM1): the errors in order, the handle (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without SET_NAME), then the name (INVALID_ARGS for
+/// more than 32 bytes, a control character, bytes that are not UTF-8, or a bad pointer); a refused call leaves the old name; an object with no name (an event) is WRONG_TYPE.
+fn a_name_with_control_characters_is_refused() -> Outcome {
+    let v = vmo(1)?;
+    let e = event()?;
+    let r = (|| {
+        setn(v, "keep")?;
+        let call = |h: u64, n: &[u8]| sys::object_set_name(h, n);
+        let long = [b'x'; 33];
+        let bad: [&[u8]; 7] = [
+            &long,
+            b"a\nb",
+            b"a\x00b",
+            b"a\x7fb",
+            b"a\xc2\x85b",
+            b"\xff\xfe",
+            "a\u{202e}b".as_bytes(),
+        ];
+        for n in bad {
+            ensure_eq!(st(call(v, n)), Some(S::InvalidArgs), "a bad name {n:?}");
+            // (the handle is checked first: the same bad name on a stale handle or an event is not INVALID_ARGS)
+            ensure_eq!(
+                st(call(0xdead_beef_dead_beef, n)),
+                Some(S::BadHandle),
+                "stale handle, bad name"
+            );
+            ensure_eq!(st(call(e, n)), Some(S::WrongType), "event, bad name");
+        }
+        ensure_eq!(
+            st(sys::object_set_name_raw(v, 8, 3)),
+            Some(S::InvalidArgs),
+            "a bad pointer"
+        );
+        ensure_eq!(
+            st(sys::object_set_name_raw(v, 0, 33)),
+            Some(S::InvalidArgs),
+            "a null pointer with a length"
+        );
+        ensure_eq!(
+            name_of(v)?,
+            b"keep".to_vec(),
+            "a refused name leaves the old one"
+        );
+        ensure_eq!(
+            st(call(e, b"ok")),
+            Some(S::WrongType),
+            "an event has no name"
+        );
+        ensure_eq!(
+            st(sys::object_get_info(e, rt::abi::info::NAME, &mut [0u8; 40])),
+            Some(S::WrongType),
+            "NAME of an event"
+        );
+        let basic = rt::sys::handle_basic(v).map_err(|x| detail_of("HANDLE_BASIC", x))?;
+        let no_set = ok(
+            sys::handle_duplicate(v, basic.rights as u32 & !Rights::SET_NAME.0),
+            "duplicate without SET_NAME",
+        )?
+        .a1 as u64;
+        ensure_eq!(
+            st(call(no_set, b"x")),
+            Some(S::AccessDenied),
+            "SET_NAME is needed"
+        );
+        ensure_eq!(
+            st(call(no_set, long.as_slice())),
+            Some(S::AccessDenied),
+            "the right is checked before the name"
+        );
+        ensure_eq!(
+            name_of(no_set)?,
+            b"keep".to_vec(),
+            "reading needs only INSPECT"
+        );
+        sys::handle_close(no_set);
+        Ok(())
+    })();
+    sys::handle_close(v);
+    sys::handle_close(e);
+    r
+}
+
+/// OF6 (SYSCALLS.md `object_set_name`): handle 0 is the calling thread; a thread made here is named by its handle; an ended thread has no name to set (BAD_STATE) and
+/// reads empty.
+fn a_threads_name_is_its_own_and_ends_with_it() -> Outcome {
+    setn(0, "suite")?;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let t = match me().and_then(|m| ok(sys::thread_spawn(m, &spawn_rec_cpu()), "thread_spawn")) {
+        Ok(r) => r.a1 as u64,
+        Err(e) => {
+            let _ = setn(0, "");
+            return Err(e);
+        }
+    };
+    let r = (|| {
+        ensure_eq!(name_of(0)?, b"suite".to_vec(), "handle 0 reads it back");
+        ensure_eq!(name_of(t)?, b"".to_vec(), "a new thread has no name");
+        setn(t, "worker")?;
+        ensure_eq!(name_of(t)?, b"worker".to_vec(), "the thread's name");
+        ensure_eq!(
+            name_of(0)?,
+            b"suite".to_vec(),
+            "and the caller's is its own"
+        );
+        CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+        wait_signal(t, sig::TERMINATED, 2000, "the thread ended")?;
+        ensure_eq!(
+            st(sys::object_set_name(t, b"late")),
+            Some(S::BadState),
+            "an ended thread has no name to set"
+        );
+        ensure_eq!(name_of(t)?, b"".to_vec(), "an ended thread reads empty");
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    sys::handle_close(t);
+    setn(0, "")?;
+    r
+}
+
+fn spawn_rec_cpu() -> rt::SpawnArgs {
+    rt::SpawnArgs {
+        entry: cpu_clock_spinner as extern "C" fn(usize) -> ! as *const () as usize as u64,
+        ..Default::default()
+    }
+}
+
+/// OF1 (SYSCALLS.md "Timers"): the errors of `timer_set`, `timer_cancel` and `timer_take` in order: the handle (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for a
+/// handle without SET), then `timer_set`'s record (size, pointer, a byte past the known words, flags, clock). A refused call changes nothing.
+fn timer_set_errors() -> Outcome {
+    use rt::abi::rights::TimerRights;
+    let t = timer()?;
+    let e = event()?;
+    let r = (|| {
+        let good = [0u64, sys::clock_ns() + 60_000_000_000, 0, 0, 0];
+        let set =
+            |h: u64, rec: &[u64], bytes: usize| sys::timer_set_raw(h, rec.as_ptr() as usize, bytes);
+        let stale = 0xdead_beef_dead_beef;
+        for (what, h, want) in [
+            ("stale", stale, S::BadHandle),
+            ("an event", e, S::WrongType),
+        ] {
+            ensure_eq!(
+                st(set(h, &good, 40)),
+                Some(want),
+                "timer_set with a handle {what}"
+            );
+            ensure_eq!(
+                st(sys::timer_set(h, good[1], 0, 0)),
+                Some(want),
+                "the library's timer_set with a handle {what}"
+            );
+            ensure_eq!(st(sys::timer_cancel(h)), Some(want), "timer_cancel, {what}");
+            ensure_eq!(st(sys::timer_take(h)), Some(want), "timer_take, {what}");
+        }
+        let rights = sys::handle_basic(t)
+            .map_err(|r| detail_of("HANDLE_BASIC", r))?
+            .rights as u32;
+        let no_set = weaker(t, rights & !(TimerRights::SET.bits()))?;
+        ensure_eq!(
+            st(set(no_set, &good, 40)),
+            Some(S::AccessDenied),
+            "timer_set without SET"
+        );
+        ensure_eq!(
+            st(sys::timer_cancel(no_set)),
+            Some(S::AccessDenied),
+            "timer_cancel without SET"
+        );
+        ensure_eq!(
+            st(sys::timer_take(no_set)),
+            Some(S::AccessDenied),
+            "timer_take without SET"
+        );
+        // (a handle with no SET can still wait and inspect)
+        ensure!(sys::timer_record(no_set).is_ok(), "INSPECT without SET");
+        sys::handle_close(no_set);
+        // the record: the handle came first, then the size, the pointer, the tail, the words
+        let mut long = [0u64; 8];
+        long[1] = good[1];
+        ensure_eq!(
+            st(set(t, &good, 39)),
+            Some(S::InvalidArgs),
+            "a record of 39 bytes"
+        );
+        ensure_eq!(
+            st(set(t, &good, 0)),
+            Some(S::InvalidArgs),
+            "a record of no bytes"
+        );
+        ensure_eq!(
+            st(set(t, &long, 4097)),
+            Some(S::InvalidArgs),
+            "a record over 4096 bytes"
+        );
+        ensure_eq!(
+            st(sys::timer_set_raw(t, 8, 40)),
+            Some(S::InvalidArgs),
+            "a bad pointer"
+        );
+        ensure_eq!(
+            st(set(t, &long, 64)),
+            Some(S::Ok),
+            "a longer record with a zero tail"
+        );
+        long[7] = 1;
+        ensure_eq!(
+            st(set(t, &long, 64)),
+            Some(S::NotSupported),
+            "a word past the known ones"
+        );
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        let (clock1, flags1) = ([3u64, good[1], 0, 0, 0], [0u64, good[1], 0, 0, 1]);
+        ensure_eq!(
+            st(set(t, &clock1, 40)),
+            Some(S::InvalidArgs),
+            "a clock the kernel does not have"
+        );
+        ensure_eq!(
+            st(set(t, &flags1, 40)),
+            Some(S::InvalidArgs),
+            "a flag the kernel does not know"
+        );
+        ensure_eq!(
+            sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?,
+            rec,
+            "the refused calls changed nothing"
+        );
+        // OF2: the subject (word 5): none on the monotonic clock, and a CPU clock's is a thread (clock 1) or process (clock 2) handle with INSPECT
+        let me_p = ok(sys::process_self(), "process_self")?.a1 as u64;
+        let before = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        let cpu = |clock: u64, subject: u64| [clock, 1 << 62, 0, 0, 0, subject];
+        ensure_eq!(
+            st(set(t, &[0, good[1], 0, 0, 0, me_p], 48)),
+            Some(S::InvalidArgs),
+            "a subject on the monotonic clock"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(1, 0), 48)),
+            Some(S::BadHandle),
+            "a CPU clock with no subject"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(1, stale), 48)),
+            Some(S::BadHandle),
+            "a CPU clock with a stale subject"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(1, e), 48)),
+            Some(S::WrongType),
+            "an event is no thread CPU clock's subject"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(1, me_p), 48)),
+            Some(S::WrongType),
+            "a process is no thread CPU clock's subject"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(2, e), 48)),
+            Some(S::WrongType),
+            "an event is no process CPU clock's subject"
+        );
+        let blind = weaker(me_p, Rights::DUPLICATE.0)?;
+        ensure_eq!(
+            st(set(t, &cpu(2, blind), 48)),
+            Some(S::AccessDenied),
+            "a process handle without INSPECT is no subject"
+        );
+        sys::handle_close(blind);
+        ensure_eq!(
+            sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?,
+            before,
+            "the refused CPU calls changed nothing"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(2, me_p), 48)),
+            Some(S::Ok),
+            "the process's own CPU clock"
+        );
+        ensure_eq!(
+            sys::timer_record(t)
+                .map_err(|r| detail_of("TIMER", r))?
+                .armed,
+            1,
+            "a CPU timer is armed"
+        );
+        ensure_eq!(st(sys::timer_cancel(t)), Some(S::Ok), "cancel a CPU timer");
+        // the slack: keep (u64::MAX) leaves it, a value is clamped to 1 ms
+        arm(t, good[1], 0, 250_000)?;
+        arm(t, good[1], 0, rt::abi::timer::SLACK_KEEP)?;
+        ensure_eq!(
+            sys::timer_record(t)
+                .map_err(|r| detail_of("TIMER", r))?
+                .slack,
+            250_000,
+            "SLACK_KEEP keeps the slack"
+        );
+        arm(t, good[1], 0, 1_000_000_000)?;
+        ensure_eq!(
+            sys::timer_record(t)
+                .map_err(|r| detail_of("TIMER", r))?
+                .slack,
+            1_000_000,
+            "a slack above 1 ms is clamped"
+        );
+        Ok(())
+    })();
+    sys::handle_close(t);
+    sys::handle_close(e);
+    r
+}
+
+// ---- OF2: the CPU-time clocks of a timer (SYSCALLS.md "Timers"; INVARIANTS TM3) ----
+
+static CPU_CLOCK_STOP: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that runs until `CPU_CLOCK_STOP` is set.
+extern "C" fn cpu_clock_spinner(_: usize) -> ! {
+    while CPU_CLOCK_STOP.load(Ordering::Relaxed) == 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// A thread that sleeps until user signal 0 of the event `arg`.
+extern "C" fn cpu_clock_sleeper(arg: usize) -> ! {
+    sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// The CPU time of a thread (nanoseconds).
+fn thread_cpu(h: u64) -> Result<u64, Detail> {
+    Ok(ok(sys::thread_cpu_ns(h), "thread_cpu_ns")?.a1 as u64)
+}
+
+/// A timer armed on `subject`'s CPU clock (`abi::timer::CLOCK_THREAD_CPU` or `CLOCK_PROCESS_CPU`) at the absolute CPU time `deadline`.
+fn cpu_timer(clock: u64, subject: u64, deadline: u64) -> Result<u64, Detail> {
+    let t = timer()?;
+    ok(
+        sys::timer_set_cpu(t, clock, subject, deadline, 0),
+        "timer_set on a CPU clock",
+    )?;
+    Ok(t)
+}
+
+/// OF2 (SYSCALLS.md `timer_set`, "CPU clocks"): a timer on a thread's CPU clock fires when that thread has run for the time, however long ago on the wall: a
+/// thread that spins reaches its deadline in about that much time, a thread that sleeps does not reach it at all while it sleeps.
+fn a_cpu_timer_fires_after_the_cpu_time_not_the_wall_time() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let gate = event()?;
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let sleep = new_thread(cpu_clock_sleeper, gate as usize)?;
+    let r = (|| {
+        nap(20)?; // (both are going: the spinner runs, the sleeper is in its wait)
+        let step = 30_000_000;
+        // (the wall clock is read before the CPU time it is compared with: the spinner cannot run more than the wall time since, so the wall time
+        // between `started` and the firing is at least `step` however long this thread is stalled in between)
+        let started = sys::clock_ns();
+        let (ds, dz) = (thread_cpu(spin)? + step, thread_cpu(sleep)? + step);
+        let ts = cpu_timer(CLOCK_THREAD_CPU, spin, ds)?;
+        let tz = cpu_timer(CLOCK_THREAD_CPU, sleep, dz)?;
+        // (the spinner runs on its own hart while this thread looks: a host stall of this one can let it reach `ds`, so the timer may be up if the
+        // spinner's CPU time read after the look has reached the deadline; it is not allowed to be up before)
+        let early = signalled(ts)?;
+        ensure!(
+            !early || thread_cpu(spin)? >= ds,
+            "a deadline in the future fired in the call"
+        );
+        ensure!(
+            !signalled(tz)?,
+            "a sleeping thread's deadline fired in the call"
+        );
+        wait_signal(ts, sig::SIGNALED, 20_000, "the spinning thread's timer")?;
+        let (cpu, wall) = (thread_cpu(spin)?, sys::clock_ns() - started);
+        ensure!(
+            cpu >= ds,
+            "the timer fired when the thread had run {cpu} ns, before its deadline {ds}"
+        );
+        // (no bound on how late: the spinner goes on running while this thread is stalled by the host before it reads, so the figure is not the
+        // timer's lateness; that is checked in the kernel's own boot, `cpu_timers_are_late_by_no_more_than_the_interrupt_latency`, with the
+        // host's pauses accounted for)
+        ensure!(
+            wall >= 25_000_000,
+            "the timer fired {wall} ns of the wall clock after it was set, a thread that had to run for 30 ms"
+        );
+        let rec = sys::timer_record(ts).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (rec.clock, rec.deadline, rec.armed, rec.expirations),
+            (CLOCK_THREAD_CPU, ds, 0, 1),
+            "the spinner's timer, fired: its clock, deadline, one expiry, disarmed"
+        );
+        // the sleeper has had at least as long on the wall, and has not been running
+        nap(60)?;
+        let slept = thread_cpu(sleep)?;
+        ensure!(
+            !signalled(tz)? && slept < dz,
+            "the sleeping thread's timer fired at {slept} ns of CPU time (deadline {dz}); it was waiting, not running"
+        );
+        ensure_eq!(sys::timer_take(tz).a1, 0, "and counts no expiry");
+        sys::handle_close(ts);
+        sys::handle_close(tz);
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    sys::event_signal(gate, 0, 1 << 24);
+    for t in [spin, sleep] {
+        let _ = wait_signal(t, sig::TERMINATED, 5_000, "a thread ended");
+        sys::handle_close(t);
+    }
+    sys::handle_close(gate);
+    r
+}
+
+/// OF2: a timer on the process's CPU clock counts every thread of the process: two threads that spin each run about half of the time it waits for.
+fn a_process_cpu_timer_counts_all_its_threads() -> Outcome {
+    use rt::abi::timer::CLOCK_PROCESS_CPU;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let me_p = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let a = new_thread(cpu_clock_spinner, 0)?;
+    let b = new_thread(cpu_clock_spinner, 0)?;
+    let r = (|| {
+        let (a0, b0) = (thread_cpu(a)?, thread_cpu(b)?);
+        let p0 = ok(sys::process_cpu_ns(me_p), "process_cpu_ns")?.a1 as u64;
+        let step = 80_000_000;
+        let t = cpu_timer(CLOCK_PROCESS_CPU, me_p, p0 + step)?;
+        wait_signal(t, sig::SIGNALED, 20_000, "the process's timer")?;
+        let p1 = ok(sys::process_cpu_ns(me_p), "process_cpu_ns")?.a1 as u64;
+        ensure!(
+            p1 >= p0 + step,
+            "the timer fired when the process had run {} ns of its {step}",
+            p1 - p0
+        );
+        let (da, db) = (thread_cpu(a)? - a0, thread_cpu(b)? - b0);
+        ensure!(
+            da >= 5_000_000 && db >= 5_000_000,
+            "the two threads ran {da} ns and {db} ns"
+        );
+        ensure!(
+            da < step && db < step,
+            "one thread alone ran {da} ns or {db} ns, the whole {step}: the clock counted one thread, not the process"
+        );
+        sys::handle_close(t);
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    for t in [a, b] {
+        let _ = wait_signal(t, sig::TERMINATED, 5_000, "a thread ended");
+        sys::handle_close(t);
+    }
+    r
+}
+
+/// OF2: the time a thread is suspended does not count: its timer waits, and fires once it has run for the rest.
+fn a_suspended_threads_cpu_timer_waits_for_it() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let r = (|| {
+        nap(20)?;
+        ensure_eq!(st(sys::thread_suspend(spin)), Some(S::Ok), "suspend");
+        wait_signal(spin, sig::SUSPENDED, 5_000, "the thread stopped")?;
+        let c0 = thread_cpu(spin)?;
+        let t = cpu_timer(CLOCK_THREAD_CPU, spin, c0 + 20_000_000)?;
+        nap(120)?;
+        let c1 = thread_cpu(spin)?;
+        ensure!(
+            c1 - c0 < 5_000_000 && !signalled(t)?,
+            "a suspended thread ran for {} ns (its timer fired: {})",
+            c1 - c0,
+            signalled(t)?
+        );
+        ensure_eq!(st(sys::thread_resume(spin)), Some(S::Ok), "resume");
+        wait_signal(t, sig::SIGNALED, 20_000, "the timer after the thread ran")?;
+        ensure!(
+            thread_cpu(spin)? >= c0 + 20_000_000,
+            "the timer fired before the thread had run 20 ms"
+        );
+        sys::handle_close(t);
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the thread ended");
+    sys::handle_close(spin);
+    r
+}
+
+/// OF2 (the subject-gone rule): a timer whose subject ends fires once, at that moment, whether or not its deadline was reached; a timer set on a subject
+/// that has already ended fires in the call; a periodic one gets no more periods. A process that ends does the same for its CPU clock.
+fn a_cpu_timer_fires_once_when_its_subject_ends() -> Outcome {
+    use rt::abi::timer::{CLOCK_PROCESS_CPU, CLOCK_THREAD_CPU};
+    let gate = event()?;
+    let sleep = new_thread(cpu_clock_sleeper, gate as usize)?;
+    let r = (|| {
+        nap(20)?;
+        let far = thread_cpu(sleep)? + 3_600_000_000_000;
+        let (t, periodic) = (cpu_timer(CLOCK_THREAD_CPU, sleep, far)?, timer()?);
+        ok(
+            sys::timer_set_cpu(periodic, CLOCK_THREAD_CPU, sleep, far, 1_000_000),
+            "a periodic CPU timer",
+        )?;
+        ensure!(
+            !signalled(t)?,
+            "a deadline an hour of CPU time away is not reached"
+        );
+        sys::event_signal(gate, 0, 1 << 24);
+        wait_signal(sleep, sig::TERMINATED, 5_000, "the thread ended")?;
+        for (what, h) in [("one-shot", t), ("periodic", periodic)] {
+            ensure!(
+                signalled(h)?,
+                "the {what} timer did not fire when its thread ended"
+            );
+            let rec = sys::timer_record(h).map_err(|r| detail_of("TIMER", r))?;
+            ensure_eq!(
+                (rec.armed, rec.expirations),
+                (0, 1),
+                "the {what} timer fired once and is disarmed"
+            );
+            ensure_eq!(sys::timer_take(h).a1, 1, "the {what} timer's one expiry");
+        }
+        // a set on an ended thread fires in the call
+        let late = timer()?;
+        ok(
+            sys::timer_set_cpu(late, CLOCK_THREAD_CPU, sleep, far, 0),
+            "a CPU timer on an ended thread",
+        )?;
+        ensure!(
+            signalled(late)?,
+            "a timer set on an ended thread did not fire in the call"
+        );
+        for h in [t, periodic, late] {
+            sys::handle_close(h);
+        }
+        // a process that ends
+        let (p, mine) = launch(144)?;
+        child_ready(p, mine)?;
+        let pt = cpu_timer(
+            CLOCK_PROCESS_CPU,
+            p,
+            ok(sys::process_cpu_ns(p), "the child's CPU time")?.a1 as u64 + 3_600_000_000_000,
+        )?;
+        nap(40)?;
+        ensure!(!signalled(pt)?, "the child's timer fired while it lived");
+        ensure_eq!(
+            sys::channel_write(mine, b"go".as_ptr(), 2, core::ptr::null(), 0).status,
+            0,
+            "release the child"
+        );
+        wait_ended(p, 5_000)?;
+        ensure!(
+            signalled(pt)?,
+            "the child's CPU timer did not fire when it ended"
+        );
+        ensure_eq!(sys::timer_take(pt).a1, 1, "once");
+        let after = timer()?;
+        ok(
+            sys::timer_set_cpu(after, CLOCK_PROCESS_CPU, p, 1 << 62, 0),
+            "a CPU timer on an ended process",
+        )?;
+        ensure!(
+            signalled(after)?,
+            "a timer set on an ended process did not fire in the call"
+        );
+        for h in [pt, after, p, mine] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    sys::event_signal(gate, 0, 1 << 24);
+    let _ = wait_signal(sleep, sig::TERMINATED, 5_000, "the thread ended");
+    sys::handle_close(sleep);
+    sys::handle_close(gate);
+    r
+}
+
+/// OF2: a periodic CPU timer counts a period of the subject's CPU time each, whether its first deadline lies ahead or is already reached (it fires in the
+/// call and stays armed).
+fn a_periodic_cpu_timer_counts_periods_of_cpu_time() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let r = (|| {
+        nap(30)?;
+        // the first deadline is already reached: the call fires it, and the timer stays armed
+        let t = timer()?;
+        let due = thread_cpu(spin)?.saturating_sub(5_000_000).max(1);
+        ok(
+            sys::timer_set_cpu(t, CLOCK_THREAD_CPU, spin, due, 10_000_000),
+            "a periodic CPU timer with a reached deadline",
+        )?;
+        ensure!(
+            signalled(t)?,
+            "a reached first deadline did not fire in the call"
+        );
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(rec.armed, 1, "a periodic timer stays armed after the call");
+        let c0 = thread_cpu(spin)?;
+        let n0 = sys::timer_take(t).a1;
+        nap(100)?;
+        let n1 = sys::timer_take(t).a1;
+        let ran = thread_cpu(spin)? - c0;
+        ensure!(
+            n1 >= 1 && n1 as u64 <= ran / 10_000_000 + 1,
+            "{n1} periods of 10 ms after the thread ran {ran} ns ({n0} at the set)"
+        );
+        sys::handle_close(t);
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the thread ended");
+    sys::handle_close(spin);
+    r
+}
+
+/// OF2 (the subject-gone rule, review finding 11): the threads of a process that is killed end with it, not one by one; a timer on the CPU clock of such a thread
+/// fires once when the process ends, and one set on it afterwards fires in the call.
+fn a_thread_cpu_timer_fires_when_its_process_is_killed() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    let (p, mine) = launch(71)?;
+    let ts = [child_thread(p, 0, 71)?, child_thread(p, 1, 71)?];
+    let r = (|| {
+        ensure!(reports_arrive(mine, 500), "the threads count");
+        let far = thread_cpu(ts[0])? + 3_600_000_000_000;
+        let t = cpu_timer(CLOCK_THREAD_CPU, ts[0], far)?;
+        ensure!(
+            !signalled(t)?,
+            "a deadline an hour of CPU time away is not reached"
+        );
+        ensure_eq!(st(sys::process_kill(p, -4)), Some(S::Ok), "kill");
+        wait_ended(p, 1000)?;
+        ensure!(
+            signalled(t)?,
+            "the timer on a thread killed with its process did not fire"
+        );
+        ensure_eq!(sys::timer_take(t).a1, 1, "once");
+        let late = cpu_timer(CLOCK_THREAD_CPU, ts[1], far)?;
+        ensure!(
+            signalled(late)?,
+            "a timer set on a thread that ended with its process did not fire in the call"
+        );
+        for h in [t, late] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    for h in ts.into_iter().chain([p, mine]) {
+        sys::handle_close(h);
+    }
+    r
+}
+
+/// OF2: only so many timers may wait on CPU clocks at once (256): the next set is QUOTA and changes nothing, re-arming one that waits is fine, and a
+/// cancel makes room.
+fn cpu_timers_are_bounded_and_a_refused_set_changes_nothing() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    const MOST: usize = 256;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let mut ts = Vec::new();
+    let r = (|| {
+        let far = thread_cpu(spin)? + 3_600_000_000_000;
+        for _ in 0..=MOST {
+            ts.push(timer()?);
+        }
+        for t in &ts[..MOST] {
+            ok(
+                sys::timer_set_cpu(*t, CLOCK_THREAD_CPU, spin, far, 0),
+                "a CPU timer within the bound",
+            )?;
+        }
+        let last = ts[MOST];
+        let before = sys::timer_record(last).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            st(sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, far, 0)),
+            Some(S::Quota),
+            "the 257th CPU timer"
+        );
+        ensure_eq!(
+            sys::timer_record(last).map_err(|r| detail_of("TIMER", r))?,
+            before,
+            "the refused set changed nothing"
+        );
+        ensure_eq!(
+            st(sys::timer_set_cpu(
+                ts[0],
+                CLOCK_THREAD_CPU,
+                spin,
+                far + 1,
+                0
+            )),
+            Some(S::Ok),
+            "re-arming a timer that waits"
+        );
+        // (a deadline that is reached fires in the call and takes no place)
+        ensure_eq!(
+            st(sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, 1, 0)),
+            Some(S::Ok),
+            "a deadline already reached"
+        );
+        // (the bound is of CPU timers: a timer on the monotonic clock is not refused for it)
+        ensure_eq!(
+            st(sys::timer_set(
+                last,
+                sys::clock_ns() + 3_600_000_000_000,
+                0,
+                0
+            )),
+            Some(S::Ok),
+            "a monotonic timer while the CPU list is full"
+        );
+        ensure_eq!(st(sys::timer_cancel(ts[1])), Some(S::Ok), "cancel one");
+        ok(
+            sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, far, 0),
+            "a cancel made room",
+        )?;
+        Ok(())
+    })();
+    for t in ts {
+        sys::handle_close(t);
+    }
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the thread ended");
+    sys::handle_close(spin);
+    r
+}
+
+/// OF1 (KERNEL-V1-SPEC 3.5, SYSCALLS.md "Timers"): a timer is charged to its job like any object, with its queue record in the kernel bytes (more than an
+/// event's body), and what it charged comes back when it is closed.
+fn a_timer_is_charged_to_its_job_with_its_queue_record() -> Outcome {
+    let root = root_job()?;
+    let b = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let r = (|| {
+        let bytes = |j: u64| job_use(j, R::KernelBytes).map(|u| u.0);
+        let start = bytes(b)?;
+        let e = ok(sys::event_create_in(b), "event_create_in")?.a1 as u64;
+        let with_event = bytes(b)?;
+        let t = ok(sys::timer_create_in(b), "timer_create_in")?.a1 as u64;
+        let with_timer = bytes(b)?;
+        ensure!(
+            with_timer - with_event > with_event - start,
+            "a timer's kernel bytes ({}) are not more than an event's ({})",
+            with_timer - with_event,
+            with_event - start
+        );
+        ensure_eq!(objects_of(b)?, 2, "the job holds the two objects");
+        sys::handle_close(t);
+        sys::handle_close(e);
+        usage_settles(b, R::KernelBytes, start, 1000)?;
+        usage_settles(b, R::Objects, 0, 1000)?;
+        Ok(())
+    })();
+    sys::handle_close(b);
+    sys::handle_close(root);
+    r
+}
+
 /// T329 (SYSCALLS.md QUOTA): a creating call whose named job is at a limit is QUOTA with nothing charged or made. The channel, socket and port calls in a job
 /// allowed no objects (word 4 of the limits record, 0); `resource_dtb` in a job allowed no pages (its VMO's pages are charged first). The calls' NO_MEMORY rows are
 /// `counters_refuse_at_their_end`'s (the end of the koids).
@@ -1018,6 +2131,7 @@ fn creating_calls_at_a_job_limit_are_quota() -> Outcome {
                 ("channel_create", sys::channel_create_in(no_objects)),
                 ("socket_create", sys::socket_create_in(no_objects)),
                 ("port_create", sys::port_create_in(no_objects)),
+                ("timer_create", sys::timer_create_in(no_objects)),
             ] {
                 ensure_eq!(
                     st(made),
@@ -1073,11 +2187,12 @@ fn every_creating_call_names_its_payer() -> Outcome {
             "a job handle without MANAGE",
         )?
         .a1 as u64;
-        let calls: [(&str, &dyn Fn(u64) -> Ret); 13] = [
+        let calls: [(&str, &dyn Fn(u64) -> Ret); 14] = [
             ("channel_create", &|j| sys::channel_create_in(j)),
             ("socket_create", &|j| sys::socket_create_in(j)),
             ("event_create", &|j| sys::event_create_in(j)),
             ("port_create", &|j| sys::port_create_in(j)),
+            ("timer_create", &|j| sys::timer_create_in(j)),
             ("vmo_create", &|j| sys::vmo_create_in(1, j)),
             ("vmo_create_child", &|j| {
                 sys::vmo_create_child(src, 0, 4096, j, rt::abi::child_flags::PRIVATE)
@@ -1254,7 +2369,7 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
     use rt::abi::deny as d;
     let root = root_job()?;
     let r = (|| {
-        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD;
+        let policy = d::CHANNEL | d::EVENT | d::VMO | d::PROCESS | d::THREAD | d::TIMER;
         let p = job_denying(root, policy)?;
         let g = job(p, u64::MAX, u64::MAX, u64::MAX)?; // a grandchild: its own mask is empty
         let sibling = job(root, u64::MAX, u64::MAX, u64::MAX)?;
@@ -1275,6 +2390,11 @@ fn a_job_policy_denies_a_kind_to_the_job_and_below() -> Outcome {
                 st(sys::event_create_in(j)),
                 Some(S::AccessDenied),
                 "event_create"
+            );
+            ensure_eq!(
+                st(sys::timer_create_in(j)),
+                Some(S::AccessDenied),
+                "timer_create"
             );
             ensure_eq!(
                 st(sys::vmo_create_in(1, j)),
@@ -2181,7 +3301,7 @@ fn wait_arguments_are_checked() -> Outcome {
         "an empty mask"
     );
     ensure_eq!(
-        st(sys::object_wait(e, 1 << 12, 0)),
+        st(sys::object_wait(e, 1 << 14, 0)),
         Some(S::InvalidArgs),
         "a bit that is no signal"
     );
@@ -3464,12 +4584,8 @@ fn programs_are_placed_at_random() -> Outcome {
             let mut at = 0u64;
             let (mut text, mut stack) = (0u64, 0u64);
             for _ in 0..64 {
-                let mut rec = [0u64; 6];
-                let next = ok(
-                    sys::process_map_info(proc, at, rec.as_mut_ptr()),
-                    "map_info",
-                )?
-                .a1 as u64;
+                let mut rec = [0u64; 8];
+                let next = ok(sys::process_map_info(proc, at, &mut rec), "map_info")?.a1 as u64;
                 if rec[2] & 0b100 != 0 {
                     text = rec[0];
                 } else if rec[1] == 64 * 4096 && rec[2] & 0b010 != 0 {
@@ -3588,8 +4704,8 @@ fn the_system_library_is_in_every_process() -> Outcome {
     let (mut text, mut data) = (None, None);
     let mut at = 0u64;
     for _ in 0..4096 {
-        let mut rec = [0u64; 6];
-        let next = ok(sys::process_map_info(me, at, rec.as_mut_ptr()), "map_info")?.a1 as u64;
+        let mut rec = [0u64; 8];
+        let next = ok(sys::process_map_info(me, at, &mut rec), "map_info")?.a1 as u64;
         if rec[0] == base as u64 {
             text = Some(rec);
         } else if rec[0] > base as u64 && rec[0] < base as u64 + 0x10000 && rec[1] == 4096 {
@@ -3623,12 +4739,8 @@ fn the_system_library_is_in_every_process() -> Outcome {
         let mut at = 0u64;
         let mut small = (0u64, u64::MAX);
         for _ in 0..4096 {
-            let mut rec = [0u64; 6];
-            let next = ok(
-                sys::process_map_info(p, at, rec.as_mut_ptr()),
-                "child map_info",
-            )?
-            .a1 as u64;
+            let mut rec = [0u64; 8];
+            let next = ok(sys::process_map_info(p, at, &mut rec), "child map_info")?.a1 as u64;
             // (the library's text: the smallest executable mapping)
             if rec[2] & 0b100 != 0 && rec[1] < small.1 {
                 small = (rec[0], rec[1]);
@@ -3861,6 +4973,7 @@ fn counters_refuse_at_their_end() -> Outcome {
     ensure_eq!(st(sys::channel_create()), Some(S::NoMemory), "a channel");
     ensure_eq!(st(sys::socket_create()), Some(S::NoMemory), "a socket");
     ensure_eq!(st(sys::port_create()), Some(S::NoMemory), "a port");
+    ensure_eq!(st(sys::timer_create()), Some(S::NoMemory), "a timer");
     let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
     let pages = job_use(root, R::Pages)?.0;
     ensure_eq!(
@@ -6360,7 +7473,28 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     // the rest of the way down to CRITICAL, from the unmarked job (the suite's own VMOs: nothing ends them but this test)
     let mut held = HeldVmos::default();
     memd_climb(jb, &mut held.0, 2, crit)?;
+    // The machine's own idle work gives memory back while the level is bad (the clean pages of pagers' VMOs, T321; free kernel-stack slots, T303), and
+    // how much there is to give back depends on what the tests before this one left (a bigger boot image, a heavier fork case): the level can leave
+    // CRITICAL under the test's hands (the counts boot's CI run: `memd` came up at LOW). Let that work run out, taking what it frees, until the level
+    // has held for a while: only then is "nothing marked" a test of `memd`'s policy and not of the machine's timing.
+    let mut steady = 0;
+    for _ in 0..80 {
+        rt::io::nap(25);
+        if sys::debug_stat(280) == 2 {
+            steady += 1;
+            if steady >= 4 {
+                break;
+            }
+        } else {
+            steady = 0;
+            memd_climb(jb, &mut held.0, 2, crit)?;
+        }
+    }
     ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
+    ensure!(
+        steady >= 4,
+        "the level held at CRITICAL once the machine's own reclaim had run out"
+    );
     // NT's default: a commit that does not fit is refused
     ensure_eq!(
         st(sys::vmo_create_in(sys::debug_stat(285) + 64, jb)),
@@ -7763,6 +8897,309 @@ fn vmo_decommit_and_resize_from_user_mode() -> Outcome {
     Ok(())
 }
 
+/// T208: `process_map_info`'s record from user mode: the koid of the VMO object (HANDLE_BASIC's, not a store id), the flags (a guard), the committed pages before
+/// and after a touch and a decommit, the prefix a short buffer gets, the sizes that are refused, and the next base.
+fn process_map_info_reports_koid_flags_committed() -> Outcome {
+    use rt::abi::info::MapInfo;
+    let me = me()?;
+    let v = vmo(8)?;
+    let koid = sys::koids(v).a1 as u64;
+    ensure!(koid != 0, "the VMO has a koid");
+    let a = ok(
+        sys::process_map_anywhere(me, v, 0, 8 * 4096, PF_R | PF_W),
+        "ANYWHERE",
+    )?
+    .a1 as u64;
+    let info = |at: u64| -> Result<(MapInfo, u64), Detail> {
+        let mut rec = [0u64; 8];
+        let r = ok(sys::process_map_info(me, at, &mut rec), "map_info")?;
+        ensure_eq!(r.a2 as u64, 64, "the whole record is written");
+        Ok((MapInfo::from_words(&rec), r.a1 as u64))
+    };
+    let (i, _) = info(a)?;
+    ensure_eq!(
+        (i.base, i.length, i.perms, i.max_perms, i.vmo_offset),
+        (a, 8 * 4096, 0b011, 0b111, 0),
+        "the mapping"
+    );
+    ensure_eq!(i.vmo_koid, koid, "the koid of the VMO's object");
+    ensure_eq!(
+        (i.flags, i.committed_pages),
+        (0, 0),
+        "no flag, nothing committed"
+    );
+    // SAFETY: the pages are mapped read-write; each store commits its page.
+    unsafe {
+        core::ptr::write_volatile((a + 4096) as *mut u8, 1);
+        core::ptr::write_volatile((a + 5 * 4096) as *mut u8, 1);
+    }
+    ensure_eq!(info(a)?.0.committed_pages, 2, "two pages touched");
+    ensure_eq!(
+        st(sys::vmo_decommit(v, 0, 2 * 4096)),
+        Some(S::Ok),
+        "decommit the first two pages"
+    );
+    ensure_eq!(info(a)?.0.committed_pages, 1, "one page left");
+    // a guard: protected with none, it is a region of its own with the flag; the pieces keep the koid
+    ensure_eq!(
+        st(sys::process_protect(me, a + 2 * 4096, 2 * 4096, 0)),
+        Some(S::Ok),
+        "protect two pages with none"
+    );
+    let (lo, n1) = info(a)?;
+    let (g, n2) = info(n1)?;
+    ensure_eq!(
+        (lo.flags, g.flags, g.perms, g.vmo_koid, g.vmo_offset),
+        (0, rt::abi::map_info_flags::GUARD, 0, koid, 2 * 4096),
+        "the guard"
+    );
+    ensure_eq!(n2, a + 4 * 4096, "the next mapping is the rest");
+    // the sizes: a prefix of the record, one word to a page; the bytes after it are the caller's
+    let mut buf = [0xa5u8; 4096];
+    let (words, bytes) = (buf.as_mut_ptr() as usize, buf.len());
+    for size in [8usize, 12, 48, 56, 63, 64, 65, 4096] {
+        buf.fill(0xa5);
+        let r = ok(
+            sys::process_map_info_raw(me, a, words, size),
+            "map_info with a size",
+        )?;
+        let n = size.min(64);
+        ensure_eq!(r.a2, n, "bytes written for a size of {size}");
+        ensure!(buf[..8] == a.to_le_bytes(), "the base, first");
+        ensure!(
+            buf[n..bytes].iter().all(|&b| b == 0xa5),
+            "past the prefix is the caller's"
+        );
+    }
+    for size in [0usize, 7, 4097, 1 << 20] {
+        ensure_eq!(
+            st(sys::process_map_info_raw(me, a, words, size)),
+            Some(S::InvalidArgs),
+            "a size of {size} is refused"
+        );
+    }
+    ensure_eq!(
+        st(sys::process_map_info_raw(me, a, 8, 64)),
+        Some(S::InvalidArgs),
+        "a bad buffer"
+    );
+    // handles
+    ensure_eq!(
+        st(sys::process_map_info_raw(0xdead_beef, a, words, 64)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    ensure_eq!(
+        st(sys::process_map_info_raw(v, a, words, 64)),
+        Some(S::WrongType),
+        "a VMO is not a process"
+    );
+    let blind = weaker(me, Rights::DUPLICATE.0)?;
+    ensure_eq!(
+        st(sys::process_map_info_raw(blind, a, words, 64)),
+        Some(S::AccessDenied),
+        "no INSPECT"
+    );
+    sys::handle_close(blind);
+    ensure_eq!(
+        st(sys::process_unmap_range(me, a, 8 * 4096)),
+        Some(S::Ok),
+        "unmap"
+    );
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// The runner of `code_written_through_one_mapping_runs_through_another_after_the_icache_call`: a thread, on whatever hart, that runs the code at `ICACHE_CODE` each
+/// time `ICACHE_ROUND` moves on, and leaves the result in `ICACHE_RESULT`.
+static ICACHE_CODE: AtomicU64 = AtomicU64::new(0);
+static ICACHE_ROUND: AtomicU64 = AtomicU64::new(0);
+static ICACHE_RESULT: AtomicU64 = AtomicU64::new(0);
+static ICACHE_QUIT: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn icache_runner(_arg: u64, _tid: u64) -> ! {
+    let mut seen = 0;
+    while ICACHE_QUIT.load(Ordering::Acquire) == 0 {
+        let round = ICACHE_ROUND.load(Ordering::Acquire);
+        if round != seen {
+            seen = round;
+            // SAFETY: the main thread mapped the page executable, wrote `addi a0, zero, round; ret` through another mapping and called `process_sync_icache` before
+            // it moved the round on: the call is what makes this hart's fetch see it. There is no `fence.i` here.
+            let got = unsafe {
+                let f: extern "C" fn() -> u64 =
+                    core::mem::transmute(ICACHE_CODE.load(Ordering::Acquire) as usize);
+                f()
+            };
+            ICACHE_RESULT.store(got << 32 | round, Ordering::Release);
+        }
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// T208, KERNEL-V1-SPEC 3.5 (the amendment of 2026-12-03, item 6), INVARIANTS M2: code written through one mapping and run through another is run only after
+/// `process_sync_icache`. A VMO is mapped writable at one address and executable at another (M2 holds per mapping, not per frame); a program writes
+/// `addi a0, zero, N ; ret` through the first, calls `process_sync_icache` on the second's range, and runs it, on this thread and on a thread that is (at two or more
+/// harts) on another hart. The code is rewritten and run again for several N. The call's arguments are checked too: the handle (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED
+/// for a handle without MAP_INTO, BAD_STATE for a process that has ended) and the range (INVALID_ARGS).
+///
+/// **The negative control cannot fail on QEMU.** A run that leaves the call out would, on hardware with a separate instruction cache (the cache keeps the old
+/// instructions until `fence.i`), run the old code sometimes; QEMU's translator notices a store to a page it has translated code from and drops the translation,
+/// so a run without the call always sees the new code, and a test that required the stale result would fail on the machine that is not wrong (the same as the
+/// instruction-cache synchronisation of a fault, PL7, and `a_jit_style_program...`: "invisible on QEMU; correct on hardware by review"). What the call does is
+/// shown where it can be: `ksys/tests/proc_calls.rs` (`process_sync_icache_fences_the_harts_that_ran_the_space...` asks the machine for exactly the harts that ran
+/// the space, and fails when the call asks for none) and the counter `debug_stat` 111 here (the call counts as one synchronisation, however long the range).
+fn code_written_through_one_mapping_runs_through_another_after_the_icache_call() -> Outcome {
+    let me = me()?;
+    let v = vmo(1)?;
+    let w = ok(
+        sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W),
+        "the writable view",
+    )?
+    .a1 as u64;
+    let x = ok(
+        sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_X),
+        "the executable view",
+    )?
+    .a1 as u64;
+    ensure!(w != x, "two views of the VMO at two addresses");
+    ICACHE_CODE.store(x, Ordering::Release);
+    ICACHE_ROUND.store(0, Ordering::Release);
+    ICACHE_QUIT.store(0, Ordering::Release);
+    let t = ok(
+        sys::thread_spawn(me, &spawn_rec(icache_runner)),
+        "the runner thread",
+    )?
+    .a1 as u64;
+    let before = sys::debug_stat(111);
+    let r = (|| -> Outcome {
+        for round in 1..=12u64 {
+            // addi a0, zero, round ; ret
+            let code: [u32; 2] = [(round as u32) << 20 | 0x0000_0513, 0x0000_8067];
+            // SAFETY: the page is mapped read-write at `w`.
+            unsafe {
+                core::ptr::write_volatile(w as *mut u32, code[0]);
+                core::ptr::write_volatile((w + 4) as *mut u32, code[1]);
+            }
+            ensure_eq!(
+                st(sys::process_sync_icache(me, x, 8)),
+                Some(S::Ok),
+                "the call, after the writes"
+            );
+            // SAFETY: the page at `x` is executable and holds the two instructions just written; the call synchronised this hart's fetch.
+            let got = unsafe {
+                let f: extern "C" fn() -> u64 = core::mem::transmute(x as usize);
+                f()
+            };
+            ensure_eq!(
+                got,
+                round,
+                "the code written through the other mapping ran (round {round})"
+            );
+            ICACHE_ROUND.store(round, Ordering::Release);
+            let end = sys::clock_get() + SLOW_MS;
+            while ICACHE_RESULT.load(Ordering::Acquire) & 0xffff_ffff != round {
+                ensure!(
+                    sys::clock_get() < end,
+                    "the runner thread ran the new code (round {round})"
+                );
+                core::hint::spin_loop();
+            }
+            ensure_eq!(
+                ICACHE_RESULT.load(Ordering::Acquire) >> 32,
+                round,
+                "the other thread, on its hart, ran the new code (round {round})"
+            );
+        }
+        ensure!(
+            sys::debug_stat(111) >= before + 12,
+            "each call counts as a synchronisation of the instruction stream"
+        );
+        Ok(())
+    })();
+    ICACHE_QUIT.store(1, Ordering::Release);
+    let _ = sys::object_wait(t, 1 << 3, sys::clock_get() + SLOW_MS);
+    sys::handle_close(t);
+    r?;
+    ensure_eq!(
+        st(sys::process_unmap_range(me, w, 4096)),
+        Some(S::Ok),
+        "unmap the writable view"
+    );
+    ensure_eq!(
+        st(sys::process_unmap_range(me, x, 4096)),
+        Some(S::Ok),
+        "unmap the executable view"
+    );
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// T208: the errors of `process_sync_icache`, in order: the handle, then the process, then the range.
+fn process_sync_icache_errors() -> Outcome {
+    let me = me()?;
+    ensure_eq!(
+        st(sys::process_sync_icache(0xdead_beef, 0x1000, 4096)),
+        Some(S::BadHandle),
+        "no such handle"
+    );
+    let v = vmo(1)?;
+    ensure_eq!(
+        st(sys::process_sync_icache(v, 0x1000, 4096)),
+        Some(S::WrongType),
+        "a VMO is not a process"
+    );
+    let weak = weaker(me, Rights::DUPLICATE.0 | Rights::INSPECT.0)?;
+    ensure_eq!(
+        st(sys::process_sync_icache(weak, 0x1000, 4096)),
+        Some(S::AccessDenied),
+        "no MAP_INTO"
+    );
+    sys::handle_close(weak);
+    // a range: any alignment, mapped or not, in the user half
+    for (what, at, len) in [
+        ("a page nothing maps", 0x1000u64, 4096u64),
+        ("one byte", 0x1234, 1),
+        ("unaligned", 0x1001, 4097),
+    ] {
+        ensure_eq!(
+            st(sys::process_sync_icache(me, at, len)),
+            Some(S::Ok),
+            "{what}"
+        );
+    }
+    for (what, at, len) in [
+        ("empty", 0x1000u64, 0u64),
+        ("below the user range", 0, 4096),
+        ("the kernel half", 0xffff_ffc0_0000_0000, 4096),
+        ("past the top", rt::abi::user::TOP - 4096, 8192),
+        ("wrapping", u64::MAX - 4095, 8192),
+        ("a length that wraps", 0x1000, u64::MAX),
+    ] {
+        ensure_eq!(
+            st(sys::process_sync_icache(me, at, len)),
+            Some(S::InvalidArgs),
+            "{what}"
+        );
+    }
+    // a process that has ended
+    let p = proc_create()?;
+    ensure_eq!(
+        st(sys::process_sync_icache(p, 0x1000, 4096)),
+        Some(S::Ok),
+        "a process not yet started"
+    );
+    ensure_eq!(st(sys::process_kill(p, 1)), Some(S::Ok), "kill it");
+    ensure_eq!(
+        st(sys::process_sync_icache(p, 0x1000, 4096)),
+        Some(S::BadState),
+        "a process that has ended"
+    );
+    sys::handle_close(p);
+    sys::handle_close(v);
+    Ok(())
+}
+
 /// MM7: ranges, protect and info from user mode: the "map twice the size and trim" idiom, ANYWHERE, a JIT-style flip from writable to
 /// executable that then runs (and write with execute refused), the error rows, and `process_map_info`'s record.
 fn process_protect_and_range_unmap_from_user_mode() -> Outcome {
@@ -7805,8 +9242,8 @@ fn process_protect_and_range_unmap_from_user_mode() -> Outcome {
         core::ptr::write_volatile((a + 2 * 4096) as *mut u32, 0xabcd);
         core::ptr::write_volatile((a + 5 * 4096) as *mut u32, 0xef01);
     }
-    let mut rec = [0u64; 6];
-    let next = ok(sys::process_map_info(me, a, rec.as_mut_ptr()), "map_info")?.a1 as u64;
+    let mut rec = [0u64; 8];
+    let next = ok(sys::process_map_info(me, a, &mut rec), "map_info")?.a1 as u64;
     ensure_eq!(
         (rec[0], rec[1], rec[2], rec[5]),
         (a + 2 * 4096, 4 * 4096, 0b011, 2 * 4096),
@@ -11065,13 +12502,25 @@ fn thread_limit_and_slots_are_reused() -> Outcome {
         LIMIT,
         "the job's thread level is full"
     );
+    progress(
+        "thread_limit_and_slots_are_reused",
+        format_args!("{} threads made, the limit reached", ts.len()),
+    );
     ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill the child");
     wait_ended(p, 1000)?;
+    progress(
+        "thread_limit_and_slots_are_reused",
+        format_args!("the child ended"),
+    );
     for &t in &ts {
         sys::handle_close(t);
     }
     sys::handle_close(p);
     job_settled(j, R::Threads, 0)?;
+    progress(
+        "thread_limit_and_slots_are_reused",
+        format_args!("the slots settled"),
+    );
     // the slots are the job's: another process in it can make threads again
     let (p2, _m2) = launch_image_in(IMAGE.load(Ordering::Relaxed), 16, j)?;
     ensure_eq!(job_use(j, R::Threads)?.0, 1, "the job's slots came back");
@@ -11552,9 +13001,9 @@ fn a_jobs_region_quota_bounds_its_processes() -> Outcome {
         let mut n = 0u64;
         let mut at = 0u64;
         for _ in 0..256 {
-            let mut rec = [0u64; 6];
+            let mut rec = [0u64; 8];
             let next = ok(
-                sys::process_map_info(p, at, rec.as_mut_ptr()),
+                sys::process_map_info(p, at, &mut rec),
                 "the child's mappings",
             )?
             .a1 as u64;
@@ -11779,9 +13228,9 @@ fn child_entry(p: u64) -> Result<u64, Detail> {
     let mut at = 0u64;
     let mut best = (0u64, 0u64);
     for _ in 0..64 {
-        let mut rec = [0u64; 6];
+        let mut rec = [0u64; 8];
         let next = ok(
-            sys::process_map_info(p, at, rec.as_mut_ptr()),
+            sys::process_map_info(p, at, &mut rec),
             "the child's mappings",
         )?
         .a1 as u64;
@@ -12110,6 +13559,35 @@ fn a_thread_made_by_the_parent_faults_or_exits() -> Outcome {
         Some(S::BadState),
         "no thread in an ended process"
     );
+    Ok(())
+}
+
+/// T244: `rt::start_arg` is per thread. Two threads started at the child's entry with different arguments (3001 and 3002) each read their own after both
+/// have started; with one process-wide store the first would read the second's.
+fn threads_started_at_the_entry_each_read_their_own_argument() -> Outcome {
+    let (p, _m) = launch(16)?;
+    nap(3)?;
+    let a = child_thread(p, 0, 3001)?;
+    let b = child_thread(p, 1, 3002)?;
+    let until = sys::clock_get() + 3000;
+    for t in [a, b] {
+        let w = sys::object_wait(t, sig::TERMINATED, until);
+        ensure_eq!(w.status, 0, "the thread ended");
+    }
+    ensure_eq!(
+        sys::thread_exit_code(a).a1 as i64,
+        1,
+        "the first thread read its own argument both times (99: another thread's)"
+    );
+    ensure_eq!(
+        sys::thread_exit_code(b).a1 as i64,
+        2,
+        "the second thread read its own argument both times (99: another thread's)"
+    );
+    sys::process_kill(p, -9);
+    sys::handle_close(a);
+    sys::handle_close(b);
+    sys::handle_close(p);
     Ok(())
 }
 
@@ -12572,7 +14050,7 @@ fn port_argument_checks() -> Outcome {
         "empty mask"
     );
     ensure_eq!(
-        st(sys::port_bind(p, e, 1 << 12, 1)),
+        st(sys::port_bind(p, e, 1 << 14, 1)),
         Some(S::InvalidArgs),
         "not a signal"
     );
@@ -12671,15 +14149,15 @@ fn port_wait_many_takes_a_batch_in_order() -> Outcome {
     ensure_eq!((r.status, r.a1), (0, 64), "64 ready bindings in one call");
     for (i, rec) in buf.iter().enumerate() {
         ensure_eq!(
-            (rec.key, rec.observed, rec.zero),
-            (i as u64 + 1, m, 0),
+            (rec.key, rec.observed, rec.kind, rec.payload),
+            (i as u64 + 1, m, 0, [0; 4]),
             "record {i}"
         );
     }
-    // a smaller batch continues the rotation where port_wait would: 8 now, the next 8 after them
+    // every binding stays ready, so each went behind the others when it was reported: a smaller batch is the oldest 8 again, and the next 8 after them
     let r = sys::port_wait_many(p, &mut buf[..8], 0);
     ensure_eq!((r.status, r.a1), (0, 8), "a batch of 8");
-    ensure_eq!(buf[0].key, 1, "the cursor wrapped to the first");
+    ensure_eq!(buf[0].key, 1, "the oldest is the first again");
     let r = sys::port_wait_many(p, &mut buf[..8], 0);
     ensure_eq!((r.status, r.a1, buf[0].key), (0, 8, 9), "the next 8");
     let single = sys::port_wait(p, 0);
@@ -12692,7 +14170,14 @@ fn port_wait_many_takes_a_batch_in_order() -> Outcome {
     let call = |h: u64, buf: usize, cap: usize| {
         st(rt::syscall(
             rt::abi::syscall::PORT_WAIT_MANY,
-            [h as usize, buf, cap, 0, 0, 0],
+            [
+                h as usize,
+                buf,
+                cap,
+                0,
+                core::mem::size_of::<PortPacket>(),
+                0,
+            ],
         ))
     };
     let at = buf.as_mut_ptr() as usize;
@@ -12712,6 +14197,429 @@ fn port_wait_many_takes_a_batch_in_order() -> Outcome {
         call(p ^ (1u64 << 40), at, 4),
         Some(S::BadHandle),
         "a wide handle"
+    );
+    // the record size (OF3, the versioned record): 16 to 4096 bytes, checked with the capacity, before anything is taken
+    let quiet = port()?; // (a port with nothing ready: `p` has 64 level bindings that are)
+    let rec = |size: usize| {
+        st(rt::syscall(
+            rt::abi::syscall::PORT_WAIT_MANY,
+            [quiet as usize, at, 4, 0, size, 0],
+        ))
+    };
+    ensure_eq!(rec(0), Some(S::InvalidArgs), "record size 0");
+    ensure_eq!(rec(15), Some(S::InvalidArgs), "record size 15");
+    ensure_eq!(rec(4097), Some(S::InvalidArgs), "record size 4097");
+    ensure_eq!(
+        rec(16),
+        Some(S::TimedOut),
+        "record size 16 is the signal-only record"
+    );
+    ensure_eq!(
+        rec(64),
+        Some(S::TimedOut),
+        "a longer record is the same record and zeros"
+    );
+    Ok(())
+}
+
+/// A thread that posts a user packet after a short sleep (`arg` is the port).
+extern "C" fn worker_queue_later(arg: usize) -> ! {
+    sleep_in_thread(6);
+    let r = sys::port_queue(arg as u64, 9, [1, 2, 3, 4]);
+    sys::thread_exit(r.status as i32)
+}
+
+/// OF3: `port_queue` posts a user packet (a key and 32 bytes); each post is kept (no coalescing), they come out in the order posted with their kind and payload,
+/// a record too short for the payload leaves a packet queued instead of losing it, and a waiter blocked on the port is woken by a post.
+fn port_queue_posts_user_packets_in_order() -> Outcome {
+    use rt::PortPacket;
+    let p = port()?;
+    for i in 0..3u64 {
+        ensure_eq!(
+            st(sys::port_queue(p, 100 + i, [i, i + 10, i + 20, i + 30])),
+            Some(S::Ok),
+            "post {i}"
+        );
+    }
+    ensure_eq!(
+        sys::object_signals(p).a1 as u32,
+        sig::READABLE,
+        "a port with a packet is READABLE"
+    );
+    // the system library's `port_wait` is a record of 16 bytes: no room for a payload, so the packet stays
+    ensure_eq!(
+        st(sys::port_wait(p, 0)),
+        Some(S::BufferTooSmall),
+        "port_wait leaves a user packet queued"
+    );
+    let mut buf = [PortPacket::default(); 4];
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 3), "all three, none lost");
+    for (i, rec) in buf[..3].iter().enumerate() {
+        let i = i as u64;
+        ensure_eq!(
+            (rec.key, rec.observed, rec.kind, rec.payload),
+            (100 + i, 0, 1, [i, i + 10, i + 20, i + 30]),
+            "packet {i}"
+        );
+    }
+    ensure_eq!(sys::object_signals(p).a1, 0, "taken: no longer READABLE");
+    ensure_eq!(
+        st(sys::port_wait_many(p, &mut buf, 0)),
+        Some(S::TimedOut),
+        "each is delivered once"
+    );
+    // two equal posts are two packets (a level would have coalesced them)
+    for _ in 0..2 {
+        ensure_eq!(st(sys::port_queue(p, 7, [5, 0, 0, 0])), Some(S::Ok), "post");
+    }
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 2), "equal posts are both kept");
+    // a record of 32 bytes is too short for a payload as well (the payload ends at byte 48): the packet stays, and a signal before it is still reported
+    let e = event()?;
+    ensure_eq!(st(sys::port_bind(p, e, 1 << 24, 1)), Some(S::Ok), "bind");
+    sys::event_signal(e, 0, 1 << 24);
+    ensure_eq!(st(sys::port_queue(p, 8, [6, 0, 0, 0])), Some(S::Ok), "post");
+    let mut small = [0u8; 4 * 32];
+    let r = sys::port_wait_many_sized(p, small.as_mut_ptr(), 4, 32, 0);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 1),
+        "the signal before the packet, then stop"
+    );
+    ensure_eq!(
+        st(sys::port_wait_many_sized(p, small.as_mut_ptr(), 4, 32, 0)),
+        Some(S::BufferTooSmall),
+        "the packet is at the head now (the signal went behind it): nothing fits, and nothing is taken"
+    );
+    sys::event_signal(e, 1 << 24, 0);
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!(
+        (r.status, r.a1, buf[0].key, buf[0].kind),
+        (0, 1, 8, 1),
+        "the packet is still there"
+    );
+    // a waiter blocked on the port is woken by a post
+    let t = new_thread(worker_queue_later, p as usize)?;
+    let r = sys::port_wait_many(p, &mut buf, sys::clock_get() + 500);
+    ensure_eq!(
+        (r.status, r.a1, buf[0].key, buf[0].payload),
+        (0, 1, 9, [1, 2, 3, 4]),
+        "woken by the post"
+    );
+    ensure_eq!(
+        st(sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500)),
+        Some(S::Ok),
+        "the poster ended"
+    );
+    ensure_eq!(sys::thread_exit_code(t).a1 as i64, 0, "the poster's status");
+    Ok(())
+}
+
+/// OF3: `port_queue` checks its handle and its right (WRITE), and nothing is queued by a refused call.
+fn port_queue_checks_handles_and_rights() -> Outcome {
+    let p = port()?;
+    let e = event()?;
+    ensure_eq!(
+        st(sys::port_queue(BAD, 1, [0; 4])),
+        Some(S::BadHandle),
+        "bad handle"
+    );
+    ensure_eq!(
+        st(sys::port_queue(e, 1, [0; 4])),
+        Some(S::WrongType),
+        "an event is no port"
+    );
+    let ro = weaker(p, Rights::WAIT.0 | Rights::MANAGE.0)?;
+    ensure_eq!(
+        st(sys::port_queue(ro, 1, [0; 4])),
+        Some(S::AccessDenied),
+        "WAIT and MANAGE are not the right to queue"
+    );
+    ensure_eq!(
+        st(sys::port_queue(p ^ (1u64 << 40), 1, [0; 4])),
+        Some(S::BadHandle),
+        "a wide handle"
+    );
+    ensure_eq!(
+        sys::object_signals(p).a1,
+        0,
+        "nothing was queued by the refused calls"
+    );
+    let w = weaker(p, Rights::WRITE.0)?;
+    ensure_eq!(
+        st(sys::port_queue(w, 1, [0; 4])),
+        Some(S::Ok),
+        "WRITE alone is the right to queue"
+    );
+    ensure_eq!(
+        st(sys::port_wait(w, 0)),
+        Some(S::AccessDenied),
+        "and it is not the right to wait"
+    );
+    ensure_eq!(
+        sys::object_signals(p).a1 as u32,
+        sig::READABLE,
+        "the post went in"
+    );
+    Ok(())
+}
+
+/// OF3: a packet is charged to the port's job when it is posted (QUOTA when the job is at its limit, nothing queued by the refused post) and credited back when it
+/// is taken and with the port. The port is made in a job with a 40 KiB queued-data budget (`port_create` names the job it charges); a packet costs 64 bytes of it.
+fn port_queue_is_charged_to_the_ports_job() -> Outcome {
+    use rt::PortPacket;
+    let root = root_job()?;
+    let j = ok(
+        sys::job_create(
+            root,
+            &[
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                100,
+                40 * 1024,
+                0,
+                u64::MAX,
+            ],
+        ),
+        "a job with a 40 KiB queue budget",
+    )?
+    .a1 as u64;
+    let p = ok(sys::port_create_in(j), "a port in that job")?.a1 as u64;
+    let mut posted = 0u64;
+    loop {
+        let r = sys::port_queue(p, posted, [posted, 0, 0, 0]);
+        if r.status == 0 {
+            posted += 1;
+            ensure!(posted <= 1000, "no QUOTA after {posted} packets");
+            continue;
+        }
+        ensure_eq!(st(r), Some(S::Quota), "the post that does not fit is QUOTA");
+        break;
+    }
+    ensure_eq!(
+        posted,
+        40 * 1024 / 64,
+        "packets posted before QUOTA (64 bytes each)"
+    );
+    job_is(j, R::IpcBytes, posted * 64)?;
+    ensure_eq!(
+        st(sys::port_queue(p, 0, [0; 4])),
+        Some(S::Quota),
+        "and the refused post changed nothing"
+    );
+    job_is(j, R::IpcBytes, posted * 64)?;
+    // taking a packet credits it, and the room is the port's job's again
+    let mut buf = [PortPacket::default(); 4];
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "four taken");
+    ensure_eq!(buf[0].key, 0, "oldest first");
+    job_is(j, R::IpcBytes, (posted - 4) * 64)?;
+    for k in 0..4 {
+        ensure_eq!(
+            st(sys::port_queue(p, k, [0; 4])),
+            Some(S::Ok),
+            "the room is back"
+        );
+    }
+    ensure_eq!(
+        st(sys::port_queue(p, 9, [0; 4])),
+        Some(S::Quota),
+        "and only that much"
+    );
+    // the packets go with the port: every byte is credited back
+    sys::handle_close(p);
+    job_settled(j, R::IpcBytes, 0)?;
+    job_settled(j, R::Objects, 0)?;
+    sys::handle_close(j);
+    sys::handle_close(root);
+    Ok(())
+}
+
+/// OF3 (W-SPEC 2): user packets and ready bindings are one first-come order, and a poll reports the oldest: a binding that became ready before a packet was
+/// posted comes before it; a binding that stays ready (a level) is reported and goes behind everything waiting; a one-shot is reported once until re-armed.
+fn a_port_reports_the_oldest_ready_first() -> Outcome {
+    use rt::PortPacket;
+    let p = port()?;
+    let m = 1u32 << 24;
+    let (e1, e2, e3) = (event()?, event()?, event()?);
+    for (k, e) in [(1u64, e1), (2, e2), (3, e3)] {
+        ensure_eq!(st(sys::port_bind(p, e, m, k)), Some(S::Ok), "bind {k}");
+    }
+    // ready in the order 3, (a packet), 2, 1: each signal is its own call
+    sys::event_signal(e3, 0, m);
+    ensure_eq!(
+        st(sys::port_queue(p, 50, [50, 0, 0, 0])),
+        Some(S::Ok),
+        "post"
+    );
+    sys::event_signal(e2, 0, m);
+    sys::event_signal(e1, 0, m);
+    let mut buf = [PortPacket::default(); 8];
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "four things were ready");
+    let got: Vec<(u64, u32)> = buf[..4].iter().map(|r| (r.key, r.kind)).collect();
+    ensure_eq!(
+        got,
+        vec![(3, 0), (50, 1), (2, 0), (1, 0)],
+        "oldest first, the packet in its place"
+    );
+    // the bindings still hold their level: each went behind the others in the order reported, and the packet is gone
+    let r = sys::port_wait_many(p, &mut buf, 0);
+    ensure_eq!((r.status, r.a1), (0, 3), "three level bindings");
+    let got: Vec<u64> = buf[..3].iter().map(|r| r.key).collect();
+    ensure_eq!(
+        got,
+        vec![3, 2, 1],
+        "a binding that stays ready goes behind the others"
+    );
+    // a packet posted now is behind the three that are waiting
+    ensure_eq!(st(sys::port_queue(p, 51, [0; 4])), Some(S::Ok), "post");
+    let r = sys::port_wait_many(p, &mut buf[..4], 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "the three and the packet");
+    let got: Vec<u64> = buf[..4].iter().map(|r| r.key).collect();
+    ensure_eq!(
+        got,
+        vec![3, 2, 1, 51],
+        "the packet came after the bindings that were already waiting"
+    );
+    // fairness: with all three ready, nine single waits report each binding three times
+    sys::port_wait_many(p, &mut buf, 0); // (drain the batch's re-queue order: 3, 2, 1 are waiting again)
+    let mut seen = [0u32; 4];
+    for _ in 0..9 {
+        let r = sys::port_wait(p, 0);
+        ensure_eq!(r.status, 0, "a ready binding");
+        seen[r.a1 as usize] += 1;
+    }
+    ensure_eq!(seen, [0, 3, 3, 3], "no ready binding starves");
+    // a one-shot is reported once and stays quiet until it is re-armed
+    sys::event_signal(e1, m, 0);
+    sys::event_signal(e2, m, 0);
+    sys::event_signal(e3, m, 0);
+    let e4 = event()?;
+    ensure_eq!(
+        st(sys::port_bind_flags(
+            p,
+            e4,
+            m,
+            4,
+            rt::abi::port_flags::ONESHOT
+        )),
+        Some(S::Ok),
+        "a one-shot binding"
+    );
+    sys::event_signal(e4, 0, m);
+    let r = sys::port_wait(p, 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "reported");
+    ensure_eq!(
+        st(sys::port_wait(p, 0)),
+        Some(S::TimedOut),
+        "and quiet while still asserted"
+    );
+    ensure_eq!(st(sys::port_rearm(p, 4)), Some(S::Ok), "re-arm");
+    let r = sys::port_wait(p, 0);
+    ensure_eq!((r.status, r.a1), (0, 4), "reported again after the re-arm");
+    Ok(())
+}
+
+/// A thread that reads one message from the channel end `arg` after a short sleep.
+extern "C" fn worker_read_one_later(arg: usize) -> ! {
+    sleep_in_thread(6);
+    let mut buf = alloc::vec![0u8; 65536];
+    let r = sys::channel_read(
+        arg as u64,
+        buf.as_mut_ptr(),
+        buf.len(),
+        core::ptr::null_mut(),
+        0,
+    );
+    sys::thread_exit(r.status as i32)
+}
+
+/// OF3 (W-SPEC 3, OD266 D3): a channel end is WRITABLE while its peer's queue has room for a message of the maximum size (65,536 bytes) and a free slot, so a
+/// write of the maximum size succeeds whenever WRITABLE is seen; with less room a small message still goes in and the signal is down; reading makes it
+/// rise, and a thread waiting for WRITABLE is woken.
+fn a_writable_channel_takes_a_maximum_message() -> Outcome {
+    let (a, b) = channel()?;
+    let big = alloc::vec![0xabu8; 65536];
+    let write = |len: usize| {
+        st(sys::channel_write(
+            a,
+            big.as_ptr(),
+            len,
+            core::ptr::null(),
+            0,
+        ))
+    };
+    let writable = || sys::object_signals(a).a1 as u32 & sig::WRITABLE != 0;
+    ensure!(writable(), "a fresh channel is WRITABLE");
+    for i in 0..3 {
+        ensure!(writable(), "WRITABLE with {i} maximum messages queued");
+        ensure_eq!(write(65536), Some(S::Ok), "a maximum message {i}");
+    }
+    // 192 KiB queued: exactly one maximum message of room is left
+    ensure!(
+        writable(),
+        "WRITABLE with room for exactly one maximum message"
+    );
+    ensure_eq!(write(1), Some(S::Ok), "one byte more");
+    ensure!(!writable(), "63 KiB and 1023 bytes of room is not WRITABLE");
+    ensure_eq!(
+        write(65536),
+        Some(S::ShouldWait),
+        "and a maximum message does not fit"
+    );
+    ensure_eq!(write(100), Some(S::Ok), "a small message still does");
+    // a thread waits for WRITABLE while the reader frees a maximum message's room
+    let t = new_thread(worker_read_one_later, b as usize)?;
+    let r = sys::object_wait(a, sig::WRITABLE, sys::clock_get() + 500);
+    ensure_eq!(
+        (r.status, r.a1 as u32 & sig::WRITABLE),
+        (0, sig::WRITABLE),
+        "woken by the read"
+    );
+    ensure_eq!(
+        st(sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500)),
+        Some(S::Ok),
+        "the reader ended"
+    );
+    ensure_eq!(sys::thread_exit_code(t).a1 as i64, 0, "the reader's status");
+    // 128 messages is the other bound: the slot
+    let (c, d) = channel()?;
+    for i in 0..128 {
+        ensure!(
+            sys::object_signals(c).a1 as u32 & sig::WRITABLE != 0,
+            "WRITABLE with {i} messages"
+        );
+        ensure_eq!(
+            st(sys::channel_write(c, big.as_ptr(), 0, core::ptr::null(), 0)),
+            Some(S::Ok),
+            "message {i}"
+        );
+    }
+    ensure_eq!(
+        sys::object_signals(c).a1 as u32 & sig::WRITABLE,
+        0,
+        "no free slot: not WRITABLE"
+    );
+    let mut one = [0u8; 4];
+    ensure_eq!(
+        st(sys::channel_read(
+            d,
+            one.as_mut_ptr(),
+            4,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "read one"
+    );
+    ensure_eq!(
+        sys::object_signals(c).a1 as u32 & sig::WRITABLE,
+        sig::WRITABLE,
+        "a slot is free again"
     );
     Ok(())
 }
@@ -12735,7 +14643,14 @@ fn port_wait_many_leaves_everything_on_a_bad_buffer() -> Outcome {
     sys::event_signal(ev, 0, m);
     let r = st(rt::syscall(
         rt::abi::syscall::PORT_WAIT_MANY,
-        [p as usize, 0x10, 4, 0, 0, 0],
+        [
+            p as usize,
+            0x10,
+            4,
+            0,
+            core::mem::size_of::<PortPacket>(),
+            0,
+        ],
     ));
     ensure_eq!(r, Some(S::InvalidArgs), "a bad buffer");
     // the one-shot packet was not taken: a good call still gets it, once
@@ -17558,7 +19473,7 @@ fn syscalls_stay_fast_with_many_live_processes() -> Outcome {
 /// six calls it replaced moved here with their assertions: the koids of HANDLE_BASIC, the CPU time of the THREAD and PROCESS topics and the JOB
 /// topic's CPU and real-time figures.
 fn object_get_info_topics() -> Outcome {
-    use rt::abi::info::{self, HandleBasic, JobInfo, ProcessInfo, ThreadInfo, VmoInfo};
+    use rt::abi::info::{self, HandleBasic, JobInfo, ProcessInfo, ThreadInfo, TimerInfo, VmoInfo};
     INFO_GO.store(0, Ordering::SeqCst);
     let v = ok(
         sys::vmo_create_flags(3, 0, rt::abi::vmo_flags::RESIZABLE),
@@ -17570,12 +19485,14 @@ fn object_get_info_topics() -> Outcome {
     let t = new_thread(info_waiter, 0)?;
     let j = job(root_job()?, 1, 1, 64)?;
     let e = event()?;
+    let tm = timer()?;
     let kinds = [
         (v, info::VMO, VmoInfo::BYTES, info::kind::VMO),
         (p, info::PROCESS, ProcessInfo::BYTES, info::kind::PROCESS),
         (t, info::THREAD, ThreadInfo::BYTES, info::kind::THREAD),
         (j, info::JOB, JobInfo::BYTES, info::kind::JOB),
         (e, info::HANDLE_BASIC, HandleBasic::BYTES, info::kind::EVENT),
+        (tm, info::TIMER, TimerInfo::BYTES, info::kind::TIMER),
     ];
     let r = (|| -> Outcome {
         let mut buf = [0u8; 512];
@@ -17617,7 +19534,13 @@ fn object_get_info_topics() -> Outcome {
                     "topic {topic} is unknown"
                 );
             }
-            for topic in [info::VMO, info::PROCESS, info::THREAD, info::JOB] {
+            for topic in [
+                info::VMO,
+                info::PROCESS,
+                info::THREAD,
+                info::JOB,
+                info::TIMER,
+            ] {
                 if topic != own {
                     ensure_eq!(
                         st(sys::object_get_info(h, topic, &mut buf)),
@@ -17738,7 +19661,7 @@ fn object_get_info_topics() -> Outcome {
         Ok(())
     })();
     INFO_GO.store(1, Ordering::SeqCst);
-    for h in [v, p, t, j, e] {
+    for h in [v, p, t, j, e, tm] {
         sys::handle_close(h);
     }
     r?;
@@ -30087,6 +32010,698 @@ fn pi_futex_argument_errors() -> Outcome {
     Ok(())
 }
 
+// ---- OF4: shared futexes, requeue, bitsets, shared PI ----
+
+const FUTEX_SHARED: u64 = rt::abi::futex_flags::SHARED;
+const FUTEX_BITSET: u64 = rt::abi::futex_flags::BITSET;
+
+/// The second process of the shared futex tests (`crash` mode 149): it maps a VMO and runs futex calls on command.
+struct FPeer {
+    proc: u64,
+    ch: u64,
+}
+
+fn start_fpeer(vmo: u64, prot: u8) -> Result<FPeer, Detail> {
+    let (proc, ch) = launch(149)?;
+    let d = ok(
+        sys::handle_duplicate(vmo, Rights::SAME.0),
+        "duplicate the VMO",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::channel_write(ch, [prot].as_ptr(), 1, &d, 1)),
+        Some(S::Ok),
+        "send the peer its VMO"
+    );
+    wait_signal(ch, sig::READABLE, 3000, "the peer maps the VMO")?;
+    let mut b = [0u8; 1];
+    ensure_eq!(
+        st(sys::channel_read(
+            ch,
+            b.as_mut_ptr(),
+            1,
+            core::ptr::null_mut(),
+            0
+        )),
+        Some(S::Ok),
+        "the peer's answer"
+    );
+    Ok(FPeer { proc, ch })
+}
+
+impl FPeer {
+    /// Send one command (see `futex_peer`): `(op, flags, o1, o2, a, b, c)`.
+    fn send(&self, op: u8, flags: u64, f: [u32; 5]) -> Outcome {
+        let mut c = [0u8; 32];
+        c[0] = op;
+        c[4..8].copy_from_slice(&(flags as u32).to_le_bytes());
+        for (i, v) in f.iter().enumerate() {
+            c[8 + 4 * i..12 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        ensure_eq!(
+            st(sys::channel_write(
+                self.ch,
+                c.as_ptr(),
+                32,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "send the peer a command"
+        );
+        Ok(())
+    }
+
+    fn has_reply(&self) -> bool {
+        sys::object_signals(self.ch).a1 as u32 & sig::READABLE != 0
+    }
+
+    /// The peer's answer `(status, a1, a2)`, waited for up to `ticks`.
+    fn reply(&self, ticks: u64) -> Result<(i32, u32, u32), Detail> {
+        wait_signal(self.ch, sig::READABLE, ticks, "the peer answers")?;
+        let mut r = [0u8; 12];
+        ensure_eq!(
+            st(sys::channel_read(
+                self.ch,
+                r.as_mut_ptr(),
+                12,
+                core::ptr::null_mut(),
+                0
+            )),
+            Some(S::Ok),
+            "read the peer's answer"
+        );
+        let w = |at: usize| u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
+        Ok((w(0) as i32, w(4), w(8)))
+    }
+
+    fn call(&self, op: u8, flags: u64, f: [u32; 5]) -> Result<(i32, u32, u32), Detail> {
+        self.send(op, flags, f)?;
+        self.reply(5000)
+    }
+
+    fn end(self) {
+        sys::process_kill(self.proc, 0);
+        let _ = wait_ended(self.proc, 5000);
+        sys::handle_close(self.ch);
+        sys::handle_close(self.proc);
+    }
+}
+
+/// A page of a fresh VMO mapped read-write here: `(vmo, base)`.
+fn shared_page() -> Result<(u64, u64), Detail> {
+    let v = vmo(1)?;
+    let base = ok(
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R | PF_W),
+        "map the page",
+    )?
+    .a1 as u64;
+    Ok((v, base))
+}
+
+/// OF4 (OD151): two processes that map one VMO (at different addresses) sleep and wake on one word through the SHARED flag, and nothing else is the same
+/// futex: a private wake of the same address does not reach the sleeper, a wake from a mapping that is not writable is refused, a bitset names its sleepers.
+fn shared_futex_wakes_across_processes() -> Outcome {
+    let (v, base) = shared_page()?;
+    let w = (base + 64) as *const u32;
+    let peer = start_fpeer(v, 3)?;
+    // a sleep in the other process, on the word at offset 64 of the VMO
+    peer.send(b'W', FUTEX_SHARED, [64, 0, 0, 10_000, 0])?;
+    nap(20)?; // (the peer reads the command and sleeps: the negative checks below mean something once it has)
+    for _ in 0..5 {
+        let r = sys::futex_wake(w, 1);
+        ensure_eq!(
+            (r.status, r.a1),
+            (0, 0),
+            "a private wake of the same address is another futex"
+        );
+        nap(2)?;
+    }
+    ensure!(!peer.has_reply(), "a private wake woke the shared sleeper");
+    // a reader of the VMO may sleep on it but not wake it
+    let ro = ok(
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R),
+        "map it read-only",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::futex_wake_ext(
+            (ro + 64) as *const u32,
+            1,
+            FUTEX_SHARED,
+            0
+        )),
+        Some(S::AccessDenied),
+        "a shared wake through a read-only mapping"
+    );
+    ensure_eq!(
+        st(sys::futex_wake_ext(0x10 as *const u32, 1, FUTEX_SHARED, 0)),
+        Some(S::InvalidArgs),
+        "a shared wake of an address below user memory"
+    );
+    let mut woken = 0;
+    for _ in 0..3000 {
+        let r = sys::futex_wake_ext(w, 1, FUTEX_SHARED, 0);
+        ensure_eq!(r.status, 0, "the shared wake");
+        woken += r.a1;
+        if woken > 0 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(
+        woken,
+        1,
+        "the shared wake found the other process's sleeper"
+    );
+    ensure_eq!(
+        peer.reply(5000)?.0,
+        0,
+        "the sleeper was woken, not timed out"
+    );
+    // the other way: this process sleeps (here, with a deadline that ends it) while the peer wakes by its own address, which differs from ours
+    let r = sys::futex_wait_ext(w, 0, sys::clock_get() + 30, FUTEX_SHARED, 0);
+    ensure_eq!(st(r), Some(S::TimedOut), "a shared wait that nobody wakes");
+    peer.send(b'K', FUTEX_SHARED, [64, 0, 1, 0, 0])?;
+    ensure_eq!(peer.reply(5000)?, (0, 0, 0), "the peer woke nobody");
+    // a bitset: the sleeper answers only to the bits it named
+    peer.send(b'W', FUTEX_SHARED | FUTEX_BITSET, [64, 0, 0, 10_000, 0b10])?;
+    nap(20)?;
+    for _ in 0..5 {
+        let r = sys::futex_wake_ext(w, 1, FUTEX_SHARED | FUTEX_BITSET, 0b01);
+        ensure_eq!(
+            (r.status, r.a1),
+            (0, 0),
+            "a wake that names no bit of the sleeper's"
+        );
+        nap(2)?;
+    }
+    ensure!(!peer.has_reply(), "a wake of another bit woke the sleeper");
+    let mut woken = 0;
+    for _ in 0..3000 {
+        woken += sys::futex_wake_ext(w, 1, FUTEX_SHARED | FUTEX_BITSET, 0b11).a1;
+        if woken > 0 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(woken, 1, "a wake that names a bit of the sleeper's");
+    ensure_eq!(peer.reply(5000)?.0, 0, "the bitset sleeper was woken");
+    peer.end();
+    sys::process_unmap(me()?, ro);
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// OF4: a forked child's `MAP_SHARED` mapping (`process_clone_region` SHARE) is the parent's VMO, so the two sleep and wake on one shared futex through it.
+fn a_cloned_shared_region_shares_its_futex() -> Outcome {
+    ensure!(IMAGE.load(Ordering::Relaxed) != 0, "no image was fetched");
+    let image = IMAGE.load(Ordering::Relaxed);
+    let size = ok(sys::vmo_size(image), "the image's size")?.a1 as u64;
+    let bytes = rt::spawn::read_image(image, 0, size).ok_or_else(|| detail("read the image"))?;
+    let parsed = kcore::elf::parse(&bytes).map_err(|_| detail("parse the image"))?;
+    let (v, base) = shared_page()?;
+    let t = proc_create()?;
+    let (entry, stack_top) = rt::spawn::map_image(t, &parsed, &bytes, 0)
+        .map_err(|_| detail("map the image into the child"))?;
+    ensure_eq!(
+        st(sys::process_clone_region(
+            me()?,
+            t,
+            base,
+            rt::abi::clone_mode::SHARE
+        )),
+        Some(S::Ok),
+        "clone the shared region"
+    );
+    // the page the child reads the region's address from
+    let a = vmo(1)?;
+    ok(
+        sys::vmo_write(a, 0, base.to_le_bytes().as_ptr(), 8),
+        "write the address",
+    )?;
+    ok(
+        sys::process_map(t, a, rt::abi::user::STACK_ARENA_END, 0, 4096, PF_R),
+        "map it into the child",
+    )?;
+    ensure_eq!(
+        st(sys::process_start_features(
+            t,
+            entry,
+            stack_top,
+            0,
+            150,
+            rt::abi::start_features::NO_BOOTSTRAP
+        )),
+        Some(S::Ok),
+        "start the child"
+    );
+    let w = (base + 64) as *const u32;
+    let mut woken = 0;
+    for _ in 0..3000 {
+        woken += sys::futex_wake_ext(w, 1, FUTEX_SHARED, 0).a1;
+        if woken > 0 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(woken, 1, "the shared wake found the child's sleeper");
+    wait_ended(t, 5000)?;
+    ensure_eq!(
+        sys::process_exit_code(t).a1 as i64,
+        0,
+        "the child was woken through its cloned mapping"
+    );
+    for h in [a, t, v] {
+        sys::handle_close(h);
+    }
+    sys::process_unmap(me()?, base);
+    Ok(())
+}
+
+/// OF4: the flag is refused on a mapping whose page a write can replace (BAD_STATE: a private or snapshot child of a VMO, and the VMO under them), a bit
+/// that is not defined is INVALID_ARGS, and a plain VMO is accepted.
+fn a_private_or_cow_mapping_refuses_the_shared_flag() -> Outcome {
+    let (v, base) = shared_page()?;
+    let me = me()?;
+    let w = (base + 64) as *const u32;
+    let wait =
+        |a: *const u32, flags: u64, bitset: u32| st(sys::futex_wait_ext(a, 0, 0, flags, bitset));
+    // a plain VMO of its own: a poll of an equal word is a time-out, as the private one's
+    ensure_eq!(
+        wait(w, FUTEX_SHARED, 0),
+        Some(S::TimedOut),
+        "a plain VMO takes the flag"
+    );
+    // flags that are not defined, and a bitset that is not
+    ensure_eq!(wait(w, 4, 0), Some(S::InvalidArgs), "an undefined flag bit");
+    ensure_eq!(
+        wait(w, FUTEX_BITSET, 0),
+        Some(S::InvalidArgs),
+        "a bitset of 0"
+    );
+    ensure_eq!(
+        st(sys::futex_wake_ext(w, 1, 8, 0)),
+        Some(S::InvalidArgs),
+        "wake: an undefined flag bit"
+    );
+    ensure_eq!(
+        st(sys::futex_wake_ext(w, 1, FUTEX_BITSET, 0)),
+        Some(S::InvalidArgs),
+        "wake: a bitset of 0"
+    );
+    ensure_eq!(
+        wait(w, 0, 0),
+        Some(S::TimedOut),
+        "without BITSET the bitset register is not looked at"
+    );
+    // each kind of child of the VMO, mapped here
+    for (flags, what) in [
+        (
+            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+            "a PRIVATE child",
+        ),
+        (rt::abi::child_flags::SNAPSHOT, "a SNAPSHOT child"),
+    ] {
+        let c = ok(sys::vmo_create_child(v, 0, 4096, 0, flags), what)?.a1 as u64;
+        let at = ok(
+            sys::process_map_anywhere(me, c, 0, 4096, PF_R | PF_W),
+            "map the child",
+        )?
+        .a1 as u64;
+        ensure_eq!(
+            wait((at + 64) as *const u32, FUTEX_SHARED, 0),
+            Some(S::BadState),
+            "{what}: its page can be replaced by a write"
+        );
+        // (a wake names its sleepers by the key and needs no frame: a child made of a VMO must not make every wake of it fail and strand its sleepers)
+        let r = sys::futex_wake_ext((at + 64) as *const u32, 1, FUTEX_SHARED, 0);
+        ensure_eq!(
+            (r.status, r.a1),
+            (0, 0),
+            "{what}: a shared wake wakes nobody and is not refused"
+        );
+        ensure_eq!(
+            st(sys::futex_lock_pi_flags(
+                (at + 64) as *const u32,
+                0,
+                FUTEX_SHARED
+            )),
+            Some(S::BadState),
+            "{what}: a shared PI lock"
+        );
+        ensure_eq!(
+            st(sys::futex_requeue(
+                (at + 64) as *const u32,
+                (at + 128) as *const u32,
+                1,
+                1,
+                0,
+                FUTEX_SHARED
+            )),
+            Some(S::BadState),
+            "{what}: a shared requeue"
+        );
+        ensure_eq!(
+            wait((at + 64) as *const u32, 0, 0),
+            Some(S::TimedOut),
+            "{what}: a private futex in it is fine"
+        );
+        sys::process_unmap(me, at);
+        sys::handle_close(c);
+    }
+    // the VMO the children hang under is refused too (it has children, or a hidden node under it)
+    ensure_eq!(
+        wait(w, FUTEX_SHARED, 0),
+        Some(S::BadState),
+        "the source of a child: a write by it replaces a page"
+    );
+    sys::process_unmap(me, base);
+    sys::handle_close(v);
+    Ok(())
+}
+
+static RQ_A: AtomicU32 = AtomicU32::new(0);
+static RQ_B: AtomicU32 = AtomicU32::new(0);
+static RQ_RESULT: [AtomicU32; 4] = [const { AtomicU32::new(u32::MAX) }; 4];
+
+extern "C" fn rq_sleeper(arg: usize) -> ! {
+    let r = sys::futex_wait(RQ_A.as_ptr(), 0, sys::clock_get() + 10_000);
+    RQ_RESULT[arg % 4].store(r.status as u32, Ordering::SeqCst);
+    sys::thread_exit(r.status)
+}
+
+static RQ2_A: AtomicU32 = AtomicU32::new(0);
+static RQ2_B: AtomicU32 = AtomicU32::new(0);
+static RQ2_WARM: AtomicU32 = AtomicU32::new(0);
+static RQ2_RESULT: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// A sleeper that has made quiet calls before it sleeps (its first trap takes the full path; the later ones, with nothing outstanding, do not).
+extern "C" fn rq2_sleeper(_: usize) -> ! {
+    for _ in 0..4 {
+        sys::futex_wake(RQ2_WARM.as_ptr(), 0);
+    }
+    let r = sys::futex_wait(RQ2_A.as_ptr(), 0, sys::clock_get() + 20_000);
+    RQ2_RESULT.store(r.status as u32, Ordering::SeqCst);
+    sys::thread_exit(r.status)
+}
+
+/// OF4: a sleeper that `futex_requeue` moved is on the second word, and an event elsewhere in the system (a thread of another process is suspended: it
+/// ends the quiet wait of every sleeper) does not put it back on the first: a wake of the first word finds nobody, and the sleeper either went on sleeping
+/// on the second or ended its call as a spurious wake; it is never on the first.
+fn a_requeued_sleeper_is_not_put_back_by_an_event() -> Outcome {
+    RQ2_A.store(0, Ordering::SeqCst);
+    RQ2_B.store(0, Ordering::SeqCst);
+    RQ2_RESULT.store(u32::MAX, Ordering::SeqCst);
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let (a, b) = (RQ2_A.as_ptr(), RQ2_B.as_ptr());
+    let t = new_thread(rq2_sleeper, 0)?;
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let r = (|| {
+        let mut moved = 0;
+        for _ in 0..3000 {
+            moved += sys::futex_requeue(a, b, 0, 1, 0, 0).a2;
+            if moved == 1 {
+                break;
+            }
+            nap(1)?;
+        }
+        ensure_eq!(moved, 1, "the sleeper moved to the second word");
+        for _ in 0..3 {
+            ensure_eq!(st(sys::thread_suspend(spin)), Some(S::Ok), "suspend");
+            wait_signal(spin, sig::SUSPENDED, 5_000, "the thread stopped")?;
+            ensure_eq!(st(sys::thread_resume(spin)), Some(S::Ok), "resume");
+            nap(10)?;
+        }
+        ensure_eq!(
+            sys::futex_wake(a, 10).a1,
+            0,
+            "an event put the moved sleeper back on the first word"
+        );
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the spinner ended");
+    // (the sleeper is woken on the second word if it still sleeps there; it ended its call already if it was a quiet wait)
+    sys::futex_wake(b, 10);
+    wait_signal(t, sig::TERMINATED, 5_000, "the sleeper ended")?;
+    sys::handle_close(t);
+    sys::handle_close(spin);
+    r?;
+    ensure_eq!(
+        RQ2_RESULT.load(Ordering::SeqCst),
+        0,
+        "the sleeper was woken (or ended its call as a spurious wake), not timed out"
+    );
+    Ok(())
+}
+
+/// OF4: `futex_requeue` wakes some sleepers of one word and moves others to a second, only while the first still holds the expected value, and a moved sleeper
+/// is woken by the second word; shared, the same across processes.
+fn requeue_moves_waiters() -> Outcome {
+    RQ_A.store(0, Ordering::SeqCst);
+    RQ_B.store(0, Ordering::SeqCst);
+    for r in &RQ_RESULT {
+        r.store(u32::MAX, Ordering::SeqCst);
+    }
+    let (a, b) = (RQ_A.as_ptr(), RQ_B.as_ptr());
+    let req = |wake: u32, requeue: u32, expected: u32, flags: u64| {
+        sys::futex_requeue(a, b, wake, requeue, expected, flags)
+    };
+    let mut threads = Vec::new();
+    for i in 0..4 {
+        threads.push(new_thread(rq_sleeper, i)?);
+    }
+    // the errors, each by itself
+    ensure_eq!(
+        st(req(1, 1, 1, 0)),
+        Some(S::ShouldWait),
+        "the word differs: nothing is done"
+    );
+    ensure_eq!(
+        st(sys::futex_requeue(a, a, 1, 1, 0, 0)),
+        Some(S::InvalidArgs),
+        "one futex twice"
+    );
+    ensure_eq!(
+        st(req(1, 1, 0, 4)),
+        Some(S::InvalidArgs),
+        "a flag bit not defined"
+    );
+    ensure_eq!(
+        st(req(1, 1, 0, FUTEX_BITSET)),
+        Some(S::InvalidArgs),
+        "a requeue has no bitset"
+    );
+    ensure_eq!(
+        st(sys::futex_requeue(a, 0x10 as *const u32, 1, 1, 0, 0)),
+        Some(S::InvalidArgs),
+        "the second word is not mapped"
+    );
+    // every sleeper to the second word (each is moved by the first call that finds it asleep), then one wake and two moves of the four back
+    let mut moved = 0;
+    for _ in 0..3000 {
+        let r = req(0, u32::MAX, 0, 0);
+        ensure_eq!(r.status, 0, "move them all");
+        moved += r.a2;
+        if moved == 4 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(moved, 4, "all four sleepers moved to the second word");
+    let back = sys::futex_requeue(b, a, 1, 2, 0, 0);
+    ensure_eq!(
+        (back.status, back.a1, back.a2),
+        (0, 1, 2),
+        "one woken, two moved, one left"
+    );
+    ensure_eq!(
+        sys::futex_wake(a, 10).a1,
+        2,
+        "the two moved back wake on the first word"
+    );
+    ensure_eq!(sys::futex_wake(a, 10).a1, 0, "and no more");
+    ensure_eq!(
+        sys::futex_wake(b, 10).a1,
+        1,
+        "the one left wakes on the second"
+    );
+    for &t in &threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(t);
+    }
+    ensure!(
+        RQ_RESULT.iter().all(|r| r.load(Ordering::SeqCst) == 0),
+        "every sleeper was woken, none timed out"
+    );
+    // a moved sleeper that gives up (its deadline) is found where it went: it leaves the table, and a later wake finds nobody
+    let t = new_thread(rq_sleeper, 0)?;
+    let mut moved = 0;
+    for _ in 0..3000 {
+        moved += req(0, 1, 0, 0).a2;
+        if moved == 1 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(moved, 1, "the sleeper moved");
+    sys::thread_interrupt(t);
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(t);
+    ensure_eq!(
+        RQ_RESULT[0].load(Ordering::SeqCst) as i32,
+        S::Interrupted.code(),
+        "the moved sleeper was interrupted"
+    );
+    ensure_eq!(
+        sys::futex_wake(b, 10).a1,
+        0,
+        "nobody is left on the second word"
+    );
+    // shared: the other process sleeps on offset 64, the parent moves it to offset 128 and wakes it there
+    let (v, base) = shared_page()?;
+    let peer = start_fpeer(v, 3)?;
+    let (w1, w2) = ((base + 64) as *const u32, (base + 128) as *const u32);
+    peer.send(b'W', FUTEX_SHARED, [64, 0, 0, 10_000, 0])?;
+    let mut moved = 0;
+    for _ in 0..3000 {
+        let r = sys::futex_requeue(w1, w2, 0, 1, 0, FUTEX_SHARED);
+        ensure_eq!(r.status, 0, "shared requeue");
+        moved += r.a2;
+        if moved == 1 {
+            break;
+        }
+        nap(1)?;
+    }
+    ensure_eq!(
+        moved,
+        1,
+        "the other process's sleeper moved to the second word"
+    );
+    ensure_eq!(
+        sys::futex_wake_ext(w1, 1, FUTEX_SHARED, 0).a1,
+        0,
+        "it is not on the first any more"
+    );
+    ensure!(!peer.has_reply(), "the requeue did not wake it");
+    ensure_eq!(
+        sys::futex_wake_ext(w2, 1, FUTEX_SHARED, 0).a1,
+        1,
+        "the second word's wake finds it"
+    );
+    ensure_eq!(peer.reply(5000)?.0, 0, "the moved sleeper was woken");
+    // private and shared words are not mixed, and a reader's mapping may not requeue
+    ensure_eq!(
+        st(sys::futex_requeue(w1, w2, 1, 1, 0, 0)).map(|s| s != S::InvalidArgs),
+        Some(true),
+        "a private requeue of the same addresses is its own futexes"
+    );
+    let ro = ok(
+        sys::process_map_anywhere(me()?, v, 0, 4096, PF_R),
+        "map it read-only",
+    )?
+    .a1 as u64;
+    ensure_eq!(
+        st(sys::futex_requeue(
+            (ro + 64) as *const u32,
+            (ro + 128) as *const u32,
+            1,
+            1,
+            0,
+            FUTEX_SHARED
+        )),
+        Some(S::AccessDenied),
+        "a shared requeue through a read-only mapping"
+    );
+    peer.end();
+    sys::process_unmap(me()?, ro);
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// OF4: a shared PI futex works across processes: a lock held in another process is waited for (priority lent to its owner), handed over by the owner's
+/// unlock, and when the owner's process ends holding it the waiter gets BAD_STATE and the word says the owner died.
+fn shared_pi_owner_death() -> Outcome {
+    if let Some(r) = pi_ids_do_not_fit() {
+        return r;
+    }
+    let (v, base) = shared_page()?;
+    let w = (base + 128) as *const u32;
+    let peer = start_fpeer(v, 3)?;
+    // the peer takes the lock (in the kernel: the word is free), and unlocks it after a while: this lock waits for it and is handed it
+    ensure_eq!(
+        peer.call(b'L', FUTEX_SHARED, [128, 0, 0, 0, 0])?.0,
+        0,
+        "the peer takes the lock"
+    );
+    // (t0 is read before the peer is told, so that a stall of this thread cannot make the delay shorter than it looks)
+    let t0 = sys::clock_get();
+    peer.send(b'D', FUTEX_SHARED, [128, 0, u32::from(b'U'), 300, 0])?;
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            w,
+            sys::clock_get() + 10_000,
+            FUTEX_SHARED
+        )),
+        Some(S::Ok),
+        "the lock is handed over by the other process's unlock"
+    );
+    ensure!(
+        sys::clock_get() >= t0 + 250,
+        "the lock was not held back until the unlock"
+    );
+    ensure_eq!(peer.reply(5000)?.0, 0, "the peer's unlock");
+    ensure_eq!(
+        st(sys::futex_unlock_pi_flags(w, FUTEX_SHARED)),
+        Some(S::Ok),
+        "released by its new owner"
+    );
+    // the peer takes it again and ends without releasing it
+    ensure_eq!(
+        peer.call(b'L', FUTEX_SHARED, [128, 0, 0, 0, 0])?.0,
+        0,
+        "the peer takes it again"
+    );
+    peer.send(b'D', FUTEX_SHARED, [128, 0, u32::from(b'X'), 300, 0])?;
+    let t0 = sys::clock_get();
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            w,
+            sys::clock_get() + 10_000,
+            FUTEX_SHARED
+        )),
+        Some(S::BadState),
+        "the owner's process ended holding the lock: the waiter is told it died"
+    );
+    ensure!(
+        sys::clock_get() < t0 + 5_000,
+        "the waiter was left to its deadline, not woken by the owner's end"
+    );
+    // SAFETY: the page is mapped here read-write.
+    let word = unsafe { core::ptr::read_volatile(w) };
+    ensure!(
+        word & (1 << 30) != 0,
+        "the word does not say the owner died"
+    );
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            w,
+            sys::clock_get() + 100,
+            FUTEX_SHARED
+        )),
+        Some(S::BadState),
+        "a later lock finds it poisoned"
+    );
+    let _ = wait_ended(peer.proc, 5000);
+    peer.end();
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    Ok(())
+}
+
 /// SCHED-SMP-SPEC 4.5 (task 25): a real-time spinner on every hart does not hang the system. The job's budget (the root's: one whole window
 /// of CPU per 100 ms) is spent by the hogs within a fraction of each window and they are demoted to the top of the normal band until it ends, so
 /// a thread there (this one, at 31) keeps getting the CPU, and the real-time time the job is billed per window stays at its budget.
@@ -30933,6 +33548,38 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     Ok(())
 }
 
+/// OF6 (INVARIANTS NM1, the C library): `pthread_setname_np` and `pthread_getname_np` over the kernel's names: a thread names itself and another joinable thread, reads a
+/// name back, and is refused what the call refuses (ERANGE, EINVAL, ESRCH for the main thread from another). The program is `ctest names` (`names_test` in `posix2.c`); it
+/// exits 0 when every check held (the number says which failed).
+fn a_c_program_names_its_threads() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"names".to_vec()],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn(&image, &bytes, &[]).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest names exits 0 (1 to 9: the calling thread's name, 10 to 12: the child's own view, 13, 14: creating and naming it; -1001: a fault)"
+    );
+    Ok(())
+}
+
 // ---- T306: no access, REPLACE, a partial munmap, a split thread stack ----
 
 /// Where `guard_writer` stores.
@@ -31009,8 +33656,8 @@ fn prot_none_is_a_guard_page() -> Outcome {
         Some(S::Ok),
         "map with no permissions"
     );
-    let mut rec = [0u64; 6];
-    ok(sys::process_map_info(me, at, rec.as_mut_ptr()), "map_info")?;
+    let mut rec = [0u64; 8];
+    ok(sys::process_map_info(me, at, &mut rec), "map_info")?;
     ensure_eq!((rec[0], rec[2]), (at, 0), "a region with no permissions");
     GUARD_AT.store(at, Ordering::SeqCst);
     let ch = ok(sys::process_exception_channel(me), "the channel")?.a1 as u64;
@@ -31450,11 +34097,8 @@ extern "C" fn split_stack_probe(me: u64, _tid: u64) -> ! {
     let sp: u64;
     // SAFETY: reads one register.
     unsafe { core::arch::asm!("mv {}, sp", out(reg) sp, options(nomem, nostack)) };
-    let mut rec = [0u64; 6];
-    if sys::process_map_info(me, sp, rec.as_mut_ptr()).status == 0
-        && rec[0] <= sp
-        && sp < rec[0] + rec[1]
-    {
+    let mut rec = [0u64; 8];
+    if sys::process_map_info(me, sp, &mut rec).status == 0 && rec[0] <= sp && sp < rec[0] + rec[1] {
         SPLIT_STACK[0].store(rec[0], Ordering::SeqCst);
         SPLIT_STACK[1].store(rec[1], Ordering::SeqCst);
         if sys::process_protect(me, rec[0], 4096, 0).status == 0 {
@@ -31497,8 +34141,8 @@ fn a_split_thread_stack_is_freed() -> Outcome {
     // (the stack goes with the thread's teardown, which may finish a moment after TERMINATED: poll)
     let mut left = 0u64;
     for _ in 0..100 {
-        let mut rec = [0u64; 6];
-        ok(sys::process_map_info(me, lo, rec.as_mut_ptr()), "map_info")?;
+        let mut rec = [0u64; 8];
+        ok(sys::process_map_info(me, lo, &mut rec), "map_info")?;
         // (the region at or after `lo`: none of it may be in the stack's range)
         left = if rec[1] != 0 && rec[0] < lo + len {
             rec[0]
@@ -32411,6 +35055,9 @@ fn jobs_do_not_leak() -> Outcome {
     // 1,200 jobs, each with a process and some memory, more than ten times the 256 the ledger
     // can hold at once: every record must be freed for this to get through
     for i in 0..1_200u32 {
+        if i % 300 == 299 {
+            progress("jobs_do_not_leak", format_args!("{} jobs", i + 1));
+        }
         // (a process's record and root table and the VMO's record are kernel bytes, T254: 64 KiB of them)
         let j = job_kb(top, 2, 2, 8, 64 * 1024).map_err(|mut d| {
             let _ = core::fmt::Write::write_fmt(&mut d, format_args!(" at round {i}"));
@@ -33079,9 +35726,9 @@ fn thread_spawn_into_another_process_provisions_the_stack_there() -> Outcome {
             && sp.is_multiple_of(16),
         "it starts on an aligned stack in the arena ({sp:#x})"
     );
-    let mut info = [0u64; 6];
+    let mut info = [0u64; 8];
     ok(
-        sys::process_map_info(p, sp - 16, info.as_mut_ptr()),
+        sys::process_map_info(p, sp - 16, &mut info),
         "the child's mapping under sp",
     )?;
     ensure!(
@@ -33130,9 +35777,9 @@ fn the_stack_arena_is_the_kernels() -> Outcome {
             sys::thread_read_state(h, GENERAL, regs.as_mut_ptr() as *mut u8, 256),
             "its registers",
         )?;
-        let mut info = [0u64; 6];
+        let mut info = [0u64; 8];
         ok(
-            sys::process_map_info(me, regs[1] - 16, info.as_mut_ptr()),
+            sys::process_map_info(me, regs[1] - 16, &mut info),
             "its stack",
         )?;
         made.push((h, info[0], info[0] + info[1]));
@@ -33145,11 +35792,8 @@ fn the_stack_arena_is_the_kernels() -> Outcome {
     );
     // nothing else is mapped in the big guard either
     for (lo, hi) in [(a_start - BIG, a_start), (a_end, a_end + BIG)] {
-        let mut info = [0u64; 6];
-        ok(
-            sys::process_map_info(me, lo, info.as_mut_ptr()),
-            "the guard",
-        )?;
+        let mut info = [0u64; 8];
+        ok(sys::process_map_info(me, lo, &mut info), "the guard")?;
         ensure!(
             info[1] == 0 || info[0] >= hi || info[0] + info[1] <= lo,
             "a mapping in the guard [{lo:#x}, {hi:#x}): {info:x?}"
@@ -33190,9 +35834,9 @@ fn the_stack_arena_is_the_kernels() -> Outcome {
         Some(S::InvalidArgs),
         "unmap a page of a stack"
     );
-    let mut info = [0u64; 6];
+    let mut info = [0u64; 8];
     ok(
-        sys::process_map_info(me, a_start, info.as_mut_ptr()),
+        sys::process_map_info(me, a_start, &mut info),
         "the stack after",
     )?;
     ensure_eq!(
@@ -34057,6 +36701,12 @@ fn two_thousand_threads_live() -> Outcome {
             ts.len()
         );
         ts.push(r.a1 as u64);
+        if ts.len().is_multiple_of(250) {
+            progress(
+                "two_thousand_threads_live",
+                format_args!("{} threads spawned", ts.len()),
+            );
+        }
     }
     ensure_eq!(
         st(sys::event_signal(ev, 0, 1 << 24)),
@@ -34064,7 +36714,14 @@ fn two_thousand_threads_live() -> Outcome {
         "wake them all"
     );
     let spawned = sys::clock_get() - started;
+    progress("two_thousand_threads_live", format_args!("woken, joining"));
     for (i, &t) in ts.iter().enumerate() {
+        if i % 250 == 249 {
+            progress(
+                "two_thousand_threads_live",
+                format_args!("{} threads joined", i + 1),
+            );
+        }
         let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
         ensure!(
             w.status == 0,
@@ -34200,6 +36857,12 @@ fn thousands_of_threads_come_and_go() -> Outcome {
     let me = me()?;
     let entry = worker_set as *const () as usize as u64;
     for round in 0..2000u32 {
+        if round % 500 == 499 {
+            progress(
+                "thousands_of_threads_come_and_go",
+                format_args!("{} rounds", round + 1),
+            );
+        }
         let r = sys::thread_on_stack(me, entry, top, u64::from(round));
         ensure!(
             r.status == 0,
@@ -34769,6 +37432,7 @@ fn bench_pair_scaling(k: u32) -> Result<u64, Detail> {
         }
         last = bench_pairs("futex", pairs, 500 * k)?;
         last += bench_pairs("channel_call", pairs, 250 * k)?;
+        progress("benchmarks_run_and_report", format_args!("{pairs} pairs"));
     }
     Ok(last)
 }
@@ -34779,10 +37443,17 @@ fn benchmarks() -> Outcome {
     let full = sys::debug_stat(7) != 0;
     let k = if full { 10 } else { 1 };
     let t = bench_thread_create_join(100 * k)?;
+    progress(
+        "benchmarks_run_and_report",
+        format_args!("thread create and join"),
+    );
     let w = bench_wake_latency_event(200 * k)?;
+    progress("benchmarks_run_and_report", format_args!("wake latency"));
     let c0 = bench_channel_call("channel_call_rt", 1000 * k, 0)?;
     let c100 = bench_channel_call("channel_call_rt_100_bystanders", 1000 * k, 100)?;
+    progress("benchmarks_run_and_report", format_args!("channel calls"));
     let d = bench_port_drain_64(1000 * k)?;
+    progress("benchmarks_run_and_report", format_args!("port drain"));
     let ps = bench_pair_scaling(k)?;
     // sanity only (the numbers are for the baseline): every operation took some time, and was not absurd
     for (what, ns) in [
@@ -34929,6 +37600,631 @@ fn instruction_counts_report() -> Outcome {
         Ok(())
     })?;
     count_channel_call(n)?;
+    Ok(())
+}
+
+// --- The cost of an operation does not grow with what the system holds (T192 part 2, OD155 (3)) --------------------------
+//
+// The phase 5 epic gate failed because every thread exit scanned every thread: quadratic in the thread count, invisible at one hart and a few threads. The tests
+// above check what the calls do, not how their cost grows. Each row here holds n objects of a kind (threads, handles, mappings, bindings, ready bindings,
+// queued packets, child jobs and processes, timers, CPU timers, futex sleepers private and shared) and measures the guest's retired instructions of one operation
+// that involves the kind, with n at a small and at a large value. An operation whose cost grows with the count (a scan, a list walk) costs several times more
+// at the large one: the check allows a quarter more and a few instructions for each object added (a tree's depth and the cache of a longer table cost a little).
+// The counter is a hart's own and, without `-icount`, QEMU's is host time, so the check judges only where it is exact (`counter_is_exact`: one hart and a fixed
+// operation reading the same three times: `make os-count`, under `-icount shift=0`); elsewhere the rows run and print their figures (`##BENCH
+// scale_<row>_<operation>_<n>`).
+
+/// Instructions per operation: `ops` runs of `f` between two `instret` reads, after two to warm the paths.
+fn instr_per_op(ops: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Result<u64, Detail> {
+    for _ in 0..2 {
+        f()?;
+    }
+    let t0 = instret();
+    for _ in 0..ops {
+        f()?;
+    }
+    Ok((instret() - t0) / ops.max(1))
+}
+
+/// Is the counter exact? One hart (the counter is a hart's own), and the same fixed operation measured three times reads the same: under `-icount shift=0`
+/// it does to the instruction, and without it QEMU's counter is host time ticks, which do not (OD155 (3): a wall-clock check belongs to tier 2).
+fn counter_is_exact() -> Result<bool, Detail> {
+    if sys::debug_stat(274).count_ones() != 1 {
+        return Ok(false);
+    }
+    let ev = event()?;
+    let mut reads = [0u64; 3];
+    for r in reads.iter_mut() {
+        *r = instr_per_op(16, || {
+            let d = ok(sys::handle_duplicate(ev, Rights::SAME.0), "dup")?.a1 as u64;
+            ok(sys::handle_close(d), "close")?;
+            Ok(())
+        })?;
+    }
+    sys::handle_close(ev);
+    let (lo, hi) = (reads.iter().min().copied(), reads.iter().max().copied());
+    Ok(matches!((lo, hi), (Some(lo), Some(hi)) if hi - lo <= lo / 200))
+}
+
+/// The instructions a larger count may add to an operation for each object more (a tree's depth: a few; a scan: 10 or more).
+const MAX_GROWTH_PER_OBJECT: u64 = 4;
+
+/// What one row measured: the operations' names and their instructions per operation.
+type Figures = Vec<(&'static str, u64)>;
+
+/// Run a row at `small` and at `big`, print the figures, and say which operations grew past the allowed factor (judged on one hart only).
+fn scaling_row(
+    name: &str,
+    (small, big): (u64, u64),
+    row: fn(u64) -> Result<Figures, Detail>,
+    per_object: bool,
+    exact: bool,
+    bad: &mut Vec<String>,
+) -> Result<(), Detail> {
+    let a = row(small)?;
+    let b = row(big)?;
+    ensure_eq!(
+        a.len(),
+        b.len(),
+        "{name}: the same operations at both sizes"
+    );
+    for (&(op, x), &(_, y)) in a.iter().zip(b.iter()) {
+        println!("##BENCH scale_{name}_{op}_{small} {x} instr");
+        println!("##BENCH scale_{name}_{op}_{big} {y} instr");
+        // (an operation on a count may not grow by more than a quarter, and by more than a few instructions for each object added: a tree's depth
+        // and the cache of a longer table stay under both, a scan or a list walk (10 instructions or more an element, a third of the cost or more
+        // at these sizes) does not; a figure that is already per object (a kill's cost per thread) may not double)
+        let grew = if per_object {
+            y > 2 * x + 300
+        } else {
+            y > x + x / 4 && y - x > MAX_GROWTH_PER_OBJECT * (big - small) + 300
+        };
+        if exact && grew {
+            bad.push(format!(
+                "{name}/{op}: {x} instructions at n = {small}, {y} at n = {big} ({}.{} times)",
+                y / x.max(1),
+                (y * 10 / x.max(1)) % 10
+            ));
+        }
+    }
+    progress(
+        "cost_does_not_grow_with_the_number_of_objects",
+        format_args!("row {name} done"),
+    );
+    Ok(())
+}
+
+/// A mark in a long test's output (T192 part 3): the test, what it has done and the guest clock, so that a report of a stall says where the test was.
+fn progress(test: &str, what: core::fmt::Arguments) {
+    println!("progress: {test}: {what} (guest {} ms)", sys::clock_get());
+}
+
+/// Handles closed when it goes out of scope, whatever way the row ended (a failed row leaves nothing behind for the tests after it).
+struct Closing(Vec<u64>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        for &h in &self.0 {
+            sys::handle_close(h);
+        }
+    }
+}
+
+/// Mappings of this process removed when it goes out of scope.
+struct Unmapping(u64, Vec<u64>);
+
+impl Drop for Unmapping {
+    fn drop(&mut self) {
+        for &b in &self.1 {
+            sys::process_unmap(self.0, b);
+        }
+    }
+}
+
+fn scale_handles(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(event()?);
+    }
+    let ev = held.0[0];
+    let dup = instr_per_op(16, || {
+        let d = ok(sys::handle_duplicate(ev, Rights::SAME.0), "dup")?.a1 as u64;
+        ok(sys::handle_close(d), "close")?;
+        Ok(())
+    })?;
+    let signal = instr_per_op(16, || {
+        ok(sys::event_signal(ev, 0, 1 << 24), "signal")?;
+        ok(sys::object_wait(ev, 1 << 24, 0), "wait")?;
+        ok(sys::event_signal(ev, 1 << 24, 0), "clear")?;
+        Ok(())
+    })?;
+    Ok(vec![("dup_close", dup), ("signal_wait", signal)])
+}
+
+fn scale_mappings(n: u64) -> Result<Figures, Detail> {
+    let v = vmo(1)?;
+    let _close = Closing(vec![v]);
+    let me = me()?;
+    let mut bases = Unmapping(me, Vec::new());
+    for _ in 0..n {
+        bases.1.push(
+            ok(
+                sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W),
+                "map one more page",
+            )?
+            .a1 as u64,
+        );
+    }
+    let map = instr_per_op(16, || {
+        let b = ok(
+            sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W),
+            "map",
+        )?
+        .a1 as u64;
+        ok(sys::process_unmap(me, b), "unmap")?;
+        Ok(())
+    })?;
+    let mid = bases.1[bases.1.len() / 2];
+    let info = instr_per_op(16, || {
+        let mut rec = [0u64; 8];
+        ok(sys::process_map_info(me, mid, &mut rec), "map info")?;
+        Ok(())
+    })?;
+    let protect = instr_per_op(16, || {
+        ok(
+            sys::process_protect(me, mid, 4096, PF_R),
+            "protect read-only",
+        )?;
+        ok(
+            sys::process_protect(me, mid, 4096, PF_R | PF_W),
+            "protect read-write",
+        )?;
+        Ok(())
+    })?;
+    Ok(vec![
+        ("map_unmap", map),
+        ("map_info", info),
+        ("protect_pair", protect),
+    ])
+}
+
+fn scale_bindings(n: u64) -> Result<Figures, Detail> {
+    let p = port()?;
+    let mut held = Closing(vec![p]);
+    let m = 1u32 << 24;
+    let mut evs = Vec::new();
+    for k in 0..n {
+        let e = event()?;
+        ensure_eq!(st(sys::port_bind(p, e, m, k + 1)), Some(S::Ok), "bind");
+        evs.push(e);
+        held.0.push(e);
+    }
+    let extra = event()?;
+    held.0.push(extra);
+    // (n bindings and none ready: one signals, is taken and is cleared)
+    let one = evs[0];
+    let idle = instr_per_op(16, || {
+        ok(sys::event_signal(one, 0, m), "signal")?;
+        let r = ok(sys::port_wait(p, 0), "take the one that is ready")?;
+        ensure_eq!(r.a1, 1, "its key");
+        ok(sys::event_signal(one, m, 0), "clear")?;
+        Ok(())
+    })?;
+    let rebind = instr_per_op(16, || {
+        ok(sys::port_bind(p, extra, m, n + 1), "bind one more")?;
+        ok(sys::port_unbind(p, n + 1), "unbind it")?;
+        Ok(())
+    })?;
+    // (all n ready: each take is the oldest, which goes behind the others)
+    for &e in &evs {
+        sys::event_signal(e, 0, m);
+    }
+    let mut buf = [rt::PortPacket::default(); 1];
+    let ready = instr_per_op(16, || {
+        let r = sys::port_wait_many(p, &mut buf, 0);
+        ensure_eq!((r.status, r.a1), (0, 1), "the oldest ready binding");
+        Ok(())
+    })?;
+    Ok(vec![
+        ("signal_take", idle),
+        ("bind_unbind", rebind),
+        ("take_oldest_ready", ready),
+    ])
+}
+
+fn scale_packets(n: u64) -> Result<Figures, Detail> {
+    let p = port()?;
+    let _close = Closing(vec![p]);
+    for k in 0..n {
+        ensure_eq!(
+            st(sys::port_queue(p, k, [k; 4])),
+            Some(S::Ok),
+            "queue a packet"
+        );
+    }
+    let mut buf = [rt::PortPacket::default(); 1];
+    let post_take = instr_per_op(16, || {
+        ok(sys::port_queue(p, 7, [1; 4]), "queue one more")?;
+        let r = sys::port_wait_many(p, &mut buf, 0);
+        ensure_eq!((r.status, r.a1), (0, 1), "the oldest packet");
+        Ok(())
+    })?;
+    Ok(vec![("queue_take", post_take)])
+}
+
+fn scale_children(n: u64) -> Result<Figures, Detail> {
+    let root = root_job()?;
+    let parent = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut kids = Vec::new();
+    let r = (|| -> Result<Figures, Detail> {
+        for _ in 0..n {
+            kids.push(job(parent, u64::MAX, u64::MAX, u64::MAX)?);
+        }
+        let jobs = instr_per_op(8, || {
+            let j = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
+            sys::handle_close(j);
+            Ok(())
+        })?;
+        Ok(vec![("job_create_close", jobs)])
+    })();
+    for h in kids {
+        sys::handle_close(h);
+    }
+    sys::handle_close(parent);
+    sys::handle_close(root);
+    r
+}
+
+fn scale_process_children(n: u64) -> Result<Figures, Detail> {
+    let mut procs = Vec::new();
+    let r = (|| -> Result<Figures, Detail> {
+        for _ in 0..n {
+            procs.push(proc_create()?);
+        }
+        let proc = instr_per_op(8, || {
+            let p = proc_create()?;
+            sys::handle_close(p);
+            Ok(())
+        })?;
+        Ok(vec![("process_create_close", proc)])
+    })();
+    for h in procs {
+        sys::handle_close(h);
+    }
+    r
+}
+
+fn scale_timers(n: u64) -> Result<Figures, Detail> {
+    let far = sys::clock_ns() + 3_600_000_000_000;
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        let t = timer()?;
+        arm(t, far, 0, 0)?;
+        held.0.push(t);
+    }
+    let one = instr_per_op(16, || {
+        let t = timer()?;
+        arm(t, far, 0, 0)?;
+        ok(sys::timer_cancel(t), "cancel")?;
+        sys::handle_close(t);
+        Ok(())
+    })?;
+    Ok(vec![("create_arm_cancel", one)])
+}
+
+fn scale_cpu_timers(n: u64) -> Result<Figures, Detail> {
+    use rt::abi::timer::CLOCK_PROCESS_CPU;
+    let me = me()?;
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(cpu_timer(CLOCK_PROCESS_CPU, me, 1 << 62)?);
+    }
+    let one = instr_per_op(8, || {
+        let t = cpu_timer(CLOCK_PROCESS_CPU, me, 1 << 62)?;
+        ok(sys::timer_cancel(t), "cancel")?;
+        sys::handle_close(t);
+        Ok(())
+    })?;
+    Ok(vec![("arm_cancel", one)])
+}
+
+/// The sleepers' count: each adds one before it sleeps.
+static SCALE_ASLEEP: AtomicU64 = AtomicU64::new(0);
+
+/// `arg` is an event: wait for its user signal 0 (parked: a live thread that costs nothing but its record).
+extern "C" fn scale_parked(arg: u64, _tid: u64) -> ! {
+    SCALE_ASLEEP.fetch_add(1, Ordering::SeqCst);
+    sys::object_wait(arg, 1 << 24, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// `arg` is the address of a futex word: sleep on it (private).
+extern "C" fn scale_futex_private(arg: u64, _tid: u64) -> ! {
+    SCALE_ASLEEP.fetch_add(1, Ordering::SeqCst);
+    sys::futex_wait(arg as *const u32, 0, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// `arg` is the address of a futex word in a shared mapping: sleep on it (shared: the VMO and the offset).
+extern "C" fn scale_futex_shared(arg: u64, _tid: u64) -> ! {
+    SCALE_ASLEEP.fetch_add(1, Ordering::SeqCst);
+    sys::futex_wait_ext(
+        arg as *const u32,
+        0,
+        sys::clock_get() + SLOW_MS,
+        FUTEX_SHARED,
+        0,
+    );
+    sys::thread_exit(0)
+}
+
+/// Start `n` threads (16 KiB stacks) at `entry` with `arg`, and wait until all have said they are about to sleep (and a little more, for the sleep itself).
+fn scale_start_sleepers(
+    n: u64,
+    entry: extern "C" fn(u64, u64) -> !,
+    arg: u64,
+    ts: &mut Vec<u64>,
+) -> Result<(), Detail> {
+    let me = me()?;
+    let rec = rt::SpawnArgs {
+        arg,
+        stack_bytes: 16 * 1024,
+        ..spawn_rec(entry)
+    };
+    SCALE_ASLEEP.store(0, Ordering::SeqCst);
+    for i in 0..n {
+        let r = sys::thread_spawn(me, &rec);
+        ensure!(
+            r.status == 0,
+            "thread_spawn: status {} after {i} threads",
+            r.status
+        );
+        ts.push(r.a1 as u64);
+    }
+    let t0 = sys::clock_get();
+    while SCALE_ASLEEP.load(Ordering::SeqCst) < n {
+        ensure!(
+            sys::clock_get() < t0 + SLOW_MS,
+            "{} of {n} sleepers asleep",
+            SCALE_ASLEEP.load(Ordering::SeqCst)
+        );
+        nap(2)?;
+    }
+    nap(2)?; // (the last of them enters its sleep)
+    Ok(())
+}
+
+/// The sleepers ended (they were woken before), their handles closed.
+fn scale_join_sleepers(ts: Vec<u64>) -> Outcome {
+    for t in ts {
+        let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+        ensure_eq!(w.status, 0, "a sleeper ended");
+        sys::handle_close(t);
+    }
+    Ok(())
+}
+
+fn scale_threads(n: u64) -> Result<Figures, Detail> {
+    let ev = event()?;
+    let mut ts = Vec::new();
+    let r = scale_threads_in(n, ev, &mut ts);
+    // (also after a failure: the sleepers are woken, so that none is left to fail the tests after this one)
+    sys::event_signal(ev, 0, 1 << 24);
+    let joined = scale_join_sleepers(ts);
+    sys::handle_close(ev);
+    let figures = r?;
+    joined?;
+    Ok(figures)
+}
+
+fn scale_threads_in(n: u64, ev: u64, ts: &mut Vec<u64>) -> Result<Figures, Detail> {
+    scale_start_sleepers(n, scale_parked, ev, ts)?;
+    let top = own_stack()?;
+    let me = me()?;
+    let entry = bench_exit as *const () as usize as u64;
+    let create = instr_per_op(8, || {
+        let t = ok(sys::thread_on_stack(me, entry, top, 0), "thread_on_stack")?.a1 as u64;
+        let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5000);
+        ensure_eq!(w.status, 0, "a thread ended");
+        sys::handle_close(t);
+        Ok(())
+    })?;
+    // (a handle to one of the sleepers: its object's calls)
+    let first = ts[0];
+    let query = instr_per_op(16, || {
+        ok(sys::thread_cpu_ns(first), "thread_cpu_ns")?;
+        Ok(())
+    })?;
+    Ok(vec![("create_join", create), ("cpu_ns", query)])
+}
+
+/// Sleepers on one futex word, private or shared: a wake of a word nobody sleeps on, a wake of one sleeper, and a requeue of a few away and back.
+fn scale_futex_in(n: u64, shared: bool, base: u64, ts: &mut Vec<u64>) -> Result<Figures, Detail> {
+    let (w, other) = (base as *const u32, (base + 64) as *const u32);
+    let (flags, entry): (u64, extern "C" fn(u64, u64) -> !) = if shared {
+        (FUTEX_SHARED, scale_futex_shared)
+    } else {
+        (0, scale_futex_private)
+    };
+    scale_start_sleepers(n, entry, base, ts)?;
+    let nobody = instr_per_op(16, || {
+        ok(sys::futex_wake_ext(other, 1, flags, 0), "wake nobody")?;
+        Ok(())
+    })?;
+    let requeue = instr_per_op(8, || {
+        ok(sys::futex_requeue(w, other, 0, 4, 0, flags), "requeue away")?;
+        ok(sys::futex_requeue(other, w, 0, 4, 0, flags), "requeue back")?;
+        Ok(())
+    })?;
+    let one = instr_per_op(16, || {
+        let r = ok(sys::futex_wake_ext(w, 1, flags, 0), "wake one")?;
+        ensure_eq!(r.a1, 1, "a sleeper woke");
+        Ok(())
+    })?;
+    // (a sleeper that was late to its `futex_wait` finds the word changed and returns at once: the wake below cannot be missed by it)
+    // SAFETY: `w` is in the page this function mapped read-write and still holds.
+    unsafe { core::ptr::write_volatile(w as *mut u32, 1) };
+    let rest = ok(sys::futex_wake_ext(w, u32::MAX, flags, 0), "wake the rest")?.a1;
+    ensure!(
+        rest as u64 <= n - 18,
+        "{rest} woken of the {} that were left",
+        n - 18
+    );
+    Ok(vec![
+        ("wake_nobody", nobody),
+        ("requeue_pair", requeue),
+        ("wake_one", one),
+    ])
+}
+
+fn scale_futex(n: u64, shared: bool) -> Result<Figures, Detail> {
+    let (v, base) = shared_page()?;
+    let mut ts = Vec::new();
+    let r = scale_futex_in(n, shared, base, &mut ts);
+    if r.is_err() {
+        // (a failed row leaves no sleeper behind to fail the tests after it: the word changes and every sleeper is woken)
+        // SAFETY: `base` is in the page mapped above, which is still mapped.
+        unsafe { core::ptr::write_volatile(base as *mut u32, 1) };
+        for flags in [0, FUTEX_SHARED] {
+            sys::futex_wake_ext(base as *const u32, u32::MAX, flags, 0);
+            sys::futex_wake_ext((base + 64) as *const u32, u32::MAX, flags, 0);
+        }
+    }
+    let joined = scale_join_sleepers(ts);
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    let figures = r?;
+    joined?;
+    Ok(figures)
+}
+
+fn scale_futex_private_row(n: u64) -> Result<Figures, Detail> {
+    scale_futex(n, false)
+}
+
+fn scale_futex_shared_row(n: u64) -> Result<Figures, Detail> {
+    scale_futex(n, true)
+}
+
+/// Killing a process with n threads costs n times a constant (the instructions of the kill and the teardown, per thread), not n times n: the kill of a process
+/// with 2000 threads was minutes of guest time when every exit woke every sibling and scanned every thread (T290).
+fn scale_kill(n: u64) -> Result<Figures, Detail> {
+    let (p, m) = launch(16)?;
+    let mut ts = Vec::new();
+    let r = (|| -> Result<Figures, Detail> {
+        nap(2)?;
+        let entry = child_entry(p)?;
+        let rec = rt::SpawnArgs {
+            entry,
+            arg: 16,
+            stack_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        for i in 0..n {
+            let r = sys::thread_spawn(p, &rec);
+            ensure!(
+                r.status == 0,
+                "thread_spawn in the child: status {} after {i} threads",
+                r.status
+            );
+            ts.push(r.a1 as u64);
+        }
+        nap(10)?; // (the threads start and block)
+        let (t0, i0) = (sys::clock_get(), instret());
+        ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
+        wait_ended(p, 60_000)?;
+        let (ms, instr) = (sys::clock_get() - t0, instret() - i0);
+        println!("scale_kill: {n} threads killed in {ms} ms of guest time");
+        ensure!(
+            ms < 20_000,
+            "killing a process of {n} threads took {ms} ms of guest time"
+        );
+        Ok(vec![("kill_per_thread", instr / n)])
+    })();
+    if r.is_err() {
+        sys::process_kill(p, 9);
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
+    }
+    for t in ts {
+        sys::handle_close(t);
+    }
+    sys::handle_close(p);
+    sys::handle_close(m);
+    r
+}
+
+/// T192 (part 2): the cost of an operation at n = 64 and n = 1024 of what it involves must not grow by more than a few instructions for each object more (`MAX_GROWTH_PER_OBJECT`; the kill's per-thread figure may not double) (judged where the counter is exact, `counter_is_exact`;
+/// `make os-count`). The CPU timers are bounded by the kernel's 256, so their row is 16 and 128; the kill is 100 and 800.
+fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
+    let mut bad: Vec<String> = Vec::new();
+    let exact = counter_is_exact()?;
+    println!(
+        "scaling: the instruction counter is {}",
+        if exact {
+            "exact: the rows are judged"
+        } else {
+            "not exact here (more than one hart, or no -icount): the rows are printed, not judged"
+        }
+    );
+    let sizes = (64, 1024);
+    scaling_row("handles", sizes, scale_handles, false, exact, &mut bad)?;
+    scaling_row("mappings", sizes, scale_mappings, false, exact, &mut bad)?;
+    scaling_row("bindings", sizes, scale_bindings, false, exact, &mut bad)?;
+    scaling_row("packets", sizes, scale_packets, false, exact, &mut bad)?;
+    // (jobs and processes are bounded by the machine: the ledger holds 256 jobs at once, the process backstop is its megabytes of RAM)
+    scaling_row(
+        "child_jobs",
+        (16, 128),
+        scale_children,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    // (at most 64 live processes in the system: `AS_HELD_MOST`)
+    scaling_row(
+        "process_children",
+        (4, 48),
+        scale_process_children,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row("timers", sizes, scale_timers, false, exact, &mut bad)?;
+    scaling_row(
+        "cpu_timers",
+        (16, 128),
+        scale_cpu_timers,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row("threads", sizes, scale_threads, false, exact, &mut bad)?;
+    scaling_row(
+        "futex_private",
+        sizes,
+        scale_futex_private_row,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row(
+        "futex_shared",
+        sizes,
+        scale_futex_shared_row,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row("kill", (100, 800), scale_kill, true, exact, &mut bad)?;
+    for b in &bad {
+        println!("scaling: {b}");
+    }
+    ensure!(
+        bad.is_empty(),
+        "{} operations grew with the count: {}",
+        bad.len(),
+        bad.join("; ")
+    );
     Ok(())
 }
 
@@ -35209,6 +38505,10 @@ pub fn app_main() -> i32 {
             a_thread_made_by_the_parent_faults_or_exits,
         ),
         (
+            "threads_started_at_the_entry_each_read_their_own_argument",
+            threads_started_at_the_entry_each_read_their_own_argument,
+        ),
+        (
             "fp_state_is_private_to_each_thread_and_process",
             fp_state_is_private_to_each_thread_and_process,
         ),
@@ -35249,6 +38549,10 @@ pub fn app_main() -> i32 {
         ),
         ("benchmarks_run_and_report", benchmarks),
         ("instruction_counts_report", instruction_counts_report),
+        (
+            "cost_does_not_grow_with_the_number_of_objects",
+            cost_does_not_grow_with_the_number_of_objects,
+        ),
         ("blk_round_trip", blk_round_trip),
         ("blk_driver_restart", blk_driver_restart),
         ("blk_driver_killed_mid_write", blk_driver_killed_mid_write),
@@ -35276,6 +38580,12 @@ pub fn app_main() -> i32 {
         ("pi_futex_owner_death_poisons", pi_futex_owner_death_poisons),
         ("pi_futex_deadlock_is_refused", pi_futex_deadlock_is_refused),
         ("pi_futex_argument_errors", pi_futex_argument_errors),
+        ("shared_futex_wakes_across_processes", shared_futex_wakes_across_processes),
+        ("a_cloned_shared_region_shares_its_futex", a_cloned_shared_region_shares_its_futex),
+        ("a_private_or_cow_mapping_refuses_the_shared_flag", a_private_or_cow_mapping_refuses_the_shared_flag),
+        ("requeue_moves_waiters", requeue_moves_waiters),
+        ("a_requeued_sleeper_is_not_put_back_by_an_event", a_requeued_sleeper_is_not_put_back_by_an_event),
+        ("shared_pi_owner_death", shared_pi_owner_death),
         ("futex_times_out_not_early", futex_times_out_not_early),
         ("futex_wake_counts_and_fifo", futex_wake_counts_and_fifo),
         ("kill_a_futex_waiter", kill_a_futex_waiter),
@@ -35436,6 +38746,26 @@ pub fn app_main() -> i32 {
         (
             "port_wait_many_leaves_everything_on_a_bad_buffer",
             port_wait_many_leaves_everything_on_a_bad_buffer,
+        ),
+        (
+            "port_queue_posts_user_packets_in_order",
+            port_queue_posts_user_packets_in_order,
+        ),
+        (
+            "port_queue_checks_handles_and_rights",
+            port_queue_checks_handles_and_rights,
+        ),
+        (
+            "port_queue_is_charged_to_the_ports_job",
+            port_queue_is_charged_to_the_ports_job,
+        ),
+        (
+            "a_port_reports_the_oldest_ready_first",
+            a_port_reports_the_oldest_ready_first,
+        ),
+        (
+            "a_writable_channel_takes_a_maximum_message",
+            a_writable_channel_takes_a_maximum_message,
         ),
         (
             "port_wait_levels_timeouts_and_fairness",
@@ -35726,6 +39056,18 @@ pub fn app_main() -> i32 {
             process_protect_and_range_unmap_from_user_mode,
         ),
         (
+            "process_map_info_reports_koid_flags_committed",
+            process_map_info_reports_koid_flags_committed,
+        ),
+        (
+            "code_written_through_one_mapping_runs_through_another_after_the_icache_call",
+            code_written_through_one_mapping_runs_through_another_after_the_icache_call,
+        ),
+        (
+            "process_sync_icache_errors",
+            process_sync_icache_errors,
+        ),
+        (
             "a_write_to_a_protected_page_ends_the_process",
             a_write_to_a_protected_page_ends_the_process,
         ),
@@ -35840,6 +39182,7 @@ pub fn app_main() -> i32 {
             "a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault",
             a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault,
         ),
+        ("a_c_program_names_its_threads", a_c_program_names_its_threads),
         (
             "pressure_rises_and_falls_with_the_commit",
             pressure_rises_and_falls_with_the_commit,
@@ -36291,6 +39634,58 @@ pub fn app_main() -> i32 {
         (
             "a_job_policy_denies_a_kind_to_the_job_and_below",
             a_job_policy_denies_a_kind_to_the_job_and_below,
+        ),
+        ("timer_fires_after_its_deadline", timer_fires_after_its_deadline),
+        (
+            "a_periodic_timer_counts_missed_expiries",
+            a_periodic_timer_counts_missed_expiries,
+        ),
+        ("a_closed_timer_never_fires", a_closed_timer_never_fires),
+        ("timer_set_errors", timer_set_errors),
+        ("names_are_set_and_read", names_are_set_and_read),
+        (
+            "a_name_with_control_characters_is_refused",
+            a_name_with_control_characters_is_refused,
+        ),
+        (
+            "a_threads_name_is_its_own_and_ends_with_it",
+            a_threads_name_is_its_own_and_ends_with_it,
+        ),
+        (
+            "a_cpu_timer_fires_after_the_cpu_time_not_the_wall_time",
+            a_cpu_timer_fires_after_the_cpu_time_not_the_wall_time,
+        ),
+        (
+            "a_process_cpu_timer_counts_all_its_threads",
+            a_process_cpu_timer_counts_all_its_threads,
+        ),
+        (
+            "a_suspended_threads_cpu_timer_waits_for_it",
+            a_suspended_threads_cpu_timer_waits_for_it,
+        ),
+        (
+            "a_cpu_timer_fires_once_when_its_subject_ends",
+            a_cpu_timer_fires_once_when_its_subject_ends,
+        ),
+        (
+            "a_periodic_cpu_timer_counts_periods_of_cpu_time",
+            a_periodic_cpu_timer_counts_periods_of_cpu_time,
+        ),
+        (
+            "a_thread_cpu_timer_fires_when_its_process_is_killed",
+            a_thread_cpu_timer_fires_when_its_process_is_killed,
+        ),
+        (
+            "cpu_timers_are_bounded_and_a_refused_set_changes_nothing",
+            cpu_timers_are_bounded_and_a_refused_set_changes_nothing,
+        ),
+        (
+            "a_process_that_ends_with_armed_timers_leaves_nothing",
+            a_process_that_ends_with_armed_timers_leaves_nothing,
+        ),
+        (
+            "a_timer_is_charged_to_its_job_with_its_queue_record",
+            a_timer_is_charged_to_its_job_with_its_queue_record,
         ),
         (
             "creating_calls_at_a_job_limit_are_quota",

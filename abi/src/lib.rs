@@ -126,6 +126,8 @@ pub mod rights {
         pub enum Job {}
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         pub enum Domain {}
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Timer {}
     }
 
     /// A set of per-kind rights (bits 16 to 30) of the kind `K`. Only the constants of the kind's own `impl` make one.
@@ -136,6 +138,7 @@ pub mod rights {
     pub type ProcessRights = KindRights<kind::Process>;
     pub type JobRights = KindRights<kind::Job>;
     pub type DomainRights = KindRights<kind::Domain>;
+    pub type TimerRights = KindRights<kind::Timer>;
 
     impl<K> KindRights<K> {
         const fn bit(n: u32) -> KindRights<K> {
@@ -211,6 +214,14 @@ pub mod rights {
         pub const SET_LIMITS: JobRights = Self::bit(1);
         /// Every job right.
         pub const MASK: JobRights = Self::KILL.union(Self::SET_LIMITS);
+    }
+
+    impl TimerRights {
+        /// Arm, re-arm and cancel the timer (`timer_set`, `timer_cancel`) and take its expiry count (`timer_take`, which clears it). A handle without it can only wait
+        /// for the timer, bind it to a port and inspect it (OF1).
+        pub const SET: TimerRights = Self::bit(0);
+        /// Every timer right.
+        pub const MASK: TimerRights = Self::SET;
     }
 
     impl DomainRights {
@@ -310,6 +321,9 @@ pub mod rights {
         /// The generic control right of the kinds that have one (thread, job, port, pager, interrupt, resource, exception). Not a process right (AC2, T5).
         pub const MANAGE: Rights = Rights(1 << 8);
         pub const INSPECT: Rights = Rights(1 << 9);
+        /// Set the object's display name (`object_set_name`, OF6): a generic right, so one rule serves the seven kinds that have a name (process, thread, VMO,
+        /// job, channel, port, timer). **A name is for display only (NM1)**: holding this right changes what a dump or `ps` shows and nothing else.
+        pub const SET_NAME: Rights = Rights(1 << 10);
         /// Every assigned right bit: the generic range and the per-kind range (not `SAME`). What a particular kind may hold is `valid_for`.
         pub const ALL: Rights = Rights(GENERIC_MASK | KIND_MASK);
         /// Not a right: "the same rights as the source", for duplicate and replace.
@@ -321,7 +335,9 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::SIGNAL.0
-                | Self::WAIT.0,
+                | Self::WAIT.0
+                | Self::INSPECT.0
+                | Self::SET_NAME.0,
         );
         /// A VMO: the VMO rights without COMMIT and DMA (those are given by the call that makes the handle).
         pub const VMO: Rights = Rights(
@@ -330,6 +346,7 @@ pub mod rights {
                 | Self::READ.0
                 | Self::WRITE.0
                 | Self::INSPECT.0
+                | Self::SET_NAME.0
                 | VmoRights::EXECUTE.bits()
                 | VmoRights::MAP.bits()
                 | VmoRights::RESIZE.bits(),
@@ -340,6 +357,7 @@ pub mod rights {
                 | Self::TRANSFER.0
                 | Self::INSPECT.0
                 | Self::WAIT.0
+                | Self::SET_NAME.0
                 | ProcessRights::MASK.bits(),
         );
         /// A process's own view of itself (`process_self`): its memory, threads and fault channel, and to be a source of a clone; it cannot be sent away,
@@ -348,6 +366,7 @@ pub mod rights {
             Self::DUPLICATE.0
                 | Self::INSPECT.0
                 | Self::WAIT.0
+                | Self::SET_NAME.0
                 | ProcessRights::MAP_INTO.bits()
                 | ProcessRights::THREADS.bits()
                 | ProcessRights::EXCEPTION.bits()
@@ -356,8 +375,17 @@ pub mod rights {
         pub const SOCKET: Rights = Rights(
             Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::READ.0 | Self::WRITE.0 | Self::WAIT.0,
         );
-        pub const PORT: Rights =
-            Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::WAIT.0);
+        /// A port: bind and unbind (MANAGE), wait (WAIT), and **queue a user packet (WRITE, OF3)**: the right to queue is the right to spend the port's job's
+        /// queued-data quota, so a duplicate given to a sender carries WRITE only when that is meant.
+        pub const PORT: Rights = Rights(
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::MANAGE.0
+                | Self::WAIT.0
+                | Self::WRITE.0
+                | Self::INSPECT.0
+                | Self::SET_NAME.0,
+        );
         /// An exception (EX2): resolve it (`exception_resume`), pass it on, hand it to another thread.
         pub const EXCEPTION: Rights = Rights(Self::TRANSFER.0 | Self::MANAGE.0);
         /// A pager (MM9): create its VMOs, supply and fail their pages (MANAGE).
@@ -365,7 +393,12 @@ pub mod rights {
         /// The VMO of a pager: the VMO rights, without COMMIT (committing would put zeros where the pager's data belongs).
         pub const PAGER_VMO: Rights = Self::VMO;
         pub const THREAD: Rights = Rights(
-            Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::MANAGE.0 | Self::INSPECT.0 | Self::WAIT.0,
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::MANAGE.0
+                | Self::INSPECT.0
+                | Self::WAIT.0
+                | Self::SET_NAME.0,
         );
         /// A job: create children and processes in it (MANAGE), set limits (SET_LIMITS), end everything in it (KILL), read usage (INSPECT), wait for its
         /// processes to be gone (WAIT: `NO_PROCESSES`, T308).
@@ -375,6 +408,7 @@ pub mod rights {
                 | Self::MANAGE.0
                 | Self::INSPECT.0
                 | Self::WAIT.0
+                | Self::SET_NAME.0
                 | JobRights::MASK.bits(),
         );
         /// The root resource: mint device memory, DMA buffers and interrupts. Held only by early boot code.
@@ -390,6 +424,15 @@ pub mod rights {
         pub const PRESSURE: Rights = Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::WAIT.0);
         pub const EVENT: Rights =
             Rights(Self::DUPLICATE.0 | Self::TRANSFER.0 | Self::SIGNAL.0 | Self::WAIT.0);
+        /// A timer (OF1): set, cancel and take it (SET), wait for it, inspect it.
+        pub const TIMER: Rights = Rights(
+            Self::DUPLICATE.0
+                | Self::TRANSFER.0
+                | Self::WAIT.0
+                | Self::INSPECT.0
+                | Self::SET_NAME.0
+                | TimerRights::MASK.bits(),
+        );
         /// A device domain, as `iodomain_create` returns it (the supervisor's control handle, IOMMU-SPEC 4.1): map, unmap, grant,
         /// destroy, and wait for and read its faults.
         pub const IODOMAIN: Rights = Rights(
@@ -477,6 +520,22 @@ pub mod map_flags {
     pub const RESERVED_9: u64 = 1 << 9;
 }
 
+/// The `flags` word of `process_map_info`'s record (T208): the rest is reserved and reads 0.
+pub mod map_info_flags {
+    /// The mapping is of a LARGE VMO (2 MiB leaves where its blocks are whole).
+    pub const LARGE: u64 = 1;
+    /// A guard: mapped, or protected, with no permission at all (its `perms` word is 0).
+    pub const GUARD: u64 = 2;
+}
+
+/// `process_map_info`'s record: the smallest `size` it accepts (one word, the base), the largest (4096, as every versioned record), and (T208).
+pub mod map_info {
+    /// The smallest `size` the call takes: the base word.
+    pub const MIN_BYTES: u64 = 8;
+    /// The largest `size`: a longer buffer only gets the record this kernel knows, and the rest of it is untouched.
+    pub const MAX_BYTES: u64 = 4096;
+}
+
 /// The record `process_start` reads (AC3, SYSCALLS.md "Versioned records"): five little-endian `u64` words, `entry`, `sp`, `bootstrap` (0 with
 /// `start_features::NO_BOOTSTRAP`), `arg` and `features`. This is its first version.
 pub mod start_record {
@@ -509,6 +568,35 @@ pub mod clone_mode {
     pub const SHARE: u64 = 1;
     /// The target maps a SNAPSHOT child of the source's VMO.
     pub const SNAPSHOT: u64 = 2;
+}
+
+/// The records of `port_wait_many` and the payload of `port_queue` (OF3, SYSCALLS.md): `key: u64` at 0, `observed: u32` at 8, `kind: u32` at 12, the payload at 16.
+pub mod port_packet {
+    /// A binding's signals changed: `observed` is `signals & mask`, the payload is zero. (The word was zero before OF3: the old record is a signal record.)
+    pub const SIGNAL: u32 = 0;
+    /// A packet a thread posted with `port_queue`: `key` is the caller's, `observed` is 0 and the payload is what was posted.
+    pub const USER: u32 = 1;
+    /// Bytes of a user packet's payload (four registers).
+    pub const PAYLOAD_BYTES: usize = 32;
+    /// Offsets of the fields in a record.
+    pub const OFF_KEY: usize = 0;
+    pub const OFF_OBSERVED: usize = 8;
+    pub const OFF_KIND: usize = 12;
+    pub const OFF_PAYLOAD: usize = 16;
+}
+
+/// The flags word of the futex calls (OF4, SYSCALLS.md): `futex_wait` (`a3`), `futex_wake` (`a2`), `futex_requeue` (`a5`), `futex_lock_pi` (`a2`) and `futex_unlock_pi`
+/// (`a1`). The plain calls pass 0. A bit not defined for a call is INVALID_ARGS.
+pub mod futex_flags {
+    /// The futex is **shared**: its key is the VMO the word's mapping maps and the byte offset in it, not the process and the address, so that processes that
+    /// map the VMO sleep and wake on one word. The mapping must be of a VMO whose pages are always its own (no copy-on-write child, no VMO with children), and a wake
+    /// needs a writable mapping (OD151).
+    pub const SHARED: u64 = 1;
+    /// `futex_wait` and `futex_wake` only: the call has a 32-bit bitset in its next argument (`a4` of a wait, `a3` of a wake), which must not be 0. A wake leaves a
+    /// sleeper whose bitset shares no bit with its own asleep. Without the flag the bitset is every bit.
+    pub const BITSET: u64 = 2;
+    /// Every bit defined.
+    pub const ALL: u64 = SHARED | BITSET;
 }
 
 pub mod port_flags {
@@ -551,8 +639,12 @@ pub mod info {
     pub const THREAD: u64 = 3;
     /// A job: [`JobInfo`].
     pub const JOB: u64 = 4;
+    /// A timer (OF1): [`TimerInfo`].
+    pub const TIMER: u64 = 5;
+    /// The display name of a process, thread, VMO, job, channel, port or timer (OF6): [`NameInfo`]. **For display only (NM1, [`crate::name`]).**
+    pub const NAME: u64 = 6;
     /// One more than the largest topic: a topic at or above it is INVALID_ARGS.
-    pub const TOPICS: u64 = 5;
+    pub const TOPICS: u64 = 7;
 
     /// The kind of object a handle names (HANDLE_BASIC's `kind`). The numbers are the ABI's (a new kind is a new number, a minor bump).
     pub mod kind {
@@ -572,6 +664,7 @@ pub mod info {
         pub const DEBUG: u64 = 14;
         pub const PRESSURE: u64 = 15;
         pub const SWAP: u64 = 16;
+        pub const TIMER: u64 = 17;
     }
 
     /// A process's or a thread's `state` (PROCESS and THREAD).
@@ -754,6 +847,97 @@ pub mod info {
         }
     }
 
+    record! {
+        /// The record `process_map_info` writes (T208, SYSCALLS.md "process_map_info"; not a topic of `object_get_info`): the mapping at or after an address. A
+        /// record that only grows at its end, as the topics' are: the caller's `size` bytes get a prefix of it.
+        MapInfo {
+            /// The mapping's first address (0 with `length` 0: no mapping at or after the address).
+            base,
+            /// Its length in bytes.
+            length,
+            /// The permissions now: bit 0 read, bit 1 write, bit 2 execute (0 for a guard).
+            perms,
+            /// The permissions it may be raised to (`process_protect`'s ceiling).
+            max_perms,
+            /// The **koid** of the VMO object that was mapped (HANDLE_BASIC's `koid`: never reused, CNT1); 0 for a mapping the kernel made from a VMO that has no
+            /// object (the kernel loader's image and stack, a thread's stack).
+            vmo_koid,
+            /// The byte offset into the VMO at which the mapping starts.
+            vmo_offset,
+            /// [`crate::map_info_flags`].
+            flags,
+            /// The pages of the mapping that are committed in the VMO itself, now: a count made in slices, so a mapping that changes under it may be counted at
+            /// more than one moment.
+            committed_pages,
+        }
+    }
+
+    record! {
+        /// TIMER (needs INSPECT; OF1).
+        TimerInfo {
+            /// The clock the deadline is on ([`crate::timer::CLOCK_MONOTONIC`]).
+            clock,
+            /// The next expiry not yet counted, in nanoseconds on the clock (`u64::MAX`: never armed). For a periodic timer the first of the periods
+            /// `timer_take` has not counted; for a one-shot that has fired, the deadline it was set with.
+            deadline,
+            /// The period in nanoseconds (0: one-shot).
+            period,
+            /// The slack in nanoseconds: the timer fires at its deadline or at the next interrupt after it, and at the latest at the deadline plus this.
+            slack,
+            /// 1 while the deadline is waiting to pass (a one-shot is 0 from the moment it fires; a periodic timer stays 1).
+            armed,
+            /// The expirations `timer_take` would return now.
+            expirations,
+        }
+    }
+
+    /// NAME (needs INSPECT; OF6): the display name, as the bytes it was set with. **Names are for display only (NM1): never identify, look up, authorise,
+    /// order, deduplicate, rate-limit, route or log-filter by one, and never compare one**; see [`crate::name`].
+    #[derive(Clone, Copy)]
+    pub struct NameInfo {
+        len: u64,
+        bytes: [u8; crate::name::MAX_BYTES],
+    }
+
+    impl NameInfo {
+        /// The record's size: the length word and the 32 bytes of the name, zero padded.
+        pub const BYTES: usize = 8 + crate::name::MAX_BYTES;
+        /// The record as the kernel writes it: the length (a little-endian `u64`), then the name's bytes and zeros.
+        pub fn from_bytes(b: &[u8; Self::BYTES]) -> NameInfo {
+            let mut len = [0u8; 8];
+            len.copy_from_slice(&b[..8]);
+            let mut bytes = [0u8; crate::name::MAX_BYTES];
+            bytes.copy_from_slice(&b[8..]);
+            NameInfo {
+                len: u64::from_le_bytes(len).min(crate::name::MAX_BYTES as u64),
+                bytes,
+            }
+        }
+        /// The kernel's side: a record of the name `name` (at most [`crate::name::MAX_BYTES`] bytes; a longer one is cut).
+        pub fn new(name: &[u8]) -> NameInfo {
+            let n = name.len().min(crate::name::MAX_BYTES);
+            let mut bytes = [0u8; crate::name::MAX_BYTES];
+            if let (Some(dst), Some(src)) = (bytes.get_mut(..n), name.get(..n)) {
+                dst.copy_from_slice(src);
+            }
+            NameInfo {
+                len: n as u64,
+                bytes,
+            }
+        }
+        /// The record as bytes.
+        pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+            let mut out = [0u8; Self::BYTES];
+            out[..8].copy_from_slice(&self.len.to_le_bytes());
+            out[8..].copy_from_slice(&self.bytes);
+            out
+        }
+        /// The name: for display only (NM1). It has no `PartialEq` here either: compare nothing by it.
+        pub fn as_bytes(&self) -> &[u8] {
+            self.bytes.get(..self.len as usize).unwrap_or(&[])
+        }
+    }
+
     /// The largest record of any topic (a buffer of this size takes any record whole).
     pub const MAX_BYTES: usize = JobInfo::BYTES;
     const _: () = assert!(
@@ -791,6 +975,9 @@ pub mod signals {
     pub const PRESSURE_NORMAL: u32 = 1 << 9;
     pub const PRESSURE_LOW: u32 = 1 << 10;
     pub const PRESSURE_CRITICAL: u32 = 1 << 11;
+    /// A timer's expiry has been seen and not taken (OF1; level: up from the first expiry until `timer_take`, `timer_set` or `timer_cancel`). Signal bits are per
+    /// object kind: this one is a timer's.
+    pub const SIGNALED: u32 = 1 << 12;
     /// User signals: bits 24 to 31, changed only by `event_signal`.
     pub const USER_MASK: u32 = 0xff00_0000;
     /// Every signal a wait or a port binding may name.
@@ -806,6 +993,7 @@ pub mod signals {
         | PRESSURE_NORMAL
         | PRESSURE_LOW
         | PRESSURE_CRITICAL
+        | SIGNALED
         | USER_MASK;
 }
 
@@ -874,6 +1062,8 @@ pub mod deny {
     pub const DEVICE_DOMAIN: u64 = 1 << 10;
     /// `memory_pressure_create`.
     pub const PRESSURE: u64 = 1 << 11;
+    /// `timer_create` (OF1).
+    pub const TIMER: u64 = 1 << 12;
     /// Every bit the kernel knows; any other in a limits record is INVALID_ARGS.
     pub const KNOWN: u64 = PROCESS
         | JOB
@@ -886,15 +1076,21 @@ pub mod deny {
         | PAGER
         | INTERRUPT
         | DEVICE_DOMAIN
-        | PRESSURE;
+        | PRESSURE
+        | TIMER;
 }
 
 /// Limits (SYSCALLS.md, "Limits").
 pub mod limits {
     /// Most packets one `port_wait_many` returns (AB4).
     pub const PORT_PACKETS_MAX: usize = 64;
-    /// Bytes in one `port_wait_many` record: `key: u64`, `observed: u32`, four bytes of zero.
-    pub const PORT_PACKET_BYTES: usize = 16;
+    /// Bytes in the first part of a `port_wait_many` record, the part every record size has: `key: u64`, `observed: u32`, `kind: u32` ([`crate::port_packet`]).
+    /// It is all a signal packet needs (and what the record was before OF3, with `kind` where four zero bytes were).
+    pub const PORT_PACKET_MIN: usize = 16;
+    /// Bytes in the record the kernel knows (a user packet's): the first part and the 32 bytes of payload.
+    pub const PORT_PACKET_BYTES: usize = 48;
+    /// The largest record size `port_wait_many` accepts (the rule of the versioned records).
+    pub const PORT_PACKET_MAX_RECORD: usize = 4096;
     pub const MAX_MSG_BYTES: usize = 65536;
     pub const MAX_MSG_HANDLES: usize = 64;
     pub const MAX_QUEUED_MSGS: usize = 128;
@@ -932,6 +1128,61 @@ pub mod limits {
     pub const CLONE_HANDLE_SLOTS: usize = 65536;
     /// Mapped regions in one address space: the hard backstop; a job's regions limit (`job_create`, `job_set_limits`) lowers it for its processes (PL8).
     pub const MAX_REGIONS: usize = 16384;
+}
+
+/// Display names (OF6; KERNEL-V1-SPEC, the amendment of 2026-12-03, item 4; INVARIANTS NM1, SYSCALLS.md `object_set_name`).
+///
+/// **Names are for display only. They are not to be relied on as a kernel or OS mechanism for any other purpose**: not to identify, look up, authorise,
+/// rate-limit, order, deduplicate, route or log-filter an object. They are not unique, whoever holds the right sets them, a program can set any name, and
+/// they can be empty. (NM1.) The only call with a name argument is `object_set_name` ([`NAME_ARGUMENT`]); the only way to read one is the NAME topic of
+/// `object_get_info`.
+pub mod name {
+    /// The longest name in bytes.
+    pub const MAX_BYTES: usize = 32;
+    /// The calls (by their [`crate::syscall`] constant names) that have a name argument: exactly `object_set_name`. `abi-conformance` and the docs check hold
+    /// it to this list, so a call that takes a name as a key does not appear without the owner seeing it (NM1).
+    pub const NAME_ARGUMENT: &[&str] = &["OBJECT_SET_NAME"];
+
+    /// Whether `bytes` is a name the kernel accepts: at most [`MAX_BYTES`] bytes of UTF-8 with no control character (a C0 or C1 control, DEL) and no character
+    /// that would let a name spoof a line of a dump (the line and paragraph separators, the bidirectional controls). The empty name is valid.
+    pub fn is_valid(bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_BYTES {
+            return false;
+        }
+        match core::str::from_utf8(bytes) {
+            Ok(s) => !s.chars().any(is_unsafe),
+            Err(_) => false,
+        }
+    }
+
+    fn is_unsafe(c: char) -> bool {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' | '\u{feff}' | '\u{061c}' | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{2064}' | '\u{fff9}'..='\u{fffb}')
+    }
+}
+
+/// The timer object (OF1, SYSCALLS.md `timer_set`): the record `timer_set` reads, a versioned `(ptr, size)` record of little-endian `u64` words.
+pub mod timer {
+    /// The clock of a deadline: the monotonic clock, `clock_get`'s (nanoseconds since boot).
+    pub const CLOCK_MONOTONIC: u64 = 0;
+    /// The CPU clock of a thread (OF2): the deadline is absolute CPU time of the thread named by the record's `subject` (a thread handle with INSPECT), the figure the
+    /// THREAD topic shows as `cpu_ns`.
+    pub const CLOCK_THREAD_CPU: u64 = 1;
+    /// The CPU clock of a process (OF2): the deadline is absolute CPU time of all the process's threads together (a process handle with INSPECT), the figure the PROCESS
+    /// topic shows as `cpu_ns`.
+    pub const CLOCK_PROCESS_CPU: u64 = 2;
+    /// The words of the first version: `clock`, `deadline`, `period`, `slack`, `flags`.
+    pub const V1_WORDS: usize = 5;
+    /// The words of the second version (OF2): the first version and `subject`, the handle a CPU clock reads (0 on the monotonic clock).
+    pub const V2_WORDS: usize = 6;
+    /// The size of the first version: the smallest record the call accepts.
+    pub const MIN_BYTES: usize = V1_WORDS * 8;
+    /// The size of the current version: the largest the kernel knows (a longer record needs a zero tail).
+    pub const BYTES: usize = V2_WORDS * 8;
+    /// `slack` word: keep the slack the timer has (the creating thread's, until a set gives another).
+    pub const SLACK_KEEP: u64 = u64::MAX;
+    /// Every bit of the `flags` word the kernel knows (none yet: any bit is INVALID_ARGS).
+    pub const FLAGS_KNOWN: u64 = 0;
 }
 
 /// Time (SYSCALLS.md, "Time"): `clock_get` returns nanoseconds since boot and every deadline argument is an absolute time in
@@ -991,6 +1242,8 @@ pub mod syscall {
         HANDLE_CLOSE = 10,
         HANDLE_DUPLICATE = 11,
         HANDLE_REPLACE = 12,
+        /// `object_set_name(handle, ptr, len)` (OF6): replace the object's display name (at most 32 bytes, no control characters; empty is valid). **For display only (NM1).**
+        OBJECT_SET_NAME = 13,
         CHANNEL_CREATE = 20,
         CHANNEL_WRITE = 21,
         CHANNEL_READ = 22,
@@ -1002,6 +1255,14 @@ pub mod syscall {
         OBJECT_WAIT = 33,
         /// `object_get_info(handle, topic, buffer, size) -> (actual, avail)` (AC5): the one introspection call (`info`).
         OBJECT_GET_INFO = 34,
+        /// `timer_create(job) -> timer` (OF1): a timer charged to the job (0: the caller's own).
+        TIMER_CREATE = 36,
+        /// `timer_set(timer, ptr, size)` (OF1): arm the timer from a versioned record (`abi::timer`); replaces any earlier arming and clears the signal and the count.
+        TIMER_SET = 37,
+        /// `timer_cancel(timer)` (OF1): disarm; clears the signal and the count.
+        TIMER_CANCEL = 38,
+        /// `timer_take(timer) -> expirations` (OF1): the expirations since the last set or take, cleared atomically (the signal goes down).
+        TIMER_TAKE = 39,
         VMO_CREATE = 40,
         VMO_READ = 41,
         VMO_WRITE = 42,
@@ -1022,6 +1283,9 @@ pub mod syscall {
         PROCESS_RESUME = 58,
         /// Change the permissions of a range of a process's mappings (MM7).
         PROCESS_PROTECT = 59,
+        /// `process_sync_icache(process, vaddr, length)` (T208): make the instruction fetches of every hart that ran the process's space agree with memory for
+        /// code just written through another mapping (Linux's `riscv_flush_icache`).
+        PROCESS_SYNC_ICACHE = 60,
         THREAD_EXIT = 61,
         /// Reserved (T56): tell a thread to stop what it is blocked in. Validates its arguments, then
         /// answers NOT_SUPPORTED.
@@ -1030,7 +1294,8 @@ pub mod syscall {
         THREAD_SPAWN = 64,
         /// Set a thread's base priority and flags (SCHED-SMP-SPEC 4.9, slice SC).
         THREAD_SET_SCHED = 65,
-        /// Describe the region of a process at or after an address (MM7).
+        /// `process_map_info(process, vaddr, buffer, size) -> (next, actual)`: describe the region of a process at or after an address (MM7, T208): a versioned
+        /// record ([`info::MapInfo`]) of `size` bytes written at `buffer`.
         PROCESS_MAP_INFO = 67,
         /// Make a copy-on-write child of a range of a VMO (MM8): SNAPSHOT or PRIVATE.
         VMO_CREATE_CHILD = 68,
@@ -1073,6 +1338,8 @@ pub mod syscall {
         PORT_CREATE = 80,
         PORT_BIND = 81,
         PORT_UNBIND = 82,
+        /// `port_queue(port, key, p0, p1, p2, p3)` (OF3): post a user packet, a key and 32 bytes of payload in four registers, charged to the port's job.
+        PORT_QUEUE = 83,
         PORT_REARM = 84,
         /// Up to `PORT_PACKETS_MAX` ready bindings in one call (AB4).
         PORT_WAIT_MANY = 85,
@@ -1086,6 +1353,9 @@ pub mod syscall {
         FUTEX_WAKE = 111,
         FUTEX_LOCK_PI = 112,
         FUTEX_UNLOCK_PI = 113,
+        /// `futex_requeue(addr1, addr2, wake, requeue, expected, flags) -> (woken, requeued)`: if the word at `addr1` still holds `expected`, wake up to `wake` sleepers of
+        /// it and move up to `requeue` of the rest to `addr2` (OF4; Linux's `FUTEX_CMP_REQUEUE`).
+        FUTEX_REQUEUE = 114,
         /// `memory_pressure_create(resource) -> pressure`: a memory-pressure object (T320, OD236 (4)); needs the root resource with MANAGE.
         MEMORY_PRESSURE_CREATE = 89,
         /// `resource_swap(resource) -> swap`: the swap resource, a child of the root resource (S6-SPEC, amendment 2026-12-01; T323, OD253): the right to set a
@@ -1176,6 +1446,10 @@ pub mod user {
     /// Where the arena that ANYWHERE mappings are placed in starts: above the runtime heap's range (`rt::heap`: 128 MiB from 0x8_0000_0000),
     /// which grows at fixed addresses and reserves nothing.
     pub const MAP_ARENA_BASE: u64 = 0x9_0000_0000;
+    /// The pages an ANYWHERE mapping keeps from the main stack on both sides (T208, OD266 D2; Linux's `stack_guard_gap` is 1 MiB, 256 pages): from the stack
+    /// below `STACK_TOP` (`STACK_PAGES` pages, where the loader and `rt::spawn` put a fixed-address program's), from the base of the stack arena, and from the
+    /// main stack a started process has wherever its spawner put it (`process_start` notes it). Other mappings may be adjacent.
+    pub const ANYWHERE_STACK_GAP_PAGES: u64 = 256;
     /// The end of the stack arena. Nothing the kernel places (an ANYWHERE mapping, a program's image, the system library, a stack) lands in
     /// `[STACK_ARENA_END, TOP)`: those addresses are only ever mapped where a program names them (T272).
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
@@ -1340,5 +1614,59 @@ mod syscall_table_tests {
                 "{gone} is in the table"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::info::NameInfo;
+    use super::name::*;
+
+    #[test]
+    fn a_name_is_at_most_32_bytes_of_utf8_with_no_control_character() {
+        assert!(is_valid(b""));
+        assert!(is_valid(b"netd/rx"));
+        assert!(is_valid("p\u{e9}p\u{e9} \u{1f600}".as_bytes()));
+        assert!(is_valid(&[b'a'; MAX_BYTES]));
+        assert!(!is_valid(&[b'a'; MAX_BYTES + 1]));
+        for bad in [
+            &b"a\nb"[..],
+            b"a\0b",
+            b"\x1b[31m",
+            b"a\x7fb",
+            b"\xff\xfe",
+            "a\u{85}b".as_bytes(),
+            "a\u{2028}b".as_bytes(),
+            "a\u{202e}b".as_bytes(),
+            "a\u{61c}b".as_bytes(),
+            "a\u{200b}b".as_bytes(),
+        ] {
+            assert!(!is_valid(bad), "{bad:?}");
+        }
+        // (a multi-byte character cut at the limit is not UTF-8)
+        let mut cut = [b'a'; MAX_BYTES];
+        cut[MAX_BYTES - 1] = 0xc3;
+        assert!(!is_valid(&cut));
+    }
+
+    #[test]
+    fn the_name_record_round_trips() {
+        for n in [&b""[..], b"x", b"timer/rx", &[b'z'; MAX_BYTES]] {
+            let r = NameInfo::new(n);
+            assert_eq!(r.as_bytes(), n);
+            assert_eq!(NameInfo::from_bytes(&r.to_bytes()).as_bytes(), n);
+        }
+        // (a length word past 32 in a record is clamped, never indexed)
+        let mut b = [0u8; NameInfo::BYTES];
+        b[..8].copy_from_slice(&1000u64.to_le_bytes());
+        assert_eq!(NameInfo::from_bytes(&b).as_bytes().len(), MAX_BYTES);
+    }
+
+    #[test]
+    fn only_object_set_name_takes_a_name() {
+        assert_eq!(NAME_ARGUMENT, &["OBJECT_SET_NAME"]);
+        assert!(super::syscall::TABLE
+            .iter()
+            .any(|&(n, _)| n == "OBJECT_SET_NAME"));
     }
 }

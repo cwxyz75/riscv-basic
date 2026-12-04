@@ -535,8 +535,359 @@ pub const TESTS: &[Test] = &[
         "user_clock_get_and_yield_take_no_big_lock",
         user_clock_get_and_yield_take_no_big_lock,
     ),
+    (
+        "timers_fire_on_every_hart_and_after_one_goes_offline",
+        timers_fire_on_every_hart_and_after_one_goes_offline,
+    ),
+    (
+        "cpu_timers_are_late_by_no_more_than_the_interrupt_latency",
+        cpu_timers_are_late_by_no_more_than_the_interrupt_latency,
+    ),
     ("smp_churn_stress", smp_churn_stress),
 ];
+
+/// A thread pinned to the hart whose timer it arms: the timer (the handle in `arg`) is homed on this hart and is due in a millisecond.
+fn timer_arm_here(arg: usize) {
+    let t = abi::Handle(arg as u64);
+    let _ = crate::user::timers::probe::arm(t, thread::now_ns() + MS);
+}
+
+/// OF1 (INVARIANTS TM1, TM2): a kernel timer object fires on the hart it was armed on, and a timer whose hart goes offline fires all the same, on the hart
+/// that took it. Round one: for each hart, a thread pinned to it arms a timer due in 1 ms; the timer is homed on that hart, becomes signalled, and the
+/// hart's count of timer-object expiries (`timer_fired`) moved by one and no other hart's did. Round two (two or more harts): a timer is armed on the
+/// last hart for 100 ms ahead and the hart goes offline; it is signalled, the offline hart's count did not move and an online hart's did.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> {
+    use crate::user::timers::probe;
+    let n = smp::started();
+    let fired = |h: usize| percpu::hart(h).timer_fired.load(Ordering::Relaxed);
+    let all = || (0..n).map(fired).collect::<alloc::vec::Vec<u64>>();
+    for h in 0..n {
+        let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+        let before = all();
+        let tid = thread::spawn_on("timer_arm", 20, timer_arm_here, t.0 as usize, h);
+        thread::join(tid);
+        let homed = probe::homed_on(t);
+        let fired_in_time = wait_for(100, || probe::signalled(t));
+        let after = all();
+        probe::close(t);
+        if homed != Some(h) {
+            return Err(format!("the timer armed on hart {h} is homed on {homed:?}"));
+        }
+        if !fired_in_time {
+            return Err(format!(
+                "the 1 ms timer armed on hart {h} did not fire in 100 ms"
+            ));
+        }
+        for i in 0..n {
+            let want = before[i] + u64::from(i == h);
+            if after[i] != want {
+                return Err(format!(
+                    "hart {h}'s timer: the expiries run on hart {i} went from {} to {} (wanted {want})",
+                    before[i], after[i]
+                ));
+            }
+        }
+    }
+    if n < 2 {
+        return Ok(());
+    }
+    periodic_timer_taken_on_another_hart(n)?;
+    let v = n - 1;
+    let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+    let before = all();
+    let tid = thread::spawn_on("timer_arm", 20, timer_arm_here_late, t.0 as usize, v);
+    thread::join(tid);
+    let r = (|| {
+        if probe::homed_on(t) != Some(v) {
+            return Err(format!("the timer was not armed on hart {v}"));
+        }
+        thread::hart_set_online(v as u64, false)
+            .map_err(|e| format!("hart {v} would not go offline: {e:?}"))?;
+        let moved = probe::homed_on(t);
+        if moved == Some(v) || moved.is_none() {
+            return Err(format!(
+                "the timer stayed homed on the offline hart {v}: {moved:?}"
+            ));
+        }
+        if !wait_for(500, || probe::signalled(t)) {
+            return Err(format!("the timer of the offline hart {v} did not fire"));
+        }
+        let after = all();
+        if after[v] != before[v] {
+            return Err(format!("the offline hart {v} ran an expiry"));
+        }
+        if (0..v).map(|i| after[i] - before[i]).sum::<u64>() != 1 {
+            return Err(format!(
+                "the expiry did not run on an online hart: {before:?} then {after:?}"
+            ));
+        }
+        Ok(())
+    })();
+    let back = thread::hart_set_online(v as u64, true);
+    probe::close(t);
+    r?;
+    back.map_err(|e| format!("hart {v} would not come back: {e:?}"))
+}
+
+/// The CPU time each CPU-timer spinner had when it saw its timer fire (0: not yet), by hart (OF2).
+static CPU_SEEN: [core::sync::atomic::AtomicU64; 8] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+static CPU_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The kernel timer objects' expiries run so far, over every hart, when the spinners started to watch.
+/// Set once the base is stored and until the timer is armed, so that a spinner does not take an earlier expiry for the timer's.
+static CPU_WATCH: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CPU_FIRED_BASE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn fired_total(n: usize) -> u64 {
+    (0..n)
+        .map(|h| percpu::hart(h).timer_fired.load(Ordering::Relaxed))
+        .sum()
+}
+
+/// A thread that runs, and when the kernel's timer objects have fired one more time than `CPU_FIRED_BASE` says, records the CPU time it has then (with its
+/// last interval charged) in `CPU_SEEN` at its slot `arg`. It polls an atomic only: no lock, so it adds no delay of its own to what it measures.
+fn cpu_spinner(arg: usize) {
+    let n = smp::started();
+    while !CPU_STOP.load(Ordering::Relaxed) {
+        if CPU_WATCH.load(Ordering::Relaxed)
+            && CPU_SEEN[arg].load(Ordering::Relaxed) == 0
+            && fired_total(n) > CPU_FIRED_BASE.load(Ordering::Relaxed)
+        {
+            CPU_SEEN[arg].store(thread::charge_and_cpu_ns(), Ordering::Relaxed);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// The lateness this check allows a CPU timer: the interrupt's latency, and nothing else (`kcore::cpuclock`: the clock has no slack). A timer interrupt under
+/// the emulator arrives within a few hundred microseconds of the programmed time; this is several times that, for a loaded host.
+const CPU_TIMER_LATE_MAX: u64 = 4 * MS;
+
+/// OF2 (SYSCALLS.md "CPU clocks"; INVARIANTS TM3): a timer on a thread's CPU clock fires when the thread has run for its deadline, no earlier and late by no more
+/// than the interrupt latency; one on a process's CPU clock counts every thread of the process and is late by no more than one latency per thread that
+/// runs it at once. Round one, for each hart: a thread pinned to it spins, the timer is armed from the checking thread (on another hart, when there is one:
+/// the arming reaches the spinner's hart with an IPI) for 5 ms of its CPU time. Round two: one thread per hart in a process with a CPU clock, one timer for 20
+/// ms of the process's CPU time. The figures come from the spinner itself, read when it sees the expiry counted (no lock).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn cpu_timers_are_late_by_no_more_than_the_interrupt_latency() -> Result<(), String> {
+    use crate::user::timers::probe;
+    use kcore::timer::CpuSubject;
+    let n = smp::started().min(CPU_SEEN.len());
+    let step = 5 * MS;
+    for (h, seen_here) in CPU_SEEN.iter().enumerate().take(n) {
+        let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+        CPU_STOP.store(false, Ordering::SeqCst);
+        CPU_WATCH.store(false, Ordering::SeqCst);
+        seen_here.store(0, Ordering::SeqCst);
+        let tid = thread::spawn_on("cpu_spin", 20, cpu_spinner, h, h);
+        thread::sleep_ns(2 * MS); // (it runs)
+        CPU_FIRED_BASE.store(fired_total(n), Ordering::SeqCst);
+        CPU_WATCH.store(true, Ordering::SeqCst);
+        thread::charge_running();
+        let deadline = thread::cpu_ns(tid) + step;
+        let armed = probe::arm_cpu(t, CpuSubject::Thread(tid), deadline);
+        let seen = wait_for(100, || seen_here.load(Ordering::SeqCst) != 0);
+        CPU_STOP.store(true, Ordering::SeqCst);
+        thread::join(tid);
+        probe::close(t);
+        armed.map_err(|e| format!("timer_set on a CPU clock: {e:?}"))?;
+        if !seen {
+            return Err(format!(
+                "the timer for {step} ns of CPU time on hart {h} did not fire in 100 ms"
+            ));
+        }
+        let at = seen_here.load(Ordering::SeqCst);
+        if at < deadline || at - deadline > CPU_TIMER_LATE_MAX {
+            return Err(format!(
+                "the thread on hart {h} had run {at} ns when its timer was seen to fire, the deadline was {deadline} ({} ns {})",
+                at.abs_diff(deadline),
+                if at < deadline { "early" } else { "late" }
+            ));
+        }
+    }
+    // the process: one thread per hart
+    let table = thread::clock_table();
+    let tag = table
+        .alloc()
+        .ok_or_else(|| String::from("no clock record"))?;
+    CPU_STOP.store(false, Ordering::SeqCst);
+    CPU_WATCH.store(false, Ordering::SeqCst);
+    for slot in CPU_SEEN.iter() {
+        slot.store(0, Ordering::SeqCst);
+    }
+    let tids: alloc::vec::Vec<_> = (0..n)
+        .map(|h| {
+            table.thread_started(tag);
+            thread::spawn_free_clocked("cpu_spin", 20, cpu_spinner, h, tag)
+        })
+        .collect();
+    let r = (|| {
+        let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+        thread::sleep_ns(2 * MS);
+        CPU_FIRED_BASE.store(fired_total(n), Ordering::SeqCst);
+        CPU_WATCH.store(true, Ordering::SeqCst);
+        thread::charge_running();
+        let deadline = thread::cpu_source().process_cpu(tag).unwrap_or(0) + 4 * step;
+        let armed = probe::arm_cpu(t, CpuSubject::Process(tag), deadline);
+        let all = wait_for(200, || {
+            (0..n).all(|h| CPU_SEEN[h].load(Ordering::SeqCst) != 0)
+        });
+        CPU_STOP.store(true, Ordering::SeqCst);
+        probe::close(t);
+        armed.map_err(|e| format!("timer_set on a process CPU clock: {e:?}"))?;
+        if !all {
+            return Err(format!(
+                "the timer for {} ns of the process's CPU time did not fire in 200 ms",
+                4 * step
+            ));
+        }
+        let total: u64 = (0..n).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).sum();
+        // (the threads read their figures one after another, each after the expiry: the sum is never below the deadline)
+        if total < deadline || total - deadline > n as u64 * CPU_TIMER_LATE_MAX {
+            return Err(format!(
+                "the process had run {total} ns across {n} threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {} ns late)",
+                total.abs_diff(deadline),
+                if total < deadline { "early" } else { "late" },
+                n as u64 * CPU_TIMER_LATE_MAX
+            ));
+        }
+        Ok(())
+    })();
+    CPU_STOP.store(true, Ordering::SeqCst);
+    for tid in tids {
+        thread::join(tid);
+        table.thread_ended(tag);
+    }
+    table.free(tag);
+    r.and_then(|()| {
+        if n >= 2 {
+            a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late()
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// OF2, review finding 1: a process timer is armed for the time left divided by the threads running it then; a thread that joins the process meanwhile, on
+/// another hart, makes the clock run faster than that, and the timer must still fire within the latency of the instant the clock reaches the deadline (not at
+/// the instant the arming computed). One thread runs, the timer is set for 40 ms of the process's CPU time, a second thread joins after about 10 ms: the clock
+/// reaches the deadline after about 25 ms of wall time (the arming said 40), so a timer that waited for the arming's time would be 15 ms late in wall time and
+/// the two threads would have run 30 ms more than the deadline between them.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+fn a_thread_that_joins_the_process_mid_wait_does_not_make_its_timer_late() -> Result<(), String> {
+    use crate::user::timers::probe;
+    use kcore::timer::CpuSubject;
+    let table = thread::clock_table();
+    let tag = table
+        .alloc()
+        .ok_or_else(|| String::from("no clock record"))?;
+    CPU_STOP.store(false, Ordering::SeqCst);
+    CPU_WATCH.store(false, Ordering::SeqCst);
+    for slot in CPU_SEEN.iter() {
+        slot.store(0, Ordering::SeqCst);
+    }
+    let mut tids = alloc::vec::Vec::new();
+    let r = (|| {
+        let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+        table.thread_started(tag);
+        tids.push(thread::spawn_free_clocked(
+            "cpu_spin",
+            20,
+            cpu_spinner,
+            0,
+            tag,
+        ));
+        thread::sleep_ns(2 * MS);
+        CPU_FIRED_BASE.store(fired_total(smp::started()), Ordering::SeqCst);
+        CPU_WATCH.store(true, Ordering::SeqCst);
+        thread::charge_running();
+        let deadline = thread::cpu_source().process_cpu(tag).unwrap_or(0) + 40 * MS;
+        let armed = probe::arm_cpu(t, CpuSubject::Process(tag), deadline);
+        thread::sleep_ns(10 * MS);
+        table.thread_started(tag);
+        tids.push(thread::spawn_free_clocked(
+            "cpu_spin",
+            20,
+            cpu_spinner,
+            1,
+            tag,
+        ));
+        let both = wait_for(200, || {
+            (0..2).all(|h| CPU_SEEN[h].load(Ordering::SeqCst) != 0)
+        });
+        CPU_STOP.store(true, Ordering::SeqCst);
+        probe::close(t);
+        armed.map_err(|e| format!("timer_set on a process CPU clock: {e:?}"))?;
+        if !both {
+            return Err(String::from(
+                "the process's timer did not fire in 200 ms with a thread that joined mid-wait",
+            ));
+        }
+        let total: u64 = (0..2).map(|h| CPU_SEEN[h].load(Ordering::SeqCst)).sum();
+        if total < deadline || total - deadline > 2 * CPU_TIMER_LATE_MAX {
+            return Err(format!(
+                "the process had run {total} ns across its two threads when its timer was seen to fire, the deadline was {deadline} ({} ns {}; the bound is {} ns late)",
+                total.abs_diff(deadline),
+                if total < deadline { "early" } else { "late" },
+                2 * CPU_TIMER_LATE_MAX
+            ));
+        }
+        Ok(())
+    })();
+    CPU_STOP.store(true, Ordering::SeqCst);
+    for tid in tids {
+        thread::join(tid);
+        table.thread_ended(tag);
+    }
+    table.free(tag);
+    r
+}
+
+/// A periodic timer set on the last hart and taken from hart 0 fires its next period on hart 0, whose hardware timer the take armed (the home hart idle: it
+/// would sleep through the period otherwise).
+fn periodic_timer_taken_on_another_hart(n: usize) -> Result<(), String> {
+    use crate::user::timers::probe;
+    let t = probe::make().map_err(|e| format!("timer_create: {e:?}"))?;
+    let r = (|| {
+        let tid = thread::spawn_on("timer_arm", 20, timer_arm_periodic, t.0 as usize, n - 1);
+        thread::join(tid);
+        if !wait_for(100, || probe::signalled(t)) {
+            return Err(String::from("the periodic timer did not fire on its hart"));
+        }
+        let tid = thread::spawn_on("timer_take", 20, timer_take_here, t.0 as usize, 0);
+        thread::join(tid);
+        if probe::homed_on(t) != Some(0) {
+            return Err(format!(
+                "a take on hart 0 left the timer homed on {:?}",
+                probe::homed_on(t)
+            ));
+        }
+        if !wait_for(100, || probe::signalled(t)) {
+            return Err(String::from(
+                "the periodic timer did not fire again after a take on another hart",
+            ));
+        }
+        Ok(())
+    })();
+    probe::close(t);
+    r
+}
+
+fn timer_arm_periodic(arg: usize) {
+    let t = abi::Handle(arg as u64);
+    let _ = crate::user::timers::probe::arm_every(t, thread::now_ns() + 2 * MS, 5 * MS);
+}
+
+fn timer_take_here(arg: usize) {
+    let _ = crate::user::timers::probe::take(abi::Handle(arg as u64));
+}
+
+/// `timer_arm_here`, for a timer due 100 ms ahead (long enough for its hart to go offline first).
+fn timer_arm_here_late(arg: usize) {
+    let t = abi::Handle(arg as u64);
+    let _ = crate::user::timers::probe::arm(t, thread::now_ns() + 100 * MS);
+}
 
 /// Wait up to `ms` milliseconds for `ready`.
 fn wait_for(ms: u64, mut ready: impl FnMut() -> bool) -> bool {

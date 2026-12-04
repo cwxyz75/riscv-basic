@@ -464,15 +464,15 @@ impl Core {
         e.conn.shutdown_write();
         e.orphan_since = Some(now);
         // too many orphans: reset the oldest
-        let mut orphans: Vec<(Instant, ConnId)> = self
-            .tcp
-            .conns
-            .iter()
-            .filter_map(|(&i, e)| e.orphan_since.map(|t| (t, i)))
-            .collect();
-        if orphans.len() > ORPHAN_MAX {
-            orphans.sort_unstable();
-            if let Some(e) = self.tcp.conns.get_mut(&orphans[0].1) {
+        let orphans = || {
+            self.tcp
+                .conns
+                .iter()
+                .filter_map(|(&i, e)| e.orphan_since.map(|t| (t, i)))
+        };
+        if orphans().count() > ORPHAN_MAX {
+            let oldest = orphans().min().map(|(_, i)| i);
+            if let Some(e) = oldest.and_then(|i| self.tcp.conns.get_mut(&i)) {
                 e.conn.abort();
                 self.counters.tcp_orphan_reset += 1;
             }

@@ -1,0 +1,77 @@
+//! OF3 (T28, WR1): no service polls on a timer for its clients' WRITABLE. The services (memfsd, launcher, devmgr, blkd, and the rest on `rt::service`) hold a
+//! reply a client has no room for and wait on the client's WRITABLE, which means room for a maximum-size message; the only timer in the runtime is the
+//! retry of a reply the kernel refused for quota or memory (no signal says those have room) and the hold timeout. A grep-style check of the sources.
+
+const RUNTIME: &str = include_str!("../../rt/src/service.rs");
+const SERVICES: &[(&str, &str)] = &[
+    ("memfsd", include_str!("../../init/src/bin/memfsd.rs")),
+    ("launcher", include_str!("../../init/src/bin/launcher.rs")),
+    ("devmgr", include_str!("../../init/src/bin/devmgr.rs")),
+    ("blkd", include_str!("../../init/src/bin/blkd.rs")),
+    ("fsd", include_str!("../../init/src/bin/fsd.rs")),
+    ("registryd", include_str!("../../init/src/bin/registryd.rs")),
+    ("procd", include_str!("../../init/src/bin/procd.rs")),
+    ("devd", include_str!("../../init/src/bin/devd.rs")),
+    ("memd", include_str!("../../init/src/bin/memd.rs")),
+    ("rngd", include_str!("../../init/src/bin/rngd.rs")),
+    ("clockd", include_str!("../../init/src/bin/clockd.rs")),
+    ("netd", include_str!("../../init/src/bin/netd.rs")),
+];
+
+/// What the polling runtime was made of: a constant for a poll period, and the calls that retried every held reply and said whether to wake on a timer.
+const POLL_NAMES: &[&str] = &["HOLD_POLL_TICKS", "poll_held", "any_held"];
+
+#[test]
+fn the_runtime_waits_on_writable_for_a_held_reply() {
+    for n in POLL_NAMES {
+        assert!(
+            !RUNTIME.contains(n),
+            "rt::service still has `{n}`: a timer poll for WRITABLE"
+        );
+    }
+    // a held reply is bound for WRITABLE (and the client leaving), and the loop reacts to it
+    assert!(
+        RUNTIME.contains("signals::WRITABLE | signals::PEER_CLOSED"),
+        "no WRITABLE binding for a held reply"
+    );
+    assert!(
+        RUNTIME.contains("observed & signals::WRITABLE"),
+        "the loop does not act on WRITABLE"
+    );
+    // the retry timer exists only for quota and memory refusals
+    assert!(RUNTIME.contains("REFUSED_RETRY_TICKS"));
+    let retry = RUNTIME
+        .split("pub fn next_hold_deadline")
+        .nth(1)
+        .and_then(|t| t.split("\n    }\n").next())
+        .expect("next_hold_deadline");
+    assert!(
+        retry.contains("self.refused.is_empty()"),
+        "the retry timer must run only while a reply refused for quota or memory is waiting"
+    );
+}
+
+#[test]
+fn no_service_polls_on_a_timer_for_writable() {
+    for (name, src) in SERVICES {
+        for n in POLL_NAMES {
+            assert!(!src.contains(n), "{name} uses `{n}`");
+        }
+        // a service has no loop of its own around the runtime's held replies: it runs `rt::service::run`
+        assert!(
+            src.contains("service::run") || src.contains("rt::service"),
+            "{name} does not use the runtime loop"
+        );
+        for (i, line) in src.lines().enumerate() {
+            let l = line.trim_start();
+            if l.starts_with("//") {
+                continue;
+            }
+            assert!(
+                !(l.contains("WRITABLE") && (l.contains("clock_get()") || l.contains("deadline"))),
+                "{name}:{}: a wait for WRITABLE with a timer: {line}",
+                i + 1
+            );
+        }
+    }
+}

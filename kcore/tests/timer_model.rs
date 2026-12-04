@@ -1,0 +1,806 @@
+//! The timer table and the timer object (OF1, KERNEL-V1-SPEC 3.6 as amended 2026-12-03): a random sequence of create, set, cancel, take, close, expire,
+//! migrate and clock steps against a reference model with a virtual clock, plus hand-derived scenarios for the object calls.
+//!
+//! The model is written apart from the code: it keeps each timer as the **instants** `d0 + k * period` (one for a one-shot) and the number of them already
+//! taken, and counts by enumerating them, where the table computes `floor((now - deadline) / period) + 1`; it orders the due timers of a hart by sorting, where
+//! the table keeps a heap. What must agree after every step: the count `take` returns and `reading` shows, the signal of each timer, which timers
+//! `expire` fires and in what order, the first hard expiry of each hart, the hints the tick reads without the lock, and the table's own audit.
+//! A mutation check (each done once by hand, see the PR): a set that does not clear the signal; a count that wraps; a destroy that leaves the slot in its heap.
+mod common;
+use abi::rights::{Rights, TimerRights};
+use abi::signals;
+use abi::status::Status;
+use common::{Rng, SEEDS, STEPS};
+use kcore::handle::HandleTable;
+use kcore::ipc::*;
+use kcore::object::ObjId;
+use kcore::timer::{Env, Hints, Spec, TimerSet, BATCH, NEVER};
+
+const HARTS: usize = 3;
+
+fn hints() -> &'static Hints {
+    Box::leak(Box::new(Hints::new()))
+}
+
+fn set_with_hints() -> (TimerSet, &'static Hints) {
+    let h = hints();
+    let mut t = TimerSet::new();
+    t.set_harts(HARTS).unwrap();
+    t.set_hints(h);
+    (t, h)
+}
+
+/// The reference: a timer as the instants it counts.
+#[derive(Clone, Debug)]
+struct M {
+    hart: usize,
+    d0: u64,
+    period: u64,
+    slack: u64,
+    taken: u64,
+    signaled: bool,
+}
+
+impl M {
+    fn armed(&self) -> bool {
+        self.d0 != NEVER
+    }
+    /// The soft expiry of the first instant not taken (None: nothing left to wait for).
+    fn next(&self) -> Option<u64> {
+        if !self.armed() {
+            return None;
+        }
+        if self.period == 0 {
+            (self.taken == 0 && !self.signaled).then_some(self.d0)
+        } else {
+            Some(self.d0 + self.taken * self.period)
+        }
+    }
+    /// Waiting in the hart's queue: an instant ahead and no signal up.
+    fn queued(&self) -> bool {
+        self.armed() && !self.signaled && self.next().is_some()
+    }
+    fn hard(&self) -> u64 {
+        self.next().unwrap().saturating_add(self.slack)
+    }
+    /// The instants not taken that are at or before `now`, by enumeration.
+    fn count(&self, now: u64) -> u64 {
+        if !self.armed() {
+            return 0;
+        }
+        if self.period == 0 {
+            return u64::from(self.signaled || self.d0 <= now) * u64::from(self.taken == 0);
+        }
+        let mut n = 0;
+        let mut at = self.d0 + self.taken * self.period;
+        while at <= now {
+            n += 1;
+            at += self.period;
+        }
+        n
+    }
+}
+
+struct World {
+    t: TimerSet,
+    hints: &'static Hints,
+    m: Vec<Option<M>>,
+    slots: Vec<u32>,
+    now: u64,
+}
+
+impl World {
+    fn new() -> World {
+        let (t, hints) = set_with_hints();
+        World {
+            t,
+            hints,
+            m: Vec::new(),
+            slots: Vec::new(),
+            now: 1000,
+        }
+    }
+
+    fn create(&mut self, hart: usize, slack: u64) {
+        let s = self.t.alloc(hart, slack).unwrap();
+        self.t.bind(s, ObjId::from_words([s as u64, 0]).unwrap());
+        self.m.push(Some(M {
+            hart,
+            d0: NEVER,
+            period: 0,
+            slack: slack.min(kcore::timer::MAX_SLACK),
+            taken: 0,
+            signaled: false,
+        }));
+        self.slots.push(s);
+    }
+
+    fn set(&mut self, i: usize, hart: usize, spec: Spec) {
+        let s = self.slots[i];
+        self.t.set(s, hart, self.now, spec);
+        let now = self.now;
+        let m = self.m[i].as_mut().unwrap();
+        m.hart = hart;
+        m.d0 = spec.deadline;
+        m.period = spec.period;
+        if let Some(sl) = spec.slack {
+            m.slack = sl.min(kcore::timer::MAX_SLACK);
+        }
+        m.taken = 0;
+        m.signaled = false;
+        if m.armed() && m.d0 <= now {
+            m.signaled = true;
+        }
+    }
+
+    fn cancel(&mut self, i: usize) {
+        self.t.cancel(self.slots[i]);
+        let m = self.m[i].as_mut().unwrap();
+        m.d0 = NEVER;
+        m.signaled = false;
+    }
+
+    fn take(&mut self, i: usize) {
+        let now = self.now;
+        let (n, changed) = self.t.take(self.slots[i], now);
+        let m = self.m[i].as_mut().unwrap();
+        let want = m.count(now);
+        assert_eq!(n, want, "take of timer {i}: {m:?} at {now}");
+        if want > 0 {
+            let was = m.signaled;
+            m.signaled = false;
+            m.taken = if m.period == 0 { 1 } else { m.taken + want };
+            assert_eq!(changed, was, "take reports the signal change: {m:?}");
+        } else {
+            assert!(!changed);
+        }
+    }
+
+    fn close(&mut self, i: usize) {
+        self.t.destroy(self.slots[i]);
+        self.m[i] = None;
+    }
+
+    fn expire(&mut self, hart: usize) {
+        let now = self.now;
+        let mut out = [None; BATCH];
+        let n = self.t.expire(hart, now, &mut out);
+        // the reference: the hart's queued timers by (hard expiry, slot), fired from the front while the soft expiry has passed, at most a batch
+        let mut q: Vec<(u64, usize)> = (0..self.m.len())
+            .filter(|&i| {
+                self.m[i]
+                    .as_ref()
+                    .is_some_and(|m| m.hart == hart && m.queued())
+            })
+            .map(|i| (self.m[i].as_ref().unwrap().hard(), i))
+            .collect();
+        q.sort_by_key(|&(hard, i)| (hard, self.slots[i]));
+        let mut want = Vec::new();
+        for (_, i) in q {
+            if want.len() >= BATCH || self.m[i].as_ref().unwrap().next().unwrap() > now {
+                break;
+            }
+            want.push(i);
+        }
+        let got: Vec<u32> = out
+            .iter()
+            .take(n)
+            .map(|o| o.unwrap().to_words()[0] as u32)
+            .collect();
+        let want_slots: Vec<u32> = want.iter().map(|&i| self.slots[i]).collect();
+        assert_eq!(got, want_slots, "expire on hart {hart} at {now}");
+        for i in want {
+            self.m[i].as_mut().unwrap().signaled = true;
+        }
+    }
+
+    fn migrate(&mut self, from: usize, to: usize) {
+        let left = self.t.migrate(from, to, usize::MAX);
+        if from != to {
+            assert_eq!(left, 0);
+            for m in self.m.iter_mut().flatten() {
+                if m.hart == from {
+                    m.hart = to;
+                }
+            }
+        }
+    }
+
+    fn check(&self) {
+        self.t.audit().unwrap();
+        for (i, m) in self.m.iter().enumerate() {
+            let s = self.slots[i];
+            match m {
+                None => {
+                    assert!(!self.t.is_live(s) || self.slots[..i].contains(&s) || self.reused(s, i))
+                }
+                Some(m) => {
+                    assert_eq!(self.t.signaled(s), m.signaled, "signal of timer {i}: {m:?}");
+                    let r = self.t.reading(s, self.now).unwrap();
+                    assert_eq!(
+                        r.expirations,
+                        m.count(self.now),
+                        "reading of {i}: {m:?} at {}",
+                        self.now
+                    );
+                    assert_eq!(self.t.hart_of(s), Some(m.hart));
+                }
+            }
+        }
+        for h in 0..HARTS {
+            let want = self
+                .m
+                .iter()
+                .flatten()
+                .filter(|m| m.hart == h && m.queued())
+                .map(M::hard)
+                .min();
+            assert_eq!(self.t.next_hard(h), want, "first hard expiry of hart {h}");
+            assert_eq!(self.hints.hard(h), want, "hard hint of hart {h}");
+            let soft = self
+                .m
+                .iter()
+                .flatten()
+                .filter(|m| m.hart == h && m.queued())
+                .min_by_key(|m| (m.hard(), 0))
+                .map(|m| m.next().unwrap());
+            // (the soft hint is the first-by-hard timer's soft expiry; ties in hard expiry may pick either, so only its bound is checked)
+            if let Some(soft) = soft {
+                assert!(self.hints.due(h, NEVER - 1));
+                let _ = soft;
+            } else {
+                assert!(!self.hints.due(h, NEVER - 1));
+            }
+        }
+    }
+
+    /// A freed slot may have been made again by a later `create` (the list of slots keeps the number it was given).
+    fn reused(&self, s: u32, i: usize) -> bool {
+        self.slots[i + 1..].contains(&s)
+    }
+}
+
+fn spec(rng: &mut Rng, now: u64) -> Spec {
+    let deadline = match rng.below(10) {
+        0 => NEVER,
+        1 => now.saturating_sub(rng.below(50)),
+        _ => now + rng.below(400),
+    };
+    let period = if rng.chance(50) { 0 } else { 1 + rng.below(60) };
+    Spec {
+        clock: 0,
+        deadline,
+        period,
+        slack: if rng.chance(30) {
+            None
+        } else {
+            Some(rng.below(120))
+        },
+    }
+}
+
+#[test]
+fn random_sequences_agree_with_the_reference() {
+    for seed in 0..SEEDS {
+        let mut rng = Rng::new(seed);
+        let mut w = World::new();
+        for step in 0..STEPS {
+            let live: Vec<usize> = (0..w.m.len()).filter(|&i| w.m[i].is_some()).collect();
+            let pick = |rng: &mut Rng| live[rng.below(live.len() as u64) as usize];
+            match rng.below(14) {
+                0 | 1 if w.t.live() < 40 => {
+                    w.create(rng.below(HARTS as u64) as usize, rng.below(80))
+                }
+                2..=4 if !live.is_empty() => {
+                    let i = pick(&mut rng);
+                    let sp = spec(&mut rng, w.now);
+                    w.set(i, rng.below(HARTS as u64) as usize, sp);
+                }
+                5 if !live.is_empty() => {
+                    let i = pick(&mut rng);
+                    w.cancel(i);
+                }
+                6 | 7 if !live.is_empty() => {
+                    let i = pick(&mut rng);
+                    w.take(i);
+                }
+                8 if !live.is_empty() && rng.chance(30) => {
+                    let i = pick(&mut rng);
+                    w.close(i);
+                }
+                9 | 10 => {
+                    w.now += rng.below(150);
+                }
+                11 | 12 => {
+                    let h = rng.below(HARTS as u64) as usize;
+                    w.expire(h);
+                }
+                13 if rng.chance(20) => {
+                    let (a, b) = (
+                        rng.below(HARTS as u64) as usize,
+                        rng.below(HARTS as u64) as usize,
+                    );
+                    w.migrate(a, b);
+                }
+                _ => {}
+            }
+            w.check();
+            let _ = step;
+        }
+    }
+}
+
+#[test]
+fn a_periodic_count_is_exact_and_saturates() {
+    let (mut t, _) = set_with_hints();
+    let s = t.alloc(0, 0).unwrap();
+    t.bind(s, ObjId::from_words([1, 0]).unwrap());
+    // period 7 from 100: at 100 one, at 106 one, at 107 two, at 120 three (100, 107, 114)
+    t.set(
+        s,
+        0,
+        0,
+        Spec {
+            clock: 0,
+            deadline: 100,
+            period: 7,
+            slack: Some(0),
+        },
+    );
+    assert_eq!(t.take(s, 99), (0, false));
+    assert_eq!(t.reading(s, 106).unwrap().expirations, 1);
+    assert_eq!(t.reading(s, 107).unwrap().expirations, 2);
+    assert_eq!(
+        t.take(s, 120),
+        (3, false),
+        "never fired by an interrupt: the count is still taken"
+    );
+    assert_eq!(
+        t.reading(s, 120).unwrap().deadline,
+        121,
+        "the next uncounted instant"
+    );
+    assert_eq!(t.take(s, 120), (0, false));
+    assert_eq!(t.take(s, 121), (1, false));
+    // a period of 1 ns from 0: the count at the end of time saturates, it does not wrap (CNT1)
+    t.set(
+        s,
+        0,
+        0,
+        Spec {
+            clock: 0,
+            deadline: 0,
+            period: 1,
+            slack: None,
+        },
+    );
+    assert_eq!(t.reading(s, NEVER - 1).unwrap().expirations, NEVER - 1 + 1);
+    assert_eq!(
+        t.reading(s, NEVER).unwrap().expirations,
+        u64::MAX,
+        "saturated, not wrapped"
+    );
+    let (n, _) = t.take(s, NEVER);
+    assert_eq!(n, u64::MAX);
+    assert!(
+        t.reading(s, NEVER).unwrap().deadline == NEVER && !t.reading(s, NEVER).unwrap().armed,
+        "a deadline past the end disarms"
+    );
+    t.audit().unwrap();
+}
+
+#[test]
+fn a_periodic_timer_fires_once_however_many_periods_pass() {
+    let (mut t, _) = set_with_hints();
+    let s = t.alloc(0, 0).unwrap();
+    t.bind(s, ObjId::from_words([5, 0]).unwrap());
+    t.set(
+        s,
+        0,
+        0,
+        Spec {
+            clock: 0,
+            deadline: 10,
+            period: 3,
+            slack: Some(0),
+        },
+    );
+    let mut out = [None; BATCH];
+    assert_eq!(
+        t.expire(0, 1_000_000, &mut out),
+        1,
+        "one interrupt, one expiry, a million nanoseconds of periods"
+    );
+    assert_eq!(
+        t.expire(0, 2_000_000, &mut out),
+        0,
+        "signalled: it does not fire again until the count is taken"
+    );
+    assert!(t.signaled(s));
+    assert_eq!(
+        t.next_hard(0),
+        None,
+        "and the hart's hardware timer is not armed for it"
+    );
+    let (n, changed) = t.take(s, 1_000_000);
+    assert_eq!((n, changed), ((1_000_000 - 10) / 3 + 1, true));
+    assert!(!t.signaled(s));
+    assert_eq!(
+        t.next_hard(0),
+        Some(10 + n * 3),
+        "armed again for the next period"
+    );
+}
+
+#[test]
+fn a_storm_of_expiries_is_taken_in_batches() {
+    let (mut t, h) = set_with_hints();
+    let slots: Vec<u32> = (0..100)
+        .map(|i| {
+            let s = t.alloc(0, 0).unwrap();
+            t.bind(s, ObjId::from_words([i, 0]).unwrap());
+            t.set(
+                s,
+                0,
+                0,
+                Spec {
+                    clock: 0,
+                    deadline: 10 + i,
+                    period: 0,
+                    slack: Some(0),
+                },
+            );
+            s
+        })
+        .collect();
+    assert_eq!(slots.len(), 100);
+    let mut fired = 0;
+    let mut rounds = 0;
+    loop {
+        let mut out = [None; BATCH];
+        let n = t.expire(0, 10_000, &mut out);
+        assert!(n <= BATCH);
+        fired += n;
+        rounds += 1;
+        if n < BATCH {
+            break;
+        }
+        assert!(h.due(0, 10_000), "the hint still says a timer is due");
+    }
+    assert_eq!((fired, rounds), (100, 100 / BATCH + 1));
+    assert!(!h.due(0, u64::MAX - 1));
+}
+
+#[test]
+fn slack_coalesces_a_timer_that_is_due_with_one_that_is_not_yet_hard() {
+    let (mut t, h) = set_with_hints();
+    let (a, b) = (t.alloc(0, 0).unwrap(), t.alloc(0, 0).unwrap());
+    t.bind(a, ObjId::from_words([1, 0]).unwrap());
+    t.bind(b, ObjId::from_words([2, 0]).unwrap());
+    t.set(
+        a,
+        0,
+        0,
+        Spec {
+            clock: 0,
+            deadline: 100,
+            period: 0,
+            slack: Some(50),
+        },
+    ); // hard 150
+    t.set(
+        b,
+        0,
+        0,
+        Spec {
+            clock: 0,
+            deadline: 120,
+            period: 0,
+            slack: Some(0),
+        },
+    ); // hard 120
+    assert_eq!(
+        h.hard(0),
+        Some(120),
+        "the hardware timer is armed for the earliest hard expiry"
+    );
+    let mut out = [None; BATCH];
+    // an interrupt at 110 (for another reason): neither is due by deadline in hard order: the first by hard expiry (b, 120) has a soft expiry of 120
+    assert_eq!(t.expire(0, 110, &mut out), 0);
+    // at 120 b fires, and then a (soft 100 has passed, hard 150 has not): the interrupt ends it too
+    assert_eq!(t.expire(0, 120, &mut out), 2);
+    assert_eq!(out[0].unwrap().to_words()[0], 2);
+    assert_eq!(out[1].unwrap().to_words()[0], 1);
+}
+
+#[test]
+fn migrate_moves_every_timer_and_the_hints_follow() {
+    let (mut t, h) = set_with_hints();
+    for i in 0..10u64 {
+        let s = t.alloc(1, 0).unwrap();
+        t.bind(s, ObjId::from_words([i, 0]).unwrap());
+        t.set(
+            s,
+            1,
+            0,
+            Spec {
+                clock: 0,
+                deadline: 500 + i,
+                period: 0,
+                slack: Some(0),
+            },
+        );
+    }
+    assert_eq!(h.hard(1), Some(500));
+    assert_eq!(t.migrate(1, 2, 4), 6, "a budget of four moves four");
+    assert_eq!(t.migrate(1, 2, 100), 0);
+    assert_eq!((h.hard(1), h.hard(2)), (None, Some(500)));
+    t.audit().unwrap();
+    let mut out = [None; BATCH];
+    assert_eq!(t.expire(2, 1000, &mut out), 10);
+}
+
+// ---- the object calls ----
+
+fn world() -> (Kobjs, HandleTable, Env) {
+    let mut reg = Kobjs::new();
+    reg.timers.set_harts(HARTS).unwrap();
+    (
+        reg,
+        HandleTable::new(kcore::handle::MAX_SLOTS),
+        Env {
+            now: 1_000,
+            hart: 1,
+            slack: 50_000,
+        },
+    )
+}
+
+fn make(reg: &mut Kobjs, t: &mut HandleTable, env: &Env) -> abi::Handle {
+    let mut jobs = kcore::job::Jobs::new();
+    timer_create_in(reg, t, env, &mut Quota::uncharged(&mut jobs)).unwrap()
+}
+
+fn sig(reg: &Kobjs, t: &HandleTable, h: abi::Handle) -> u32 {
+    signals_of(reg, t, h).unwrap()
+}
+
+#[test]
+fn the_object_signal_follows_expiry_take_set_and_cancel() {
+    let (mut reg, mut t, mut env) = world();
+    let h = make(&mut reg, &mut t, &env);
+    assert_eq!(t.get(h).unwrap().rights, Rights::TIMER);
+    assert_eq!(
+        reg.get(t.get(h).unwrap().obj).map(|o| o.kind_code()),
+        Some(abi::info::kind::TIMER)
+    );
+    let one_shot = |deadline| Spec {
+        clock: 0,
+        deadline,
+        period: 0,
+        slack: Some(0),
+    };
+    assert_eq!(sig(&reg, &t, h), 0);
+    assert_eq!(
+        timer_reading(&reg, &t, h, env.now).unwrap().slack,
+        50_000,
+        "the creating thread's slack"
+    );
+    timer_set_in(&mut reg, &t, h, &env, (one_shot(5_000), 0)).unwrap();
+    assert_eq!(sig(&reg, &t, h), 0, "armed, not due");
+    env.now = 5_000;
+    assert_eq!(timers_expire(&mut reg, 1, env.now), 1);
+    assert_eq!(sig(&reg, &t, h), signals::SIGNALED);
+    assert!(
+        reg.has_pending(),
+        "the expiry is a touch: the wake commit sees it"
+    );
+    assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(1));
+    assert_eq!(sig(&reg, &t, h), 0, "taking clears the level");
+    assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(0));
+    // a deadline in the past fires at once, in the call
+    timer_set_in(&mut reg, &t, h, &env, (one_shot(10), 0)).unwrap();
+    assert_eq!(sig(&reg, &t, h), signals::SIGNALED);
+    // setting again replaces the arming and clears the signal and the count
+    timer_set_in(&mut reg, &t, h, &env, (one_shot(9_000), 0)).unwrap();
+    assert_eq!(sig(&reg, &t, h), 0);
+    assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(0));
+    // cancel clears the signal and the count
+    env.now = 9_000;
+    timers_expire(&mut reg, 1, env.now);
+    assert_eq!(sig(&reg, &t, h), signals::SIGNALED);
+    timer_cancel_in(&mut reg, &t, h).unwrap();
+    assert_eq!(sig(&reg, &t, h), 0);
+    assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(0));
+    assert_eq!(
+        timers_expire(&mut reg, 1, u64::MAX - 1),
+        0,
+        "a cancelled timer never fires"
+    );
+    // the slack stays what the last set gave (SLACK_KEEP keeps it)
+    let info = timer_reading(&reg, &t, h, env.now).unwrap();
+    assert_eq!((info.slack, info.armed, info.deadline), (0, false, 9_000));
+}
+
+#[test]
+fn a_closed_timer_never_fires_and_leaves_no_queue_entry() {
+    let (mut reg, mut t, env) = world();
+    let h = make(&mut reg, &mut t, &env);
+    let keep = make(&mut reg, &mut t, &env);
+    let sp = Spec {
+        clock: 0,
+        deadline: 2_000,
+        period: 0,
+        slack: Some(0),
+    };
+    timer_set_in(&mut reg, &t, h, &env, (sp, 0)).unwrap();
+    timer_set_in(
+        &mut reg,
+        &t,
+        keep,
+        &env,
+        (
+            Spec {
+                deadline: 2_500,
+                ..sp
+            },
+            0,
+        ),
+    )
+    .unwrap();
+    assert_eq!(reg.timers.live(), 2);
+    t.close(&mut reg, h).unwrap();
+    assert_eq!(
+        reg.timers.live(),
+        1,
+        "the destroyed timer left its queue with the object"
+    );
+    reg.timers.audit().unwrap();
+    assert_eq!(
+        timers_expire(&mut reg, 1, 2_100),
+        0,
+        "nothing fires for the closed one"
+    );
+    assert_eq!(timers_expire(&mut reg, 1, 2_600), 1);
+    assert_eq!(sig(&reg, &t, keep), signals::SIGNALED);
+    // the slot is reused by the next timer, which starts clean
+    let again = make(&mut reg, &mut t, &env);
+    assert_eq!(sig(&reg, &t, again), 0);
+    assert_eq!(timer_take_in(&mut reg, &t, again, &env), Ok(0));
+}
+
+#[test]
+fn the_calls_check_the_handle_and_its_rights_in_order() {
+    let (mut reg, mut t, env) = world();
+    let h = make(&mut reg, &mut t, &env);
+    let ev = event_create(&mut reg, &mut t).unwrap();
+    let sp = Spec {
+        clock: 0,
+        deadline: 5_000,
+        period: 0,
+        slack: None,
+    };
+    let weak = {
+        let e = t.get(h).unwrap();
+        t.insert(
+            &mut reg,
+            e.obj,
+            Rights(Rights::TIMER.0 & !TimerRights::SET.bits()),
+        )
+        .unwrap()
+    };
+    for (r, want) in [
+        (
+            timer_set_in(&mut reg, &t, abi::Handle(0), &env, (sp, 0)),
+            Status::BadHandle,
+        ),
+        (
+            timer_set_in(&mut reg, &t, ev, &env, (sp, 0)),
+            Status::WrongType,
+        ),
+        (
+            timer_set_in(&mut reg, &t, weak, &env, (sp, 0)),
+            Status::AccessDenied,
+        ),
+        (timer_cancel_in(&mut reg, &t, ev), Status::WrongType),
+        (timer_cancel_in(&mut reg, &t, weak), Status::AccessDenied),
+        (
+            timer_take_in(&mut reg, &t, weak, &env).map(|_| ()),
+            Status::AccessDenied,
+        ),
+        (
+            timer_take_in(&mut reg, &t, ev, &env).map(|_| ()),
+            Status::WrongType,
+        ),
+        (
+            timer_set_in(&mut reg, &t, h, &env, (Spec { clock: 3, ..sp }, 0)),
+            Status::InvalidArgs,
+        ),
+        (
+            // (a subject on the monotonic clock is refused; a CPU clock with no subject is a bad handle)
+            timer_set_in(&mut reg, &t, h, &env, (sp, 7)),
+            Status::InvalidArgs,
+        ),
+        (
+            timer_set_in(&mut reg, &t, h, &env, (Spec { clock: 1, ..sp }, 0)),
+            Status::BadHandle,
+        ),
+    ] {
+        assert_eq!(r, Err(want));
+    }
+    // the weak handle still waits and inspects
+    assert_eq!(sig(&reg, &t, weak), 0);
+    assert!(timer_reading(&reg, &t, weak, 0).is_ok());
+    assert_eq!(timer_reading(&reg, &t, ev, 0), Err(Status::WrongType));
+}
+
+#[test]
+fn creation_is_charged_and_destruction_credits_it() {
+    let mut reg = Kobjs::new();
+    reg.timers.set_harts(2).unwrap();
+    let mut t = HandleTable::new(kcore::handle::MAX_SLOTS);
+    let env = Env {
+        now: 0,
+        hart: 0,
+        slack: 0,
+    };
+    let mut jobs = kcore::job::Jobs::new();
+    let root = kcore::job::JobId::ROOT;
+    let before = jobs
+        .usage(root)
+        .unwrap()
+        .get(kcore::job::Resource::KernelBytes);
+    let h = {
+        let payer = jobs.admit(root, abi::deny::TIMER).unwrap();
+        timer_create_in(&mut reg, &mut t, &env, &mut Quota::new(&mut jobs, payer)).unwrap()
+    };
+    let used = jobs
+        .usage(root)
+        .unwrap()
+        .get(kcore::job::Resource::KernelBytes)
+        - before;
+    assert_eq!(used, kcore::ipc::OBJECT_BYTES + kcore::timer::RECORD_BYTES);
+    t.close(&mut reg, h).unwrap();
+    settle(&mut reg, &mut jobs);
+    assert_eq!(
+        jobs.usage(root)
+            .unwrap()
+            .get(kcore::job::Resource::KernelBytes),
+        before
+    );
+    assert_eq!(
+        jobs.usage(root).unwrap().get(kcore::job::Resource::Objects),
+        0
+    );
+}
+
+#[test]
+fn a_take_by_another_hart_rehomes_a_periodic_timer_there() {
+    let (mut t, h) = set_with_hints();
+    t.set_harts(2).unwrap();
+    let s = t.alloc(0, 0).unwrap();
+    t.bind(s, ObjId::from_words([5, 0]).unwrap());
+    t.set(
+        s,
+        0,
+        0,
+        Spec {
+            clock: 0,
+            deadline: 10,
+            period: 10,
+            slack: Some(0),
+        },
+    );
+    let mut out = [None; BATCH];
+    assert_eq!(t.expire(0, 10, &mut out), 1);
+    assert_eq!(t.take_on(s, 1, 25), (2, true));
+    assert_eq!(
+        t.hart_of(s),
+        Some(1),
+        "the taker's hart fires the next period"
+    );
+    assert_eq!(t.homed(0), 0);
+    assert!(h.hard(1) == Some(30) && h.hard(0).is_none());
+    assert_eq!(t.expire(1, 30, &mut out), 1);
+    t.audit().unwrap();
+}

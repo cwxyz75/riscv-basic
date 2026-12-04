@@ -13,6 +13,7 @@ sys_event_create
 sys_event_signal
 sys_exception_resume
 sys_futex_lock_pi
+sys_futex_requeue
 sys_futex_unlock_pi
 sys_futex_wait
 sys_futex_wake
@@ -29,6 +30,7 @@ sys_job_kill
 sys_job_set_limits
 sys_job_set_sched
 sys_object_get_info
+sys_object_set_name
 sys_object_signals
 sys_object_wait
 sys_pager_create
@@ -40,6 +42,7 @@ sys_pager_writeback_begin
 sys_pager_writeback_done
 sys_port_bind
 sys_port_create
+sys_port_queue
 sys_port_rearm
 sys_port_unbind
 sys_port_wait
@@ -57,6 +60,7 @@ sys_process_resume
 sys_process_self
 sys_process_start
 sys_process_suspend
+sys_process_sync_icache
 sys_process_unmap
 sys_raw
 sys_resource_dtb
@@ -96,3 +100,7 @@ sys_resource_swap
 sys_job_set_nonpaged
 sys_swap_attach
 sys_swap_done
+sys_timer_create
+sys_timer_set
+sys_timer_cancel
+sys_timer_take

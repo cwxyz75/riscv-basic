@@ -99,6 +99,25 @@ fn give_back(jobs: &mut Jobs, job: kcore::job::JobId) {
     jobs.release(job);
 }
 
+/// Everything `process_create` took goes back: the clock, the address space's cell (it is the record's alone: it goes back to the pool, and the rest of the
+/// record is dropped in its box, not copied out: KT13), the page table and the job's charge.
+#[inline(never)]
+fn undo_publish<M: PhysMem>(
+    us: &mut UserState,
+    mm: &mut Mm<M>,
+    jobs: &mut Jobs,
+    job: kcore::job::JobId,
+    table: PageTable,
+    record: FBox<Process>,
+) {
+    let cell = alloc::sync::Arc::clone(&record.aspace);
+    us.clocks.free(record.clock);
+    drop(record);
+    us.as_pool.push(cell);
+    PageTable::destroy_user(table, mm);
+    give_back(jobs, job);
+}
+
 /// The end of `process_create`: the process's object and the creator's handle to it, then the record armed with its address space and put in the
 /// table under the object's koid, which is the process's id (KERNEL-V1-SPEC 3.3, CNT1: the koid admission is the id's refusal, so a process id is never
 /// issued twice and the counter never wraps; allocates nothing after the object). On `Err` everything `process_create` took goes back. A frame of its own (KT13).
@@ -113,7 +132,11 @@ fn publish<M: PhysMem>(
 ) -> Result<u64, Status> {
     let job = payer.job();
     let UserState { objs, procs, .. } = us;
-    let creator = procs.get_mut(&me).ok_or(Status::BadState)?;
+    let Some(creator) = procs.get_mut(&me) else {
+        // (the creator is gone: everything `process_create` took goes back all the same, the clock and the cell included)
+        undo_publish(us, mm, jobs, job, table, record);
+        return Err(Status::BadState);
+    };
     let (handle, obj, pid) = match ipc::process_object_create_own_in(
         objs,
         &mut creator.handles,
@@ -122,12 +145,7 @@ fn publish<M: PhysMem>(
     ) {
         Ok(x) => x,
         Err(e) => {
-            // (the cell is the record's alone: it goes back to the pool, and the rest of the record is dropped in its box, not copied out: KT13)
-            let cell = alloc::sync::Arc::clone(&record.aspace);
-            drop(record);
-            us.as_pool.push(cell);
-            PageTable::destroy_user(table, mm);
-            give_back(jobs, job);
+            undo_publish(us, mm, jobs, job, table, record);
             return Err(e);
         }
     };
@@ -138,6 +156,7 @@ fn publish<M: PhysMem>(
     );
     arm_space(&mut record, table, (pid, job));
     record.obj = Some(obj);
+    ipc::process_set_clock(objs, obj, record.clock);
     procs.insert_reserved(pid, record);
     Ok(handle.0)
 }
@@ -172,6 +191,8 @@ fn make_record(
         us.as_pool.push(cell);
         return Err(Status::NoMemory);
     };
+    // (the process's CPU clock: a record of a table made at boot, so nothing can fail here; a full table leaves the process with no CPU clock)
+    let clock = us.clocks.alloc().unwrap_or(0);
     // (the record is built in its box: KT13)
     Ok(room.fill_with(move || Process {
         live_tids: Default::default(),
@@ -190,10 +211,10 @@ fn make_record(
         detached: true,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job,
         stacks: kcore::fmap::FMap::new(),
         stack_hint,
         libsys: Default::default(),
+        clock,
     }))
 }

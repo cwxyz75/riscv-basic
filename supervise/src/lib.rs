@@ -118,3 +118,30 @@ impl Supervisor {
         Action::Restart { delay }
     }
 }
+
+/// What ended a login session, from the watch key that fired first (`init`'s session supervisor: key 0 the shell, 1 `consoled`,
+/// 2 the launcher, 3 `memfsd`, 9 a `halt` message). A port reports what became ready **oldest first** (PQ1), so when the shell
+/// exits normally `consoled` can be reported before it: `consoled` ends with code 0 as soon as the shell's console closes, which is
+/// before the shell process has finished ending. That is the session ending, not a service dying; only a `consoled` that ended
+/// with a failure code, or any other service that ended, is a service dying.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionEnd {
+    Halt,
+    /// The shell ended (exit, Ctrl-D, crash), or `consoled` left cleanly because the shell's console closed.
+    ShellEnded,
+    ServiceDied,
+}
+
+pub const KEY_SHELL: u64 = 0;
+pub const KEY_CONSOLED: u64 = 1;
+pub const KEY_HALT: u64 = 9;
+
+/// `consoled_exit` is the exit code of `consoled` when the key says it ended and it has ended (`None` when it cannot be read).
+pub fn session_end(key: u64, consoled_exit: Option<u64>) -> SessionEnd {
+    match key {
+        KEY_HALT => SessionEnd::Halt,
+        KEY_SHELL => SessionEnd::ShellEnded,
+        KEY_CONSOLED if consoled_exit == Some(0) => SessionEnd::ShellEnded,
+        _ => SessionEnd::ServiceDied,
+    }
+}

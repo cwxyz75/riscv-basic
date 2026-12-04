@@ -77,11 +77,11 @@ fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Process 
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job,
         stacks: Default::default(),
         stack_hint: 0,
         libsys: Default::default(),
+        clock: 0,
     }
 }
 
@@ -134,7 +134,7 @@ fn a_process_is_made_in_the_created_state_and_charged() {
     assert_ne!(pid, 1);
     let p = &w.us.procs[&pid];
     assert_eq!(
-        (p.state, p.detached, p.exit_code, p.threads_alive, p.job),
+        (p.state, p.detached, p.exit_code, p.threads_alive(), p.job),
         (ProcState::Created, true, None, 0, JobId::ROOT)
     );
     assert_eq!(
@@ -473,6 +473,7 @@ mod payer {
         ("socket_create", abi::deny::SOCKET),
         ("event_create", abi::deny::EVENT),
         ("port_create", abi::deny::PORT),
+        ("timer_create", abi::deny::TIMER),
         ("vmo_create", abi::deny::VMO),
         ("vmo_create_large", abi::deny::VMO),
         ("vmo_create_child", abi::deny::VMO),
@@ -512,11 +513,11 @@ mod payer {
             detached: false,
             killed: None,
             stopped: false,
-            threads_alive: 0,
             job,
             stacks: Default::default(),
             stack_hint: 0,
             libsys: Default::default(),
+            clock: 0,
         }
     }
 
@@ -716,6 +717,7 @@ mod payer {
                 aspace: cell.held_mut(),
                 mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
                 faults: ksys::Faults::default(),
+                timer: Default::default(),
                 job_sched: &self.sched,
                 windows: self.windows,
                 defer_out: false,
@@ -737,11 +739,13 @@ mod payer {
                 r.expect("a call of the table").map(|_| ()).map_err(|e| e.0)
             };
             match name {
-                "channel_create" | "socket_create" | "event_create" | "port_create" => {
+                "channel_create" | "socket_create" | "event_create" | "port_create"
+                | "timer_create" => {
                     let n = match name {
                         "channel_create" => nr::CHANNEL_CREATE,
                         "socket_create" => nr::SOCKET_CREATE,
                         "event_create" => nr::EVENT_CREATE,
+                        "timer_create" => nr::TIMER_CREATE,
                         _ => nr::PORT_CREATE,
                     };
                     let p = self.us.procs.get_mut(&1).unwrap();
@@ -751,6 +755,7 @@ mod payer {
                             handles: &mut p.handles,
                             job: self.a,
                             faults: ksys::Faults::default(),
+                            timer: Default::default(),
                         },
                         jobs: &mut self.jobs,
                     };
@@ -801,6 +806,7 @@ mod payer {
                             &mut self.jobs,
                         ),
                         faults: ksys::Faults::default(),
+                        timer: Default::default(),
                         job_sched: &self.sched,
                         windows: self.windows,
                         defer_out: false,
@@ -1119,6 +1125,7 @@ fn makes(call: &str) -> Option<Makes> {
         "socket_create" => Kind(d::SOCKET),
         "event_create" => Kind(d::EVENT),
         "port_create" => Kind(d::PORT),
+        "timer_create" => Kind(d::TIMER),
         "vmo_create" | "vmo_create_child" | "vmo_create_physical" | "pager_create_vmo" => {
             Kind(d::VMO)
         }
@@ -1147,9 +1154,13 @@ fn makes(call: &str) -> Option<Makes> {
         | "channel_read_txid"
         | "channel_call"
         | "event_signal"
+        | "timer_set"
+        | "timer_cancel"
+        | "timer_take"
         | "object_signals"
         | "object_wait"
         | "object_get_info"
+        | "object_set_name"
         | "vmo_read"
         | "vmo_write"
         | "vmo_commit"
@@ -1165,6 +1176,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "thread_interrupt"
         | "thread_set_sched"
         | "process_map_info"
+        | "process_sync_icache"
         | "process_clone_region"
         | "process_clone_handles"
         | "thread_suspend"
@@ -1183,6 +1195,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "port_bind"
         | "port_unbind"
         | "port_rearm"
+        | "port_queue"
         | "port_wait_many"
         | "job_set_limits"
         | "job_set_sched"
@@ -1191,6 +1204,7 @@ fn makes(call: &str) -> Option<Makes> {
         | "futex_wake"
         | "futex_lock_pi"
         | "futex_unlock_pi"
+        | "futex_requeue"
         | "swap_attach"
         | "swap_done"
         | "job_set_nonpaged"
@@ -1354,7 +1368,7 @@ fn every_creating_call_is_refused_by_a_job_that_denies_its_kind() {
         unknown.is_empty(),
         "calls of abi::syscall::TABLE that `makes` does not classify (a creating call needs a kind and a runner here): {unknown:?}"
     );
-    assert_eq!(creating, 21, "the creating calls");
+    assert_eq!(creating, 22, "the creating calls");
 }
 
 /// The code lines (a comment, whole or trailing, taken off) of every `.rs` file under `dirs` (relative to the workspace), by path relative to the workspace.
@@ -1415,6 +1429,7 @@ fn every_unpoliced_charge_is_a_listed_one() {
             ("kcore/src/job.rs", 1), // (the definition)
             ("kernel/src/user/kobjects.rs", 4),
             ("kernel/src/user/loader.rs", 3),
+            ("kernel/src/user/timers.rs", 1), // (the boot self-test's timer in the kernel's own table: `probe::make`, charged to the root; `timer_create` itself is policed)
             ("ksys/src/exception.rs", 2),
             ("ksys/src/proc.rs", 2),
         ]),

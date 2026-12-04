@@ -853,6 +853,33 @@ impl PageMap {
         self.count_in(first, end, is_frame)
     }
 
+    /// `count_frames_in` in a slice (T208, KW1): the frames of at most `max_leaves` leaves of `first .. end` (the leaves that exist, holes of the range
+    /// are skipped at no cost), and the page to go on from (`end` when the range is done). The work is `max_leaves` leaves, whatever the range.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `count_frames_in`; `next` is at most `end`
+    pub fn count_frames_slice(&self, first: u64, end: u64, max_leaves: usize) -> (u64, u64) {
+        if first >= end {
+            return (0, end);
+        }
+        let mut n = 0;
+        for (seen, (&key, leaf)) in self
+            .leaves
+            .range(first / CHUNK..=(end - 1) / CHUNK)
+            .enumerate()
+        {
+            if seen == max_leaves {
+                // (this leaf is the first of the next slice)
+                return (n, (key * CHUNK).max(first));
+            }
+            let lo = first.max(key * CHUNK) - key * CHUNK;
+            let hi = end.min(key * CHUNK + CHUNK) - key * CHUNK;
+            n += leaf.slots[lo as usize..hi as usize]
+                .iter()
+                .filter(|&&v| is_frame(v))
+                .count() as u64;
+        }
+        (n, end)
+    }
+
     /// Pages out on swap in the pages `first .. end` (T323), as `count_frames_in` counts frames.
     pub fn count_swapped_in(&self, first: u64, end: u64) -> u64 {
         self.count_in(first, end, is_swap)

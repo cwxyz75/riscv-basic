@@ -94,7 +94,9 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
         }
         let mut pi = PiFutexes::new();
         let words: Vec<W> = (0..3).map(|_| W(Cell::new(0))).collect();
-        let keys: Vec<(u64, u64)> = (0..3).map(|k| (1, 0x1000 + k * 8)).collect();
+        let keys: Vec<kcore::futex::Key> = (0..3)
+            .map(|k| kcore::futex::Key::private(1, 0x1000 + k * 8))
+            .collect();
         for _ in 0..300 {
             let (t, k) = (rng.below(8) + 1, rng.below(3) as usize);
             match rng.below(6) {

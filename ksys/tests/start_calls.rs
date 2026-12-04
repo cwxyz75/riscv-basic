@@ -42,11 +42,11 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job,
         stacks: Default::default(),
         stack_hint: 0,
         libsys: Default::default(),
+        clock: 0,
     }
 }
 
@@ -181,14 +181,17 @@ impl W {
         features: u64,
     ) -> Result<(usize, u8), Status> {
         let a = self.args(ph, [entry, sp, bh, arg, features]);
-        ksys::process_start(
+        let mut s = ksys::process_start(
             &mut self.us,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut ksys::NoMap,
             1,
             a,
-        )
-        .map(|s| (s.token, s.prio))
+        )?;
+        // (the kernel's spawner gives the first thread its tid and registers it in the same section: that puts it in the process's set and its count)
+        let tid = 1000 + self.us.threads.len() as u64;
+        ksys::thread_registered_by_spawner(&mut self.us, tid, &mut s);
+        Ok((s.token, s.prio))
     }
     /// A handle in process 2 (the target), as `process_clone_handles` would leave one.
     fn target_handle(&mut self) -> abi::Handle {
@@ -210,7 +213,7 @@ fn the_channel_end_moves_in_as_handle_one_and_the_process_runs() {
     assert_eq!(prio, 10);
     let t = &w.us.procs[&2];
     assert_eq!(
-        (t.state, t.threads_alive, t.entry, t.arg, t.start_sp),
+        (t.state, t.threads_alive(), t.entry, t.arg, t.start_sp),
         (ProcState::Running, 1, CODE, 99, SP)
     );
     assert!(
@@ -341,7 +344,7 @@ fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing()
     assert_eq!(prio, 10);
     let t = &w.us.procs[&2];
     assert_eq!(
-        (t.state, t.threads_alive, t.entry, t.arg, t.start_sp),
+        (t.state, t.threads_alive(), t.entry, t.arg, t.start_sp),
         (ProcState::Running, 1, CODE, 77, SP)
     );
     assert_eq!(t.handles.len(), before_len, "nothing was inserted");
@@ -544,9 +547,15 @@ fn every_refusal_changes_nothing() {
     assert_eq!((w.threads(tight), w.threads(JobId::ROOT)), (0, before.0));
     // the system-wide thread limit
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
-    w.us.procs.get_mut(&1).unwrap().threads_alive = abi::limits::MAX_USER_THREADS;
+    for t in 0..abi::limits::MAX_USER_THREADS as u64 {
+        w.us.procs
+            .get_mut(&1)
+            .unwrap()
+            .live_tids
+            .insert_reserved(1_000_000 + t);
+    }
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::NoMemory));
-    w.us.procs.get_mut(&1).unwrap().threads_alive = 0;
+    w.us.procs.get_mut(&1).unwrap().live_tids.clear();
     assert_eq!(
         snapshot(&w),
         before,

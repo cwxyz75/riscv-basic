@@ -6,11 +6,13 @@
 //! `tp` it was given (the thread's TCB); `run_main` sets the main thread's, so library calls from a thread this
 //! library did not create fall back to process-wide state (a single static `errno`).
 
+use crate::errno::ERANGE;
 use alloc::boxed::Box;
 use core::arch::{asm, global_asm};
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::signals;
+use rt::abi::status::Status;
 use rt::sync::Mutex;
 
 pub const EAGAIN: c_int = 11;
@@ -40,6 +42,10 @@ const DETACHED: u32 = 2;
 
 #[repr(C)]
 pub struct Tcb {
+    /// First, so that `rt::start_arg` finds the thread's start argument through `tp` as it does for a thread that entered at `rt_start` (T244).
+    block: rt::ThreadBlock,
+    /// The kernel's id of the thread, once asked for (0: not yet; `my_tid`).
+    tid: AtomicU32,
     me: *mut Tcb,
     errno: c_int,
     state: AtomicU32,
@@ -90,6 +96,11 @@ pub fn errno_ptr() -> *mut c_int {
 
 fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
     Box::into_raw(Box::new(Tcb {
+        block: rt::ThreadBlock {
+            magic: rt::THREAD_BLOCK_MAGIC,
+            start_arg: 0,
+        },
+        tid: AtomicU32::new(0),
         me: core::ptr::null_mut(),
         errno: 0,
         state: AtomicU32::new(0),
@@ -105,8 +116,11 @@ fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
 /// Give the calling (main) thread its TCB.
 pub fn init_main_thread() {
     let t = new_tcb(true, 0);
-    // SAFETY: fresh allocation.
-    unsafe { (*t).me = t };
+    // SAFETY: fresh allocation. (The thread's start argument moves into its control block: `tp` is about to point to this one.)
+    unsafe {
+        (*t).me = t;
+        (*t).block.start_arg = rt::start_arg();
+    }
     set_tcb(t);
 }
 
@@ -171,8 +185,10 @@ pub struct Attr {
 
 pub type PthreadT = usize;
 
-extern "C" fn thread_main(tcb_addr: usize) -> ! {
+extern "C" fn thread_main(tcb_addr: usize, tid: usize) -> ! {
     let t = tcb_addr as *mut Tcb;
+    // SAFETY: `t` was filled by `pthread_create` before the thread started. (A new thread's `a1` is its kernel thread id.)
+    unsafe { (*t).tid.store(tid as u32, Ordering::Relaxed) };
     set_tcb(t); // (the kernel already set `tp` from the spawn record; this is the same value)
                 // SAFETY: `t` was filled by `pthread_create` before the thread started.
     let ret = unsafe { ((*t).start.expect("a thread has an entry"))((*t).arg) };
@@ -351,6 +367,71 @@ pub extern "C" fn pthread_self() -> PthreadT {
     tcb() as PthreadT
 }
 
+/// The handle to name or read the thread `t` by: 0 (the calling thread) for the caller's own thread, the thread object's handle for another joinable thread, and
+/// `None` for a thread this process holds no handle to (the main thread when it is not the caller, a detached thread): `ESRCH`.
+unsafe fn name_handle(t: *mut Tcb) -> Option<u64> {
+    if t.is_null() {
+        return None;
+    }
+    if t == tcb() {
+        return Some(0);
+    }
+    if (*t).main || (*t).state.load(Ordering::SeqCst) & DETACHED != 0 {
+        return None;
+    }
+    match (*t).handle.load(Ordering::SeqCst) {
+        0 => None,
+        h => Some(h),
+    }
+}
+
+/// `pthread_setname_np`: label thread `th` for a dump, `ps` or a debugger (OF6). **A label only (INVARIANTS NM1)**: the name is never compared, looked up or
+/// relied on; it is not unique, and a program can set any name. `ERANGE` for a name over 32 bytes, `EINVAL` for one with a control character or that is not UTF-8,
+/// `ESRCH` for a thread this process holds no handle to.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_setname_np(th: PthreadT, name: *const c_char) -> c_int {
+    if name.is_null() {
+        return EINVAL;
+    }
+    let bytes = core::ffi::CStr::from_ptr(name).to_bytes();
+    if bytes.len() > rt::abi::name::MAX_BYTES {
+        return ERANGE;
+    }
+    let Some(h) = name_handle(th as *mut Tcb) else {
+        return 3; // ESRCH
+    };
+    let st = rt::sys::object_set_name(h, bytes).status;
+    if st == 0 {
+        0
+    } else if rt::abi::status::Status::from_code(st) == Some(rt::abi::status::Status::InvalidArgs) {
+        EINVAL
+    } else {
+        3 // ESRCH: the thread is gone
+    }
+}
+
+/// `pthread_getname_np`: copy thread `th`'s label, NUL-terminated, into `buf` (`ERANGE` if `len` is too small; the empty name is valid). **To print, never to
+/// compare (NM1).**
+#[no_mangle]
+pub unsafe extern "C" fn pthread_getname_np(th: PthreadT, buf: *mut c_char, len: usize) -> c_int {
+    if buf.is_null() {
+        return EINVAL;
+    }
+    let Some(h) = name_handle(th as *mut Tcb) else {
+        return 3; // ESRCH
+    };
+    let Ok(n) = rt::name::get(h) else {
+        return 3; // ESRCH
+    };
+    let b = n.as_bytes();
+    if b.len() + 1 > len {
+        return ERANGE;
+    }
+    core::ptr::copy_nonoverlapping(b.as_ptr(), buf as *mut u8, b.len());
+    *buf.add(b.len()) = 0;
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn pthread_equal(a: PthreadT, b: PthreadT) -> c_int {
     c_int::from(a == b)
@@ -381,12 +462,148 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(a: *mut Attr, state: c_int)
 
 // ---- mutexes ----
 
+/// A mutex (`pthread_mutex_t`, 24 bytes: the header's `sizeof` test pins it). `kind` holds the type in bits 0 and 1 and the flags below.
+///
+/// Three kinds of lock word, by the flags:
+/// * the default, **private** one: 0 free, 1 locked, 2 locked with sleepers (the futex of this process, the fast path of every program that makes no attribute);
+/// * a **process-shared** one (`K_SHARED`): the same word, but every call on it names the futex by the VMO and the offset (`futex_flags::SHARED`), so the processes that map
+///   the memory sleep and wake on one word;
+/// * a **priority-inheritance** one (`K_PI`: `PTHREAD_PRIO_INHERIT`, and every **robust** mutex, `K_ROBUST`: OF4 made a robust mutex a PI futex whatever its protocol): the word
+///   holds the owner's kernel thread id, which is what lets the kernel lend its priority and say that the owner died holding it (OD270).
 #[repr(C)]
 pub struct Mutex_ {
     state: AtomicU32,
-    kind: u32,
+    kind: AtomicU32,
     count: u32,
     owner: AtomicUsize,
+}
+
+/// The type: `PTHREAD_MUTEX_NORMAL` 0, `RECURSIVE` 1, `ERRORCHECK` 2.
+const K_TYPE: u32 = 3;
+/// `PTHREAD_PROCESS_SHARED`.
+const K_SHARED: u32 = 4;
+/// `PTHREAD_MUTEX_ROBUST`.
+const K_ROBUST: u32 = 8;
+/// A priority-inheritance futex word (`PTHREAD_PRIO_INHERIT`; a robust mutex is one too).
+const K_PI: u32 = 16;
+/// A robust mutex whose owner died: the next owner holds it and has not yet called `pthread_mutex_consistent`.
+const K_INCONSISTENT: u32 = 0x100;
+/// A robust mutex that was unlocked while inconsistent: no one can lock it again.
+const K_NOTRECOVERABLE: u32 = 0x200;
+
+/// The owner-died bit of a PI word (SCHED-SMP-SPEC 4.8): the kernel sets it, and refuses the lock, when the owner's thread or process ended holding it.
+const OWNER_DIED: u32 = 1 << 30;
+
+const EOWNERDEAD: c_int = 130;
+const ENOTRECOVERABLE: c_int = 131;
+const ENOTSUP: c_int = 95;
+
+/// The futex flags word a lock with these kind bits uses.
+fn futex_flags_of(kind: u32) -> u64 {
+    if kind & K_SHARED != 0 {
+        rt::abi::futex_flags::SHARED
+    } else {
+        0
+    }
+}
+
+/// Set once any wait has found that its memory cannot hold a shared futex (see `wait_on`): from then on a shared wake also wakes the private key.
+static SHARED_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `futex_wait` for a word of a lock with these flags: the plain call for a private one (nothing about it changed), the extended one with the SHARED flag for a shared one.
+/// A process-shared object may lie in any memory, and the kernel refuses (BAD_STATE) a shared futex in a mapping a write can replace the page of (a private or copy-on-write
+/// mapping: every page of a process that has forked). Such an object can only be shared by the threads of one process, so the wait falls back to the private key, and wakes
+/// (`wake_on`) then name both keys.
+pub(crate) fn wait_on(w: &AtomicU32, expected: u32, deadline: u64, flags: u64) -> rt::Ret {
+    wait_flags(w, expected, deadline, flags, 0)
+}
+
+/// `wait_on` with a bitset (`bits` 0: none).
+pub(crate) fn wait_flags(
+    w: &AtomicU32,
+    expected: u32,
+    deadline: u64,
+    flags: u64,
+    bits: u32,
+) -> rt::Ret {
+    let shared = flags & rt::abi::futex_flags::SHARED != 0;
+    let bitset = if bits != 0 {
+        rt::abi::futex_flags::BITSET
+    } else {
+        0
+    };
+    if flags == 0 && bits == 0 {
+        return rt::sys::futex_wait(w.as_ptr(), expected, deadline);
+    }
+    let r = rt::sys::futex_wait_ext(w.as_ptr(), expected, deadline, flags | bitset, bits);
+    if shared && r.status() == Some(Status::BadState) {
+        SHARED_REFUSED.store(true, Ordering::SeqCst);
+        return rt::sys::futex_wait_ext(w.as_ptr(), expected, deadline, bitset, bits);
+    }
+    r
+}
+
+/// `futex_wake` likewise.
+pub(crate) fn wake_on(w: &AtomicU32, count: u32, flags: u64) {
+    wake_flags(w, count, flags, 0);
+}
+
+/// `wake_on` with a bitset (`bits` 0: none).
+pub(crate) fn wake_flags(w: &AtomicU32, count: u32, flags: u64, bits: u32) {
+    let bitset = if bits != 0 {
+        rt::abi::futex_flags::BITSET
+    } else {
+        0
+    };
+    if flags == 0 && bits == 0 {
+        rt::sys::futex_wake(w.as_ptr(), count);
+        return;
+    }
+    let r = rt::sys::futex_wake_ext(w.as_ptr(), count, flags | bitset, bits);
+    // (a sleeper that fell back to the private key: a waiter sets the flag before it sleeps, so a wake that reads it clear follows a change the waiter's own check saw)
+    if flags & rt::abi::futex_flags::SHARED != 0
+        && SHARED_REFUSED.load(Ordering::SeqCst)
+        && (r.status != 0 || (r.a1 as u64) < u64::from(count))
+    {
+        rt::sys::futex_wake_ext(w.as_ptr(), count, bitset, bits);
+    }
+}
+
+/// The kernel's thread id of the calling thread: the owner a priority-inheritance word holds, and who owns a shared lock (a thread control block's address means nothing in another
+/// process). Cached in the thread's control block (a fork child clears it: `forget_tid`).
+pub fn my_tid() -> u32 {
+    let t = tcb();
+    if !t.is_null() {
+        // SAFETY: a TCB made by this library lives until its thread is joined.
+        let v = unsafe { (*t).tid.load(Ordering::Relaxed) };
+        if v != 0 {
+            return v;
+        }
+    }
+    let id = rt::sys::thread_record(0).map_or(0, |r| r.tid as u32);
+    if !t.is_null() && id != 0 {
+        // SAFETY: as above.
+        unsafe { (*t).tid.store(id, Ordering::Relaxed) };
+    }
+    id
+}
+
+/// A fork child's thread has a new kernel thread id: the copy of the TCB holds its parent's.
+pub fn forget_tid() {
+    let t = tcb();
+    if !t.is_null() {
+        // SAFETY: a TCB made by this library lives until its thread is joined.
+        unsafe { (*t).tid.store(0, Ordering::Relaxed) };
+    }
+}
+
+/// Who owns this lock: a kernel thread id for a shared or priority-inheritance one, the TCB's address for the rest.
+fn owner_of_kind(kind: u32) -> usize {
+    if kind & (K_SHARED | K_PI) != 0 {
+        my_tid() as usize
+    } else {
+        owner_id()
+    }
 }
 
 #[repr(C)]
@@ -408,14 +625,81 @@ pub unsafe extern "C" fn pthread_mutexattr_settype(a: *mut MutexAttr, kind: c_in
     if !(0..=2).contains(&kind) {
         return EINVAL;
     }
-    (*a).kind = kind as u32;
+    (*a).kind = ((*a).kind & !K_TYPE) | kind as u32;
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_gettype(a: *const MutexAttr, kind: *mut c_int) -> c_int {
+    *kind = ((*a).kind & K_TYPE) as c_int;
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_setpshared(a: *mut MutexAttr, shared: c_int) -> c_int {
+    match shared {
+        0 => (*a).kind &= !K_SHARED,
+        1 => (*a).kind |= K_SHARED,
+        _ => return EINVAL,
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_getpshared(
+    a: *const MutexAttr,
+    shared: *mut c_int,
+) -> c_int {
+    *shared = c_int::from((*a).kind & K_SHARED != 0);
+    0
+}
+/// `PTHREAD_MUTEX_STALLED` (0) or `PTHREAD_MUTEX_ROBUST` (1).
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_setrobust(a: *mut MutexAttr, robust: c_int) -> c_int {
+    match robust {
+        0 => (*a).kind &= !K_ROBUST,
+        1 => (*a).kind |= K_ROBUST,
+        _ => return EINVAL,
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_getrobust(
+    a: *const MutexAttr,
+    robust: *mut c_int,
+) -> c_int {
+    *robust = c_int::from((*a).kind & K_ROBUST != 0);
+    0
+}
+/// `PTHREAD_PRIO_NONE` (0) or `PTHREAD_PRIO_INHERIT` (1): the mutex is a priority-inheritance futex. `PTHREAD_PRIO_PROTECT` (2, a ceiling) is `ENOTSUP`: the kernel lends
+/// priority to the owner of a lock that is waited for (OD88) and has no ceiling.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_setprotocol(
+    a: *mut MutexAttr,
+    protocol: c_int,
+) -> c_int {
+    match protocol {
+        0 => (*a).kind &= !K_PI,
+        1 => (*a).kind |= K_PI,
+        2 => return ENOTSUP,
+        _ => return EINVAL,
+    }
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutexattr_getprotocol(
+    a: *const MutexAttr,
+    protocol: *mut c_int,
+) -> c_int {
+    *protocol = c_int::from((*a).kind & K_PI != 0);
     0
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_init(m: *mut Mutex_, attr: *const MutexAttr) -> c_int {
+    let mut kind = if attr.is_null() { 0 } else { (*attr).kind };
+    if kind & K_ROBUST != 0 {
+        kind |= K_PI; // (a robust mutex is a PI futex whatever its protocol, OF4)
+    }
     (*m).state.store(0, Ordering::Relaxed);
-    (*m).kind = if attr.is_null() { 0 } else { (*attr).kind };
+    (*m).kind.store(kind, Ordering::Relaxed);
     (*m).count = 0;
     (*m).owner.store(0, Ordering::Relaxed);
     0
@@ -425,106 +709,378 @@ pub extern "C" fn pthread_mutex_destroy(_m: *mut Mutex_) -> c_int {
     0
 }
 
-fn lock_word(w: &AtomicU32, deadline: u64) -> bool {
-    if w.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
-    {
-        return true;
-    }
+/// The slow part of a lock on the 0/1/2 word: announce a sleeper (2), sleep while it says 2; if the lock just became free we own it (as contended).
+/// `false` only on a timeout.
+fn lock_slow(w: &AtomicU32, deadline: u64, flags: u64) -> bool {
     loop {
-        // announce a sleeper (2); if the lock just became free we own it (as contended)
         if w.swap(2, Ordering::Acquire) == 0 {
             return true;
         }
-        let r = rt::sys::futex_wait(w.as_ptr(), 2, deadline);
-        if r.status() == Some(rt::abi::status::Status::TimedOut) {
+        let r = wait_on(w, 2, deadline, flags);
+        if r.status() == Some(Status::TimedOut) {
             return false;
         }
     }
 }
 
-#[no_mangle]
-pub unsafe extern "C" fn pthread_mutex_lock(m: *mut Mutex_) -> c_int {
-    let me = owner_id();
-    let kind = (*m).kind;
-    if kind != 0 && (*m).owner.load(Ordering::Relaxed) == me {
-        if kind == 1 {
+fn lock_word(w: &AtomicU32, deadline: u64, flags: u64) -> bool {
+    if w.compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+        .is_ok()
+    {
+        return true;
+    }
+    lock_slow(w, deadline, flags)
+}
+
+/// How a lock call waits.
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    /// Until the lock is free.
+    Forever,
+    /// Not at all (`pthread_mutex_trylock`: `EBUSY`).
+    Never,
+    /// Until this time in milliseconds (`pthread_mutex_timedlock`: `ETIMEDOUT`).
+    Until(u64),
+}
+
+/// The lock of a priority-inheritance word (a robust mutex, or `PTHREAD_PRIO_INHERIT`): user mode takes a free word by compare-and-swap of 0 to the thread id; the kernel does the
+/// rest. 0, or `EOWNERDEAD` (a robust mutex whose owner died: the caller holds it and must make it consistent), `ENOTRECOVERABLE`, `EBUSY`, `ETIMEDOUT`, `EDEADLK`.
+unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
+    let kind = (*m).kind.load(Ordering::Relaxed);
+    if kind & K_NOTRECOVERABLE != 0 {
+        return ENOTRECOVERABLE;
+    }
+    let flags = futex_flags_of(kind);
+    let tid = my_tid();
+    if tid == 0 || tid > 0x3fff_ffff {
+        return ENOTSUP; // (the word holds 30 bits of thread id)
+    }
+    let w = &(*m).state;
+    loop {
+        if w.compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            return pi_acquired(m, tid, false);
+        }
+        let deadline = match wait {
+            Wait::Never => 0,
+            Wait::Until(ms) => ms,
+            Wait::Forever => u64::MAX,
+        };
+        let before = w.load(Ordering::SeqCst);
+        let r = rt::sys::futex_lock_pi_flags(w.as_ptr(), deadline, flags);
+        match r.status() {
+            Some(Status::Ok) => return pi_acquired(m, tid, false),
+            Some(Status::TimedOut) => {
+                return if wait == Wait::Never {
+                    EBUSY
+                } else {
+                    ETIMEDOUT
+                }
+            }
+            Some(Status::BadState) => {
+                // The kernel refuses a word whose owner died holding it (it has set the owner-died bit in it by now), and a lock that would wait for the caller itself.
+                let v = w.load(Ordering::Relaxed);
+                if v & OWNER_DIED != 0 {
+                    if kind & K_ROBUST == 0 {
+                        // (a lock that is not robust and whose owner died is held for good, as on any system; the call says so instead of sleeping for ever)
+                        return ENOTRECOVERABLE;
+                    }
+                    // The owner died: the first thread to replace the word with its own id owns the lock (the others find a live owner and wait for it as for any
+                    // lock). The state is kept in the mutex, not in the word, so that the kernel can queue waiters on it as on any lock.
+                    if w.compare_exchange(v, tid, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        return pi_acquired(m, tid, true);
+                    }
+                    continue;
+                }
+                // No owner-died bit: either the word moved on since the call began (an owner died with several waiters queued, and the first to wake has taken the word, or let go
+                // of it again: look again), or it is the caller's own (a lock it would wait for itself: EDEADLK, or EBUSY for a try), or the kernel refuses the memory (a shared
+                // PI futex in a private or copy-on-write mapping, which has no other process to share with: the call cannot be made good).
+                if v != before {
+                    continue;
+                }
+                if v & 0x3fff_ffff == tid {
+                    return if wait == Wait::Never { EBUSY } else { EDEADLK };
+                }
+                return EINVAL;
+            }
+            // (woken to look again, or the kernel had no room for a queue: nothing changed)
+            Some(Status::Interrupted) | Some(Status::NoMemory) | Some(Status::Retry) => {
+                rt::sys::thread_yield();
+            }
+            Some(Status::NotSupported) => return ENOTSUP,
+            _ => return EINVAL,
+        }
+    }
+}
+
+/// The caller now owns the PI word. A robust mutex that was left unrecoverable is let go and refused; one whose owner died is the caller's, inconsistent.
+unsafe fn pi_acquired(m: *mut Mutex_, tid: u32, owner_died: bool) -> c_int {
+    let kind = (*m).kind.load(Ordering::Relaxed);
+    if kind & K_NOTRECOVERABLE != 0 {
+        pi_release(m, kind, tid);
+        return ENOTRECOVERABLE;
+    }
+    (*m).owner.store(tid as usize, Ordering::Relaxed);
+    (*m).count = 1;
+    if owner_died || kind & K_INCONSISTENT != 0 {
+        (*m).kind.fetch_or(K_INCONSISTENT, Ordering::Relaxed);
+        return EOWNERDEAD;
+    }
+    0
+}
+
+/// Let go of a PI word the caller owns: compare-and-swap of its id to 0, or the kernel's hand-over when waiters have marked it.
+unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u32) {
+    let w = &(*m).state;
+    if w.compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
+        .is_err()
+    {
+        rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind));
+    }
+}
+
+/// The lock calls' common body: `contended` is a lock taken to come back from a condition wait, which marks the word as having sleepers (a broadcast may have moved sleepers
+/// onto it, `pthread_cond_broadcast`).
+unsafe fn mutex_lock(m: *mut Mutex_, wait: Wait, contended: bool) -> c_int {
+    let kind = (*m).kind.load(Ordering::Relaxed);
+    let me = owner_of_kind(kind);
+    if kind & K_TYPE != 0 && (*m).owner.load(Ordering::Relaxed) == me {
+        if kind & K_TYPE == 1 {
             (*m).count += 1;
             return 0;
         }
-        return EDEADLK;
+        return if wait == Wait::Never { EBUSY } else { EDEADLK };
     }
-    lock_word(&(*m).state, u64::MAX);
+    if kind & K_PI != 0 {
+        return pi_lock(m, wait);
+    }
+    let flags = futex_flags_of(kind);
+    let got = match wait {
+        Wait::Never => (*m)
+            .state
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok(),
+        Wait::Forever if contended => lock_slow(&(*m).state, u64::MAX, flags),
+        Wait::Forever => lock_word(&(*m).state, u64::MAX, flags),
+        Wait::Until(ms) if contended => lock_slow(&(*m).state, ms, flags),
+        Wait::Until(ms) => lock_word(&(*m).state, ms, flags),
+    };
+    if !got {
+        return if wait == Wait::Never {
+            EBUSY
+        } else {
+            ETIMEDOUT
+        };
+    }
     (*m).owner.store(me, Ordering::Relaxed);
     (*m).count = 1;
     0
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn pthread_mutex_lock(m: *mut Mutex_) -> c_int {
+    mutex_lock(m, Wait::Forever, false)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_trylock(m: *mut Mutex_) -> c_int {
-    let me = owner_id();
-    if (*m).kind == 1 && (*m).owner.load(Ordering::Relaxed) == me {
-        (*m).count += 1;
-        return 0;
-    }
-    if (*m)
-        .state
-        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_ok()
-    {
-        (*m).owner.store(me, Ordering::Relaxed);
-        (*m).count = 1;
-        0
-    } else {
-        EBUSY
-    }
+    mutex_lock(m, Wait::Never, false)
+}
+
+/// Lock, giving up at the absolute `CLOCK_REALTIME` time `abs`.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutex_timedlock(m: *mut Mutex_, abs: *const Timespec) -> c_int {
+    mutex_lock(m, Wait::Until(deadline_of(&*abs)), false)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_mutex_unlock(m: *mut Mutex_) -> c_int {
-    let me = owner_id();
-    if (*m).kind != 0 && (*m).owner.load(Ordering::Relaxed) != me {
+    let kind = (*m).kind.load(Ordering::Relaxed);
+    let me = owner_of_kind(kind);
+    let checked = kind & (K_TYPE | K_PI) != 0;
+    if checked && (*m).owner.load(Ordering::Relaxed) != me {
         return EPERM;
     }
-    if (*m).kind == 1 && (*m).count > 1 {
+    if kind & K_TYPE == 1 && (*m).count > 1 {
         (*m).count -= 1;
         return 0;
     }
     (*m).owner.store(0, Ordering::Relaxed);
     (*m).count = 0;
-    if (*m).state.swap(0, Ordering::Release) == 2 {
-        rt::sys::futex_wake((*m).state.as_ptr(), 1);
+    if kind & K_PI != 0 {
+        // A robust mutex let go while inconsistent is lost: no later lock gets it (`ENOTRECOVERABLE`).
+        if kind & K_INCONSISTENT != 0 {
+            (*m).kind
+                .fetch_xor(K_INCONSISTENT | K_NOTRECOVERABLE, Ordering::Relaxed);
+        }
+        pi_release(m, kind, me as u32);
+        return 0;
     }
+    if (*m).state.swap(0, Ordering::Release) == 2 {
+        wake_on(&(*m).state, 1, futex_flags_of(kind));
+    }
+    0
+}
+
+/// A robust mutex that `pthread_mutex_lock` gave to its caller with `EOWNERDEAD` is made usable again by the state it protects having been repaired.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_mutex_consistent(m: *mut Mutex_) -> c_int {
+    let kind = (*m).kind.load(Ordering::Relaxed);
+    if kind & K_ROBUST == 0 || kind & K_INCONSISTENT == 0 {
+        return EINVAL;
+    }
+    if (*m).owner.load(Ordering::Relaxed) != owner_of_kind(kind) {
+        return EPERM;
+    }
+    (*m).kind.fetch_and(!K_INCONSISTENT, Ordering::Relaxed);
     0
 }
 
 // ---- condition variables ----
 
+/// A condition variable (`pthread_cond_t`, 16 bytes). A waiter sleeps on `seq`; a signal changes it and wakes one; a broadcast changes it, wakes one and **requeues the rest onto the
+/// mutex's word** (`futex_requeue`), so that they do not all wake to fight for the lock the broadcaster still holds. `state`: bit 0 process-shared, bit 1 the mutex word below may
+/// be requeued onto, the waiters counted from bit 8 (a signal or a broadcast with no waiter makes no call). `mutex`: the address of the lock word of the mutex the waiters hold
+/// (for a shared condition variable the distance from the condition variable, valid in any process that maps both in one region).
 #[repr(C)]
 pub struct Cond {
     seq: AtomicU32,
+    state: AtomicU32,
+    mutex: AtomicUsize,
 }
 
+const C_SHARED: u32 = 1;
+const C_REQUEUE: u32 = 2;
+const C_DESTROY: u32 = 4;
+const C_WAITER: u32 = 0x100;
+
 #[no_mangle]
-pub unsafe extern "C" fn pthread_cond_init(c: *mut Cond, _attr: *const c_void) -> c_int {
+pub unsafe extern "C" fn pthread_cond_init(c: *mut Cond, attr: *const c_int) -> c_int {
     (*c).seq.store(0, Ordering::Relaxed);
+    let shared = !attr.is_null() && *attr & 1 != 0;
+    (*c).state
+        .store(if shared { C_SHARED } else { 0 }, Ordering::Relaxed);
+    (*c).mutex.store(0, Ordering::Relaxed);
     0
 }
 #[no_mangle]
-pub extern "C" fn pthread_cond_destroy(_c: *mut Cond) -> c_int {
+pub unsafe extern "C" fn pthread_cond_destroy(c: *mut Cond) -> c_int {
+    // The waiters a broadcast has woken (or moved onto the mutex) still touch the condition variable once as they leave, so a destroy that frees the memory waits for them.
+    let state = (*c).state.fetch_or(C_DESTROY, Ordering::SeqCst) | C_DESTROY;
+    let flags = cond_flags(state);
+    loop {
+        let s = (*c).state.load(Ordering::SeqCst);
+        if s < C_WAITER {
+            return 0;
+        }
+        wait_on(&(*c).state, s, u64::MAX, flags);
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_init(a: *mut c_int) -> c_int {
+    *a = 0;
     0
+}
+#[no_mangle]
+pub extern "C" fn pthread_condattr_destroy(_a: *mut c_int) -> c_int {
+    0
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_setpshared(a: *mut c_int, shared: c_int) -> c_int {
+    match shared {
+        0 | 1 => {
+            *a = (*a & !1) | shared;
+            0
+        }
+        _ => EINVAL,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn pthread_condattr_getpshared(a: *const c_int, shared: *mut c_int) -> c_int {
+    *shared = *a & 1;
+    0
+}
+
+fn cond_flags(state: u32) -> u64 {
+    if state & C_SHARED != 0 {
+        rt::abi::futex_flags::SHARED
+    } else {
+        0
+    }
+}
+
+/// Whether the two addresses are in one mapping of the calling process: a shared condition variable and its mutex are found by their distance, which means the same words in every
+/// process only when both lie in one region of the memory they share.
+fn one_region(a: usize, b: usize) -> bool {
+    let Some(me) = crate::compat::my_process() else {
+        return false;
+    };
+    let mut rec = [0u64; 8];
+    // (the cheap form: the layout only, the first two words, the base and the length)
+    let r = rt::sys::process_map_info_raw(me, a as u64, rec.as_mut_ptr() as usize, 16);
+    if r.status != 0 {
+        return false;
+    }
+    let (base, len) = (rec[0] as usize, rec[1] as usize);
+    base <= a && a < base + len && base <= b && b + 4 <= base + len
+}
+
+/// Remember the mutex the caller is about to give up, for a broadcast to requeue onto (only a private-futex mutex of the same sharing as the condition variable: a priority-inheritance
+/// word's waiters are queued by the kernel's own unlock, which a plain requeue would bypass).
+unsafe fn note_mutex(c: *mut Cond, m: *mut Mutex_, state: u32) {
+    let kind = (*m).kind.load(Ordering::Relaxed);
+    let word = (*m).state.as_ptr() as usize;
+    let same = (kind & K_SHARED != 0) == (state & C_SHARED != 0);
+    if kind & K_PI != 0 || !same {
+        if state & C_REQUEUE != 0 {
+            (*c).state.fetch_and(!C_REQUEUE, Ordering::Relaxed);
+        }
+        return;
+    }
+    let stored = if state & C_SHARED != 0 {
+        word.wrapping_sub(c as usize)
+    } else {
+        word
+    };
+    if state & C_REQUEUE != 0 && (*c).mutex.load(Ordering::Relaxed) == stored {
+        return;
+    }
+    if state & C_SHARED != 0 && !one_region(c as usize, word) {
+        (*c).state.fetch_and(!C_REQUEUE, Ordering::Relaxed);
+        return;
+    }
+    (*c).mutex.store(stored, Ordering::Relaxed);
+    (*c).state.fetch_or(C_REQUEUE, Ordering::SeqCst);
 }
 
 unsafe fn cond_wait(c: *mut Cond, m: *mut Mutex_, deadline: u64) -> c_int {
-    let seq = (*c).seq.load(Ordering::Relaxed);
+    let kind = (*m).kind.load(Ordering::Relaxed);
+    if kind & (K_TYPE | K_PI) != 0 && (*m).owner.load(Ordering::Relaxed) != owner_of_kind(kind) {
+        return EPERM; // (the caller does not hold it)
+    }
+    let state = (*c).state.fetch_add(C_WAITER, Ordering::SeqCst) + C_WAITER;
+    let seq = (*c).seq.load(Ordering::SeqCst);
+    note_mutex(c, m, state);
     // release the mutex completely (a recursive one is released to depth 0 and restored after)
     let depth = (*m).count;
     (*m).count = 1;
     pthread_mutex_unlock(m);
-    let r = rt::sys::futex_wait((*c).seq.as_ptr(), seq, deadline);
-    pthread_mutex_lock(m);
+    let flags = cond_flags(state);
+    let r = wait_on(&(*c).seq, seq, deadline, flags);
+    // (the last touch of the condition variable: a destroy that waits for the count to go (`pthread_cond_destroy`) is woken by it)
+    let old = (*c).state.fetch_sub(C_WAITER, Ordering::SeqCst);
+    if old & C_DESTROY != 0 && old - C_WAITER < C_WAITER {
+        wake_on(&(*c).state, u32::MAX, flags);
+    }
+    // (a sleeper a broadcast moved onto the mutex's word is woken by an unlock, which wakes one only if the word says there are sleepers: so the lock comes back marked as one)
+    let rc = mutex_lock(m, Wait::Forever, true);
     (*m).count = depth.max(1);
-    if r.status() == Some(rt::abi::status::Status::TimedOut) {
+    if rc != 0 {
+        rc // (EOWNERDEAD: the caller holds the mutex, and has to make it consistent)
+    } else if r.status() == Some(Status::TimedOut) {
         ETIMEDOUT
     } else {
         0
@@ -551,6 +1107,11 @@ fn deadline_of(ts: &Timespec) -> u64 {
     ms.max(1) as u64
 }
 
+/// `deadline_of` for the C library's other modules (semaphores, barriers, read-write locks): the caller's `timespec` pointer.
+pub(crate) unsafe fn deadline_of_ptr(ts: *const Timespec) -> u64 {
+    deadline_of(&*ts)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_timedwait(
     c: *mut Cond,
@@ -562,16 +1123,75 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
 
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_signal(c: *mut Cond) -> c_int {
-    (*c).seq.fetch_add(1, Ordering::Release);
-    rt::sys::futex_wake((*c).seq.as_ptr(), 1);
+    (*c).seq.fetch_add(1, Ordering::SeqCst);
+    let state = (*c).state.load(Ordering::SeqCst);
+    if state >= C_WAITER {
+        wake_on(&(*c).seq, 1, cond_flags(state));
+    }
     0
 }
 
+/// Wake every waiter: one is woken and the rest are moved to the mutex's word (`futex_requeue`, with the SHARED flag for a shared condition variable), and each wakes in turn as the
+/// one before it unlocks. A waiter whose mutex cannot be a requeue target (a priority-inheritance one, one of another sharing than the condition variable, or one the two do
+/// not share a region with), or a requeue that finds the word changed, wake everyone.
 #[no_mangle]
 pub unsafe extern "C" fn pthread_cond_broadcast(c: *mut Cond) -> c_int {
-    (*c).seq.fetch_add(1, Ordering::Release);
-    rt::sys::futex_wake((*c).seq.as_ptr(), u32::MAX);
+    let new = (*c).seq.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let state = (*c).state.load(Ordering::SeqCst);
+    if state < C_WAITER {
+        return 0;
+    }
+    let flags = cond_flags(state);
+    if state & C_REQUEUE != 0 {
+        let stored = (*c).mutex.load(Ordering::Relaxed);
+        let word = if flags != 0 {
+            (c as usize).wrapping_add(stored)
+        } else {
+            stored
+        };
+        if flags == 0 || one_region(c as usize, word) {
+            let r = rt::sys::futex_requeue(
+                (*c).seq.as_ptr(),
+                word as *const u32,
+                1,
+                u32::MAX,
+                new,
+                flags,
+            );
+            // (sleepers moved, whatever the status: a call that ran out of memory part way has moved some, and they are on the word now; a call that moved none must not touch the
+            // word, which its mutex may no longer own)
+            if r.a2 > 0 {
+                // SAFETY: the word of a mutex that sleepers are queued on, which exists while they wait.
+                mark_contended(&*(word as *const AtomicU32), flags);
+            }
+            if r.status == 0 {
+                return 0;
+            }
+        }
+    }
+    wake_on(&(*c).seq, u32::MAX, flags);
     0
+}
+
+/// After a requeue the sleepers are on the mutex's word, and only an unlock that finds it at 2 wakes one: a word that says "locked" is made to say "locked, with sleepers", and one that
+/// is free (the broadcaster did not hold the mutex, and it was let go before the requeue) wakes one sleeper, which takes the lock as contended and wakes the next as it lets go.
+fn mark_contended(w: &AtomicU32, flags: u64) {
+    loop {
+        match w.load(Ordering::SeqCst) {
+            0 => {
+                wake_on(w, 1, flags);
+                return;
+            }
+            1 => {
+                if w.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            _ => return,
+        }
+    }
 }
 
 // ---- once and keys ----

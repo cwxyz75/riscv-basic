@@ -224,10 +224,12 @@ pub const CALLS: &[usize] = &[
     nr::EVENT_SIGNAL,
     nr::OBJECT_SIGNALS,
     nr::OBJECT_GET_INFO,
+    nr::OBJECT_SET_NAME,
     nr::PORT_CREATE,
     nr::PORT_BIND,
     nr::PORT_REARM,
     nr::PORT_UNBIND,
+    nr::PORT_QUEUE,
     nr::VMO_CREATE,
     nr::VMO_READ,
     nr::VMO_WRITE,
@@ -252,7 +254,7 @@ fn wants(n: usize) -> Option<Kind> {
         nr::CHANNEL_WRITE | nr::CHANNEL_READ | nr::CHANNEL_READ_TXID => Kind::Channel,
         nr::SOCKET_WRITE | nr::SOCKET_READ | nr::SOCKET_SHUTDOWN => Kind::Socket,
         nr::EVENT_SIGNAL => Kind::Event,
-        nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND => Kind::Port,
+        nr::PORT_BIND | nr::PORT_REARM | nr::PORT_UNBIND | nr::PORT_QUEUE => Kind::Port,
         nr::VMO_READ | nr::VMO_WRITE | nr::VMO_COMMIT => Kind::Vmo,
         nr::JOB_CREATE | nr::JOB_SET_LIMITS => Kind::Job,
         nr::VMO_CREATE_DMA_IN | nr::IODOMAIN_CREATE | nr::RESOURCE_SWAP => Kind::Resource,
@@ -408,6 +410,12 @@ impl Gen {
                 c.args[2] = self.ptr(size);
                 c.args[3] = size;
             }
+            // (OF6: a name of any length up to past the 32-byte limit, from a buffer of random bytes, so control characters and invalid UTF-8 are tried)
+            nr::OBJECT_SET_NAME => {
+                let len = self.below(abi::name::MAX_BYTES as u64 + 8);
+                c.args[1] = self.ptr(len);
+                c.args[2] = len;
+            }
             nr::HANDLE_DUPLICATE | nr::HANDLE_REPLACE => {
                 // the same rights, or (four times in ten) a random subset of the assigned ones
                 c.args[1] = if self.below(10) < 4 {
@@ -515,6 +523,17 @@ impl Gen {
                 ];
             }
             nr::PORT_REARM | nr::PORT_UNBIND => c.args[1] = self.below(8),
+            // a user packet: a small key, four words of payload (a post is charged to the port's job and freed with the port)
+            nr::PORT_QUEUE => {
+                c.args = [
+                    handle,
+                    self.below(8),
+                    self.next_u64(),
+                    self.next_u64(),
+                    self.next_u64(),
+                    self.next_u64(),
+                ]
+            }
             nr::VMO_READ | nr::VMO_WRITE => {
                 let len = self.below(65);
                 let at = self.ptr(len.max(1));

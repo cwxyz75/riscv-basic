@@ -166,6 +166,7 @@ pub fn spawn_in_exact(
         return early(handles, sys_err(p.status));
     }
     let proc = p.a1 as u64;
+    label_process(proc, startup, handles.len());
     let mut moved = false;
     let result = build_and_start(proc, &parsed, image, startup, handles, job, &mut moved);
     match result {
@@ -191,6 +192,21 @@ pub fn spawn_in_exact(
             }
             Err(e)
         }
+    }
+}
+
+/// Give the new process (the full handle, before it is narrowed) a display name from the program's name in the startup message: the last path component
+/// of `args[0]`. **A label only (NM1)**: a dump or `ps` prints it; nothing looks a process up by it. Errors are ignored (an unnamed process is valid).
+fn label_process(proc: u64, startup: &[u8], handles: usize) {
+    let Ok(st) = proto::startup::Startup::decode(startup, handles) else {
+        return;
+    };
+    let Some(arg0) = st.args.first() else {
+        return;
+    };
+    let base = arg0.rsplit(|&b| b == b'/').next().unwrap_or(&[]);
+    if let Ok(s) = core::str::from_utf8(base) {
+        let _ = crate::name::set_fitted(proc, s);
     }
 }
 

@@ -69,11 +69,11 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job: JobId::ROOT,
         stacks: Default::default(),
         stack_hint: 0,
         libsys: Default::default(),
+        clock: 0,
     }
 }
 

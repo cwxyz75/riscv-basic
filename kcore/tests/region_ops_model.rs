@@ -129,7 +129,7 @@ fn finish(
     (perms, max): (Perms, Perms),
 ) -> Result<(), RegionError> {
     let fam = a.replace_prepare_in(mem, (start, len, token), (vid, vp), perms)?;
-    a.replace_swap_in(mem, (start, start + len), (vid, vp, fam), (perms, max));
+    a.replace_swap_in(mem, (start, start + len), (vid, 0, vp, fam), (perms, max));
     Ok(())
 }
 

@@ -109,6 +109,9 @@ struct KThread {
     name: &'static str,
     /// Nobody will `join` this thread: when it exits, the hart that switches away from it frees it (`finish_switch`).
     detached: bool,
+    /// The display name of a user thread (OF6, NM1: **for display only**): set by `object_set_name`, printed by the dumps, never decided by. Empty for a kernel
+    /// thread (`name` is its label) and until a program sets one.
+    user_name: kcore::name::DisplayName,
 }
 
 // T254: what a thread's entry in `Kernel::threads` and its boxed context hold of the heap, as the allocator charges it, is paid by the thread's
@@ -159,6 +162,37 @@ pub fn bind_user(tid: Tid, b: UserBinding) {
     if let Some(t) = kernel().threads.get_mut(&tid) {
         t.user = Some(b);
     }
+}
+
+/// The display name of thread `tid` (OF6, a `TT` lock; `None`: no such thread). **For display only (NM1).**
+pub fn user_name(tid: Tid) -> Option<kcore::name::DisplayName> {
+    kernel().threads.get(&tid).map(|t| t.user_name)
+}
+
+/// Replace the display name of thread `tid` whole (OF6, a `TT` lock; `false`: no such thread). Allocates nothing.
+pub fn set_user_name(tid: Tid, name: kcore::name::DisplayName) -> bool {
+    match kernel().threads.get_mut(&tid) {
+        Some(t) => {
+            t.user_name = name;
+            true
+        }
+        None => false,
+    }
+}
+
+/// A user thread's display name and its process id, for a report that may be written while this hart or another holds the thread table (a panic): `None` when the
+/// table is taken, has no such thread or the thread is a kernel thread (it has no process); never waits.
+pub fn try_user_label(tid: Tid) -> Option<(kcore::name::DisplayName, u64)> {
+    // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when taking `TT` is legal now)
+    if crate::percpu::this()
+        .held
+        .with(|h| h.check(klock::Class::Tt, 0).is_err())
+    {
+        return None;
+    }
+    let g = KERNEL.try_lock()?;
+    let t = g.as_ref()?.threads.get(&tid)?;
+    Some((t.user_name, t.user?.pid))
 }
 
 /// What thread `tid`'s return to user mode needs, if the full path has recorded it (a `TT` lock, no big lock).
@@ -215,6 +249,16 @@ pub fn set_placement(code: u64) -> bool {
     };
     sched().set_policy(policy);
     true
+}
+
+/// The processes' CPU clocks (OF2): the scheduler's table, which `UserState::clocks` shares.
+pub fn clock_table() -> alloc::sync::Arc<kcore::cpuclock::ClockTable> {
+    sched().clock_table().clone()
+}
+
+/// The scheduler as the CPU clocks' source for the timer table (OF2).
+pub fn cpu_source() -> &'static dyn kcore::cpuclock::CpuSource {
+    sched()
 }
 
 /// The scheduler (every method takes `&self`; interrupts must be off).
@@ -307,6 +351,7 @@ pub fn init(boot_prio: Prio) {
             stack: None,
             name: "boot",
             detached: false,
+            user_name: kcore::name::DisplayName::EMPTY,
         },
     );
     *KERNEL.lock() = Some(Kernel {
@@ -386,6 +431,7 @@ pub fn join_scheduler() -> ! {
                 stack: None,
                 name: "idle",
                 detached: false,
+                user_name: kcore::name::DisplayName::EMPTY,
             },
         );
         set_running(tid);
@@ -574,7 +620,9 @@ fn hart_idle_step() -> bool {
             if sched().is_scheduler_online(hart()) {
                 return false; // (the call has published Draining but `begin_offline` has not finished, or was refused: nothing to drain yet)
             }
-            let left = sched().evacuate(hart());
+            // (OF1) the kernel timer objects homed here go to an online hart too: they fire there from now on
+            let timers_left = crate::user::timers::evacuate(hart());
+            let left = sched().evacuate(hart()).saturating_add(timers_left);
             // (what moved away may be a sleeper whose timer is now on a hart asleep with nothing armed, or a thread queued there: those harts are marked and must look)
             let pokes = sched().take_pokes();
             send_pokes(pokes, hart());
@@ -754,6 +802,18 @@ pub fn spawn_free(name: &'static str, prio: Prio, entry: fn(usize), arg: usize) 
     spawn_with_affinity(name, prio, entry, arg, false, None)
 }
 
+/// `spawn_free` for a process's thread: born with its process's CPU clock (OF2), so its first charge is already the process's.
+pub fn spawn_free_clocked(
+    name: &'static str,
+    prio: Prio,
+    entry: fn(usize),
+    arg: usize,
+    clock: kcore::cpuclock::ClockTag,
+) -> Tid {
+    let thread = new_kthread(name, entry, arg, false);
+    register_kthread(thread, prio, None, clock)
+}
+
 /// (self-test) Create a thread that runs only on hart `hart`.
 #[cfg(not(feature = "release"))]
 pub fn spawn_on(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, hart: usize) -> Tid {
@@ -773,23 +833,33 @@ fn spawn_with_affinity(
     affinity: Option<usize>,
 ) -> Tid {
     let thread = new_kthread(name, entry, arg, detached);
-    register_kthread(thread, prio, affinity)
+    register_kthread(thread, prio, affinity, 0)
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: the priority passed by kernel code is valid (it was chosen in this crate)
-fn register_kthread(thread: KThread, prio: Prio, affinity: Option<usize>) -> Tid {
+fn register_kthread(
+    thread: KThread,
+    prio: Prio,
+    affinity: Option<usize>,
+    clock: kcore::cpuclock::ClockTag,
+) -> Tid {
     // (class N: the scheduler's queues, timers and maps grow here, and a thread that has been made cannot be refused; `prepare_user_thread` made the
     // room that can be refused: the stack)
-    register_kthread_inner(thread, prio, affinity)
+    register_kthread_inner(thread, prio, affinity, clock)
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: as above
-fn register_kthread_inner(thread: KThread, prio: Prio, affinity: Option<usize>) -> Tid {
+fn register_kthread_inner(
+    thread: KThread,
+    prio: Prio,
+    affinity: Option<usize>,
+    clock: kcore::cpuclock::ClockTag,
+) -> Tid {
     irq::off(|| {
         heap::nofail(|| {
             let mut k = kernel();
             let tid = sched()
-                .spawn_on(hart(), SchedAttr { prio, rr: false }, affinity)
+                .spawn_on_clocked(hart(), SchedAttr { prio, rr: false }, affinity, clock)
                 .expect("valid priority");
             k.threads.insert(tid, thread);
             note_resched();
@@ -816,11 +886,12 @@ pub fn spawn_prepared(
     entry: fn(usize),
     arg: usize,
     pin: Option<usize>,
+    clock: kcore::cpuclock::ClockTag,
 ) -> Tid {
     // (class N from here: the stack was the room that could be refused)
     heap::nofail(|| {
         let thread = kthread_on(p.0, name, entry, arg, true);
-        register_kthread(thread, prio, pin)
+        register_kthread(thread, prio, pin, clock)
     })
 }
 
@@ -928,6 +999,7 @@ fn kthread_on(
         stack: Some(stack),
         name,
         detached,
+        user_name: kcore::name::DisplayName::EMPTY,
     }
 }
 
@@ -1308,7 +1380,18 @@ pub fn stall_lines(started: usize) -> alloc::vec::Vec<alloc::string::String> {
             v.push(line);
         }
     }
+    stall_names(&mut v);
     v
+}
+
+/// The names the programs gave their threads, as stall lines, to read the lines above by (OF6; display only). A frame of its own (KT13).
+#[inline(never)]
+fn stall_names(v: &mut alloc::vec::Vec<alloc::string::String>) {
+    for (tid, t) in kernel().threads.iter() {
+        if !t.user_name.as_bytes().is_empty() {
+            v.push(alloc::format!("thread {tid} is named {:?}", t.user_name));
+        }
+    }
 }
 
 /// `hart_states` in every build.
@@ -1390,6 +1473,10 @@ pub fn program_timer() -> Option<u64> {
     let h = hart();
     #[allow(unused_mut)] // (`ev` is changed only in debug builds)
     let mut ev = sched().next_event_on(h);
+    // (OF1) a kernel timer object's hard expiry on this hart, read from the hints with no lock
+    if let Some(t) = crate::user::timers::next_hard(h) {
+        ev = Some(ev.map_or(t, |e| e.min(t)));
+    }
     #[cfg(debug_assertions)]
     if sched().queued_on(h) > 0 {
         let at = WD_AT
@@ -1412,6 +1499,17 @@ pub fn timer_interrupt() -> bool {
     let now = now_ns();
     #[cfg(debug_assertions)]
     starvation_watchdog(h, now);
+    // (OF1) expire the kernel timer objects due on this hart first: their waiters are woken before the designation below is made. One look at the hint, and
+    // the object lock only when something is due.
+    if crate::user::timers::due(h, now) {
+        crate::user::timers::tick(h, now);
+    }
+    // (OF2) a CPU clock at its alarm: `cpu_poll` charges the running thread up to now, and if that, or a switch since the last interrupt, found a thread's or a process's
+    // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one take of its
+    // own hart's queue lock and a flag test.
+    if sched().cpu_poll(h) {
+        crate::user::timers::cpu_tick(h);
+    }
     let (pokes, switch) = {
         let sc = sched();
         sc.tick_on(h, now);
@@ -1424,6 +1522,35 @@ pub fn timer_interrupt() -> bool {
     send_pokes(pokes, h);
     program_timer();
     switch
+}
+
+/// The CPU timers of this hart had more due than one interrupt fires: its next event is now (OF2).
+pub fn raise_cpu_hit(h: usize) {
+    sched().raise_cpu_hit(h);
+}
+
+/// A timer call that may have changed what the harts must be armed for (`timer_set`, `timer_take`) is over: send the pokes it owes (a CPU timer's alarm changed:
+/// the hart that runs the subject looks again) and arm this hart's timer (OF1, OF2).
+pub fn timer_call_done() {
+    irq::off(note_resched);
+}
+
+/// What the timer calls need to know about their caller (OF1): the clock, the hart the timer will be homed on and the calling thread's timer slack. Only
+/// `timer_create`, `timer_set` and `timer_take` look at it, so every other call gets the empty environment and pays nothing (no clock read, no record lookup).
+pub fn timer_env(call: usize) -> kcore::timer::Env {
+    use abi::syscall::{TIMER_CREATE, TIMER_SET, TIMER_TAKE};
+    if !matches!(call, TIMER_CREATE | TIMER_SET | TIMER_TAKE) {
+        return kcore::timer::Env::default();
+    }
+    irq::off(|| kcore::timer::Env {
+        now: now_ns(),
+        hart: hart(),
+        slack: if call == TIMER_CREATE {
+            sched().timer_slack_of(running_here()).unwrap_or(0)
+        } else {
+            0
+        },
+    })
 }
 
 /// Nanoseconds since boot (the clock user mode sees; AB2).
@@ -2234,6 +2361,7 @@ const REPORT_THREADS: usize = 32;
 struct ThreadReport {
     tid: Tid,
     name: &'static str,
+    user_name: kcore::name::DisplayName,
     pid: Option<u64>,
     state: Option<State>,
     ra: u64,
@@ -2293,6 +2421,7 @@ pub fn report_threads(skip: &[Tid]) {
             out.push(ThreadReport {
                 tid,
                 name: t.name,
+                user_name: t.user_name,
                 pid: t.user.map(|u| u.pid),
                 state: sc.state(tid),
                 ra,
@@ -2308,9 +2437,10 @@ pub fn report_threads(skip: &[Tid]) {
     for r in reports {
         // (one line, one print: the console lock is per print, and another hart's output must not land inside it)
         let mut line = alloc::format!(
-            "leak: thread {} {:?} pid {:?} state {:?} on a hart {} in transit {} ra {:#x} [stack",
+            "leak: thread {} {:?} named {:?} pid {:?} state {:?} on a hart {} in transit {} ra {:#x} [stack",
             r.tid,
             r.name,
+            r.user_name,
             r.pid,
             r.state,
             r.on_hart,

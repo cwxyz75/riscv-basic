@@ -478,6 +478,8 @@ PROGRESS = re.compile(r"(?i)\b(nothing (here )?is built|nothing in it is built|n
 ATOMICS = {
     "kernel/src/vmofam.rs": (49, "T324: the family cell's `queued_swap` flag and the swap list's hint (`kcore::swap::SWAP_PENDING`, written here under VMOSTORE and read by the idle loop as a hint: a family with a page the swap sweep may take), as `queued_reclaim`; T321: the family cell's `queued_reclaim` flag, as `queued_notice` (changed under VMOSTORE: the family is on the list of those a reclaim sweep may find a clean page of a pager's VMO in), and the flag the sweep's list sets and clears, `kcore::reclaim::RECLAIM_PENDING`, written here under VMOSTORE and read by the idle loop as a hint; T317: the family cell's `queued_notice` flag, as `queued_copy` and `queued_drain` (changed under VMOSTORE: the family is on the list of those owed a dirty notice to a pager); T305 B: the count of family cells on the heap (debug_stat 250); each VMO family cell's counts published for the ledger audit at a section's end with FRAME held (frames, charged, DMA, live; OD228: the index bytes promised and not built, published with JOBS held, and their total over families, read by the heap at the section's end and by debug_stat 259), its pins, queued flags and dead flag (changed under VMOSTORE), its count of lock waits (debug_stat 248); the totals over families: the DMA pages, the DMA backstop, the frames in transit of a two-phase supply (changed with FRAME held) and the waits (247); T311: a family's frames are also published by each frame operation of its section, with FRAME held (`frames_moved`), and the takes of JOBS by faults' sections and the charges they made (debug_stat 264, 265), counters only; T261 A1: the first slot generation of every family made from now on (`ff=vmogen`, test builds), set once at boot and read where a family is made"),
     "kcore/src/pagemap.rs": (4, "OD228: `PROMISED_BUILDS`, the count of promised index-leaf builds in progress (`promised_build`), set and cleared by the hart that holds `JOBS` around its insert of a leaf; the heap reads it with its own check that this hart holds `JOBS`, so another hart's read means nothing; and `PROMISED_BYTES_BUILT` (OD229), a statistic of the bytes promised to the leaves built, added to under `JOBS` and read by `debug_stat` 260"),
+    "kcore/src/futex.rs": (4, "OF4, F4: the requeue epoch of the futex table (`Buckets::requeue_epoch`, an `AtomicU64` the table's owner keeps beside the bucket locks; `LocalBuckets` keeps one for the host tests): bumped with `SeqCst` by a `futex_requeue` that moved a sleeper, inside its two locked buckets, and read with `SeqCst` before and after a pass over every bucket by a sleeper that looks for itself or by a process's end; modelled in `kcore/tests/futex_requeue_concurrency.rs` under loom and shuttle, with negative controls for the look that does not repeat"),
+    "kcore/src/timer.rs": (7, "OF1, OD267: `Hints`, the per-hart look-ahead of the kernel timer object's queues (the soonest soft and hard expiry of each hart, two `AtomicU64` arrays of one cell per hart): written with plain `Release` stores under the object lock by every change to a hart's queue, read with `Acquire` by that hart's tick and by `program_timer` with no lock, as a hint (a stale answer costs one lock round or one early interrupt, never a missed expiry: the arming is published before the lock is let go); tested in `kcore/tests/timer_concurrency.rs` under shuttle"),
     "kcore/src/sync.rs": (15, "the re-export of the atomics (core's, loom's or shuttle's): the layer itself"),
     "kcore/src/swap.rs": (16, "T324, OD254: the staging count (`STAGING`: the write-outs between their begin and their stage, `AcqRel`; the ledger does not read the books while it is not 0), the swap switch (`ON`: set when an area is attached, read with one load by the calls that may need to make room, a hint), the pending hint the idle loop reads (`SWAP_PENDING`), the idle backoff (as `kcore::reclaim::IdleBackoff`: two plain `Relaxed` atomics a hint is read from, never a decision) and the four counters of `debug_stat` 292 to 295 (written, read, given up, failed: `Relaxed` adds, read for reports only)"),
     "kcore/src/reclaim.rs": (17, "T321, OD251: the idle backoff (`IdleBackoff`: the time before which no idle batch runs and the wait, two plain `Relaxed` atomics a hint is read from, never a decision of correctness), the reclaim counters `debug_stat` 287 to 291 read (pages dropped, refaults of aged pages, pages aged, passes, victims kept), each a plain `Relaxed` atomic nothing decides on, and `RECLAIM_PENDING`, the hint that some family may hold a clean page of a pager's VMO (written under `VMOSTORE` as the family list changes, read by the idle loop with one load; a stale answer costs one look)"),
@@ -499,7 +501,7 @@ ATOMICS = {
     "kernel/src/arch/aarch64/mod.rs": (4, "the AArch64 stub (AR1): the two statistics the riscv64 layer has (T206), never run"),
     "kernel/src/arch/riscv64/irq.rs": (2, "the count of windows made inside syscalls (T206, a statistic read by `debug_stat`)"),
     "kernel/src/ledger.rs": (20, "the kernel's reserve below the commit limit, set once by the audit's `init` and read by `debug_stat` 236 (T255); the frame ledger audit (T294): the baseline of frames boot left that no term counts and the flag that it is taken, the debug check's teardown count, and the table of processes on their way out (a pid, a table root, a charge, the region records it paid and whether its tables are being freed in slices for each, T297, written under the object lock or the memory locks and read by the audit under both)"),
-    "kernel/src/percpu.rs": (119, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the depth inside heap::transient of OD227: set and read by its own hart only, with interrupts off, and the promised build's reserve-draw flag of OD228: set and read by its own hart only, under HEAP with interrupts off, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only, and T311's open family, fault mark and promised-build depth of a memory section: set and read by its own hart only, with the family's lock held and interrupts off, and the running thread's preemption-point counts of AC6 (KW1, `debug_stat` 300): set and read by its own hart only, with interrupts off, carried on the thread's stack across a switch)"),
+    "kernel/src/percpu.rs": (121, "per-hart state, touched by its own hart or read by others: the audited per-hart layer (including the FP and vector claims, T166, the process and address-space lock of the running thread for the lock-free calls, L14 and L17, and the per-class magazine lengths of MM4, and the frame cache length mirror of L16, and the hart state of PM1, and the library text range of the running process, AB8, and the depth inside heap::nofail of KT9, and the depth inside heap::transient of OD227: set and read by its own hart only, with interrupts off, and the promised build's reserve-draw flag of OD228: set and read by its own hart only, under HEAP with interrupts off, and the syscall-window flag of T206: set and read by its own hart only, and the spin detector's record of the owner at the start of a wait, T266: written and read by its own hart, a debug report only, and the order test's probe flag and count, T288: set and read by its own hart only, and T311's open family, fault mark and promised-build depth of a memory section: set and read by its own hart only, with the family's lock held and interrupts off, and the running thread's preemption-point counts of AC6 (KW1, `debug_stat` 300): set and read by its own hart only, with interrupts off, carried on the thread's stack across a switch), and OF1's count of kernel timer object expiries run on the hart (`timer_fired`: a statistic, bumped by that hart's tick and read by the boot self-test)"),
     "klock/src/owner.rs": (3, "`OwnerCell`'s mirror of the value (T255, FC1): written only by the owner hart after its closure, read by any hart as a hint (a frame cache's length, which the leak oracle and the frame ledger read)"),
     "klock/src/aslock.rs": (3, "the installed machine hooks of the address-space lock: one pointer, stored once at boot and read with acquire (L17)"),
     "kernel/src/bkl.rs": (13, "the big kernel lock's owner and checker state"),
@@ -521,7 +523,7 @@ ATOMICS = {
     "kernel/src/kstack.rs": (10, "the mapped slots' mirror for the frame ledger's audit (T294, T303: set under the kernel table lock in the section that maps or frees the frames it counts, read by the audit under the same lock) and the count of kernel stacks in use, which sizes the allocator's reserve for the allocations that cannot fail (KT9); the poison self-test's catch (T164: test kernels only, armed by that one test); the flag that a trim is wanted (T303: set under the slot lock after every change of the free list, read with no lock by the idle loop, which then takes the lock: a stale value costs one look or one idle pass)"),
     "kernel/src/heap.rs": (47, "the commit's refusals of the heap (T255, OD227: when a charge was last cut short, the charges an allocation made and the top-ups refused; statistics and a back-off hint, read by `debug_stat` 234 and 235); mirrors of the charged headroom and of what class N drew from its reserve (OD225, OD223: stored under `HEAP` as the account changes, read without it as hints and by `debug_stat` 238, 253; OD228: the promised part of the headroom, `debug_stat` 258, the frames taken for promised builds and those not paid from the promise, 261 and 262 (OD229), and whether the promised part moved since a section end last set it) and the readiness flag (the early-boot arena is done); the inline-refill and refused-small-request counters (`debug_stat` 251, 252); the largest request and the runs asked for by order (`debug_stat` 255, 256); the refused-free counter, and the fault-alloc test hook (armed thread, fail-at, count, fired, exempt thread, persistent mode: test builds only)"),
     "kernel/src/kmem.rs": (35, "the class-N reserve in frames and what the heap drew from it (T271 PR B, OD223: written under `PALLOC` with the leaf's floor, read as hints and by `debug_stat` 240); `FRAMES_TIGHT` and its two marks and rises (T255, FC1, T271: the flag is written only under `PALLOC` as its guard is released, from the leaf's free count, and read without it as a hint; the marks are set once by the frame ledger's `init`); the hart frame-cache flushes under way and begun or ended (a count and a generation, T255; T294: the frame ledger's audit waits them out), and the active-table bookkeeping counters, and the PI futex's lock word read and compare-and-swapped through the direct map (L23); the kernel page table's root, set once at boot (T224); T311: the waits for JOBS and FRAME by the memory sections, and those in faults' sections (debug_stat 266 to 269), counters only; each hart's section view's claim flag (`SECTION_MM`, set and cleared by that hart's own section, a panic on a second claim)"),
-    "kernel/src/user/waits.rs": (2, "the flag that says a PI futex has had a waiter, so a thread's exit looks for owned PI futexes only then (L23)"),
+    "kernel/src/user/waits.rs": (5, "the flag that says a PI futex has had a waiter, so a thread's exit looks for owned PI futexes only then (L23); the futex table's requeue epoch (OF4, F4): one `AtomicU64` beside the buckets, bumped by a requeue that moved a sleeper inside its locked section and read by a sleeper that looks for itself in every bucket (and by `forget_process`), which repeats its look until the count held still; see `kcore::futex`"),
     "kernel/src/dtb.rs": (20, "the device tree's address and length, set once at boot (PL4a), the boot-argument and device-tree flags, and where the /chosen properties the kernel reads after boot lie in the blob, found once at boot (T289); the harts' cache-block sizes, read from the tree once at boot (T261 B1)"),
     "kernel/src/user/syslib.rs": (3, "T261 B2: the direct-map address of the data page's `harts_online` word, set once when the page is built, and the word itself, stored with one aligned atomic store each time a hart goes offline or comes back (user mode reads the old or the new count)"),
     "kernel/src/arch/riscv64/fp.rs": (2, "the vector register length, read once on the boot hart (PL2)"),
@@ -531,7 +533,8 @@ ATOMICS = {
     "kernel/src/arch/riscv64/finisher.rs": (3, "the test device's address from the device tree, set once at boot (PL5b)"),
     "kernel/src/interactive.rs": (4, "the interactive build's input flags"),
     "kernel/src/sched_tests.rs": (67, "self-test flags and counters (the deep-recursion test of KT13 adds the use it measured; L1 adds the probe's 99th percentile; T284 the probe's re-sampling record; the rescuer and waker flags of wake_before_block_is_not_lost)"),
-    "kernel/src/smp_tests.rs": (38, "self-test flags and counters (PM1: the offline test's tick counter; T265: the process churn's rounds and first bad round; T266: the exclusion test's per-hart counts, the churn watch's phase, stop flag and last lock takes; T303: the trimmed-stack test's address, round, sibling's state and last value read)"),
+    "kernel/src/smp_tests.rs": (46, "self-test flags and counters (PM1: the offline test's tick counter; T265: the process churn's rounds and first bad round; T266: the exclusion test's per-hart counts, the churn watch's phase, stop flag and last lock takes; T303: the trimmed-stack test's address, round, sibling's state and last value read; OF2: the CPU-timer test's per-hart figures read at the expiry, its stop and watch flags and the expiry count it starts from)"),
+    "kcore/src/cpuclock.rs": (15, "the processes' CPU clocks (OF2, OD268, TM3): a table of records, each a generation, an in-use flag, the CPU time the process's threads have run, the earliest alarm and the count of its threads, a count of the scheduler records that carry the tag (`refs`, so that a freed record is held until a killed thread can no longer charge it; the state and generation of a slot are one word), plus a table-wide count of armed alarms (`armed`, so that the scheduler asks one word whether any process clock needs every hart's accounts brought up to date): the scheduler's charge adds to the total with no lock (one add per charge of a thread of the process) and reads the alarm; the total, the alarm and `armed` are SeqCst because a deadline crossed between the timer table's read of the clock and its store of the alarm must be seen by one of the two sides (the charge sees the alarm or the table sees the total); the timer table, under the object lock, sets the alarm and allocates and frees records; the scheduler's behaviour with them is tested in `kcore/tests/cpu_clock_model.rs`"),
 }
 ATOMIC_RE = re.compile(r"\bAtomic(?:U8|U16|U32|U64|Usize|Bool|I8|I16|I32|I64|Isize|Ptr)\b")
 
@@ -770,6 +773,56 @@ def work_classes_self_test():
     return 3
 
 
+NAME_RULE = "**A name is for display only. It is not to be relied on as a kernel or OS mechanism for any other purpose**"
+
+
+def display_names(abi_src, syscalls_md, invariants_md):
+    """OF6 (OD271), the display-name rule: INVARIANTS has the display-name NM1 with the rule's sentence; SYSCALLS.md's `object_set_name` entry and the NAME topic open
+    with it; `abi::name::NAME_ARGUMENT` lists only OBJECT_SET_NAME; and no row of the function table but `object_set_name`'s has a `name` argument. Returns the problems."""
+    out = []
+    if not any(l.startswith("| NM1 (display names") and "A name is for display only" in l for l in invariants_md.splitlines()):
+        out.append("INVARIANTS.md: no row NM1 (display names) with the rule `A name is for display only` (OF6)")
+    at = syscalls_md.find("### object_set_name(")
+    if at < 0:
+        out.append("SYSCALLS.md: no `object_set_name` entry (OF6)")
+    else:
+        body = syscalls_md[at:].split("\n", 2)
+        if len(body) < 3 or not body[2].lstrip().startswith(NAME_RULE) or "NM1" not in body[2].split("\n")[0]:
+            out.append("SYSCALLS.md: the `object_set_name` entry does not open with the NM1 rule (OF6)")
+    if not any(l.startswith("| NAME (6) |") and "label for a person or a tool to read" in l for l in syscalls_md.splitlines()):
+        out.append("SYSCALLS.md: the NAME topic row does not lead with the NM1 rule (OF6)")
+    m = re.search(r'NAME_ARGUMENT: &\[&str\] = &\[([^\]]*)\]', abi_src)
+    if not m or re.findall(r'"([A-Z_]+)"', m.group(1)) != ["OBJECT_SET_NAME"]:
+        out.append("abi/src/lib.rs: `abi::name::NAME_ARGUMENT` is not exactly [OBJECT_SET_NAME] (NM1)")
+    head = "| Call | Arguments | Results | Work (KW1) |"
+    if head in syscalls_md:
+        at = syscalls_md.index(head)
+        for row in syscalls_md[at:syscalls_md.index("\n\n", at)].split("\n")[2:]:
+            cells = [c.strip() for c in re.split(r"(?<!\\)\|", row.strip().strip("|"))]
+            if len(cells) == 4 and re.search(r"\bname\b", cells[1], re.I) and cells[0] != "object_set_name":
+                out.append(f"SYSCALLS.md: `{cells[0]}` has a name argument; only object_set_name may (NM1)")
+    return out
+
+
+def check_display_names():
+    return display_names(read("abi/src/lib.rs"), read("docs/reference/SYSCALLS.md"), read("docs/reference/INVARIANTS.md"))
+
+
+def display_names_self_test():
+    """Plant each fault the display-name check must refuse; returns how many."""
+    abi_src, md, inv = read("abi/src/lib.rs"), read("docs/reference/SYSCALLS.md"), read("docs/reference/INVARIANTS.md")
+    assert display_names(abi_src, md, inv) == [], f"the real files: {display_names(abi_src, md, inv)}"
+    cases = [
+        ("no NM1 row", (abi_src, md, inv.replace("| NM1 (display names", "| XX1 (display names"))),
+        ("an entry that does not lead with the rule", (abi_src, md.replace("### object_set_name(handle, name, length) -> status\n\n" + NAME_RULE, "### object_set_name(handle, name, length) -> status\n\nGives a name. " + NAME_RULE), inv)),
+        ("a second name argument", (abi_src, md.replace("| object_wait | `a0` handle,", "| object_wait | `a0` handle, `a3` a name,"), inv)),
+        ("a longer NAME_ARGUMENT", (abi_src.replace('&["OBJECT_SET_NAME"]', '&["OBJECT_SET_NAME", "PROCESS_CREATE"]'), md, inv)),
+    ]
+    for what, args in cases:
+        assert display_names(*args), f"not refused: {what}"
+    return len(cases)
+
+
 def check_syscall_tests():
     """Every error SYSCALLS.md lists for a call has a row in docs/reference/syscall-tests.tsv naming a test that covers it (KT4)."""
     import io, contextlib
@@ -917,7 +970,7 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -934,5 +987,6 @@ if __name__ == "__main__":
         stack_allows.self_test()
         planted = work_classes_self_test()
         print(f"check_work_classes self-test passed ({planted} planted faults refused)")
+        print(f"display_names self-test passed ({display_names_self_test()} planted faults refused)")
         sys.exit(dispatch_self_test())
     sys.exit(main())

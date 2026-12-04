@@ -24,8 +24,32 @@ const ME: Tid = 77;
 /// A scheduler whose readings say whose they are: a thread's CPU time is a thousand nanoseconds per tid, its priorities follow its tid, a job's CPU
 /// time is a million nanoseconds per job index.
 #[derive(Default)]
-struct Sched;
+struct Sched {
+    /// The display names of live threads (OF6): the real machine keeps them in the scheduler's record. A tid in `gone` has ended.
+    names: Vec<(Tid, kcore::name::DisplayName)>,
+    gone: Vec<Tid>,
+}
 impl Machine for Sched {
+    fn thread_name(&self, tid: Tid) -> Option<kcore::name::DisplayName> {
+        if self.gone.contains(&tid) {
+            return None;
+        }
+        Some(
+            self.names
+                .iter()
+                .find(|(t, _)| *t == tid)
+                .map(|(_, n)| *n)
+                .unwrap_or_default(),
+        )
+    }
+    fn set_thread_name(&mut self, tid: Tid, name: kcore::name::DisplayName) -> bool {
+        if self.gone.contains(&tid) {
+            return false;
+        }
+        self.names.retain(|(t, _)| *t != tid);
+        self.names.push((tid, name));
+        true
+    }
     fn shootdown_batch(
         &mut self,
         _cell: &klock::aslock::AsCell,
@@ -42,6 +66,9 @@ impl Machine for Sched {
     }
     fn current_tid(&self) -> Tid {
         ME
+    }
+    fn process_clock_ns(&self, tag: kcore::cpuclock::ClockTag) -> Option<u64> {
+        (tag != 77).then_some(u64::from(tag) * 1_000_000) // (the clock with tag 77 is a stale one)
     }
     fn thread_sched(&self, tid: Tid) -> Option<SchedReading> {
         Some(SchedReading {
@@ -93,11 +120,11 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job,
         stacks: Default::default(),
         stack_hint: 0,
         libsys: Default::default(),
+        clock: 0,
     }
 }
 
@@ -121,7 +148,7 @@ fn world() -> W {
         mm,
         vmos: Vmos::new(),
         jobs: kcore::job::Jobs::new(),
-        m: Sched,
+        m: Sched::default(),
     };
     let me = w.process_handle(1);
     let v = w.vmo(1, false);
@@ -621,6 +648,13 @@ fn the_process_topic_is_the_state_the_exit_code_and_the_cpu_time() {
     w.procs.get_mut(&target).unwrap().live_tids.remove(&7);
     ipc::thread_cpu_final(&mut w.objs, Some(o7), Some(pobj), 5000);
     assert_eq!(rec(&mut w).cpu_ns, 14_000);
+    // a process with a CPU clock (OF2) reports the clock's total, which counts what the sum leaves out (a thread that ended before the process had an object); a stale
+    // clock, or none, leaves the sum
+    ipc::process_set_clock(&mut w.objs, pobj, 3);
+    assert_eq!(rec(&mut w).cpu_ns, 3_000_000);
+    ipc::process_set_clock(&mut w.objs, pobj, 77);
+    assert_eq!(rec(&mut w).cpu_ns, 14_000);
+    ipc::process_set_clock(&mut w.objs, pobj, 3);
     // over: the exit code (a negative one sign-extended), and the total the object keeps
     ipc::process_mark_terminated(&mut w.objs, pobj, -1001);
     assert_eq!(
@@ -796,5 +830,318 @@ fn reading_charges_nothing_and_settles_first() {
     assert_eq!(
         JobInfo::from_bytes(&w.record(root, info::JOB)).objects_used,
         n - 1
+    );
+}
+
+// ---- OF6: display names ----
+//
+// A name is for display only (NM1). These rows hold the call and the topic: every kind that has a name, the order of the checks, the replacement being whole,
+// the refusals leaving the old name, and that a name is not an identity (two objects may share one, and a process has one name whichever of its objects is used).
+
+/// The NAME topic's record as (length, bytes).
+fn name_of(w: &mut W, h: u64) -> Vec<u8> {
+    let rec = w.record(h, info::NAME);
+    assert_eq!(rec.len(), info::NameInfo::BYTES);
+    let r = info::NameInfo::from_bytes(rec.as_slice().try_into().unwrap());
+    // (the bytes past the length are zero)
+    assert!(rec[8 + r.as_bytes().len()..].iter().all(|&b| b == 0));
+    r.as_bytes().to_vec()
+}
+
+/// `object_set_name(h, bytes)` with the bytes copied to the buffer page first.
+fn set_name(w: &mut W, h: u64, bytes: &[u8]) -> Result<(), Status> {
+    w.write(BUF + 2048, bytes);
+    w.call(
+        nr::OBJECT_SET_NAME,
+        [h, BUF + 2048, bytes.len() as u64, 0, 0, 0],
+    )
+    .map(|_| ())
+    .map_err(|(s, _, _)| s)
+}
+
+/// A handle of each nameable kind: (label, handle).
+fn nameable(w: &mut W) -> Vec<(&'static str, u64)> {
+    let o = objects(w);
+    let port = {
+        let p = w.procs.get_mut(&1).unwrap();
+        ipc::port_create_in(&mut w.objs, &mut p.handles, &mut W::q(&mut w.jobs))
+            .unwrap()
+            .0
+    };
+    let timer = {
+        let p = w.procs.get_mut(&1).unwrap();
+        ipc::timer_create_in(
+            &mut w.objs,
+            &mut p.handles,
+            &kcore::timer::Env {
+                now: 0,
+                hart: 0,
+                slack: 0,
+            },
+            &mut W::q(&mut w.jobs),
+        )
+        .unwrap()
+        .0
+    };
+    vec![
+        ("vmo", o.vmo),
+        ("process", o.process),
+        ("thread", o.thread),
+        ("job", o.job),
+        ("channel", o.channel),
+        ("port", port),
+        ("timer", timer),
+    ]
+}
+
+#[test]
+fn a_name_is_empty_at_first_and_set_and_read_for_every_kind_that_has_one() {
+    let mut w = world();
+    for (kind, h) in nameable(&mut w) {
+        assert!(name_of(&mut w, h).is_empty(), "{kind}: empty at first");
+        set_name(&mut w, h, b"alpha").unwrap();
+        assert_eq!(name_of(&mut w, h), b"alpha", "{kind}");
+        // replaced whole: nothing of the longer name is left
+        set_name(&mut w, h, b"b").unwrap();
+        assert_eq!(name_of(&mut w, h), b"b", "{kind}: replaced whole");
+        // 32 bytes exactly is the longest; the empty name is valid and clears it
+        set_name(&mut w, h, &[b'z'; 32]).unwrap();
+        assert_eq!(name_of(&mut w, h), vec![b'z'; 32], "{kind}: 32 bytes");
+        set_name(&mut w, h, "p\u{e9}p\u{e9}".as_bytes()).unwrap();
+        assert_eq!(name_of(&mut w, h), "p\u{e9}p\u{e9}".as_bytes(), "{kind}");
+        set_name(&mut w, h, b"").unwrap();
+        assert!(name_of(&mut w, h).is_empty(), "{kind}: the empty name");
+        // the record is the length and the bytes: a short buffer gets a prefix with `avail` exact
+        set_name(&mut w, h, b"hello").unwrap();
+        let (actual, avail, bytes) = w.info(h, info::NAME, 8).unwrap();
+        assert_eq!((actual, avail), (8, info::NameInfo::BYTES as u64), "{kind}");
+        assert_eq!(bytes, 5u64.to_le_bytes(), "{kind}");
+    }
+}
+
+#[test]
+fn a_name_is_refused_when_it_is_too_long_or_has_a_control_character_and_the_old_name_stays() {
+    let mut w = world();
+    for (kind, h) in nameable(&mut w) {
+        set_name(&mut w, h, b"keep").unwrap();
+        let mut bad: Vec<Vec<u8>> = vec![
+            vec![b'a'; 33],
+            b"a\nb".to_vec(),
+            b"a\0b".to_vec(),
+            b"\x1b[31m".to_vec(),
+            b"tab\there".to_vec(),
+            b"del\x7f".to_vec(),
+            vec![0xff, 0xfe],
+            "c1\u{85}".as_bytes().to_vec(),
+            "ls\u{2028}".as_bytes().to_vec(),
+            "bidi\u{202e}".as_bytes().to_vec(),
+        ];
+        // (a multi-byte character cut by the limit is not UTF-8)
+        let mut cut = vec![b'a'; 31];
+        cut.push(0xc3);
+        bad.push(cut);
+        for b in bad {
+            assert_eq!(
+                set_name(&mut w, h, &b),
+                Err(Status::InvalidArgs),
+                "{kind}: {b:?}"
+            );
+            assert_eq!(name_of(&mut w, h), b"keep", "{kind}: {b:?} left the name");
+        }
+        // a length past 32 is refused before the pointer is looked at
+        assert_eq!(
+            w.call(nr::OBJECT_SET_NAME, [h, 0, 33, 0, 0, 0])
+                .unwrap_err()
+                .0,
+            Status::InvalidArgs
+        );
+        assert_eq!(
+            w.call(nr::OBJECT_SET_NAME, [h, 0, u64::MAX, 0, 0, 0])
+                .unwrap_err()
+                .0,
+            Status::InvalidArgs
+        );
+        // a bad pointer is INVALID_ARGS and changes nothing; an empty name reads nothing, so any pointer will do
+        assert_eq!(
+            w.call(nr::OBJECT_SET_NAME, [h, 0x10, 4, 0, 0, 0])
+                .unwrap_err()
+                .0,
+            Status::InvalidArgs,
+            "{kind}"
+        );
+        assert_eq!(name_of(&mut w, h), b"keep", "{kind}: a bad pointer");
+        w.ok(nr::OBJECT_SET_NAME, [h, 0, 0, 0, 0, 0]);
+        assert!(name_of(&mut w, h).is_empty(), "{kind}: empty, pointer 0");
+    }
+}
+
+#[test]
+fn the_checks_run_bad_handle_wrong_type_access_denied_then_the_arguments() {
+    let mut w = world();
+    let o = objects(&mut w);
+    let kinds = nameable(&mut w);
+    // a handle that names nothing: BAD_HANDLE whatever the length
+    for len in [0, 5, 33, u64::MAX] {
+        assert_eq!(
+            w.call(nr::OBJECT_SET_NAME, [0x999, BUF, len, 0, 0, 0])
+                .unwrap_err()
+                .0,
+            Status::BadHandle
+        );
+    }
+    // an event has no name: WRONG_TYPE for both the call and the topic, before the rights and the length
+    assert_eq!(
+        w.call(nr::OBJECT_SET_NAME, [o.event, BUF, 99, 0, 0, 0])
+            .unwrap_err()
+            .0,
+        Status::WrongType
+    );
+    assert_eq!(
+        w.info(o.event, info::NAME, 4096).unwrap_err(),
+        Status::WrongType
+    );
+    let none = w.narrowed(o.event, Rights::NONE);
+    assert_eq!(
+        w.call(nr::OBJECT_SET_NAME, [none, BUF, 1, 0, 0, 0])
+            .unwrap_err()
+            .0,
+        Status::WrongType
+    );
+    for (kind, h) in kinds {
+        let all = w.handles().get(abi::Handle(h)).unwrap().rights;
+        assert!(
+            all.contains(Rights::SET_NAME),
+            "{kind}: the default rights set a name"
+        );
+        assert!(all.contains(Rights::INSPECT), "{kind}: and read it");
+        // without SET_NAME: ACCESS_DENIED before the length is looked at; INSPECT alone reads
+        let ro = w.narrowed(h, Rights(all.0 & !Rights::SET_NAME.0));
+        assert_eq!(
+            w.call(nr::OBJECT_SET_NAME, [ro, BUF, 99, 0, 0, 0])
+                .unwrap_err()
+                .0,
+            Status::AccessDenied,
+            "{kind}"
+        );
+        assert!(name_of(&mut w, ro).is_empty(), "{kind}: INSPECT reads it");
+        // without INSPECT: the topic is ACCESS_DENIED, and SET_NAME alone sets (a name is written blind)
+        let wo = w.narrowed(h, Rights(all.0 & !Rights::INSPECT.0));
+        assert_eq!(
+            w.info(wo, info::NAME, 4096).unwrap_err(),
+            Status::AccessDenied,
+            "{kind}"
+        );
+        set_name(&mut w, wo, b"blind").unwrap();
+        assert_eq!(name_of(&mut w, h), b"blind", "{kind}");
+        // no rights at all: both refused
+        let nothing = w.narrowed(h, Rights::NONE);
+        assert_eq!(set_name(&mut w, nothing, b"x"), Err(Status::AccessDenied));
+        assert_eq!(
+            w.info(nothing, info::NAME, 4096).unwrap_err(),
+            Status::AccessDenied
+        );
+    }
+}
+
+#[test]
+fn handle_zero_names_the_calling_thread_for_the_name_topic_and_the_call() {
+    let mut w = world();
+    assert!(name_of(&mut w, 0).is_empty());
+    set_name(&mut w, 0, b"main").unwrap();
+    assert_eq!(name_of(&mut w, 0), b"main");
+    assert_eq!(w.m.names.len(), 1, "the machine's record of thread ME");
+    // a thread handle to the same kernel thread reads the same name
+    let (th, _) = w.thread(1, ME);
+    assert_eq!(name_of(&mut w, th), b"main");
+    set_name(&mut w, th, b"renamed").unwrap();
+    assert_eq!(name_of(&mut w, 0), b"renamed");
+    // the other topics still do not take handle 0
+    assert_eq!(w.info(0, info::VMO, 4096).unwrap_err(), Status::BadHandle);
+}
+
+#[test]
+fn a_thread_that_has_ended_has_no_name_to_set_and_reads_empty() {
+    let mut w = world();
+    let (th, obj) = w.thread(2, 9);
+    set_name(&mut w, th, b"worker").unwrap();
+    assert_eq!(name_of(&mut w, th), b"worker");
+    // ended: the object says terminated
+    ipc::thread_mark_terminated(&mut w.objs, obj, 0);
+    assert_eq!(set_name(&mut w, th, b"late"), Err(Status::BadState));
+    assert!(name_of(&mut w, th).is_empty());
+    // ended with its process (the object not marked): the scheduler no longer knows the tid
+    let (th2, _) = w.thread(2, 10);
+    set_name(&mut w, th2, b"w2").unwrap();
+    w.m.gone.push(10);
+    assert_eq!(set_name(&mut w, th2, b"late"), Err(Status::BadState));
+    assert!(name_of(&mut w, th2).is_empty());
+    // a thread with no tid yet (not registered)
+    let p = w.procs.get_mut(&1).unwrap();
+    let (h3, _) =
+        ipc::thread_object_create_in(&mut w.objs, &mut p.handles, 2, &mut W::q(&mut w.jobs))
+            .unwrap();
+    assert_eq!(set_name(&mut w, h3.0, b"x"), Err(Status::BadState));
+}
+
+#[test]
+fn a_name_is_not_an_identity_two_objects_share_one_and_a_process_has_one_name() {
+    let mut w = world();
+    // not unique: the same name on two objects of a kind is fine and neither is "the" owner of it
+    let a = w.vmo(1, false);
+    let b = w.vmo(1, false);
+    set_name(&mut w, a, b"same").unwrap();
+    set_name(&mut w, b, b"same").unwrap();
+    set_name(&mut w, a, b"other").unwrap();
+    assert_eq!(
+        name_of(&mut w, b),
+        b"same",
+        "naming one VMO changes no other"
+    );
+    // a duplicate of a handle is the same object: the same name
+    let a2 = w.narrowed(a, Rights::SAME);
+    assert_eq!(name_of(&mut w, a2), b"other");
+    // a process has one name though it has two objects (the creator's and a `process_self` view): the name is the process's own object's, while it is in the table
+    let first = w.process_handle(2);
+    let first_obj = w.handles().get(abi::Handle(first)).unwrap().obj;
+    w.procs.get_mut(&2).unwrap().obj = Some(first_obj);
+    let view = w.process_handle(2);
+    set_name(&mut w, view, b"daemon").unwrap();
+    assert_eq!(name_of(&mut w, first), b"daemon");
+    set_name(&mut w, first, b"daemon2").unwrap();
+    assert_eq!(name_of(&mut w, view), b"daemon2");
+    // (the view's own record was never written)
+    let view_obj = w.handles().get(abi::Handle(view)).unwrap().obj;
+    assert!(matches!(
+        w.objs.get(view_obj),
+        Some(ipc::KObj::Process(p)) if p.name.as_bytes().is_empty()
+    ));
+}
+
+#[test]
+fn naming_changes_no_other_record_and_charges_nothing() {
+    let mut w = world();
+    let kinds = nameable(&mut w);
+    let before: Vec<Vec<u8>> = kinds
+        .iter()
+        .map(|&(_, h)| w.record(h, info::HANDLE_BASIC))
+        .collect();
+    let used = w
+        .jobs
+        .usage(JobId::ROOT)
+        .map(|u| u.get(Resource::KernelBytes));
+    for &(_, h) in &kinds {
+        set_name(&mut w, h, b"a name").unwrap();
+    }
+    let after: Vec<Vec<u8>> = kinds
+        .iter()
+        .map(|&(_, h)| w.record(h, info::HANDLE_BASIC))
+        .collect();
+    assert_eq!(before, after, "HANDLE_BASIC is untouched by a name");
+    assert_eq!(
+        w.jobs
+            .usage(JobId::ROOT)
+            .map(|u| u.get(Resource::KernelBytes)),
+        used,
+        "a name is in the record: nothing is charged"
     );
 }

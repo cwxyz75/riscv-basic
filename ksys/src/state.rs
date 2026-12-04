@@ -77,6 +77,9 @@ pub struct UserState {
     /// Vacant address-space cells, made at boot (KT9, T177: an `Arc` cannot be made fallibly, so `process_create` arms one of these and teardown gives it
     /// back). Its capacity never changes after `fill_as_pool`.
     pub as_pool: Vec<alloc::sync::Arc<klock::aslock::AsCell>>,
+    /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
+    /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
+    pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
     /// The next call number.
     pub next_call: u64,
     /// The address-space identifier allocator (L18): every process holds a tag from it.
@@ -257,6 +260,7 @@ impl UserState {
             objs: Kobjs::new(),
             procs: kcore::fmap::FMap::new(),
             as_pool: Vec::new(),
+            clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             next_call: 1,
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
@@ -433,10 +437,14 @@ impl UserState {
         Ok(())
     }
 
-    /// Drop a thread's record (it ended), keeping the counts.
+    /// Drop a thread's record (it ended), keeping the counts. The thread leaves its process's set (`live_tids`) in the same step, so the set and the
+    /// records cannot disagree (T191); a process already out of the table (a teardown walks its own set) has no set to keep.
     #[inline(never)]
     pub fn unregister_thread(&mut self, tid: Tid, jobs: &mut kcore::job::Jobs) -> Option<UThread> {
         let mut t = self.threads.remove(&tid)?;
+        if let Some(p) = self.procs.get_mut(&t.pid) {
+            p.live_tids.remove(&tid);
+        }
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = t.exc_room.take() {
             crate::exception::room_release(&mut self.objs, &mut self.ktable, jobs, room);

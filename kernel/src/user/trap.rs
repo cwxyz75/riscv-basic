@@ -1024,8 +1024,8 @@ enum QuietEnter {
     Fallback,
     /// The call is complete (a poll, or the word differs): the status to report.
     Done(abi::status::Status),
-    /// The thread is queued: sleep.
-    Sleep(ksys::FutexWord),
+    /// The thread is queued: sleep (the futex, the mark a requeue is found by, and the deadline).
+    Sleep(Key, u64, u64),
 }
 
 /// The first half of `futex_wait_quiet`, in a frame of its own (the memory-lock guards would push the caller over the stack budget): translate, compare
@@ -1037,7 +1037,7 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
     let r = {
         // (a local session, as the quiet fault's: the slot is the kernel copies' on other harts)
         let mut mem = crate::vmofam::Session::local();
-        ksys::futex_wait_resolve_in(space, &mut mem, a)
+        ksys::futex_wait_resolve_in(space, &mut mem, pid, a)
     };
     let Ok(w) = r else {
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)
@@ -1054,7 +1054,41 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
     // (the enqueue under the held `AS`, the memory locks let go: `FUTEX` is before them)
     match ksys::futex_wait_enqueue(&futex_table(), &kmem::DirectMap, pid, who, &w) {
         ksys::FutexCheck::Done(status) => QuietEnter::Done(status),
-        ksys::FutexCheck::Sleep => QuietEnter::Sleep(w),
+        ksys::FutexCheck::Sleep { key, mark } => QuietEnter::Sleep(key, mark, w.deadline),
+    }
+}
+
+/// The sleep of `futex_wait_quiet` and the leave that ends it: `None` when the thread is still on the futex it queued on (the deadline or an event ended
+/// the wait and nothing was reported: the full path does the call again); otherwise the call's status. A wake took it out: OK. A requeue had moved it to
+/// another futex and an event or the deadline ended the sleep: the call is not started again (that would put it back on the word it was moved from), it
+/// reports as the full path's sleep does (INTERRUPTED if an interrupt is pending for the thread, TIMED_OUT if the deadline has passed) and otherwise ends as a
+/// spurious wake, OK, which the contract allows (the caller checks its word and asks again with the same deadline; the return sees any kill or stop).
+#[inline(never)]
+fn quiet_sleep((key, mark, deadline): (Key, u64, u64), seen: u64, who: u64) -> Option<Status> {
+    thread::wait_deadline_futex_quiet(
+        || {
+            ATTENTION.load(Ordering::SeqCst) != seen
+                || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
+                || !futex_table().still_queued(key, mark, who)
+        },
+        deadline,
+    );
+    match futex_table().leave_at(key, mark, who) {
+        kcore::futex::Left::Home => None,
+        kcore::futex::Left::Gone => Some(Status::Ok),
+        kcore::futex::Left::Moved => {
+            // (rare: the big lock for the thread's interrupt state, as the full path's report takes it)
+            crate::bkl::lock();
+            let interrupted = super::lifecycle::take_interrupt();
+            crate::bkl::unlock();
+            Some(if interrupted {
+                Status::Interrupted
+            } else if thread::now_ns() >= deadline {
+                Status::TimedOut
+            } else {
+                Status::Ok
+            })
+        }
     }
 }
 
@@ -1067,7 +1101,8 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
 /// thread queued (the frame cannot go: every unmap and decommit takes `AS`); the memory locks are let go before the bucket lock is taken (`FUTEX`
 /// comes before them). The sleep holds nothing. It ends in the table (a wake took the thread out: the call succeeded) or with the thread still in
 /// it: the deadline, or the attention epoch moved (a kill, a stop, a suspend, an interrupt): the thread leaves the table (a leave that finds it
-/// gone was a wake after all) and **the call starts again on the full path**, which reports TIMED_OUT, INTERRUPTED or the kill as it always has.
+/// gone was a wake after all; one that finds it on another futex, where a requeue sent it, reports as the full path does, or ends as a spurious wake: `quiet_sleep`) and
+/// otherwise **the call starts again on the full path**, which reports TIMED_OUT, INTERRUPTED or the kill as it always has.
 pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     let a = [
         frame.arg(10),
@@ -1106,22 +1141,19 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
             reply(frame, fail(status));
             return true;
         }
-        QuietEnter::Sleep(w) => w,
+        QuietEnter::Sleep(key, mark, deadline) => (key, mark, deadline),
     };
-    let key = (pid, w.addr);
-    thread::wait_deadline_futex_quiet(
-        || {
-            ATTENTION.load(Ordering::SeqCst) != seen
-                || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
-                || !futex_table().contains(key, who)
-        },
-        w.deadline,
-    );
-    if futex_table().forget(key, who) {
-        // still queued: the deadline or an event ended the wait, and nothing was reported: the full path does the call again
+    let Some(status) = quiet_sleep(w, seen, who) else {
         return false;
-    }
-    reply(frame, Ok((None, None)));
+    };
+    reply(
+        frame,
+        if status == Status::Ok {
+            Ok((None, None))
+        } else {
+            fail(status)
+        },
+    );
     if !activate_current_quiet(seen)
         || kcore::aspace::COPY_PENDING.load(Ordering::Acquire)
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
@@ -1642,6 +1674,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PROCESS_UNMAP
         | nr::PROCESS_PROTECT
         | nr::PROCESS_MAP_INFO
+        | nr::PROCESS_SYNC_ICACHE
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD
@@ -1653,6 +1686,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PROCESS_RESUME
         | nr::THREAD_SPAWN
         | nr::OBJECT_GET_INFO
+        | nr::OBJECT_SET_NAME
         | nr::THREAD_INTERRUPT
         | nr::THREAD_SUSPEND
         | nr::PROCESS_EXCEPTION_CHANNEL
@@ -1704,6 +1738,8 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
         nr::FUTEX_WAIT => futex_wait(a),
         nr::FUTEX_LOCK_PI => futex_lock_pi(a),
         nr::FUTEX_UNLOCK_PI => futex_unlock_pi(a),
+        nr::FUTEX_REQUEUE => futex_requeue(a),
+        nr::FUTEX_WAKE if a[2] & abi::futex_flags::SHARED != 0 => futex_wake_full(a),
         nr::FUTEX_WAKE => {
             // (the quiet path of the trap handler takes this call without the big lock when it can; this is the same code with it held)
             let pid = locked_state(|s| caller_pid(s).unwrap_or(0));
@@ -1770,6 +1806,13 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             | nr::PORT_BIND
             | nr::PORT_UNBIND
             | nr::PORT_REARM
+            // (OF3) a user packet: the port is readable
+            | nr::PORT_QUEUE
+            // (OF1) a timer's arming, cancelling and taking change its signal; creating one can sweep garbage too
+            | nr::TIMER_CREATE
+            | nr::TIMER_SET
+            | nr::TIMER_CANCEL
+            | nr::TIMER_TAKE
     ) {
         if n == nr::HANDLE_CLOSE {
             // (T206) what the close left owed (a chain it freed) is paid before the call returns, a slice per critical section
@@ -1837,6 +1880,7 @@ fn sweep_before_create(n: usize) {
             | nr::SOCKET_CREATE
             | nr::PORT_CREATE
             | nr::INTERRUPT_CREATE
+            | nr::TIMER_CREATE
     ) {
         return;
     }
@@ -1901,7 +1945,14 @@ pub(super) fn dispatch(
     staged: Option<ksys::Staged>,
     deferred: &mut Option<ksys::Deferred>,
 ) -> Reply {
-    with_state(|s| dispatch_in(s, n, a, staged, deferred))
+    let r = with_state(|s| dispatch_in(s, n, a, staged, deferred));
+    if matches!(n, nr::TIMER_SET | nr::TIMER_TAKE) {
+        // (OF1; `timer_take` re-homes a periodic timer here) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed
+        // the timer (interrupts off, the hart it was homed on)
+        // (OF2: and the pokes a CPU timer's new alarm owes to the harts that may run its subject)
+        thread::timer_call_done();
+    }
+    r
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: the process of a calling thread exists
@@ -1950,6 +2001,7 @@ fn wide_sections(
         // (`DEBUG_WRITE` is answered in `syscall`, before this table: it holds the big lock only for the handle and the tally)
         nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, p, a),
         nr::RESOURCE_DTB => resource_dtb_call(objs, p, a),
+        nr::TIMER_SET => timer_set_call(objs, p, a),
         nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_objs, p, a),
         nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
         nr::INTERRUPT_ACK => interrupt_ack_call(objs, p, a),
@@ -1979,7 +2031,7 @@ fn narrow_sections(
         return Some(r);
     }
     let call = ksys::ledger_call_of(n, staged)?;
-    Some(ledger_section(objs, p, call, a))
+    Some(ledger_section(objs, p, call, n, a))
 }
 
 /// The calls over the caller's handles alone (T304): no memory lock, no `JOBS`, no address space. `None` for any other call.
@@ -1998,6 +2050,7 @@ fn obj_section(
             handles: &mut p.handles,
             job: p.job,
             faults: ksys_faults(),
+            timer: crate::thread::timer_env(n),
         },
     )
 }
@@ -2009,6 +2062,7 @@ fn ledger_section(
     objs: &mut ipc::Kobjs,
     p: &mut ksys::Process,
     call: ksys::LedgerCall,
+    n: usize,
     a: [u64; 6],
 ) -> Reply {
     let mut jobs = kmem::jobs();
@@ -2018,6 +2072,7 @@ fn ledger_section(
             handles: &mut p.handles,
             job: p.job,
             faults: ksys_faults(),
+            timer: crate::thread::timer_env(n),
         },
         jobs: jobs.jobs(),
     };
@@ -2045,6 +2100,7 @@ fn ksys_section(
         aspace: as_cell.held_mut(),
         mem: &mut mem,
         faults: ksys_faults(),
+        timer: crate::thread::timer_env(n),
         job_sched: crate::thread::job_sched(),
         windows: crate::kmem::device_windows(),
         defer_out: true,
@@ -2071,6 +2127,49 @@ fn ksys_calls(
         return r;
     }
     ksys::job_call(n, a, ctx)
+}
+
+/// `timer_set(timer, ptr, size)` (OF1, OF2) in two sections: the record is read over the caller's memory and the memory locks (`ksys::timer_set_read`), which are let go; then
+/// the timer is armed with only the object lock (`ksys::timer_set_apply`): a timer on a CPU clock reads the scheduler's accounts and sets an alarm in it, which takes
+/// run-queue locks, and those come before the memory locks in the order (SCHED-SMP-SPEC 3.3).
+#[inline(never)]
+fn timer_set_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) -> Reply {
+    let rec = timer_set_record(objs, p, &a).map_err(|e| (e, None, None))?;
+    ksys::timer_set_apply(
+        objs,
+        &p.handles,
+        Handle(a[0]),
+        &thread::timer_env(nr::TIMER_SET),
+        rec,
+    )
+    .map(|()| (None, None))
+    .map_err(|e| (e, None, None))
+}
+
+/// `timer_set`'s first section: the memory locks are held in here only.
+#[inline(never)]
+fn timer_set_record(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    a: &[u64; 6],
+) -> Result<(kcore::timer::Spec, u64), Status> {
+    let as_cell = p.aspace.clone();
+    let _as = klock::aslock::AsCell::hold(&as_cell);
+    let mut mem = crate::vmofam::Session::call();
+    let mut ctx = ksys::Ctx {
+        objs,
+        handles: &mut p.handles,
+        job: p.job,
+        aspace: as_cell.held_mut(),
+        mem: &mut mem,
+        faults: ksys_faults(),
+        timer: thread::timer_env(nr::TIMER_SET),
+        job_sched: thread::job_sched(),
+        windows: crate::kmem::device_windows(),
+        defer_out: false,
+        deferred: None,
+    };
+    ksys::timer_set_read(a, &mut ctx)
 }
 
 /// `system_set_placement(resource, policy)`.
