@@ -85,7 +85,8 @@ there are only 64" is a defect here.
   - Soak and long runs: never, unless the owner asks.
   - If the epic smoke is red, `make epic-bisect` finds the commit.
 - **Review.** The umbrella names each child's reviewer. Kernel concurrency, lock-order, wake-path and authority changes get a
-  fresh-context **Fable** review in their own PR. Fix what a review finds in the same PR.
+  fresh-context **Fable** review in their own PR. Fix what a review finds in the same PR. That is the first review; any
+  re-review follows `engineer.md`'s "Reviews" (only for complex fixes, by Opus, on the fix diff).
 - **Finish the work.** Nothing is left behind as a shortcut or a "later". A new work item is written only for the three reasons
   in `CLAUDE.md`.
 - **Closing.** The manager closes each child and the umbrella with `work.py done` in the epic's closing commit, after the green
