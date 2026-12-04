@@ -148,6 +148,8 @@ os-aarch64-check:
 # a shared key with the pid in it, a requeue that loses a sleeper, a bitset that is ignored (the host model), and, under loom and shuttle, a requeue that lets go of
 # its first bucket early, a give-up that looks under the old key only, a requeue that does not record where it sent a sleeper, and a destroy that makes one pass
 os-models-futex:
+	# T335 F's negative control (in this target, the shorter job: the models job is held to 10 minutes): the process clocks' free list of slots without its count of changes (a slot handed out twice)
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-clock-pop-aba was not caught by cpu_clock_concurrency'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-key-pid was not caught by futex_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-requeue-loses was not caught by futex_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-bitset-ignored was not caught by futex_model'; exit 1; fi
@@ -168,8 +170,6 @@ os-models:
 	# OF2's negative controls: the process CPU clocks with relaxed orderings (loom) and `set_cpu_alarm` that does not look for a thread that moved (shuttle)
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-cpuclock-relaxed --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-cpuclock-relaxed was not caught by cpu_clock_concurrency'; exit 1; fi
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-cpu-alarm-no-retry --test cpu_clock_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-cpu-alarm-no-retry was not caught by cpu_clock_concurrency'; exit 1; fi
-	# T335 F's negative control: the process clocks' free list of slots without its count of changes (a slot handed out twice)
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-clock-pop-aba was not caught by cpu_clock_concurrency'; exit 1; fi
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
 	@if cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-packet-twice was not caught by port_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-port-no-credit --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-no-credit was not caught by port_model'; exit 1; fi

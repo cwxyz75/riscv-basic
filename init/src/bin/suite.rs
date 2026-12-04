@@ -38907,6 +38907,8 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
     for &(p, ..) in &procs {
         map_anywhere(p, pv, 4096, PF_R | PF_W, "a process maps the pager's page")?;
     }
+    // (this process maps the page too, writable: the store after the begin below goes through its own translation)
+    let mine_pv = map_anywhere(me()?, pv, 4096, PF_R | PF_W, "map the pager's page here")?;
     let src = vmo(1)?;
     held.0.push(src);
     ok(sys::vmo_write(src, 0, [3u8].as_ptr(), 1), "fill the source")?;
@@ -38926,6 +38928,19 @@ fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
         (r.status, r.a1),
         (0, 1),
         "the dirty page goes in transit over N mappers"
+    );
+    ensure_eq!(
+        dirty_runs_of(pager, pv)?.1,
+        0,
+        "a page in transit is not dirty"
+    );
+    // a store through a mapping after the begin: the walk took write away from every mapper, so it faults, and the page is dirty again
+    // SAFETY: `mine_pv` is this process's read-write mapping of the pager's page, which is committed (supplied above).
+    unsafe { core::ptr::write_volatile(mine_pv as *mut u8, 0x42) };
+    ensure_eq!(
+        dirty_runs_of(pager, pv)?.1,
+        1,
+        "a store after the begin faults and dirties the page again"
     );
     drop(held);
     // a shared PI futex locked across two processes, its owner's end told to the waiter
