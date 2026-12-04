@@ -2909,8 +2909,8 @@ fn cloned_signaller() -> i32 {
 /// `b'Q'` `futex_requeue(o1, o2, wake a, requeue b, expected c, flags)` (a1 woken, a2 moved); `b'L'` `futex_lock_pi(o1, relative timeout b ms, flags)`;
 /// `b'U'` `futex_unlock_pi(o1, flags)`; `b'T'` store `a` at o1; `b'G'` load o1 (a1); `b'D'` do `a` (`b'U'` unlock, `b'X'` exit now) at o1 after waiting `b` ms
 /// (the reply to `b'D'` comes after a `b'U'`, and never after a `b'X'`); `b'F'` store `a` and `c` at o1 by turns, as fast as it can, for `b` ms or until the word
-/// at o2 is not 0 (a1 is how many stores: T335 slice D's rewriter of a PI word); `b'A'` touch every page of the mapping (a1 is how many); `b'H'` at priority `a`, sleep until the
-/// clock reads `b`, then spin for `c` ms or until the word at o2 is not 0 (a busy thread outside the tested process: OD284's inversion test; the
+/// at o2 is not 0 (a1 is how many stores: T335 slice D's rewriter of a PI word); `b'A'` touch every page of the mapping (a1 is how many); `b'H'` at priority `a`, sleep on o1 (with the flags)
+/// until it is not 0, `b` ms at most, then spin for `c` ms or until the word at o2 is not 0 (a busy thread outside the tested process: OD284's inversion test; the
 /// status is `thread_set_sched`'s). The process ends when the channel closes or a command is not one of these.
 fn futex_peer() -> i32 {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
@@ -3003,10 +3003,17 @@ fn futex_peer() -> i32 {
                 (0, n, 0)
             }
             b'H' => {
-                // (a busy thread in a process of its own: at priority `a`, asleep until the clock reads `bb`, then on the CPU for `cc` ms or until
-                // the word at o2 is set; the sleep is on a word of this process's, so a walk over another process's space does not hold it)
+                // (a busy thread in a process of its own: at priority `a`, asleep on the word at o1 (with `flags`) until it is not 0, for `bb` ms at
+                // most, then on the CPU for `cc` ms or until the word at o2 is set; the sleep is on a word of the peers' own VMO, so a walk over
+                // another process's space does not hold it)
                 let set = rt::sys::thread_set_sched(0, a as u8, 0).status;
-                rt::sys::futex_wait(NEVER.as_ptr(), 0, u64::from(bb));
+                let deadline = after(bb);
+                // SAFETY: as above (the go word at o1).
+                while unsafe { core::ptr::read_volatile(word(o1)) } == 0
+                    && rt::sys::clock_get() < deadline
+                {
+                    rt::sys::futex_wait_ext(word(o1), 0, deadline, flags, u32::MAX);
+                }
                 let until = rt::sys::clock_get() + u64::from(cc);
                 // SAFETY: as above (the stop word at o2).
                 while rt::sys::clock_get() < until
