@@ -143,7 +143,9 @@ fn run(seed: u64, steps: usize) {
 
 #[test]
 fn a_process_set_of_live_threads_equals_the_records_after_random_spawns_exits_and_kills() {
-    for seed in 1..=40 {
+    // (a few runs under Miri: it is slow, and the unsafe code it looks for is not in the model)
+    let seeds = if cfg!(miri) { 2 } else { 40 };
+    for seed in 1..=seeds {
         run(seed, 400);
     }
 }

@@ -36661,7 +36661,7 @@ fn two_thousand_threads_live() -> Outcome {
             ts.len()
         );
         ts.push(r.a1 as u64);
-        if ts.len() % 250 == 0 {
+        if ts.len().is_multiple_of(250) {
             progress(
                 "two_thousand_threads_live",
                 format_args!("{} threads spawned", ts.len()),
@@ -37569,9 +37569,10 @@ fn instruction_counts_report() -> Outcome {
 // above check what the calls do, not how their cost grows. Each row here holds n objects of a kind (threads, handles, mappings, bindings, ready bindings,
 // queued packets, child jobs and processes, timers, CPU timers, futex sleepers private and shared) and measures the guest's retired instructions of one operation
 // that involves the kind, with n at a small and at a large value. An operation whose cost grows with the count (a scan, a list walk) costs several times more
-// at the large one: the check allows twice (a tree's depth and the cache of a longer table cost a little). The counter is a hart's own, so the check judges
-// only on a one-hart boot (`make os-count`, under `-icount shift=0`, where it is exact); at more harts the rows run and print their figures
-// (`##BENCH scale_<row>_<operation>_<n>`), which a thread moved between harts makes noise of.
+// at the large one: the check allows a quarter more and a few instructions for each object added (a tree's depth and the cache of a longer table cost a little).
+// The counter is a hart's own and, without `-icount`, QEMU's is host time, so the check judges only where it is exact (`counter_is_exact`: one hart and a fixed
+// operation reading the same three times: `make os-count`, under `-icount shift=0`); elsewhere the rows run and print their figures (`##BENCH
+// scale_<row>_<operation>_<n>`).
 
 /// Instructions per operation: `ops` runs of `f` between two `instret` reads, after two to warm the paths.
 fn instr_per_op(ops: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Result<u64, Detail> {
@@ -37585,9 +37586,24 @@ fn instr_per_op(ops: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Result<u
     Ok((instret() - t0) / ops.max(1))
 }
 
-/// Is the machine one hart (the only boot where the instruction counter is the whole system's)?
-fn one_hart() -> bool {
-    sys::debug_stat(274).count_ones() == 1
+/// Is the counter exact? One hart (the counter is a hart's own), and the same fixed operation measured three times reads the same: under `-icount shift=0`
+/// it does to the instruction, and without it QEMU's counter is host time ticks, which do not (OD155 (3): a wall-clock check belongs to tier 2).
+fn counter_is_exact() -> Result<bool, Detail> {
+    if sys::debug_stat(274).count_ones() != 1 {
+        return Ok(false);
+    }
+    let ev = event()?;
+    let mut reads = [0u64; 3];
+    for r in reads.iter_mut() {
+        *r = instr_per_op(16, || {
+            let d = ok(sys::handle_duplicate(ev, Rights::SAME.0), "dup")?.a1 as u64;
+            ok(sys::handle_close(d), "close")?;
+            Ok(())
+        })?;
+    }
+    sys::handle_close(ev);
+    let (lo, hi) = (reads.iter().min().copied(), reads.iter().max().copied());
+    Ok(matches!((lo, hi), (Some(lo), Some(hi)) if hi - lo <= lo / 200))
 }
 
 /// The instructions a larger count may add to an operation for each object more (a tree's depth: a few; a scan: 10 or more).
@@ -37602,6 +37618,7 @@ fn scaling_row(
     (small, big): (u64, u64),
     row: fn(u64) -> Result<Figures, Detail>,
     per_object: bool,
+    exact: bool,
     bad: &mut Vec<String>,
 ) -> Result<(), Detail> {
     let a = row(small)?;
@@ -37622,7 +37639,7 @@ fn scaling_row(
         } else {
             y > x + x / 4 && y - x > MAX_GROWTH_PER_OBJECT * (big - small) + 300
         };
-        if one_hart() && grew {
+        if exact && grew {
             bad.push(format!(
                 "{name}/{op}: {x} instructions at n = {small}, {y} at n = {big} ({}.{} times)",
                 y / x.max(1),
@@ -37642,12 +37659,34 @@ fn progress(test: &str, what: core::fmt::Arguments) {
     println!("progress: {test}: {what} (guest {} ms)", sys::clock_get());
 }
 
-fn scale_handles(n: u64) -> Result<Figures, Detail> {
-    let mut held = Vec::new();
-    for _ in 0..n {
-        held.push(event()?);
+/// Handles closed when it goes out of scope, whatever way the row ended (a failed row leaves nothing behind for the tests after it).
+struct Closing(Vec<u64>);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        for &h in &self.0 {
+            sys::handle_close(h);
+        }
     }
-    let ev = held[0];
+}
+
+/// Mappings of this process removed when it goes out of scope.
+struct Unmapping(u64, Vec<u64>);
+
+impl Drop for Unmapping {
+    fn drop(&mut self) {
+        for &b in &self.1 {
+            sys::process_unmap(self.0, b);
+        }
+    }
+}
+
+fn scale_handles(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(event()?);
+    }
+    let ev = held.0[0];
     let dup = instr_per_op(16, || {
         let d = ok(sys::handle_duplicate(ev, Rights::SAME.0), "dup")?.a1 as u64;
         ok(sys::handle_close(d), "close")?;
@@ -37659,18 +37698,16 @@ fn scale_handles(n: u64) -> Result<Figures, Detail> {
         ok(sys::event_signal(ev, 1 << 24, 0), "clear")?;
         Ok(())
     })?;
-    for h in held {
-        sys::handle_close(h);
-    }
     Ok(vec![("dup_close", dup), ("signal_wait", signal)])
 }
 
 fn scale_mappings(n: u64) -> Result<Figures, Detail> {
     let v = vmo(1)?;
+    let _close = Closing(vec![v]);
     let me = me()?;
-    let mut bases = Vec::new();
+    let mut bases = Unmapping(me, Vec::new());
     for _ in 0..n {
-        bases.push(
+        bases.1.push(
             ok(
                 sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W),
                 "map one more page",
@@ -37687,38 +37724,43 @@ fn scale_mappings(n: u64) -> Result<Figures, Detail> {
         ok(sys::process_unmap(me, b), "unmap")?;
         Ok(())
     })?;
-    let mid = bases[bases.len() / 2];
+    let mid = bases.1[bases.1.len() / 2];
     let info = instr_per_op(16, || {
         let mut rec = [0u64; 8];
         ok(sys::process_map_info(me, mid, &mut rec), "map info")?;
         Ok(())
     })?;
-    let touch = instr_per_op(16, || {
-        // SAFETY: the address is the base of a read-write mapping this process made above.
-        unsafe { core::ptr::write_volatile(mid as *mut u8, 1) };
+    let protect = instr_per_op(16, || {
+        ok(
+            sys::process_protect(me, mid, 4096, PF_R),
+            "protect read-only",
+        )?;
+        ok(
+            sys::process_protect(me, mid, 4096, PF_R | PF_W),
+            "protect read-write",
+        )?;
         Ok(())
     })?;
-    for b in bases {
-        sys::process_unmap(me, b);
-    }
-    sys::handle_close(v);
     Ok(vec![
         ("map_unmap", map),
         ("map_info", info),
-        ("touch", touch),
+        ("protect_pair", protect),
     ])
 }
 
 fn scale_bindings(n: u64) -> Result<Figures, Detail> {
     let p = port()?;
+    let mut held = Closing(vec![p]);
     let m = 1u32 << 24;
     let mut evs = Vec::new();
     for k in 0..n {
         let e = event()?;
         ensure_eq!(st(sys::port_bind(p, e, m, k + 1)), Some(S::Ok), "bind");
         evs.push(e);
+        held.0.push(e);
     }
     let extra = event()?;
+    held.0.push(extra);
     // (n bindings and none ready: one signals, is taken and is cleared)
     let one = evs[0];
     let idle = instr_per_op(16, || {
@@ -37743,11 +37785,6 @@ fn scale_bindings(n: u64) -> Result<Figures, Detail> {
         ensure_eq!((r.status, r.a1), (0, 1), "the oldest ready binding");
         Ok(())
     })?;
-    sys::handle_close(p);
-    for e in evs {
-        sys::handle_close(e);
-    }
-    sys::handle_close(extra);
     Ok(vec![
         ("signal_take", idle),
         ("bind_unbind", rebind),
@@ -37757,6 +37794,7 @@ fn scale_bindings(n: u64) -> Result<Figures, Detail> {
 
 fn scale_packets(n: u64) -> Result<Figures, Detail> {
     let p = port()?;
+    let _close = Closing(vec![p]);
     for k in 0..n {
         ensure_eq!(
             st(sys::port_queue(p, k, [k; 4])),
@@ -37771,7 +37809,6 @@ fn scale_packets(n: u64) -> Result<Figures, Detail> {
         ensure_eq!((r.status, r.a1), (0, 1), "the oldest packet");
         Ok(())
     })?;
-    sys::handle_close(p);
     Ok(vec![("queue_take", post_take)])
 }
 
@@ -37819,11 +37856,11 @@ fn scale_process_children(n: u64) -> Result<Figures, Detail> {
 
 fn scale_timers(n: u64) -> Result<Figures, Detail> {
     let far = sys::clock_ns() + 3_600_000_000_000;
-    let mut held = Vec::new();
+    let mut held = Closing(Vec::new());
     for _ in 0..n {
         let t = timer()?;
         arm(t, far, 0, 0)?;
-        held.push(t);
+        held.0.push(t);
     }
     let one = instr_per_op(16, || {
         let t = timer()?;
@@ -37832,18 +37869,15 @@ fn scale_timers(n: u64) -> Result<Figures, Detail> {
         sys::handle_close(t);
         Ok(())
     })?;
-    for t in held {
-        sys::handle_close(t);
-    }
     Ok(vec![("create_arm_cancel", one)])
 }
 
 fn scale_cpu_timers(n: u64) -> Result<Figures, Detail> {
     use rt::abi::timer::CLOCK_PROCESS_CPU;
     let me = me()?;
-    let mut held = Vec::new();
+    let mut held = Closing(Vec::new());
     for _ in 0..n {
-        held.push(cpu_timer(CLOCK_PROCESS_CPU, me, 1 << 62)?);
+        held.0.push(cpu_timer(CLOCK_PROCESS_CPU, me, 1 << 62)?);
     }
     let one = instr_per_op(8, || {
         let t = cpu_timer(CLOCK_PROCESS_CPU, me, 1 << 62)?;
@@ -37851,9 +37885,6 @@ fn scale_cpu_timers(n: u64) -> Result<Figures, Detail> {
         sys::handle_close(t);
         Ok(())
     })?;
-    for t in held {
-        sys::handle_close(t);
-    }
     Ok(vec![("arm_cancel", one)])
 }
 
@@ -37892,7 +37923,8 @@ fn scale_start_sleepers(
     n: u64,
     entry: extern "C" fn(u64, u64) -> !,
     arg: u64,
-) -> Result<Vec<u64>, Detail> {
+    ts: &mut Vec<u64>,
+) -> Result<(), Detail> {
     let me = me()?;
     let rec = rt::SpawnArgs {
         arg,
@@ -37900,7 +37932,6 @@ fn scale_start_sleepers(
         ..spawn_rec(entry)
     };
     SCALE_ASLEEP.store(0, Ordering::SeqCst);
-    let mut ts = Vec::new();
     for i in 0..n {
         let r = sys::thread_spawn(me, &rec);
         ensure!(
@@ -37920,7 +37951,7 @@ fn scale_start_sleepers(
         nap(2)?;
     }
     nap(2)?; // (the last of them enters its sleep)
-    Ok(ts)
+    Ok(())
 }
 
 /// The sleepers ended (they were woken before), their handles closed.
@@ -37935,7 +37966,19 @@ fn scale_join_sleepers(ts: Vec<u64>) -> Outcome {
 
 fn scale_threads(n: u64) -> Result<Figures, Detail> {
     let ev = event()?;
-    let ts = scale_start_sleepers(n, scale_parked, ev)?;
+    let mut ts = Vec::new();
+    let r = scale_threads_in(n, ev, &mut ts);
+    // (also after a failure: the sleepers are woken, so that none is left to fail the tests after this one)
+    sys::event_signal(ev, 0, 1 << 24);
+    let joined = scale_join_sleepers(ts);
+    sys::handle_close(ev);
+    let figures = r?;
+    joined?;
+    Ok(figures)
+}
+
+fn scale_threads_in(n: u64, ev: u64, ts: &mut Vec<u64>) -> Result<Figures, Detail> {
+    scale_start_sleepers(n, scale_parked, ev, ts)?;
     let top = own_stack()?;
     let me = me()?;
     let entry = bench_exit as *const () as usize as u64;
@@ -37952,26 +37995,18 @@ fn scale_threads(n: u64) -> Result<Figures, Detail> {
         ok(sys::thread_cpu_ns(first), "thread_cpu_ns")?;
         Ok(())
     })?;
-    ensure_eq!(
-        st(sys::event_signal(ev, 0, 1 << 24)),
-        Some(S::Ok),
-        "wake them"
-    );
-    scale_join_sleepers(ts)?;
-    sys::handle_close(ev);
     Ok(vec![("create_join", create), ("cpu_ns", query)])
 }
 
 /// Sleepers on one futex word, private or shared: a wake of a word nobody sleeps on, a wake of one sleeper, and a requeue of a few away and back.
-fn scale_futex(n: u64, shared: bool) -> Result<Figures, Detail> {
-    let (v, base) = shared_page()?;
+fn scale_futex_in(n: u64, shared: bool, base: u64, ts: &mut Vec<u64>) -> Result<Figures, Detail> {
     let (w, other) = (base as *const u32, (base + 64) as *const u32);
     let (flags, entry): (u64, extern "C" fn(u64, u64) -> !) = if shared {
         (FUTEX_SHARED, scale_futex_shared)
     } else {
         (0, scale_futex_private)
     };
-    let ts = scale_start_sleepers(n, entry, base)?;
+    scale_start_sleepers(n, entry, base, ts)?;
     let nobody = instr_per_op(16, || {
         ok(sys::futex_wake_ext(other, 1, flags, 0), "wake nobody")?;
         Ok(())
@@ -37986,15 +38021,41 @@ fn scale_futex(n: u64, shared: bool) -> Result<Figures, Detail> {
         ensure_eq!(r.a1, 1, "a sleeper woke");
         Ok(())
     })?;
+    // (a sleeper that was late to its `futex_wait` finds the word changed and returns at once: the wake below cannot be missed by it)
+    // SAFETY: `w` is in the page this function mapped read-write and still holds.
+    unsafe { core::ptr::write_volatile(w as *mut u32, 1) };
     let rest = ok(sys::futex_wake_ext(w, u32::MAX, flags, 0), "wake the rest")?.a1;
-    ensure_eq!(rest as u64, n - 18, "the rest of the sleepers");
-    scale_join_sleepers(ts)?;
-    sys::handle_close(v);
+    ensure!(
+        rest as u64 <= n - 18,
+        "{rest} woken of the {} that were left",
+        n - 18
+    );
     Ok(vec![
         ("wake_nobody", nobody),
         ("requeue_pair", requeue),
         ("wake_one", one),
     ])
+}
+
+fn scale_futex(n: u64, shared: bool) -> Result<Figures, Detail> {
+    let (v, base) = shared_page()?;
+    let mut ts = Vec::new();
+    let r = scale_futex_in(n, shared, base, &mut ts);
+    if r.is_err() {
+        // (a failed row leaves no sleeper behind to fail the tests after it: the word changes and every sleeper is woken)
+        // SAFETY: `base` is in the page mapped above, which is still mapped.
+        unsafe { core::ptr::write_volatile(base as *mut u32, 1) };
+        for flags in [0, FUTEX_SHARED] {
+            sys::futex_wake_ext(base as *const u32, u32::MAX, flags, 0);
+            sys::futex_wake_ext((base + 64) as *const u32, u32::MAX, flags, 0);
+        }
+    }
+    let joined = scale_join_sleepers(ts);
+    sys::process_unmap(me()?, base);
+    sys::handle_close(v);
+    let figures = r?;
+    joined?;
+    Ok(figures)
 }
 
 fn scale_futex_private_row(n: u64) -> Result<Figures, Detail> {
@@ -38052,33 +38113,58 @@ fn scale_kill(n: u64) -> Result<Figures, Detail> {
     r
 }
 
-/// T192 (part 2): the cost of an operation at n = 64 and n = 1024 of what it involves must not grow by more than a few instructions for each object more (`MAX_GROWTH_PER_OBJECT`; the kill's per-thread figure may not double) (judged on a one-hart boot, where the counter is exact;
+/// T192 (part 2): the cost of an operation at n = 64 and n = 1024 of what it involves must not grow by more than a few instructions for each object more (`MAX_GROWTH_PER_OBJECT`; the kill's per-thread figure may not double) (judged where the counter is exact, `counter_is_exact`;
 /// `make os-count`). The CPU timers are bounded by the kernel's 256, so their row is 16 and 128; the kill is 100 and 800.
 fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
     let mut bad: Vec<String> = Vec::new();
+    let exact = counter_is_exact()?;
+    println!(
+        "scaling: the instruction counter is {}",
+        if exact {
+            "exact: the rows are judged"
+        } else {
+            "not exact here (more than one hart, or no -icount): the rows are printed, not judged"
+        }
+    );
     let sizes = (64, 1024);
-    scaling_row("handles", sizes, scale_handles, false, &mut bad)?;
-    scaling_row("mappings", sizes, scale_mappings, false, &mut bad)?;
-    scaling_row("bindings", sizes, scale_bindings, false, &mut bad)?;
-    scaling_row("packets", sizes, scale_packets, false, &mut bad)?;
+    scaling_row("handles", sizes, scale_handles, false, exact, &mut bad)?;
+    scaling_row("mappings", sizes, scale_mappings, false, exact, &mut bad)?;
+    scaling_row("bindings", sizes, scale_bindings, false, exact, &mut bad)?;
+    scaling_row("packets", sizes, scale_packets, false, exact, &mut bad)?;
     // (jobs and processes are bounded by the machine: the ledger holds 256 jobs at once, the process backstop is its megabytes of RAM)
-    scaling_row("child_jobs", (16, 128), scale_children, false, &mut bad)?;
+    scaling_row(
+        "child_jobs",
+        (16, 128),
+        scale_children,
+        false,
+        exact,
+        &mut bad,
+    )?;
     // (at most 64 live processes in the system: `AS_HELD_MOST`)
     scaling_row(
         "process_children",
         (4, 48),
         scale_process_children,
         false,
+        exact,
         &mut bad,
     )?;
-    scaling_row("timers", sizes, scale_timers, false, &mut bad)?;
-    scaling_row("cpu_timers", (16, 128), scale_cpu_timers, false, &mut bad)?;
-    scaling_row("threads", sizes, scale_threads, false, &mut bad)?;
+    scaling_row("timers", sizes, scale_timers, false, exact, &mut bad)?;
+    scaling_row(
+        "cpu_timers",
+        (16, 128),
+        scale_cpu_timers,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row("threads", sizes, scale_threads, false, exact, &mut bad)?;
     scaling_row(
         "futex_private",
         sizes,
         scale_futex_private_row,
         false,
+        exact,
         &mut bad,
     )?;
     scaling_row(
@@ -38086,9 +38172,10 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         sizes,
         scale_futex_shared_row,
         false,
+        exact,
         &mut bad,
     )?;
-    scaling_row("kill", (100, 800), scale_kill, true, &mut bad)?;
+    scaling_row("kill", (100, 800), scale_kill, true, exact, &mut bad)?;
     for b in &bad {
         println!("scaling: {b}");
     }
