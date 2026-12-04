@@ -461,7 +461,16 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             }
             self.evacuate_one(v, tid, state);
         }
-        self.lq(v).homed_count()
+        let left = self.lq(v).homed_count();
+        // (OF2: a CPU clock found at its alarm on this hart, not yet taken, goes to an online hart: no interrupt of this one will take it, and the thread that reached
+        // its deadline may be blocked, so no later charge would find it again. Taken after the count, so a displaced runner's last charge is in it.)
+        if self.lq(v).take_cpu_hit() {
+            if let Some(h) = (0..self.harts()).find(|&h| self.is_online(h)) {
+                self.lq(h).raise_cpu_hit();
+                self.mark(h);
+            }
+        }
+        left
     }
 
     /// `evacuate` for one record (a frame of its own: KT13).
