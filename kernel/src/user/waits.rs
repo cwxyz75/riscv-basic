@@ -98,13 +98,21 @@ fn in_process<R>(f: impl FnOnce(&mut UserState, u64) -> Result<R, Status>) -> Re
 /// The calling process, its address space and the machine's memory (`AS`, then a family at a time, `JOBS`, `FRAME`: a call's session, T305 B),
 /// for a `ksys` function that copies user memory (interrupts off, lock held).
 fn in_process_mem<R>(
-    f: impl FnOnce(&mut UserState, &mut dyn MemAccess<kmem::DirectMap>, u64) -> Result<R, Status>,
+    f: impl FnOnce(
+        &mut UserState,
+        &mut AddressSpace,
+        &mut dyn MemAccess<kmem::DirectMap>,
+        u64,
+    ) -> Result<R, Status>,
 ) -> Result<R, ReplyErr> {
     locked_state(|s| {
         let me = caller_pid(s)?;
-        let _as = AsLocks::one(s, me); // (the caller's address space, before the memory locks)
+        let mut own = AsLocks::one(s, me); // (the caller's address space, before the memory locks)
+        if !own.holds(me) {
+            return Err(Status::BadState);
+        }
         let mut mem = crate::vmofam::Session::call();
-        f(s, &mut mem, me)
+        f(s, own.get_mut(me), &mut mem, me)
     })
     .map_err(|e| (e, None, None))
 }
@@ -201,10 +209,10 @@ pub(super) fn futex_wait(a: [u64; 6]) -> Reply {
     let deadline = a[2];
     let (key, mark) = match locked_state(|s| -> Result<ksys::FutexCheck, Status> {
         let me = caller_pid(s)?;
-        let _as = AsLocks::one(s, me);
+        let mut own = AsLocks::one(s, me);
         let w = {
             let mut mem = crate::vmofam::Session::call();
-            ksys::futex_wait_resolve(s, &mut mem, me, a)?
+            ksys::futex_wait_resolve(s, &mut own, &mut mem, me, a)?
         }; // (the memory locks are let go: `FUTEX` is before them in the order)
         Ok(ksys::futex_wait_enqueue(
             &futex_table(),
@@ -246,13 +254,13 @@ fn pi_status(e: kcore::pifutex::PiError) -> Status {
 
 /// Is thread `t` a live thread that may own the PI futex `key` that a thread of process `me` locks? A private futex's owner is a thread of `me`. A shared
 /// one's is a thread of a process that maps the word **writable** (OF4: the word is a lock the processes that write it share; a thread of one that
-/// could not write it is not lent a priority by it). Every address space is held (`AsLocks::all`) for a shared key.
-fn pi_owner_live(s: &UserState, t: Tid, me: u64, key: Key) -> bool {
+/// could not write it is not lent a priority by it). Every address space is held (`AsLocks::all`, in `held`) for a shared key until T335 slice D.
+fn pi_owner_live(s: &UserState, held: &ksys::Spaces, t: Tid, me: u64, key: Key) -> bool {
     match key {
         Key::Private { .. } => s.pid_of(t) == Some(me),
         Key::Shared { vmo, offset } => s
             .pid_of(t)
-            .is_some_and(|p| ksys::futex_pi_maps_shared(s, p, vmo, offset)),
+            .is_some_and(|p| held.holds(p) && ksys::futex_pi_maps_shared(held.get(p), vmo, offset)),
     }
 }
 
@@ -260,21 +268,21 @@ fn pi_owner_live(s: &UserState, t: Tid, me: u64, key: Key) -> bool {
 /// locks' guards are let go on return, `FUTEX` is before them, and the caller stays within the frame budget).
 #[inline(never)]
 fn pi_resolve(
-    s: &mut UserState,
+    (s, held): (&UserState, &mut ksys::Spaces),
     me: u64,
     addr: u64,
     flags: u64,
     lock: bool,
 ) -> Result<ksys::PiWord, Status> {
     let mut mem = crate::vmofam::Session::call();
-    ksys::futex_pi_resolve(s, &mut mem, me, addr, flags, lock)
+    ksys::futex_pi_resolve(s, held, &mut mem, me, addr, flags, lock)
 }
 
 /// The lock step of `futex_lock_pi`, under the key's bucket lock and the donation graph's: `Some(true)` acquired, `Some(false)` queued, `None` a poll that
 /// would have had to wait.
 #[inline(never)]
 fn pi_lock_step(
-    s: &UserState,
+    (s, held): (&UserState, &ksys::Spaces),
     me: u64,
     w: &ksys::PiWord,
     who: Tid,
@@ -282,7 +290,7 @@ fn pi_lock_step(
 ) -> Result<Option<bool>, Status> {
     let word = kmem::PhysWord(w.pa);
     let key = w.key;
-    let live = |t: Tid| pi_owner_live(s, t, me, key);
+    let live = |t: Tid| pi_owner_live(s, held, t, me, key);
     let r = futex_table().with_key(key, |f| {
         let r = thread::pi_op(|d, sink| {
             match f.pi.lock(d, &word, key, who, live, deadline != 0, sink) {
@@ -328,27 +336,46 @@ fn pi_unlock_step(w: &ksys::PiWord, who: Tid) -> Result<(), Status> {
     r.map_err(pi_status)
 }
 
+/// `futex_lock_pi`'s section under the big lock (a frame of its own: KT13): the word translated (for writing), then the lock step.
+#[inline(never)]
+fn pi_lock_section(
+    s: &mut UserState,
+    a: [u64; 6],
+    who: Tid,
+) -> Result<(Key, Option<bool>), Status> {
+    let me = caller_pid(s)?;
+    // (a shared futex's owner may be in another process, whose mapping of the word is looked at: every address space is held, in order, until
+    // T335 slice D)
+    let shared = a[2] & abi::futex_flags::SHARED != 0;
+    let mut held = if shared {
+        AsLocks::all(s)?
+    } else {
+        AsLocks::one(s, me)
+    };
+    pi_lock_held((s, &mut held), me, a, who)
+}
+
+/// `pi_lock_section` once the spaces are held (a frame of its own: KT13).
+#[inline(never)]
+fn pi_lock_held(
+    (s, held): (&UserState, &mut ksys::Spaces),
+    me: u64,
+    a: [u64; 6],
+    who: Tid,
+) -> Result<(Key, Option<bool>), Status> {
+    let w = pi_resolve((s, &mut *held), me, a[0], a[2], true)?;
+    let outcome = pi_lock_step((s, &*held), me, &w, who, a[1])?;
+    Ok((w.key, outcome))
+}
+
 /// `futex_lock_pi(addr, deadline, flags)` (L23, SYSCALLS.md): own the lock word at `addr`, or wait for it while lending the caller's priority to its owner.
 /// With SHARED the futex is the VMO and the offset: the owner is then a thread of any process that maps the word writable (the one that wrote its id into it).
 pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
     let who = thread::current();
-    let (addr, deadline) = (a[0], a[1]);
+    let deadline = a[1];
     // under the big lock: translate the word (for writing), then, under its bucket lock and the donation graph's, take it, queue, or (a poll)
     // find it held. A poll is decided here and nothing is queued, so a hand-over cannot land between a queue and a cancel.
-    let step = locked_state(|s| -> Result<(Key, Option<bool>), Status> {
-        let me = caller_pid(s)?;
-        // (a shared futex's owner may be in another process, whose mapping of the word is looked at: every address space is held, in order)
-        let shared = a[2] & abi::futex_flags::SHARED != 0;
-        let _as = if shared {
-            AsLocks::all(s)?
-        } else {
-            AsLocks::one(s, me)
-        };
-        let w = pi_resolve(s, me, addr, a[2], true)?;
-        let outcome = pi_lock_step(s, me, &w, who, deadline)?;
-        Ok((w.key, outcome))
-    })
-    .map_err(|e| (e, None, None))?;
+    let step = locked_state(|s| pi_lock_section(s, a, who)).map_err(|e| (e, None, None))?;
     let (key, acquired) = step;
     match acquired {
         Some(true) => return Ok((None, None)),
@@ -388,8 +415,8 @@ pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
     let addr = a[0];
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let _as = AsLocks::one(s, me);
-        let w = pi_resolve(s, me, addr, a[1], false).map_err(|e| (e, None, None))?;
+        let mut own = AsLocks::one(s, me);
+        let w = pi_resolve((s, &mut own), me, addr, a[1], false).map_err(|e| (e, None, None))?;
         pi_unlock_step(&w, who)
             .map(|()| (None, None))
             .map_err(|e| (e, None, None))
@@ -400,24 +427,26 @@ pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
 /// word's page must be faulted in, which only a private word's can need).
 #[inline(never)]
 fn pi_word_of(s: &mut UserState, pid: u64, key: Key) -> Option<ksys::PiWord> {
-    // (a local session: a page of a pager's VMO that is not there is a need this thread, which is leaving, does not wait for)
-    let mut mem = crate::vmofam::Session::local();
+    // (the `AS` locks first, then a local session, so the memory locks are let go before the spaces' (the order reversed); a local session: a page of
+    // a pager's VMO that is not there is a need this thread, which is leaving, does not wait for)
     match key {
         // (T257: a lookup first, which allocates nothing; the full resolve, which may fault the page in and may be refused for want of
         // memory, only for a word whose page is not there: then the word is not poisoned, and the waiters still get OWNER_DIED from the record)
         Key::Private { addr, .. } => {
-            let _as = AsLocks::one(s, pid);
-            ksys::futex_pi_word_present(s, mem.mm(), pid, addr)
+            let mut own = AsLocks::one(s, pid);
+            let mut mem = crate::vmofam::Session::local();
+            ksys::futex_pi_word_present(s, &own, mem.mm(), pid, addr)
                 .ok_or(Status::InvalidArgs)
-                .or_else(|_| ksys::futex_pi_resolve(s, &mut mem, pid, addr, 0, false))
+                .or_else(|_| ksys::futex_pi_resolve(s, &mut own, &mut mem, pid, addr, 0, false))
                 .ok()
         }
         // a shared word is found in whichever process maps it writable, with its page present (nothing is faulted in, and every space is held from
         // the scratch made at boot: nothing is allocated); with none, the word is not poisoned here, and the next lock of it poisons it
         // (`PiFutexes::lock` finds the owner not live)
-        Key::Shared { vmo, offset } => AsLocks::all(s)
-            .ok()
-            .and_then(|_as| ksys::futex_pi_word_present_shared(s, mem.mm(), vmo, offset)),
+        Key::Shared { vmo, offset } => AsLocks::all(s).ok().and_then(|every| {
+            let mut mem = crate::vmofam::Session::local();
+            ksys::futex_pi_word_present_shared(&every, mem.mm(), vmo, offset)
+        }),
     }
 }
 
@@ -477,18 +506,24 @@ pub fn futex_wake(pid: u64, a: [u64; 6]) -> Reply {
 /// The first half of `futex_wake` of either kind: the arguments and the futex they name (the big lock and the caller's `AS` lock held; the memory locks of the
 /// lookup are let go on return: `FUTEX` is before them).
 #[inline(never)]
-fn wake_resolve(s: &UserState, me: u64, a: [u64; 6]) -> Result<(Key, ksys::WakeArgs), Status> {
-    let p = s.procs.get(&me).ok_or(Status::BadState)?;
+fn wake_resolve(
+    (s, own): (&UserState, &ksys::Spaces),
+    me: u64,
+    a: [u64; 6],
+) -> Result<(Key, ksys::WakeArgs), Status> {
+    if !s.procs.contains_key(&me) {
+        return Err(Status::BadState);
+    }
     let mut mem = crate::vmofam::Session::call();
-    ksys::futex_wake_resolve(p.aspace.held_ref(), &mut mem, me, a)
+    ksys::futex_wake_resolve(own.get(me), &mut mem, me, a)
 }
 
 /// `futex_wake` of either kind, in the full path: a SHARED wake finds the word's mapping in the caller's address space (which must be writable: OD151).
 pub(super) fn futex_wake_full(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let _as = AsLocks::one(s, me);
-        let (key, w) = wake_resolve(s, me, a).map_err(|e| (e, None, None))?;
+        let own = AsLocks::one(s, me);
+        let (key, w) = wake_resolve((s, &own), me, a).map_err(|e| (e, None, None))?;
         let n = ksys::futex_wake_keyed(&futex_table(), key, &w, thread::wake_many_quiet);
         Ok((Some(n as u64), None))
     })
@@ -496,9 +531,13 @@ pub(super) fn futex_wake_full(a: [u64; 6]) -> Reply {
 
 /// The first half of `futex_requeue`: the arguments, the two futexes and the first word's frame.
 #[inline(never)]
-fn requeue_resolve(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<ksys::RequeueWord, Status> {
+fn requeue_resolve(
+    (s, own): (&UserState, &mut ksys::Spaces),
+    me: u64,
+    a: [u64; 6],
+) -> Result<ksys::RequeueWord, Status> {
     let mut mem = crate::vmofam::Session::call();
-    ksys::futex_requeue_resolve(s, &mut mem, me, a)
+    ksys::futex_requeue_resolve(s, own, &mut mem, me, a)
 }
 
 /// `futex_requeue(addr1, addr2, wake, requeue, expected, flags)` (OF4): if the word at `addr1` is still `expected`, wake up to `wake` of its sleepers and
@@ -506,8 +545,8 @@ fn requeue_resolve(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<ksys::Requ
 pub(super) fn futex_requeue(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let _as = AsLocks::one(s, me);
-        requeue_step(s, me, a)
+        let mut own = AsLocks::one(s, me);
+        requeue_step((s, &mut own), me, a)
             .map(|(woken, moved)| (Some(woken as u64), Some(moved as u64)))
             .map_err(|e| (e, None, None))
     })
@@ -515,8 +554,12 @@ pub(super) fn futex_requeue(a: [u64; 6]) -> Reply {
 
 /// Both halves of `futex_requeue` in a frame of their own (the memory locks are let go between them: `FUTEX` is before them).
 #[inline(never)]
-fn requeue_step(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<(usize, usize), Status> {
-    let w = requeue_resolve(s, me, a)?;
+fn requeue_step(
+    (s, own): (&UserState, &mut ksys::Spaces),
+    me: u64,
+    a: [u64; 6],
+) -> Result<(usize, usize), Status> {
+    let w = requeue_resolve((s, own), me, a)?;
     ksys::futex_requeue(
         &futex_table(),
         &kmem::DirectMap,
@@ -693,7 +736,11 @@ fn port_wait_many_until(
     rec: usize,
     deadline: u64,
 ) -> Result<usize, ReplyErr> {
-    let poll = || in_process_mem(|s, mem, me| ksys::port_poll_many(s, mem, me, h, buf, cap, rec));
+    let poll = || {
+        in_process_mem(|s, space, mem, me| {
+            ksys::port_poll_many(s, space, mem, me, h, buf, cap, rec)
+        })
+    };
     let mut got = poll()?;
     while got == 0 && port_may_wait(deadline) {
         port_block(h, deadline)?;
@@ -722,10 +769,10 @@ pub(super) fn channel_call(a: [u64; 6]) -> Reply {
 fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
     admit_caller()?; // (before anything is sent: the wait below registers without allocating)
                      // the request: read the record, check it, send (an interrupt already pending ends the call before anything is sent)
-    let call = in_process_mem(|s, mem, me| {
+    let call = in_process_mem(|s, space, mem, me| {
         ksys::channel_call_send_staged(
             s,
-            mem,
+            (space, mem),
             me,
             thread::current() as u64,
             a,
@@ -765,20 +812,21 @@ fn call_reply(call: &ksys::Call) -> Reply {
         }
         let mut deferred = None;
         let mut r = locked_state(|s| {
-            let _as = AsLocks::caller(s);
-            let mut mem = crate::vmofam::Session::call();
-            match caller_pid(s) {
-                Ok(pid) => ksys::channel_call_reply_deferred(
-                    s,
-                    &mut mem,
-                    pid,
-                    call,
-                    &mut deferred,
-                    true,
-                    take_interrupt_in,
-                ),
-                Err(e) => Err((e, None, None)),
+            let pid = caller_pid(s).map_err(|e| (e, None, None))?;
+            let mut own = AsLocks::one(s, pid);
+            if !own.holds(pid) {
+                return Err((Status::BadState, None, None));
             }
+            let mut mem = crate::vmofam::Session::call();
+            ksys::channel_call_reply_deferred(
+                s,
+                (own.get_mut(pid), &mut mem),
+                pid,
+                call,
+                &mut deferred,
+                true,
+                take_interrupt_in,
+            )
         });
         if let Some(d) = deferred {
             // (OD161, as in `trap.rs`: the reply is claimed, not taken; the copy and the commit follow, and another read that took the reply in

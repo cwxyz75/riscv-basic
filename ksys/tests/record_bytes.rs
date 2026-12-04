@@ -200,7 +200,7 @@ fn a_threads_record_pays_for_what_it_holds() {
     ] {
         let (h0, c0) = (held(), heap_charged(&jobs));
         for _ in 0..n {
-            let mut s = ksys::thread_spawn(
+            let mut s = ksys::thread_spawn_sections(
                 &mut us,
                 &mut kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs),
                 1,

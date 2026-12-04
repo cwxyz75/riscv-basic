@@ -295,8 +295,10 @@ fn a_port_poll_finds_a_ready_binding() {
     )
     .unwrap();
     let poll = |w: &mut W, h: abi::Handle| {
+        let mut own = ksys::Spaces::one(&w.us.procs, 1);
         ksys::port_poll_many(
             &mut w.us,
+            own.get_mut(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             h,
@@ -349,8 +351,10 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
         .unwrap();
     };
     let poll = |w: &mut W, cap: usize, rec: usize| {
+        let mut own = ksys::Spaces::one(&w.us.procs, 1);
         ksys::port_poll_many(
             &mut w.us,
+            own.get_mut(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             port,
@@ -431,8 +435,9 @@ use ksys::FutexCheck;
 
 /// `futex_wait` of `who` in process `pid`, by the kernel's two halves.
 fn wait_in(w: &mut W, pid: u64, who: u64, a: [u64; 6]) -> Result<FutexCheck, Status> {
+    let mut own = ksys::Spaces::one(&w.us.procs, pid);
     ksys::futex_wait_check(
-        &mut w.us,
+        (&w.us, &mut own),
         &w.futexes,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         pid,
@@ -711,8 +716,10 @@ fn a_bitset_wake_leaves_the_sleepers_it_does_not_name() {
 
 /// `futex_requeue` in process `pid`, by the kernel's two halves.
 fn requeue(w: &mut W, pid: u64, a: [u64; 6]) -> Result<(usize, usize, Vec<u64>), Status> {
+    let mut own = ksys::Spaces::one(&w.us.procs, pid);
     let r = ksys::futex_requeue_resolve(
-        &mut w.us,
+        &w.us,
+        &mut own,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         pid,
         a,
@@ -919,10 +926,29 @@ fn call_record(w: &mut W, ch: u64, nbytes: u32, deadline: u64) -> [u64; 6] {
     [ch, MEM, 0, 0, 0, 0]
 }
 
+/// `channel_call`'s reply half in process 1, holding its space (as the kernel does).
+fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
+    let mut own = ksys::Spaces::one(&w.us.procs, 1);
+    ksys::channel_call_reply(
+        &mut w.us,
+        (
+            own.get_mut(1),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        ),
+        1,
+        call,
+        |_, _| interrupted,
+    )
+}
+
 fn send(w: &mut W, a: [u64; 6], interrupted: bool) -> Result<ksys::Call, Status> {
+    let mut own = ksys::Spaces::one(&w.us.procs, 1);
     ksys::channel_call_send(
         &mut w.us,
-        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        (
+            own.get_mut(1),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        ),
         1,
         7,
         a,
@@ -986,13 +1012,7 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     )
     .unwrap();
     assert!(ksys::channel_call_ready(&w.us, 1, &call, false));
-    let r = ksys::channel_call_reply(
-        &mut w.us,
-        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        1,
-        &call,
-        |_, _| false,
-    );
+    let r = call_reply(&mut w, &call, false);
     assert_eq!(r, Ok((Some(7), Some(0))));
     assert_eq!(w.peek(MEM + 0x400, 7), mine);
 }
@@ -1052,23 +1072,11 @@ fn the_reply_half_reports_by_what_is_there() {
     let call = send(&mut w, a, false).unwrap();
     // nothing came: TIMED_OUT, or INTERRUPTED when an interrupt ended the wait (the request stays queued)
     assert_eq!(
-        ksys::channel_call_reply(
-            &mut w.us,
-            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            1,
-            &call,
-            |_, _| false
-        ),
+        call_reply(&mut w, &call, false),
         Err((Status::TimedOut, None, None))
     );
     assert_eq!(
-        ksys::channel_call_reply(
-            &mut w.us,
-            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            1,
-            &call,
-            |_, _| true
-        ),
+        call_reply(&mut w, &call, true),
         Err((Status::Interrupted, None, None))
     );
     // a reply too big for the buffer: the sizes come back, the message stays
@@ -1084,13 +1092,7 @@ fn the_reply_half_reports_by_what_is_there() {
     )
     .unwrap();
     assert_eq!(
-        ksys::channel_call_reply(
-            &mut w.us,
-            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            1,
-            &call,
-            |_, _| false
-        ),
+        call_reply(&mut w, &call, false),
         Err((Status::BufferTooSmall, Some(104), Some(0)))
     );
     // a bad reply buffer loses nothing: the checks come before the message is taken
@@ -1100,24 +1102,12 @@ fn the_reply_half_reports_by_what_is_there() {
     };
     c2.rd_max_bytes = 200;
     assert_eq!(
-        ksys::channel_call_reply(
-            &mut w.us,
-            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            1,
-            &c2,
-            |_, _| false
-        ),
+        call_reply(&mut w, &c2, false),
         Err((Status::InvalidArgs, None, None))
     );
     c2.rd_bytes = MEM + 0x400;
     assert_eq!(
-        ksys::channel_call_reply(
-            &mut w.us,
-            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            1,
-            &c2,
-            |_, _| false
-        ),
+        call_reply(&mut w, &c2, false),
         Ok((Some(104), Some(0))),
         "the message was still there"
     );
@@ -1142,9 +1132,13 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         data: body.clone(),
         handles: Vec::new(),
     };
+    let mut own = ksys::Spaces::one(&w.us.procs, 1);
     let call = ksys::channel_call_send_staged(
         &mut w.us,
-        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        (
+            own.get_mut(1),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        ),
         1,
         7,
         a,
@@ -1152,6 +1146,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         |_, _| false,
     )
     .expect("the staged bytes are used, not the pointer");
+    drop(own);
     assert_eq!(call.txid, 7);
     // a reply of 2 KiB is left for the caller to copy out; the destination was checked and the message taken. (the call's own record is read again for the
     // reply, from the `Call` it made: its reply buffer is 64 bytes, so a bigger `Call` is made by hand)
@@ -1172,15 +1167,20 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     )
     .unwrap();
     let mut deferred = None;
+    let mut own = ksys::Spaces::one(&w.us.procs, 1);
     let r = ksys::channel_call_reply_deferred(
         &mut w.us,
-        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        (
+            own.get_mut(1),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        ),
         1,
         &big,
         &mut deferred,
         true,
         |_, _| false,
     );
+    drop(own);
     assert_eq!(r, Ok((Some(2048), Some(0))));
     let d = deferred.expect("a big reply is left for the caller");
     assert_eq!((d.bytes_at, &d.data), (MEM + 0x1000, &reply));

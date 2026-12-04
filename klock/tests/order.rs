@@ -435,3 +435,19 @@ fn two_futex_buckets_are_held_in_ascending_order_for_a_requeue() {
     let h = held_with(&[(Class::Futex, 5)]);
     assert!(h.check(Class::Procs, 0).is_err() && h.check(Class::As, 0).is_err());
 }
+
+/// T335 check 1 (written by ASC2, enabled by ASC5): a hart holds at most two `AS` locks, the lower process id first (SCHED-SMP-SPEC amendment of
+/// 2026-12-04 (a)). Ignored until ASC5 sets `Class::As`'s `most_at_once` to 2 (the calls not yet moved still take every space, `AsLocks::all`).
+#[test]
+#[ignore = "ASC5 (T335 slice F) sets most_at_once(As) to 2; until then the unmoved calls take every space"]
+fn a_third_address_space_is_refused() {
+    let h = held_with(&[(Class::As, 3), (Class::As, 7)]);
+    assert!(h.check(Class::As, 9).is_err(), "a third AS lock");
+    let h = held_with(&[(Class::As, 7)]);
+    assert!(h.check(Class::As, 3).is_err(), "AS 7 then AS 3: descending");
+    assert_eq!(
+        MAX_HELD,
+        Class::ALL.iter().map(|c| c.most_at_once()).sum::<usize>(),
+        "the held stack is the sum of the classes' limits"
+    );
+}
