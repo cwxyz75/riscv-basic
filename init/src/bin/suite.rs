@@ -1459,7 +1459,7 @@ fn timer_set_errors() -> Outcome {
     r
 }
 
-// ---- OF2: the CPU-time clocks of a timer (SYSCALLS.md "Timers"; INVARIANTS TM2) ----
+// ---- OF2: the CPU-time clocks of a timer (SYSCALLS.md "Timers"; INVARIANTS TM3) ----
 
 static CPU_CLOCK_STOP: AtomicU64 = AtomicU64::new(0);
 
@@ -1713,6 +1713,45 @@ fn a_cpu_timer_fires_once_when_its_subject_ends() -> Outcome {
     let _ = wait_signal(sleep, sig::TERMINATED, 5_000, "the thread ended");
     sys::handle_close(sleep);
     sys::handle_close(gate);
+    r
+}
+
+/// OF2: a periodic CPU timer counts a period of the subject's CPU time each, whether its first deadline lies ahead or is already reached (it fires in the
+/// call and stays armed).
+fn a_periodic_cpu_timer_counts_periods_of_cpu_time() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let r = (|| {
+        nap(30)?;
+        // the first deadline is already reached: the call fires it, and the timer stays armed
+        let t = timer()?;
+        let due = thread_cpu(spin)?.saturating_sub(5_000_000).max(1);
+        ok(
+            sys::timer_set_cpu(t, CLOCK_THREAD_CPU, spin, due, 10_000_000),
+            "a periodic CPU timer with a reached deadline",
+        )?;
+        ensure!(
+            signalled(t)?,
+            "a reached first deadline did not fire in the call"
+        );
+        let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(rec.armed, 1, "a periodic timer stays armed after the call");
+        let c0 = thread_cpu(spin)?;
+        let n0 = sys::timer_take(t).a1;
+        nap(100)?;
+        let n1 = sys::timer_take(t).a1;
+        let ran = thread_cpu(spin)? - c0;
+        ensure!(
+            n1 >= 1 && n1 as u64 <= ran / 10_000_000 + 1,
+            "{n1} periods of 10 ms after the thread ran {ran} ns ({n0} at the set)"
+        );
+        sys::handle_close(t);
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the thread ended");
+    sys::handle_close(spin);
     r
 }
 
@@ -37150,6 +37189,10 @@ pub fn app_main() -> i32 {
         (
             "a_cpu_timer_fires_once_when_its_subject_ends",
             a_cpu_timer_fires_once_when_its_subject_ends,
+        ),
+        (
+            "a_periodic_cpu_timer_counts_periods_of_cpu_time",
+            a_periodic_cpu_timer_counts_periods_of_cpu_time,
         ),
         (
             "cpu_timers_are_bounded_and_a_refused_set_changes_nothing",

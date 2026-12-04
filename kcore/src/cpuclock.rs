@@ -46,6 +46,9 @@ pub type ClockTag = u32;
 /// The bits of a tag that are the slot (the rest is the generation); a tag is 32 bits to keep the scheduler's per-thread record small (KT13).
 const SLOT_BITS: u32 = 10;
 
+/// The least time a process's alarm is armed ahead, when it is not reached yet (nanoseconds).
+pub const MIN_STEP: u64 = 20_000;
+
 /// How many processes' clocks the table holds (the process backstop is at most `limits::AS_HELD_MOST`, 64, today; T214 raises it and this must follow).
 pub const MAX_PROC_CLOCKS: usize = 1 << SLOT_BITS;
 
@@ -66,6 +69,8 @@ struct Rec {
 /// The CPU clocks of every live process, one record each, all atomics (like `jobsched::JobSchedTable`).
 pub struct ClockTable {
     recs: Vec<Rec>,
+    /// How many records have an alarm (not [`NEVER`]): the scheduler brings every hart's accounts up to date at each arming only while this is not 0.
+    armed: AtomicU64,
 }
 
 impl Default for ClockTable {
@@ -78,6 +83,7 @@ impl ClockTable {
     /// A table of `n` records, all free.
     pub fn new(n: usize) -> ClockTable {
         ClockTable {
+            armed: AtomicU64::new(0),
             recs: (0..n)
                 .map(|_| Rec {
                     generation: AtomicU64::new(0),
@@ -125,6 +131,9 @@ impl ClockTable {
     /// The process is gone: its record is free again, and a tag of this use is stale.
     pub fn free(&self, tag: ClockTag) {
         if let Some(r) = self.rec(tag) {
+            if r.alarm.swap(NEVER, Ordering::SeqCst) != NEVER {
+                self.armed.fetch_sub(1, Ordering::Relaxed);
+            }
             r.used.store(0, Ordering::Release);
         }
     }
@@ -132,11 +141,8 @@ impl ClockTable {
     /// A thread of the process ran for `dt` nanoseconds. Returns whether the clock is now at or past its alarm. A stale or zero tag: no.
     pub fn charge(&self, tag: ClockTag, dt: u64) -> bool {
         let Some(r) = self.rec(tag) else { return false };
-        let now = r
-            .accrued
-            .fetch_add(dt, Ordering::Relaxed)
-            .saturating_add(dt);
-        now >= r.alarm.load(Ordering::Relaxed)
+        let now = r.accrued.fetch_add(dt, Ordering::SeqCst).saturating_add(dt);
+        now >= r.alarm.load(Ordering::SeqCst)
     }
 
     /// The CPU time the process has run, as charged so far (`None`: a stale tag).
@@ -150,13 +156,33 @@ impl ClockTable {
             .map_or(NEVER, |r| r.alarm.load(Ordering::Relaxed))
     }
 
-    /// Set the alarm (the timer table, under the object lock, is the only writer). The ordering against a charge is the run-queue locks': a charge is made under
-    /// its hart's lock, and the caller's `CpuSource::sync` takes every hart's lock after this store, so a charge before it is in the total the caller then reads and
-    /// a charge after it sees the alarm; a relaxed store and load are enough (no timer is missed, which two relaxed accesses with no lock between could do).
+    /// Set the alarm (the timer table, under the object lock, is the only writer). A charge adds to the total and then reads the alarm; this stores the alarm and
+    /// the caller then reads the total again ([`ClockTable::reached`]): with both pairs sequentially consistent, a charge that missed the new alarm is seen by that
+    /// read, so a deadline crossed meanwhile is never lost (a store buffer would otherwise let both miss).
     pub fn set_alarm(&self, tag: ClockTag, at: u64) {
         if let Some(r) = self.rec(tag) {
-            r.alarm.store(at, Ordering::Relaxed);
+            let was = r.alarm.swap(at, Ordering::SeqCst);
+            match (was == NEVER, at == NEVER) {
+                (true, false) => {
+                    self.armed.fetch_add(1, Ordering::Relaxed);
+                }
+                (false, true) => {
+                    self.armed.fetch_sub(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
         }
+    }
+
+    /// Whether some process's clock has an alarm.
+    pub fn any_alarm(&self) -> bool {
+        self.armed.load(Ordering::Relaxed) != 0
+    }
+
+    /// Whether the process's clock has reached `at` (read after [`ClockTable::set_alarm`]).
+    pub fn reached(&self, tag: ClockTag, at: u64) -> bool {
+        self.rec(tag)
+            .is_some_and(|r| r.accrued.load(Ordering::SeqCst) >= at)
     }
 
     /// A thread of the process came into being.
@@ -190,9 +216,11 @@ impl ClockTable {
         if alarm == NEVER {
             return None;
         }
-        let left = alarm.saturating_sub(r.accrued.load(Ordering::Relaxed));
+        let left = alarm.saturating_sub(r.accrued.load(Ordering::SeqCst));
         let k = r.threads.load(Ordering::Relaxed).min(parallel).max(1);
-        Some(left.div_ceil(k))
+        // (a floor: when fewer threads run than the count says, each early interrupt finds 1/k of what is left, a tail of back-to-back interrupts; the floor ends it
+        // and costs at most [`MIN_STEP`] of lateness when all k do run)
+        Some(left.div_ceil(k).max(MIN_STEP).min(left))
     }
 }
 

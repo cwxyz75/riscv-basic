@@ -293,7 +293,14 @@ fn end_threads(s: &mut UserState, p: &Process) {
         ipc::thread_cpu_final(&mut s.objs, tobj, p.obj, thread::cpu_ns(*tid));
         // (OF2: a timer on the thread's CPU clock fires once, whether or not its deadline was reached, and is disarmed)
         cpu_subject_gone(&mut s.objs, kcore::timer::Subject::Thread(*tid));
+        if let Some(o) = tobj {
+            ipc::thread_set_gone(&mut s.objs, o);
+        }
         s.clocks.thread_ended(p.clock);
+    }
+    // (the process object keeps the clock's total once the record is gone: the PROCESS topic does not step back)
+    if let (Some(o), Some(total)) = (p.obj, s.clocks.accrued(p.clock)) {
+        ipc::process_cpu_floor(&mut s.objs, o, total);
     }
     // (and the process's own: its threads are all gone, no more CPU time can pass)
     cpu_subject_gone(&mut s.objs, kcore::timer::Subject::Process(p.clock));

@@ -1394,6 +1394,10 @@ impl<N: Class> HartRq<N> {
             .get_mut(&tid)
             .ok_or(Error::NoSuchThread)?
             .cpu_alarm = at;
+        // (a deadline the thread's own clock has crossed already, between the table's reading and this store: this hart looks at once)
+        if at != crate::cpuclock::NEVER && self.threads.get(&tid).is_some_and(|t| t.cpu >= at) {
+            self.cpu_hit = true;
+        }
         Ok(())
     }
 

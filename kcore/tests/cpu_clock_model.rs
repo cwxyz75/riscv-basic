@@ -284,7 +284,7 @@ impl World {
         let n = self.t.expire(h, self.now, &mut wall);
         self.record(&wall[..n]);
         self.s.0.charge_now(h);
-        if self.s.0.take_cpu_hit(h) {
+        if self.s.0.cpu_poll(h) {
             let mut out = [None; BATCH];
             let n = self.t.expire_cpu(&mut out);
             self.record(&out[..n]);
@@ -337,7 +337,7 @@ impl World {
             if m.fired.is_none() {
                 if let Some(r) = m.reached {
                     assert!(
-                        self.now <= r + self.lat + 1,
+                        self.now <= r + self.lat + kcore::cpuclock::MIN_STEP + 1,
                         "timer {k} on {:?} is late: its subject reached the deadline at {r}, now {} (latency bound {})",
                         m.subject,
                         self.now,
@@ -348,10 +348,14 @@ impl World {
         }
         self.t.audit().unwrap();
         self.s.0.audit(false).unwrap();
+    }
+
+    /// The table's reading of each clock against the reference. It brings the scheduler's accounts up to date (a reader of a CPU clock does), which the kernel's
+    /// interrupts do not do at every step, so it is not part of `check` (which must see the machine as the interrupts leave it).
+    fn check_readings(&self) {
         for m in &self.tm {
             if m.cpu_subject != CpuSubject::Gone {
                 let want = self.ref_cpu(m.subject);
-                // (the table reads the scheduler after a sync, as a timer_take does)
                 let got = self.t.clock_time(m.slot, 0);
                 assert_eq!(got, want, "clock_time of {:?}", m.subject);
             }
@@ -382,6 +386,7 @@ impl World {
         // (a charge up to now, so the readings below are the machine's now)
         self.s.0.charge_all();
         self.check();
+        self.check_readings();
     }
 
     fn make_timer(&mut self) -> u32 {
@@ -1048,4 +1053,58 @@ fn the_subject_handle_is_resolved_and_an_ended_subject_fires_in_the_call() {
     assert_eq!(set(&mut reg, prc, 500 * MS, ph), Ok(()));
     assert!(sig(&reg), "a terminated process: gone");
     reg.timers.audit().unwrap();
+}
+
+// ---- found in review ----
+
+#[test]
+fn a_thread_that_joins_the_process_late_does_not_leave_the_timer_late() {
+    let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    // one thread runs from the start and the timer is set for 100 ms of the process's CPU time (armed for 100 ms of wall time: one thread); another thread
+    // starts on the second hart at 49 ms, so the clock reaches 100 ms at 74.5 ms: the timer must fire then (within the latency), not at 100
+    let mut w = World::new(2, 1, 8, 0);
+    w.spawn(0, 0, 10);
+    let s = w.make_timer();
+    let sub = Subject::Process(w.tags[0]);
+    let t0 = w.now;
+    w.set(s, sub, 100 * MS).unwrap();
+    w.run_to(t0 + 49 * MS);
+    w.spawn(1, 0, 10);
+    w.run_to(t0 + 120 * MS);
+    let at =
+        w.tm.iter()
+            .find(|m| m.slot == s)
+            .unwrap()
+            .fired
+            .expect("fires");
+    let ideal = t0 + 49 * MS + 51 * MS / 2;
+    assert!(
+        at <= ideal + LAT + kcore::cpuclock::MIN_STEP + 1,
+        "fired at {} ms, the clock reached the deadline at {} ms",
+        (at - t0) / MS,
+        (ideal - t0) / MS
+    );
+}
+
+#[test]
+fn a_periodic_cpu_timer_whose_deadline_is_reached_fires_and_stays_armed() {
+    let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut w = World::new(1, 1, 9, 0);
+    let a = w.spawn(0, 0, 10);
+    w.run_to(w.now + 30 * MS);
+    w.s.0.charge_all();
+    let sub = Subject::Thread(w.th[a].tid);
+    let s = w.make_timer();
+    w.set_every(s, sub, 10 * MS, 10 * MS).unwrap(); // (30 ms have run: due now, with periods to come)
+    assert!(w.t.signaled(s));
+    let now = w.t.clock_time(s, 0);
+    let r = w.t.reading(s, now).unwrap();
+    assert!(r.armed, "a periodic timer stays armed");
+    assert_eq!(r.expirations, 3);
+    let (n, _) = w.t.take_on(s, 0, now);
+    assert_eq!(n, 3);
+    assert_eq!(w.t.cpu_armed(), 1);
+    let r = w.t.reading(s, now).unwrap();
+    assert_eq!(r.deadline, 40 * MS);
+    w.t.audit().unwrap();
 }

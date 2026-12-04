@@ -96,6 +96,8 @@ pub struct ThreadObj {
     pub exit_code: i32,
     /// CPU nanoseconds the thread ran, final once it has ended (the THREAD topic's CPU time, AB6).
     pub cpu_ns: u64,
+    /// The thread ended with its process, which does not mark the object terminated (its handle may be held): a timer on its CPU clock is set on a subject that is gone (OF2).
+    pub gone: bool,
 }
 
 /// Which level an exception was offered at (EX2): the process's own channel, then the job's and each ancestor's.
@@ -2775,7 +2777,7 @@ fn cpu_subject_of(
                 return Err(Status::AccessDenied);
             }
             Ok(match t.tid {
-                Some(tid) if !t.terminated => CpuSubject::Thread(tid),
+                Some(tid) if !t.terminated && !t.gone => CpuSubject::Thread(tid),
                 _ => CpuSubject::Gone,
             })
         }
@@ -3140,6 +3142,20 @@ pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool) {
 
 /// Record that the thread behind `obj` has stopped for `thread_suspend` or runs again (raises or clears SUSPENDED).
 /// Record the kernel thread a thread object stands for.
+/// The thread behind `obj` ended with its process (OF2): a timer set on its CPU clock now finds its subject gone.
+pub fn thread_set_gone(reg: &mut Kobjs, obj: ObjId) {
+    if let Some(KObj::Thread(t)) = reg.get_mut(obj) {
+        t.gone = true;
+    }
+}
+
+/// The process behind `obj` has run at least `ns` (OF2: its CPU clock's total when it ends, which counts what its object's own sum may have missed).
+pub fn process_cpu_floor(reg: &mut Kobjs, obj: ObjId, ns: u64) {
+    if let Some(KObj::Process(p)) = reg.get_mut(obj) {
+        p.cpu_ns = p.cpu_ns.max(ns);
+    }
+}
+
 pub fn thread_set_tid(reg: &mut Kobjs, obj: ObjId, tid: u64) {
     if let Some(KObj::Thread(t)) = reg.get_mut(obj) {
         t.tid = Some(tid);
@@ -3238,6 +3254,7 @@ pub fn thread_object_create_in(
             suspended: false,
             exit_code: 0,
             cpu_ns: 0,
+            gone: false,
         }),
         q.job(),
     );
@@ -3266,6 +3283,7 @@ pub fn thread_object_promised(
             suspended: false,
             exit_code: 0,
             cpu_ns: 0,
+            gone: false,
         }),
         job,
     );

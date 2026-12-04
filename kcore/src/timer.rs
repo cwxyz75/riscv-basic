@@ -808,11 +808,14 @@ impl TimerSet {
         };
         // (the clock is read before anything changes: a deadline that is reached, or a subject that is gone, takes no place in the list, so the bound does not
         // refuse it)
-        let reached = spec.deadline != NEVER && {
+        let now = (spec.deadline != NEVER).then(|| {
             src.sync();
-            !matches!(self.cpu_of_subject(sub), Some(now) if spec.deadline > now)
-        };
-        let waits = spec.deadline != NEVER && !reached;
+            self.cpu_of_subject(sub)
+        });
+        let reached = now.is_some_and(|n| n.is_none_or(|n| spec.deadline <= n));
+        // (a periodic timer on a live subject whose deadline is reached fires now and stays armed: it keeps its place and its next periods, as on the monotonic clock)
+        let keeps = reached && spec.period != 0 && now.is_some_and(|n| n.is_some());
+        let waits = spec.deadline != NEVER && (!reached || keeps);
         if waits && !cur.cpu && self.cpu.len() >= MAX_CPU_TIMERS {
             return Err(Status::Quota);
         }
@@ -830,22 +833,21 @@ impl TimerSet {
         }
         self.requeue(slot);
         let mut due = false;
-        if waits {
-            // (room: the length was checked, and a slot that was in the list left it above)
-            if self.cpu.len() < MAX_CPU_TIMERS {
-                self.cpu.push(CpuEnt { slot });
-                if let Some(s) = self.slots.get_mut(slot as usize) {
-                    s.cpu = true;
-                }
-                self.cpu_rearm(sub);
-            }
-        } else if reached {
+        if reached {
             // (reached already, or the subject is gone: fires in the call)
             self.fire(slot);
             if let Some(s) = self.slots.get_mut(slot as usize) {
-                s.armed = false;
+                s.armed = keeps;
             }
             due = true;
+        }
+        if waits && self.cpu.len() < MAX_CPU_TIMERS {
+            // (room: the length was checked, and a slot that was in the list left it above)
+            self.cpu.push(CpuEnt { slot });
+            if let Some(s) = self.slots.get_mut(slot as usize) {
+                s.cpu = true;
+            }
+            self.cpu_rearm(sub);
         }
         Ok(cur.pending || due)
     }

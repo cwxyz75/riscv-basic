@@ -664,7 +664,7 @@ fn cpu_spinner(arg: usize) {
 /// the emulator arrives within a few hundred microseconds of the programmed time; this is several times that, for a loaded host.
 const CPU_TIMER_LATE_MAX: u64 = 4 * MS;
 
-/// OF2 (SYSCALLS.md "CPU clocks"; INVARIANTS TM2): a timer on a thread's CPU clock fires when the thread has run for its deadline, no earlier and late by no more
+/// OF2 (SYSCALLS.md "CPU clocks"; INVARIANTS TM3): a timer on a thread's CPU clock fires when the thread has run for its deadline, no earlier and late by no more
 /// than the interrupt latency; one on a process's CPU clock counts every thread of the process and is late by no more than one latency per thread that
 /// runs it at once. Round one, for each hart: a thread pinned to it spins, the timer is armed from the checking thread (on another hart, when there is one:
 /// the arming reaches the spinner's hart with an IPI) for 5 ms of its CPU time. Round two: one thread per hart in a process with a CPU clock, one timer for 20

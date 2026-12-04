@@ -721,15 +721,47 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     }
 
     /// When hart `hart`'s one-shot timer must fire next (`HartRq::next_event`): `None` is never.
+    ///
+    /// While a process's CPU clock has an alarm, every hart's accounts are brought up to date first (OF2: the arming divides what is left by the threads that can
+    /// run, and what is left is only as true as the charges; a thread of the process that started or woke on another hart since this hart last looked would
+    /// otherwise leave the earlier arming late). A hit that found on another hart is moved to this one, whose next event is then now.
     pub fn next_event_on(&self, hart: usize) -> Option<Time> {
         let parallel = u64::from(self.masks.online.load(Ordering::Acquire).count_ones());
+        if self.clocks.any_alarm() && self.clock.is_some() {
+            self.charge_all();
+            if self.take_all_cpu_hits() {
+                self.lq(hart).raise_cpu_hit();
+            }
+        }
         let mut q = self.lq(hart);
         q.set_parallel(parallel); // (OF2: how many harts a process's threads can run on at once, for the arming of its CPU alarm)
         q.next_event()
     }
 
-    /// A charge on hart `h` found a CPU clock at its alarm since the last call (OF2): report it once. The timer interrupt calls it after it charged its
-    /// hart's running thread, and runs the CPU timers if it says yes.
+    /// Take every online hart's hit (a charge found a CPU clock at its alarm): whether there was one.
+    fn take_all_cpu_hits(&self) -> bool {
+        let mut any = false;
+        for h in 0..self.harts() {
+            if self.is_online(h) {
+                any |= self.lq(h).take_cpu_hit();
+            }
+        }
+        any
+    }
+
+    /// The timer interrupt of hart `h`, after its running thread was charged (OF2): whether a CPU clock is at its alarm, here or, while a process's clock has
+    /// an alarm, anywhere (every hart's accounts are brought up to date, so that a clock that crossed its alarm by the time of threads running on several harts is
+    /// found by whichever hart's interrupt comes first, not by the one that happened to charge last).
+    pub fn cpu_poll(&self, h: usize) -> bool {
+        let mut hit = self.take_cpu_hit(h);
+        if self.clocks.any_alarm() && self.clock.is_some() {
+            self.charge_all();
+            hit |= self.take_all_cpu_hits();
+        }
+        hit
+    }
+
+    /// A charge on hart `h` found a CPU clock at its alarm since the last call (OF2): report it once.
     pub fn take_cpu_hit(&self, h: usize) -> bool {
         self.lq(h).take_cpu_hit()
     }
@@ -740,17 +772,32 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     }
 
     /// Give thread `tid` the CPU time at which a timer on its clock waits (`NEVER`: none) and make its hart look at its alarm again (marked: one poke is owed).
+    /// The record's home is looked at again under the lock (a pull or a migrating wake runs without the object lock and moves it).
     pub fn set_cpu_alarm(&self, tid: Tid, at: Time) -> Result<(), Error> {
-        let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
-        self.lq(home).set_cpu_alarm(tid, at)?;
-        self.mark(home);
-        Ok(())
+        loop {
+            let h = self.home_of(tid).ok_or(Error::NoSuchThread)?;
+            {
+                let mut q = self.lq(h);
+                if q.record(tid).is_some_and(|r| r.home.get() == h) {
+                    q.set_cpu_alarm(tid, at)?;
+                    drop(q);
+                    self.mark(h);
+                    return Ok(());
+                }
+            }
+            core::hint::spin_loop();
+        }
     }
 
     /// Give the process whose clock `tag` names the CPU time at which a timer on its clock waits (`NEVER`: none) and make every hart that may run one of its threads
-    /// look at it again.
+    /// look at it again. A clock that has reached it already, between the table's reading and this store, makes the first online hart's next event now.
     pub fn set_process_alarm(&self, tag: crate::cpuclock::ClockTag, at: Time) {
         self.clocks.set_alarm(tag, at);
+        if at != crate::cpuclock::NEVER && self.clocks.reached(tag, at) {
+            if let Some(h) = (0..self.harts()).find(|&h| self.is_online(h)) {
+                self.lq(h).raise_cpu_hit();
+            }
+        }
         self.mark_all_online();
     }
 
@@ -764,19 +811,6 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     /// The CPU clocks of the processes (OF2): the kernel hands one out to each process (`ClockTable::alloc`) and gives its tag to the process's threads.
     pub fn clock_table(&self) -> &Arc<crate::cpuclock::ClockTable> {
         &self.clocks
-    }
-
-    /// Give thread `tid` its process's CPU clock (OF2): every charge of the thread adds to it from now on.
-    pub fn set_proc_clock(&self, tid: Tid, clock: crate::cpuclock::ClockTag) -> Result<(), Error> {
-        let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
-        self.lq(home).set_pclock(tid, clock)
-    }
-
-    /// Thread `tid`'s CPU time with the running threads' accounts up to date (a reader of a CPU clock).
-    pub fn cpu_now_of(&self, tid: Tid) -> Option<Time> {
-        let home = self.home_of(tid)?;
-        self.charge_now(home);
-        self.cpu_of(tid)
     }
 
     /// Charge every thread's CPU time to its job in `table` (SCHED-SMP-SPEC 4.10, task 8). Call once, before threads run.

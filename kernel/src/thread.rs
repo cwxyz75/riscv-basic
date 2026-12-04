@@ -1460,7 +1460,7 @@ pub fn timer_interrupt() -> bool {
     // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one lock of its
     // own hart's queue and a flag test.
     sched().charge_now(h);
-    if sched().take_cpu_hit(h) {
+    if sched().cpu_poll(h) {
         crate::user::timers::cpu_tick(h);
     }
     let (pokes, switch) = {
