@@ -634,3 +634,39 @@ fn a_sweep_walks_the_processes_by_a_cursor_and_survives_one_that_goes() {
     assert!(ended(&mut w.us, false), "the cursor passed process 1");
     assert!(ended(&mut w.us, true), "a sweep that loses process 2 ends");
 }
+
+/// T335 F (review): the slot offset of a part-scanned table belongs to its process. When process 1, scanned part-way, goes between two slices, process 2's table
+/// is scanned from its first slot, not from process 1's offset (a root skipped there is an object freed while reachable).
+#[test]
+fn a_part_scanned_process_that_goes_does_not_move_the_next_ones_start() {
+    let mut w = world();
+    let us = &mut w.us;
+    let jobs = &mut w.jobs;
+    for _ in 0..3 {
+        let p2 = us.procs.get_mut(&2).unwrap();
+        ipc::process_object_create_in(
+            &mut us.objs,
+            &mut p2.handles,
+            2,
+            false,
+            &mut Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
+        )
+        .unwrap();
+    }
+    let n1 = us.procs[&1].handles.slot_count();
+    let n2 = us.procs[&2].handles.slot_count();
+    assert!(
+        n1 >= 2 && n2 >= 3,
+        "the tables are big enough to span slices ({n1}, {n2})"
+    );
+    assert!(us.sweep_start());
+    let _ = us.sweep_slice(1); // (process 1, its first slot)
+    assert_eq!((us.root_scan_next, us.root_cursor), (1, 1));
+    us.procs.remove(&1);
+    let _ = us.sweep_slice(1); // (process 2 from its first slot)
+    assert_eq!(
+        (us.root_scan_next, us.root_cursor),
+        (2, 1),
+        "process 2 starts at slot 0"
+    );
+}

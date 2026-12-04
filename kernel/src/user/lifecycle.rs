@@ -404,7 +404,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
                         false
                     }
                     kcore::object::CollectStep::Start => {
-                        // (with no room for the root list no sweep begins, T177: tried again after the window)
+                        // (a sweep that cannot begin, for want of memory for its pending state, is tried again after the window)
                         let _ = s.sweep_start();
                         false
                     }
