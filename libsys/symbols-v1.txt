@@ -60,6 +60,7 @@ sys_process_resume
 sys_process_self
 sys_process_start
 sys_process_suspend
+sys_process_sync_icache
 sys_process_unmap
 sys_raw
 sys_resource_dtb

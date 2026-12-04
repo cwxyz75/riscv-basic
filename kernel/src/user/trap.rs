@@ -1674,6 +1674,7 @@ fn syscall_special(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) ->
         | nr::PROCESS_UNMAP
         | nr::PROCESS_PROTECT
         | nr::PROCESS_MAP_INFO
+        | nr::PROCESS_SYNC_ICACHE
         | nr::VMO_DECOMMIT
         | nr::VMO_SET_SIZE
         | nr::VMO_CREATE_CHILD

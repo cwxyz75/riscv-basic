@@ -227,6 +227,8 @@ pub struct RegionInfo {
     pub start: u64,
     pub pages: u64,
     pub vmo: u64,
+    /// The koid of the VMO's object (`Region::koid`): 0 for a mapping the kernel made from a VMO that has no object.
+    pub koid: u64,
     pub vmo_page: u64,
     pub perms: Perms,
     pub max_perms: Perms,
@@ -5155,6 +5157,24 @@ impl Vmos {
         self.vmo(id).map(|v| v.committed.len() as u64)
     }
 
+    /// The pages of VMO `id`'s own index that have a frame in `first .. end`, from at most `max_leaves` leaves, and the page to go on from (`end` when the range
+    /// is done): one slice of a count a caller makes with the locks let go between slices (T208, `process_map_info`'s committed pages; KW1). The VMO's own
+    /// pages, as the VMO topic's `committed_pages` counts them: a page a child sees through an ancestor is the ancestor's. `None`: the VMO is gone (its id is
+    /// never valid again: CNT1), so a count that began while it was mapped ends with what it had.
+    pub fn committed_slice(
+        &self,
+        id: u64,
+        (first, end): (u64, u64),
+        max_leaves: usize,
+    ) -> Option<(u64, u64)> {
+        let v = self.vmo(id)?;
+        // (a shrink since the count began took the tail: nothing there is committed, and the count is done)
+        let (n, next) = v
+            .committed
+            .count_frames_slice(first, end.min(v.pages), max_leaves);
+        Some((n, if next >= end.min(v.pages) { end } else { next }))
+    }
+
     /// Mark a new VMO resizable (`vmo_create` with the RESIZABLE flag, MM6): `set_size` may then change its size. Plain VMOs only.
     pub fn set_resizable(&mut self, id: u64) {
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
@@ -5937,14 +5957,47 @@ pub const REGION_ENTRIES_BYTES: u64 =
         crate::fmap::entry_bytes(core::mem::size_of::<((u64, u64), MapRef)>()),
     );
 
+/// A region's permissions in a byte (read 1, write 2, execute 4, user 8): two of them and the region's flags are what keeps a `Region` at 56 bytes, which makes
+/// an entry of its map 64 and a chunk of 64 entries exactly 4096 (`REGION_ENTRIES_BYTES`); a 64-byte `Region` would take the next size class for every chunk.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PermBits(u8);
+
+impl PermBits {
+    fn new(p: Perms) -> Self {
+        PermBits(
+            u8::from(p.read)
+                | u8::from(p.write) << 1
+                | u8::from(p.exec) << 2
+                | u8::from(p.user) << 3,
+        )
+    }
+    fn get(self) -> Perms {
+        Perms {
+            read: self.0 & 1 != 0,
+            write: self.0 & 2 != 0,
+            exec: self.0 & 4 != 0,
+            user: self.0 & 8 != 0,
+        }
+    }
+}
+
+// (an entry of the map of regions is 64 bytes and a chunk of 64 of them 4096: one more word would take the next size class for every chunk and the charge of a region
+// with it, `REGION_RECORD_BYTES`)
+const _: () = assert!(core::mem::size_of::<Region>() <= 56);
+
 struct Region {
     pages: u64,
     vmo: u64,
+    /// The koid of the VMO's **object**, the one whose handle `process_map` was given (T208, `process_map_info`'s fifth word; CNT1: never reused): the mapping
+    /// knows its VMO as the world outside the kernel names it, and the store's id (which a holder of INSPECT on a process has no handle for) is not shown. 0 for a
+    /// mapping the kernel made itself from a VMO that has no object (a program image, a stack): `process_map_info` says 0. One VMO has one object (or none), so
+    /// two regions of one VMO agree, and a merge needs no check of it.
+    koid: u64,
     vmo_page: u64,
-    perms: Perms,
+    perms: PermBits,
     /// What the mapping may be raised to (`process_protect`): read, write if the VMO handle had WRITE when it was mapped, execute if it had
     /// EXECUTE (MM7). Never more than the rights the mapper held.
-    max_perms: Perms,
+    max_perms: PermBits,
     /// Which incarnation of the region this is: a number from the address space's counter, never reused, so a fault that looked the region up
     /// and later finds a region with another number (or none) at that start knows it was unmapped (and maybe replaced) meanwhile.
     gen: u64,
@@ -6024,6 +6077,10 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// Counts the faults that mapped a page of a region being replaced (T306): the replacement clears the range in steps with the lock let go between
     /// them, and makes the new mapping only when no fault has mapped a page there since its clearing pass began (see `Region::replacing`).
     refaults: u64,
+    /// The main stack, `[start, end)` as the region that ended at the first thread's stack pointer was when the process started (`note_main_stack`, T208): the
+    /// place ANYWHERE keeps `ANYWHERE_STACK_GAP_PAGES` away from, as page numbers (the user half is 2^27 pages); `(0, 0)` before the start (and for a stack that was not a
+    /// region): the record is charged by its size (`PROCESS_RECORD_BYTES`), so it is kept small.
+    main_stack: (u32, u32),
     /// The last replacement token handed out (`replace_begin_in`; never 0).
     replace_token: u32,
     /// The pages whose translations this space has taken away or downgraded since the last [`AddressSpace::take_batch`] (T312, OD158 (1), TLB2):
@@ -6071,6 +6128,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             region_paid: 0,
             prune_gen: 0,
             refaults: 0,
+            main_stack: (0, 0),
             replace_token: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
         }
@@ -6109,6 +6167,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             region_paid: 0,
             prune_gen: 0,
             refaults: 0,
+            main_stack: (0, 0),
             replace_token: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
         }
@@ -6220,7 +6279,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
     }
 
     /// `map_region` with the permissions the mapping may later be raised to (`max_perms`, at least `perms`).
-    #[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: as `map_region`
+    #[allow(clippy::too_many_arguments)] // INVARIANT: as `map_region`
     pub fn map_region_max(
         &mut self,
         vmos: &mut Vmos,
@@ -6230,6 +6289,19 @@ impl<F: PageTableFormat> AddressSpace<F> {
         vmo_page: u64,
         perms: Perms,
         max_perms: Perms,
+    ) -> Result<(), RegionError> {
+        self.map_region_obj(vmos, start, pages, (vmo, 0, vmo_page), (perms, max_perms))
+    }
+
+    /// `map_region_max` for a VMO that has an object: `koid` is the koid of that object (`Region::koid`; 0: none), `(vmo, koid, vmo_page)`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `map_region`
+    pub fn map_region_obj(
+        &mut self,
+        vmos: &mut Vmos,
+        start: u64,
+        pages: u64,
+        (vmo, koid, vmo_page): (u64, u64, u64),
+        (perms, max_perms): (Perms, Perms),
     ) -> Result<(), RegionError> {
         let end = Self::map_check(vmos, start, pages, vmo, vmo_page, perms)?;
         if self.regions.len() >= self.region_limit as usize {
@@ -6258,9 +6330,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
             Region {
                 pages,
                 vmo,
+                koid,
                 vmo_page,
-                perms,
-                max_perms,
+                perms: PermBits::new(perms),
+                max_perms: PermBits::new(max_perms),
                 gen: self.next_gen,
                 dying: false,
                 fam: vmos.family_key(),
@@ -6351,7 +6424,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             fam: r.fam,
             vmo_page: r.vmo_page,
             start,
-            perms: r.perms,
+            perms: r.perms.get(),
         })
     }
 
@@ -6362,7 +6435,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.regions.values().any(|r| {
             r.vmo == vmo
                 && !r.dying
-                && r.perms.write
+                && r.perms.get().write
                 && offset >= r.vmo_page * PAGE_SIZE
                 && offset < (r.vmo_page + r.pages) * PAGE_SIZE
         })
@@ -6375,7 +6448,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.regions.iter().find_map(|(&start, r)| {
             (r.vmo == vmo
                 && !r.dying
-                && r.perms.write
+                && r.perms.get().write
                 && offset >= r.vmo_page * PAGE_SIZE
                 && offset < (r.vmo_page + r.pages) * PAGE_SIZE)
                 .then(|| start + (offset - r.vmo_page * PAGE_SIZE))
@@ -6386,10 +6459,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
     pub fn region_perms_at(&self, va: u64) -> Option<Perms> {
         let (&start, r) = self.regions.range(..=va).next_back()?;
-        (va < start + r.pages * PAGE_SIZE && !r.dying).then_some(r.perms)
+        (va < start + r.pages * PAGE_SIZE && !r.dying).then_some(r.perms.get())
     }
 
     /// The region that contains `va`, or the first one above it (`process_map_info`'s walk), with its start.
+    #[inline(never)] // KT13: the callers' frames are close to the limit, and the record is copied out through a pointer
     pub fn region_at_or_after(&self, va: u64) -> Option<RegionInfo> {
         let below = self.regions.range(..=va).next_back();
         if let Some((&s, r)) = below {
@@ -6408,10 +6482,38 @@ impl<F: PageTableFormat> AddressSpace<F> {
             start,
             pages: r.pages,
             vmo: r.vmo,
+            koid: r.koid,
             vmo_page: r.vmo_page,
-            perms: r.perms,
-            max_perms: r.max_perms,
+            perms: r.perms.get(),
+            max_perms: r.max_perms.get(),
         }
+    }
+
+    /// Record the main stack: the region that ends at `sp` (or holds `sp - 1`), if there is one (`process_start`).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's pages were checked when it was mapped; `last` is below `sp`
+    pub fn note_main_stack(&mut self, sp: u64) {
+        let region = sp
+            .checked_sub(1)
+            .and_then(|last| self.region_at_or_after(last))
+            .filter(|r| r.start < sp);
+        self.main_stack = region
+            .and_then(|r| {
+                let (lo, end) = (r.start / 4096, (r.start + r.pages * 4096) / 4096);
+                Some((u32::try_from(lo).ok()?, u32::try_from(end).ok()?))
+            })
+            .unwrap_or((0, 0));
+    }
+
+    /// The main stack's place `[start, end)` in bytes (`note_main_stack`).
+    pub fn main_stack(&self) -> Option<(u64, u64)> {
+        let (lo, end) = self.main_stack;
+        (end > lo).then(|| (u64::from(lo) * 4096, u64::from(end) * 4096))
+    }
+
+    /// Does the region that starts at `start` map a LARGE VMO (`process_map_info`'s LARGE flag)? Not in `RegionInfo`: a record of the region is copied through
+    /// several calls' frames (KT13), and the flag is read once.
+    pub fn region_is_large(&self, start: u64) -> bool {
+        self.regions.get(&start).is_some_and(|r| r.large)
     }
 
     /// Does any region overlap `[lo, hi)`?
@@ -6698,19 +6800,22 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         vmos: &mut Vmos,
         (start, va, lower_pages): (u64, u64, u64),
-        (vmo, vmo_page, perms, max_perms, pages, dying): (u64, u64, Perms, Perms, u64, bool),
+        (vmo, vmo_page, perms, max_perms, pages, dying): (u64, u64, PermBits, PermBits, u64, bool),
     ) {
         let (lower_gen, upper_gen) = (self.next_gen, self.next_gen.saturating_add(1));
         self.next_gen = self.next_gen.saturating_add(2);
+        let mut koid = 0;
         if let Some(low) = self.regions.get_mut(&start) {
             low.pages = lower_pages;
             low.gen = lower_gen;
+            koid = low.koid; // (the upper half maps the same VMO object)
         }
         self.regions.insert_reserved(
             va,
             Region {
                 pages: pages - lower_pages,
                 vmo,
+                koid,
                 vmo_page: vmo_page + lower_pages,
                 perms,
                 max_perms,
@@ -7145,7 +7250,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 .next_back()
                 .filter(|(&s, r)| at < s + r.pages * PAGE_SIZE && !r.dying)
                 .ok_or(ProtectError::NotMapped)?;
-            denied |= perms.write && !r.max_perms.write || perms.exec && !r.max_perms.exec;
+            denied |=
+                perms.write && !r.max_perms.get().write || perms.exec && !r.max_perms.get().exec;
             at = s + r.pages * PAGE_SIZE;
         }
         if denied {
@@ -7166,10 +7272,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
             let Some(r) = self.regions.get_mut(&s) else {
                 continue;
             };
-            r.perms = Perms {
-                user: r.perms.user,
+            r.perms = PermBits::new(Perms {
+                user: r.perms.get().user,
                 ..perms
-            };
+            });
             r.gen = gen;
         }
     }
@@ -7231,7 +7337,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     // a page the VMO only inherits (or maps as the shared zero frame) stays read-only whatever the region allows: a write
                     // to it must fault and copy (COW1), not reach a frame other members see
                     let sec = mem.fam_keyed(r.vmo, r.fam);
-                    if r.perms.is_none() {
+                    let rp = r.perms.get();
+                    if rp.is_none() {
                         // no access (T306): the page keeps no valid entry at all (an entry with R, W and X clear is a pointer to the next level);
                         // the mapping's reference on the frame goes, the VMO keeps its own (the frame is not freed: its contents stay for a later
                         // protect up), and every hart drops what it cached before the call returns
@@ -7244,8 +7351,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
                         .frame_info(r.vmo, r.vmo_page + (at - s) / PAGE_SIZE)
                         .is_some_and(|(_, own)| own);
                     let new = Perms {
-                        write: r.perms.write && own,
-                        ..r.perms
+                        write: rp.write && own,
+                        ..rp
                     };
                     if let Some((old, level)) = self.table.protect_leaf(sec.mm, at, new) {
                         if old.read && !new.read || old.write && !new.write || old.exec && !new.exec
@@ -7359,6 +7466,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                     && x.replacing == 0
                     && y.replacing == 0
                     && x.vmo == y.vmo
+                    && x.koid == y.koid
                     && x.vmo_page + x.pages == y.vmo_page
                     // (T318: a block that lay across the boundary would be mapped by a leaf where its two halves were mapped by pages)
                     && (!x.large || y.vmo_page.is_multiple_of(BLOCK_PAGES))
@@ -7910,7 +8018,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         &mut self,
         mem: &mut dyn crate::vmofam::MemAccess<M>,
         (start, end): (u64, u64),
-        (vmo, vmo_page, fam): (u64, u64, u64),
+        (vmo, koid, vmo_page, fam): (u64, u64, u64, u64),
         (perms, max_perms): (Perms, Perms),
     ) {
         debug_assert!(
@@ -7925,9 +8033,10 @@ impl<F: PageTableFormat> AddressSpace<F> {
             Region {
                 pages,
                 vmo,
+                koid,
                 vmo_page,
-                perms,
-                max_perms,
+                perms: PermBits::new(perms),
+                max_perms: PermBits::new(max_perms),
                 gen: self.next_gen,
                 dying: false,
                 fam,
@@ -8171,9 +8280,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return Err(FaultError::NoRegion);
         }
         let allowed = match access {
-            Access::Read => region.perms.read,
-            Access::Write => region.perms.write,
-            Access::Exec => region.perms.exec,
+            Access::Read => region.perms.get().read,
+            Access::Write => region.perms.get().write,
+            Access::Exec => region.perms.get().exec,
         };
         if !allowed {
             return Err(FaultError::Denied);
@@ -8207,7 +8316,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             page_va,
             vmo: region.vmo,
             vmo_page: region.vmo_page,
-            perms: region.perms,
+            perms: region.perms.get(),
             pages: region.pages,
             gen: region.gen,
             write: access == Access::Write,

@@ -23,12 +23,13 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         nr::MEMORY_PRESSURE_CREATE
         | nr::RESOURCE_SWAP
         | nr::PROCESS_SELF
-        | nr::PROCESS_MAP_INFO
+        | nr::PROCESS_SYNC_ICACHE
         | nr::VMO_CREATE_CHILD
         | nr::PROCESS_CLONE_HANDLES
         | nr::OBJECT_GET_INFO
         | nr::OBJECT_SET_NAME => process_table_call(n, a),
         nr::PROCESS_MAP | nr::PROCESS_CLONE_REGION => process_map_call(n, a),
+        nr::PROCESS_MAP_INFO => map_info_call(a),
         nr::PROCESS_UNMAP => process_unmap_call(a),
         nr::PROCESS_PROTECT => process_protect_call(n, a),
         nr::VMO_DECOMMIT | nr::VMO_SET_SIZE => vmo_range_call(n, a),
@@ -212,6 +213,9 @@ impl ksys::Machine for KernelMachine {
     fn icache_sync(&mut self, pages: u64) {
         crate::smp::icache_sync(pages);
     }
+    fn icache_sync_space(&mut self, cell: &klock::aslock::AsCell) {
+        crate::smp::icache_sync_space(cell);
+    }
     fn skip_shootdown(&self, call: usize) -> bool {
         (call == nr::VMO_DECOMMIT && cfg!(feature = "fault-decommit-no-shootdown"))
             || (call == nr::PROCESS_PROTECT && cfg!(feature = "fault-protect-no-shootdown"))
@@ -261,6 +265,63 @@ impl ksys::Machine for KernelMachine {
     fn random_below(&mut self, n: u64) -> u64 {
         // (a pool that is not seeded yet gives nothing: the placement is then the first fit, which is still a valid place)
         crate::entropy::placement_below(n)
+    }
+}
+
+/// `process_map_info` (T208): the record of the mapping at or after an address, with the count of its committed pages made in slices (KW1). Three kinds of section, each
+/// under the locks it needs and no lock between them: the first reads the target's space (every address-space lock, as the call took before) and the handle; each
+/// slice counts at most `MAP_INFO_SLICE_LEAVES` leaves of the VMO's page index under its family's lock alone, and is followed by a switch point (`irq::window`);
+/// the last writes the record to the caller's buffer under the caller's space lock. A mapping unmapped between slices ends the count with what it had (the VMO's id
+/// is never valid again): the answer is a statistic and is not one instant's.
+#[inline(never)]
+fn map_info_call(a: [u64; 6]) -> Reply {
+    fn section<R>(
+        own: impl FnOnce(&UserState) -> Result<AsLocks, Status>,
+        f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+    ) -> Result<R, Status> {
+        locked_state(|s| -> Result<R, Status> {
+            let me = caller_pid(s)?;
+            let mut machine = KernelMachine::default();
+            let _as = own(s)?;
+            let mut mem = crate::vmofam::Session::call();
+            let mut ctx = ksys::PCtx {
+                objs: &mut s.objs,
+                procs: &mut s.procs,
+                me,
+                mem: &mut mem,
+                machine: &mut machine,
+            };
+            Ok(f(&mut ctx))
+        })
+    }
+    let mut call = ksys::MapInfoCall::default();
+    let begun = section(AsLocks::all, |ctx| {
+        let r = ksys::map_info_begin(ctx, &a, &mut call);
+        if r.is_ok() {
+            // (the pending copy-on-write synchronisation reaches every space: it is run while every lock is held, as every call that reads another's space does)
+            ksys::cow_sync(ctx.procs, &mut *ctx.mem, &mut *ctx.machine);
+        }
+        r
+    });
+    if let Ok(Err(e)) | Err(e) = begun {
+        return bad(e);
+    }
+    loop {
+        match section(
+            |_| Ok(AsLocks::none()),
+            |ctx| ksys::map_info_count(ctx, &mut call),
+        ) {
+            Ok(true) => break,
+            Ok(false) => irq::window(), // (the switch point: nothing is held)
+            Err(e) => return bad(e),
+        }
+    }
+    match section(
+        |s| Ok(AsLocks::caller(s)),
+        |ctx| ksys::map_info_finish(ctx, &call),
+    ) {
+        Ok(Ok((a1, a2))) => Ok((a1, a2)),
+        Ok(Err(e)) | Err(e) => bad(e),
     }
 }
 

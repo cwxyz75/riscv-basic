@@ -1283,11 +1283,25 @@ pub mod sys {
             flags | abi::map_flags::ANYWHERE,
         )
     }
-    /// The mapping at or after `vaddr`: six words in `buf` (base, length, permissions, ceiling, VMO id, VMO offset); `a1` is the next base or 0 (MM7).
-    pub fn process_map_info(process: u64, vaddr: u64, buf: *mut u64) -> Ret {
+    /// The mapping at or after `vaddr` (MM7, T208): the record ([`abi::info::MapInfo`], eight words) in `rec`; `a1` is the next base or 0, `a2` the bytes written.
+    pub fn process_map_info(process: u64, vaddr: u64, rec: &mut [u64; 8]) -> Ret {
+        process_map_info_raw(process, vaddr, rec.as_mut_ptr() as usize, 64)
+    }
+    /// `process_map_info` for a record of `size` bytes at any pointer: the first `min(size, 64)` bytes are written (a `size` of 56 or less stops short of the committed
+    /// pages, which are then not counted: the cheap form, for a walk that wants the layout only). `size` is 8 to 4096.
+    pub fn process_map_info_raw(process: u64, vaddr: u64, buf: usize, size: usize) -> Ret {
         syscall(
             PROCESS_MAP_INFO,
-            [process as usize, vaddr as usize, buf as usize, 0, 0, 0],
+            [process as usize, vaddr as usize, buf, size, 0, 0],
+        )
+    }
+    /// `process_sync_icache(process, vaddr, length)` (T208): after writing code through one mapping and before running it through another, make the instruction
+    /// fetches of every hart that ran `process`'s space agree with memory (Linux's `riscv_flush_icache`). MAP_INTO. The range must be in the user half; it need not be
+    /// mapped.
+    pub fn process_sync_icache(process: u64, vaddr: u64, length: u64) -> Ret {
+        syscall(
+            PROCESS_SYNC_ICACHE,
+            [process as usize, vaddr as usize, length as usize, 0, 0, 0],
         )
     }
     /// Map the region of `source` that starts at `vaddr` into `target` at the same address: `clone_mode::SHARE` or `SNAPSHOT` (MM8).

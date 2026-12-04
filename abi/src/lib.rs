@@ -520,6 +520,22 @@ pub mod map_flags {
     pub const RESERVED_9: u64 = 1 << 9;
 }
 
+/// The `flags` word of `process_map_info`'s record (T208): the rest is reserved and reads 0.
+pub mod map_info_flags {
+    /// The mapping is of a LARGE VMO (2 MiB leaves where its blocks are whole).
+    pub const LARGE: u64 = 1;
+    /// A guard: mapped, or protected, with no permission at all (its `perms` word is 0).
+    pub const GUARD: u64 = 2;
+}
+
+/// `process_map_info`'s record: the smallest `size` it accepts (one word, the base), the largest (4096, as every versioned record), and (T208).
+pub mod map_info {
+    /// The smallest `size` the call takes: the base word.
+    pub const MIN_BYTES: u64 = 8;
+    /// The largest `size`: a longer buffer only gets the record this kernel knows, and the rest of it is untouched.
+    pub const MAX_BYTES: u64 = 4096;
+}
+
 /// The record `process_start` reads (AC3, SYSCALLS.md "Versioned records"): five little-endian `u64` words, `entry`, `sp`, `bootstrap` (0 with
 /// `start_features::NO_BOOTSTRAP`), `arg` and `features`. This is its first version.
 pub mod start_record {
@@ -828,6 +844,31 @@ pub mod info {
             deny_own,
             /// The effective one: its own OR every ancestor's.
             deny_effective,
+        }
+    }
+
+    record! {
+        /// The record `process_map_info` writes (T208, SYSCALLS.md "process_map_info"; not a topic of `object_get_info`): the mapping at or after an address. A
+        /// record that only grows at its end, as the topics' are: the caller's `size` bytes get a prefix of it.
+        MapInfo {
+            /// The mapping's first address (0 with `length` 0: no mapping at or after the address).
+            base,
+            /// Its length in bytes.
+            length,
+            /// The permissions now: bit 0 read, bit 1 write, bit 2 execute (0 for a guard).
+            perms,
+            /// The permissions it may be raised to (`process_protect`'s ceiling).
+            max_perms,
+            /// The **koid** of the VMO object that was mapped (HANDLE_BASIC's `koid`: never reused, CNT1); 0 for a mapping the kernel made from a VMO that has no
+            /// object (the kernel loader's image and stack, a thread's stack).
+            vmo_koid,
+            /// The byte offset into the VMO at which the mapping starts.
+            vmo_offset,
+            /// [`crate::map_info_flags`].
+            flags,
+            /// The pages of the mapping that are committed in the VMO itself, now: a count made in slices, so a mapping that changes under it may be counted at
+            /// more than one moment.
+            committed_pages,
         }
     }
 
@@ -1242,6 +1283,9 @@ pub mod syscall {
         PROCESS_RESUME = 58,
         /// Change the permissions of a range of a process's mappings (MM7).
         PROCESS_PROTECT = 59,
+        /// `process_sync_icache(process, vaddr, length)` (T208): make the instruction fetches of every hart that ran the process's space agree with memory for
+        /// code just written through another mapping (Linux's `riscv_flush_icache`).
+        PROCESS_SYNC_ICACHE = 60,
         THREAD_EXIT = 61,
         /// Reserved (T56): tell a thread to stop what it is blocked in. Validates its arguments, then
         /// answers NOT_SUPPORTED.
@@ -1250,7 +1294,8 @@ pub mod syscall {
         THREAD_SPAWN = 64,
         /// Set a thread's base priority and flags (SCHED-SMP-SPEC 4.9, slice SC).
         THREAD_SET_SCHED = 65,
-        /// Describe the region of a process at or after an address (MM7).
+        /// `process_map_info(process, vaddr, buffer, size) -> (next, actual)`: describe the region of a process at or after an address (MM7, T208): a versioned
+        /// record ([`info::MapInfo`]) of `size` bytes written at `buffer`.
         PROCESS_MAP_INFO = 67,
         /// Make a copy-on-write child of a range of a VMO (MM8): SNAPSHOT or PRIVATE.
         VMO_CREATE_CHILD = 68,
@@ -1401,6 +1446,10 @@ pub mod user {
     /// Where the arena that ANYWHERE mappings are placed in starts: above the runtime heap's range (`rt::heap`: 128 MiB from 0x8_0000_0000),
     /// which grows at fixed addresses and reserves nothing.
     pub const MAP_ARENA_BASE: u64 = 0x9_0000_0000;
+    /// The pages an ANYWHERE mapping keeps from the main stack on both sides (T208, OD266 D2; Linux's `stack_guard_gap` is 1 MiB, 256 pages): from the stack
+    /// below `STACK_TOP` (`STACK_PAGES` pages, where the loader and `rt::spawn` put a fixed-address program's), from the base of the stack arena, and from the
+    /// main stack a started process has wherever its spawner put it (`process_start` notes it). Other mappings may be adjacent.
+    pub const ANYWHERE_STACK_GAP_PAGES: u64 = 256;
     /// The end of the stack arena. Nothing the kernel places (an ANYWHERE mapping, a program's image, the system library, a stack) lands in
     /// `[STACK_ARENA_END, TOP)`: those addresses are only ever mapped where a program names them (T272).
     pub const STACK_ARENA_END: u64 = crate::arch::USER_STACK_ARENA_END;
