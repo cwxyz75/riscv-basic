@@ -614,10 +614,14 @@ fn a_page_in_transit_is_not_for_fault_around_and_a_decommit_ends_it() {
     let mut w = world();
     let id = w.vmo(4, 3);
     assert!(w.out(id, 1).is_some());
-    assert!(w.vmos.in_transit(id, 1));
-    assert!(!w.vmos.in_transit(id, 2));
+    assert!(w.vmos.swap_transit_frame(id, 1).is_some());
+    assert!(
+        w.vmos.neighbour_frame(id, 1).is_none(),
+        "not for a fault-around"
+    );
+    assert!(w.vmos.neighbour_frame(id, 2).is_some());
     w.decommit(id, 1);
-    assert!(!w.vmos.in_transit(id, 1));
+    assert!(w.vmos.swap_transit_frame(id, 1).is_none());
     assert_eq!(w.read(id, 1), 0);
     assert_eq!(w.answer(0, true), Outcome::Kept);
     w.audit();

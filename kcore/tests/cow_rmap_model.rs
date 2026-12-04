@@ -356,6 +356,9 @@ impl W {
         }
         let mut result = Ok(());
         if self.vmos.swap_transit_frame(top, page) == Some(pfn) {
+            if !visited.is_empty() {
+                LIVE_SWAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(e) = self.stale(&HashSet::from([pfn])) {
                 result = Err(format!("swap-out of {top:#x} page {page}: {e}"));
             }
@@ -381,7 +384,9 @@ impl W {
         } else {
             self.nodes[self.rng.below(self.nodes.len() as u64) as usize].0
         };
-        let mask = self.rng.next() & ((1u64 << ROOT_PAGES) - 1);
+        // (the leaf the mask is over starts at a random page, so a node can start below, at or above it: the three cases of `age_window`)
+        let leaf = self.rng.below(ROOT_PAGES);
+        let mask = self.rng.next() & ((1u64 << (ROOT_PAGES - leaf)) - 1);
         if mask == 0 {
             return Ok(());
         }
@@ -399,13 +404,16 @@ impl W {
                 };
                 for p in 0..r.pages {
                     let page = r.vmo_page + p + b;
-                    if page >= 64 || mask >> page & 1 == 0 {
+                    let Some(bit) = page.checked_sub(leaf).filter(|&i| i < 64) else {
+                        continue;
+                    };
+                    if mask >> bit & 1 == 0 {
                         continue;
                     }
                     let va = r.start + p * PAGE;
                     if let Some(t) = sp.a.table().translate(&self.mm, va) {
                         if t.accessed {
-                            expect |= 1 << page;
+                            expect |= 1 << bit;
                             flagged.push((i, va));
                         }
                     }
@@ -414,8 +422,8 @@ impl W {
         }
         let lo = u64::from(mask.trailing_zeros());
         let hi = 64 - u64::from(mask.leading_zeros());
-        let mut walk = self.walk(top, lo, hi - lo, walker);
-        let want = self.meeting(top, lo, hi - lo);
+        let mut walk = self.walk(top, leaf + lo, hi - lo, walker);
+        let want = self.meeting(top, leaf + lo, hi - lo);
         let (mut used, mut visited) = (0u64, BTreeSet::new());
         loop {
             let v = match walker {
@@ -424,7 +432,7 @@ impl W {
             };
             let Some(v) = v else { break };
             visited.insert((v.node, v.owner));
-            if let Some((first, m, up)) = v.age_window(0, mask) {
+            if let Some((first, m, up)) = v.age_window(leaf, mask) {
                 if let Some(sp) = self.spaces.iter_mut().find(|s| s.owner == v.owner) {
                     used |= sp.a.age_vmo_pages(&mut self.mm, v.node, first, m) << up;
                 }
@@ -536,6 +544,9 @@ impl W {
         result
     }
 }
+
+/// Swap-outs whose page was still in transit at the end of a walk that visited someone: the runs where the stale check had something to catch.
+static LIVE_SWAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One visit, as the apply takes it: the owner, the node and the walk's pages as pages of the node.
 struct Step {
@@ -659,11 +670,20 @@ fn run(seed: u64, walker: Walker) -> Result<(), String> {
 
 #[test]
 fn the_walker_visits_every_owner_of_every_node_and_leaves_nothing_stale() {
+    let before = LIVE_SWAPS.load(std::sync::atomic::Ordering::Relaxed);
     for seed in 0..SEEDS {
         if let Err(e) = run(seed, Walker::Real) {
             panic!("{e}");
         }
     }
+    // (the swap-out's stale check is live in enough runs: its page still in transit after a walk that visited someone. Other tests of this file add to
+    // the count, never take from it)
+    let live = LIVE_SWAPS.load(std::sync::atomic::Ordering::Relaxed) - before;
+    eprintln!("swap-outs with a live stale check: {live} in {SEEDS} seeds");
+    assert!(
+        live >= SEEDS as usize / 4,
+        "only {live} swap-outs ended in transit after a visit"
+    );
 }
 
 #[test]
@@ -836,8 +856,10 @@ fn a_walk_below_a_small_node_of_a_large_family_costs_its_subtree() {
 }
 
 /// The bug this model found (T324's fault-around, fixed here): a fault in a PRIVATE child mapped its neighbour, a page the child inherits from a parent
-/// whose page was in transit to swap, without ending the transit; the write-out's commit would then free a frame a mapping still showed. A fault-around
-/// leaves such a page unmapped (`Vmos::in_transit` asks the node that holds the frame), and the transit goes on.
+/// whose page was in transit to swap, without ending the transit, against PIN4 (a fault-around never maps a page in transit) and the premise of
+/// `swap_commit` (a mapping since the unmap would have ended the transit). The commit itself refuses a frame a mapping holds (`out_done` wants one
+/// reference), so no frame was freed under the mapping; the write-out wrote a page that was mapped again. A fault-around leaves such a page unmapped
+/// (`Vmos::neighbour_frame` asks the node that holds the frame), and the transit goes on.
 #[test]
 fn a_fault_around_does_not_map_an_inherited_page_in_transit() {
     let mut w = W::new(3);
@@ -876,4 +898,79 @@ fn a_fault_around_does_not_map_an_inherited_page_in_transit() {
         "the inherited page in transit was mapped by the fault-around"
     );
     assert_eq!(w.vmos.swap_transit_frame(w.root, 1), Some(pfn));
+}
+
+/// `Visit::age_window`'s three cases, and the one past the leaf: a node that starts below the leaf, at it, above it, and 64 pages or more above it.
+#[test]
+fn the_aging_window_of_a_node_below_at_and_above_the_leaf() {
+    let mut w = W::new(4);
+    commit_root(&mut w);
+    let node_at = |w: &mut W, off: u64| {
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(
+                &mut w.jobs,
+                w.root,
+                off,
+                ROOT_PAGES - off,
+                w.job,
+                ChildMode::Private,
+            )
+            .unwrap();
+        w.vmos.child_attach(
+            &mut w.jobs,
+            c,
+            w.root,
+            off,
+            ROOT_PAGES - off,
+            ChildMode::Private,
+        );
+        // (a space that maps the whole child)
+        let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+        a.set_owner_fresh(w.next_owner);
+        a.map_region(&mut w.vmos, BASE, ROOT_PAGES - off, c, 0, Perms::R)
+            .unwrap();
+        w.spaces.push(Space {
+            owner: w.next_owner,
+            a,
+            next_slot: 1,
+        });
+        w.next_owner += 1;
+        c
+    };
+    let below = node_at(&mut w, 3);
+    let at = node_at(&mut w, 8);
+    let above = node_at(&mut w, 11);
+    let mut walk = MapperWalk::new(&w.vmos, w.root, 8, 10);
+    let mut seen = 0;
+    while let Some(v) = walk.next(&w.vmos) {
+        let got = v.age_window(8, 0b1011);
+        if v.node == below {
+            assert_eq!(
+                got,
+                Some((5, 0b1011, 0)),
+                "leaf page 8 is page 5 of a node at 3"
+            );
+            seen |= 1;
+        } else if v.node == at {
+            assert_eq!(got, Some((0, 0b1011, 0)));
+            seen |= 2;
+        } else if v.node == above {
+            assert_eq!(
+                got,
+                Some((0, 0b1, 3)),
+                "a node at 11 starts at the leaf's bit 3"
+            );
+            seen |= 4;
+        }
+    }
+    assert_eq!(seen, 7, "the walk visits the three children");
+    // (and past the leaf's 64 pages, which a node of this model never is)
+    assert_eq!(kcore::mapwalk::age_window(64, 0, u64::MAX), None);
+    assert_eq!(
+        kcore::mapwalk::age_window(63, 0, u64::MAX),
+        Some((0, 1, 63))
+    );
+    assert_eq!(kcore::mapwalk::age_window(70, 70, 5), Some((0, 5, 0)));
 }

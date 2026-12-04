@@ -10,10 +10,10 @@
 //!
 //! **Node-major.** The cursor is `(node, owner)`: the nodes below the VMO (the VMO included) in the order of their slots in the family's store, and in
 //! each node the owners in ascending order whose window meets the walk's pages. Each call costs what it looks at. The next node is found by a descent
-//! from the VMO when its subtree is small (at most 64 nodes: the subtree's nodes), otherwise by a scan of the family's slots from the cursor (the slots
-//! passed, free ones included, and for each mapped node the links climbed to see whether it is below the VMO, at most the family's depth); then the
-//! entries of the node passed over. A whole walk is O(subtree + mappings) for a small subtree and O(slots + mapped nodes x depth + mappings) for a
-//! large one, whatever the number of owners: a PRIVATE parent with a thousand mapped children is a thousand visits, not a descent over a thousand children for each of a thousand owners
+//! from the VMO when its subtree is small (at most 64 nodes and 8 links: the subtree's nodes, again at each node), otherwise by a scan of the family's
+//! slots from the cursor (the slots passed, free ones included, and for each mapped node the links climbed to see whether it is below the VMO, at most
+//! the family's depth); then the entries of the node passed over. A whole walk is O(mapped nodes x subtree + mappings), at most 64 x 64 for the
+//! descent, and O(slots + mapped nodes x depth + mappings) for the scan, whatever the number of owners: a PRIVATE parent with a thousand mapped children is a thousand visits, not a descent over a thousand children for each of a thousand owners
 //! (the owner-major walk this replaced). An owner that maps two nodes is visited twice: every apply is idempotent.
 //!
 //! **Why nothing is missed** (the reference is "every owner of every node", `kcore/tests/cow_rmap_model.rs`). Let the change be made at `t0`. A stale
@@ -55,12 +55,17 @@ impl Visit {
     /// are `(first, mask >> up)` with bit `j` page `first + j` of the node, and the bits it answers move back up by `up`. `None`: the node starts past the
     /// leaf's 64 pages.
     pub fn age_window(&self, leaf: u64, mask: u64) -> Option<(u64, u64, u64)> {
-        if self.base <= leaf {
-            Some((leaf.saturating_sub(self.base), mask, 0))
-        } else {
-            let up = self.base.saturating_sub(leaf);
-            (up < 64).then(|| (0, mask >> up, up))
-        }
+        age_window(self.base, leaf, mask)
+    }
+}
+
+/// `Visit::age_window` for a node at `base` under the walked VMO.
+pub fn age_window(base: u64, leaf: u64, mask: u64) -> Option<(u64, u64, u64)> {
+    if base <= leaf {
+        Some((leaf.saturating_sub(base), mask, 0))
+    } else {
+        let up = base.saturating_sub(leaf);
+        (up < 64).then(|| (0, mask >> up, up))
     }
 }
 
@@ -146,8 +151,9 @@ impl MapperWalk {
         }
     }
 
-    /// The same walk, finding every next node by the scan of the family's slots and never by descent (the model runs the walk both ways, so that the
+    /// **For the model tests only** (`cow_rmap_model.rs`): the same walk, finding every next node by the scan of the family's slots and never by descent (the model runs the walk both ways, so that the
     /// scan, which a large subtree takes, is checked under random changes too).
+    #[doc(hidden)]
     pub fn without_descent(mut self) -> MapperWalk {
         self.descend = false;
         self

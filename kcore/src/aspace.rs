@@ -1297,6 +1297,9 @@ pub struct Vmos {
 
 /// The most nodes `Vmos::next_node_below` visits by descent from the walked VMO before it scans the family's slots instead (T335 A, OD281).
 const SUBTREE_DESCENT_NODES: usize = 64;
+/// The deepest the descent goes (links below the walked VMO): a deeper subtree is scanned for instead, so the descent's recursion is at most this many
+/// frames (KT13).
+const SUBTREE_DESCENT_DEPTH: usize = 8;
 
 /// What `Vmos::subtree_next` carries down the subtree.
 struct SubtreeNext {
@@ -1784,13 +1787,7 @@ impl Vmos {
                 budget: SUBTREE_DESCENT_NODES,
                 best: None,
             };
-            if self.subtree_next(
-                root,
-                0,
-                MAX_FAMILY_DEPTH.saturating_add(1),
-                &mut small,
-                work,
-            ) {
+            if self.subtree_next(root, 0, SUBTREE_DESCENT_DEPTH, &mut small, work) {
                 return small.best;
             }
             *descend = false;
@@ -1833,8 +1830,8 @@ impl Vmos {
     }
 
     /// `next_node_below` by descent from node `id` (at `base` under the walked VMO): the least slot at `sub.from` or after among the subtree's
-    /// mapped, non-hidden nodes that show the walk's pages goes in `sub.best`. `false`: the subtree has more nodes than `sub.budget` (the caller
-    /// scans the slots instead). Allocates nothing; recursion is bounded by the family's depth.
+    /// mapped, non-hidden nodes that show the walk's pages goes in `sub.best`. `false`: the subtree has more nodes than `sub.budget` or is deeper
+    /// than `depth` links (the caller scans the slots instead). Allocates nothing; the recursion is at most `SUBTREE_DESCENT_DEPTH` frames (KT13).
     fn subtree_next(
         &self,
         id: u64,
@@ -1858,8 +1855,11 @@ impl Vmos {
                 }
             }
         }
-        if depth == 0 {
+        if v.children.is_empty() {
             return true;
+        }
+        if depth == 0 {
+            return false;
         }
         for &c in &v.children {
             if let Some(l) = self.vmo(c).and_then(|cv| cv.parent) {
@@ -2490,35 +2490,35 @@ impl Vmos {
         Some(v.committed.frame_mask(first, n))
     }
 
-    /// Is the frame page `page` of VMO `id` shows in transit to swap (T324), in the VMO's own index or in the ancestor's it inherits the page from (the
-    /// node `lookup_hit` finds it in)? What a fault-around leaves unmapped: a mapping of it would not end the write-out, and the frame would be freed at
-    /// its commit under the mapping (ASC1's model found the inherited case: a PRIVATE child, or the source of a SNAPSHOT, read its parent's page in
-    /// transit through a fault-around).
-    pub fn in_transit(&self, id: u64, page: u64) -> bool {
-        let (mut cur, mut page) = (id, page);
+    /// `frame_info` for a neighbour of a fault (the fault-around), in one walk up the family: `None` also when the frame is in transit to swap (T324) in the
+    /// node the page is found in, the VMO's own or an ancestor's. A fault-around leaves such a page unmapped: a mapping of it would not end the write-out
+    /// (a fault does, by `touch`), and PIN4 says a fault-around never maps a page in transit. (ASC1's model found the inherited case: a child, or the source of
+    /// a SNAPSHOT, mapped its parent's page in transit through a fault-around.)
+    pub fn neighbour_frame(&self, id: u64, page: u64) -> Option<(Pfn, bool)> {
+        let own0 = !self.vmo(id).is_some_and(|v| v.read_only);
+        let (mut cur, mut pg, mut own) = (id, page, own0);
         for _ in 0..=MAX_FAMILY_DEPTH {
-            let Some(v) = self.vmo(cur) else {
-                return false;
-            };
-            match v.committed.entry(page) {
-                Entry::Frame(_) => {
-                    return v.pager.is_none() && v.committed.state(page) == Some(PageState::Transit)
+            let v = self.vmo(cur)?;
+            match v.committed.entry(pg) {
+                Entry::Frame(pfn) => {
+                    if v.pager.is_none() && v.committed.state(pg) == Some(PageState::Transit) {
+                        return None;
+                    }
+                    // (a page of a pager's VMO that is not dirty is not mapped writable, T317: as `frame_info`)
+                    return Some((pfn, own && self.writable_page(id, page)));
                 }
+                Entry::Hole | Entry::Swap(_) => return None,
                 Entry::None => {}
-                Entry::Hole | Entry::Swap(_) => return false,
             }
-            let Some(link) = v.parent else {
-                return false;
-            };
-            if page >= v.inherit {
-                return false;
+            let link = v.parent?;
+            if pg >= v.inherit {
+                return None;
             }
-            let Some(up) = page.checked_add(link.offset) else {
-                return false;
-            };
-            (cur, page) = (link.id, up);
+            pg = pg.checked_add(link.offset)?;
+            cur = link.id;
+            own = false;
         }
-        false
+        None
     }
 
     /// Walk from the VMO towards the root of its family: the first node that says something about the page (a frame, or an explicit hole).
@@ -8690,14 +8690,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         out: &mut MappedPages,
     ) -> bool {
         let (vmo, qpage) = (plan.vmo, plan.vmo_page + (q - plan.start) / PAGE_SIZE);
-        let Some((qpfn, qown)) = vmos.frame_info(vmo, qpage) else {
+        // (T324: a page in transit to swap, the VMO's own or inherited, is not mapped by fault-around (PIN4): `neighbour_frame` says no for it, in the one
+        // walk that finds the frame, since this is the fault path's hot loop)
+        let Some((qpfn, qown)) = vmos.neighbour_frame(vmo, qpage) else {
             return false;
         };
-        // (T324: a page in transit to swap is not mapped by fault-around: a store through that mapping would not be seen. Asked only of a page that has a
-        // frame: most neighbours of a fault have none, and this is the fault path's hot loop)
-        if vmos.in_transit(vmo, qpage) {
-            return false;
-        }
         // (as `fault_map`: a page the VMO only inherits is mapped read-only)
         let perms = Perms {
             write: plan.perms.write && qown,
