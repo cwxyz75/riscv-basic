@@ -797,3 +797,16 @@ Section 5.1 (jobs): **an object is charged to the job its creating call names** 
 **This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-03, answering Q-OBJ with D1 (a), D2 (a), D3 (a) and "Approve all six"); an agent may not amend a spec without it.**
 
 Section 5.2: the row "Event / timer" is built as two objects, the event and a timer object that KERNEL-V1-SPEC's amendment of this date describes. Sections 5.3 and 5.4: a port takes user packets (`port_queue`), and a channel's WRITABLE signal means room for a message of the maximum size. **Section 18, Q10: answered (OD264, the owner, 2026-12-03): capability revocation is by proxy.** The kernel has no revoke call and no handle-derivation tree; a holder that may need to take a right back gives the other party a handle to a proxy it serves, and the proxy closing its end, or refusing, is the revocation. Passing a service connection on is an ordinary handle transfer; a passer that must keep the power to cut it off passes a proxy connection instead.
+
+## Amendment 2026-12-04: the object domain is split (OD275, OD276) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-04); an agent may not amend a spec without it.**
+
+Section 7, the bring-up ladder: the note on rung (3), "**superseded**: the roadmap's slice L keeps one lock for object state and carves out only what measurement justifies", is itself superseded. The object domain moves to per-object locks as SCHED-SMP-SPEC's amendment of 2026-12-04 (b) describes:
+- each process's handle table has its own lock;
+- each object has its own lock;
+- each port's ready list has a leaf lock;
+- a residual global lock keeps only what has no owner;
+- handle and process lookups take no lock (epoch-based reclamation, OD276).
+
+The split is accepted structurally, not by a measured trigger (OD275). Section 5.4's "one carefully written block/wake path" still holds: the path is now an observer list on each object (W-SPEC's amendment of 2026-12-04), still one mechanism for single waits and ports.
