@@ -177,7 +177,7 @@ static ENTRY_FRAMES: EntryFrames = EntryFrames(core::cell::UnsafeCell::new(
 pub fn finish(pid: u64, tid: Tid) -> i32 {
     thread::join(tid);
     // Other threads of the process may outlive the first one.
-    while locked_state(|s| s.procs.get(&pid).map_or(0, |p| p.threads_alive)) > 0 {
+    while locked_state(|s| s.procs.get(&pid).map_or(0, |p| p.threads_alive())) > 0 {
         thread::sleep_ns(MS);
     }
     teardown(pid)
@@ -701,7 +701,6 @@ pub(super) fn exit_process(code: i32) -> ! {
 /// kill): every other thread is told to die. Without it (`thread_exit`) only this thread goes,
 /// and the process ends when the last thread does. The process is torn down by its last thread
 /// (a process started by `process_start`), or by `finish` (one the kernel started).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: threads_alive >= 1 for a thread that is leaving
 pub(super) fn leave(code: i32, whole: bool) -> ! {
     if whole {
         LAST_EXIT_CYCLES.store(crate::timer::now(), Ordering::SeqCst);
@@ -734,7 +733,6 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
 /// `leave` under the object lock: the thread's record goes, its CPU time and end are recorded, and (with `whole`) its process is marked ending.
 /// Its process's id, whether it is detached, how many of its threads are left, and whether this leave is the one that marked the process ending
 /// (a whole exit of a process no kill or earlier whole exit had marked: its siblings are to be woken); `None` for a thread with no record.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: threads_alive >= 1 for a thread that is leaving
 #[inline(never)]
 fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool, usize, bool)> {
     let tid = thread::current();
@@ -747,7 +745,6 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
         ..
     } = s;
     let p = procs.get_mut(&pid)?;
-    p.live_tids.remove(&tid);
     // A code the process was already given by a kill wins over this thread's own.
     let code = p.killed.unwrap_or(code);
     let first = whole && p.killed.is_none();
@@ -758,7 +755,6 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     if let Some(o) = tobj {
         ipc::thread_mark_terminated(objs, o, code);
     }
-    p.threads_alive -= 1;
     credit_thread(kmem::jobs().jobs(), p.job);
     if !whole {
         // (a whole-process exit leaves the stacks to the teardown)
@@ -773,10 +769,10 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
         if !cfg!(feature = "fault-skip-kill-ipi") {
             crate::smp::kick_others();
         }
-    } else if p.threads_alive == 0 {
+    } else if p.threads_alive() == 0 {
         p.exit_code.get_or_insert(code);
     }
-    Some((pid, p.detached, p.threads_alive, first))
+    Some((pid, p.detached, p.threads_alive(), first))
 }
 
 /// The leaving thread's record goes, and with it its flags, its suspend state, its register images and its pending interrupt: its process and its

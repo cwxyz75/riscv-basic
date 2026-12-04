@@ -1273,9 +1273,6 @@ impl Netd {
                 *used.entry(account).or_insert(0) += bytes;
                 pool -= bytes;
             }
-            rt::println!(
-                "netd: gate cookie {cookie} bytes {bytes} room {room} pool {pool} ok {ok}"
-            );
             self.net.tcp_set_accept_ok(lid, cookie, ok);
         }
     }

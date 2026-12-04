@@ -390,7 +390,7 @@ pub fn report_processes() {
                     p.killed,
                     p.exit_code,
                     p.stopped,
-                    p.threads_alive,
+                    p.threads_alive(),
                     p.live_tids.iter().collect::<alloc::vec::Vec<_>>(),
                     p.handles.len(),
                     p.vmos.len(),

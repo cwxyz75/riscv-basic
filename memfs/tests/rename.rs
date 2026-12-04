@@ -132,3 +132,26 @@ fn name_bytes_are_charged_to_the_quota() {
     fs.rename(d, b"123456789a", d, b"f").unwrap();
     fs.rename(d, b"f", d, b"123456789a").unwrap();
 }
+
+/// T192: a node's name is kept with it (a query asks for it of every node), so a rename must change it, and an unlinked node has none.
+#[test]
+fn the_name_index_follows_a_rename_and_an_unlink() {
+    use memfs::{Term, BUILTIN_NAME};
+    let (mut fs, a, b, f) = tree();
+    let ask = |fs: &Fs, name: &[u8]| {
+        fs.query(ROOT, BUILTIN_NAME, &Term::Eq(name.to_vec()), None, 10)
+            .unwrap()
+            .hits
+            .len()
+    };
+    assert_eq!(ask(&fs, b"f"), 1);
+    fs.rename(a, b"f", b, b"g").unwrap();
+    assert_eq!(
+        (ask(&fs, b"f"), ask(&fs, b"g")),
+        (0, 1),
+        "found under its new name only"
+    );
+    let _ = f;
+    fs.unlink(b, b"g").unwrap();
+    assert_eq!(ask(&fs, b"g"), 0, "an unlinked node is not found");
+}

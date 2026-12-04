@@ -77,7 +77,6 @@ fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Process 
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job,
         stacks: Default::default(),
         stack_hint: 0,
@@ -135,7 +134,7 @@ fn a_process_is_made_in_the_created_state_and_charged() {
     assert_ne!(pid, 1);
     let p = &w.us.procs[&pid];
     assert_eq!(
-        (p.state, p.detached, p.exit_code, p.threads_alive, p.job),
+        (p.state, p.detached, p.exit_code, p.threads_alive(), p.job),
         (ProcState::Created, true, None, 0, JobId::ROOT)
     );
     assert_eq!(
@@ -514,7 +513,6 @@ mod payer {
             detached: false,
             killed: None,
             stopped: false,
-            threads_alive: 0,
             job,
             stacks: Default::default(),
             stack_hint: 0,

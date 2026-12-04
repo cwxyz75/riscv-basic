@@ -140,10 +140,20 @@ pub fn put_process(procs: &mut ProcTable, pid: u64, p: Process) {
         .expect("memory for a process table entry");
 }
 
+impl Process {
+    /// User threads that exist and have not ended, including one that has not run yet: the length of `live_tids`, so that the count and the set
+    /// cannot disagree (T191). A spawner registers the thread in the section that makes it (KT9), so no reader sees a thread counted and not in
+    /// the set. The process is torn down when this reaches 0.
+    pub fn threads_alive(&self) -> usize {
+        self.live_tids.len()
+    }
+}
+
 pub struct Process {
-    /// The user threads of this process that have started and not ended (T191): what a kill, a suspend or a teardown walks, instead of every thread
-    /// in the system. Kept in step with `UserState::thread_pid` (the same threads, keyed the other way): a thread is added when it registers
-    /// itself on its first run and removed when it ends or its process is torn down.
+    /// The user threads of this process that exist and have not ended (T191), a thread that has not run yet included: what a kill, a suspend, a
+    /// teardown and the count of threads (`threads_alive`) use, instead of a walk of every thread in the system. A thread is added by its spawner, in
+    /// the section that makes it (`UserState::register_thread`), and removed when it ends or its process is torn down; `UserState::threads` holds
+    /// the same threads keyed by tid.
     pub live_tids: kcore::fmap::FSet<Tid>,
     /// The address space behind its `AS` lock (L17): shared by `Arc` so a syscall can hold the locks of the spaces it touches ([`klock::aslock::AsCell::hold`])
     /// while the process table is borrowed as the pure code likes.
@@ -174,9 +184,6 @@ pub struct Process {
     /// `process_suspend` stopped it: every thread parks at its next return to user mode (a thread blocked in a call
     /// stays blocked, and parks when the call returns) until `process_resume` or a kill. SIG2, SYSCALLS.md.
     pub stopped: bool,
-    /// User threads that exist and have not ended (counted from `thread_spawn`, before the
-    /// thread first runs). The process is torn down when this reaches 0.
-    pub threads_alive: usize,
     /// The job this process is charged to (it holds one use of it): its process, its threads
     /// and, through the VMOs made for it, its memory.
     pub job: JobId,

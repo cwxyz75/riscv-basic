@@ -57,7 +57,6 @@ fn process(pid: u64, aspace: AddressSpace) -> Process {
         detached: false,
         killed: None,
         stopped: false,
-        threads_alive: 0,
         job: JobId::ROOT,
         stacks: Default::default(),
         stack_hint: 0,
