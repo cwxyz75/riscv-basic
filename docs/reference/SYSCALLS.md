@@ -440,7 +440,7 @@ touches memory, whatever the pointer. A call that fails on a pointer changes not
 
 What a copy reports when the walk cannot make a page available (OD161; `kcore::usercopy::fault_status`, checked against this table by
 `kcore/tests/usercopy_status.rs`). A bad address reports the status the caller would have met touching the memory itself; NO_MEMORY is only
-real exhaustion of the machine, QUOTA only a job at its limit (OD188); RETRY only a page a pager owed, which the kernel has waited for before the call returns (see `pager_create_vmo`; AC6):
+real exhaustion of the machine, QUOTA only a job at its limit (OD188); RETRY only a page a pager owed, which the kernel has waited for before the call returns (see `pager_create_vmo`; AC6), or a page a walk over its VMO's mappings holds off for the walk's length (`Fenced`, T335 C):
 
 | What the walk found | Status |
 |---|---|
@@ -452,6 +452,7 @@ real exhaustion of the machine, QUOTA only a job at its limit (OD188); RETRY onl
 | `Quota`: the job of the VMO (or a job above it) is at its page or kernel-byte limit (OD188) | QUOTA |
 | `NeedPager`: a page of a pager's VMO that nobody has supplied (the kernel waits for it before the call returns) | RETRY |
 | `Uncommitted`: a page of a RESERVE VMO that `vmo_commit` has not committed (OD192) | INVALID_ARGS |
+| `Fenced`: a walk over the mappings of the page's VMO holds the access off (T335 C, OD283): a write to a page the VMO does not own while a SNAPSHOT of it (or of its source) is under way, or any access to the source of a `pager_supply` under way; nothing changed | RETRY |
 
 **Reads take nothing until the copy has succeeded** (OD161: peek, copy, commit). `channel_read`, `channel_read_txid`, `socket_read` and the
 reply of `channel_call` find what they would deliver, check the destinations against it, copy it out, and only then remove it from the

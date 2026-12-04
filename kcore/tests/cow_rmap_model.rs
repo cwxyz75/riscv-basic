@@ -976,3 +976,340 @@ fn the_aging_window_of_a_node_below_at_and_above_the_leaf() {
     );
     assert_eq!(kcore::mapwalk::age_window(70, 70, 5), Some((0, 5, 0)));
 }
+
+// ---- T335 slice C (ASC3): the SNAPSHOT walk and its fence (check 2, the SNAPSHOT part) ----
+//
+// A SNAPSHOT moves the source's pages to a hidden node it shares with the child, in one hold of the family's lock; the write permission then leaves the
+// source's mappings **one space at a time** (`MapperWalk::own`, the apply `write_protect_vmo_range`), with random operations between the steps: stores
+// through any mapping, faults, new spaces and mappings, unmaps, process ends, other children, and the copy log's sync (`invalidate_copies` over every
+// space, the reference sync), which runs at random moments and always before a space that logged a copy stores again (COW1: before the logger runs on).
+// A store goes through a writable translation as a user store does, or write-faults first; a fault the fence refuses (`FaultError::Fenced`) stores
+// nothing (the instruction is tried again later). When the walk ends, and after one more store through the source:
+//
+// * every mapper of the source agrees with the source: every translation of a source page shows the last value stored to that page through any
+//   mapping of the source;
+// * the child agrees with the snapshot: each of its pages shows the last value stored to the source's page before the call ended, and a store to the
+//   source after it is not seen in the child.
+//
+// **Negative control** (`snapshot_unfenced_is_caught`): the same walk with the fence left out (`snapshot_fence` not called) must be caught: a space
+// already visited copies the page on a write fault while a space not yet visited stores into the frame the child now shares through its old writable
+// translation, and two mappers of the source disagree.
+
+/// The pages of the source a store goes to (few, so that two spaces meet on one).
+const HOT: u64 = 2;
+
+impl W {
+    /// The copy log's sync over every space at once (the reference: what the kernel does today at the end of every fault and call).
+    fn sync(&mut self) {
+        let W {
+            spaces, mm, vmos, ..
+        } = self;
+        kcore::aspace::invalidate_copies(spaces.iter_mut().map(|s| &mut s.a), mm, vmos);
+    }
+
+    /// A user store of `val` to the first word of the page at `va` in space `i`: through a writable translation, or after a write fault. `false`: nothing
+    /// was stored (the fault was refused, `Fenced` among others: the instruction would be tried again).
+    fn store(&mut self, i: usize, va: u64, val: u64) -> bool {
+        let writable = |w: &W| {
+            w.spaces[i]
+                .a
+                .table()
+                .translate(&w.mm, va)
+                .filter(|t| t.perms.write)
+                .map(|t| t.pfn)
+        };
+        let pfn = match writable(self) {
+            Some(p) => p,
+            None => {
+                if self.spaces[i]
+                    .a
+                    .handle_fault(&mut self.mm, &mut self.vmos, &mut self.jobs, va, Access::Write)
+                    .is_err()
+                {
+                    return false;
+                }
+                match writable(self) {
+                    Some(p) => p,
+                    None => return false,
+                }
+            }
+        };
+        kcore::pagetable::PhysMem::write_u64(&mut self.mm.mem, pfn << 12, val);
+        true
+    }
+
+    /// What the translation of `va` in space `i` shows (the first word of its frame), `None` when there is none.
+    fn shown(&self, i: usize, va: u64) -> Option<u64> {
+        let t = self.spaces[i].a.table().translate(&self.mm, va)?;
+        Some(kcore::pagetable::PhysMem::read_u64(&self.mm.mem, t.pfn << 12))
+    }
+
+    /// The spaces and addresses that map page `p` of VMO `vmo`.
+    fn mappers_of(&self, vmo: u64, p: u64) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        for (i, sp) in self.spaces.iter().enumerate() {
+            for r in sp.a.regions_info() {
+                if r.vmo == vmo && r.vmo_page <= p && p < r.vmo_page + r.pages {
+                    out.push((i, r.start + (p - r.vmo_page) * PAGE));
+                }
+            }
+        }
+        out
+    }
+
+    /// A store by a random mapper of page `p` of `vmo`, as its thread would make it: a space that logged a copy has it synced before it stores again.
+    /// The value stored, if one was.
+    fn store_through(
+        &mut self,
+        vmo: u64,
+        p: u64,
+        owing: &mut BTreeSet<u64>,
+        val: u64,
+    ) -> Option<u64> {
+        let m = self.mappers_of(vmo, p);
+        if m.is_empty() {
+            return None;
+        }
+        let (i, va) = m[self.rng.below(m.len() as u64) as usize];
+        let owner = self.spaces[i].owner;
+        if owing.contains(&owner) {
+            self.sync();
+            owing.clear();
+        }
+        let logged = self.vmos.copy_log_len();
+        if !self.store(i, va, val) {
+            return None;
+        }
+        if self.vmos.copy_log_len() != logged {
+            owing.insert(owner);
+        }
+        Some(val)
+    }
+
+    /// What the child shows at its page `q`: read through a space of its own (a read fault maps the frame the family gives it).
+    fn child_shows(&mut self, child: u64, q: u64) -> Option<u64> {
+        let mut a = AddressSpace::new(PageTable::new(&mut self.mm).unwrap());
+        a.set_owner_fresh(self.next_owner);
+        self.next_owner += 1;
+        a.map_region(&mut self.vmos, BASE, 1, child, q, Perms::R).ok()?;
+        let r = a
+            .handle_fault(&mut self.mm, &mut self.vmos, &mut self.jobs, BASE, Access::Read)
+            .ok()
+            .and_then(|()| a.table().translate(&self.mm, BASE))
+            .map(|t| kcore::pagetable::PhysMem::read_u64(&self.mm.mem, t.pfn << 12));
+        a.destroy(&mut self.mm, &mut self.vmos, &mut self.jobs);
+        r
+    }
+
+    /// Three spaces that map the whole of node `(id, size)` writable; every page of it stored to through each, so that each holds a writable
+    /// translation of every page (the frames the SNAPSHOT will move). The values stored last.
+    fn writers_of(&mut self, (id, size): (u64, u64)) -> Vec<u64> {
+        let mut idx = Vec::new();
+        for _ in 0..3 {
+            let mut a = AddressSpace::new(PageTable::new(&mut self.mm).unwrap());
+            a.set_owner_fresh(self.next_owner);
+            if a.map_region(&mut self.vmos, BASE, size, id, 0, Perms::RW)
+                .is_err()
+            {
+                a.destroy(&mut self.mm, &mut self.vmos, &mut self.jobs);
+                continue;
+            }
+            self.spaces.push(Space {
+                owner: self.next_owner,
+                a,
+                next_slot: 1,
+            });
+            self.next_owner += 1;
+            idx.push(self.spaces.len() - 1);
+        }
+        let mut last = vec![0u64; size as usize];
+        for p in 0..size {
+            for &i in &idx {
+                let val = 0x1000 * (p + 1) + i as u64;
+                if self.store(i, BASE + p * PAGE, val) {
+                    last[p as usize] = val;
+                }
+                self.sync();
+            }
+        }
+        last
+    }
+
+    /// A SNAPSHOT of a node of the family, its walk run a step at a time with random operations between the steps, fenced or (the negative control)
+    /// not. `Err` says what the checks caught.
+    fn snapshot(&mut self, fenced: bool) -> Result<(), String> {
+        let (src, size) = if self.rng.chance(50) {
+            self.nodes[0]
+        } else {
+            self.nodes[self.rng.below(self.nodes.len() as u64) as usize]
+        };
+        self.sync();
+        let mut last = self.writers_of((src, size));
+        if self.vmos.reserve_n(2).is_err() {
+            return Ok(());
+        }
+        let off = self.rng.below(HOT.min(size));
+        let pages = size - off;
+        let Ok(child) = self.vmos.child_prepare(
+            &mut self.jobs,
+            src,
+            off,
+            pages,
+            self.job,
+            ChildMode::Snapshot,
+        ) else {
+            return Ok(());
+        };
+        // the call's first section: the attach, the fence and the walk's start, in one hold of the family's lock
+        self.vmos
+            .child_attach(&mut self.jobs, child, src, off, pages, ChildMode::Snapshot);
+        if fenced {
+            self.vmos.snapshot_fence(src, child);
+        }
+        let mut walk = MapperWalk::own(&self.vmos, src, 0, size);
+        let mut owing = BTreeSet::new();
+        let mut val = 0xc0de_0000u64;
+        // the walk, a space at a time, with stores, syncs and random operations between the steps
+        loop {
+            for _ in 0..self.rng.below(5) {
+                match self.rng.below(100) {
+                    0..=49 => {
+                        let p = self.rng.below(HOT.min(size));
+                        val += 1;
+                        if let Some(v) = self.store_through(src, p, &mut owing, val) {
+                            last[p as usize] = v;
+                        }
+                    }
+                    50..=64 => {
+                        self.sync();
+                        owing.clear();
+                    }
+                    _ => {
+                        self.op();
+                        self.audit()?;
+                    }
+                }
+            }
+            let Some(v) = walk.next(&self.vmos) else {
+                break;
+            };
+            let (first, count) = v.span();
+            if let Some(sp) = self.spaces.iter_mut().find(|s| s.owner == v.owner) {
+                sp.a.write_protect_vmo_range(&mut self.mm, v.node, first, count);
+            }
+            self.audit()?;
+        }
+        // the walk's last section
+        if fenced {
+            self.vmos.snapshot_unfence(src, child);
+        }
+        // (the call returns: every thread that logged a copy has synced it)
+        self.sync();
+        let result = self.snapshot_agrees(src, child, (off, size), &mut last);
+        self.vmos
+            .release(&mut self.mm, &mut self.jobs, child)
+            .unwrap();
+        self.sync();
+        self.audit()?;
+        result
+    }
+
+    /// The checks at the end of a SNAPSHOT call (see the section's comment): `last` is the value last stored to each page of the source.
+    fn snapshot_agrees(
+        &mut self,
+        src: u64,
+        child: u64,
+        (off, size): (u64, u64),
+        last: &mut [u64],
+    ) -> Result<(), String> {
+        if self.vmos.pages(src).is_none() {
+            return Ok(()); // (the source went with its last holder)
+        }
+        for p in 0..size {
+            for (i, va) in self.mappers_of(src, p) {
+                if let Some(seen) = self.shown(i, va) {
+                    if seen != last[p as usize] {
+                        return Err(format!(
+                            "owner {} shows {seen:#x} at page {p} of the source, the last store there was {:#x}",
+                            self.spaces[i].owner, last[p as usize]
+                        ));
+                    }
+                }
+            }
+        }
+        for q in 0..size - off {
+            let seen = self.child_shows(child, q);
+            if seen != Some(last[(off + q) as usize]) {
+                return Err(format!(
+                    "the child shows {seen:x?} at its page {q}, the source's page {} held {:#x} when the call ended",
+                    off + q,
+                    last[(off + q) as usize]
+                ));
+            }
+        }
+        // a store to the source after the call: every mapper of the source sees it, the child does not
+        let p = off;
+        let mut owing = BTreeSet::new();
+        if let Some(v) = self.store_through(src, p, &mut owing, 0xaf7e_0000) {
+            self.sync();
+            for (i, va) in self.mappers_of(src, p) {
+                if let Some(seen) = self.shown(i, va) {
+                    if seen != v {
+                        return Err(format!(
+                            "after the call, owner {} shows {seen:#x} at page {p} of the source, not the store {v:#x}",
+                            self.spaces[i].owner
+                        ));
+                    }
+                }
+            }
+            let seen = self.child_shows(child, 0);
+            if seen != Some(last[p as usize]) {
+                return Err(format!(
+                    "a store to the source after the call is seen in the child: {seen:x?}, the snapshot held {:#x}",
+                    last[p as usize]
+                ));
+            }
+            last[p as usize] = v;
+        }
+        Ok(())
+    }
+}
+
+fn run_snapshot(seed: u64, fenced: bool) -> Result<(), String> {
+    let mut w = W::new(seed);
+    commit_root(&mut w);
+    for _ in 0..20 {
+        w.op();
+        w.audit()?;
+    }
+    for _ in 0..3 {
+        w.snapshot(fenced)
+            .map_err(|e| format!("seed {seed}, fenced {fenced}: {e}"))?;
+        for _ in 0..5 {
+            w.op();
+            w.audit()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fenced_snapshot_walk_leaves_every_mapper_of_the_source_and_the_child_agreeing() {
+    for seed in 0..SEEDS {
+        if let Err(e) = run_snapshot(seed, true) {
+            panic!("{e}");
+        }
+    }
+}
+
+#[test]
+fn negative_control_a_snapshot_walk_without_the_fence_is_caught() {
+    let n = (0..SEEDS)
+        .filter(|&s| run_snapshot(s, false).is_err())
+        .count();
+    eprintln!("the unfenced SNAPSHOT walk caught on {n} of {SEEDS} seeds");
+    assert!(
+        n >= SEEDS as usize / 10,
+        "a SNAPSHOT walk without the fence went unnoticed"
+    );
+}

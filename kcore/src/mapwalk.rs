@@ -151,6 +151,28 @@ impl MapperWalk {
         }
     }
 
+    /// A walk over the mappings of VMO `vmo`'s own node only, not the nodes below it (T335 slice C): a SNAPSHOT's write-protect of its source, whose
+    /// children's translations of the pages it moved are read-only already (COW1: a translation of a page a VMO does not own is never writable), and a
+    /// writeback's or a supply's of a VMO that has no child. Called, as `new`, in the hold that made the change.
+    pub fn own(vmos: &Vmos, vmo: u64, first: u64, pages: u64) -> MapperWalk {
+        let w = MapperWalk::new(vmos, vmo, first, pages);
+        if w.done {
+            return w;
+        }
+        MapperWalk {
+            node: vmo,
+            base: 0,
+            owner: None,
+            alone: true,
+            ..w
+        }
+    }
+
+    /// The walked VMO.
+    pub fn vmo(&self) -> u64 {
+        self.vmo
+    }
+
     /// **For the model tests only** (`cow_rmap_model.rs`): the same walk, finding every next node by the scan of the family's slots and never by descent (the model runs the walk both ways, so that the
     /// scan, which a large subtree takes, is checked under random changes too).
     #[doc(hidden)]
