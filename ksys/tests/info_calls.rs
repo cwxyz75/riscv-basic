@@ -233,6 +233,7 @@ impl W {
     }
     fn call(&mut self, n: usize, a: [u64; 6]) -> Reply {
         let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&self.procs).unwrap(),
             objs: &mut self.objs,
             procs: &mut self.procs,
             me: 1,

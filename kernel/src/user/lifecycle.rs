@@ -317,8 +317,8 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
             // (the root and the tables of its regions: exactly what was charged, T297. Nothing changes them now: the process is out of the table, and a
             // touch builds no table)
             let (charge, regions) = {
-                let _as = klock::aslock::AsCell::hold(&p.aspace);
-                let a = p.aspace.held_ref();
+                let held = klock::aslock::AsCell::hold(&p.aspace);
+                let a = held.get();
                 (a.table_pages().saturating_add(1), a.regions_paid())
             };
             crate::ledger::dying_begin(pid, p.aspace.root(), (charge, regions));
@@ -664,9 +664,10 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
     let Some(st) = p.stacks.remove(&tid) else {
         return;
     };
-    let _as = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
+    let mut held = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
+    let (cell, space) = held.parts();
     let mut mem = crate::vmofam::Session::call();
-    p.aspace.held_mut().unmap_vmo_regions_in(
+    space.unmap_vmo_regions_in(
         &mut mem,
         st.vmo,
         st.region,
@@ -676,21 +677,15 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
     let (jobs, mm) = mem.jobs_mm();
     // other harts that ran the space may cache translations of the stack: they go before the frames can be reused (OD158 (1), T312: by the ASIDs the space
     // ran under and the pages that went; a table released makes it a flush of each ASID whole, made before the frame operation of the release ends)
-    let cell = &p.aspace;
-    let freed = p.aspace.held_mut().release_tables_flushed(
-        mm,
-        jobs,
-        job,
-        (st.region, st.len / 4096),
-        |a| {
-            crate::smp::flush_space(cell, &a.take_batch(), true);
-        },
-    );
+    let freed = space.release_tables_flushed(mm, jobs, job, (st.region, st.len / 4096), |a| {
+        crate::smp::flush_space(cell, &a.take_batch(), true);
+    });
     if freed == 0 {
-        crate::smp::flush_space(&p.aspace, &p.aspace.held_mut().take_batch(), true);
+        crate::smp::flush_space(cell, &space.take_batch(), true);
     }
     let f = mem.fam(st.vmo);
     let _ = f.vmos.release(f.mm, f.jobs, st.vmo);
+    drop(mem); // (the memory locks go before the space's: the order they were taken in, reversed)
 }
 
 pub(super) fn exit_process(code: i32) -> ! {

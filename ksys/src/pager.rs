@@ -7,7 +7,7 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::aspace::{PagerNeed, VmoError};
+use kcore::aspace::{AddressSpace, PagerNeed, VmoError};
 use kcore::ipc::{self, Quota};
 use kcore::job::Jobs;
 use kcore::pager::Outcome;
@@ -165,6 +165,7 @@ fn pager_window(
 /// the pager's VMO and wake the threads waiting for them. The frames are not copied; the charge follows them. Returns the threads to wake.
 pub fn pager_supply<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     machine: &mut impl Machine,
     me: u64,
@@ -172,7 +173,7 @@ pub fn pager_supply<M: PhysMem>(
 ) -> Result<(), Status> {
     let (pager, vmo, first, count, src, sfirst) = supply_args(us, mem, me, &a)?;
     // the source's pages leave every address space that maps them, and every hart drops its translation, before the frames change owner
-    unmap_everywhere(us, mem.mm(), machine, (src, sfirst, count));
+    unmap_everywhere(spaces, mem.mm(), machine, (src, sfirst, count));
     // (two phases, T305 B: the frames leave the source under its family and enter the pager's VMO under the other)
     let (moved, err) = match kcore::vmofam::supply(mem, (vmo, first), count, (src, sfirst)) {
         Ok(n) => (n, None),
@@ -241,16 +242,17 @@ fn supply_sides<M: PhysMem>(
 /// Pages `first .. first + count` of VMO `vmo` leave every address space that maps them, and every hart drops its translations.
 #[inline(never)]
 fn unmap_everywhere<M: PhysMem>(
-    us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mm: &mut Mm<M>,
     machine: &mut impl Machine,
     (vmo, first, count): (u64, u64, u64),
 ) {
-    for p in us.procs.values_mut() {
-        let here = p.aspace.held_mut().unmap_vmo_pages(mm, vmo, first, count);
+    // (every space is held: `SpaceNeed::Every`, until T335 slice C walks the VMO's mappings)
+    for (cell, space) in spaces.each_mut() {
+        let here = space.unmap_vmo_pages(mm, vmo, first, count);
         if here > 0 {
             // (this space's harts and ASIDs, read after its entries went, and the pages that went: OD158 (1), T312)
-            machine.shootdown_of(&p.aspace);
+            machine.shootdown_of((cell, space));
         }
     }
 }
@@ -539,14 +541,14 @@ pub const MAX_DIRTY_RANGES: u64 = 256;
 /// VMO is the pager looking: the next page to go dirty is announced to it again (the request of kind WRITEBACK).
 pub fn pager_query_dirty<M: PhysMem>(
     us: &mut UserState,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
-    let (vmo, first, count, entries) = query_args(us, mem, me, &a)?;
+    let (vmo, first, count, entries) = query_args(us, space, mem, me, &a)?;
     let (bytes, actual, avail) = dirty_runs_bytes(mem, (vmo, first, count), entries)?;
     if actual > 0 {
-        let space = us.procs.get(&me).ok_or(Status::BadState)?.aspace.held_mut();
         kcore::usercopy::copy_to_user_verified(space, mem.mm(), a[4], &bytes)?;
     }
     Ok((actual as u64, avail as u64))
@@ -557,6 +559,7 @@ pub fn pager_query_dirty<M: PhysMem>(
 #[inline(never)]
 fn query_args<M: PhysMem>(
     us: &UserState,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: &[u64; 6],
@@ -564,7 +567,6 @@ fn query_args<M: PhysMem>(
     let (_, vmo, first, count) = range(us, mem, me, a)?;
     let entries = a[5].min(MAX_DIRTY_RANGES) as usize;
     if entries > 0 {
-        let space = us.procs.get(&me).ok_or(Status::BadState)?.aspace.held_mut();
         kcore::usercopy::verify_writable_in(space, mem, a[4], entries.saturating_mul(16))?;
     }
     Ok((vmo, first, count, entries))
@@ -605,6 +607,7 @@ fn dirty_runs_bytes<M: PhysMem>(
 /// transit.
 pub fn pager_writeback_begin<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     machine: &mut impl Machine,
     me: u64,
@@ -617,7 +620,7 @@ pub fn pager_writeback_begin<M: PhysMem>(
         .writeback_begin(vmo, first, count)
         .map_err(map_vmo_error)?;
     if moved > 0 {
-        protect_everywhere(us, mem.mm(), machine, (vmo, first, count));
+        protect_everywhere(spaces, mem.mm(), machine, (vmo, first, count));
     }
     Ok(moved)
 }
@@ -626,19 +629,17 @@ pub fn pager_writeback_begin<M: PhysMem>(
 /// them drop their translations.
 #[inline(never)]
 fn protect_everywhere<M: PhysMem>(
-    us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mm: &mut Mm<M>,
     machine: &mut impl Machine,
     (vmo, first, count): (u64, u64, u64),
 ) {
-    for p in us.procs.values_mut() {
-        let here = p
-            .aspace
-            .held_mut()
-            .write_protect_vmo_range(mm, vmo, first, count);
+    // (every space is held: `SpaceNeed::Every`, until T335 slice C walks the VMO's mappings)
+    for (cell, space) in spaces.each_mut() {
+        let here = space.write_protect_vmo_range(mm, vmo, first, count);
         if here > 0 {
             // (this space's harts and ASIDs, read after its entries were changed, and the pages that lost write: OD158 (1), T312)
-            machine.shootdown_of(&p.aspace);
+            machine.shootdown_of((cell, space));
         }
     }
 }

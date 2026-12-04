@@ -269,24 +269,25 @@ impl ksys::Machine for KernelMachine {
 }
 
 /// `process_map_info` (T208): the record of the mapping at or after an address, with the count of its committed pages made in slices (KW1). Three kinds of section, each
-/// under the locks it needs and no lock between them: the first reads the target's space (every address-space lock, as the call took before) and the handle; each
+/// under the locks it needs and no lock between them: the first resolves the handle and reads the target's space (its `AS` lock alone, T335); each
 /// slice counts at most `MAP_INFO_SLICE_LEAVES` leaves of the VMO's page index under its family's lock alone, and is followed by a switch point (`irq::window`);
 /// the last writes the record to the caller's buffer under the caller's space lock. A mapping unmapped between slices ends the count with what it had (the VMO's id
 /// is never valid again): the answer is a statistic and is not one instant's.
 #[inline(never)]
 fn map_info_call(a: [u64; 6]) -> Reply {
     fn section<R>(
-        own: impl FnOnce(&UserState) -> Result<AsLocks, Status>,
+        own: impl FnOnce(&UserState, u64) -> Result<AsLocks, Status>,
         f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
     ) -> Result<R, Status> {
         locked_state(|s| -> Result<R, Status> {
             let me = caller_pid(s)?;
             let mut machine = KernelMachine::default();
-            let _as = own(s)?;
+            let mut held = own(s, me)?;
             let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
                 objs: &mut s.objs,
                 procs: &mut s.procs,
+                spaces: &mut held,
                 me,
                 mem: &mut mem,
                 machine: &mut machine,
@@ -295,20 +296,17 @@ fn map_info_call(a: [u64; 6]) -> Reply {
         })
     }
     let mut call = ksys::MapInfoCall::default();
-    let begun = section(AsLocks::all, |ctx| {
-        let r = ksys::map_info_begin(ctx, &a, &mut call);
-        if r.is_ok() {
-            // (the pending copy-on-write synchronisation reaches every space: it is run while every lock is held, as every call that reads another's space does)
-            ksys::cow_sync(ctx.procs, &mut *ctx.mem, &mut *ctx.machine);
-        }
-        r
-    });
+    // (the first section: the handle resolved first, then the target's space alone, T335; the copy-on-write sync is the call's tail's, which every call runs)
+    let begun = section(
+        |s, me| AsLocks::of_call(s, me, nr::PROCESS_MAP_INFO, &a),
+        |ctx| ksys::map_info_begin(ctx, &a, &mut call),
+    );
     if let Ok(Err(e)) | Err(e) = begun {
         return bad(e);
     }
     loop {
         match section(
-            |_| Ok(AsLocks::none()),
+            |_, _| Ok(AsLocks::none()),
             |ctx| ksys::map_info_count(ctx, &mut call),
         ) {
             Ok(true) => break,
@@ -317,7 +315,7 @@ fn map_info_call(a: [u64; 6]) -> Reply {
         }
     }
     match section(
-        |s| Ok(AsLocks::caller(s)),
+        |s, me| Ok(AsLocks::one(s, me)),
         |ctx| ksys::map_info_finish(ctx, &call),
     ) {
         Ok(Ok((a1, a2))) => Ok((a1, a2)),
@@ -338,7 +336,7 @@ fn range_section<R>(
             caller_pid(s).unwrap_or(0)
         };
         let mut machine = KernelMachine::default();
-        let _as = match own {
+        let mut held = match own {
             Some(pid) => AsLocks::one(s, pid),
             None => AsLocks::none(),
         };
@@ -346,6 +344,7 @@ fn range_section<R>(
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
             procs: &mut s.procs,
+            spaces: &mut held,
             me,
             mem: &mut mem,
             machine: &mut machine,
@@ -461,7 +460,7 @@ fn reclaim_in<R>(
     f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
 ) -> R {
     let mut machine = KernelMachine::default();
-    let _as = match own {
+    let mut held = match own {
         Some(pid) => AsLocks::one(s, pid),
         None => AsLocks::none(),
     };
@@ -469,6 +468,7 @@ fn reclaim_in<R>(
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
+        spaces: &mut held,
         me: 0,
         mem: &mut mem,
         machine: &mut machine,
@@ -733,11 +733,12 @@ fn large_section<R>(
             caller_pid(s).unwrap_or(0)
         };
         let mut machine = KernelMachine::default();
-        let _as = AsLocks::none();
+        let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
             procs: &mut s.procs,
+            spaces: &mut held,
             me,
             mem: &mut mem,
             machine: &mut machine,
@@ -799,42 +800,54 @@ fn process_map_call(n: usize, a: [u64; 6]) -> Reply {
     bad(Status::Retry)
 }
 
-/// One section of a replacement (T306) under the locks it needs: `all` takes every address space (`AsLocks::all`: the handles name the target), else
-/// only the target's; `f` gets the call's context.
+/// One section of a replacement (T306) under the locks it needs: `resolve` (the begin and the end, whose handles name the target) resolves them first
+/// and holds the space they name (`ksys::call_spaces`: the target's, T335), else (a step, the abort) the target the begin named; `f` gets the call's
+/// context.
 #[inline(never)]
 fn replace_section<R>(
-    all: bool,
+    resolve: Option<&[u64; 6]>,
     tpid: u64,
     f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> Result<R, Status>,
 ) -> Result<R, Status> {
     locked_state(|s| -> Result<R, Status> {
         // (a step and the abort act on the target the begin named and use no caller: they run to the end, or put the regions back, even for a
         // caller that is being killed meanwhile)
-        let me = if all {
+        let me = if resolve.is_some() {
             caller_pid(s)?
         } else {
             caller_pid(s).unwrap_or(0)
         };
-        let mut machine = KernelMachine::default();
-        let _as = if all {
-            AsLocks::all(s)?
-        } else {
-            AsLocks::one(s, tpid)
+        let mut held = match resolve {
+            Some(a) => AsLocks::of_call(s, me, nr::PROCESS_MAP, a)?,
+            None => AsLocks::one(s, tpid),
         };
-        let mut mem = crate::vmofam::Session::call();
-        let mut ctx = ksys::PCtx {
-            objs: &mut s.objs,
-            procs: &mut s.procs,
-            me,
-            mem: &mut mem,
-            machine: &mut machine,
-        };
-        f(&mut ctx)
+        in_spaces(s, (me, &mut held), f)
     })
 }
 
+/// The rest of a section whose `AS` locks the caller took (`held`): the memory locks, then `f` on the call's context (a frame of its own: KT13, so that the
+/// holds and the memory session do not share one).
+#[inline(never)]
+fn in_spaces<R>(
+    s: &mut UserState,
+    (me, held): (u64, &mut ksys::Spaces),
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+) -> R {
+    let mut machine = KernelMachine::default();
+    let mut mem = crate::vmofam::Session::call();
+    let mut ctx = ksys::PCtx {
+        objs: &mut s.objs,
+        procs: &mut s.procs,
+        spaces: held,
+        me,
+        mem: &mut mem,
+        machine: &mut machine,
+    };
+    f(&mut ctx)
+}
+
 /// `process_map` with REPLACE (T306, NT's `MEM_REPLACE_PLACEHOLDER`): a large mapping's page tables in slices first (as `process_map_call`), then the
-/// regions in the range are marked replacing under every address space's lock (every check is there), their translations go a batch at a time under the
+/// regions in the range are marked replacing under the target's lock (every check is there; the handle resolved first, T335), their translations go a batch at a time under the
 /// target's lock with a shootdown before it is let go and the switch point between batches (a sibling that touches the range meanwhile maps the old
 /// page again, and the pass starts over), and the swap is one section: a sibling sees the old mapping or the new one, never a hole. A refusal anywhere
 /// puts the old regions back as they were (all or nothing, KERNEL-V1-SPEC 3.5 as amended 2026-11-30).
@@ -864,9 +877,9 @@ fn process_replace_call(a: [u64; 6]) -> Reply {
 /// `process_replace_call` after its tables: the begin, the clearing steps and the end, or the abort. A frame of its own (KT13).
 #[inline(never)]
 fn replace_run(a: [u64; 6]) -> Result<(), Status> {
-    let mut call = replace_section(true, 0, |ctx| ksys::process_replace_begin(ctx, a))?;
+    let mut call = replace_section(Some(&a), 0, |ctx| ksys::process_replace_begin(ctx, a))?;
     let r = loop {
-        match replace_section(false, call.tpid, |ctx| {
+        match replace_section(None, call.tpid, |ctx| {
             ksys::process_replace_step(ctx, &mut call)
         }) {
             Ok(true) => {}
@@ -876,7 +889,7 @@ fn replace_run(a: [u64; 6]) -> Result<(), Status> {
             }
             Err(e) => break Err(e),
         }
-        match replace_section(true, call.tpid, |ctx| {
+        match replace_section(Some(&a), call.tpid, |ctx| {
             Ok(ksys::process_replace_end(ctx, &a, &call))
         }) {
             Ok(Some(r)) => break r,
@@ -886,7 +899,7 @@ fn replace_run(a: [u64; 6]) -> Result<(), Status> {
     };
     if r.is_err() {
         // (the old regions as they were; a target that ended is its teardown's)
-        let _ = replace_section(false, call.tpid, |ctx| {
+        let _ = replace_section(None, call.tpid, |ctx| {
             ksys::process_replace_abort(ctx, &call);
             Ok(())
         });
@@ -964,30 +977,12 @@ fn map_plan(
     a: [u64; 6],
 ) -> Result<Option<(ksys::TablePlan, [u64; 6])>, Status> {
     let me = caller_pid(s)?;
-    let mut machine = KernelMachine::default();
-    let _as = AsLocks::all(s)?;
-    map_plan_in(s, me, &mut machine, n, a)
-}
-
-/// `map_plan` over this machine's memory (the locks are the caller's; a frame of its own: KT13).
-#[inline(never)]
-fn map_plan_in(
-    s: &mut UserState,
-    me: u64,
-    machine: &mut KernelMachine,
-    n: usize,
-    a: [u64; 6],
-) -> Result<Option<(ksys::TablePlan, [u64; 6])>, Status> {
-    let mut mem = crate::vmofam::Session::call();
-    let mut ctx = ksys::PCtx {
-        objs: &mut s.objs,
-        procs: &mut s.procs,
-        me,
-        mem: &mut mem,
-        machine,
-    };
-    let mut a2 = a;
-    Ok(ksys::tables_prepare(&mut ctx, n, &mut a2)?.map(|p| (p, a2)))
+    // (the handles resolved first: the target's space, or a clone's source and target, T335)
+    let mut held = AsLocks::of_call(s, me, n, &a)?;
+    in_spaces(s, (me, &mut held), |ctx| {
+        let mut a2 = a;
+        Ok(ksys::tables_prepare(ctx, n, &mut a2)?.map(|p| (p, a2)))
+    })
 }
 
 /// One slice of the tables of `plan`, built (`undo` false: whether all are built) or given back (`undo` true: whether none is left built).
@@ -995,15 +990,15 @@ fn map_plan_in(
 fn map_slice(s: &mut UserState, plan: &mut ksys::TablePlan, undo: bool) -> Result<bool, Status> {
     let me = caller_pid(s).unwrap_or(0);
     let mut machine = KernelMachine::default();
-    let _as = AsLocks::one(s, plan.tpid);
-    map_slice_in(s, me, &mut machine, (plan, undo))
+    let mut held = AsLocks::one(s, plan.tpid);
+    map_slice_in(s, (me, &mut held), &mut machine, (plan, undo))
 }
 
 /// `map_slice` over this machine's memory (the locks are the caller's; a frame of its own: KT13).
 #[inline(never)]
 fn map_slice_in(
     s: &mut UserState,
-    me: u64,
+    (me, held): (u64, &mut ksys::Spaces),
     machine: &mut KernelMachine,
     (plan, undo): (&mut ksys::TablePlan, bool),
 ) -> Result<bool, Status> {
@@ -1011,6 +1006,7 @@ fn map_slice_in(
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
+        spaces: held,
         me,
         mem: &mut mem,
         machine,
@@ -1042,18 +1038,19 @@ fn map_final(
         Err(e) => return Some(bad(e)),
     };
     let mut machine = KernelMachine::default();
-    let _as = match AsLocks::all(s) {
+    // (the handles resolved first: the target's space, or a clone's source and target, T335)
+    let mut held = match AsLocks::of_call(s, me, n, &a) {
         Ok(l) => l,
         Err(e) => return Some(bad(e)),
     };
-    map_final_in(s, me, &mut machine, (n, a, plan))
+    map_final_in(s, (me, &mut held), &mut machine, (n, a, plan))
 }
 
 /// `map_final` over this machine's memory (the locks are the caller's; a frame of its own: KT13).
 #[inline(never)]
 fn map_final_in(
     s: &mut UserState,
-    me: u64,
+    (me, held): (u64, &mut ksys::Spaces),
     machine: &mut KernelMachine,
     (n, a, plan): (usize, [u64; 6], &ksys::TablePlan),
 ) -> Option<Reply> {
@@ -1061,6 +1058,7 @@ fn map_final_in(
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
+        spaces: held,
         me,
         mem: &mut mem,
         machine,
@@ -1079,20 +1077,11 @@ fn map_final_in(
 /// two batches. A sibling that touches the range meanwhile takes an exception (a dying region is no region).
 #[inline(never)] // (KT13: its batch of frames must not sit in the frame of a caller on every call's path)
 fn process_unmap_call(a: [u64; 6]) -> Reply {
-    // the first part: `AsLocks::all` (the handle names the target)
+    // the first part: the handle resolved first, then the target's space alone (T335)
     let call = locked_state(|s| -> Result<ksys::UnmapCall, Status> {
         let me = caller_pid(s)?;
-        let mut machine = KernelMachine::default();
-        let _as = AsLocks::all(s)?;
-        let mut mem = crate::vmofam::Session::call();
-        let mut ctx = ksys::PCtx {
-            objs: &mut s.objs,
-            procs: &mut s.procs,
-            me,
-            mem: &mut mem,
-            machine: &mut machine,
-        };
-        ksys::process_unmap_begin(&mut ctx, a)
+        let mut held = AsLocks::of_call(s, me, nr::PROCESS_UNMAP, &a)?;
+        in_spaces(s, (me, &mut held), |ctx| ksys::process_unmap_begin(ctx, a))
     });
     let call = match call {
         Ok(c) => c,
@@ -1103,11 +1092,12 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
         locked_state(|s| -> Result<bool, Status> {
             let me = caller_pid(s)?;
             let mut machine = KernelMachine::default();
-            let _as = AsLocks::one(s, call.tpid);
+            let mut held = AsLocks::one(s, call.tpid);
             let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
                 objs: &mut s.objs,
                 procs: &mut s.procs,
+                spaces: &mut held,
                 me,
                 mem: &mut mem,
                 machine: &mut machine,
@@ -1151,19 +1141,13 @@ fn process_unmap_call(a: [u64; 6]) -> Reply {
 /// instruction-cache sync come before the call returns (M9).
 #[inline(never)] // (KT13: its batch of frames must not sit in the frame of a caller on every call's path)
 fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
+    // (the handle resolved first, then the target's space alone: T335)
     let call = locked_state(|s| -> Result<ksys::ProtectCall, Status> {
         let me = caller_pid(s)?;
-        let mut machine = KernelMachine::default();
-        let _as = AsLocks::all(s)?;
-        let mut mem = crate::vmofam::Session::call();
-        let mut ctx = ksys::PCtx {
-            objs: &mut s.objs,
-            procs: &mut s.procs,
-            me,
-            mem: &mut mem,
-            machine: &mut machine,
-        };
-        ksys::process_protect_begin(&mut ctx, a)
+        let mut held = AsLocks::of_call(s, me, nr::PROCESS_PROTECT, &a)?;
+        in_spaces(s, (me, &mut held), |ctx| {
+            ksys::process_protect_begin(ctx, a)
+        })
     });
     let mut call = match call {
         Ok(c) => c,
@@ -1173,11 +1157,12 @@ fn process_protect_call(n: usize, a: [u64; 6]) -> Reply {
         locked_state(|s| -> Result<bool, Status> {
             let me = caller_pid(s)?;
             let mut machine = KernelMachine::default();
-            let _as = AsLocks::one(s, call.tpid);
+            let mut held = AsLocks::one(s, call.tpid);
             let mut mem = crate::vmofam::Session::call();
             let mut ctx = ksys::PCtx {
                 objs: &mut s.objs,
                 procs: &mut s.procs,
+                spaces: &mut held,
                 me,
                 mem: &mut mem,
                 machine: &mut machine,
@@ -1252,15 +1237,10 @@ fn table_call_in_spaces(
     n: usize,
     a: [u64; 6],
 ) -> Reply {
-    // (the calls that name a process, or all of them: every address space, before the memory locks; these touch none, or only the caller's)
-    let _as = if ksys::call_holds_no_space(n) {
-        AsLocks::none()
-    } else if ksys::call_holds_caller_space_only(n) {
-        AsLocks::caller(s)
-    } else {
-        AsLocks::all(s).map_err(|e| (e, None, None))?
-    };
-    proc_call_in(s, me, machine, n, a)
+    // (the handles resolved first, then the spaces they name, before the memory locks: none, the caller's, the target's, or a clone's source and
+    // target; every space only for a SNAPSHOT, whose write-protect walks them all until T335 slice C)
+    let mut held = AsLocks::of_call(s, me, n, &a).map_err(|e| (e, None, None))?;
+    proc_call_in(s, (me, &mut held), machine, n, a)
 }
 
 /// `object_set_name` of a thread, after the call (OF6): the name goes into the scheduler's record now that the memory locks are dropped. BAD_STATE if the scheduler has
@@ -1278,7 +1258,7 @@ fn give_label((tid, name): (kcore::sched::Tid, kcore::name::DisplayName)) -> Rep
 #[inline(never)]
 fn proc_call_in(
     s: &mut UserState,
-    me: u64,
+    (me, held): (u64, &mut ksys::Spaces),
     machine: &mut KernelMachine,
     n: usize,
     a: [u64; 6],
@@ -1287,6 +1267,7 @@ fn proc_call_in(
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
         procs: &mut s.procs,
+        spaces: held,
         me,
         mem: &mut mem,
         machine,
@@ -1343,23 +1324,24 @@ fn cow_sync_held() {
     any_state(|s| {
         // a translation a copy-on-write fault replaced (in the address space of the thread that took it): every hart drops its TLB. This part takes the
         // caller's space only (no allocation), so it is done even when there is no memory for the list below
-        {
-            let _own = AsLocks::caller(s);
+        if let Ok(me) = caller_pid(s) {
+            let mut own = AsLocks::one(s, me);
             // (the harts and ASIDs that ran the space, read now that the entries are gone, and the pages that went: OD158 (1), T312)
-            if let Some(p) = caller_pid(s).ok().and_then(|pid| s.procs.get_mut(&pid)) {
-                if p.aspace.held_mut().take_replaced() > 0 {
-                    let batch = p.aspace.held_mut().take_batch();
-                    crate::smp::flush_space(&p.aspace, &batch, true);
+            if own.holds(me) {
+                let (cell, space) = own.parts(me);
+                if space.take_replaced() > 0 {
+                    let batch = space.take_batch();
+                    crate::smp::flush_space(cell, &batch, true);
                 }
             }
         }
         // (every address space: the copy log names pages of any; before the memory locks. No memory for the list: the log stays pending, which keeps the
         // flag set, and the next call or fault applies it: the other spaces may hold a stale entry until then, T246)
-        let Ok(_as) = AsLocks::all(s) else {
+        let Ok(mut every) = AsLocks::all(s) else {
             return;
         };
         let mut mem = crate::vmofam::Session::call();
-        ksys::cow_sync(&mut s.procs, &mut mem, &mut KernelMachine::default());
+        ksys::cow_sync(&mut every, &mut mem, &mut KernelMachine::default());
     });
 }
 
@@ -1420,31 +1402,47 @@ fn process_start_steps(
     a: [u64; 6],
     pin: Option<usize>,
 ) -> Result<(), Status> {
-    let _as = AsLocks::all(s)?;
+    // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the handle and the record, copied in from
+    // the caller's memory holding the caller's space alone; then the target's alone: T335)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
-    start_and_spawn(s, (me, a), prepared, pin)
+    let rec = start_record_in(s, me, a)?;
+    let mut held = AsLocks::one(s, rec.target());
+    start_and_spawn(s, (me, &mut held), &rec, prepared, pin)
+}
+
+/// `ksys::process_start_record` under the caller's address-space lock and the memory locks (both let go on return: a frame of its own, KT13).
+#[inline(never)]
+fn start_record_in(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<ksys::StartRecord, Status> {
+    let mut own = AsLocks::one(s, me);
+    let mut mem = crate::vmofam::Session::call();
+    ksys::process_start_record(s, &mut own, &mut mem, me, a)
 }
 
 /// The start (`start_in`), then the spawn of its thread (a frame of its own: the call's `Spawn` lives here, KT13).
 #[inline(never)]
 fn start_and_spawn(
     s: &mut UserState,
-    (me, a): (u64, [u64; 6]),
+    (me, held): (u64, &mut ksys::Spaces),
+    rec: &ksys::StartRecord,
     prepared: thread::PreparedThread,
     pin: Option<usize>,
 ) -> Result<(), Status> {
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
-    let started = start_in(s, me, a)?;
+    let started = start_in(s, (me, held), rec)?;
     spawn_registered(s, prepared, started, pin);
     Ok(())
 }
 
 /// `ksys::process_start` with the system library mapped from this machine's memory (the memory locks are held only in this frame).
 #[inline(never)]
-fn start_in(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<ksys::Spawn, Status> {
+fn start_in(
+    s: &mut UserState,
+    (me, held): (u64, &mut ksys::Spaces),
+    rec: &ksys::StartRecord,
+) -> Result<ksys::Spawn, Status> {
     let mut mem = crate::vmofam::Session::call();
     super::syslib::ensure(&mut mem);
-    ksys::process_start(s, &mut mem, &mut super::syslib::KernelLib, me, a)
+    ksys::process_start(s, held, &mut mem, &mut super::syslib::KernelLib, me, rec)
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
@@ -1550,9 +1548,24 @@ fn thread_spawn_steps(
     pin: Option<usize>,
 ) -> Result<(u64, Tid), Status> {
     let creator = creator_prio(s);
-    let _as = AsLocks::all(s)?;
+    // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the record, copied in from the caller's memory
+    // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
-    spawn_and_register(s, (me, creator, a), prepared, pin)
+    let rec = spawn_record_in(s, me, a)?;
+    let mut held = match ksys::spawn_target(&s.objs, &s.procs, me, a[0]) {
+        Some(t) => AsLocks::one(s, t),
+        // (the call refuses the handle with the same lookup, before it reaches a space)
+        None => AsLocks::none(),
+    };
+    spawn_and_register(s, (me, creator, a), (&mut held, &rec), prepared, pin)
+}
+
+/// `ksys::thread_spawn_record` under the caller's address-space lock and the memory locks (both let go on return: a frame of its own, KT13).
+#[inline(never)]
+fn spawn_record_in(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<ksys::SpawnRecord, Status> {
+    let mut own = AsLocks::one(s, me);
+    let mut mem = crate::vmofam::Session::call();
+    ksys::thread_spawn_record(s, &mut own, &mut mem, me, a)
 }
 
 /// `thread_spawn_steps` once the kernel stack is prepared: the call, then the spawn and its registration (the `Spawn` lives in this frame only:
@@ -1561,10 +1574,11 @@ fn thread_spawn_steps(
 fn spawn_and_register(
     s: &mut UserState,
     (me, creator, a): (u64, kcore::sched::Prio, [u64; 6]),
+    (held, rec): (&mut ksys::Spaces, &ksys::SpawnRecord),
     prepared: thread::PreparedThread,
     pin: Option<usize>,
 ) -> Result<(u64, Tid), Status> {
-    let spawn = spawn_in(s, me, creator, a)?;
+    let spawn = spawn_in(s, (me, held), creator, a, rec)?;
     let handle = spawn.handle;
     Ok((handle, spawn_registered(s, prepared, spawn, pin)))
 }
@@ -1573,12 +1587,13 @@ fn spawn_and_register(
 #[inline(never)]
 fn spawn_in(
     s: &mut UserState,
-    me: u64,
+    (me, held): (u64, &mut ksys::Spaces),
     creator: kcore::sched::Prio,
     a: [u64; 6],
+    rec: &ksys::SpawnRecord,
 ) -> Result<ksys::Spawn, Status> {
     let mut mem = crate::vmofam::Session::call();
-    ksys::thread_spawn(s, &mut mem, me, creator, a)
+    ksys::thread_spawn(s, held, &mut mem, (me, creator), a, rec)
 }
 
 /// `thread_interrupt(thread)` (T56, SCHED-SMP-SPEC task 26): set the thread's interrupt flag and wake it. The next blocking
@@ -1631,9 +1646,9 @@ pub(super) fn pager_supply_call(a: [u64; 6]) -> Reply {
 #[inline(never)]
 fn pager_supply_locked(s: &mut UserState, a: [u64; 6]) -> Result<(), Status> {
     let me = caller_pid(s)?;
-    let _as = AsLocks::all(s)?;
+    let mut held = AsLocks::all(s)?;
     let mut mem = crate::vmofam::Session::call();
-    ksys::pager::pager_supply(s, &mut mem, &mut KernelMachine::default(), me, a)
+    ksys::pager::pager_supply(s, &mut held, &mut mem, &mut KernelMachine::default(), me, a)
 }
 
 /// `pager_query_dirty(pager, vmo, offset, length, buffer, entries) -> (actual, avail)` (T317).
@@ -1642,12 +1657,24 @@ pub(super) fn pager_query_dirty_call(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         // (the caller's own space: the buffer is written, and a copy that faults is the caller's)
-        let _own = AsLocks::caller(s);
+        let mut own = AsLocks::one(s, me);
+        if !own.holds(me) {
+            return Err((Status::BadState, None, None));
+        }
         let (actual, avail) =
-            ksys::pager::pager_query_dirty(s, &mut crate::vmofam::Session::call(), me, a)
-                .map_err(|e| (e, None, None))?;
+            query_dirty_in(s, (me, own.get_mut(me)), a).map_err(|e| (e, None, None))?;
         Ok((Some(actual), Some(avail)))
     })
+}
+
+/// `ksys::pager::pager_query_dirty` under the memory locks (a frame of its own: KT13).
+#[inline(never)]
+fn query_dirty_in(
+    s: &mut UserState,
+    (me, space): (u64, &mut kcore::aspace::AddressSpace),
+    a: [u64; 6],
+) -> Result<(u64, u64), Status> {
+    ksys::pager::pager_query_dirty(s, space, &mut crate::vmofam::Session::call(), me, a)
 }
 
 /// `pager_writeback_begin(pager, vmo, offset, length) -> pages` (T317): every address space is held, as `pager_supply`'s: the write permission goes
@@ -1664,9 +1691,9 @@ pub(super) fn pager_writeback_begin_call(a: [u64; 6]) -> Reply {
 #[inline(never)]
 fn pager_writeback_begin_locked(s: &mut UserState, a: [u64; 6]) -> Result<u64, Status> {
     let me = caller_pid(s)?;
-    let _as = AsLocks::all(s)?;
+    let mut held = AsLocks::all(s)?;
     let mut mem = crate::vmofam::Session::call();
-    ksys::pager::pager_writeback_begin(s, &mut mem, &mut KernelMachine::default(), me, a)
+    ksys::pager::pager_writeback_begin(s, &mut held, &mut mem, &mut KernelMachine::default(), me, a)
 }
 
 /// `pager_writeback_done(pager, vmo, offset, length) -> pages` (T317).
@@ -1931,10 +1958,12 @@ fn copy_state_in(
     buf: u64,
     len: usize,
 ) -> Result<alloc::vec::Vec<u8>, Status> {
-    let _as = AsLocks::one(s, me);
+    let mut own = AsLocks::one(s, me);
+    if !own.holds(me) {
+        return Err(Status::BadState);
+    }
     let mut mem = crate::vmofam::Session::call();
-    let caller = s.procs.get_mut(&me).ok_or(Status::BadState)?;
-    kcore::usercopy::copy_from_user_in(caller.aspace.held_mut(), &mut mem, buf, len)
+    kcore::usercopy::copy_from_user_in(own.get_mut(me), &mut mem, buf, len)
 }
 
 /// A GENERAL write: into the starting image of a thread that has not run, else left for the thread to apply (`pending_regs`).
@@ -2041,10 +2070,12 @@ fn fp_bytes(tid: Tid) -> Result<alloc::vec::Vec<u8>, Status> {
 /// The bytes of `thread_read_state` copied to the caller's buffer, under its address-space lock and the memory locks.
 #[inline(never)]
 fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
-    let _as = AsLocks::one(s, me);
+    let mut own = AsLocks::one(s, me);
+    if !own.holds(me) {
+        return Err((Status::BadState, None, None));
+    }
     let mut mem = crate::vmofam::Session::call();
-    let caller = s.procs.get_mut(&me).ok_or((Status::BadState, None, None))?;
-    kcore::usercopy::copy_to_user_in(caller.aspace.held_mut(), &mut mem, buf, bytes)
+    kcore::usercopy::copy_to_user_in(own.get_mut(me), &mut mem, buf, bytes)
         .map_err(|e| (e, None, None))?;
     Ok((None, None))
 }

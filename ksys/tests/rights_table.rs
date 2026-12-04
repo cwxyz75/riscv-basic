@@ -171,6 +171,7 @@ impl PW {
     }
     fn proc_call(&mut self, n: usize, a: [u64; 6]) -> Status {
         let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&self.us.procs).unwrap(),
             objs: &mut self.us.objs,
             procs: &mut self.us.procs,
             me: 1,
@@ -332,7 +333,7 @@ fn process_rows() -> Vec<Row> {
                 &rec,
             )
             .unwrap();
-            st(ksys::process_start(
+            st(ksys::process_start_sections(
                 &mut w.us,
                 &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                 &mut ksys::NoMap,
@@ -363,7 +364,7 @@ fn process_rows() -> Vec<Row> {
             .unwrap();
             // (the target runs, so that a spawn into it is not BAD_STATE for want of a first thread)
             w.us.procs.get_mut(&2).unwrap().state = ProcState::Running;
-            st(ksys::thread_spawn(
+            st(ksys::thread_spawn_sections(
                 &mut w.us,
                 &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                 1,

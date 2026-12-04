@@ -56,7 +56,7 @@ pub(crate) fn object_get_info<M: PhysMem, X: Machine>(
             mem: &mut *c.mem,
             machine: &*c.machine,
         },
-        caller.aspace.held_mut(),
+        c.spaces.get_mut(c.me),
     )
 }
 
@@ -512,9 +512,10 @@ fn name_from_user<M: PhysMem, X: Machine>(
     ptr: u64,
     len: usize,
 ) -> Result<DisplayName, Status> {
-    let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
-    let bytes =
-        kcore::usercopy::copy_from_user_in(caller.aspace.held_mut(), &mut *c.mem, ptr, len)?;
+    if !c.procs.contains_key(&c.me) {
+        return Err(Status::BadState);
+    }
+    let bytes = kcore::usercopy::copy_from_user_in(c.spaces.get_mut(c.me), &mut *c.mem, ptr, len)?;
     DisplayName::new(&bytes).map_err(|_| Status::InvalidArgs)
 }
 

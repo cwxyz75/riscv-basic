@@ -10,6 +10,7 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
+use kcore::aspace::AddressSpace;
 use kcore::futex::{Buckets, FutexTable, Key, Mapped};
 use kcore::ipc::{self, ReadError};
 use kcore::job::Jobs;
@@ -96,6 +97,7 @@ pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64, usi
 #[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX and rec at most PORT_PACKET_MAX_RECORD (checked by `port_wait_many_check`)
 pub fn port_poll_many<M: PhysMem>(
     us: &mut UserState,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     h: Handle,
@@ -103,18 +105,17 @@ pub fn port_poll_many<M: PhysMem>(
     cap: usize,
     rec: usize,
 ) -> Result<usize, Status> {
-    let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
     let len = cap * rec;
-    verify_writable_in(p.aspace.held_mut(), mem, buf, len).map_err(|e| match e {
+    verify_writable_in(space, mem, buf, len).map_err(|e| match e {
         // (MM9) a page of a pager's VMO that is not there: the kernel waits for it and the call says RETRY
         Status::Retry => Status::Retry,
         _ => Status::InvalidArgs,
     })?;
     // (one record, the system library's `port_wait`: no allocation, so never NO_MEMORY; T313)
     if cap == 1 {
-        port_poll_one(us, mem, me, h, buf, rec)
+        port_poll_one(us, (space, mem), me, h, buf, rec)
     } else {
-        port_poll_records(us, mem, me, h, buf, cap, rec)
+        port_poll_records(us, (space, mem), me, h, buf, cap, rec)
     }
 }
 
@@ -123,7 +124,7 @@ pub fn port_poll_many<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: cap records of rec bytes, as above
 fn port_poll_records<M: PhysMem>(
     us: &mut UserState,
-    mem: &mut dyn MemAccess<M>,
+    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
     me: u64,
     h: Handle,
     buf: u64,
@@ -149,7 +150,7 @@ fn port_poll_records<M: PhysMem>(
         rec >= abi::limits::PORT_PACKET_BYTES,
     )?;
     packet_records(&mut bytes, &got, rec);
-    copy_to_user_verified(p.aspace.held_mut(), mem.mm(), buf, &bytes)?;
+    copy_to_user_verified(space, mem.mm(), buf, &bytes)?;
     Ok(got.len())
 }
 
@@ -158,7 +159,7 @@ fn port_poll_records<M: PhysMem>(
 #[inline(never)]
 fn port_poll_one<M: PhysMem>(
     us: &mut UserState,
-    mem: &mut dyn MemAccess<M>,
+    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
     me: u64,
     h: Handle,
     buf: u64,
@@ -181,32 +182,30 @@ fn port_poll_one<M: PhysMem>(
     // (the known part, or the first `rec` bytes of it; a longer record's tail is written as zeros from a fixed buffer, which allocates nothing)
     let known = rec.min(abi::limits::PORT_PACKET_BYTES);
     copy_to_user_verified(
-        p.aspace.held_mut(),
+        &mut *space,
         mem.mm(),
         buf,
         bytes.get(..known).unwrap_or(&bytes),
     )?;
-    zero_tail(us, mem, me, buf, known, rec)?;
+    zero_tail(space, mem, buf, known, rec)?;
     Ok(1)
 }
 
 /// A record longer than the 48 bytes the kernel knows: its tail is written as zeros, from a fixed buffer (nothing is allocated; a frame of its own: KT13).
 #[inline(never)]
 fn zero_tail<M: PhysMem>(
-    us: &mut UserState,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
     buf: u64,
     known: usize,
     rec: usize,
 ) -> Result<(), Status> {
-    let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
     let zeros = [0u8; 64];
     let mut at = known;
     while at < rec {
         let n = rec.saturating_sub(at).min(zeros.len());
         copy_to_user_verified(
-            p.aspace.held_mut(),
+            &mut *space,
             mem.mm(),
             buf.wrapping_add(at as u64),
             zeros.get(..n).unwrap_or(&zeros),
@@ -391,13 +390,16 @@ pub struct FutexWord {
 /// half): validate the arguments and translate the word, committing a lazily backed page, so that the word is in a frame. The frame cannot
 /// go while the big lock is held (every unmap, decommit and teardown takes it), which is what keeps it from the second half's read.
 pub fn futex_wait_resolve<M: PhysMem>(
-    us: &mut UserState,
+    us: &UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<FutexWord, Status> {
-    let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    futex_wait_resolve_in(p.aspace.held_mut(), mem, me, a)
+    if !us.procs.contains_key(&me) {
+        return Err(Status::BadState);
+    }
+    futex_wait_resolve_in(spaces.get_mut(me), mem, me, a)
 }
 
 /// `futex_wait_resolve` on an address space the caller holds the lock of (the quiet path of L19 has no `UserState`: it reaches the space through
@@ -480,14 +482,14 @@ pub fn futex_wait_enqueue<M: PhysMem, B: Buckets>(
 /// `futex_wait` in one call, for the host tests (the kernel calls the halves, letting go of the memory locks between them).
 #[allow(clippy::too_many_arguments)]
 pub fn futex_wait_check<M: PhysMem, B: Buckets>(
-    us: &mut UserState,
+    (us, spaces): (&UserState, &mut crate::Spaces),
     table: &FutexTable<B>,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     who: u64,
     a: [u64; 6],
 ) -> Result<FutexCheck, Status> {
-    let w = futex_wait_resolve(us, mem, me, a)?;
+    let w = futex_wait_resolve(us, spaces, mem, me, a)?;
     Ok(futex_wait_enqueue(table, &mem.mm().mem, me, who, &w))
 }
 
@@ -523,7 +525,8 @@ pub struct PiWord {
 /// the big lock is held. `flags` is the call's flags word: only SHARED is defined for it (the word must then be in a writable mapping; a lock, which reads the word through its frame, also needs the VMO's pages to be its own, an unlock, which names
 /// its sleepers by the key, does not). `lock` is whether the call is `futex_lock_pi`.
 pub fn futex_pi_resolve<M: PhysMem>(
-    us: &mut UserState,
+    us: &UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     addr: u64,
@@ -531,8 +534,10 @@ pub fn futex_pi_resolve<M: PhysMem>(
     lock: bool,
 ) -> Result<PiWord, Status> {
     let fl = futex_flags(flags, 0, false)?;
-    let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    let space = p.aspace.held_mut();
+    if !us.procs.contains_key(&me) {
+        return Err(Status::BadState);
+    }
+    let space = spaces.get_mut(me);
     let mapped = if fl.shared {
         shared_mapping(
             space,
@@ -563,12 +568,13 @@ pub fn futex_pi_resolve<M: PhysMem>(
 /// death of a PI futex's owner, which cannot be refused, tries this first).
 pub fn futex_pi_word_present<M: PhysMem>(
     us: &UserState,
+    spaces: &crate::Spaces,
     mm: &kcore::Mm<M>,
     me: u64,
     addr: u64,
 ) -> Option<PiWord> {
-    let p = us.procs.get(&me)?;
-    let pa = kcore::usercopy::resolve_user_word_present(p.aspace.held_ref(), mm, addr)?;
+    us.procs.get(&me)?;
+    let pa = kcore::usercopy::resolve_user_word_present(spaces.get(me), mm, addr)?;
     Some(PiWord {
         addr,
         pa,
@@ -578,15 +584,14 @@ pub fn futex_pi_word_present<M: PhysMem>(
 
 /// The word of the **shared** PI futex `(vmo, offset)`, found in whichever process maps it writable and has its page present (the owner has died, and the
 /// word is a place in the VMO: any process that maps it names it). Nothing is allocated or faulted in. The caller holds every address space's lock
-/// (`AsLocks::all`).
+/// (`SpaceNeed::Every`, until T335 slice D finds the word through the dying owner's own space).
 pub fn futex_pi_word_present_shared<M: PhysMem>(
-    us: &UserState,
+    spaces: &crate::Spaces,
     mm: &kcore::Mm<M>,
     vmo: u64,
     offset: u64,
 ) -> Option<PiWord> {
-    us.procs.values().find_map(|p| {
-        let space = p.aspace.held_ref();
+    spaces.each().find_map(|space| {
         let addr = space.address_of_writable(vmo, offset)?;
         let pa = kcore::usercopy::resolve_user_word_present(space, mm, addr)?;
         Some(PiWord {
@@ -597,12 +602,10 @@ pub fn futex_pi_word_present_shared<M: PhysMem>(
     })
 }
 
-/// Does process `pid` map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a thread of such a process.) The
-/// caller holds the process's address-space lock.
-pub fn futex_pi_maps_shared(us: &UserState, pid: u64, vmo: u64, offset: u64) -> bool {
-    us.procs
-        .get(&pid)
-        .is_some_and(|p| p.aspace.held_ref().maps_writable(vmo, offset))
+/// Does `space` (a process's, held by the caller) map the word of shared PI futex `(vmo, offset)` writable? (The owner of a shared PI futex is a
+/// thread of such a process.)
+pub fn futex_pi_maps_shared(space: &AddressSpace, vmo: u64, offset: u64) -> bool {
+    space.maps_writable(vmo, offset)
 }
 
 /// The arguments of `futex_wake(addr, count, flags, bitset)`, checked. Nothing here touches shared state (L14: the call runs without the big kernel
@@ -806,13 +809,16 @@ fn requeue_word<M: PhysMem>(
 /// then lie in writable mappings of VMOs whose pages are their own, OD151), the two futexes (which must differ: INVALID_ARGS) and the first word's
 /// frame. The second word is not read (it must be mapped).
 pub fn futex_requeue_resolve<M: PhysMem>(
-    us: &mut UserState,
+    us: &UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<RequeueWord, Status> {
-    let p = us.procs.get_mut(&me).ok_or(Status::BadState)?;
-    futex_requeue_resolve_in(p.aspace.held_mut(), mem, me, a)
+    if !us.procs.contains_key(&me) {
+        return Err(Status::BadState);
+    }
+    futex_requeue_resolve_in(spaces.get_mut(me), mem, me, a)
 }
 
 /// `futex_requeue_resolve` on an address space the caller holds the lock of.
@@ -889,13 +895,13 @@ fn le64(b: &[u8], at: usize) -> u64 {
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked first, so nhandles * 4 is small; the record read is of fixed size
 pub fn channel_call_send<M: PhysMem>(
     us: &mut UserState,
-    mem: &mut dyn MemAccess<M>,
+    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
     me: u64,
     caller: u64,
     a: [u64; 6],
     take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
 ) -> Result<Call, Status> {
-    channel_call_send_staged(us, mem, me, caller, a, None, take_interrupt)
+    channel_call_send_staged(us, (space, mem), me, caller, a, None, take_interrupt)
 }
 
 /// `channel_call_send` with the request's bytes and handle words already copied in by the caller before it took the object lock (T215): `staged` is used in place
@@ -903,10 +909,34 @@ pub fn channel_call_send<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: as `channel_call_send`
 pub fn channel_call_send_staged<M: PhysMem>(
     us: &mut UserState,
-    mem: &mut dyn MemAccess<M>,
+    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
     me: u64,
     caller: u64,
     a: [u64; 6],
+    staged: Option<crate::Staged>,
+    take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
+) -> Result<Call, Status> {
+    if !us.procs.contains_key(&me) {
+        return Err(Status::BadState);
+    }
+    let r = call_record(space, mem, a[1])?;
+    call_send_record(
+        us,
+        (space, mem),
+        (me, caller),
+        (a, &r),
+        staged,
+        take_interrupt,
+    )
+}
+
+/// `channel_call_send_staged` once the record is read: the interrupt check, then the send. A frame of its own (KT13).
+#[inline(never)]
+fn call_send_record<M: PhysMem>(
+    us: &mut UserState,
+    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (me, caller): (u64, u64),
+    (a, r): ([u64; 6], &CallRecord),
     staged: Option<crate::Staged>,
     take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
 ) -> Result<Call, Status> {
@@ -920,12 +950,18 @@ pub fn channel_call_send_staged<M: PhysMem>(
         ..
     } = us;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let r = call_record(p, mem, a[1])?;
     // An interrupt already pending ends the call before anything is sent (a retry then sends one request, not two).
     if r.deadline != 0 && take_interrupt(threads, n_interrupts) {
         return Err(Status::Interrupted);
     }
-    call_send((objs, threads, next_call), p, mem, (ch, caller), &r, staged)
+    call_send(
+        (objs, threads, next_call),
+        (p, space),
+        mem,
+        (ch, caller),
+        r,
+        staged,
+    )
 }
 
 /// Send `channel_call`'s request (after the record and the interrupt check): the rights, the bytes and handle words, the call's id, and the
@@ -933,14 +969,14 @@ pub fn channel_call_send_staged<M: PhysMem>(
 #[inline(never)]
 fn call_send<M: PhysMem>(
     (objs, threads, next_call): (&mut ipc::Kobjs, &mut crate::state::Threads, &mut u64),
-    p: &mut crate::Process,
+    (p, space): (&mut crate::Process, &mut AddressSpace),
     mem: &mut dyn MemAccess<M>,
     (ch, caller): (Handle, u64),
     r: &CallRecord,
     staged: Option<crate::Staged>,
 ) -> Result<Call, Status> {
     call_rights(objs, &p.handles, ch)?;
-    let (call, txid) = call_write(objs, p, mem, (ch, caller), r, staged, next_call)?;
+    let (call, txid) = call_write(objs, (p, space), mem, (ch, caller), r, staged, next_call)?;
     // (from here until the call ends, a server that reads the request lends it the caller's priority: L22)
     if let Some(t) = threads.get_mut(&caller) {
         t.call = Some(call);
@@ -953,14 +989,14 @@ fn call_send<M: PhysMem>(
 #[inline(never)]
 fn call_write<M: PhysMem>(
     objs: &mut ipc::Kobjs,
-    p: &mut crate::Process,
+    (p, space): (&mut crate::Process, &mut AddressSpace),
     mem: &mut dyn MemAccess<M>,
     (ch, caller): (Handle, u64),
     r: &CallRecord,
     staged: Option<crate::Staged>,
     next_call: &mut u64,
 ) -> Result<(u64, u32), Status> {
-    let (data, raw, call) = call_message(p, mem, r, staged, next_call)?;
+    let (data, raw, call) = call_message(space, mem, r, staged, next_call)?;
     send_call(objs, p, mem.jobs(), ch, (&data, &raw), (caller, call))?;
     Ok((call, le32(&data, 0)))
 }
@@ -995,11 +1031,11 @@ struct CallRecord {
 /// The `channel_call` record at `ptr` (a bad pointer is the first error), with its sizes checked. A frame of its own (KT13).
 #[inline(never)]
 fn call_record<M: PhysMem>(
-    p: &mut crate::Process,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     ptr: u64,
 ) -> Result<CallRecord, Status> {
-    let rec = copy_from_user_in(p.aspace.held_mut(), mem, ptr, abi::CHANNEL_CALL_ARGS_BYTES)?;
+    let rec = copy_from_user_in(space, mem, ptr, abi::CHANNEL_CALL_ARGS_BYTES)?;
     let r = CallRecord {
         req_bytes: le64(&rec, 0),
         req_handles: le64(&rec, 8),
@@ -1040,16 +1076,16 @@ fn call_rights(
 /// The request's bytes and handle words (`call_bytes`, `call_handle_words`), and the call's id, taken between them. A frame of its own (KT13).
 #[inline(never)]
 fn call_message<M: PhysMem>(
-    p: &mut crate::Process,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     staged: Option<crate::Staged>,
     next_call: &mut u64,
 ) -> Result<(Vec<u8>, Vec<u8>, u64), Status> {
-    let (data, raw) = call_bytes(p, mem, r, staged)?;
+    let (data, raw) = call_bytes(space, mem, r, staged)?;
     let call = *next_call;
     *next_call = next_call.wrapping_add(1);
-    let raw = call_handle_words(p, mem, r, raw)?;
+    let raw = call_handle_words(space, mem, r, raw)?;
     Ok((data, raw, call))
 }
 
@@ -1058,7 +1094,7 @@ fn call_message<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked by `call_record`
 #[inline(never)]
 fn call_bytes<M: PhysMem>(
-    p: &mut crate::Process,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     staged: Option<crate::Staged>,
@@ -1068,7 +1104,7 @@ fn call_bytes<M: PhysMem>(
             (st.data, st.handles)
         }
         _ => (
-            copy_from_user_in(p.aspace.held_mut(), mem, r.req_bytes, r.nbytes)?,
+            copy_from_user_in(space, mem, r.req_bytes, r.nbytes)?,
             Vec::new(),
         ),
     })
@@ -1078,13 +1114,13 @@ fn call_bytes<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked by `call_record`
 #[inline(never)]
 fn call_handle_words<M: PhysMem>(
-    p: &mut crate::Process,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     raw: Vec<u8>,
 ) -> Result<Vec<u8>, Status> {
     if raw.is_empty() && r.nhandles != 0 {
-        copy_from_user_in(p.aspace.held_mut(), mem, r.req_handles, r.nhandles * 8)
+        copy_from_user_in(space, mem, r.req_handles, r.nhandles * 8)
     } else {
         Ok(raw)
     }
@@ -1139,12 +1175,12 @@ pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) 
 /// the wait reports INTERRUPTED (the request stays queued).
 pub fn channel_call_reply<M: PhysMem>(
     us: &mut UserState,
-    mem: &mut dyn MemAccess<M>,
+    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
     me: u64,
     c: &Call,
     take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
 ) -> Reply {
-    channel_call_reply_deferred(us, mem, me, c, &mut None, false, take_interrupt)
+    channel_call_reply_deferred(us, (space, mem), me, c, &mut None, false, take_interrupt)
 }
 
 /// `channel_call_reply` that, when `defer_out` is set and the reply is `OUTSIDE_COPY_MIN` bytes or more, leaves the reply claimed in `deferred`
@@ -1153,7 +1189,7 @@ pub fn channel_call_reply<M: PhysMem>(
 #[allow(clippy::too_many_arguments)]
 pub fn channel_call_reply_deferred<M: PhysMem>(
     us: &mut UserState,
-    mem: &mut dyn MemAccess<M>,
+    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
     me: u64,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
@@ -1171,7 +1207,7 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
     let Some(p) = procs.get_mut(&me) else {
         return fail(Status::BadState);
     };
-    let out = call_reply_read(objs, p, mem, c, deferred, defer_out);
+    let out = call_reply_read(objs, (p, space), mem, c, deferred, defer_out);
     match out {
         Err((Status::TimedOut, ..)) if c.deadline != 0 && take_interrupt(threads, n_interrupts) => {
             fail(Status::Interrupted)
@@ -1185,17 +1221,13 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
 #[inline(never)]
 fn call_reply_read<M: PhysMem>(
     objs: &mut ipc::Kobjs,
-    p: &mut crate::Process,
+    (p, pa): (&mut crate::Process, &mut AddressSpace),
     mem: &mut dyn MemAccess<M>,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
     defer_out: bool,
 ) -> Reply {
-    let crate::Process {
-        handles: ph,
-        aspace: pa,
-        ..
-    } = p;
+    let ph = &mut p.handles;
     match ipc::channel_peek(
         objs,
         ph,
@@ -1208,7 +1240,7 @@ fn call_reply_read<M: PhysMem>(
         Ok(_) => crate::read_message(
             objs,
             ph,
-            pa.held_mut(),
+            pa,
             mem,
             c.ch,
             Some(c.txid),

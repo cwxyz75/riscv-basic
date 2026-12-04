@@ -181,12 +181,42 @@ impl W {
         src_h: u64,
         soff: u64,
     ) -> Result<(), Status> {
+        let a = [self.pager, vmo_h, off, len, src_h, soff];
+        self.supply_raw(a)
+    }
+    /// `pager_supply` by process 1, every address space held (as the kernel does until T335 slice C).
+    fn supply_raw(&mut self, a: [u64; 6]) -> Result<(), Status> {
+        let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
         pager_supply(
             &mut self.us,
+            &mut every,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut self.tlb,
             1,
-            [self.pager, vmo_h, off, len, src_h, soff],
+            a,
+        )
+    }
+    /// `pager_query_dirty` by process 1, its own space held.
+    fn query_dirty(&mut self, a: [u64; 6]) -> Result<(u64, u64), Status> {
+        let mut own = ksys::Spaces::one(&self.us.procs, 1);
+        pager_query_dirty(
+            &mut self.us,
+            own.get_mut(1),
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+            1,
+            a,
+        )
+    }
+    /// `pager_writeback_begin` by process 1, every address space held (as the kernel does until T335 slice C).
+    fn writeback_begin(&mut self, a: [u64; 6]) -> Result<u64, Status> {
+        let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
+        pager_writeback_begin(
+            &mut self.us,
+            &mut every,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+            &mut self.tlb,
+            1,
+            a,
         )
     }
 }
@@ -349,14 +379,7 @@ fn supply_checks_its_arguments_in_order() {
     let (_, sh) = w.source(2, 1);
     let (_, plain) = w.source(1, 1);
     let s = |w: &mut W, p: u64, v: u64, off: u64, len: u64, src: u64, so: u64| {
-        pager_supply(
-            &mut w.us,
-            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            &mut w.tlb,
-            1,
-            [p, v, off, len, src, so],
-        )
-        .map(|_| ())
+        w.supply_raw([p, v, off, len, src, so]).map(|_| ())
     };
     let pg = w.pager;
     assert_eq!(s(&mut w, 0x999, vh, 0, 4096, sh, 0), Err(Status::BadHandle));
@@ -518,12 +541,7 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
             &mut kcore::vmofam::Single::new(&mut $w.mm, &mut $w.vmos, &mut $w.jobs)
         };
     }
-    let r = pager_query_dirty(
-        &mut w.us,
-        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        1,
-        [w.pager, vh, 0, 4 * 4096, 0x40_0000, 8],
-    );
+    let r = w.query_dirty([w.pager, vh, 0, 4 * 4096, 0x40_0000, 8]);
     assert_eq!(r, Ok((1, 1)));
     let mut got = [0u8; 16];
     w.vmos.read(&mut w.mm, buf, 0, &mut got).unwrap();
@@ -533,15 +551,11 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
         .collect();
     assert_eq!(words, vec![4096, 8192]);
     // refused: a buffer that is not the caller's memory (nothing is changed), a VMO that is not this pager's range, an empty or unaligned range
-    assert!(pager_query_dirty(
-        &mut w.us,
-        mem!(w),
-        1,
-        [w.pager, vh, 0, 4 * 4096, 0x7000_0000, 8]
-    )
-    .is_err());
+    assert!(w
+        .query_dirty([w.pager, vh, 0, 4 * 4096, 0x7000_0000, 8])
+        .is_err());
     assert_eq!(
-        pager_query_dirty(&mut w.us, mem!(w), 1, [w.pager, vh, 1, 4096, 0x40_0000, 8]),
+        w.query_dirty([w.pager, vh, 1, 4096, 0x40_0000, 8]),
         Err(Status::InvalidArgs)
     );
     assert_eq!(
@@ -549,44 +563,18 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        pager_writeback_begin(
-            &mut w.us,
-            mem!(w),
-            &mut w.tlb,
-            1,
-            [w.pager, vh, 0, 5 * 4096, 0, 0]
-        ),
+        w.writeback_begin([w.pager, vh, 0, 5 * 4096, 0, 0]),
         Err(Status::InvalidArgs),
         "past the end"
     );
     // begin: two pages go in transit; the harts of each space that held a writable translation of them are fenced, one flush for each
     w.tlb.asked.clear();
-    let moved = {
-        let (us, vmos, mm, jobs, tlb) =
-            (&mut w.us, &mut w.vmos, &mut w.mm, &mut w.jobs, &mut w.tlb);
-        pager_writeback_begin(
-            us,
-            &mut kcore::vmofam::Single::new(mm, vmos, jobs),
-            tlb,
-            1,
-            [w.pager, vh, 0, 4 * 4096, 0, 0],
-        )
-    };
+    let moved = w.writeback_begin([w.pager, vh, 0, 4 * 4096, 0, 0]);
     assert_eq!(moved, Ok(2));
     assert_eq!(w.tlb.asked, vec![0b0000_0110, 0b0001_1000]);
     // a begin with nothing dirty fences nobody
     w.tlb.asked.clear();
-    let again = {
-        let (us, vmos, mm, jobs, tlb) =
-            (&mut w.us, &mut w.vmos, &mut w.mm, &mut w.jobs, &mut w.tlb);
-        pager_writeback_begin(
-            us,
-            &mut kcore::vmofam::Single::new(mm, vmos, jobs),
-            tlb,
-            1,
-            [w.pager, vh, 0, 4 * 4096, 0, 0],
-        )
-    };
+    let again = w.writeback_begin([w.pager, vh, 0, 4 * 4096, 0, 0]);
     assert_eq!(again, Ok(0));
     assert!(w.tlb.asked.is_empty());
     // a store in process 1 now faults (write was taken away) and makes page 1 dirty again; done cleans the other one only
@@ -648,12 +636,12 @@ fn the_range_calls_refuse_a_range_over_their_limit_before_any_effect() {
     );
     assert!(w.woken().is_empty(), "the refused failure woke nobody");
     assert_eq!(
-        pager_query_dirty(&mut w.us, mem!(w), 1, [pg, vh, 0, over, 0x7000_0000, 8]),
+        w.query_dirty([pg, vh, 0, over, 0x7000_0000, 8]),
         Err(Status::TooBig),
         "before the buffer is looked at"
     );
     assert_eq!(
-        pager_writeback_begin(&mut w.us, mem!(w), &mut w.tlb, 1, [pg, vh, 0, over, 0, 0]),
+        w.writeback_begin([pg, vh, 0, over, 0, 0]),
         Err(Status::TooBig)
     );
     assert_eq!(

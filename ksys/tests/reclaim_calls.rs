@@ -160,9 +160,11 @@ impl W {
             self.handle(id, Rights::PAGER_VMO),
             self.handle(src, Rights::VMO),
         );
+        let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
         let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
         ksys::pager::pager_supply(
             &mut self.us,
+            &mut every,
             &mut acc,
             &mut self.tlb,
             1,
@@ -174,6 +176,7 @@ impl W {
     fn map(&mut self, pid: u64, vh: u64, va: u64, pages: u64) {
         let ph = self.process_handle(pid);
         let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&self.us.procs).unwrap(),
             objs: &mut self.us.objs,
             procs: &mut self.us.procs,
             me: 1,
@@ -187,6 +190,7 @@ impl W {
     /// A pass with no limit but `steps`.
     fn reclaim(&mut self, want: u64, steps: u64) -> u64 {
         let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&self.us.procs).unwrap(),
             objs: &mut self.us.objs,
             procs: &mut self.us.procs,
             me: 1,
@@ -238,6 +242,7 @@ fn a_pass_goes_round_the_families_and_gives_everything_back() {
     let mut seen = vec![];
     {
         let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&w.us.procs).unwrap(),
             objs: &mut w.us.objs,
             procs: &mut w.us.procs,
             me: 1,
@@ -314,6 +319,7 @@ fn aging_and_dropping_reach_every_mapping_of_a_page_including_a_private_childs()
     let (v, vh) = w.pager_vmo(7, 64);
     let ch = {
         let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&w.us.procs).unwrap(),
             objs: &mut w.us.objs,
             procs: &mut w.us.procs,
             me: 1,

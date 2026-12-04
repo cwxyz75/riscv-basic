@@ -688,7 +688,9 @@ impl PW {
     }
     fn call(&mut self, n: usize, a: [u64; 6]) -> Reply {
         let mut tlb = Tlb;
+        // (the world's two processes: every space, held without an allocation, as the kernel's boot-time scratch does)
         let mut c = ksys::PCtx {
+            spaces: &mut ksys::Spaces::pair(&self.procs, 1, 2),
             objs: &mut self.objs,
             procs: &mut self.procs,
             me: 1,
@@ -1109,7 +1111,7 @@ fn uscenarios() -> Vec<UScenario> {
                     |w, bh| {
                         let _ = bh;
                         let a = [w.ph, REC, abi::start_record::BYTES as u64, 0, 0, 0];
-                        ksys::process_start(
+                        ksys::process_start_sections(
                             &mut w.us,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                             &mut ksys::NoMap,
@@ -1141,7 +1143,7 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, _| {
                         let a = [w.ph, REC, abi::start_record::BYTES as u64, 0, 0, 0];
-                        ksys::process_start(
+                        ksys::process_start_sections(
                             &mut w.us,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                             &mut ksys::NoMap,
@@ -1192,7 +1194,7 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, _| {
                         let a = [w.ph, REC, 56, 0, 0, 0];
-                        ksys::thread_spawn(
+                        ksys::thread_spawn_sections(
                             &mut w.us,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                             1,
@@ -1218,7 +1220,7 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, _| {
                         let a = [w.ph, REC, 56, 0, 0, 0];
-                        let mut sp = ksys::thread_spawn(
+                        let mut sp = ksys::thread_spawn_sections(
                             &mut w.us,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                             1,
@@ -1461,8 +1463,11 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, _| {
                         let [pager, vh, sh, _] = PAGER.with(|p| p.get());
+                        // (the world's two processes: every space, held without an allocation, as the kernel's boot-time scratch does)
+                        let mut every = ksys::Spaces::pair(&w.us.procs, 1, 2);
                         ksys::pager::pager_supply(
                             &mut w.us,
+                            &mut every,
                             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                             &mut Tlb,
                             1,
