@@ -26,7 +26,8 @@ pub(super) fn process_call(n: usize, a: [u64; 6]) -> Reply {
         | nr::PROCESS_MAP_INFO
         | nr::VMO_CREATE_CHILD
         | nr::PROCESS_CLONE_HANDLES
-        | nr::OBJECT_GET_INFO => process_table_call(n, a),
+        | nr::OBJECT_GET_INFO
+        | nr::OBJECT_SET_NAME => process_table_call(n, a),
         nr::PROCESS_MAP | nr::PROCESS_CLONE_REGION => process_map_call(n, a),
         nr::PROCESS_UNMAP => process_unmap_call(a),
         nr::PROCESS_PROTECT => process_protect_call(n, a),
@@ -84,6 +85,10 @@ pub(super) struct KernelMachine {
     sched: Option<(kcore::sched::Tid, ksys::SchedReading)>,
     /// `read_cpu` found no memory for the list: the call is NO_MEMORY (T150).
     no_memory: bool,
+    /// A thread's display name (OF6), which lives in the scheduler's record under `TT`, a lock ordered before the frame ledger's that a call holds: for the NAME
+    /// topic the name of the thread asked about, read with the CPU times (`read_cpu`); for `object_set_name` the name the call gave a thread, written to the record
+    /// after the call has dropped the memory locks (`process_table_locked`). **For display only (NM1).**
+    label: Option<(kcore::sched::Tid, kcore::name::DisplayName)>,
 }
 
 impl KernelMachine {
@@ -96,6 +101,13 @@ impl KernelMachine {
         };
         let h = abi::Handle(a[0]);
         match a[1] {
+            // (OF6: the NAME topic of handle 0 names the calling thread too)
+            abi::info::NAME if a[0] == 0 => {
+                let tid = thread::current();
+                self.current_tid = tid;
+                self.label = thread::user_name(tid).map(|n| (tid, n));
+            }
+            abi::info::NAME => self.read_thread_label(s, &caller.handles, h),
             abi::info::THREAD if a[0] == 0 => {
                 let tid = thread::current();
                 self.current = thread::cpu_ns(tid);
@@ -125,6 +137,27 @@ impl KernelMachine {
             }
             self.cpu.push((t, thread::cpu_ns(t)));
             self.sched = sched_of(s, t).map(|r| (t, r));
+        }
+    }
+
+    /// `read_cpu` for the NAME topic on a handle: the display name of the thread it names, if it names a live one. A frame of its own (KT13).
+    #[inline(never)]
+    fn read_thread_label(
+        &mut self,
+        s: &UserState,
+        handles: &kcore::handle::HandleTable,
+        h: Handle,
+    ) {
+        let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
+            return;
+        };
+        let tid = match s.objs.get(obj) {
+            Some(ipc::KObj::Thread(t)) => t.tid,
+            _ => None,
+        }
+        .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        if let Some(t) = tid {
+            self.label = thread::user_name(t).map(|n| (t, n));
         }
     }
 
@@ -203,6 +236,15 @@ impl ksys::Machine for KernelMachine {
     }
     fn current_tid(&self) -> kcore::sched::Tid {
         self.current_tid
+    }
+    fn thread_name(&self, tid: kcore::sched::Tid) -> Option<kcore::name::DisplayName> {
+        // (read before the memory locks, `read_cpu`: the scheduler's lock is not taken under them)
+        self.label.filter(|(t, _)| *t == tid).map(|(_, n)| n)
+    }
+    fn set_thread_name(&mut self, tid: kcore::sched::Tid, name: kcore::name::DisplayName) -> bool {
+        // (written after the call, `process_table_locked`, for the same reason)
+        self.label = Some((tid, name));
+        true
     }
     fn thread_sched(&self, tid: kcore::sched::Tid) -> Option<ksys::SchedReading> {
         self.sched.filter(|(t, _)| *t == tid).map(|(_, r)| r)
@@ -1116,12 +1158,31 @@ pub(super) fn process_table_call(n: usize, a: [u64; 6]) -> Reply {
 fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
     let mut machine = KernelMachine::default();
+    if n == nr::OBJECT_SET_NAME {
+        machine.current_tid = thread::current(); // (handle 0 names the calling thread, OF6)
+    }
     if n == nr::OBJECT_GET_INFO {
         machine.read_cpu(s, me, a); // (before the memory lock: AB6)
         if machine.no_memory {
             return Err((Status::NoMemory, None, None));
         }
     }
+    let r = table_call_in_spaces(s, me, &mut machine, n, a);
+    match machine.label {
+        Some(label) if n == nr::OBJECT_SET_NAME && r.is_ok() => give_label(label),
+        _ => r,
+    }
+}
+
+/// The address spaces the call needs, then the call (a frame of its own, KT13: the space guards are dropped when it returns, before a thread's name is written).
+#[inline(never)]
+fn table_call_in_spaces(
+    s: &mut UserState,
+    me: u64,
+    machine: &mut KernelMachine,
+    n: usize,
+    a: [u64; 6],
+) -> Reply {
     // (the calls that name a process, or all of them: every address space, before the memory locks; these touch none, or only the caller's)
     let _as = if ksys::call_holds_no_space(n) {
         AsLocks::none()
@@ -1130,7 +1191,18 @@ fn process_table_locked(s: &mut UserState, n: usize, a: [u64; 6]) -> Reply {
     } else {
         AsLocks::all(s).map_err(|e| (e, None, None))?
     };
-    proc_call_in(s, me, &mut machine, n, a)
+    proc_call_in(s, me, machine, n, a)
+}
+
+/// `object_set_name` of a thread, after the call (OF6): the name goes into the scheduler's record now that the memory locks are dropped. BAD_STATE if the scheduler has
+/// forgotten the thread (nothing else changed). A frame of its own (KT13).
+#[inline(never)]
+fn give_label((tid, name): (kcore::sched::Tid, kcore::name::DisplayName)) -> Reply {
+    if thread::set_user_name(tid, name) {
+        Ok((None, None))
+    } else {
+        Err((Status::BadState, None, None))
+    }
 }
 
 /// `ksys::proc_call` over this machine's memory (the locks are the caller's).

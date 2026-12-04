@@ -286,6 +286,7 @@ fn run(lib: &Lib, r: &mut Report) {
     rights(lib, r);
     records(lib, r);
     topics(lib, r);
+    names(lib, r);
 }
 
 /// `"sys_"` and the constant's name in lower case, in a buffer (no allocation here).
@@ -1130,6 +1131,134 @@ fn topics(lib: &Lib, r: &mut Report) {
         );
     }
     for h in [vmo, process, event, thread, own_process, job[0] as usize] {
+        lib.call("sys_handle_close", [h, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// Display names (OF6, NM1): the NAME topic and `object_set_name`, and the rule that no other call takes a name.
+fn names(lib: &Lib, r: &mut Report) {
+    use abi::info::{self, NameInfo};
+    // the only call with a name argument is `object_set_name` (the docs check holds SYSCALLS.md's argument column to the same list)
+    r.expect(
+        lib,
+        abi::name::NAME_ARGUMENT == ["OBJECT_SET_NAME"]
+            && abi::name::NAME_ARGUMENT
+                .iter()
+                .all(|n| abi::syscall::TABLE.iter().any(|&(t, _)| t == *n)),
+        "no call but object_set_name has a name argument",
+    );
+    let vmo = lib.call("sys_vmo_create", [4096, 0, 0, 0, 0, 0]).a1;
+    let process = lib.call("sys_process_create", [0; 6]).a1;
+    let event = lib.call("sys_event_create", [0; 6]).a1;
+    let set = |h: usize, n: &[u8]| {
+        lib.call(
+            "sys_object_set_name",
+            [h, n.as_ptr() as usize, n.len(), 0, 0, 0],
+        )
+    };
+    let mut buf = [0u8; NameInfo::BYTES];
+    let is = |ret: Ret, s: Status| ret.status == s.code();
+    for h in [vmo, process] {
+        let first = info(lib, h, info::NAME, &mut buf);
+        r.expect(
+            lib,
+            first.status == 0
+                && first.a1 == NameInfo::BYTES
+                && first.a2 == NameInfo::BYTES
+                && NameInfo::from_bytes(&buf).as_bytes().is_empty(),
+            "a name is empty until it is set",
+        );
+        r.expect(lib, set(h, b"abc").status == 0, "a name is set");
+        info(lib, h, info::NAME, &mut buf);
+        r.expect(
+            lib,
+            NameInfo::from_bytes(&buf).as_bytes() == b"abc",
+            "the NAME topic reads the name back",
+        );
+        // each refusal leaves the old name
+        let long = [b'x'; abi::name::MAX_BYTES + 1];
+        for bad in [&long[..], b"a\nb", b"\xff", b"a\x7fb", b"a\xc2\x85b"] {
+            r.expect(
+                lib,
+                is(set(h, bad), Status::InvalidArgs),
+                "a name that is too long, has a control character or is not UTF-8 is INVALID_ARGS",
+            );
+        }
+        r.expect(
+            lib,
+            is(
+                lib.call("sys_object_set_name", [h, 8, 3, 0, 0, 0]),
+                Status::InvalidArgs,
+            ),
+            "a bad name pointer is INVALID_ARGS",
+        );
+        info(lib, h, info::NAME, &mut buf);
+        r.expect(
+            lib,
+            NameInfo::from_bytes(&buf).as_bytes() == b"abc",
+            "a refused name leaves the old one",
+        );
+        let full = [b'y'; abi::name::MAX_BYTES];
+        r.expect(
+            lib,
+            set(h, &full).status == 0,
+            "a name of 32 bytes is valid",
+        );
+        r.expect(lib, set(h, b"").status == 0, "the empty name is valid");
+        info(lib, h, info::NAME, &mut buf);
+        r.expect(
+            lib,
+            NameInfo::from_bytes(&buf).as_bytes().is_empty(),
+            "the empty name clears it",
+        );
+        // without SET_NAME, ACCESS_DENIED; without INSPECT the topic is
+        let basic = {
+            let mut bb = [0u8; info::HandleBasic::BYTES];
+            info(lib, h, info::HANDLE_BASIC, &mut bb);
+            info::HandleBasic::from_bytes(&bb).rights as usize
+        };
+        let no_set = lib.call(
+            "sys_handle_duplicate",
+            [
+                h,
+                basic & !(abi::rights::Rights::SET_NAME.0 as usize),
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        r.expect(
+            lib,
+            no_set.status == 0 && is(set(no_set.a1, b"z"), Status::AccessDenied),
+            "object_set_name needs SET_NAME",
+        );
+        lib.call("sys_handle_close", [no_set.a1, 0, 0, 0, 0, 0]);
+    }
+    r.expect(
+        lib,
+        is(set(event, b"e"), Status::WrongType)
+            && is(info(lib, event, info::NAME, &mut buf), Status::WrongType),
+        "an object with no name is WRONG_TYPE",
+    );
+    r.expect(
+        lib,
+        is(set(usize::MAX >> 8, b"e"), Status::BadHandle),
+        "no handle is BAD_HANDLE",
+    );
+    // handle 0 is the calling thread, for the call and for the topic
+    r.expect(
+        lib,
+        set(0, b"conformance").status == 0,
+        "handle 0 names the calling thread",
+    );
+    info(lib, 0, info::NAME, &mut buf);
+    r.expect(
+        lib,
+        NameInfo::from_bytes(&buf).as_bytes() == b"conformance",
+        "handle 0 reads the calling thread's name",
+    );
+    for h in [vmo, process, event] {
         lib.call("sys_handle_close", [h, 0, 0, 0, 0, 0]);
     }
 }

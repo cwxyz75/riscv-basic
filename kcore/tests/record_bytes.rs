@@ -113,6 +113,7 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
         for i in 0..n {
             vmos.reserve_one().unwrap();
             let id = vmos.create(&mut jobs, 1);
+            vmos.set_name(id, a_name()).unwrap();
             vmos.commit(&mut mm, &mut jobs, id, 0, 1).unwrap();
             // (mapped twice: the second mapping's `reserve` makes the list's spare chunk, which every list with an entry keeps)
             for k in 0..2 {
@@ -145,6 +146,7 @@ fn a_vmos_record_and_leaves_pay_for_what_it_holds() {
     let (h0, k0) = (held(), kernel_bytes(&jobs));
     vmos.reserve_one().unwrap();
     let id = vmos.create(&mut jobs, pages);
+    vmos.set_name(id, a_name()).unwrap();
     for chunk in 0..200 {
         vmos.commit(&mut mm, &mut jobs, id, chunk * 64, 1).unwrap();
     }
@@ -188,6 +190,7 @@ fn a_vmo_in_a_family_of_its_own_pays_for_the_family() {
             let f = acc.fresh().unwrap();
             f.vmos.reserve_one().unwrap();
             let id = f.vmos.create(f.jobs, 1);
+            f.vmos.set_name(id, a_name()).unwrap();
             f.vmos.commit(f.mm, f.jobs, id, 0, 1).unwrap();
             for k in 0..2 {
                 space.reserve_regions(f.jobs, 1).unwrap();
@@ -232,6 +235,7 @@ fn a_regions_record_pays_for_its_entries() {
         for i in 0..n {
             vmos.reserve_one().unwrap();
             let v = vmos.create(&mut jobs, 1);
+            vmos.set_name(v, a_name()).unwrap();
             for k in 0..2 {
                 first.reserve_regions(&mut jobs, 1).unwrap();
                 first
@@ -284,6 +288,7 @@ fn a_map_that_shrank_holds_no_more_than_it_is_charged() {
         space.set_meter(JobId::ROOT);
         vmos.reserve_one().unwrap();
         let id = vmos.create(&mut jobs, 1);
+        vmos.set_name(id, a_name()).unwrap();
         // (the first two mappings before the count: the maps' first chunks and spares are the records')
         for k in 0..2 {
             space.reserve_regions(&mut jobs, 1).unwrap();
@@ -425,4 +430,9 @@ fn a_btree_entry_is_no_more_than_its_bound() {
             check::<(u64, u64)>(n, step);
         }
     }
+}
+
+/// A display name of the longest length (OF6): every VMO these tests measure has one, since the cell it is kept in is part of what a VMO's record pays for.
+fn a_name() -> kcore::name::DisplayName {
+    kcore::name::DisplayName::new(b"a display name of exactly 32 by!").unwrap()
 }

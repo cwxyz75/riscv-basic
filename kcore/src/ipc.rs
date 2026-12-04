@@ -82,6 +82,8 @@ pub struct Channel {
     /// The kernel bytes charged for room kept on this end's queue (`channel_reserve_queue`: an exception channel's user end, T257), credited with
     /// the object (`Object::record_bytes`).
     reserved: u64,
+    /// The display name (OF6, NM1: **for display only**).
+    name: crate::name::DisplayName,
 }
 
 pub struct Event {
@@ -106,6 +108,8 @@ pub struct ProcessObj {
     /// For a process the loader started (no creator holds a handle to its object): the handle in the kernel's own table that keeps the object
     /// alive and reachable for the sweep while the process lives; the teardown closes it. `None` for a process a creator holds.
     pub kernel_hold: Option<Handle>,
+    /// The display name (OF6, NM1: **for display only**, never compared, keyed or decided by).
+    pub name: crate::name::DisplayName,
 }
 
 /// A user thread, as a kernel object: what a thread handle names.
@@ -188,6 +192,8 @@ pub struct VectorRef {
 pub struct JobObj {
     pub id: JobId,
     pub no_processes: bool,
+    /// The display name (OF6, NM1: **for display only**, never compared, keyed or decided by).
+    pub name: crate::name::DisplayName,
 }
 
 /// A memory-pressure object (T320, OD236 (4)): the level the machine's free memory was at when the kernel last brought the object up to date
@@ -204,6 +210,8 @@ pub const PRESSURE_KEY: u64 = u64::MAX;
 /// signal. The registry destroys the slot with the object (`Object::timer_slot`).
 pub struct TimerObj {
     pub slot: u32,
+    /// The display name (OF6, NM1: **for display only**, never compared, keyed or decided by).
+    pub name: crate::name::DisplayName,
 }
 
 pub struct IoDomainObj {
@@ -302,6 +310,8 @@ pub struct PortObj {
     /// The log of touches overflowed (`Registry::take_bound_touched`): the list cannot be trusted until `resync_port` has looked at every binding; the port's
     /// signal is worked out from its bindings meanwhile.
     rescan: bool,
+    /// The display name (OF6, NM1: **for display only**).
+    name: crate::name::DisplayName,
 }
 
 impl PortObj {
@@ -316,6 +326,7 @@ impl PortObj {
             packets: 0,
             dead: NIL,
             rescan: false,
+            name: crate::name::DisplayName::EMPTY,
         }
     }
 
@@ -529,6 +540,51 @@ impl KObj {
             KObj::Timer(_) => kind::TIMER,
             KObj::Swap => kind::SWAP,
         }
+    }
+}
+
+impl KObj {
+    /// The display name an object of this kind holds in its own record (OF6): the kinds that have a name and keep it here. A VMO's name is in the VMO store
+    /// (`Vmos::name`, the object holds only its id), a thread's in the scheduler's record of it, and the other kinds have none (`None`). **For display only (NM1).**
+    pub fn display_name(&self) -> Option<&crate::name::DisplayName> {
+        match self {
+            KObj::Channel(c) => Some(&c.name),
+            KObj::Process(p) => Some(&p.name),
+            KObj::Port(p) => Some(&p.name),
+            KObj::Job(j) => Some(&j.name),
+            KObj::Timer(t) => Some(&t.name),
+            _ => None,
+        }
+    }
+
+    /// The same, to replace: the one place a name is written (`set_display_name`).
+    fn display_name_mut(&mut self) -> Option<&mut crate::name::DisplayName> {
+        match self {
+            KObj::Channel(c) => Some(&mut c.name),
+            KObj::Process(p) => Some(&mut p.name),
+            KObj::Port(p) => Some(&mut p.name),
+            KObj::Job(j) => Some(&mut j.name),
+            KObj::Timer(t) => Some(&mut t.name),
+            _ => None,
+        }
+    }
+
+    /// Whether `object_set_name` and the NAME topic accept this kind: a process, thread, VMO, job, channel, port or timer. (A thread's name is the scheduler's
+    /// record's and a VMO's the store's: `display_name` is `None` for both.)
+    pub fn is_nameable(&self) -> bool {
+        matches!(self, KObj::Vmo(_) | KObj::Thread(_)) || self.display_name().is_some()
+    }
+}
+
+/// Replace the display name of the object `obj` holds in its record, whole (OF6; `false`: the kind keeps none there, or the object is gone). **For display
+/// only (NM1).** No allocation and nothing that can fail: the name was checked when its `DisplayName` was made, so the replacement is atomic.
+pub fn set_display_name(reg: &mut Kobjs, obj: ObjId, name: crate::name::DisplayName) -> bool {
+    match reg.get_mut(obj).and_then(KObj::display_name_mut) {
+        Some(slot) => {
+            *slot = name;
+            true
+        }
+        None => false,
     }
 }
 
@@ -1053,6 +1109,7 @@ fn new_channel_end(reg: &mut Kobjs, job: Option<JobId>) -> ObjId {
             peer_closed: false,
             next_serial: 0,
             reserved: 0,
+            name: crate::name::DisplayName::EMPTY,
         }),
         job,
     )
@@ -3219,7 +3276,14 @@ pub fn job_object_create(
     reg.reserve_tracked()?;
     q.objects(reg, 1, abi::deny::JOB)?;
     let no_processes = q.jobs.usage(id).is_none_or(|u| u.processes == 0);
-    let obj = reg.create_charged(KObj::Job(JobObj { id, no_processes }), q.job());
+    let obj = reg.create_charged(
+        KObj::Job(JobObj {
+            id,
+            no_processes,
+            name: crate::name::DisplayName::EMPTY,
+        }),
+        q.job(),
+    );
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
 }
 
@@ -3299,7 +3363,13 @@ pub fn timer_create_in(
         reg.timers.destroy(slot);
         return Err(e);
     }
-    let obj = reg.create_charged(KObj::Timer(TimerObj { slot }), q.job());
+    let obj = reg.create_charged(
+        KObj::Timer(TimerObj {
+            slot,
+            name: crate::name::DisplayName::EMPTY,
+        }),
+        q.job(),
+    );
     reg.timers.bind(slot, obj);
     Ok(table
         .insert(reg, obj, Rights::TIMER)
@@ -3601,6 +3671,7 @@ pub fn process_object_create_in(
             clock: 0,
             kill_on_close,
             kernel_hold: None,
+            name: crate::name::DisplayName::EMPTY,
         }),
         q.job(),
     );
@@ -3637,6 +3708,7 @@ pub fn process_object_create_own_in(
             clock: 0,
             kill_on_close,
             kernel_hold: None,
+            name: crate::name::DisplayName::EMPTY,
         }),
         q.job(),
     );

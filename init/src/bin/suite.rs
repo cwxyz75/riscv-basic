@@ -1274,6 +1274,213 @@ fn a_process_that_ends_with_armed_timers_leaves_nothing() -> Outcome {
     r
 }
 
+// ---- OF6: display names (SYSCALLS.md `object_set_name`, the NAME topic; INVARIANTS NM1) ----
+
+/// The display name of `h`, as the NAME topic gives it (for the test to compare: a program may print or compare what it read, NM1 forbids it of the kernel and the OS).
+fn name_of(h: u64) -> Result<alloc::vec::Vec<u8>, Detail> {
+    match rt::name::get(h) {
+        Ok(n) => Ok(n.as_bytes().to_vec()),
+        Err(e) => Err(detail(&alloc::format!("NAME topic: {e:?}"))),
+    }
+}
+
+/// `object_set_name` that must succeed.
+fn setn(h: u64, name: &str) -> Outcome {
+    ok(sys::object_set_name(h, name.as_bytes()), "object_set_name")?;
+    Ok(())
+}
+
+/// OF6 (SYSCALLS.md `object_set_name`): a process, VMO, job, channel, port, timer and thread each have a name: empty at first, set, read back by the NAME topic, replaced
+/// whole, and cleared by the empty name; a second handle to the object sees it; two objects can have the same name (a name is not an identity); naming an object
+/// does not name the object it was made with (the other end of a channel).
+fn names_are_set_and_read() -> Outcome {
+    let root = root_job()?;
+    let (c0, c1) = channel()?;
+    let objects = [
+        ("vmo", vmo(1)?),
+        ("process", proc_create()?),
+        ("job", job_denying(root, 0)?),
+        ("channel", c0),
+        ("port", port()?),
+        ("timer", timer()?),
+    ];
+    let r = (|| {
+        for (what, h) in objects {
+            ensure_eq!(
+                name_of(h)?,
+                b"".to_vec(),
+                "{what}: a name is empty until it is set"
+            );
+            setn(h, "alpha")?;
+            ensure_eq!(
+                name_of(h)?,
+                b"alpha".to_vec(),
+                "{what}: the name reads back"
+            );
+            let d = ok(sys::handle_duplicate(h, Rights::SAME.0), "duplicate")?.a1 as u64;
+            ensure_eq!(
+                name_of(d)?,
+                b"alpha".to_vec(),
+                "{what}: a duplicate sees the name"
+            );
+            setn(d, "a-name-of-exactly-thirty-two-by!")?;
+            ensure_eq!(
+                name_of(h)?,
+                b"a-name-of-exactly-thirty-two-by!".to_vec(),
+                "{what}: replaced whole, seen through the other handle"
+            );
+            setn(h, "")?;
+            ensure_eq!(
+                name_of(d)?,
+                b"".to_vec(),
+                "{what}: the empty name clears it"
+            );
+            sys::handle_close(d);
+        }
+        // not an identity: two objects share one name, and the other end of a channel is another object
+        setn(objects[0].1, "same")?;
+        let other = vmo(1)?;
+        let same = setn(other, "same").and_then(|()| Ok(name_of(objects[0].1)? == name_of(other)?));
+        sys::handle_close(other);
+        ensure!(same?, "two objects, one name");
+        setn(c0, "this end")?;
+        ensure_eq!(name_of(c1)?, b"".to_vec(), "the peer end has its own name");
+        Ok(())
+    })();
+    for (_, h) in objects {
+        sys::handle_close(h);
+    }
+    sys::handle_close(c1);
+    r
+}
+
+/// OF6 (SYSCALLS.md `object_set_name`, NM1): the errors in order, the handle (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without SET_NAME), then the name (INVALID_ARGS for
+/// more than 32 bytes, a control character, bytes that are not UTF-8, or a bad pointer); a refused call leaves the old name; an object with no name (an event) is WRONG_TYPE.
+fn a_name_with_control_characters_is_refused() -> Outcome {
+    let v = vmo(1)?;
+    let e = event()?;
+    let r = (|| {
+        setn(v, "keep")?;
+        let call = |h: u64, n: &[u8]| sys::object_set_name(h, n);
+        let long = [b'x'; 33];
+        let bad: [&[u8]; 7] = [
+            &long,
+            b"a\nb",
+            b"a\x00b",
+            b"a\x7fb",
+            b"a\xc2\x85b",
+            b"\xff\xfe",
+            "a\u{202e}b".as_bytes(),
+        ];
+        for n in bad {
+            ensure_eq!(st(call(v, n)), Some(S::InvalidArgs), "a bad name {n:?}");
+            // (the handle is checked first: the same bad name on a stale handle or an event is not INVALID_ARGS)
+            ensure_eq!(
+                st(call(0xdead_beef_dead_beef, n)),
+                Some(S::BadHandle),
+                "stale handle, bad name"
+            );
+            ensure_eq!(st(call(e, n)), Some(S::WrongType), "event, bad name");
+        }
+        ensure_eq!(
+            st(sys::object_set_name_raw(v, 8, 3)),
+            Some(S::InvalidArgs),
+            "a bad pointer"
+        );
+        ensure_eq!(
+            st(sys::object_set_name_raw(v, 0, 33)),
+            Some(S::InvalidArgs),
+            "a null pointer with a length"
+        );
+        ensure_eq!(
+            name_of(v)?,
+            b"keep".to_vec(),
+            "a refused name leaves the old one"
+        );
+        ensure_eq!(
+            st(call(e, b"ok")),
+            Some(S::WrongType),
+            "an event has no name"
+        );
+        ensure_eq!(
+            st(sys::object_get_info(e, rt::abi::info::NAME, &mut [0u8; 40])),
+            Some(S::WrongType),
+            "NAME of an event"
+        );
+        let basic = rt::sys::handle_basic(v).map_err(|x| detail_of("HANDLE_BASIC", x))?;
+        let no_set = ok(
+            sys::handle_duplicate(v, basic.rights as u32 & !Rights::SET_NAME.0),
+            "duplicate without SET_NAME",
+        )?
+        .a1 as u64;
+        ensure_eq!(
+            st(call(no_set, b"x")),
+            Some(S::AccessDenied),
+            "SET_NAME is needed"
+        );
+        ensure_eq!(
+            st(call(no_set, long.as_slice())),
+            Some(S::AccessDenied),
+            "the right is checked before the name"
+        );
+        ensure_eq!(
+            name_of(no_set)?,
+            b"keep".to_vec(),
+            "reading needs only INSPECT"
+        );
+        sys::handle_close(no_set);
+        Ok(())
+    })();
+    sys::handle_close(v);
+    sys::handle_close(e);
+    r
+}
+
+/// OF6 (SYSCALLS.md `object_set_name`): handle 0 is the calling thread; a thread made here is named by its handle; an ended thread has no name to set (BAD_STATE) and
+/// reads empty.
+fn a_threads_name_is_its_own_and_ends_with_it() -> Outcome {
+    setn(0, "suite")?;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let t = match me().and_then(|m| ok(sys::thread_spawn(m, &spawn_rec_cpu()), "thread_spawn")) {
+        Ok(r) => r.a1 as u64,
+        Err(e) => {
+            let _ = setn(0, "");
+            return Err(e);
+        }
+    };
+    let r = (|| {
+        ensure_eq!(name_of(0)?, b"suite".to_vec(), "handle 0 reads it back");
+        ensure_eq!(name_of(t)?, b"".to_vec(), "a new thread has no name");
+        setn(t, "worker")?;
+        ensure_eq!(name_of(t)?, b"worker".to_vec(), "the thread's name");
+        ensure_eq!(
+            name_of(0)?,
+            b"suite".to_vec(),
+            "and the caller's is its own"
+        );
+        CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+        wait_signal(t, sig::TERMINATED, 2000, "the thread ended")?;
+        ensure_eq!(
+            st(sys::object_set_name(t, b"late")),
+            Some(S::BadState),
+            "an ended thread has no name to set"
+        );
+        ensure_eq!(name_of(t)?, b"".to_vec(), "an ended thread reads empty");
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    sys::handle_close(t);
+    setn(0, "")?;
+    r
+}
+
+fn spawn_rec_cpu() -> rt::SpawnArgs {
+    rt::SpawnArgs {
+        entry: cpu_clock_spinner as extern "C" fn(usize) -> ! as *const () as usize as u64,
+        ..Default::default()
+    }
+}
+
 /// OF1 (SYSCALLS.md "Timers"): the errors of `timer_set`, `timer_cancel` and `timer_take` in order: the handle (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED for a
 /// handle without SET), then `timer_set`'s record (size, pointer, a byte past the known words, flags, clock). A refused call changes nothing.
 fn timer_set_errors() -> Outcome {
@@ -32973,6 +33180,38 @@ fn a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault() -> Outcome {
     Ok(())
 }
 
+/// OF6 (INVARIANTS NM1, the C library): `pthread_setname_np` and `pthread_getname_np` over the kernel's names: a thread names itself and another joinable thread, reads a
+/// name back, and is refused what the call refuses (ERANGE, EINVAL, ESRCH for the main thread from another). The program is `ctest names` (`names_test` in `posix2.c`); it
+/// exits 0 when every check held (the number says which failed).
+fn a_c_program_names_its_threads() -> Outcome {
+    let bi = boot_image_vmo()?;
+    let (off, len) = image_entry(bi, b"bin/ctest")?;
+    let image = rt::spawn::read_image(bi, off, len).ok_or_else(|| msg_at(line!()))?;
+    let s = Startup {
+        args: vec![b"ctest".to_vec(), b"names".to_vec()],
+        ..Startup::default()
+    };
+    let bytes = s.encode().map_err(|_| msg_at(line!()))?;
+    let p = rt::spawn::spawn(&image, &bytes, &[]).map_err(|e| {
+        let mut d = Detail::new();
+        let _ = core::fmt::Write::write_fmt(&mut d, format_args!("spawn ctest: {e:?}"));
+        d
+    })?;
+    wait_ended(p, 30_000)?;
+    let code = sys::process_exit_code(p).a1 as i64;
+    sys::handle_close(p);
+    ensure!(
+        code != 99,
+        "ctest is a stub: the build had no RISC-V C compiler (set CC_RISCV)"
+    );
+    ensure_eq!(
+        code,
+        0,
+        "ctest names exits 0 (1 to 9: the calling thread's name, 10 to 12: the child's own view, 13, 14: creating and naming it; -1001: a fault)"
+    );
+    Ok(())
+}
+
 // ---- T306: no access, REPLACE, a partial munmap, a split thread stack ----
 
 /// Where `guard_writer` stores.
@@ -37906,6 +38145,7 @@ pub fn app_main() -> i32 {
             "a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault",
             a_c_programs_malloc_is_null_at_its_jobs_limit_not_a_fault,
         ),
+        ("a_c_program_names_its_threads", a_c_program_names_its_threads),
         (
             "pressure_rises_and_falls_with_the_commit",
             pressure_rises_and_falls_with_the_commit,
@@ -38365,6 +38605,15 @@ pub fn app_main() -> i32 {
         ),
         ("a_closed_timer_never_fires", a_closed_timer_never_fires),
         ("timer_set_errors", timer_set_errors),
+        ("names_are_set_and_read", names_are_set_and_read),
+        (
+            "a_name_with_control_characters_is_refused",
+            a_name_with_control_characters_is_refused,
+        ),
+        (
+            "a_threads_name_is_its_own_and_ends_with_it",
+            a_threads_name_is_its_own_and_ends_with_it,
+        ),
         (
             "a_cpu_timer_fires_after_the_cpu_time_not_the_wall_time",
             a_cpu_timer_fires_after_the_cpu_time_not_the_wall_time,

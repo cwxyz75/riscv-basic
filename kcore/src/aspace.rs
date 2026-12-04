@@ -571,6 +571,10 @@ struct Vmo {
     /// How many swap areas use this VMO as their window (T324): its pages are pinned for the areas' lives, so it is never shrunk (the pinned frames would
     /// belong to no index).
     swap_windows: u32,
+    /// The display name (OF6, NM1: **for display only**): set by `object_set_name`, shown by the NAME topic and the kernel's dumps, never compared or decided by. `None`
+    /// is the empty name, which every VMO starts with: a name is a heap cell of its own (32 bytes) made by the first `set_name`, so that a VMO's slot, which a family
+    /// of one VMO holds in a chunk of its own and which the table builds in a frame of its own (KT13), stays the size it was.
+    name: Option<crate::fbox::FBox<crate::name::DisplayName>>,
 }
 
 impl Vmo {
@@ -2076,6 +2080,7 @@ impl Vmos {
             notice_due: false,
             large: false,
             swap_windows: 0,
+            name: None,
         })
     }
 
@@ -2112,6 +2117,7 @@ impl Vmos {
             notice_due: false,
             large: false,
             swap_windows: 0,
+            name: None,
         })
     }
 
@@ -3619,6 +3625,7 @@ impl Vmos {
             notice_due: false,
             large: false,
             swap_windows: 0,
+            name: None,
         })
     }
 
@@ -5020,6 +5027,34 @@ impl Vmos {
     /// Is the VMO one whose pages a pager supplies (made by `create_pager_in`)?
     pub fn is_pager(&self, id: u64) -> bool {
         self.vmo(id).is_some_and(|v| v.pager.is_some())
+    }
+
+    /// The display name of VMO `id` (OF6; `None`: no such VMO). **For display only (NM1).**
+    pub fn name(&self, id: u64) -> Option<crate::name::DisplayName> {
+        self.vmo(id)
+            .map(|v| v.name.as_deref().copied().unwrap_or_default())
+    }
+
+    /// Replace the display name of VMO `id` whole (OF6; `Ok(false)`: no such VMO). The empty name frees the VMO's name cell; a longer name is written in place in the cell
+    /// the VMO has, or in one made now (`NoMemory`, and the old name stays: nothing is changed on a refusal). The cell is heap the VMO's record pays for
+    /// (`job::VMO_RECORD_BYTES` has the room, held by `kcore/tests/record_bytes.rs`, which names every VMO it measures).
+    pub fn set_name(
+        &mut self,
+        id: u64,
+        name: crate::name::DisplayName,
+    ) -> Result<bool, abi::status::Status> {
+        let Some(v) = Self::vmo_in(&mut self.slots, id) else {
+            return Ok(false);
+        };
+        if name.as_bytes().is_empty() {
+            v.name = None;
+        } else if let Some(cell) = v.name.as_deref_mut() {
+            *cell = name;
+        } else {
+            v.name =
+                Some(crate::fbox::FBox::try_new(name).map_err(|_| abi::status::Status::NoMemory)?);
+        }
+        Ok(true)
     }
 
     /// Is the VMO a RESERVE one (made with the flag: its pages are committed by `vmo_commit`)?

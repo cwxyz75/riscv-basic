@@ -60,6 +60,7 @@ pub mod limits;
 pub mod linestate;
 pub mod memmap;
 pub mod msiid;
+pub mod name;
 pub mod object;
 pub mod pagemap;
 pub mod pager;

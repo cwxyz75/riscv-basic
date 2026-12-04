@@ -26,6 +26,9 @@ int pthread_detach(pthread_t t);
 void pthread_exit(void *retval) __attribute__((noreturn));
 pthread_t pthread_self(void);
 int pthread_equal(pthread_t a, pthread_t b);
+/* Display names (OF6): a label for a dump or a debugger, at most 32 bytes. Never compare, look up or rely on one (INVARIANTS NM1). ERANGE: name too long / buffer too small; ESRCH: no handle to that thread. */
+int pthread_setname_np(pthread_t thread, const char *name);
+int pthread_getname_np(pthread_t thread, char *buf, size_t len);
 int pthread_attr_init(pthread_attr_t *a);
 int pthread_attr_destroy(pthread_attr_t *a);
 int pthread_attr_setstacksize(pthread_attr_t *a, size_t size);

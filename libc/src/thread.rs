@@ -6,9 +6,10 @@
 //! `tp` it was given (the thread's TCB); `run_main` sets the main thread's, so library calls from a thread this
 //! library did not create fall back to process-wide state (a single static `errno`).
 
+use crate::errno::ERANGE;
 use alloc::boxed::Box;
 use core::arch::{asm, global_asm};
-use core::ffi::{c_int, c_long, c_void};
+use core::ffi::{c_char, c_int, c_long, c_void};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use rt::abi::signals;
 use rt::sync::Mutex;
@@ -349,6 +350,71 @@ pub unsafe extern "C" fn pthread_exit(ret: *mut c_void) -> ! {
 #[no_mangle]
 pub extern "C" fn pthread_self() -> PthreadT {
     tcb() as PthreadT
+}
+
+/// The handle to name or read the thread `t` by: 0 (the calling thread) for the caller's own thread, the thread object's handle for another joinable thread, and
+/// `None` for a thread this process holds no handle to (the main thread when it is not the caller, a detached thread): `ESRCH`.
+unsafe fn name_handle(t: *mut Tcb) -> Option<u64> {
+    if t.is_null() {
+        return None;
+    }
+    if t == tcb() {
+        return Some(0);
+    }
+    if (*t).main || (*t).state.load(Ordering::SeqCst) & DETACHED != 0 {
+        return None;
+    }
+    match (*t).handle.load(Ordering::SeqCst) {
+        0 => None,
+        h => Some(h),
+    }
+}
+
+/// `pthread_setname_np`: label thread `th` for a dump, `ps` or a debugger (OF6). **A label only (INVARIANTS NM1)**: the name is never compared, looked up or
+/// relied on; it is not unique, and a program can set any name. `ERANGE` for a name over 32 bytes, `EINVAL` for one with a control character or that is not UTF-8,
+/// `ESRCH` for a thread this process holds no handle to.
+#[no_mangle]
+pub unsafe extern "C" fn pthread_setname_np(th: PthreadT, name: *const c_char) -> c_int {
+    if name.is_null() {
+        return EINVAL;
+    }
+    let bytes = core::ffi::CStr::from_ptr(name).to_bytes();
+    if bytes.len() > rt::abi::name::MAX_BYTES {
+        return ERANGE;
+    }
+    let Some(h) = name_handle(th as *mut Tcb) else {
+        return 3; // ESRCH
+    };
+    let st = rt::sys::object_set_name(h, bytes).status;
+    if st == 0 {
+        0
+    } else if rt::abi::status::Status::from_code(st) == Some(rt::abi::status::Status::InvalidArgs) {
+        EINVAL
+    } else {
+        3 // ESRCH: the thread is gone
+    }
+}
+
+/// `pthread_getname_np`: copy thread `th`'s label, NUL-terminated, into `buf` (`ERANGE` if `len` is too small; the empty name is valid). **To print, never to
+/// compare (NM1).**
+#[no_mangle]
+pub unsafe extern "C" fn pthread_getname_np(th: PthreadT, buf: *mut c_char, len: usize) -> c_int {
+    if buf.is_null() {
+        return EINVAL;
+    }
+    let Some(h) = name_handle(th as *mut Tcb) else {
+        return 3; // ESRCH
+    };
+    let Ok(n) = rt::name::get(h) else {
+        return 3; // ESRCH
+    };
+    let b = n.as_bytes();
+    if b.len() + 1 > len {
+        return ERANGE;
+    }
+    core::ptr::copy_nonoverlapping(b.as_ptr(), buf as *mut u8, b.len());
+    *buf.add(b.len()) = 0;
+    0
 }
 
 #[no_mangle]

@@ -360,12 +360,32 @@ impl core::fmt::Display for Trace {
     }
 }
 
+/// The thread that panicked, when it is a user thread: ` [thread 7 "rx" of process 5 "netd"]`, the names the programs gave (OF6; display only, NM1). Best effort:
+/// a name is left out when the lock that guards it is taken (this hart may hold it), and nothing here waits.
+struct Who;
+
+impl core::fmt::Display for Who {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let tid = percpu::this()
+            .running
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let Some((name, pid)) = thread::try_user_label(tid) else {
+            return Ok(());
+        };
+        write!(f, " [thread {tid} {name:?} of process {pid}")?;
+        if let Some(pname) = user::try_process_name(pid) {
+            write!(f, " {pname:?}")?;
+        }
+        write!(f, "]")
+    }
+}
+
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     console::break_lock();
     let _ = testlog::panic(
         &mut console::PanicConsole::new(),
-        &format_args!("{info}{Trace}"),
+        &format_args!("{info}{Trace}{Who}"),
     );
     finisher::exit(false)
 }

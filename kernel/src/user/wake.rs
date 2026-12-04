@@ -156,54 +156,58 @@ fn cleanup_dead_held() {
             return;
         }
         for obj in dead.drain_all() {
-            match obj {
-                // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
-                ipc::KObj::Vmo(id) => crate::vmofam::release_vmo(id),
-                // (a kill cannot be refused, and allocates nothing: an unstarted process's teardown has its sweep's room from `process_create`, T257)
-                ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => {
-                    request_kill(p.pid, -2000)
-                }
-                ipc::KObj::Job(j) => kmem::jobs().jobs().release(j.id),
-                // the last handle of a device domain (IOMMU-SPEC 4.5): its destruction begins (6.3 step 1, under `IOMMU`) and is completed
-                // with no lock held at the tail of this call or fault (`iommu::drain`); the object's use of its job goes
-                ipc::KObj::IoDomain(d) => {
-                    crate::iommu::closed(d.domain);
-                    kmem::jobs().jobs().release(d.job);
-                }
-                // the last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the
-                // thread's room, OD155 (4)); its room is made whole again best effort (T257)
-                ipc::KObj::Exception(e) => act_on_resolution(with_state(|s| {
-                    ksys::exception::exception_gone(s, kmem::jobs().jobs(), &e)
-                })),
-                // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9)
-                ipc::KObj::Pager(id) => {
-                    with_state(|s| {
-                        let mut mem = crate::vmofam::Session::call();
-                        ksys::pager::pager_destroyed(s, &mut mem, id)
-                    });
-                    super::waits::wake_pager_waiters();
-                }
-                // (IOMMU7: a vector's revoke begins under the object lock, and `drain` completes it with none; it owns no wired source)
-                ipc::KObj::Interrupt(i) if i.vector.is_some() => with_state(|_| {
-                    if let Some(v) = i.vector {
-                        crate::iommu::vector_closed(v);
-                    }
-                }),
-                ipc::KObj::Interrupt(i) => with_state(|s| {
-                    // mask the source and end its route (its identity is retired by its hart) unless a newer object already owns it
-                    let owned = matches!(s.irq_objs.get(i.irq as usize), Some(Some(o))
-                        if matches!(s.objs.get(*o), Some(ipc::KObj::Interrupt(n)) if n.irq == i.irq));
-                    if !owned {
-                        if let Some(slot) = s.irq_objs.get_mut(i.irq as usize) {
-                            *slot = None;
-                        }
-                        crate::aia::release(i.irq);
-                    }
-                }),
-                _ => {}
-            }
+            bury(obj);
         }
         with_state(|s| s.objs.recycle(dead)); // (the emptied vector goes back, so the next destruction does not allocate: KT9)
+    }
+}
+
+/// What the destruction of one object calls for (see `cleanup_dead_held`; a frame of its own: the object is by value, and a registry object is large, KT13).
+#[inline(never)]
+fn bury(obj: ipc::KObj) {
+    match obj {
+        // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
+        ipc::KObj::Vmo(id) => crate::vmofam::release_vmo(id),
+        // (a kill cannot be refused, and allocates nothing: an unstarted process's teardown has its sweep's room from `process_create`, T257)
+        ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => request_kill(p.pid, -2000),
+        ipc::KObj::Job(j) => kmem::jobs().jobs().release(j.id),
+        // the last handle of a device domain (IOMMU-SPEC 4.5): its destruction begins (6.3 step 1, under `IOMMU`) and is completed
+        // with no lock held at the tail of this call or fault (`iommu::drain`); the object's use of its job goes
+        ipc::KObj::IoDomain(d) => {
+            crate::iommu::closed(d.domain);
+            kmem::jobs().jobs().release(d.job);
+        }
+        // the last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the
+        // thread's room, OD155 (4)); its room is made whole again best effort (T257)
+        ipc::KObj::Exception(e) => act_on_resolution(with_state(|s| {
+            ksys::exception::exception_gone(s, kmem::jobs().jobs(), &e)
+        })),
+        // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9)
+        ipc::KObj::Pager(id) => {
+            with_state(|s| {
+                let mut mem = crate::vmofam::Session::call();
+                ksys::pager::pager_destroyed(s, &mut mem, id)
+            });
+            super::waits::wake_pager_waiters();
+        }
+        // (IOMMU7: a vector's revoke begins under the object lock, and `drain` completes it with none; it owns no wired source)
+        ipc::KObj::Interrupt(i) if i.vector.is_some() => with_state(|_| {
+            if let Some(v) = i.vector {
+                crate::iommu::vector_closed(v);
+            }
+        }),
+        ipc::KObj::Interrupt(i) => with_state(|s| {
+            // mask the source and end its route (its identity is retired by its hart) unless a newer object already owns it
+            let owned = matches!(s.irq_objs.get(i.irq as usize), Some(Some(o))
+                if matches!(s.objs.get(*o), Some(ipc::KObj::Interrupt(n)) if n.irq == i.irq));
+            if !owned {
+                if let Some(slot) = s.irq_objs.get_mut(i.irq as usize) {
+                    *slot = None;
+                }
+                crate::aia::release(i.irq);
+            }
+        }),
+        _ => {}
     }
 }
 
