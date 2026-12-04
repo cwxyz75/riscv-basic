@@ -700,6 +700,9 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
     if whole {
         LAST_EXIT_CYCLES.store(crate::timer::now(), Ordering::SeqCst);
     }
+    // (T335 slice E, OD285: a thread that ends, killed or not, syncs the copies it logged on its way out, so that no other space keeps a translation
+    // of what it replaced: nobody else can take its entries. COW1's second clause)
+    super::calls::cow_sync();
     let me = any_state(|s| leave_record(s, code, whole));
     match me {
         Some((pid, _, alive, first)) if alive > 0 => {

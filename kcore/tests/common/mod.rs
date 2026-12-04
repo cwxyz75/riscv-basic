@@ -222,3 +222,38 @@ impl Dt {
         b
     }
 }
+
+/// The reference copy sync (what the kernel did before T335 slice E, OD285): every entry of the copy log, whoever logged it, taken and applied to every
+/// address space of `spaces` at once (a mapping of the page in the logged node or any node below it goes). Returns how many translations went. The
+/// kernel never does this: each thread syncs its own entries by walks over the VMO's mappings (`Vmos::copy_sync_begin`).
+#[allow(dead_code)]
+pub fn sync_every_copy<'a, F: kcore::pagetable::PageTableFormat + 'a, M: PhysMem>(
+    spaces: impl Iterator<Item = &'a mut kcore::aspace::AddressSpace<F>>,
+    mm: &mut kcore::Mm<M>,
+    vmos: &mut kcore::aspace::Vmos,
+) -> u64 {
+    let mut log = Vec::new();
+    let tids: std::collections::BTreeSet<u64> = vmos.copy_entries().iter().map(|e| e.tid).collect();
+    for t in tids {
+        while let Some(e) = vmos.take_copy_of(t) {
+            log.push(e);
+        }
+    }
+    let mut cleared = 0u64;
+    if log.is_empty() {
+        return 0;
+    }
+    for space in spaces {
+        for &(node, first, count) in &log {
+            let end = first.saturating_add(count);
+            vmos.for_each_below(node, 0, &mut |d, base| {
+                let lo = first.saturating_sub(base);
+                if end > base {
+                    let n = end.saturating_sub(base).saturating_sub(lo);
+                    cleared = cleared.saturating_add(space.unmap_vmo_pages(mm, d, lo, n));
+                }
+            });
+        }
+    }
+    cleared
+}

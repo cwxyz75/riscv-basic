@@ -1978,10 +1978,11 @@ fn byte(w: &mut W, pid: u64, va: u64) -> u8 {
         1,
     )
     .unwrap()[0];
-    ksys::cow_sync(
-        &mut ksys::Spaces::every(&w.procs).unwrap(),
+    ksys::copy_sync_all(
+        (&w.procs, &mut ksys::Spaces::every(&w.procs).unwrap()),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut w.tlb,
+        (0, 0),
     );
     b
 }
@@ -1996,10 +1997,11 @@ fn put(w: &mut W, pid: u64, va: u64, b: u8) {
     )
     .unwrap();
     // (what the kernel does after every call and fault)
-    ksys::cow_sync(
-        &mut ksys::Spaces::every(&w.procs).unwrap(),
+    ksys::copy_sync_all(
+        (&w.procs, &mut ksys::Spaces::every(&w.procs).unwrap()),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut w.tlb,
+        (0, 0),
     );
 }
 
@@ -2054,8 +2056,7 @@ fn a_call_that_holds_no_address_space_leaves_the_copy_log_to_the_kernels_sync() 
             "call {n} left the log to the kernel's sync"
         );
     }
-    // (the log is applied by the kernel's own sync after the call, under every lock; not asserted here: COPY_PENDING is a process-wide flag that
-    // tests running in parallel clear)
+    // (the log is synced by the thread that logged it, at its call's tail: T335 slice E, OD285)
 }
 
 #[test]
@@ -2463,10 +2464,11 @@ fn random_memory_calls_never_panic_and_keep_their_audits() {
                         va,
                         &[step as u8],
                     );
-                    ksys::cow_sync(
-                        &mut ksys::Spaces::every(&w.procs).unwrap(),
+                    ksys::copy_sync_all(
+                        (&w.procs, &mut ksys::Spaces::every(&w.procs).unwrap()),
                         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                         &mut w.tlb,
+                        (0, 0),
                     );
                     (0, [0; 6])
                 }
@@ -3812,10 +3814,11 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
     w.vmos
         .write(&mut w.mm, &mut w.jobs, id, 2 * 4096, &[3])
         .unwrap();
-    ksys::cow_sync(
-        &mut ksys::Spaces::every(&w.procs).unwrap(),
+    ksys::copy_sync_all(
+        (&w.procs, &mut ksys::Spaces::every(&w.procs).unwrap()),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut w.tlb,
+        (0, 0),
     );
     assert_eq!(byte(&mut w, 2, VA + 2 * 4096), 3);
     // a child of a read-only child: the new child is writable and private all the same, and its writes stop at it

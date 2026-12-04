@@ -516,7 +516,10 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
         // (the switch point between two spaces: nothing is held)
         irq::window();
     }
-    if w.end != ksys::WalkEnd::Supply {
+    if matches!(
+        w.end,
+        ksys::WalkEnd::Snapshot { .. } | ksys::WalkEnd::Writeback
+    ) {
         let _ = range_section(false, None, |ctx| ksys::walks::walk_end_in(ctx, &w));
         // (the threads the walk held off are woken, and their lends to this thread go)
         if let ksys::WalkEnd::Snapshot { source, child } = w.end {
@@ -1419,7 +1422,8 @@ fn proc_call_in(
     }
 }
 
-/// After a call or a fault: drop what the copy log made stale in every address space (COW1). A load when nothing is pending.
+/// After a call or a fault, and before a thread blocks or ends: what the thread owes before it runs on. The copies it logged are synced by it (COW1,
+/// T335 slice E, OD285: `copy_sync`); one look at its own record when it owes nothing.
 pub(crate) fn cow_sync() {
     if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire) {
         drain_dying();
@@ -1430,10 +1434,10 @@ pub(crate) fn cow_sync() {
     if kcore::aspace::NOTICE_PENDING.load(core::sync::atomic::Ordering::Acquire) {
         send_notices();
     }
-    if !kcore::aspace::COPY_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+    if !crate::percpu::owed(|_, o| o.is_pending()) {
         return;
     }
-    cow_sync_held();
+    copy_sync();
 }
 
 /// Write the dirty notices that are owed (T317, `ksys::pager::pager_send_notices`). A frame of its own (KT13).
@@ -1460,30 +1464,77 @@ pub(crate) fn drain_dying() {
     }
 }
 
-fn cow_sync_held() {
-    // (reached from `block` and the futex wait with the object lock not held, when another hart's copy set the flag: take the lock then)
-    any_state(|s| {
-        // a translation a copy-on-write fault replaced (in the address space of the thread that took it): every hart drops its TLB. This part takes the
-        // caller's space only (no allocation), so it is done even when there is no memory for the list below
-        if let Ok(me) = caller_pid(s) {
-            let mut own = AsLocks::one(s, me);
+/// The running thread's copy sync (T335 section 3 (5), slice E, OD285): its own space's translations a copy-on-write fault replaced are dropped on every
+/// hart that ran the space (MM8), then, for each family it logged into (`kcore::cowsync::Owed`), each entry **it** logged is taken under the family's
+/// lock alone and walked over the node's mappings and every node's below it (`MapperWalk`, node-major, the bound read in the hold that took the entry),
+/// one space at a time: the owner's `AS` alone, then the family's, its translations of that node cleared and its harts shot down before the locks go
+/// (TLB2), with a switch point between spaces when the big lock is not held (the tails of `block` and the quiet paths hold it: no switch point there, as
+/// before). No other thread takes these entries, so when this returns nothing the thread logged is shown stale anywhere, and it may run on. Never more
+/// than one `AS` at a time; none is held by the caller. A frame of its own (KT13).
+#[inline(never)]
+fn copy_sync() {
+    let me = thread::current();
+    if crate::percpu::owed(|_, o| o.take_own()) {
+        any_state(|s| {
+            let Ok(pid) = caller_pid(s) else {
+                return;
+            };
+            let mut own = AsLocks::one(s, pid);
             // (the harts and ASIDs that ran the space, read now that the entries are gone, and the pages that went: OD158 (1), T312)
-            if own.holds(me) {
-                let (cell, space) = own.parts(me);
+            if own.holds(pid) {
+                let (cell, space) = own.parts(pid);
                 if space.take_replaced() > 0 {
                     let batch = space.take_batch();
                     crate::smp::flush_space(cell, &batch, true);
                 }
             }
+        });
+    }
+    while let Some(fam) = crate::percpu::owed(|_, o| o.next_family()) {
+        loop {
+            let mut w = ksys::VmoWalk::EMPTY;
+            if !copy_section(None, |ctx| {
+                ksys::walks::copy_next_in(ctx, (fam, me), &mut w)
+            }) {
+                break;
+            }
+            while let Some(v) = copy_section(None, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
+                copy_section(Some(v.owner), |ctx| ksys::walks::walk_visit_in(ctx, &w, v));
+                // (the switch point between two spaces, when nothing is held)
+                if !crate::bkl::holds() {
+                    irq::window();
+                }
+            }
+            // (the walk's end: its family no longer holds takeovers off for it, OD285 (10))
+            copy_section(None, |ctx| ksys::walks::walk_end_in(ctx, &w));
         }
-        // (every address space: the copy log names pages of any; before the memory locks. No memory for the list: the log stays pending, which keeps the
-        // flag set, and the next call or fault applies it: the other spaces may hold a stale entry until then, T246)
-        let Ok(mut every) = AsLocks::all(s) else {
-            return;
+    }
+}
+
+/// One section of the copy sync: the object lock (taken, or the caller's), the memory locks, and process `own`'s address space if there is one.
+#[inline(never)]
+fn copy_section<R>(
+    own: Option<u64>,
+    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+) -> R {
+    any_state(|s| {
+        let me = caller_pid(s).unwrap_or(0);
+        let mut machine = KernelMachine::default();
+        let mut held = match own {
+            Some(pid) => AsLocks::one(s, pid),
+            None => AsLocks::none(),
         };
-        let mut mem = crate::vmofam::Session::call();
-        ksys::cow_sync(&mut every, &mut mem, &mut KernelMachine::default());
-    });
+        let mut mem = crate::vmofam::Session::local();
+        let mut ctx = ksys::PCtx {
+            objs: &mut s.objs,
+            procs: &mut s.procs,
+            spaces: &mut held,
+            me,
+            mem: &mut mem,
+            machine: &mut machine,
+        };
+        f(&mut ctx)
+    })
 }
 
 pub(super) fn caller_pid(s: &UserState) -> Result<u64, Status> {

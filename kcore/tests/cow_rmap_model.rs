@@ -981,7 +981,7 @@ fn the_aging_window_of_a_node_below_at_and_above_the_leaf() {
 //
 // A SNAPSHOT moves the source's pages to a hidden node it shares with the child, in one hold of the family's lock; the write permission then leaves the
 // source's mappings **one space at a time** (`MapperWalk::own`, the apply `write_protect_vmo_range`), with random operations between the steps: stores
-// through any mapping, faults, new spaces and mappings, unmaps, process ends, other children, and the copy log's sync (`invalidate_copies` over every
+// through any mapping, faults, new spaces and mappings, unmaps, process ends, other children, and the copy log's sync (`common::sync_every_copy` over every
 // space, the reference sync), which runs at random moments and always before a space that logged a copy stores again (COW1: before the logger runs on).
 // A store goes through a writable translation as a user store does, or write-faults first; a fault the fence refuses (`FaultError::Fenced`) stores
 // nothing (the instruction is tried again later). When the walk ends, and after one more store through the source:
@@ -1004,7 +1004,7 @@ impl W {
         let W {
             spaces, mm, vmos, ..
         } = self;
-        kcore::aspace::invalidate_copies(spaces.iter_mut().map(|s| &mut s.a), mm, vmos);
+        common::sync_every_copy(spaces.iter_mut().map(|s| &mut s.a), mm, vmos);
     }
 
     /// A user store of `val` to the first word of the page at `va` in space `i`: through a writable translation, or after a write fault. `false`: nothing
@@ -1666,5 +1666,522 @@ fn negative_control_a_writeback_walk_that_stops_at_the_first_owner_is_caught() {
     assert!(
         n >= SEEDS as usize / 10,
         "a writeback walk that stopped early went unnoticed"
+    );
+}
+
+// ---- T335 slice E (ASC4, OD285): the copy-on-write sync by the thread that logged it (check 2, the rest) ----
+//
+// Three loggers (threads 1 to 3) act on the families and spaces of the model (`W::op`: faults that copy or first-touch pages, which log into the
+// family's copy log under the acting thread's id (`Vmos::set_logger`), new spaces and mappings, unmaps and splits, process ends, PRIVATE and SNAPSHOT
+// children, releases that merge a hidden node into its last child). A logger then syncs **its own entries**, a step at a time, its steps interleaved
+// with the other loggers' operations and their own syncs: `Vmos::copy_sync_begin` takes one of its entries and begins its node-major walk in that
+// hold, each visit clears that owner's translations of that node (`unmap_vmo_pages`) and flushes the harts that ran the space (a model TLB per hart,
+// filled as the harts run the spaces; the visit's batch is flushed on the harts of the space's `ran` set, TLB2), and the logger takes its next entry
+// until it has none. A logger acts on nothing while it syncs (it is at its call's tail). The reference is the change itself: for each page it logged,
+// the frame the page showed before (or the zero frame).
+//
+// Checked: after each logger's sync ends, **no space, and no hart's TLB, translates a page that logger logged (in the node or any node below it) to the
+// frame it showed before, when the family now gives that node something else**; after every step, no writable translation of a page its VMO does not
+// own (COW1's own clause; a SNAPSHOT here takes the write permission off every mapper of its source at once, as a fenced SNAPSHOT call does by its
+// end), and ML1 (`audit_maps`).
+//
+// **Negative controls** (each must be caught): a logger that takes another's entries too and walks them after its own (`SyncKind::Steal`: the other
+// finds none, returns early, and is checked while the thief is mid-walk); a merge that leaves a pending entry naming a gone node
+// (`SyncKind::Rename`, by the model hook `Vmos::copy_log_retarget`: the entries naming the merged child name the hidden node that went, whose walk
+// visits nothing).
+//
+// The merge question of T335 (5) and section 7, answered by reading `try_merge` and `merge_relink` (OD285 (5)): a merge folds a **hidden** node
+// into its last child, which keeps its id, its pages and every node below it; the hidden node goes. Entries name only VMOs a fault or a write was
+// made in, never a hidden node (nothing maps or writes one), and a node never becomes hidden (a SNAPSHOT makes a new hidden node above the
+// source), so no merge renames a node an entry names. A logged node that dies has no mapping and no child (both hold references), so nothing to
+// sync is left behind it.
+
+const LOGGERS: u64 = 3;
+const HARTS: usize = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SyncKind {
+    /// Each logger takes its own entries (`copy_sync_begin`).
+    Own,
+    /// Negative control: a logger takes the others' entries too.
+    Steal,
+    /// Negative control: a merge leaves the entries naming the merged child naming the hidden node that went.
+    Rename,
+}
+
+/// A page one logger logged: what it showed before the change.
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    node: u64,
+    page: u64,
+    old: Option<Pfn>,
+}
+
+#[derive(Default)]
+struct Logger {
+    /// Logged, its sync not yet begun.
+    owed: Vec<Change>,
+    /// What the sync under way must leave cleared.
+    checking: Vec<Change>,
+    syncing: bool,
+    walk: Option<MapperWalk>,
+    /// `Steal`: the entries this logger took from the others, walked after its own.
+    stolen: Vec<(u64, u64, u64)>,
+    /// The walk under way is of a stolen entry (not begun by `copy_sync_begin`).
+    stolen_walk: bool,
+}
+
+struct L {
+    w: W,
+    kind: SyncKind,
+    loggers: Vec<Logger>,
+    /// Each hart's TLB: (owner, va) to frame.
+    tlb: Vec<std::collections::HashMap<(u64, u64), Pfn>>,
+    /// The harts that ran each space (its `ran_on`).
+    ran: std::collections::HashMap<u64, BTreeSet<usize>>,
+}
+
+type Pages = std::collections::BTreeMap<(u64, u64), usize>;
+
+impl L {
+    fn new(seed: u64, kind: SyncKind) -> L {
+        let mut w = W::new(seed);
+        commit_root(&mut w);
+        L {
+            w,
+            kind,
+            loggers: (0..=LOGGERS).map(|_| Logger::default()).collect(),
+            tlb: vec![Default::default(); HARTS],
+            ran: Default::default(),
+        }
+    }
+
+    /// The VMOs whose pages a change may log: those the test holds and those any space maps.
+    fn candidates(&self) -> BTreeSet<u64> {
+        let mut c: BTreeSet<u64> = self.w.nodes.iter().map(|n| n.0).collect();
+        for sp in &self.w.spaces {
+            for r in sp.a.regions_info() {
+                c.insert(r.vmo);
+            }
+        }
+        c
+    }
+
+    /// What every candidate's pages show now.
+    fn frames_now(&self) -> std::collections::HashMap<(u64, u64), Option<Pfn>> {
+        let mut out = std::collections::HashMap::new();
+        for id in self.candidates() {
+            for p in 0..self.w.vmos.pages(id).unwrap_or(0) {
+                out.insert((id, p), self.w.vmos.frame(id, p));
+            }
+        }
+        out
+    }
+
+    /// The pages thread `t` has in the log, counted.
+    fn logged(&self, t: u64) -> Pages {
+        let mut out = Pages::new();
+        for e in self.w.vmos.copy_entries().iter().filter(|e| e.tid == t) {
+            for p in e.first..e.first + e.count {
+                *out.entry((e.node, p)).or_default() += 1;
+            }
+        }
+        out
+    }
+
+    /// The parent of every node the test can find (to see which hidden node a release merged away).
+    fn parents(&self) -> Vec<(u64, u64)> {
+        let mut ids = self.candidates();
+        ids.extend(self.w.hidden());
+        ids.into_iter()
+            .filter_map(|c| self.w.vmos.parent_of(c).map(|p| (c, p)))
+            .collect()
+    }
+
+    /// A harts flushes what a batch of owner `o`'s space changed (TLB2: every hart of its `ran` set).
+    fn flush(&mut self, o: u64, b: &kcore::unmapbatch::UnmapBatch) {
+        if b.is_empty() {
+            return;
+        }
+        let harts: Vec<usize> = self.ran.get(&o).into_iter().flatten().copied().collect();
+        for h in harts {
+            self.tlb[h].retain(|&(owner, va), _| {
+                owner != o
+                    || !(b.is_whole() || b.ranges().iter().any(|r| r.start <= va && va < r.end()))
+            });
+        }
+    }
+
+    /// Every space's own shootdowns of what the last operation changed (the unmaps', the protects', a fault's own replaced translations: their
+    /// threads flush them, which is not what this model checks), and the TLB entries of spaces that ended.
+    fn flush_all(&mut self) {
+        let mut batches = Vec::new();
+        for sp in self.w.spaces.iter_mut() {
+            batches.push((sp.owner, sp.a.take_batch()));
+        }
+        for (o, b) in batches {
+            self.flush(o, &b);
+        }
+        let live: HashSet<u64> = self.w.spaces.iter().map(|s| s.owner).collect();
+        for t in self.tlb.iter_mut() {
+            t.retain(|&(o, _), _| live.contains(&o));
+        }
+    }
+
+    /// Every mapping of a page its VMO does not own loses its write permission (a SNAPSHOT call has done this by its end: ASC3's fenced walk).
+    fn protect_unowned(&mut self) {
+        let W {
+            spaces, mm, vmos, ..
+        } = &mut self.w;
+        for sp in spaces.iter_mut() {
+            for r in sp.a.regions_info() {
+                for p in 0..r.pages {
+                    let q = r.vmo_page + p;
+                    if !vmos.frame_info(r.vmo, q).is_some_and(|(_, own)| own) {
+                        sp.a.write_protect_vmo_range(mm, r.vmo, q, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A random hart runs a random space and caches some of its translations.
+    fn run_space(&mut self) {
+        if self.w.spaces.is_empty() {
+            return;
+        }
+        let h = self.w.rng.below(HARTS as u64) as usize;
+        let i = self.w.rng.below(self.w.spaces.len() as u64) as usize;
+        let o = self.w.spaces[i].owner;
+        self.ran.entry(o).or_default().insert(h);
+        for r in self.w.spaces[i].a.regions_info() {
+            for p in 0..r.pages {
+                let va = r.start + p * PAGE;
+                if let Some(t) = self.w.spaces[i].a.table().translate(&self.w.mm, va) {
+                    if self.w.rng.chance(60) {
+                        self.tlb[h].insert((o, va), t.pfn);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Thread `t` acts: one operation, logged as its own; what it logged is recorded with the frames the pages showed before.
+    fn act(&mut self, t: u64) -> Result<(), String> {
+        let before = self.frames_now();
+        let was = self.logged(t);
+        let parents = self.parents();
+        self.w.vmos.set_logger(t);
+        self.w.op();
+        if self.kind == SyncKind::Rename {
+            // (the bad merge: a hidden node that went names, in the log, the child it was merged into)
+            for &(c, p) in &parents {
+                if self.w.vmos.pages(p).is_none() && self.w.vmos.pages(c).is_some() {
+                    self.w.vmos.copy_log_retarget(c, p);
+                }
+            }
+        }
+        let now = self.logged(t);
+        for (&(node, page), &n) in &now {
+            if n > was.get(&(node, page)).copied().unwrap_or(0) {
+                let old = before.get(&(node, page)).copied().flatten();
+                self.loggers[t as usize]
+                    .owed
+                    .push(Change { node, page, old });
+            }
+        }
+        self.protect_unowned();
+        self.flush_all();
+        if self.w.rng.chance(50) {
+            self.run_space();
+        }
+        self.w.audit()?;
+        self.writable_owned()
+    }
+
+    /// One step of thread `t`'s sync: begin it, visit one owner, or take its next entry; at its end, the check.
+    fn sync_step(&mut self, t: u64) -> Result<(), String> {
+        let lg = &mut self.loggers[t as usize];
+        if !lg.syncing {
+            lg.syncing = true;
+            lg.checking = std::mem::take(&mut lg.owed);
+            if self.kind == SyncKind::Steal {
+                for u in (1..=LOGGERS).filter(|&u| u != t) {
+                    while let Some(e) = self.w.vmos.take_copy_of(u) {
+                        self.loggers[t as usize].stolen.push(e);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if let Some(mut walk) = lg.walk.take() {
+            if let Some(v) = walk.next(&self.w.vmos) {
+                self.loggers[t as usize].walk = Some(walk);
+                let (first, count) = v.span();
+                let W { spaces, mm, .. } = &mut self.w;
+                if let Some(sp) = spaces.iter_mut().find(|s| s.owner == v.owner) {
+                    sp.a.unmap_vmo_pages(mm, v.node, first, count);
+                    let b = sp.a.take_batch();
+                    self.flush(v.owner, &b);
+                }
+                self.w.audit()?;
+                return self.writable_owned();
+            }
+            // (a walk `copy_sync_begin` began ends: Steal's walks of taken entries were never begun so)
+            if !self.loggers[t as usize].stolen_walk {
+                self.w.vmos.copy_sync_end();
+            }
+            return Ok(());
+        }
+        let next = match self.w.vmos.copy_sync_begin(t) {
+            Some(w) => {
+                lg.stolen_walk = false;
+                Some(w)
+            }
+            None => {
+                lg.stolen_walk = true;
+                lg.stolen
+                    .pop()
+                    .map(|(n, f, c)| MapperWalk::new(&self.w.vmos, n, f, c))
+            }
+        };
+        match next {
+            Some(w) => self.loggers[t as usize].walk = Some(w),
+            None => {
+                let lg = &mut self.loggers[t as usize];
+                lg.syncing = false;
+                let changes = std::mem::take(&mut lg.checking);
+                return self
+                    .stale_after(&changes)
+                    .map_or(Ok(()), |e| Err(format!("thread {t} synced: {e}")));
+            }
+        }
+        Ok(())
+    }
+
+    /// A translation, in a space or a hart's TLB, of a page of `changes` (in its node or any node below it) to the frame the page showed before the
+    /// change, where the family now gives that node something else.
+    fn stale_after(&self, changes: &[Change]) -> Option<String> {
+        let zero = self.w.vmos.zero_pfn();
+        for c in changes {
+            let Some(stale) = c.old.or(zero) else {
+                continue;
+            };
+            let mut below = Vec::new();
+            self.w
+                .vmos
+                .for_each_below(c.node, 0, &mut |d, base| below.push((d, base)));
+            for &(d, base) in &below {
+                let Some(q) = c.page.checked_sub(base) else {
+                    continue;
+                };
+                if self.w.vmos.frame(d, q) == Some(stale) {
+                    continue;
+                }
+                for sp in &self.w.spaces {
+                    for r in sp.a.regions_info() {
+                        if r.vmo != d || q < r.vmo_page || q >= r.vmo_page + r.pages {
+                            continue;
+                        }
+                        let va = r.start + (q - r.vmo_page) * PAGE;
+                        if sp.a.table().translate(&self.w.mm, va).map(|t| t.pfn) == Some(stale) {
+                            return Some(format!(
+                                "owner {} still maps {stale:#x} at {va:#x} (VMO {d:#x} page {q}; logged {:#x} page {})",
+                                sp.owner, c.node, c.page
+                            ));
+                        }
+                        for (h, tlb) in self.tlb.iter().enumerate() {
+                            if tlb.get(&(sp.owner, va)) == Some(&stale) {
+                                return Some(format!(
+                                    "hart {h} still caches {stale:#x} for owner {} at {va:#x} (VMO {d:#x} page {q})",
+                                    sp.owner
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// COW1's own clause: no writable translation of a page its VMO does not own, ever.
+    fn writable_owned(&self) -> Result<(), String> {
+        for sp in &self.w.spaces {
+            for r in sp.a.regions_info() {
+                for p in 0..r.pages {
+                    let va = r.start + p * PAGE;
+                    let Some(t) = sp.a.table().translate(&self.w.mm, va) else {
+                        continue;
+                    };
+                    if t.perms.write
+                        && self.w.vmos.frame_info(r.vmo, r.vmo_page + p) != Some((t.pfn, true))
+                    {
+                        return Err(format!(
+                            "owner {} maps {va:#x} writable to a page its VMO {:#x} does not own",
+                            sp.owner, r.vmo
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn run_loggers(seed: u64, kind: SyncKind) -> Result<(), String> {
+    let mut l = L::new(seed, kind);
+    for _ in 0..15 {
+        let t = 1 + l.w.rng.below(LOGGERS);
+        l.act(t)?;
+    }
+    for _ in 0..400 {
+        let t = 1 + l.w.rng.below(LOGGERS);
+        if l.loggers[t as usize].syncing || l.w.rng.chance(35) {
+            l.sync_step(t)?;
+        } else {
+            l.act(t)?;
+        }
+    }
+    // every logger finishes its sync (its next call's tail)
+    for t in 1..=LOGGERS {
+        for _ in 0..10_000 {
+            l.sync_step(t)?;
+            if !l.loggers[t as usize].syncing {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn each_logger_syncs_its_own_copies_and_leaves_nothing_stale() {
+    for seed in 0..SEEDS {
+        if let Err(e) = run_loggers(seed, SyncKind::Own) {
+            panic!("seed {seed}: {e}");
+        }
+    }
+}
+
+#[test]
+fn negative_control_a_logger_that_takes_anothers_entries_is_caught() {
+    let n = (0..SEEDS)
+        .filter(|&s| run_loggers(s, SyncKind::Steal).is_err())
+        .count();
+    eprintln!("a logger taking another's entries caught on {n} of {SEEDS} seeds");
+    assert!(n >= SEEDS as usize / 10, "a stolen entry went unnoticed");
+}
+
+#[test]
+fn negative_control_a_merge_that_renames_a_logged_node_is_caught() {
+    let n = (0..SEEDS)
+        .filter(|&s| run_loggers(s, SyncKind::Rename).is_err())
+        .count();
+    eprintln!("a merge leaving an entry naming a gone node caught on {n} of {SEEDS} seeds");
+    assert!(n >= SEEDS as usize / 20, "a renamed entry went unnoticed");
+}
+
+/// OD285 (3): a thread's record keeps four families in itself and more in a list whose room is made before the section that would need it, two at a
+/// time (a section holds at most two families); a family is recorded once whatever its VMO; the record empties as the thread syncs.
+#[test]
+fn a_threads_record_keeps_every_family_it_logged_into_with_room_made_first() {
+    use kcore::cowsync::Owed;
+    let fam = |tag: u64, i: u64| (tag << 32) | i;
+    let mut o = Owed::new();
+    assert!(!o.is_pending());
+    for t in 1..=7u64 {
+        o.room_for(fam(t, 1)).unwrap();
+        assert!(
+            o.note(fam(t, 1), (true, false)),
+            "room was made for family {t}"
+        );
+        // (another VMO of the same family is the same family)
+        assert!(o.note(fam(t, 2), (true, false)));
+    }
+    assert_eq!(o.families(), 7);
+    assert!(o.has(fam(5, 9)) && !o.has(fam(8, 1)));
+    // (a section's two families, room made for both before either is noted)
+    o.room_for(fam(8, 1)).unwrap();
+    o.room_for(fam(9, 1)).unwrap();
+    assert!(o.note(fam(8, 1), (true, false)) && o.note(fam(9, 1), (true, true)));
+    let mut got = std::collections::BTreeSet::new();
+    while let Some(f) = o.next_family() {
+        got.insert(f >> 32);
+    }
+    assert_eq!(got, (1..=9).collect());
+    assert!(o.is_pending() && o.take_own() && !o.is_pending());
+    // (a section that logged nothing records nothing)
+    assert!(o.note(fam(3, 1), (false, false)) && !o.is_pending());
+}
+
+/// The Fable review of ASC4 (OD285 (10)): while a logger's walk is under way its entry is out of the log, but a space it has not reached may still
+/// read the frame the copy replaced; a SNAPSHOT sibling must not take that frame over meanwhile and write into it (COW1). The root is mapped in two
+/// spaces and has a SNAPSHOT child B, mapped in a third; thread 1 copies the root's page 0 and begins its walk; thread 2 then write-faults B's page 0
+/// before the walk reaches the root's other mapper. B must copy, not take the old frame over; when the walk ends, the takeover is allowed again.
+#[test]
+fn no_takeover_of_a_frame_while_the_copy_that_replaced_it_is_being_walked() {
+    let mut w = W::new(1);
+    commit_root(&mut w);
+    let root = w.root;
+    let mk = |w: &mut W, vmo: u64| {
+        let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+        a.set_owner_fresh(w.next_owner);
+        a.map_region(&mut w.vmos, BASE, 1, vmo, 0, Perms::RW)
+            .unwrap();
+        a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Read)
+            .unwrap();
+        w.spaces.push(Space {
+            owner: w.next_owner,
+            a,
+            next_slot: 1,
+        });
+        w.next_owner += 1;
+    };
+    mk(&mut w, root);
+    let f = w.vmos.frame(root, 0).unwrap();
+    w.vmos.reserve_n(2).unwrap();
+    let b = w
+        .vmos
+        .child_prepare(&mut w.jobs, root, 0, ROOT_PAGES, w.job, ChildMode::Snapshot)
+        .unwrap();
+    w.vmos
+        .child_attach(&mut w.jobs, b, root, 0, ROOT_PAGES, ChildMode::Snapshot);
+    {
+        let W { spaces, mm, .. } = &mut w;
+        for sp in spaces.iter_mut() {
+            sp.a.write_protect_vmo_range(mm, root, 0, ROOT_PAGES);
+        }
+    }
+    mk(&mut w, b);
+    w.vmos.set_logger(1);
+    w.spaces[0]
+        .a
+        .handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Write)
+        .unwrap();
+    assert_ne!(w.vmos.frame(root, 0), Some(f), "the root copied");
+    let mut walk = w.vmos.copy_sync_begin(1).expect("thread 1's entry");
+    w.vmos.set_logger(2);
+    w.spaces[2]
+        .a
+        .handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, Access::Write)
+        .unwrap();
+    let bt = w.spaces[2].a.table().translate(&w.mm, BASE).unwrap();
+    let s1 = w.spaces[1].a.table().translate(&w.mm, BASE).unwrap();
+    assert!(
+        !(bt.pfn == f && bt.perms.write && s1.pfn == f),
+        "B writes into the frame the root's other mapper still reads"
+    );
+    while let Some(v) = walk.next(&w.vmos) {
+        let (first, count) = v.span();
+        let W { spaces, mm, .. } = &mut w;
+        if let Some(sp) = spaces.iter_mut().find(|s| s.owner == v.owner) {
+            sp.a.unmap_vmo_pages(mm, v.node, first, count);
+        }
+    }
+    w.vmos.copy_sync_end();
+    assert!(
+        !w.vmos.has_copies_of(1),
+        "thread 1 synced its own; thread 2's copy, if any, is its own to sync"
     );
 }

@@ -1750,28 +1750,6 @@ fn resolve_map_args(
     Ok((tpid, vid, max))
 }
 
-/// Drop what the copy log makes stale in every address space and have every hart drop its translations (COW1): after any call or fault
-/// that may have made a page of a VMO family visible or replaced it, at its tail (the kernel's `cow_sync`), never inside a call's section.
-/// `spaces` holds every space (`SpaceNeed::Every`, until T335 slice E syncs a copy from its logger). One atomic load when nothing is pending.
-pub fn cow_sync<M: PhysMem, X: Machine>(
-    spaces: &mut crate::Spaces,
-    mem: &mut dyn MemAccess<M>,
-    machine: &mut X,
-) {
-    if !kcore::aspace::COPY_PENDING.load(core::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    // (each family owed a sync in turn, T305 B: its log and the address spaces under its section)
-    // (the harts that ran each space a translation went from, read after that space was cleared: OD158 (1))
-    // (each space a translation went from is flushed as it finishes, by its own ASIDs and the pages that went: the frames the copies replaced are the
-    // VMOs', given back only when their last reference goes, never here)
-    while let Some(f) = mem.copies() {
-        kcore::aspace::invalidate_copies_by(spaces.each_mut(), f.mm, f.vmos, |cell, space| {
-            machine.shootdown_batch(cell, &space.take_batch(), true);
-        });
-    }
-}
-
 /// `None`: `n` is not one of these calls. Each call is a frame of its own (KT13): this one only routes.
 pub fn proc_call<M: PhysMem, X: Machine>(
     n: usize,
@@ -1837,8 +1815,8 @@ fn proc_call_in<M: PhysMem, X: Machine>(
         nr::PROCESS_SELF => process_self(c),
         _ => return None,
     };
-    // (no call here runs the copy-on-write sync: it reaches every space, and the section holds the spaces `call_spaces` names. The kernel runs it at
-    // the tail of every call, before the thread is back in user mode: COW1, MM8)
+    // (no call here runs the copy-on-write sync: the thread that logged a copy walks it over the mappings a space at a time at the tail of its call,
+    // before it is back in user mode: COW1, MM8, T335 slice E)
     Some(r.map_err(e))
 }
 

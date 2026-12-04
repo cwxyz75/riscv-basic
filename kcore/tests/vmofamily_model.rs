@@ -9,9 +9,7 @@
 //! the limit). At the end everything is released and no frame, VMO or charge is left.
 mod common;
 use common::{FakeMem, Rng};
-use kcore::aspace::{
-    invalidate_copies, Access, AddressSpace, ChildMode, VmoError, Vmos, MAX_FAMILY_DEPTH,
-};
+use kcore::aspace::{Access, AddressSpace, ChildMode, VmoError, Vmos, MAX_FAMILY_DEPTH};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
 use kcore::pagetable::{PageTable, Perms, PhysMem};
@@ -139,9 +137,9 @@ impl World {
         Ok(c)
     }
 
-    /// What the kernel does after every call and fault (`ksys::cow_sync`).
+    /// What the kernel does after every call and fault (each logger's sync, `ksys::copy_sync`; here every entry at once).
     fn sync(&mut self) {
-        invalidate_copies(self.spaces.iter_mut(), &mut self.mm, &mut self.vmos);
+        common::sync_every_copy(self.spaces.iter_mut(), &mut self.mm, &mut self.vmos);
     }
 
     /// Access `page` of node `n` in space `si` like hardware: use the translation if it allows the access, else fault and retry.
@@ -959,7 +957,7 @@ fn two_buffers_that_alias_one_inherited_page_both_verify_and_copy() {
     verify_writable(&mut space, &mut mm, &mut vmos, &mut jobs, a2 + 8, 8).unwrap();
     copy_to_user_verified(&mut space, &mut mm, a1, &[1; 8]).expect("the first buffer");
     copy_to_user_verified(&mut space, &mut mm, a2 + 8, &[2; 8]).expect("the second buffer");
-    invalidate_copies(std::iter::once(&mut space), &mut mm, &mut vmos);
+    common::sync_every_copy(std::iter::once(&mut space), &mut mm, &mut vmos);
     space.destroy(&mut mm, &mut vmos, &mut jobs);
     vmos.release(&mut mm, &mut jobs, c).unwrap();
     vmos.release(&mut mm, &mut jobs, src).unwrap();
@@ -1087,12 +1085,11 @@ fn a_dying_dma_vmo_is_counted_once() {
     assert_eq!((t.frames, t.dma, held(&mm)), (0, 0, 0));
 }
 
-/// T261 PR 3 (OD158 (1)): `invalidate_copies_by` says which spaces lost a translation, once each and after their entries went, so the shootdown can go to
-/// the harts that ran those spaces and no others. Two spaces map a child of a snapshot; only the first has read (and so holds a translation of) the
-/// inherited page; a write to the child then replaces the page it shared.
+/// T261 PR 3 (OD158 (1)), as T335 slice E (OD285) does it: the logger's walk visits each space that maps the node, and a visit says whether that space
+/// lost a translation, so the shootdown goes to the harts that ran those spaces and no others. Two spaces map a child of a snapshot; only the first has
+/// read (and so holds a translation of) the inherited page; a write to the child (by thread 7) then replaces the page it shared.
 #[test]
-fn invalidate_copies_by_names_the_spaces_that_lost_a_translation() {
-    use kcore::aspace::invalidate_copies_by;
+fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
     let mut mm = Mm {
         db: FrameDb::new(400, 100),
         mem: FakeMem::default(),
@@ -1104,6 +1101,8 @@ fn invalidate_copies_by_names_the_spaces_that_lost_a_translation() {
         AddressSpace::new(PageTable::new(&mut mm).unwrap()),
         AddressSpace::new(PageTable::new(&mut mm).unwrap()),
     ];
+    spaces[0].set_owner_fresh(1);
+    spaces[1].set_owner_fresh(2);
     let src = vmos.create_in(&mut jobs, 1, job).unwrap();
     vmos.write(&mut mm, &mut jobs, src, 0, &[5]).unwrap();
     vmos.reserve_n(2).unwrap();
@@ -1122,19 +1121,32 @@ fn invalidate_copies_by_names_the_spaces_that_lost_a_translation() {
     spaces[0]
         .handle_fault(&mut mm, &mut vmos, &mut jobs, at, Access::Read)
         .unwrap();
-    // the child's page is written: the inherited frame it shared is replaced by a copy, and the copy log owes the spaces that mapped it a clear
+    // the child's page is written by thread 7: the inherited frame it shared is replaced by a copy, and thread 7 owes the spaces that mapped it a clear
+    vmos.set_logger(7);
     vmos.write(&mut mm, &mut jobs, c, 0, &[9]).unwrap();
-    let mut named = Vec::new();
-    let cleared =
-        invalidate_copies_by(spaces.iter_mut().enumerate(), &mut mm, &mut vmos, |i, _| {
-            named.push(i)
-        });
+    assert!(vmos.has_copies_of(7) && !vmos.has_copies_of(0));
+    let (mut named, mut visited, mut cleared) = (Vec::new(), Vec::new(), 0);
+    while let Some(mut w) = vmos.copy_sync_begin(7) {
+        while let Some(v) = w.next(&vmos) {
+            visited.push(v.owner);
+            let (first, count) = v.span();
+            let i = (v.owner - 1) as usize;
+            let n = spaces[i].unmap_vmo_pages(&mut mm, v.node, first, count);
+            if n > 0 {
+                named.push(i);
+            }
+            cleared += n;
+        }
+        vmos.copy_sync_end();
+    }
+    assert_eq!(visited, vec![1, 2], "both mappers are visited, once each");
     assert_eq!(
         named,
-        if cleared > 0 { vec![0] } else { vec![] },
-        "only the space that held a translation is named, and only when one went"
+        vec![0],
+        "only the space that held a translation is named"
     );
     assert!(cleared > 0, "the write must have made a translation stale");
+    assert!(!vmos.has_copies(), "the logger took its entries");
     for s in spaces {
         s.destroy(&mut mm, &mut vmos, &mut jobs);
     }

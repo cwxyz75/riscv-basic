@@ -10,7 +10,7 @@
 
 mod common;
 use common::FakeMem;
-use kcore::aspace::{invalidate_copies, Access, AddressSpace, ChildMode, Vmos};
+use kcore::aspace::{Access, AddressSpace, ChildMode, Vmos};
 use kcore::frame::FrameDb;
 use kcore::job::{JobId, Jobs, Limits, Resource};
 use kcore::pagetable::{PageTable, Perms, PhysMem};
@@ -60,7 +60,7 @@ impl World {
                     Access::Write,
                 )
                 .unwrap();
-            invalidate_copies(self.spaces.iter_mut(), &mut self.mm, &mut self.vmos);
+            common::sync_every_copy(self.spaces.iter_mut(), &mut self.mm, &mut self.vmos);
         }
         panic!("the store never resolved");
     }
