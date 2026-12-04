@@ -112,7 +112,7 @@ slowest job, inside about 12 minutes. A job that outgrows its budget fails loudl
 
 Measure before choosing (`TEST-TOOLS.md`, "Measuring"); do not guess. Raising a budget is a decision recorded here.
 
-Every other job keeps its own budget (20 for the tool-build job).
+Every other job keeps its own budget (20 for the tool-build job, and 20 for `kernel (shell test)`: it ran 7.8 to 8.2 minutes, then OF5's `ctest pshared` and `ctest pts pshared` steps took it past 10 and the job was cancelled, 2026-12-04; the owner's budget decision stands for the rest, and its wall time still sets the gate's).
 
 The host tests were split the same way (2026-12-01): one `host` job outgrew its then budget of 7 minutes (kcore's tests about 127 s, every other crate's about
 96 s, each with its build), so `host` runs kcore's and `host (rest)` the others', side by side.
