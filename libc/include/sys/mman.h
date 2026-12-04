@@ -18,4 +18,7 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off);
 int munmap(void *addr, size_t len);
 int mprotect(void *addr, size_t len, int prot);
 int msync(void *addr, size_t len, int flags);
+/* POSIX shared memory: a file /tmp/shm.NAME; map the descriptor MAP_SHARED to share it between processes. */
+int shm_open(const char *name, int oflag, mode_t mode);
+int shm_unlink(const char *name);
 #endif

@@ -86,6 +86,8 @@ long sysconf(int name);
 #define _SC_PAGESIZE 30
 #define _SC_PAGE_SIZE _SC_PAGESIZE
 #define _SC_NPROCESSORS_ONLN 84
+#define _SC_SEM_NSEMS_MAX 32 /* -1: no limit */
+#define _SC_SEM_VALUE_MAX 33
 int tcsetpgrp(int fd, pid_t pgrp);
 pid_t tcgetpgrp(int fd);
 int setpgid(pid_t pid, pid_t pgid);
