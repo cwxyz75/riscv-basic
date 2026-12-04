@@ -6167,7 +6167,7 @@ static INV_RELEASED: AtomicU64 = AtomicU64::new(0);
 static INV_LONGEST: AtomicU64 = AtomicU64::new(0);
 /// 1 while the pausers keep every hart but one.
 static INV_PAUSE: AtomicU32 = AtomicU32::new(0);
-/// The best effective priority main saw the walker run at in the last run.
+/// The best effective priority main saw the walker (at base 5) run at, over the runs.
 static INV_PEAK: AtomicU64 = AtomicU64::new(0);
 /// A `thread_set_sched` of the walker's or the faulter's that failed (its status), 0 if none.
 static INV_SCHED_BAD: AtomicU64 = AtomicU64::new(0);
@@ -6218,7 +6218,9 @@ extern "C" fn inv_faulter(_: usize) -> ! {
         let t1 = sys::clock_get();
         INV_IN.store(0, Ordering::SeqCst);
         INV_LONGEST.fetch_max(t1 - t0, Ordering::SeqCst);
-        if INV_HELD.load(Ordering::SeqCst) == n {
+        // (the held store, or one after it: either went through after the walk ended)
+        let held = INV_HELD.load(Ordering::SeqCst);
+        if held != 0 && held <= n {
             INV_RELEASED.store(t1.max(1), Ordering::SeqCst);
             break;
         }
@@ -6257,15 +6259,7 @@ fn inv_run(hogs: &[FPeer], words: u64, harts: u64) -> Result<Option<u64>, Detail
     for w in [&INV_STOP, &INV_PAUSE] {
         w.store(0, Ordering::SeqCst);
     }
-    for w in [
-        &INV_SCHED_BAD,
-        &INV_DONE,
-        &INV_IN,
-        &INV_HELD,
-        &INV_RELEASED,
-        &INV_LONGEST,
-        &INV_PEAK,
-    ] {
+    for w in [&INV_SCHED_BAD, &INV_DONE, &INV_IN, &INV_HELD, &INV_RELEASED] {
         w.store(0, Ordering::SeqCst);
     }
     // SAFETY: the busy peers' page, mapped read-write here by the caller.
@@ -6273,71 +6267,26 @@ fn inv_run(hogs: &[FPeer], words: u64, harts: u64) -> Result<Option<u64>, Detail
         core::ptr::write_volatile((words + INV_STOP_WORD) as *mut u32, 0);
         core::ptr::write_volatile((words + INV_GO) as *mut u32, 0);
     }
-    // the busy threads (in processes of their own: a sleep or a call of theirs is not one the walk over this process holds) go to 20 and sleep on the
-    // go word; a moment for them to take the command
-    for h in hogs {
-        h.send(
-            b'H',
-            rt::abi::futex_flags::SHARED,
-            [INV_GO as u32, INV_STOP_WORD as u32, 20, 30_000, 3000],
-        )?;
-    }
-    inv_sleep(20);
-    // every hart but one kept at 31, so that the walker, the faulter and the busy threads share one hart, and main, at 31 too, takes it from them
-    // whenever it wakes: while main looks, nothing it looks at moves, and the walk holds no lock (main takes the hart at the walk's switch point)
-    INV_PAUSE.store(1, Ordering::SeqCst);
-    let mut pausers = Vec::new();
-    for _ in 1..harts {
-        pausers.push(new_thread(inv_pauser, 0)?);
-    }
-    let faulter = new_thread(inv_faulter, 0)?;
-    let walker = new_thread(inv_walker, 0)?;
-    // (main looks at the walker's effective priority each millisecond; between two looks the walker and the faulter run. Only the faulter, at 30, can lend
-    // the walker, at 5, 30, and only while the fence holds it off: seen, that is the lend, and the store under way is the one held)
-    let deadline = sys::clock_get() + 20_000;
-    let mut peak = 0u64;
-    while INV_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
-        let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
-        if sys::object_get_info(walker, rt::abi::info::THREAD, &mut buf).status == 0 {
-            let info = rt::abi::info::ThreadInfo::from_bytes(&buf);
-            // (a walker that has not yet run its `thread_set_sched(5)` still has main's 31 as its base: only a walker at 5 counts)
-            if info.base_priority != 5 {
-                inv_sleep(1);
-                continue;
-            }
-            let eff = info.effective_priority;
-            peak = peak.max(eff);
-            let n = INV_IN.load(Ordering::SeqCst);
-            if eff >= 30 && n != 0 {
-                INV_HELD.store(n, Ordering::SeqCst);
-                break;
-            }
-        }
-        inv_sleep(1);
-    }
-    INV_PEAK.store(peak, Ordering::SeqCst);
-    let held = INV_HELD.load(Ordering::SeqCst) != 0;
-    // then every hart is free and the busy threads, one more than harts at 20, are woken: lent 30, the walker runs over them and ends its walk long
-    // before they stop (without the lend it would wait three seconds for them)
-    let woken = sys::clock_get();
+    let (mut threads, mut sent) = (Vec::new(), 0usize);
+    let looked = inv_look(hogs, words, harts, &mut threads, &mut sent);
+    // (on every path, a failed step included: the pausers and the faulter stop, the busy peers are told to stop and woken, every thread is waited for)
     INV_PAUSE.store(0, Ordering::SeqCst);
-    if held {
-        inv_go(words);
-        while INV_RELEASED.load(Ordering::SeqCst) == 0 && sys::clock_get() < woken + 10_000 {
-            inv_sleep(2);
-        }
-    }
     INV_STOP.store(1, Ordering::SeqCst);
     // SAFETY: as above.
     unsafe { core::ptr::write_volatile((words + INV_STOP_WORD) as *mut u32, 1) };
     inv_go(words);
-    for t in pausers.into_iter().chain([faulter, walker]) {
+    for t in threads {
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
         sys::handle_close(t);
     }
-    for h in hogs {
-        ensure_eq!(h.reply(10_000)?.0, 0, "a busy peer's thread_set_sched(20)");
+    for h in hogs.iter().take(sent) {
+        ensure_eq!(
+            h.reply(40_000)?.0,
+            0,
+            "a busy peer's thread_set_sched(20) and its sleep on the go word"
+        );
     }
+    let (held, woken) = looked?;
     ensure!(
         INV_DONE.load(Ordering::SeqCst) != 0,
         "the walker never ended"
@@ -6357,6 +6306,69 @@ fn inv_run(hogs: &[FPeer], words: u64, harts: u64) -> Result<Option<u64>, Detail
         INV_LONGEST.load(Ordering::SeqCst)
     );
     Ok(Some(released.saturating_sub(woken)))
+}
+
+/// The part of `inv_run` that can fail: the threads it made go in `threads` and the busy peers it commanded are counted in `sent`, for the caller to end
+/// and wait for. Whether main saw the lend, and when the busy threads were woken.
+fn inv_look(
+    hogs: &[FPeer],
+    words: u64,
+    harts: u64,
+    threads: &mut Vec<u64>,
+    sent: &mut usize,
+) -> Result<(bool, u64), Detail> {
+    // the busy threads (in processes of their own: a sleep or a call of theirs is not one the walk over this process holds) go to 20 and sleep on the
+    // go word; a moment for them to take the command
+    for h in hogs {
+        h.send(
+            b'H',
+            rt::abi::futex_flags::SHARED,
+            [INV_GO as u32, INV_STOP_WORD as u32, 20, 30_000, 3000],
+        )?;
+        *sent += 1;
+    }
+    inv_sleep(20);
+    // every hart but one kept at 31, so that the walker, the faulter and the busy threads share one hart, and main, at 31 too, takes it from them
+    // whenever it wakes: while main looks, nothing it looks at moves, and the walk holds no lock (main takes the hart at the walk's switch point)
+    INV_PAUSE.store(1, Ordering::SeqCst);
+    for _ in 1..harts {
+        threads.push(new_thread(inv_pauser, 0)?);
+    }
+    threads.push(new_thread(inv_faulter, 0)?);
+    let walker = new_thread(inv_walker, 0)?;
+    threads.push(walker);
+    // (main looks at the walker's effective priority each millisecond; between two looks the walker and the faulter run. Only the faulter, at 30, can lend
+    // the walker, at 5, 30, and only while the fence holds it off: seen, that is the lend, and the store under way is the one held)
+    let deadline = sys::clock_get() + 20_000;
+    while INV_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
+        let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+        if sys::object_get_info(walker, rt::abi::info::THREAD, &mut buf).status == 0 {
+            let info = rt::abi::info::ThreadInfo::from_bytes(&buf);
+            // (a walker that has not yet run its `thread_set_sched(5)` still has main's 31 as its base: only a walker at 5 counts)
+            if info.base_priority == 5 {
+                let eff = info.effective_priority;
+                INV_PEAK.fetch_max(eff, Ordering::SeqCst);
+                let n = INV_IN.load(Ordering::SeqCst);
+                if eff >= 30 && n != 0 {
+                    INV_HELD.store(n, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+        inv_sleep(1);
+    }
+    // then every hart is free and the busy threads, one more than harts at 20, are woken: lent 30, the walker runs over them and ends its walk long
+    // before they stop (without the lend it would wait three seconds for them)
+    let held = INV_HELD.load(Ordering::SeqCst) != 0;
+    let woken = sys::clock_get();
+    INV_PAUSE.store(0, Ordering::SeqCst);
+    if held {
+        inv_go(words);
+        while INV_RELEASED.load(Ordering::SeqCst) == 0 && sys::clock_get() < woken + 10_000 {
+            inv_sleep(2);
+        }
+    }
+    Ok((held, woken))
 }
 
 /// T335 C (OD284): no unbounded priority inversion on the SNAPSHOT fence. A walker at priority 5 takes a SNAPSHOT of a VMO twelve other processes map
@@ -6397,6 +6409,8 @@ fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome 
         sys::thread_set_sched(0, 31, 0),
         "main to the top of the normal band",
     )?;
+    INV_PEAK.store(0, Ordering::SeqCst);
+    INV_LONGEST.store(0, Ordering::SeqCst);
     let (mut took, mut runs) = (None, 0);
     for _ in 0..3 {
         runs += 1;

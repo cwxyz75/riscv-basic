@@ -2911,7 +2911,7 @@ fn cloned_signaller() -> i32 {
 /// (the reply to `b'D'` comes after a `b'U'`, and never after a `b'X'`); `b'F'` store `a` and `c` at o1 by turns, as fast as it can, for `b` ms or until the word
 /// at o2 is not 0 (a1 is how many stores: T335 slice D's rewriter of a PI word); `b'A'` touch every page of the mapping (a1 is how many); `b'H'` at priority `a`, sleep on o1 (with the flags)
 /// until it is not 0, `b` ms at most, then spin for `c` ms or until the word at o2 is not 0 (a busy thread outside the tested process: OD284's inversion test; the
-/// status is `thread_set_sched`'s). The process ends when the channel closes or a command is not one of these.
+/// status is `thread_set_sched`'s, or a refused sleep's). The process ends when the channel closes or a command is not one of these.
 fn futex_peer() -> i32 {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
@@ -3006,13 +3006,21 @@ fn futex_peer() -> i32 {
                 // (a busy thread in a process of its own: at priority `a`, asleep on the word at o1 (with `flags`) until it is not 0, for `bb` ms at
                 // most, then on the CPU for `cc` ms or until the word at o2 is set; the sleep is on a word of the peers' own VMO, so a walk over
                 // another process's space does not hold it)
-                let set = rt::sys::thread_set_sched(0, a as u8, 0).status;
+                let mut set = rt::sys::thread_set_sched(0, a as u8, 0).status;
                 let deadline = after(bb);
+                // (a sleep the kernel refuses, other than for a deadline passed or a word already set, is the answer: the test sees it)
                 // SAFETY: as above (the go word at o1).
-                while unsafe { core::ptr::read_volatile(word(o1)) } == 0
+                while set == 0
+                    && unsafe { core::ptr::read_volatile(word(o1)) } == 0
                     && rt::sys::clock_get() < deadline
                 {
-                    rt::sys::futex_wait_ext(word(o1), 0, deadline, flags, u32::MAX);
+                    let w = rt::sys::futex_wait_ext(word(o1), 0, deadline, flags, u32::MAX).status;
+                    if w != 0
+                        && w != rt::abi::status::Status::TimedOut as i32
+                        && w != rt::abi::status::Status::ShouldWait as i32
+                    {
+                        set = w;
+                    }
                 }
                 let until = rt::sys::clock_get() + u64::from(cc);
                 // SAFETY: as above (the stop word at o2).
