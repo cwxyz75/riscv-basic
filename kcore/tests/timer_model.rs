@@ -586,7 +586,7 @@ fn the_object_signal_follows_expiry_take_set_and_cancel() {
         50_000,
         "the creating thread's slack"
     );
-    timer_set_in(&mut reg, &t, h, &env, one_shot(5_000)).unwrap();
+    timer_set_in(&mut reg, &t, h, &env, (one_shot(5_000), 0)).unwrap();
     assert_eq!(sig(&reg, &t, h), 0, "armed, not due");
     env.now = 5_000;
     assert_eq!(timers_expire(&mut reg, 1, env.now), 1);
@@ -599,10 +599,10 @@ fn the_object_signal_follows_expiry_take_set_and_cancel() {
     assert_eq!(sig(&reg, &t, h), 0, "taking clears the level");
     assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(0));
     // a deadline in the past fires at once, in the call
-    timer_set_in(&mut reg, &t, h, &env, one_shot(10)).unwrap();
+    timer_set_in(&mut reg, &t, h, &env, (one_shot(10), 0)).unwrap();
     assert_eq!(sig(&reg, &t, h), signals::SIGNALED);
     // setting again replaces the arming and clears the signal and the count
-    timer_set_in(&mut reg, &t, h, &env, one_shot(9_000)).unwrap();
+    timer_set_in(&mut reg, &t, h, &env, (one_shot(9_000), 0)).unwrap();
     assert_eq!(sig(&reg, &t, h), 0);
     assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(0));
     // cancel clears the signal and the count
@@ -633,16 +633,19 @@ fn a_closed_timer_never_fires_and_leaves_no_queue_entry() {
         period: 0,
         slack: Some(0),
     };
-    timer_set_in(&mut reg, &t, h, &env, sp).unwrap();
+    timer_set_in(&mut reg, &t, h, &env, (sp, 0)).unwrap();
     timer_set_in(
         &mut reg,
         &t,
         keep,
         &env,
-        Spec {
-            deadline: 2_500,
-            ..sp
-        },
+        (
+            Spec {
+                deadline: 2_500,
+                ..sp
+            },
+            0,
+        ),
     )
     .unwrap();
     assert_eq!(reg.timers.live(), 2);
@@ -688,12 +691,15 @@ fn the_calls_check_the_handle_and_its_rights_in_order() {
     };
     for (r, want) in [
         (
-            timer_set_in(&mut reg, &t, abi::Handle(0), &env, sp),
+            timer_set_in(&mut reg, &t, abi::Handle(0), &env, (sp, 0)),
             Status::BadHandle,
         ),
-        (timer_set_in(&mut reg, &t, ev, &env, sp), Status::WrongType),
         (
-            timer_set_in(&mut reg, &t, weak, &env, sp),
+            timer_set_in(&mut reg, &t, ev, &env, (sp, 0)),
+            Status::WrongType,
+        ),
+        (
+            timer_set_in(&mut reg, &t, weak, &env, (sp, 0)),
             Status::AccessDenied,
         ),
         (timer_cancel_in(&mut reg, &t, ev), Status::WrongType),
@@ -707,8 +713,17 @@ fn the_calls_check_the_handle_and_its_rights_in_order() {
             Status::WrongType,
         ),
         (
-            timer_set_in(&mut reg, &t, h, &env, Spec { clock: 1, ..sp }),
+            timer_set_in(&mut reg, &t, h, &env, (Spec { clock: 3, ..sp }, 0)),
             Status::InvalidArgs,
+        ),
+        (
+            // (a subject on the monotonic clock is refused; a CPU clock with no subject is a bad handle)
+            timer_set_in(&mut reg, &t, h, &env, (sp, 7)),
+            Status::InvalidArgs,
+        ),
+        (
+            timer_set_in(&mut reg, &t, h, &env, (Spec { clock: 1, ..sp }, 0)),
+            Status::BadHandle,
         ),
     ] {
         assert_eq!(r, Err(want));

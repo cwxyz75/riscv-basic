@@ -20,6 +20,7 @@
 //! interrupt takes the next batch. `migrate` moves a budget of entries.
 
 use crate::chunkvec::ChunkVec;
+pub use crate::cpuclock::{ClockTag, CpuSource, Subject};
 use crate::object::ObjId;
 use crate::sync::{AtomicU64, Ordering};
 use abi::status::Status;
@@ -35,6 +36,9 @@ pub const BATCH: usize = 16;
 pub const MAX_SLACK: u64 = crate::sched2::MAX_SLACK;
 /// The slot of "no slot".
 const NO_SLOT: u32 = u32::MAX;
+/// The most timers armed on a CPU clock at once, in the whole system (OF2): a stand-in for a per-job quota like the other backstops (`abi::limits`), and what
+/// bounds the work of a CPU expiry and of finding a subject's earliest deadline (KW1). `timer_set` on a CPU clock beyond it is QUOTA.
+pub const MAX_CPU_TIMERS: usize = 256;
 
 /// What the other harts and the tick may read about a hart's timers **without the object lock**: the soft expiry of the first timer in its heap (the tick
 /// asks "is anything due?" with one load) and its hard expiry (what `program_timer` arms the hardware for). Both are [`NEVER`] when nothing is queued. Written
@@ -89,6 +93,10 @@ struct Slot {
     /// An expiry has been seen and not taken: the signal is up.
     pending: bool,
     clock: u64,
+    /// What a timer on a CPU clock is set on ([`Subject::None`] on the monotonic clock).
+    subject: Subject,
+    /// The slot is in the CPU list (`TimerSet::cpu`): armed on a CPU clock.
+    cpu: bool,
     /// The next expiry not yet counted (soft). For a periodic timer, the first of the periods that `take` has not counted.
     deadline: u64,
     period: u64,
@@ -105,6 +113,8 @@ impl Slot {
         armed: false,
         pending: false,
         clock: 0,
+        subject: Subject::None,
+        cpu: false,
         deadline: NEVER,
         period: 0,
         slack: 0,
@@ -115,7 +125,8 @@ impl Slot {
 
     /// The hard expiry that orders the heap: [`NEVER`] for a slot that is not waiting for its deadline.
     fn key(&self) -> u64 {
-        if self.live && self.armed && !self.pending {
+        // (a timer on a CPU clock has no wall-clock expiry: the scheduler's alarm finds it, `TimerSet::expire_cpu`)
+        if self.live && self.armed && !self.pending && self.clock == abi::timer::CLOCK_MONOTONIC {
             self.deadline.saturating_add(self.slack)
         } else {
             NEVER
@@ -189,6 +200,26 @@ pub struct TimerSet {
     heaps: Vec<ChunkVec<u32>>,
     live: usize,
     hints: Option<&'static Hints>,
+    /// The timers armed on a CPU clock (OF2), at most [`MAX_CPU_TIMERS`] (its room is made once, in `new`).
+    cpu: Vec<CpuEnt>,
+    /// The scheduler as the CPU clocks' source (the kernel, once, at boot; the tests give theirs).
+    src: Option<&'static dyn CpuSource>,
+}
+
+/// One timer in the CPU list.
+struct CpuEnt {
+    slot: u32,
+}
+
+/// What a timer on a CPU clock is set on, as `timer_set` resolved it from the subject handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CpuSubject {
+    /// The CPU clock of the thread with this scheduler id.
+    Thread(u64),
+    /// The CPU clock of the process whose record in the clock table this tag names.
+    Process(ClockTag),
+    /// A subject that has ended already (a terminated thread or process, or one with no clock): the timer fires in the call, by the rule of `subject_gone`.
+    Gone,
 }
 
 impl Default for TimerSet {
@@ -306,7 +337,19 @@ impl TimerSet {
             heaps,
             live: 0,
             hints: None,
+            cpu: Vec::with_capacity(MAX_CPU_TIMERS),
+            src: None,
         }
+    }
+
+    /// Give the table the scheduler's CPU clocks (the kernel, once, at boot, with the hints; without it a timer on a CPU clock is INVALID_ARGS).
+    pub fn set_cpu_source(&mut self, src: &'static dyn CpuSource) {
+        self.src = Some(src);
+    }
+
+    /// Timers armed on a CPU clock.
+    pub fn cpu_armed(&self) -> usize {
+        self.cpu.len()
     }
 
     /// Give the table the cells its heaps' first entries are published in (the kernel, once, at boot; the tests leak one).
@@ -429,6 +472,8 @@ impl TimerSet {
         if !s.live {
             return;
         }
+        self.cpu_leave(slot);
+        let s = self.slots.get(slot as usize).copied().unwrap_or(s);
         let h = self.hart_ix(s.hart as usize);
         if let Some(heap) = self.heaps.get_mut(h) {
             heap_remove(heap, &mut self.slots, s.pos as usize);
@@ -513,8 +558,10 @@ impl TimerSet {
         let Some(before) = self.slots.get(slot as usize).map(|s| s.pending) else {
             return false;
         };
+        self.cpu_leave(slot);
         if let Some(s) = self.slots.get_mut(slot as usize) {
             s.clock = spec.clock;
+            s.subject = Subject::None;
             s.deadline = spec.deadline;
             s.period = spec.period;
             if let Some(sl) = spec.slack {
@@ -543,6 +590,7 @@ impl TimerSet {
         let was = s.pending;
         s.armed = false;
         s.pending = false;
+        self.cpu_leave(slot);
         self.requeue(slot);
         was
     }
@@ -580,6 +628,7 @@ impl TimerSet {
             self.rehome(slot, hart);
         }
         self.requeue(slot);
+        self.cpu_sync(slot);
         (n, s.pending)
     }
 
@@ -674,6 +723,235 @@ impl TimerSet {
             .map(|s| s.hart as usize)
     }
 
+    // ---- OF2: timers on the CPU clock of a thread or of a process
+
+    /// The CPU time of a subject now, if the scheduler still has it.
+    fn cpu_of_subject(&self, subject: Subject) -> Option<u64> {
+        match subject {
+            Subject::Thread(t) => self.src?.thread_cpu(t),
+            Subject::Process(tag) => self.src?.process_cpu(tag),
+            Subject::None => None,
+        }
+    }
+
+    /// The subject's alarm again: the earliest deadline of its timers in the CPU list that are armed and not signalled ([`NEVER`] if none), given to the
+    /// scheduler (a thread's record, a process's clock). Bounded: the list has at most [`MAX_CPU_TIMERS`] entries.
+    fn cpu_rearm(&self, subject: Subject) {
+        let Some(src) = self.src else { return };
+        let mut at = NEVER;
+        for e in &self.cpu {
+            if let Some(s) = self.slots.get(e.slot as usize) {
+                if s.subject == subject && s.armed && !s.pending {
+                    at = at.min(s.deadline);
+                }
+            }
+        }
+        match subject {
+            Subject::Thread(t) => src.thread_alarm(t, at),
+            Subject::Process(tag) => src.process_alarm(tag, at),
+            Subject::None => {}
+        }
+    }
+
+    /// Take `slot` out of the CPU list, if it is in it, and give its subject its alarm again.
+    fn cpu_leave(&mut self, slot: u32) {
+        let Some(at) = self.cpu.iter().position(|e| e.slot == slot) else {
+            return;
+        };
+        self.cpu.swap_remove(at);
+        let subject = match self.slots.get_mut(slot as usize) {
+            Some(s) => {
+                s.cpu = false;
+                s.subject
+            }
+            None => return,
+        };
+        self.cpu_rearm(subject);
+    }
+
+    /// After a change to a timer that may be in the CPU list (a take moved a periodic timer's deadline, a one-shot's count was taken): leave the list if it is
+    /// not armed, and give its subject its alarm again.
+    fn cpu_sync(&mut self, slot: u32) {
+        let Some(s) = self.slots.get(slot as usize).copied() else {
+            return;
+        };
+        if !s.cpu {
+            return;
+        }
+        if !s.armed {
+            self.cpu_leave(slot);
+            return;
+        }
+        self.cpu_rearm(s.subject);
+    }
+
+    /// `timer_set` on a CPU clock: replace whatever the timer was doing, in one step, as `set` does, but the deadline is **absolute CPU time of the subject** (what
+    /// `object_get_info` shows as the subject's `cpu_ns`). A deadline the subject's clock has reached fires in the call; so does a subject that has ended (the rule of
+    /// `subject_gone`). Otherwise the timer joins the CPU list and the scheduler is given the subject's earliest deadline.
+    ///
+    /// INVALID_ARGS without a CPU source or for a clock that is not a CPU clock; QUOTA when [`MAX_CPU_TIMERS`] timers are armed already and this one would be
+    /// one more. **Nothing changes on an error.** Returns whether the signal changed. Allocates nothing.
+    pub fn set_cpu(&mut self, slot: u32, spec: Spec, subject: CpuSubject) -> Result<bool, Status> {
+        let Some(src) = self.src else {
+            return Err(Status::InvalidArgs);
+        };
+        if spec.clock == abi::timer::CLOCK_MONOTONIC {
+            return Err(Status::InvalidArgs);
+        }
+        let Some(cur) = self.slots.get(slot as usize).copied().filter(|s| s.live) else {
+            return Err(Status::BadHandle);
+        };
+        let sub = match subject {
+            CpuSubject::Thread(t) => Subject::Thread(t),
+            CpuSubject::Process(tag) => Subject::Process(tag),
+            CpuSubject::Gone => Subject::None,
+        };
+        // (the clock is read before anything changes: a deadline that is reached, or a subject that is gone, takes no place in the list, so the bound does not
+        // refuse it)
+        let reached = spec.deadline != NEVER && {
+            src.sync();
+            !matches!(self.cpu_of_subject(sub), Some(now) if spec.deadline > now)
+        };
+        let waits = spec.deadline != NEVER && !reached;
+        if waits && !cur.cpu && self.cpu.len() >= MAX_CPU_TIMERS {
+            return Err(Status::Quota);
+        }
+        self.cpu_leave(slot);
+        if let Some(s) = self.slots.get_mut(slot as usize) {
+            s.clock = spec.clock;
+            s.subject = sub;
+            s.deadline = spec.deadline;
+            s.period = spec.period;
+            if let Some(sl) = spec.slack {
+                s.slack = sl.min(MAX_SLACK);
+            }
+            s.armed = spec.deadline != NEVER;
+            s.pending = false;
+        }
+        self.requeue(slot);
+        let mut due = false;
+        if waits {
+            // (room: the length was checked, and a slot that was in the list left it above)
+            if self.cpu.len() < MAX_CPU_TIMERS {
+                self.cpu.push(CpuEnt { slot });
+                if let Some(s) = self.slots.get_mut(slot as usize) {
+                    s.cpu = true;
+                }
+                self.cpu_rearm(sub);
+            }
+        } else if reached {
+            // (reached already, or the subject is gone: fires in the call)
+            self.fire(slot);
+            if let Some(s) = self.slots.get_mut(slot as usize) {
+                s.armed = false;
+            }
+            due = true;
+        }
+        Ok(cur.pending || due)
+    }
+
+    /// The timer interrupt of a hart whose charge found a CPU clock at its alarm (OF2): fire every timer in the CPU list whose subject's clock has reached its
+    /// deadline, at most `out.len()` (KW1), and name their objects in `out`; the subjects are given their alarms again. Returns how many fired; a full batch
+    /// means more may be due (the caller raises the hart's hit again). Allocates nothing; no scheduler call but the alarms and the thread read.
+    pub fn expire_cpu(&mut self, out: &mut [Option<ObjId>]) -> usize {
+        if self.src.is_none() {
+            return 0;
+        }
+        let mut n = 0;
+        let mut i = 0;
+        while n < out.len() {
+            let Some(e) = self.cpu.get(i) else { break };
+            let slot = e.slot;
+            let Some(s) = self.slots.get(slot as usize).copied() else {
+                i = i.saturating_add(1);
+                continue;
+            };
+            if !s.armed || s.pending {
+                i = i.saturating_add(1);
+                continue;
+            }
+            let now = self.cpu_of_subject(s.subject);
+            if now.is_some_and(|now| s.deadline > now) {
+                i = i.saturating_add(1);
+                continue;
+            }
+            // (due, or the subject is gone: it fires once and is disarmed)
+            self.fire(slot);
+            let gone = now.is_none();
+            let one_shot = self.slots.get(slot as usize).is_some_and(|t| !t.armed) || gone;
+            if gone {
+                if let Some(t) = self.slots.get_mut(slot as usize) {
+                    t.armed = false;
+                }
+            }
+            if one_shot {
+                self.cpu.swap_remove(i);
+                if let Some(t) = self.slots.get_mut(slot as usize) {
+                    t.cpu = false;
+                }
+            } else {
+                i = i.saturating_add(1);
+            }
+            if let (Some(o), Some(obj)) = (out.get_mut(n), s.obj) {
+                *o = Some(obj);
+                n = n.saturating_add(1);
+            }
+            self.cpu_rearm(s.subject);
+        }
+        n
+    }
+
+    /// The subject has ended (a thread's last switch, a process's end): every timer set on it fires once now, whether or not its deadline was reached, and is
+    /// disarmed; the objects of the ones that fired are named in `out`, at most `out.len()` of them. Returns how many; **a full `out` means more may remain**: call
+    /// again. This is the one rule for a subject that goes away: a waiter on the timer wakes, and the timer never fires again (no more CPU time can pass).
+    /// Bounded by `out.len()`; allocates nothing.
+    pub fn subject_gone(&mut self, subject: Subject, out: &mut [Option<ObjId>]) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        while n < out.len() {
+            let Some(e) = self.cpu.get(i) else { break };
+            let slot = e.slot;
+            if self.slots.get(slot as usize).map(|s| s.subject) != Some(subject) {
+                i = i.saturating_add(1);
+                continue;
+            }
+            self.cpu.swap_remove(i);
+            self.fire(slot);
+            let mut obj = None;
+            if let Some(t) = self.slots.get_mut(slot as usize) {
+                t.armed = false;
+                t.cpu = false;
+                obj = t.obj;
+            }
+            if let (Some(o), Some(slot_out)) = (obj, out.get_mut(n)) {
+                *slot_out = Some(o);
+                n = n.saturating_add(1);
+            }
+        }
+        if n < out.len() {
+            // (the subject has no timer left: a process's clock keeps no alarm; a thread's record is gone or about to be)
+            if let (Subject::Process(tag), Some(src)) = (subject, self.src) {
+                src.process_alarm(tag, NEVER);
+            }
+        }
+        n
+    }
+
+    /// The time the timer's own clock shows now: `mono` for the monotonic clock, the subject's CPU time for a CPU clock (with the accounts brought up to date).
+    pub fn clock_time(&self, slot: u32, mono: u64) -> u64 {
+        let Some(s) = self.slots.get(slot as usize).filter(|s| s.live) else {
+            return mono;
+        };
+        if s.clock == abi::timer::CLOCK_MONOTONIC {
+            return mono;
+        }
+        if let Some(src) = self.src {
+            src.sync();
+        }
+        // (a timer whose subject has ended is not armed: nothing reads the time of its clock)
+        self.cpu_of_subject(s.subject).unwrap_or(0)
+    }
+
     /// The invariants (the tests and the kernel's debug audit): every live slot is in exactly one heap at the position it records, each heap is ordered,
     /// the free list holds exactly the slots that are not live, the live count is right and the hints show the tops.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts of the entries of one table
@@ -732,6 +1010,32 @@ impl TimerSet {
                 "{free} free and {live} live of {} slots",
                 self.slots.len()
             ));
+        }
+        // (OF2) the CPU list holds exactly the live slots that are marked, each armed on a CPU clock, and no more than the bound
+        if self.cpu.len() > MAX_CPU_TIMERS {
+            return Err(format!("{} CPU timers", self.cpu.len()));
+        }
+        let marked = self.slots.iter().filter(|s| s.live && s.cpu).count();
+        if marked != self.cpu.len() {
+            return Err(format!(
+                "{marked} slots marked CPU, {} in the list",
+                self.cpu.len()
+            ));
+        }
+        for e in &self.cpu {
+            let s = self
+                .slots
+                .get(e.slot as usize)
+                .ok_or_else(|| format!("the CPU list names slot {}", e.slot))?;
+            if !s.live || !s.cpu || !s.armed || s.clock == abi::timer::CLOCK_MONOTONIC {
+                return Err(format!(
+                    "the CPU list holds slot {}, which is not an armed CPU timer",
+                    e.slot
+                ));
+            }
+            if self.cpu.iter().filter(|x| x.slot == e.slot).count() != 1 {
+                return Err(format!("slot {} is in the CPU list twice", e.slot));
+            }
         }
         if let Some(hints) = self.hints {
             for h in 0..self.heaps.len() {

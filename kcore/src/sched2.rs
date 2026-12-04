@@ -113,6 +113,10 @@ pub struct ThreadSched {
     pub runnable_since: Time,
     pub started: Time,
     pub cpu: Time,
+    /// The CPU time (`cpu`) at which a timer on this thread's CPU clock waits (OF2): `NEVER` for none. Set by the timer table; the charge tests it.
+    pub cpu_alarm: Time,
+    /// The CPU clock of the thread's process, which every charge of this thread adds to (OF2): its tag in the `ClockTable`; 0 for a kernel thread.
+    pub pclock: crate::cpuclock::ClockTag,
     pub group: u32,
     pub job: u32,
     pub class_words: [u64; 4],
@@ -162,6 +166,7 @@ fn debug_threadsched_2(s: &ThreadSched, d: &mut core::fmt::DebugStruct<'_, '_>) 
     d.field("runnable_since", &s.runnable_since);
     d.field("started", &s.started);
     d.field("cpu", &s.cpu);
+    d.field("cpu_alarm", &s.cpu_alarm);
     d.field("group", &s.group);
     d.field("job", &s.job);
 }
@@ -697,6 +702,13 @@ pub struct HartRq<N: Class> {
     rt_ran: Time,
     /// Threads demoted here in the window `win`: the window's end puts them back.
     demoted: BTreeSet<Tid>,
+    /// A charge on this hart found a CPU clock (a thread's or a process's) at or past its alarm (OF2): the hart's next event is now, and the timer interrupt
+    /// that takes it runs the CPU timers (`take_cpu_hit`).
+    cpu_hit: bool,
+    /// The CPU clocks of the processes (shared by every hart's queue).
+    clocks: Option<alloc::sync::Arc<crate::cpuclock::ClockTable>>,
+    /// The harts a process's threads can run on at once (the online count, set by the scheduler): a process's alarm is armed for the earliest it can be reached.
+    parallel: Time,
 }
 
 impl<N: Class> HartRq<N> {
@@ -717,6 +729,9 @@ impl<N: Class> HartRq<N> {
             win: 0,
             rt_ran: 0,
             demoted: BTreeSet::new(),
+            cpu_hit: false,
+            clocks: None,
+            parallel: 1,
         }
     }
 
@@ -978,6 +993,8 @@ impl<N: Class> HartRq<N> {
                 runnable_since: self.now,
                 started: self.now,
                 cpu: 0,
+                cpu_alarm: crate::cpuclock::NEVER,
+                pclock: 0,
                 group: 0,
                 job: 0,
                 class_words: [0; 4],
@@ -1312,7 +1329,11 @@ impl<N: Class> HartRq<N> {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        match (timer_slice, self.enforce_event()) {
+        let ev = match (timer_slice, self.enforce_event()) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        match (ev, self.cpu_event()) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
@@ -1334,11 +1355,84 @@ impl<N: Class> HartRq<N> {
                 t.cpu += dt;
                 t.slice_left = t.slice_left.saturating_sub(dt);
                 self.charge_job(&t, dt);
+                // (OF2: a thread with no CPU timer and no process clock pays this test and nothing else: an allocation-free, lock-free hook)
+                if t.cpu_alarm != crate::cpuclock::NEVER || t.pclock != 0 {
+                    self.cpu_hit |= self.cpu_hook(&t, dt);
+                }
                 self.threads.insert(c, t);
             }
         }
         let ran = self.cur.filter(|&c| Some(c) != self.idle);
         self.enforce_tick(ran, dt)
+    }
+
+    /// OF2's hook on a charge: thread `t` ran `dt` more. Adds it to its process's clock, and says whether either clock has reached its alarm.
+    fn cpu_hook(&self, t: &ThreadSched, dt: Time) -> bool {
+        let thread = t.cpu >= t.cpu_alarm;
+        let process = self.clocks.as_ref().is_some_and(|c| c.charge(t.pclock, dt));
+        thread || process
+    }
+
+    /// The CPU clocks of the processes, shared by every hart's queue.
+    pub fn set_clock_table(&mut self, table: alloc::sync::Arc<crate::cpuclock::ClockTable>) {
+        self.clocks = Some(table);
+    }
+
+    /// A charge found a CPU clock at its alarm since the last call: report it once (the timer interrupt then runs the CPU timers).
+    pub fn take_cpu_hit(&mut self) -> bool {
+        core::mem::take(&mut self.cpu_hit)
+    }
+
+    /// Say a CPU alarm is (still) reached: this hart's next event is now (the timer table had more due than one interrupt takes).
+    pub fn raise_cpu_hit(&mut self) {
+        self.cpu_hit = true;
+    }
+
+    /// Give thread `tid` its CPU alarm (the CPU time at which a timer on its clock waits; `NEVER`: none).
+    pub fn set_cpu_alarm(&mut self, tid: Tid, at: Time) -> Result<(), Error> {
+        self.threads
+            .get_mut(&tid)
+            .ok_or(Error::NoSuchThread)?
+            .cpu_alarm = at;
+        Ok(())
+    }
+
+    /// Give thread `tid` its process's CPU clock: every charge of the thread adds to it.
+    pub fn set_pclock(&mut self, tid: Tid, clock: crate::cpuclock::ClockTag) -> Result<(), Error> {
+        self.threads
+            .get_mut(&tid)
+            .ok_or(Error::NoSuchThread)?
+            .pclock = clock;
+        Ok(())
+    }
+
+    /// How many harts a process's threads can run on at once (the scheduler's online count).
+    pub fn set_parallel(&mut self, n: Time) {
+        self.parallel = n.max(1);
+    }
+
+    /// When the running thread's CPU clocks reach their alarms if it runs on (OF2): its own, and its process's divided by the threads that can run at once.
+    /// `Some(now)` while a charge's finding has not been taken.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: now plus an interval within the clock's range
+    fn cpu_event(&self) -> Option<Time> {
+        if self.cpu_hit {
+            return Some(self.now);
+        }
+        let t = self
+            .cur
+            .filter(|&c| Some(c) != self.idle)
+            .and_then(|c| self.threads.get(&c))?;
+        let own = (t.cpu_alarm != crate::cpuclock::NEVER)
+            .then(|| self.now.saturating_add(t.cpu_alarm.saturating_sub(t.cpu)));
+        let proc = self
+            .clocks
+            .as_ref()
+            .and_then(|c| c.until_alarm(t.pclock, self.parallel))
+            .map(|d| self.now.saturating_add(d));
+        match (own, proc) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Set a thread's timer slack (nanoseconds, clamped to `MAX_SLACK`); it applies to its next sleep.
@@ -1405,6 +1499,9 @@ impl<N: Class> HartRq<N> {
             _ => self.normal.account(&mut t, dt, now),
         };
         self.charge_job(&t, dt);
+        if t.cpu_alarm != crate::cpuclock::NEVER || t.pclock != 0 {
+            self.cpu_hit |= self.cpu_hook(&t, dt); // (OF2: the same hook as `charge`'s)
+        }
         self.threads.insert(c, t);
         if rotate {
             self.rotate_ran(c);
@@ -1465,6 +1562,8 @@ impl<N: Class> HartRq<N> {
                 runnable_since: self.now,
                 started: self.now,
                 cpu: 0,
+                cpu_alarm: crate::cpuclock::NEVER,
+                pclock: 0,
                 group: 0,
                 job: 0,
                 class_words: [0; 4],

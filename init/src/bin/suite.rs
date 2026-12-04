@@ -1359,7 +1359,7 @@ fn timer_set_errors() -> Outcome {
             "a word past the known ones"
         );
         let rec = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
-        let (clock1, flags1) = ([1u64, good[1], 0, 0, 0], [0u64, good[1], 0, 0, 1]);
+        let (clock1, flags1) = ([3u64, good[1], 0, 0, 0], [0u64, good[1], 0, 0, 1]);
         ensure_eq!(
             st(set(t, &clock1, 40)),
             Some(S::InvalidArgs),
@@ -1375,6 +1375,65 @@ fn timer_set_errors() -> Outcome {
             rec,
             "the refused calls changed nothing"
         );
+        // OF2: the subject (word 5): none on the monotonic clock, and a CPU clock's is a thread (clock 1) or process (clock 2) handle with INSPECT
+        let me_p = ok(sys::process_self(), "process_self")?.a1 as u64;
+        let before = sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?;
+        let cpu = |clock: u64, subject: u64| [clock, 1 << 62, 0, 0, 0, subject];
+        ensure_eq!(
+            st(set(t, &[0, good[1], 0, 0, 0, me_p], 48)),
+            Some(S::InvalidArgs),
+            "a subject on the monotonic clock"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(1, 0), 48)),
+            Some(S::BadHandle),
+            "a CPU clock with no subject"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(1, stale), 48)),
+            Some(S::BadHandle),
+            "a CPU clock with a stale subject"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(1, e), 48)),
+            Some(S::WrongType),
+            "an event is no thread CPU clock's subject"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(1, me_p), 48)),
+            Some(S::WrongType),
+            "a process is no thread CPU clock's subject"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(2, e), 48)),
+            Some(S::WrongType),
+            "an event is no process CPU clock's subject"
+        );
+        let blind = weaker(me_p, Rights::DUPLICATE.0)?;
+        ensure_eq!(
+            st(set(t, &cpu(2, blind), 48)),
+            Some(S::AccessDenied),
+            "a process handle without INSPECT is no subject"
+        );
+        sys::handle_close(blind);
+        ensure_eq!(
+            sys::timer_record(t).map_err(|r| detail_of("TIMER", r))?,
+            before,
+            "the refused CPU calls changed nothing"
+        );
+        ensure_eq!(
+            st(set(t, &cpu(2, me_p), 48)),
+            Some(S::Ok),
+            "the process's own CPU clock"
+        );
+        ensure_eq!(
+            sys::timer_record(t)
+                .map_err(|r| detail_of("TIMER", r))?
+                .armed,
+            1,
+            "a CPU timer is armed"
+        );
+        ensure_eq!(st(sys::timer_cancel(t)), Some(S::Ok), "cancel a CPU timer");
         // the slack: keep (u64::MAX) leaves it, a value is clamped to 1 ms
         arm(t, good[1], 0, 250_000)?;
         arm(t, good[1], 0, rt::abi::timer::SLACK_KEEP)?;
@@ -1397,6 +1456,338 @@ fn timer_set_errors() -> Outcome {
     })();
     sys::handle_close(t);
     sys::handle_close(e);
+    r
+}
+
+// ---- OF2: the CPU-time clocks of a timer (SYSCALLS.md "Timers"; INVARIANTS TM2) ----
+
+static CPU_CLOCK_STOP: AtomicU64 = AtomicU64::new(0);
+
+/// A thread that runs until `CPU_CLOCK_STOP` is set.
+extern "C" fn cpu_clock_spinner(_: usize) -> ! {
+    while CPU_CLOCK_STOP.load(Ordering::Relaxed) == 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// A thread that sleeps until user signal 0 of the event `arg`.
+extern "C" fn cpu_clock_sleeper(arg: usize) -> ! {
+    sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// The CPU time of a thread (nanoseconds).
+fn thread_cpu(h: u64) -> Result<u64, Detail> {
+    Ok(ok(sys::thread_cpu_ns(h), "thread_cpu_ns")?.a1 as u64)
+}
+
+/// A timer armed on `subject`'s CPU clock (`abi::timer::CLOCK_THREAD_CPU` or `CLOCK_PROCESS_CPU`) at the absolute CPU time `deadline`.
+fn cpu_timer(clock: u64, subject: u64, deadline: u64) -> Result<u64, Detail> {
+    let t = timer()?;
+    ok(
+        sys::timer_set_cpu(t, clock, subject, deadline, 0),
+        "timer_set on a CPU clock",
+    )?;
+    Ok(t)
+}
+
+/// OF2 (SYSCALLS.md `timer_set`, "CPU clocks"): a timer on a thread's CPU clock fires when that thread has run for the time, however long ago on the wall: a
+/// thread that spins reaches its deadline in about that much time, a thread that sleeps does not reach it at all while it sleeps.
+fn a_cpu_timer_fires_after_the_cpu_time_not_the_wall_time() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let gate = event()?;
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let sleep = new_thread(cpu_clock_sleeper, gate as usize)?;
+    let r = (|| {
+        nap(20)?; // (both are going: the spinner runs, the sleeper is in its wait)
+        let step = 30_000_000;
+        let (ds, dz) = (thread_cpu(spin)? + step, thread_cpu(sleep)? + step);
+        let ts = cpu_timer(CLOCK_THREAD_CPU, spin, ds)?;
+        let tz = cpu_timer(CLOCK_THREAD_CPU, sleep, dz)?;
+        ensure!(
+            !signalled(ts)? && !signalled(tz)?,
+            "a deadline in the future fired in the call"
+        );
+        let started = sys::clock_ns();
+        wait_signal(ts, sig::SIGNALED, 20_000, "the spinning thread's timer")?;
+        let (cpu, wall) = (thread_cpu(spin)?, sys::clock_ns() - started);
+        ensure!(
+            cpu >= ds,
+            "the timer fired when the thread had run {cpu} ns, before its deadline {ds}"
+        );
+        // (the lateness bound is checked in the kernel's own boot, at four harts; this is the gross figure under a loaded host)
+        ensure!(
+            cpu - ds <= 60_000_000,
+            "the timer fired when the thread had run {cpu} ns, {} ns after its deadline",
+            cpu - ds
+        );
+        ensure!(
+            wall >= 25_000_000,
+            "the timer fired {wall} ns of the wall clock after it was set, a thread that had to run for 30 ms"
+        );
+        let rec = sys::timer_record(ts).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            (rec.clock, rec.deadline, rec.armed, rec.expirations),
+            (CLOCK_THREAD_CPU, ds, 0, 1),
+            "the spinner's timer, fired: its clock, deadline, one expiry, disarmed"
+        );
+        // the sleeper has had at least as long on the wall, and has not been running
+        nap(60)?;
+        let slept = thread_cpu(sleep)?;
+        ensure!(
+            !signalled(tz)? && slept < dz,
+            "the sleeping thread's timer fired at {slept} ns of CPU time (deadline {dz}); it was waiting, not running"
+        );
+        ensure_eq!(sys::timer_take(tz).a1, 0, "and counts no expiry");
+        sys::handle_close(ts);
+        sys::handle_close(tz);
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    sys::event_signal(gate, 0, 1 << 24);
+    for t in [spin, sleep] {
+        let _ = wait_signal(t, sig::TERMINATED, 5_000, "a thread ended");
+        sys::handle_close(t);
+    }
+    sys::handle_close(gate);
+    r
+}
+
+/// OF2: a timer on the process's CPU clock counts every thread of the process: two threads that spin each run about half of the time it waits for.
+fn a_process_cpu_timer_counts_all_its_threads() -> Outcome {
+    use rt::abi::timer::CLOCK_PROCESS_CPU;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let me_p = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let a = new_thread(cpu_clock_spinner, 0)?;
+    let b = new_thread(cpu_clock_spinner, 0)?;
+    let r = (|| {
+        let (a0, b0) = (thread_cpu(a)?, thread_cpu(b)?);
+        let p0 = ok(sys::process_cpu_ns(me_p), "process_cpu_ns")?.a1 as u64;
+        let step = 80_000_000;
+        let t = cpu_timer(CLOCK_PROCESS_CPU, me_p, p0 + step)?;
+        wait_signal(t, sig::SIGNALED, 20_000, "the process's timer")?;
+        let p1 = ok(sys::process_cpu_ns(me_p), "process_cpu_ns")?.a1 as u64;
+        ensure!(
+            p1 >= p0 + step,
+            "the timer fired when the process had run {} ns of its {step}",
+            p1 - p0
+        );
+        let (da, db) = (thread_cpu(a)? - a0, thread_cpu(b)? - b0);
+        ensure!(
+            da >= 5_000_000 && db >= 5_000_000,
+            "the two threads ran {da} ns and {db} ns"
+        );
+        ensure!(
+            da < step && db < step,
+            "one thread alone ran {da} ns or {db} ns, the whole {step}: the clock counted one thread, not the process"
+        );
+        sys::handle_close(t);
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    for t in [a, b] {
+        let _ = wait_signal(t, sig::TERMINATED, 5_000, "a thread ended");
+        sys::handle_close(t);
+    }
+    r
+}
+
+/// OF2: the time a thread is suspended does not count: its timer waits, and fires once it has run for the rest.
+fn a_suspended_threads_cpu_timer_waits_for_it() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let r = (|| {
+        nap(20)?;
+        ensure_eq!(st(sys::thread_suspend(spin)), Some(S::Ok), "suspend");
+        wait_signal(spin, sig::SUSPENDED, 5_000, "the thread stopped")?;
+        let c0 = thread_cpu(spin)?;
+        let t = cpu_timer(CLOCK_THREAD_CPU, spin, c0 + 20_000_000)?;
+        nap(120)?;
+        let c1 = thread_cpu(spin)?;
+        ensure!(
+            c1 - c0 < 5_000_000 && !signalled(t)?,
+            "a suspended thread ran for {} ns (its timer fired: {})",
+            c1 - c0,
+            signalled(t)?
+        );
+        ensure_eq!(st(sys::thread_resume(spin)), Some(S::Ok), "resume");
+        wait_signal(t, sig::SIGNALED, 20_000, "the timer after the thread ran")?;
+        ensure!(
+            thread_cpu(spin)? >= c0 + 20_000_000,
+            "the timer fired before the thread had run 20 ms"
+        );
+        sys::handle_close(t);
+        Ok(())
+    })();
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the thread ended");
+    sys::handle_close(spin);
+    r
+}
+
+/// OF2 (the subject-gone rule): a timer whose subject ends fires once, at that moment, whether or not its deadline was reached; a timer set on a subject
+/// that has already ended fires in the call; a periodic one gets no more periods. A process that ends does the same for its CPU clock.
+fn a_cpu_timer_fires_once_when_its_subject_ends() -> Outcome {
+    use rt::abi::timer::{CLOCK_PROCESS_CPU, CLOCK_THREAD_CPU};
+    let gate = event()?;
+    let sleep = new_thread(cpu_clock_sleeper, gate as usize)?;
+    let r = (|| {
+        nap(20)?;
+        let far = thread_cpu(sleep)? + 3_600_000_000_000;
+        let (t, periodic) = (cpu_timer(CLOCK_THREAD_CPU, sleep, far)?, timer()?);
+        ok(
+            sys::timer_set_cpu(periodic, CLOCK_THREAD_CPU, sleep, far, 1_000_000),
+            "a periodic CPU timer",
+        )?;
+        ensure!(
+            !signalled(t)?,
+            "a deadline an hour of CPU time away is not reached"
+        );
+        sys::event_signal(gate, 0, 1 << 24);
+        wait_signal(sleep, sig::TERMINATED, 5_000, "the thread ended")?;
+        for (what, h) in [("one-shot", t), ("periodic", periodic)] {
+            ensure!(
+                signalled(h)?,
+                "the {what} timer did not fire when its thread ended"
+            );
+            let rec = sys::timer_record(h).map_err(|r| detail_of("TIMER", r))?;
+            ensure_eq!(
+                (rec.armed, rec.expirations),
+                (0, 1),
+                "the {what} timer fired once and is disarmed"
+            );
+            ensure_eq!(sys::timer_take(h).a1, 1, "the {what} timer's one expiry");
+        }
+        // a set on an ended thread fires in the call
+        let late = timer()?;
+        ok(
+            sys::timer_set_cpu(late, CLOCK_THREAD_CPU, sleep, far, 0),
+            "a CPU timer on an ended thread",
+        )?;
+        ensure!(
+            signalled(late)?,
+            "a timer set on an ended thread did not fire in the call"
+        );
+        for h in [t, periodic, late] {
+            sys::handle_close(h);
+        }
+        // a process that ends
+        let (p, mine) = launch(144)?;
+        child_ready(p, mine)?;
+        let pt = cpu_timer(
+            CLOCK_PROCESS_CPU,
+            p,
+            ok(sys::process_cpu_ns(p), "the child's CPU time")?.a1 as u64 + 3_600_000_000_000,
+        )?;
+        nap(40)?;
+        ensure!(!signalled(pt)?, "the child's timer fired while it lived");
+        ensure_eq!(
+            sys::channel_write(mine, b"go".as_ptr(), 2, core::ptr::null(), 0).status,
+            0,
+            "release the child"
+        );
+        wait_ended(p, 5_000)?;
+        ensure!(
+            signalled(pt)?,
+            "the child's CPU timer did not fire when it ended"
+        );
+        ensure_eq!(sys::timer_take(pt).a1, 1, "once");
+        let after = timer()?;
+        ok(
+            sys::timer_set_cpu(after, CLOCK_PROCESS_CPU, p, 1 << 62, 0),
+            "a CPU timer on an ended process",
+        )?;
+        ensure!(
+            signalled(after)?,
+            "a timer set on an ended process did not fire in the call"
+        );
+        for h in [pt, after, p, mine] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    sys::event_signal(gate, 0, 1 << 24);
+    let _ = wait_signal(sleep, sig::TERMINATED, 5_000, "the thread ended");
+    sys::handle_close(sleep);
+    sys::handle_close(gate);
+    r
+}
+
+/// OF2: only so many timers may wait on CPU clocks at once (256): the next set is QUOTA and changes nothing, re-arming one that waits is fine, and a
+/// cancel makes room.
+fn cpu_timers_are_bounded_and_a_refused_set_changes_nothing() -> Outcome {
+    use rt::abi::timer::CLOCK_THREAD_CPU;
+    const MOST: usize = 256;
+    CPU_CLOCK_STOP.store(0, Ordering::SeqCst);
+    let spin = new_thread(cpu_clock_spinner, 0)?;
+    let mut ts = Vec::new();
+    let r = (|| {
+        let far = thread_cpu(spin)? + 3_600_000_000_000;
+        for _ in 0..=MOST {
+            ts.push(timer()?);
+        }
+        for t in &ts[..MOST] {
+            ok(
+                sys::timer_set_cpu(*t, CLOCK_THREAD_CPU, spin, far, 0),
+                "a CPU timer within the bound",
+            )?;
+        }
+        let last = ts[MOST];
+        let before = sys::timer_record(last).map_err(|r| detail_of("TIMER", r))?;
+        ensure_eq!(
+            st(sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, far, 0)),
+            Some(S::Quota),
+            "the 257th CPU timer"
+        );
+        ensure_eq!(
+            sys::timer_record(last).map_err(|r| detail_of("TIMER", r))?,
+            before,
+            "the refused set changed nothing"
+        );
+        ensure_eq!(
+            st(sys::timer_set_cpu(
+                ts[0],
+                CLOCK_THREAD_CPU,
+                spin,
+                far + 1,
+                0
+            )),
+            Some(S::Ok),
+            "re-arming a timer that waits"
+        );
+        // (a deadline that is reached fires in the call and takes no place)
+        ensure_eq!(
+            st(sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, 1, 0)),
+            Some(S::Ok),
+            "a deadline already reached"
+        );
+        // (the bound is of CPU timers: a timer on the monotonic clock is not refused for it)
+        ensure_eq!(
+            st(sys::timer_set(
+                last,
+                sys::clock_ns() + 3_600_000_000_000,
+                0,
+                0
+            )),
+            Some(S::Ok),
+            "a monotonic timer while the CPU list is full"
+        );
+        ensure_eq!(st(sys::timer_cancel(ts[1])), Some(S::Ok), "cancel one");
+        ok(
+            sys::timer_set_cpu(last, CLOCK_THREAD_CPU, spin, far, 0),
+            "a cancel made room",
+        )?;
+        Ok(())
+    })();
+    for t in ts {
+        sys::handle_close(t);
+    }
+    CPU_CLOCK_STOP.store(1, Ordering::SeqCst);
+    let _ = wait_signal(spin, sig::TERMINATED, 5_000, "the thread ended");
+    sys::handle_close(spin);
     r
 }
 
@@ -36744,6 +37135,26 @@ pub fn app_main() -> i32 {
         ),
         ("a_closed_timer_never_fires", a_closed_timer_never_fires),
         ("timer_set_errors", timer_set_errors),
+        (
+            "a_cpu_timer_fires_after_the_cpu_time_not_the_wall_time",
+            a_cpu_timer_fires_after_the_cpu_time_not_the_wall_time,
+        ),
+        (
+            "a_process_cpu_timer_counts_all_its_threads",
+            a_process_cpu_timer_counts_all_its_threads,
+        ),
+        (
+            "a_suspended_threads_cpu_timer_waits_for_it",
+            a_suspended_threads_cpu_timer_waits_for_it,
+        ),
+        (
+            "a_cpu_timer_fires_once_when_its_subject_ends",
+            a_cpu_timer_fires_once_when_its_subject_ends,
+        ),
+        (
+            "cpu_timers_are_bounded_and_a_refused_set_changes_nothing",
+            cpu_timers_are_bounded_and_a_refused_set_changes_nothing,
+        ),
         (
             "a_process_that_ends_with_armed_timers_leaves_nothing",
             a_process_that_ends_with_armed_timers_leaves_nothing,

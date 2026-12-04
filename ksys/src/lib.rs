@@ -363,35 +363,58 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
     status_reply(r)
 }
 
-/// `timer_set(timer, ptr, size)` (OF1): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without SET), then the versioned record (`abi::timer`:
+/// `timer_set(timer, ptr, size)` (OF1, OF2): the handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED without SET), then the versioned record (`abi::timer`:
 /// INVALID_ARGS for a size outside it or a bad pointer, NOT_SUPPORTED for a non-zero tail past it), then its fields (INVALID_ARGS for an unknown `flags` bit or
-/// clock). Nothing changes on an error; on success whatever armed the timer before is replaced, and its signal and count are cleared, in one step.
+/// clock), then the subject handle of a CPU clock. Nothing changes on an error; on success whatever armed the timer before is replaced, and its signal and count
+/// are cleared, in one step. Two parts, because the first needs the caller's memory and the second the scheduler's run-queue locks, which come before the memory
+/// locks in the order (OF2): [`timer_set_read`] under the memory locks, [`timer_set_apply`] with none held. The kernel runs them apart; this is both.
+#[inline(never)]
+fn ipc_timer_set<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+    let r = timer_set_read(a, c)
+        .and_then(|rec| timer_set_apply(c.objs, c.handles, h(a, 0), &c.timer, rec));
+    status_reply(r.map(|()| (None, None)))
+}
+
+/// The record of a `timer_set`, read and checked (the handle's checks and the record's: see `ipc_timer_set`); nothing changes.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
     clippy::indexing_slicing
 )]
-// INVARIANT: `read_versioned_in` returns exactly `abi::timer::BYTES` (40) bytes, read at word indices below 5, so the slices are inside it and `try_into` of eight bytes cannot fail
+// INVARIANT: `read_versioned_in` returns exactly `abi::timer::BYTES` (48) bytes, read at word indices below 6, so the slices are inside it and `try_into` of eight bytes cannot fail
 #[inline(never)]
-fn ipc_timer_set<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
+pub fn timer_set_read<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+) -> Result<(kcore::timer::Spec, u64), Status> {
     use abi::timer as tm;
-    const _: () = assert!(tm::V1_WORDS == 5);
-    let r = (|| {
-        ipc::timer_set_check(c.objs, c.handles, h(a, 0))?;
-        let raw = read_versioned_in(c.aspace, &mut *c.mem, a[1], a[2], tm::BYTES, tm::BYTES)?;
-        let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
-        if w(4) & !tm::FLAGS_KNOWN != 0 {
-            return Err(Status::InvalidArgs);
-        }
-        let spec = kcore::timer::Spec {
-            clock: w(0),
-            deadline: w(1),
-            period: w(2),
-            slack: (w(3) != tm::SLACK_KEEP).then_some(w(3)),
-        };
-        ipc::timer_set_in(c.objs, c.handles, h(a, 0), &c.timer, spec)
-    })();
-    status_reply(r.map(|()| (None, None)))
+    const _: () = assert!(tm::V2_WORDS == 6);
+    ipc::timer_set_check(c.objs, c.handles, h(a, 0))?;
+    let raw = read_versioned_in(c.aspace, &mut *c.mem, a[1], a[2], tm::MIN_BYTES, tm::BYTES)?;
+    let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
+    if w(4) & !tm::FLAGS_KNOWN != 0 {
+        return Err(Status::InvalidArgs);
+    }
+    let spec = kcore::timer::Spec {
+        clock: w(0),
+        deadline: w(1),
+        period: w(2),
+        slack: (w(3) != tm::SLACK_KEEP).then_some(w(3)),
+    };
+    Ok((spec, w(5)))
+}
+
+/// The arming of a `timer_set` whose record [`timer_set_read`] returned: the clock and the subject, the quota of CPU timers, the arming itself. Needs no memory
+/// of the caller's; it may take the scheduler's locks.
+#[inline(never)]
+pub fn timer_set_apply(
+    objs: &mut Kobjs,
+    handles: &HandleTable,
+    timer: Handle,
+    env: &kcore::timer::Env,
+    rec: (kcore::timer::Spec, u64),
+) -> Result<(), Status> {
+    ipc::timer_set_in(objs, handles, timer, env, rec)
 }
 
 /// The job a creating call charges, and whether its creation policy lets the call make an object of `kind` (AC4, SYSCALLS.md P5): `value` is a job handle with

@@ -106,6 +106,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
         stacks: Default::default(),
         stack_hint: 0,
         libsys: Default::default(),
+        clock: 0,
     }
 }
 

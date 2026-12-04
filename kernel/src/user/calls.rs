@@ -198,6 +198,9 @@ impl ksys::Machine for KernelMachine {
     fn current_thread_cpu_ns(&self) -> u64 {
         self.current
     }
+    fn process_clock_ns(&self, tag: kcore::cpuclock::ClockTag) -> Option<u64> {
+        thread::cpu_source().process_cpu(tag) // (the accounts were brought up to date before the read, with the threads' own)
+    }
     fn current_tid(&self) -> kcore::sched::Tid {
         self.current_tid
     }
@@ -1354,6 +1357,7 @@ fn spawn_registered(
     mut spawn: ksys::Spawn,
     pin: Option<usize>,
 ) -> Tid {
+    let clock = s.procs.get(&spawn.pid).map_or(0, |p| p.clock);
     let tid = thread::spawn_prepared(
         prepared,
         "user",
@@ -1361,7 +1365,9 @@ fn spawn_registered(
         user_thread_main,
         spawn.token,
         pin,
+        clock,
     );
+    s.clocks.thread_started(clock); // (OF2: how many threads can run the process's clock at once, for its alarm's arming)
     ksys::thread_registered_by_spawner(s, tid, &mut spawn);
     thread::pi_register(tid); // (the donation graph, L23: its room was reserved by `prepare_user_thread`)
     if spawn.suspended {

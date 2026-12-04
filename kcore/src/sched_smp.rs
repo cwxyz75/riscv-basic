@@ -228,6 +228,8 @@ pub struct Sched2<N: Class, R: Rqs<N> = Local<N>> {
     pulls: AtomicU64,
     settles: AtomicU64,
     marks: AtomicU64,
+    /// The CPU clocks of the processes (OF2), shared by every hart's queue: a charge of a thread of a process adds to its record.
+    clocks: Arc<crate::cpuclock::ClockTable>,
     _n: core::marker::PhantomData<N>,
 }
 
@@ -273,9 +275,11 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             pulls: AtomicU64::new(0),
             settles: AtomicU64::new(0),
             marks: AtomicU64::new(0),
+            clocks: Arc::new(crate::cpuclock::ClockTable::default()),
             _n: core::marker::PhantomData,
         };
         for h in 0..harts {
+            s.lq(h).set_clock_table(s.clocks.clone());
             let tid = s.alloc_tid().expect("a counter that starts at 1");
             let home = {
                 let mut q = s.lq(h);
@@ -718,7 +722,61 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
 
     /// When hart `hart`'s one-shot timer must fire next (`HartRq::next_event`): `None` is never.
     pub fn next_event_on(&self, hart: usize) -> Option<Time> {
-        self.lq(hart).next_event()
+        let parallel = u64::from(self.masks.online.load(Ordering::Acquire).count_ones());
+        let mut q = self.lq(hart);
+        q.set_parallel(parallel); // (OF2: how many harts a process's threads can run on at once, for the arming of its CPU alarm)
+        q.next_event()
+    }
+
+    /// A charge on hart `h` found a CPU clock at its alarm since the last call (OF2): report it once. The timer interrupt calls it after it charged its
+    /// hart's running thread, and runs the CPU timers if it says yes.
+    pub fn take_cpu_hit(&self, h: usize) -> bool {
+        self.lq(h).take_cpu_hit()
+    }
+
+    /// Say hart `h`'s CPU alarms are still reached after the interrupt that took them (OF2: more were due than one interrupt fires): its next event is now.
+    pub fn raise_cpu_hit(&self, h: usize) {
+        self.lq(h).raise_cpu_hit();
+    }
+
+    /// Give thread `tid` the CPU time at which a timer on its clock waits (`NEVER`: none) and make its hart look at its alarm again (marked: one poke is owed).
+    pub fn set_cpu_alarm(&self, tid: Tid, at: Time) -> Result<(), Error> {
+        let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
+        self.lq(home).set_cpu_alarm(tid, at)?;
+        self.mark(home);
+        Ok(())
+    }
+
+    /// Give the process whose clock `tag` names the CPU time at which a timer on its clock waits (`NEVER`: none) and make every hart that may run one of its threads
+    /// look at it again.
+    pub fn set_process_alarm(&self, tag: crate::cpuclock::ClockTag, at: Time) {
+        self.clocks.set_alarm(tag, at);
+        self.mark_all_online();
+    }
+
+    /// Make every online hart look at its CPU alarms again (a process's alarm changed: any hart may be running one of its threads).
+    pub fn mark_all_online(&self) {
+        for h in 0..self.harts() {
+            self.mark(h);
+        }
+    }
+
+    /// The CPU clocks of the processes (OF2): the kernel hands one out to each process (`ClockTable::alloc`) and gives its tag to the process's threads.
+    pub fn clock_table(&self) -> &Arc<crate::cpuclock::ClockTable> {
+        &self.clocks
+    }
+
+    /// Give thread `tid` its process's CPU clock (OF2): every charge of the thread adds to it from now on.
+    pub fn set_proc_clock(&self, tid: Tid, clock: crate::cpuclock::ClockTag) -> Result<(), Error> {
+        let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
+        self.lq(home).set_pclock(tid, clock)
+    }
+
+    /// Thread `tid`'s CPU time with the running threads' accounts up to date (a reader of a CPU clock).
+    pub fn cpu_now_of(&self, tid: Tid) -> Option<Time> {
+        let home = self.home_of(tid)?;
+        self.charge_now(home);
+        self.cpu_of(tid)
     }
 
     /// Charge every thread's CPU time to its job in `table` (SCHED-SMP-SPEC 4.10, task 8). Call once, before threads run.
@@ -1137,6 +1195,18 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         attr: SchedAttr,
         affinity: Option<usize>,
     ) -> Result<Tid, Error> {
+        self.spawn_on_clocked(caller, attr, affinity, 0)
+    }
+
+    /// `spawn_on`, the thread born with its process's CPU clock (OF2): its first charge is already added to it.
+    #[allow(clippy::expect_used)] // INVARIANT: the record was just created on the target hart
+    pub fn spawn_on_clocked(
+        &self,
+        caller: usize,
+        attr: SchedAttr,
+        affinity: Option<usize>,
+        clock: crate::cpuclock::ClockTag,
+    ) -> Result<Tid, Error> {
         if attr.prio > PRIO_MAX || attr.prio == 0 {
             return Err(Error::BadPriority); // 0 is the idle priority: idle threads are never queued
         }
@@ -1161,6 +1231,8 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             runnable_since: 0,
             started: 0,
             cpu: 0,
+            cpu_alarm: crate::cpuclock::NEVER,
+            pclock: 0,
             group: 0,
             job: 0,
             class_words: [0; 4],
@@ -1182,6 +1254,9 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                 affinity.map(|a| a as u8),
                 target as u8,
             )?;
+            if clock != 0 {
+                q.set_pclock(tid, clock)?;
+            }
             q.enqueue_runnable(tid, Enq::New);
             break (target, q.record(tid).expect("just made").home.clone());
         };
@@ -1800,5 +1875,28 @@ impl Waiters2 {
             n += 1;
         }
         n
+    }
+}
+
+/// The scheduler as the CPU clocks' source (OF2): the timer table reads CPU times and gives alarms through it. The kernel uses `KSched` itself (its statics are
+/// `Sync`); the model tests wrap a `Sched2` over `Local`.
+impl<N: Class, R: Rqs<N>> crate::cpuclock::CpuSource for Sched2<N, R>
+where
+    Self: Sync,
+{
+    fn sync(&self) {
+        self.charge_all();
+    }
+    fn thread_cpu(&self, tid: u64) -> Option<u64> {
+        self.cpu_of(tid)
+    }
+    fn thread_alarm(&self, tid: u64, at: u64) {
+        let _ = self.set_cpu_alarm(tid, at); // (a thread the scheduler no longer has has no alarm to set)
+    }
+    fn process_cpu(&self, tag: crate::cpuclock::ClockTag) -> Option<u64> {
+        self.clocks.accrued(tag)
+    }
+    fn process_alarm(&self, tag: crate::cpuclock::ClockTag, at: u64) {
+        self.set_process_alarm(tag, at);
     }
 }

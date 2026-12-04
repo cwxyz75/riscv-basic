@@ -43,6 +43,9 @@ impl Machine for Sched {
     fn current_tid(&self) -> Tid {
         ME
     }
+    fn process_clock_ns(&self, tag: kcore::cpuclock::ClockTag) -> Option<u64> {
+        (tag != 77).then_some(u64::from(tag) * 1_000_000) // (the clock with tag 77 is a stale one)
+    }
     fn thread_sched(&self, tid: Tid) -> Option<SchedReading> {
         Some(SchedReading {
             base: (tid % 60) as u8 + 1,
@@ -98,6 +101,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
         stacks: Default::default(),
         stack_hint: 0,
         libsys: Default::default(),
+        clock: 0,
     }
 }
 
@@ -621,6 +625,13 @@ fn the_process_topic_is_the_state_the_exit_code_and_the_cpu_time() {
     w.procs.get_mut(&target).unwrap().live_tids.remove(&7);
     ipc::thread_cpu_final(&mut w.objs, Some(o7), Some(pobj), 5000);
     assert_eq!(rec(&mut w).cpu_ns, 14_000);
+    // a process with a CPU clock (OF2) reports the clock's total, which counts what the sum leaves out (a thread that ended before the process had an object); a stale
+    // clock, or none, leaves the sum
+    ipc::process_set_clock(&mut w.objs, pobj, 3);
+    assert_eq!(rec(&mut w).cpu_ns, 3_000_000);
+    ipc::process_set_clock(&mut w.objs, pobj, 77);
+    assert_eq!(rec(&mut w).cpu_ns, 14_000);
+    ipc::process_set_clock(&mut w.objs, pobj, 3);
     // over: the exit code (a negative one sign-extended), and the total the object keeps
     ipc::process_mark_terminated(&mut w.objs, pobj, -1001);
     assert_eq!(

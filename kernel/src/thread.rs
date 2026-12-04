@@ -217,6 +217,16 @@ pub fn set_placement(code: u64) -> bool {
     true
 }
 
+/// The processes' CPU clocks (OF2): the scheduler's table, which `UserState::clocks` shares.
+pub fn clock_table() -> alloc::sync::Arc<kcore::cpuclock::ClockTable> {
+    sched().clock_table().clone()
+}
+
+/// The scheduler as the CPU clocks' source for the timer table (OF2).
+pub fn cpu_source() -> &'static dyn kcore::cpuclock::CpuSource {
+    sched()
+}
+
 /// The scheduler (every method takes `&self`; interrupts must be off).
 #[allow(clippy::expect_used)] // INVARIANT: SCHED is set by `init` before any other hart starts or any scheduler call is made
 fn sched() -> &'static KSched {
@@ -756,6 +766,18 @@ pub fn spawn_free(name: &'static str, prio: Prio, entry: fn(usize), arg: usize) 
     spawn_with_affinity(name, prio, entry, arg, false, None)
 }
 
+/// `spawn_free` for a process's thread: born with its process's CPU clock (OF2), so its first charge is already the process's.
+pub fn spawn_free_clocked(
+    name: &'static str,
+    prio: Prio,
+    entry: fn(usize),
+    arg: usize,
+    clock: kcore::cpuclock::ClockTag,
+) -> Tid {
+    let thread = new_kthread(name, entry, arg, false);
+    register_kthread(thread, prio, None, clock)
+}
+
 /// (self-test) Create a thread that runs only on hart `hart`.
 #[cfg(not(feature = "release"))]
 pub fn spawn_on(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, hart: usize) -> Tid {
@@ -775,23 +797,33 @@ fn spawn_with_affinity(
     affinity: Option<usize>,
 ) -> Tid {
     let thread = new_kthread(name, entry, arg, detached);
-    register_kthread(thread, prio, affinity)
+    register_kthread(thread, prio, affinity, 0)
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: the priority passed by kernel code is valid (it was chosen in this crate)
-fn register_kthread(thread: KThread, prio: Prio, affinity: Option<usize>) -> Tid {
+fn register_kthread(
+    thread: KThread,
+    prio: Prio,
+    affinity: Option<usize>,
+    clock: kcore::cpuclock::ClockTag,
+) -> Tid {
     // (class N: the scheduler's queues, timers and maps grow here, and a thread that has been made cannot be refused; `prepare_user_thread` made the
     // room that can be refused: the stack)
-    register_kthread_inner(thread, prio, affinity)
+    register_kthread_inner(thread, prio, affinity, clock)
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: as above
-fn register_kthread_inner(thread: KThread, prio: Prio, affinity: Option<usize>) -> Tid {
+fn register_kthread_inner(
+    thread: KThread,
+    prio: Prio,
+    affinity: Option<usize>,
+    clock: kcore::cpuclock::ClockTag,
+) -> Tid {
     irq::off(|| {
         heap::nofail(|| {
             let mut k = kernel();
             let tid = sched()
-                .spawn_on(hart(), SchedAttr { prio, rr: false }, affinity)
+                .spawn_on_clocked(hart(), SchedAttr { prio, rr: false }, affinity, clock)
                 .expect("valid priority");
             k.threads.insert(tid, thread);
             note_resched();
@@ -818,11 +850,12 @@ pub fn spawn_prepared(
     entry: fn(usize),
     arg: usize,
     pin: Option<usize>,
+    clock: kcore::cpuclock::ClockTag,
 ) -> Tid {
     // (class N from here: the stack was the room that could be refused)
     heap::nofail(|| {
         let thread = kthread_on(p.0, name, entry, arg, true);
-        register_kthread(thread, prio, pin)
+        register_kthread(thread, prio, pin, clock)
     })
 }
 
@@ -1423,6 +1456,13 @@ pub fn timer_interrupt() -> bool {
     if crate::user::timers::due(h, now) {
         crate::user::timers::tick(h, now);
     }
+    // (OF2) a CPU clock at its alarm: the running thread is charged up to now, and if that, or a switch since the last interrupt, found a thread's or a process's
+    // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one lock of its
+    // own hart's queue and a flag test.
+    sched().charge_now(h);
+    if sched().take_cpu_hit(h) {
+        crate::user::timers::cpu_tick(h);
+    }
     let (pokes, switch) = {
         let sc = sched();
         sc.tick_on(h, now);
@@ -1435,6 +1475,17 @@ pub fn timer_interrupt() -> bool {
     send_pokes(pokes, h);
     program_timer();
     switch
+}
+
+/// The CPU timers of this hart had more due than one interrupt fires: its next event is now (OF2).
+pub fn raise_cpu_hit(h: usize) {
+    sched().raise_cpu_hit(h);
+}
+
+/// A timer call that may have changed what the harts must be armed for (`timer_set`, `timer_take`) is over: send the pokes it owes (a CPU timer's alarm changed:
+/// the hart that runs the subject looks again) and arm this hart's timer (OF1, OF2).
+pub fn timer_call_done() {
+    irq::off(note_resched);
 }
 
 /// What the timer calls need to know about their caller (OF1): the clock, the hart the timer will be homed on and the calling thread's timer slack. Only

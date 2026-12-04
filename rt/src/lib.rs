@@ -587,9 +587,10 @@ pub mod sys {
     pub fn timer_create() -> Ret {
         syscall(TIMER_CREATE, [0; 6])
     }
-    /// Arm a timer from a record (`abi::timer`: clock, absolute deadline in nanoseconds on the `clock_ns` clock, period (0: one-shot), slack
-    /// (`abi::timer::SLACK_KEEP`: keep it), flags), replacing any earlier arming and clearing its signal and count. Needs SET.
-    pub fn timer_set_record(timer: u64, record: &[u64; 5]) -> Ret {
+    /// Arm a timer from a record (`abi::timer`: clock, absolute deadline (nanoseconds on the `clock_ns` clock, or the subject's CPU time on a CPU
+    /// clock), period (0: one-shot), slack (`abi::timer::SLACK_KEEP`: keep it), flags, subject (a handle of the thread or process whose CPU
+    /// clock it is, with INSPECT; 0 on the monotonic clock)), replacing any earlier arming and clearing its signal and count. Needs SET.
+    pub fn timer_set_record(timer: u64, record: &[u64; 6]) -> Ret {
         syscall(
             TIMER_SET,
             [
@@ -606,8 +607,13 @@ pub mod sys {
     pub fn timer_set(timer: u64, deadline: u64, period: u64, slack: u64) -> Ret {
         timer_set_record(
             timer,
-            &[abi::timer::CLOCK_MONOTONIC, deadline, period, slack, 0],
+            &[abi::timer::CLOCK_MONOTONIC, deadline, period, slack, 0, 0],
         )
+    }
+    /// Arm a timer on the CPU clock of `subject` (OF2): `clock` is `abi::timer::CLOCK_THREAD_CPU` (a thread handle) or `CLOCK_PROCESS_CPU` (a
+    /// process handle), `deadline` an absolute CPU time of the subject in nanoseconds (what `cpu_ns` of its `object_get_info` shows).
+    pub fn timer_set_cpu(timer: u64, clock: u64, subject: u64, deadline: u64, period: u64) -> Ret {
+        timer_set_record(timer, &[clock, deadline, period, 0, 0, subject])
     }
     /// `timer_set` with a record of any pointer and size (for the tests of its errors).
     pub fn timer_set_raw(timer: u64, ptr: usize, size: usize) -> Ret {

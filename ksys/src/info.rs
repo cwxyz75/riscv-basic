@@ -243,7 +243,14 @@ fn process<M: PhysMem, X: Machine>(p: &ipc::ProcessObj, c: &InfoCtx<'_, M, X>, w
                 .fold(0u64, |s, &t| s.saturating_add(c.machine.thread_cpu_ns(t)))
         })
     };
-    w.push(p.cpu_ns.saturating_add(live));
+    // (a process with a CPU clock reports the clock's total, the figure a timer on it counts, OF2: the sum below is what the object and the live threads add up
+    // to, which leaves out the time of a thread that ended before the process had an object)
+    let total = if p.terminated || p.clock == 0 {
+        None
+    } else {
+        c.machine.process_clock_ns(p.clock)
+    };
+    w.push(total.unwrap_or_else(|| p.cpu_ns.saturating_add(live)));
 }
 
 /// The THREAD topic (`abi::info::ThreadInfo`) for a thread handle: its state and exit code (the object), and while it lives its CPU time and
@@ -279,10 +286,12 @@ fn thread<M: PhysMem, X: Machine>(t: &ipc::ThreadObj, c: &InfoCtx<'_, M, X>, w: 
 }
 
 /// The TIMER topic (`abi::info::TimerInfo`): the deadline, period and slack, whether it is armed, and the expirations a `timer_take` would return now. Reads;
-/// takes nothing (the take is a call: a read-and-clear is a mutation).
+/// takes nothing (the take is a call: a read-and-clear is a mutation). The time it counts periods against is the timer's own clock's (OF2: the subject's CPU
+/// time, with the scheduler's accounts brought up to date, for a CPU clock).
 #[inline(never)]
 fn timer<M: PhysMem, X: Machine>(t: &ipc::TimerObj, c: &InfoCtx<'_, M, X>, w: &mut Words<'_>) {
-    let r = c.objs.timers.reading(t.slot, c.machine.now_ns());
+    let now = c.objs.timers.clock_time(t.slot, c.machine.now_ns());
+    let r = c.objs.timers.reading(t.slot, now);
     w.push(r.map_or(0, |r| r.clock));
     w.push(r.map_or(kcore::timer::NEVER, |r| r.deadline));
     w.push(r.map_or(0, |r| r.period));

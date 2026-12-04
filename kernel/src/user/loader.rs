@@ -145,7 +145,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // (OD158 (5): the process has a real process object, and its id is that object's koid. Nobody holds a handle to it: the kernel's own table
     // does, so that the object lives, and is reachable for the sweep, as long as the process does; the teardown lets it go. At the end of the koids
     // (CNT1) or at the process backstop no process is started)
-    let (hold, tag, first_gen) = with_state(|s| {
+    let (hold, tag, first_gen, clock) = with_state(|s| {
         let made = (built.is_ok() && s.procs.len() < s.backstops.processes)
             .then(|| {
                 ipc::process_object_create_own_in(
@@ -157,16 +157,20 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                 .ok()
             })
             .flatten();
+        // (OF2: the process's CPU clock, shared by its object and its threads)
+        let clock = s.clocks.alloc().unwrap_or(0);
         if let Some((handle, obj, _)) = made {
             ipc::process_set_kernel_hold(&mut s.objs, obj, handle);
+            ipc::process_set_clock(&mut s.objs, obj, clock);
         }
-        (made, s.asids.alloc(), s.first_handle_gen)
+        (made, s.asids.alloc(), s.first_handle_gen, clock)
     });
     let built = built.and_then(|()| hold.map(|_| ()).ok_or(LoadError::NoMemory));
     let pid = hold.map_or(0, |(_, _, pid)| pid);
     // (T207 PR 3d: the lists of mappings name processes: the space's owner id is the process id)
     aspace.set_owner_in(&mut mem, pid);
     if let Err(e) = built {
+        with_state(|s| s.clocks.free(clock));
         // (the tables it was charged for go with it)
         mem.jobs().credit_frames(JobId::ROOT, aspace.table_pages());
         aspace.destroy_user_in(&mut mem);
@@ -201,6 +205,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         stacks: kcore::fmap::FMap::new(),
         stack_hint: super::calls::random_stack_hint(),
         libsys: lib,
+        clock,
     };
     // Every process starts with one handle, value 1: the bootstrap channel (SYSCALLS.md).
     let mut process = process;
@@ -237,6 +242,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         true
     });
     if !made {
+        with_state(|s| s.clocks.free(clock));
         let aspace = klock::aslock::AsCell::take(process.aspace);
         mem.jobs().credit_frames(JobId::ROOT, aspace.table_pages());
         aspace.destroy_user_in(&mut mem);
@@ -298,7 +304,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             image: Some(image),
             exc_room: None, // (nothing covers a process the boot loader makes)
         };
-        let tid = thread::spawn_free("user", 10, user_thread_main, token);
+        let tid = thread::spawn_free_clocked("user", 10, user_thread_main, token, clock);
+        s.clocks.thread_started(clock);
         ksys::thread_registered_by_spawner(s, tid, &mut spawn);
         thread::pi_register(tid); // (the donation graph, L23: the boot loader's thread; if no room the thread stays out of the graph)
         tid

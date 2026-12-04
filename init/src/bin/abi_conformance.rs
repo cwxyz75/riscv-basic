@@ -474,7 +474,7 @@ fn timers(lib: &Lib, r: &mut Report) {
     let t = lib.call("sys_timer_create", [0; 6]);
     r.expect(lib, t.status == 0, "timer_create");
     let tm = t.a1;
-    let rec = [abi::timer::CLOCK_MONOTONIC, 1, 0, 0, 0u64];
+    let rec = [abi::timer::CLOCK_MONOTONIC, 1, 0, 0, 0, 0u64];
     let set = |rec: &[u64], bytes: usize| {
         lib.call("sys_timer_set", [tm, rec.as_ptr() as usize, bytes, 0, 0, 0])
     };
@@ -536,7 +536,7 @@ fn timers(lib: &Lib, r: &mut Report) {
         set(&long, 64).status == Status::NotSupported.code(),
         "a byte past the known words",
     );
-    let (flag, clock) = ([0, 1, 0, 0, 1u64], [1, 1, 0, 0, 0u64]);
+    let (flag, clock) = ([0, 1, 0, 0, 1, 0u64], [3, 1, 0, 0, 0, 0u64]);
     r.expect(
         lib,
         set(&flag, 40).status == Status::InvalidArgs.code(),
@@ -547,6 +547,49 @@ fn timers(lib: &Lib, r: &mut Report) {
         set(&clock, 40).status == Status::InvalidArgs.code(),
         "an unknown clock",
     );
+    // OF2: the CPU clocks take a subject handle (word 5); the monotonic clock takes none
+    let (mono_subject, cpu_none) = (
+        [abi::timer::CLOCK_MONOTONIC, 1, 0, 0, 0, 7u64],
+        [abi::timer::CLOCK_THREAD_CPU, 1 << 62, 0, 0, 0, 0u64],
+    );
+    r.expect(
+        lib,
+        set(&mono_subject, 48).status == Status::InvalidArgs.code(),
+        "a subject on the monotonic clock",
+    );
+    r.expect(
+        lib,
+        set(&cpu_none, 48).status == Status::BadHandle.code(),
+        "a CPU clock with no subject",
+    );
+    let sub_ev = lib.call("sys_event_create", [0; 6]);
+    let cpu_ev = [
+        abi::timer::CLOCK_PROCESS_CPU,
+        1 << 62,
+        0,
+        0,
+        0,
+        sub_ev.a1 as u64,
+    ];
+    r.expect(
+        lib,
+        set(&cpu_ev, 48).status == Status::WrongType.code(),
+        "an event is no CPU clock's subject",
+    );
+    let me_p = lib.call("sys_process_self", [0; 6]).a1 as u64;
+    let cpu_me = [abi::timer::CLOCK_PROCESS_CPU, 1 << 62, 0, 0, 0, me_p];
+    r.expect(
+        lib,
+        set(&cpu_me, 48).status == 0,
+        "a timer on the process's own CPU clock",
+    );
+    let wrong = [abi::timer::CLOCK_THREAD_CPU, 1 << 62, 0, 0, 0, me_p];
+    r.expect(
+        lib,
+        set(&wrong, 48).status == Status::WrongType.code(),
+        "a process handle is no thread CPU clock's subject",
+    );
+    lib.call("sys_handle_close", [sub_ev.a1, 0, 0, 0, 0, 0]);
     r.expect(
         lib,
         lib.call("sys_timer_cancel", [tm, 0, 0, 0, 0, 0]).status == 0,
@@ -594,8 +637,8 @@ fn timers(lib: &Lib, r: &mut Report) {
     }
 }
 
-/// `sys_timer_set(h, rec, 40)`.
-fn set_on(lib: &Lib, h: usize, rec: &[u64; 5]) -> Ret {
+/// `sys_timer_set(h, rec, 48)`.
+fn set_on(lib: &Lib, h: usize, rec: &[u64; 6]) -> Ret {
     lib.call(
         "sys_timer_set",
         [h, rec.as_ptr() as usize, abi::timer::BYTES, 0, 0, 0],

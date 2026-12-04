@@ -984,12 +984,22 @@ pub mod limits {
 
 /// The timer object (OF1, SYSCALLS.md `timer_set`): the record `timer_set` reads, a versioned `(ptr, size)` record of little-endian `u64` words.
 pub mod timer {
-    /// The clock of a deadline: the monotonic clock, `clock_get`'s (nanoseconds since boot). Others (the CPU clocks of a thread and of a process) are OF2's.
+    /// The clock of a deadline: the monotonic clock, `clock_get`'s (nanoseconds since boot).
     pub const CLOCK_MONOTONIC: u64 = 0;
+    /// The CPU clock of a thread (OF2): the deadline is absolute CPU time of the thread named by the record's `subject` (a thread handle with INSPECT), the figure the
+    /// THREAD topic shows as `cpu_ns`.
+    pub const CLOCK_THREAD_CPU: u64 = 1;
+    /// The CPU clock of a process (OF2): the deadline is absolute CPU time of all the process's threads together (a process handle with INSPECT), the figure the PROCESS
+    /// topic shows as `cpu_ns`.
+    pub const CLOCK_PROCESS_CPU: u64 = 2;
     /// The words of the first version: `clock`, `deadline`, `period`, `slack`, `flags`.
     pub const V1_WORDS: usize = 5;
-    /// The size of the first version: the smallest record the call accepts, and the largest the kernel knows (a longer record needs a zero tail).
-    pub const BYTES: usize = V1_WORDS * 8;
+    /// The words of the second version (OF2): the first version and `subject`, the handle a CPU clock reads (0 on the monotonic clock).
+    pub const V2_WORDS: usize = 6;
+    /// The size of the first version: the smallest record the call accepts.
+    pub const MIN_BYTES: usize = V1_WORDS * 8;
+    /// The size of the current version: the largest the kernel knows (a longer record needs a zero tail).
+    pub const BYTES: usize = V2_WORDS * 8;
     /// `slack` word: keep the slack the timer has (the creating thread's, until a set gives another).
     pub const SLACK_KEEP: u64 = u64::MAX;
     /// Every bit of the `flags` word the kernel knows (none yet: any bit is INVALID_ARGS).
