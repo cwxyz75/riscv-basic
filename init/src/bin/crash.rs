@@ -2909,7 +2909,7 @@ fn cloned_signaller() -> i32 {
 /// `b'Q'` `futex_requeue(o1, o2, wake a, requeue b, expected c, flags)` (a1 woken, a2 moved); `b'L'` `futex_lock_pi(o1, relative timeout b ms, flags)`;
 /// `b'U'` `futex_unlock_pi(o1, flags)`; `b'T'` store `a` at o1; `b'G'` load o1 (a1); `b'D'` do `a` (`b'U'` unlock, `b'X'` exit now) at o1 after waiting `b` ms
 /// (the reply to `b'D'` comes after a `b'U'`, and never after a `b'X'`); `b'F'` store `a` and `c` at o1 by turns, as fast as it can, for `b` ms or until the word
-/// at o2 is not 0 (a1 is how many stores: T335 slice D's rewriter of a PI word). The process ends when the channel closes or a command is not one of these.
+/// at o2 is not 0 (a1 is how many stores: T335 slice D's rewriter of a PI word); `b'A'` touch every page of the mapping (a1 is how many). The process ends when the channel closes or a command is not one of these.
 fn futex_peer() -> i32 {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
@@ -2974,6 +2974,16 @@ fn futex_peer() -> i32 {
             b'G' => {
                 // SAFETY: as above.
                 (0, unsafe { core::ptr::read_volatile(word(o1)) }, 0)
+            }
+            b'A' => {
+                // (every page of the mapping touched: a translation of each, which a walk over the VMO's mappers then has to change)
+                let mut p = 0u64;
+                while p < size {
+                    // SAFETY: inside the mapping.
+                    unsafe { core::ptr::read_volatile((base + p) as *const u8) };
+                    p += 4096;
+                }
+                (0, (size / 4096) as u32, 0)
             }
             b'F' => {
                 // (one store a turn, the clock read between two: each value stands about as long as the other)

@@ -649,7 +649,7 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
     // (T335 C: not a pager's page but a walk's fence: sleep until a walk has ended, then try again)
     if need.pager == kcore::aspace::FENCE_PAGER {
         // (a killed thread gives up: `channel_call` stops taking its reply again; the kill ends the thread on its way out)
-        return if super::fence::wait(need.page) {
+        return if super::fence::wait(need) {
             Ok(())
         } else {
             Err(Status::BadState)

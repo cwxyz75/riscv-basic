@@ -518,8 +518,12 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
     }
     if w.end != ksys::WalkEnd::Supply {
         let _ = range_section(false, None, |ctx| ksys::walks::walk_end_in(ctx, &w));
-        // (the threads the walk held off look again)
-        super::fence::ended();
+        // (the threads the walk held off are woken, and their lends to this thread go)
+        if let ksys::WalkEnd::Snapshot { source, child } = w.end {
+            super::fence::ended(&[source, child]);
+        } else {
+            super::fence::ended(&[]);
+        }
     }
 }
 
@@ -1153,6 +1157,10 @@ fn map_final_in(
     (n, a, plan): (usize, [u64; 6], &ksys::TablePlan),
     walk: &mut Option<(u64, u64)>,
 ) -> Option<Reply> {
+    // (room for a SNAPSHOT clone's walkers first, OD284)
+    if let Err(e) = super::fence::reserve(&mut s.walkers, 2) {
+        return Some(bad(e));
+    }
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::PCtx {
         objs: &mut s.objs,
@@ -1167,6 +1175,9 @@ fn map_final_in(
     }
     let r = ksys::proc_call_prebuilt(n, a, &mut ctx).unwrap_or_else(|| bad(Status::BadSyscall));
     *walk = ctx.machine.take_snapshot();
+    if let Some((source, child)) = *walk {
+        super::fence::register(&mut s.walkers, &[source, child]);
+    }
     Some(r)
 }
 
@@ -1350,7 +1361,27 @@ fn table_call_in_spaces(
     // (the handles resolved first, then the spaces they name, before the memory locks: none, the caller's, the target's, or a clone's source and
     // target; a SNAPSHOT's write-protect of its source's other mappings is a walk after the section, which it leaves in `machine`: T335 C)
     let mut held = AsLocks::of_call(s, me, n, &a).map_err(|e| (e, None, None))?;
-    proc_call_in(s, (me, &mut held), machine, n, a)
+    snapshot_call_in(s, (me, &mut held), machine, (n, a))
+}
+
+/// `proc_call_in` for a call that may make a SNAPSHOT (`vmo_create_child`, `process_clone_region`): room for its walkers first (NO_MEMORY, nothing
+/// changed), and the walker registered in the section that put the fence up (OD284: a thread the fence holds off lends to this one). A frame of its
+/// own (KT13).
+#[inline(never)]
+fn snapshot_call_in(
+    s: &mut UserState,
+    (me, held): (u64, &mut ksys::Spaces),
+    machine: &mut KernelMachine,
+    (n, a): (usize, [u64; 6]),
+) -> Reply {
+    if n == nr::VMO_CREATE_CHILD || n == nr::PROCESS_CLONE_REGION {
+        super::fence::reserve(&mut s.walkers, 2).map_err(|e| (e, None, None))?;
+    }
+    let r = proc_call_in(s, (me, held), machine, n, a);
+    if let After::Snapshot(source, child) = machine.after {
+        super::fence::register(&mut s.walkers, &[source, child]);
+    }
+    r
 }
 
 /// `object_set_name` of a thread, after the call (OF6): the name goes into the scheduler's record now that the memory locks are dropped. BAD_STATE if the scheduler has
@@ -1758,8 +1789,8 @@ pub(super) fn pager_supply_call(a: [u64; 6]) -> Reply {
                 Ok(()) => Ok((None, None)),
                 Err(e) => bad(e),
             };
-            // (the source's mark is down: the threads it held off look again)
-            super::fence::ended();
+            // (the source's mark is down: the threads it held off are woken, and their lends to this thread go)
+            super::fence::ended(&[call.source()]);
             r
         }
         Err(e) => bad(e),
@@ -1776,7 +1807,11 @@ fn pager_supply_first(
     call: &mut ksys::pager::SupplyCall,
 ) -> Result<(), Status> {
     let me = caller_pid(s)?;
-    ksys::pager::pager_supply_begin(s, &mut crate::vmofam::Session::call(), me, a, call)
+    // (room for the source's walker first: a thread its fence holds off lends to this one, OD284)
+    super::fence::reserve(&mut s.walkers, 1)?;
+    ksys::pager::pager_supply_begin(s, &mut crate::vmofam::Session::call(), me, a, call)?;
+    super::fence::register(&mut s.walkers, &[call.source()]);
+    Ok(())
 }
 
 /// `pager_query_dirty(pager, vmo, offset, length, buffer, entries) -> (actual, avail)` (T317).

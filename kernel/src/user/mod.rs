@@ -524,6 +524,7 @@ mod aslocks;
 mod calls;
 pub(crate) mod dying;
 mod fence;
+pub use fence::init as fence_init;
 mod kobjects;
 mod lifecycle;
 mod loader;

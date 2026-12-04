@@ -52,6 +52,13 @@ pub struct UThread {
     pub interrupt: bool,
     /// Inside `cleanup_dead` (a per-thread recursion guard, T63).
     pub cleaning: bool,
+    /// The walk over a VMO's mappings the thread is asleep on, held off by its fence (T335 C, OD284): the walker's thread id. Set while the thread
+    /// lends its effective priority to the walker (`crate::fence`), cleared, with the lend, when the walk ends or the thread leaves the wait.
+    pub fence: Option<Tid>,
+    /// The walk's end has woken the thread (`fence`'s walk): it is no longer asleep on it, and still lends to the walker until it leaves its wait
+    /// (DN3: the edge lasts while the donor is in the wait; the walker, back in its own call's tail, keeps the priority it was lent until the threads
+    /// it held off have run, so it is not left holding what they need at its own low priority).
+    pub fence_woken: bool,
     /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257):
     /// given back when the thread's record goes (`unregister_thread`).
     pub exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
@@ -103,6 +110,11 @@ pub struct UserState {
     /// One record per user thread, from the moment its spawner registers it until it ends (KT9, T177: everything a thread's later life
     /// writes is a field here, so nothing after the spawn can fail for want of memory).
     pub threads: kcore::fmap::FMap<Tid, UThread>,
+    /// The walker of each VMO a walk over its mappings fences (T335 C, OD284): the thread that runs the walk, by the fenced VMO's id (a SNAPSHOT's
+    /// source and child, a supply's source). A thread the fence holds off finds the walker here and lends it its priority (`crate::fence`). Room is
+    /// made before the call that puts the fence up (NO_MEMORY then, nothing changed), entries made in the section that puts it up, and taken away
+    /// when the walk's sleepers are woken.
+    pub walkers: kcore::fmap::FMap<u64, Tid>,
     /// The kernel threads (no record in `threads`) that are inside `cleanup_dead`.
     pub kernel_cleaning: kcore::fmap::FSet<Tid>,
     /// Processes that a kill made from inside `cleanup_dead` is to tear down (T308): the cleaner does it when its own loop is over, so the
@@ -274,6 +286,7 @@ impl UserState {
             next_exc: 1,
             starts: kcore::fmap::FMap::new(),
             threads: kcore::fmap::FMap::new(),
+            walkers: kcore::fmap::FMap::new(),
             kernel_cleaning: kcore::fmap::FSet::new(),
             deferred_teardowns: Vec::new(),
             deferred_runners: kcore::fmap::FSet::new(),

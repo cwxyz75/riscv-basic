@@ -1297,11 +1297,13 @@ fn user_page_fault(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fault) {
     let va = fault.address;
     let (mut resolved, pager_need, fenced) =
         resolve_user_fault(va, fault.access.unwrap_or(Access::Read));
-    if let Some(seen) = fenced {
+    if fenced {
         // (T335 C: a walk over the page's VMO's mappings holds the access off (a write during a SNAPSHOT, any access to a supply's source): nothing
-        // was mapped; the thread sleeps until a walk ends, so the walker runs whatever its priority, and the instruction is tried again)
+        // was mapped; the thread sleeps until the walk ends, lending the walker its priority, and the instruction is tried again)
         super::calls::cow_sync();
-        super::fence::wait(seen);
+        if let Some(need) = pager_need {
+            super::fence::wait(need);
+        }
         return;
     }
     // (MM9) the page is a pager's and was not supplied: wait for it with no lock held (PG1); on a supply the access is tried again, and
@@ -1355,13 +1357,10 @@ fn fault_log_unresolved(frame: &crate::trap::TrapFrame, fault: &crate::arch::Fau
 /// met (the slot a kernel copy reads is emptied: the fault carries the need itself).
 #[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
-fn resolve_user_fault(
-    va: u64,
-    access: Access,
-) -> (bool, Option<kcore::aspace::PagerNeed>, Option<u64>) {
+fn resolve_user_fault(va: u64, access: Access) -> (bool, Option<kcore::aspace::PagerNeed>, bool) {
     let (mut ok, mut need, miss) = resolve_user_fault_once(va, access);
-    if let Miss::Fenced(seen) = miss {
-        return (false, None, Some(seen));
+    if let Miss::Fenced = miss {
+        return (false, need, true);
     }
     let mut no_memory = miss == Miss::NoMemory;
     // (T321, OD153: a page the machine had no frame for, or no table frame, is tried once more after one reclaim pass, with nothing held)
@@ -1376,9 +1375,9 @@ fn resolve_user_fault(
     {
         let miss;
         (ok, need, miss) = resolve_user_fault_once(va, access);
-        if let Miss::Fenced(seen) = miss {
+        if let Miss::Fenced = miss {
             // (a walk began while the big lock was let go for the reclaim pass: held off, not refused)
-            return (false, None, Some(seen));
+            return (false, need, true);
         }
         no_memory = miss == Miss::NoMemory;
     }
@@ -1392,12 +1391,12 @@ fn resolve_user_fault(
         tries = tries.saturating_add(1);
         let miss;
         (ok, need, miss) = resolve_user_fault_once(va, access);
-        if let Miss::Fenced(seen) = miss {
-            return (false, None, Some(seen));
+        if let Miss::Fenced = miss {
+            return (false, need, true);
         }
         no_memory = miss == Miss::NoMemory;
     }
-    (ok, need, None)
+    (ok, need, false)
 }
 
 /// Why `resolve_user_fault_once` did not resolve a fault, where the caller acts on it.
@@ -1409,7 +1408,8 @@ enum Miss {
     NoMemory,
     /// A walk over the page's VMO's mappings holds it off (`FaultError::Fenced`, T335 C): the thread sleeps until a walk has ended since the value of
     /// `WALKS_ENDED` here (read under the family's lock when the fault was refused), then the instruction is tried again.
-    Fenced(u64),
+    /// (The fence's need is the try's need.)
+    Fenced,
 }
 
 /// The fault at `va` in `aspace` (its lock held by the caller), under a local memory session: the answer, and the fence's need when a walk held it off
@@ -1463,6 +1463,10 @@ fn resolve_user_fault_once(
             if let Err(kcore::aspace::FaultError::NeedPager(n)) = &r {
                 pager_need = Some(*n);
             }
+            if let Err(kcore::aspace::FaultError::Fenced) = &r {
+                // (the fence's need: the fenced VMO and the value of `WALKS_ENDED` it saw, OD284)
+                pager_need = fence;
+            }
             if cfg!(feature = "fault-log") {
                 if let Err(e) = &r {
                     fault_log_failed(e, pid, va);
@@ -1470,7 +1474,7 @@ fn resolve_user_fault_once(
             }
             let miss = match &r {
                 Err(kcore::aspace::FaultError::NoMemory) => Miss::NoMemory,
-                Err(kcore::aspace::FaultError::Fenced) => Miss::Fenced(fence.map_or(0, |n| n.page)),
+                Err(kcore::aspace::FaultError::Fenced) => Miss::Fenced,
                 _ => Miss::Other,
             };
             (r.is_ok(), pager_need, miss)
@@ -1604,11 +1608,11 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
         crate::irq::window();
         dispatch_call(frame, n, a);
     }
-    // (T335 C, OD283: a call a walk over a VMO's mappings held off answered RETRY with nothing changed; the thread sleeps until a walk ends and makes the
-    // call again, so the caller does not see it, at most `FENCE_RESTARTS` times)
-    let mut restarts = 0u32;
-    while restarts < FENCE_RESTARTS && fence_restart(frame) {
-        restarts = restarts.saturating_add(1);
+    // (T335 C, OD283, OD284: a call a walk over a VMO's mappings held off answered RETRY with nothing changed; the thread sleeps until that walk ends,
+    // lending the walker its priority, and makes the call again, so the caller never sees it. No cap: every round waits for a whole walk to end, which
+    // is another call's progress and bounded (KW1), the thread passes its preemption points meanwhile, and a kill ends it; a RETRY after N rounds
+    // would only move the same loop into the caller)
+    while fence_restart(frame) {
         dispatch_call(frame, n, a);
         // (a call made again goes through the reclaim retries again too)
         let mut tries = 0u32;
@@ -1627,9 +1631,6 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     settle_handle_table(growth_at_entry);
 }
 
-/// How many times a call a walk held off is made again before its RETRY is the answer (each time after a walk has ended: another call's progress).
-const FENCE_RESTARTS: u32 = 64;
-
 /// Did the call answer RETRY because a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`, is the
 /// calling thread's)? Then sleep until a walk has ended, and say whether to make the call again (not when the thread was killed
 /// meanwhile). Any other need is put back for `pager_after_call`. A frame of its own (KT13).
@@ -1647,7 +1648,7 @@ fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
         irq::without(|| crate::vmofam::put_need(need));
         return false;
     }
-    super::fence::wait(need.page)
+    super::fence::wait(need)
 }
 
 /// The call's own path: the calls that take a path of their own, the direct calls, then the object calls (a frame of its own: KT13).

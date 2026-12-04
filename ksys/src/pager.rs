@@ -193,6 +193,11 @@ pub struct SupplyCall {
 }
 
 impl SupplyCall {
+    /// The source VMO (the one the supply's fence holds off).
+    pub fn source(&self) -> u64 {
+        self.src
+    }
+
     /// No supply (the place the caller keeps one in before `pager_supply_begin` fills it). A constant (KT13).
     pub const EMPTY: SupplyCall = SupplyCall {
         pager: 0,
