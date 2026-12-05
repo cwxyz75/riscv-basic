@@ -104,7 +104,8 @@ jobs:
       - name: Check the demo pictures against the independent renderer
         run: python3 home/scripts/verify_demo_images.py
 
-  # The loom and shuttle model checkers, apart from the host tests so the two run side by side (about 3.5 minutes each).
+  # The loom and shuttle model checkers, apart from the host tests so the jobs run side by side: the loom runs here (about 5 minutes), the
+  # model checkers' negative controls and the shuttle runs in `models (shuttle)` (together they took over this job's 10 minutes).
   models:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -113,8 +114,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: OS crates under the loom and shuttle model checkers
-        run: make os-models
+      - name: OS crates under the loom model checker
+        run: make os-models-loom
+
+  models-shuttle:
+    name: models (shuttle)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: OS crates under the shuttle model checker, and the negative controls
+        run: make os-models-shuttle
 
   # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them).
   models-futex:
