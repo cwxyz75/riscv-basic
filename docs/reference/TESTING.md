@@ -114,6 +114,8 @@ Measure before choosing (`TEST-TOOLS.md`, "Measuring"); do not guess. Raising a 
 
 Every other job keeps its own budget (20 for the tool-build job, and 20 for `kernel (shell test)`: it ran 7.8 to 8.2 minutes, then OF5's `ctest pshared` and `ctest pts pshared` steps took it past 10 and the job was cancelled, 2026-12-04; the owner's budget decision stands for the rest, and its wall time still sets the gate's).
 
+The 4 GiB kernel-only boot (`kernel (ktest 4 GiB, latency)`) was split the same way (2026-12-05): its 300 s ran out with the kernel-scans epic's added work, and `more_threads_than_the_old_stack_window_held` alone is 98 s of guest time. `OS_KPART=rest` (`make os-ktest-big`) runs every Kernel test but that one, `OS_KPART=threads` (`make os-ktest-big-threads`, the job `kernel (ktest 4 GiB, threads)`) runs it alone after the kernel's own tests; the rule is `kpart=` on the kernel line (`debug_stat` 340) in the suite and the harness.
+
 The host tests were split the same way (2026-12-01): one `host` job outgrew its then budget of 7 minutes (kcore's tests about 127 s, every other crate's about
 96 s, each with its build), so `host` runs kcore's and `host (rest)` the others', side by side.
 

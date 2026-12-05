@@ -950,6 +950,14 @@ if SHARD not in ("", "a", "b", "e", "k", "x"):
 # the suite, `EXHAUST_TEST`, which fills the machine's commit, on a small machine, with no network and no disks (it needs neither, and the checks of
 # the System tests that use them do not apply).
 EXHAUST_TEST = "user_memory_is_refused_before_the_kernel_runs_dry"
+# The 4 GiB kernel-only boot (`make os-ktest-big`, `os-ktest-big-threads`) runs as two boots, so that neither outgrows its 300 s (TESTING.md, Budgets): `OS_KPART=rest` runs
+# every Kernel test but `BIG_THREADS_TEST` (the one that makes 33,000 threads: 98 s of guest time), `OS_KPART=threads` runs that one test alone (after the kernel's own).
+KPART = os.environ.get("OS_KPART", "")
+BIG_THREADS_TEST = "more_threads_than_the_old_stack_window_held"
+if KPART not in ("", "rest", "threads"):
+    sys.exit(f"OS_KPART must be rest or threads, not {KPART!r}")
+if KPART and os.environ.get("OS_SHARD") != "k":
+    sys.exit("OS_KPART needs OS_SHARD=k")
 if SHARD == "x":
     os.environ["OS_NET"] = "0"
     os.environ["OS_DISK"] = "0"
@@ -1051,8 +1059,10 @@ def shard_required(required):
         return [n for n in names if not is_shard_b_test(n)]
     if SHARD == "b":
         return [n for n in names if is_shard_b_test(n)]
+    if SHARD == "k" and KPART == "threads":
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [BIG_THREADS_TEST]
     if SHARD == "k":
-        return [n for n in names if not is_system_test(n) and not (KFAST and n in SLOW_TESTS)]
+        return [n for n in names if not is_system_test(n) and not (KFAST and n in SLOW_TESTS) and not (KPART == "rest" and n == BIG_THREADS_TEST)]
     return names
 
 
@@ -1387,6 +1397,7 @@ def run_with(kernel, extra, fixtures):
                                            "stalldump",  # (a hang with every hart idle prints what waits for what, after 30 s of silence: `kernel/src/stalldiag.rs`)
                                            f"shard={SHARD}" if SHARD else "",
                                            "kfast" if SHARD == "k" and KFAST else "",
+                                           f"kpart={KPART}" if KPART else "",
                                            f"ram={os.environ.get('OS_RAM', '256M')}",
                                            f"load={elf_load_address(kernel):#x}",
                                            os.environ.get("OS_BOOT_ARGS", ""),
@@ -1519,6 +1530,10 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append("the end-of-range boot has no ff= on its kernel line: its counters start at zero")
     if SHARD != "e" and any(n in ("counters_refuse_at_their_end", "counters_stop_at_the_end") for n, _, _ in tests):
         found.append("the end-of-range tests ran outside the end-of-range boot")
+    if KPART == "rest" and any(n == BIG_THREADS_TEST for n, _, _ in tests):
+        found.append(f"the first half of the 4 GiB boot ran {BIG_THREADS_TEST}")
+    if KPART == "threads" and any(n in SUITE_TESTS and n != BIG_THREADS_TEST for n, _, _ in tests):
+        found.append(f"the thread-window half of the 4 GiB boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n != BIG_THREADS_TEST]}")
     if SHARD == "k" and any(is_system_test(n) for n, _, _ in tests):
         found.append(f"a kernel-only boot ran System tests: {[n for n, _, _ in tests if is_system_test(n)]}")
     if missing:
@@ -1691,7 +1706,7 @@ def main() -> int:
             found.append(f"the kernel did not report 'harts online: {want_harts}'")
         # (the lossy mode runs only the bulk TCP tests, and the net shard only the network tests: the checks for the other tests would fail by design)
         # (and the exhaustion boot runs one test, none of those the checks below look for)
-        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "e", "x")
+        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "e", "x") and KPART != "threads"
         # The kernel must have found the AIA (APLIC + IMSIC, OD75); otherwise the interrupt-object test could pass by skipping.
         want_ic = "interrupt controller: AIA"
         if strict and want_ic not in text.split("\n"):
