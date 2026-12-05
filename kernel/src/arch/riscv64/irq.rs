@@ -91,7 +91,13 @@ pub fn window() {
     // (the checks read this hart's records, which a hart's own thread may read with interrupts off alone: a kernel thread (the collector, a
     // process's exit teardown) calls with them on, and a tick between `this()` and the read can resume it on another hart, whose record belongs to
     // whatever that hart holds, red smoke 47539347817. So they are off from before the hart is read until the checks are done)
-    let was = save_and_disable();
+    // (negative control `fault-window-irq-on`: the order before #836, the checks made with the caller's interrupts as they are; `HeldCell::with`
+    // must stop that kernel at its first window taken by a kernel thread, `make os-ktest-window-neg`, SFU6)
+    let was = if cfg!(feature = "fault-window-irq-on") {
+        enabled()
+    } else {
+        save_and_disable()
+    };
     {
         let me = crate::percpu::this();
         debug_assert!(!crate::bkl::holds(), "irq::window with the big lock held");
@@ -101,7 +107,9 @@ pub fn window() {
         );
     }
     if was {
-        restore(was);
+        if !cfg!(feature = "fault-window-irq-on") {
+            restore(was);
+        }
         return; // (not a trap context: the caller's own interrupts are on and a tick is taken anyway)
     }
     let me = crate::percpu::this();

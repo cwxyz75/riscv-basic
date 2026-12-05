@@ -180,6 +180,36 @@ fn destroy_takes_requeued_sleepers(n: usize, first_is_lower: bool) {
     assert!(t.is_empty(), "an entry is left for a dead thread");
 }
 
+/// SFU3 (the bound): requeues of **other** processes' sleepers, whatever their number, make the end of a process no longer than the one pass.
+fn unrelated_requeues_add_no_pass(n: usize) {
+    let (k1, k2) = keys(n, true);
+    let (u1, u2) = (Key::shared(8, 0x1000), Key::shared(8, 0x2000));
+    let t = table(n);
+    let (mine, theirs) = (ProcIndex::new(n).unwrap(), ProcIndex::new(n).unwrap());
+    t.enqueue_indexed(k1, (5, ALL_BITS), 1, Some(&mine), || true)
+        .unwrap()
+        .unwrap();
+    for w in [20u64, 21] {
+        t.enqueue_indexed(u1, (6, ALL_BITS), w, Some(&theirs), || true)
+            .unwrap()
+            .unwrap();
+    }
+    let ta = t.clone();
+    let a = thread::spawn(move || {
+        ta.requeue((u1, u2), (0, 1), || true, |_| {}).unwrap();
+        ta.requeue((u2, u1), (0, 1), || true, |_| {}).unwrap();
+        ta.requeue((u1, u2), (0, 2), || true, |_| {}).unwrap();
+    });
+    let passes = t.forget_process_quiet_passes(5, &mine);
+    a.join().unwrap();
+    let _ = k2;
+    assert_eq!(
+        passes, 1,
+        "an unrelated requeue made the end of a process go round again"
+    );
+    assert_eq!(t.len(), 2, "only the dead process's sleeper left");
+}
+
 /// The parking state of one thread (SCHED-SMP-SPEC 3.7), reduced, as in `futex_concurrency.rs`.
 const IDLE: u32 = 0;
 const PREPARED: u32 = 1;
@@ -298,6 +328,11 @@ fn loom_give_up_finds_a_requeued_sleeper() {
 }
 #[cfg(loom)]
 #[test]
+fn loom_unrelated_requeues_add_no_pass() {
+    model(|| unrelated_requeues_add_no_pass(N256));
+}
+#[cfg(loom)]
+#[test]
 fn loom_destroy_takes_requeued_sleepers() {
     model(|| destroy_takes_requeued_sleepers(N64, false));
 }
@@ -319,6 +354,11 @@ fn loom_keyed_look_takes_a_requeued_sleeper_for_woken() {
 fn shuttle_requeue_conserves_sleepers() {
     shuttle::check_random(|| requeue_conserves_sleepers(N64, false), 3000);
     shuttle::check_random(|| requeue_conserves_sleepers(N64, true), 3000);
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_unrelated_requeues_add_no_pass() {
+    shuttle::check_random(|| unrelated_requeues_add_no_pass(N256), 3000);
 }
 #[cfg(shuttle)]
 #[test]

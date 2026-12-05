@@ -422,14 +422,20 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         if v >= self.harts() {
             return Err(Error::NoSuchThread);
         }
-        // (the set spans several words, so "this is the last online hart" is decided on `online_count`, not on a read of the set: the count is taken down by a
-        // compare-and-swap that refuses to take it to zero, which is the one step two calls taking each other's hart offline cannot both pass, since the count they
-        // race on is one word; then the hart's own bit is claimed, and a call that finds it already clear gives its decrement back. A refused call has changed
-        // nothing, so the last hart's bit is never clear, not even for a moment)
+        // (SFU3, exact under any interleaving of callers: the call changes nothing, not even for a moment, until every refusal that depends on the hart itself is
+        // decided, and it decides them with `v`'s run-queue lock held, which every other call for `v` and every creation of a thread pinned to `v` also takes.
+        // So the count it takes down is taken down for a call that will succeed: a call that is refused, because a thread is pinned to `v`, never lowers it, and
+        // another call, which races on the count, never sees a figure that a refusal is about to give back. The count is the number of harts online, and the
+        // refusal "the last online hart" is made on it, since the set spans several words and no single step covers them: a compare-and-swap that refuses to take it
+        // to zero, which two calls taking each other's hart offline cannot both pass, since the count they race on is one word)
+        let mut q = self.lq(v);
+        if !self.masks.online.contains(v, Ordering::SeqCst) {
+            return Ok(()); // already offline
+        }
+        if q.has_pinned(v) {
+            return Err(Error::BadState);
+        }
         loop {
-            if !self.masks.online.contains(v, Ordering::SeqCst) {
-                return Ok(()); // already offline
-            }
             let n = self.masks.online_count.load(Ordering::SeqCst);
             if n <= 1 {
                 return Err(Error::BadState);
@@ -444,19 +450,12 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             }
         }
         if !self.masks.online.remove(v, Ordering::SeqCst) {
+            // (`set_online`, the boot's and the tests' way of changing a hart's state, took it between the look and the claim, and kept the count itself)
             self.masks.online_count.fetch_add(1, Ordering::SeqCst);
-            return Ok(()); // (another call took it offline between the look and the claim)
+            return Ok(());
         }
-        {
-            let mut q = self.lq(v);
-            if q.has_pinned(v) {
-                drop(q);
-                self.masks.online.insert(v, Ordering::SeqCst);
-                self.masks.online_count.fetch_add(1, Ordering::SeqCst);
-                return Err(Error::BadState);
-            }
-            q.set_offline(true);
-        }
+        q.set_offline(true);
+        drop(q);
         // (last: the hart's own idle step starts draining only when it sees this flag, so everything above has happened by then)
         self.online[v].store(false, Ordering::SeqCst);
         Ok(())

@@ -1099,8 +1099,9 @@ pub mod limits {
     /// Kernel objects in existence at once; creating more is NO_MEMORY. A stand-in for
     /// per-job quotas (OS-ARCHITECTURE Q9).
     pub const MAX_OBJECTS: usize = 16384;
-    /// Largest device tree `resource_dtb` will copy.
-    pub const MAX_DTB_BYTES: usize = 256 * 1024;
+    /// Largest device tree the kernel reads at boot and keeps for `resource_dtb` to share (T342, OD279: a `MAX_HARTS`-hart tree is about 3 MB, and a
+    /// host test holds the bound over it). `kcore::fdt::MAX_BOOT_DTB_BYTES` is this number.
+    pub const MAX_DTB_BYTES: usize = 16 * 1024 * 1024;
     /// Pages in all DMA VMOs together before the boot sets the backstop from RAM (RAM / 16, at least this; KERNEL-V1-SPEC 2.5). There is
     /// no per-object limit since the contiguous kind went (IOMMU12, IOMMU-SPEC 4.7).
     pub const MAX_DMA_TOTAL_PAGES: u64 = 1024;

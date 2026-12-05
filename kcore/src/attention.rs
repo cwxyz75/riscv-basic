@@ -18,6 +18,12 @@
 //! 2. A hart returns quietly on the strength of the old word while the marker's scan did not see it: the marker bumped and scanned between the
 //!    hart's comparison and its publication. The hart **publishes before** it compares, and the marker **bumps before** it scans, behind a fence each.
 //!
+//! **The orderings are the least that the rules need, and the model checks those** (SFU3): the accesses are `Relaxed` or `Acquire`/`Release` and the two
+//! store-buffering sides are ordered by a `SeqCst` fence each, as the kernel uses them (the kernel calls these functions; the loom model calls these
+//! functions, with the marks as plain `Relaxed` accesses, which is what the object lock's data is to this protocol). Rule 1 is the release of the bump
+//! (`fetch_add`) and the acquire of the word's load; rule 2 is the two fences, the one in [`kick_running`] and the one in [`enter`] and [`quiet_return`]
+//! (each a mutation the model's tests catch: `fault-attention-weak-fence-scan` and `fault-attention-weak-fence-publish` make one a `Release`).
+//!
 //! No word is global: an unrelated process's kill moves no word the running process reads, and kicks no hart that does not run the target.
 
 use crate::sync::{fence, AtomicU64, Ordering};
@@ -50,14 +56,15 @@ impl Word {
         }
     }
 
-    /// The word now.
+    /// The word now. An acquire: a reader that sees a bump sees the marks made before it.
     pub fn load(&self) -> u64 {
-        self.value.load(Ordering::SeqCst)
+        self.value.load(Ordering::Acquire)
     }
 
-    /// Say that something to look at was marked. After the mark, never before (see the module); the caller scans for harts to kick next.
+    /// Say that something to look at was marked. After the mark, never before (see the module); the caller scans for harts to kick next. A release: the
+    /// marks made before it are visible to whoever reads the new value.
     pub fn bump(&self) {
-        self.value.fetch_add(1, Ordering::SeqCst);
+        self.value.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -96,6 +103,10 @@ pub fn kick_running(
     published: impl Fn(usize) -> u64,
     mut kick: impl FnMut(usize),
 ) {
+    // (the fault build's fence orders nothing between the bump, a store, and the loads that follow)
+    #[cfg(feature = "fault-attention-weak-fence-scan")]
+    fence(Ordering::Release);
+    #[cfg(not(feature = "fault-attention-weak-fence-scan"))]
     fence(Ordering::SeqCst);
     for hart in 0..harts {
         if published(hart) == pid {
@@ -107,16 +118,41 @@ pub fn kick_running(
 /// A hart's activation for a thread of process `pid` whose word is `word`: publish the process, fence, read the word and keep it as `seen`. The
 /// caller reads the marks **after** this returns. Returns the value seen.
 pub fn enter(pid_slot: &AtomicU64, seen_slot: &AtomicU64, pid: u64, word: &Word) -> u64 {
-    pid_slot.store(pid, Ordering::SeqCst);
-    fence(Ordering::SeqCst);
+    pid_slot.store(pid, Ordering::Relaxed);
+    publish_fence();
     let seen = word.load();
-    seen_slot.store(seen, Ordering::SeqCst);
+    seen_slot.store(seen, Ordering::Relaxed);
     seen
+}
+
+/// The fence between a hart's publication and its read of the word (the hart's side of rule 2). The `fault-attention-weak-fence-publish` build makes it a `Release`.
+#[inline]
+fn publish_fence() {
+    #[cfg(feature = "fault-attention-weak-fence-publish")]
+    fence(Ordering::Release);
+    #[cfg(not(feature = "fault-attention-weak-fence-publish"))]
+    fence(Ordering::SeqCst);
+}
+
+/// The process a hart has published (0: none). The marker's scan reads it with this function (the kernel's and the model's both): the fence of [`kick_running`]
+/// orders it, so it is a `Relaxed` load.
+#[inline]
+pub fn published_pid(pid_slot: &AtomicU64) -> u64 {
+    pid_slot.load(Ordering::Relaxed)
+}
+
+/// A hart leaves the process (it switches to the idle thread or to a kernel thread: SFU3): it publishes that it runs none, so that a kill or a stop of the
+/// process does not kick it. A marker that read the old value before this store kicks a hart that runs nothing of the process: an extra kick, never a lost
+/// one, because a thread of the process that returns to user mode on this hart publishes again first ([`enter`], [`quiet_return`]) and reads the marks
+/// after the fence.
+#[inline]
+pub fn leave(pid_slot: &AtomicU64) {
+    pid_slot.store(0, Ordering::Relaxed);
 }
 
 /// Has the hart seen the process's word as it is now? (A trap from user mode that finds so has no mark to look for and needs no lock.)
 pub fn is_quiet(seen_slot: &AtomicU64, word: &Word) -> bool {
-    seen_slot.load(Ordering::SeqCst) == word.load()
+    seen_slot.load(Ordering::Relaxed) == word.load()
 }
 
 /// A return to user mode with no lock for a thread that was in a call that began under the value `seen` of its process's word: publish the process,
@@ -128,13 +164,13 @@ pub fn quiet_return(pid_slot: &AtomicU64, pid: u64, word: &Word, seen: u64) -> b
     {
         let same = word.load() == seen;
         fence(Ordering::SeqCst);
-        pid_slot.store(pid, Ordering::SeqCst);
+        pid_slot.store(pid, Ordering::Relaxed);
         same
     }
     #[cfg(not(feature = "fault-attention-publish-late"))]
     {
-        pid_slot.store(pid, Ordering::SeqCst);
-        fence(Ordering::SeqCst);
+        pid_slot.store(pid, Ordering::Relaxed);
+        publish_fence();
         word.load() == seen
     }
 }
@@ -167,7 +203,7 @@ mod tests {
                 marked.set(true);
                 5
             },
-            |h| pids[h].load(Ordering::SeqCst),
+            |h| published_pid(&pids[h]),
             |h| kicked.push(h),
         );
         assert_eq!(r, 5);

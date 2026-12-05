@@ -17,11 +17,65 @@ pub const GIB: u64 = 1 << 30;
 
 /// The kernel threads that have a stack in the window, counted by what creates them (OD294): the idle thread of the boot hart (the other harts idle on
 /// their boot stacks), the first thread of the program the boot loader starts as the first user process (the kernel makes it itself), and the serial
-/// bridge the interactive console starts beside it (the release kernel runs it too), and the collector (KSC6, OD297: made at boot, before the first user thread): [`BOOT_THREADS`]; and in a kernel with its self-tests the threads
-/// those start, at most [`SELF_TEST_THREADS`] at once. No user call makes a kernel thread, and a user thread's stack is not one of these (it is counted
+/// bridge the interactive console starts beside it (the release kernel runs it too), and the collector (KSC6, OD297: made at boot, before the first user thread).
+/// Each is a variant of [`BootKthread`], and the kernel makes none without one (`thread::spawn_boot`; `scripts/check_docs.py` refuses any other creation
+/// of a kernel thread outside the self-tests): [`BOOT_THREADS`] is the number of variants, so a new boot thread cannot be made without a slot for it
+/// (SFU2, OD303: the collector made the fourth thread while the constant, written by hand, stayed 3, and only the release smoke noticed). In a kernel with its
+/// self-tests the threads those start, at most [`SELF_TEST_THREADS`] at once. No user call makes a kernel thread, and a user thread's stack is not one of these (it is counted
 /// against the thread backstop, `kslots::Kind`), so these slots are never taken by a user pattern, and a kernel thread's creation never fails for want of
 /// a slot.
-pub const BOOT_THREADS: u64 = 4;
+pub const BOOT_THREADS: u64 = BootKthread::ALL.len() as u64;
+
+/// Declares [`BootKthread`] and its list in one place, so that the count is the list's length.
+macro_rules! boot_kthreads {
+    ($($(#[$doc:meta])* $variant:ident),+ $(,)?) => {
+        /// A kernel thread the boot makes (each has a slot in the window's kernel part: [`BOOT_THREADS`]).
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum BootKthread {
+            $($(#[$doc])* $variant),+
+        }
+        impl BootKthread {
+            /// Every boot kernel thread.
+            pub const ALL: &'static [BootKthread] = &[$(BootKthread::$variant),+];
+        }
+    };
+}
+
+boot_kthreads! {
+    /// The idle thread of the boot hart.
+    BootIdle,
+    /// The first thread of a program the boot loader starts (`user::start`: the first process at boot, and a test kernel's programs one at a time).
+    FirstUser,
+    /// The thread that carries the interactive console's bytes between the serial port and the first program.
+    SerialBridge,
+    /// The collector (KSC6, OD297).
+    Collector,
+}
+
+impl BootKthread {
+    /// Is it made with the first user thread or after it, rather than before (the boot hart's idle thread and the collector are in place before the first
+    /// user thread)? No wildcard: a new variant must say.
+    pub const fn with_first_user(self) -> bool {
+        match self {
+            BootKthread::BootIdle | BootKthread::Collector => false,
+            BootKthread::FirstUser | BootKthread::SerialBridge => true,
+        }
+    }
+}
+
+/// The boot kernel threads in place before the first user thread, which a kernel with no self-test thread left alive has exactly when the first user program is
+/// about to start (`kstack::kernel_in_use`).
+pub const BOOT_THREADS_BEFORE_FIRST_USER: u64 = before_first_user(BootKthread::ALL);
+
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a count of a handful of variants
+const fn before_first_user(list: &[BootKthread]) -> u64 {
+    match list {
+        [] => 0,
+        [first, rest @ ..] => {
+            (if first.with_first_user() { 0 } else { 1 }) + before_first_user(rest)
+        }
+    }
+}
 /// The kernel threads a test kernel's self-tests have at once, at most: the largest set is a thread for each hart of a test machine (the matrix runs one to four; the self-tests are for those, and a larger machine runs the release kernel's boot) beside a dozen others,
 /// twice over. A debug kernel's assertion in `kstack::alloc` stops on the first kernel stack refused.
 pub const SELF_TEST_THREADS: u64 = 128;
@@ -245,7 +299,9 @@ mod tests {
             assert!(positions(slots) >= 32, "a window of {slots} slots can move");
         }
         // the boot's kernel threads: idle, the first program, the serial bridge and the collector (a release kernel has no others, and boots with exactly these)
+        assert_eq!(BOOT_THREADS, BootKthread::ALL.len() as u64);
         assert_eq!(BOOT_THREADS, 4);
+        assert_eq!(BOOT_THREADS_BEFORE_FIRST_USER, 2);
         assert_eq!(user_slots(256 * MIB), 4096);
         assert_eq!(user_slots(4 * GIB), 65536);
         assert_eq!(user_slots(64 * GIB), 1 << 20);

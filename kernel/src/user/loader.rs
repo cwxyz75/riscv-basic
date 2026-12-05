@@ -314,7 +314,14 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             image: Some(image),
             exc_room: None, // (nothing covers a process the boot loader makes)
         };
-        let tid = thread::spawn_free_clocked("user", 10, user_thread_main, token, clock);
+        let tid = thread::spawn_boot_clocked(
+            kcore::kwindow::BootKthread::FirstUser,
+            "user",
+            10,
+            user_thread_main,
+            token,
+            clock,
+        );
         s.clocks.thread_started(clock);
         ksys::thread_registered_by_spawner(s, tid, &mut spawn);
         thread::pi_register(tid); // (the donation graph, L23: the boot loader's thread; if no room the thread stays out of the graph)

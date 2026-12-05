@@ -769,7 +769,10 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     }
     if whole {
         p.exit_code.get_or_insert(code);
-        mark_whole_exit(p, pid, code);
+        if first {
+            // (a kill or an earlier whole exit already marked, bumped the word and kicked: a second scan would only repeat it)
+            mark_whole_exit(p, pid, code);
+        }
     } else if p.threads_alive() == 0 {
         p.exit_code.get_or_insert(code);
     }

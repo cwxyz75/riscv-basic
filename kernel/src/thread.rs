@@ -28,6 +28,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicU64, Ordering};
+use kcore::kwindow::BootKthread;
 use kcore::sched::{Prio, State, Tid};
 use kcore::sched2::{HartRq, SchedAttr, MS};
 use kcore::sched_smp::{Rqs, Sched2, Table, Waiters2};
@@ -377,7 +378,7 @@ pub fn init(boot_prio: Prio) {
     set_running(boot);
     // hart 0's idle thread (the other harts use their own boot context when they join): the scheduler made its id, this
     // gives it a stack and a first instruction
-    let idle_thread = new_kthread("idle", idle_main, 0, false);
+    let idle_thread = new_boot_kthread(BootKthread::BootIdle, "idle", idle_main, 0);
     kernel().threads.insert(idle0, idle_thread);
     crate::percpu::this()
         .in_sched
@@ -786,8 +787,9 @@ extern "C" fn thread_bootstrap(entry: usize, arg: usize) -> ! {
     exit()
 }
 
-/// Create a thread. It runs `entry(arg)` and then exits. It may preempt the caller
+/// (self-test; the boot's kernel threads come through `spawn_boot`) Create a thread. It runs `entry(arg)` and then exits. It may preempt the caller
 /// at once if it has a higher priority.
+#[cfg_attr(feature = "release", allow(dead_code))]
 pub fn spawn(name: &'static str, prio: Prio, entry: fn(usize), arg: usize) -> Tid {
     spawn_with(name, prio, entry, arg, false)
 }
@@ -819,12 +821,40 @@ pub fn tid_headroom(margin: u64) -> bool {
     sched().tid_headroom(margin)
 }
 
-/// Create a thread that may run on any hart, whatever the default is.
+/// Create one of the boot's kernel threads (SFU2): it takes the [`BootKthread`] it is, so the window's slot for it is counted (`kwindow::BOOT_THREADS`).
+/// `scripts/check_docs.py` refuses the creation of a kernel thread outside this file and the self-tests that does not come through here.
+pub fn spawn_boot(
+    kind: BootKthread,
+    name: &'static str,
+    prio: Prio,
+    entry: fn(usize),
+    arg: usize,
+) -> Tid {
+    let thread = new_boot_kthread(kind, name, entry, arg);
+    register_kthread(thread, prio, default_affinity(), 0)
+}
+
+/// `spawn_boot` for a thread born with its process's CPU clock (OF2): the first thread of a program the boot loader starts.
+pub fn spawn_boot_clocked(
+    kind: BootKthread,
+    name: &'static str,
+    prio: Prio,
+    entry: fn(usize),
+    arg: usize,
+    clock: kcore::cpuclock::ClockTag,
+) -> Tid {
+    let thread = new_boot_kthread(kind, name, entry, arg);
+    register_kthread(thread, prio, None, clock)
+}
+
+/// (self-test; the boot's kernel threads come through `spawn_boot`) Create a thread that may run on any hart, whatever the default is.
+#[cfg_attr(feature = "release", allow(dead_code))]
 pub fn spawn_free(name: &'static str, prio: Prio, entry: fn(usize), arg: usize) -> Tid {
     spawn_with_affinity(name, prio, entry, arg, false, None)
 }
 
-/// `spawn_free` for a process's thread: born with its process's CPU clock (OF2), so its first charge is already the process's.
+/// (self-test) `spawn_free` for a process's thread: born with its process's CPU clock (OF2), so its first charge is already the process's.
+#[cfg_attr(feature = "release", allow(dead_code))]
 pub fn spawn_free_clocked(
     name: &'static str,
     prio: Prio,
@@ -1012,6 +1042,35 @@ fn new_kthread(name: &'static str, entry: fn(usize), arg: usize, detached: bool)
     kthread_on(stack, name, entry, arg, detached)
 }
 
+/// A boot kernel thread's stack and first context: `new_kthread` for one of [`BootKthread`] (the kind is the creator's statement of which slot of the window's
+/// kernel part it takes: `kcore::kwindow::BOOT_THREADS`).
+fn new_boot_kthread(
+    _kind: BootKthread,
+    name: &'static str,
+    entry: fn(usize),
+    arg: usize,
+) -> KThread {
+    new_kthread(name, entry, arg, false)
+}
+
+/// Check that the kernel threads alive are exactly those the boot makes (SFU2, OD303): called once the collector is in place and before the first user thread,
+/// by a kernel whose self-tests have ended, and again when the console's bridge exists. Every kernel stack in use is one of the boot's own (a self-test thread left alive or a creation
+/// that did not come through `spawn_boot` is a count that the window was not sized for), and `kwindow::BOOT_THREADS` is the number of variants of `BootKthread`.
+#[allow(clippy::panic)] // INVARIANT: a boot check of the kernel's own construction, in every kernel: the count of kernel stacks is the window's own sizing (not reachable from a program)
+pub fn check_boot_kthreads(with_first_user: bool) {
+    let expect = if with_first_user {
+        kcore::kwindow::BOOT_THREADS
+    } else {
+        kcore::kwindow::BOOT_THREADS_BEFORE_FIRST_USER
+    };
+    let used = crate::kstack::kernel_in_use();
+    if used != expect {
+        panic!(
+            "boot: {used} kernel threads' stacks in use, the window counts {expect} (`kcore::kwindow::BootKthread`; a thread left by a self-test, or one made without a `BootKthread`)"
+        );
+    }
+}
+
 #[allow(clippy::indexing_slicing)] // INVARIANT: GUARD_WORDS is far below the stack's length
 fn kthread_on(
     mut stack: crate::kstack::KStack,
@@ -1191,11 +1250,17 @@ fn reschedule() {
     // a thread of some other process. Back to the kernel's own table; the return to user mode
     // loads the right one (`user::activate_current`).
     crate::kmem::use_kernel_table_if_needed();
+    // (SFU3, K6: this hart stops running the thread's process, whatever runs next (the idle thread, a kernel thread, a thread of another process), so a kill or a stop
+    // of that process kicks it no more: `kcore::attention::leave`. A thread of the process that returns to user mode on this hart publishes it again at its own return
+    // and reads the process's marks after that; a kick that is over-sent is harmless, and none is lost)
+    kcore::attention::leave(&crate::percpu::this().cur_pid);
     crate::latency::switch_out();
     // The lock does not follow the thread (SCHED-SMP-SPEC G4): this thread's depth stays on its stack, the lock is released here, and
     // the thread takes it back when it resumes. The thread it leaves is in transit (`Sched2::displaced`: any state) until the
     // incoming thread's `switch_done`, so no other hart can wake-and-run it, pull it or reap it before its context is saved.
     let depth = crate::bkl::release_all();
+    // (SFU2: the call this thread serves goes with it, as its lock depth does; the section of it that ended in the release just above is booked to it)
+    let call = crate::latency::park_call();
     // (AC6: the window counts of this thread's call stay with the thread, on its stack, as its lock depth does; the hart starts the next thread at 0)
     let windows = {
         let me = crate::percpu::this();
@@ -1214,6 +1279,7 @@ fn reschedule() {
     unsafe { crate::arch::switch(old, new) };
     // (resumed: on whichever hart now runs this thread, the switch that brought it here has finished saving the one before)
     switch_done();
+    crate::latency::resume_call(call);
     {
         let me = crate::percpu::this();
         me.call_windows.store(windows.0, Ordering::Relaxed);

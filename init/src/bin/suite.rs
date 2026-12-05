@@ -396,8 +396,8 @@ fn lock_takes_are_counted_per_class() -> Outcome {
 /// so none takes the full path for it. The counters are the machine's per hart (`debug_stat` 316: kicks sent to the hart, 317: traps from user mode that
 /// found the running process's word moved, read for hart `h` as the third argument). The positive control: a kill of a process with a thread on each
 /// hart kicks, and its harts' traps find the word moved, so neither counter is one that never moves. With one hart there is no other hart and the test
-/// passes without looking. (An attempt in which P's thread had left a stale record of itself on a hart that went idle meanwhile is run again, at most
-/// three times: a stale record only over-kicks an idle hart, which is allowed; a kick of every hart, the old behaviour, fails every attempt.)
+/// passes without looking. (SFU3: a hart that goes idle, or runs a kernel thread, publishes no process, so an idle hart is not kicked either: the test has no
+/// second attempt. It also prints the instructions of a stop and a continue, each of which scans the harts: OD304.)
 fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
     static STARTED: AtomicU32 = AtomicU32::new(0);
@@ -465,53 +465,105 @@ fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
         found,
         "no hart's trap found the killed process's word moved: the counter never moves"
     );
-    // the test: P blocked in a call is stopped, continued and killed while Q's spinners run on every other hart
-    let mut last = Detail::new();
-    for attempt in 0..3 {
-        let (p, mine) = launch(16)?;
-        nap(10)?; // (it has run and blocked)
-        STOP.store(0, Ordering::SeqCst);
-        STARTED.store(0, Ordering::SeqCst);
-        let mut spinners = Vec::new();
-        for n in 1..harts as u32 {
-            spinners.push(new_thread(spinner, 0)?);
-            let until = sys::clock_get() + 5_000;
-            while STARTED.load(Ordering::SeqCst) < n {
-                if sys::clock_get() > until {
-                    disband(&mut spinners);
-                    return Err(detail("a spinner did not start within 5 s"));
-                }
-                sys::thread_yield();
+    // the test: P blocked in a call is stopped, continued and killed while Q's spinners run on every other hart. One attempt (SFU3): a hart that went idle
+    // after running P's thread published nothing (the switch away clears it), so no hart that runs nothing of P is told either.
+    let (p, mine) = launch(16)?;
+    nap(10)?; // (it has run and blocked)
+    STOP.store(0, Ordering::SeqCst);
+    STARTED.store(0, Ordering::SeqCst);
+    let mut spinners = Vec::new();
+    for n in 1..harts as u32 {
+        spinners.push(new_thread(spinner, 0)?);
+        let until = sys::clock_get() + 5_000;
+        while STARTED.load(Ordering::SeqCst) < n {
+            if sys::clock_get() > until {
+                disband(&mut spinners);
+                return Err(detail("a spinner did not start within 5 s"));
             }
+            sys::thread_yield();
         }
-        nap(10)?; // (the spinners are running)
-        let (k0, f0) = (all(316, harts), all(317, harts));
-        let r = (|| -> Outcome {
-            ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P");
-            nap(5)?;
-            ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
-            nap(5)?;
-            ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
-            wait_ended(p, 1000)
-        })();
-        let (k1, f1) = (all(316, harts), all(317, harts));
-        disband(&mut spinners);
-        sys::handle_close(p);
-        sys::handle_close(mine);
-        r?;
-        if k1 == k0 && f1 == f0 {
-            return Ok(());
-        }
-        last = Detail::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut last,
-            format_args!(
-                "attempt {attempt}: a stop, a continue and a kill of P, with Q's spinners on the other harts, kicked {k0:?} -> {k1:?} and \
-                 found the word moved {f0:?} -> {f1:?} (per hart): the harts that run Q were not to be told"
-            ),
-        );
     }
-    Err(last)
+    nap(10)?; // (the spinners are running)
+    let (k0, f0) = (all(316, harts), all(317, harts));
+    let r = (|| -> Outcome {
+        ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P");
+        nap(5)?;
+        ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
+        nap(5)?;
+        // (SFU3: the measurement the decision of OD304 rests on: the instructions of a stop and a continue of a blocked process, each of which scans every hart's
+        // published process, at this many harts)
+        let per = instr_per_op(8, || {
+            ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P again");
+            ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P again");
+            Ok(())
+        })?;
+        println!("##BENCH attention_stop_continue_{harts}harts {per} instr");
+        ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
+        wait_ended(p, 1000)
+    })();
+    let (k1, f1) = (all(316, harts), all(317, harts));
+    disband(&mut spinners);
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    r?;
+    ensure!(
+        k1 == k0 && f1 == f0,
+        "a stop, a continue and a kill of P, with Q's spinners on the other harts, kicked {k0:?} -> {k1:?} and found the word moved {f0:?} -> {f1:?} (per hart): the harts that run Q, and the idle ones, were not to be told"
+    );
+    Ok(())
+}
+
+/// SFU3 (KSC2, K6): a hart that has stopped running a process publishes none, so a kill of that process sends it nothing. A process runs a counting thread on
+/// every hart; it is stopped, so each of those threads parks and its hart goes idle (the stop kicks them: it runs there); then it is killed, and no hart is kicked
+/// by the kill (`debug_stat` 316, kicks sent to each hart). A hart that kept the pid of the thread it last ran was kicked, idle as it was: a needless interrupt,
+/// and at 4096 harts a scan that finds the old ones as well. (With one hart there is no other hart to kick: the test passes without looking.)
+fn an_idle_hart_is_not_kicked_for_a_process_that_ran_there() -> Outcome {
+    fn kicks(harts: usize) -> Vec<u64> {
+        (0..harts)
+            .map(|h| {
+                let r = rt::syscall(
+                    rt::abi::syscall::DEBUG_STAT,
+                    [rt::debug::handle() as usize, 316, h, 0, 0, 0],
+                );
+                if r.status == 0 {
+                    r.a1 as u64
+                } else {
+                    u64::MAX
+                }
+            })
+            .collect()
+    }
+    let harts = job_use(root_job()?, R::Processors)?.0 as usize;
+    if harts < 2 {
+        return Ok(());
+    }
+    let (p, mine) = launch(71)?;
+    let mut ts = Vec::new();
+    for i in 1..harts {
+        ts.push(child_thread(p, i as u64, 71)?);
+    }
+    ensure!(reports_arrive(mine, 500), "the threads count");
+    nap(10)?; // (they have spread over the harts)
+    ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop the process");
+    child_is_silent(mine, 40)?; // (every thread has parked: its hart idles)
+    let k0 = kicks(harts);
+    ensure_eq!(
+        st(sys::process_kill(p, -4)),
+        Some(S::Ok),
+        "kill the stopped process"
+    );
+    wait_ended(p, 1000)?;
+    for t in ts {
+        thread_ended_with(t, -4)?;
+    }
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    let k1 = kicks(harts);
+    ensure!(
+        k0 == k1,
+        "the kill of a process that no hart was running kicked harts: {k0:?} -> {k1:?} (per hart)"
+    );
+    Ok(())
 }
 
 /// T304 (T204): a call that touches no memory takes none of the three memory locks. A thousand `handle_duplicate` and `handle_close` of an
@@ -2444,8 +2496,157 @@ fn a_timer_is_charged_to_its_job_with_its_queue_record() -> Outcome {
     r
 }
 
+/// SFU7 (OD306, SYSCALLS.md "Object lifetime"): garbage in a channel cycle that holds VMOs with frames, the job holding it at its page limit. A `vmo_create` that
+/// is refused answers at once (it waits for nothing, runs no pass and no slice), asks the collector for a pass in the section that refused it, and the retry meets
+/// what the pass freed, with no other call making a pass. The refusal's path gained no lock hold either: the object lock is taken as many times by a refusal that
+/// asks as by one that does not.
+fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Outcome {
+    const VMOS: u64 = 4;
+    const PAGES: u64 = 8;
+    let root = root_job()?;
+    // (room for the four VMOs and a little over: one more of eight pages is refused)
+    let j = job_kb(root, u64::MAX, u64::MAX, VMOS * PAGES + 2, u64::MAX)?;
+    // (the collector idle first: a pass that begins between the garbage and the first refusal would free it, and the refusal would not be one)
+    let until = sys::clock_get() + 2000;
+    while sys::debug_stat(326) != 0 {
+        ensure!(sys::clock_get() < until, "the collector never went idle");
+        rt::io::nap(2);
+    }
+    let r = (|| {
+        // two pairs; the four VMOs, committed, go into the first pair's queue, then each pair's far end into the other's queue: b holds d and d holds b
+        let p1 = ok(sys::channel_create_in(j), "the first pair")?;
+        let p2 = ok(sys::channel_create_in(j), "the second pair")?;
+        let (a, b, c, d) = (p1.a1 as u64, p1.a2 as u64, p2.a1 as u64, p2.a2 as u64);
+        let page = [7u8; 4096];
+        for _ in 0..VMOS {
+            let v = ok(sys::vmo_create_in(PAGES, j), "a VMO of the garbage")?.a1 as u64;
+            ensure_eq!(
+                st(sys::vmo_write(v, 0, page.as_ptr(), 4096)),
+                Some(S::Ok),
+                "a frame of it"
+            );
+            ensure_eq!(
+                st(sys::channel_write(a, core::ptr::null(), 0, &v, 1)),
+                Some(S::Ok),
+                "the VMO into the queue"
+            );
+        }
+        ensure_eq!(
+            st(sys::channel_write(a, core::ptr::null(), 0, &d, 1)),
+            Some(S::Ok),
+            "d into b's queue"
+        );
+        ensure_eq!(
+            st(sys::channel_write(c, core::ptr::null(), 0, &b, 1)),
+            Some(S::Ok),
+            "b into d's queue"
+        );
+        sys::handle_close(a);
+        sys::handle_close(c);
+        // (what is left is garbage only a pass frees; the job is at its limit)
+        let (by_callers, slices_by_callers, by_collector, asks) = (
+            sys::debug_stat(321),
+            sys::debug_stat(323),
+            sys::debug_stat(320),
+            sys::debug_stat(329),
+        );
+        let first = sys::vmo_create_in(PAGES, j);
+        ensure_eq!(
+            st(first),
+            Some(S::Quota),
+            "a creation at the job's page limit, with the garbage not yet collected"
+        );
+        ensure!(sys::debug_stat(329) > asks, "the refusal asked for a pass");
+        // the retry, until the collector's pass has run (bounded: 2000 ticks of 1 ms)
+        let until = sys::clock_get() + 2000;
+        let made = loop {
+            let again = sys::vmo_create_in(PAGES, j);
+            if again.status == 0 {
+                break again;
+            }
+            ensure_eq!(
+                st(again),
+                Some(S::Quota),
+                "a refusal is QUOTA until it frees"
+            );
+            ensure!(
+                sys::clock_get() < until,
+                "the collector never freed the garbage the refusal asked about"
+            );
+            rt::io::nap(2);
+        };
+        sys::handle_close(made.a1 as u64);
+        ensure!(
+            sys::debug_stat(320) > by_collector,
+            "the collector began a pass"
+        );
+        ensure_eq!(
+            (sys::debug_stat(321), sys::debug_stat(323)),
+            (by_callers, slices_by_callers),
+            "no call made a pass or a slice: the retry met what the collector freed"
+        );
+        Ok(())
+    })();
+    r?;
+    // the refusal path took no more of the object lock for asking: a refused `vmo_create` that asks (an event came after the latest pass began) takes the lock
+    // as many times as one that has nothing to ask (a pass has begun since the last event)
+    let tiny = job(root, u64::MAX, u64::MAX, 0)?;
+    let settled = || -> Outcome {
+        let until = sys::clock_get() + 2000;
+        while sys::debug_stat(326) != 0 {
+            ensure!(sys::clock_get() < until, "the collector never went idle");
+            rt::io::nap(2);
+        }
+        Ok(())
+    };
+    let (mut quiet, mut asking): (Option<u64>, Option<u64>) = (None, None);
+    for _ in 0..8 {
+        // (an event, then a refusal that asks and a pass that covers it: the next refusal has nothing to ask for)
+        let p = ok(sys::channel_create(), "a pair")?;
+        sys::handle_close(p.a1 as u64);
+        sys::handle_close(p.a2 as u64);
+        // (the asking refusal)
+        let p = ok(sys::channel_create(), "a pair")?;
+        sys::handle_close(p.a1 as u64); // (the event: a reference dropped while its object lives on)
+        let slices = sys::debug_stat(323);
+        let b = LockTakes::bracket(&mut || {
+            ensure_eq!(st(sys::vmo_create_in(1, tiny)), Some(S::Quota), "a refusal");
+            Ok(())
+        })?;
+        ensure_eq!(sys::debug_stat(323), slices, "the refusal ran no slice");
+        if let Some((own, raw)) = b {
+            let t = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
+            asking = Some(asking.map_or(t, |x| x.min(t)));
+        }
+        sys::handle_close(p.a2 as u64);
+        settled()?;
+        // (the refusal with nothing to ask for: no event since the pass began)
+        let b = LockTakes::bracket(&mut || {
+            ensure_eq!(st(sys::vmo_create_in(1, tiny)), Some(S::Quota), "a refusal");
+            Ok(())
+        })?;
+        if let Some((own, raw)) = b {
+            let t = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
+            quiet = Some(quiet.map_or(t, |x| x.min(t)));
+        }
+        settled()?;
+    }
+    sys::handle_close(tiny);
+    sys::handle_close(j);
+    ensure!(
+        asking.is_some() && quiet.is_some(),
+        "no bracket stayed on one hart in eight attempts"
+    );
+    ensure_eq!(
+        asking,
+        quiet,
+        "the object lock's takes by a refusal that asks, and by one that has nothing to ask for"
+    );
+    Ok(())
+}
+
 /// T329 (SYSCALLS.md QUOTA): a creating call whose named job is at a limit is QUOTA with nothing charged or made. The channel, socket and port calls in a job
-/// allowed no objects (word 4 of the limits record, 0); `resource_dtb` in a job allowed no pages (its VMO's pages are charged first). The calls' NO_MEMORY rows are
+/// allowed no objects (word 4 of the limits record, 0); `resource_dtb` (a view of the kernel's one retained copy, T342) in a job allowed no objects. The calls' NO_MEMORY rows are
 /// `counters_refuse_at_their_end`'s (the end of the koids).
 fn creating_calls_at_a_job_limit_are_quota() -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
@@ -2454,7 +2655,7 @@ fn creating_calls_at_a_job_limit_are_quota() -> Outcome {
         let mut words = OPEN_LIMITS;
         words[4] = 0; // (objects)
         let no_objects = ok(sys::job_create(root, &words), "a job allowed no objects")?.a1 as u64;
-        let no_pages = job(root, u64::MAX, u64::MAX, 0)?;
+        let no_pages = job_kb(root, u64::MAX, u64::MAX, 0, u64::MAX)?; // (no pages, but kernel bytes for the objects)
         let r = (|| {
             let before = (objects_of(no_objects)?, objects_of(root)?);
             for (name, made) in [
@@ -2474,18 +2675,30 @@ fn creating_calls_at_a_job_limit_are_quota() -> Outcome {
                 before,
                 "the refused calls charged nothing"
             );
-            let pages = job_use(no_pages, R::Pages)?.0;
-            let dtb = sys::resource_dtb_in(res, no_pages);
+            // T342 (OD305): `resource_dtb` is a view of the kernel's one retained copy, so it is an object and no page: refused by a job allowed no objects
+            // (above, in the loop's company: nothing charged), and not by a job allowed no pages (nothing charged there either)
+            let dtb = sys::resource_dtb_in(res, no_objects);
             ensure_eq!(
                 st(dtb),
                 Some(S::Quota),
-                "resource_dtb in a job allowed no pages"
+                "resource_dtb in a job allowed no objects"
             );
             ensure_eq!(
-                (job_use(no_pages, R::Pages)?.0, objects_of(no_pages)?),
-                (pages, 0),
+                (objects_of(no_objects)?, objects_of(root)?),
+                before,
                 "the refused resource_dtb charged nothing"
             );
+            let pages = job_use(no_pages, R::Pages)?.0;
+            let dtb = ok(
+                sys::resource_dtb_in(res, no_pages),
+                "resource_dtb in a job allowed no pages",
+            )?;
+            ensure_eq!(
+                (job_use(no_pages, R::Pages)?.0, objects_of(no_pages)?),
+                (pages, 1),
+                "the view cost one object and no page"
+            );
+            sys::handle_close(dtb.a1 as u64);
             Ok(())
         })();
         sys::handle_close(no_pages);
@@ -5311,7 +5524,7 @@ fn counters_refuse_at_their_end() -> Outcome {
         Some(S::NoMemory),
         "the device tree's VMO"
     );
-    usage_settles(root, R::Pages, pages, 1000)?; // (the refused resource_dtb gave its pages back)
+    usage_settles(root, R::Pages, pages, 1000)?; // (the refused resource_dtb charged no page: its view is an object only, T342)
     sys::handle_close(res);
     ensure_eq!(
         st(sys::vmo_create_child(
@@ -8305,68 +8518,64 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
             memd_climb(jb, &mut held.0, 2, crit)?;
         }
     }
-    let mut trace = alloc::format!(
-        "crit={crit} a0={}/{}",
-        sys::debug_stat(285),
-        sys::debug_stat(245)
-    );
+    // (what the failure message says: the available pages, the level and the kernel heap's charged headroom (`debug_stat` 238) at each step. The headroom
+    // is why this is here: see the settle below)
+    let at = |t: &mut alloc::string::String, k: &str| {
+        *t += &alloc::format!(
+            " {k}={}/{}/{}",
+            sys::debug_stat(285),
+            sys::debug_stat(280),
+            sys::debug_stat(238)
+        );
+    };
+    let mut trace = alloc::format!("crit={crit}");
+    at(&mut trace, "a0");
     ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
     ensure!(
         steady >= 4,
         "the level held at CRITICAL once the machine's own reclaim had run out"
     );
     // NT's default: a commit that does not fit is refused
+    // (more than any credit the machine's own work can make while this runs, `SFU6`: a request that fits only if a heap credit lands between the read
+    // and the call is not a refused one)
     ensure_eq!(
-        st(sys::vmo_create_in(sys::debug_stat(285) + 64, jb)),
+        st(sys::vmo_create_in(sys::debug_stat(285) + 4096, jb)),
         Some(S::NoMemory),
         "the unmarked hog's commit is refused"
     );
     let mut memd = MemdRig::start(false)?;
-    trace += &alloc::format!(
-        " a1={}/{}/{}",
-        sys::debug_stat(285),
-        sys::debug_stat(245),
-        sys::debug_stat(280)
-    );
+    at(&mut trace, "a1");
     // a session whose job is `jb`, offering `jb` for marking: the policy does not honour offers
     let scope = memd.scope(jb, Some(jb))?;
-    trace += &alloc::format!(
-        " a2={}/{}/{}",
-        sys::debug_stat(285),
-        sys::debug_stat(245),
-        sys::debug_stat(280)
-    );
+    at(&mut trace, "a2");
     ensure_eq!(
         scope.marked,
         0,
         "an offer is not honoured without the manifest's policy"
     );
     let me = MemdRig::client(scope.listener)?;
-    rt::io::nap(700);
+    // **The machine can give commit back at any moment, and the level then leaves CRITICAL under this test's hands** (SFU6; red smoke 47534725951: `memd`
+    // came up at LOW, in a boot where the kernel's own level was CRITICAL a moment before). The cause, reproduced with the trace above (`a0=923/2/2046`,
+    // then `a1=1769/1/1025`: 846 pages more, the heap's headroom 1021 frames less, in two of five local boots, one hart, `aslr=off`): the kernel heap keeps charged headroom
+    // between `HEADROOM_LOW` and `HEADROOM_HIGH` (512 and 2048 frames) and a safe point credits what is above the high mark back to its target (1024), at
+    // once, as commit. A boot that leaves the heap just under the high mark (2046 frames) has it cross on the first net release of heap frames, and
+    // starting `memd` (its image read into a buffer and given back, its process) is that release. About a thousand pages is far more than CRITICAL's
+    // band (a quarter of its mark: 235 pages of a 256 MiB machine's 941), so the level goes to LOW: a design of the heap, not a race of the pressure
+    // cell (`kcore::pressure`'s settle is exact at quiescence, model-tested), and a credit of that size can fall at any step of a test that sits at the
+    // edge of a level. So the test does not try to keep the level where it put it: it puts it back (the same `memd_climb`), and asserts what it is about
+    // (`memd` ends nothing at CRITICAL while nothing is marked) over a window in which the level, in `memd`'s own eyes, did not leave CRITICAL: the wait of
+    // `memd`'s reaction time is made with the level at CRITICAL at its start and read at its end, and a wait that ended elsewhere is made again.
     let mut before = MemdRig::stat(memd.ctl)?;
-    // The machine's idle work can still give back more than the CRITICAL band (a quarter of its mark) after the steady spell above (CI saw `memd` come
-    // up at LOW on a loaded runner, with this test's hogs untouched), and that is the machine's timing, not `memd`'s policy: top the level up again, each
-    // time from what is free now, until `memd` itself reports CRITICAL (it follows the pressure event). What is asserted is that at CRITICAL, with nothing
-    // marked, `memd` ends nothing.
     for _ in 0..20 {
-        if before.level == proto::memd::Level::Critical {
+        memd_climb(jb, &mut held.0, 2, crit)?;
+        rt::io::nap(700);
+        before = MemdRig::stat(memd.ctl)?;
+        if before.level == proto::memd::Level::Critical && sys::debug_stat(280) == 2 {
             break;
         }
-        trace += &alloc::format!(
-            " re-climb at {}/{}",
-            sys::debug_stat(285),
-            sys::debug_stat(280)
-        );
-        memd_climb(jb, &mut held.0, 2, crit)?;
-        rt::io::nap(100);
-        before = MemdRig::stat(memd.ctl)?;
+        at(&mut trace, "re-climb");
     }
-    trace += &alloc::format!(
-        " a3={}/{}/{}",
-        sys::debug_stat(285),
-        sys::debug_stat(245),
-        sys::debug_stat(280)
-    );
+    at(&mut trace, "a3");
     ensure_eq!(
         (before.kills, before.marks, before.level),
         (0, 0, proto::memd::Level::Critical),
@@ -8380,6 +8589,21 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     let txid = memd.next_txid();
     let (status, _) = memd_call(memd.ctl, txid, proto::memd::OP_MARK, &[], &[h])?;
     ensure_eq!(status, proto::memd::status::OK, "the mark is accepted");
+    // (`memd` ends a marked job while the level holds at CRITICAL: a credit of the machine's own that took the level out meanwhile is put back, as above, and
+    // `memd`, which still has the mark, ends the job once the level holds again)
+    let until = sys::clock_get() + 10_000;
+    while memd_alive(pa) {
+        ensure!(
+            sys::clock_get() < until,
+            "memd ended the marked hog within 10 s {trace}"
+        );
+        // (only while the victim still holds its pages: TERMINATED is raised after its memory is back, and a climb then would take those pages again)
+        if sys::debug_stat(280) < 2 && job_use(ja, R::Pages)?.0 > 0 {
+            at(&mut trace, "re-climb after the mark");
+            memd_climb(jb, &mut held.0, 2, crit)?;
+        }
+        rt::io::nap(50);
+    }
     wait_ended(pa, 10_000)?;
     job_settled(ja, R::Pages, 0)?;
     ensure!(
@@ -28150,6 +28374,112 @@ fn no_dma_device_outside_the_iommu() -> Outcome {
     r
 }
 
+/// T342 (OD305): `resource_dtb` makes no copy. The kernel keeps one read-only VMO of the device tree, made at boot, and each call is a new object over it
+/// that shares its pages: two callers read the same bytes, the handle can neither write nor map writable (and no duplicate widens it), a writable private
+/// child of it leaves the original as it was, a view costs one object and no page (the root's pages stand still over a hundred calls), and a job's death
+/// takes no copy with it. (A tree over the old 256 KiB cap is the host's: `kcore/tests/fdt_boot_alloc.rs` holds a 4096-hart tree under `MAX_DTB_BYTES`,
+/// and `ksys/tests/vmo_calls.rs` shares a 3 MB VMO.)
+fn resource_dtb_is_a_read_only_view_of_one_retained_copy() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let root = root_job()?;
+    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let a = ok(sys::resource_dtb(res), "the first view")?;
+    let b = ok(sys::resource_dtb(res), "the second view")?;
+    let (va, vb, len) = (a.a1 as u64, b.a1 as u64, a.a2);
+    ensure_eq!(b.a2, len, "the same length");
+    ensure!(va != vb, "two handles");
+    // the same bytes through each (the whole tree, in chunks)
+    let mut first = [0u8; 4096];
+    let mut second = [0u8; 4096];
+    let mut at = 0u64;
+    while at < len as u64 {
+        let n = (len as u64 - at).min(4096) as usize;
+        ensure_eq!(
+            st(sys::vmo_read(va, at, first.as_mut_ptr(), n)),
+            Some(S::Ok),
+            "read through the first view"
+        );
+        ensure_eq!(
+            st(sys::vmo_read(vb, at, second.as_mut_ptr(), n)),
+            Some(S::Ok),
+            "read through the second view"
+        );
+        ensure!(first[..n] == second[..n], "the views differ at {at}");
+        at += n as u64;
+    }
+    // neither can write, map writable, or be widened by a duplicate
+    for v in [va, vb] {
+        ensure_eq!(
+            st(sys::vmo_write(v, 0, first.as_ptr(), 8)),
+            Some(S::AccessDenied),
+            "write through a view"
+        );
+        let w = sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W);
+        ensure_eq!(st(w), Some(S::AccessDenied), "a writable mapping of a view");
+        ensure_eq!(
+            st(sys::handle_duplicate(v, rt::abi::rights::Rights::WRITE.0)),
+            Some(S::AccessDenied),
+            "a duplicate that adds WRITE"
+        );
+    }
+    // a writable private child writes its own pages: the tree is as it was
+    let child = ok(
+        sys::vmo_create_child(
+            va,
+            0,
+            4096,
+            0,
+            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+        ),
+        "a private writable child of a view",
+    )?
+    .a1 as u64;
+    let junk = [0xa5u8; 16];
+    ensure_eq!(
+        st(sys::vmo_write(child, 0, junk.as_ptr(), 16)),
+        Some(S::Ok),
+        "the child is its own"
+    );
+    ensure_eq!(
+        st(sys::vmo_read(vb, 0, second.as_mut_ptr(), 16)),
+        Some(S::Ok),
+        "read the tree again"
+    );
+    ensure!(
+        second[..4] == [0xd0, 0x0d, 0xfe, 0xed],
+        "the tree's magic stands"
+    );
+    ensure!(
+        second[..16] != junk[..],
+        "the child's write did not reach the tree"
+    );
+    sys::handle_close(child);
+    // no page is charged for a view, a hundred times over, and a view is one object
+    let pages = job_use(root, R::Pages)?.0;
+    for _ in 0..100 {
+        let v = ok(sys::resource_dtb(res), "a view")?;
+        sys::handle_close(v.a1 as u64);
+    }
+    usage_settles(root, R::Pages, pages, 1000)?;
+    // a job that had a view dies: the kernel's copy lives
+    let doomed = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let v = ok(sys::resource_dtb_in(res, doomed), "a view charged to a job")?;
+    sys::handle_close(doomed); // (the view is alive when the job's handle goes, and goes after it)
+    sys::handle_close(v.a1 as u64);
+    let again = ok(sys::resource_dtb(res), "a view after the job went")?;
+    ensure_eq!(again.a2, len, "the same tree");
+    ensure_eq!(
+        st(sys::vmo_read(again.a1 as u64, 0, second.as_mut_ptr(), 4)),
+        Some(S::Ok),
+        "read it"
+    );
+    ensure!(second[..4] == [0xd0, 0x0d, 0xfe, 0xed], "the magic");
+    for h in [again.a1 as u64, va, vb, res] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 fn device_caps_need_the_resource() -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
@@ -28222,7 +28552,7 @@ fn device_caps_need_the_resource() -> Outcome {
     let dtb = ok(sys::resource_dtb(res), "resource_dtb")?;
     let (dvmo, dlen) = (dtb.a1 as u64, dtb.a2);
     ensure!(
-        (40..=256 * 1024).contains(&dlen),
+        (40..=rt::abi::limits::MAX_DTB_BYTES).contains(&dlen),
         "a plausible length: {dlen}"
     );
     ensure_eq!(
@@ -33844,6 +34174,168 @@ fn shared_pi_owner_death() -> Outcome {
     Ok(())
 }
 
+/// The lock word of the SHOULD_WAIT tests (SFU3), the live threads whose ids the rewriter stores into it, and the rewriter's controls.
+static SHP_WORD: AtomicU64 = AtomicU64::new(0);
+static SHP_TIDS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+static SHP_N: AtomicU32 = AtomicU32::new(0);
+static SHP_GO: AtomicU32 = AtomicU32::new(0);
+static SHP_STOP: AtomicU32 = AtomicU32::new(0);
+/// The tid the unlock test's word keeps naming (the unlocking thread's).
+static SHP_ME: AtomicU64 = AtomicU64::new(0);
+
+/// A live thread of the process, whose id is a possible owner of the word: it records its id and waits for the event `arg`.
+extern "C" fn shp_helper(arg: usize) -> ! {
+    let i = SHP_N.fetch_add(1, Ordering::SeqCst) as usize;
+    if let Some(slot) = SHP_TIDS.get(i) {
+        slot.store(pi_my_tid(), Ordering::SeqCst);
+    }
+    sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// The rewriter (another hart's thread): once told, it stores into the word as fast as it can, until stopped. `arg` 0: the ids of the live helpers by turns (a
+/// word that names a different live owner every time the kernel looks again); `arg` 1: the unlocking thread's id with the `WAITERS` bit and without, by turns.
+extern "C" fn shp_rewriter(arg: usize) -> ! {
+    while SHP_GO.load(Ordering::SeqCst) == 0 {
+        if SHP_STOP.load(Ordering::SeqCst) != 0 {
+            sys::thread_exit(0)
+        }
+        sys::thread_yield();
+    }
+    let n = SHP_N.load(Ordering::SeqCst) as usize;
+    let me = SHP_ME.load(Ordering::SeqCst);
+    while SHP_STOP.load(Ordering::SeqCst) == 0 {
+        if arg == 0 {
+            for t in SHP_TIDS.iter().take(n) {
+                SHP_WORD.store(t.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        } else {
+            for _ in 0..64 {
+                SHP_WORD.store(me | (1 << 63), Ordering::Relaxed);
+                SHP_WORD.store(me, Ordering::Relaxed);
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// SFU3 (`futex_lock_pi` SHOULD_WAIT, `futex_unlock_pi` SHOULD_WAIT): "the word changed under the call `SETTLE_TRIES` times in a row: nothing was queued or
+/// handed over, call again". It is not "would block" (a poll of a held lock is TIMED_OUT): it needs another hart that keeps storing to the word, so the test
+/// runs only with two or more, and it ends at the first answer. **Lock**: the word names one of 24 live threads of the process and changes, with the waiters bit
+/// clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed 23 times in 24), so a call that has to set the
+/// bit gives up with SHOULD_WAIT about half the time; the other calls queue and time out (TIMED_OUT). **Unlock**: the caller owns the word and the rewriter
+/// toggles its waiters bit, so each try of the clearing compare-and-swap fails about half the time, and 16 in a row is about one call in 65,000, and far
+/// fewer when the rewriter's vCPU shares host cores (SFU8: one CI boot made 1.7 million calls in a minute and never saw it): so the unlock row is not required
+/// to answer SHOULD_WAIT here (it is reported when it comes; the kcore model decides it) and every answer it gives must be one the call may give. The lock row
+/// is required, and depends on the rewriter running on a hart of its own at the same time as the call. Every other answer is a failure of the test.
+fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Outcome {
+    if job_use(root_job()?, R::Processors)?.0 < 2 {
+        return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
+    }
+    let ev = event()?;
+    SHP_N.store(0, Ordering::SeqCst);
+    SHP_GO.store(0, Ordering::SeqCst);
+    SHP_STOP.store(0, Ordering::SeqCst);
+    SHP_WORD.store(0, Ordering::SeqCst);
+    let mut ts = Vec::new();
+    let r = (|| -> Outcome {
+        // the lock: a rewriter and 24 live threads whose ids the word names by turns
+        for _ in 0..SHP_TIDS.len() {
+            ts.push(new_thread(shp_helper, ev as usize)?);
+        }
+        let until = sys::clock_get() + 5_000;
+        while (SHP_N.load(Ordering::SeqCst) as usize) < SHP_TIDS.len() {
+            ensure!(sys::clock_get() < until, "the helpers did not start");
+            sys::thread_yield();
+        }
+        nap(2)?;
+        let rewriter = new_thread(shp_rewriter, 0)?;
+        ts.push(rewriter);
+        ok(
+            sys::thread_set_sched(0, 31, 0),
+            "main to the top of the normal band",
+        )?;
+        SHP_WORD.store(SHP_TIDS[0].load(Ordering::SeqCst), Ordering::SeqCst);
+        SHP_GO.store(1, Ordering::SeqCst);
+        let (mut seen, mut calls) = (false, 0u32);
+        let until = sys::clock_get() + 60_000;
+        while !seen && sys::clock_get() < until {
+            calls += 1;
+            match st(sys::futex_lock_pi(SHP_WORD.as_ptr(), sys::clock_get() + 1)) {
+                Some(S::ShouldWait) => seen = true,
+                Some(S::TimedOut) => {}
+                other => {
+                    SHP_STOP.store(1, Ordering::SeqCst);
+                    let _ = sys::thread_set_sched(0, 10, 0);
+                    return Err(detail(&format!(
+                        "futex_lock_pi of a word that keeps changing answered {other:?}"
+                    )));
+                }
+            }
+        }
+        SHP_STOP.store(1, Ordering::SeqCst);
+        ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
+        ensure!(
+            seen,
+            "futex_lock_pi never answered SHOULD_WAIT in {calls} calls on a word that keeps changing"
+        );
+        sys::object_wait(rewriter, sig::TERMINATED, sys::clock_get() + 5_000);
+        // the unlock: the caller owns the word, a rewriter toggles its waiters bit
+        let me_tid = pi_my_tid();
+        SHP_ME.store(me_tid, Ordering::SeqCst);
+        SHP_GO.store(0, Ordering::SeqCst);
+        SHP_STOP.store(0, Ordering::SeqCst);
+        let rewriter = new_thread(shp_rewriter, 1)?;
+        ts.push(rewriter);
+        ok(
+            sys::thread_set_sched(0, 31, 0),
+            "main to the top of the normal band",
+        )?;
+        SHP_WORD.store(me_tid, Ordering::SeqCst);
+        SHP_GO.store(1, Ordering::SeqCst);
+        // (SHOULD_WAIT here needs 16 compare-and-swaps in a row to lose to the rewriter, about one call in 65,000, and the odds fall off
+        // steeply with the share of the time the rewriter's vCPU runs beside this one: on a loaded host it is never seen in minutes, SFU8. So the call is not
+        // required to answer it: the calls go on for a while, every answer must be one the call may give, and an answer of SHOULD_WAIT is reported when it
+        // comes. The unlock's SHOULD_WAIT is decided, deterministically, by `a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed`
+        // (kcore: a word that changes under every compare-and-swap), and its status is the lock row's `pi_status`, which this test does require.)
+        let (mut seen, mut calls, mut freed, mut denied) = (false, 0u32, 0u32, 0u32);
+        let until = sys::clock_get() + 8_000;
+        let t0 = sys::clock_get();
+        while !seen && sys::clock_get() < until {
+            calls += 1;
+            match st(sys::futex_unlock_pi(SHP_WORD.as_ptr())) {
+                Some(S::ShouldWait) => seen = true,
+                // (a compare-and-swap that found the word as it had loaded it freed it: the next call may find the word 0 or the rewriter's again)
+                Some(S::Ok) => freed += 1,
+                Some(S::AccessDenied) => denied += 1,
+                other => {
+                    SHP_STOP.store(1, Ordering::SeqCst);
+                    let _ = sys::thread_set_sched(0, 10, 0);
+                    return Err(detail(&format!(
+                        "futex_unlock_pi of a word that keeps changing answered {other:?}"
+                    )));
+                }
+            }
+        }
+        SHP_STOP.store(1, Ordering::SeqCst);
+        ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
+        println!(
+            "pi_unlock_should_wait: seen={seen} calls={calls} freed={freed} denied={denied} ms={}",
+            sys::clock_get() - t0
+        );
+        Ok(())
+    })();
+    SHP_STOP.store(1, Ordering::SeqCst);
+    let _ = sys::thread_set_sched(0, 10, 0);
+    sys::event_signal(ev, 0, 1 << 24);
+    for t in ts {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5_000);
+        sys::handle_close(t);
+    }
+    sys::handle_close(ev);
+    r
+}
+
 /// T335 slice D: a shared PI futex's lock holds the caller's address space and the word's owner's process's, read from the word before the locks. A
 /// third process that keeps rewriting the word (two live owners of two other processes, by turns) makes the owner under the bucket lock differ from
 /// the one whose space is held: the call starts again with it, and after 8 such rechecks answers RETRY, having changed nothing. Every answer is a poll's
@@ -34983,11 +35475,21 @@ fn prot_none_is_a_guard_page() -> Outcome {
 
 /// T306 (KERNEL-V1-SPEC 3.5 as amended 2026-11-30): `process_map` with REPLACE swaps a mapping while two sibling threads read it (crash mode
 /// 142): every read is the old contents or the new, never a hole (a fault would end the child) or a frame the old mapping gave back.
+///
+/// SFU2 (B3), the bound: the child makes 100 rounds, each a swap of eight pages and six read passes of two workers, and the rounds are the claim (a hole or a stale
+/// frame is a race, and each round is another chance to meet it, so they are not cut). It took 16.8 s of guest time in the smoke's four-hart boot (run 47553657481)
+/// and 49 s alone on a developer's machine, where it timed out in two of three full four-hart boots at the old bound of 60 s; the bound is 120 s, 7 times CI's
+/// figure and 2.4 times the slow machine's. The test prints what it took (`progress`) so that a figure past a third of the bound is seen before it fails.
 fn map_fixed_replace_is_atomic() -> Outcome {
+    let t0 = sys::clock_get();
     let (p, _m) = launch(142)?;
-    wait_ended(p, 60_000)?;
+    wait_ended(p, 120_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
+    progress(
+        "map_fixed_replace_is_atomic",
+        format_args!("the child took {} ms", sys::clock_get().saturating_sub(t0)),
+    );
     ensure_eq!(
         code,
         0,
@@ -38975,6 +39477,13 @@ fn instruction_counts_report() -> Outcome {
 
 /// Instructions per operation: `ops` runs of `f` between two `instret` reads, after two to warm the paths.
 fn instr_per_op(ops: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Result<u64, Detail> {
+    // (SFU2: the settle. A thread a row starts has its first turn at the end of this thread's 10 ms slice, on one hart, and so lands in the counted window of
+    // whichever row is running then, adding its start-up (about 13 million instructions of a debug build in all, for the `idle_processes` row's threads) to one
+    // operation of a later row: red smoke 47542710100, the `shared_pi` row at 44.5 times, which #837 mended with a nap in that one row. Done once here for every
+    // row: this thread gives up the hart for a moment before the row's first call, so that whatever an earlier row started runs to its wait outside every window,
+    // as the other rows' children do, and the row begins on a fresh slice. It is before the warm-up, not between it and the window: a row whose own warm-up wakes
+    // threads (the futex rows) is measured with them still waiting to run, as it was before the settle)
+    nap(2)?;
     for _ in 0..2 {
         f()?;
     }
@@ -39605,11 +40114,33 @@ extern "C" fn scale_pi_lone_waiter(_arg: u64, _tid: u64) -> ! {
     sys::thread_exit(0)
 }
 
+/// What the other threads of the `pi_keys_elsewhere` rows do (SFU3: the control the review of KSC3 asked for).
+#[derive(Clone, Copy, PartialEq)]
+enum PiElsewhere {
+    /// One thread holds `n` PI locks, each with a waiter (the row).
+    Waited,
+    /// `n` threads are parked on a wait that is not a futex's, an event's, and hold nothing (control: the threads without locks).
+    Parked,
+}
+
 /// KSC3 (PF1, `pi_keys_elsewhere`): the end of a thread that owns a PI futex with a waiter costs the same whatever PI futexes other threads hold. One
 /// thread holds `n` locks with a waiter on each; the measured thread owns one of its own with one waiter and ends: its death finds its futex by its
 /// donor in the donation graph, not by looking through every bucket's records. The figure is what the lock adds to two threads that start and end: the
 /// threads' own cost grows a little with the number of threads in the system.
 fn scale_pi_keys_elsewhere(n: u64) -> Result<Figures, Detail> {
+    scale_pi_elsewhere(n, PiElsewhere::Waited)
+}
+
+/// SFU3 (control of `pi_keys_elsewhere`): the same measurement while `n` other threads are parked on an event, each a live thread with no futex at all: the
+/// row's figure does not depend on the other threads holding PI locks, only on there being threads. Both rows report the pair's cost less the same pair
+/// without a waiter, measured in the same populated system, so a cost that every thread's end pays equally (a walk over all threads) cancels out of
+/// both: what the figure shows is what the lock's own waiter and owner add, and it may not double with the size (a walk over the PI keys, or the bucket
+/// records, that only a waited lock makes visible would show).
+fn scale_pi_keys_parked_elsewhere(n: u64) -> Result<Figures, Detail> {
+    scale_pi_elsewhere(n, PiElsewhere::Parked)
+}
+
+fn scale_pi_elsewhere(n: u64, kind: PiElsewhere) -> Result<Figures, Detail> {
     ensure!(n as usize <= SCALE_PI_WORDS.len(), "{n} locks fit the row");
     for w in SCALE_PI_WORDS.iter() {
         w.store(0, Ordering::SeqCst);
@@ -39637,15 +40168,26 @@ fn scale_pi_keys_elsewhere(n: u64) -> Result<Figures, Detail> {
             ensure!(r.status == 0, "thread_on_stack: status {}", r.status);
             Ok(r.a1 as u64)
         };
-        ts.push(one(scale_pi_holder, ev)?);
-        let until = sys::clock_get() + SLOW_MS;
-        while SCALE_PI_HELD.load(Ordering::SeqCst) == 0 {
-            ensure!(sys::clock_get() < until, "the holder took its locks");
-            sys::thread_yield();
-        }
         SCALE_ASLEEP.store(0, Ordering::SeqCst);
-        for w in SCALE_PI_WORDS.iter().take(n as usize) {
-            ts.push(one(scale_pi_waiter, w.as_ptr() as u64)?);
+        if kind == PiElsewhere::Waited {
+            ts.push(one(scale_pi_holder, ev)?);
+            let until = sys::clock_get() + SLOW_MS;
+            while SCALE_PI_HELD.load(Ordering::SeqCst) == 0 {
+                ensure!(sys::clock_get() < until, "the holder took its locks");
+                sys::thread_yield();
+            }
+        }
+        match kind {
+            PiElsewhere::Waited => {
+                for w in SCALE_PI_WORDS.iter().take(n as usize) {
+                    ts.push(one(scale_pi_waiter, w.as_ptr() as u64)?);
+                }
+            }
+            PiElsewhere::Parked => {
+                for _ in 0..n {
+                    ts.push(one(scale_parked, ev)?);
+                }
+            }
         }
         let t0 = sys::clock_get();
         while SCALE_ASLEEP.load(Ordering::SeqCst) < n {
@@ -39688,7 +40230,10 @@ fn scale_pi_keys_elsewhere(n: u64) -> Result<Figures, Detail> {
             }
             Ok(())
         })?;
-        println!("scale_pi_keys_elsewhere: {n} locks held elsewhere: the owner and waiter cost {cost}, the same two threads with no waiter {plain}");
+        println!("scale_pi_elsewhere: {n} ({}) elsewhere: the owner and waiter cost {cost}, the same two threads with no waiter {plain}", match kind {
+            PiElsewhere::Waited => "locks held, each with a waiter",
+            PiElsewhere::Parked => "threads parked on an event",
+        });
         Ok(vec![("owner_end_adds", cost.saturating_sub(plain))])
     })();
     // (also after a failure: the holder ends and its waiters with it)
@@ -40105,10 +40650,6 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
             Ok(())
         })?,
     ));
-    // (the threads that row started have their first turn at a slice end of this one, one hart, which lands in a later window and adds their start-up, about 13
-    // million instructions of a debug build in all, to one operation of the rows after: red smoke 47542710100, which any change to the counts moves. They run to
-    // their wait here, outside every window, as the other rows' children do)
-    nap(2)?;
     out.push((
         "snapshot_child",
         instr_per_op(8, || {
@@ -40325,6 +40866,15 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         "pi_keys_elsewhere",
         (16, elsewhere_big),
         scale_pi_keys_elsewhere,
+        true,
+        exact,
+        &mut bad,
+    )?;
+    // (SFU3: the control of the row above: the other threads are parked on something that is not a futex)
+    scaling_row(
+        "pi_keys_parked_elsewhere",
+        (16, elsewhere_big),
+        scale_pi_keys_parked_elsewhere,
         true,
         exact,
         &mut bad,
@@ -40560,6 +41110,10 @@ pub fn app_main() -> i32 {
             killing_one_process_leaves_other_harts_quiet,
         ),
         (
+            "an_idle_hart_is_not_kicked_for_a_process_that_ran_there",
+            an_idle_hart_is_not_kicked_for_a_process_that_ran_there,
+        ),
+        (
             "a_stopped_process_with_parked_threads_is_killed_without_a_resume",
             a_stopped_process_with_parked_threads_is_killed_without_a_resume,
         ),
@@ -40764,6 +41318,10 @@ pub fn app_main() -> i32 {
         (
             "a_shared_pi_lock_whose_word_keeps_changing_answers_retry",
             a_shared_pi_lock_whose_word_keeps_changing_answers_retry,
+        ),
+        (
+            "pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing",
+            pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing,
         ),
         ("futex_times_out_not_early", futex_times_out_not_early),
         ("futex_wake_counts_and_fifo", futex_wake_counts_and_fifo),
@@ -41901,6 +42459,14 @@ pub fn app_main() -> i32 {
         (
             "creating_calls_at_a_job_limit_are_quota",
             creating_calls_at_a_job_limit_are_quota,
+        ),
+        (
+            "a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed",
+            a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed,
+        ),
+        (
+            "resource_dtb_is_a_read_only_view_of_one_retained_copy",
+            resource_dtb_is_a_read_only_view_of_one_retained_copy,
         ),
         (
             "job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back",

@@ -463,6 +463,166 @@ def check_tiers():
     return out
 
 
+# SFU1: a documentation-only pull request runs only `changes` and `docs` (TESTING.md, "The gates"), and the scan fails closed.
+CI_CONSTANT_JOBS = ("changes", "docs")
+FAIL_CLOSED = "needs.changes.result != 'success'"
+
+
+_FC = "needs.changes.result != 'success'"
+_O = "needs.changes.outputs."
+_QS = "needs.qemu.result == 'success'"
+# The only `if:` conditions a job of ci.yml may have (exact, so an inverted or `&&` form is refused): tier 0, the builds, the tool build, the boots.
+CI_IFS = {
+    f"${{{{ !cancelled() && ({_FC} || {_O}docs_only != 'true') }}}}",
+    f"${{{{ !cancelled() && ({_FC} || {_O}os == 'true' || {_O}home == 'true') }}}}",
+    f"${{{{ !cancelled() && ({_FC} || {_O}os == 'true') }}}}",
+    f"${{{{ !cancelled() && ({_FC} || ({_O}smoke == 'true' && ({_O}os == 'true' || {_O}home == 'true'))) }}}}",
+    f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && {_O}os == 'true')) }}}}",
+    f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && {_O}home == 'true')) }}}}",
+    f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && {_O}os == 'true' && github.event_name == 'pull_request')) }}}}",
+}
+
+
+def ci_jobs(text):
+    return {j.split(":", 1)[0].strip(): j for j in re.split(r"^  (?=[a-z][\w-]*:\s*$)", text.split("\njobs:\n", 1)[-1], flags=re.M)[1:]}
+
+
+def ci_changes_problems(ci):
+    """The rules that keep the documentation-only skip safe: every job of ci.yml but `changes` and `docs` needs `changes` and runs when
+    it did not succeed (a skipped job counts as passed, and so does a job whose need failed, so a broken scan must run everything);
+    `docs` runs always; `changes` is scripts/ci_changes.py."""
+    out = []
+    jobs = ci_jobs(ci)
+    for name in CI_CONSTANT_JOBS:
+        if name not in jobs:
+            out.append(f"ci.yml: the job `{name}` is missing (SFU1)")
+    for name, job in jobs.items():
+        if name in CI_CONSTANT_JOBS:
+            continue
+        needs = re.search(r"^    needs:\s*(.*)$", job, re.M)
+        cond = re.search(r"^    if:\s*(.*)$", job, re.M)
+        if not needs or not re.search(r"(?<![\w-])changes(?![\w-])", needs.group(1)):
+            out.append(f"ci.yml: job {name} does not need `changes`: a documentation-only change would run it (SFU1)")
+        if not cond:
+            out.append(f"ci.yml: job {name} has no `if:` (it must skip a documentation-only change, and run when `changes` fails; SFU1)")
+            continue
+        c = cond.group(1)
+        if FAIL_CLOSED not in c or "!cancelled()" not in c:
+            out.append(f"ci.yml: job {name}'s `if:` must be `!cancelled() && ({FAIL_CLOSED} || ...)`: a failed scan must run it (SFU1)")
+        if c.strip() not in CI_IFS:
+            out.append(f"ci.yml: job {name}'s `if:` is not one of the exact conditions (CI_IFS in check_docs.py): a wrong one skips a job that must run (SFU1)")
+        if not re.search(r"needs\.changes\.outputs\.(docs_only|smoke|os|home)", c):
+            out.append(f"ci.yml: job {name}'s `if:` does not test what `changes` found (SFU1)")
+        if name != TOOL_BUILD_JOB and re.search(r"needs:.*\bqemu\b", job) and "needs.qemu.result == 'success'" not in c:
+            out.append(f"ci.yml: job {name} needs `qemu` but its `if:` does not require `needs.qemu.result == 'success'` (!cancelled() would run it after a failed tool build)")
+    d = jobs.get("docs", "")
+    if d and (re.search(r"^    if:", d, re.M) or re.search(r"^    needs:", d, re.M)):
+        out.append("ci.yml: the `docs` job must never skip: no `if:` and no `needs:` (SFU1)")
+    for cmd in ("scripts/check_docs.py", "scripts/work.py check"):
+        if d and cmd not in d:
+            out.append(f"ci.yml: the `docs` job does not run `{cmd}` (SFU1)")
+    for name in CI_CONSTANT_JOBS:
+        if re.search(r"\|\|\s*true|continue-on-error", jobs.get(name, "")):
+            out.append(f"ci.yml: the `{name}` job must not swallow a failure (`|| true`, continue-on-error; SFU1)")
+    if d and "fetch-depth: 0" not in d:
+        out.append("ci.yml: the `docs` job needs `fetch-depth: 0` (the append-only check of docs/records compares with origin/main; SFU1)")
+    if d and re.search(r"cargo|rustup|rust-cache", d):
+        out.append("ci.yml: the `docs` job is Python only (no Rust toolchain; SFU1)")
+    c = jobs.get("changes", "")
+    if c and ("scripts/ci_changes.py" not in c or "docs_only" not in c):
+        out.append("ci.yml: the `changes` job must run scripts/ci_changes.py and export `docs_only` (SFU1)")
+    for name, job in jobs.items():
+        if name != "docs" and re.search(r"run:.*scripts/check_docs\.py", job):
+            out.append(f"ci.yml: job {name} runs the docs check; only the `docs` job does (it is skipped nowhere; SFU1)")
+    return out
+
+
+def ci_changes_allowlist_problems():
+    """The allow-list itself never admits what code builds or reads (the self-test of scripts/ci_changes.py has the table)."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import ci_changes
+    out = []
+    readers = ci_changes.scan_readers()
+    never = [".github/workflows/ci.yml", ".github/x.md", "scripts/a.py", "scripts/a.md", "Makefile", "Cargo.toml", "kcore/Cargo.toml",
+             "Cargo.lock", "a.rs", "a.c", "a.S", "a.tsv", "docs/a.txt", "docs/a.tsv", "docs/a.rs", "work/a.toml"] + sorted(readers)
+    for p in never:
+        if ci_changes.docs_only([p], readers):
+            out.append(f"scripts/ci_changes.py: {p} is admitted as documentation-only; code builds or reads it (SFU1)")
+    if "docs/reference/SYSCALLS.md" not in readers and "SYSCALLS.md" in read("kcore/tests/usercopy_status.rs"):
+        out.append("scripts/ci_changes.py: the source scan does not find that kcore/tests/usercopy_status.rs reads docs/reference/SYSCALLS.md (SFU1)")
+    if ci_changes.docs_only([], readers):
+        out.append("scripts/ci_changes.py: an empty change is admitted as documentation-only (the scan must fail closed; SFU1)")
+    for name in sorted(ci_changes.DOCS_CHECK_SCRIPTS - {"scripts/check_docs.py", "scripts/ci_changes.py"}):
+        if name not in read("Makefile") and not os.path.exists(os.path.join(ROOT, name)):
+            out.append(f"scripts/ci_changes.py: DOCS_CHECK_SCRIPTS names {name}, which does not exist")
+    ci = read(".github/workflows/ci.yml")
+    for name, job in ci_jobs(ci).items():
+        for sc in ci_changes.DOCS_CHECK_SCRIPTS - {"scripts/check_docs.py", "scripts/ci_changes.py", "scripts/work.py"}:
+            if name != "docs" and sc in job:
+                out.append(f"ci.yml: job {name} runs {sc}, which ci_changes.py treats as run only by the docs check (SFU1)")
+    return out
+
+
+def ci_changes_self_test():
+    """Plant each failure in a copy of ci.yml: the rules refuse it. Then the script's own self-test."""
+    ci = read(".github/workflows/ci.yml")
+    jobs = ci_jobs(ci)
+    plants = {}  # what -> (text, a substring of the problem it must raise)
+    host = jobs["host"]
+    def plant(what, old, new_, want, text=None):
+        plants[what] = (ci.replace(old, new_) if text is None else text, want)
+    plant("a tier-0 job without `needs: changes`", host, host.replace("    needs: changes\n", "", 1), "does not need `changes`")
+    plant("a tier-0 job that does not run when `changes` fails", host, host.replace(f"{FAIL_CLOSED} || ", ""), "must be `!cancelled()")
+    plant("a tier-0 job without !cancelled()", host, host.replace("!cancelled() && ", ""), "must be `!cancelled()")
+    plant("a tier-0 job without an `if:`", host, re.sub(r"^    if:.*\n", "", host, flags=re.M), "has no `if:`")
+    plant("a tier-0 job that never runs when the scan succeeds", host, host.replace(f"{FAIL_CLOSED} || ", f"{FAIL_CLOSED} && "), "exact conditions")
+    plant("a tier-0 job with the polarity inverted", host, host.replace("docs_only != 'true'", "docs_only == 'true'"), "exact conditions")
+    plant("a tier-0 job whose `if:` tests nothing `changes` found", host, re.sub(r"^    if:.*$", "    if: ${{ !cancelled() && needs.changes.result != 'success' }}", host, flags=re.M), "does not test what `changes` found")
+    k = jobs["kernel"]
+    plant("a boot job that does not require the tool build", k, k.replace("needs.qemu.result == 'success' && ", ""), "needs.qemu.result")
+    plant("a job that does not need `changes`", jobs["build"], jobs["build"].replace("needs: changes", "needs: qemu"), "does not need `changes`")
+    dj = jobs["docs"]
+    plant("a `docs` job with an `if:`", dj, dj.replace("    runs-on", "    if: ${{ always() }}\n    runs-on", 1), "must never skip")
+    plant("a `docs` job that needs `changes`", dj, dj.replace("    runs-on", "    needs: changes\n    runs-on", 1), "must never skip")
+    plant("a `docs` job that skips work.py check", dj, dj.replace("work.py check", "work.py ready"), "work.py check")
+    plant("a `docs` job that skips the docs check", dj, dj.replace("scripts/check_docs.py", "scripts/x.py"), "scripts/check_docs.py")
+    plant("a `docs` job with a toolchain", dj, dj + "      - run: cargo fmt\n", "Python only")
+    plant("a `docs` job that swallows a failure", dj, dj.replace("check_docs.py\n", "check_docs.py || true\n", 1), "swallow a failure")
+    plant("a shallow `docs` checkout", dj, dj.replace("fetch-depth: 0", "fetch-depth: 1"), "fetch-depth: 0")
+    plant("the docs check run in `host` too", host, host + "      - run: python3 scripts/check_docs.py\n", "runs the docs check")
+    ch = jobs["changes"]
+    plant("a `changes` job that does not run the script", ch, ch.replace("scripts/ci_changes.py", "true"), "must run scripts/ci_changes.py")
+    plant("a `changes` job that does not export `docs_only`", ch, ch.replace("docs_only", "doc_only"), "export `docs_only`")
+    plant("no `docs` job", dj, "", "`docs` is missing")
+    if ci_changes_problems(ci):
+        raise SystemExit("ci.yml fails its own SFU1 rules: " + "; ".join(ci_changes_problems(ci)))
+    for what, (text, want) in plants.items():
+        got = ci_changes_problems(text)
+        if text == ci or not any(want in g for g in got):
+            raise SystemExit(f"self-test: the SFU1 rules do not refuse {what} (wanted {want!r}, got {got})")
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import ci_changes
+    if ci_changes.self_test():
+        raise SystemExit("scripts/ci_changes.py --self-test fails")
+    # the allow-list guard on a planted allow-list: one that admits a workflow, a script, a toml, or a file a test reads
+    saved = (ci_changes.md_candidate, ci_changes.scan_readers)
+    try:
+        for what, cand in {"a workflow": lambda p: p.endswith(".yml") or p.endswith(".md"), "a script": lambda p: p.startswith("scripts/") or p.endswith(".md"),
+                           "a toml": lambda p: p.endswith(".toml") or p.endswith(".md"), "the Makefile": lambda p: p == "Makefile" or p.endswith(".md"),
+                           "any path": lambda p: True}.items():
+            ci_changes.md_candidate = cand
+            if not ci_changes_allowlist_problems():
+                raise SystemExit(f"self-test: the allow-list guard accepts an allow-list that admits {what}")
+        ci_changes.md_candidate, ci_changes.scan_readers = saved[0], lambda: set()
+        if not ci_changes_allowlist_problems():
+            raise SystemExit("self-test: the allow-list guard accepts a scan that finds no reader of a Markdown file")
+    finally:
+        ci_changes.md_candidate, ci_changes.scan_readers = saved
+    if ci_changes_allowlist_problems():
+        raise SystemExit("the real allow-list fails its own guard: " + "; ".join(ci_changes_allowlist_problems()))
+    return len(plants) + 6
+
+
 LIVING = ["CLAUDE.md", "README.md", "docs/README.md", "docs/specs", "docs/reference", "work", "home"]
 RETIRED = {"ROADMAP.md": "work/ (open items) or docs/records/roadmap-2026-11-18.md (history)",
            "TIDY-UP.md": "work/ (tidy items) or docs/records/done.md (closed ones)"}
@@ -481,7 +641,7 @@ ATOMICS = {
     "kcore/src/object.rs": (2, "KSC6, OD301: `Registry::short`, the flag a refused admission sets (`note_short`) and `take_short` clears, in the section that refused the call, where `trap::room_decide` takes it and asks `room_step` at once (the registry is behind the object lock; the atomic is only so that the admission, which holds the registry by shared reference, can note it)"),
     "kcore/src/pagemap.rs": (4, "OD228: `PROMISED_BUILDS`, the count of promised index-leaf builds in progress (`promised_build`), set and cleared by the hart that holds `JOBS` around its insert of a leaf; the heap reads it with its own check that this hart holds `JOBS`, so another hart's read means nothing; and `PROMISED_BYTES_BUILT` (OD229), a statistic of the bytes promised to the leaves built, added to under `JOBS` and read by `debug_stat` 260"),
     "kcore/src/donate.rs": (3, "KSC3: `Donations::work`, a count of the edges and donors the graph's operations have visited, read by the tests to bound the work of one operation (a statistic, written `Relaxed` under the donation graph's lock, which the kernel's `PI` lock is, and read by tests that own the graph); it orders nothing"),
-    "kcore/src/futex.rs": (7, "OF4, F4: the requeue epoch of the futex table (`Buckets::requeue_epoch`, an `AtomicU64` the table's owner keeps beside the bucket locks; `LocalBuckets` keeps one for the host tests): bumped with `SeqCst` by a `futex_requeue` that moved a sleeper, inside its two locked buckets, and read with `SeqCst` before and after a pass over every bucket by a sleeper that looks for itself (only when its bit set cannot be had) or by a process's end; modelled in `kcore/tests/futex_requeue_concurrency.rs` under loom and shuttle, with negative controls for the look that does not repeat; and (KSC3) `ProcIndex`, a process's bitmap of the buckets it sleeps in, one `AtomicU64` a word: written with `SeqCst` only under the lock of the bucket whose bit it is and read, to find the next bucket, by the process's end, which looks again if the epoch moved; modelled in the same files"),
+    "kcore/src/futex.rs": (9, "OF4, F4: the requeue epoch of the futex table (`Buckets::requeue_epoch`, an `AtomicU64` the table's owner keeps beside the bucket locks; `LocalBuckets` keeps one for the host tests): bumped with `SeqCst` by a `futex_requeue` that moved a sleeper, inside its two locked buckets, and read with `SeqCst` before and after a pass over every bucket by a sleeper that looks for itself (only when its bit set cannot be had) or by a process's end; modelled in `kcore/tests/futex_requeue_concurrency.rs` under loom and shuttle, with negative controls for the look that does not repeat; and (KSC3) `ProcIndex`, a process's bitmap of the buckets it sleeps in, one `AtomicU64` a word: written with `SeqCst` only under the lock of the bucket whose bit it is and read, to find the next bucket, by the process's end, which looks again if the epoch moved; modelled in the same files SFU3: `ProcIndex::moves`, the count of requeues that moved a sleeper of that process, bumped with `SeqCst` by the requeue after the destination's bit is set and before any bit is cleared, and read with `SeqCst` before and after a pass of the process's end, which repeats while it moved (a requeue of other processes' sleepers moves no one else's); modelled in `kcore/tests/futex_requeue_concurrency.rs` (loom and shuttle, with `fault-futex-pass-on-any-requeue`)"),
     "kcore/src/timer.rs": (7, "OF1, OD267: `Hints`, the per-hart look-ahead of the kernel timer object's queues (the soonest soft and hard expiry of each hart, two `AtomicU64` arrays of one cell per hart): written with plain `Release` stores under the object lock by every change to a hart's queue, read with `Acquire` by that hart's tick and by `program_timer` with no lock, as a hint (a stale answer costs one lock round or one early interrupt, never a missed expiry: the arming is published before the lock is let go); tested in `kcore/tests/timer_concurrency.rs` under shuttle"),
     "kcore/src/sync.rs": (15, "the re-export of the atomics (core's, loom's or shuttle's): the layer itself"),
     "kcore/src/swap.rs": (16, "T324, OD254: the staging count (`STAGING`: the write-outs between their begin and their stage, `AcqRel`; the ledger does not read the books while it is not 0), the swap switch (`ON`: set when an area is attached, read with one load by the calls that may need to make room, a hint), the pending hint the idle loop reads (`SWAP_PENDING`), the idle backoff (as `kcore::reclaim::IdleBackoff`: two plain `Relaxed` atomics a hint is read from, never a decision) and the four counters of `debug_stat` 292 to 295 (written, read, given up, failed: `Relaxed` adds, read for reports only)"),
@@ -493,9 +653,9 @@ ATOMICS = {
     "kcore/src/aspace.rs": (14, "`DRAIN_PENDING` (T207 PR 3c: set when a VMO is dying, read after every call and fault so the common case costs one load; the list itself is under the VMO lock), `NEXT_OWNER` (T207: the counter of address-space owner ids, one fetch_add per space made, never reused), `PAGER_NEED_PENDING` (MM9: set when a pager page was missing, read after every call so the common case takes no lock), `NOTICE_PENDING` (T317: set when a pager's VMO has a dirty notice owed, read after every call and fault so the common case costs one load; the list itself is under VMOSTORE), `COPY_PENDING`: set when the VMO store logged a page that makes translations stale (MM8), read by the kernel after every call and fault so the common case costs one load; the log itself is under the VMO lock), the shared table counter `TableCount` (T297: the tables built for a space's regions, read by the frame audit through the AsCell with no AS lock while it holds the memory locks), `WALKS_ENDED` (T335 C, OD283: the count of walks over a VMO's mappings that ended, bumped under the family's lock by the end of each, read by a thread a walk held off, which sleeps until it moves)"),
     "kcore/src/jobsched.rs": (9, "per-job CPU and real-time accounting (SCHED-SMP-SPEC 4.10, L8): each hart charges the running thread's job with no lock, one atomic for the CPU total and one that packs the real-time window with its used time so a boundary is one compare-and-swap; tested under real threads in `kcore/tests/jobsched.rs`"),
     "kcore/src/asid.rs": (12, "the allocator's current generation, published for a return to user mode that holds no big lock (L19): written under the big lock when the generation turns, read with acquire; and (T312, T205 item 3) `AsidSet`, the ASIDs an address space may be cached under (the atomics of `klock`'s address-space cell, which holds the type): the space's current ASID and generation and the old ASIDs and their newest generation, written by the installing hart before its `satp` write (under the object lock, where the tag changes) and read by the unmapper after it changed the table, in the order `ranon` has for the hart set (a store-buffering pair with a full fence on each side)"),
-    "kcore/src/attention.rs": (15, "KSC2, K6: the per-process attention word (`Word`: bumped with SeqCst after a kill, stop or suspend is marked, read by the harts that run the process), and the two published words of a hart (`cur_pid`, `attention_seen`) its functions take by reference from the kernel's per-hart record: the Dekker pair of publish, fence, read and bump, fence, scan, modelled under loom (`attention_concurrency`, with a negative control for each order)"),
+    "kcore/src/attention.rs": (17, "KSC2, K6: the per-process attention word (`Word`: bumped with SeqCst after a kill, stop or suspend is marked, read by the harts that run the process), and the two published words of a hart (`cur_pid`, `attention_seen`) its functions take by reference from the kernel's per-hart record: the Dekker pair of publish, fence, read and bump, fence, scan, modelled under loom (`attention_concurrency`, with a negative control for each order) SFU3: `published_pid` and `leave`, the functions that read and clear a hart's published process through the reference the kernel passes (`Relaxed`: the protocol's two fences order them, and the loom model calls these same functions)"),
     "kcore/src/harts.rs": (5, "KSC5, OD279: `AtomicHartSet`, the atomic hart sets (`online`, `idle`, `overloaded`, the pokes, `ran_on`): one `AtomicU64` a word (a word per 64 harts, sized once at boot), each operation on one word with the ordering its caller needs (a hart's bit is one `fetch_or` or `fetch_and` on its word; a read of the set is a read of each word in turn: the arguments are per hart bit and per word, see `kcore::ranon` and INVARIANTS TLB1); and the boot's hart count (`set_boot_harts`, one compare-and-swap, `boot_harts`), written once before the other harts start; modelled under loom and shuttle in `ran_on_concurrency`"),
-    "kernel/src/user/collector.rs": (20, "KSC6, OD301: the collector's statistics, plain `Relaxed` counters read by `debug_stat` 320 to 324 and 328 and by tests (the passes begun and the slices run by the collector thread and by creating calls short of room, the passes ended, the instructions the thread retired in its units), and the thread's id (`TID`, stored once at boot with release, read by `kick` with acquire to wake it); nothing decides on a counter, and the thread's wake protocol is the scheduler's (`wait_deadline_private`)"),
+    "kernel/src/user/collector.rs": (23, "KSC6, OD301, SFU7 (OD306: three more counters, the refusals that asked, the lifts, the asks the pressure level made; `debug_stat` 329 to 331): the collector's statistics, plain `Relaxed` counters read by `debug_stat` 320 to 324, 328 and 329 to 331 and by tests (the passes begun and the slices run by the collector thread and by creating calls short of room, the passes ended, the instructions the thread retired in its units), and the thread's id (`TID`, stored once at boot with release, read by `kick` with acquire to wake it); nothing decides on a counter, and the thread's wake protocol is the scheduler's (`wait_deadline_private`)"),
     "kernel/src/user/timers.rs": (2, "KSC5, OD279: the pointer to the kernel timer object's `Hints` (made once at `init` for the machine's hart count, leaked, read by the tick with acquire), and the `Ordering` import's use in the same file; the hints themselves are `kcore::timer::Hints`"),
     "kcore/src/ranon.rs": (15, "T261 PR 3, OD158 (1), TLB2: the `ran_on` hart mask of an address space (the atomic of `klock`'s address-space cell, which holds the type), set by the installing hart before its `satp` write and read by the unmapper after it changed the table (a store-buffering pair with a full fence on each side, modelled under loom and shuttle in `ran_on_concurrency`), cleared by a hart's own going offline; and six statistics for the tests, the harts fenced for the space in all, the harts the last shootdown reached, and (T312) the flush steps made for it by what they named: ranges, whole ASIDs, the whole TLB, and the pages the ranges named (`debug_stat` 272, 273, 275 to 278)"),
     "kcore/src/park.rs": (4, "the park word of the block/wake protocol (PK1), modelled under loom and shuttle"),
@@ -514,7 +674,8 @@ ATOMICS = {
     "klock/src/aslock.rs": (3, "the installed machine hooks of the address-space lock: one pointer, stored once at boot and read with acquire (L17)"),
     "kernel/src/bkl.rs": (13, "the big kernel lock's owner and checker state"),
     "kernel/src/chaos.rs": (11, "the chaos feature's per-hart generator states, enable flag, point mask and delay counter (KT7: test-build diagnostics, no code without the feature); KSC5 (OD279): the per-hart generator table is a `percpu::Table`, sized at boot"),
-    "kernel/src/latency.rs": (32, "latency trace counters (diagnostics only; KSC1 added the per-syscall call count and total time); KSC5 (OD279): the per-hart tables are `percpu::Table`s sized at boot"),
+    "kcore/src/latrace.rs": (27, "the latency trace's per-syscall tables (diagnostics only; SFU2: moved out of kernel/src/latency.rs so that the accounting is tested on the host; relaxed counters, no ordering is relied on)"),
+    "kernel/src/latency.rs": (19, "latency trace counters (diagnostics only; KSC1 added the per-syscall call count and total time); KSC5 (OD279): the per-hart tables are `percpu::Table`s sized at boot"),
     "kernel/src/stalldiag.rs": (21, "the stall report (T324 follow-up): diagnostics only, read and written racily by the harts' idle loops, a heartbeat flag per hart and the console output counts it compares; KSC5 (OD279): the per-hart tables are `percpu::Table`s sized at boot"),
     "kernel/src/pause.rs": (8, "T284 pause detector: each hart's armed deadline (written by that hart only), its sample ring, the heartbeat's end time and the sentinel's length (diagnostics only); KSC5 (OD279): the armed table is a `percpu::Table`, sized at boot"),
     "kernel/src/user/lifecycle.rs": (6, "the number of threads with suspend state (EX1): a copy of the table's size, read with no lock by `thread::block` so that a kernel thread that blocks holding a lock the big lock must not be taken under pays one load; the table itself is under the big lock; and the kernel thread waiting for teardowns (T308: one word, written by the waiter under the big lock and read by a teardown's end under it)"),
@@ -690,6 +851,97 @@ def check_workflows():
 # PL4 (KERNEL-V1-SPEC 2.3): nothing in the kernel assumes where RAM is, how big it is, or where the image was loaded; all of it comes from the
 # device tree and from the early boot code. The literals below may appear only in test code (the kernel's self-tests and `*_tests.rs`).
 RAM_LITERAL_RE = re.compile(r"\bRAM_SIZE\b|\bRAM_BASE\b|\bKERNEL_PHYS\b|\bKERNEL_OFFSET\b|0x8000_0000|0x8000_00|0x80000000|0x8020_0000|0x80200000")
+
+
+# SFU2 (OD303): every kernel thread the boot makes is a `kcore::kwindow::BootKthread`, whose count is the window's kernel part (`BOOT_THREADS`). Outside
+# `thread.rs` and the self-test code, a kernel thread is made by `thread::spawn_boot`/`spawn_boot_clocked` only.
+KTHREAD_CALL_RE = re.compile(r"\b(?:thread::)?(?:spawn|spawn_free|spawn_free_clocked|spawn_detached|spawn_on)\(|\bnew_kthread\(")
+
+
+def boot_kthread_problems(files):
+    """`files`: (path relative to the root, text). The self-tests (`*_tests.rs`, `selftest.rs`) and `thread.rs` itself may make threads freely."""
+    out = []
+    for path, text in files:
+        base = os.path.basename(path)
+        if base == "thread.rs" or base == "selftest.rs" or base.endswith("_tests.rs"):
+            continue
+        lines = text.splitlines()
+        for n, line in enumerate(lines, 1):
+            code = line.split("//", 1)[0]
+            if KTHREAD_CALL_RE.search(code) and "SFU2: not a boot thread" not in line and "SFU2: not a boot thread" not in (lines[n - 2] if n > 1 else ""):
+                out.append(f"{path}:{n}: makes a kernel thread without a `BootKthread` (`thread::spawn_boot`; kcore/src/kwindow.rs: the window's kernel slots are counted from that list, SFU2, OD303)")
+    return out
+
+
+def check_boot_kthreads():
+    files = []
+    for dp, _, fs in os.walk(os.path.join(ROOT, "kernel", "src")):
+        for f in fs:
+            if f.endswith(".rs"):
+                path = os.path.join(dp, f)
+                files.append((os.path.relpath(path, ROOT), open(path).read()))
+    return boot_kthread_problems(files)
+
+
+def boot_kthread_self_test():
+    """Plant a fifth boot thread made the old way: refused; the same call in a self-test file, or through `spawn_boot`, accepted."""
+    bad = [("kernel/src/user/x.rs", "    let t = thread::spawn_free(\"fifth\", 5, main, 0);\n"),
+           ("kernel/src/x.rs", "    let k = new_kthread(\"x\", f, 0, false);\n"),
+           ("kernel/src/x.rs", "    thread::spawn_free_clocked(\"x\", 1, f, 0, c);\n")]
+    good = [("kernel/src/smp_tests.rs", "    thread::spawn_free(\"x\", 5, main, 0);\n"),
+            ("kernel/src/thread.rs", "    new_kthread(a, b, c, d)\n"),
+            ("kernel/src/user/x.rs", "    thread::spawn_boot(BootKthread::Collector, \"c\", 5, main, 0);\n"),
+            ("kernel/src/x.rs", "    // thread::spawn_free(\"x\", 5, main, 0) in a comment\n")]
+    for f in bad:
+        if not boot_kthread_problems([f]):
+            raise SystemExit(f"self-test: the boot-thread rule accepts {f[1].strip()}")
+    for f in good:
+        if boot_kthread_problems([f]):
+            raise SystemExit(f"self-test: the boot-thread rule refuses {f[1].strip()}")
+    if check_boot_kthreads():
+        raise SystemExit("the kernel fails the boot-thread rule: " + "; ".join(check_boot_kthreads()))
+    return len(bad) + len(good)
+
+
+def negative_control_problems(makefile):
+    """SFU2 (KSC2 review): a negative control (`cargo test ... --features fault-X`, which must FAIL) goes through scripts/neg_control.sh, which builds it first with
+    the compiler's output shown. Written as `if cargo test ... >/dev/null 2>&1; then echo 'not caught'`, a feature that no longer compiles reads as a test that failed."""
+    out = []
+    for n, line in enumerate(makefile.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if re.search(r"cargo test\b.*--features\s+\S*fault-", line) and "scripts/neg_control.sh" not in line:
+            out.append(f"Makefile:{n}: a negative control (cargo test --features fault-...) must run through scripts/neg_control.sh, which builds it first (SFU2)")
+        if re.search(r"fault-\S*.*>/dev/null 2>&1", line) and "scripts/neg_control.sh" not in line:
+            out.append(f"Makefile:{n}: a fault feature's output goes to /dev/null without the build step of scripts/neg_control.sh (SFU2)")
+    return out
+
+
+def negative_control_self_test():
+    """Plant the old shapes: both are refused; the real Makefile and the script's own form are accepted. Then the script itself: a control that does not build is an error."""
+    old = "\t@if cargo test -p kcore --features fault-x --test t >/dev/null 2>&1; then echo 'x was not caught'; exit 1; fi\n"
+    old2 = "\t@RUSTFLAGS=\"--cfg loom\" cargo test -p kcore --release --features fault-x --test t --no-run >/dev/null 2>&1 || { echo 'x'; exit 1; }; if cargo test -p kcore --features fault-x --test t >/dev/null 2>&1; then echo y; fi\n"
+    good = "\t@RUSTFLAGS=\"--cfg loom\" scripts/neg_control.sh 'x was not caught' cargo test -p kcore --features fault-x --test t\n"
+    for what, text in {"the old if-form": old, "a build hidden in /dev/null": old2}.items():
+        if not negative_control_problems(text):
+            raise SystemExit(f"self-test: the negative-control rule accepts {what}")
+    if negative_control_problems(good):
+        raise SystemExit("self-test: the negative-control rule refuses the script's own form")
+    if negative_control_problems(read("Makefile")):
+        raise SystemExit("the Makefile fails the negative-control rule: " + "; ".join(negative_control_problems(read("Makefile"))))
+    import subprocess
+    # a control whose build fails is an error, a control whose test passes is an error, one whose test fails is accepted (the commands are stand-ins)
+    script = os.path.join(ROOT, "scripts", "neg_control.sh")
+    def run(*cmd):
+        r = subprocess.run([script, "msg", *cmd], capture_output=True, text=True)
+        return r.returncode if "does not build" not in r.stderr else 100
+    if run("sh", "-c", 'if [ "$1" = --no-run ]; then exit 1; fi; exit 1', "arg0") != 100:
+        raise SystemExit("self-test: neg_control.sh does not report a control that does not build")
+    if run("sh", "-c", "exit 0") == 0:
+        raise SystemExit("self-test: neg_control.sh accepts a control whose test passes")
+    if run("sh", "-c", 'if [ "$1" = --no-run ]; then exit 0; fi; exit 1', "arg0") != 0:
+        raise SystemExit("self-test: neg_control.sh refuses a control that builds and fails")
+    return 6
 
 
 def check_ram_literals():
@@ -980,7 +1232,8 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
+    problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -998,5 +1251,8 @@ if __name__ == "__main__":
         planted = work_classes_self_test()
         print(f"check_work_classes self-test passed ({planted} planted faults refused)")
         print(f"display_names self-test passed ({display_names_self_test()} planted faults refused)")
+        print(f"ci_changes guards self-test passed ({ci_changes_self_test()} planted faults refused)")
+        print(f"negative-control rule self-test passed ({negative_control_self_test()} planted faults refused)")
+        print(f"boot-thread rule self-test passed ({boot_kthread_self_test()} planted cases)")
         sys.exit(dispatch_self_test())
     sys.exit(main())

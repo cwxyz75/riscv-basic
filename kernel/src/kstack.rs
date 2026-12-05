@@ -671,6 +671,11 @@ pub fn init() {
         .set_stack_frames(u64::from(s.set.mapped()).saturating_mul(PAGES));
 }
 
+/// The kernel threads' stacks in use (SFU2): the boot's kernel threads (`kcore::kwindow::BootKthread`) and, in a test kernel, the self-tests'.
+pub fn kernel_in_use() -> u64 {
+    u64::from(slots().set.out(Kind::Kernel))
+}
+
 /// The slots whose stacks are free, with their frames (`debug_stat` 220, T160).
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub fn free_slots() -> usize {

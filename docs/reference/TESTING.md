@@ -13,7 +13,7 @@ now and then when a phase's boots fail; "When an epic's smoke is red" keeps that
 
 | Branch | What it is | What merges into it | Gate |
 |---|---|---|---|
-| `main` | Always builds and boots. | An epic branch, when its phase is done; a documentation-only change, directly. | The epic gate (tier 1). |
+| `main` | Always builds and boots. | An epic branch, when its phase is done; a documentation-only change, directly. | The epic gate (tier 1); for a documentation-only change, only `changes` and `docs` (below). |
 | `epic/<name>` | One epic: the children of an umbrella work item (a large one may be cut into two or three epics). Cut from `main`. | Feature branches. | The feature gate (tier 0). |
 | a feature branch | One work item, or one named part of one, cut from the epic. | Commits. | The commit hook. |
 
@@ -21,7 +21,7 @@ now and then when a phase's boots fail; "When an epic's smoke is red" keeps that
 - An epic is merged into `main` with a **merge commit**, so those commits survive on `main`; the first-parent history of
   `main` is the history that has booted.
 - A tidy item, a fix or a CI change that touches code rides on the open epic. Only documentation-only changes go straight
-  to `main` (CI skips the boots for them).
+  to `main` (CI runs no test for them: "A documentation-only change", below).
 - When `main` moves under an epic, merge `main` into the epic. Never rebase or force-push an epic.
 - A commit on an epic has built and passed the host tests. It has not booted. `main` is the only branch that promises a
   boot.
@@ -31,10 +31,26 @@ now and then when a phase's boots fail; "When an epic's smoke is red" keeps that
 | Tier | Gate | Runs | What | Budget | Make target | CI |
 |---|---|---|---|---|---|---|
 | | the commit hook | every commit, locally | format, the docs check, clippy (which does the whole of `cargo check`); **no tests** | seconds when warm | `make hooks` installs it; it runs `fmt-check`, `docs-check`, `lint` | none |
-| 0 | the feature gate | every pull request (into an epic, and as part of tier 1) | format, the docs check, clippy on the host crates and on everything built for the target, the host tests of every crate, the loom and shuttle model checkers, the kernel against the AArch64 stub, a build of the OS kernel with its user programs, the home kernel and the optimised system image; **no QEMU** | 10 minutes per job | `make feature` | `ci.yml`: `host`, `host (rest)`, `models` (the loom runs), `models (shuttle)`, `models (futex)`, `build`, `build (release)` |
+| 0 | the feature gate | every pull request (into an epic, and as part of tier 1) | format, the docs check, clippy on the host crates and on everything built for the target, the host tests of every crate, the loom and shuttle model checkers, the kernel against the AArch64 stub, a build of the OS kernel with its user programs, the home kernel and the optimised system image; **no QEMU** | 10 minutes per job | `make feature` | `ci.yml`: `docs` (every change), then `host`, `host (rest)`, `models` (the loom runs), `models (shuttle)`, `models (futex)`, `build`, `build (release)` (each skipped for a documentation-only change) |
 | 1 | the epic gate (smoke) | a pull request into `main`; a push to `main`; by hand on any branch | tier 0, then the boots: the whole suite on the default machine at four harts (two shards), the kernel-only boot at one, two and four harts and in the optimised build, the instruction counts, the release smoke, the shell test, the home computer's boot | 10 minutes per job, the jobs side by side: **about 12 minutes for the whole gate** | `make smoke` (`make check`) | `ci.yml`: the `kernel (...)` jobs |
 | 2 | soak | **only when the owner asks** (OD142) | the full matrix (hart counts, round-robin, release, RVA23, no disk, the serial sessions), every negative control, the benchmarks, Miri | none; a piece, 120 minutes | `make soak` (one target at a time, `SOAK_JOBS=1`), `make soak-piece` | `soak.yml`, manual start only (inputs: one target as a piece) |
 | 3 | overnight | **only when the owner asks** (OD142) | the long runs: repeat boots, the checked release kernel, schedule perturbation, mutation testing, coverage, the host fuzzer at length, the persistent allocation-failure sweep | 300 minutes per job; a piece, 120 minutes | `OVERNIGHT_TARGETS`, `make overnight-piece` | `overnight.yml`, manual start only (inputs: one target with its seeds, count or shard) |
+
+**A documentation-only change** (SFU1, owner 2026-12-05) runs `changes` and `docs` and nothing else: `host`, `host (rest)`, the three
+`models`, `build`, `build (release)` and every boot report "skipping", which does not block a merge, in a pull request into an epic
+and one into `main` alike. `docs` is the docs check (`scripts/check_docs.py`: links, the append-only records, `work.py check`, the tables of
+SYSCALLS.md and INVARIANTS.md against `abi`, the guards of `ci.yml`) and `work.py check`, Python only, and it runs on every pull request and
+push, so it is the one check a documentation change needs; `host` no longer runs it. The definition is one allow-list in
+`scripts/ci_changes.py`, which `changes` runs: a change is documentation-only when **every path** of
+`git diff --name-only --no-renames origin/<base>...HEAD` (so both sides of a rename) is a Markdown file under `docs/` or `work/`, or a
+top-level or `home/` `*.md`, **and** no code reads it. Never documentation-only: anything under `.github/`, `scripts/`, the `Makefile`, a
+`*.toml`, `Cargo.lock`, a `*.tsv`, a source file, any file that is not Markdown, and a Markdown file that a source names in a string literal
+(`docs/reference/SYSCALLS.md` is one: `kcore/tests/usercopy_status.rs` reads its fault table). The readers are found by scanning the
+sources, so a new reader joins the list without anyone remembering. The scan **fails closed**: it writes `docs_only=true` only for a
+successful, non-empty diff of a pull request; an error, an empty list, a push or a manual start runs everything, and every gated job also
+runs when `changes` did not succeed (a skipped job counts as passed, and so does one whose need failed, so a broken scan would otherwise
+let code merge unchecked). The docs check refuses a `ci.yml` in which a job lacks `needs: changes` or that condition, or the `docs` job
+skips, and an allow-list that admits any of the above.
 
 ## Rules
 
@@ -144,4 +160,8 @@ about tests or boots changes.
 - a schedule, push or pull-request trigger on `soak.yml` or `overnight.yml`, or any trigger there but a manual dispatch; a dispatch
   input that is not a piece input; a piece job without its 120-minute limit, its guard or `make soak-piece` / `make
   overnight-piece` (which refuse a target outside the tier), and a whole-tier job that would also run in a piece
-  (`check_docs.py --self-test` plants each of these).
+  (`check_docs.py --self-test` plants each of these);
+- (SFU2) a negative control in the `Makefile` (a `cargo test --features fault-...` that must fail) that does not go through `scripts/neg_control.sh`,
+  which builds it first with the compiler's output shown (a feature that no longer compiles is an error, not a "caught"); and a kernel thread made
+  in `kernel/src` outside `thread.rs` and the self-test files without a `kcore::kwindow::BootKthread` (`thread::spawn_boot`), the list whose length is
+  the window's kernel slots, `BOOT_THREADS` (OD303; the kernel also checks at boot that the kernel stacks in use are exactly the boot's own).

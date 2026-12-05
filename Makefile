@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-futex feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-futex feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -48,6 +48,8 @@ lint-target:
 	cd home/kernel && cargo clippy -- -D warnings
 	cd init && cargo clippy -p rt -p oslibc -p init -- -D warnings
 	cd kernel && cargo clippy -- -D warnings
+	# SFU2: the latency trace's code is linted on every pull request too (a stack-frame lint in `latency::report` was found only by hand, KSC1)
+	cd kernel && cargo clippy --features latency-trace --target-dir ../target/clippy-latency -- -D warnings
 
 # The kernel crate's own clippy run (the panic-finding lints of KT3 are denied in its syscall, trap, memory and scheduler modules); `lint` runs it too.
 lint-kernel:
@@ -150,25 +152,31 @@ os-aarch64-check:
 os-models-futex:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test attention_concurrency --target-dir target/loom
 	# KSC2's negative controls: the process's attention word bumped before the mark, and a quiet return that compares before it publishes (loom)
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-attention-bump-first --test attention_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-attention-bump-first was not caught by attention_concurrency'; exit 1; fi
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-attention-publish-late --test attention_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-attention-publish-late was not caught by attention_concurrency'; exit 1; fi
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-attention-bump-first was not caught by attention_concurrency' cargo test -p kcore --release --features fault-attention-bump-first --test attention_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-attention-publish-late was not caught by attention_concurrency' cargo test -p kcore --release --features fault-attention-publish-late --test attention_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-attention-weak-fence-scan was not caught by attention_concurrency' cargo test -p kcore --release --features fault-attention-weak-fence-scan --test attention_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-attention-weak-fence-publish was not caught by attention_concurrency' cargo test -p kcore --release --features fault-attention-weak-fence-publish --test attention_concurrency --target-dir target/neg-loom
 	# T335 F's negative control (in this target, the shorter job: the models job is held to 10 minutes): the process clocks' free list of slots without its count of changes (a slot handed out twice)
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-clock-pop-aba was not caught by cpu_clock_concurrency'; exit 1; fi
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-clock-pop-aba was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom
 	# KSC6's negative controls (OD301), host tests of the collector model: a pass that restarts when the graph changes (`fault-collect-restart`), and a creating call that runs its whole pass in its round (`fault-collect-help-whole`)
-	@cargo test -p ksys --features fault-collect-restart --test collector_model --target-dir target/neg-collect --no-run >/dev/null 2>&1 || { echo 'fault-collect-restart does not build against collector_model'; exit 1; }; if cargo test -p ksys --features fault-collect-restart --test collector_model --target-dir target/neg-collect >/dev/null 2>&1; then echo 'fault-collect-restart was not caught by collector_model'; exit 1; fi
-	@cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect --no-run >/dev/null 2>&1 || { echo 'fault-collect-help-whole does not build against collector_model'; exit 1; }; if cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect >/dev/null 2>&1; then echo 'fault-collect-help-whole was not caught by collector_model'; exit 1; fi
-	@if cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-key-pid was not caught by futex_model'; exit 1; fi
-	@if cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-requeue-loses was not caught by futex_model'; exit 1; fi
-	@if cargo test -p kcore --features fault-futex-moved-to-drops --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-moved-to-drops was not caught by futex_model'; exit 1; fi
-	@if cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-bitset-ignored was not caught by futex_model'; exit 1; fi
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
+	@scripts/neg_control.sh 'fault-collect-restart was not caught by collector_model' cargo test -p ksys --features fault-collect-restart --test collector_model --target-dir target/neg-collect
+	@scripts/neg_control.sh 'fault-collect-help-whole was not caught by collector_model' cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect
+	@scripts/neg_control.sh 'fault-futex-key-pid was not caught by futex_model' cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex
+	@scripts/neg_control.sh 'fault-futex-requeue-loses was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex
+	@scripts/neg_control.sh 'fault-futex-moved-to-drops was not caught by futex_model' cargo test -p kcore --features fault-futex-moved-to-drops --test futex_model --target-dir target/neg-futex
+	@scripts/neg_control.sh 'fault-futex-bitset-ignored was not caught by futex_model' cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-search-no-recheck was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-search-no-recheck --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-search-no-recheck was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-search-no-recheck --test futex_requeue_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-shuttle
 
 # The loom and shuttle model checkers alone. CI runs them as two jobs, `models (loom)` (os-models-loom) and `models (shuttle)` (os-models-shuttle: the
 # negative controls of the model checkers and the shuttle runs), side by side, because together they took over the 10 minutes of a job (TESTING.md, "Budgets").
@@ -183,32 +191,32 @@ os-models-loom:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --target-dir target/loom
 
 os-models-shuttle:
-	@if cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline >/dev/null 2>&1; then echo 'fault-offline-skip-blocked was not caught by sched_offline'; exit 1; fi
+	@scripts/neg_control.sh 'fault-offline-skip-blocked was not caught by sched_offline' cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline
 	# SC2's negative control: with no hart ever marked overloaded the masks' acceptance test must fail
-	@if cargo test -p kcore --features fault-skip-overloaded --test sched_masks --target-dir target/neg-overloaded >/dev/null 2>&1; then echo 'fault-skip-overloaded was not caught by sched_masks'; exit 1; fi
+	@scripts/neg_control.sh 'fault-skip-overloaded was not caught by sched_masks' cargo test -p kcore --features fault-skip-overloaded --test sched_masks --target-dir target/neg-overloaded
 	# KSC5's negative control (OD279): a hart set that drops the harts from 64 up (the u64 mask of before) must fail the 65 and 128 hart walks of the scheduler and the set's own property tests
-	@cargo test -p kcore --features fault-hartset-low-word --test sched2_kernel_walk --target-dir target/neg-hartset --no-run >/dev/null 2>&1 || { echo 'fault-hartset-low-word does not build against sched2_kernel_walk'; exit 1; }; if cargo test -p kcore --features fault-hartset-low-word --test sched2_kernel_walk --target-dir target/neg-hartset >/dev/null 2>&1; then echo 'fault-hartset-low-word was not caught by sched2_kernel_walk'; exit 1; fi
-	@cargo test -p kcore --features fault-hartset-low-word --test hartset --target-dir target/neg-hartset --no-run >/dev/null 2>&1 || { echo 'fault-hartset-low-word does not build against hartset'; exit 1; }; if cargo test -p kcore --features fault-hartset-low-word --test hartset --target-dir target/neg-hartset >/dev/null 2>&1; then echo 'fault-hartset-low-word was not caught by hartset'; exit 1; fi
-	@cargo test -p kcore --features fault-hartset-low-word --test asid_model --target-dir target/neg-hartset --no-run >/dev/null 2>&1 || { echo 'fault-hartset-low-word does not build against asid_model'; exit 1; }; if cargo test -p kcore --features fault-hartset-low-word --test asid_model --target-dir target/neg-hartset >/dev/null 2>&1; then echo 'fault-hartset-low-word was not caught by asid_model'; exit 1; fi
+	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by sched2_kernel_walk' cargo test -p kcore --features fault-hartset-low-word --test sched2_kernel_walk --target-dir target/neg-hartset
+	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by hartset' cargo test -p kcore --features fault-hartset-low-word --test hartset --target-dir target/neg-hartset
+	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by asid_model' cargo test -p kcore --features fault-hartset-low-word --test asid_model --target-dir target/neg-hartset
 	# OF2's negative controls: the process CPU clocks with relaxed orderings (loom) and `set_cpu_alarm` that does not look for a thread that moved (shuttle)
-	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-cpuclock-relaxed --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-cpuclock-relaxed was not caught by cpu_clock_concurrency'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-cpu-alarm-no-retry --test cpu_clock_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-cpu-alarm-no-retry was not caught by cpu_clock_concurrency'; exit 1; fi
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-cpuclock-relaxed was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-cpuclock-relaxed --test cpu_clock_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-alarm-no-retry was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-cpu-alarm-no-retry --test cpu_clock_concurrency --target-dir target/neg-shuttle
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
-	@if cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-packet-twice was not caught by port_model'; exit 1; fi
-	@if cargo test -p kcore --features fault-port-no-credit --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-no-credit was not caught by port_model'; exit 1; fi
-	@if cargo test -p kcore --features fault-port-binding-starves --test port_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-port-binding-starves was not caught by port_model'; exit 1; fi
-	@if cargo test -p kcore --features fault-writable-some-room --test channel_model --target-dir target/neg-port >/dev/null 2>&1; then echo 'fault-writable-some-room was not caught by channel_model'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-packet-twice was not caught by port_concurrency'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-no-credit was not caught by port_concurrency'; exit 1; fi
-	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-no-binder-wake was not caught by port_concurrency'; exit 1; fi
+	@scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_model' cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port
+	@scripts/neg_control.sh 'fault-port-no-credit was not caught by port_model' cargo test -p kcore --features fault-port-no-credit --test port_model --target-dir target/neg-port
+	@scripts/neg_control.sh 'fault-port-binding-starves was not caught by port_model' cargo test -p kcore --features fault-port-binding-starves --test port_model --target-dir target/neg-port
+	@scripts/neg_control.sh 'fault-writable-some-room was not caught by channel_model' cargo test -p kcore --features fault-writable-some-room --test channel_model --target-dir target/neg-port
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-credit was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-binder-wake was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
-	@if cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi >/dev/null 2>&1; then echo 'fault-iommu-msi-basic was not caught by iodomain_vectors_model'; exit 1; fi
+	@scripts/neg_control.sh 'fault-iommu-msi-basic was not caught by iodomain_vectors_model' cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test spin_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --test sched_offline_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
@@ -334,6 +342,14 @@ os-ktest-entry-neg:
 	cd init && cargo build
 	cd kernel && cargo build --features fault-skip-entry-check --target-dir ../target/os-fault-entry
 	OS_SHARD=k OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_NOENTRY_ELF) child_faults_are_contained
+
+# SFU6 (red smoke 47539347817): the negative control of #836. A kernel whose `irq::window` reads the hart's lock record with the caller's interrupts on
+# (`fault-window-irq-on`: the order before the fix, where a tick between the hart read and the record read can resume the thread on another hart) must
+# stop at its first window taken by a kernel thread, on `HeldCell::with`'s assertion, not only on the rare boot where the record read is a wrong one.
+OS_WINDOW_ELF := target/os-fault-window/$(KERNEL_TARGET)/debug/kernel
+os-ktest-window-neg: os-user
+	cd kernel && cargo build --features fault-window-irq-on --target-dir ../target/os-fault-window
+	OS_SHARD=k OS_SMP=2 python3 scripts/os_boot_test.py --expect-panic "read with interrupts on" $(OS_WINDOW_ELF)
 
 # The exhaustion boot (T255, OD216): a machine of 128 MiB at two harts, the kernel's own tests and then the one suite test that fills the machine's
 # commit (`user_memory_is_refused_before_the_kernel_runs_dry`, shard `x`). A targeted boot, run by hand: it is in neither smoke nor soak (only
@@ -655,6 +671,7 @@ libc-gap: fetch-third-party
 docs-check:
 	python3 scripts/check_docs.py
 	python3 scripts/bench_compare.py --self-test
+	python3 scripts/syscall_tests.py --self-test
 	# T195: two boots at once get their own host fixture ports, and the kernel line tells each guest its own
 	python3 scripts/host_fixtures.py --self-test
 	# T284: the host-stall injector stops a process for the time asked, and says so (no emulator)
@@ -694,7 +711,7 @@ feature: $(FEATURE_TARGETS)
 # Tier 1, the epic gate (OD144, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, then the
 # boots: the suite on the default machine at four harts, the kernel-only boots, the instruction counts, the home computer's boot,
 # the release smoke.
-SMOKE_TARGETS := $(FEATURE_TARGETS) home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-shuffle os-count os-release-smoke
+SMOKE_TARGETS := $(FEATURE_TARGETS) home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-window-neg os-ktest-shuffle os-count os-release-smoke
 smoke: $(SMOKE_TARGETS)
 
 # Tier 2 (soak): the full matrix, every negative control, the serial sessions. Never required, and run ONLY when the

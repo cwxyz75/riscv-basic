@@ -234,6 +234,12 @@ pub struct Registry<T: Object> {
     events: u64,
     /// `events` when the running or last pass began.
     began_at: u64,
+    /// SFU7: a refusal or CRITICAL memory asked for the collector to be lifted, and no pass that began after the request has ended (cleared by `pass_ended` and the
+    /// unfinished ends when no new request stands): the lift lasts until the pass the request asked for is done, not for one unit of it.
+    lift_for: bool,
+    /// SFU7: the last pass that ended freed nothing (or ended unfinished): a lift is not asked for again until one frees something, so a program that refuses itself
+    /// over and over cannot hold the collector above the ordinary threads (the asks stand; they run the pass at its own priority).
+    unproductive: bool,
     /// `began_at` of the last pass that ended (cleanly or not): a creation short of room that saw `events` = n is covered once this is n or more.
     ended_at: u64,
     /// The objects the last pass that ended freed (0 for one that ended unfinished, T177).
@@ -308,6 +314,14 @@ impl RoomWait {
             wait: false,
         }
     }
+}
+
+/// What a trigger that only asks decided (SFU7, OD306): `wake` when the collector must be woken (the asking is new: do it outside the section), `lift` when it must
+/// be lifted above the ordinary threads (`collector::lift_in_section`, in the section that decided).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ask {
+    pub wake: bool,
+    pub lift: bool,
 }
 
 /// What a refused creating call does next.
@@ -402,6 +416,8 @@ impl<T: Object> Registry<T> {
             ended_at: 0,
             last_freed: 0,
             unfinished: 0,
+            lift_for: false,
+            unproductive: false,
             short: core::sync::atomic::AtomicBool::new(false),
             slices: 0,
             #[cfg(feature = "fault-collect-restart")]
@@ -1272,6 +1288,51 @@ impl<T: Object> Registry<T> {
         self.live > self.threshold.saturating_add(self.threshold / 2)
     }
 
+    /// Can a pass that begins now free anything it could not before? Garbage is made only by an event (a reference dropped while its object lives on, a handle
+    /// moved into a message), and a pass that began after the last one has seen all the garbage there is; so a pass is worth asking for exactly when an event
+    /// came after the latest pass began (SFU7: the triggers that ask for want of memory ask only then, so a caller that is refused over and over, or a machine
+    /// that stays short of memory with nothing to collect, does not keep the collector running).
+    pub fn garbage_possible(&self) -> bool {
+        self.events != self.began_at
+    }
+
+    /// The memory-pressure trigger (SFU7, OD306), called in a section of a creating call and where the pressure level is brought to the objects: at LOW or CRITICAL
+    /// (the levels memd reads, `pressure::Level`; no frame-count threshold of its own) a pass is asked for if garbage may exist, and at CRITICAL (a refusal is close) the
+    /// collector is lifted as well. LOW only asks: the machine has time, and the thread at its background priority runs the pass when a hart has nothing better to do.
+    pub fn on_pressure(&mut self, level: crate::pressure::Level) -> Ask {
+        if level == crate::pressure::Level::Normal {
+            return Ask::default();
+        }
+        self.ask_and_lift(level == crate::pressure::Level::Critical)
+    }
+
+    /// The trigger of a refusal (SFU7, OD306): `vmo_create`, `process_create`, `thread_spawn`, `job_create` and a `channel_write` against the queue meter answer QUOTA or
+    /// NO_MEMORY at once and wait for nothing; called in the section that refused the call, it asks for a pass (if garbage may exist) and lifts the collector, so
+    /// the caller's retry meets what the pass freed. **Does no sweep work.**
+    pub fn on_refusal(&mut self) -> Ask {
+        self.ask_and_lift(true)
+    }
+
+    /// The common rule: a pass is asked for only when an event came after the latest pass began; the collector is lifted (if `lift`) when there is a pass to hurry,
+    /// that is one asked for or **already running** (a pass that began before the request is not hurried by asking for another), unless the last pass freed nothing.
+    fn ask_and_lift(&mut self, lift: bool) -> Ask {
+        let possible = self.garbage_possible();
+        let running = self.sweep_active() || self.wanted;
+        if !possible && !running {
+            return Ask::default();
+        }
+        let wake = possible && self.want_pass();
+        let lift = lift && !self.unproductive;
+        self.lift_for |= lift;
+        Ask { wake, lift }
+    }
+
+    /// Is the lift still wanted? (Garbage has outrun the passes, or memory is CRITICAL: the collector goes back to its own priority when this is false, or a pass ends.)
+    pub fn lift_wanted(&self, level: crate::pressure::Level) -> bool {
+        self.lift_for
+            || (!self.unproductive && (self.overdue() || level == crate::pressure::Level::Critical))
+    }
+
     /// The threshold trigger (called by a creating call, in the section that created): garbage may have piled up when the count has passed the threshold of the
     /// last pass (`max(live * 2, SWEEP_MIN)` of its end, kept below the cap, OD37), and no pass runs (a running one resets the threshold when it ends). Asks for a
     /// pass; true when the caller must wake the collector. **Does no sweep work.**
@@ -1514,6 +1575,7 @@ impl<T: Object> Registry<T> {
             self.phase = Phase::Idle;
             self.swept = 0;
             self.unfinished = self.unfinished.wrapping_add(1);
+            self.pass_unfinished();
             return SweepStep::Done(0);
         }
         self.phase = Phase::Freeing;
@@ -1523,6 +1585,7 @@ impl<T: Object> Registry<T> {
         if abandoned {
             self.phase = Phase::Idle;
             self.unfinished = self.unfinished.wrapping_add(1);
+            self.pass_unfinished();
             return SweepStep::Done(self.swept);
         }
         if self.cursor < self.slots.len() {
@@ -1544,6 +1607,15 @@ impl<T: Object> Registry<T> {
     fn pass_ended(&mut self, freed: usize) {
         self.ended_at = self.began_at;
         self.last_freed = freed;
+        self.unproductive = freed == 0;
+        self.lift_for &= self.wanted;
+    }
+
+    /// A pass ended unfinished (T177): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays true), and it earns no lift.
+    fn pass_unfinished(&mut self) {
+        self.began_at = self.ended_at;
+        self.unproductive = true;
+        self.lift_for &= self.wanted;
     }
 
     /// The mark half of `sweep_step`: shade what the objects on the work list hold, up to `budget` of them. The budget left (each half a frame
