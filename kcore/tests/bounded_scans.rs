@@ -210,3 +210,50 @@ fn the_stranger_check_of_a_large_family_is_kept_between_calls_and_each_call_is_b
         Strangers::NoRoom
     );
 }
+
+/// The two holes the review found: a mapping a stranger makes behind the cursor in the calls between a look's parts, and a merge of an owner's regions behind
+/// it, must start the look over (V1: the change the check admits comes with the call that answers Clear).
+#[test]
+fn a_look_started_over_by_a_mapping_made_behind_its_cursor_sees_it() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 4000),
+        mem: FakeMem::default(),
+    };
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let ja = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let jb = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    vmos.reserve_one().unwrap();
+    let root = vmos.create_in(&mut jobs, 16, ja).unwrap();
+    // (a family over the direct look's 64 nodes, so that the slots are scanned and the look is kept)
+    for _ in 0..200 {
+        vmos.reserve_n(2).unwrap();
+        let c = vmos
+            .child_prepare(&mut jobs, root, 0, 16, ja, ChildMode::Private)
+            .unwrap();
+        vmos.child_attach(&mut jobs, c, root, 0, 16, ChildMode::Private);
+    }
+    let job_of = |o: u64| Some(if o == 7 { jb } else { ja });
+    let key = StrangerKey {
+        id: root,
+        first: 0,
+        pages: 16,
+        job: ja,
+    };
+    // (the first calls pass the root's slot with nothing mapped)
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    // (a stranger maps the root now, behind the cursor)
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    a.set_owner_fresh(7);
+    a.map_region(&mut vmos, BASE, 4, root, 0, Perms::R).unwrap();
+    let mut r = Strangers::More;
+    for _ in 0..1000 {
+        r = vmos.strangers_check(&key, &job_of);
+        if r != Strangers::More {
+            break;
+        }
+    }
+    assert_eq!(r, Strangers::Found, "the stranger's mapping was missed");
+    std::mem::forget(a);
+}

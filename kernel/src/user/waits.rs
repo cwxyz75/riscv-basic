@@ -648,7 +648,10 @@ pub(super) fn wake_pager_waiters() {
 pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
     // (ASF1, OD291: not a pager's page but a bounded look that ran out of budget: a preemption point, then try again)
     if need.pager == kcore::aspace::LOOK_PAGER {
-        irq::window();
+        // (a point only where a call has one: a fault makes no bounded look of this kind)
+        if in_call {
+            irq::window();
+        }
         return Ok(());
     }
     // (T335 C: not a pager's page but a walk's fence: sleep until a walk has ended, then try again)

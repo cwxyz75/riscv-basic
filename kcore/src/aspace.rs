@@ -1353,11 +1353,15 @@ pub struct StrangerCursor {
 pub struct StrangerLook {
     key: StrangerKey,
     cursor: StrangerCursor,
+    /// The store's `epoch` when the look last ran: a look whose epoch has moved starts over.
+    epoch: u64,
 }
 
 /// The looks a store keeps, the least recently used first.
 #[derive(Debug, Default)]
 pub struct StrangerLooks {
+    /// Bumped by every change of the lists of mappings that a look gone by could not see (`Vmos::maps_changed`).
+    epoch: u64,
     slots: [Option<StrangerLook>; STRANGER_SLOTS],
 }
 
@@ -1372,7 +1376,9 @@ impl StrangerLooks {
         self.slots.iter().all(Option::is_none)
     }
 
-    /// Take the look for `key` out, if there is one.
+    /// Take the look for `key` out, if there is one **and no mapping was made, grown or moved since it last ran** (V1: the decommit, SNAPSHOT or supply
+    /// the check admits happens in the call that answers `Clear`, so every mapping made in the calls before it, in a part of the family the look had
+    /// passed, would otherwise be missed; one that stays as it was is seen wherever the look is).
     fn take(&mut self, key: &StrangerKey) -> Option<StrangerCursor> {
         let i = self
             .slots
@@ -1381,7 +1387,7 @@ impl StrangerLooks {
         let l = self.slots.get_mut(i).and_then(Option::take)?;
         // (the rest keep their order, the free place goes to the end)
         self.slots.get_mut(i..).unwrap_or_default().rotate_left(1);
-        Some(l.cursor)
+        (l.epoch == self.epoch).then_some(l.cursor)
     }
 
     /// Keep `look` as the most recently used; a full store drops the least.
@@ -1870,8 +1876,17 @@ impl Vmos {
         v.maps.reserve(1).map_err(|_| ())
     }
 
+    /// The lists of mappings changed in a way a look of the stranger check that has gone by cannot see (a mapping made, grown, moved): the looks kept
+    /// under way (`strangers_check`) start over (their epoch no longer matches). Costs one test when none is kept.
+    fn maps_changed(&mut self) {
+        if let Some(l) = self.stranger_looks.as_mut() {
+            l.epoch = l.epoch.wrapping_add(1);
+        }
+    }
+
     /// Record a region (after `maps_reserve`).
     fn maps_insert(&mut self, id: u64, key: (u64, u64), m: MapRef) {
+        self.maps_changed();
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             v.maps.insert_reserved(key, m);
         }
@@ -1887,6 +1902,7 @@ impl Vmos {
 
     /// A region's window changed: its page count (a split's lower half, a merge's union).
     fn maps_set_pages(&mut self, id: u64, key: (u64, u64), pages: u64) {
+        self.maps_changed();
         if let Some(m) = Self::vmo_in(&mut self.slots, id).and_then(|v| v.maps.get_mut(&key)) {
             m.pages = pages;
         }
@@ -1894,12 +1910,14 @@ impl Vmos {
 
     /// A region's start moved up inside its own gap (a teardown cuts it from the front): the same entry under a new base, allocating nothing.
     fn maps_rekey(&mut self, id: u64, old: (u64, u64), new: (u64, u64)) {
+        self.maps_changed();
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             v.maps.rekey(&old, new);
         }
     }
 
     fn maps_shift(&mut self, id: u64, owner: u64, old: u64, new: u64, m: MapRef) {
+        self.maps_changed();
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             if v.maps.rekey(&(owner, old), (owner, new)) {
                 if let Some(e) = v.maps.get_mut(&(owner, new)) {
@@ -2127,8 +2145,10 @@ impl Vmos {
     /// a call** (KW1, ASF1, OD291): `More` says the look's budget (`STRANGER_BUDGET`) ended with the cursor kept in the family's store, so that the call
     /// that answers RETRY and the next one asking the same (`id`, window and `job`: by whichever caller) go on from there; `Found` and `Clear` end the look. The store
     /// keeps `STRANGER_SLOTS` looks under way (the least recently used is dropped for a new one), so a look is only lost to more than that many other
-    /// big checks of its family in between. A mapping made behind the cursor after the look passed its slot is a mapping made after the check, as
-    /// one made a moment after a one-section check always was.
+    /// big checks of its family in between. **A look goes on only while the family's lists of
+    /// mappings are as it left them**: a mapping made, grown (a merge) or moved since it last ran (`maps_changed`) starts it over, because the change it
+    /// admits happens in the call that answers `Clear`, and a mapping by a stranger made in the calls before that, behind the cursor, would otherwise be
+    /// missed (V1). Under a stream of mappings in the family a look can start over without end (each restart is a call the kernel makes again after a point).
     pub fn strangers_check(
         &mut self,
         key: &StrangerKey,
@@ -2154,9 +2174,11 @@ impl Vmos {
             }
         }
         if let Some(l) = self.stranger_looks.as_mut() {
+            let epoch = l.epoch;
             l.keep(StrangerLook {
                 key: *key,
                 cursor: cur,
+                epoch,
             });
         }
         // (the call answers RETRY: the kernel asks the thread to make it again after a point)
