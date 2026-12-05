@@ -368,7 +368,7 @@ fn the_word_codec_at_thread_ids_near_2_pow_62() {
     assert_eq!(OWNER_MASK, MAX_TID);
     assert_eq!(OWNER_DIED, 1 << 62);
     assert_eq!(WAITERS, 1 << 63);
-    for base in [MAX_TID - 3, 1 << 32, (1 << 32) - 1, 1 << 61] {
+    for base in [MAX_TID - 2, 1 << 32, (1 << 32) - 1, 1 << 61] {
         let (a, b, c) = (base, base + 1, base + 2);
         let mut d = Donations::new();
         for (t, p) in [(a, 5), (b, 9), (c, 7)] {

@@ -33,7 +33,7 @@ const _: () = assert!(MAX_TID == OWNER_MASK, "every thread id fits the owner bit
 /// (OF4).
 pub type Key = crate::futex::Key;
 
-/// The 32-bit lock word in user memory, as the kernel reaches it (a physical address with one atomic load and compare-and-swap).
+/// The 64-bit lock word in user memory, as the kernel reaches it (a physical address with one atomic load and compare-and-swap).
 pub trait Word {
     fn load(&self) -> u64;
     /// Replace `old` by `new`; the current value on failure.

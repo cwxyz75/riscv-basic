@@ -32292,11 +32292,11 @@ fn a_pi_futex_works_at_every_thread_id() -> Outcome {
     );
     // the owner's compare-and-swap fails (the waiters bit is set): the kernel hands the lock to the waiter
     ensure_eq!(pi_unlock(&PI_WORD), 0, "the owner's unlock");
+    // (the waiter, of higher priority, may run and let go before this thread looks: the word is then free, and the hand-over is shown by its result)
     let handed = PI_WORD.load(Ordering::SeqCst);
-    let new_owner = handed & OWNER;
     ensure!(
-        handed & (DIED | WAITERS) == 0 && new_owner != 0 && new_owner != me,
-        "the lock was handed to the waiter: the word is {handed:#x}"
+        handed & (DIED | WAITERS) == 0 && (handed & OWNER == 0 || handed & OWNER != me),
+        "the lock was not handed to the waiter: the word is {handed:#x}"
     );
     sys::object_wait(waiter, sig::TERMINATED, sys::clock_get() + 10_000);
     sys::handle_close(waiter);
@@ -33272,7 +33272,7 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
     );
     // the first peer rewrites the word with the two ids by turns while this process polls the lock (the word names an owner before the first poll:
     // a free word would be taken)
-    // (the stop word at 264, and the two ids the rewriter stores by turns at 280 and 288: the peer's `b'F'` reads them from o2 + 8 and o2 + 16)
+    // (the stop word at 272, and the two ids the rewriter stores by turns at 280 and 288: the peer's `b'F'` reads them from o2 + 8 and o2 + 16)
     let stop = (base + 272) as *mut u32;
     // SAFETY: the page is mapped here read-write.
     unsafe {

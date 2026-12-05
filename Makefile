@@ -324,7 +324,8 @@ os-ktest-exhaust-neg: os-user
 	cd kernel && cargo build --features fault-heap-uncharged --target-dir ../target/os-fault-uncharged
 	OS_SHARD=x OS_SMP=2 python3 scripts/os_boot_test.py --neg $(OS_UNCHARGED_ELF) user_memory_is_refused_before_the_kernel_runs_dry
 
-# The end-of-range counter boot (T261 A5, CNT1, OD158 (2)): two harts with every counter started near the end of its range (thread ids 6143 # from 2^62 - 1 (OD289), koids 16 Ki from it, object and handle generations 16 from their last, FP and vector tokens one from it: the first state of each kind takes the last, a VMO family's slot
+# The end-of-range counter boot (T261 A5, CNT1, OD158 (2)): two harts with every counter started near the end of its range (thread ids 6143
+# from 2^62 - 1 (OD289), koids 16 Ki from it, object and handle generations 16 from their last, FP and vector tokens one from it: the first state of each kind takes the last, a VMO family's slot
 # generation and the family tags' near theirs), shard `e`: the kernel's own tests but the scheduler and SMP ones, the suite's
 # `counters_refuse_at_their_end` (FP and vector state past the token end, VMOs across the generation ends, user threads to their refusal,
 # objects to the koid's end), the kernel's leak checks and `counters_stop_at_the_end`. A soak target: the owner runs it.
