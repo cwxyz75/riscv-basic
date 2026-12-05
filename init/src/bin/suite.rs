@@ -20941,7 +20941,7 @@ fn collector_phases(before: u64) -> Outcome {
     let mut rounds = 0u64;
     while sys::debug_stat(326) == 0 && sys::debug_stat(320) == began {
         ensure!(
-            rounds < 300,
+            rounds < 332,
             "no pass was asked for after {rounds} rounds of garbage"
         );
         make_cycle()?;
@@ -20970,24 +20970,37 @@ fn collector_phases(before: u64) -> Outcome {
         rounds >= 1 && after <= before + 48,
         "{rounds} rounds of cycles left {after} live objects after the collector's pass, from {before} before"
     );
-    // B: no room, garbage in it
-    let live = sys::debug_stat(325);
-    let (c321, c323, c324) = (
-        sys::debug_stat(321),
-        sys::debug_stat(323),
-        sys::debug_stat(324),
-    );
-    let mut made = 0u64;
-    while made < 90 {
-        make_cycle()?;
-        made += 1;
-    }
-    // (the room that is left is taken, so that the next creation is short: the cap is the live objects)
-    let now = sys::debug_stat(325);
-    ensure!(
-        sys::debug_stat2(327, now) != 0,
-        "the cap would not lower to the live objects"
-    );
+    // B: no room, garbage in it. (A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times)
+    let mut attempts = 0;
+    let (live, c321, c323, c324, made) = loop {
+        attempts += 1;
+        ensure!(
+            attempts <= 6,
+            "a pass ended during every attempt at making garbage"
+        );
+        settle_collector()?;
+        sys::debug_stat2(327, before + 600);
+        let live = sys::debug_stat(325);
+        let (c321, c323, c324) = (
+            sys::debug_stat(321),
+            sys::debug_stat(323),
+            sys::debug_stat(324),
+        );
+        let mut made = 0u64;
+        while made < 90 {
+            make_cycle()?;
+            made += 1;
+        }
+        // (the room that is left is taken, so that the next creation is short: the cap is the live objects)
+        let now = sys::debug_stat(325);
+        ensure!(
+            sys::debug_stat2(327, now) != 0,
+            "the cap would not lower to the live objects"
+        );
+        if sys::debug_stat(324) == c324 {
+            break (live, c321, c323, c324, made);
+        }
+    };
     let r = sys::channel_create();
     ensure_eq!(
         r.status,

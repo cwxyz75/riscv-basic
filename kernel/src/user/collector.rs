@@ -70,13 +70,13 @@ pub fn kick() {
     }
 }
 
-/// [`kick`], first lifting the thread to [`BOOST_PRIO`] when garbage has outrun the passes (`urgent`, read in the section that made the object).
-pub fn kick_urgent(urgent: bool) {
+/// Lift the thread to [`BOOST_PRIO`] when garbage has outrun the passes (`urgent`, read by the caller). **Called in the section that read it** (the flag and the
+/// priority change are one step against the collector's own lowering, which is made in its sections: two harts cannot leave the flag and the priority apart).
+pub fn lift_in_section(urgent: bool) {
     let tid = TID.load(Ordering::Acquire);
     if tid != 0 && urgent && !BOOSTED.swap(true, Ordering::AcqRel) {
         thread::set_priority(tid, BOOST_PRIO);
     }
-    kick();
 }
 
 /// Is a pass running or asked for? (The end-of-suite checks and the suite's waits.)
@@ -114,10 +114,15 @@ fn main(_: usize) {
             u64::MAX,
         );
         let before = crate::arch::instret();
-        let (unit, overdue) = locked_state(|s| (s.collect_unit(SLICE_BUDGET), s.objs.overdue()));
-        if !overdue && BOOSTED.swap(false, Ordering::AcqRel) {
-            thread::set_priority(thread::current(), COLLECTOR_PRIO);
-        }
+        // (the lift ends when a pass ends, finished or not, or when the count is under the mark: it is lowered in the section that read the count)
+        let unit = locked_state(|s| {
+            let unit = s.collect_unit(SLICE_BUDGET);
+            let ended = matches!(unit, ksys::Unit::Slice(kcore::object::SweepStep::Done(_)));
+            if (ended || !s.objs.overdue()) && BOOSTED.swap(false, Ordering::AcqRel) {
+                thread::set_priority(thread::current(), COLLECTOR_PRIO);
+            }
+            unit
+        });
         INSTRET_BY_COLLECTOR.fetch_add(
             crate::arch::instret().wrapping_sub(before),
             Ordering::Relaxed,

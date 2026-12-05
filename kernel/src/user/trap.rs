@@ -2212,6 +2212,10 @@ fn room_decide(s: &mut UserState, r: &Reply) {
     }
     let mut w = s.room_waits.get(&tid).copied().unwrap_or_default();
     w.wait = s.objs.room_step(&mut w, short) == kcore::object::RoomStep::Wait;
+    if !w.wait {
+        s.room_waits.remove(&tid);
+        return;
+    }
     // (an allocation that fails answers the call at once: it waits for nothing it could not be tracked for)
     if s.room_waits.try_insert(tid, w).is_err() {
         s.room_waits.remove(&tid);
@@ -2225,7 +2229,7 @@ pub(super) fn dispatch(
     deferred: &mut Option<ksys::Deferred>,
 ) -> Reply {
     let creating = is_creating(n);
-    let (r, kick, urgent) = with_state(|s| {
+    let (r, kick) = with_state(|s| {
         if creating {
             // (KSC6: a refusal an earlier call noted does not count for this one)
             s.objs.clear_short();
@@ -2238,10 +2242,12 @@ pub(super) fn dispatch(
         // creation with room costs what it cost before, whatever the registry holds)
         let due = creating && s.objs.collect_due();
         let urgent = creating && s.objs.overdue();
-        (r, due || urgent, urgent)
+        // (lifted here, in the section that read the count)
+        super::collector::lift_in_section(urgent);
+        (r, due)
     });
     if kick {
-        super::collector::kick_urgent(urgent);
+        super::collector::kick();
     }
     if matches!(n, nr::TIMER_SET | nr::TIMER_TAKE) {
         // (OF1; `timer_take` re-homes a periodic timer here) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed
