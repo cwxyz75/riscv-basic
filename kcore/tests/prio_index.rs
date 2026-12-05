@@ -161,6 +161,21 @@ fn a_level_of_threads_pinned_elsewhere_costs_nothing_to_look_at() {
         assert!(got.is_some_and(|(t, _)| !in_transit.contains(&t)));
         assert!(calls.get() <= 4, "n = {n}: {} questions", calls.get());
         asked.push(calls.get());
+        // the threads looked at (not only the ones asked of `skip`): flat in n
+        let steps = Cell::new(0u64);
+        let _ = q.top_for_counted(!0, Sel::For(0), &|_| false, &steps);
+        assert_eq!(
+            steps.get(),
+            0,
+            "n = {n}: hart 0 looks at no thread pinned elsewhere"
+        );
+        steps.set(0);
+        let _ = q.top_for_counted(!0, Sel::For(2), &|t| in_transit.contains(&t), &steps);
+        assert!(
+            steps.get() <= 4,
+            "n = {n}: {} threads looked at",
+            steps.get()
+        );
         // the negative control: the scan asks the predicate of every thread of the level (hart 0 may take none of them)
         let scanned = Cell::new(0u64);
         let none = q.top_where_in(!0, &|_t| {

@@ -1100,7 +1100,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     }
 
     /// `pull_work`'s move from hart `g`, under both harts' locks: whether a thread came over (a frame of its own: KT13).
-    #[allow(clippy::expect_used)] // INVARIANT: a thread `queued_top_where` found under this lock is queued
+    #[allow(clippy::expect_used)] // INVARIANT: a thread `queued_top_for` found under this lock is queued
     #[inline(never)]
     fn pull_one(&self, h: usize, g: usize) -> bool {
         let (mut dst, mut src) = self.lq2(h, g);

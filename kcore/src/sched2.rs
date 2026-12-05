@@ -338,22 +338,51 @@ impl PrioQueues {
     /// The oldest thread of level `p` that `skip` does not refuse, with its sequence number (a frame of its own each: KT13).
     #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
     #[inline(never)]
-    fn first_any(&self, p: Prio, skip: &dyn Fn(Tid) -> bool) -> Option<(u64, Tid)> {
+    fn first_any(
+        &self,
+        p: Prio,
+        skip: &dyn Fn(Tid) -> bool,
+        steps: &core::cell::Cell<u64>,
+    ) -> Option<(u64, Tid)> {
         let m = self.levels.get(p as usize)?;
-        m.iter().find(|&(_, &t)| !skip(t)).map(|(&q, &t)| (q, t))
+        m.iter()
+            .find(|&(_, &t)| {
+                steps.set(steps.get().wrapping_add(1));
+                !skip(t)
+            })
+            .map(|(&q, &t)| (q, t))
     }
     /// `first_any` among the threads of the level that may run anywhere.
     #[inline(never)]
-    fn first_movable(&self, p: Prio, skip: &dyn Fn(Tid) -> bool) -> Option<(u64, Tid)> {
+    fn first_movable(
+        &self,
+        p: Prio,
+        skip: &dyn Fn(Tid) -> bool,
+        steps: &core::cell::Cell<u64>,
+    ) -> Option<(u64, Tid)> {
         let m = self.movable.get(p as usize)?;
-        m.iter().find(|&(_, &t)| !skip(t)).map(|(&q, &t)| (q, t))
+        m.iter()
+            .find(|&(_, &t)| {
+                steps.set(steps.get().wrapping_add(1));
+                !skip(t)
+            })
+            .map(|(&q, &t)| (q, t))
     }
     /// `first_any` among the threads of the level pinned to hart `h`.
     #[inline(never)]
-    fn first_pinned(&self, p: Prio, h: u8, skip: &dyn Fn(Tid) -> bool) -> Option<(u64, Tid)> {
+    fn first_pinned(
+        &self,
+        p: Prio,
+        h: u8,
+        skip: &dyn Fn(Tid) -> bool,
+        steps: &core::cell::Cell<u64>,
+    ) -> Option<(u64, Tid)> {
         let m = self.pinned.get(p as usize)?;
         m.range((h, 0)..=(h, u64::MAX))
-            .find(|&(_, &t)| !skip(t))
+            .find(|&(_, &t)| {
+                steps.set(steps.get().wrapping_add(1));
+                !skip(t)
+            })
             .map(|(&(_, q), &t)| (q, t))
     }
     /// The best queued thread (best level first, oldest first within it) that `sel` admits and `skip` does not refuse, over the levels `levels` names
@@ -367,17 +396,29 @@ impl PrioQueues {
         sel: Sel,
         skip: &dyn Fn(Tid) -> bool,
     ) -> Option<(Tid, Prio)> {
+        self.top_for_counted(levels, sel, skip, &core::cell::Cell::new(0))
+    }
+    /// `top_for`, counting in `steps` the queued threads it looked at (the test that pins the cost reads it).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mask's bits are levels below 64, so 63 - leading_zeros does not underflow
+    pub fn top_for_counted(
+        &self,
+        levels: u64,
+        sel: Sel,
+        skip: &dyn Fn(Tid) -> bool,
+        steps: &core::cell::Cell<u64>,
+    ) -> Option<(Tid, Prio)> {
         let mut left = self.mask & levels;
         while left != 0 {
             let p = 63 - left.leading_zeros() as Prio;
             left &= !(1u64 << p);
             let found = match sel {
-                Sel::Any => self.first_any(p, skip),
-                Sel::Movable => self.first_movable(p, skip),
+                Sel::Any => self.first_any(p, skip, steps),
+                Sel::Movable => self.first_movable(p, skip, steps),
                 Sel::For(h) => {
                     let (free, own) = (
-                        self.first_movable(p, skip),
-                        self.first_pinned(p, h as u8, skip),
+                        self.first_movable(p, skip, steps),
+                        self.first_pinned(p, h as u8, skip, steps),
                     );
                     match (free, own) {
                         (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
@@ -1937,7 +1978,11 @@ impl<N: Class> HartRq<N> {
         sel: Sel,
         skip: &dyn Fn(Tid) -> bool,
     ) -> Option<(Tid, Prio)> {
-        let slow = |t: Tid, sel: Sel| self.record(t).is_some_and(|r| sel.admits(r.affinity));
+        // (a class that does not queue by level ignores `levels`: its threads are held to them here, by their effective priority, the level they are queued at)
+        let slow = |t: Tid, sel: Sel| {
+            self.record(t)
+                .is_some_and(|r| sel.admits(r.affinity) && levels & (1u64 << r.eff.min(63)) != 0)
+        };
         self.rt
             .top_for(levels, sel, skip, &slow)
             .or_else(|| self.normal.top_for(levels, sel, skip, &slow))
