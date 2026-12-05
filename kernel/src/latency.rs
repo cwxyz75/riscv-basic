@@ -3,6 +3,12 @@
 //! big kernel lock was held and how long a take waited for it. Without the feature every function here is empty and
 //! inlined away, so the hot paths (`irq::without`, `bkl::lock`) cost nothing.
 //!
+//! Per syscall the trace also keeps the **total time** from the call's entry to its return (`SYS_TOTAL`, KSC1, T252's M1), measured inside `syscall()`
+//! (the trap's entry section and its exit tail are outside it, and outside the attribution). A call that blocks counts the time it slept. The big-lock
+//! wait and hold of the sections the call makes are attributed to it up to the call's end, **except** that a switch ends the attribution on the hart
+//! (the next thread's sections are not this call's) and nothing restores it when the call resumes: for a call that blocks, `(WAIT_TOTAL + HOLD_TOTAL) /
+//! SYS_TOTAL` is a lower bound (the sections after the wake are booked to slot 0, with every unattributed section).
+//!
 //! Interrupts-off spans are measured at `irq::without` (the kernel's critical section, by far the common way) and
 //! around every trap; the site is the caller's `Location`. The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
 
@@ -33,6 +39,9 @@ mod on {
     static HOLD_MAX: [AtomicU64; SYSCALLS] = [const { AtomicU64::new(0) }; SYSCALLS];
     static WAIT_TOTAL: [AtomicU64; SYSCALLS] = [const { AtomicU64::new(0) }; SYSCALLS];
     static WAIT_MAX: [AtomicU64; SYSCALLS] = [const { AtomicU64::new(0) }; SYSCALLS];
+    /// Calls of each syscall number that returned, and the time they took from entry to return (KSC1).
+    static CALLS: [AtomicU64; SYSCALLS] = [const { AtomicU64::new(0) }; SYSCALLS];
+    static SYS_TOTAL: [AtomicU64; SYSCALLS] = [const { AtomicU64::new(0) }; SYSCALLS];
 
     fn hart() -> usize {
         crate::percpu::this().index.load(Relaxed)
@@ -75,6 +84,8 @@ mod on {
     pub fn switch_out() {
         let h = hart();
         record(h, OFF_START[h].swap(0, Relaxed), Location::caller());
+        // (what this hart does next is not the call that is being switched out)
+        CURRENT[h].store(0, Relaxed);
     }
 
     /// Interrupts are about to be turned on by something other than the end of a critical section (the idle loop,
@@ -98,6 +109,23 @@ mod on {
         CURRENT[hart()].store(0, Relaxed);
     }
 
+    /// A syscall `n` begins: the attribution on this hart and the time to hand back to `syscall_end` (kept by the call itself, on its own stack, so a
+    /// thread moved to another hart meanwhile still reports its own time).
+    #[inline(always)]
+    pub fn syscall_begin(n: usize) -> u64 {
+        set_syscall(n);
+        crate::timer::now()
+    }
+
+    /// The syscall `n` that began at `began` returns: its total time is recorded, and the attribution ends.
+    #[inline(always)]
+    pub fn syscall_end(n: usize, began: u64) {
+        let n = n.min(SYSCALLS - 1);
+        CALLS[n].fetch_add(1, Relaxed);
+        SYS_TOTAL[n].fetch_add(crate::timer::now().saturating_sub(began), Relaxed);
+        clear_syscall();
+    }
+
     /// A take of the big lock finished: it waited `waited` cycles; the hold begins now.
     pub fn bkl_acquired(waited: u64) {
         let n = CURRENT[hart()].load(Relaxed) as usize;
@@ -117,8 +145,7 @@ mod on {
         HOLDS[n].fetch_add(1, Relaxed);
         HOLD_TOTAL[n].fetch_add(held, Relaxed);
         HOLD_MAX[n].fetch_max(held, Relaxed);
-        // (the syscall that was being served ended with this trap)
-        CURRENT[hart()].store(0, Relaxed);
+        // (the attribution stays until `syscall_end`: the sections after this one are the call's too)
     }
 
     /// The longest interrupts-off span of any hart since the last `reset`: cycles and where it began.
@@ -221,12 +248,14 @@ mod on {
         for (v, n) in worst.into_iter().take(10) {
             let _ = writeln!(
                 out,
-                "latency: bkl hold syscall {n}: max {} ns, {} holds, total {} us; wait max {} ns, total {} us",
+                "latency: bkl hold syscall {n}: max {} ns, {} holds, total {} us; wait max {} ns, total {} us; {} calls, {} us in all",
                 v * 100,
                 HOLDS[n].load(Relaxed),
                 HOLD_TOTAL[n].load(Relaxed) / 10,
                 WAIT_MAX[n].load(Relaxed) * 100,
-                WAIT_TOTAL[n].load(Relaxed) / 10
+                WAIT_TOTAL[n].load(Relaxed) / 10,
+                CALLS[n].load(Relaxed),
+                SYS_TOTAL[n].load(Relaxed) / 10
             );
         }
     }
@@ -254,6 +283,12 @@ mod off {
     pub fn set_syscall(_n: usize) {}
     #[inline(always)]
     pub fn clear_syscall() {}
+    #[inline(always)]
+    pub fn syscall_begin(_n: usize) -> u64 {
+        0
+    }
+    #[inline(always)]
+    pub fn syscall_end(_n: usize, _began: u64) {}
     #[inline(always)]
     pub fn bkl_acquired(_waited: u64) {}
     #[inline(always)]

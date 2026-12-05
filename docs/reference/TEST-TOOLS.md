@@ -199,6 +199,11 @@ which is more silence than the stall limit allows.
 times every phase of the gate and prints the slowest boots and tests. Re-measure before changing a budget or moving a
 test between tiers, and put the numbers in a dated record.
 
+**Lock-take counters (KSC1, OD275).** The kernel counts, per hart and per lock class, the takes, the contended takes and the time they waited, in
+every build (`klock::stats`; read with `debug_stat` 310 to 315, SYSCALLS.md). The suite's `LockTakes` (`snapshot`, `delta`, `measure`) brackets a call
+and returns what it cost per class, so a test asserts "this call takes `OBJ` n times and no `AS`": structural acceptance, never a timing. With
+`--features latency-trace` the `latency:` report line also prints each syscall's call count and total time beside its big-lock wait and hold.
+
 ## Host checks
 
 | Target | What |

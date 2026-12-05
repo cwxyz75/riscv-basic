@@ -24,6 +24,10 @@ pub struct Hooks {
     pub relax: fn(),
     pub acquired: fn(Class, u32),
     pub released: fn(Class, u32),
+    /// The machine's clock (KSC1).
+    pub cycles: fn() -> u64,
+    /// A take was made: contended or not, and the clock units it waited (KSC1).
+    pub counted: fn(Class, bool, u64),
 }
 
 fn no_irq() -> bool {
@@ -35,6 +39,10 @@ fn hart0() -> usize {
 }
 fn nothing() {}
 fn no_note(_: Class, _: u32) {}
+fn no_cycles() -> u64 {
+    0
+}
+fn no_count(_: Class, _: bool, _: u64) {}
 
 /// The hooks before the kernel installs its own: one hart, nothing to disable, no checker (the host tests).
 static DEFAULT: Hooks = Hooks {
@@ -44,6 +52,8 @@ static DEFAULT: Hooks = Hooks {
     relax: nothing,
     acquired: no_note,
     released: no_note,
+    cycles: no_cycles,
+    counted: no_count,
 };
 
 static HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
@@ -80,6 +90,12 @@ impl Machine for HookMachine {
     }
     fn released(class: Class, instance: u32) {
         (hooks().released)(class, instance)
+    }
+    fn cycles() -> u64 {
+        (hooks().cycles)()
+    }
+    fn counted(class: Class, contended: bool, waited: u64) {
+        (hooks().counted)(class, contended, waited)
     }
 }
 

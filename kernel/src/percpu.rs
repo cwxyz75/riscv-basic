@@ -134,6 +134,9 @@ pub struct PerHart {
     /// lock's own acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen; a release kernel
     /// without the suite counts nothing.
     pub mem_takes: [AtomicU64; 3],
+    /// The lock-take counters of this hart, per class (KSC1: takes, contended takes and the time they waited; `debug_stat` 310 to 315). Written
+    /// by this hart only, in every build.
+    pub lock_stats: klock::stats::HartStats,
     /// The family whose section this hart has open in a memory session (`vmofam::Session`, T311): the address of its cell, 0 for none. A frame
     /// operation a section's view of the frame database makes for itself (`kmem::SectionLeaf`) publishes what it moved to this family's frames,
     /// with `FRAME` held. Written and read by this hart only.
@@ -323,6 +326,7 @@ impl PerHart {
             cur_as: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             bkl_takes: AtomicU64::new(0),
             mem_takes: [const { AtomicU64::new(0) }; 3],
+            lock_stats: klock::stats::HartStats::new(),
             mem_open: AtomicUsize::new(0),
             mem_fault: AtomicBool::new(false),
             promise_build: AtomicU32::new(0),

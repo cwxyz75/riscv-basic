@@ -514,6 +514,11 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
         locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
         return Ok((Some(last), None));
     }
+    // 310 to 315 (KSC1): the lock-take counters. Read before the handle is checked, so the reading does not count its own check's take of the object
+    // lock (the suite's `LockTakes` says how many sections its own readings make).
+    if (310..=315).contains(&a[1]) {
+        return lock_stat_call(a);
+    }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
     if a[1] == 230 {
         locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
@@ -716,6 +721,42 @@ fn kstack_stat(which: u64) -> Option<u64> {
     }
     #[cfg(all(feature = "release", not(feature = "release-suite")))]
     Some(0)
+}
+
+/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 17: `OBJ` 1, `AS` 2, ...; all ones
+/// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
+/// calling hart since boot, as `(hart << 56) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
+#[inline(never)]
+fn lock_stat_call(a: [u64; 6]) -> Reply {
+    let v = lock_stat(a[1], a[2]);
+    locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
+    Ok((Some(v), None))
+}
+
+#[inline(never)]
+fn lock_stat(which: u64, class: u64) -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    let Some(class) = klock::stats::class_of(class) else {
+        return u64::MAX;
+    };
+    let field = |c: klock::stats::Counts| match which {
+        310 | 313 => c.takes,
+        311 | 314 => c.contended,
+        _ => c.waited,
+    };
+    let low = (1u64 << 56) - 1;
+    if which <= 312 {
+        // (interrupts off, so the thread is not moved between the hart's index and its counters)
+        let was = crate::irq::save_and_disable();
+        let me = crate::percpu::this();
+        let v = ((me.index.load(Relaxed) as u64) << 56) | (field(me.lock_stats.get(class)) & low);
+        crate::irq::restore(was);
+        v
+    } else {
+        (0..crate::smp::started().min(crate::percpu::MAX_HARTS))
+            .map(|h| field(crate::percpu::hart(h).lock_stats.get(class)))
+            .fold(0u64, u64::wrapping_add)
+    }
 }
 
 /// `debug_stat` 241 to 243 (T304; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the takes of `VMO` (241),
@@ -1599,7 +1640,7 @@ fn device_domain_call(
 /// A system call from user mode: the arguments, then the call's own path (each group a frame of its own, so that the largest of them, not
 /// their sum, is on the stack: KT13, T289), then the charge for what it added to the caller's handle table.
 pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
-    crate::latency::set_syscall(frame.arg(17) as usize);
+    let began = crate::latency::syscall_begin(frame.arg(17) as usize);
     let growth_at_entry = kcore::handle::growth_events();
     let n = frame.arg(17) as usize;
     let a = syscall_args(frame);
@@ -1634,6 +1675,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
     settle_handle_table(growth_at_entry);
+    crate::latency::syscall_end(n, began);
 }
 
 /// Did the call answer RETRY because a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`, is the
