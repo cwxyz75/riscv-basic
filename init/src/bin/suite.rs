@@ -40105,6 +40105,10 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
             Ok(())
         })?,
     ));
+    // (the threads that row started have their first turn at a slice end of this one, one hart, which lands in a later window and adds their start-up, about 13
+    // million instructions of a debug build in all, to one operation of the rows after: red smoke 47542710100, which any change to the counts moves. They run to
+    // their wait here, outside every window, as the other rows' children do)
+    nap(2)?;
     out.push((
         "snapshot_child",
         instr_per_op(8, || {
