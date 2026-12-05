@@ -463,6 +463,133 @@ def check_tiers():
     return out
 
 
+# SFU1: a documentation-only pull request runs only `changes` and `docs` (TESTING.md, "The gates"), and the scan fails closed.
+CI_CONSTANT_JOBS = ("changes", "docs")
+FAIL_CLOSED = "needs.changes.result != 'success'"
+
+
+def ci_jobs(text):
+    return {j.split(":", 1)[0].strip(): j for j in re.split(r"^  (?=[a-z][\w-]*:\s*$)", text.split("\njobs:\n", 1)[-1], flags=re.M)[1:]}
+
+
+def ci_changes_problems(ci):
+    """The rules that keep the documentation-only skip safe: every job of ci.yml but `changes` and `docs` needs `changes` and runs when
+    it did not succeed (a skipped job counts as passed, and so does a job whose need failed, so a broken scan must run everything);
+    `docs` runs always; `changes` is scripts/ci_changes.py."""
+    out = []
+    jobs = ci_jobs(ci)
+    for name in CI_CONSTANT_JOBS:
+        if name not in jobs:
+            out.append(f"ci.yml: the job `{name}` is missing (SFU1)")
+    for name, job in jobs.items():
+        if name in CI_CONSTANT_JOBS:
+            continue
+        needs = re.search(r"^    needs:\s*(.*)$", job, re.M)
+        cond = re.search(r"^    if:\s*(.*)$", job, re.M)
+        if not needs or not re.search(r"(?<![\w-])changes(?![\w-])", needs.group(1)):
+            out.append(f"ci.yml: job {name} does not need `changes`: a documentation-only change would run it (SFU1)")
+        if not cond:
+            out.append(f"ci.yml: job {name} has no `if:` (it must skip a documentation-only change, and run when `changes` fails; SFU1)")
+            continue
+        c = cond.group(1)
+        if FAIL_CLOSED not in c or "!cancelled()" not in c:
+            out.append(f"ci.yml: job {name}'s `if:` must be `!cancelled() && ({FAIL_CLOSED} || ...)`: a failed scan must run it (SFU1)")
+        if not re.search(r"needs\.changes\.outputs\.(docs_only|smoke|os|home)", c):
+            out.append(f"ci.yml: job {name}'s `if:` does not test what `changes` found (SFU1)")
+        if name != TOOL_BUILD_JOB and re.search(r"needs:.*\bqemu\b", job) and "needs.qemu.result == 'success'" not in c:
+            out.append(f"ci.yml: job {name} needs `qemu` but its `if:` does not require `needs.qemu.result == 'success'` (!cancelled() would run it after a failed tool build)")
+    d = jobs.get("docs", "")
+    if d and (re.search(r"^    if:", d, re.M) or re.search(r"^    needs:", d, re.M)):
+        out.append("ci.yml: the `docs` job must never skip: no `if:` and no `needs:` (SFU1)")
+    for cmd in ("scripts/check_docs.py", "scripts/work.py check"):
+        if d and cmd not in d:
+            out.append(f"ci.yml: the `docs` job does not run `{cmd}` (SFU1)")
+    if d and re.search(r"cargo|rustup|rust-cache", d):
+        out.append("ci.yml: the `docs` job is Python only (no Rust toolchain; SFU1)")
+    c = jobs.get("changes", "")
+    if c and ("scripts/ci_changes.py" not in c or "docs_only" not in c):
+        out.append("ci.yml: the `changes` job must run scripts/ci_changes.py and export `docs_only` (SFU1)")
+    for name, job in jobs.items():
+        if name != "docs" and re.search(r"run:.*scripts/check_docs\.py", job):
+            out.append(f"ci.yml: job {name} runs the docs check; only the `docs` job does (it is skipped nowhere; SFU1)")
+    return out
+
+
+def ci_changes_allowlist_problems():
+    """The allow-list itself never admits what code builds or reads (the self-test of scripts/ci_changes.py has the table)."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import ci_changes
+    out = []
+    readers = ci_changes.scan_readers()
+    never = [".github/workflows/ci.yml", ".github/x.md", "scripts/a.py", "scripts/a.md", "Makefile", "Cargo.toml", "kcore/Cargo.toml",
+             "Cargo.lock", "a.rs", "a.c", "a.S", "a.tsv", "docs/a.txt", "docs/a.tsv", "docs/a.rs", "work/a.toml"] + sorted(readers)
+    for p in never:
+        if ci_changes.docs_only([p], readers):
+            out.append(f"scripts/ci_changes.py: {p} is admitted as documentation-only; code builds or reads it (SFU1)")
+    if "docs/reference/SYSCALLS.md" not in readers and "SYSCALLS.md" in read("kcore/tests/usercopy_status.rs"):
+        out.append("scripts/ci_changes.py: the source scan does not find that kcore/tests/usercopy_status.rs reads docs/reference/SYSCALLS.md (SFU1)")
+    if ci_changes.docs_only([], readers):
+        out.append("scripts/ci_changes.py: an empty change is admitted as documentation-only (the scan must fail closed; SFU1)")
+    for name in sorted(ci_changes.DOCS_CHECK_SCRIPTS - {"scripts/check_docs.py", "scripts/ci_changes.py"}):
+        if name not in read("Makefile") and not os.path.exists(os.path.join(ROOT, name)):
+            out.append(f"scripts/ci_changes.py: DOCS_CHECK_SCRIPTS names {name}, which does not exist")
+    ci = read(".github/workflows/ci.yml")
+    for name, job in ci_jobs(ci).items():
+        for sc in ci_changes.DOCS_CHECK_SCRIPTS - {"scripts/check_docs.py", "scripts/ci_changes.py", "scripts/work.py"}:
+            if name != "docs" and sc in job:
+                out.append(f"ci.yml: job {name} runs {sc}, which ci_changes.py treats as run only by the docs check (SFU1)")
+    return out
+
+
+def ci_changes_self_test():
+    """Plant each failure in a copy of ci.yml: the rules refuse it. Then the script's own self-test."""
+    ci = read(".github/workflows/ci.yml")
+    jobs = ci_jobs(ci)
+    plants = {}
+    host = jobs["host"]
+    plants["a tier-0 job without `needs: changes`"] = ci.replace(host, host.replace("    needs: changes\n", "", 1))
+    plants["a tier-0 job that does not run when `changes` fails"] = ci.replace(host, host.replace(f"{FAIL_CLOSED} || ", ""))
+    plants["a tier-0 job without !cancelled()"] = ci.replace(host, host.replace("!cancelled() && ", ""))
+    plants["a tier-0 job without an `if:`"] = ci.replace(host, re.sub(r"^    if:.*\n", "", host, flags=re.M))
+    k = jobs["kernel"]
+    plants["a boot job that does not require the tool build"] = ci.replace(k, k.replace("needs.qemu.result == 'success' && ", ""))
+    plants["a job that does not need `changes`"] = ci.replace(jobs["build"], jobs["build"].replace("needs: changes", "needs: qemu"))
+    dj = jobs["docs"]
+    plants["a `docs` job with an `if:`"] = ci.replace(dj, dj.replace("    runs-on", "    if: ${{ always() }}\n    runs-on", 1))
+    plants["a `docs` job that needs `changes`"] = ci.replace(dj, dj.replace("    runs-on", "    needs: changes\n    runs-on", 1))
+    plants["a `docs` job that skips work.py check"] = ci.replace(dj, dj.replace("work.py check", "work.py ready"))
+    plants["a `docs` job with a toolchain"] = ci.replace(dj, dj + "      - run: cargo fmt\n")
+    plants["the docs check run in `host` too"] = ci.replace(host, host + "      - run: python3 scripts/check_docs.py\n")
+    ch = jobs["changes"]
+    plants["a `changes` job that does not run the script"] = ci.replace(ch, ch.replace("scripts/ci_changes.py", "true"))
+    if ci_changes_problems(ci):
+        raise SystemExit("ci.yml fails its own SFU1 rules: " + "; ".join(ci_changes_problems(ci)))
+    for what, text in plants.items():
+        if text == ci or not ci_changes_problems(text):
+            raise SystemExit(f"self-test: the SFU1 rules accept {what}")
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import ci_changes
+    if ci_changes.self_test():
+        raise SystemExit("scripts/ci_changes.py --self-test fails")
+    # the allow-list guard on a planted allow-list: one that admits a workflow, a script, a toml, or a file a test reads
+    saved = (ci_changes.md_candidate, ci_changes.scan_readers)
+    try:
+        for what, cand in {"a workflow": lambda p: p.endswith(".yml") or p.endswith(".md"), "a script": lambda p: p.startswith("scripts/") or p.endswith(".md"),
+                           "a toml": lambda p: p.endswith(".toml") or p.endswith(".md"), "the Makefile": lambda p: p == "Makefile" or p.endswith(".md"),
+                           "any path": lambda p: True}.items():
+            ci_changes.md_candidate = cand
+            if not ci_changes_allowlist_problems():
+                raise SystemExit(f"self-test: the allow-list guard accepts an allow-list that admits {what}")
+        ci_changes.md_candidate, ci_changes.scan_readers = saved[0], lambda: set()
+        if not ci_changes_allowlist_problems():
+            raise SystemExit("self-test: the allow-list guard accepts a scan that finds no reader of a Markdown file")
+    finally:
+        ci_changes.md_candidate, ci_changes.scan_readers = saved
+    if ci_changes_allowlist_problems():
+        raise SystemExit("the real allow-list fails its own guard: " + "; ".join(ci_changes_allowlist_problems()))
+    return len(plants) + 6
+
+
 LIVING = ["CLAUDE.md", "README.md", "docs/README.md", "docs/specs", "docs/reference", "work", "home"]
 RETIRED = {"ROADMAP.md": "work/ (open items) or docs/records/roadmap-2026-11-18.md (history)",
            "TIDY-UP.md": "work/ (tidy items) or docs/records/done.md (closed ones)"}
@@ -980,6 +1107,7 @@ def main():
 
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
+    problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
     problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
     if problems:
         print("docs check FAILED:")
@@ -998,5 +1126,6 @@ if __name__ == "__main__":
         planted = work_classes_self_test()
         print(f"check_work_classes self-test passed ({planted} planted faults refused)")
         print(f"display_names self-test passed ({display_names_self_test()} planted faults refused)")
+        print(f"ci_changes guards self-test passed ({ci_changes_self_test()} planted faults refused)")
         sys.exit(dispatch_self_test())
     sys.exit(main())

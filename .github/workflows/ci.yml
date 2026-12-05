@@ -17,40 +17,42 @@ on:
   workflow_dispatch:
 
 jobs:
-  # What gate is this, and what did the change touch? `smoke` is true for the epic gate (see above). Documentation-only changes skip
-  # the boots; changes under home/ only skip the OS-track boot jobs and the other way round (shared files run everything).
-  # A skipped job counts as passed for branch protection.
+  # What gate is this, and what did the change touch? (scripts/ci_changes.py; the rules are in its docstring and TESTING.md, "The gates".)
+  # `smoke` is true for the epic gate (see above). `docs_only` is true for a pull request that changes only documentation nothing
+  # reads (a Markdown file under docs/ or work/, or a top-level or home/ one, that no code reads): it runs `changes` and `docs`
+  # and nothing else. Changes under home/ only skip the OS-track boot jobs and the other way round (shared files run everything).
+  # FAIL CLOSED: a skipped job counts as passed for branch protection, and so does every job that `needs` a failed one, so every
+  # gated job below also runs when `changes` did not succeed (`needs.changes.result != 'success'`); the scan itself writes
+  # docs_only=true only for a successful, non-empty diff of a pull request. The docs check guards all of this.
   changes:
     runs-on: ubuntu-latest
     outputs:
       os: ${{ steps.scan.outputs.os }}
       home: ${{ steps.scan.outputs.home }}
       smoke: ${{ steps.scan.outputs.smoke }}
+      docs_only: ${{ steps.scan.outputs.docs_only }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - id: scan
-        run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
-            echo "os=true" >> "$GITHUB_OUTPUT"; echo "home=true" >> "$GITHUB_OUTPUT"; echo "smoke=true" >> "$GITHUB_OUTPUT"; exit 0
-          fi
-          if [ "${{ github.base_ref }}" = "main" ]; then smoke=true; else smoke=false; fi
-          echo "smoke=$smoke" >> "$GITHUB_OUTPUT"
-          files=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
-          echo "$files"
-          # anything that is not documentation, not under home/, and not a home-only script
-          os=false; home=false
-          while IFS= read -r f; do
-            case "$f" in
-              *.md) ;;
-              home/*) home=true ;;
-              *) os=true; home=true ;;
-            esac
-          done <<< "$files"
-          # the OS track also uses the shared pure crates under home/
-          case "$files" in *home/basic/*|*home/console/*|*home/basic-script/*|*home/turtle/*|*home/logo/*|*home/rv64/*|*home/cartfs/*) os=true ;; esac
-          echo "os=$os" >> "$GITHUB_OUTPUT"; echo "home=$home" >> "$GITHUB_OUTPUT"
+        run: python3 scripts/ci_changes.py
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+
+  # The docs check, on every pull request and push: it is cheap (Python only, no toolchain), so it never skips. It is the one check a
+  # documentation-only change needs (links, the append-only records, work.py check, the tables of SYSCALLS.md and INVARIANTS.md
+  # against `abi`, the guards of this file). It is not in `host`: a code change runs this job too.
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check_docs.py
+      - run: python3 scripts/work.py check
+      - run: python3 scripts/check_docs.py --self-test
+      - run: python3 scripts/ci_changes.py --self-test
 
   # CI's QEMU (TEST-TOOLS.md, "CI's QEMU"): the release pinned in .github/actions/install-qemu/build-qemu.sh, built from its tarball
   # and kept in the Actions cache. Every job that boots needs this one and restores the entry (failing if it is not there, never
@@ -59,7 +61,7 @@ jobs:
   # the gate's (TESTING.md, "Budgets"; the docs check allows this one job).
   qemu:
     needs: changes
-    if: ${{ needs.changes.outputs.smoke == 'true' && (needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && (needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -71,6 +73,8 @@ jobs:
           packages: ''
 
   host:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -79,7 +83,6 @@ jobs:
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - run: cargo fmt --all -- --check
-      - run: python3 scripts/check_docs.py
       - name: The boot harness refuses a device that reads memory at a physical address (IOMMU-SPEC amendment 2026-11-27 part 2, L7)
         run: python3 scripts/refused_devices.py --self-test
       - name: The boot harness refuses more harts in flight than the host has cores, and chaos packs its boots to fit (OD183)
@@ -91,6 +94,8 @@ jobs:
   # The host tests of every crate but kcore, apart from `host` so the two run side by side (TESTING.md, "Budgets").
   host-rest:
     name: host (rest)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -107,6 +112,8 @@ jobs:
   # The loom and shuttle model checkers, apart from the host tests so the jobs run side by side: the loom runs here (about 5 minutes), the
   # model checkers' negative controls and the shuttle runs in `models (shuttle)` (together they took over this job's 10 minutes).
   models:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -119,6 +126,8 @@ jobs:
 
   models-shuttle:
     name: models (shuttle)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -132,6 +141,8 @@ jobs:
   # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them).
   models-futex:
     name: models (futex)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -146,7 +157,7 @@ jobs:
   # programs, the home computer's kernel), and the optimised system image in a second job. No QEMU.
   build:
     needs: changes
-    if: ${{ needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true' }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.os == 'true' || needs.changes.outputs.home == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -169,7 +180,7 @@ jobs:
   build-release:
     name: build (release)
     needs: changes
-    if: ${{ needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.os == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -197,7 +208,7 @@ jobs:
   kernel:
     name: kernel (smoke a)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -220,7 +231,7 @@ jobs:
   kernel-net:
     name: kernel (smoke b)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -242,7 +253,7 @@ jobs:
   kernel-only:
     name: kernel (ktest)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -263,7 +274,7 @@ jobs:
   kernel-only-4:
     name: kernel (ktest 4 harts)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -284,7 +295,7 @@ jobs:
   kernel-only-big:
     name: kernel (ktest 4 GiB, latency)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -305,7 +316,7 @@ jobs:
   kernel-only-big-threads:
     name: kernel (ktest 4 GiB, threads)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -326,7 +337,7 @@ jobs:
   kernel-only-release:
     name: kernel (ktest release)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -347,7 +358,7 @@ jobs:
   kernel-only-release-content:
     name: kernel (ktest release content)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -369,7 +380,7 @@ jobs:
   kernel-only-abi:
     name: kernel (abi)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -393,7 +404,7 @@ jobs:
   kernel-counts:
     name: kernel (counts)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -415,7 +426,7 @@ jobs:
   release-smoke:
     name: kernel (release smoke)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -438,7 +449,7 @@ jobs:
   shell-test:
     name: kernel (shell test)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -468,7 +479,7 @@ jobs:
   harness-fail-demo:
     name: harness (fail-demo)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' && github.event_name == 'pull_request' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true' && github.event_name == 'pull_request')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -505,7 +516,7 @@ jobs:
   home-kernel:
     name: kernel (home computer)
     needs: [changes, qemu]
-    if: ${{ needs.changes.outputs.smoke == 'true' && needs.changes.outputs.home == 'true' }}
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.home == 'true')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
