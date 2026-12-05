@@ -5,7 +5,8 @@
 #include <sched.h>
 typedef unsigned long pthread_t;
 typedef struct { unsigned long stacksize; int detached; } pthread_attr_t;
-typedef struct { unsigned state, kind, count; unsigned long owner; } pthread_mutex_t;
+/* `state`: a plain mutex's 0/1/2 word is its low 32 bits; a priority-inheritance mutex's is the 64-bit PI lock word (owner tid in bits 0-61, owner-died bit 62, waiters bit 63) */
+typedef struct { unsigned long state; unsigned kind, count; unsigned long owner; } pthread_mutex_t;
 typedef struct { unsigned kind; } pthread_mutexattr_t;
 /* seq, state (bit 0 process-shared, bit 1 a broadcast may requeue onto the mutex, the waiters counted from bit 8), the mutex's lock word */
 typedef struct { unsigned seq, state; unsigned long mutex; } pthread_cond_t;

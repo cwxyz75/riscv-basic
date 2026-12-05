@@ -142,7 +142,7 @@ pub fn resolve_user_word_in<M: PhysMem>(
     resolve(aspace, mem, va, Access::Read)
 }
 
-/// `resolve_user_word` for a word the kernel will write (a PI futex's lock word, L23): the page must be writable by the user, and a copy-on-write
+/// `resolve_user_word` for a word the kernel will write (a PI futex's lock word, L23: 64 bits, 8-byte aligned, OD289; any other address is INVALID_ARGS): the page must be writable by the user, and a copy-on-write
 /// page is replaced by the caller's own first.
 pub fn resolve_user_word_for_write<M: PhysMem>(
     aspace: &mut AddressSpace,
@@ -160,14 +160,14 @@ pub fn resolve_user_word_for_write_in<M: PhysMem>(
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
 ) -> Result<u64, Status> {
-    if va & 3 != 0 {
+    if va & 7 != 0 {
         return Err(Status::InvalidArgs);
     }
-    check_range(va, 4)?;
+    check_range(va, 8)?;
     resolve(aspace, mem, va, Access::Write)
 }
 
-/// `resolve_user_word_for_write` without the fault: the physical address of the 32-bit word at `va` when its page is mapped now, user-writable and
+/// `resolve_user_word_for_write` without the fault: the physical address of the 64-bit word at `va` when its page is mapped now, user-writable and
 /// ordinary memory, else `None` (and nothing is done). A lookup in the page table: it allocates nothing, so a path that cannot be refused (a PI
 /// futex owner's death, T257) uses it first and the full, fallible resolve only for a page that is not there.
 pub fn resolve_user_word_present<M: PhysMem>(
@@ -175,7 +175,7 @@ pub fn resolve_user_word_present<M: PhysMem>(
     mm: &Mm<M>,
     va: u64,
 ) -> Option<u64> {
-    if va & 3 != 0 || check_range(va, 4).is_err() {
+    if va & 7 != 0 || check_range(va, 8).is_err() {
         return None;
     }
     let t = aspace.table().translate(mm, va & !(PAGE_SIZE - 1))?;

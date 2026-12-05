@@ -13219,7 +13219,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("pi futex contended", || {
             // (T257: the word names a live sibling, so the lock waits, or says NO_MEMORY with the word and the queue as they were; the sibling
             // is let go and joined after)
-            static PIW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            static PIW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
             let me = sys::process_self();
             let ev = sys::event_create();
             if me.status == 0 && ev.status == 0 {
@@ -13230,7 +13230,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 };
                 let t = sys::thread_spawn(me.a1 as u64, &rec);
                 if t.status == 0 {
-                    PIW.store(t.a2 as u32, Ordering::SeqCst);
+                    PIW.store(t.a2 as u64, Ordering::SeqCst);
                     let _ = sys::futex_lock_pi(PIW.as_ptr(), sys::clock_get() + 2);
                     PIW.store(0, Ordering::SeqCst);
                     sys::event_signal(ev.a1 as u64, 0, 1 << 24);
@@ -31937,10 +31937,11 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
 
 // --- The priority-inheritance futex (L23, SCHED-SMP-SPEC 4.8 and 6.2) ---------------------------------------------------------------
 //
-// The lock word is 0 (free) or the owner's tid; user code takes it with a compare-and-swap and calls the kernel only when that fails.
+// The lock word is 64 bits and 8-byte aligned (OD289): 0 (free) or the owner's tid (bits 0-61, so every thread id fits, the `ff=tid` boots' above 2^32
+// included), the owner-died bit 62 and the waiters bit 63; user code takes it with a compare-and-swap and calls the kernel only when that fails.
 
-static PI_WORD: AtomicU32 = AtomicU32::new(0);
-static PI_WORD2: AtomicU32 = AtomicU32::new(0);
+static PI_WORD: AtomicU64 = AtomicU64::new(0);
+static PI_WORD2: AtomicU64 = AtomicU64::new(0);
 static PI_STATE: AtomicU32 = AtomicU32::new(0);
 static PI_GO: AtomicU32 = AtomicU32::new(0);
 static PI_RELEASE: AtomicU32 = AtomicU32::new(0);
@@ -31948,12 +31949,12 @@ static PI_PROGRESS: AtomicU32 = AtomicU32::new(0);
 static PI_RESULT_A: AtomicU64 = AtomicU64::new(u64::MAX);
 static PI_RESULT_B: AtomicU64 = AtomicU64::new(u64::MAX);
 
-fn pi_my_tid() -> u32 {
-    sys::thread_sched(0).a2 as u32
+fn pi_my_tid() -> u64 {
+    sys::thread_sched(0).a2 as u64
 }
 
 /// Lock as a program does: the fast path, then the kernel. The status (0: owned).
-fn pi_lock(w: &AtomicU32, deadline_ms: u64) -> i64 {
+fn pi_lock(w: &AtomicU64, deadline_ms: u64) -> i64 {
     let me = pi_my_tid();
     if w.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
@@ -31963,7 +31964,7 @@ fn pi_lock(w: &AtomicU32, deadline_ms: u64) -> i64 {
     i64::from(sys::futex_lock_pi(w.as_ptr(), deadline_ms).status)
 }
 
-fn pi_unlock(w: &AtomicU32) -> i64 {
+fn pi_unlock(w: &AtomicU64) -> i64 {
     let me = pi_my_tid();
     if w.compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
@@ -31973,37 +31974,11 @@ fn pi_unlock(w: &AtomicU32) -> i64 {
     i64::from(sys::futex_unlock_pi(w.as_ptr()).status)
 }
 
-/// The boots that start the thread ids near 2^32 (`ff=tid:...`, the counters' fast-forward) give every thread an id that does not fit in the lock
-/// word's 30 bits: a PI futex is NOT_SUPPORTED there, and that is what is tested instead (SYSCALLS.md, T216).
-fn pi_ids_do_not_fit() -> Option<Outcome> {
-    if sys::thread_sched(0).a2 as u64 <= 0x3fff_ffff {
-        return None;
-    }
-    let p = PI_WORD.as_ptr();
-    Some((|| -> Outcome {
-        ensure_eq!(
-            st(sys::futex_lock_pi(p, sys::clock_get() + 50)),
-            Some(S::NotSupported),
-            "a thread id that does not fit cannot lock a PI futex"
-        );
-        ensure_eq!(
-            st(sys::futex_unlock_pi(p)),
-            Some(S::NotSupported),
-            "nor unlock one"
-        );
-        Ok(())
-    })())
-}
-
 fn pi_reset() {
-    for a in [
-        &PI_WORD,
-        &PI_WORD2,
-        &PI_STATE,
-        &PI_GO,
-        &PI_RELEASE,
-        &PI_PROGRESS,
-    ] {
+    for a in [&PI_WORD, &PI_WORD2] {
+        a.store(0, Ordering::SeqCst);
+    }
+    for a in [&PI_STATE, &PI_GO, &PI_RELEASE, &PI_PROGRESS] {
         a.store(0, Ordering::SeqCst);
     }
     PI_RESULT_A.store(u64::MAX, Ordering::SeqCst);
@@ -32205,9 +32180,6 @@ fn pi_futex_bounds_inversion() -> Outcome {
     if sys::debug_stat(127) == 1 {
         return Ok(()); // (round-robin starves nobody: the control cannot hold)
     }
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     pi_reset();
     let harts = job_use(root_job()?, R::Processors)?.0;
     ok(
@@ -32284,6 +32256,63 @@ fn pi_futex_bounds_inversion() -> Outcome {
     Ok(())
 }
 
+/// OD289, ASF3: the lock word is 64 bits and every thread id fits it. A lock by compare-and-swap, a contended lock (the kernel sets `WAITERS`, bit 63, and
+/// the owner bits keep the whole id), the owner's unlock handing the lock over (the word then names the waiter) and the waiter's unlock, with the ids
+/// the boot gives the threads: in the `ff=tid` boots (`os-ktest-small`) they are above 2^32, which answered NOT_SUPPORTED when the word held 30 bits.
+fn a_pi_futex_works_at_every_thread_id() -> Outcome {
+    const OWNER: u64 = (1 << 62) - 1;
+    const DIED: u64 = 1 << 62;
+    const WAITERS: u64 = 1 << 63;
+    pi_reset();
+    let me = pi_my_tid();
+    ensure!(
+        me != 0 && me <= OWNER,
+        "this thread's id {me:#x} fits the word's owner bits"
+    );
+    ensure_eq!(
+        pi_lock(&PI_WORD, u64::MAX),
+        0,
+        "a free lock is taken in user mode"
+    );
+    ensure_eq!(
+        PI_WORD.load(Ordering::SeqCst),
+        me,
+        "the word is the owner's whole id"
+    );
+    let waiter = new_thread(pi_high_waiter, 0)?;
+    let until = sys::clock_get() + 5_000;
+    while PI_WORD.load(Ordering::SeqCst) & WAITERS == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    let held = PI_WORD.load(Ordering::SeqCst);
+    ensure_eq!(
+        held,
+        me | WAITERS,
+        "a waiter queued: the owner bits are kept whole and the waiters bit is bit 63"
+    );
+    // the owner's compare-and-swap fails (the waiters bit is set): the kernel hands the lock to the waiter
+    ensure_eq!(pi_unlock(&PI_WORD), 0, "the owner's unlock");
+    // (the waiter, of higher priority, may run and let go before this thread looks: the word is then free, and the hand-over is shown by its result)
+    let handed = PI_WORD.load(Ordering::SeqCst);
+    ensure!(
+        handed & (DIED | WAITERS) == 0 && (handed & OWNER == 0 || handed & OWNER != me),
+        "the lock was not handed to the waiter: the word is {handed:#x}"
+    );
+    sys::object_wait(waiter, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(waiter);
+    ensure_eq!(
+        PI_RESULT_A.load(Ordering::SeqCst),
+        0,
+        "the waiter got the lock"
+    );
+    ensure_eq!(
+        PI_WORD.load(Ordering::SeqCst),
+        0,
+        "and let it go: the word is free"
+    );
+    Ok(())
+}
+
 extern "C" fn pi_dying_owner(_: usize) -> ! {
     pi_lock(&PI_WORD, u64::MAX);
     PI_STATE.store(1, Ordering::SeqCst);
@@ -32303,9 +32332,6 @@ extern "C" fn pi_waiter_a(_: usize) -> ! {
 
 /// An owner that exits holding the lock poisons it: the waiter is woken with BAD_STATE, and so is the next thread that asks.
 fn pi_futex_owner_death_poisons() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     pi_reset();
     let owner = new_thread(pi_dying_owner, 0)?;
     ensure!(
@@ -32335,7 +32361,7 @@ fn pi_futex_owner_death_poisons() -> Outcome {
         "the waiter was left to its deadline ({waited} ms of 5000), not woken by the owner's death"
     );
     ensure!(
-        PI_WORD.load(Ordering::SeqCst) & (1 << 30) != 0,
+        PI_WORD.load(Ordering::SeqCst) & (1 << 62) != 0,
         "the word does not say the owner died"
     );
     ensure_eq!(
@@ -32373,10 +32399,10 @@ extern "C" fn pi_deadlock_b(_: usize) -> ! {
         nap_ticks(1);
     }
     PI_STATE.fetch_or(2, Ordering::SeqCst);
-    // A is waiting for the second lock once the kernel has set its WAITERS bit (bit 31), which it does as it queues A (not a fixed nap: a
+    // A is waiting for the second lock once the kernel has set its WAITERS bit (bit 63), which it does as it queues A (not a fixed nap: a
     // slow start of A under load would make B's ask a plain wait instead of the cycle)
     let t0 = sys::clock_get();
-    while PI_WORD2.load(Ordering::SeqCst) & (1 << 31) == 0 && sys::clock_get() < t0 + 4_000 {
+    while PI_WORD2.load(Ordering::SeqCst) & (1 << 63) == 0 && sys::clock_get() < t0 + 4_000 {
         nap_ticks(1);
     }
     // A holds the first and waits for ours: waiting for it would close the cycle (the waits above give up after 4 s each and this one
@@ -32389,9 +32415,6 @@ extern "C" fn pi_deadlock_b(_: usize) -> ! {
 
 /// Two threads each hold a lock and ask for the other's: the second ask is refused with BAD_STATE at once (no sleep), and A gets its lock afterwards.
 fn pi_futex_deadlock_is_refused() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     pi_reset();
     let a = new_thread(pi_deadlock_a, 0)?;
     let b = new_thread(pi_deadlock_b, 0)?;
@@ -32422,29 +32445,57 @@ fn pi_futex_deadlock_is_refused() -> Outcome {
 
 /// The error cases: a bad address, a relock, a poll, and an unlock by a thread that does not own it.
 fn pi_futex_argument_errors() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     pi_reset();
     let p = PI_WORD.as_ptr();
     ensure_eq!(
         st(sys::futex_lock_pi(
-            (p as usize + 1) as *const u32,
+            (p as usize + 1) as *const u64,
             sys::clock_get() + 50
         )),
         Some(S::InvalidArgs),
         "a misaligned address"
     );
+    // (OD289: the word is 64 bits; 4-aligned is not enough, and the answer is the same for either call and for a shared one)
     ensure_eq!(
         st(sys::futex_lock_pi(
-            0x10 as *const u32,
+            (p as usize + 4) as *const u64,
+            sys::clock_get() + 50
+        )),
+        Some(S::InvalidArgs),
+        "a lock word that is only 4-aligned"
+    );
+    ensure_eq!(
+        st(sys::futex_unlock_pi((p as usize + 4) as *const u64)),
+        Some(S::InvalidArgs),
+        "an unlock of a word that is only 4-aligned"
+    );
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            (p as usize + 4) as *const u64,
+            0,
+            FUTEX_SHARED
+        )),
+        Some(S::InvalidArgs),
+        "a shared lock of a word that is only 4-aligned"
+    );
+    ensure_eq!(
+        st(sys::futex_unlock_pi_flags(
+            (p as usize + 4) as *const u64,
+            FUTEX_SHARED
+        )),
+        Some(S::InvalidArgs),
+        "a shared unlock of a word that is only 4-aligned"
+    );
+    ensure_eq!(
+        st(sys::futex_lock_pi(
+            0x10 as *const u64,
             sys::clock_get() + 50
         )),
         Some(S::InvalidArgs),
         "an address below user memory"
     );
     ensure_eq!(
-        st(sys::futex_unlock_pi(0x7fff_ff00_0000 as *const u32)),
+        st(sys::futex_unlock_pi(0x7fff_ff00_0000 as *const u64)),
         Some(S::InvalidArgs),
         "an unmapped address"
     );
@@ -32832,7 +32883,7 @@ fn a_private_or_cow_mapping_refuses_the_shared_flag() -> Outcome {
         );
         ensure_eq!(
             st(sys::futex_lock_pi_flags(
-                (at + 64) as *const u32,
+                (at + 64) as *const u64,
                 0,
                 FUTEX_SHARED
             )),
@@ -33113,11 +33164,8 @@ fn requeue_moves_waiters() -> Outcome {
 /// OF4: a shared PI futex works across processes: a lock held in another process is waited for (priority lent to its owner), handed over by the owner's
 /// unlock, and when the owner's process ends holding it the waiter gets BAD_STATE and the word says the owner died.
 fn shared_pi_owner_death() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     let (v, base) = shared_page()?;
-    let w = (base + 128) as *const u32;
+    let w = (base + 128) as *const u64;
     let peer = start_fpeer(v, 3)?;
     // the peer takes the lock (in the kernel: the word is free), and unlocks it after a while: this lock waits for it and is handed it
     ensure_eq!(
@@ -33171,7 +33219,7 @@ fn shared_pi_owner_death() -> Outcome {
     // SAFETY: the page is mapped here read-write.
     let word = unsafe { core::ptr::read_volatile(w) };
     ensure!(
-        word & (1 << 30) != 0,
+        word & (1 << 62) != 0,
         "the word does not say the owner died"
     );
     ensure_eq!(
@@ -33196,24 +33244,22 @@ fn shared_pi_owner_death() -> Outcome {
 /// TIMED_OUT (the lock is held) or RETRY; RETRY is seen. This thread runs at the top of the normal band meanwhile, so that the rewriter runs on another hart
 /// at the same time; on one hart nothing runs beside the call, so the word cannot change under it.
 fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     if job_use(root_job()?, R::Processors)?.0 < 2 {
         return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
     }
     let (v, base) = shared_page()?;
-    let w = (base + 256) as *const u32;
+    let w = (base + 256) as *const u64;
     let (p1, p2) = (start_fpeer(v, 3)?, start_fpeer(v, 3)?);
     // each peer's thread id: it takes the lock (the word is its id), the word is read, it lets go
-    let mut tids = [0u32; 2];
+    let mut tids = [0u64; 2];
     for (peer, tid) in [&p1, &p2].into_iter().zip(tids.iter_mut()) {
         ensure_eq!(
             peer.call(b'L', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
             0,
             "a peer takes the lock"
         );
-        *tid = peer.call(b'G', 0, [256, 0, 0, 0, 0])?.1;
+        let (_, lo, hi) = peer.call(b'G', 0, [256, 0, 0, 0, 0])?;
+        *tid = u64::from(lo) | u64::from(hi) << 32;
         ensure_eq!(
             peer.call(b'U', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
             0,
@@ -33226,11 +33272,14 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
     );
     // the first peer rewrites the word with the two ids by turns while this process polls the lock (the word names an owner before the first poll:
     // a free word would be taken)
-    let stop = (base + 260) as *mut u32;
+    // (the stop word at 272, and the two ids the rewriter stores by turns at 280 and 288: the peer's `b'F'` reads them from o2 + 8 and o2 + 16)
+    let stop = (base + 272) as *mut u32;
     // SAFETY: the page is mapped here read-write.
     unsafe {
-        core::ptr::write_volatile(w as *mut u32, tids[0]);
+        core::ptr::write_volatile(w as *mut u64, tids[0]);
         core::ptr::write_volatile(stop, 0);
+        core::ptr::write_volatile((base + 280) as *mut u64, tids[0]);
+        core::ptr::write_volatile((base + 288) as *mut u64, tids[1]);
     }
     // (this thread at the top of the normal band, above the peers: the rewriter, woken by the command, does not take this thread's hart but an idle
     // one, so the two run at once; the word can change under a call only then)
@@ -33238,7 +33287,7 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
         sys::thread_set_sched(0, 31, 0),
         "main to the top of the normal band",
     )?;
-    p1.send(b'F', 0, [256, 260, tids[0], 20_000, tids[1]])?;
+    p1.send(b'F', 0, [256, 272, 0, 20_000, 0])?;
     let (mut retries, mut held, mut polls) = (0u32, 0u32, 0u32);
     // (RETRY needs eight rewrites in a row to land between a try's look and its step: about one poll in 256 with the two running at once; a loaded
     // host runs them at once less often, so the polls may go on for up to 15 s, and the rewriter is told to stop as soon as one is seen)
@@ -39086,7 +39135,7 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
     held.0.push(unmapped);
     let (pi, pi_at) = shared_page()?;
     held.0.push(pi);
-    let word = pi_at as *const u32;
+    let word = pi_at as *const u64;
     let mut out: Figures = Vec::new();
     out.push((
         "map_unmap",
@@ -39154,21 +39203,18 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
             Ok(())
         })?,
     ));
-    // (the boots that start the thread ids near 2^32 give this thread an id that does not fit the PI word's 30 bits: the lock is NOT_SUPPORTED there, by
-    // design (`pi_ids_do_not_fit` tests that), so there is no cost of a lock to measure: the row has no such figure at either size)
-    if sys::thread_sched(0).a2 as u64 <= 0x3fff_ffff {
-        out.push((
-            "shared_pi",
-            instr_per_op(8, || {
-                ok(
-                    sys::futex_lock_pi_flags(word, sys::clock_get() + 1000, FUTEX_SHARED),
-                    "lock",
-                )?;
-                ok(sys::futex_unlock_pi_flags(word, FUTEX_SHARED), "unlock")?;
-                Ok(())
-            })?,
-        ));
-    }
+    // (OD289: every thread id fits the PI word, so the row has a figure in the boots that start the thread ids near 2^32 as in any other)
+    out.push((
+        "shared_pi",
+        instr_per_op(8, || {
+            ok(
+                sys::futex_lock_pi_flags(word, sys::clock_get() + 1000, FUTEX_SHARED),
+                "lock",
+            )?;
+            ok(sys::futex_unlock_pi_flags(word, FUTEX_SHARED), "unlock")?;
+            Ok(())
+        })?,
+    ));
     Ok(out)
 }
 
@@ -39648,6 +39694,10 @@ pub fn app_main() -> i32 {
         ("pi_futex_owner_death_poisons", pi_futex_owner_death_poisons),
         ("pi_futex_deadlock_is_refused", pi_futex_deadlock_is_refused),
         ("pi_futex_argument_errors", pi_futex_argument_errors),
+        (
+            "a_pi_futex_works_at_every_thread_id",
+            a_pi_futex_works_at_every_thread_id,
+        ),
         ("shared_futex_wakes_across_processes", shared_futex_wakes_across_processes),
         ("a_cloned_shared_region_shares_its_futex", a_cloned_shared_region_shares_its_futex),
         ("a_private_or_cow_mapping_refuses_the_shared_flag", a_private_or_cow_mapping_refuses_the_shared_flag),

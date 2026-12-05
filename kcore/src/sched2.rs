@@ -16,7 +16,7 @@
 //! `current` after every operation). Wiring it into the kernel, the per-hart queues of several harts, push and pull
 //! belong to the later tasks (6b, 11). Pure: no locks, a simulated clock.
 
-use crate::sched::{State, Tid, PRIO_MAX};
+use crate::sched::{State, Tid, MAX_TID, PRIO_MAX};
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -973,7 +973,10 @@ impl<N: Class> HartRq<N> {
             return Err(Error::BadPriority);
         }
         let tid = self.next_tid;
-        self.next_tid = tid.checked_add(1).ok_or(Error::Exhausted)?;
+        if tid > MAX_TID {
+            return Err(Error::Exhausted);
+        }
+        self.next_tid = tid.saturating_add(1); // (tid <= MAX_TID: no saturation)
         self.threads.insert(
             tid,
             ThreadSched {

@@ -1,9 +1,9 @@
 //! The priority-inheritance futex (L23, SCHED-SMP-SPEC 4.8, "PI futex"): the lock word's protocol and the queue of waiters, as pure logic over a
-//! `Word` (the 32-bit word in user memory) and the donation graph (`kcore::donate`).
+//! `Word` (the 64-bit word in user memory) and the donation graph (`kcore::donate`).
 //!
-//! The word: 0 is free; otherwise bits 0 to 29 hold the owner's thread id, bit 30 `OWNER_DIED`, bit 31 `WAITERS`. User code locks by a
-//! compare-and-swap of 0 to its own id and unlocks by a compare-and-swap of its id to 0; either failing enters the kernel, which does the rest
-//! here under the key's bucket lock. A thread whose id does not fit in 30 bits cannot use a PI futex (`PiError::NoId`: `NOT_SUPPORTED`).
+//! The word: 64 bits, 8-byte aligned (OD289); 0 is free; otherwise bits 0 to 61 hold the owner's thread id, bit 62 `OWNER_DIED`, bit 63 `WAITERS`.
+//! User code locks by a compare-and-swap of 0 to its own id and unlocks by a compare-and-swap of its id to 0; either failing enters the kernel,
+//! which does the rest here under the key's bucket lock. Every thread id fits (the counter refuses at `sched::MAX_TID`, 2^62 - 1: CNT1).
 //!
 //! A waiter is queued in effective-priority order (FIFO among equals) and **donates** to the owner; the unlock hands the lock to the head, revokes
 //! its donation and retargets the others to it, so the highest-priority waiter always gets the lock (PF2). While a thread is queued the word names
@@ -22,19 +22,22 @@ use alloc::vec::Vec;
 /// Where the priority changes of an operation go as it makes them (the kernel applies each list under the graph's lock): nothing is collected.
 pub type Sink<'a> = &'a mut dyn FnMut(&[Change]);
 
-pub const OWNER_MASK: u32 = (1 << 30) - 1;
-pub const OWNER_DIED: u32 = 1 << 30;
-pub const WAITERS: u32 = 1 << 31;
+/// The owner's thread id (bits 0 to 61).
+pub const OWNER_MASK: u64 = (1 << 62) - 1;
+pub const OWNER_DIED: u64 = 1 << 62;
+pub const WAITERS: u64 = 1 << 63;
+pub use crate::sched::MAX_TID;
+const _: () = assert!(MAX_TID == OWNER_MASK, "every thread id fits the owner bits");
 
 /// A PI futex: a private one (a process and an address in its address space) or a shared one (a VMO and an offset): the same key as the plain futexes
 /// (OF4).
 pub type Key = crate::futex::Key;
 
-/// The 32-bit lock word in user memory, as the kernel reaches it (a physical address with one atomic load and compare-and-swap).
+/// The 64-bit lock word in user memory, as the kernel reaches it (a physical address with one atomic load and compare-and-swap).
 pub trait Word {
-    fn load(&self) -> u32;
+    fn load(&self) -> u64;
     /// Replace `old` by `new`; the current value on failure.
-    fn cas(&self, old: u32, new: u32) -> Result<u32, u32>;
+    fn cas(&self, old: u64, new: u64) -> Result<u64, u64>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,8 +47,6 @@ pub enum PiError {
     BadState,
     /// `unlock` by a thread that is not the owner: ACCESS_DENIED.
     NotOwner,
-    /// The caller's thread id does not fit in the word (30 bits): NOT_SUPPORTED.
-    NoId,
     /// `lock` could not reserve the room it needs to queue the caller: NO_MEMORY, nothing changed (the word included). Everything after a
     /// successful reservation (hand-over, cancel, death) allocates nothing (T248).
     NoMemory,
@@ -138,11 +139,6 @@ pub struct PiFutexes {
     to_wake: ChunkVec<Tid>,
 }
 
-/// Does the id fit in the lock word?
-pub fn fits(tid: Tid) -> bool {
-    tid != 0 && tid <= u64::from(OWNER_MASK)
-}
-
 impl PiFutexes {
     pub const fn new() -> PiFutexes {
         PiFutexes {
@@ -220,14 +216,11 @@ impl PiFutexes {
         L: Into<Owner>,
     {
         let key = key.into();
-        if !fits(me) {
-            return Err(PiError::NoId);
-        }
-        let me32 = me as u32;
+        debug_assert!(me != 0 && me <= MAX_TID, "a thread id fits the lock word");
         loop {
             let v = w.load();
             if v == 0 {
-                if w.cas(0, me32).is_ok() {
+                if w.cas(0, me).is_ok() {
                     return Ok(Lock::Acquired);
                 }
                 continue;
@@ -235,7 +228,7 @@ impl PiFutexes {
             if v & OWNER_DIED != 0 {
                 return Err(PiError::BadState);
             }
-            let owner = Tid::from(v & OWNER_MASK);
+            let owner = v & OWNER_MASK;
             if owner == me {
                 return Err(PiError::BadState); // a relock would wait for itself
             }
@@ -330,12 +323,10 @@ impl PiFutexes {
         sink: Sink<'_>,
     ) -> Result<Unlock, PiError> {
         let key = key.into();
-        if !fits(me) {
-            return Err(PiError::NoId);
-        }
+        debug_assert!(me != 0 && me <= MAX_TID, "a thread id fits the lock word");
         loop {
             let v = w.load();
-            if v & OWNER_DIED != 0 || Tid::from(v & OWNER_MASK) != me {
+            if v & OWNER_DIED != 0 || v & OWNER_MASK != me {
                 return Err(PiError::NotOwner);
             }
             // (a record of another owner than the word's: user stores made it stale; its waiters are ended, and this unlock frees the word)
@@ -354,7 +345,7 @@ impl PiFutexes {
                 continue; // (filtered above: the queue is not empty)
             };
             let more = rec.waiters.len() > 1;
-            let new = first as u32 | if more { WAITERS } else { 0 };
+            let new = first | if more { WAITERS } else { 0 };
             if w.cas(v, new).is_err() {
                 continue; // a waiter set `WAITERS` meanwhile: again
             }
@@ -440,14 +431,14 @@ impl PiFutexes {
         d: &mut Donations,
         dead: Tid,
         key: impl Into<Key>,
-        word: Option<u32>,
+        word: Option<u64>,
         sink: Sink<'_>,
     ) -> bool {
         let key = key.into();
         if self.recs.get(&key).is_none_or(|r| r.owner != dead) {
             return false;
         }
-        if word.is_some_and(|v| Tid::from(v & OWNER_MASK) != dead) {
+        if word.is_some_and(|v| v & OWNER_MASK != dead) {
             self.dissolve(d, key, sink);
             return false;
         }
@@ -472,7 +463,7 @@ impl PiFutexes {
         &mut self,
         d: &mut Donations,
         dead: Tid,
-        word_of: impl Fn(Key) -> Option<u32>,
+        word_of: impl Fn(Key) -> Option<u64>,
     ) -> (Vec<(Key, ChunkVec<Tid>)>, Vec<Change>) {
         let mut out = Vec::new();
         let mut changes = Vec::new();
@@ -480,7 +471,7 @@ impl PiFutexes {
             // a word that no longer names the dead thread (user stores handed it on outside the protocol) is not its lock any more: the record
             // is dissolved (its waiters end with `Died` and are in `drain_wake`) and the word is left alone; a word that is gone (its page) or
             // still names the dead thread is poisoned
-            if word_of(key).is_some_and(|v| Tid::from(v & OWNER_MASK) != dead) {
+            if word_of(key).is_some_and(|v| v & OWNER_MASK != dead) {
                 self.dissolve(d, key, &mut |c| changes.extend_from_slice(c));
                 continue;
             }

@@ -17,7 +17,7 @@
 //!
 //! Pure: no locks, a simulated clock (`tick_on`).
 
-use crate::sched::{State, Tid, PRIO_MAX};
+use crate::sched::{State, Tid, MAX_TID, PRIO_MAX};
 use crate::sched2::{Class, Enq, Error, HartRq, Home, Prio, SchedAttr, ThreadSched, Time};
 use crate::sync::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use alloc::collections::BTreeMap;
@@ -291,11 +291,14 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         s
     }
 
-    /// The next thread id (a counter from 1 that never wraps: at its limit the creation is refused).
+    /// The next thread id (a counter from 1 that never wraps: past `MAX_TID`, 2^62 - 1, the creation is refused, OD289).
     fn alloc_tid(&self) -> Result<Tid, Error> {
         let mut cur = self.next_tid.load(Ordering::Relaxed);
         loop {
-            let next = cur.checked_add(1).ok_or(Error::Exhausted)?;
+            if cur > MAX_TID {
+                return Err(Error::Exhausted);
+            }
+            let next = cur.saturating_add(1); // (cur <= MAX_TID: no saturation)
             match self.next_tid.compare_exchange_weak(
                 cur,
                 next,
@@ -314,7 +317,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         self.next_tid
             .load(Ordering::Relaxed)
             .checked_add(margin)
-            .is_some()
+            .is_some_and(|end| end <= MAX_TID)
     }
 
     /// For test builds (`ff=tid:<n>`): the next thread gets id `n`, so a counter boundary is crossed in a few creations.

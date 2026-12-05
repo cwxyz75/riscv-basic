@@ -8,7 +8,7 @@
 //! start-up refuse a program whose pair does not fit, and a program with no note.
 
 /// The major version: the layout of the data page and the meaning of every call. It continues the count the single number had (12 at AC1).
-pub const MAJOR: u32 = 21;
+pub const MAJOR: u32 = 22;
 /// The minor version: additions only, since the major. Reset to 0 by a major bump.
 pub const MINOR: u32 = 0;
 

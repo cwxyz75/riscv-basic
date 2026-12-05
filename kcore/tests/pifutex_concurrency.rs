@@ -6,7 +6,7 @@
 
 use kcore::donate::Donations;
 use kcore::pifutex::{Lock, Outcome, PiFutexes, Unlock, Word, OWNER_DIED, OWNER_MASK};
-use kcore::sync::{AtomicU32, Ordering};
+use kcore::sync::{AtomicU64, Ordering};
 
 #[cfg(loom)]
 use loom::{
@@ -19,12 +19,12 @@ use shuttle::{
     thread,
 };
 
-struct W(Arc<AtomicU32>);
+struct W(Arc<AtomicU64>);
 impl Word for W {
-    fn load(&self) -> u32 {
+    fn load(&self) -> u64 {
         self.0.load(Ordering::SeqCst)
     }
-    fn cas(&self, old: u32, new: u32) -> Result<u32, u32> {
+    fn cas(&self, old: u64, new: u64) -> Result<u64, u64> {
         self.0
             .compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst)
     }
@@ -39,7 +39,7 @@ fn setup() -> (Bucket, W) {
     let mut d = Donations::new();
     d.add_thread(1, 5).unwrap(); // the owner
     d.add_thread(2, 20).unwrap(); // the waiter
-    let word = Arc::new(AtomicU32::new(0));
+    let word = Arc::new(AtomicU64::new(0));
     let w = W(word);
     let mut pi = PiFutexes::new();
     assert_eq!(

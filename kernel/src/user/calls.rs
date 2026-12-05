@@ -1561,11 +1561,14 @@ pub(super) fn look_abandon(vmo: u64, look: u64) {
 #[inline(never)]
 fn copy_sync_point() {
     if crate::bkl::holds() {
-        debug_assert!(
-            crate::percpu::this().held.with(|h| h.is_empty()),
-            "a copy sync's point with a lock held"
-        );
-        crate::bkl::released(|| irq::without(|| {}));
+        // (the big lock is in the held stack itself: the check is made once it is let go)
+        crate::bkl::released(|| {
+            debug_assert!(
+                crate::percpu::this().held.with(|h| h.is_empty()),
+                "a copy sync's point with a lock held"
+            );
+            irq::without(|| {})
+        });
     } else {
         irq::window();
     }
