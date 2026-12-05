@@ -92,8 +92,9 @@ pub fn class_n_reserve_frames(user_threads: usize) -> u64 {
 pub fn kernel_reserve_frames(harts: usize, stack_slots: usize) -> u64 {
     let caches = crate::fcache::CACHE_MAX as u64 * harts as u64;
     let slots = stack_slots as u64 + RESERVE_KERNEL_THREADS;
-    let stack_tables = crate::kwindow::gibs(slots.saturating_add(crate::kwindow::KERNEL_SLOTS))
-        + slots.div_ceil(64);
+    let stack_tables =
+        crate::kwindow::gibs(slots.saturating_add(crate::kwindow::kernel_slots(true)))
+            + slots.div_ceil(64);
     let kernel_stacks = RESERVE_KERNEL_THREADS * crate::job::STACK_FRAMES;
     caches
         + stack_tables

@@ -263,7 +263,7 @@ os-ktest-small: kernel-main
 	OS_SHARD=k python3 scripts/os_boot_test.py --selftest-k
 	# HD2: one hart under `aslr=off` (every placement the first fit; random placement runs at two and four harts)
 	OS_BOOT_ARGS="aslr=off" OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py $(OS_ELF)
-	# HD3: ten boots, at least six distinct slides and four distinct direct-map bases; `kaslr=off` gives one layout
+	# HD3: ten boots, at least six distinct slides, four distinct direct-map bases and four distinct kernel-stack window bases; `kaslr=off` gives one layout
 	python3 scripts/kaslr_check.py $(OS_ELF)
 	# AB3 (CNT1): two harts with every counter started 16 below 2^32, so the whole shard runs across the old 32-bit boundaries (counters
 	# from zero run at one and four harts). One boot, not two: the plain two-hart boot was a third copy of the shard (red smoke 46168818849)

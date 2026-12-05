@@ -7,7 +7,10 @@ const GIB: u64 = 1 << 30;
 
 #[test]
 fn a_large_machine_has_the_figures_of_the_table() {
-    let b = Backstops::for_ram(4 * GIB, kcore::kwindow::slots_for_ram(4 * GIB) as usize);
+    let b = Backstops::for_ram(
+        4 * GIB,
+        kcore::kwindow::slots_for_ram(4 * GIB, true) as usize,
+    );
     assert_eq!(b.objects, (4 * GIB / 4096) as usize);
     assert_eq!(b.ipc_bytes, (4 * GIB / 32) as usize);
     assert_eq!(

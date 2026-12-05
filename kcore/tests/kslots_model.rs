@@ -4,7 +4,7 @@
 //! the frames held are the mapped slots' (in use or free), and the formula of the window agrees; no frame is given back before a flush that
 //! came after its unmap (TLB2); and a free or a trim allocates nothing (KT9).
 
-use kcore::kslots::{Mapped, Refused, SlotPages, SlotSet, KEEP_MIN, TRIM_BATCH};
+use kcore::kslots::{Kind, Mapped, Refused, SlotPages, SlotSet, KEEP_MIN, TRIM_BATCH};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeSet;
 
@@ -320,4 +320,82 @@ fn a_trim_takes_the_slots_free_longest() {
     let again = set.take_mapped(&mut m).unwrap();
     assert!(slots[..TRIM_BATCH].contains(&again));
     assert_eq!(set.next(), 100);
+}
+
+fn mock(n: usize) -> Mock {
+    Mock {
+        st: vec![St::Never; n],
+        held: 0,
+        in_hand: Vec::new(),
+        fail_tables: false,
+        fail_frames: false,
+    }
+}
+
+/// A stack for `kind` as the kernel takes it: admitted, then a free slot or a mapped one.
+fn take(set: &mut SlotSet, m: &mut Mock, kind: Kind) -> Option<u32> {
+    if !set.admit(kind) {
+        return None;
+    }
+    let got = match set.take_free() {
+        Some((s, _)) => Ok(s),
+        None => set.take_mapped(m),
+    };
+    match got {
+        Ok(s) => Some(s),
+        Err(e) => panic!("an admitted {kind:?} stack got {e:?}"),
+    }
+}
+
+/// OD294: user threads that ended and are not reaped yet still hold their stacks, so the threads that live and those that ended together never pass the
+/// user part of the window (the backstop): at the backstop a user stack is refused (NO_MEMORY for the call), and a kernel thread's stack is still made,
+/// as many as the kernel's creators need, whatever the user threads did. Reaping a thread frees its user slot again and no kernel one.
+#[test]
+fn ended_unreaped_user_threads_at_the_backstop_leave_the_kernel_its_slots() {
+    const USER: u32 = 200;
+    const KERNEL: u32 = 6;
+    let mut set = SlotSet::with_caps(USER, KERNEL);
+    let mut m = mock((USER + KERNEL) as usize);
+    let mut users = Vec::new();
+    while let Some(s) = take(&mut set, &mut m, Kind::User) {
+        users.push(s);
+    }
+    assert_eq!(users.len() as u32, USER, "the user part is the backstop");
+    assert_eq!(set.out(Kind::User), USER);
+    // (every user thread has ended and none is reaped: the stacks are all still out)
+    assert!(take(&mut set, &mut m, Kind::User).is_none());
+    let kernel: Vec<u32> = (0..KERNEL)
+        .map(|_| take(&mut set, &mut m, Kind::Kernel).expect("a kernel thread's slot"))
+        .collect();
+    assert!(take(&mut set, &mut m, Kind::Kernel).is_none());
+    let mut all: Vec<u32> = users.iter().chain(&kernel).copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len() as u32, USER + KERNEL, "no slot out twice");
+    // a reap frees one user stack: a user thread can be made again, a kernel one still cannot
+    let s = users.pop().unwrap();
+    set.free(s, 0);
+    set.release(Kind::User);
+    assert!(take(&mut set, &mut m, Kind::Kernel).is_none());
+    assert_eq!(take(&mut set, &mut m, Kind::User), Some(s));
+    // and a kernel thread that ends gives its own back
+    let k = kernel[0];
+    set.free(k, 0);
+    set.release(Kind::Kernel);
+    assert_eq!(take(&mut set, &mut m, Kind::Kernel), Some(k));
+}
+
+/// The negative control: the window as it was, one pool for both (no admission): user threads take every slot, and a kernel thread's stack is refused
+/// (`Full`, which the kernel answered with a panic). The same walk against the parts above is the test before this one.
+#[test]
+fn the_old_shared_pool_loses_the_kernel_its_slot() {
+    const USER: u32 = 200;
+    const KERNEL: u32 = 6;
+    let mut set = SlotSet::new(USER + KERNEL);
+    let mut m = mock((USER + KERNEL) as usize);
+    // (a stream of user threads that never ends, with no part of the window kept back)
+    for _ in 0..USER + KERNEL {
+        set.take_mapped(&mut m).expect("a slot for a user thread");
+    }
+    assert_eq!(set.take_mapped(&mut m), Err(Refused::Full));
 }
