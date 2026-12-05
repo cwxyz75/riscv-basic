@@ -316,10 +316,10 @@ pub fn init(boot_prio: Prio) {
         // kernel-stack slot, which bounds the scheduler's records; the backstop is the one `user::fresh_state` derives)
         let b = kcore::limits::Backstops::for_ram(
             crate::kmem::stats().memory_frames.saturating_mul(4096),
-            crate::kstack::MAX_SLOTS as usize,
+            crate::kstack::max_slots() as usize,
         );
         b.processes
-            .saturating_add(crate::kstack::MAX_SLOTS as usize)
+            .saturating_add(crate::kstack::max_slots() as usize)
     })
     .with_clock(crate::timer::now_ns); // (charge the running thread at every settle: no tick does it)
                                        // a wake never switches: the hart looks at its queues at its next defined point (`preempt_point`, SCHED-SMP-SPEC X7)

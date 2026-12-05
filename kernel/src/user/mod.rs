@@ -202,7 +202,7 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // the backstops (PL8): derived from the RAM the machine has, the kernel-stack window's slots bounding the threads
     let b = kcore::limits::Backstops::for_ram(
         kmem::stats().memory_frames.saturating_mul(4096),
-        crate::kstack::MAX_SLOTS as usize,
+        crate::kstack::max_slots() as usize,
     );
     s.backstops = b;
     // (OF2) the processes' CPU clocks are the scheduler's table: its accounting of a thread adds to the record of the thread's process

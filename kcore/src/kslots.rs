@@ -61,7 +61,7 @@ pub struct SlotSet {
     max: u32,
     next: u32,
     mapped: u32,
-    /// The two lists, in blocks of the stated order (OD227 point 7): a window of 32,768 slots has lists of 256 and 128 KiB.
+    /// The two lists, in blocks of the stated order (OD227 point 7), grown as slots are made (the window of a 4 GiB machine has 69,648 slots).
     free: ChunkVec<(u32, u32)>,
     unmapped: ChunkVec<u32>,
 }
@@ -76,6 +76,12 @@ impl SlotSet {
             free: ChunkVec::new(),
             unmapped: ChunkVec::new(),
         }
+    }
+
+    /// Size the window: `max` slots (the kernel sets it once at boot, when it has found the memory and placed the window, before any slot is made).
+    pub fn set_max(&mut self, max: u32) {
+        debug_assert!(self.next == 0, "the window is sized before its first slot");
+        self.max = max;
     }
 
     /// The slots ever made (the tables under the window cover slots `0..next`, and stay).

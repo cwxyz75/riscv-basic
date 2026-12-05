@@ -160,7 +160,7 @@ fn check(set: &SlotSet, m: &Mock, live: &BTreeSet<u32>, seed: u64, step: usize) 
     let made = u64::from(set.next());
     let tables = if made == 0 { 0 } else { 1 + made.div_ceil(64) };
     assert_eq!(
-        kcore::kwindow::stack_window(made, u64::from(set.mapped()), PAGES, 32 * 1024),
+        kcore::kwindow::stack_window(made, u64::from(set.mapped()), PAGES, 32 * 1024, 1),
         m.held + tables,
         "{at}: the window's formula"
     );
