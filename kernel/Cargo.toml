@@ -97,6 +97,9 @@ fault-skip-forced-touch = []
 # stack must stop the kernel, T164).
 fault-skip-poke = []
 fault-skip-entry-check = []
+# SFU6 (red smoke 47539347817): `irq::window` reads the hart's lock record with the caller's interrupts on, as before #836: a thread that a tick moves
+# to another hart between the hart read and the record read sees that hart's locks. `HeldCell::with` must stop the boot (`make os-ktest-window-neg`).
+fault-window-irq-on = []
 # T188 item 5: `senvcfg.CBZE` is not set, so a user `cbo.zero` traps (`vector_state_is_private_to_each_thread_and_process` must fail)
 fault-skip-cbze = []
 fault-skip-pull = ["kcore/fault-skip-pull"]
