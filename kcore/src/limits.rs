@@ -19,7 +19,7 @@ pub struct Backstops {
     /// Live processes: RAM / 1 MiB, at most 2^20 (no call takes every process's address space: T335). The processes that have a thread are bounded by
     /// the user-thread backstop as well (`user_threads`).
     pub processes: usize,
-    /// Live user threads: RAM / 64 KiB. The kernel-stack window is sized to hold a slot for each (`kwindow::slots_for_ram`, OD293), so there is no second cap.
+    /// Live user threads: RAM / 64 KiB. The kernel-stack window is sized to hold a slot for each (`kwindow::user_slots`, OD294), so there is no second cap.
     pub user_threads: usize,
     /// Pages held by DMA VMOs: RAM / 16.
     pub dma_total_pages: u64,

@@ -76,7 +76,7 @@ pub struct SlotSet {
     kernel_cap: u32,
     next: u32,
     mapped: u32,
-    /// The two lists, in blocks of the stated order (OD227 point 7), grown as slots are made (the window of a 4 GiB machine has 69,648 slots).
+    /// The two lists, in blocks of the stated order (OD227 point 7), grown as slots are made (the window of a 4 GiB machine has 65,602 slots with the self-tests' part).
     free: ChunkVec<(u32, u32)>,
     unmapped: ChunkVec<u32>,
 }

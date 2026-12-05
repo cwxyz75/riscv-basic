@@ -53,7 +53,7 @@ pub fn window() -> Window {
     }
 }
 
-/// How many slots the window holds: a slot for every user thread the backstop allows and a few for the kernel's own threads (`kcore::kwindow`).
+/// How many slots the window holds: a slot for every user thread the backstop allows and a part of its own for the kernel's own threads (`kcore::kwindow::kernel_slots`, OD294).
 pub fn max_slots() -> u32 {
     u32::try_from(WINDOW_SLOTS.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
 }
@@ -432,7 +432,7 @@ impl SlotPages for Trim<'_> {
 /// How many kernel stacks are in use (one per thread).
 pub static LIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// A zeroed kernel stack for a kernel thread, or `None` if there is no slot or no memory. A slot is mapped whatever the commit says (a kernel
+/// A zeroed kernel stack for a kernel thread, or `None` if there is no memory (a slot is always there: OD294). A slot is mapped whatever the commit says (a kernel
 /// thread is the kernel's own; the reserve keeps room for a few, `limits::kernel_reserve_frames`).
 pub fn alloc() -> Option<KStack> {
     alloc_in(false, Kind::Kernel)
@@ -502,7 +502,10 @@ fn alloc_slot(metered: bool) -> Option<(u32, u32)> {
                     }
                     let slot = match s.set.take_mapped(&mut Map) {
                         Ok(slot) => slot,
-                        Err(Refused::Full) => return None,
+                        Err(Refused::Full) => {
+                            debug_assert!(false, "a slot for an admitted stack (OD294)");
+                            return None;
+                        }
                         Err(Refused::NoMemory) => {
                             s.refused = s.refused.saturating_add(1);
                             return None;

@@ -16,13 +16,15 @@ use abi::layout::{KSTACK_REGION_BASE, KSTACK_REGION_SIZE, KSTACK_SLOT_BYTES};
 pub const GIB: u64 = 1 << 30;
 
 /// The kernel threads that have a stack in the window, counted by what creates them (OD294): the idle thread of the boot hart (the other harts idle on
-/// their boot stacks) and the program the boot loader starts as the first user process, whose first thread the kernel makes itself ([`BOOT_THREADS`]); and
-/// in a kernel with its self-tests (and the interactive bridge) the threads those start, at most [`SELF_TEST_THREADS`] at once. No user call makes a kernel
-/// thread, and a user thread's stack is not one of these (it is counted against the thread backstop, `kslots::Kind`), so these slots are never taken by a
-/// user pattern, and a kernel thread's creation never fails for want of a slot.
-pub const BOOT_THREADS: u64 = 2;
-/// The kernel threads a test kernel's self-tests have at once, at most (a debug assertion in the kernel names the count if one passes it).
-pub const SELF_TEST_THREADS: u64 = 64;
+/// their boot stacks), the first thread of the program the boot loader starts as the first user process (the kernel makes it itself), and the serial
+/// bridge the interactive console starts beside it (the release kernel runs it too): [`BOOT_THREADS`]; and in a kernel with its self-tests the threads
+/// those start, at most [`SELF_TEST_THREADS`] at once. No user call makes a kernel thread, and a user thread's stack is not one of these (it is counted
+/// against the thread backstop, `kslots::Kind`), so these slots are never taken by a user pattern, and a kernel thread's creation never fails for want of
+/// a slot.
+pub const BOOT_THREADS: u64 = 3;
+/// The kernel threads a test kernel's self-tests have at once, at most: the largest set is a thread for each hart (`MAX_HARTS`, 64) beside a dozen others,
+/// twice over. A debug kernel's assertion in `kstack::alloc` stops on the first kernel stack refused.
+pub const SELF_TEST_THREADS: u64 = 128;
 
 /// The slots of the window for kernel threads' stacks: [`BOOT_THREADS`], and in a kernel with self-tests ([`SELF_TEST_THREADS`] more).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: two small constants

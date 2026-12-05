@@ -32,7 +32,7 @@ of `blocked_by`. If you are not given a name and an umbrella, ask the user once,
 3. Wait for the subagent. Only one runs at a time. When it reports, read the report against the ticket: a PR merged into
    the epic, the acceptance check verified (and how), the reviewer used (one review, and a re-review only as
    engineer.md's "Reviews" allows), nothing left undone. If the report is
-   incomplete, send the subagent back with what is missing. Do not close the ticket yet.
+   incomplete, send the subagent back with what is missing. A follow-up PR you ask for on a ticket that already had its first review gets an **Opus** review, not a second Fable review (`engineer.md`, "Reviews"). Do not close the ticket yet.
 4. A spec problem or an intermittent-failure ticket in the report is not yours to resolve: note it in your status file,
    carry on with tickets it does not block, and include it in your final report.
 5. Repeat until every ticket of the epic is merged into `epic/<name>`, or the rest are blocked by decisions.

@@ -334,7 +334,12 @@ fn mock(n: usize) -> Mock {
 
 /// A stack for `kind` as the kernel takes it: admitted, then a free slot or a mapped one.
 fn take(set: &mut SlotSet, m: &mut Mock, kind: Kind) -> Option<u32> {
-    if !set.admit(kind) {
+    take_with(set, m, kind, true)
+}
+
+/// `take`, with or without the admission (without: the window as it was, one pool).
+fn take_with(set: &mut SlotSet, m: &mut Mock, kind: Kind, admission: bool) -> Option<u32> {
+    if admission && !set.admit(kind) {
         return None;
     }
     let got = match set.take_free() {
@@ -343,7 +348,8 @@ fn take(set: &mut SlotSet, m: &mut Mock, kind: Kind) -> Option<u32> {
     };
     match got {
         Ok(s) => Some(s),
-        Err(e) => panic!("an admitted {kind:?} stack got {e:?}"),
+        Err(e) if admission => panic!("an admitted {kind:?} stack got {e:?}"),
+        Err(_) => None,
     }
 }
 
@@ -385,17 +391,23 @@ fn ended_unreaped_user_threads_at_the_backstop_leave_the_kernel_its_slots() {
     assert_eq!(take(&mut set, &mut m, Kind::Kernel), Some(k));
 }
 
-/// The negative control: the window as it was, one pool for both (no admission): user threads take every slot, and a kernel thread's stack is refused
-/// (`Full`, which the kernel answered with a panic). The same walk against the parts above is the test before this one.
+/// The negative control: the same walk on the window as it was, one pool for both (no admission): the user threads that never end take every slot, and the
+/// kernel thread's stack is then refused (`Full`, which the kernel answered with a panic).
 #[test]
 fn the_old_shared_pool_loses_the_kernel_its_slot() {
     const USER: u32 = 200;
     const KERNEL: u32 = 6;
     let mut set = SlotSet::new(USER + KERNEL);
     let mut m = mock((USER + KERNEL) as usize);
-    // (a stream of user threads that never ends, with no part of the window kept back)
-    for _ in 0..USER + KERNEL {
-        set.take_mapped(&mut m).expect("a slot for a user thread");
+    let mut users = 0;
+    while take_with(&mut set, &mut m, Kind::User, false).is_some() {
+        users += 1;
     }
+    assert!(
+        users > USER,
+        "with no admission the users pass the backstop ({users})"
+    );
+    assert_eq!(users, USER + KERNEL, "and take every slot of the window");
+    assert_eq!(take_with(&mut set, &mut m, Kind::Kernel, false), None);
     assert_eq!(set.take_mapped(&mut m), Err(Refused::Full));
 }

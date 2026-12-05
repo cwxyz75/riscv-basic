@@ -998,7 +998,7 @@ pub fn take_spawn_pin() -> Option<usize> {
 /// (`kstack.rs`).
 ///
 /// **This cannot fail for want of a slot (OD294).** The window's kernel part (`kcore::kwindow::kernel_slots`) has a slot for each kernel thread the kernel's
-/// own code makes (the boot hart's idle thread, the boot loader's first program, and in a test kernel the self-tests' threads), a user thread's stack is
+/// own code makes (the boot hart's idle thread, the boot loader's first program and the serial bridge beside it, and in a test kernel the self-tests' threads), a user thread's stack is
 /// counted against the other part (the thread backstop, until it is reaped), and no call a program can make creates a kernel thread. What is left is memory
 /// for the stack's four frames, which these callers have at boot or, in a test kernel, from the kernel's reserve (`limits::RESERVE_KERNEL_THREADS`); a kernel
 /// that has none cannot run, and a debug kernel says which of the two it was.
