@@ -56,17 +56,47 @@ fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
     crate::fp::apply_written(thread::current(), frame, p.fp, p.vec);
 }
 
+/// KSC2 (K6): this hart is about to return to user mode with the calling thread, of process `pid` whose address-space cell is `cell` (`None`: no such
+/// process). Publish the process (`cur_pid`) and its cell (`cur_as`, which the quiet paths read the attention word through), read the process's attention
+/// word and keep it as `attention_seen`, **before** the caller reads the process's marks (`kcore::attention::enter` has the protocol and its rules). Under
+/// the object lock, on the hart the thread will return on: a thread that slept after this (a parked one) publishes again where it wakes.
+pub(super) fn publish_running(pid: u64, cell: Option<&alloc::sync::Arc<klock::aslock::AsCell>>) {
+    let me = crate::percpu::this();
+    match cell {
+        Some(c) => {
+            me.cur_as
+                .store(alloc::sync::Arc::as_ptr(c).cast_mut(), Ordering::Release);
+            kcore::attention::enter(&me.cur_pid, &me.attention_seen, pid, c.attention());
+        }
+        None => {
+            me.cur_as.store(core::ptr::null_mut(), Ordering::Release);
+            me.cur_pid.store(0, Ordering::SeqCst);
+            me.attention_seen.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The running process's attention word through the hart's `cur_as` (KSC2), with the value this hart saw; `None` when the hart has no process.
+fn running_word() -> Option<(&'static kcore::attention::Word, u64)> {
+    let me = crate::percpu::this();
+    let cell = me.cur_as.load(Ordering::Acquire);
+    if cell.is_null() {
+        return None;
+    }
+    // SAFETY: a trap from user mode that has not slept since (the callers' contract: `syscall_entry_epoch` is not asked after a quiet `futex_wait`), so this hart runs a thread of the process `cur_as` names (`publish_running` wrote it at the thread's last return to
+    // user mode, with interrupts off); the cell lives while a thread of its process does, and this one is. The reference does not outlive the trap.
+    let cell = unsafe { &*cell };
+    Some((cell.attention(), me.attention_seen.load(Ordering::SeqCst)))
+}
+
 /// Make the calling thread's process the current address space, just before returning to
 /// user mode. Needed because the hart's address space belongs to whichever user thread last ran:
 /// threads of different processes are switched between, and the kernel half is shared so
 /// kernel code runs under any of them, but returning to user mode must use *this* one.
 pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
-    // (the epoch first, then the marks: a kill that lands after this load moves the epoch and is seen at the next trap)
-    crate::percpu::this()
-        .attention_seen
-        .store(ATTENTION.load(Ordering::SeqCst), Ordering::SeqCst);
     // A process that was killed while its thread was not running dies here, at the point
-    // where it would otherwise return to user mode.
+    // where it would otherwise return to user mode. (KSC2: the process is published and its attention word read there, in the same section as
+    // the marks, before them: `publish_running`)
     park_while_stopped();
     apply_pending_regs(frame);
     // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241)
@@ -79,7 +109,6 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
                 ..
             } = s;
             let pid = threads.get(&thread::current()).map_or(0, |t| t.pid);
-            crate::percpu::this().cur_pid.store(pid, Ordering::Relaxed);
             let p = procs.get_mut(&pid);
             let (ls, le) = p
                 .as_ref()
@@ -90,12 +119,6 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
             crate::percpu::this()
                 .cur_lib_end
                 .store(le, Ordering::Relaxed);
-            crate::percpu::this().cur_as.store(
-                p.as_ref().map_or(core::ptr::null_mut(), |p| {
-                    alloc::sync::Arc::as_ptr(&p.aspace).cast_mut()
-                }),
-                Ordering::Release,
-            );
             let p = p?;
             // (a tag of an older generation names an ASID that may be another space's now: take a fresh one before this space is installed,
             // and flush this hart if it has not since the generation turned (TLB1 per generation, L18))
@@ -139,27 +162,29 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
     });
 }
 
-/// The return to user mode of a thread that slept in a quiet call and wakes with nothing to look at (L19): `seen` is the attention epoch the call
-/// started under, and if it has not moved no process has been marked killed or stopped, no register write or suspend is pending, since. The
+/// The return to user mode of a thread that slept in a quiet call and wakes with nothing to look at (L19): `seen` is the value of the process's attention word the call
+/// started under, and if it has not moved the process has not been marked killed or stopped, and none of its threads suspended, since. The
 /// thread's process, tag and token come from its own record (written by the full path), the tag must be of the allocator's current generation (a
 /// stale one needs a fresh ASID: the full path), and this hart flushes if it has not since the generation turned, exactly as `install_token_of`
-/// does. False: nothing was changed, and the caller takes the full path.
+/// does. False: nothing was changed but the hart's published process (harmless: the full path publishes it again), and the caller takes the full path.
 pub fn activate_current_quiet(seen: u64) -> bool {
-    if ATTENTION.load(Ordering::SeqCst) != seen {
-        return false;
-    }
     let me = crate::percpu::this();
     let Some(b) = thread::user_binding(thread::current()) else {
         return false;
     };
+    // SAFETY: `b.aspace` is the address of the `AsCell` of this thread's process, made by the full path under the thread's own process (as `cur_as`
+    // below): the cell lives while a thread of the process does, and this thread is one.
+    let cell = unsafe { &*(b.aspace as *const klock::aslock::AsCell) };
+    // (KSC2: this hart publishes the process, then compares the process's word with the one the call began under; a kill, stop or suspend marked since
+    // moved it, and one that moves it after this finds the hart published and kicks it: `kcore::attention::quiet_return`)
+    if !kcore::attention::quiet_return(&me.cur_pid, b.pid, cell.attention(), seen) {
+        return false;
+    }
     if b.tag.gen != asid_generation() {
         return false;
     }
     // (T312 review: a hart that has not run the space takes the full path, which notes the tag into the space's ASID set and `ran_on` together. A
     // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it)
-    // SAFETY: `b.aspace` is the address of the `AsCell` of this thread's process, made by the full path under the thread's own process (as `cur_as`
-    // below): the cell lives while a thread of the process does, and this thread is one.
-    let cell = unsafe { &*(b.aspace as *const klock::aslock::AsCell) };
     if cell.ran_on().peek() & (1u64 << me.index.load(Ordering::Relaxed).min(63)) == 0 {
         return false;
     }
@@ -172,7 +197,6 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     // (OD158 (1), TLB2: in the space's `ran_on` before `satp` is written, as `install_token_of` does for the full path)
     cell.ran_on().note(me.index.load(Ordering::Relaxed));
     me.attention_seen.store(seen, Ordering::SeqCst);
-    me.cur_pid.store(b.pid, Ordering::Relaxed);
     me.cur_lib_start.store(b.lib.0, Ordering::Relaxed);
     me.cur_lib_end.store(b.lib.1, Ordering::Relaxed);
     me.cur_as
@@ -516,7 +540,8 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     }
     // 310 to 315 (KSC1): the lock-take counters. Read before the handle is checked, so the reading does not count its own check's take of the object
     // lock (the suite's `LockTakes` says how many sections its own readings make).
-    if (310..=315).contains(&a[1]) {
+    // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way)
+    if (310..=317).contains(&a[1]) {
         return lock_stat_call(a);
     }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
@@ -728,7 +753,11 @@ fn kstack_stat(which: u64) -> Option<u64> {
 /// calling hart since boot, as `(hart << 56) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
 fn lock_stat_call(a: [u64; 6]) -> Reply {
-    let v = lock_stat(a[1], a[2]);
+    let v = if a[1] >= 316 {
+        attention_stat(a[1], a[2])
+    } else {
+        lock_stat(a[1], a[2])
+    };
     locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
     Ok((Some(v), None))
 }
@@ -756,6 +785,26 @@ fn lock_stat(which: u64, class: u64) -> u64 {
         (0..crate::smp::started().min(crate::percpu::MAX_HARTS))
             .map(|h| field(crate::percpu::hart(h).lock_stats.get(class)))
             .fold(0u64, u64::wrapping_add)
+    }
+}
+
+/// `debug_stat` 316 and 317 (KSC2, K6), answered through `lock_stat_call`: of the hart whose index is `a[2]` (`u64::MAX` for a hart that was not started), since boot, in every build: 316 the attention kicks
+/// sent to it (a kill, stop or suspend of the process it was running), 317 the traps from user mode on it that found the running process's attention word moved since
+/// its last return to user mode, so took the full path (a thread's first entry, which has seen nothing, is not one). The suite's
+/// `killing_one_process_leaves_other_harts_quiet` reads both.
+#[inline(never)]
+fn attention_stat(which: u64, hart: u64) -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    match usize::try_from(hart) {
+        Ok(h) if h < crate::smp::started().min(crate::percpu::MAX_HARTS) => {
+            let p = crate::percpu::hart(h);
+            if which == 316 {
+                p.attention_kicks.load(Relaxed)
+            } else {
+                p.attention_full.load(Relaxed)
+            }
+        }
+        _ => u64::MAX,
     }
 }
 
@@ -969,10 +1018,6 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
     }
 }
 
-/// The attention epoch (L12b): bumped, under the big lock, whenever a process is marked killed or stopped, **after** the mark is set and
-/// before any IPI that tells a hart to look. A hart that returns to user mode records the epoch it saw (`activate_current`, before it
-/// reads the marks); a trap from user mode that finds the epoch unchanged has nothing to die or stop for, and needs no big lock.
-pub(super) static ATTENTION: AtomicU64 = AtomicU64::new(1);
 /// Calls the kernel refused as BAD_SYSCALL, a number it does not know (`debug_stat` 131): the system library answers `clock_get` in user mode, and
 /// `port_wait` with `port_wait_many`, and the kernel has no number for either (OD158 (3), T313, AC1), so a library whose clock entered the kernel would
 /// move it. Counted after the reply, so no call's own path pays for it.
@@ -986,10 +1031,6 @@ pub fn unknown_calls() -> u64 {
 /// How much of the reachability sweep one creating call does (MM10): up to this many slices of this many marked objects or slots each.
 const SWEEP_SLICES_PER_CALL: usize = 4;
 const SWEEP_SLICE_BUDGET: usize = 256;
-
-pub(super) fn bump_attention() {
-    ATTENTION.fetch_add(1, Ordering::SeqCst);
-}
 
 /// A user page fault resolved with **no big kernel lock** (L17 part c, KERNEL-V1-SPEC 4.5): the faulting hart takes its process's `AS` lock,
 /// then the memory locks (`VMO`, `JOBS`, `FRAME`), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
@@ -1110,10 +1151,15 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
 /// reports as the full path's sleep does (INTERRUPTED if an interrupt is pending for the thread, TIMED_OUT if the deadline has passed) and otherwise ends as a
 /// spurious wake, OK, which the contract allows (the caller checks its word and asks again with the same deadline; the return sees any kill or stop).
 #[inline(never)]
-fn quiet_sleep((key, mark, deadline): (Key, u64, u64), seen: u64, who: u64) -> Option<Status> {
+fn quiet_sleep(
+    (key, mark, deadline): (Key, u64, u64),
+    word: &kcore::attention::Word,
+    seen: u64,
+    who: u64,
+) -> Option<Status> {
     thread::wait_deadline_futex_quiet(
         || {
-            ATTENTION.load(Ordering::SeqCst) != seen
+            word.load() != seen
                 || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
                 || !futex_table().still_queued(key, mark, who)
         },
@@ -1146,7 +1192,7 @@ fn quiet_sleep((key, mark, deadline): (Key, u64, u64), seen: u64, who: u64) -> O
 /// The space is the one the hart recorded for its running process, held under its `AS` lock while the word is translated and compared and the
 /// thread queued (the frame cannot go: every unmap and decommit takes `AS`); the memory locks are let go before the bucket lock is taken (`FUTEX`
 /// comes before them). The sleep holds nothing. It ends in the table (a wake took the thread out: the call succeeded) or with the thread still in
-/// it: the deadline, or the attention epoch moved (a kill, a stop, a suspend, an interrupt): the thread leaves the table (a leave that finds it
+/// it: the deadline, or the process's attention word moved (a kill, a stop, a suspend, an interrupt): the thread leaves the table (a leave that finds it
 /// gone was a wake after all; one that finds it on another futex, where a requeue sent it, reports as the full path does, or ends as a spurious wake: `quiet_sleep`) and
 /// otherwise **the call starts again on the full path**, which reports TIMED_OUT, INTERRUPTED or the kill as it always has.
 pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
@@ -1163,10 +1209,12 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         me.cur_pid.load(Ordering::Relaxed),
         me.cur_as.load(Ordering::Acquire),
     );
-    // (the epoch this hart last saw, **before** the flags: a kill, stop or suspend marks its state and then moves the epoch, so one that lands after this
-    // load makes `ATTENTION` differ from `seen` (the sleep's `ready` and the return both look), and one that landed before it is a difference here)
-    let seen = me.attention_seen.load(Ordering::SeqCst);
-    if ATTENTION.load(Ordering::SeqCst) != seen {
+    // (the word this hart last saw, **before** the flags: a kill, stop or suspend marks its state and then moves the process's word, so one that lands after this
+    // load makes the word differ from `seen` (the sleep's `ready` and the return both look), and one that landed before it is a difference here)
+    let Some((word, seen)) = running_word() else {
+        return false;
+    };
+    if word.load() != seen {
         return false;
     }
     if cell.is_null()
@@ -1178,7 +1226,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         return false;
     }
     // SAFETY: the hart runs a thread of the process the cell belongs to (`activate_current` recorded it), so its `Arc` is alive for the whole call; the
-    // thread keeps running on whichever hart after a sleep, but only the lock below is taken through the reference, before any sleep.
+    // thread keeps running on whichever hart after a sleep, but the reference is also read after a sleep, on whichever hart (the word, in `quiet_sleep`'s `ready` and `cell.attention()`): the cell lives while this thread does.
     let cell = unsafe { &*cell };
     let who = thread::current() as u64;
     let w = match futex_wait_enter(cell, a, pid, who) {
@@ -1189,7 +1237,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         }
         QuietEnter::Sleep(key, mark, deadline) => (key, mark, deadline),
     };
-    let Some(status) = quiet_sleep(w, seen, who) else {
+    let Some(status) = quiet_sleep(w, cell.attention(), seen, who) else {
         return false;
     };
     reply(
@@ -1254,28 +1302,50 @@ pub fn futex_wake_quiet(frame: &mut crate::trap::TrapFrame) {
     reply(frame, futex_wake(pid, a));
 }
 
-/// Has nothing happened since this hart last returned to user mode that could end or stop the thread it is about to resume? (No
-/// lock needed: both sides are atomics, and the marks are set before the epoch moves.)
+/// Has nothing happened since this hart last returned to user mode that could end or stop the thread it is about to resume? (No lock needed: the
+/// hart's `seen` and the running process's word are atomics, and the marks are set before the word moves. KSC2: the word is the running process's own,
+/// so a kill or stop of another process does not make this return take the full path.)
 pub fn user_return_is_quiet() -> bool {
-    crate::percpu::this().attention_seen.load(Ordering::SeqCst) == ATTENTION.load(Ordering::SeqCst)
+    entry_epoch(true).is_some()
 }
 
-/// The return to user mode of a thread that made a syscall, with **no big lock** (L20): true when the attention epoch has not moved since the call began
+/// `user_return_is_quiet` for a check that the same trap makes again if it fails (`lock_free_syscall`'s, then the full syscall path's): not counted in `debug_stat` 317.
+pub fn user_return_is_quiet_uncounted() -> bool {
+    entry_epoch(false).is_some()
+}
+
+/// The return to user mode of a thread that made a syscall, with **no big lock** (L20): true when the process's attention word has not moved since the call began
 /// (`entry`, from `syscall_entry_epoch`: `Some` only if the thread's return to user mode just before the call was quiet, so nothing was outstanding for it
 /// then) and the thread's own record lets it install its address space on this hart without the allocator (`activate_current_quiet`: the process, the tag
-/// of the current generation, the token). It must not be the hart's `attention_seen` that is compared at the end: a thread that blocked in the call and was
-/// woken by a kill, a stop or a suspend returns on a hart whose last return was somebody else's, which has seen the new epoch. False: the full path.
+/// of the current generation, the token, and the comparison of the word with `entry`). It must not be the hart's `attention_seen` that is compared at the end:
+/// a thread that blocked in the call and was woken by a kill, a stop or a suspend returns on a hart whose last return was somebody else's, which has seen the
+/// new word. False: the full path.
 pub fn return_to_user_is_quiet(entry: Option<u64>) -> bool {
     let Some(seen) = entry else {
         return false;
     };
-    ATTENTION.load(Ordering::SeqCst) == seen && activate_current_quiet(seen)
+    activate_current_quiet(seen)
 }
 
-/// The attention epoch a syscall begins under, if the thread's return to user mode just before it was quiet (see `return_to_user_is_quiet`).
+/// The value of the running process's attention word a syscall begins under, if the thread's return to user mode just before it was quiet (see
+/// `return_to_user_is_quiet`).
 pub fn syscall_entry_epoch() -> Option<u64> {
-    let seen = ATTENTION.load(Ordering::SeqCst);
-    (crate::percpu::this().attention_seen.load(Ordering::SeqCst) == seen).then_some(seen)
+    entry_epoch(true)
+}
+
+fn entry_epoch(count: bool) -> Option<u64> {
+    let (word, seen) = running_word()?;
+    if word.load() == seen {
+        Some(seen)
+    } else {
+        // (not the first entry of a thread, which has seen 0 and has not been told of anything: a word moved since the last return)
+        if count && seen != 0 {
+            crate::percpu::this()
+                .attention_full
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    }
 }
 
 /// A trap from user mode (called from the trap handler with interrupts off).

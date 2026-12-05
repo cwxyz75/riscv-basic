@@ -335,20 +335,24 @@ fn request_kill_held(pid: u64, code: i32) -> bool {
                 true
             }
             Some(p) => {
-                p.killed.get_or_insert(code);
-                super::dying::note(pid, super::dying::Stage::Ending);
-                bump_attention();
+                // A victim running user code on another hart sees the kill at its next trap: the flag is set first, then the process's attention word
+                // moves, and the kick (to the harts that run a thread of this process, KSC2) comes in the same locked region, so a hart that handles
+                // the IPI always finds the flag (the next timer tick would do it within a millisecond; this makes it prompt).
+                // (the cell's own reference: the mark below borrows the process whole)
+                let cell = p.aspace.clone();
+                crate::smp::raise_attention(
+                    cell.attention(),
+                    pid,
+                    !cfg!(feature = "fault-skip-kill-ipi"),
+                    || {
+                        p.killed.get_or_insert(code);
+                        super::dying::note(pid, super::dying::Stage::Ending);
+                    },
+                );
                 false
             }
             None => false,
         };
-        // A victim running user code on another hart sees the kill at its next trap: the flag is
-        // set first and the kick comes in the same locked region, so a hart that handles the IPI
-        // always finds the flag (the next timer tick would do it within a millisecond; this makes
-        // it prompt).
-        if !cfg!(feature = "fault-skip-kill-ipi") {
-            crate::smp::kick_others();
-        }
         r
     });
     // (T308: a kill made from inside `cleanup_dead` (a process whose last handle went, an exception dropped) leaves the teardown to the cleaner,

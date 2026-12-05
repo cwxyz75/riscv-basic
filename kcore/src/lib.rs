@@ -28,6 +28,7 @@ pub mod aiatree;
 pub mod arena;
 pub mod asid;
 pub mod aspace;
+pub mod attention;
 pub mod buddy;
 pub mod chaos;
 pub mod chunkvec;

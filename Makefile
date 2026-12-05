@@ -148,6 +148,10 @@ os-aarch64-check:
 # a shared key with the pid in it, a requeue that loses a sleeper, a bitset that is ignored (the host model), and, under loom and shuttle, a requeue that lets go of
 # its first bucket early, a give-up that looks under the old key only, a requeue that does not record where it sent a sleeper, and a destroy that makes one pass
 os-models-futex:
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test attention_concurrency --target-dir target/loom
+	# KSC2's negative controls: the process's attention word bumped before the mark, and a quiet return that compares before it publishes (loom)
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-attention-bump-first --test attention_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-attention-bump-first was not caught by attention_concurrency'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-attention-publish-late --test attention_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-attention-publish-late was not caught by attention_concurrency'; exit 1; fi
 	# T335 F's negative control (in this target, the shorter job: the models job is held to 10 minutes): the process clocks' free list of slots without its count of changes (a slot handed out twice)
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-clock-pop-aba was not caught by cpu_clock_concurrency'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-key-pid was not caught by futex_model'; exit 1; fi

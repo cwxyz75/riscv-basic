@@ -117,9 +117,9 @@ pub struct PerHart {
     pub work_done: AtomicBool,
     /// The address-space token last installed for user mode on this hart (so a switch is made only when needed).
     pub active_aspace: AtomicU64,
-    /// The process id of the user thread this hart is running (0: none), set where its address space is installed (`activate_current`) and
-    /// so true for every return to user mode: the calls that run without the big kernel lock (`futex_wake`, L14) read it instead of the
-    /// thread-to-process map.
+    /// The process id of the user thread this hart is running (0: none), published at every return to user mode before the process's marks are read
+    /// (`kcore::attention::enter`, KSC2: a kill, stop or suspend kicks the harts that publish its process) and so true for every return to user mode:
+    /// the calls that run without the big kernel lock (`futex_wake`, L14) read it instead of the thread-to-process map.
     pub cur_pid: AtomicU64,
     /// The text range of that process's system library (AB8: zero when it has none): an `ecall` from user mode is allowed only from inside it.
     /// Written beside `cur_pid`.
@@ -172,9 +172,14 @@ pub struct PerHart {
     pub last_call_windows: AtomicU64,
     /// What the running thread owes before it runs on (`OwedCell`).
     pub owed: OwedCell,
-    /// The attention epoch (`user::ATTENTION`) this hart last saw at a return to user mode: a trap from user mode that finds it
-    /// unchanged has no kill or stop to look for and needs no big lock (L12b).
+    /// The value of the running process's attention word (`AsCell::attention`, KSC2) this hart last saw at a return to user mode (0: none, a new
+    /// thread's first entry): a trap from user mode that finds the word unchanged has no kill, stop or suspend to look for and needs no big lock
+    /// (L12b). Published beside `cur_pid`, which says whose word it is (`kcore::attention`).
     pub attention_seen: AtomicU64,
+    /// KSC2 (`debug_stat` 316 and 317): the attention kicks sent to this hart (a kill, stop or suspend of the process it was running), and the traps
+    /// from user mode on this hart that found the running process's word moved since its last return, so took the full path.
+    pub attention_kicks: AtomicU64,
+    pub attention_full: AtomicU64,
     /// Idle accounting (PM2): entries into `wfi`, entries into the firmware's retentive suspend (a long idle), and the nanoseconds spent idle.
     pub idle_wfi: AtomicU64,
     pub idle_suspend: AtomicU64,
@@ -341,6 +346,8 @@ impl PerHart {
             last_call_windows: AtomicU64::new(0),
             owed: OwedCell::new(),
             attention_seen: AtomicU64::new(0),
+            attention_kicks: AtomicU64::new(0),
+            attention_full: AtomicU64::new(0),
             idle_wfi: AtomicU64::new(0),
             idle_suspend: AtomicU64::new(0),
             idle_ns: AtomicU64::new(0),

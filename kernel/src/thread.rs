@@ -2047,7 +2047,7 @@ pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bo
 /// `wait_deadline_futex` for the quiet path of L19: **no big kernel lock** (the thread table is `TT`, the scheduler has its own locks, the switch
 /// releases a lock the thread does not hold). Interrupts are off (it runs inside a trap). `ready` must be readable with no lock. The thread
 /// prepares to block before it looks, as the full version does; nothing else of the full version is needed (the caller took the quiet path only
-/// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the attention epoch moved).
+/// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the running process's attention word moved).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
     let mut slept = false;

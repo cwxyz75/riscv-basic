@@ -28,6 +28,10 @@ fault-port-no-credit = []
 fault-port-binding-starves = []
 fault-port-no-binder-wake = []
 fault-writable-some-room = []
+# KSC2's negative controls (`attention_concurrency`, loom, must fail with each): the process's word bumped before the mark; a quiet return that compares before it
+# publishes the process (the marker's scan then misses the hart)
+fault-attention-bump-first = []
+fault-attention-publish-late = []
 fault-futex-key-pid = []
 fault-futex-requeue-loses = []
 fault-futex-bitset-ignored = []

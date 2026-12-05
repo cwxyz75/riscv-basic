@@ -116,6 +116,10 @@ pub struct AsCell {
     /// the tag was refreshed. Written by the install paths before their `satp` write (under the object lock, where the tag changes), read by the unmapper after
     /// it changed the table, like `ran_on`; it belongs to the cell, so a pooled cell starts every process with an empty set.
     asids: kcore::asid::AsidSet,
+    /// The process's attention word (KSC2, K6: `kcore::attention`): moved under the object lock after a kill, a stop or a suspend of one of its threads is
+    /// marked, read with no lock by the harts that run its threads. It belongs to the cell, which lives while one of the process's threads does, so the
+    /// quiet paths reach it through the hart's `cur_as`.
+    attention: kcore::attention::Word,
 }
 
 impl AsCell {
@@ -125,6 +129,7 @@ impl AsCell {
             tables: aspace.table_counter(),
             ran_on: kcore::ranon::RanOn::new(),
             asids: kcore::asid::AsidSet::new(),
+            attention: kcore::attention::Word::new(),
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }
@@ -180,6 +185,11 @@ impl AsCell {
     /// The ASIDs the space may be cached under (see the field): the install paths `note` the tag into it, the flushes read it.
     pub fn asids(&self) -> &kcore::asid::AsidSet {
         &self.asids
+    }
+
+    /// The process's attention word (see the field).
+    pub fn attention(&self) -> &kcore::attention::Word {
+        &self.attention
     }
 
     /// The page-table root of the space: fixed for its life, readable with no lock.

@@ -41,13 +41,15 @@ pub(super) fn user_thread_main(token: usize) {
     crate::percpu::this()
         .active_aspace
         .store(token, Ordering::SeqCst);
+    // (published under the lock and before any later mark can be read as absent: a kill that lands after this unlock finds this hart published and kicks it;
+    // the lock-free calls read it too: L14)
     crate::percpu::this()
         .cur_pid
-        .store(ts.pid, Ordering::Relaxed); // (the lock-free calls read it: L14)
-                                           // The lock is released here, with interrupts still off: only `enter_user`'s own instructions
-                                           // (loads from this thread's stack and CSR writes) run before `sret`.
-                                           // (EX1) the image the thread starts from (the spawner's or an earlier `thread_write_state`'s, or the one made at registration), with its FP and
-                                           // vector state loaded if a write gave it any, in this hart's entry frame
+        .store(ts.pid, Ordering::SeqCst);
+    // The lock is released here, with interrupts still off: only `enter_user`'s own instructions
+    // (loads from this thread's stack and CSR writes) run before `sret`.
+    // (EX1) the image the thread starts from (the spawner's or an earlier `thread_write_state`'s, or the one made at registration), with its FP and
+    // vector state loaded if a write gave it any, in this hart's entry frame
     let entry_frame = entry_frame_of(&ts);
     crate::bkl::unlock();
     user_mode_entered();
@@ -780,17 +782,29 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     }
     if whole {
         p.exit_code.get_or_insert(code);
-        p.killed.get_or_insert(code);
-        dying::note(pid, dying::Stage::Ending);
-        bump_attention();
-        // (siblings spinning in user mode on other harts must be told: with no periodic tick (L13) nothing else would stop them)
-        if !cfg!(feature = "fault-skip-kill-ipi") {
-            crate::smp::kick_others();
-        }
+        mark_whole_exit(p, pid, code);
     } else if p.threads_alive() == 0 {
         p.exit_code.get_or_insert(code);
     }
     Some((pid, p.detached, p.threads_alive(), first))
+}
+
+/// A whole-process exit's mark (`killed`) and the attention it raises: siblings spinning in user mode on other harts must be told (with no periodic tick,
+/// L13, nothing else would stop them). KSC2: the process's word moves after the mark, and the harts that run a thread of the process are kicked, no others.
+/// A frame of its own (KT13).
+#[inline(never)]
+fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
+    // (the cell's own reference: the mark below borrows the process whole)
+    let cell = p.aspace.clone();
+    crate::smp::raise_attention(
+        cell.attention(),
+        pid,
+        !cfg!(feature = "fault-skip-kill-ipi"),
+        || {
+            p.killed.get_or_insert(code);
+            dying::note(pid, dying::Stage::Ending);
+        },
+    );
 }
 
 /// The leaving thread's record goes, and with it its flags, its suspend state, its register images and its pending interrupt: its process and its
@@ -890,7 +904,12 @@ pub(super) fn park_while_stopped() {
         // (one lookup of the process for all three questions: this runs on every return to user mode)
         let (killed, stopped, suspended) = any_state(|s| {
             let tid = thread::current();
-            let p = s.pid_of(tid).and_then(|pid| s.procs.get(&pid));
+            let pid = s.pid_of(tid);
+            let p = pid.and_then(|pid| s.procs.get(&pid));
+            // (KSC2, K6: this hart publishes the process and reads its attention word **before** the marks below: a kill, stop or suspend that lands after
+            // this is told to this hart by its kick, or moves the word this hart will find moved at its next trap. A pass after a sleep, perhaps on another
+            // hart, publishes there)
+            super::trap::publish_running(pid.unwrap_or(0), p.map(|p| &p.aspace));
             (
                 p.and_then(|p| p.killed),
                 p.is_some_and(|p| p.stopped),
