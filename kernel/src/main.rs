@@ -272,6 +272,8 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
             Err(detail) => tally.record(name, Err(&detail)),
         }
     }
+    // (KSC6, OD297: the collector, the kernel thread that runs the reachability passes; made before the first user thread, so it is in the threads' baseline)
+    user::collector::start();
     ledger::init();
     let before = user::reported();
     #[cfg(all(feature = "interactive", not(feature = "release-suite")))]

@@ -576,7 +576,36 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     if let Some(v) = fault_alloc_stat(s, a) {
         return Ok((Some(v), None));
     }
-    Ok((Some(stat_value(s, me, a)), None))
+    // 327 (KSC6, test kernels and the release-suite kernel; a release kernel answers 0): the object cap, set to `a2` unless that is below what is live and
+    // promised, and the cap it replaced answered, so a row can take creating calls to the cap with a few objects (the cap is RAM / 4096)
+    // 320 to 326 and 328 (KSC6): the collector's counters (the passes begun and the instructions retired by the thread and by creating calls short of room, the passes
+    // ended, the live objects, whether a pass runs or is asked for); 327 (test kernels, above): the object cap, set to `a2` unless that is below what is live and
+    // promised, and the cap it replaced answered, so a row can take a creating call to the cap with few objects
+    Ok((Some(stat_or_collector(s, me, a)), None))
+}
+
+/// `debug_stat` 320 to 328 (KSC6), in a frame of their own: the collector's counters (`collector::stat`), and 327, which on test kernels and the release-suite kernel
+/// sets the object cap to `a[2]` unless that is below the live and promised objects and answers the cap it replaced (`a[2]` = 0 reads it). `None` for any other selector.
+#[inline(never)]
+fn stat_or_collector(s: &mut UserState, me: u64, a: [u64; 6]) -> u64 {
+    match collector_stat(s, a) {
+        Some(v) => v,
+        None => stat_value(s, me, a),
+    }
+}
+
+#[inline(never)]
+fn collector_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if a[1] == 327 {
+        let old = s.objs.cap();
+        if a[2] >= s.objs.live().saturating_add(s.objs.promised()) as u64 {
+            let ipc = s.objs.ipc_cap();
+            s.objs.set_caps(a[2] as usize, ipc);
+        }
+        return Some(old as u64);
+    }
+    super::collector::stat(s, a[1])
 }
 
 /// `debug_stat` 280 to 286 (T320): the memory-pressure level, below. `debug_stat` 233 to 240 (T255) and 251 to 257 (T271): the kernel's own charge against the commit and the heap. 233: the times frames became
@@ -1043,9 +1072,9 @@ pub fn unknown_calls() -> u64 {
     UNKNOWN_CALLS.load(Ordering::Relaxed)
 }
 
-/// How much of the reachability sweep one creating call does (MM10): up to this many slices of this many marked objects or slots each.
-const SWEEP_SLICES_PER_CALL: usize = 4;
-const SWEEP_SLICE_BUDGET: usize = 256;
+/// The marked objects or slots one slice of a pass covers (the collector's: `collector::SLICE_BUDGET`).
+#[cfg(feature = "fault-alloc")]
+const SWEEP_SLICE_BUDGET: usize = super::collector::SLICE_BUDGET;
 
 /// A user page fault resolved with **no big kernel lock** (L17 part c, KERNEL-V1-SPEC 4.5): the faulting hart takes its process's `AS` lock,
 /// then the memory locks (`VMO`, `JOBS`, `FRAME`), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
@@ -1756,6 +1785,12 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
             dispatch_call(frame, n, a);
         }
     }
+    // (KSC6: a creating call refused for want of room that garbage may hold waits for a pass that began after the refusal, a bounded slice a round, and is made
+    // again, so the caller sees QUOTA or NO_MEMORY only when such a pass freed nothing)
+    let mut room = kcore::object::RoomWait::new();
+    while room_restart(frame, n, &mut room) {
+        dispatch_call(frame, n, a);
+    }
     if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
         && nr::TABLE.iter().all(|&(_, m)| m != n)
     {
@@ -2003,7 +2038,6 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
 #[inline(never)]
 fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
     // (L20: the object calls are one section under the object lock, as the final design has them (SCHED-SMP-SPEC 3.3, T70))
-    sweep_before_create(n);
     let mut staged = stage_in(n, a);
     let result = loop {
         let mut deferred = None;
@@ -2111,12 +2145,10 @@ pub(super) fn fail(s: Status) -> Reply {
     Err((s, None, None))
 }
 
-/// Sweep before creating kernel objects if garbage cycles have piled up (OD39), as a series of slices, each its own critical section (MM10, T206, X4): this call
-/// starts a sweep if one is due and runs a few slices of it, and the next creating call carries on; near the cap a creation would be refused while garbage fills
-/// the registry, so the sweep is finished now, slice by slice, with the roots taken in the section that begins it.
-#[inline(never)]
-fn sweep_before_create(n: usize) {
-    if !matches!(
+/// The calls that create the objects a pass can free room from (the six the old `sweep_before_create` knew): a refusal of one for want of room waits for a
+/// pass (`room_restart`), and each is a trigger of the threshold.
+fn is_creating(n: usize) -> bool {
+    matches!(
         n,
         nr::CHANNEL_CREATE
             | nr::EVENT_CREATE
@@ -2124,62 +2156,41 @@ fn sweep_before_create(n: usize) {
             | nr::PORT_CREATE
             | nr::INTERRUPT_CREATE
             | nr::TIMER_CREATE
-    ) {
-        return;
+    )
+}
+
+/// A creating call was refused for want of room (QUOTA or NO_MEMORY): wait for a pass that began after the refusal, then make the call again (KSC6, OD297
+/// layer 4, KERNEL-V1-SPEC 4.6; the pattern of `fence_restart`, OD284). Each round does **at most one bounded slice** of the pass (it begins the pass if none runs: the
+/// collector may be at its background priority behind busier threads, and the work is lent by the waiter, `collector::help`), passes a preemption point (KW1) and
+/// goes back to the call. `Registry::room_step` says when the refusal stands: a pass that began after it has ended and freed nothing, or nothing was dropped
+/// since a pass began; a refusal that is not for room (a full handle table, a policy) is answered at once. False when the call is answered or the thread was killed.
+/// A frame of its own (KT13).
+#[inline(never)]
+fn room_restart(
+    frame: &crate::trap::TrapFrame,
+    n: usize,
+    wait: &mut kcore::object::RoomWait,
+) -> bool {
+    let status = frame.arg(10) as i64;
+    if !is_creating(n)
+        || (status != i64::from(Status::Quota.code())
+            && status != i64::from(Status::NoMemory.code()))
+    {
+        return false;
     }
-    if !locked_state(|s| s.objs.sweep_active() || s.objs.needs_sweep()) {
-        return;
-    }
-    // (MM10) start one if garbage cycles have piled up, and run a few slices of it
-    locked_state(|s| {
-        if !s.objs.sweep_active() {
-            s.sweep_start();
-        }
+    let wait_on = locked_state(|s| {
+        let short = s.objs.take_short();
+        s.objs.room_step(wait, short) == kcore::object::RoomStep::Wait
     });
-    for _ in 0..SWEEP_SLICES_PER_CALL {
-        if !locked_state(|s| {
-            s.objs.sweep_active()
-                && !matches!(
-                    s.sweep_slice(SWEEP_SLICE_BUDGET),
-                    kcore::object::SweepStep::Done(_)
-                )
-        }) {
-            break;
-        }
-        crate::irq::window(); // (KW1: a preemption point between two slices, as below)
+    if !wait_on {
+        return false;
     }
-    // near the cap (the promised objects count: T257): a sweep that was running only frees what was garbage when it began, so finish it and then run a fresh one, all in slices
-    while locked_state(|s| {
-        s.objs
-            .live()
-            .saturating_add(s.objs.promised())
-            .saturating_add(8)
-            >= s.objs.cap()
-            && s.objs.sweep_active()
-    }) {
-        locked_state(|s| s.sweep_slice(SWEEP_SLICE_BUDGET));
-        crate::irq::window(); // (T206: interrupts are taken between the slices)
-    }
-    if locked_state(|s| {
-        s.objs
-            .live()
-            .saturating_add(s.objs.promised())
-            .saturating_add(8)
-            >= s.objs.cap()
-    }) {
-        let began = locked_state(|s| s.sweep_start());
-        if began {
-            while locked_state(|s| {
-                s.objs.sweep_active()
-                    && !matches!(
-                        s.sweep_slice(SWEEP_SLICE_BUDGET),
-                        kcore::object::SweepStep::Done(_)
-                    )
-            }) {
-                crate::irq::window();
-            }
-        }
-    }
+    super::collector::help();
+    // (what the slice destroyed: the pages of a VMO, a peer's waiters)
+    notify();
+    // (KW1: a preemption point between two rounds; a thread that was killed meanwhile does not make the call again)
+    crate::irq::window();
+    irq::without(super::lifecycle::killed_now).is_none()
 }
 
 pub(super) fn dispatch(
@@ -2188,7 +2199,20 @@ pub(super) fn dispatch(
     staged: Option<ksys::Staged>,
     deferred: &mut Option<ksys::Deferred>,
 ) -> Reply {
-    let r = with_state(|s| dispatch_in(s, n, a, staged, deferred));
+    let creating = is_creating(n);
+    let (r, kick) = with_state(|s| {
+        if creating {
+            // (KSC6: a refusal an earlier call noted does not count for this one)
+            s.objs.clear_short();
+        }
+        let r = dispatch_in(s, n, a, staged, deferred);
+        // (KSC6, the threshold trigger: when garbage may have piled up the collector is asked, in the section that made the object. **It does no sweep work**: a
+        // creation with room costs what it cost before, whatever the registry holds)
+        (r, creating && s.objs.collect_due())
+    });
+    if kick {
+        super::collector::kick();
+    }
     if matches!(n, nr::TIMER_SET | nr::TIMER_TAKE) {
         // (OF1; `timer_take` re-homes a periodic timer here) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed
         // the timer (interrupts off, the hart it was homed on)

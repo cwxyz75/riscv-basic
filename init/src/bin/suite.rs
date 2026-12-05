@@ -20893,6 +20893,83 @@ fn cycles_do_not_grow_memory() -> Outcome {
     Ok(())
 }
 
+/// KSC6 (OD297 layer 4): a cycle of channels (each end in the other's queue, every handle closed) is freed by the collector thread, and no call of this test
+/// pays for the pass. Garbage is made until the collector is asked for a pass (a creating call past the threshold only asks), then this thread sleeps and the live
+/// objects are read back: the pass must have been begun by the collector (`debug_stat` 320), the callers' counters (321, 323) must not have moved, and what the
+/// pass freed must show in the count of live objects (325).
+fn a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass() -> Outcome {
+    // (a pass left from earlier work ends first, so that the figures start from an idle collector)
+    settle_collector()?;
+    let before = sys::debug_stat(325);
+    let (began, by_callers, slices_by_callers, ended) = (
+        sys::debug_stat(320),
+        sys::debug_stat(321),
+        sys::debug_stat(323),
+        sys::debug_stat(324),
+    );
+    let mut rounds = 0u64;
+    // (at most the cap's worth: the threshold is kept below it)
+    let most = sys::debug_stat(120) / 2 + 64;
+    while sys::debug_stat(326) == 0 && sys::debug_stat(320) == began {
+        ensure!(
+            rounds < most,
+            "no pass was asked for after {rounds} rounds of garbage"
+        );
+        let (x, w) = channel()?;
+        let (z, y) = channel()?;
+        ok(
+            sys::channel_write(y, core::ptr::null(), 0, [x].as_ptr(), 1),
+            "write x",
+        )?;
+        ok(
+            sys::channel_write(w, core::ptr::null(), 0, [z].as_ptr(), 1),
+            "write z",
+        )?;
+        ok(sys::handle_close(w), "close w")?;
+        ok(sys::handle_close(y), "close y")?;
+        rounds += 1;
+    }
+    settle_collector()?;
+    let after = sys::debug_stat(325);
+    ensure!(
+        sys::debug_stat(320) > began && sys::debug_stat(324) > ended,
+        "the collector began no pass and ended none ({} began, {} ended, since {began} and {ended})",
+        sys::debug_stat(320),
+        sys::debug_stat(324)
+    );
+    ensure_eq!(
+        sys::debug_stat(321),
+        by_callers,
+        "no call began a pass of its own"
+    );
+    ensure_eq!(
+        sys::debug_stat(323),
+        slices_by_callers,
+        "no call ran a slice of a pass"
+    );
+    // (the garbage was two objects a round; what the pass left is what other work made meanwhile)
+    ensure!(
+        rounds >= 100 && after <= before + 48,
+        "{rounds} rounds of cycles (about {} objects) left {after} live objects after the collector's pass, from {before} before",
+        rounds * 2
+    );
+    Ok(())
+}
+
+/// Wait (bounded) for the collector to have no pass running or asked for.
+fn settle_collector() -> Outcome {
+    let mut waited = 0;
+    while sys::debug_stat(326) != 0 {
+        ensure!(
+            waited < 30_000,
+            "the collector still had a pass running or asked for after {waited} ms"
+        );
+        nap(5)?;
+        waited += 5;
+    }
+    Ok(())
+}
+
 // ---- S4.5: jobs and limits ----
 
 // --- The block driver (S6b) -----------------------------------------------------------------
@@ -38770,11 +38847,15 @@ fn instr_per_op(ops: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Result<u
     for _ in 0..2 {
         f()?;
     }
+    // (KSC6: what the collector thread retired in the window is its own work, a pass that a trigger asked for, and not the operation's: a measured operation that
+    // sleeps lets it run, and the figure says what the operation cost)
+    let c0 = collector_instret();
     let t0 = instret();
     for _ in 0..ops {
         f()?;
     }
-    Ok((instret() - t0) / ops.max(1))
+    let spent = instret() - t0;
+    Ok(spent.saturating_sub(collector_instret().saturating_sub(c0)) / ops.max(1))
 }
 
 /// Is the counter exact? One hart (the counter is a hart's own), and the same fixed operation measured three times reads the same: under `-icount shift=0`
@@ -39529,6 +39610,85 @@ fn scale_kill(n: u64) -> Result<Figures, Detail> {
     r
 }
 
+/// What the collector retired in its own units so far (`debug_stat` 328; 0 on a kernel without one).
+fn collector_instret() -> u64 {
+    sys::debug_stat(328)
+}
+
+/// KSC6: how many live objects the big size of a row holds (`exact`: the most the cap and the handle table allow, leaving room for the rest of the suite;
+/// elsewhere a few thousand, enough to show what the row does).
+fn scale_big_objects(exact: bool) -> u64 {
+    if !exact {
+        return 4_000;
+    }
+    let cap = sys::debug_stat(120);
+    let live = sys::debug_stat(325);
+    cap.saturating_sub(live + 4_000).clamp(8_000, 100_000)
+}
+
+/// KSC6: a process that ends costs what it owns, not what the rest of the system holds. `n` events are live elsewhere (in this process), a child that holds
+/// a handle and a thread is killed, and the instructions from the kill to the child's end are counted, less what the collector thread retired meanwhile
+/// (the pass its teardown asks for is the collector's: it is a pass over the `n` objects, and it is not the exit's cost). Before the collector, the teardown
+/// ran a pass of its own, which marked all `n`.
+fn scale_exit_with_live_objects(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(event()?);
+    }
+    let mut instr = Vec::new();
+    for _ in 0..3 {
+        settle_collector()?;
+        let (p, m) = launch(16)?;
+        let r = (|| -> Result<u64, Detail> {
+            nap(2)?;
+            let (c0, i0) = (collector_instret(), instret());
+            ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
+            wait_ended(p, 60_000)?;
+            let (c1, i1) = (collector_instret(), instret());
+            Ok((i1 - i0).saturating_sub(c1 - c0))
+        })();
+        if r.is_err() {
+            sys::process_kill(p, 9);
+            sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
+        }
+        sys::handle_close(p);
+        sys::handle_close(m);
+        instr.push(r?);
+    }
+    instr.sort();
+    Ok(vec![("exit", instr[1])])
+}
+
+/// KSC6: a creating call near the object cap costs what it costs far from it. `n` events are live and the cap is lowered to a few more than they are (the
+/// test kernels' `debug_stat` 327), so that every create is made with a threshold below the live count (the old code ran a whole pass in the call, each time):
+/// the call only asks the collector, which runs when this thread sleeps.
+fn scale_create_near_the_cap(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(event()?);
+    }
+    settle_collector()?;
+    let live = sys::debug_stat(325);
+    let promised_margin = 2;
+    let old = sys::debug_stat(327);
+    sys::debug_stat2(327, live + promised_margin);
+    // (a value below what is live changes nothing and answers the cap as it is)
+    let lowered = sys::debug_stat2(327, 0);
+    if lowered != live + promised_margin {
+        sys::debug_stat2(327, old);
+        return Err(detail(
+            "the object cap was not lowered (a test kernel's debug_stat 327)",
+        ));
+    }
+    let one = instr_per_op(1000, || {
+        let e = event()?;
+        sys::handle_close(e);
+        Ok(())
+    });
+    sys::debug_stat2(327, old);
+    Ok(vec![("create_close", one?)])
+}
+
 /// T335 check 4 (ASC5): many processes, and the calls that took every process's address space until the lift (a limit of 64 processes). N = min(3000,
 /// backstop - 64) processes (192 at 256 MiB, 3000 at the 4 GiB of `os-ktest-big`), each with no thread, one page of a shared VMO mapped and a PRIVATE child
 /// of a second VMO mapped. Then the calls, each checked for its answer and its effect: the mapping calls on the first and the last process, a clone of the
@@ -40048,6 +40208,24 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         &mut bad,
     )?;
     scaling_row("kill", (100, 800), scale_kill, true, exact, &mut bad)?;
+    // (KSC6, OD297: no call or exit runs a pass: a process's end and a create near the cap cost what they own, whatever the count of objects elsewhere)
+    let big = scale_big_objects(exact);
+    scaling_row(
+        "exit_with_live_objects",
+        (1_000, big),
+        scale_exit_with_live_objects,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row(
+        "create_near_the_cap",
+        (1_000, big),
+        scale_create_near_the_cap,
+        false,
+        exact,
+        &mut bad,
+    )?;
     for b in &bad {
         println!("scaling: {b}");
     }
@@ -40870,6 +41048,10 @@ pub fn app_main() -> i32 {
         ("stack_grows_lazily", stack_grows_lazily),
         ("syscall_layer_bounds", syscall_layer_bounds),
         ("cycles_do_not_grow_memory", cycles_do_not_grow_memory),
+        (
+            "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
+            a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass,
+        ),
         (
             "job_syscalls_check_handles_rights_and_arguments",
             job_syscalls_check_handles_rights_and_arguments,

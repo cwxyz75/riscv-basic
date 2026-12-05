@@ -225,6 +225,27 @@ pub struct Registry<T: Object> {
     pub timers: crate::timer::TimerSet,
     /// The logs of peer-close watches (KSC4).
     closed: [CloseLog; CLOSE_KINDS],
+    /// KSC6: a pass is asked for (by a threshold, a teardown or a creation short of room) and none has begun since; cleared when a pass begins, in the section that
+    /// began it, so a request made before a pass begins is covered by it and one made after is not.
+    wanted: bool,
+    /// KSC6: the events that can make garbage, since boot: a reference dropped while its object lives on (a holder going), and a handle moved into a message
+    /// (`note_transfer`). Garbage is made only by one of them (the last outside reference to a cycle going or going into a queue), so a pass that began after
+    /// the n-th has seen all the garbage the first n made.
+    events: u64,
+    /// `events` when the running or last pass began.
+    began_at: u64,
+    /// `began_at` of the last pass that ended (cleanly or not): a creation short of room that saw `events` = n is covered once this is n or more.
+    ended_at: u64,
+    /// The objects the last pass that ended freed (0 for one that ended unfinished, T177).
+    last_freed: usize,
+    /// KSC6: the last creating call was refused for want of room that garbage may hold (the registry's cap, the job's objects or kernel bytes), as opposed to a
+    /// full handle table: set where the refusal is made (which holds the registry by `&`), read and cleared by the kernel after the call.
+    short: core::sync::atomic::AtomicBool,
+    /// KSC6: the `sweep_step` calls that did work, since the registry was made (the tests bound a pass's slices and a creator's help by it).
+    slices: u64,
+    /// Negative control (`fault-collect-restart`): the graph changed since the pass began, so the pass starts over.
+    #[cfg(feature = "fault-collect-restart")]
+    restart_due: bool,
 }
 
 /// The kinds of peer-close watch (KSC4, `Object::close_watch`): a pager's request channel (the kernel's end, tagged with the pager), and a job's exception channel
@@ -252,32 +273,26 @@ enum Phase {
     Freeing,
 }
 
-/// What a teardown does next to have the objects its closed handles left unreachable collected (T265, T278): the sweep that does it
-/// must have **begun after** the handles were drained, so its roots no longer hold them. `mark` is [`Registry::sweep_epoch`] read in the
-/// same critical section that finished the drain; `epoch` and `active` are read now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CollectStep {
-    /// A sweep that began after the drain has ended: it freed the teardown's garbage, unless it ran short of memory (T177: marking
-    /// incomplete, or freeing abandoned), when the garbage floats to the next sweep, as it did before T265 for a teardown's own sweep.
-    Covered,
-    /// A sweep is running: do a slice of it (one that began after the drain covers this teardown when it ends; an older one must end before
-    /// a new one can begin).
-    Help,
-    /// No sweep runs and none has begun since the drain: begin one.
-    Start,
+/// What a creating call that was refused for want of room waits for (KSC6): the drops (`Registry::room_step`) a pass must have covered before the refusal may stand.
+/// One per call, made fresh for each call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RoomWait {
+    covered_by: Option<u64>,
 }
 
-/// [`CollectStep`] for a teardown whose drain finished at sweep number `mark`, when the last sweep begun is `epoch` and one is running if
-/// `active`. Many teardowns that end at once share the sweeps that begin after their drains, instead of each beginning one of its own
-/// after the others (each a pass over every live object: T278's slow teardowns).
-pub fn collect_step(mark: u64, epoch: u64, active: bool) -> CollectStep {
-    if active {
-        CollectStep::Help
-    } else if epoch > mark {
-        CollectStep::Covered
-    } else {
-        CollectStep::Start
+impl RoomWait {
+    pub const fn new() -> RoomWait {
+        RoomWait { covered_by: None }
     }
+}
+
+/// What a refused creating call does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomStep {
+    /// The refusal stands: no pass that began after it could free room.
+    Answer,
+    /// Help the pass by at most one slice, then make the call again after a preemption point.
+    Wait,
 }
 
 /// What one slice of a sweep did.
@@ -357,6 +372,15 @@ impl<T: Object> Registry<T> {
             promised: 0,
             timers: crate::timer::TimerSet::new(),
             closed: Default::default(),
+            wanted: false,
+            events: 0,
+            began_at: 0,
+            ended_at: 0,
+            last_freed: 0,
+            short: core::sync::atomic::AtomicBool::new(false),
+            slices: 0,
+            #[cfg(feature = "fault-collect-restart")]
+            restart_due: false,
         };
         r.prealloc();
         r
@@ -863,6 +887,10 @@ impl<T: Object> Registry<T> {
     pub fn set_caps(&mut self, objects: usize, ipc_bytes: usize) {
         self.cap = objects;
         self.ipc_cap = ipc_bytes;
+        // (the threshold stays below the cap it was made for: a lowered cap, as a test kernel's row sets, is not one that garbage may fill before the next pass)
+        self.threshold = self
+            .threshold
+            .min(self.cap.saturating_sub(4).saturating_sub(self.promised));
     }
 
     /// Bytes currently counted by the meter.
@@ -950,6 +978,8 @@ impl<T: Object> Registry<T> {
             };
             slot.refs -= 1;
             if slot.refs > 0 {
+                // (KSC6: a reference went and the object lives on: what a cycle's last outside holder does; the other event that can make garbage is a handle going into a queue, `note_transfer`)
+                self.note_event();
                 continue;
             }
             let obj = slot.obj.take().expect("slot was live");
@@ -1201,6 +1231,108 @@ impl<T: Object> Registry<T> {
         self.live > self.threshold
     }
 
+    /// Ask for a pass (KSC6: a trigger only asks; the collector thread, or a creation short of room, begins it). True when the asking is new, so the caller
+    /// wakes the collector (a request already made has woken it, and a pass that has not begun yet will cover this one too).
+    pub fn want_pass(&mut self) -> bool {
+        !core::mem::replace(&mut self.wanted, true)
+    }
+
+    /// Is a pass asked for and not begun?
+    pub fn pass_wanted(&self) -> bool {
+        self.wanted
+    }
+
+    /// The threshold trigger (called by a creating call, in the section that created): garbage may have piled up when the count has passed the threshold of the
+    /// last pass (`max(live * 2, SWEEP_MIN)` of its end, kept below the cap, OD39), and no pass runs (a running one resets the threshold when it ends). Asks for a
+    /// pass; true when the caller must wake the collector. **Does no sweep work.**
+    pub fn collect_due(&mut self) -> bool {
+        self.phase == Phase::Idle && self.needs_sweep() && self.want_pass()
+    }
+
+    /// The trigger of a teardown (KSC6): `mark` is [`Registry::sweep_epoch`] read in the section that finished the drain of the dying process's handles. A pass that
+    /// began after it has the handles no longer among its roots and covers the teardown; otherwise one is asked for (an older pass, running or not, does not
+    /// cover it). True when the caller must wake the collector. **Does no sweep work and waits for nothing** (the process ends; the pass is the collector's).
+    pub fn request_pass_after(&mut self, mark: u64) -> bool {
+        self.epoch <= mark && self.want_pass()
+    }
+
+    /// A handle was taken out of a table to go into a message (`HandleTable::remove_for_transfer`): the object may now be held only by queues, so a cycle
+    /// can have just become garbage. Counts as a garbage-making event.
+    pub fn note_transfer(&mut self) {
+        self.note_event();
+    }
+
+    fn note_event(&mut self) {
+        self.events = self.events.wrapping_add(1);
+        #[cfg(feature = "fault-collect-restart")]
+        {
+            self.restart_due = true;
+        }
+    }
+
+    /// Note that a creation was refused for want of room that garbage may hold (the cap, a job's objects or kernel bytes: not a full handle table). `&self`: the
+    /// refusal is made where the registry is only read.
+    pub fn note_short(&self) {
+        self.short
+            .store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Read and clear the shortage note.
+    pub fn take_short(&self) -> bool {
+        self.short
+            .swap(false, core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Clear the shortage note (before a creating call, so that a refusal an earlier call made does not count for this one).
+    pub fn clear_short(&self) {
+        self.short
+            .store(false, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The `sweep_step` calls that did work since the registry was made.
+    pub fn slice_count(&self) -> u64 {
+        self.slices
+    }
+
+    /// The objects the last pass that ended freed (0: none, or it ended unfinished).
+    pub fn last_freed(&self) -> usize {
+        self.last_freed
+    }
+
+    /// What a creating call that is refused for want of room does next (KSC6, OD297 layer 4): `short` says whether this refusal was for room (`take_short`).
+    /// A call is made again after a pass that **began after its shortage** has ended, and answers (the refusal stands) only when that pass freed nothing, or when
+    /// nothing has been dropped since a pass began (a pass cannot free what no drop made garbage). Until then it waits, and the kernel makes the call again
+    /// after a preemption point; each round it does at most one bounded slice of the pass (`room_wait` in the kernel).
+    pub fn room_step(&mut self, w: &mut RoomWait, short: bool) -> RoomStep {
+        if !short {
+            return RoomStep::Answer;
+        }
+        let seen = self.events;
+        match w.covered_by {
+            // the first refusal: wait for a pass that began after the last drop, unless one has already
+            None => {
+                if self.ended_at >= seen {
+                    return RoomStep::Answer;
+                }
+            }
+            Some(target) => {
+                if self.ended_at < target {
+                    // (the pass has not ended: still waiting)
+                    self.want_pass();
+                    return RoomStep::Wait;
+                }
+                // a pass that began after the shortage has ended and the call was refused again: answer if it freed nothing, or if a new pass could
+                // free nothing more
+                if self.last_freed == 0 || self.ended_at >= seen {
+                    return RoomStep::Answer;
+                }
+            }
+        }
+        w.covered_by = Some(seen);
+        self.want_pass();
+        RoomStep::Wait
+    }
+
     /// Destroy every object that is not reachable from `roots` by following held
     /// references, and return how many that was. This is how cycles are reclaimed.
     /// `roots` must list every object that something outside the registry (a handle
@@ -1228,7 +1360,7 @@ impl<T: Object> Registry<T> {
         self.phase != Phase::Idle
     }
 
-    /// The number of the last sweep begun (0 before the first): with [`collect_step`], what lets several teardowns share one sweep.
+    /// The number of the last sweep begun (0 before the first): with [`Registry::request_pass_after`], what lets several teardowns share the passes that begin after their drains.
     pub fn sweep_epoch(&self) -> u64 {
         self.epoch
     }
@@ -1242,6 +1374,9 @@ impl<T: Object> Registry<T> {
             return false;
         }
         self.epoch = self.epoch.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
+                                                   // (KSC6: whatever asked for a pass before this moment is covered by it: the garbage it wanted gone was made by drops this pass has seen)
+        self.wanted = false;
+        self.began_at = self.events;
         self.phase = Phase::Marking;
         self.mark_work.clear();
         self.mark_incomplete = false;
@@ -1316,6 +1451,19 @@ impl<T: Object> Registry<T> {
         if self.phase == Phase::Idle {
             return SweepStep::Done(0);
         }
+        self.slices = self.slices.wrapping_add(1);
+        // (KSC6's negative control: a pass that starts over whenever the graph changed. Under churn that never stops, it never ends: condition 2 of the design note)
+        #[cfg(feature = "fault-collect-restart")]
+        if self.restart_due {
+            self.restart_due = false;
+            self.epoch = self.epoch.saturating_add(1);
+            self.mark_work.clear();
+            self.cursor = 0;
+            self.swept = 0;
+            self.phase = Phase::Marking;
+            self.roots_pending = true;
+            return SweepStep::More;
+        }
         // marking (also after a shade that reached a white object while freeing: its references must be followed before anything is freed)
         let left = self.mark_some(budget);
         if !self.mark_work.is_empty() || self.roots_pending {
@@ -1326,6 +1474,7 @@ impl<T: Object> Registry<T> {
             self.mark_incomplete = false;
             self.phase = Phase::Idle;
             self.swept = 0;
+            self.pass_ended(0);
             return SweepStep::Done(0);
         }
         self.phase = Phase::Freeing;
@@ -1334,6 +1483,7 @@ impl<T: Object> Registry<T> {
         self.release_step(RELEASE_UNITS);
         if abandoned {
             self.phase = Phase::Idle;
+            self.pass_ended(0);
             return SweepStep::Done(self.swept);
         }
         if self.cursor < self.slots.len() {
@@ -1346,7 +1496,15 @@ impl<T: Object> Registry<T> {
             .max(self.live * 2)
             .min(self.cap.saturating_sub(4).saturating_sub(self.promised));
         self.phase = Phase::Idle;
+        self.pass_ended(self.swept);
         SweepStep::Done(self.swept)
+    }
+
+    /// A pass ended (finished, or ended unfinished for want of memory, T177), having freed `freed` objects: the events it covered are covered, and a creation
+    /// that waited for it may answer if the retry fails again.
+    fn pass_ended(&mut self, freed: usize) {
+        self.ended_at = self.began_at;
+        self.last_freed = freed;
     }
 
     /// The mark half of `sweep_step`: shade what the objects on the work list hold, up to `budget` of them. The budget left (each half a frame

@@ -82,6 +82,7 @@ REQUIRED = [
     "channel_txid_read", "channel_peer_closed", "user_cannot_forge_kernel_lines",
     "rights_cannot_be_widened", "stack_grows_lazily", "syscall_layer_bounds",
     "cycles_do_not_grow_memory",
+    "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
     "user_programs_are_embedded", "init_runs_in_user_mode_and_passes",
     "process_teardown_returns_every_frame", "kernel_windows_hold_what_their_formulas_say_after_init", "kernel_stack_budget", "process_exit_releases_all_objects",
     "user_store_to_kernel_memory_is_fatal", "user_load_from_kernel_memory_is_fatal",

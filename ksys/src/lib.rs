@@ -58,7 +58,7 @@ pub use proc::{
     ProtectCall, RangeBatch, RangeCall, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan,
     UnmapCall, MAP_INFO_SLICE_LEAVES, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
-pub use state::{set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, UserState};
+pub use state::{set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, Unit, UserState};
 pub use thread::{
     charge_thread, clamp_prio, credit_thread, initial_general, new_start, process_start,
     process_start_record, process_start_sections, thread_at_return, thread_blocks,

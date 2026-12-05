@@ -257,6 +257,41 @@ impl UserState {
         self.objs.sweep_step(budget)
     }
 
+    /// One bounded unit of the collector's work (KSC6, OD297 layer 4): begin a pass if none runs and one is asked for, or else one slice of the running pass.
+    /// A unit is one critical section: the caller passes a preemption point (KW1) before the next.
+    pub fn collect_unit(&mut self, budget: usize) -> Unit {
+        if self.objs.sweep_active() {
+            return Unit::Slice(self.sweep_slice(budget));
+        }
+        if self.objs.pass_wanted() && self.sweep_start() {
+            return Unit::Began;
+        }
+        Unit::Idle
+    }
+
+    /// One round of a creating call that is short of room (KSC6): the collector's unit with a pass begun if none runs (the call has asked for one, and the
+    /// collector, which has the priority it has, may not have begun it): **at most one slice** of a running pass, never the rest of it (the call is made
+    /// again after a preemption point, and the pass is the collector's: it asks nothing of this call but that bounded help).
+    pub fn help_unit(&mut self, budget: usize) -> Unit {
+        if self.objs.sweep_active() {
+            #[cfg(feature = "fault-collect-help-whole")]
+            {
+                // (the negative control: the call finishes the pass itself, so its work between two preemption points is a pass)
+                loop {
+                    if let kcore::object::SweepStep::Done(n) = self.sweep_slice(budget) {
+                        return Unit::Slice(kcore::object::SweepStep::Done(n));
+                    }
+                }
+            }
+            #[cfg(not(feature = "fault-collect-help-whole"))]
+            return Unit::Slice(self.sweep_slice(budget));
+        }
+        if self.sweep_start() {
+            return Unit::Began;
+        }
+        Unit::Idle
+    }
+
     /// Every object something outside the registry can still reach: all processes' handles
     /// **and the kernel's own** (the creator ends of bootstrap channels). Any sweep must use
     /// all of these (a root left out is destroyed, whatever still points at it).
@@ -550,4 +585,15 @@ pub fn set_interrupt_in(
         }
     }
     had
+}
+
+/// What one unit of the collector's work did (`UserState::collect_unit`, `help_unit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// Nothing to do: no pass runs and none is asked for (or one could not begin).
+    Idle,
+    /// A pass began.
+    Began,
+    /// A slice of the running pass was run.
+    Slice(kcore::object::SweepStep),
 }
