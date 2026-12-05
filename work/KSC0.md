@@ -21,6 +21,9 @@ reads. It starts when `as-scale` (T335) has landed on `main`.
 **First: Q-SWEEP** (owner, 2026-12-04). How the kernel collects unreachable objects at scale is decided before any child starts;
 KSC1 is blocked by it, and KSC4 item 4 is rewritten to fit the answer.
 
+**Also: T339** (filed 2026-12-05 at the owner's request): the scheduler's pull, push and placement still scan a run-queue level thread by thread
+under the source hart's lock; it rides with KSC2.
+
 | # | Item | What | Size (lines of diff) | Review | Blocked by |
 |---|---|---|---|---|---|
 | 1 | KSC1 | Per-class lock-take counters, and the per-syscall total time beside `OBJ`'s wait (T252's M1) | 400-700 | default | Q-SWEEP (the epic starts after T335) |
