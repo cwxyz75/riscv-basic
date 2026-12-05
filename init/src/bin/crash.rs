@@ -2907,9 +2907,10 @@ fn cloned_signaller() -> i32 {
 /// `c` at 24 (offsets are byte offsets into the mapping):
 /// `b'W'` `futex_wait(o1, expected a, relative timeout b ms (0: poll), flags, bitset c)`; `b'K'` `futex_wake(o1, count a, flags, bitset c)` (a1 is the count);
 /// `b'Q'` `futex_requeue(o1, o2, wake a, requeue b, expected c, flags)` (a1 woken, a2 moved); `b'L'` `futex_lock_pi(o1, relative timeout b ms, flags)`;
-/// `b'U'` `futex_unlock_pi(o1, flags)`; `b'T'` store `a` at o1; `b'G'` load o1 (a1); `b'D'` do `a` (`b'U'` unlock, `b'X'` exit now) at o1 after waiting `b` ms
+/// `b'U'` `futex_unlock_pi(o1, flags)` (the PI calls take the 64-bit, 8-aligned word at o1: OD289); `b'T'` store the 64-bit value `a | c << 32` at o1; `b'G'` load the 64-bit word at o1
+/// (a1 its low half, a2 its high half); `b'D'` do `a` (`b'U'` unlock, `b'X'` exit now) at o1 after waiting `b` ms
 /// (the reply to `b'D'` comes after a `b'U'`, and never after a `b'X'`); `b'F'` store `a` and `c` at o1 by turns, as fast as it can, for `b` ms or until the word
-/// at o2 is not 0 (a1 is how many stores: T335 slice D's rewriter of a PI word); `b'A'` touch every page of the mapping (a1 is how many); `b'H'` at priority `a`, sleep on o1 (with the flags)
+/// at o2 (32 bits) is not 0, the two 64-bit values being the words at o2 + 8 and o2 + 16 (a1 is how many stores: T335 slice D's rewriter of a PI word); `b'A'` touch every page of the mapping (a1 is how many); `b'H'` at priority `a`, sleep on o1 (with the flags)
 /// until it is not 0, `b` ms at most, then spin for `c` ms or until the word at o2 is not 0 (a busy thread outside the tested process: OD284's inversion test; the
 /// status is `thread_set_sched`'s, or a refused sleep's). The process ends when the channel closes or a command is not one of these.
 fn futex_peer() -> i32 {
@@ -2932,6 +2933,7 @@ fn futex_peer() -> i32 {
     let base = m.a1 as u64;
     rt::sys::channel_write(rt::BOOTSTRAP, [1u8].as_ptr(), 1, core::ptr::null(), 0);
     let word = |off: u32| (base + u64::from(off)) as *const u32;
+    let word64 = |off: u32| (base + u64::from(off)) as *const u64;
     loop {
         if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
             return 0;
@@ -2964,18 +2966,28 @@ fn futex_peer() -> i32 {
                 (r.status, r.a1 as u32, r.a2 as u32)
             }
             b'L' => {
-                let r = rt::sys::futex_lock_pi_flags(word(o1), after(bb), flags);
+                let r = rt::sys::futex_lock_pi_flags(word64(o1), after(bb), flags);
                 (r.status, 0, 0)
             }
-            b'U' => (rt::sys::futex_unlock_pi_flags(word(o1), flags).status, 0, 0),
+            b'U' => (
+                rt::sys::futex_unlock_pi_flags(word64(o1), flags).status,
+                0,
+                0,
+            ),
             b'T' => {
                 // SAFETY: inside the mapping the test sized for it (a read-only mapping faults, which the test would see as the process ending).
-                unsafe { core::ptr::write_volatile(word(o1) as *mut u32, a) };
+                unsafe {
+                    core::ptr::write_volatile(
+                        word64(o1) as *mut u64,
+                        u64::from(a) | u64::from(cc) << 32,
+                    )
+                };
                 (0, 0, 0)
             }
             b'G' => {
                 // SAFETY: as above.
-                (0, unsafe { core::ptr::read_volatile(word(o1)) }, 0)
+                let v = unsafe { core::ptr::read_volatile(word64(o1)) };
+                (0, v as u32, (v >> 32) as u32)
             }
             b'A' => {
                 // (every page of the mapping touched: a translation of each, which a walk over the VMO's mappers then has to change)
@@ -2991,13 +3003,20 @@ fn futex_peer() -> i32 {
                 // (one store a turn, the clock read between two: each value stands about as long as the other)
                 let until = rt::sys::clock_get() + u64::from(bb);
                 let mut n = 0u32;
+                // SAFETY: as above (the two values at o2 + 8 and o2 + 16, which the test wrote before the command).
+                let (va, vc) = unsafe {
+                    (
+                        core::ptr::read_volatile(word64(o2 + 8)),
+                        core::ptr::read_volatile(word64(o2 + 16)),
+                    )
+                };
                 // SAFETY: as above (the stop word at o2).
                 while rt::sys::clock_get() < until
                     && unsafe { core::ptr::read_volatile(word(o2)) } == 0
                 {
-                    let v = if n.is_multiple_of(2) { a } else { cc };
+                    let v = if n.is_multiple_of(2) { va } else { vc };
                     // SAFETY: as above.
-                    unsafe { core::ptr::write_volatile(word(o1) as *mut u32, v) };
+                    unsafe { core::ptr::write_volatile(word64(o1) as *mut u64, v) };
                     n = n.wrapping_add(1);
                 }
                 (0, n, 0)
@@ -3037,7 +3056,11 @@ fn futex_peer() -> i32 {
                 if a == u32::from(b'X') {
                     return 0;
                 }
-                (rt::sys::futex_unlock_pi_flags(word(o1), flags).status, 0, 0)
+                (
+                    rt::sys::futex_unlock_pi_flags(word64(o1), flags).status,
+                    0,
+                    0,
+                )
             }
             _ => return 3,
         };

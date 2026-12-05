@@ -45,7 +45,7 @@ pub struct Tcb {
     /// First, so that `rt::start_arg` finds the thread's start argument through `tp` as it does for a thread that entered at `rt_start` (T244).
     block: rt::ThreadBlock,
     /// The kernel's id of the thread, once asked for (0: not yet; `my_tid`).
-    tid: AtomicU32,
+    tid: AtomicU64,
     me: *mut Tcb,
     errno: c_int,
     state: AtomicU32,
@@ -100,7 +100,7 @@ fn new_tcb(main: bool, handle: u64) -> *mut Tcb {
             magic: rt::THREAD_BLOCK_MAGIC,
             start_arg: 0,
         },
-        tid: AtomicU32::new(0),
+        tid: AtomicU64::new(0),
         me: core::ptr::null_mut(),
         errno: 0,
         state: AtomicU32::new(0),
@@ -188,7 +188,7 @@ pub type PthreadT = usize;
 extern "C" fn thread_main(tcb_addr: usize, tid: usize) -> ! {
     let t = tcb_addr as *mut Tcb;
     // SAFETY: `t` was filled by `pthread_create` before the thread started. (A new thread's `a1` is its kernel thread id.)
-    unsafe { (*t).tid.store(tid as u32, Ordering::Relaxed) };
+    unsafe { (*t).tid.store(tid as u64, Ordering::Relaxed) };
     set_tcb(t); // (the kernel already set `tp` from the spawn record; this is the same value)
                 // SAFETY: `t` was filled by `pthread_create` before the thread started.
     let ret = unsafe { ((*t).start.expect("a thread has an entry"))((*t).arg) };
@@ -472,7 +472,9 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(a: *mut Attr, state: c_int)
 ///   holds the owner's kernel thread id, which is what lets the kernel lend its priority and say that the owner died holding it (OD270).
 #[repr(C)]
 pub struct Mutex_ {
-    state: AtomicU32,
+    /// A plain mutex's 0/1/2 word is the low 32 bits of this (a futex word is 32 bits; RISC-V is little-endian: `plain`); a priority-inheritance mutex's is the whole
+    /// 64-bit PI lock word, 8-byte aligned as the kernel wants it (OD289): owner tid in bits 0-61, `OWNER_DIED` bit 62, `WAITERS` bit 63.
+    state: AtomicU64,
     kind: AtomicU32,
     count: u32,
     owner: AtomicUsize,
@@ -492,11 +494,21 @@ const K_INCONSISTENT: u32 = 0x100;
 const K_NOTRECOVERABLE: u32 = 0x200;
 
 /// The owner-died bit of a PI word (SCHED-SMP-SPEC 4.8): the kernel sets it, and refuses the lock, when the owner's thread or process ended holding it.
-const OWNER_DIED: u32 = 1 << 30;
+const OWNER_DIED: u64 = 1 << 62;
+/// The owner bits of a PI word (a thread id fits them: the kernel's ids stop at 2^62 - 1).
+const OWNER_MASK: u64 = (1 << 62) - 1;
 
 const EOWNERDEAD: c_int = 130;
 const ENOTRECOVERABLE: c_int = 131;
 const ENOTSUP: c_int = 95;
+
+/// A plain (non-PI) mutex's futex word: the low half of its state word (a futex word is 32 bits).
+unsafe fn plain<'a>(m: *mut Mutex_) -> &'a AtomicU32 {
+    const _: () = assert!(cfg!(target_endian = "little"));
+    // SAFETY: the state word is 8 bytes at an 8-aligned address, its low 32 bits are the first four (little-endian), and a mutex is a plain one or a PI one for good
+    // (its kind is fixed at `pthread_mutex_init`), so nothing else treats these four bytes as another type.
+    AtomicU32::from_ptr((*m).state.as_ptr().cast::<u32>())
+}
 
 /// The futex flags word a lock with these kind bits uses.
 fn futex_flags_of(kind: u32) -> u64 {
@@ -571,7 +583,7 @@ pub(crate) fn wake_flags(w: &AtomicU32, count: u32, flags: u64, bits: u32) {
 
 /// The kernel's thread id of the calling thread: the owner a priority-inheritance word holds, and who owns a shared lock (a thread control block's address means nothing in another
 /// process). Cached in the thread's control block (a fork child clears it: `forget_tid`).
-pub fn my_tid() -> u32 {
+pub fn my_tid() -> u64 {
     let t = tcb();
     if !t.is_null() {
         // SAFETY: a TCB made by this library lives until its thread is joined.
@@ -580,7 +592,7 @@ pub fn my_tid() -> u32 {
             return v;
         }
     }
-    let id = rt::sys::thread_record(0).map_or(0, |r| r.tid as u32);
+    let id = rt::sys::thread_record(0).map_or(0, |r| r.tid);
     if !t.is_null() && id != 0 {
         // SAFETY: as above.
         unsafe { (*t).tid.store(id, Ordering::Relaxed) };
@@ -752,8 +764,8 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
     }
     let flags = futex_flags_of(kind);
     let tid = my_tid();
-    if tid == 0 || tid > 0x3fff_ffff {
-        return ENOTSUP; // (the word holds 30 bits of thread id)
+    if tid == 0 || tid > OWNER_MASK {
+        return EINVAL; // (cannot happen: the kernel's ids stop at 2^62 - 1, the word's 62 bits)
     }
     let w = &(*m).state;
     loop {
@@ -801,7 +813,7 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
                 if v != before {
                     continue;
                 }
-                if v & 0x3fff_ffff == tid {
+                if v & OWNER_MASK == tid {
                     return if wait == Wait::Never { EBUSY } else { EDEADLK };
                 }
                 return EINVAL;
@@ -810,14 +822,13 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
             Some(Status::Interrupted) | Some(Status::NoMemory) | Some(Status::Retry) => {
                 rt::sys::thread_yield();
             }
-            Some(Status::NotSupported) => return ENOTSUP,
             _ => return EINVAL,
         }
     }
 }
 
 /// The caller now owns the PI word. A robust mutex that was left unrecoverable is let go and refused; one whose owner died is the caller's, inconsistent.
-unsafe fn pi_acquired(m: *mut Mutex_, tid: u32, owner_died: bool) -> c_int {
+unsafe fn pi_acquired(m: *mut Mutex_, tid: u64, owner_died: bool) -> c_int {
     let kind = (*m).kind.load(Ordering::Relaxed);
     if kind & K_NOTRECOVERABLE != 0 {
         pi_release(m, kind, tid);
@@ -833,7 +844,7 @@ unsafe fn pi_acquired(m: *mut Mutex_, tid: u32, owner_died: bool) -> c_int {
 }
 
 /// Let go of a PI word the caller owns: compare-and-swap of its id to 0, or the kernel's hand-over when waiters have marked it.
-unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u32) {
+unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
     let w = &(*m).state;
     if w.compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
         .is_err()
@@ -863,14 +874,13 @@ unsafe fn mutex_lock(m: *mut Mutex_, wait: Wait, contended: bool) -> c_int {
     }
     let flags = futex_flags_of(kind);
     let got = match wait {
-        Wait::Never => (*m)
-            .state
+        Wait::Never => plain(m)
             .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
             .is_ok(),
-        Wait::Forever if contended => lock_slow(&(*m).state, u64::MAX, flags),
-        Wait::Forever => lock_word(&(*m).state, u64::MAX, flags),
-        Wait::Until(ms) if contended => lock_slow(&(*m).state, ms, flags),
-        Wait::Until(ms) => lock_word(&(*m).state, ms, flags),
+        Wait::Forever if contended => lock_slow(plain(m), u64::MAX, flags),
+        Wait::Forever => lock_word(plain(m), u64::MAX, flags),
+        Wait::Until(ms) if contended => lock_slow(plain(m), ms, flags),
+        Wait::Until(ms) => lock_word(plain(m), ms, flags),
     };
     if !got {
         return if wait == Wait::Never {
@@ -920,11 +930,11 @@ pub unsafe extern "C" fn pthread_mutex_unlock(m: *mut Mutex_) -> c_int {
             (*m).kind
                 .fetch_xor(K_INCONSISTENT | K_NOTRECOVERABLE, Ordering::Relaxed);
         }
-        pi_release(m, kind, me as u32);
+        pi_release(m, kind, me as u64);
         return 0;
     }
-    if (*m).state.swap(0, Ordering::Release) == 2 {
-        wake_on(&(*m).state, 1, futex_flags_of(kind));
+    if plain(m).swap(0, Ordering::Release) == 2 {
+        wake_on(plain(m), 1, futex_flags_of(kind));
     }
     0
 }
@@ -1036,7 +1046,7 @@ fn one_region(a: usize, b: usize) -> bool {
 /// word's waiters are queued by the kernel's own unlock, which a plain requeue would bypass).
 unsafe fn note_mutex(c: *mut Cond, m: *mut Mutex_, state: u32) {
     let kind = (*m).kind.load(Ordering::Relaxed);
-    let word = (*m).state.as_ptr() as usize;
+    let word = plain(m).as_ptr() as usize;
     let same = (kind & K_SHARED != 0) == (state & C_SHARED != 0);
     if kind & K_PI != 0 || !same {
         if state & C_REQUEUE != 0 {

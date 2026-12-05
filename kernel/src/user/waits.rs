@@ -248,7 +248,6 @@ fn pi_status(e: kcore::pifutex::PiError) -> Status {
     match e {
         kcore::pifutex::PiError::BadState => Status::BadState,
         kcore::pifutex::PiError::NotOwner => Status::AccessDenied,
-        kcore::pifutex::PiError::NoId => Status::NotSupported,
         kcore::pifutex::PiError::NoMemory => Status::NoMemory,
     }
 }
@@ -410,7 +409,7 @@ fn pi_owner_now(s: &UserState, me: u64, a: [u64; 6]) -> Result<Option<u64>, Stat
     let v = kcore::pifutex::Word::load(&kmem::PhysWord(w.pa));
     Ok(match v & kcore::pifutex::OWNER_MASK {
         0 => None,
-        t => s.pid_of(Tid::from(t)),
+        t => s.pid_of(t),
     })
 }
 

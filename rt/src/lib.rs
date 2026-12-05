@@ -1034,14 +1034,14 @@ pub mod sys {
             ],
         )
     }
-    /// Take the priority-inheritance futex at `addr` (the slow path: user code first tries a compare-and-swap of 0 to its tid, bits 0 to 29 of the
-    /// word); `deadline` in milliseconds as `futex_wait`. OK when the caller owns it. While it waits the owner runs at least at the caller's priority.
+    /// Take the priority-inheritance futex at `addr` (the slow path: user code first tries a compare-and-swap of 0 to its tid, bits 0 to 61 of the
+    /// 64-bit word, which is 8-byte aligned: any other address is INVALID_ARGS, OD289); `deadline` in milliseconds as `futex_wait`. OK when the caller owns it. While it waits the owner runs at least at the caller's priority.
     /// NO_MEMORY (the kernel could not make room to queue the caller; nothing changed) means try again.
-    pub fn futex_lock_pi(addr: *const u32, deadline: u64) -> Ret {
+    pub fn futex_lock_pi(addr: *const u64, deadline: u64) -> Ret {
         futex_lock_pi_ns(addr, deadline_ns(deadline))
     }
     /// `futex_lock_pi` with the deadline in nanoseconds.
-    pub fn futex_lock_pi_ns(addr: *const u32, deadline: u64) -> Ret {
+    pub fn futex_lock_pi_ns(addr: *const u64, deadline: u64) -> Ret {
         syscall(
             FUTEX_LOCK_PI,
             [addr as usize, deadline as usize, 0, 0, 0, 0],
@@ -1049,7 +1049,7 @@ pub mod sys {
     }
     /// `futex_lock_pi` with the flags word (SHARED: the futex is the VMO and the offset, and the owner may be a thread of another process that maps the
     /// word writable, OF4). The deadline is in milliseconds as `futex_lock_pi`'s.
-    pub fn futex_lock_pi_flags(addr: *const u32, deadline: u64, flags: u64) -> Ret {
+    pub fn futex_lock_pi_flags(addr: *const u64, deadline: u64, flags: u64) -> Ret {
         syscall(
             FUTEX_LOCK_PI,
             [
@@ -1063,11 +1063,11 @@ pub mod sys {
         )
     }
     /// Release the priority-inheritance futex at `addr` (the slow path): the lock goes to the highest-priority waiter, or the word becomes 0.
-    pub fn futex_unlock_pi(addr: *const u32) -> Ret {
+    pub fn futex_unlock_pi(addr: *const u64) -> Ret {
         syscall(FUTEX_UNLOCK_PI, [addr as usize, 0, 0, 0, 0, 0])
     }
     /// `futex_unlock_pi` with the flags word (SHARED, OF4).
-    pub fn futex_unlock_pi_flags(addr: *const u32, flags: u64) -> Ret {
+    pub fn futex_unlock_pi_flags(addr: *const u64, flags: u64) -> Ret {
         syscall(FUTEX_UNLOCK_PI, [addr as usize, flags as usize, 0, 0, 0, 0])
     }
     pub fn interrupt_create(resource: u64, irq: u32) -> Ret {

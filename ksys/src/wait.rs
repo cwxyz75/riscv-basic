@@ -534,6 +534,10 @@ pub fn futex_pi_resolve<M: PhysMem>(
     lock: bool,
 ) -> Result<PiWord, Status> {
     let fl = futex_flags(flags, 0, false)?;
+    // (OD289: the lock word is 64 bits and 8-byte aligned; the check comes first, so a shared word at a bad address answers the same)
+    if addr & 7 != 0 {
+        return Err(Status::InvalidArgs);
+    }
     if !us.procs.contains_key(&me) {
         return Err(Status::BadState);
     }
