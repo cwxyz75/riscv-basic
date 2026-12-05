@@ -34224,7 +34224,7 @@ extern "C" fn shp_rewriter(arg: usize) -> ! {
 /// runs only with two or more, and it ends at the first answer. **Lock**: the word names one of 24 live threads of the process and changes, with the waiters bit
 /// clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed 23 times in 24), so a call that has to set the
 /// bit gives up with SHOULD_WAIT about half the time; the other calls queue and time out (TIMED_OUT). **Unlock**: the caller owns the word and the rewriter
-/// toggles its waiters bit, so each try of the clearing compare-and-swap fails at best half the time, and 16 in a row is at best one call in 65,000, and far
+/// toggles its waiters bit, so each try of the clearing compare-and-swap fails about half the time, and 16 in a row is about one call in 65,000, and far
 /// fewer when the rewriter's vCPU shares host cores (SFU8: one CI boot made 1.7 million calls in a minute and never saw it): so the unlock row is not required
 /// to answer SHOULD_WAIT here (it is reported when it comes; the kcore model decides it) and every answer it gives must be one the call may give. The lock row
 /// is required, and depends on the rewriter running on a hart of its own at the same time as the call. Every other answer is a failure of the test.
@@ -34293,7 +34293,7 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
         )?;
         SHP_WORD.store(me_tid, Ordering::SeqCst);
         SHP_GO.store(1, Ordering::SeqCst);
-        // (SHOULD_WAIT here needs 16 compare-and-swaps in a row to lose to the rewriter, about one call in 65,000 at the very best, and the odds fall off
+        // (SHOULD_WAIT here needs 16 compare-and-swaps in a row to lose to the rewriter, about one call in 65,000, and the odds fall off
         // steeply with the share of the time the rewriter's vCPU runs beside this one: on a loaded host it is never seen in minutes, SFU8. So the call is not
         // required to answer it: the calls go on for a while, every answer must be one the call may give, and an answer of SHOULD_WAIT is reported when it
         // comes. The unlock's SHOULD_WAIT is decided, deterministically, by `a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed`
