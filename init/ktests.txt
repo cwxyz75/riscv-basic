@@ -9,6 +9,7 @@ handle_syscalls_reject_bad_values
 a_process_holds_twenty_thousand_handles
 event_syscalls
 handle_calls_take_no_memory_lock
+lock_takes_are_counted_per_class
 channel_create_takes_only_the_job_ledger
 channel_round_trip
 channel_sends_handles

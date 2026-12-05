@@ -26,6 +26,7 @@
 
 pub mod aslock;
 pub mod owner;
+pub mod stats;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
@@ -281,6 +282,14 @@ pub trait Machine {
     fn acquired(class: Class, instance: u32);
     /// ... and has released it.
     fn released(class: Class, instance: u32);
+    /// The machine's clock, for the time a contended take waits (KSC1). The default has none (waits are counted, not timed).
+    fn cycles() -> u64 {
+        0
+    }
+    /// The hart took a lock of `class` (KSC1): `contended` says it found the lock held, `waited` is the clock units from its first wait step
+    /// to the lock being its own (0 when not contended). The kernel adds them to the hart's [`stats::HartStats`]. Called once per take, with
+    /// the lock held and interrupts off.
+    fn counted(_class: Class, _contended: bool, _waited: u64) {}
 }
 
 /// The calling hart's index as the ticket lock's owner id (`kcore::ticket` keeps `id + 1` in a `u32`, 0 meaning free). Panics
@@ -344,7 +353,18 @@ impl<T, M: Machine> Spin<T, M> {
             self.class
         );
         let depth = Depth::new();
-        self.ticket.lock(me, &depth, M::relax);
+        // (KSC1: a take that never has to look twice is uncontended; the wait is timed from its first look)
+        let first_wait = core::cell::Cell::new(None::<u64>);
+        self.ticket.lock(me, &depth, || {
+            if first_wait.get().is_none() {
+                first_wait.set(Some(M::cycles()));
+            }
+            M::relax()
+        });
+        match first_wait.get() {
+            Some(t0) => M::counted(self.class, true, M::cycles().saturating_sub(t0)),
+            None => M::counted(self.class, false, 0),
+        }
         Guard {
             lock: self,
             depth,
@@ -365,6 +385,7 @@ impl<T, M: Machine> Spin<T, M> {
         // (a successful try_lock is a take like any other: the checker sees it after the fact, which is as good for
         // order violations because the violation is a property of the sequence, not of the wait)
         M::acquired(self.class, self.instance);
+        M::counted(self.class, false, 0);
         Some(Guard {
             lock: self,
             depth,

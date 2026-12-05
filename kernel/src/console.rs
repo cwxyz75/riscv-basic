@@ -101,12 +101,25 @@ fn with_uart<R>(f: impl FnOnce() -> R) -> R {
         let outer = UART_OWNER.load(Ordering::Relaxed) != me;
         if outer {
             crate::bkl::lock_taken(crate::bkl::Class::Uart);
+            let mut first_wait = 0u64;
             while UART_OWNER
                 .compare_exchange(0, me, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
+                if first_wait == 0 {
+                    first_wait = crate::timer::now().max(1);
+                }
                 core::hint::spin_loop();
             }
+            crate::bkl::lock_counted(
+                crate::bkl::Class::Uart,
+                first_wait != 0,
+                if first_wait == 0 {
+                    0
+                } else {
+                    crate::timer::now().saturating_sub(first_wait)
+                },
+            );
             OUTPUT_TAKES.fetch_add(1, Ordering::Relaxed);
         }
         let r = f();

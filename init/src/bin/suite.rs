@@ -184,6 +184,196 @@ fn mem_takes_of(
     })
 }
 
+/// KSC1 (OD275: acceptance is structural): the lock-take counters of the calling hart, per lock class, as `debug_stat` 310 to 312 give them (the class
+/// numbers are `klock::Class`'s, 1 to 17: `OBJ` is 1, `AS` 2). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `measure` brackets a
+/// closure and says what it cost, net of the readings' own sections.
+#[derive(Clone, Copy)]
+struct LockTakes {
+    /// The hart the readings were made on.
+    hart: u64,
+    /// Per class (index = number less one): takes, contended takes, the time the contended ones waited.
+    per: [[u64; 3]; LockTakes::CLASSES],
+}
+
+impl LockTakes {
+    const CLASSES: usize = 17;
+    /// The class numbers the tests name.
+    const OBJ: usize = 0;
+    const AS: usize = 1;
+
+    fn read(which: u64, class: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [
+                rt::debug::handle() as usize,
+                which as usize,
+                class + 1,
+                0,
+                0,
+                0,
+            ],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+
+    /// Every class's counters on the calling hart; `None` when the readings were not all made on one hart. (Each reading is a `debug_stat` call, which
+    /// takes one section of `OBJ` for its handle check after it reads: so the readings of a snapshot are `OBJ` takes in the delta to the next one.)
+    fn snapshot() -> Option<LockTakes> {
+        let mut t = LockTakes {
+            hart: u64::MAX,
+            per: [[0; 3]; LockTakes::CLASSES],
+        };
+        let low = (1u64 << 56) - 1;
+        for class in 0..LockTakes::CLASSES {
+            for (field, which) in [310u64, 311, 312].into_iter().enumerate() {
+                let v = Self::read(which, class);
+                if v == u64::MAX {
+                    return None;
+                }
+                if t.hart == u64::MAX {
+                    t.hart = v >> 56;
+                } else if v >> 56 != t.hart {
+                    return None;
+                }
+                t.per[class][field] = v & low;
+            }
+        }
+        Some(t)
+    }
+
+    /// What was counted between `before` and a snapshot taken now: the raw difference, with the readings' own sections of `OBJ` in it. `None` when the two
+    /// were on different harts.
+    fn delta(before: &LockTakes) -> Option<LockTakes> {
+        let now = Self::snapshot()?;
+        if now.hart != before.hart {
+            return None;
+        }
+        let mut d = now;
+        for (c, row) in d.per.iter_mut().enumerate() {
+            for (f, v) in row.iter_mut().enumerate() {
+                *v = v.wrapping_sub(before.per[c][f]);
+            }
+        }
+        Some(d)
+    }
+
+    /// What `f` cost on one hart: the counters between two snapshots with the cost of a snapshot's own readings taken out (measured, not assumed: an
+    /// empty bracket first, whose takes of `OBJ` are the readings'). `None` when a bracket moved between harts.
+    fn measure(f: &mut dyn FnMut() -> Outcome) -> Result<Option<LockTakes>, Detail> {
+        let Some(a) = Self::snapshot() else {
+            return Ok(None);
+        };
+        let Some(own) = Self::delta(&a) else {
+            return Ok(None);
+        };
+        // (the snapshot just taken to measure `own` is the one the bracket starts from: `own` includes the readings of the snapshot before it, and the next
+        // delta includes the readings of this one, the same number)
+        let Some(b) = Self::snapshot() else {
+            return Ok(None);
+        };
+        f()?;
+        let Some(mut d) = Self::delta(&b) else {
+            return Ok(None);
+        };
+        if d.hart != own.hart {
+            return Ok(None);
+        }
+        for (c, row) in d.per.iter_mut().enumerate() {
+            for (f, v) in row.iter_mut().enumerate() {
+                *v = v.saturating_sub(own.per[c][f]);
+            }
+        }
+        Ok(Some(d))
+    }
+
+    fn takes(&self, class: usize) -> u64 {
+        self.per[class][0]
+    }
+}
+
+/// KSC1: the lock-take counters count per class, exactly. On one hart, a `handle_duplicate` and a `handle_close` of an event take `OBJ` exactly as
+/// many times as the code makes sections, and never `AS`.
+///
+/// The sections, read from `kernel/src/arch/riscv64/trap.rs` and `kernel/src/user/trap.rs`. Every call, whatever it is, costs 4 outside its own
+/// sections: the trap entry (`bkl::lock` around `fp::trap_entry`, 1) and the way back to user mode (`park_while_stopped`, `apply_pending_regs` and
+/// `activate_current`, one section each: 3); the tail's own take happens only when a switch, the heap or a kill is pending, which can only add
+/// (hence the least of several attempts). Then:
+/// * `handle_duplicate` (`object_call`): the call's section (`irq::without(dispatch)`, 1) and `commit_wake` (1; the call is not in the list that
+///   runs `notify`, and a duplicate grows no table, so `settle_handle_table` returns before the lock): 2.
+/// * `handle_close` (`object_call`): the call's section (1), the release of what the close left owed (`release_step`, one `locked_state`: 1, the close of
+///   a duplicate leaves nothing owed), the reap of closed job exception channels (`locked_state`, 1, nothing owed after), `notify` (`bkl::ensure`: 1)
+///   and `commit_wake` (1): 5.
+///
+/// So 4 + 2 + 4 + 5 = 15 in all (a first boot of this test read 6 for the duplicate alone and 9 for the close alone, which is how the fixed 4 was
+/// found: a count by reading only the call's own path had said 7). Two controls: an empty bracket costs nothing (the readings' own sections are taken out), and a call over memory (`vmo_write` into a
+/// new VMO takes the caller's `AS`) moves the `AS` counter, so the zero below is not a counter that never moves.
+fn lock_takes_are_counted_per_class() -> Outcome {
+    const OBJ_SECTIONS: u64 = (4 + 2) + (4 + 5);
+    let e = event()?;
+    // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
+    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ok(sys::handle_close(d), "close")?;
+    // over up to eight attempts (a thread moved between harts, or another thread's takes on the same hart, which can only add): the least is the call's
+    let mut best: [Option<LockTakes>; 3] = [None, None, None];
+    for _ in 0..8 {
+        let empty = LockTakes::measure(&mut || Ok(()))?;
+        let pair = LockTakes::measure(&mut || {
+            let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+            ok(sys::handle_close(d), "close")?;
+            Ok(())
+        })?;
+        let byte = [1u8];
+        let memory = LockTakes::measure(&mut || {
+            let v = vmo(1)?;
+            ensure_eq!(
+                st(sys::vmo_write(v, 0, byte.as_ptr(), 1)),
+                Some(S::Ok),
+                "a write that commits a page"
+            );
+            ok(sys::handle_close(v), "close the VMO")?;
+            Ok(())
+        })?;
+        for (slot, got) in best.iter_mut().zip([empty, pair, memory]) {
+            let Some(got) = got else { continue };
+            if slot.is_none_or(|b| got.takes(LockTakes::OBJ) < b.takes(LockTakes::OBJ)) {
+                *slot = Some(got);
+            }
+        }
+        if best[0].is_some_and(|b| b.takes(LockTakes::OBJ) == 0)
+            && best[1].is_some_and(|b| b.takes(LockTakes::OBJ) == OBJ_SECTIONS)
+        {
+            break;
+        }
+    }
+    let [Some(empty), Some(pair), Some(memory)] = best else {
+        return Err(detail("no attempt stayed on one hart"));
+    };
+    ensure_eq!(
+        empty.takes(LockTakes::OBJ),
+        0,
+        "OBJ takes of an empty bracket (the readings' own, taken out)"
+    );
+    ensure_eq!(
+        pair.takes(LockTakes::OBJ),
+        OBJ_SECTIONS,
+        "OBJ takes by handle_duplicate and handle_close"
+    );
+    ensure_eq!(
+        pair.takes(LockTakes::AS),
+        0,
+        "AS takes by handle_duplicate and handle_close"
+    );
+    ensure!(
+        memory.takes(LockTakes::AS) >= 1,
+        "a vmo_write took no AS: the counter does not move"
+    );
+    Ok(())
+}
+
 /// T304 (T204): a call that touches no memory takes none of the three memory locks. A thousand `handle_duplicate` and `handle_close` of an
 /// event, and a thousand `event_signal`s, cost no take of `VMO`, `JOBS` or `FRAME` on the caller's hart (`debug_stat` 241 to 243, counted by
 /// the locks' own acquire hook, so a side door to memory is seen too). A release kernel counts nothing and answers 0.
@@ -39372,6 +39562,10 @@ pub fn app_main() -> i32 {
         (
             "handle_calls_take_no_memory_lock",
             handle_calls_take_no_memory_lock,
+        ),
+        (
+            "lock_takes_are_counted_per_class",
+            lock_takes_are_counted_per_class,
         ),
         (
             "channel_create_takes_only_the_job_ledger",
