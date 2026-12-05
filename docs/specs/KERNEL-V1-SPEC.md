@@ -827,3 +827,32 @@ The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's
 2. **Section 2.5, the backstops table.** The row "User threads: RAM / 64 KiB, at most the kernel-stack window" becomes "User threads: RAM / 64 KiB". The
    kernel-stack window is sized at boot to hold that many slots and placed with the kernel's layout (the base and size are boot-time values, not ABI
    constants); KASLR places it like any other region.
+
+
+## Amendment 2026-12-05: collecting unreachable objects at scale: the in-flight graph, in the background (OD297, Q-SWEEP) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-05, answering Q-SWEEP with the layered
+design and "you have my approval on the spec amendment"); an agent may not amend a spec without it.** The background, the survey of other
+kernels and the pitfalls are in `docs/records/notes/2026-12-05-object-collection-design.md`.
+
+Section 4.6 ("The reachability sweep") is replaced by this:
+
+1. **Reference counting.** An object is freed when its last counted reference goes. Every kernel structure that holds an object (a handle
+   table entry, a queued message, a mapping, a binding, a timer, the kernel's own holds) is a counted reference, or is shown, in INVARIANTS,
+   unable to be part of a cycle.
+2. **Direct cycles are refused at send time**, as today: a message written by `channel_write` or `channel_call` never carries either endpoint
+   of the channel it is written to (NOT_SUPPORTED). No other transfer is refused for cycles; the collector handles the rest.
+3. **The collector looks only at the in-flight graph.** An object can be unreachable while still referenced only if every reference to it is
+   held by a queued message. The collector considers only such objects (and the messages that hold them), so a pass costs in proportion to
+   what is in flight, not to the number of live objects or processes. *(Built in `obj-split`, against its per-object locks; until then the
+   pass keeps today's roots, every handle table and the kernel's.)*
+4. **Collection runs in the background.** A kernel thread runs the passes, started when the objects in flight pass a threshold or when a
+   creation is short of room. No system call and no process exit runs a pass. A creating call short of room advances a running pass by at
+   most one bounded slice and is then made again by the kernel after a preemption point, so it answers QUOTA or NO_MEMORY only when a finished
+   pass found nothing to free. The collector thread has a priority that a busy system cannot starve.
+5. **A pass is sliced and never restarts.** Each slice is bounded (KW1). While a pass runs, every reference made or moved marks its object as
+   alive (the barrier of SW1), and an object made during a pass is born marked; garbage made during a pass is freed by a later pass. A pass
+   finishes in a number of slices bounded by its graph at the start plus what is added during it.
+
+The figure of 256 objects per locked section and the sweep epoch of the old 4.6 remain implementation choices of the collector (OD entries),
+not contract.

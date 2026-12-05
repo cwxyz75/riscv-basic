@@ -32,6 +32,7 @@ are what make a per-object commit possible.
 | 3 | OSP3 | Handle tables under `HT`, lookups under an epoch, slots and chunks retired by epoch | 1200-1800 | **Fable**; **smoke by hand after it** | OSP2 |
 | 4 | OSP4 | Per-object locks for channels, sockets, events, ports and timers; copies and allocation outside them | 1500-2200 | **Fable**; **smoke by hand after it** | OSP3 |
 | 5 | OSP5 | Residual `OBJ0` only for what has no owner; the `&'static mut` accessors gone; the structural acceptance; docs | 1000-1500 | **Fable** | OSP4 |
+| 6 | OSP6 | The collector looks only at the in-flight graph (OD297, layer 3); the holder inventory; the whole-graph sweep as oracle | 1200-1800 | **Fable** | OSP5 |
 
 ## How each is checked
 
@@ -42,6 +43,7 @@ are what make a per-object commit possible.
 | OSP3 | `handle_model` driven from two threads under shuttle; `sweep_slices` with a concurrent insert | `a_handle_closed_by_a_sibling_mid_call_is_bad_handle` at 2 and 4 harts | the smoke checkpoint |
 | OSP4 | the observer models under per-object locks (loom); timer model with expiry against set and close | `pairs_on_different_harts_share_no_lock` (KSC1 counters) | the smoke checkpoint |
 | OSP5 | none new | `hot_calls_take_no_global_lock`; cost-growth rows; scaling printed and recorded | the epic gate |
+| OSP6 | the oracle (whole-graph sweep vs in-flight collector after random operations); loom/shuttle of send, receive, table copy, close, kill against a pass, with negative controls; error-path count model | a cycle collected while unrelated objects are many (cost-growth row `collect_with_live_objects`) | the epic gate |
 
 ## Done
 
