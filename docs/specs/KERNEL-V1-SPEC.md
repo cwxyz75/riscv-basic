@@ -815,3 +815,15 @@ The amendment of 2026-12-02 ("a pager's VMO may be RESIZABLE") and section 4.4's
 
 1. **Section 5.2 ("Sixty-four harts").** The kernel takes its hart count from the device tree and sizes every per-hart structure and every hart set from it, at most **4096** harts; a device tree with more is refused at boot with a message (never truncated). No hart set is a 64-bit mask and no per-hart table is a static array of 64. The other bullets of 5.2 stand.
 2. **Section 6 ("Locking after v1").** "The object domain stays one lock, with the trigger of SCHED-SMP-SPEC 3.13 evaluated at 16 harts" is withdrawn. The object domain is split as SCHED-SMP-SPEC's amendment of 2026-12-04 (b) says: a lock per handle table, a lock per object, a leaf lock per port's ready list, a residual global lock for what has no owner, and handle lookups that take no lock (epoch-based reclamation). The rest of section 6 stands, including the condition that the accessors handing out `&'static mut` to shared state are gone when the legacy lock is.
+
+
+## Amendment 2026-12-04: thread ids stop at 2^62; the thread backstop is RAM / 64 KiB (OD289, as-scale-2) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-04, choosing the 64-bit PI lock word ("64 bit word ... Sold.") and the kernel-stack window sized at boot, for the as-scale-2 epic); an agent may not amend a spec without it.**
+
+1. **Section 3.3.** The thread id is a 64-bit counter that refuses at 2^62 - 1 (`thread_spawn` answers NO_MEMORY; CNT1, with an `ff=` fast-forward of
+   the thread-id counter), so that every thread id fits the PI lock word (SCHED-SMP-SPEC's amendment of the same date). Thread ids are still never
+   reused. Other 64-bit identifiers are unchanged.
+2. **Section 2.5, the backstops table.** The row "User threads: RAM / 64 KiB, at most the kernel-stack window" becomes "User threads: RAM / 64 KiB". The
+   kernel-stack window is sized at boot to hold that many slots and placed with the kernel's layout (the base and size are boot-time values, not ABI
+   constants); KASLR places it like any other region.
