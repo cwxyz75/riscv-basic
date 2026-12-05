@@ -1708,3 +1708,12 @@ The trigger of 3.13 (a scaling figure and a share of time in `OBJ`) no longer de
 **(c) The port hook in the scheduler (OD278).** A thread that takes work from a port (a successful `port_wait_many` on a port with a concurrency limit) is associated with that port until its next wait on it. When an associated thread blocks on anything else, the block path decrements the port's running count (an atomic; no port lock is taken under `RQ` or `TT`) and, if the port has ready work, a waiter and room under its limit, it marks the port for a wake that is made after the switch, with no lock held; when the thread is woken from that block, the count is incremented. A thread that exits or is killed while associated gives its unit back. Any future scheduler (T268) keeps this hook.
 
 **(d) Hart sets (OD279).** Wherever this spec speaks of a mask of harts (`online`, `idle`, `overloaded`, the poke and transit sets, `ran_on`, a shootdown's targets) it is a hart set sized at boot from the device tree, at most 4096 harts, not a 64-bit word. Nothing else in the spec changes: the paths that walk a set today walk the set, and KERNEL-V1-SPEC 5.2's rules about paths proportional to the hart count stand.
+
+## Amendment 2026-12-04: the walks' fence is a third donating wait (OD284, T337) — **user-approved**
+
+4.8 names two waits that lend their effective priority through the donation graph: a `channel_call` caller to the server that read its
+request, and a PI futex's waiter to the owner. There is a third. A thread that a walk over a VMO's mappings holds off (the fence of a
+SNAPSHOT or a supply, or a call that a walk would otherwise refuse) lends its effective priority to the walker, by `donate(waiter, walker)`
+in the same graph, under the same rules: DN1 and DN2 as written, a refused edge (a chain longer than 8 or a cycle) means the thread waits
+without lending, and DN3's revoke happens when the walk ends or the thread leaves its wait (a kill included). The fence's waiters sleep on the
+walk itself, with no fixed table and no timed look; the walk's end wakes them. OD284 records the mechanism.

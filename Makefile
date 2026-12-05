@@ -99,6 +99,7 @@ OS_NOSATP_ELF  := target/os-fault-satp/$(KERNEL_TARGET)/debug/kernel
 OS_NOCOWPROT_ELF := target/os-fault-cowprot/$(KERNEL_TARGET)/debug/kernel
 OS_NODECOMMIT_ELF := target/os-fault-decommit/$(KERNEL_TARGET)/debug/kernel
 OS_NOPROTSHOOT_ELF := target/os-fault-protshoot/$(KERNEL_TARGET)/debug/kernel
+OS_ASTAKEALL_ELF := target/os-fault-astakeall/$(KERNEL_TARGET)/debug/kernel
 OS_NOKTRIM_ELF := target/os-fault-ktrim/$(KERNEL_TARGET)/debug/kernel
 OS_NOKILL_ELF  := target/os-fault-killipi/$(KERNEL_TARGET)/debug/kernel
 OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
@@ -147,6 +148,8 @@ os-aarch64-check:
 # a shared key with the pid in it, a requeue that loses a sleeper, a bitset that is ignored (the host model), and, under loom and shuttle, a requeue that lets go of
 # its first bucket early, a give-up that looks under the old key only, a requeue that does not record where it sent a sleeper, and a destroy that makes one pass
 os-models-futex:
+	# T335 F's negative control (in this target, the shorter job: the models job is held to 10 minutes): the process clocks' free list of slots without its count of changes (a slot handed out twice)
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-clock-pop-aba was not caught by cpu_clock_concurrency'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-key-pid was not caught by futex_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-requeue-loses was not caught by futex_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-bitset-ignored was not caught by futex_model'; exit 1; fi
@@ -184,7 +187,7 @@ os-models:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
@@ -192,7 +195,7 @@ os-models:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pager_concurrency --test pager_writeback_concurrency --test reclaim_concurrency --test swap_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test park_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
@@ -208,7 +211,7 @@ os-models:
 # shards `os-miri-1` .. `os-miri-6`, each its own job and each a piece of at most about 70 minutes (T283; TEST-TOOLS.md has the
 # minutes). Every file in ksys/tests/ and iommucore/tests/ is in exactly one MIRI_KSYS_n or MIRI_IOMMU_n (`make docs-check`
 # refuses a file in none or in two).
-MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls pager_calls place_anywhere narrow_calls rights_table
+MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls pager_calls place_anywhere narrow_calls rights_table fence_lend
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
 MIRI_KSYS_3 := thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
@@ -420,6 +423,9 @@ os-boot-test-smp-neg: kernel os-interactive
 	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOCOWPROT_ELF) copy_on_write_children_from_user_mode
 	OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODECOMMIT_ELF) decommit_while_siblings_touch
 	OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOPROTSHOOT_ELF) protect_while_siblings_write
+	# T335 F (check 6): `process_map` that takes every space again: the order checker stops the debug kernel at the third `AS` lock, the kernel-only boot with processes
+	cd kernel && cargo build --features fault-as-take-all --target-dir ../target/os-fault-astakeall
+	OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --expect-panic "lock order violation: taking As" $(OS_ASTAKEALL_ELF)
 	# T303 (OD210, TLB2): a trim of kernel-stack slots that frees the frames with no shootdown; the boot self-test that reads a trimmed stack page
 	# from a sibling hart must fail (a kernel-only boot: the self-tests run before init)
 	cd kernel && cargo build --features fault-kstack-trim-no-shootdown --target-dir ../target/os-fault-ktrim

@@ -52,6 +52,19 @@ pub struct UThread {
     pub interrupt: bool,
     /// Inside `cleanup_dead` (a per-thread recursion guard, T63).
     pub cleaning: bool,
+    /// The VMO whose walk (over its mappings) the thread is asleep on, held off by its fence (T335 C, OD284): set while the thread is on that walk's
+    /// list of sleepers (`fence_prev`/`fence_next`, intrusive: nothing is allocated) or woken and not yet left, lending its effective priority to the
+    /// walker (`crate::fence`).
+    pub fence: Option<u64>,
+    /// The walk's end has taken the thread off the list and woken it; it leaves its wait (`fence_leave`) as it runs again.
+    pub fence_woken: bool,
+    /// The thread's neighbours on its walk's list of sleepers.
+    pub fence_prev: Option<Tid>,
+    pub fence_next: Option<Tid>,
+    /// The thread lent when it joined (the graph did not refuse). Asleep, its only edge in the donation graph is that lend, to the walker it joined
+    /// under, so its leave takes back its edge, whichever walk's end woke it: a second walk of the same VMO can take the record over before the first
+    /// walk's end has woken its sleepers (`crate::fence::register`). (A flag, not the walker's id: the record is at the frame budget, KT13.)
+    pub fence_lent: bool,
     /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257):
     /// given back when the thread's record goes (`unregister_thread`).
     pub exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
@@ -76,7 +89,7 @@ pub struct UserState {
     pub procs: crate::ProcTable,
     /// Vacant address-space cells, made at boot (KT9, T177: an `Arc` cannot be made fallibly, so `process_create` arms one of these and teardown gives it
     /// back). Its capacity never changes after `fill_as_pool`.
-    pub as_pool: Vec<alloc::sync::Arc<klock::aslock::AsCell>>,
+    pub as_pool: kcore::chunkvec::ChunkVec<alloc::sync::Arc<klock::aslock::AsCell>>,
     /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
     /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
     pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
@@ -103,6 +116,10 @@ pub struct UserState {
     /// One record per user thread, from the moment its spawner registers it until it ends (KT9, T177: everything a thread's later life
     /// writes is a field here, so nothing after the spawn can fail for want of memory).
     pub threads: kcore::fmap::FMap<Tid, UThread>,
+    /// The VMOs a walk over their mappings fences (T335 C, OD284), by id: the walker and its sleepers (`crate::fence`). Room is made before the call
+    /// that puts the fence up (NO_MEMORY, nothing changed), the record made in the section that puts it up, and taken away once the walk's sleepers are
+    /// woken.
+    pub walkers: crate::fence::Walkers,
     /// The kernel threads (no record in `threads`) that are inside `cleanup_dead`.
     pub kernel_cleaning: kcore::fmap::FSet<Tid>,
     /// Processes that a kill made from inside `cleanup_dead` is to tear down (T308): the cleaner does it when its own loop is over, so the
@@ -121,9 +138,11 @@ pub struct UserState {
     pub next_token: usize,
     /// Handles the kernel itself holds (the creator's ends of bootstrap channels).
     pub ktable: HandleTable,
-    /// The processes whose handle tables a running sweep has yet to shade (T206): taken from the end, the kernel's own table last.
-    pub root_scan: Vec<u64>,
-    /// The slot of the process table (the last of `root_scan`, or the kernel's own) a root scan has reached (T206).
+    /// Where a running sweep's walk of the processes' handle tables stands (T206, T335 F): the processes with an id at or above this are yet to be shaded, in id
+    /// order, the kernel's own table last. A cursor by process id (ids are never reused) instead of a list of them, so it costs nothing in memory, whatever
+    /// the number of processes; a process made meanwhile is shaded too (its handles are shaded as made anyway), one that has gone is skipped.
+    pub root_scan_next: u64,
+    /// The slot of the table (of the process the cursor is at, or the kernel's own) a root scan has reached (T206).
     pub root_cursor: usize,
     /// Threads waiting on an object's signals (slice W step 3): woken by id when a touched object's
     /// signals match, instead of by the global queue.
@@ -140,9 +159,12 @@ pub struct UserState {
 
 impl UserState {
     /// Make `n` vacant address-space cells for `process_create` (boot, and the host tests' worlds: an allocation failure there is a failure to start).
+    #[allow(clippy::expect_used)] // INVARIANT: boot and test setup only: allocation failure there is a failure to start
     pub fn fill_as_pool(&mut self, n: usize) {
+        // (in blocks of the stated order: one run for every process the backstop allows would pass it, T335 F)
         self.as_pool
-            .reserve_exact(n.saturating_sub(self.as_pool.len()));
+            .try_reserve(n.saturating_sub(self.as_pool.len()))
+            .expect("memory for the address-space cells");
         while self.as_pool.len() < n {
             self.as_pool
                 .push(alloc::sync::Arc::new(klock::aslock::AsCell::vacant()));
@@ -156,33 +178,16 @@ impl UserState {
         }
     }
 
-    /// Room in the sweep's root list for one more process than the table holds (T257): made by whatever puts a process in the table
-    /// (`process_create`, the boot loader), so a sweep begun while that process is torn down (its kill, which cannot be refused) allocates nothing.
-    /// The list keeps its room between sweeps.
-    pub fn reserve_root_scan(&mut self) -> Result<(), abi::status::Status> {
-        let need = self.procs.len().saturating_add(1);
-        self.root_scan
-            .try_reserve_exact(need.saturating_sub(self.root_scan.len()))
-            .map_err(|_| abi::status::Status::NoMemory)
-    }
-
     /// Start a sweep with its roots to be shaded a process table per slice (T206; `sweep_slice` does it): false if one runs.
     pub fn sweep_start(&mut self) -> bool {
-        // (T177: the room first; with none, no sweep starts, which is safe: it only means garbage floats until the next one. T265: the list
-        // keeps its room between sweeps, so it allocates only when the process table has grown past every earlier sweep's, and a teardown that
-        // must begin a sweep does not fail for want of memory again and again while the table stays the size it was)
+        // (T335 F: no list of roots is made: the walk is a cursor by process id, so a sweep allocates nothing and the kill of a process cannot be refused for it)
         if self.objs.sweep_active() {
-            return false;
-        }
-        self.root_scan.clear();
-        if self.root_scan.try_reserve_exact(self.procs.len()).is_err() {
             return false;
         }
         if !self.objs.sweep_begin_pending() {
             return false;
         }
-        let procs = &self.procs;
-        self.root_scan.extend(procs.keys().rev().copied());
+        self.root_scan_next = 0;
         self.root_cursor = 0;
         true
     }
@@ -197,9 +202,20 @@ impl UserState {
         }
         if self.objs.sweep_active() && self.objs.roots_are_pending() {
             // (T206: at most `budget` slots of one table per slice, the cursor kept between slices; a table with thousands of slots is not one section)
-            let from = self.root_cursor;
-            match self.root_scan.last().copied() {
+            match self
+                .procs
+                .range(self.root_scan_next..)
+                .next()
+                .map(|(&p, _)| p)
+            {
                 Some(pid) => {
+                    // (the slot offset belongs to the process it was made for: `root_scan_next` names that process while its table is part-way; if it went between
+                    // slices, the next process starts at its first slot)
+                    let from = if pid == self.root_scan_next {
+                        self.root_cursor
+                    } else {
+                        0
+                    };
                     let len = self.procs.get(&pid).map_or(0, |q| q.handles.slot_count());
                     let to = len.min(from.saturating_add(budget));
                     if let Some(q) = self.procs.get(&pid) {
@@ -208,13 +224,21 @@ impl UserState {
                         }
                     }
                     if to >= len {
-                        self.root_scan.pop();
+                        self.root_scan_next = pid.saturating_add(1);
                         self.root_cursor = 0;
                     } else {
+                        self.root_scan_next = pid;
                         self.root_cursor = to;
                     }
                 }
                 None => {
+                    // (the kernel's own table: `u64::MAX`, which no process id is, owns the offset)
+                    let from = if self.root_scan_next == u64::MAX {
+                        self.root_cursor
+                    } else {
+                        0
+                    };
+                    self.root_scan_next = u64::MAX;
                     let len = self.ktable.slot_count();
                     let to = len.min(from.saturating_add(budget));
                     for o in self.ktable.objects_in(from, to) {
@@ -259,12 +283,12 @@ impl UserState {
         let mut s = UserState {
             objs: Kobjs::new(),
             procs: kcore::fmap::FMap::new(),
-            as_pool: Vec::new(),
+            as_pool: kcore::chunkvec::ChunkVec::new(),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             next_call: 1,
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
-            root_scan: Vec::new(),
+            root_scan_next: 0,
             root_cursor: 0,
             job_exc: kcore::fmap::FMap::new(),
             pagers: kcore::pager::Pagers::new(),
@@ -274,6 +298,7 @@ impl UserState {
             next_exc: 1,
             starts: kcore::fmap::FMap::new(),
             threads: kcore::fmap::FMap::new(),
+            walkers: kcore::fmap::FMap::new(),
             kernel_cleaning: kcore::fmap::FSet::new(),
             deferred_teardowns: Vec::new(),
             deferred_runners: kcore::fmap::FSet::new(),
@@ -442,6 +467,15 @@ impl UserState {
     #[inline(never)]
     pub fn unregister_thread(&mut self, tid: Tid, jobs: &mut kcore::job::Jobs) -> Option<UThread> {
         let mut t = self.threads.remove(&tid)?;
+        self.unregister_rest(tid, &mut t, jobs);
+        Some(t)
+    }
+
+    /// `unregister_thread`'s accounts of the record taken out (a frame of its own: KT13, the record is large).
+    #[inline(never)]
+    fn unregister_rest(&mut self, tid: Tid, t: &mut UThread, jobs: &mut kcore::job::Jobs) {
+        // (a thread that ends asleep on a walk leaves its list of sleepers whole, OD284)
+        crate::fence::forget((&mut self.threads, &mut self.walkers), t);
         if let Some(p) = self.procs.get_mut(&t.pid) {
             p.live_tids.remove(&tid);
         }
@@ -458,7 +492,6 @@ impl UserState {
         if t.pending_regs.is_some() {
             self.n_pending_regs = self.n_pending_regs.saturating_sub(1);
         }
-        Some(t)
     }
 
     /// Room, before a call changes anything, for one more thread record, one more `live_tids` entry of `pid` and one more start.

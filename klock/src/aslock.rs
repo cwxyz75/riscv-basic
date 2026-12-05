@@ -2,12 +2,13 @@
 //! depend on the machine (`Process` lives in the host-testable syscall layer, which cannot name the kernel's machine type). The machine is
 //! reached through [`Hooks`], installed once at boot by the kernel; before that (and in the host tests) the hooks are no-ops for one hart.
 //!
-//! Two ways in: [`AsCell::lock`] takes the lock for a stretch of code (the fault path, which holds nothing else), and
-//! [`AsCell::held_mut`] reaches the value of a lock **the caller took earlier** (a syscall takes the address spaces it touches before the
-//! memory locks, in the order of 3.3, and the pure code that runs under them reads them through this): it checks that this hart holds
-//! the lock (always, once the kernel has installed its hooks) and hands out the value. The cell is shared by `Arc`, so the borrow checker does
-//! **not** keep the references unique: the pure code makes one reference at a time and drops it before asking for another, as the kernel does
-//! with `state()` (`work/T214.md` files the stricter shape).
+//! Three ways in: [`AsCell::lock`] takes the lock for a stretch of code (the fault path, which holds nothing else); [`AsCell::hold`] takes it
+//! and gives back an [`AsHold`], which a syscall keeps while it runs and which hands the value out through [`AsHold::get_mut`] (`&mut self`, so
+//! the borrow checker sees one holder per space: T214 (1), T335 slice B; `ksys::Spaces` carries a call's holds); and [`AsCell::held_mut`]
+//! reaches the value of a lock **the caller took earlier** through the shared cell, for the kernel's quiet fault and futex paths that hold one
+//! cell directly: it checks that this hart holds the lock (always, once the kernel has installed its hooks). The cell is shared by `Arc`, so
+//! there the borrow checker does **not** keep the references unique: that code makes one reference at a time and drops it before asking for
+//! another.
 
 use crate::{Class, Guard, Machine, Spin};
 extern crate alloc;
@@ -234,4 +235,26 @@ impl AsCell {
 pub struct AsHold {
     _guard: Guard<'static, AddressSpace, HookMachine>,
     _cell: Arc<AsCell>,
+}
+
+impl AsHold {
+    /// The cell (its `ran_on`, its ASIDs: what a shootdown reads).
+    pub fn cell(&self) -> &Arc<AsCell> {
+        &self._cell
+    }
+
+    /// The held space, for reading.
+    pub fn get(&self) -> &AddressSpace {
+        &self._guard
+    }
+
+    /// The held space (T214 (1)): through `&mut self`, so the borrow checker keeps it unique.
+    pub fn get_mut(&mut self) -> &mut AddressSpace {
+        &mut self._guard
+    }
+
+    /// The cell and the held space together (a change and then the shootdown of the harts that ran the space).
+    pub fn parts(&mut self) -> (&Arc<AsCell>, &mut AddressSpace) {
+        (&self._cell, &mut self._guard)
+    }
 }

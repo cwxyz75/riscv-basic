@@ -56,7 +56,7 @@ pub(crate) fn object_get_info<M: PhysMem, X: Machine>(
             mem: &mut *c.mem,
             machine: &*c.machine,
         },
-        caller.aspace.held_mut(),
+        c.spaces.get_mut(c.me),
     )
 }
 
@@ -251,7 +251,7 @@ fn process<M: PhysMem, X: Machine>(p: &ipc::ProcessObj, c: &InfoCtx<'_, M, X>, w
     };
     // (a process with a CPU clock reports the clock's total, the figure a timer on it counts, OF2: the sum below is what the object and the live threads add up
     // to, which leaves out the time of a thread that ended before the process had an object)
-    let total = if p.terminated || p.clock == 0 {
+    let total = if p.terminated || p.clock == 0 || p.clock == kcore::cpuclock::RELEASED {
         None
     } else {
         c.machine.process_clock_ns(p.clock)
@@ -512,9 +512,10 @@ fn name_from_user<M: PhysMem, X: Machine>(
     ptr: u64,
     len: usize,
 ) -> Result<DisplayName, Status> {
-    let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
-    let bytes =
-        kcore::usercopy::copy_from_user_in(caller.aspace.held_mut(), &mut *c.mem, ptr, len)?;
+    if !c.procs.contains_key(&c.me) {
+        return Err(Status::BadState);
+    }
+    let bytes = kcore::usercopy::copy_from_user_in(c.spaces.get_mut(c.me), &mut *c.mem, ptr, len)?;
     DisplayName::new(&bytes).map_err(|_| Status::InvalidArgs)
 }
 

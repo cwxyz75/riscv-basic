@@ -49,10 +49,9 @@ const ORDER: [Class; 17] = [
     Class::Entropy,
     Class::Uart,
 ];
-/// How many of a two-at-a-time class one hart may hold: 64 address spaces (AS1), three stack locks (T224), two of the others.
+/// How many of a two-at-a-time class one hart may hold: three stack locks (T224), two of the others (the address spaces too: AS1, T335).
 fn most(c: Class) -> usize {
     match c {
-        Class::As => 64,
         Class::Kstack => 3,
         _ => 2,
     }
@@ -124,7 +123,7 @@ fn every_ordered_pair_under_a_held_chain_matches_the_table() {
                 for ic in 0..3u32 {
                     let mut want = the_table_allows((b, 1), (c, ic));
                     if a == b && c == b && TWO.contains(&c) {
-                        // "two means two": a third of the class is refused, except the address spaces and the stack locks
+                        // "two means two": a third of the class is refused, except the stack locks
                         want &= most(c) > 2;
                     }
                     assert_eq!(
@@ -323,14 +322,14 @@ fn a_held_stack_knows_when_it_is_empty() {
 }
 
 #[test]
-fn address_spaces_may_be_taken_ascending_up_to_the_process_limit() {
-    // (a call that names a process, or all of them, takes the address spaces of up to 64 processes in ascending order)
+fn address_spaces_may_be_taken_ascending_two_at_a_time() {
+    // (a call that names a process takes its own and the target's, ascending by process id; no call takes every process's: T335)
     let mut h = Held::new();
-    for pid in 1..=64u32 {
+    for pid in 1..=2u32 {
         h.check(Class::As, pid).unwrap();
         h.push(Class::As, pid);
     }
-    assert!(h.check(Class::As, 65).is_err(), "a 65th");
+    assert!(h.check(Class::As, 3).is_err(), "a third");
     let h = held_with(&[(Class::As, 5)]);
     assert!(h.check(Class::As, 4).is_err(), "descending");
     assert!(
@@ -434,4 +433,19 @@ fn two_futex_buckets_are_held_in_ascending_order_for_a_requeue() {
     assert!(h.check(Class::Vmo, 0).is_ok() && h.check(Class::Pi, 0).is_ok());
     let h = held_with(&[(Class::Futex, 5)]);
     assert!(h.check(Class::Procs, 0).is_err() && h.check(Class::As, 0).is_err());
+}
+
+/// T335 check 1 (written by ASC2, enabled by ASC5): a hart holds at most two `AS` locks, the lower process id first (SCHED-SMP-SPEC amendment of
+/// 2026-12-04 (a)). `Class::As`'s `most_at_once` is 2 and `MAX_HELD` is the sum over `Class::ALL` (ASC5: no call takes every space).
+#[test]
+fn a_third_address_space_is_refused() {
+    let h = held_with(&[(Class::As, 3), (Class::As, 7)]);
+    assert!(h.check(Class::As, 9).is_err(), "a third AS lock");
+    let h = held_with(&[(Class::As, 7)]);
+    assert!(h.check(Class::As, 3).is_err(), "AS 7 then AS 3: descending");
+    assert_eq!(
+        MAX_HELD,
+        Class::ALL.iter().map(|c| c.most_at_once()).sum::<usize>(),
+        "the held stack is the sum of the classes' limits"
+    );
 }

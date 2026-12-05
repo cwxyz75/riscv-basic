@@ -829,12 +829,14 @@ mod payer {
                         "process_self" => (nr::PROCESS_SELF, [0; 6]),
                         _ => (nr::RESOURCE_SWAP, [self.resource, job, 0, 0, 0, 0]),
                     };
+                    let mut held = ksys::Spaces::every(&self.us.procs).unwrap();
                     let UserState { objs, procs, .. } = &mut self.us;
                     let mut m =
                         kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
                     let mut c = PCtx {
                         objs,
                         procs,
+                        spaces: &mut held,
                         me: 1,
                         mem: &mut m,
                         machine: &mut NoTlb,
@@ -858,7 +860,7 @@ mod payer {
                 }
                 "thread_spawn" => {
                     self.record(&[CODE, 7, 0x1234, 0, 0, 0, 0]);
-                    ksys::thread_spawn(
+                    ksys::thread_spawn_sections(
                         &mut self.us,
                         &mut kcore::vmofam::Single::new(
                             &mut self.mm,
@@ -874,7 +876,7 @@ mod payer {
                 "process_start" => {
                     // (process 3, in B, made and not started; no bootstrap channel, so the record names none)
                     self.record(&[CODE, 0x10_0000, 0, 0, abi::start_features::NO_BOOTSTRAP]);
-                    ksys::process_start(
+                    ksys::process_start_sections(
                         &mut self.us,
                         &mut kcore::vmofam::Single::new(
                             &mut self.mm,

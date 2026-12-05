@@ -96,6 +96,11 @@ pub enum FaultError {
     NeedPager(PagerNeed),
     /// The page is of a RESERVE VMO and has not been committed (`vmo_commit`): a program bug, not an exhausted machine (OD192 point 3). Ends the process.
     Uncommitted,
+    /// A walk over the VMO's mappings holds the access off for its length (T335 slice C): a **write** to a page the VMO does not own while a SNAPSHOT
+    /// of it is under way (the fence: no copy is made until every mapper of the source has lost its write permission), or any access to the source of
+    /// a `pager_supply` under way (its frames are leaving it). Nothing was changed: a user fault returns to the instruction (after a switch point),
+    /// a kernel copy and a call on the VMO wait for the walk's end, lending the walker their priority, and are made again (OD284).
+    Fenced,
 }
 
 /// A page of a pager's VMO that nobody has supplied (MM9): which pager to ask, the VMO it made (the root of the family the access went through)
@@ -549,10 +554,9 @@ struct Vmo {
     /// A chunked `decommit` or shrink is under way (T207 PR 3a): the pages from `.0` to `.1` are still to go. The VMO is refused to another such call,
     /// to a child, to a supply and to a foreign mapping until it ends (`Vmos::range_end`).
     busy: Option<(u64, u64)>,
-    /// The source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families' sections
-    /// with the family's lock let go between them, so a `commit` (the one call the supply's locks do not exclude) is refused (`Busy`) until
-    /// `supply_end`.
-    supplying: bool,
+    /// The walks over the VMO's mappings under way that hold other changes to it off (T335 slice C), as bits (one byte: a VMO's slot is held at its
+    /// size, KT13): `WALK_SUPPLYING`, `WALK_SNAPSHOT`, `WALK_PROTECT` (each one's comment says what it holds off).
+    walk: u8,
     /// A shrink under way: the size and `inherit` to go back to when it stops short (`range_end(id, false)`), so that no tail stays reachable but unmapped-from.
     restore: Option<(u64, u64)>,
     /// A child made from a handle without WRITE (OD213 (9), T307): it is never written, committed, decommitted or resized, so it was charged
@@ -578,6 +582,20 @@ struct Vmo {
     /// of one VMO holds in a chunk of its own and which the table builds in a frame of its own (KT13), stays the size it was.
     name: Option<crate::fbox::FBox<crate::name::DisplayName>>,
 }
+
+/// `Vmo::walk`: the source of a `pager_supply` under way (T305 B): its pages are holes between the supply's phases, which run in two families'
+/// sections with the family's lock let go between them, so a `commit` is refused (`Busy`) until `supply_end`; and since T335 slice C the walk that
+/// takes its pages out of every space runs before the frames move, so from `supply_hold` on a fault on it is `FaultError::Fenced` (no page is mapped
+/// again before its frame moves).
+const WALK_SUPPLYING: u8 = 1;
+/// `Vmo::walk`: a SNAPSHOT of this VMO (or the child it made) is walking the source's mappings a space at a time to take their write permission away
+/// (T335 slice C, the SNAPSHOT fence): until the walk's last section a **write** that would give the VMO a page of its own (a copy, a takeover, a fresh
+/// page) takes no frame and answers `FaultError::Fenced` (the faulting instruction or the call is tried again); reads are not held. Set on the source
+/// and the child in the hold that attaches the child (`snapshot_fence`), cleared by `snapshot_unfence`.
+const WALK_SNAPSHOT: u8 = 2;
+/// `Vmo::walk`: a `pager_writeback_begin` of this pager's VMO is walking its mappings to take their write permission away (T335 slice C), until
+/// `protect_end`. Faults are not held.
+const WALK_PROTECT: u8 = 4;
 
 impl Vmo {
     /// Is the index of this VMO charged to its job (T249)? A device VMO is the kernel's own and never is.
@@ -1054,7 +1072,8 @@ struct SlotTable {
     /// Slots a chunk holds: `SLOT_CHUNK` (0 reads as it) for a store of every VMO, `FAMILY_CHUNK` for one family's (T305 B: a family of one VMO
     /// must not hold a 27 KiB chunk).
     chunk: usize,
-    /// The family's tag (`Vmos::fam_tag`), kept here so that a lookup by id needs only the table (`Vmos::vmo_in`).
+    /// The family's tag (T305 B: the high 32 bits of every id the store makes; 0 for a store of every VMO), kept here so that a lookup by id needs only
+    /// the table (`Vmos::vmo_in`); the store's only copy (OD285 (12)).
     tag: u32,
     /// The first slot changed since the last settle (index + 1, 0 for none): every slot handed out mutably (`get_mut`, the one way to change one)
     /// is put on this list, so the running totals need look only at those (T305 B: a section's end does not walk the family).
@@ -1261,9 +1280,19 @@ pub struct Vmos {
     /// The generation a slot made from now on starts at (0, except in a test that reaches the end of the 32 bits: `set_first_generation`).
     first_gen: u32,
     /// Pages that became visible, or were replaced, in a VMO that other mappings may reach through a family (`page_for`): (node, first page,
-    /// count), neighbouring pages coalesced (a `vmo_commit` of a large VMO is one entry). The
-    /// caller drains it with `invalidate_copies` (every address space drops what the new page makes stale) before the faulting thread runs on.
-    copy_log: alloc::vec::Vec<(u64, u64, u64)>,
+    /// count), neighbouring pages coalesced (a `vmo_commit` of a large VMO is one entry), each with the thread that logged it (T335 (5), OD285). That
+    /// thread, and only it, takes its entries (`copy_sync_begin`) and walks each over the node's mappings before it runs on (COW1).
+    copy_log: alloc::vec::Vec<CopyEntry>,
+    /// The thread whose fault or call this section runs (`set_logger`, by the holder of the families as it opens the section): the logger of what the
+    /// section logs. 0 when nobody set it (the host tests, which then sync as thread 0).
+    logger: u64,
+    /// The copy sync's state of this store, in one word so that the store's record stays within its size class (OD285 (12)): the flags `OWE_LOGGED`
+    /// (this section logged an entry: its logger owes a sync of this family, `take_owed`), `OWE_REPLACED` (a fault of this section took translations
+    /// away from its own space, MM8: its thread flushes them before it runs on), `OWE_REFUSED` (the logger has no room to remember one more family,
+    /// `refuse_logging`: a change that would be logged is refused with `FaultError::NoMemory`, as when the log has no room, KT9), and above
+    /// `SYNCING_SHIFT` the copy walks under way in this family (`copy_sync_begin` to `copy_sync_end`: their entries are out of the log but not every
+    /// space has been visited, so a takeover still waits and the family is not empty, OD285 (10)).
+    copy_state: u32,
     /// The frame a read of a page nobody has committed maps, read-only, in a VMO that inherits (nothing is committed for such a read).
     zero: Option<Pfn>,
     /// The zero frame was made by `ensure_zero` (the kernel, at boot): it stays when the last VMO goes. A lazily made one goes with it.
@@ -1275,33 +1304,70 @@ pub struct Vmos {
     notices_due: u32,
     /// The reclaim sweep's place (T321): the slot of the pager's VMO it is in and the page it goes on from. Per family: the sweep takes one family at a
     /// time (`vmofam::MemAccess::reclaimable`).
-    rc_slot: usize,
+    /// (A slot index fits 32 bits: an id carries it in at most 32, `id_at`; kept narrow so the store's record stays within its size class, OD285 (12).)
+    rc_slot: u32,
     rc_page: u64,
     /// A clean page of a pager's VMO of this family may be there for the reclaim sweep (T321): set when pages are supplied or cleaned and while a sweep
     /// still finds clean pages; the holder of the families keeps the family on a list while it is set (`vmofam`'s reclaim list, as the copy log's).
     reclaim_due: bool,
     /// The swap-out sweep's place (T324): as `rc_slot`, `rc_page`, over the anonymous pages of the family's plain VMOs.
-    sw_slot: usize,
+    sw_slot: u32,
     sw_page: u64,
     /// A resident anonymous page of this family may be there for the swap-out sweep (T324): set when a frame is made for a page (`page_make`) or read back,
     /// and while a sweep still finds some; the holder of the families keeps the family on a list while it is set, as `reclaim_due`'s.
     swap_due: bool,
-    /// One family's store (T305 B, KERNEL-V1-SPEC 4.3): the family's tag, the high 32 bits of every id it makes (`FamTag`); 0 for a store of every
-    /// VMO (`Vmos::new`, the host tests' store and the kernel's before T305). A family's store makes ids `tag << 32 | gen << 16 | index + 1` (16 bits
-    /// each), and leaves the kernel's flags (`COPY_PENDING`, `DRAIN_PENDING`, `PAGER_NEED_PENDING`) to whoever holds the families (`vmofam`).
-    fam_tag: u32,
     /// What the holder of the families gave this one to find it again with no lookup (the kernel: its lock's address); every region that maps one of
     /// its VMOs keeps it (`AddressSpace::family_key_at`). 0 in a store of every VMO.
     fam_key: u64,
+}
+
+/// The most nodes `Vmos::next_node_below` visits by descent from the walked VMO before it scans the family's slots instead (T335 A, OD281).
+const SUBTREE_DESCENT_NODES: usize = 64;
+/// The deepest the descent goes (links below the walked VMO): a deeper subtree is scanned for instead, so the descent's recursion is at most this many
+/// frames (KT13).
+const SUBTREE_DESCENT_DEPTH: usize = 8;
+
+/// What `Vmos::subtree_next` carries down the subtree.
+struct SubtreeNext {
+    from: usize,
+    end: u64,
+    budget: usize,
+    best: Option<(usize, u64, u64)>,
 }
 
 /// The most VMOs one family holds at once, and the generations a family's slot has before it is retired (CNT1): 16 bits each (`Vmos::new_family`).
 pub const FAMILY_MAX_VMOS: usize = 0xffff;
 const FAMILY_GEN_MAX: u32 = 0xffff;
 
-/// Set when `Vmos::copy_log` has entries: the kernel looks here after every call and fault, so the common case costs one load.
-pub static COPY_PENDING: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+/// `Vmos::copy_state`'s flags and the shift of its count of walks under way.
+const OWE_LOGGED: u32 = 1;
+const OWE_REPLACED: u32 = 2;
+const OWE_REFUSED: u32 = 4;
+const SYNCING_SHIFT: u32 = 3;
+
+/// One entry of a family's copy log (T335 (5), OD285): pages `first .. first + count` of VMO `node` became visible or were replaced (MM8), so a
+/// translation of them in `node` or a node below it may show older contents; thread `tid` logged it and is the one that syncs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CopyEntry {
+    pub tid: u64,
+    pub node: u64,
+    pub first: u64,
+    pub count: u64,
+}
+
+/// How many walks over a VMO's mappings have ended (T335 slice C: `snapshot_unfence`, `protect_end`, `supply_end`): a thread that a walk held off
+/// (`FaultError::Fenced`) read it when it was refused (the fence's need, `FENCE_PAGER`, carries it) and sleeps until it moves.
+pub static WALKS_ENDED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// A walk over a VMO's mappings has ended (`WALKS_ENDED`).
+fn walk_ended() {
+    WALKS_ENDED.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+}
+
+/// The pager of a `PagerNeed` that is not a pager's page but a walk's fence (T335 slice C): a kernel copy or call that met `FaultError::Fenced` posts
+/// `PagerNeed { pager: FENCE_PAGER, vmo, page: WALKS_ENDED as it was then }`, and the kernel, instead of asking a pager, waits for `WALKS_ENDED` to move
+/// and makes the call again. No pager has this id (pager ids count up from 1).
+pub const FENCE_PAGER: u64 = u64::MAX;
 
 /// Set when `Vmos::need` holds a page a pager must supply: the kernel looks here after every call, so the common case costs one load and no lock.
 pub static PAGER_NEED_PENDING: core::sync::atomic::AtomicBool =
@@ -1393,7 +1459,6 @@ impl Vmos {
             },
             zero,
             zero_pinned: zero.is_some(),
-            fam_tag: tag,
             fam_key: key,
             ..Vmos::default()
         }
@@ -1401,7 +1466,7 @@ impl Vmos {
 
     /// The tag of this family's store (0: a store of every VMO).
     pub fn family_tag(&self) -> u32 {
-        self.fam_tag
+        self.slots.tag
     }
 
     /// The key the holder gave this family (`new_family`).
@@ -1416,20 +1481,20 @@ impl Vmos {
 
     /// Is this store a single family's (it leaves the kernel's flags alone)?
     fn is_family(&self) -> bool {
-        self.fam_tag != 0
+        self.slots.tag != 0
     }
 
     /// The id of the VMO in slot `i` at generation `gen`.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < FAMILY_MAX_VMOS in a family (reserve_n refuses more), < 2^32 otherwise; gen <= FAMILY_GEN_MAX in a family
     fn id_at(&self, i: usize, gen: u32) -> u64 {
         if self.is_family() {
-            (u64::from(self.fam_tag) << 32) | (u64::from(gen) << 16) | (i as u64 + 1)
+            (u64::from(self.slots.tag) << 32) | (u64::from(gen) << 16) | (i as u64 + 1)
         } else {
             (u64::from(gen) << 32) | (i as u64 + 1)
         }
     }
 
-    /// Set or clear one of the kernel's flags (`COPY_PENDING`, `DRAIN_PENDING`, `PAGER_NEED_PENDING`): a store of every VMO keeps them; a family's
+    /// Set or clear one of the kernel's flags (`DRAIN_PENDING`, `PAGER_NEED_PENDING`): a store of every VMO keeps them; a family's
     /// leaves them to the holder of the families, which knows whether another family still has work (T305 B).
     fn flag(&self, flag: &core::sync::atomic::AtomicBool, value: bool) {
         if !self.is_family() {
@@ -1726,26 +1791,12 @@ impl Vmos {
         found
     }
 
-    /// The first owner above `after` (and not above `bound`) that has a mapping of VMO `id` or of a node below it, and the greatest owner of all of them
-    /// (`bound` for the walk that starts now). `None` when there is no such owner.
-    pub fn next_mapper(&self, id: u64, after: u64, bound: u64) -> Option<u64> {
-        let mut best: Option<u64> = None;
-        self.for_each_below(id, 0, &mut |d, _| {
-            if let Some(v) = self.vmo(d) {
-                if let Some((&(o, _), _)) = v.maps.range((after.saturating_add(1), 0)..).next() {
-                    if o <= bound && best.is_none_or(|b| o < b) {
-                        best = Some(o);
-                    }
-                }
-            }
-        });
-        best
-    }
-
-    /// The greatest owner that maps VMO `id` or a node below it (0 for none).
-    pub fn max_mapper(&self, id: u64) -> u64 {
+    /// The greatest owner that maps VMO `id` or a node below it (0 for none): the bound of a walk that begins now (`mapwalk::MapperWalk::new`). `work`
+    /// counts the nodes looked at.
+    pub(crate) fn max_mapper_below(&self, id: u64, work: &mut u64) -> u64 {
         let mut best = 0u64;
         self.for_each_below(id, 0, &mut |d, _| {
+            *work = work.saturating_add(1);
             if let Some(v) = self.vmo(d) {
                 if let Some((&(o, _), _)) = v.maps.iter().next_back() {
                     best = best.max(o);
@@ -1753,6 +1804,128 @@ impl Vmos {
             }
         });
         best
+    }
+
+    /// The list of mappings of VMO `id` (`None`: no such VMO).
+    pub(crate) fn maps_of(&self, id: u64) -> Option<&crate::fmap::FMap<(u64, u64), MapRef>> {
+        self.vmo(id).map(|v| &v.maps)
+    }
+
+    /// Has VMO `id` no child (a VMO that is gone has none)?
+    pub(crate) fn childless(&self, id: u64) -> bool {
+        self.vmo(id).is_none_or(|v| v.children.is_empty())
+    }
+
+    /// The first node at slot `from` or after that is VMO `root` or below it, has a mapping and shows some of the pages `first .. first + pages` of
+    /// `root`: its slot, its id and its base under `root` (`mapwalk`'s node order). Found by descent while `descend` holds and the subtree is small,
+    /// else by a scan of the slots. `work` counts the nodes and slots passed and the links climbed. Allocates nothing.
+    pub(crate) fn next_node_below(
+        &self,
+        root: u64,
+        from: usize,
+        (first, pages): (u64, u64),
+        descend: &mut bool,
+        work: &mut u64,
+    ) -> Option<(usize, u64, u64)> {
+        let end = first.saturating_add(pages);
+        // (a small subtree is searched by descent from `root`, so that a walk below a node of a large family costs its own subtree, not the family's
+        // table; the answer is the same slot either way. A subtree found too large once is scanned for from then on (`descend` goes false), so a
+        // large walk does not pay for a failed descent at every node)
+        if *descend {
+            let mut small = SubtreeNext {
+                from,
+                end,
+                budget: SUBTREE_DESCENT_NODES,
+                best: None,
+            };
+            if self.subtree_next(root, 0, SUBTREE_DESCENT_DEPTH, &mut small, work) {
+                return small.best;
+            }
+            *descend = false;
+        }
+        for i in from..self.slots.len() {
+            *work = work.saturating_add(1);
+            let Some(slot) = self.slots.get(i) else {
+                continue;
+            };
+            // (a hidden node is never mapped; a node with an empty list has nothing to visit)
+            let Some(v) = slot
+                .vmo
+                .as_ref()
+                .filter(|v| !v.hidden && !v.maps.is_empty())
+            else {
+                continue;
+            };
+            let id = self.id_at(i, slot.gen);
+            // (climb to `root`, adding the links' offsets: the node's base under it)
+            let (mut cur, mut base, mut link) = (id, 0u64, v.parent);
+            let mut budget = MAX_FAMILY_DEPTH.saturating_add(1);
+            let below = loop {
+                if cur == root {
+                    break true;
+                }
+                let Some(l) = link.filter(|_| budget > 0) else {
+                    break false;
+                };
+                *work = work.saturating_add(1);
+                budget = budget.saturating_sub(1);
+                base = base.saturating_add(l.offset);
+                cur = l.id;
+                link = self.vmo(cur).and_then(|p| p.parent);
+            };
+            if below && end > base {
+                return Some((i, id, base));
+            }
+        }
+        None
+    }
+
+    /// `next_node_below` by descent from node `id` (at `base` under the walked VMO): the least slot at `sub.from` or after among the subtree's
+    /// mapped, non-hidden nodes that show the walk's pages goes in `sub.best`. `false`: the subtree has more nodes than `sub.budget` or is deeper
+    /// than `depth` links (the caller scans the slots instead). Allocates nothing; the recursion is at most `SUBTREE_DESCENT_DEPTH` frames (KT13).
+    fn subtree_next(
+        &self,
+        id: u64,
+        base: u64,
+        depth: usize,
+        sub: &mut SubtreeNext,
+        work: &mut u64,
+    ) -> bool {
+        let Some(v) = self.vmo(id) else {
+            return true;
+        };
+        if sub.budget == 0 {
+            return false;
+        }
+        sub.budget = sub.budget.saturating_sub(1);
+        *work = work.saturating_add(1);
+        if !v.hidden && !v.maps.is_empty() && sub.end > base {
+            if let Some(i) = self.slot_index(id) {
+                if i >= sub.from && sub.best.is_none_or(|(b, _, _)| i < b) {
+                    sub.best = Some((i, id, base));
+                }
+            }
+        }
+        if v.children.is_empty() {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        for &c in &v.children {
+            if let Some(l) = self.vmo(c).and_then(|cv| cv.parent) {
+                if !self.subtree_next(
+                    c,
+                    base.saturating_add(l.offset),
+                    depth.saturating_sub(1),
+                    sub,
+                    work,
+                ) {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// The regions that map `id`, in (owner, base) order.
@@ -2072,7 +2245,7 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
-            supplying: false,
+            walk: 0,
             restore: None,
             pager: None,
             inherit: 0,
@@ -2109,7 +2282,7 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
-            supplying: false,
+            walk: 0,
             restore: None,
             pager: None,
             inherit: 0,
@@ -2202,7 +2375,7 @@ impl Vmos {
         }
         self.dma_pages += pages;
         Ok(DmaBuild {
-            fam: self.fam_tag,
+            fam: self.slots.tag,
             job,
             pages,
             leaf_bytes,
@@ -2368,11 +2541,35 @@ impl Vmos {
         Some(v.committed.frame_mask(first, n))
     }
 
-    /// Is page `page` of VMO `id`'s own index in transit to swap (T324)? What a fault-around leaves unmapped: a mapping of it would end the write-out.
-    pub fn in_transit(&self, id: u64, page: u64) -> bool {
-        self.vmo(id).is_some_and(|v| {
-            v.pager.is_none() && v.committed.state(page) == Some(PageState::Transit)
-        })
+    /// `frame_info` for a neighbour of a fault (the fault-around), in one walk up the family: `None` also when the frame is in transit to swap (T324) in the
+    /// node the page is found in, the VMO's own or an ancestor's. A fault-around leaves such a page unmapped: a mapping of it would not end the write-out
+    /// (a fault does, by `touch`), and PIN4 says a fault-around never maps a page in transit. (ASC1's model found the inherited case: a child, or the source of
+    /// a SNAPSHOT, mapped its parent's page in transit through a fault-around.)
+    pub fn neighbour_frame(&self, id: u64, page: u64) -> Option<(Pfn, bool)> {
+        let own0 = !self.vmo(id).is_some_and(|v| v.read_only);
+        let (mut cur, mut pg, mut own) = (id, page, own0);
+        for _ in 0..=MAX_FAMILY_DEPTH {
+            let v = self.vmo(cur)?;
+            match v.committed.entry(pg) {
+                Entry::Frame(pfn) => {
+                    if v.pager.is_none() && v.committed.state(pg) == Some(PageState::Transit) {
+                        return None;
+                    }
+                    // (a page of a pager's VMO that is not dirty is not mapped writable, T317: as `frame_info`)
+                    return Some((pfn, own && self.writable_page(id, page)));
+                }
+                Entry::Hole | Entry::Swap(_) => return None,
+                Entry::None => {}
+            }
+            let link = v.parent?;
+            if pg >= v.inherit {
+                return None;
+            }
+            pg = pg.checked_add(link.offset)?;
+            cur = link.id;
+            own = false;
+        }
+        None
     }
 
     /// Walk from the VMO towards the root of its family: the first node that says something about the page (a frame, or an explicit hole).
@@ -2477,7 +2674,7 @@ impl Vmos {
         let v = Self::vmo_in(&mut self.slots, id)?;
         // (only the pages of a plain VMO's own index: a DMA VMO's frames are fixed, a LARGE VMO's block goes whole, and a VMO in the middle of a
         // decommit, a supply or a copy is not stable)
-        if v.kind != VmoKind::Plain || v.large || v.busy.is_some() || v.supplying {
+        if v.kind != VmoKind::Plain || v.large || v.busy.is_some() || Self::walking(v) {
             return None;
         }
         let pfn = v.committed.get(page)?;
@@ -2717,11 +2914,12 @@ impl Vmos {
         nonpaged: &mut dyn FnMut(JobId) -> bool,
     ) -> Option<ReclaimPick> {
         let n = self.slots.len();
-        let (mut i, mut page) = if anon {
+        let (at, mut page) = if anon {
             (self.sw_slot, self.sw_page)
         } else {
             (self.rc_slot, self.rc_page)
         };
+        let mut i = usize::try_from(at).unwrap_or(0);
         for _ in 0..=n {
             if i >= n {
                 i = 0;
@@ -2744,11 +2942,13 @@ impl Vmos {
                 if let Some(sc) =
                     Self::vmo_in(&mut self.slots, id).and_then(|v| v.committed.reclaim_scan(page))
                 {
+                    // (a slot index fits 32 bits, as the id that carries it: `id_at`)
+                    let at = u32::try_from(i).unwrap_or(0);
                     if anon {
-                        (self.sw_slot, self.sw_page) = (i, sc.next);
+                        (self.sw_slot, self.sw_page) = (at, sc.next);
                         self.swap_due = true;
                     } else {
-                        (self.rc_slot, self.rc_page) = (i, sc.next);
+                        (self.rc_slot, self.rc_page) = (at, sc.next);
                         self.reclaim_due = true;
                     }
                     return Some(ReclaimPick {
@@ -2795,7 +2995,7 @@ impl Vmos {
             && v.kind == VmoKind::Plain
             && !v.read_only
             && !v.large
-            && !v.supplying
+            && !Self::walking(v)
             && v.busy.is_none()
     }
 
@@ -2807,6 +3007,7 @@ impl Vmos {
             && !v.read_only
             && !v.large
             && !v.hidden
+            && !Self::walking(v)
             && v.busy.is_none()
         // (no count of the clean pages here: that walks every leaf for each step of the sweep, and `PageMap::reclaim_scan` finds the next clean leaf from
         // the cursor on its own, so a pass over a family costs its leaves once, not once a step, T321 review 9)
@@ -2912,6 +3113,10 @@ impl Vmos {
     pub fn writeback_begin(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(v, first, count)?;
+        // (T335 C: a writeback's walk, or a supply's, is under way: the pages it is taking write from must not change state under it)
+        if Self::walking(v) {
+            return Err(self.walk_refused(id));
+        }
         Ok(v.committed.begin_writeback(first, end))
     }
 
@@ -2920,6 +3125,11 @@ impl Vmos {
     pub fn writeback_done(&mut self, id: u64, first: u64, count: u64) -> Result<u64, VmoError> {
         let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
         let end = Self::pager_window(v, first, count)?;
+        // (T335 C: a writeback's begin is still taking the write permission away: a page made clean now could be stored to through a translation the
+        // walk has not reached, and the store would be lost)
+        if Self::walking(v) {
+            return Err(self.walk_refused(id));
+        }
         let cleaned = v.committed.end_writeback(first, end);
         if cleaned > 0 {
             self.reclaim_due = true; // (the pages are clean now: the sweep may take them, T321)
@@ -3036,39 +3246,12 @@ impl Vmos {
         crate::vmofam::supply(&mut one, (dst, dpage), count, (src, spage))
     }
 
-    /// Every page `spage .. spage + count` of the source has a frame held by nothing but the VMO (the check `supply_out` makes of its batch, made
-    /// for the whole range before the first batch moves, so that a range refused for a page near its end moves nothing).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, checked against the size
-    pub fn supply_src_ready<M: PhysMem>(
-        &self,
-        mm: &Mm<M>,
-        src: u64,
-        spage: u64,
-        count: u64,
-    ) -> Result<(), VmoError> {
-        let s = self.vmo(src).ok_or(VmoError::Gone)?;
-        if s.busy.is_some() || s.supplying {
-            return Err(VmoError::Busy);
-        }
-        let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
-        if send > s.pages {
-            return Err(VmoError::OutOfRange);
-        }
-        for i in 0..count {
-            match s.committed.get(spage + i) {
-                Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
-                _ => return Err(VmoError::NotSuppliable),
-            }
-        }
-        Ok(())
-    }
-
     /// The source's pages that a write-out is under way for are clean again (a supply takes them: T324), and one that is out on swap is read back first: its
     /// need is posted and the call answers `NeedPager` (RETRY: the kernel waits for the page and the caller calls again), as a page of a pager's VMO that is not supplied is.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, which the caller checked against the size
     fn supply_swap_ready(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
         let Some(s) = self.vmo(src) else {
-            return Ok(()); // (`supply_src_ready` says so)
+            return Ok(()); // (`supply_hold` says so)
         };
         if s.pager.is_some() || spage.saturating_add(count) > s.pages {
             return Ok(());
@@ -3090,28 +3273,129 @@ impl Vmos {
         Ok(())
     }
 
-    /// `supply_src_ready`, and the source marked as supplying until `supply_end` (T305 B): from here no `commit` fills the holes the supply's
-    /// batches leave between their phases, so what the source holds when a batch settles is what the batch left.
-    pub fn supply_begin<M: PhysMem>(
-        &mut self,
+    /// Is a walk over the VMO's mappings under way that holds other changes to its pages off (T335 slice C: a supply's, a SNAPSHOT's, a writeback
+    /// begin's)? A call that would change the VMO's pages, its family or its writeback state meanwhile is refused `Busy` (RETRY).
+    fn walking(v: &Vmo) -> bool {
+        v.walk != 0
+    }
+
+    /// Is the VMO held by a range call (`busy`) or a walk (`walking`)? A frame of its own (KT13: the callers are near their budget).
+    #[inline(never)]
+    fn held_off(v: &Vmo) -> bool {
+        v.busy.is_some() || v.walk != 0
+    }
+
+    /// Is a walk over the mappings of VMO `id` under way (`walking`)?
+    pub fn is_walking(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(Self::walking)
+    }
+
+    /// The SNAPSHOT fence (T335 slice C): `source` and `child` (the SNAPSHOT just attached, in this same hold of the family's lock) are being walked
+    /// until `snapshot_unfence`. Meanwhile a write to a page either does not own is `FaultError::Fenced` (no frame is taken) and every call that
+    /// would change their pages or their family is refused `Busy`.
+    pub fn snapshot_fence(&mut self, source: u64, child: u64) {
+        for id in [source, child] {
+            if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+                v.walk |= WALK_SNAPSHOT;
+            }
+        }
+    }
+
+    /// The end of the SNAPSHOT fence `snapshot_fence` set, in the walk's last section (a VMO that went meanwhile is passed over: ids are never
+    /// reused).
+    pub fn snapshot_unfence(&mut self, source: u64, child: u64) {
+        for id in [source, child] {
+            if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+                v.walk &= !WALK_SNAPSHOT;
+            }
+        }
+        walk_ended();
+    }
+
+    /// Is VMO `id` fenced by a SNAPSHOT walk under way?
+    pub fn is_snapshotting(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.walk & WALK_SNAPSHOT != 0)
+    }
+
+    /// A `pager_writeback_begin` of VMO `id` walks its mappings from here until `protect_end` (T335 slice C): another walk, range call, supply,
+    /// writeback or reclaim of the VMO is refused `Busy` meanwhile. `Busy` when a walk is under way already, and nothing is changed.
+    pub fn protect_begin(&mut self, id: u64) -> Result<(), VmoError> {
+        let v = Self::vmo_in(&mut self.slots, id).ok_or(VmoError::Gone)?;
+        if Self::walking(v) {
+            return Err(VmoError::Busy);
+        }
+        v.walk |= WALK_PROTECT;
+        Ok(())
+    }
+
+    /// The end of the walk `protect_begin` started.
+    pub fn protect_end(&mut self, id: u64) {
+        if let Some(v) = Self::vmo_in(&mut self.slots, id) {
+            v.walk &= !WALK_PROTECT;
+        }
+        walk_ended();
+    }
+
+    /// The first section of a `pager_supply` (T335 slice C, T305 B): the source's pages are checked (none out on swap: its need is posted and the
+    /// call answers RETRY once the kernel has waited for it; no range call or walk under way; inside the source; every page committed), except that
+    /// they may still be mapped (the walk that follows takes them out of every space; `supply_held_ready` checks that none is held then, and
+    /// `vmofam::supply_held` moves them), and the source is marked as
+    /// supplying until `supply_end`: from here a fault on it is `Fenced` (none can map a page again before the frames move), and every call that would
+    /// change it is refused `Busy`.
+    pub fn supply_hold(&mut self, src: u64, spage: u64, count: u64) -> Result<(), VmoError> {
+        self.supply_swap_ready(src, spage, count)?;
+        let s = self.vmo(src).ok_or(VmoError::Gone)?;
+        if s.busy.is_some() || Self::walking(s) {
+            return Err(self.walk_refused(src));
+        }
+        let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
+        if send > s.pages {
+            return Err(VmoError::OutOfRange);
+        }
+        if (spage..send).any(|p| s.committed.get(p).is_none()) {
+            return Err(VmoError::NotSuppliable);
+        }
+        if let Some(v) = Self::vmo_in(&mut self.slots, src) {
+            v.walk |= WALK_SUPPLYING;
+        }
+        Ok(())
+    }
+
+    /// The last section's check of a supply `supply_hold` began: every page of the range is still committed and held by nothing but the source (no
+    /// mapping is left: the walk took them out, and the fence kept them out): the check `supply_out` makes again of each batch, made for the whole
+    /// range before the first batch moves, so that a range refused for a page near its end moves nothing.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: spage + i < spage + count, checked against the size
+    pub fn supply_held_ready<M: PhysMem>(
+        &self,
         mm: &Mm<M>,
         src: u64,
         spage: u64,
         count: u64,
     ) -> Result<(), VmoError> {
-        self.supply_swap_ready(src, spage, count)?;
-        self.supply_src_ready(mm, src, spage, count)?;
-        if let Some(v) = Self::vmo_in(&mut self.slots, src) {
-            v.supplying = true;
+        let s = self.vmo(src).ok_or(VmoError::Gone)?;
+        if s.busy.is_some() || s.walk & WALK_SUPPLYING == 0 {
+            return Err(VmoError::Busy);
+        }
+        let send = spage.checked_add(count).ok_or(VmoError::OutOfRange)?;
+        if send > s.pages {
+            return Err(VmoError::OutOfRange);
+        }
+        for i in 0..count {
+            match s.committed.get(spage + i) {
+                Some(pfn) if mm.db.refs(pfn) == Some(1) => {}
+                _ => return Err(VmoError::NotSuppliable),
+            }
         }
         Ok(())
     }
 
-    /// The end of a supply `supply_begin` started (on every path).
+    /// The end of a supply `supply_hold` started (on every path): the source's mark goes, and the threads a walk held off may look again
+    /// (`WALKS_ENDED`).
     pub fn supply_end(&mut self, src: u64) {
         if let Some(v) = Self::vmo_in(&mut self.slots, src) {
-            v.supplying = false;
+            v.walk &= !WALK_SUPPLYING;
         }
+        walk_ended();
     }
 
     /// `pager_supply`'s first phase (T305 B, two families: the source's and the pager VMO's), under the source's family: pages `spage ..
@@ -3182,7 +3466,7 @@ impl Vmos {
         if d.pager.is_none() || d.kind != VmoKind::Plain {
             return (0, 0, Some(VmoError::NotSuppliable));
         }
-        if d.busy.is_some() {
+        if Self::held_off(d) {
             return (0, 0, Some(VmoError::Busy));
         }
         match dpage.checked_add(frames.len() as u64) {
@@ -3305,6 +3589,16 @@ impl Vmos {
             }
         }
         Some((l.id, op))
+    }
+
+    /// Is VMO `id` a hidden node (made by a SNAPSHOT to hold its source's pages)?
+    pub fn is_hidden(&self, id: u64) -> bool {
+        self.vmo(id).is_some_and(|v| v.hidden)
+    }
+
+    /// The node VMO `id` inherits from (after a SNAPSHOT of it, the hidden node that holds its pages), if any.
+    pub fn parent_of(&self, id: u64) -> Option<u64> {
+        self.vmo(id).and_then(|v| v.parent).map(|l| l.id)
     }
 
     /// Does the VMO inherit pages from another (it is a child or the source of a SNAPSHOT)?
@@ -3437,7 +3731,10 @@ impl Vmos {
         mode: ChildMode,
         writable: bool,
     ) -> Result<u64, VmoError> {
-        let reuse = self.child_check(source, offset, pages, job, mode)?;
+        let reuse = match self.child_check(source, offset, pages, job, mode) {
+            Err(VmoError::Busy) => return Err(self.walk_refused(source)),
+            r => r?,
+        };
         let stash = self.child_reserve(source, mode, reuse)?;
         // The child is charged its whole size now, whatever it will write: each of its pages may need a private copy (OD192 point 4), with the index
         // leaves it can need. A SNAPSHOT that makes a hidden node pays that node's leaves too (the attach cannot fail), and a RESERVE source's index is
@@ -3524,7 +3821,7 @@ impl Vmos {
         if src.kind != VmoKind::Plain || src.hidden || src.large {
             return Err(VmoError::NotCopyable);
         }
-        if src.busy.is_some() {
+        if src.busy.is_some() || Self::walking(src) {
             return Err(VmoError::Busy);
         }
         let end = offset.checked_add(pages).ok_or(VmoError::OutOfRange)?;
@@ -3617,7 +3914,7 @@ impl Vmos {
             had_parent: false,
             maps: crate::fmap::FMap::new(),
             busy: None,
-            supplying: false,
+            walk: 0,
             restore: None,
             pager: None,
             inherit: 0,
@@ -4058,9 +4355,100 @@ impl Vmos {
         self.dying_head != 0
     }
 
-    /// Has the copy log entries (`invalidate_copies` is owed)?
+    /// Has the copy log entries (some thread owes a sync)?
     pub fn has_copies(&self) -> bool {
         !self.copy_log.is_empty()
+    }
+
+    /// Has thread `tid` entries in the copy log?
+    pub fn has_copies_of(&self, tid: u64) -> bool {
+        self.copy_log.iter().any(|e| e.tid == tid)
+    }
+
+    /// The thread whose fault or call this section runs: what the section logs is that thread's to sync (T335 (5)). The holder of the families sets it
+    /// as it opens a section; a section nobody sets it for logs as thread 0.
+    pub fn set_logger(&mut self, tid: u64) {
+        self.logger = tid;
+        self.copy_state &= !OWE_REFUSED;
+    }
+
+    /// The logger cannot remember this family (it has no room for one more, OD285 (3)): until the next `set_logger`, a change that would be logged is
+    /// refused with `FaultError::NoMemory` (nothing taken), as one is when the log has no room.
+    pub fn refuse_logging(&mut self) {
+        self.copy_state |= OWE_REFUSED;
+    }
+
+    /// What this section left its logger owing, since the last call: (an entry was logged in this family, a fault took translations away from its own
+    /// space). The holder of the families reads it as the section ends and keeps it with the thread (`cowsync::Owed`).
+    pub fn take_owed(&mut self) -> (bool, bool) {
+        let owed = (
+            self.copy_state & OWE_LOGGED != 0,
+            self.copy_state & OWE_REPLACED != 0,
+        );
+        self.copy_state &= !(OWE_LOGGED | OWE_REPLACED);
+        owed
+    }
+
+    /// A fault of this section took translations away from its space (`take_owed`).
+    fn note_replaced(&mut self) {
+        self.copy_state |= OWE_REPLACED;
+    }
+
+    /// Take one of thread `tid`'s entries out of the log, `(node, first, count)`; `None` when it has none left. Another thread's entries stay for it.
+    pub fn take_copy_of(&mut self, tid: u64) -> Option<(u64, u64, u64)> {
+        // (from the end: a thread's entries are the newest, as it syncs them before it runs on; the order of the rest does not matter)
+        let i = self.copy_log.iter().rposition(|e| e.tid == tid)?;
+        let e = self.copy_log.swap_remove(i);
+        Some((e.node, e.first, e.count))
+    }
+
+    /// Take one of thread `tid`'s entries and begin, in this same hold, its walk over the mappings of the node and every node below it (the bound read
+    /// now, after the change the entry records was committed: T335 (5)). `None`: the thread has nothing left to sync in this family.
+    pub fn copy_sync_begin(&mut self, tid: u64) -> Option<crate::mapwalk::MapperWalk> {
+        let (node, first, count) = self.take_copy_of(tid)?;
+        // (until `copy_sync_end`: the walk is under way, and the family keeps a pending invalidation)
+        if self.syncing() < u32::MAX >> SYNCING_SHIFT {
+            self.copy_state = self.copy_state.saturating_add(1 << SYNCING_SHIFT);
+        }
+        Some(crate::mapwalk::MapperWalk::new(self, node, first, count))
+    }
+
+    /// The end of a walk `copy_sync_begin` began, its last visit done (`WalkEnd::Copy`'s last section): the family is no longer being synced by it.
+    pub fn copy_sync_end(&mut self) {
+        debug_assert!(self.syncing() > 0, "a copy walk ends that began");
+        if self.syncing() > 0 {
+            self.copy_state = self.copy_state.saturating_sub(1 << SYNCING_SHIFT);
+        }
+    }
+
+    /// Is a copy invalidation pending in this family: an entry in the log, or one taken whose walk is under way (a space it has not reached may
+    /// still read the frame the copy replaced). A takeover waits for neither (COW1, OD285 (10)).
+    fn copies_pending(&self) -> bool {
+        !self.copy_log.is_empty() || self.syncing() > 0
+    }
+
+    /// The copy walks under way in this family (`copy_state`).
+    fn syncing(&self) -> u32 {
+        self.copy_state >> SYNCING_SHIFT
+    }
+
+    /// The entries of the copy log (a model test reads who logged what).
+    pub fn copy_entries(&self) -> &[CopyEntry] {
+        &self.copy_log
+    }
+
+    /// The shared zero frame a read of a page nobody committed maps, if there is one (a model test tells such a translation from a stale one).
+    pub fn zero_pfn(&self) -> Option<Pfn> {
+        self.zero
+    }
+
+    /// **A model hook, never called by the kernel**: the entries naming node `from` name node `to` from now on. `cow_rmap_model`'s negative control
+    /// of a merge that would rename a node a pending entry names (a merge keeps the child's id: none does, OD285 (5)).
+    #[doc(hidden)]
+    pub fn copy_log_retarget(&mut self, from: u64, to: u64) {
+        for e in self.copy_log.iter_mut().filter(|e| e.node == from) {
+            e.node = to;
+        }
     }
 
     /// Is a dirty notice owed to some pager (`take_notice`)?
@@ -4072,7 +4460,7 @@ impl Vmos {
     pub fn is_empty(&self) -> bool {
         self.live == 0
             && self.dying_head == 0
-            && self.copy_log.is_empty()
+            && !self.copies_pending()
             && self.need.is_none()
             && self.detached == 0
             && self.dma_pages == 0
@@ -4085,17 +4473,25 @@ impl Vmos {
         }
     }
 
-    /// Take the log of pages that became visible or were replaced in a VMO other mappings may reach (see `invalidate_copies`).
-    pub fn take_copy_log(&mut self) -> alloc::vec::Vec<(u64, u64, u64)> {
-        core::mem::take(&mut self.copy_log)
+    /// The frame of page `page` of VMO `id` when the VMO itself owns it (in its own index: not inherited, not out on swap, no walk over the VMO's
+    /// mappings under way): where a dead PI owner's word is found when no mapping of it is left (F5, T335 slice D). A caller that then writes it
+    /// through the kernel's map says so first (`word_written`). `None`: the VMO does not own a frame there.
+    pub fn owned_word_frame(&self, id: u64, page: u64) -> Option<Pfn> {
+        self.vmo(id)
+            .filter(|v| !v.hidden && !Self::walking(v))?
+            .committed
+            .get(page)
     }
 
-    /// Give the (emptied) log back, with its capacity.
-    pub fn restore_copy_log(&mut self, mut log: alloc::vec::Vec<(u64, u64, u64)>) {
-        log.clear();
-        if self.copy_log.is_empty() {
-            self.copy_log = log;
-        }
+    /// The kernel is about to write page `page` of VMO `id` through its own map (a dead PI owner's word that `owned_word_frame` found): a write-out of it to
+    /// swap that is under way ends, and a pager's page is dirty, as for a `vmo_write`.
+    pub fn word_written(&mut self, id: u64, page: u64) {
+        self.mark_written(id, page.saturating_mul(PAGE_SIZE), 1);
+    }
+
+    /// How many entries the copy log holds (a model test sees whether a store logged a copy).
+    pub fn copy_log_len(&self) -> usize {
+        self.copy_log.len()
     }
 
     /// Check the shape of every family: children lists and parent links agree, a hidden node has two or more children (`strict`; one
@@ -4703,6 +5099,7 @@ impl Vmos {
             self.write_page(mm, jobs, id, page).map_err(|e| match e {
                 FaultError::Quota => VmoError::Quota,
                 FaultError::NeedPager(_) => VmoError::NeedPager,
+                FaultError::Fenced => VmoError::Busy,
                 _ => VmoError::NoMemory,
             })?;
             done.push((page, was_hole));
@@ -4764,7 +5161,7 @@ impl Vmos {
     ) -> Result<(alloc::vec::Vec<u64>, alloc::vec::Vec<(u64, Pfn)>), VmoError> {
         let reserve = self.vmo(id).ok_or(VmoError::Gone)?.reserve;
         // (not while translations of an older version are still to be dropped: as `page_found`)
-        let may_take = self.copy_log.is_empty();
+        let may_take = !self.copies_pending();
         let mut fresh: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
         let mut takes: alloc::vec::Vec<(u64, Pfn)> = alloc::vec::Vec::new();
         for page in first..end {
@@ -4809,14 +5206,11 @@ impl Vmos {
         jobs: &mut dyn JobsAt,
         id: u64,
         (done, holes): (&[(u64, bool)], &[u64]),
-        (len, last): (usize, Option<(u64, u64, u64)>),
+        (len, last): (usize, Option<CopyEntry>),
     ) {
         self.copy_log.truncate(len);
         if let (Some(l), Some(was)) = (self.copy_log.last_mut(), last) {
             *l = was;
-        }
-        if self.copy_log.is_empty() {
-            self.flag(&COPY_PENDING, false);
         }
         let Some(vmo) = Self::vmo_in(&mut self.slots, id) else {
             return;
@@ -4876,6 +5270,7 @@ impl Vmos {
                     return Err(match e {
                         FaultError::NeedPager(_) => VmoError::NeedPager,
                         FaultError::Quota => VmoError::Quota,
+                        FaultError::Fenced => VmoError::Busy,
                         _ => VmoError::NoMemory,
                     });
                 }
@@ -4907,15 +5302,18 @@ impl Vmos {
         first: u64,
         pages: u64,
     ) -> Result<(u64, Committed, u64), VmoError> {
+        // (the source of a supply under way: the call waits for the supply's walk, lending, and is made again: `walk_refused`)
+        if self.vmo(id).is_some_and(|v| {
+            v.kind != VmoKind::Device && !v.read_only && v.walk & WALK_SUPPLYING != 0
+        }) {
+            return Err(self.walk_refused(id));
+        }
         let vmo = self.vmo(id).ok_or(VmoError::Gone)?;
         if vmo.kind == VmoKind::Device {
             return Err(VmoError::Device);
         }
         if vmo.read_only {
             return Err(VmoError::ReadOnly);
-        }
-        if vmo.supplying {
-            return Err(VmoError::Busy);
         }
         let end = first.checked_add(pages).ok_or(VmoError::OutOfRange)?;
         if end > vmo.pages {
@@ -5189,9 +5587,31 @@ impl Vmos {
         self.vmo(id).is_some_and(|v| v.resizable)
     }
 
-    /// Is a chunked decommit or shrink of the VMO under way?
+    /// A call on VMO `id` is refused `Busy` (a range call, or a walk over its mappings, holds it): when a walk does (T335 C, OD284), the fence's need is
+    /// posted, so the kernel sleeps the caller until the walk ends, lending the walker its priority, and makes the call again, instead of handing RETRY
+    /// to a caller whose loop could keep a walker of lower priority off its hart.
+    #[inline(never)]
+    #[cold]
+    fn walk_refused(&mut self, id: u64) -> VmoError {
+        if self.vmo(id).is_some_and(Self::walking) {
+            self.post_fence(id);
+        }
+        VmoError::Busy
+    }
+
+    /// `is_busy`, for a call it refuses: a walk's fence need is posted (`walk_refused`).
+    pub fn busy_for_call(&mut self, id: u64) -> bool {
+        let busy = self.is_busy(id);
+        if busy {
+            let _ = self.walk_refused(id);
+        }
+        busy
+    }
+
+    /// Is a chunked decommit or shrink of the VMO under way, or a walk over its mappings (a supply, a SNAPSHOT, a writeback's begin: T335 C)?
     pub fn is_busy(&self, id: u64) -> bool {
-        self.vmo(id).is_some_and(|v| v.busy.is_some())
+        self.vmo(id)
+            .is_some_and(|v| v.busy.is_some() || Self::walking(v))
     }
 
     /// Start taking the pages `first .. end` from a plain VMO (a decommit), or, with `shrink_to`, change its size to that and take the tail
@@ -5234,7 +5654,7 @@ impl Vmos {
         } else if end > vmo.pages || first > end {
             return Err(VmoError::OutOfRange);
         }
-        if vmo.busy.is_some() {
+        if Self::held_off(vmo) {
             return Err(VmoError::Busy);
         }
         let Some(v) = Self::vmo_in(&mut self.slots, id) else {
@@ -5674,7 +6094,7 @@ impl Vmos {
     /// allocated zeroed on first touch (for a read in a VMO that inherits: the shared zero frame, read-only, nothing committed, so that a
     /// later change by the parent is seen). A page only inherited is returned as it is for a read; for a write (`write`) it is copied into a
     /// new frame of this VMO, charged to its job (MM8). The VMO keeps its own reference on the frames it owns. A page that becomes visible
-    /// to mappings of other VMOs of the family is logged (`invalidate_copies`).
+    /// to mappings of other VMOs of the family is logged (`log_copy`: its logger syncs it).
     #[allow(clippy::too_many_arguments)]
     // INVARIANT: one private function with every input of a page request: the store, the ledger, the page, and the three flags
     fn page_for<M: PhysMem>(
@@ -5687,6 +6107,10 @@ impl Vmos {
         may_take: bool,
         commit: bool,
     ) -> Result<(Pfn, bool), FaultError> {
+        if self.fenced(id, page, write) {
+            self.post_fence(id);
+            return Err(FaultError::Fenced);
+        }
         if let Some(r) = self.read_only_page(mm, id, page, write) {
             return r;
         }
@@ -5697,6 +6121,31 @@ impl Vmos {
             PageFound::Done(pfn, own) => Ok((pfn, own)),
             PageFound::Make(hit, inherits) => self.page_make(mm, jobs, id, page, hit, inherits),
         }
+    }
+
+    /// Does a walk over the mappings of VMO `id` hold this access to its page `page` off (T335 slice C, `FaultError::Fenced`)? The source of a supply
+    /// under way, whole (a page mapped again now would keep its frame from moving); and, while a SNAPSHOT of the VMO walks, a **write** to a page the VMO
+    /// does not own (the SNAPSHOT fence: a copy, a takeover or a fresh page waits for the walk that takes the write permission off the source's
+    /// mappings, since until then a space not yet visited may still store into the frame the child now shares, and a copy made here would not see that
+    /// store). A frame of its own (KT13).
+    #[inline(never)]
+    fn fenced(&self, id: u64, page: u64, write: bool) -> bool {
+        self.vmo(id).is_some_and(|v| {
+            v.walk & WALK_SUPPLYING != 0
+                || (write && v.walk & WALK_SNAPSHOT != 0 && v.committed.get(page).is_none())
+        })
+    }
+
+    /// A walk held an access to VMO `id` off (`fenced`): the need the kernel waits on is posted (`FENCE_PAGER`, with `WALKS_ENDED` as it is now, under the
+    /// family's lock, which the walk's end takes too). A frame of its own (KT13).
+    #[inline(never)]
+    fn post_fence(&mut self, id: u64) {
+        self.need = Some(PagerNeed {
+            pager: FENCE_PAGER,
+            vmo: id,
+            page: WALKS_ENDED.load(core::sync::atomic::Ordering::SeqCst),
+        });
+        self.flag(&PAGER_NEED_PENDING, true);
     }
 
     /// The first half of `page_for`: the page as the family has it (`Done`: the frame to map, and whether the VMO owns it, or an inherited
@@ -5751,8 +6200,7 @@ impl Vmos {
         // as part of the hidden node's pages, and the node and the writer are charged to the same job)
         // (not while translations of an older version are still to be dropped: the kernel would write into a frame another address space
         // still reads through; not for `commit`, whose undo frees what it made)
-        if let (true, true, Some(Hit::Frame(pfn, false))) =
-            (may_take, self.copy_log.is_empty(), hit)
+        if let (true, true, Some(Hit::Frame(pfn, false))) = (may_take, !self.copies_pending(), hit)
         {
             if self.take_over(jobs, id, page, pfn) {
                 return Ok(PageFound::Done(pfn, true));
@@ -5856,16 +6304,23 @@ impl Vmos {
         inserted
     }
 
-    /// Log `page` of VMO `id` as replaced (`invalidate_copies`): it extends the last entry when it follows it (room was reserved first).
+    /// Log `page` of VMO `id` as replaced, for this section's logger (`set_logger`): it extends the last entry when that is the same thread's and it
+    /// follows it (room was reserved first).
     #[inline(never)]
     fn log_copy(&mut self, id: u64, page: u64) {
+        let tid = self.logger;
         match self.copy_log.last_mut() {
-            Some(l) if l.0 == id && l.1.saturating_add(l.2) == page => {
-                l.2 = l.2.saturating_add(1);
+            Some(l) if l.tid == tid && l.node == id && l.first.saturating_add(l.count) == page => {
+                l.count = l.count.saturating_add(1);
             }
-            _ => self.copy_log.push((id, page, 1)),
+            _ => self.copy_log.push(CopyEntry {
+                tid,
+                node: id,
+                first: page,
+                count: 1,
+            }),
         }
-        self.flag(&COPY_PENDING, true);
+        self.copy_state |= OWE_LOGGED;
     }
 
     /// The second half of `page_for`: a new frame for `page` of VMO `id` (its page is paid for already), zeroed or a copy of the inherited frame
@@ -5891,11 +6346,6 @@ impl Vmos {
             .try_reserve(1)
             .map_err(|_| FaultError::NoMemory)?;
         let vmo = Self::vmo_in(&mut self.slots, id).ok_or(FaultError::VmoGone)?;
-        let pfn = vmo.new_page(mm, jobs, page)?;
-        // (T324: a frame the swap-out sweep may take, once swap is attached)
-        if crate::swap::on() {
-            self.swap_due = true;
-        }
         // Other mappings may still show what was here before (the older page, or the zero frame): the VMO's own mapping (a fault is about
         // to make it) and those of the VMOs below it, in every address space. Nothing else can hold such a translation when the VMO has a
         // single holder and no children.
@@ -5905,6 +6355,15 @@ impl Vmos {
         } else {
             vmo.refs > 1 || !vmo.children.is_empty()
         };
+        // (OD285 (3): a logger that cannot remember this family is refused before anything is taken, as for no room in the log)
+        if stale_possible && self.copy_state & OWE_REFUSED != 0 {
+            return Err(FaultError::NoMemory);
+        }
+        let pfn = vmo.new_page(mm, jobs, page)?;
+        // (T324: a frame the swap-out sweep may take, once swap is attached)
+        if crate::swap::on() {
+            self.swap_due = true;
+        }
         if stale_possible {
             self.log_copy(id, page);
         }
@@ -8236,8 +8695,8 @@ impl<F: PageTableFormat> AddressSpace<F> {
         // (counted before the map: if the map fails, the translations that went are still owed a shootdown)
         self.replaced = self.replaced.saturating_add(replaced);
         if replaced > 0 {
-            // (the kernel looks at this one flag after every call and fault, then asks the address space)
-            COPY_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            // (the faulting thread flushes them before it runs on: the holder of the families keeps that with the thread, `Vmos::take_owed`)
+            vmos.note_replaced();
         }
         Ok((pfn, own, replaced))
     }
@@ -8534,14 +8993,11 @@ impl<F: PageTableFormat> AddressSpace<F> {
         out: &mut MappedPages,
     ) -> bool {
         let (vmo, qpage) = (plan.vmo, plan.vmo_page + (q - plan.start) / PAGE_SIZE);
-        let Some((qpfn, qown)) = vmos.frame_info(vmo, qpage) else {
+        // (T324: a page in transit to swap, the VMO's own or inherited, is not mapped by fault-around (PIN4): `neighbour_frame` says no for it, in the one
+        // walk that finds the frame, since this is the fault path's hot loop)
+        let Some((qpfn, qown)) = vmos.neighbour_frame(vmo, qpage) else {
             return false;
         };
-        // (T324: a page in transit to swap is not mapped by fault-around: a store through that mapping would not be seen. Asked only of a page that has a
-        // frame: most neighbours of a fault have none, and this is the fault path's hot loop)
-        if vmos.in_transit(vmo, qpage) {
-            return false;
-        }
         // (as `fault_map`: a page the VMO only inherits is mapped read-only)
         let perms = Perms {
             write: plan.perms.write && qown,
@@ -8648,55 +9104,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
         }
         self.table.destroy(mem.mm());
     }
-}
-
-/// Drop, in every address space of `spaces`, the translations that pages logged by `Vmos` (a page that became visible or was replaced in a
-/// VMO that other mappings may reach through a family, MM8) make stale: a mapping of that page in the VMO or in any VMO below it, which
-/// showed the page's older contents or the shared zero frame. Returns how many translations went; **the caller flushes every hart's TLB when
-/// it is not 0**, before the thread that took the fault, or made the call, runs on. Clears `COPY_PENDING`.
-pub fn invalidate_copies<'a, F: PageTableFormat + 'a, M: PhysMem>(
-    spaces: impl Iterator<Item = &'a mut AddressSpace<F>>,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-) -> u64 {
-    invalidate_copies_by(spaces.map(|s| ((), s)), mm, vmos, |(), _| {})
-}
-
-/// `invalidate_copies` that says, as each space finishes, which ones lost a translation: `changed(key, batch)` is called once for every space (with the
-/// `key` it came with) from which at least one translation went, **after** that space's entries were cleared, with the space (whose `take_batch` has the
-/// changes it made), so the caller can read the hart set and the ASIDs of that space then and flush the pages that went (`kcore::ranon`, `kcore::unmapbatch`: the
-/// shootdown reaches the harts that ran the spaces that changed, by ASID and range, not every hart).
-pub fn invalidate_copies_by<'a, K, F: PageTableFormat + 'a, M: PhysMem>(
-    spaces: impl Iterator<Item = (K, &'a mut AddressSpace<F>)>,
-    mm: &mut Mm<M>,
-    vmos: &mut Vmos,
-    mut changed: impl FnMut(K, &mut AddressSpace<F>),
-) -> u64 {
-    vmos.flag(&COPY_PENDING, false);
-    let log = vmos.take_copy_log();
-    let mut cleared = 0u64;
-    if !log.is_empty() {
-        for (key, space) in spaces {
-            let mut here = 0u64;
-            for &(node, first, count) in &log {
-                let end = first.saturating_add(count);
-                vmos.for_each_below(node, 0, &mut |d, base| {
-                    // (the part of the range that lies inside the descendant's pages)
-                    let lo = first.saturating_sub(base);
-                    if end > base {
-                        let n = end.saturating_sub(base).saturating_sub(lo);
-                        here = here.saturating_add(space.unmap_vmo_pages(mm, d, lo, n));
-                    }
-                });
-            }
-            if here > 0 {
-                changed(key, space);
-            }
-            cleared = cleared.saturating_add(here);
-        }
-    }
-    vmos.restore_copy_log(log);
-    cleared
 }
 
 /// The pages a `commit` took frames for, each with whether it was an explicit hole before (an undo restores that).

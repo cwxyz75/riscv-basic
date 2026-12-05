@@ -4,8 +4,9 @@
 //! **The clocks.** A thread's CPU clock is the CPU time its scheduler record keeps (`ThreadSched::cpu`, the figure `object_get_info`'s THREAD topic shows). A
 //! process's CPU clock is the sum of what all its threads have run, live and ended: a record of the [`ClockTable`] (one per live process, named by a
 //! [`ClockTag`] the process object and each of its threads' scheduler records carry), to which every charge of a thread of the process adds (one relaxed add at
-//! the charge the scheduler makes anyway, on the switch and timer paths; no lock; the table is made once at boot, like `jobsched`'s, so no process can fail to
-//! have its clock for want of memory, and nothing allocates when one is charged). The two clocks stop while their threads do not run: a blocked, sleeping or suspended thread accrues nothing, which is the whole
+//! the charge the scheduler makes anyway, on the switch and timer paths; no lock; the table is made once at boot, sized for every process the backstop allows (and for the
+//! slots a dead process's threads still hold), like `jobsched`'s, so no process can fail to have its clock for want of memory, and nothing allocates when one is
+//! charged or handed out: a free list of slots, not a scan). The two clocks stop while their threads do not run: a blocked, sleeping or suspended thread accrues nothing, which is the whole
 //! reason for a CPU clock.
 //!
 //! **How a hart notices.** The timer table (`crate::timer`) keeps, for each subject, the earliest deadline of its armed CPU timers and gives it to the
@@ -22,8 +23,7 @@
 //! times it in CPU time (the other threads run on meanwhile). A deadline already passed when the timer is set fires in the call. There is no slack on a CPU
 //! clock: the alarm is exact.
 
-use crate::sync::{fence, AtomicU64, Ordering};
-use alloc::vec::Vec;
+use crate::sync::{fence, AtomicU32, AtomicU64, Ordering};
 
 /// No alarm: a thread or a process with no armed CPU timer.
 pub const NEVER: u64 = u64::MAX;
@@ -43,14 +43,25 @@ pub enum Subject {
 /// call that takes one answers as for a process that is gone.
 pub type ClockTag = u32;
 
-/// The bits of a tag that are the slot (the rest is the generation); a tag is 32 bits to keep the scheduler's per-thread record small (KT13).
-const SLOT_BITS: u32 = 10;
+/// The bits of a tag that are the slot (the rest is the generation: 12 bits); a tag is 32 bits to keep the scheduler's per-thread record small (KT13). 2^20 slots:
+/// the process backstop's most (`limits::Backstops`, T335 F). A slot is held while any scheduler record or the process carries its tag, so a generation wrapping
+/// after 4096 uses of one slot cannot meet a tag of an earlier use.
+const SLOT_BITS: u32 = 20;
+/// The mask of a tag's slot.
+pub const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
+/// The generation's mask (the bits above the slot).
+const GEN_MASK: u64 = (1 << (32 - SLOT_BITS)) - 1;
 
 /// The least time a process's alarm is armed ahead, when it is not reached yet (nanoseconds).
 pub const MIN_STEP: u64 = 20_000;
 
-/// How many processes' clocks the table holds (the process backstop is at most `limits::AS_HELD_MOST`, 64, today; T214 raises it and this must follow).
+/// The most records a table holds: one for each slot a tag can name.
 pub const MAX_PROC_CLOCKS: usize = 1 << SLOT_BITS;
+/// The tag a process object carries once its clock was freed (the record is gone while the object lives on until its teardown ends): never issued, since no table
+/// has the slot it would name (`ClockTable::new` stops one short of 2^20 records), so it names nothing.
+pub const RELEASED: ClockTag = u32::MAX;
+/// The end of the free list.
+const NONE: u32 = u32::MAX;
 
 /// The state of a record's slot in the low two bits of `Rec::state`: free, in use, or being made.
 const FREE: u64 = 0;
@@ -94,42 +105,114 @@ struct Rec {
     alarm: AtomicU64,
     /// The threads of the process that exist and have not ended.
     threads: AtomicU64,
+    /// The next free slot while this one is on the free list (`NONE`: the last); meaningful only there.
+    next: AtomicU32,
 }
 
 /// The CPU clocks of every live process, one record each, all atomics (like `jobsched::JobSchedTable`).
 pub struct ClockTable {
-    recs: Vec<Rec>,
+    /// The records, in blocks of the stated order (OD227 point 7: no allocation of one run past it, whatever the number of processes the backstop allows).
+    recs: crate::chunkvec::ChunkVec<Rec>,
+    /// The free list of slots, a stack: the top slot in the low 32 bits (`NONE`: empty) and a count of changes in the high 32, so that a pop whose view of the top
+    /// went stale (the top was taken, and put back by a free, meanwhile) fails its compare and starts again. Taken and put back by any hart, no lock.
+    free_head: AtomicU64,
     /// How many records have an alarm (not [`NEVER`]): the scheduler brings every hart's accounts up to date at each arming only while this is not 0.
     armed: AtomicU64,
 }
 
+/// The records of the table a scheduler starts with (the host tests'; the kernel sizes its own from the process backstop: `Sched2::with_process_clocks`).
+pub const DEFAULT_PROC_CLOCKS: usize = 1024;
+
 impl Default for ClockTable {
     fn default() -> Self {
-        Self::new(MAX_PROC_CLOCKS)
+        Self::new(DEFAULT_PROC_CLOCKS)
     }
 }
 
 impl ClockTable {
-    /// A table of `n` records, all free.
+    /// A table of `n` records (at most [`MAX_PROC_CLOCKS`]), all free, on the free list in order.
+    #[allow(clippy::arithmetic_side_effects, clippy::cast_possible_truncation)] // INVARIANT: n is at most 2^20, so an index plus one fits 32 bits
     pub fn new(n: usize) -> ClockTable {
+        let n = n.min(MAX_PROC_CLOCKS - 1);
+        let mut recs = crate::chunkvec::ChunkVec::with_capacity(n);
+        for i in 0..n {
+            recs.push(Rec {
+                state: AtomicU64::new(0),
+                refs: AtomicU64::new(0),
+                accrued: AtomicU64::new(0),
+                alarm: AtomicU64::new(NEVER),
+                threads: AtomicU64::new(0),
+                next: AtomicU32::new(if i + 1 < n { (i + 1) as u32 } else { NONE }),
+            });
+        }
         ClockTable {
             armed: AtomicU64::new(0),
-            recs: (0..n)
-                .map(|_| Rec {
-                    state: AtomicU64::new(0),
-                    refs: AtomicU64::new(0),
-                    accrued: AtomicU64::new(0),
-                    alarm: AtomicU64::new(NEVER),
-                    threads: AtomicU64::new(0),
-                })
-                .collect(),
+            free_head: AtomicU64::new(if n == 0 { u64::from(NONE) } else { 0 }),
+            recs,
+        }
+    }
+
+    /// How many records the table has.
+    pub fn slots(&self) -> usize {
+        self.recs.len()
+    }
+
+    /// What a change of the free list adds to its count: 1, or, under the negative control `fault-clock-pop-aba`, nothing (a pop then cannot tell that the top
+    /// it read was taken and put back; the loom test must fail).
+    const fn bump() -> u64 {
+        if cfg!(feature = "fault-clock-pop-aba") {
+            0
+        } else {
+            1
+        }
+    }
+
+    /// Take the top slot off the free list (`None`: empty).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the count wraps in 32 bits by masking
+    fn pop_free(&self) -> Option<u32> {
+        loop {
+            let h = self.free_head.load(Ordering::Acquire);
+            let top = h as u32;
+            if top == NONE {
+                return None;
+            }
+            // (a slot that was popped and pushed since the load has a different count in `h`, so the compare below fails)
+            let next = self.recs.get(top as usize)?.next.load(Ordering::Acquire);
+            let new = (((h >> 32) + Self::bump()) & 0xffff_ffff) << 32 | u64::from(next);
+            if self
+                .free_head
+                .compare_exchange_weak(h, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(top);
+            }
+        }
+    }
+
+    /// Put slot `i`, whose record is free, on the free list.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the count wraps in 32 bits by masking
+    fn push_free(&self, i: u32) {
+        let Some(r) = self.recs.get(i as usize) else {
+            return;
+        };
+        loop {
+            let h = self.free_head.load(Ordering::Acquire);
+            r.next.store(h as u32, Ordering::Release);
+            let new = (((h >> 32) + Self::bump()) & 0xffff_ffff) << 32 | u64::from(i);
+            if self
+                .free_head
+                .compare_exchange_weak(h, new, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
         }
     }
 
     /// The record `tag` names, if the slot is still in the use the tag is of.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a shift and a mask of a 64-bit tag
     fn rec(&self, tag: ClockTag) -> Option<&Rec> {
-        let r = self.recs.get((tag & ((1 << SLOT_BITS) - 1)) as usize)?;
+        let r = self.recs.get((tag & SLOT_MASK) as usize)?;
         (tag != 0 && r.state.load(Ordering::Acquire) == (u64::from(tag >> SLOT_BITS) << 2 | LIVE))
             .then_some(r)
     }
@@ -137,35 +220,28 @@ impl ClockTable {
     /// The record `tag` names while a scheduler record can still charge it (in use, or freed but held for them).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a shift and a mask of a 64-bit tag
     fn rec_charged(&self, tag: ClockTag) -> Option<&Rec> {
-        let r = self.recs.get((tag & ((1 << SLOT_BITS) - 1)) as usize)?;
+        let r = self.recs.get((tag & SLOT_MASK) as usize)?;
         let s = r.state.load(Ordering::Acquire);
         (tag != 0 && s >> 2 == u64::from(tag >> SLOT_BITS) && matches!(s & 3, LIVE | DYING))
             .then_some(r)
     }
 
-    /// Hand out a free record, at zero with no alarm and no threads (`None` when every record is in use: that process has no CPU clock). The tag is never 0.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the generation is masked to 22 bits and the slot index is below 1024 (see `MAX_PROC_CLOCKS`)
+    /// Hand out a free record, at zero with no alarm and no threads (`None` when every record is in use: that process has no CPU clock; the table is sized so
+    /// that this is not so while the process backstop holds). The tag is never 0.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the generation is masked to 12 bits and the slot index is below 2^20 (see `MAX_PROC_CLOCKS`)
     pub fn alloc(&self) -> Option<ClockTag> {
-        for (i, r) in self.recs.iter().enumerate() {
-            let s = r.state.load(Ordering::Relaxed);
-            if s & 3 != FREE {
-                continue;
-            }
-            let g = (((s >> 2) + 1) & 0x3f_ffff).max(1);
-            // (MAKING: nobody reads a record that is not LIVE, so the fields are set before it is shown)
-            if r.state
-                .compare_exchange(s, g << 2 | MAKING, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
-                r.accrued.store(0, Ordering::Relaxed);
-                r.alarm.store(NEVER, Ordering::Relaxed);
-                r.threads.store(0, Ordering::Relaxed);
-                r.refs.store(0, Ordering::Relaxed);
-                r.state.store(g << 2 | LIVE, Ordering::Release);
-                return Some(((g as u32) << SLOT_BITS) | i as u32);
-            }
-        }
-        None
+        // (the slot popped is this caller's alone until its record is shown LIVE: nobody reads a record that is not LIVE, so the fields are set before it is)
+        let i = self.pop_free()?;
+        let r = self.recs.get(i as usize)?;
+        let s = r.state.load(Ordering::Relaxed);
+        let g = (((s >> 2) + 1) & GEN_MASK).max(1);
+        r.state.store(g << 2 | MAKING, Ordering::Relaxed);
+        r.accrued.store(0, Ordering::Relaxed);
+        r.alarm.store(NEVER, Ordering::Relaxed);
+        r.threads.store(0, Ordering::Relaxed);
+        r.refs.store(0, Ordering::Relaxed);
+        r.state.store(g << 2 | LIVE, Ordering::Release);
+        Some(((g as u32) << SLOT_BITS) | i)
     }
 
     /// The process is gone: a tag of this use is stale for every call but the charges of scheduler records that still carry it, and the record is free again
@@ -179,6 +255,7 @@ impl ClockTable {
         r.state.store(s & !3 | DYING, Ordering::Release);
         if r.refs.fetch_or(FREED, Ordering::AcqRel) & (FREED - 1) == 0 {
             r.state.store(s & !3 | FREE, Ordering::Release);
+            self.push_free(tag & SLOT_MASK);
         }
     }
 
@@ -197,6 +274,7 @@ impl ClockTable {
         if r.refs.fetch_sub(1, Ordering::AcqRel) == FREED | 1 {
             let s = r.state.load(Ordering::Relaxed);
             r.state.store(s & !3 | FREE, Ordering::Release);
+            self.push_free(tag & SLOT_MASK);
         }
     }
 

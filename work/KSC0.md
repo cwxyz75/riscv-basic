@@ -7,7 +7,6 @@ horizon: long
 complexity: H
 change_risk: H
 epic: kernel-scans
-blocked_by: [T335]
 refs: [OD275, OD279, T267, T258, KERNEL-V1-SPEC, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 ---
 

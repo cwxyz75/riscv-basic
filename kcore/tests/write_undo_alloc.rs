@@ -89,7 +89,7 @@ fn world() -> World {
         .child_prepare(&mut jobs, snap, 0, PAGES, j, ChildMode::Private)
         .unwrap();
     vmos.child_attach(&mut jobs, below, snap, 0, PAGES, ChildMode::Private);
-    let _ = vmos.take_copy_log();
+    while vmos.take_copy_of(0).is_some() {}
     World {
         mm,
         vmos,

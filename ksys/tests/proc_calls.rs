@@ -38,8 +38,18 @@ struct Tlb {
     randoms: u32,
     /// The hart sets `process_sync_icache` was asked to fence (T208): the target space's `ran_on`, one entry for each call.
     icache_spaces: Vec<u64>,
+    /// Take a SNAPSHOT's walk to run after the section, as the kernel does (T335 C): the tests that run each section as the kernel runs it.
+    defer_snapshots: bool,
+    /// The SNAPSHOT `(source, child)` whose walk a section left.
+    snapshot: Option<(u64, u64)>,
 }
 impl Machine for Tlb {
+    fn defer_snapshot(&mut self, sc: (u64, u64)) -> bool {
+        if self.defer_snapshots {
+            self.snapshot = Some(sc);
+        }
+        self.defer_snapshots
+    }
     fn shootdown_batch(
         &mut self,
         cell: &klock::aslock::AsCell,
@@ -138,8 +148,21 @@ fn world_with(frames: usize) -> (W, u64) {
         jobs: kcore::job::Jobs::new(),
         tlb: Tlb::default(),
     };
+    for pid in [1, 2] {
+        w.jobs.reserve_member(JobId::ROOT).unwrap();
+        w.jobs.add_member(JobId::ROOT, pid);
+    }
     let ph = w.handle_to(2);
     (w, ph)
+}
+
+/// Process `pid` moves to job `job`, in the record and in the jobs' index of their processes (the kernel never moves one: a test's way to build a tree).
+fn rehome(w: &mut W, pid: u64, job: JobId) {
+    let old = w.procs[&pid].job;
+    w.jobs.remove_member(old, pid);
+    w.jobs.reserve_member(job).unwrap();
+    w.jobs.add_member(job, pid);
+    w.procs.get_mut(&pid).unwrap().job = job;
 }
 
 impl W {
@@ -223,6 +246,7 @@ impl W {
     }
     fn call(&mut self, n: usize, a: [u64; 6]) -> Reply {
         let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&self.procs).unwrap(),
             objs: &mut self.objs,
             procs: &mut self.procs,
             me: 1,
@@ -245,6 +269,7 @@ const VA: u64 = 0x40_0000;
 fn calls_that_are_not_these_are_left_to_the_kernel() {
     let (mut w, _) = world();
     let mut c = PCtx {
+        spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
         objs: &mut w.objs,
         procs: &mut w.procs,
         me: 1,
@@ -534,6 +559,7 @@ fn the_call_table_has_no_root_call_and_the_ipc_constructors_give_the_documented_
     let (mut w, _) = world();
     for n in (0..nr::LIMIT).filter(|&n| nr::TABLE.iter().all(|&(_, m)| m != n)) {
         let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
             objs: &mut w.objs,
             procs: &mut w.procs,
             me: 1,
@@ -888,7 +914,7 @@ fn job_kill_closes_the_job_and_names_the_victims() {
     let (mut w, _) = world();
     let sub = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let deeper = w.jobs.create(sub, Limits::UNLIMITED).unwrap();
-    w.procs.get_mut(&2).unwrap().job = deeper;
+    rehome(&mut w, 2, deeper);
     let jh = job_handle(&mut w, sub);
     // the caller (1) is outside the job: it is not a victim and not inside
     let (v, inside) = job_kill_victims(&mut w, 1, abi::Handle(jh)).unwrap();
@@ -904,7 +930,7 @@ fn job_kill_closes_the_job_and_names_the_victims() {
         "no new processes or threads"
     );
     // the caller inside: ends last, not named
-    w.procs.get_mut(&1).unwrap().job = sub;
+    rehome(&mut w, 1, sub);
     let (v, inside) = job_kill_victims(&mut w, 1, abi::Handle(jh)).unwrap();
     assert_eq!((v, inside), (vec![2], true));
     let weak = narrow(&mut w, jh, Rights::MANAGE);
@@ -1645,6 +1671,7 @@ fn the_count_of_committed_pages_runs_in_slices_of_bounded_leaves_and_skips_holes
     // (the sections the kernel runs apart: begin, the slices, finish; the record comes back through the caller's buffer)
     let run_sized = |w: &mut W, ph: u64, at: u64, size: u64| -> (u64, u32) {
         let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
             objs: &mut w.objs,
             procs: &mut w.procs,
             me: 1,
@@ -1964,10 +1991,11 @@ fn byte(w: &mut W, pid: u64, va: u64) -> u8 {
         1,
     )
     .unwrap()[0];
-    ksys::cow_sync(
-        &mut w.procs,
+    ksys::copy_sync_all(
+        (&w.procs, &mut ksys::Spaces::every(&w.procs).unwrap()),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut w.tlb,
+        (0, 0),
     );
     b
 }
@@ -1982,10 +2010,11 @@ fn put(w: &mut W, pid: u64, va: u64, b: u8) {
     )
     .unwrap();
     // (what the kernel does after every call and fault)
-    ksys::cow_sync(
-        &mut w.procs,
+    ksys::copy_sync_all(
+        (&w.procs, &mut ksys::Spaces::every(&w.procs).unwrap()),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut w.tlb,
+        (0, 0),
     );
 }
 
@@ -2028,7 +2057,10 @@ fn a_call_that_holds_no_address_space_leaves_the_copy_log_to_the_kernels_sync() 
     ];
     for (n, a) in calls {
         assert!(
-            ksys::call_holds_no_space(n) || ksys::call_holds_caller_space_only(n),
+            matches!(
+                ksys::call_spaces(&w.objs, &w.procs, 1, n, &a),
+                ksys::SpaceNeed::None | ksys::SpaceNeed::One(1)
+            ),
             "call {n} holds no space but the caller's"
         );
         let _ = w.call(n, a);
@@ -2037,8 +2069,7 @@ fn a_call_that_holds_no_address_space_leaves_the_copy_log_to_the_kernels_sync() 
             "call {n} left the log to the kernel's sync"
         );
     }
-    // (the log is applied by the kernel's own sync after the call, under every lock; not asserted here: COPY_PENDING is a process-wide flag that
-    // tests running in parallel clear)
+    // (the log is synced by the thread that logged it, at its call's tail: T335 slice E, OD285)
 }
 
 #[test]
@@ -2446,10 +2477,11 @@ fn random_memory_calls_never_panic_and_keep_their_audits() {
                         va,
                         &[step as u8],
                     );
-                    ksys::cow_sync(
-                        &mut w.procs,
+                    ksys::copy_sync_all(
+                        (&w.procs, &mut ksys::Spaces::every(&w.procs).unwrap()),
                         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
                         &mut w.tlb,
+                        (0, 0),
                     );
                     (0, [0; 6])
                 }
@@ -2744,6 +2776,7 @@ const SLICE_TABLES: u64 = 64 + 4;
 macro_rules! pctx {
     ($w:expr) => {
         PCtx {
+            spaces: &mut ksys::Spaces::every(&$w.procs).unwrap(),
             objs: &mut $w.objs,
             procs: &mut $w.procs,
             me: 1,
@@ -3175,7 +3208,9 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
     w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W]);
     put(&mut w, 2, VA + 4096, 9);
     let a = [ph, n, VA + 4096, 0, 2 * 4096, R | REPLACE];
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
     let mut c = PCtx {
+        spaces: &mut held,
         objs: &mut w.objs,
         procs: &mut w.procs,
         me: 1,
@@ -3200,6 +3235,7 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
         .expect("handled")
         .expect("beside the range");
     ksys::process_replace_abort(&mut c, &call);
+    drop(held);
     // given up: the old mapping as it was, and the calls go through
     assert_eq!(byte(&mut w, 2, VA + 4096), 9);
     w.ok(nr::PROCESS_PROTECT, [ph, VA, 4 * 4096, R, 0, 0]);
@@ -3791,10 +3827,11 @@ fn a_private_writable_child_of_a_read_only_source_is_charged_whole_and_never_rea
     w.vmos
         .write(&mut w.mm, &mut w.jobs, id, 2 * 4096, &[3])
         .unwrap();
-    ksys::cow_sync(
-        &mut w.procs,
+    ksys::copy_sync_all(
+        (&w.procs, &mut ksys::Spaces::every(&w.procs).unwrap()),
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut w.tlb,
+        (0, 0),
     );
     assert_eq!(byte(&mut w, 2, VA + 2 * 4096), 3);
     // a child of a read-only child: the new child is writable and private all the same, and its writes stop at it
@@ -4270,4 +4307,407 @@ fn an_anywhere_mapping_of_a_large_vmo_is_placed_where_its_blocks_are_leaves() {
         .0
         .unwrap();
     assert!(p + 4 * 4096 <= at || p >= at + 2 * BLOCK);
+}
+
+// ---- T335 slice B (ASC2): a call that names a process resolves it first and holds exactly the spaces it names ----
+
+/// Four processes: 1 the caller, 2 a target, 3 a clone's source, 4 a bystander no call names; `frames` frames of memory. Handles in process 1 to 2 and 3.
+fn world_of_four(frames: usize) -> (W, u64, u64) {
+    let (mut w, ph) = world_with(frames);
+    let kernel = PageTable::new(&mut w.mm).unwrap();
+    for pid in [3, 4] {
+        let p = process(&mut w.mm, &kernel, JobId::ROOT, pid);
+        ksys::put_process(&mut w.procs, pid, p);
+        w.jobs.reserve_member(JobId::ROOT).unwrap();
+        w.jobs.add_member(JobId::ROOT, pid);
+    }
+    let ph3 = w.handle_to(3);
+    (w, ph, ph3)
+}
+
+impl W {
+    /// A section as the kernel runs it: the handles resolved first (`ksys::call_spaces`, no `AS` held), the spaces they name locked, then `f`. The
+    /// process ids whose spaces the section held, ascending, and `f`'s answer.
+    fn section<R>(
+        &mut self,
+        (n, a): (usize, &[u64; 6]),
+        f: impl FnOnce(&mut PCtx<'_, FakeMem, Tlb>) -> R,
+    ) -> (Vec<u64>, R) {
+        let need = ksys::call_spaces(&self.objs, &self.procs, 1, n, a);
+        self.holding(need, f)
+    }
+    /// `f` in a section that holds the spaces `need` names.
+    fn holding<R>(
+        &mut self,
+        need: ksys::SpaceNeed,
+        f: impl FnOnce(&mut PCtx<'_, FakeMem, Tlb>) -> R,
+    ) -> (Vec<u64>, R) {
+        let mut held = ksys::Spaces::lock(&self.procs, need).unwrap();
+        let pids = held.pids();
+        let mut c = PCtx {
+            objs: &mut self.objs,
+            procs: &mut self.procs,
+            spaces: &mut held,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+            machine: &mut self.tlb,
+        };
+        (pids, f(&mut c))
+    }
+    /// The whole call `n` in one section that holds what `call_spaces` names (the calls whose every section holds the same spaces).
+    fn held_call(&mut self, n: usize, a: [u64; 6]) -> (Vec<u64>, Reply) {
+        self.section((n, &a), |c| proc_call(n, a, c).expect("handled"))
+    }
+}
+
+#[test]
+fn map_unmap_protect_and_replace_hold_the_targets_space_alone() {
+    let (mut w, ph, _) = world_of_four(400);
+    let v = w.vmo(4, JobId::ROOT);
+    let n = w.vmo(2, JobId::ROOT);
+    let (held, r) = w.held_call(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W]);
+    assert_eq!((held, r), (vec![2], Ok((None, None))), "process_map");
+    let (held, r) = w.held_call(nr::PROCESS_MAP, [ph, v, 0, 0, 4096, R | ANY]);
+    assert_eq!(held, vec![2], "process_map ANYWHERE");
+    let anywhere = r.unwrap().0.expect("placed");
+    let (held, r) = w.held_call(nr::PROCESS_PROTECT, [ph, VA, 4096, R, 0, 0]);
+    assert_eq!((held, r), (vec![2], Ok((None, None))), "process_protect");
+    let (held, r) = w.held_call(
+        nr::PROCESS_MAP,
+        [ph, n, VA + 4096, 0, 2 * 4096, R | abi::map_flags::REPLACE],
+    );
+    assert_eq!(
+        (held, r),
+        (vec![2], Ok((None, None))),
+        "process_map REPLACE"
+    );
+    let (held, r) = w.held_call(nr::PROCESS_UNMAP, [ph, VA, 4 * 4096, 0, 0, 0]);
+    assert_eq!((held, r), (vec![2], Ok((None, None))), "process_unmap");
+    let (held, r) = w.held_call(nr::PROCESS_UNMAP, [ph, anywhere, 0, 0, 0, 0]);
+    assert_eq!(
+        (held, r),
+        (vec![2], Ok((None, None))),
+        "process_unmap of a region"
+    );
+    // the caller's own space when the handle names the caller
+    let me = w.handle_to(1);
+    let (held, r) = w.held_call(nr::PROCESS_MAP, [me, v, VA, 0, 4096, R]);
+    assert_eq!(
+        (held, r),
+        (vec![1], Ok((None, None))),
+        "a map into the caller"
+    );
+    // a handle that does not resolve: the caller's space alone, and the call refuses it with the same lookup before it reaches any
+    let (held, r) = w.held_call(nr::PROCESS_MAP, [0x999, v, VA, 0, 4096, R]);
+    assert_eq!(held, vec![1]);
+    assert_eq!(r.unwrap_err().0, Status::BadHandle);
+}
+
+#[test]
+fn a_large_mapping_holds_the_targets_space_alone_in_every_section() {
+    let (mut w, ph, _) = world_of_four(4000);
+    let pages = ksys::TABLE_CHUNK_PAGES * 2 + 10;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    let mut a = [ph, v, VA, 0, pages * 4096, R | W];
+    let call = (nr::PROCESS_MAP, a);
+    let (held, plan) = w.section((call.0, &call.1), |c| {
+        ksys::tables_prepare(c, nr::PROCESS_MAP, &mut a)
+    });
+    assert_eq!(held, vec![2], "the plan");
+    let mut plan = plan.unwrap().expect("a large mapping is planned");
+    loop {
+        // (the slices hold the target the plan named, as the kernel's do)
+        let (held, done) = w.holding(ksys::SpaceNeed::One(plan.tpid), |c| {
+            ksys::tables_step(c, &mut plan)
+        });
+        assert_eq!(held, vec![2], "a slice");
+        if done.unwrap() {
+            break;
+        }
+    }
+    let (held, r) = w.section((nr::PROCESS_MAP, &a), |c| {
+        assert!(ksys::tables_current(c, nr::PROCESS_MAP, &a, &plan));
+        ksys::proc_call_prebuilt(nr::PROCESS_MAP, a, c).expect("handled")
+    });
+    assert_eq!((held, r), (vec![2], Ok((None, None))), "the final section");
+}
+
+#[test]
+fn map_info_holds_the_targets_space_then_the_callers() {
+    let (mut w, ph, _) = world_of_four(400);
+    let v = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R]);
+    let buf = info_buffer(&mut w);
+    let a = [ph, VA, buf, 64, 0, 0];
+    let mut call = ksys::MapInfoCall::default();
+    let (held, r) = w.section((nr::PROCESS_MAP_INFO, &a), |c| {
+        ksys::map_info_begin(c, &a, &mut call)
+    });
+    assert_eq!(
+        (held, r),
+        (vec![2], Ok(())),
+        "the first section: the target's"
+    );
+    let (held, _) = w.holding(ksys::SpaceNeed::None, |c| {
+        while !ksys::map_info_count(c, &mut call) {}
+    });
+    assert!(held.is_empty(), "the count: the family's lock alone");
+    let (held, r) = w.holding(ksys::SpaceNeed::One(1), |c| ksys::map_info_finish(c, &call));
+    assert_eq!(
+        held,
+        vec![1],
+        "the last section: the caller's, for its buffer"
+    );
+    assert_eq!(r.unwrap().0, Some(0));
+}
+
+#[test]
+fn a_clone_holds_its_source_and_its_target_the_lower_id_first() {
+    let (mut w, ph, ph3) = world_of_four(400);
+    let v = w.vmo(2, JobId::ROOT);
+    let (held, r) = w.held_call(nr::PROCESS_MAP, [ph3, v, VA, 0, 2 * 4096, R | W]);
+    assert_eq!((held, r), (vec![3], Ok((None, None))));
+    // the source is 3, the target 2: held 2 then 3
+    let a = [ph3, ph, VA, abi::clone_mode::SHARE, 0, 0];
+    assert_eq!(
+        ksys::call_spaces(&w.objs, &w.procs, 1, nr::PROCESS_CLONE_REGION, &a),
+        ksys::SpaceNeed::Pair(3, 2)
+    );
+    let (held, r) = w.held_call(nr::PROCESS_CLONE_REGION, a);
+    assert_eq!(
+        (held, r),
+        (vec![2, 3], Ok((None, None))),
+        "SHARE: the pair, ascending"
+    );
+    // a clone within one process holds it once
+    let a = [ph3, ph3, VA, abi::clone_mode::SHARE, 0, 0];
+    let (held, r) = w.held_call(nr::PROCESS_CLONE_REGION, a);
+    assert_eq!(held, vec![3], "one process: one space");
+    assert_eq!(
+        r.unwrap_err().0,
+        Status::InvalidArgs,
+        "(the target has a region there)"
+    );
+    // SNAPSHOT: the pair too (its write-protect of the source's other mappers is a walk after the section, T335 C: below)
+    let a = [ph3, ph, VA + 0x10_0000, abi::clone_mode::SNAPSHOT, 0, 0];
+    assert_eq!(
+        ksys::call_spaces(&w.objs, &w.procs, 1, nr::PROCESS_CLONE_REGION, &a),
+        ksys::SpaceNeed::Pair(3, 2)
+    );
+}
+
+#[test]
+fn a_private_child_holds_no_space() {
+    let (mut w, _, _) = world_of_four(400);
+    let v = w.vmo(2, JobId::ROOT);
+    let a = [v, 0, 4096, 0, abi::child_flags::PRIVATE, 0];
+    let (held, r) = w.held_call(nr::VMO_CREATE_CHILD, a);
+    assert!(held.is_empty(), "PRIVATE: no space");
+    r.expect("the child is made");
+    // SNAPSHOT: none either (its write-protect is a walk after the section, T335 C: below)
+    let a = [v, 0, 4096, 0, abi::child_flags::SNAPSHOT, 0];
+    assert_eq!(
+        ksys::call_spaces(&w.objs, &w.procs, 1, nr::VMO_CREATE_CHILD, &a),
+        ksys::SpaceNeed::None
+    );
+}
+
+/// The review of ASC2: a large mapping's handle closed between its plan and its final section. The final section holds what the handles name now (the
+/// caller's alone), so the plan's target is not held: `tables_current` says the plan is stale (the slices go back and the call starts again) and reaches no
+/// space it does not hold. For `process_map` and for `process_clone_region`.
+#[test]
+fn a_large_mapping_whose_handle_closes_before_its_final_section_starts_again() {
+    let (mut w, _, ph3) = world_of_four(8000);
+    let pages = ksys::TABLE_CHUNK_PAGES + 10;
+    let (v, _) = w.vmo_and_id_with(pages, JobId::ROOT, true);
+    // a region of process 3 for the clone
+    w.held_call(nr::PROCESS_MAP, [ph3, v, VA, 0, pages * 4096, R | W])
+        .1
+        .unwrap();
+    for n in [nr::PROCESS_MAP, nr::PROCESS_CLONE_REGION] {
+        // (a handle of its own to the target for each round: it is closed between the plan and the final section)
+        let t = w.handle_to(2);
+        let mut a = if n == nr::PROCESS_MAP {
+            [t, v, VA, 0, pages * 4096, R | W]
+        } else {
+            [ph3, t, VA, abi::clone_mode::SHARE, 0, 0]
+        };
+        let a0 = a;
+        let (_, plan) = w.section((n, &a0), |c| ksys::tables_prepare(c, n, &mut a));
+        let mut plan = plan.unwrap().expect("planned");
+        assert_eq!(plan.tpid, 2);
+        while !w
+            .holding(ksys::SpaceNeed::One(plan.tpid), |c| {
+                ksys::tables_step(c, &mut plan)
+            })
+            .1
+            .unwrap()
+        {}
+        w.procs
+            .get_mut(&1)
+            .unwrap()
+            .handles
+            .close(&mut w.objs, abi::Handle(t))
+            .unwrap();
+        let (held, current) = w.section((n, &a), |c| ksys::tables_current(c, n, &a, &plan));
+        assert!(
+            !held.contains(&2),
+            "{n}: the final section does not hold the old target"
+        );
+        assert!(!current, "{n}: the plan is stale");
+        while !w
+            .holding(ksys::SpaceNeed::One(plan.tpid), |c| {
+                ksys::tables_undo_step(c, &mut plan)
+            })
+            .1
+        {}
+    }
+}
+
+// ---- T335 slice C (ASC3): a SNAPSHOT's write-protect of its source's mappings is a walk, one space at a time, never two nested ----
+
+impl W {
+    /// The walk of the SNAPSHOT a section left (`ksys::walks::snapshot_walk`), run as the kernel runs it: begun with no space held, each next with no
+    /// space held, each visit holding its owner's space alone, then the end with none. The owners visited, in order. Every section's held set is
+    /// checked as it runs.
+    fn run_walk(&mut self, sc: (u64, u64)) -> Vec<u64> {
+        let mut walk = ksys::VmoWalk::EMPTY;
+        let (held, ()) = self.holding(ksys::SpaceNeed::None, |c| {
+            ksys::walks::snapshot_walk_begin(c, sc, &mut walk)
+        });
+        assert!(held.is_empty(), "a walk's begin holds no space");
+        let mut owners = Vec::new();
+        loop {
+            let (held, v) = self.holding(ksys::SpaceNeed::None, |c| {
+                ksys::walks::walk_next_in(c, &mut walk)
+            });
+            assert!(held.is_empty(), "a walk's next holds no space: {held:?}");
+            let Some(v) = v else { break };
+            let (held, _) = self.holding(ksys::SpaceNeed::One(v.owner), |c| {
+                ksys::walks::walk_visit_in(c, &walk, v)
+            });
+            assert_eq!(held, vec![v.owner], "a visit holds its owner's space alone");
+            owners.push(v.owner);
+        }
+        let (held, _) = self.holding(ksys::SpaceNeed::None, |c| {
+            ksys::walks::walk_end_in(c, &walk)
+        });
+        assert!(held.is_empty(), "a walk's end holds no space");
+        owners
+    }
+
+    /// Is the translation of `va` in process `pid` writable?
+    fn writable(&self, pid: u64, va: u64) -> bool {
+        self.procs[&pid]
+            .aspace
+            .held_ref()
+            .table()
+            .translate(&self.mm, va)
+            .is_some_and(|t| t.perms.write)
+    }
+}
+
+/// `vmo_create_child` SNAPSHOT: the call's section holds no space (it names none); the write-protect of the source's three mappers is a walk after it,
+/// each visit holding one space, and while the walk is under way a write that would copy is held off (RETRY for a kernel copy) and a second SNAPSHOT
+/// of the source answers RETRY.
+#[test]
+fn a_snapshot_child_holds_no_space_and_walks_the_mappers_one_at_a_time() {
+    let (mut w, ph, ph3) = world_of_four(800);
+    let ph1 = w.handle_to(1);
+    let (v, id) = w.vmo_and_id(4, JobId::ROOT);
+    for (h, pid) in [(ph1, 1u64), (ph, 2), (ph3, 3)] {
+        w.ok(nr::PROCESS_MAP, [h, v, VA, 0, 4 * 4096, W | R]);
+        put(&mut w, pid, VA, pid as u8);
+        assert!(w.writable(pid, VA));
+    }
+    let a = [v, 0, 4 * 4096, 0, abi::child_flags::SNAPSHOT, 0];
+    assert_eq!(
+        ksys::call_spaces(&w.objs, &w.procs, 1, nr::VMO_CREATE_CHILD, &a),
+        ksys::SpaceNeed::None,
+        "a SNAPSHOT names no process: its section holds no space"
+    );
+    w.tlb.defer_snapshots = true;
+    let (held, (r, walk)) = w.section((nr::VMO_CREATE_CHILD, &a), |c| {
+        let r = proc_call(nr::VMO_CREATE_CHILD, a, c).expect("handled");
+        (r, c.machine.snapshot.take())
+    });
+    assert!(held.is_empty(), "the call's section held {held:?}");
+    let child = r.unwrap().0.unwrap();
+    let walk = walk.expect("the write-protect is left for a walk");
+    // the fence: until the walk ends, a write that would copy is held off, and the source is busy for another SNAPSHOT
+    assert!(w.vmos.is_snapshotting(id));
+    let t = w.procs.get_mut(&3).unwrap();
+    assert_eq!(
+        kcore::usercopy::copy_to_user_in(
+            t.aspace.held_mut(),
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            VA + 4096,
+            &[9],
+        ),
+        Err(Status::Retry),
+        "a kernel copy that would copy the page waits for the walk"
+    );
+    assert_eq!(
+        w.err(nr::VMO_CREATE_CHILD, a),
+        Status::Retry,
+        "a second SNAPSHOT of the source while the walk runs"
+    );
+    let owners = w.run_walk(walk);
+    assert_eq!(
+        owners,
+        vec![1, 2, 3],
+        "each mapper of the source, ascending"
+    );
+    assert!(!w.vmos.is_snapshotting(id), "the fence is down");
+    for pid in [1, 2, 3] {
+        assert!(
+            !w.writable(pid, VA),
+            "process {pid} still writes the source"
+        );
+    }
+    // the child kept the snapshot; a write through the source copies and is not seen in it
+    w.ok(nr::PROCESS_MAP, [ph, child, VA + 0x10_0000, 0, 4 * 4096, R]);
+    assert_eq!(byte(&mut w, 2, VA + 0x10_0000), 3);
+    put(&mut w, 1, VA, 70);
+    assert_eq!(byte(&mut w, 1, VA), 70);
+    assert_eq!(byte(&mut w, 3, VA), 70, "every mapper of the source agrees");
+    assert_eq!(
+        byte(&mut w, 2, VA + 0x10_0000),
+        3,
+        "the child does not see it"
+    );
+}
+
+/// `process_clone_region` SNAPSHOT: the call's section holds its source and its target (the pair, ascending), then the walk over the source VMO's
+/// other mappers holds one space at a time.
+#[test]
+fn a_snapshot_clone_holds_its_pair_then_walks_the_mappers_one_at_a_time() {
+    let (mut w, ph, ph3) = world_of_four(800);
+    let v = w.vmo(4, JobId::ROOT);
+    let ph4 = w.handle_to(4);
+    // the source region is process 3's; process 4 maps the same VMO (a bystander the walk must reach); the clone goes to process 2
+    for (h, pid) in [(ph3, 3u64), (ph4, 4)] {
+        w.ok(nr::PROCESS_MAP, [h, v, VA, 0, 4 * 4096, W | R]);
+        put(&mut w, pid, VA, pid as u8);
+    }
+    let a = [ph3, ph, VA, abi::clone_mode::SNAPSHOT, 0, 0];
+    assert_eq!(
+        ksys::call_spaces(&w.objs, &w.procs, 1, nr::PROCESS_CLONE_REGION, &a),
+        ksys::SpaceNeed::Pair(3, 2),
+        "a SNAPSHOT clone names its source and its target"
+    );
+    w.tlb.defer_snapshots = true;
+    let (held, (r, walk)) = w.section((nr::PROCESS_CLONE_REGION, &a), |c| {
+        let r = proc_call(nr::PROCESS_CLONE_REGION, a, c).expect("handled");
+        (r, c.machine.snapshot.take())
+    });
+    assert_eq!(held, vec![2, 3], "the pair, the lower id first");
+    r.unwrap();
+    let owners = w.run_walk(walk.expect("a walk"));
+    assert_eq!(owners, vec![3, 4], "the source VMO's mappers");
+    assert!(!w.writable(3, VA) && !w.writable(4, VA));
+    assert_eq!(byte(&mut w, 2, VA), 4, "the clone has the snapshot");
+    put(&mut w, 4, VA, 40);
+    assert_eq!(byte(&mut w, 3, VA), 40, "the source's mappers agree");
+    assert_eq!(byte(&mut w, 2, VA), 4, "the clone does not see it");
 }

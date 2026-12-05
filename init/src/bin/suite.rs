@@ -5964,6 +5964,491 @@ fn vmo_decommit_takes_windows_in_slices() -> Outcome {
     Ok(())
 }
 
+/// How many processes map the VMO the walks below go over (T335 C): each is a visit of its own, with a preemption point between two.
+const KW1_MAPPERS: u64 = 8;
+
+/// `KW1_MAPPERS` processes (no threads), each mapping the first page of `v` with `flags`. The process handles (closing them ends the processes).
+fn kw1_mappers(v: u64, flags: u64) -> Result<Vec<u64>, Detail> {
+    let mut procs = Vec::new();
+    for _ in 0..KW1_MAPPERS {
+        let p = proc_create()?;
+        procs.push(p);
+        map_anywhere(p, v, 4096, flags, "a mapper maps the page")?;
+    }
+    Ok(procs)
+}
+
+fn kw1_mappers_end(procs: Vec<u64>) {
+    for p in procs {
+        sys::handle_close(p);
+    }
+}
+
+/// `vmo_create_child` with SNAPSHOT takes the write permission off the source's mappings one address space at a time, with a preemption point between
+/// two (T335 C, `sliced(mappings, 1)`).
+fn vmo_create_child_takes_windows_in_slices() -> Outcome {
+    let v = vmo(1)?;
+    let procs = kw1_mappers(v, PF_R | PF_W)?;
+    let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+    let got = windows_of_last_call();
+    ensure_eq!(
+        st(r),
+        Some(S::Ok),
+        "a SNAPSHOT of a VMO eight processes map"
+    );
+    at_least_between_slices("vmo_create_child", got, KW1_MAPPERS, 1)?;
+    sys::handle_close(r.a1 as u64);
+    kw1_mappers_end(procs);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `process_clone_region` with SNAPSHOT: the walk over the source VMO's other mappers, one address space at a time (T335 C).
+fn process_clone_region_takes_windows_in_slices() -> Outcome {
+    let v = vmo(1)?;
+    let me = me()?;
+    let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the page here")?;
+    let procs = kw1_mappers(v, PF_R | PF_W)?;
+    let target = proc_create()?;
+    let r = sys::process_clone_region(me, target, at, rt::abi::clone_mode::SNAPSHOT);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "clone the region with SNAPSHOT");
+    at_least_between_slices("process_clone_region", got, KW1_MAPPERS, 1)?;
+    sys::handle_close(target);
+    kw1_mappers_end(procs);
+    unmap_here(at);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// `pager_supply` takes the source's pages out of its mappings one address space at a time (T335 C), and `pager_writeback_begin` the write permission
+/// off the pager VMO's.
+fn pager_supply_and_writeback_take_windows_in_slices() -> Outcome {
+    let (pager, ch, pv) = pager_vmo()?;
+    let src = vmo(1)?;
+    ok(sys::vmo_write(src, 0, [7u8].as_ptr(), 1), "fill the source")?;
+    let procs = kw1_mappers(src, PF_R)?;
+    let r = sys::pager_supply(pager, pv, 0, 4096, src, 0);
+    let got = windows_of_last_call();
+    ensure_eq!(st(r), Some(S::Ok), "supply a page eight processes map");
+    at_least_between_slices("pager_supply", got, KW1_MAPPERS, 1)?;
+    kw1_mappers_end(procs);
+    let procs = kw1_mappers(pv, PF_R | PF_W)?;
+    ok(
+        sys::vmo_write(pv, 0, [9u8].as_ptr(), 1),
+        "make the page dirty",
+    )?;
+    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
+    let got = windows_of_last_call();
+    ensure_eq!((r.status, r.a1), (0, 1), "the dirty page goes in transit");
+    at_least_between_slices("pager_writeback_begin", got, KW1_MAPPERS, 1)?;
+    kw1_mappers_end(procs);
+    for h in [src, pv, ch, pager] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
+static FENCE_AT: AtomicU64 = AtomicU64::new(0);
+static FENCE_SRC: AtomicU64 = AtomicU64::new(0);
+static FENCE_STOP: AtomicU32 = AtomicU32::new(0);
+static FENCE_STORES: AtomicU64 = AtomicU64::new(0);
+static FENCE_READS: AtomicU64 = AtomicU64::new(0);
+static FENCE_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// A store loop into the first word of the page at `FENCE_AT` (the source of the SNAPSHOTs below).
+extern "C" fn fence_writer(_: usize) -> ! {
+    let at = FENCE_AT.load(Ordering::SeqCst) as *mut u64;
+    let mut n = 1u64;
+    while FENCE_STOP.load(Ordering::SeqCst) == 0 {
+        // SAFETY: the test mapped the page read-write here and unmaps it only after this thread ended.
+        unsafe { core::ptr::write_volatile(at, n) };
+        n += 1;
+        FENCE_STORES.store(n, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// A loop of `vmo_read`s into the second word of the same page: a kernel copy into a page a SNAPSHOT's walk holds off.
+extern "C" fn fence_reader(_: usize) -> ! {
+    let at = (FENCE_AT.load(Ordering::SeqCst) + 8) as *mut u8;
+    let src = FENCE_SRC.load(Ordering::SeqCst);
+    while FENCE_STOP.load(Ordering::SeqCst) == 0 {
+        let r = sys::vmo_read(src, 0, at, 8);
+        if r.status != 0 {
+            FENCE_BAD.store(r.status as i64 as u64, Ordering::SeqCst);
+        }
+        FENCE_READS.fetch_add(1, Ordering::SeqCst);
+    }
+    sys::thread_exit(0)
+}
+
+/// T335 C (OD283): while SNAPSHOTs of a VMO walk its mappers, a thread keeps storing to it and another keeps copying into it with `vmo_read`. A store
+/// that would copy the page waits for the walk and goes on (the thread neither ends nor takes a fault exception), and a call whose copy meets the
+/// fence is made again by the kernel: `vmo_read` never answers RETRY. Each SNAPSHOT holds a value the writer stored, and a later store is not seen in it.
+fn a_store_and_a_copy_during_a_snapshot_walk_wait_for_it() -> Outcome {
+    let v = vmo(1)?;
+    let other = vmo(1)?;
+    let me = me()?;
+    let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the page here")?;
+    let procs = kw1_mappers(v, PF_R | PF_W)?;
+    FENCE_AT.store(at, Ordering::SeqCst);
+    FENCE_SRC.store(other, Ordering::SeqCst);
+    FENCE_STOP.store(0, Ordering::SeqCst);
+    FENCE_STORES.store(0, Ordering::SeqCst);
+    FENCE_READS.store(0, Ordering::SeqCst);
+    FENCE_BAD.store(0, Ordering::SeqCst);
+    let writer = new_thread(fence_writer, 0)?;
+    let reader = new_thread(fence_reader, 0)?;
+    let mut children = Vec::new();
+    let mut result = Ok(());
+    for _ in 0..50 {
+        let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+        if r.status != 0 {
+            result = Err(detail(&format!("a SNAPSHOT answered {}", r.status)));
+            break;
+        }
+        let after = FENCE_STORES.load(Ordering::SeqCst);
+        let mut word = [0u8; 8];
+        ok(
+            sys::vmo_read(r.a1 as u64, 0, word.as_mut_ptr(), 8),
+            "read the child",
+        )?;
+        let got = u64::from_le_bytes(word);
+        if got > after {
+            result = Err(detail(&format!(
+                "the child holds {got}, a store made after the call ({after} when it returned)"
+            )));
+            break;
+        }
+        children.push(r.a1 as u64);
+        nap(1)?;
+    }
+    FENCE_STOP.store(1, Ordering::SeqCst);
+    for t in [writer, reader] {
+        ensure_eq!(
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000).status,
+            0,
+            "the writer and the reader end by themselves"
+        );
+        sys::handle_close(t);
+    }
+    for c in children {
+        sys::handle_close(c);
+    }
+    kw1_mappers_end(procs);
+    unmap_here(at);
+    sys::handle_close(v);
+    sys::handle_close(other);
+    result?;
+    ensure_eq!(
+        FENCE_BAD.load(Ordering::SeqCst),
+        0,
+        "a vmo_read into the walked page answered an error"
+    );
+    ensure!(
+        FENCE_STORES.load(Ordering::SeqCst) > 0 && FENCE_READS.load(Ordering::SeqCst) > 0,
+        "the writer and the reader ran"
+    );
+    Ok(())
+}
+
+static INV_VMO: AtomicU64 = AtomicU64::new(0);
+static INV_AT: AtomicU64 = AtomicU64::new(0);
+static INV_STOP: AtomicU32 = AtomicU32::new(0);
+/// When the walker's call returned (0 until then).
+static INV_DONE: AtomicU64 = AtomicU64::new(0);
+/// The number of the faulter's store under way (0 between two).
+static INV_IN: AtomicU64 = AtomicU64::new(0);
+/// The number of the store that was under way when main saw the walker lent the faulter's priority (0: not seen).
+static INV_HELD: AtomicU64 = AtomicU64::new(0);
+/// When that store went through.
+static INV_RELEASED: AtomicU64 = AtomicU64::new(0);
+static INV_LONGEST: AtomicU64 = AtomicU64::new(0);
+/// 1 while the pausers keep every hart but one.
+static INV_PAUSE: AtomicU32 = AtomicU32::new(0);
+/// The best effective priority main saw the walker (at base 5) run at, over the runs.
+static INV_PEAK: AtomicU64 = AtomicU64::new(0);
+/// A `thread_set_sched` of the walker's or the faulter's that failed (its status), 0 if none.
+static INV_SCHED_BAD: AtomicU64 = AtomicU64::new(0);
+
+/// `thread_set_sched` of the calling thread, a failure kept in `INV_SCHED_BAD`.
+fn inv_set_sched(priority: u8) {
+    let st = sys::thread_set_sched(0, priority, 0).status;
+    if st != 0 {
+        INV_SCHED_BAD.store(st as u64, Ordering::SeqCst);
+    }
+}
+
+/// Sleep `ms` on a word of this process's that nobody wakes (the hart is free meanwhile).
+fn inv_sleep(ms: u64) {
+    static NOBODY: AtomicU32 = AtomicU32::new(0);
+    sys::futex_wait(NOBODY.as_ptr(), 0, sys::clock_get() + ms);
+}
+
+/// The walker: at priority 5, a SNAPSHOT of `INV_VMO` (whose walk over its mappers is long), then the time it returned.
+extern "C" fn inv_walker(_: usize) -> ! {
+    inv_set_sched(5);
+    let r = sys::vmo_create_child(
+        INV_VMO.load(Ordering::SeqCst),
+        0,
+        4096,
+        0,
+        rt::abi::child_flags::SNAPSHOT,
+    );
+    INV_DONE.store(sys::clock_get().max(1), Ordering::SeqCst);
+    if r.status == 0 {
+        sys::handle_close(r.a1 as u64);
+    }
+    sys::thread_exit(0)
+}
+
+/// At priority 30, stores into the walked VMO's page, mapped here, one a millisecond (the pause lets the walker run on the one hart the pausers leave),
+/// until the store main saw held off has gone through, or `INV_STOP`.
+extern "C" fn inv_faulter(_: usize) -> ! {
+    inv_set_sched(30);
+    let at = INV_AT.load(Ordering::SeqCst) as *mut u64;
+    let mut n = 0u64;
+    while INV_STOP.load(Ordering::SeqCst) == 0 {
+        n += 1;
+        INV_IN.store(n, Ordering::SeqCst);
+        let t0 = sys::clock_get();
+        // SAFETY: the test mapped the page read-write here and unmaps it only after this thread ended.
+        unsafe { core::ptr::write_volatile(at, n) };
+        let t1 = sys::clock_get();
+        INV_IN.store(0, Ordering::SeqCst);
+        INV_LONGEST.fetch_max(t1 - t0, Ordering::SeqCst);
+        // (the held store, or one after it: either went through after the walk ended)
+        let held = INV_HELD.load(Ordering::SeqCst);
+        if held != 0 && held <= n {
+            INV_RELEASED.store(t1.max(1), Ordering::SeqCst);
+            break;
+        }
+        inv_sleep(1);
+    }
+    sys::thread_exit(0)
+}
+
+/// Keeps a hart at priority 31 (main's) while `INV_PAUSE` is set: no thread of 30 or below runs there, the walker included, whatever it is lent.
+extern "C" fn inv_pauser(_: usize) -> ! {
+    while INV_PAUSE.load(Ordering::SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+    sys::thread_exit(0)
+}
+
+/// The busy peers' words in the page mapped at `words`: the go word (a shared futex they sleep on at 20) and the stop word.
+const INV_GO: u64 = 4;
+const INV_STOP_WORD: u64 = 0;
+
+/// Set the busy peers' go word and wake them.
+fn inv_go(words: u64) {
+    // SAFETY: `words` is the busy peers' page, mapped read-write here by the caller.
+    unsafe { core::ptr::write_volatile((words + INV_GO) as *mut u32, 1) };
+    sys::futex_wake_ext(
+        (words + INV_GO) as *const u32,
+        u32::MAX,
+        rt::abi::futex_flags::SHARED,
+        u32::MAX,
+    );
+}
+
+/// One run of `a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker`: how long after the busy threads were woken the held store went through,
+/// `None` when main never saw the walker lent the faulter's priority (the best it saw is in `INV_PEAK`).
+fn inv_run(hogs: &[FPeer], words: u64, harts: u64) -> Result<Option<u64>, Detail> {
+    for w in [&INV_STOP, &INV_PAUSE] {
+        w.store(0, Ordering::SeqCst);
+    }
+    for w in [&INV_SCHED_BAD, &INV_DONE, &INV_IN, &INV_HELD, &INV_RELEASED] {
+        w.store(0, Ordering::SeqCst);
+    }
+    // SAFETY: the busy peers' page, mapped read-write here by the caller.
+    unsafe {
+        core::ptr::write_volatile((words + INV_STOP_WORD) as *mut u32, 0);
+        core::ptr::write_volatile((words + INV_GO) as *mut u32, 0);
+    }
+    let (mut threads, mut sent) = (Vec::new(), 0usize);
+    let looked = inv_look(hogs, words, harts, &mut threads, &mut sent);
+    // (on every path, a failed step included: the pausers and the faulter stop, the busy peers are told to stop and woken, every thread is waited for)
+    INV_PAUSE.store(0, Ordering::SeqCst);
+    INV_STOP.store(1, Ordering::SeqCst);
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile((words + INV_STOP_WORD) as *mut u32, 1) };
+    inv_go(words);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(t);
+    }
+    for h in hogs.iter().take(sent) {
+        ensure_eq!(
+            h.reply(40_000)?.0,
+            0,
+            "a busy peer's thread_set_sched(20) and its sleep on the go word"
+        );
+    }
+    let (held, woken) = looked?;
+    ensure!(
+        INV_DONE.load(Ordering::SeqCst) != 0,
+        "the walker never ended"
+    );
+    ensure_eq!(
+        INV_SCHED_BAD.load(Ordering::SeqCst),
+        0,
+        "the walker's and the faulter's thread_set_sched"
+    );
+    if !held {
+        return Ok(None);
+    }
+    let released = INV_RELEASED.load(Ordering::SeqCst);
+    ensure!(
+        released != 0,
+        "the held store never went through (the faulter's longest store {} ms)",
+        INV_LONGEST.load(Ordering::SeqCst)
+    );
+    Ok(Some(released.saturating_sub(woken)))
+}
+
+/// The part of `inv_run` that can fail: the threads it made go in `threads` and the busy peers it commanded are counted in `sent`, for the caller to end
+/// and wait for. Whether main saw the lend, and when the busy threads were woken.
+fn inv_look(
+    hogs: &[FPeer],
+    words: u64,
+    harts: u64,
+    threads: &mut Vec<u64>,
+    sent: &mut usize,
+) -> Result<(bool, u64), Detail> {
+    // the busy threads (in processes of their own: a sleep or a call of theirs is not one the walk over this process holds) go to 20 and sleep on the
+    // go word; a moment for them to take the command
+    for h in hogs {
+        h.send(
+            b'H',
+            rt::abi::futex_flags::SHARED,
+            [INV_GO as u32, INV_STOP_WORD as u32, 20, 30_000, 3000],
+        )?;
+        *sent += 1;
+    }
+    inv_sleep(20);
+    // every hart but one kept at 31, so that the walker, the faulter and the busy threads share one hart, and main, at 31 too, takes it from them
+    // whenever it wakes: while main looks, nothing it looks at moves, and the walk holds no lock (main takes the hart at the walk's switch point)
+    INV_PAUSE.store(1, Ordering::SeqCst);
+    for _ in 1..harts {
+        threads.push(new_thread(inv_pauser, 0)?);
+    }
+    threads.push(new_thread(inv_faulter, 0)?);
+    let walker = new_thread(inv_walker, 0)?;
+    threads.push(walker);
+    // (main looks at the walker's effective priority each millisecond; between two looks the walker and the faulter run. Only the faulter, at 30, can lend
+    // the walker, at 5, 30, and only while the fence holds it off: seen, that is the lend, and the store under way is the one held)
+    let deadline = sys::clock_get() + 20_000;
+    while INV_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < deadline {
+        let mut buf = [0u8; rt::abi::info::ThreadInfo::BYTES];
+        if sys::object_get_info(walker, rt::abi::info::THREAD, &mut buf).status == 0 {
+            let info = rt::abi::info::ThreadInfo::from_bytes(&buf);
+            // (a walker that has not yet run its `thread_set_sched(5)` still has main's 31 as its base: only a walker at 5 counts)
+            if info.base_priority == 5 {
+                let eff = info.effective_priority;
+                INV_PEAK.fetch_max(eff, Ordering::SeqCst);
+                let n = INV_IN.load(Ordering::SeqCst);
+                if eff >= 30 && n != 0 {
+                    INV_HELD.store(n, Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+        inv_sleep(1);
+    }
+    // then every hart is free and the busy threads, one more than harts at 20, are woken: lent 30, the walker runs over them and ends its walk long
+    // before they stop (without the lend it would wait three seconds for them)
+    let held = INV_HELD.load(Ordering::SeqCst) != 0;
+    let woken = sys::clock_get();
+    INV_PAUSE.store(0, Ordering::SeqCst);
+    if held {
+        inv_go(words);
+        while INV_RELEASED.load(Ordering::SeqCst) == 0 && sys::clock_get() < woken + 10_000 {
+            inv_sleep(2);
+        }
+    }
+    Ok((held, woken))
+}
+
+/// T335 C (OD284): no unbounded priority inversion on the SNAPSHOT fence. A walker at priority 5 takes a SNAPSHOT of a VMO twelve other processes map
+/// whole, every page touched (each visit write-protects 8192 translations: a long walk); this process, the lowest id, is visited first, so a store here
+/// faults from then on, and a thread at 30 stores here once a millisecond. Every hart but one is kept by a pauser at 31, so the walker, the faulter
+/// and everything else of 30 or below share one hart, and main, at 31, takes it whenever it wakes: each millisecond it reads the walker's effective
+/// priority (the THREAD topic) while nothing it looks at runs. Only the faulter can lend the walker 30, and only while the fence holds it off, so main
+/// must see 30 (the lend itself, wherever the walk's speed puts the store). Then the pausers stop and one thread more than harts at 20, each in a peer
+/// process of its own, is woken: the walker, lent 30, runs over them and the held store goes through long before they stop (without the lend the walker
+/// waits for them, three seconds). A run in which main never saw the lend is made again, three times at most; every `thread_set_sched` is checked.
+fn a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker() -> Outcome {
+    const PAGES: u64 = 8192;
+    let harts = job_use(root_job()?, R::Processors)?.0;
+    let v = vmo(PAGES)?;
+    let me = me()?;
+    let at = map_anywhere(me, v, 4096, PF_R | PF_W, "map the first page here")?;
+    let mut peers = Vec::new();
+    for _ in 0..12 {
+        let peer = start_fpeer(v, 3)?;
+        ensure_eq!(
+            peer.call(b'A', 0, [0, 0, 0, 0, 0])?.1 as u64,
+            PAGES,
+            "a mapper touches every page"
+        );
+        peers.push(peer);
+    }
+    // (the busy threads: one more than harts, so every hart stays busy at 20 whatever the placement does, each a peer process mapping a page of
+    // their own whose words wake and stop them)
+    let hv = vmo(1)?;
+    let words = map_anywhere(me, hv, 4096, PF_R | PF_W, "map the busy peers' words here")?;
+    let mut hogs = Vec::new();
+    for _ in 0..harts + 1 {
+        hogs.push(start_fpeer(hv, 3)?);
+    }
+    INV_VMO.store(v, Ordering::SeqCst);
+    INV_AT.store(at, Ordering::SeqCst);
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    INV_PEAK.store(0, Ordering::SeqCst);
+    INV_LONGEST.store(0, Ordering::SeqCst);
+    let (mut took, mut runs) = (None, 0);
+    for _ in 0..3 {
+        runs += 1;
+        // SAFETY: mapped read-write above: this process's own writable translation, which the next walk takes away.
+        unsafe { core::ptr::write_volatile(at as *mut u64, 1) };
+        match inv_run(&hogs, words, harts) {
+            Ok(None) => continue,
+            run => {
+                took = Some(run.map(|r| r.unwrap_or(0)));
+                break;
+            }
+        }
+    }
+    let _ = sys::thread_set_sched(0, 10, 0);
+    for peer in peers.into_iter().chain(hogs) {
+        peer.end();
+    }
+    unmap_here(at);
+    unmap_here(words);
+    sys::handle_close(v);
+    sys::handle_close(hv);
+    let took = took.ok_or_else(|| {
+        detail(&format!(
+            "in three runs main never saw the walker at the faulter's priority 30 (at {} at best; the faulter's longest store {} ms): no lend",
+            INV_PEAK.load(Ordering::SeqCst),
+            INV_LONGEST.load(Ordering::SeqCst)
+        ))
+    })??;
+    println!(
+        "inversion: the walker, at 5, seen lent 30 in run {runs}; the held store went through {took} ms after the busy threads were woken"
+    );
+    ensure!(
+        took < 1500,
+        "the held store went through {took} ms after the busy threads were woken: the walker, lent 30, was kept off its hart by threads at 20"
+    );
+    Ok(())
+}
+
 /// A 1 GiB RESERVE VMO (charged as it is committed, so it costs nothing until touched) mapped where the kernel chooses: the mapping the next four tests
 /// change, and its address. A RESERVE VMO's mapping costs its page tables only.
 const KW1_MAP_BYTES: u64 = 1 << 30;
@@ -15071,7 +15556,11 @@ fn backstops_follow_the_ram_of_the_machine() -> Outcome {
     let want = [
         (120, (ram / 4096).max(16384), "objects: RAM / 4096"),
         (121, (ram / 32).max(2 << 20), "queued IPC bytes: RAM / 32"),
-        (122, 64, "processes: RAM / 1 MiB, held to 64 until T214"),
+        (
+            122,
+            (ram >> 20).clamp(64, 1 << 20),
+            "processes: RAM / 1 MiB, at most 2^20",
+        ),
         (
             123,
             (ram >> 16).min(slots).max(4096),
@@ -32702,6 +33191,91 @@ fn shared_pi_owner_death() -> Outcome {
     Ok(())
 }
 
+/// T335 slice D: a shared PI futex's lock holds the caller's address space and the word's owner's process's, read from the word before the locks. A
+/// third process that keeps rewriting the word (two live owners of two other processes, by turns) makes the owner under the bucket lock differ from
+/// the one whose space is held: the call starts again with it, and after 8 such rechecks answers RETRY, having changed nothing. Every answer is a poll's
+/// TIMED_OUT (the lock is held) or RETRY; RETRY is seen. This thread runs at the top of the normal band meanwhile, so that the rewriter runs on another hart
+/// at the same time; on one hart nothing runs beside the call, so the word cannot change under it.
+fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
+    if let Some(r) = pi_ids_do_not_fit() {
+        return r;
+    }
+    if job_use(root_job()?, R::Processors)?.0 < 2 {
+        return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
+    }
+    let (v, base) = shared_page()?;
+    let w = (base + 256) as *const u32;
+    let (p1, p2) = (start_fpeer(v, 3)?, start_fpeer(v, 3)?);
+    // each peer's thread id: it takes the lock (the word is its id), the word is read, it lets go
+    let mut tids = [0u32; 2];
+    for (peer, tid) in [&p1, &p2].into_iter().zip(tids.iter_mut()) {
+        ensure_eq!(
+            peer.call(b'L', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
+            0,
+            "a peer takes the lock"
+        );
+        *tid = peer.call(b'G', 0, [256, 0, 0, 0, 0])?.1;
+        ensure_eq!(
+            peer.call(b'U', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
+            0,
+            "and lets it go"
+        );
+    }
+    ensure!(
+        tids[0] != 0 && tids[1] != 0 && tids[0] != tids[1],
+        "two owners"
+    );
+    // the first peer rewrites the word with the two ids by turns while this process polls the lock (the word names an owner before the first poll:
+    // a free word would be taken)
+    let stop = (base + 260) as *mut u32;
+    // SAFETY: the page is mapped here read-write.
+    unsafe {
+        core::ptr::write_volatile(w as *mut u32, tids[0]);
+        core::ptr::write_volatile(stop, 0);
+    }
+    // (this thread at the top of the normal band, above the peers: the rewriter, woken by the command, does not take this thread's hart but an idle
+    // one, so the two run at once; the word can change under a call only then)
+    ok(
+        sys::thread_set_sched(0, 31, 0),
+        "main to the top of the normal band",
+    )?;
+    p1.send(b'F', 0, [256, 260, tids[0], 20_000, tids[1]])?;
+    let (mut retries, mut held, mut polls) = (0u32, 0u32, 0u32);
+    // (RETRY needs eight rewrites in a row to land between a try's look and its step: about one poll in 256 with the two running at once; a loaded
+    // host runs them at once less often, so the polls may go on for up to 15 s, and the rewriter is told to stop as soon as one is seen)
+    let until = sys::clock_get() + 15_000;
+    while retries == 0 && sys::clock_get() < until {
+        polls += 1;
+        match st(sys::futex_lock_pi_flags(w, 0, FUTEX_SHARED)) {
+            Some(S::Retry) => retries += 1,
+            Some(S::TimedOut) => held += 1,
+            other => {
+                let _ = sys::thread_set_sched(0, 10, 0);
+                // SAFETY: as above.
+                unsafe { core::ptr::write_volatile(stop, 1) };
+                p1.end();
+                p2.end();
+                return Err(detail(&format!(
+                    "a poll of a lock whose owner keeps changing answered {other:?}"
+                )));
+            }
+        }
+    }
+    ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
+    // SAFETY: as above.
+    unsafe { core::ptr::write_volatile(stop, 1) };
+    let flips = p1.reply(30_000)?.1;
+    p1.end();
+    p2.end();
+    unmap_here(base);
+    sys::handle_close(v);
+    ensure!(
+        retries > 0,
+        "no RETRY in {polls} polls ({held} found it held) while the word changed {flips} times"
+    );
+    Ok(())
+}
+
 /// SCHED-SMP-SPEC 4.5 (task 25): a real-time spinner on every hart does not hang the system. The job's budget (the root's: one whole window
 /// of CPU per 100 ms) is spent by the hogs within a fraction of each window and they are demoted to the top of the normal band until it ends, so
 /// a thread there (this one, at 31) keeps getting the CPU, and the real-time time the job is billed per window stays at its budget.
@@ -38153,6 +38727,368 @@ fn scale_kill(n: u64) -> Result<Figures, Detail> {
     r
 }
 
+/// T335 check 4 (ASC5): many processes, and the calls that took every process's address space until the lift (a limit of 64 processes). N = min(3000,
+/// backstop - 64) processes (192 at 256 MiB, 3000 at the 4 GiB of `os-ktest-big`), each with no thread, one page of a shared VMO mapped and a PRIVATE child
+/// of a second VMO mapped. Then the calls, each checked for its answer and its effect: the mapping calls on the first and the last process, a clone of the
+/// shared region (SHARE and SNAPSHOT: the walk over N mappers), a started process that gets another thread, a SNAPSHOT child of the shared VMO (a later write
+/// is not seen by it), a write to the PRIVATE parent (every child reads it), a pager's supply and writeback over N mappers, and a shared PI futex whose owner
+/// dies (`shared_pi_owner_death`, with the N processes alive). Fails before the lift at the 65th `process_create`.
+fn many_processes_and_the_calls_that_once_locked_every_space() -> Outcome {
+    const T: &str = "many_processes_and_the_calls_that_once_locked_every_space";
+    let backstop = sys::debug_stat(122);
+    let n = backstop.saturating_sub(64).min(3000) as usize;
+    ensure!(
+        n >= 64,
+        "the process backstop is {backstop}: RAM / 1 MiB is at least 128 here"
+    );
+    let shared = vmo(1)?;
+    let base = vmo(1)?;
+    ok(
+        sys::vmo_write(shared, 0, [7u8].as_ptr(), 1),
+        "fill the shared page",
+    )?;
+    ok(
+        sys::vmo_write(base, 0, [1u8].as_ptr(), 1),
+        "fill the parent",
+    )?;
+    let mut held = Closing(vec![shared, base]);
+    // (process, its mapping of the shared page, its mapping of its private child, the child)
+    let mut procs: Vec<(u64, u64, u64, u64)> = Vec::new();
+    for i in 0..n {
+        let p = proc_create()?;
+        held.0.push(p);
+        let a = map_anywhere(
+            p,
+            shared,
+            4096,
+            PF_R | PF_W,
+            "a process maps the shared page",
+        )?;
+        let c = ok(
+            sys::vmo_create_child(base, 0, 4096, 0, rt::abi::child_flags::PRIVATE),
+            "a private child",
+        )?
+        .a1 as u64;
+        held.0.push(c);
+        let b = map_anywhere(p, c, 4096, PF_R, "a process maps its private child")?;
+        procs.push((p, a, b, c));
+        if i % 512 == 511 {
+            progress(T, format_args!("{} processes", i + 1));
+        }
+    }
+    let (first, last) = (procs[0], procs[n - 1]);
+    let map_base = |p: u64, at: u64| -> Result<u64, Detail> {
+        let mut rec = [0u64; 8];
+        let r = sys::process_map_info(p, at, &mut rec);
+        Ok(if r.status == 0 { rec[0] } else { 0 })
+    };
+    // the mapping calls, on the first and the last
+    for &(p, a, _, _) in &[first, last] {
+        let extra = vmo(1)?;
+        held.0.push(extra);
+        let at = map_anywhere(p, extra, 4096, PF_R | PF_W, "map a page into a process")?;
+        ensure_eq!(
+            map_base(p, at)?,
+            at,
+            "process_map_info names the new mapping"
+        );
+        ensure_eq!(
+            st(sys::process_protect(p, at, 4096, PF_R)),
+            Some(S::Ok),
+            "process_protect"
+        );
+        let mut rec = [0u64; 8];
+        ok(sys::process_map_info(p, at, &mut rec), "map_info")?;
+        ensure_eq!(rec[2] & 7, PF_R, "the protection took effect");
+        ensure_eq!(st(sys::process_unmap(p, at)), Some(S::Ok), "process_unmap");
+        ensure!(map_base(p, at)? != at, "the mapping is gone");
+        ensure_eq!(map_base(p, a)?, a, "the shared page is still mapped there");
+    }
+    // a clone of the shared region: SHARE and SNAPSHOT (the walk over every mapper of the shared VMO)
+    let (t1, t2) = (proc_create()?, proc_create()?);
+    held.0.extend([t1, t2]);
+    ensure_eq!(
+        st(sys::process_clone_region(
+            last.0,
+            t1,
+            last.1,
+            rt::abi::clone_mode::SHARE
+        )),
+        Some(S::Ok),
+        "process_clone_region SHARE"
+    );
+    ensure_eq!(map_base(t1, last.1)?, last.1, "the share is mapped");
+    ensure_eq!(
+        st(sys::process_clone_region(
+            first.0,
+            t2,
+            first.1,
+            rt::abi::clone_mode::SNAPSHOT
+        )),
+        Some(S::Ok),
+        "process_clone_region SNAPSHOT of a region N processes map"
+    );
+    ensure_eq!(map_base(t2, first.1)?, first.1, "the snapshot is mapped");
+    // (this process maps the shared page and the first private child too: its own translations show what the walks did)
+    let mine_shared = map_anywhere(me()?, shared, 4096, PF_R | PF_W, "map the shared page here")?;
+    let mine_child = map_anywhere(me()?, first.3, 4096, PF_R, "map a private child here")?;
+    // SAFETY: both pages were just mapped here, readable.
+    let (s0, c0) = unsafe {
+        (
+            core::ptr::read_volatile(mine_shared as *const u8),
+            core::ptr::read_volatile(mine_child as *const u8),
+        )
+    };
+    ensure_eq!((s0, c0), (7, 1), "the pages as mapped here");
+    // a SNAPSHOT child of the shared VMO: a later write is not seen by it
+    let snap = ok(
+        sys::vmo_create_child(shared, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+        "a SNAPSHOT of a VMO N processes map",
+    )?
+    .a1 as u64;
+    held.0.push(snap);
+    ok(
+        sys::vmo_write(shared, 0, [9u8].as_ptr(), 1),
+        "write the source",
+    )?;
+    let (mut x, mut y) = ([0u8; 1], [0u8; 1]);
+    ok(
+        sys::vmo_read(snap, 0, x.as_mut_ptr(), 1),
+        "read the snapshot",
+    )?;
+    ok(
+        sys::vmo_read(shared, 0, y.as_mut_ptr(), 1),
+        "read the source",
+    )?;
+    ensure_eq!(
+        (x[0], y[0]),
+        (7, 9),
+        "the snapshot kept the contents, the source has the write"
+    );
+    // SAFETY: as above.
+    let seen = unsafe { core::ptr::read_volatile(mine_shared as *const u8) };
+    ensure_eq!(
+        seen,
+        9,
+        "a mapper of the source sees the write through its translation"
+    );
+    // a write to the PRIVATE parent: every child reads it
+    ok(
+        sys::vmo_write(base, 0, [5u8].as_ptr(), 1),
+        "write the parent",
+    )?;
+    for &(_, _, _, c) in &[first, procs[n / 2], last] {
+        let mut z = [0u8; 1];
+        ok(sys::vmo_read(c, 0, z.as_mut_ptr(), 1), "read a child")?;
+        ensure_eq!(z[0], 5, "a private child reads the parent's new contents");
+    }
+    // SAFETY: as above.
+    let seen = unsafe { core::ptr::read_volatile(mine_child as *const u8) };
+    ensure_eq!(
+        seen,
+        5,
+        "a private child's mapping shows the parent's new contents"
+    );
+    // a started process that gets another thread, while N others exist
+    let (cp, cm) = launch(16)?;
+    held.0.extend([cp, cm]);
+    let th = child_thread(cp, 0, 16)?;
+    held.0.push(th);
+    ensure_eq!(
+        st(sys::object_wait(cp, sig::TERMINATED, sys::clock_get() + 4)),
+        Some(S::TimedOut),
+        "both threads are blocked"
+    );
+    ensure_eq!(st(sys::process_kill(cp, -3)), Some(S::Ok), "kill it");
+    wait_ended(cp, 500)?;
+    // a pager's supply and writeback over N mappers
+    let (pager, ch, pv) = pager_vmo()?;
+    held.0.extend([pager, ch, pv]);
+    for &(p, ..) in &procs {
+        map_anywhere(p, pv, 4096, PF_R | PF_W, "a process maps the pager's page")?;
+    }
+    // (this process maps the page too, writable: the store after the begin below goes through its own translation)
+    let mine_pv = map_anywhere(me()?, pv, 4096, PF_R | PF_W, "map the pager's page here")?;
+    let src = vmo(1)?;
+    held.0.push(src);
+    ok(sys::vmo_write(src, 0, [3u8].as_ptr(), 1), "fill the source")?;
+    ensure_eq!(
+        st(sys::pager_supply(pager, pv, 0, 4096, src, 0)),
+        Some(S::Ok),
+        "pager_supply over N mappers"
+    );
+    ok(
+        sys::vmo_read(pv, 0, x.as_mut_ptr(), 1),
+        "read the supplied page",
+    )?;
+    ensure_eq!(x[0], 3, "the supplied page");
+    ok(sys::vmo_write(pv, 0, [4u8].as_ptr(), 1), "dirty the page")?;
+    let r = sys::pager_writeback_begin(pager, pv, 0, 4096);
+    ensure_eq!(
+        (r.status, r.a1),
+        (0, 1),
+        "the dirty page goes in transit over N mappers"
+    );
+    ensure_eq!(
+        dirty_runs_of(pager, pv)?.1,
+        0,
+        "a page in transit is not dirty"
+    );
+    // a store through a mapping after the begin: the walk took write away from every mapper, so it faults, and the page is dirty again
+    // SAFETY: `mine_pv` is this process's read-write mapping of the pager's page, which is committed (supplied above).
+    unsafe { core::ptr::write_volatile(mine_pv as *mut u8, 0x42) };
+    ensure_eq!(
+        dirty_runs_of(pager, pv)?.1,
+        1,
+        "a store after the begin faults and dirties the page again"
+    );
+    drop(held);
+    // a shared PI futex locked across two processes, its owner's end told to the waiter
+    shared_pi_owner_death()
+}
+
+/// T335 check 5, the `idle_processes` row: `n` processes that map nothing the operations below touch, a fixed target process and the operations that once
+/// took every process's address space. None may cost more for more processes.
+fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(proc_create()?);
+    }
+    let t = proc_create()?;
+    held.0.push(t);
+    let (cp, cm) = launch(16)?;
+    held.0.extend([cp, cm]);
+    let v = vmo(1)?;
+    held.0.push(v);
+    let unmapped = vmo(1)?;
+    held.0.push(unmapped);
+    let (pi, pi_at) = shared_page()?;
+    held.0.push(pi);
+    let word = pi_at as *const u32;
+    let mut out: Figures = Vec::new();
+    out.push((
+        "map_unmap",
+        instr_per_op(8, || {
+            let at = map_anywhere(t, v, 4096, PF_R | PF_W, "map")?;
+            ok(sys::process_unmap(t, at), "unmap")?;
+            Ok(())
+        })?,
+    ));
+    let at = map_anywhere(t, v, 4096, PF_R | PF_W, "map")?;
+    out.push((
+        "protect",
+        instr_per_op(8, || {
+            ok(sys::process_protect(t, at, 4096, PF_R), "protect")?;
+            ok(sys::process_protect(t, at, 4096, PF_R | PF_W), "protect")?;
+            Ok(())
+        })?,
+    ));
+    out.push((
+        "map_info",
+        instr_per_op(8, || {
+            let mut rec = [0u64; 8];
+            ok(sys::process_map_info(t, at, &mut rec), "map_info")?;
+            Ok(())
+        })?,
+    ));
+    out.push((
+        "thread_spawn",
+        instr_per_op(4, || {
+            held.0.push(child_thread(cp, 0, 16)?);
+            Ok(())
+        })?,
+    ));
+    out.push((
+        "snapshot_child",
+        instr_per_op(8, || {
+            let c = ok(
+                sys::vmo_create_child(unmapped, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+                "snapshot",
+            )?
+            .a1 as u64;
+            sys::handle_close(c);
+            Ok(())
+        })?,
+    ));
+    out.push((
+        "cow_fault",
+        instr_per_op(4, || {
+            let w = vmo(1)?;
+            let mine = map_anywhere(me()?, w, 4096, PF_R | PF_W, "map")?;
+            // SAFETY: the page was just mapped read-write here.
+            unsafe { core::ptr::write_volatile(mine as *mut u8, 1) };
+            let c = ok(
+                sys::vmo_create_child(w, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+                "snapshot",
+            )?
+            .a1 as u64;
+            let other = map_anywhere(t, c, 4096, PF_R, "map the child")?;
+            // SAFETY: as above.
+            unsafe { core::ptr::write_volatile(mine as *mut u8, 2) };
+            sys::process_unmap(t, other);
+            sys::process_unmap(me()?, mine);
+            sys::handle_close(c);
+            sys::handle_close(w);
+            Ok(())
+        })?,
+    ));
+    // (the boots that start the thread ids near 2^32 give this thread an id that does not fit the PI word's 30 bits: the lock is NOT_SUPPORTED there, by
+    // design (`pi_ids_do_not_fit` tests that), so there is no cost of a lock to measure: the row has no such figure at either size)
+    if sys::thread_sched(0).a2 as u64 <= 0x3fff_ffff {
+        out.push((
+            "shared_pi",
+            instr_per_op(8, || {
+                ok(
+                    sys::futex_lock_pi_flags(word, sys::clock_get() + 1000, FUTEX_SHARED),
+                    "lock",
+                )?;
+                ok(sys::futex_unlock_pi_flags(word, FUTEX_SHARED), "unlock")?;
+                Ok(())
+            })?,
+        ));
+    }
+    Ok(out)
+}
+
+/// T335 check 5, the `mappers` row: `n` processes map one VMO; a walk over its mappings costs per mapper (the figure is per mapper, and may not double).
+fn scale_mappers(n: u64) -> Result<Figures, Detail> {
+    let v = vmo(1)?;
+    let empty = vmo(1)?; // (no mapper: the fixed cost of the same calls, taken off so the figure is the walk's alone)
+    let mut held = Closing(vec![v, empty]);
+    for h in [v, empty] {
+        ok(sys::vmo_write(h, 0, [1u8].as_ptr(), 1), "fill")?;
+    }
+    for _ in 0..n {
+        let p = proc_create()?;
+        held.0.push(p);
+        map_anywhere(p, v, 4096, PF_R | PF_W, "a mapper")?;
+    }
+    let snap = |h: u64| {
+        instr_per_op(2, || {
+            let c = ok(
+                sys::vmo_create_child(h, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT),
+                "snapshot",
+            )?
+            .a1 as u64;
+            sys::handle_close(c);
+            Ok(())
+        })
+    };
+    let decommit = |h: u64| {
+        instr_per_op(2, || {
+            ok(sys::vmo_decommit(h, 0, 4096), "decommit")?;
+            ok(sys::vmo_write(h, 0, [1u8].as_ptr(), 1), "commit again")?;
+            Ok(())
+        })
+    };
+    let (s1, s0) = (snap(v)?, snap(empty)?);
+    let (d1, d0) = (decommit(v)?, decommit(empty)?);
+    Ok(vec![
+        ("snapshot_per_mapper", s1.saturating_sub(s0) / n),
+        ("decommit_per_mapper", d1.saturating_sub(d0) / n),
+    ])
+}
+
 /// T192 (part 2): the cost of an operation at n = 64 and n = 1024 of what it involves must not grow by more than a few instructions for each object more (`MAX_GROWTH_PER_OBJECT`; the kill's per-thread figure may not double) (judged where the counter is exact, `counter_is_exact`;
 /// `make os-count`). The CPU timers are bounded by the kernel's 256, so their row is 16 and 128; the kill is 100 and 800.
 fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
@@ -38180,10 +39116,10 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
-    // (at most 64 live processes in the system: `AS_HELD_MOST`)
+    // (the process backstop is RAM / 1 MiB: 256 at the suite's 256 MiB; `os-ktest-big` has 4096)
     scaling_row(
         "process_children",
-        (4, 48),
+        (16, 192),
         scale_process_children,
         false,
         exact,
@@ -38215,6 +39151,16 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
+    // (T335 check 5: nothing an operation does visits the other processes; a walk over a VMO's mappers costs per mapper)
+    scaling_row(
+        "idle_processes",
+        (16, 192),
+        scale_idle_processes,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row("mappers", (16, 192), scale_mappers, true, exact, &mut bad)?;
     scaling_row("kill", (100, 800), scale_kill, true, exact, &mut bad)?;
     for b in &bad {
         println!("scaling: {b}");
@@ -38586,6 +39532,10 @@ pub fn app_main() -> i32 {
         ("requeue_moves_waiters", requeue_moves_waiters),
         ("a_requeued_sleeper_is_not_put_back_by_an_event", a_requeued_sleeper_is_not_put_back_by_an_event),
         ("shared_pi_owner_death", shared_pi_owner_death),
+        (
+            "a_shared_pi_lock_whose_word_keeps_changing_answers_retry",
+            a_shared_pi_lock_whose_word_keeps_changing_answers_retry,
+        ),
         ("futex_times_out_not_early", futex_times_out_not_early),
         ("futex_wake_counts_and_fifo", futex_wake_counts_and_fifo),
         ("kill_a_futex_waiter", kill_a_futex_waiter),
@@ -39082,6 +40032,30 @@ pub fn app_main() -> i32 {
         (
             "vmo_decommit_takes_windows_in_slices",
             vmo_decommit_takes_windows_in_slices,
+        ),
+        (
+            "vmo_create_child_takes_windows_in_slices",
+            vmo_create_child_takes_windows_in_slices,
+        ),
+        (
+            "process_clone_region_takes_windows_in_slices",
+            process_clone_region_takes_windows_in_slices,
+        ),
+        (
+            "pager_supply_and_writeback_take_windows_in_slices",
+            pager_supply_and_writeback_take_windows_in_slices,
+        ),
+        (
+            "many_processes_and_the_calls_that_once_locked_every_space",
+            many_processes_and_the_calls_that_once_locked_every_space,
+        ),
+        (
+            "a_store_and_a_copy_during_a_snapshot_walk_wait_for_it",
+            a_store_and_a_copy_during_a_snapshot_walk_wait_for_it,
+        ),
+        (
+            "a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker",
+            a_thread_held_off_by_the_fence_lends_its_priority_to_the_walker,
         ),
         (
             "process_map_takes_windows_in_slices",

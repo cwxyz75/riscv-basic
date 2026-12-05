@@ -46,12 +46,11 @@ struct W {
 
 /// A running process `pid` with an empty address space.
 fn new_process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
+    let mut space = AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap());
+    space.set_owner_fresh(pid); // (the lists of mappings name processes: the walks find a space by its owner, T335)
     Process {
         live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
-            pid,
-            AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
-        )),
+        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
         handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
             .ok()
             .expect("a handle table"),
@@ -181,12 +180,42 @@ impl W {
         src_h: u64,
         soff: u64,
     ) -> Result<(), Status> {
+        let a = [self.pager, vmo_h, off, len, src_h, soff];
+        self.supply_raw(a)
+    }
+    /// `pager_supply` by process 1, every address space held (as the kernel does until T335 slice C).
+    fn supply_raw(&mut self, a: [u64; 6]) -> Result<(), Status> {
+        let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
         pager_supply(
             &mut self.us,
+            &mut every,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut self.tlb,
             1,
-            [self.pager, vmo_h, off, len, src_h, soff],
+            a,
+        )
+    }
+    /// `pager_query_dirty` by process 1, its own space held.
+    fn query_dirty(&mut self, a: [u64; 6]) -> Result<(u64, u64), Status> {
+        let mut own = ksys::Spaces::one(&self.us.procs, 1);
+        pager_query_dirty(
+            &mut self.us,
+            own.get_mut(1),
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+            1,
+            a,
+        )
+    }
+    /// `pager_writeback_begin` by process 1, every address space held (as the kernel does until T335 slice C).
+    fn writeback_begin(&mut self, a: [u64; 6]) -> Result<u64, Status> {
+        let mut every = ksys::Spaces::every(&self.us.procs).unwrap();
+        pager_writeback_begin(
+            &mut self.us,
+            &mut every,
+            &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+            &mut self.tlb,
+            1,
+            a,
         )
     }
 }
@@ -349,14 +378,7 @@ fn supply_checks_its_arguments_in_order() {
     let (_, sh) = w.source(2, 1);
     let (_, plain) = w.source(1, 1);
     let s = |w: &mut W, p: u64, v: u64, off: u64, len: u64, src: u64, so: u64| {
-        pager_supply(
-            &mut w.us,
-            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            &mut w.tlb,
-            1,
-            [p, v, off, len, src, so],
-        )
-        .map(|_| ())
+        w.supply_raw([p, v, off, len, src, so]).map(|_| ())
     };
     let pg = w.pager;
     assert_eq!(s(&mut w, 0x999, vh, 0, 4096, sh, 0), Err(Status::BadHandle));
@@ -518,12 +540,7 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
             &mut kcore::vmofam::Single::new(&mut $w.mm, &mut $w.vmos, &mut $w.jobs)
         };
     }
-    let r = pager_query_dirty(
-        &mut w.us,
-        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        1,
-        [w.pager, vh, 0, 4 * 4096, 0x40_0000, 8],
-    );
+    let r = w.query_dirty([w.pager, vh, 0, 4 * 4096, 0x40_0000, 8]);
     assert_eq!(r, Ok((1, 1)));
     let mut got = [0u8; 16];
     w.vmos.read(&mut w.mm, buf, 0, &mut got).unwrap();
@@ -533,15 +550,11 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
         .collect();
     assert_eq!(words, vec![4096, 8192]);
     // refused: a buffer that is not the caller's memory (nothing is changed), a VMO that is not this pager's range, an empty or unaligned range
-    assert!(pager_query_dirty(
-        &mut w.us,
-        mem!(w),
-        1,
-        [w.pager, vh, 0, 4 * 4096, 0x7000_0000, 8]
-    )
-    .is_err());
+    assert!(w
+        .query_dirty([w.pager, vh, 0, 4 * 4096, 0x7000_0000, 8])
+        .is_err());
     assert_eq!(
-        pager_query_dirty(&mut w.us, mem!(w), 1, [w.pager, vh, 1, 4096, 0x40_0000, 8]),
+        w.query_dirty([w.pager, vh, 1, 4096, 0x40_0000, 8]),
         Err(Status::InvalidArgs)
     );
     assert_eq!(
@@ -549,44 +562,18 @@ fn the_dirty_calls_tell_the_pager_list_the_runs_fence_the_harts_and_end_the_wait
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        pager_writeback_begin(
-            &mut w.us,
-            mem!(w),
-            &mut w.tlb,
-            1,
-            [w.pager, vh, 0, 5 * 4096, 0, 0]
-        ),
+        w.writeback_begin([w.pager, vh, 0, 5 * 4096, 0, 0]),
         Err(Status::InvalidArgs),
         "past the end"
     );
     // begin: two pages go in transit; the harts of each space that held a writable translation of them are fenced, one flush for each
     w.tlb.asked.clear();
-    let moved = {
-        let (us, vmos, mm, jobs, tlb) =
-            (&mut w.us, &mut w.vmos, &mut w.mm, &mut w.jobs, &mut w.tlb);
-        pager_writeback_begin(
-            us,
-            &mut kcore::vmofam::Single::new(mm, vmos, jobs),
-            tlb,
-            1,
-            [w.pager, vh, 0, 4 * 4096, 0, 0],
-        )
-    };
+    let moved = w.writeback_begin([w.pager, vh, 0, 4 * 4096, 0, 0]);
     assert_eq!(moved, Ok(2));
     assert_eq!(w.tlb.asked, vec![0b0000_0110, 0b0001_1000]);
     // a begin with nothing dirty fences nobody
     w.tlb.asked.clear();
-    let again = {
-        let (us, vmos, mm, jobs, tlb) =
-            (&mut w.us, &mut w.vmos, &mut w.mm, &mut w.jobs, &mut w.tlb);
-        pager_writeback_begin(
-            us,
-            &mut kcore::vmofam::Single::new(mm, vmos, jobs),
-            tlb,
-            1,
-            [w.pager, vh, 0, 4 * 4096, 0, 0],
-        )
-    };
+    let again = w.writeback_begin([w.pager, vh, 0, 4 * 4096, 0, 0]);
     assert_eq!(again, Ok(0));
     assert!(w.tlb.asked.is_empty());
     // a store in process 1 now faults (write was taken away) and makes page 1 dirty again; done cleans the other one only
@@ -648,12 +635,12 @@ fn the_range_calls_refuse_a_range_over_their_limit_before_any_effect() {
     );
     assert!(w.woken().is_empty(), "the refused failure woke nobody");
     assert_eq!(
-        pager_query_dirty(&mut w.us, mem!(w), 1, [pg, vh, 0, over, 0x7000_0000, 8]),
+        w.query_dirty([pg, vh, 0, over, 0x7000_0000, 8]),
         Err(Status::TooBig),
         "before the buffer is looked at"
     );
     assert_eq!(
-        pager_writeback_begin(&mut w.us, mem!(w), &mut w.tlb, 1, [pg, vh, 0, over, 0, 0]),
+        w.writeback_begin([pg, vh, 0, over, 0, 0]),
         Err(Status::TooBig)
     );
     assert_eq!(
@@ -696,4 +683,174 @@ fn the_range_calls_refuse_a_range_over_their_limit_before_any_effect() {
         vec![10],
         "the failure at the limit ended the wait"
     );
+}
+
+// ---- T335 slice C (ASC3): a supply's and a writeback's walk over the mappings, one space at a time, never two nested ----
+
+impl W {
+    /// A walk run as the kernel runs it: each next under the family's lock with no space held, each visit holding its owner's space alone (the
+    /// section's held set checked), then (for all but a supply, whose end is its last section) the end. The owners visited, in order.
+    fn run_walk(&mut self, mut walk: ksys::VmoWalk) -> Vec<u64> {
+        let mut owners = Vec::new();
+        loop {
+            let v = ksys::walks::walk_next(
+                &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+                &mut walk,
+            );
+            let Some(v) = v else { break };
+            let mut one = ksys::Spaces::one(&self.us.procs, v.owner);
+            assert_eq!(
+                one.pids(),
+                vec![v.owner],
+                "a visit holds its owner's space alone"
+            );
+            ksys::walks::walk_visit(
+                (&self.us.procs, &mut one),
+                &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+                &mut self.tlb,
+                &walk,
+                v,
+            );
+            owners.push(v.owner);
+        }
+        if walk.end != ksys::WalkEnd::Supply {
+            ksys::walks::walk_end(
+                &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+                &walk,
+            );
+        }
+        owners
+    }
+}
+
+/// Three processes, each mapping `vmo`'s first `pages` pages at 0x40_0000 and touching the first (`write`: with a store).
+fn mappers(w: &mut W, vmo: u64, pages: u64, write: bool) {
+    use kcore::aspace::Access;
+    use kcore::pagetable::Perms;
+    let kernel = PageTable::new(&mut w.mm).unwrap();
+    for pid in [2, 3] {
+        if !w.us.procs.contains_key(&pid) {
+            let p = new_process(&mut w.mm, &kernel, pid);
+            ksys::put_process(&mut w.us.procs, pid, p);
+        }
+    }
+    let user_rw = Perms {
+        user: true,
+        ..Perms::RW
+    };
+    for pid in [1u64, 2, 3] {
+        let a = w.us.procs.get_mut(&pid).unwrap().aspace.held_mut();
+        a.map_region(&mut w.vmos, 0x40_0000, pages, vmo, 0, user_rw)
+            .unwrap();
+        let access = if write { Access::Write } else { Access::Read };
+        a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, 0x40_0000, access)
+            .unwrap();
+    }
+}
+
+/// `pager_supply`: the first section holds no space; the source's three mappers lose its pages one space at a time; meanwhile a fault on the source is
+/// held off and a decommit of it answers RETRY; the last section moves the frames.
+#[test]
+fn a_supply_holds_no_space_and_clears_the_sources_mappers_one_at_a_time() {
+    use kcore::aspace::{Access, FaultError};
+    let mut w = world();
+    let (src, sh) = w.source(2, 7);
+    let (pv, vh) = w.pager_vmo(5, 2);
+    mappers(&mut w, src, 2, false);
+    let mut call = SupplyCall::EMPTY;
+    pager_supply_begin(
+        &w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+        [w.pager, vh, 0, 2 * 4096, sh, 0],
+        &mut call,
+    )
+    .unwrap();
+    // the fence: a fault on the source (any access) is held off, and a call that would change it answers RETRY
+    // (through a mapping made now: the pages already mapped are the walk's to take away)
+    let a = w.us.procs.get_mut(&2).unwrap().aspace.held_mut();
+    let user_r = kcore::pagetable::Perms {
+        user: true,
+        ..kcore::pagetable::Perms::R
+    };
+    a.map_region(&mut w.vmos, 0x60_0000, 2, src, 0, user_r)
+        .unwrap();
+    let r = a.handle_fault(&mut w.mm, &mut w.vmos, &mut w.jobs, 0x60_0000, Access::Read);
+    assert_eq!(r, Err(FaultError::Fenced));
+    assert!(w.vmos.decommit(&mut w.mm, &mut w.jobs, src, 0, 1).is_err());
+    let owners = w.run_walk(call.walk);
+    assert_eq!(
+        owners,
+        vec![1, 2, 3],
+        "every mapper of the source, ascending"
+    );
+    pager_supply_finish(
+        &mut w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &call,
+    )
+    .unwrap();
+    assert_eq!(w.vmos.committed_pages(src), Some(0), "the pages moved");
+    assert_eq!(w.vmos.committed_pages(pv), Some(2));
+    assert!(!w.vmos.is_walking(src), "the source's mark is down");
+    for pid in [1, 2, 3] {
+        assert!(
+            w.us.procs[&pid]
+                .aspace
+                .held_ref()
+                .table()
+                .translate(&w.mm, 0x40_0000)
+                .is_none(),
+            "process {pid} still maps the source's page"
+        );
+    }
+}
+
+/// `pager_writeback_begin`: the first section holds no space; the write permission leaves the three mappers one space at a time; meanwhile
+/// `pager_writeback_done` and another begin answer RETRY.
+#[test]
+fn a_writeback_begin_holds_no_space_and_protects_the_mappers_one_at_a_time() {
+    let mut w = world();
+    let (_, sh) = w.source(2, 7);
+    let (pv, vh) = w.pager_vmo(5, 2);
+    w.supply(vh, 0, 2 * 4096, sh, 0).unwrap();
+    mappers(&mut w, pv, 2, true);
+    let mut walk = ksys::VmoWalk::EMPTY;
+    let moved = pager_writeback_start(
+        &w.us,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+        [w.pager, vh, 0, 2 * 4096, 0, 0],
+        &mut walk,
+    )
+    .unwrap();
+    assert_eq!(moved, 1, "the stored page went in transit: a walk");
+    assert_eq!(
+        pager_writeback_done(
+            &mut w.us,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            [w.pager, vh, 0, 2 * 4096, 0, 0]
+        ),
+        Err(Status::Retry),
+        "a done while the begin's walk runs"
+    );
+    assert_eq!(
+        w.writeback_begin([w.pager, vh, 0, 2 * 4096, 0, 0]),
+        Err(Status::Retry)
+    );
+    let owners = w.run_walk(walk);
+    assert_eq!(owners, vec![1, 2, 3]);
+    assert!(!w.vmos.is_walking(pv));
+    for pid in [1, 2, 3] {
+        let t = w.us.procs[&pid]
+            .aspace
+            .held_ref()
+            .table()
+            .translate(&w.mm, 0x40_0000);
+        assert!(
+            t.is_some_and(|t| !t.perms.write),
+            "process {pid} still writes"
+        );
+    }
 }

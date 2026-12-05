@@ -305,6 +305,10 @@ fn end_threads(s: &mut UserState, p: &Process) {
     // (and the process's own: its threads are all gone, no more CPU time can pass)
     cpu_subject_gone(&mut s.objs, kcore::timer::Subject::Process(p.clock));
     s.clocks.free(p.clock);
+    // (the object lives on until the teardown ends, and the slot may be handed out again meanwhile: its tag must not name the new use)
+    if let Some(o) = p.obj {
+        ipc::process_set_clock(&mut s.objs, o, kcore::cpuclock::RELEASED);
+    }
 }
 
 #[inline(never)]
@@ -313,12 +317,15 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
         let process = s.procs.remove(&pid);
         if let Some(p) = process.as_ref() {
+            // (it is no longer one of its job's processes, so no `job_kill` or exception channel looks at it; it still holds its use of the job until
+            // `teardown_end`, so the chain is whole: T335 F)
+            kmem::jobs().jobs().remove_member(p.job, pid);
             // (the frame ledger counts it until its job is credited: T294)
             // (the root and the tables of its regions: exactly what was charged, T297. Nothing changes them now: the process is out of the table, and a
             // touch builds no table)
             let (charge, regions) = {
-                let _as = klock::aslock::AsCell::hold(&p.aspace);
-                let a = p.aspace.held_ref();
+                let held = klock::aslock::AsCell::hold(&p.aspace);
+                let a = held.get();
                 (a.table_pages().saturating_add(1), a.regions_paid())
             };
             crate::ledger::dying_begin(pid, p.aspace.root(), (charge, regions));
@@ -397,7 +404,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
                         false
                     }
                     kcore::object::CollectStep::Start => {
-                        // (with no room for the root list no sweep begins, T177: tried again after the window)
+                        // (a sweep that cannot begin, for want of memory for its pending state, is tried again after the window)
                         let _ = s.sweep_start();
                         false
                     }
@@ -440,12 +447,25 @@ pub fn forget_hart(hart: usize) {
     if !USER_READY.load(Ordering::Acquire) {
         return; // (no process has ever been made)
     }
-    locked_state(|s| {
-        for p in s.procs.values() {
+    // (T335 F, KW1: at most `FORGET_SLICE` spaces in a section, a cursor by process id between them, which survives the table changing and is a switch point;
+    // a process made after the cursor passed has an empty `ran_on`, and nothing runs a user space on this hart now)
+    let mut after = 0u64;
+    while let Some(last) = locked_state(|s| {
+        for (n, (&pid, p)) in s.procs.range(after.saturating_add(1)..).enumerate() {
             p.aspace.ran_on().forget(hart);
+            if n.saturating_add(1) >= FORGET_SLICE {
+                return Some(pid);
+            }
         }
-    });
+        None
+    }) {
+        after = last;
+        irq::window();
+    }
 }
+
+/// The spaces `forget_hart` clears in one section.
+const FORGET_SLICE: usize = 128;
 
 /// The pages one chunk of a teardown unmaps or gives back (SCHED-SMP-SPEC X4: 64 pages).
 const TEARDOWN_CHUNK: u64 = 64;
@@ -664,9 +684,10 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
     let Some(st) = p.stacks.remove(&tid) else {
         return;
     };
-    let _as = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
+    let mut held = klock::aslock::AsCell::hold(&p.aspace); // (before the memory locks: AS comes first)
+    let (cell, space) = held.parts();
     let mut mem = crate::vmofam::Session::call();
-    p.aspace.held_mut().unmap_vmo_regions_in(
+    space.unmap_vmo_regions_in(
         &mut mem,
         st.vmo,
         st.region,
@@ -676,21 +697,15 @@ pub(super) fn free_spawn_stack(p: &mut Process, tid: Tid) {
     let (jobs, mm) = mem.jobs_mm();
     // other harts that ran the space may cache translations of the stack: they go before the frames can be reused (OD158 (1), T312: by the ASIDs the space
     // ran under and the pages that went; a table released makes it a flush of each ASID whole, made before the frame operation of the release ends)
-    let cell = &p.aspace;
-    let freed = p.aspace.held_mut().release_tables_flushed(
-        mm,
-        jobs,
-        job,
-        (st.region, st.len / 4096),
-        |a| {
-            crate::smp::flush_space(cell, &a.take_batch(), true);
-        },
-    );
+    let freed = space.release_tables_flushed(mm, jobs, job, (st.region, st.len / 4096), |a| {
+        crate::smp::flush_space(cell, &a.take_batch(), true);
+    });
     if freed == 0 {
-        crate::smp::flush_space(&p.aspace, &p.aspace.held_mut().take_batch(), true);
+        crate::smp::flush_space(cell, &space.take_batch(), true);
     }
     let f = mem.fam(st.vmo);
     let _ = f.vmos.release(f.mm, f.jobs, st.vmo);
+    drop(mem); // (the memory locks go before the space's: the order they were taken in, reversed)
 }
 
 pub(super) fn exit_process(code: i32) -> ! {
@@ -705,6 +720,9 @@ pub(super) fn leave(code: i32, whole: bool) -> ! {
     if whole {
         LAST_EXIT_CYCLES.store(crate::timer::now(), Ordering::SeqCst);
     }
+    // (T335 slice E, OD285: a thread that ends, killed or not, syncs the copies it logged on its way out, so that no other space keeps a translation
+    // of what it replaced: nobody else can take its entries. COW1's second clause)
+    super::calls::cow_sync();
     let me = any_state(|s| leave_record(s, code, whole));
     match me {
         Some((pid, _, alive, first)) if alive > 0 => {

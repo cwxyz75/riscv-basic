@@ -1108,3 +1108,20 @@ fn a_periodic_cpu_timer_whose_deadline_is_reached_fires_and_stays_armed() {
     assert_eq!(r.deadline, 40 * MS);
     w.t.audit().unwrap();
 }
+
+/// T335 F (review): the tag a process object keeps after its clock was freed names nothing, whatever uses the slots since, and a generation that wraps
+/// (12 bits) on one slot still never matches a tag handed out before the wrap while that tag's holder keeps its slot.
+#[test]
+fn a_released_tag_names_nothing_and_a_wrapped_generation_is_a_new_use() {
+    use kcore::cpuclock::{ClockTable, RELEASED};
+    let t = ClockTable::new(2);
+    let a = t.alloc().unwrap();
+    t.free(a);
+    for _ in 0..5000 {
+        let b = t.alloc().unwrap();
+        assert!(t.accrued(RELEASED).is_none() && !t.charge(RELEASED, 1));
+        t.free(b);
+    }
+    assert_eq!(t.alarm(RELEASED), kcore::cpuclock::NEVER);
+    assert!(t.slots() < kcore::cpuclock::MAX_PROC_CLOCKS);
+}

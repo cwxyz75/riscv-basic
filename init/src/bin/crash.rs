@@ -2908,7 +2908,10 @@ fn cloned_signaller() -> i32 {
 /// `b'W'` `futex_wait(o1, expected a, relative timeout b ms (0: poll), flags, bitset c)`; `b'K'` `futex_wake(o1, count a, flags, bitset c)` (a1 is the count);
 /// `b'Q'` `futex_requeue(o1, o2, wake a, requeue b, expected c, flags)` (a1 woken, a2 moved); `b'L'` `futex_lock_pi(o1, relative timeout b ms, flags)`;
 /// `b'U'` `futex_unlock_pi(o1, flags)`; `b'T'` store `a` at o1; `b'G'` load o1 (a1); `b'D'` do `a` (`b'U'` unlock, `b'X'` exit now) at o1 after waiting `b` ms
-/// (the reply to `b'D'` comes after a `b'U'`, and never after a `b'X'`). The process ends when the channel closes or a command is not one of these.
+/// (the reply to `b'D'` comes after a `b'U'`, and never after a `b'X'`); `b'F'` store `a` and `c` at o1 by turns, as fast as it can, for `b` ms or until the word
+/// at o2 is not 0 (a1 is how many stores: T335 slice D's rewriter of a PI word); `b'A'` touch every page of the mapping (a1 is how many); `b'H'` at priority `a`, sleep on o1 (with the flags)
+/// until it is not 0, `b` ms at most, then spin for `c` ms or until the word at o2 is not 0 (a busy thread outside the tested process: OD284's inversion test; the
+/// status is `thread_set_sched`'s, or a refused sleep's). The process ends when the channel closes or a command is not one of these.
 fn futex_peer() -> i32 {
     static NEVER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
     if rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX).status != 0 {
@@ -2973,6 +2976,60 @@ fn futex_peer() -> i32 {
             b'G' => {
                 // SAFETY: as above.
                 (0, unsafe { core::ptr::read_volatile(word(o1)) }, 0)
+            }
+            b'A' => {
+                // (every page of the mapping touched: a translation of each, which a walk over the VMO's mappers then has to change)
+                let mut p = 0u64;
+                while p < size {
+                    // SAFETY: inside the mapping.
+                    unsafe { core::ptr::read_volatile((base + p) as *const u8) };
+                    p += 4096;
+                }
+                (0, (size / 4096) as u32, 0)
+            }
+            b'F' => {
+                // (one store a turn, the clock read between two: each value stands about as long as the other)
+                let until = rt::sys::clock_get() + u64::from(bb);
+                let mut n = 0u32;
+                // SAFETY: as above (the stop word at o2).
+                while rt::sys::clock_get() < until
+                    && unsafe { core::ptr::read_volatile(word(o2)) } == 0
+                {
+                    let v = if n.is_multiple_of(2) { a } else { cc };
+                    // SAFETY: as above.
+                    unsafe { core::ptr::write_volatile(word(o1) as *mut u32, v) };
+                    n = n.wrapping_add(1);
+                }
+                (0, n, 0)
+            }
+            b'H' => {
+                // (a busy thread in a process of its own: at priority `a`, asleep on the word at o1 (with `flags`) until it is not 0, for `bb` ms at
+                // most, then on the CPU for `cc` ms or until the word at o2 is set; the sleep is on a word of the peers' own VMO, so a walk over
+                // another process's space does not hold it)
+                let mut set = rt::sys::thread_set_sched(0, a as u8, 0).status;
+                let deadline = after(bb);
+                // (a sleep the kernel refuses, other than for a deadline passed or a word already set, is the answer: the test sees it)
+                // SAFETY: as above (the go word at o1).
+                while set == 0
+                    && unsafe { core::ptr::read_volatile(word(o1)) } == 0
+                    && rt::sys::clock_get() < deadline
+                {
+                    let w = rt::sys::futex_wait_ext(word(o1), 0, deadline, flags, u32::MAX).status;
+                    if w != 0
+                        && w != rt::abi::status::Status::TimedOut as i32
+                        && w != rt::abi::status::Status::ShouldWait as i32
+                    {
+                        set = w;
+                    }
+                }
+                let until = rt::sys::clock_get() + u64::from(cc);
+                // SAFETY: as above (the stop word at o2).
+                while rt::sys::clock_get() < until
+                    && unsafe { core::ptr::read_volatile(word(o2)) } == 0
+                {
+                    core::hint::spin_loop();
+                }
+                (set, 0, 0)
             }
             b'D' => {
                 // (a sleep on a word nobody wakes: the wait ends by its deadline)

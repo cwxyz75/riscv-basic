@@ -11,8 +11,8 @@ fn a_large_machine_has_the_figures_of_the_table() {
     assert_eq!(b.objects, (4 * GIB / 4096) as usize);
     assert_eq!(b.ipc_bytes, (4 * GIB / 32) as usize);
     assert_eq!(
-        b.processes, 64,
-        "RAM / 1 MiB is 4096, held to the address spaces one call may lock (T214)"
+        b.processes, 4096,
+        "RAM / 1 MiB (T335: no call locks every space)"
     );
     assert_eq!(
         b.user_threads, 32768,
@@ -22,10 +22,14 @@ fn a_large_machine_has_the_figures_of_the_table() {
 }
 
 #[test]
-fn processes_stop_at_the_address_spaces_a_call_may_hold() {
+fn processes_follow_the_ram_to_two_to_the_twentieth_with_the_old_constant_as_the_floor() {
+    assert_eq!(Backstops::for_ram(256 * MIB, 32768).processes, 256);
+    assert_eq!(Backstops::for_ram(16 * MIB, 32768).processes, 64);
+    assert_eq!(Backstops::for_ram(GIB << 20, usize::MAX).processes, 1 << 20);
     assert_eq!(
         Backstops::for_ram(4096 * GIB, usize::MAX).processes,
-        kcore::limits::AS_HELD_MOST
+        1 << 20,
+        "RAM / 1 MiB is 4 Mi, at most 2^20"
     );
 }
 

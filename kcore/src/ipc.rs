@@ -3471,7 +3471,7 @@ fn cpu_subject_of(
             if !allowed {
                 return Err(Status::AccessDenied);
             }
-            if p.terminated {
+            if p.terminated || p.clock == crate::cpuclock::RELEASED {
                 Ok(CpuSubject::Gone)
             } else if p.clock == 0 {
                 Err(Status::NoMemory)

@@ -29,6 +29,32 @@ impl HeldCell {
     }
 }
 
+/// What the thread running on this hart owes before it runs on (T335 slice E, OD285: `kcore::cowsync::Owed`, the families it logged copies into and
+/// its own space's flush). The running thread's: `thread::reschedule` carries it on the thread's stack across a switch, as it does the window counts.
+/// Touched only by its own hart with interrupts off.
+pub struct OwedCell(core::cell::UnsafeCell<kcore::cowsync::Owed>);
+
+// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access.
+unsafe impl Sync for OwedCell {}
+
+impl OwedCell {
+    const fn new() -> OwedCell {
+        OwedCell(core::cell::UnsafeCell::new(kcore::cowsync::Owed::new()))
+    }
+}
+
+/// The running thread's record (`OwedCell`) and its id, with interrupts off **before** the hart is read, so the thread cannot move between the read and
+/// the use (the closure takes no lock and does not switch).
+pub fn owed<R>(f: impl FnOnce(u64, &mut kcore::cowsync::Owed) -> R) -> R {
+    crate::arch::irq::off(|| {
+        let me = this();
+        // SAFETY: see `OwedCell`'s `Sync` impl: this hart's own record, interrupts off, no re-entry (the closure takes no locks).
+        f(me.running.load(Ordering::Relaxed), unsafe {
+            &mut *me.owed.0.get()
+        })
+    })
+}
+
 /// The states of a hart (PM1, KERNEL-V1-SPEC 5.3; the numbers are what `hart_info` returns).
 pub const HART_OFFLINE: u8 = 0;
 pub const HART_STARTING: u8 = 1;
@@ -141,6 +167,8 @@ pub struct PerHart {
     /// stack across a switch, as it does the big lock's depth, so a thread that moves to another hart takes them along. Touched with interrupts off.
     pub call_windows: AtomicU64,
     pub last_call_windows: AtomicU64,
+    /// What the running thread owes before it runs on (`OwedCell`).
+    pub owed: OwedCell,
     /// The attention epoch (`user::ATTENTION`) this hart last saw at a return to user mode: a trap from user mode that finds it
     /// unchanged has no kill or stop to look for and needs no big lock (L12b).
     pub attention_seen: AtomicU64,
@@ -307,6 +335,7 @@ impl PerHart {
             syscall_window: AtomicBool::new(false),
             call_windows: AtomicU64::new(0),
             last_call_windows: AtomicU64::new(0),
+            owed: OwedCell::new(),
             attention_seen: AtomicU64::new(0),
             idle_wfi: AtomicU64::new(0),
             idle_suspend: AtomicU64::new(0),

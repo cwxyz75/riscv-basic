@@ -7,14 +7,13 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::aspace::{PagerNeed, VmoError};
+use kcore::aspace::{AddressSpace, PagerNeed, VmoError};
 use kcore::ipc::{self, Quota};
 use kcore::job::Jobs;
 use kcore::pager::Outcome;
 use kcore::pagetable::PhysMem;
 use kcore::sched::Tid;
 use kcore::vmofam::MemAccess;
-use kcore::Mm;
 
 fn map_vmo_error(e: VmoError) -> Status {
     match e {
@@ -162,24 +161,109 @@ fn pager_window(
 }
 
 /// `pager_supply(pager, vmo, offset, length, source, source_offset)`: move the pages of `source` (an anonymous VMO of the caller's, WRITE) to
-/// the pager's VMO and wake the threads waiting for them. The frames are not copied; the charge follows them. Returns the threads to wake.
+/// the pager's VMO and wake the threads waiting for them. The frames are not copied; the charge follows them. The one-go form (the host tests): the
+/// three parts the kernel runs as sections of their own with a switch point between them (`pager_supply_begin`, the walk, `pager_supply_finish`), in a
+/// section that holds every space the walk visits.
 pub fn pager_supply<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     machine: &mut impl Machine,
     me: u64,
     a: [u64; 6],
 ) -> Result<(), Status> {
-    let (pager, vmo, first, count, src, sfirst) = supply_args(us, mem, me, &a)?;
-    // the source's pages leave every address space that maps them, and every hart drops its translation, before the frames change owner
-    unmap_everywhere(us, mem.mm(), machine, (src, sfirst, count));
-    // (two phases, T305 B: the frames leave the source under its family and enter the pager's VMO under the other)
-    let (moved, err) = match kcore::vmofam::supply(mem, (vmo, first), count, (src, sfirst)) {
-        Ok(n) => (n, None),
-        Err((n, e)) => (n, Some(e)),
+    let mut call = SupplyCall::EMPTY;
+    pager_supply_begin(us, mem, me, a, &mut call)?;
+    crate::walks::walk_all((&us.procs, spaces), mem, machine, &mut call.walk);
+    pager_supply_finish(us, mem, &call)
+}
+
+/// A `pager_supply` its first section began (T335 C): the pages to move, and the walk that takes the source's pages out of every space that maps
+/// them, a space at a time (`crate::walks`), before the last section moves them (`pager_supply_finish`).
+#[derive(Clone, Copy, Debug)]
+pub struct SupplyCall {
+    pager: u64,
+    vmo: u64,
+    first: u64,
+    count: u64,
+    src: u64,
+    sfirst: u64,
+    /// The walk over the source's mappings.
+    pub walk: crate::VmoWalk,
+}
+
+impl SupplyCall {
+    /// The source VMO (the one the supply's fence holds off).
+    pub fn source(&self) -> u64 {
+        self.src
+    }
+
+    /// No supply (the place the caller keeps one in before `pager_supply_begin` fills it). A constant (KT13).
+    pub const EMPTY: SupplyCall = SupplyCall {
+        pager: 0,
+        vmo: 0,
+        first: 0,
+        count: 0,
+        src: 0,
+        sfirst: 0,
+        walk: crate::VmoWalk::EMPTY,
     };
-    // (the pages that did move are supplied, and their waiters end, whatever the call answers; the kernel wakes them with `drain_woken`)
-    us.pagers.supply(pager, vmo, first, moved);
+}
+
+/// `pager_supply`'s first section (holding no `AS` lock): every argument checked, and refused for what is wrong with the VMOs before any mapping
+/// is touched; then the source is marked as supplying (`Vmos::supply_hold`: from here a fault on it is held off, and a call that would change it
+/// waits for the supply, lending, and is made again: OD284) and the walk over its mappings begins, in that same hold of its family's lock. The kernel then runs the walk and, **always**,
+/// `pager_supply_finish`, which takes the mark down.
+pub fn pager_supply_begin<M: PhysMem>(
+    us: &UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+    call: &mut SupplyCall,
+) -> Result<(), Status> {
+    let (pager, vmo, first, count, src, sfirst) = supply_args(us, mem, me, &a)?;
+    let f = mem.fam(src);
+    f.vmos
+        .supply_hold(src, sfirst, count)
+        .map_err(map_vmo_error)?;
+    (
+        call.pager,
+        call.vmo,
+        call.first,
+        call.count,
+        call.src,
+        call.sfirst,
+    ) = (pager, vmo, first, count, src, sfirst);
+    call.walk
+        .begin_own(f.vmos, (src, sfirst, count), crate::WalkEnd::Supply);
+    Ok(())
+}
+
+/// `pager_supply`'s last section (holding no `AS` lock), once the walk has taken the source's pages out of every space: the frames move (two phases,
+/// T305 B: out of the source under its family, into the pager's VMO under the other), the source's mark goes, and the waits for the pages that moved
+/// end, whatever the call answers (the kernel wakes them with `drain_woken`).
+pub fn pager_supply_finish<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    call: &SupplyCall,
+) -> Result<(), Status> {
+    let (moved, err) = match kcore::vmofam::supply_held(
+        mem,
+        (call.vmo, call.first),
+        call.count,
+        (call.src, call.sfirst),
+    ) {
+        Ok(n) => (n, None),
+        Err((n, e)) => {
+            // (refused before any page moved, by a writeback walk over the destination: nothing changed, so the call waits for that walk,
+            // lending, and is made again, `walk_refused`; once pages have moved, RETRY as before)
+            if n == 0 && e == kcore::aspace::VmoError::Busy {
+                let _ = mem.fam(call.vmo).vmos.busy_for_call(call.vmo);
+            }
+            (n, Some(e))
+        }
+    };
+    us.pagers.supply(call.pager, call.vmo, call.first, moved);
     match err {
         Some(e) => Err(map_vmo_error(e)),
         None => Ok(()),
@@ -236,23 +320,6 @@ fn supply_sides<M: PhysMem>(
         Some(false) => {}
     }
     kcore::aspace::supply_judge(d, first, s, sfirst, count).map_err(map_vmo_error)
-}
-
-/// Pages `first .. first + count` of VMO `vmo` leave every address space that maps them, and every hart drops its translations.
-#[inline(never)]
-fn unmap_everywhere<M: PhysMem>(
-    us: &mut UserState,
-    mm: &mut Mm<M>,
-    machine: &mut impl Machine,
-    (vmo, first, count): (u64, u64, u64),
-) {
-    for p in us.procs.values_mut() {
-        let here = p.aspace.held_mut().unmap_vmo_pages(mm, vmo, first, count);
-        if here > 0 {
-            // (this space's harts and ASIDs, read after its entries went, and the pages that went: OD158 (1), T312)
-            machine.shootdown_of(&p.aspace);
-        }
-    }
 }
 
 /// `pager_fail(pager, vmo, offset, length, status)`: the pager cannot supply these pages; the threads waiting for them fail with `status`
@@ -539,14 +606,14 @@ pub const MAX_DIRTY_RANGES: u64 = 256;
 /// VMO is the pager looking: the next page to go dirty is announced to it again (the request of kind WRITEBACK).
 pub fn pager_query_dirty<M: PhysMem>(
     us: &mut UserState,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
-    let (vmo, first, count, entries) = query_args(us, mem, me, &a)?;
+    let (vmo, first, count, entries) = query_args(us, space, mem, me, &a)?;
     let (bytes, actual, avail) = dirty_runs_bytes(mem, (vmo, first, count), entries)?;
     if actual > 0 {
-        let space = us.procs.get(&me).ok_or(Status::BadState)?.aspace.held_mut();
         kcore::usercopy::copy_to_user_verified(space, mem.mm(), a[4], &bytes)?;
     }
     Ok((actual as u64, avail as u64))
@@ -557,6 +624,7 @@ pub fn pager_query_dirty<M: PhysMem>(
 #[inline(never)]
 fn query_args<M: PhysMem>(
     us: &UserState,
+    space: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: &[u64; 6],
@@ -564,7 +632,6 @@ fn query_args<M: PhysMem>(
     let (_, vmo, first, count) = range(us, mem, me, a)?;
     let entries = a[5].min(MAX_DIRTY_RANGES) as usize;
     if entries > 0 {
-        let space = us.procs.get(&me).ok_or(Status::BadState)?.aspace.held_mut();
         kcore::usercopy::verify_writable_in(space, mem, a[4], entries.saturating_mul(16))?;
     }
     Ok((vmo, first, count, entries))
@@ -602,45 +669,49 @@ fn dirty_runs_bytes<M: PhysMem>(
 /// transit, and the pager may read the VMO and write it out. Every mapping of those pages loses its write permission in every address space, and
 /// every hart that ran such a space drops its translations, **before the call returns** (TLB2: a store that would not be seen is not possible once the
 /// pager reads); the next store faults, and makes the page dirty again, which `pager_writeback_done` leaves so. Returns how many pages went in
-/// transit.
+/// transit. The one-go form (the host tests): `pager_writeback_start`, the walk and its end, in a section that holds every space the walk visits.
 pub fn pager_writeback_begin<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     machine: &mut impl Machine,
     me: u64,
     a: [u64; 6],
 ) -> Result<u64, Status> {
-    let (_, vmo, first, count) = range(us, mem, me, &a)?;
-    let moved = mem
-        .fam(vmo)
-        .vmos
-        .writeback_begin(vmo, first, count)
-        .map_err(map_vmo_error)?;
+    let mut w = crate::VmoWalk::EMPTY;
+    let moved = pager_writeback_start(us, mem, me, a, &mut w)?;
     if moved > 0 {
-        protect_everywhere(us, mem.mm(), machine, (vmo, first, count));
+        crate::walks::walk_all((&us.procs, spaces), mem, machine, &mut w);
+        crate::walks::walk_end(mem, &w);
     }
     Ok(moved)
 }
 
-/// The write permission of pages `first .. first + count` of VMO `vmo` is taken away in every address space that maps them, and the harts that ran
-/// them drop their translations.
-#[inline(never)]
-fn protect_everywhere<M: PhysMem>(
-    us: &mut UserState,
-    mm: &mut Mm<M>,
-    machine: &mut impl Machine,
-    (vmo, first, count): (u64, u64, u64),
-) {
-    for p in us.procs.values_mut() {
-        let here = p
-            .aspace
-            .held_mut()
-            .write_protect_vmo_range(mm, vmo, first, count);
-        if here > 0 {
-            // (this space's harts and ASIDs, read after its entries were changed, and the pages that lost write: OD158 (1), T312)
-            machine.shootdown_of(&p.aspace);
-        }
+/// `pager_writeback_begin`'s first section (holding no `AS` lock): the dirty pages of the window go in transit and, when any did, the VMO is marked
+/// (`Vmos::protect_begin`: another range call, supply or writeback of it waits for the walk's end, lending, and is made again: OD284) and the walk that takes the write
+/// permission off its mappings of the window begins, in the same hold of the family's lock (T335 C). The kernel runs the walk a space at a time and
+/// then its end (`crate::walks::walk_end`) before the call returns: when any page went in transit (the answer is not 0), `walk` is that walk. A VMO a
+/// walk is under way for already is RETRY, and nothing changed.
+pub fn pager_writeback_start<M: PhysMem>(
+    us: &UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+    walk: &mut crate::VmoWalk,
+) -> Result<u64, Status> {
+    let (_, vmo, first, count) = range(us, mem, me, &a)?;
+    let f = mem.fam(vmo);
+    let moved = f
+        .vmos
+        .writeback_begin(vmo, first, count)
+        .map_err(map_vmo_error)?;
+    if moved == 0 {
+        return Ok(0);
     }
+    // (cannot be refused: `writeback_begin` refused a VMO with a walk under way, in this same hold)
+    f.vmos.protect_begin(vmo).map_err(map_vmo_error)?;
+    walk.begin_own(f.vmos, (vmo, first, count), crate::WalkEnd::Writeback);
+    Ok(moved)
 }
 
 /// `pager_writeback_done(pager, vmo, offset, length) -> pages` (T317; Zircon's `ZX_PAGER_OP_WRITEBACK_END`): every page of the window still in

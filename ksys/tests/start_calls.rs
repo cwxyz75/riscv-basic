@@ -181,7 +181,7 @@ impl W {
         features: u64,
     ) -> Result<(usize, u8), Status> {
         let a = self.args(ph, [entry, sp, bh, arg, features]);
-        let mut s = ksys::process_start(
+        let mut s = ksys::process_start_sections(
             &mut self.us,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             &mut ksys::NoMap,
@@ -547,15 +547,15 @@ fn every_refusal_changes_nothing() {
     assert_eq!((w.threads(tight), w.threads(JobId::ROOT)), (0, before.0));
     // the system-wide thread limit
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
+    let mut fake = Vec::new();
     for t in 0..abi::limits::MAX_USER_THREADS as u64 {
-        w.us.procs
-            .get_mut(&1)
-            .unwrap()
-            .live_tids
-            .insert_reserved(1_000_000 + t);
+        w.us.add_thread(1_000_000 + t, 1, None).unwrap();
+        fake.push(1_000_000 + t);
     }
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::NoMemory));
-    w.us.procs.get_mut(&1).unwrap().live_tids.clear();
+    for t in fake {
+        w.us.unregister_thread(t, &mut w.jobs).unwrap();
+    }
     assert_eq!(
         snapshot(&w),
         before,
@@ -695,7 +695,7 @@ fn the_system_library_is_mapped_recorded_charged_and_passed_in_a2() {
     let frames0 = w.jobs.kernel_frames();
     let mut lib = fake_lib!(w, segs, None);
     let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
-    let token = ksys::process_start(
+    let token = ksys::process_start_sections(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
@@ -751,7 +751,7 @@ fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
     let before = w.held(JobId::ROOT);
     let mut lib = fake_lib!(w, segs, Some(Status::NoMemory));
     let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
-    let r = ksys::process_start(
+    let r = ksys::process_start_sections(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
@@ -803,7 +803,7 @@ fn a_library_whose_second_segment_is_refused_gives_everything_back() {
     let before = w.held(tight);
     let mut lib = fake_lib!(w, segs, None);
     let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
-    let r = ksys::process_start(
+    let r = ksys::process_start_sections(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
@@ -864,7 +864,7 @@ fn a_library_whose_first_segment_overlaps_something_gives_everything_back() {
     let before = w.held(JobId::ROOT);
     let mut lib = fake_lib!(w, segs, None);
     let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
-    let r = ksys::process_start(
+    let r = ksys::process_start_sections(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         &mut lib,
@@ -915,7 +915,7 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
         .unwrap();
     }
     fn call(w: &mut W, ph: u64, at: u64, size: u64) -> Result<(usize, u8), Status> {
-        ksys::process_start(
+        ksys::process_start_sections(
             &mut w.us,
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             &mut ksys::NoMap,
@@ -1017,4 +1017,48 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
             "the end the record names is handle 1"
         );
     }
+}
+
+/// T335 slice B (ASC2): `process_start` resolves its handle and copies its record in holding the caller's space alone, then holds the target's alone.
+#[test]
+fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alone() {
+    let mut w = world();
+    let bh = w.channel();
+    let a = w.args(w.ph, [CODE, SP, bh, 0, 0]);
+    let mut own = ksys::Spaces::one(&w.us.procs, 1);
+    let rec = ksys::process_start_record(
+        &w.us,
+        &mut own,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+        a,
+    )
+    .expect("the handle and the record");
+    assert_eq!(
+        own.pids(),
+        vec![1],
+        "the record section holds the caller's space alone"
+    );
+    drop(own);
+    assert_eq!(rec.target(), 2, "the handle resolved to the target first");
+    assert_eq!(
+        ksys::start_target(&w.us.objs, &w.us.procs, 1, a[0]),
+        Some(2)
+    );
+    let mut target = ksys::Spaces::one(&w.us.procs, rec.target());
+    assert_eq!(
+        target.pids(),
+        vec![2],
+        "the rest holds the target's space alone"
+    );
+    ksys::process_start(
+        &mut w.us,
+        &mut target,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        &mut ksys::NoMap,
+        1,
+        &rec,
+    )
+    .expect("the process starts");
+    assert_eq!(w.us.procs[&2].state, ProcState::Running);
 }

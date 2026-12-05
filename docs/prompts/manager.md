@@ -26,9 +26,12 @@ of `blocked_by`. If you are not given a name and an umbrella, ask the user once,
    for the end). Skip a ticket blocked by a `kind: decision` item: only the owner can answer it.
 2. Choose one ticket. Tell the user your choice and why, then start **one** subagent for it. Give it the full text of the
    ticket (`work.py show <id>`), the epic branch name, and the instruction to read `docs/prompts/engineer.md` and work in
-   **ticket mode**. It works in its own worktree and its PR goes **into `epic/<name>`**, never `main`.
+   **ticket mode**. It works in its own worktree and its PR goes **into `epic/<name>`**, never `main`. **Start every
+   engineer on Sonnet**: pass `model: "sonnet"` on the call, since a subagent with no model given inherits yours. Use
+   another model only when the owner tells you to for this epic or this ticket.
 3. Wait for the subagent. Only one runs at a time. When it reports, read the report against the ticket: a PR merged into
-   the epic, the acceptance check verified (and how), the reviewer used, nothing left undone. If the report is
+   the epic, the acceptance check verified (and how), the reviewer used (one review, and a re-review only as
+   engineer.md's "Reviews" allows), nothing left undone. If the report is
    incomplete, send the subagent back with what is missing. Do not close the ticket yet.
 4. A spec problem or an intermittent-failure ticket in the report is not yours to resolve: note it in your status file,
    carry on with tickets it does not block, and include it in your final report.
@@ -52,7 +55,7 @@ of `blocked_by`. If you are not given a name and an umbrella, ask the user once,
    that no merged pull request carries (report it). Then report.
 4. **Red** (the smoke, or the pull request's gate): do not re-run it to see if it passes. Start a subagent in **fixer
    mode** (`docs/prompts/engineer.md`, "Fixer mode") and give it the failing job names, the log, the run or PR link and
-   the epic branch. When it reports a fix merged into the epic, go back to step 1. An infrastructure failure (a package
+   the epic branch. Start it on Sonnet, as in "The loop" step 2. When it reports a fix merged into the epic, go back to step 1. An infrastructure failure (a package
    mirror timing out, a GitHub outage) is the one case you simply re-run.
 5. If three fixer rounds fail to make the same failure go away, stop and report to the user with the logs and what was
    tried.

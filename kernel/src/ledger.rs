@@ -626,9 +626,10 @@ pub fn stat() -> u64 {
     audit().err().unwrap_or(0)
 }
 
-/// The debug build's own check (T294): every `CHECK_EVERY`th process teardown ends with an audit, and a book that does not balance stops the
-/// kernel with the identity that fails (the reading is on the console). Release kernels do not run it. The caller holds the big kernel lock
-/// and not the object state.
+/// The debug build's own check (T294): every `CHECK_EVERY`th process teardown asks for an audit, and a book that does not balance stops the
+/// kernel with the identity that fails (the reading is on the console). Release kernels do not run it. The audit reads every process, so it is
+/// not made on the teardown that asked (that call would then cost what every process costs, and a count of its instructions would grow with them,
+/// T335): the request is a flag, O(1), and an idle hart makes the audit at its next safe point (`debug_audit_if_asked`).
 #[cfg(debug_assertions)]
 pub fn debug_check() {
     const CHECK_EVERY: u64 = 16;
@@ -636,10 +637,33 @@ pub fn debug_check() {
     if READY.load(Ordering::Acquire)
         && TEARDOWNS.fetch_add(1, Ordering::Relaxed) % CHECK_EVERY == CHECK_EVERY - 1
     {
-        if let Err(code) = audit() {
-            panic!("frame ledger: identity L{code} does not hold after a process teardown");
-        }
+        AUDIT_ASKED.store(true, Ordering::Release);
     }
+}
+
+/// An audit has been asked for by `debug_check` and not made yet.
+#[cfg(debug_assertions)]
+static AUDIT_ASKED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Is an audit waiting?
+#[cfg(debug_assertions)]
+pub fn debug_asked() -> bool {
+    AUDIT_ASKED.load(Ordering::Acquire)
+}
+
+/// The idle loop's call: make the audit `debug_check` asked for, if one is waiting (one hart takes it: the flag is cleared by the swap). Interrupts
+/// are on and no lock is held. Returns whether it audited.
+#[cfg(debug_assertions)]
+pub fn debug_audit_if_asked() -> bool {
+    if !AUDIT_ASKED.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    // (`audit` takes the object lock for each reading itself, as `debug_stat` 230 does: no lock is held across its retries, so a hart that needs the lock to
+    // finish what the reading waits for, a swap write-out between its begin and its stage, can take it)
+    if let Err(code) = audit() {
+        panic!("frame ledger: identity L{code} does not hold (audit asked for by a process teardown; L4 is no still moment)");
+    }
+    true
 }
 
 /// The pages out on swap, counted from every family's page index, each family under its own lock alone (T324; a debug count: pages that move meanwhile may

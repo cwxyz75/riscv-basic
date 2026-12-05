@@ -1,0 +1,268 @@
+//! The walks over a VMO's mappings that a call carries out **one address space at a time** (T335 slice C, SCHED-SMP-SPEC amendment of 2026-12-04
+//! (a)): a SNAPSHOT's write-protect of its source (`vmo_create_child` and `process_clone_region` with SNAPSHOT), `pager_supply`'s clear of its source's
+//! pages and `pager_writeback_begin`'s write-protect of the pages it put in transit. Each was a loop over every process's space with every `AS` lock
+//! held; each is now a multi-section call over the VMO's list of mappings (ML1, `kcore::mapwalk::MapperWalk`), as the decommit's part B is:
+//!
+//! 1. **the first section** makes the change under the family's lock and, in the same hold, marks the VMO (the SNAPSHOT fence `Vmos::snapshot_fence`,
+//!    a supply's `supply_hold`, a writeback's `protect_begin`) and begins the walk (its bound read there);
+//! 2. **the walk**: `walk_next` under the family's lock alone, then `walk_visit` holding the owner's `AS` alone (then the family's), which changes that
+//!    space's mappings of that node and shoots its harts down (TLB2) before the locks go; a switch point between visits; never two spaces at once;
+//! 3. **the last section** takes the mark down (`walk_end`; a supply's is the supply itself, `pager::pager_supply_finish`).
+//!
+//! While the mark is up a call that would change the VMO's pages, its family or its writeback state answers RETRY (`VmoError::Busy`: KW1, the conflict
+//! is bounded by the walk), and for a SNAPSHOT a **write** fault on a page the source or the child does not own takes no frame and retries the
+//! instruction (`FaultError::Fenced`): no copy is made while a space the walk has not reached may still store into the frame the child now shares
+//! through its old writable translation (COW1). A store through such a translation lands before the call returns and is part of the snapshot, as a
+//! store just before the call would be. A supply's source is held off whole (every access is `Fenced`), so no page is mapped again before its frame
+//! moves. A writeback needs no fence (PG2: a store after the begin dirties the page again).
+//!
+//! The kernel runs the sections with a switch point between them (`kernel/src/user/calls.rs`); the host tests' one-go forms, whose section holds every
+//! space (`Spaces::every`), run the walk in that section (`snapshot_walk` when the machine does not take it, `pager::pager_supply`,
+//! `pager::pager_writeback_begin`).
+
+use crate::proc::{Machine, PCtx};
+use crate::{ProcTable, Spaces};
+use kcore::mapwalk::{MapperWalk, Visit};
+use kcore::pagetable::PhysMem;
+use kcore::vmofam::MemAccess;
+
+/// What a walk's last section takes down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalkEnd {
+    /// A SNAPSHOT's: the fence on its source and its child (`Vmos::snapshot_unfence`).
+    Snapshot { source: u64, child: u64 },
+    /// A `pager_writeback_begin`'s: the VMO's mark (`Vmos::protect_end`).
+    Writeback,
+    /// A `pager_supply`'s: the supply itself (`pager::pager_supply_finish`) ends it.
+    Supply,
+    /// A copy-on-write sync's (T335 slice E, OD285): the walk of one entry a thread logged, over the node and every node below it. No fence is up (a
+    /// fault meanwhile sees the new page); the last section ends the family's count of walks under way, which holds takeovers off (`copy_sync_end`).
+    Copy,
+}
+
+/// A walk over the mappings of a VMO's pages that a call carries out a space at a time (the module's comment). `Copy` and allocation-free: the kernel
+/// keeps it in its frame from one section to the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmoWalk {
+    /// What the last section takes down.
+    pub end: WalkEnd,
+    walk: MapperWalk,
+}
+
+impl VmoWalk {
+    /// A walk that visits nothing (the place a caller keeps one in before a first section begins it). A constant: nothing builds one in a frame at run
+    /// time (KT13).
+    pub const EMPTY: VmoWalk = VmoWalk {
+        end: WalkEnd::Supply,
+        walk: MapperWalk::EMPTY,
+    };
+
+    /// Begin, in place, the walk over the mappings of pages `first .. first + pages` of VMO `vmo`'s own node (`MapperWalk::own`), which ends with
+    /// `end`. Called under the family's lock, in the hold that made the change or a later one (the bound read here only grows: an owner id is never
+    /// reused). A frame of its own (KT13).
+    #[inline(never)]
+    pub fn begin_own(
+        &mut self,
+        vmos: &kcore::aspace::Vmos,
+        (vmo, first, pages): (u64, u64, u64),
+        end: WalkEnd,
+    ) {
+        self.end = end;
+        self.walk = MapperWalk::own(vmos, vmo, first, pages);
+    }
+
+    /// Begin, in place, the walk of the next copy-log entry thread `tid` logged in this family (`Vmos::copy_sync_begin`: the entry is taken and the
+    /// bound read in this hold of the family's lock). `false`: the thread has nothing left to sync here. A frame of its own (KT13).
+    #[inline(never)]
+    pub fn begin_copy(&mut self, vmos: &mut kcore::aspace::Vmos, tid: u64) -> bool {
+        match vmos.copy_sync_begin(tid) {
+            Some(w) => {
+                self.end = WalkEnd::Copy;
+                self.walk = w;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The walked VMO (its family's lock is the one each step takes).
+    pub fn vmo(&self) -> u64 {
+        self.walk.vmo()
+    }
+
+    /// Does a visit take the write permission away (a SNAPSHOT, a writeback), or the translations (a supply, a copy's sync)?
+    fn protects(&self) -> bool {
+        !matches!(self.end, WalkEnd::Supply | WalkEnd::Copy)
+    }
+}
+
+/// The next space to visit (`None`: the walk is over), under the walked VMO's family lock and no `AS` lock.
+pub fn walk_next<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &mut VmoWalk) -> Option<Visit> {
+    let f = mem.fam(w.vmo());
+    w.walk.next(f.vmos)
+}
+
+/// One visit: holding `v.owner`'s `AS` lock (and no other), then the family's, the space's mappings of the walk's pages of node `v.node` lose their
+/// write permission (or, for a supply, go), and every hart that ran the space drops what it cached before the locks go (TLB2: the space's `ran_on`
+/// read after the change, by its ASIDs and the pages that changed). A process that is gone holds nothing to change. Returns how many translations
+/// changed.
+pub fn walk_visit<M: PhysMem, X: Machine>(
+    (procs, spaces): (&ProcTable, &mut Spaces),
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut X,
+    w: &VmoWalk,
+    v: Visit,
+) -> u64 {
+    // (MM8's negative control `fault-skip-cow-protect`: a SNAPSHOT that leaves its source's mappings writable)
+    if matches!(w.end, WalkEnd::Snapshot { .. }) && machine.skip_cow_protect() {
+        return 0;
+    }
+    let (first, count) = v.span();
+    let protects = w.protects();
+    // (this space's harts and ASIDs, read after its entries were changed, and the pages that changed: OD158 (1), T312)
+    crate::proc::visit_in(
+        (procs, spaces),
+        mem,
+        machine,
+        (&v, crate::Shoot::Sweep),
+        |space, mm| {
+            if protects {
+                space.write_protect_vmo_range(mm, v.node, first, count)
+            } else {
+                space.unmap_vmo_pages(mm, v.node, first, count)
+            }
+        },
+    )
+}
+
+/// The walk's last section (holding no `AS` lock): the mark goes. A supply's is `pager::pager_supply_finish`, which moves the frames first.
+pub fn walk_end<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &VmoWalk) {
+    let f = mem.fam(w.vmo());
+    match w.end {
+        WalkEnd::Snapshot { source, child } => f.vmos.snapshot_unfence(source, child),
+        WalkEnd::Writeback => f.vmos.protect_end(w.vmo()),
+        // (a copy's: its family no longer waits for this walk before a takeover, OD285 (10))
+        WalkEnd::Copy => f.vmos.copy_sync_end(),
+        WalkEnd::Supply => {}
+    }
+}
+
+/// The whole walk in one section that holds every space it may visit (the host tests' one-go form; the kernel runs `walk_next` and `walk_visit` as
+/// sections of their own). Does not run `walk_end`.
+pub fn walk_all<M: PhysMem, X: Machine>(
+    (procs, spaces): (&ProcTable, &mut Spaces),
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut X,
+    w: &mut VmoWalk,
+) {
+    while let Some(v) = walk_next(mem, w) {
+        walk_visit((procs, &mut *spaces), mem, machine, w, v);
+    }
+}
+
+/// The walk of a SNAPSHOT of VMO `source` that made `child`, whose fence (`Vmos::snapshot_fence`) the section put up in the hold that attached the
+/// child: taken by the machine (`Machine::defer_snapshot`: the kernel, which begins it in a section of its own, `snapshot_walk_begin`, and runs it a
+/// space at a time before the call answers), or else run whole, and ended, in this section, which then holds every space it visits (the host tests'
+/// one-go form). A frame of its own (KT13).
+#[inline(never)]
+pub fn snapshot_walk<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, source: u64, child: u64) {
+    if c.machine.defer_snapshot((source, child)) {
+        return;
+    }
+    let mut w = VmoWalk::EMPTY;
+    snapshot_walk_begin(c, (source, child), &mut w);
+    walk_all(
+        (&*c.procs, &mut *c.spaces),
+        &mut *c.mem,
+        &mut *c.machine,
+        &mut w,
+    );
+    walk_end(&mut *c.mem, &w);
+}
+
+/// Begin, in `w`, the walk of a SNAPSHOT of VMO `source` that made `child` (a section that holds no `AS`, after the one that put the fence up): over
+/// the source's own node only (COW1: the nodes below it never had a writable translation of a page they do not own), its whole size. The bound read
+/// now is no smaller than the one at the attach (owner ids are never reused), and a space that mapped the source since then holds no writable
+/// translation of a page it does not own (its write faults met the fence). A frame of its own (KT13).
+#[inline(never)]
+pub fn snapshot_walk_begin<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    (source, child): (u64, u64),
+    w: &mut VmoWalk,
+) {
+    let f = c.mem.fam(source);
+    let pages = f.vmos.pages(source).unwrap_or(0);
+    w.begin_own(
+        f.vmos,
+        (source, 0, pages),
+        WalkEnd::Snapshot { source, child },
+    );
+}
+
+/// `walk_next` in a call's context (a section that holds no `AS`).
+pub fn walk_next_in<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    w: &mut VmoWalk,
+) -> Option<Visit> {
+    walk_next(&mut *c.mem, w)
+}
+
+/// `walk_visit` in a call's context (a section that holds `v.owner`'s space alone).
+pub fn walk_visit_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &VmoWalk, v: Visit) -> u64 {
+    walk_visit(
+        (&*c.procs, &mut *c.spaces),
+        &mut *c.mem,
+        &mut *c.machine,
+        w,
+        v,
+    )
+}
+
+/// `walk_end` in a call's context (a section that holds no `AS`).
+pub fn walk_end_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &VmoWalk) {
+    walk_end(&mut *c.mem, w);
+}
+
+/// The copy-on-write sync's section that begins a walk (T335 slice E, OD285): under the family's lock alone (the family of VMO id `fam`), take the next
+/// entry thread `tid` logged there and begin its walk in `w`. `false`: the thread has no entry left in that family. The kernel then visits each owner as
+/// `walk_visit` does (its `AS` alone, then the family's), with a switch point between, ends the walk in a section of the family's lock alone
+/// (`walk_end`, which every begun walk reaches), and takes the next entry, until this answers `false`; the thread runs on only after that, for every
+/// family it logged into (`kcore::cowsync::Owed`).
+pub fn copy_next<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    fam: u64,
+    tid: u64,
+    w: &mut VmoWalk,
+) -> bool {
+    let f = mem.fam(fam);
+    w.begin_copy(f.vmos, tid)
+}
+
+/// `copy_next` in a call's context (a section that holds no `AS`).
+pub fn copy_next_in<M: PhysMem, X: Machine>(
+    c: &mut PCtx<'_, M, X>,
+    (fam, tid): (u64, u64),
+    w: &mut VmoWalk,
+) -> bool {
+    copy_next(&mut *c.mem, fam, tid, w)
+}
+
+/// Thread `tid`'s whole copy sync of the family of `fam` in one section that holds every space it may visit (the host tests' one-go form of what the
+/// kernel runs a space at a time at the thread's tail). Returns how many translations went.
+pub fn copy_sync_all<M: PhysMem, X: Machine>(
+    (procs, spaces): (&ProcTable, &mut Spaces),
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut X,
+    (fam, tid): (u64, u64),
+) -> u64 {
+    let mut w = VmoWalk::EMPTY;
+    let mut cleared = 0u64;
+    while copy_next(mem, fam, tid, &mut w) {
+        while let Some(v) = walk_next(mem, &mut w) {
+            cleared =
+                cleared.saturating_add(walk_visit((procs, &mut *spaces), mem, machine, &w, v));
+        }
+        walk_end(mem, &w);
+    }
+    cleared
+}

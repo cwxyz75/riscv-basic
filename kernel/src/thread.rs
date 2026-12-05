@@ -311,6 +311,16 @@ pub fn init(boot_prio: Prio) {
             .collect(),
         table: klock::Spin::new(klock::Class::Tt, 1, Table::new()), // (instance 1: the kernel's own table, `KERNEL`, is instance 0 and comes first)
     })
+    .with_process_clocks({
+        // (T335 F: a clock record for every process the backstop allows, and for the slots a dead process's threads still hold until the scheduler reaps them: at most one for each
+        // kernel-stack slot, which bounds the scheduler's records; the backstop is the one `user::fresh_state` derives)
+        let b = kcore::limits::Backstops::for_ram(
+            crate::kmem::stats().memory_frames.saturating_mul(4096),
+            crate::kstack::MAX_SLOTS as usize,
+        );
+        b.processes
+            .saturating_add(crate::kstack::MAX_SLOTS as usize)
+    })
     .with_clock(crate::timer::now_ns); // (charge the running thread at every settle: no tick does it)
                                        // a wake never switches: the hart looks at its queues at its next defined point (`preempt_point`, SCHED-SMP-SPEC X7)
     let job_table = alloc::sync::Arc::new(kcore::jobsched::JobSchedTable::new());
@@ -532,6 +542,16 @@ fn idle_main(_: usize) {
         {
             irq::off(crate::kstack::trim);
             irq::restore(was);
+            continue;
+        }
+        // (the debug build's audit of the books, asked for by every sixteenth process teardown: made here, where it costs no call its time, T335)
+        #[cfg(debug_assertions)]
+        if crate::ledger::debug_asked()
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::restore(was);
+            crate::ledger::debug_audit_if_asked();
             continue;
         }
         // (T321, OD251, the shape of OD218's batch: while the memory-pressure level is LOW or worse, an idle hart drops clean pages of pagers' VMOs, a leaf of
@@ -1184,6 +1204,8 @@ fn reschedule() {
             me.last_call_windows.swap(0, Ordering::Relaxed),
         )
     };
+    // (T335 slice E: what the thread owes before it runs on, its copies to sync, goes with it too; moved, nothing allocated)
+    let owed = crate::percpu::owed(|_, o| core::mem::take(o));
     // SAFETY: `old` and `new` point into boxed contexts that stay alive and in
     // place (threads are only reaped once exited and switched away from); the
     // switch saves this thread's state and resumes the other's, as `context_switch`
@@ -1196,6 +1218,10 @@ fn reschedule() {
         let me = crate::percpu::this();
         me.call_windows.store(windows.0, Ordering::Relaxed);
         me.last_call_windows.store(windows.1, Ordering::Relaxed);
+        crate::percpu::owed(|_, o| {
+            debug_assert!(!o.is_pending(), "a hart starts a thread owing nothing");
+            *o = owed;
+        });
     }
     crate::bkl::reacquire(depth);
     reap_prev();
@@ -1857,6 +1883,11 @@ pub fn effective_priority_of(tid: Tid) -> Option<Prio> {
 /// (`finish_switch`); `join` of a detached thread therefore returns false.
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: the caller is a running thread; an exited thread is never scheduled again
 pub fn exit() -> ! {
+    // (T335 slice E: a thread syncs what it owes before it ends, `user::lifecycle::leave`; nobody else could)
+    // (and its record goes here, with any room it kept: the stack `reschedule` would carry it on is never resumed, OD285 (11))
+    let owed = crate::percpu::owed(|_, o| core::mem::take(o));
+    debug_assert!(!owed.is_pending(), "a thread ends owing a copy sync");
+    drop(owed);
     irq::off(|| {
         let h = hart();
         {

@@ -38,6 +38,12 @@ pub fn process_create<M: PhysMem>(
         give_back(jobs, job);
         return Err(Status::NoMemory);
     };
+    // (room in the index of the job's processes, for the job and every job above it: the insert in `publish` allocates nothing, T335 F)
+    if jobs.reserve_member(job).is_err() {
+        PageTable::destroy_user(table, mm);
+        give_back(jobs, job);
+        return Err(Status::NoMemory);
+    }
     // (KT9, T177: everything that can fail for want of memory comes first, before the object exists; what follows allocates nothing. The cell comes from the
     // pool, the record and its handle table are fallible boxes, the table has room)
     let tag = us.asids.alloc();
@@ -158,6 +164,7 @@ fn publish<M: PhysMem>(
     record.obj = Some(obj);
     ipc::process_set_clock(objs, obj, record.clock);
     procs.insert_reserved(pid, record);
+    jobs.add_member(job, pid);
     Ok(handle.0)
 }
 
@@ -181,7 +188,6 @@ fn make_record(
     stack_hint: u64,
 ) -> Result<FBox<Process>, Status> {
     us.procs.reserve(1).map_err(|_| Status::NoMemory)?;
-    us.reserve_root_scan()?;
     let cell = us.as_pool.pop().ok_or(Status::NoMemory)?;
     let Ok(handles) = FBox::try_new(HandleTable::new(MAX_HANDLES)) else {
         us.as_pool.push(cell);
@@ -191,8 +197,12 @@ fn make_record(
         us.as_pool.push(cell);
         return Err(Status::NoMemory);
     };
-    // (the process's CPU clock: a record of a table made at boot, so nothing can fail here; a full table leaves the process with no CPU clock)
-    let clock = us.clocks.alloc().unwrap_or(0);
+    // (the process's CPU clock: a record of a table made at boot with a slot for every process the backstop allows and for every slot a dead process's
+    // threads hold until reaped (at most one for each kernel-stack slot), so a full table is not expected; it is refused all the same, not a process with no clock, T335 F)
+    let Some(clock) = us.clocks.alloc() else {
+        us.as_pool.push(cell);
+        return Err(Status::NoMemory);
+    };
     // (the record is built in its box: KT13)
     Ok(room.fill_with(move || Process {
         live_tids: Default::default(),

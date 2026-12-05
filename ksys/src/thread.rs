@@ -79,9 +79,10 @@ pub fn initial_general(entry: u64, sp: u64, arg: u64, tp: u64, a1: u64) -> [u64;
     w
 }
 
-/// User threads alive in the whole system.
+/// User threads alive in the whole system: the registry's own count (`UserState::register_thread` and `unregister_thread` are the only ways in and out, and
+/// each keeps its process's `live_tids` in the same step), so a spawn or a start asks in O(1) however many processes there are (T335 F).
 pub fn total_threads(us: &UserState) -> usize {
-    us.procs.values().map(|p| p.threads_alive()).sum()
+    us.threads.len()
 }
 
 /// What one more thread costs a job (slice T, T1, OD152): a thread slot, the frames of its kernel stack as kernel bytes that also take the
@@ -152,25 +153,94 @@ pub fn new_start(
     token
 }
 
-/// `thread_spawn(process, args, size) -> handle, tid` (SYSCALLS.md, SCHED-SMP-SPEC 5.3): create and start a thread, with a stack the kernel maps in
-/// the process's stack arena (freed when the thread ends) unless the caller brings its own. `handle` is 0 for a detached thread. The caller
-/// spawns the kernel thread `token` names at `prio` and returns the handle and the tid. Each step is a frame of its own (KT13).
+/// `thread_spawn`'s record (`abi::spawn`), copied in from the caller's memory by [`thread_spawn_record`] before the target's space is locked.
+#[derive(Clone, Copy, Debug)]
+pub struct SpawnRecord([u64; 7]);
+
+/// `process_start`'s record (`abi::start_record`) as the six arguments the rest of the call reads (`[process, entry, sp, bootstrap, arg, features]`), and
+/// the target its handle named, copied in from the caller's memory by [`process_start_record`] before the target's space is locked.
+#[derive(Clone, Copy, Debug)]
+pub struct StartRecord {
+    a: [u64; 6],
+    tpid: u64,
+}
+
+impl StartRecord {
+    /// The process the handle named (resolved in the same section as the record was read).
+    pub fn target(&self) -> u64 {
+        self.tpid
+    }
+}
+
+/// `thread_spawn`'s first section (T335 section 3 (2)): the record at `a[1]` of `a[2]` bytes, read from the caller's memory (`spaces` holds the caller's
+/// space alone); a bad pointer or size is the call's first error. Nothing changes.
 #[inline(never)]
-pub fn thread_spawn<M: PhysMem>(
+pub fn thread_spawn_record<M: PhysMem>(
+    us: &UserState,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<SpawnRecord, Status> {
+    let mut w = [0u64; 7];
+    spawn_record(us, spaces, mem, me, (a[1], a[2]), &mut w)?;
+    Ok(SpawnRecord(w))
+}
+
+/// `thread_spawn` whole, its two sections one after the other, each holding the space it needs: the record with the caller's, the rest with the target's
+/// (the host tests; the kernel runs the sections itself, with its kernel stack made first).
+pub fn thread_spawn_sections<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     creator_prio: u8,
     a: [u64; 6],
 ) -> Result<Spawn, Status> {
-    let args = spawn_args(us, mem, me, creator_prio, &a)?;
-    spawn_rest(us, mem, me, &args)
+    let rec = {
+        let mut own = crate::Spaces::one(&us.procs, me);
+        thread_spawn_record(us, &mut own, mem, me, a)?
+    };
+    thread_spawn_target_section(us, mem, (me, creator_prio), a, &rec)
+}
+
+/// `thread_spawn_sections`'s second section, holding the target's space (a frame of its own: KT13).
+#[inline(never)]
+fn thread_spawn_target_section<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    (me, creator_prio): (u64, u8),
+    a: [u64; 6],
+    rec: &SpawnRecord,
+) -> Result<Spawn, Status> {
+    let mut target = match crate::spawn_target(&us.objs, &us.procs, me, a[0]) {
+        Some(t) => crate::Spaces::one(&us.procs, t),
+        None => crate::Spaces::none(),
+    };
+    thread_spawn(us, &mut target, mem, (me, creator_prio), a, rec)
+}
+
+/// `thread_spawn(process, args, size) -> handle, tid` (SYSCALLS.md, SCHED-SMP-SPEC 5.3) once its record `rec` is read ([`thread_spawn_record`]): create and
+/// start a thread, with a stack the kernel maps in the process's stack arena (freed when the thread ends) unless the caller brings its own. `spaces` holds
+/// the target's space (`crate::spawn_target`). `handle` is 0 for a detached thread. The caller spawns the kernel thread `token` names at `prio` and returns
+/// the handle and the tid. Each step is a frame of its own (KT13).
+#[inline(never)]
+pub fn thread_spawn<M: PhysMem>(
+    us: &mut UserState,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (me, creator_prio): (u64, u8),
+    a: [u64; 6],
+    rec: &SpawnRecord,
+) -> Result<Spawn, Status> {
+    let args = spawn_args(us, spaces, mem, (me, creator_prio), (&a, rec))?;
+    spawn_rest(us, spaces, mem, me, &args)
 }
 
 /// `thread_spawn` after its checks. A frame of its own (KT13).
 #[inline(never)]
 fn spawn_rest<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     args: &SpawnArgs,
@@ -187,7 +257,7 @@ fn spawn_rest<M: PhysMem>(
     us.reserve_thread(args.tpid)?;
     charge_thread(mem.jobs(), payer).map_err(crate::job_status)?;
     let made = spawn_object(us, mem.jobs(), (me, payer), args)?;
-    spawn_tail(us, mem, (me, args), made, image)
+    spawn_tail(us, spaces, mem, (me, args), made, image)
 }
 
 /// The room for the new thread's exceptions, when a channel covers its process (T257), then its stack (a VMO of its own that nobody holds a handle
@@ -196,6 +266,7 @@ fn spawn_rest<M: PhysMem>(
 #[inline(never)]
 fn spawn_tail<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     (me, args): (u64, &SpawnArgs),
     made: Option<(Handle, ObjId)>,
@@ -203,7 +274,7 @@ fn spawn_tail<M: PhysMem>(
 ) -> Result<Spawn, Status> {
     let room = spawn_room_or_undo(us, mem.jobs(), (me, args), made)?;
     let stack = match args.place {
-        Some(region) => match spawn_stack(us, mem, me, args, region, made) {
+        Some(region) => match spawn_stack(us, spaces, mem, (me, args), region, made) {
             Ok(st) => Some(st),
             Err(e) => {
                 room_back(us, mem.jobs(), room);
@@ -303,16 +374,19 @@ pub(crate) fn fill_image(
 // INVARIANT: `read_versioned_in` returns exactly ARGS_BYTES (56) bytes, read at word indices below 7, so the slices are inside it and `try_into` of eight bytes cannot fail
 #[inline(never)]
 fn spawn_record<M: PhysMem>(
-    us: &mut UserState,
+    us: &UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     (ptr, size): (u64, u64),
     w: &mut [u64; 7],
 ) -> Result<(), Status> {
     const _: () = assert!(abi::spawn::ARGS_BYTES == 7 * 8);
-    let c = us.procs.get_mut(&me).ok_or(Status::BadState)?;
+    if !us.procs.contains_key(&me) {
+        return Err(Status::BadState);
+    }
     let raw = read_versioned_in(
-        c.aspace.held_mut(),
+        spaces.get_mut(me),
         mem,
         ptr,
         size,
@@ -331,18 +405,17 @@ fn spawn_record<M: PhysMem>(
 // INVARIANT: stack_bytes and guard_bytes are at most MAX_STACK (checked into `sizes_ok`), so the sums are far below u64::MAX
 #[inline(never)]
 fn spawn_args<M: PhysMem>(
-    us: &mut UserState,
+    us: &UserState,
+    spaces: &crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
-    creator_prio: u8,
-    a: &[u64; 6],
+    (me, creator_prio): (u64, u8),
+    (a, rec): (&[u64; 6], &SpawnRecord),
 ) -> Result<SpawnArgs, Status> {
-    let mut w = [0u64; 7];
-    spawn_record(us, mem, me, (a[1], a[2]), &mut w)?;
+    let w = rec.0;
     let prio_req = (w[5] & 0xffff_ffff) as u32;
     let flags = (w[5] >> 32) as u32;
     let tpid = spawn_target(us, me, a[0])?;
-    let (tjob, (stack_len, guard_len), place) = spawn_checks(us, mem.jobs(), tpid, &w)?;
+    let (tjob, (stack_len, guard_len), place) = spawn_checks(us, spaces, mem.jobs(), tpid, &w)?;
     let prio = if prio_req == 0 {
         clamp_prio(mem.jobs(), tjob, creator_prio)
     } else {
@@ -368,17 +441,19 @@ fn spawn_args<M: PhysMem>(
 #[inline(never)]
 fn spawn_checks(
     us: &UserState,
+    spaces: &crate::Spaces,
     jobs: &Jobs,
     tpid: u64,
     w: &[u64; 7],
 ) -> Result<(JobId, StackLens, Option<u64>), Status> {
     let target = us.procs.get(&tpid).ok_or(Status::BadState)?;
-    spawn_valid(target, jobs, w)?;
+    let space = spaces.get(tpid);
+    spawn_valid((target, space), jobs, w)?;
     if total_threads(us) >= us.backstops.user_threads {
         return Err(Status::NoMemory);
     }
     let own_stack = (w[5] >> 32) as u32 & abi::spawn::CALLER_STACK != 0;
-    let (lens, place) = stack_plan(target, own_stack, (w[3], w[4]))?;
+    let (lens, place) = stack_plan((target, space), own_stack, (w[3], w[4]))?;
     Ok((target.job, lens, place))
 }
 
@@ -395,7 +470,11 @@ fn spawn_target(us: &UserState, me: u64, h: u64) -> Result<u64, Status> {
 /// ACCESS_DENIED, not clamped: the program asked for it), the target's state, then the entry, the sizes, the stack pointer and the flags.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: none: comparisons only
 #[inline(never)]
-fn spawn_valid(target: &crate::Process, jobs: &Jobs, w: &[u64; 7]) -> Result<(), Status> {
+fn spawn_valid(
+    (target, space): (&crate::Process, &kcore::aspace::AddressSpace),
+    jobs: &Jobs,
+    w: &[u64; 7],
+) -> Result<(), Status> {
     use abi::spawn as sp;
     let (entry, stack_bytes, guard_bytes) = (w[0], w[3], w[4]);
     let prio_req = (w[5] & 0xffff_ffff) as u32;
@@ -412,11 +491,7 @@ fn spawn_valid(target: &crate::Process, jobs: &Jobs, w: &[u64; 7]) -> Result<(),
         return Err(Status::BadState);
     }
     let own_stack = flags & sp::CALLER_STACK != 0;
-    let entry_ok = target
-        .aspace
-        .held_ref()
-        .region_perms_at(entry)
-        .is_some_and(|p| p.exec);
+    let entry_ok = space.region_perms_at(entry).is_some_and(|p| p.exec);
     let sizes_ok = stack_bytes <= sp::MAX_STACK && guard_bytes <= sp::MAX_STACK;
     let sp_ok = if own_stack {
         caller_sp.is_multiple_of(16) && (abi::user::BASE..=abi::user::TOP).contains(&caller_sp)
@@ -445,7 +520,7 @@ type StackLens = (u64, u64);
 /// arena for the guard and the stack, at or after the hint, wrapping once.
 #[inline(never)]
 fn stack_plan(
-    target: &crate::Process,
+    target: (&crate::Process, &kcore::aspace::AddressSpace),
     own_stack: bool,
     (stack_bytes, guard_bytes): (u64, u64),
 ) -> Result<(StackLens, Option<u64>), Status> {
@@ -477,10 +552,13 @@ fn stack_plan(
 #[allow(clippy::arithmetic_side_effects)]
 // INVARIANT: the lengths are at most MAX_STACK each and every live stack lies in the arena above its own guard, far below u64::MAX
 #[inline(never)]
-fn stack_place(target: &crate::Process, stack_len: u64, guard_len: u64) -> Result<u64, Status> {
+fn stack_place(
+    (target, space): (&crate::Process, &kcore::aspace::AddressSpace),
+    stack_len: u64,
+    guard_len: u64,
+) -> Result<u64, Status> {
     let (lo, hi) = (abi::user::STACK_ARENA_BASE, abi::user::STACK_ARENA_END);
     let total = guard_len + stack_len + guard_len;
-    let space = target.aspace.held_ref();
     let mut from = target.stack_hint;
     let mut wrapped = false;
     loop {
@@ -551,16 +629,16 @@ fn spawn_object(
 #[inline(never)]
 fn spawn_stack<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
-    me: u64,
-    args: &SpawnArgs,
+    (me, args): (u64, &SpawnArgs),
     region: u64,
     made: Option<(Handle, ObjId)>,
 ) -> Result<crate::SpawnStack, Status> {
     let (tpid, tjob, stack_len) = (args.tpid, args.tjob, args.stack_len);
     let UserState { objs, procs, .. } = us;
     let t = procs.get_mut(&tpid).expect("target exists");
-    match stack_map(t, mem, (region, stack_len)) {
+    match stack_map((t, spaces.get_mut(tpid)), mem, (region, stack_len)) {
         Ok(vmo) => Ok(crate::SpawnStack {
             region,
             len: stack_len,
@@ -596,7 +674,7 @@ fn undo_spawn(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack's length is at most MAX_STACK
 #[inline(never)]
 fn stack_map<M: PhysMem>(
-    t: &mut crate::Process,
+    t: (&mut crate::Process, &mut kcore::aspace::AddressSpace),
     mem: &mut dyn MemAccess<M>,
     (region, stack_len): (u64, u64),
 ) -> Result<u64, Status> {
@@ -606,7 +684,7 @@ fn stack_map<M: PhysMem>(
     // (the stack is charged whole, now: a thread that has a stack never meets an exhausted machine touching it, OD192)
     let vmo = f
         .vmos
-        .create_in(f.jobs, stack_len / 4096, t.job)
+        .create_in(f.jobs, stack_len / 4096, t.0.job)
         .map_err(|e| match e {
             kcore::aspace::VmoError::Quota => Status::Quota,
             _ => Status::NoMemory,
@@ -619,7 +697,7 @@ fn stack_map<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the stack's length is at most MAX_STACK
 #[inline(never)]
 fn stack_map_made<M: PhysMem>(
-    t: &mut crate::Process,
+    (t, space): (&mut crate::Process, &mut kcore::aspace::AddressSpace),
     f: kcore::vmofam::Sec<'_, M>,
     vmo: u64,
     (region, stack_len): (u64, u64),
@@ -630,34 +708,23 @@ fn stack_map_made<M: PhysMem>(
         exec: false,
         user: true,
     };
-    t.aspace
-        .held_mut()
-        .set_region_limit(f.jobs.ledger().region_limit(t.job));
+    space.set_region_limit(f.jobs.ledger().region_limit(t.job));
     let job = t.job;
     // (the stack's region record is charged, the region made, and only then its page tables built and charged, exactly: T297; nothing can fail after
     // a table is built, so none that was reachable is freed again and no hart has cached a walk through one, TLB2)
     let pages = stack_len / 4096;
-    let made = t
-        .aspace
-        .held_mut()
-        .reserve_regions(f.jobs, 1)
-        .and_then(|()| {
-            t.aspace
-                .held_mut()
-                .map_region(f.vmos, region, pages, vmo, 0, perms)
-                .inspect_err(|_| t.aspace.held_mut().settle_regions(f.jobs))
-        })
-        .and_then(|()| {
-            t.aspace
-                .held_mut()
-                .reserve_tables(f.mm, f.jobs, job, region, pages)
-                .inspect_err(|_| {
-                    let _ = t
-                        .aspace
-                        .held_mut()
-                        .unmap_region(f.mm, f.vmos, f.jobs, region);
-                })
-        });
+    let made = space.reserve_regions(f.jobs, 1).and_then(|()| {
+        space
+            .map_region(f.vmos, region, pages, vmo, 0, perms)
+            .inspect_err(|_| space.settle_regions(f.jobs))
+            .and_then(|()| {
+                space
+                    .reserve_tables(f.mm, f.jobs, job, region, pages)
+                    .inspect_err(|_| {
+                        let _ = space.unmap_region(f.mm, f.vmos, f.jobs, region);
+                    })
+            })
+    });
     if let Err(e) = made {
         let _ = f.vmos.release(f.mm, f.jobs, vmo);
         return Err(match e {
@@ -749,20 +816,57 @@ fn spawn_start(
 /// `process_start(process, args, size)` (SYSCALLS.md; the record is `abi::start_record`: `entry`, `sp`, `bootstrap`, `arg`, `features`): move the bootstrap channel end into a Created process as its handle 1 and register
 /// its first thread (with NO_BOOTSTRAP, OD238: no channel moves and nothing is inserted). The caller spawns the kernel thread `token` names at `prio`. On any error nothing has changed. Each step is a frame of its own
 /// (KT13).
+/// `process_start`'s first section (T335 section 3 (2)): the process handle (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the record (a versioned
+/// `(ptr, size)` record, AC3: it carries the bootstrap handle), read from the caller's memory (`spaces` holds the caller's space alone). Nothing changes.
 #[inline(never)]
-pub fn process_start<M: PhysMem>(
+pub fn process_start_record<M: PhysMem>(
+    us: &UserState,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<StartRecord, Status> {
+    let tpid = start_process(us, me, a[0])?;
+    let a = start_record(us, spaces, mem, me, (a[0], a[1], a[2]))?;
+    Ok(StartRecord { a, tpid })
+}
+
+/// `process_start` whole, its two sections one after the other, each holding the space it needs: the handle and the record with the caller's, the rest
+/// with the target's (the host tests; the kernel runs the sections itself, with its kernel stack made first).
+pub fn process_start_sections<M: PhysMem>(
     us: &mut UserState,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
     me: u64,
     a: [u64; 6],
 ) -> Result<Spawn, Status> {
-    // the process handle first (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), then the record (a versioned `(ptr, size)` record, AC3: it carries the bootstrap
-    // handle), then everything else; the rest of the call sees the arguments as the registers once held them, `[process, entry, sp, bootstrap, arg, features]`
+    let rec = {
+        let mut own = crate::Spaces::one(&us.procs, me);
+        process_start_record(us, &mut own, mem, me, a)?
+    };
+    let mut target = crate::Spaces::one(&us.procs, rec.target());
+    process_start(us, &mut target, mem, map, me, &rec)
+}
+
+/// `process_start` once its record `rec` is read ([`process_start_record`]); `spaces` holds the target's space. Everything else; the rest of the call
+/// sees the arguments as the registers once held them, `[process, entry, sp, bootstrap, arg, features]`.
+#[inline(never)]
+pub fn process_start<M: PhysMem>(
+    us: &mut UserState,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
+    me: u64,
+    rec: &StartRecord,
+) -> Result<Spawn, Status> {
+    let a = &rec.a;
+    // (resolved again: under the same object lock it cannot differ, and a caller that let the lock go between the sections finds out here)
     let tpid = start_process(us, me, a[0])?;
-    let a = &start_record(us, mem, me, (a[0], a[1], a[2]))?;
+    if tpid != rec.tpid {
+        return Err(Status::BadState);
+    }
     start_target(us, me, a, tpid)?;
-    start_checked(us, mem, map, (me, tpid), a)
+    start_checked(us, spaces, mem, map, (me, tpid), a)
 }
 
 /// `process_start` once the handle, the record and the target are checked: the first thread's pieces, the charge and the rest. A frame of its own
@@ -770,6 +874,7 @@ pub fn process_start<M: PhysMem>(
 #[inline(never)]
 fn start_checked<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
     (me, tpid): (u64, u64),
@@ -778,7 +883,7 @@ fn start_checked<M: PhysMem>(
     // (KT9: the first thread's record, start and register image are made before anything changes)
     let image = new_image()?;
     us.reserve_thread(tpid)?;
-    let tjob = start_entry(us, tpid, a)?;
+    let tjob = start_entry(us, spaces, tpid, a)?;
     // (AC4: the process's job may forbid threads, and the first thread is one: ACCESS_DENIED, with the process still Created and the caller's handle with the caller)
     let payer = mem
         .jobs()
@@ -795,13 +900,15 @@ fn start_checked<M: PhysMem>(
             return Err(e);
         }
     };
-    start_rest(us, mem, map, (me, tpid, tjob), a, (image, room))
+    start_rest(us, spaces, mem, map, (me, tpid, tjob), a, (image, room))
 }
 
 /// `process_start` once the thread is charged: the library (`start_lib`), the commit (`start_commit`) and the first thread's start.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)] // (the call's state, its locks and its record: one frame, KT13)
 fn start_rest<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
     (me, tpid, tjob): (u64, u64, JobId),
@@ -812,7 +919,7 @@ fn start_rest<M: PhysMem>(
     ),
 ) -> Result<Spawn, Status> {
     // (on a refusal the room for the first thread's exceptions goes back: the steps undo their own work)
-    let lib = match start_lib_and_commit(us, mem, map, (me, tpid, tjob), a) {
+    let lib = match start_lib_and_commit(us, spaces, mem, map, (me, tpid, tjob), a) {
         Ok(lib) => lib,
         Err(e) => {
             room_back(us, mem.jobs(), room);
@@ -820,8 +927,8 @@ fn start_rest<M: PhysMem>(
         }
     };
     // (T208: the region the first thread's stack pointer ends is the main stack; ANYWHERE keeps its gap from it, whichever arena the spawner put it in)
-    if let Some(p) = us.procs.get_mut(&tpid) {
-        p.aspace.held_mut().note_main_stack(a[2]);
+    if us.procs.contains_key(&tpid) {
+        spaces.get_mut(tpid).note_main_stack(a[2]);
     }
     Ok(start_register(
         us,
@@ -837,6 +944,7 @@ fn start_rest<M: PhysMem>(
 #[inline(never)]
 fn start_lib_and_commit<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
     (me, tpid, tjob): (u64, u64, JobId),
@@ -844,12 +952,13 @@ fn start_lib_and_commit<M: PhysMem>(
 ) -> Result<crate::LibRange, Status> {
     let (lib, span) = start_lib(
         us,
+        spaces,
         mem,
         map,
         (tpid, tjob),
         a[5] & abi::start_features::NO_BOOTSTRAP != 0,
     )?;
-    start_commit(us, mem, map, (me, tpid, tjob), a, (lib, span))?;
+    start_commit(us, spaces, mem, map, (me, tpid, tjob), a, (lib, span))?;
     Ok(lib)
 }
 
@@ -872,15 +981,18 @@ fn start_process(us: &UserState, me: u64, h: u64) -> Result<u64, Status> {
 // INVARIANT: `read_versioned_in` returns exactly `start_record::BYTES` (40) bytes, read at word indices below 5, so the slices are inside it and `try_into` of eight bytes cannot fail
 #[inline(never)]
 fn start_record<M: PhysMem>(
-    us: &mut UserState,
+    us: &UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     (process, ptr, size): (u64, u64, u64),
 ) -> Result<[u64; 6], Status> {
     const _: () = assert!(abi::start_record::BYTES == 5 * 8);
-    let c = us.procs.get_mut(&me).ok_or(Status::BadState)?;
+    if !us.procs.contains_key(&me) {
+        return Err(Status::BadState);
+    }
     let raw = read_versioned_in(
-        c.aspace.held_mut(),
+        spaces.get_mut(me),
         mem,
         ptr,
         size,
@@ -942,12 +1054,16 @@ fn start_ready(us: &UserState, tpid: u64, no_bootstrap: bool) -> Result<(), Stat
 
 /// `process_start`'s entry (in an executable region of the target) and stack pointer (16-byte aligned, in the user range): the target's job.
 #[inline(never)]
-fn start_entry(us: &UserState, tpid: u64, a: &[u64; 6]) -> Result<JobId, Status> {
+fn start_entry(
+    us: &UserState,
+    spaces: &crate::Spaces,
+    tpid: u64,
+    a: &[u64; 6],
+) -> Result<JobId, Status> {
     let (entry, sp) = (a[1], a[2]);
     let target = us.procs.get(&tpid).ok_or(Status::BadState)?;
-    let entry_ok = target
-        .aspace
-        .held_ref()
+    let entry_ok = spaces
+        .get(tpid)
         .region_perms_at(entry)
         .is_some_and(|p| p.exec);
     let sp_ok = sp.is_multiple_of(16) && (abi::user::BASE..=abi::user::TOP).contains(&sp);
@@ -964,6 +1080,7 @@ fn start_entry(us: &UserState, tpid: u64, a: &[u64; 6]) -> Result<JobId, Status>
 #[inline(never)]
 fn start_lib<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
     (tpid, tjob): (u64, JobId),
@@ -977,7 +1094,7 @@ fn start_lib<M: PhysMem>(
             return Err(e);
         }
     }
-    match map.map(t.aspace.held_mut(), mem, tjob) {
+    match map.map(spaces.get_mut(tpid), mem, tjob) {
         Ok(x) => Ok(x),
         Err(e) => {
             credit_thread(mem.jobs(), tjob);
@@ -991,8 +1108,10 @@ fn start_lib<M: PhysMem>(
 #[allow(clippy::expect_used, clippy::panic)]
 // INVARIANT: the caller and the target were looked up under the same lock; without NO_BOOTSTRAP a Created process's table never held a handle and its room was reserved, so the moved handle is handle 1
 #[inline(never)]
+#[allow(clippy::too_many_arguments)] // (the call's state, its locks and its record: one frame, KT13)
 fn start_commit<M: PhysMem>(
     us: &mut UserState,
+    spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
     (me, tpid, tjob): (u64, u64, JobId),
@@ -1012,8 +1131,7 @@ fn start_commit<M: PhysMem>(
     let moved = match caller.handles.remove_for_transfer(objs, bh) {
         Ok(m) => m,
         Err(e) => {
-            let t = procs.get_mut(&tpid).expect("target exists");
-            undo_lib(t, mem, map, tjob, (lib, span));
+            undo_lib(spaces.get_mut(tpid), mem, map, tjob, (lib, span));
             return Err(e);
         }
     };
@@ -1036,13 +1154,13 @@ fn started(target: &mut crate::Process, a: &[u64; 6], lib: crate::LibRange) {
 /// Undo `start_lib`: the library unmapped (and its tables), the thread's charge credited.
 #[inline(never)]
 fn undo_lib<M: PhysMem>(
-    t: &mut crate::Process,
+    space: &mut kcore::aspace::AddressSpace,
     mem: &mut dyn MemAccess<M>,
     map: &mut dyn crate::StartMap<M>,
     tjob: JobId,
     (lib, span): (crate::LibRange, u64),
 ) {
-    map.unmap(t.aspace.held_mut(), mem, tjob, lib, span);
+    map.unmap(space, mem, tjob, lib, span);
     credit_thread(mem.jobs(), tjob);
 }
 

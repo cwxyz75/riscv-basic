@@ -128,7 +128,7 @@ impl W {
     /// A record: entry, arg, tp, stack bytes, guard bytes, prio | flags << 32, caller sp (56 bytes, `abi::spawn::ARGS_BYTES`).
     fn spawn(&mut self, rec: [u64; 7]) -> Result<ksys::Spawn, Status> {
         self.record(rec);
-        ksys::thread_spawn(
+        ksys::thread_spawn_sections(
             &mut self.us,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             1,
@@ -228,7 +228,7 @@ fn the_error_rows_in_order() {
     let r = w.plain();
     w.record(r);
     assert_eq!(
-        ksys::thread_spawn(
+        ksys::thread_spawn_sections(
             &mut w.us,
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
@@ -238,7 +238,7 @@ fn the_error_rows_in_order() {
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        ksys::thread_spawn(
+        ksys::thread_spawn_sections(
             &mut w.us,
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
@@ -256,7 +256,7 @@ fn the_error_rows_in_order() {
             .unwrap();
     w.record(r);
     assert_eq!(
-        ksys::thread_spawn(
+        ksys::thread_spawn_sections(
             &mut w.us,
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
@@ -374,12 +374,9 @@ fn every_failure_after_the_checks_gives_back_what_it_took() {
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     assert!(w.us.procs[&2].stacks.is_empty());
     // (no per-process constant any more, PL8: the job's thread level and the system-wide backstop bound the threads)
+    // (the system's count of threads is the registry's own, kept with each process's `live_tids`: T335 F)
     for t in 0..w.us.backstops.user_threads as u64 {
-        w.us.procs
-            .get_mut(&2)
-            .unwrap()
-            .live_tids
-            .insert_reserved(1_000_000 + t);
+        w.us.add_thread(1_000_000 + t, 2, None).unwrap();
     }
     assert_eq!(w.spawn(w.plain()), Err(Status::NoMemory));
 }
@@ -402,7 +399,7 @@ fn the_priority_is_inherited_and_clamped_to_the_job() {
     let mut prio_of = |creator: u8| {
         let rec = w.plain();
         w.record(rec);
-        ksys::thread_spawn(
+        ksys::thread_spawn_sections(
             &mut w.us,
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
@@ -952,7 +949,7 @@ fn the_spawn_record_is_a_versioned_ptr_size_record() {
         .unwrap();
     };
     let call = |w: &mut W, at: u64, size: u64| -> Result<ksys::Spawn, Status> {
-        ksys::thread_spawn(
+        ksys::thread_spawn_sections(
             &mut w.us,
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
@@ -1023,4 +1020,50 @@ fn the_spawn_record_is_a_versioned_ptr_size_record() {
         "a record across a page boundary"
     );
     assert_eq!(threads(&w), before + 6);
+}
+
+/// T335 slice B (ASC2): `thread_spawn` copies its record in holding the caller's space alone, then resolves its handle and holds the target's alone.
+#[test]
+fn a_spawn_reads_its_record_holding_the_callers_space_then_holds_the_targets_alone() {
+    let mut w = world();
+    let plain = w.plain();
+    w.record(plain);
+    let a = [w.ph, REC, 56, 0, 0, 0];
+    let mut own = ksys::Spaces::one(&w.us.procs, 1);
+    let rec = ksys::thread_spawn_record(
+        &w.us,
+        &mut own,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        1,
+        a,
+    )
+    .expect("the record");
+    assert_eq!(
+        own.pids(),
+        vec![1],
+        "the record section holds the caller's space alone"
+    );
+    drop(own);
+    let t = ksys::spawn_target(&w.us.objs, &w.us.procs, 1, a[0]);
+    assert_eq!(t, Some(2), "the handle resolved to the target first");
+    let mut target = ksys::Spaces::one(&w.us.procs, 2);
+    assert_eq!(
+        target.pids(),
+        vec![2],
+        "the rest holds the target's space alone"
+    );
+    let s = ksys::thread_spawn(
+        &mut w.us,
+        &mut target,
+        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        (1, 10),
+        a,
+        &rec,
+    )
+    .expect("the thread is made");
+    assert_eq!(s.pid, 2);
+    assert!(
+        s.stack.is_some(),
+        "its stack was mapped in the target, under the target's lock alone"
+    );
 }

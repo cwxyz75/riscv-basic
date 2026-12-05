@@ -405,6 +405,10 @@ struct Rec {
 pub struct Jobs {
     /// The records and the free list, in blocks of the stated order (OD227 point 7).
     recs: crate::chunkvec::ChunkVec<Option<Rec>>,
+    /// For each record's slot, the ids of the processes in the process table that are charged to that job or to a job below it (T335 slice F, OD287): what
+    /// `job_kill` and a job's exception channel visit, in id order, so that neither walks every process of the system. Kept by `add_member` and
+    /// `remove_member`; beside the records (not in them), so that a record stays under the stack limit of KT13. Empty for a slot with no job.
+    members: crate::chunkvec::ChunkVec<crate::fmap::FSet<u64>>,
     free: crate::chunkvec::ChunkVec<u32>,
     live: usize,
     /// The machine's commit limit in pages (OD192): the most the root job's page usage may be, RAM frames less the kernel's own reserve (`UNLIMITED` until
@@ -540,8 +544,11 @@ impl Jobs {
             uses: 1,
             nonpaged: false,
         }));
+        let mut members = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
+        members.push(crate::fmap::FSet::new());
         Jobs {
             recs,
+            members,
             // (a release never allocates: the free list can hold every record there can be, KT9)
             free: crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS),
             live: 1,
@@ -988,6 +995,7 @@ impl Jobs {
             i as usize
         } else {
             self.recs.push(None);
+            self.members.push(crate::fmap::FSet::new());
             self.recs.len() - 1
         }
     }
@@ -1023,6 +1031,10 @@ impl Jobs {
                 );
                 cur = r.parent;
                 self.recs[id.0 as usize] = None;
+                debug_assert!(
+                    self.members.get(id.0 as usize).is_none_or(|m| m.is_empty()),
+                    "a freed job still has processes"
+                );
                 self.free.push(id.0);
                 self.live -= 1;
                 if let Some(parent) = cur {
@@ -1030,6 +1042,76 @@ impl Jobs {
                 }
             }
         }
+    }
+
+    /// Room for one more member in `job` and every job above it (a process about to be charged to `job`): `NoCommit` (NO_MEMORY) when the kernel has none. Nothing
+    /// is kept in a set that did not need it; room reserved and not used stays reserved.
+    pub fn reserve_member(&mut self, job: JobId) -> Result<(), JobError> {
+        let mut cur = Some(job);
+        while let Some(j) = cur {
+            let parent = self.rec(j).ok_or(JobError::NoSuchJob)?.parent;
+            let set = self
+                .members
+                .get_mut(j.0 as usize)
+                .ok_or(JobError::NoSuchJob)?;
+            set.reserve(1).map_err(|_| JobError::NoCommit)?;
+            cur = parent;
+        }
+        Ok(())
+    }
+
+    /// Process `pid` is in the process table, charged to `job`: it is a member of `job` and of every job above it (`reserve_member` made the room, so this
+    /// allocates nothing and cannot fail).
+    pub fn add_member(&mut self, job: JobId, pid: u64) {
+        let mut cur = Some(job);
+        while let Some(j) = cur {
+            let Some(r) = self.rec(j) else { return };
+            let parent = r.parent;
+            if let Some(set) = self.members.get_mut(j.0 as usize) {
+                set.insert_reserved(pid);
+            }
+            cur = parent;
+        }
+    }
+
+    /// Process `pid` has left the process table: it is a member of `job` and of the jobs above it no longer. The process still holds its use of `job`, so the
+    /// chain is intact.
+    pub fn remove_member(&mut self, job: JobId, pid: u64) {
+        let mut cur = Some(job);
+        while let Some(j) = cur {
+            let Some(r) = self.rec(j) else { return };
+            let parent = r.parent;
+            if let Some(set) = self.members.get_mut(j.0 as usize) {
+                set.remove(&pid);
+            }
+            cur = parent;
+        }
+    }
+
+    /// The first process id above `after` in `job` or below it (a cursor by id: a search, not a walk), or `None`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: saturating below
+    pub fn next_member(&self, job: JobId, after: u64) -> Option<u64> {
+        self.rec(job)?;
+        self.members
+            .get(job.0 as usize)?
+            .range(after.saturating_add(1)..)
+            .next()
+            .copied()
+    }
+
+    /// The ids of the processes in `job` or below it, ascending.
+    pub fn members(&self, job: JobId) -> impl Iterator<Item = u64> + '_ {
+        self.rec(job)
+            .and_then(|_| self.members.get(job.0 as usize))
+            .into_iter()
+            .flat_map(|m| m.iter().copied())
+    }
+
+    /// How many processes are in `job` or below it.
+    pub fn member_count(&self, job: JobId) -> usize {
+        self.rec(job)
+            .and_then(|_| self.members.get(job.0 as usize))
+            .map_or(0, |m| m.len())
     }
 
     pub fn parent(&self, id: JobId) -> Option<JobId> {

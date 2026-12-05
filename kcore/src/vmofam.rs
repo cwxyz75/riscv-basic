@@ -52,11 +52,8 @@ pub trait MemAccess<M: PhysMem> {
     /// Frames in transit between two families (`pager_supply`'s phases): `delta` frames left a family (positive) or reached one (negative). The
     /// ledger's audit counts them (J6): called with the frame database held, in the section that moved them.
     fn transit(&mut self, delta: i64);
-    /// The section of the next family whose copy log has entries (COW1: `invalidate_copies` empties it), `None` when no family has one. A
-    /// family is handed out once for each time its log filled (the kernel: the families owed a copy sync are a list under `VMOSTORE`).
-    fn copies(&mut self) -> Option<Sec<'_, M>>;
     /// The section of the next family that owes a pager a dirty notice (T317: `Vmos::take_notice`), `None` when no family does. A family is handed
-    /// out once for each time a notice became due (the kernel: a list under `VMOSTORE`, as the copy log's).
+    /// out once for each time a notice became due (the kernel: a list under `VMOSTORE`).
     fn notices(&mut self) -> Option<Sec<'_, M>>;
     /// The section of the next family a reclaim sweep may find a clean page of a pager's VMO in (T321: `Vmos::has_reclaim`), `None` when no family is
     /// due. The kernel keeps the families due on a list under `VMOSTORE` and hands each out in turn, so the sweep goes round them; a family still due
@@ -90,9 +87,6 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     }
     fn transit(&mut self, delta: i64) {
         (**self).transit(delta)
-    }
-    fn copies(&mut self) -> Option<Sec<'_, M>> {
-        (**self).copies()
     }
     fn notices(&mut self) -> Option<Sec<'_, M>> {
         (**self).notices()
@@ -151,13 +145,6 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
     }
     fn transit(&mut self, delta: i64) {
         self.transit = self.transit.saturating_add(delta);
-    }
-    fn copies(&mut self) -> Option<Sec<'_, M>> {
-        if self.vmos.has_copies() {
-            Some(self.fam_keyed(0, 0))
-        } else {
-            None
-        }
     }
     fn notices(&mut self) -> Option<Sec<'_, M>> {
         if self.vmos.has_notices() {
@@ -556,24 +543,6 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         self.fams.transit = self.fams.transit.saturating_add(delta);
     }
 
-    fn copies(&mut self) -> Option<Sec<'_, M>> {
-        self.close();
-        let i = self
-            .fams
-            .fams
-            .iter()
-            .position(|f| f.as_ref().is_some_and(|f| f.has_copies()))?;
-        let room = self.dma_room(Some(i));
-        self.open = Some(i);
-        let f = self.fams.fams.get_mut(i)?.as_mut()?;
-        f.set_dma_share(self.fams.dma_cap, room);
-        Some(Sec {
-            mm: &mut *self.mm,
-            vmos: f,
-            jobs: &mut *self.jobs,
-        })
-    }
-
     fn notices(&mut self) -> Option<Sec<'_, M>> {
         self.close();
         let i = self
@@ -645,28 +614,39 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
     }
 }
 
-/// `pager_supply` over any [`MemAccess`] (MM9, OD213 (7)): give pages `spage ..` of `src` to pages `dpage .. dpage + count` of the pager's VMO
-/// `dst`, the frames moved, not copied, a batch (`SUPPLY_STEP` pages) at a time and **one family at a time**: the frames leave the source under the
-/// source's family (`Vmos::supply_out`) and are in transit, enter the destination under its own (`supply_in`), and the source settles under its
-/// family again (`supply_back`: the holes go, a RESERVE source gives the commit back, and what the destination did not take goes back). The caller
-/// has checked both (`supply_check`) and unmapped the source's pages everywhere. `Ok(n)`: every page done; `Err((n, e))`: the first `n` pages
-/// were supplied (taken or there already) and the call stopped at the next.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: done <= count; the page numbers were checked against the sizes by supply_check
+/// The whole of a `pager_supply`'s move with nothing mapping the source's range (the host tests, and a store of every VMO: `Vmos::supply`): the
+/// source is checked and marked (`Vmos::supply_hold`), then the frames move (`supply_held`) and the mark goes: the kernel's path with no walk between,
+/// as there is nothing to walk.
 pub fn supply<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (dst, dpage): (u64, u64),
     count: u64,
     (src, spage): (u64, u64),
 ) -> Result<u64, (u64, VmoError)> {
-    // (a range refused for a page near its end moves nothing: the whole source range is checked under its family first, and the source is
-    // marked as supplying until the end, so no `commit` fills a hole between the phases and every batch's `supply_out` finds what was checked)
     {
         let s = mem.fam(src);
-        s.vmos
-            .supply_begin(s.mm, src, spage, count)
-            .map_err(|e| (0, e))?;
+        s.vmos.supply_hold(src, spage, count).map_err(|e| (0, e))?;
     }
-    let r = supply_batches(mem, (dst, dpage), count, (src, spage));
+    supply_held(mem, (dst, dpage), count, (src, spage))
+}
+
+/// The last part of a supply whose source `Vmos::supply_hold` marked (T335 C: the source's mappings were taken out between the two, a space at a time):
+/// the source's pages are checked to be held by nothing but the source now, then they move as [`supply`] moves them, and the source's mark goes
+/// whatever happens. The pages supplied, or how many moved before the error.
+pub fn supply_held<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    (dst, dpage): (u64, u64),
+    count: u64,
+    (src, spage): (u64, u64),
+) -> Result<u64, (u64, VmoError)> {
+    let ready = {
+        let s = mem.fam(src);
+        s.vmos.supply_held_ready(s.mm, src, spage, count)
+    };
+    let r = match ready {
+        Ok(()) => supply_batches(mem, (dst, dpage), count, (src, spage)),
+        Err(e) => Err((0, e)),
+    };
     let s = mem.fam(src);
     s.vmos.supply_end(src);
     r

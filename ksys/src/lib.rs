@@ -30,12 +30,17 @@ mod lifecycle;
 pub mod pager;
 mod proc;
 pub mod reclaim;
+mod spaces;
+pub use spaces::{call_spaces, spawn_target, start_target, Held, SpaceNeed, Spaces};
+pub mod fence;
 mod state;
 pub mod swap;
 mod thread;
 mod vmo;
 mod wait;
+pub mod walks;
 pub use create::process_create;
+pub use walks::{copy_sync_all, VmoWalk, WalkEnd};
 pub mod exception;
 pub use job::{job_call, job_ledger_call, job_status};
 pub use lifecycle::{
@@ -43,23 +48,24 @@ pub use lifecycle::{
     thread_set_sched_target, thread_target,
 };
 pub use proc::{
-    call_holds_caller_space_only, call_holds_no_space, cow_sync, lib_map, lib_unmap,
-    map_info_begin, map_info_count, map_info_finish, place_anywhere, proc_call, proc_call_prebuilt,
-    process_protect_begin, process_protect_end, process_protect_step, process_replace_abort,
-    process_replace_begin, process_replace_end, process_replace_step, process_unmap_begin,
-    process_unmap_end, process_unmap_end_step, process_unmap_step, put_process, tables_current,
-    tables_prepare, tables_step, tables_undo_step, vmo_range_begin, vmo_range_finish,
-    vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner, LibRange, LibSeg, Machine,
-    MapInfoCall, NoMap, PCtx, ProcState, ProcTable, Process, ProtectCall, RangeBatch, RangeCall,
-    ReplaceCall, SpawnStack, StartMap, TablePlan, UnmapCall, MAP_INFO_SLICE_LEAVES,
-    REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
+    lib_map, lib_unmap, map_info_begin, map_info_count, map_info_finish, place_anywhere, proc_call,
+    proc_call_prebuilt, process_protect_begin, process_protect_end, process_protect_step,
+    process_replace_abort, process_replace_begin, process_replace_end, process_replace_step,
+    process_unmap_begin, process_unmap_end, process_unmap_end_step, process_unmap_step,
+    put_process, tables_current, tables_prepare, tables_step, tables_undo_step, visit_owner,
+    vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner,
+    LibRange, LibSeg, Machine, MapInfoCall, NoMap, PCtx, ProcState, ProcTable, Process,
+    ProtectCall, RangeBatch, RangeCall, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan,
+    UnmapCall, MAP_INFO_SLICE_LEAVES, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
 pub use state::{set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, UserState};
 pub use thread::{
     charge_thread, clamp_prio, credit_thread, initial_general, new_start, process_start,
-    thread_at_return, thread_blocks, thread_is_suspended, thread_registered_by_spawner,
-    thread_resume, thread_spawn, thread_state_target, thread_stop_pending, thread_suspend,
-    thread_suspend_forget, thread_unparked, total_threads, Spawn, KSTACK_PAGES,
+    process_start_record, process_start_sections, thread_at_return, thread_blocks,
+    thread_is_suspended, thread_registered_by_spawner, thread_resume, thread_spawn,
+    thread_spawn_record, thread_spawn_sections, thread_state_target, thread_stop_pending,
+    thread_suspend, thread_suspend_forget, thread_unparked, total_threads, Spawn, SpawnRecord,
+    StartRecord, KSTACK_PAGES,
 };
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_large_abort,
@@ -69,12 +75,13 @@ pub use vmo::{
 pub use wait::{
     channel_call_ready, channel_call_reply, channel_call_reply_deferred, channel_call_send,
     channel_call_send_staged, futex_flags, futex_pi_maps_shared, futex_pi_resolve,
-    futex_pi_word_present, futex_pi_word_present_shared, futex_requeue, futex_requeue_resolve,
-    futex_wait_check, futex_wait_enqueue, futex_wait_report, futex_wait_resolve,
-    futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in, futex_wake_key,
-    futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report, port_poll_many,
-    port_wait_many_check, port_wait_many_report, signals_of, Call, FutexCheck, FutexFlags,
-    FutexWord, ObjectWait, PiWord, RequeueWord, WakeArgs,
+    futex_pi_word_of_owner, futex_pi_word_poisoned, futex_pi_word_present, futex_requeue,
+    futex_requeue_resolve, futex_wait_check, futex_wait_enqueue, futex_wait_report,
+    futex_wait_resolve, futex_wait_resolve_in, futex_wake, futex_wake_args, futex_wake_in,
+    futex_wake_key, futex_wake_keyed, futex_wake_resolve, object_wait_check, object_wait_report,
+    pi_lock_rechecking, port_poll_many, port_wait_many_check, port_wait_many_report, signals_of,
+    Call, FutexCheck, FutexFlags, FutexWord, ObjectWait, PiTry, PiWord, RequeueWord, WakeArgs,
+    PI_RECHECKS,
 };
 
 use abi::limits::{MAX_MSG_BYTES, MAX_MSG_HANDLES};
