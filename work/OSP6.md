@@ -29,6 +29,11 @@ OD entry (the background thread this ticket's passes run on), and `obj-split`'s 
    messages that hold them: trial deletion over the candidates (subtract the references candidates hold on each other; a candidate with a
    reference left is reachable from outside; restore what it reaches; free the rest), or an equivalent you justify. Sliced, never restarting,
    with the barrier: a reference made or moved during a pass marks its object alive. It runs on KSC6's thread.
+   **The trigger moves to the in-flight count** (KERNEL-V1-SPEC 4.6 as amended, point 4): KSC6's thread is woken when the objects held only by
+   queued messages pass a threshold, and still when a creation is short of room, replacing KSC6's live-object threshold. Both conditions of the
+   design note's section 5 must hold again on the new collector, and its acceptance tests them: passes run (garbage in flight stays bounded by
+   the threshold; a creation is refused only after a finished pass freed nothing) and a pass finishes (never restarts; slices bounded by its
+   graph at the start plus what is added).
 4. **Locks.** Design the pass against `obj-split`'s per-object locks and epoch-protected lookups: one object's lock at a time, never two nested,
    the barrier carrying the rest; its place in the lock order goes into SCHED-SMP-SPEC's order via INVARIANTS (no spec edit: record it, and ask
    if the order needs an amendment).
@@ -54,6 +59,9 @@ OD entry (the background thread this ticket's passes run on), and `obj-split`'s 
 - **Concurrency:** loom and shuttle tests of send, receive, table copy, close and kill against a running pass, with the negative controls above.
 - **Cost:** a cost-growth row `collect_with_live_objects`: collecting a cycle of N in-flight objects costs the same with 1,000 and 100,000 live
   objects outside the in-flight graph. Fails today.
+- **Liveness on the new collector:** under random churn, every garbage cycle is freed by some later pass once in-flight garbage passes the
+  threshold or a creation is short of room; no pass restarts. Negative control: a trigger on live objects only (KSC6's) leaves in-flight
+  garbage uncollected while live objects stay below their threshold.
 - SW1 holds; KSC6's acceptance still passes.
 
 **Review.** Fable (a collector: the class of bug in section 6). **PR.** One PR into `epic/obj-split`; if the inventory alone is large, it may be
