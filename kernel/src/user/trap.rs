@@ -27,7 +27,7 @@ pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) 
     }
     if p.aspace.asids().has_old() {
         // (the old ASIDs are dead once every online hart that ran the space has flushed for a newer generation: `HartGen`)
-        let ran = p.aspace.ran_on().peek();
+        let ran = p.aspace.ran_on();
         p.aspace
             .asids()
             .prune(|gen| crate::smp::flushed_beyond(ran, gen));
@@ -56,17 +56,60 @@ fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
     crate::fp::apply_written(thread::current(), frame, p.fp, p.vec);
 }
 
+/// KSC2 (K6): this hart is about to return to user mode with the calling thread, of process `pid` whose address-space cell is `cell` (`None`: no such
+/// process). Publish the process (`cur_pid`) and its cell (`cur_as`, which the quiet paths read the attention word through), read the process's attention
+/// word and keep it as `attention_seen`, **before** the caller reads the process's marks (`kcore::attention::enter` has the protocol and its rules). Under
+/// the object lock, on the hart the thread will return on: a thread that slept after this (a parked one) publishes again where it wakes.
+pub(super) fn publish_running(pid: u64, cell: Option<&alloc::sync::Arc<klock::aslock::AsCell>>) {
+    let me = crate::percpu::this();
+    match cell {
+        Some(c) => {
+            me.cur_as
+                .store(alloc::sync::Arc::as_ptr(c).cast_mut(), Ordering::Release);
+            kcore::attention::enter(&me.cur_pid, &me.attention_seen, pid, c.attention());
+        }
+        None => {
+            me.cur_as.store(core::ptr::null_mut(), Ordering::Release);
+            me.cur_pid.store(0, Ordering::SeqCst);
+            me.attention_seen.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+/// The running process's attention word through the hart's `cur_as` (KSC2), with the value this hart saw; `None` when the hart has no process.
+fn running_word() -> Option<(&'static kcore::attention::Word, u64)> {
+    let me = crate::percpu::this();
+    let cell = me.cur_as.load(Ordering::Acquire);
+    if cell.is_null() {
+        return None;
+    }
+    // SAFETY: a trap from user mode that has not slept since (the callers' contract: `syscall_entry_epoch` is not asked after a quiet `futex_wait`), so this hart runs a thread of the process `cur_as` names (`publish_running` wrote it at the thread's last return to
+    // user mode, with interrupts off); the cell lives while a thread of its process does, and this one is. The reference does not outlive the trap.
+    let cell = unsafe { &*cell };
+    Some((cell.attention(), me.attention_seen.load(Ordering::SeqCst)))
+}
+
+/// The running process's handle-table growth record through the hart's `cur_as` (KSC4); `None` when the hart has no process. Read at the start of a call, before anything
+/// in it can sleep: the record is the process's own, not the hart's, so it stays valid for the call wherever the thread runs after.
+fn running_growth() -> Option<&'static kcore::handle::Growth> {
+    let cell = crate::percpu::this().cur_as.load(Ordering::Acquire);
+    if cell.is_null() {
+        return None;
+    }
+    // SAFETY: as `running_word`: a trap from user mode, so this hart runs a thread of the process `cur_as` names, and the cell (with the record it owns) lives while a
+    // thread of its process does, and this one is. The reference is not kept past the call.
+    let cell = unsafe { &*cell };
+    Some(&**cell.handle_growth())
+}
+
 /// Make the calling thread's process the current address space, just before returning to
 /// user mode. Needed because the hart's address space belongs to whichever user thread last ran:
 /// threads of different processes are switched between, and the kernel half is shared so
 /// kernel code runs under any of them, but returning to user mode must use *this* one.
 pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
-    // (the epoch first, then the marks: a kill that lands after this load moves the epoch and is seen at the next trap)
-    crate::percpu::this()
-        .attention_seen
-        .store(ATTENTION.load(Ordering::SeqCst), Ordering::SeqCst);
     // A process that was killed while its thread was not running dies here, at the point
-    // where it would otherwise return to user mode.
+    // where it would otherwise return to user mode. (KSC2: the process is published and its attention word read there, in the same section as
+    // the marks, before them: `publish_running`)
     park_while_stopped();
     apply_pending_regs(frame);
     // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241)
@@ -79,7 +122,6 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
                 ..
             } = s;
             let pid = threads.get(&thread::current()).map_or(0, |t| t.pid);
-            crate::percpu::this().cur_pid.store(pid, Ordering::Relaxed);
             let p = procs.get_mut(&pid);
             let (ls, le) = p
                 .as_ref()
@@ -90,12 +132,6 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
             crate::percpu::this()
                 .cur_lib_end
                 .store(le, Ordering::Relaxed);
-            crate::percpu::this().cur_as.store(
-                p.as_ref().map_or(core::ptr::null_mut(), |p| {
-                    alloc::sync::Arc::as_ptr(&p.aspace).cast_mut()
-                }),
-                Ordering::Release,
-            );
             let p = p?;
             // (a tag of an older generation names an ASID that may be another space's now: take a fresh one before this space is installed,
             // and flush this hart if it has not since the generation turned (TLB1 per generation, L18))
@@ -139,28 +175,30 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
     });
 }
 
-/// The return to user mode of a thread that slept in a quiet call and wakes with nothing to look at (L19): `seen` is the attention epoch the call
-/// started under, and if it has not moved no process has been marked killed or stopped, no register write or suspend is pending, since. The
+/// The return to user mode of a thread that slept in a quiet call and wakes with nothing to look at (L19): `seen` is the value of the process's attention word the call
+/// started under, and if it has not moved the process has not been marked killed or stopped, and none of its threads suspended, since. The
 /// thread's process, tag and token come from its own record (written by the full path), the tag must be of the allocator's current generation (a
 /// stale one needs a fresh ASID: the full path), and this hart flushes if it has not since the generation turned, exactly as `install_token_of`
-/// does. False: nothing was changed, and the caller takes the full path.
+/// does. False: nothing was changed but the hart's published process (harmless: the full path publishes it again), and the caller takes the full path.
 pub fn activate_current_quiet(seen: u64) -> bool {
-    if ATTENTION.load(Ordering::SeqCst) != seen {
-        return false;
-    }
     let me = crate::percpu::this();
     let Some(b) = thread::user_binding(thread::current()) else {
         return false;
     };
+    // SAFETY: `b.aspace` is the address of the `AsCell` of this thread's process, made by the full path under the thread's own process (as `cur_as`
+    // below): the cell lives while a thread of the process does, and this thread is one.
+    let cell = unsafe { &*(b.aspace as *const klock::aslock::AsCell) };
+    // (KSC2: this hart publishes the process, then compares the process's word with the one the call began under; a kill, stop or suspend marked since
+    // moved it, and one that moves it after this finds the hart published and kicks it: `kcore::attention::quiet_return`)
+    if !kcore::attention::quiet_return(&me.cur_pid, b.pid, cell.attention(), seen) {
+        return false;
+    }
     if b.tag.gen != asid_generation() {
         return false;
     }
     // (T312 review: a hart that has not run the space takes the full path, which notes the tag into the space's ASID set and `ran_on` together. A
     // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it)
-    // SAFETY: `b.aspace` is the address of the `AsCell` of this thread's process, made by the full path under the thread's own process (as `cur_as`
-    // below): the cell lives while a thread of the process does, and this thread is one.
-    let cell = unsafe { &*(b.aspace as *const klock::aslock::AsCell) };
-    if cell.ran_on().peek() & (1u64 << me.index.load(Ordering::Relaxed).min(63)) == 0 {
+    if !cell.ran_on().contains(me.index.load(Ordering::Relaxed)) {
         return false;
     }
     if b.tag.gen > me.asid_seen.load(Ordering::Relaxed)
@@ -172,7 +210,6 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     // (OD158 (1), TLB2: in the space's `ran_on` before `satp` is written, as `install_token_of` does for the full path)
     cell.ran_on().note(me.index.load(Ordering::Relaxed));
     me.attention_seen.store(seen, Ordering::SeqCst);
-    me.cur_pid.store(b.pid, Ordering::Relaxed);
     me.cur_lib_start.store(b.lib.0, Ordering::Relaxed);
     me.cur_lib_end.store(b.lib.1, Ordering::Relaxed);
     me.cur_as
@@ -514,6 +551,12 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
         locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
         return Ok((Some(last), None));
     }
+    // 310 to 315 (KSC1): the lock-take counters. Read before the handle is checked, so the reading does not count its own check's take of the object
+    // lock (the suite's `LockTakes` says how many sections its own readings make).
+    // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way)
+    if (310..=317).contains(&a[1]) {
+        return lock_stat_call(a);
+    }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
     if a[1] == 230 {
         locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
@@ -533,7 +576,34 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     if let Some(v) = fault_alloc_stat(s, a) {
         return Ok((Some(v), None));
     }
-    Ok((Some(stat_value(s, me, a)), None))
+    // 320 to 326 and 328 (KSC6): the collector's counters (the passes begun and the instructions retired by the thread and by creating calls short of room, the passes
+    // ended, the live objects, whether a pass runs or is asked for); 327 (test kernels, above): the object cap, set to `a2` unless that is below what is live and
+    // promised, and the cap it replaced answered (the cap is RAM / 4096), so a row can take a creating call to the cap with few objects
+    Ok((Some(stat_or_collector(s, me, a)), None))
+}
+
+/// `debug_stat` 320 to 328 (KSC6), in a frame of their own: the collector's counters (`collector::stat`), and 327, which on test kernels and the release-suite kernel
+/// sets the object cap to `a[2]` unless that is below the live and promised objects and answers the cap it replaced (`a[2]` = 0 reads it). `None` for any other selector.
+#[inline(never)]
+fn stat_or_collector(s: &mut UserState, me: u64, a: [u64; 6]) -> u64 {
+    match collector_stat(s, a) {
+        Some(v) => v,
+        None => stat_value(s, me, a),
+    }
+}
+
+#[inline(never)]
+fn collector_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if a[1] == 327 {
+        let old = s.objs.cap();
+        if a[2] >= s.objs.live().saturating_add(s.objs.promised()) as u64 {
+            let ipc = s.objs.ipc_cap();
+            s.objs.set_caps(a[2] as usize, ipc);
+        }
+        return Some(old as u64);
+    }
+    super::collector::stat(s, a[1])
 }
 
 /// `debug_stat` 280 to 286 (T320): the memory-pressure level, below. `debug_stat` 233 to 240 (T255) and 251 to 257 (T271): the kernel's own charge against the commit and the heap. 233: the times frames became
@@ -639,12 +709,14 @@ fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
 fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
     // 271 to 274 (T261 PR 3, OD158 (1), TLB2: `ran_on`): the harts that have run the caller's own address space (a bit per hart index), the harts fenced in all
     // by the shootdowns made for it, the harts the last of them reached (a bit per index) and the harts that are online now. A test reads them around
-    // one call to see that a shootdown reaches the harts the space ran on and not the others.
+    // one call to see that a shootdown reaches the harts the space ran on and not the others. A set is a word per 64 harts (OD279): `a[2]` is the word wanted
+    // (0, the harts 0 to 63, when the caller passes nothing), and a word past the machine's harts answers 0.
+    let word = a[2] as usize;
     match a[1] {
-        271 => return Some(p.aspace.ran_on().peek()),
+        271 => return Some(p.aspace.ran_on().peek_word(word)),
         272 => return Some(p.aspace.ran_on().fenced()),
-        273 => return Some(p.aspace.ran_on().last_reached()),
-        274 => return Some(crate::smp::online_mask()),
+        273 => return Some(p.aspace.ran_on().last_reached_word(word)),
+        274 => return Some(crate::smp::online_word(word)),
         // 275 to 279 (T312): the flush steps made for the caller's space: ranges, whole ASIDs, whole TLBs, the pages the ranges named in all, and the ASIDs
         // the space may be cached under now
         275 => return Some(p.aspace.ran_on().steps().0),
@@ -718,8 +790,68 @@ fn kstack_stat(which: u64) -> Option<u64> {
     Some(0)
 }
 
+/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 17: `OBJ` 1, `AS` 2, ...; all ones
+/// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
+/// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
+#[inline(never)]
+fn lock_stat_call(a: [u64; 6]) -> Reply {
+    let v = if a[1] >= 316 {
+        attention_stat(a[1], a[2])
+    } else {
+        lock_stat(a[1], a[2])
+    };
+    locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
+    Ok((Some(v), None))
+}
+
+#[inline(never)]
+fn lock_stat(which: u64, class: u64) -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    let Some(class) = klock::stats::class_of(class) else {
+        return u64::MAX;
+    };
+    let field = |c: klock::stats::Counts| match which {
+        310 | 313 => c.takes,
+        311 | 314 => c.contended,
+        _ => c.waited,
+    };
+    let low = (1u64 << 48) - 1;
+    if which <= 312 {
+        // (interrupts off, so the thread is not moved between the hart's index and its counters)
+        let was = crate::irq::save_and_disable();
+        let me = crate::percpu::this();
+        let v = ((me.index.load(Relaxed) as u64) << 48) | (field(me.lock_stats.get(class)) & low);
+        crate::irq::restore(was);
+        v
+    } else {
+        (0..crate::smp::started())
+            .map(|h| field(crate::percpu::hart(h).lock_stats.get(class)))
+            .fold(0u64, u64::wrapping_add)
+    }
+}
+
+/// `debug_stat` 316 and 317 (KSC2, K6), answered through `lock_stat_call`: of the hart whose index is `a[2]` (`u64::MAX` for a hart that was not started), since boot, in every build: 316 the attention kicks
+/// sent to it (a kill, stop or suspend of the process it was running), 317 the traps from user mode on it that found the running process's attention word moved since
+/// its last return to user mode, so took the full path (a thread's first entry, which has seen nothing, is not one). The suite's
+/// `killing_one_process_leaves_other_harts_quiet` reads both.
+#[inline(never)]
+fn attention_stat(which: u64, hart: u64) -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    match usize::try_from(hart) {
+        Ok(h) if h < crate::smp::started() => {
+            let p = crate::percpu::hart(h);
+            if which == 316 {
+                p.attention_kicks.load(Relaxed)
+            } else {
+                p.attention_full.load(Relaxed)
+            }
+        }
+        _ => u64::MAX,
+    }
+}
+
 /// `debug_stat` 241 to 243 (T304; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the takes of `VMO` (241),
-/// `JOBS` (242) and `FRAME` (243) on the calling hart since boot (`PerHart::mem_takes`), as (hart << 56) | takes, so a test can say how many
+/// `JOBS` (242) and `FRAME` (243) on the calling hart since boot (`PerHart::mem_takes`), as (hart << 48) | takes, so a test can say how many
 /// memory-lock takes a stretch of its calls cost on the hart it ran on, and see that it did not move. `None` for any other selector. A frame
 /// of its own (KT13).
 #[inline(never)]
@@ -733,7 +865,7 @@ fn mem_take_stat(which: u64) -> Option<u64> {
             .mem_takes
             .get(i as usize)
             .map_or(0, |c| c.load(core::sync::atomic::Ordering::Relaxed));
-        Some((hart << 56) | (takes & ((1 << 56) - 1)))
+        Some((hart << 48) | (takes & ((1 << 48) - 1)))
     }
     #[cfg(all(feature = "release", not(feature = "release-suite")))]
     {
@@ -928,10 +1060,6 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
     }
 }
 
-/// The attention epoch (L12b): bumped, under the big lock, whenever a process is marked killed or stopped, **after** the mark is set and
-/// before any IPI that tells a hart to look. A hart that returns to user mode records the epoch it saw (`activate_current`, before it
-/// reads the marks); a trap from user mode that finds the epoch unchanged has nothing to die or stop for, and needs no big lock.
-pub(super) static ATTENTION: AtomicU64 = AtomicU64::new(1);
 /// Calls the kernel refused as BAD_SYSCALL, a number it does not know (`debug_stat` 131): the system library answers `clock_get` in user mode, and
 /// `port_wait` with `port_wait_many`, and the kernel has no number for either (OD158 (3), T313, AC1), so a library whose clock entered the kernel would
 /// move it. Counted after the reply, so no call's own path pays for it.
@@ -942,13 +1070,9 @@ pub fn unknown_calls() -> u64 {
     UNKNOWN_CALLS.load(Ordering::Relaxed)
 }
 
-/// How much of the reachability sweep one creating call does (MM10): up to this many slices of this many marked objects or slots each.
-const SWEEP_SLICES_PER_CALL: usize = 4;
-const SWEEP_SLICE_BUDGET: usize = 256;
-
-pub(super) fn bump_attention() {
-    ATTENTION.fetch_add(1, Ordering::SeqCst);
-}
+/// The marked objects or slots one slice of a pass covers (the collector's: `collector::SLICE_BUDGET`).
+#[cfg(feature = "fault-alloc")]
+const SWEEP_SLICE_BUDGET: usize = super::collector::SLICE_BUDGET;
 
 /// A user page fault resolved with **no big kernel lock** (L17 part c, KERNEL-V1-SPEC 4.5): the faulting hart takes its process's `AS` lock,
 /// then the memory locks (`VMO`, `JOBS`, `FRAME`), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
@@ -1039,7 +1163,7 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
     let r = {
         // (a local session, as the quiet fault's: the slot is the kernel copies' on other harts)
         let mut mem = crate::vmofam::Session::local();
-        ksys::futex_wait_resolve_in(space, &mut mem, pid, a)
+        ksys::futex_wait_resolve_in(space, &mut mem, pid, (a, futex_table().bucket_count()))
     };
     let Ok(w) = r else {
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)
@@ -1069,10 +1193,15 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
 /// reports as the full path's sleep does (INTERRUPTED if an interrupt is pending for the thread, TIMED_OUT if the deadline has passed) and otherwise ends as a
 /// spurious wake, OK, which the contract allows (the caller checks its word and asks again with the same deadline; the return sees any kill or stop).
 #[inline(never)]
-fn quiet_sleep((key, mark, deadline): (Key, u64, u64), seen: u64, who: u64) -> Option<Status> {
+fn quiet_sleep(
+    (key, mark, deadline): (Key, u64, u64),
+    word: &kcore::attention::Word,
+    seen: u64,
+    who: u64,
+) -> Option<Status> {
     thread::wait_deadline_futex_quiet(
         || {
-            ATTENTION.load(Ordering::SeqCst) != seen
+            word.load() != seen
                 || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
                 || !futex_table().still_queued(key, mark, who)
         },
@@ -1105,7 +1234,7 @@ fn quiet_sleep((key, mark, deadline): (Key, u64, u64), seen: u64, who: u64) -> O
 /// The space is the one the hart recorded for its running process, held under its `AS` lock while the word is translated and compared and the
 /// thread queued (the frame cannot go: every unmap and decommit takes `AS`); the memory locks are let go before the bucket lock is taken (`FUTEX`
 /// comes before them). The sleep holds nothing. It ends in the table (a wake took the thread out: the call succeeded) or with the thread still in
-/// it: the deadline, or the attention epoch moved (a kill, a stop, a suspend, an interrupt): the thread leaves the table (a leave that finds it
+/// it: the deadline, or the process's attention word moved (a kill, a stop, a suspend, an interrupt): the thread leaves the table (a leave that finds it
 /// gone was a wake after all; one that finds it on another futex, where a requeue sent it, reports as the full path does, or ends as a spurious wake: `quiet_sleep`) and
 /// otherwise **the call starts again on the full path**, which reports TIMED_OUT, INTERRUPTED or the kill as it always has.
 pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
@@ -1122,10 +1251,12 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         me.cur_pid.load(Ordering::Relaxed),
         me.cur_as.load(Ordering::Acquire),
     );
-    // (the epoch this hart last saw, **before** the flags: a kill, stop or suspend marks its state and then moves the epoch, so one that lands after this
-    // load makes `ATTENTION` differ from `seen` (the sleep's `ready` and the return both look), and one that landed before it is a difference here)
-    let seen = me.attention_seen.load(Ordering::SeqCst);
-    if ATTENTION.load(Ordering::SeqCst) != seen {
+    // (the word this hart last saw, **before** the flags: a kill, stop or suspend marks its state and then moves the process's word, so one that lands after this
+    // load makes the word differ from `seen` (the sleep's `ready` and the return both look), and one that landed before it is a difference here)
+    let Some((word, seen)) = running_word() else {
+        return false;
+    };
+    if word.load() != seen {
         return false;
     }
     if cell.is_null()
@@ -1137,7 +1268,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         return false;
     }
     // SAFETY: the hart runs a thread of the process the cell belongs to (`activate_current` recorded it), so its `Arc` is alive for the whole call; the
-    // thread keeps running on whichever hart after a sleep, but only the lock below is taken through the reference, before any sleep.
+    // thread keeps running on whichever hart after a sleep, but the reference is also read after a sleep, on whichever hart (the word, in `quiet_sleep`'s `ready` and `cell.attention()`): the cell lives while this thread does.
     let cell = unsafe { &*cell };
     let who = thread::current() as u64;
     let w = match futex_wait_enter(cell, a, pid, who) {
@@ -1148,7 +1279,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         }
         QuietEnter::Sleep(key, mark, deadline) => (key, mark, deadline),
     };
-    let Some(status) = quiet_sleep(w, seen, who) else {
+    let Some(status) = quiet_sleep(w, cell.attention(), seen, who) else {
         return false;
     };
     reply(
@@ -1213,28 +1344,50 @@ pub fn futex_wake_quiet(frame: &mut crate::trap::TrapFrame) {
     reply(frame, futex_wake(pid, a));
 }
 
-/// Has nothing happened since this hart last returned to user mode that could end or stop the thread it is about to resume? (No
-/// lock needed: both sides are atomics, and the marks are set before the epoch moves.)
+/// Has nothing happened since this hart last returned to user mode that could end or stop the thread it is about to resume? (No lock needed: the
+/// hart's `seen` and the running process's word are atomics, and the marks are set before the word moves. KSC2: the word is the running process's own,
+/// so a kill or stop of another process does not make this return take the full path.)
 pub fn user_return_is_quiet() -> bool {
-    crate::percpu::this().attention_seen.load(Ordering::SeqCst) == ATTENTION.load(Ordering::SeqCst)
+    entry_epoch(true).is_some()
 }
 
-/// The return to user mode of a thread that made a syscall, with **no big lock** (L20): true when the attention epoch has not moved since the call began
+/// `user_return_is_quiet` for a check that the same trap makes again if it fails (`lock_free_syscall`'s, then the full syscall path's): not counted in `debug_stat` 317.
+pub fn user_return_is_quiet_uncounted() -> bool {
+    entry_epoch(false).is_some()
+}
+
+/// The return to user mode of a thread that made a syscall, with **no big lock** (L20): true when the process's attention word has not moved since the call began
 /// (`entry`, from `syscall_entry_epoch`: `Some` only if the thread's return to user mode just before the call was quiet, so nothing was outstanding for it
 /// then) and the thread's own record lets it install its address space on this hart without the allocator (`activate_current_quiet`: the process, the tag
-/// of the current generation, the token). It must not be the hart's `attention_seen` that is compared at the end: a thread that blocked in the call and was
-/// woken by a kill, a stop or a suspend returns on a hart whose last return was somebody else's, which has seen the new epoch. False: the full path.
+/// of the current generation, the token, and the comparison of the word with `entry`). It must not be the hart's `attention_seen` that is compared at the end:
+/// a thread that blocked in the call and was woken by a kill, a stop or a suspend returns on a hart whose last return was somebody else's, which has seen the
+/// new word. False: the full path.
 pub fn return_to_user_is_quiet(entry: Option<u64>) -> bool {
     let Some(seen) = entry else {
         return false;
     };
-    ATTENTION.load(Ordering::SeqCst) == seen && activate_current_quiet(seen)
+    activate_current_quiet(seen)
 }
 
-/// The attention epoch a syscall begins under, if the thread's return to user mode just before it was quiet (see `return_to_user_is_quiet`).
+/// The value of the running process's attention word a syscall begins under, if the thread's return to user mode just before it was quiet (see
+/// `return_to_user_is_quiet`).
 pub fn syscall_entry_epoch() -> Option<u64> {
-    let seen = ATTENTION.load(Ordering::SeqCst);
-    (crate::percpu::this().attention_seen.load(Ordering::SeqCst) == seen).then_some(seen)
+    entry_epoch(true)
+}
+
+fn entry_epoch(count: bool) -> Option<u64> {
+    let (word, seen) = running_word()?;
+    if word.load() == seen {
+        Some(seen)
+    } else {
+        // (not the first entry of a thread, which has seen 0 and has not been told of anything: a word moved since the last return)
+        if count && seen != 0 {
+            crate::percpu::this()
+                .attention_full
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        None
+    }
 }
 
 /// A trap from user mode (called from the trap handler with interrupts off).
@@ -1599,9 +1752,12 @@ fn device_domain_call(
 /// A system call from user mode: the arguments, then the call's own path (each group a frame of its own, so that the largest of them, not
 /// their sum, is on the stack: KT13, T289), then the charge for what it added to the caller's handle table.
 pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
-    crate::latency::set_syscall(frame.arg(17) as usize);
-    let growth_at_entry = kcore::handle::growth_events();
+    let began = crate::latency::syscall_begin(frame.arg(17) as usize);
     let n = frame.arg(17) as usize;
+    // (KSC4: the record of this process's table, not of every table: a table that grew elsewhere costs this call nothing. A `futex_wait` may have begun on the
+    // quiet path and slept, and `cur_as` is then another thread's (arch trap.rs): it asks for no record, and it inserts no handle, so it settles nothing)
+    let settles = n != abi::syscall::FUTEX_WAIT;
+    let growth = if settles { running_growth() } else { None };
     let a = syscall_args(frame);
     dispatch_call(frame, n, a);
     // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, and the commit
@@ -1627,13 +1783,21 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
             dispatch_call(frame, n, a);
         }
     }
+    // (KSC6: a creating call refused for want of room that garbage may hold waits for a pass that began after the refusal, a bounded slice a round, and is made
+    // again, so the caller sees QUOTA or NO_MEMORY only when such a pass freed nothing)
+    while room_restart(frame, n) {
+        dispatch_call(frame, n, a);
+    }
     if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
         && nr::TABLE.iter().all(|&(_, m)| m != n)
     {
         UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
     }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
-    settle_handle_table(growth_at_entry);
+    if settles {
+        settle_handle_table(growth);
+    }
+    crate::latency::syscall_end(n, began);
 }
 
 /// Did the call answer RETRY because a walk over a VMO's mappings held one of its pages off (the fence's need, `kcore::aspace::FENCE_PAGER`, is the
@@ -1871,7 +2035,6 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
 #[inline(never)]
 fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
     // (L20: the object calls are one section under the object lock, as the final design has them (SCHED-SMP-SPEC 3.3, T70))
-    sweep_before_create(n);
     let mut staged = stage_in(n, a);
     let result = loop {
         let mut deferred = None;
@@ -1905,7 +2068,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             // a replaced handle's old value names nothing: waits on it end
             | nr::HANDLE_REPLACE
             | nr::EVENT_SIGNAL
-            // creating objects can sweep garbage, which closes peers
+            // (creating calls: a creation no longer runs a pass; the list is kept as it was, and `notify` finds nothing to do for one that woke nobody)
             | nr::CHANNEL_CREATE
             | nr::EVENT_CREATE
             | nr::SOCKET_CREATE
@@ -1919,7 +2082,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             | nr::PORT_REARM
             // (OF3) a user packet: the port is readable
             | nr::PORT_QUEUE
-            // (OF1) a timer's arming, cancelling and taking change its signal; creating one can sweep garbage too
+            // (OF1) a timer's arming, cancelling and taking change its signal; creating one asks the collector when garbage may have piled up
             | nr::TIMER_CREATE
             | nr::TIMER_SET
             | nr::TIMER_CANCEL
@@ -1979,12 +2142,10 @@ pub(super) fn fail(s: Status) -> Reply {
     Err((s, None, None))
 }
 
-/// Sweep before creating kernel objects if garbage cycles have piled up (OD39), as a series of slices, each its own critical section (MM10, T206, X4): this call
-/// starts a sweep if one is due and runs a few slices of it, and the next creating call carries on; near the cap a creation would be refused while garbage fills
-/// the registry, so the sweep is finished now, slice by slice, with the roots taken in the section that begins it.
-#[inline(never)]
-fn sweep_before_create(n: usize) {
-    if !matches!(
+/// The calls that create the objects a pass can free room from (the six the old `sweep_before_create` knew): a refusal of one for want of room waits for a
+/// pass (`room_restart`), and each is a trigger of the threshold.
+fn is_creating(n: usize) -> bool {
+    matches!(
         n,
         nr::CHANNEL_CREATE
             | nr::EVENT_CREATE
@@ -1992,61 +2153,72 @@ fn sweep_before_create(n: usize) {
             | nr::PORT_CREATE
             | nr::INTERRUPT_CREATE
             | nr::TIMER_CREATE
-    ) {
-        return;
+    )
+}
+
+/// A creating call was refused for want of room (QUOTA or NO_MEMORY): wait for a pass that began after the refusal, then make the call again (KSC6, OD297
+/// layer 4, KERNEL-V1-SPEC 4.6; the pattern of `fence_restart`, OD284). Each round does **at most one bounded slice** of the pass (it begins the pass if none runs: the
+/// collector may be at its background priority behind busier threads, and the work is lent by the waiter, `collector::help`), passes a preemption point (KW1) and
+/// goes back to the call. `Registry::room_step` says when the refusal stands: a pass that began after it has ended and freed nothing, or nothing was dropped
+/// since a pass began; a refusal that is not for room (a full handle table, a policy) is answered at once. False when the call is answered or the thread was killed.
+/// A frame of its own (KT13).
+#[inline(never)]
+fn room_restart(frame: &crate::trap::TrapFrame, n: usize) -> bool {
+    let status = frame.arg(10) as i64;
+    if !is_creating(n)
+        || (status != i64::from(Status::Quota.code())
+            && status != i64::from(Status::NoMemory.code()))
+    {
+        return false;
     }
-    if !locked_state(|s| s.objs.sweep_active() || s.objs.needs_sweep()) {
-        return;
-    }
-    // (MM10) start one if garbage cycles have piled up, and run a few slices of it
-    locked_state(|s| {
-        if !s.objs.sweep_active() {
-            s.sweep_start();
+    // (the decision was made in the section that refused the call, `dispatch`: the shortage the admission noted and the pass counts it was judged against are
+    // that section's, whatever other harts did meanwhile)
+    let wait_on = locked_state(|s| {
+        let tid = thread::current();
+        match s.room_waits.get_mut(&tid) {
+            Some(w) if w.wait => {
+                w.wait = false;
+                true
+            }
+            Some(_) => {
+                s.room_waits.remove(&tid);
+                false
+            }
+            None => false,
         }
     });
-    for _ in 0..SWEEP_SLICES_PER_CALL {
-        if !locked_state(|s| {
-            s.objs.sweep_active()
-                && !matches!(
-                    s.sweep_slice(SWEEP_SLICE_BUDGET),
-                    kcore::object::SweepStep::Done(_)
-                )
-        }) {
-            break;
-        }
-        crate::irq::window(); // (KW1: a preemption point between two slices, as below)
+    if !wait_on {
+        return false;
     }
-    // near the cap (the promised objects count: T257): a sweep that was running only frees what was garbage when it began, so finish it and then run a fresh one, all in slices
-    while locked_state(|s| {
-        s.objs
-            .live()
-            .saturating_add(s.objs.promised())
-            .saturating_add(8)
-            >= s.objs.cap()
-            && s.objs.sweep_active()
-    }) {
-        locked_state(|s| s.sweep_slice(SWEEP_SLICE_BUDGET));
-        crate::irq::window(); // (T206: interrupts are taken between the slices)
+    super::collector::help();
+    // (what the slice destroyed: the pages of a VMO, a peer's waiters)
+    notify();
+    // (KW1: a preemption point between two rounds; a thread that was killed meanwhile does not make the call again)
+    crate::irq::window();
+    irq::without(super::lifecycle::killed_now).is_none()
+}
+
+/// A creating call's attempt has an answer (`r`), in the section that made it: a refusal for want of room (QUOTA or NO_MEMORY with a shortage the admission noted)
+/// asks `Registry::room_step` whether it stands, there, so that the shortage, the events and the passes it is judged against are those of the refusal; the thread's
+/// record keeps the decision for `room_restart`. Any other answer clears the call's wait.
+#[inline(never)]
+fn room_decide(s: &mut UserState, r: &Reply) {
+    let tid = thread::current();
+    let refused = matches!(r, Err((Status::Quota | Status::NoMemory, _, _)));
+    let short = s.objs.take_short();
+    if !refused {
+        s.room_waits.remove(&tid);
+        return;
     }
-    if locked_state(|s| {
-        s.objs
-            .live()
-            .saturating_add(s.objs.promised())
-            .saturating_add(8)
-            >= s.objs.cap()
-    }) {
-        let began = locked_state(|s| s.sweep_start());
-        if began {
-            while locked_state(|s| {
-                s.objs.sweep_active()
-                    && !matches!(
-                        s.sweep_slice(SWEEP_SLICE_BUDGET),
-                        kcore::object::SweepStep::Done(_)
-                    )
-            }) {
-                crate::irq::window();
-            }
-        }
+    let mut w = s.room_waits.get(&tid).copied().unwrap_or_default();
+    w.wait = s.objs.room_step(&mut w, short) == kcore::object::RoomStep::Wait;
+    if !w.wait {
+        s.room_waits.remove(&tid);
+        return;
+    }
+    // (an allocation that fails answers the call at once: it waits for nothing it could not be tracked for)
+    if s.room_waits.try_insert(tid, w).is_err() {
+        s.room_waits.remove(&tid);
     }
 }
 
@@ -2056,7 +2228,27 @@ pub(super) fn dispatch(
     staged: Option<ksys::Staged>,
     deferred: &mut Option<ksys::Deferred>,
 ) -> Reply {
-    let r = with_state(|s| dispatch_in(s, n, a, staged, deferred));
+    let creating = is_creating(n);
+    let (r, kick) = with_state(|s| {
+        if creating {
+            // (KSC6: a refusal an earlier call noted does not count for this one)
+            s.objs.clear_short();
+        }
+        let r = dispatch_in(s, n, a, staged, deferred);
+        if creating {
+            room_decide(s, &r);
+        }
+        // (KSC6, the threshold trigger: when garbage may have piled up the collector is asked, in the section that made the object. **It does no sweep work**: a
+        // creation with room costs what it cost before, whatever the registry holds)
+        let due = creating && s.objs.collect_due();
+        let urgent = creating && s.objs.overdue();
+        // (lifted here, in the section that read the count)
+        super::collector::lift_in_section(urgent);
+        (r, due)
+    });
+    if kick {
+        super::collector::kick();
+    }
     if matches!(n, nr::TIMER_SET | nr::TIMER_TAKE) {
         // (OF1; `timer_take` re-homes a periodic timer here) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed
         // the timer (interrupts off, the hart it was homed on)

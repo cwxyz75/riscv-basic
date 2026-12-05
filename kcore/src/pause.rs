@@ -163,7 +163,12 @@ pub enum Cover {
 /// Judge a window against `bound_us`: a pause covers it only when it is seen on two harts (one, on a one-hart machine). A pause of
 /// the host stops every vCPU at once (the injector stops the whole process); a kernel that holds interrupts off, waits for a lock in
 /// the timer handler, or delays a wake, does it on one hart, so the rule cannot excuse it on a machine of several harts.
-pub fn covering(rings: &[HartRing], start_us: u64, end_us: u64, bound_us: u64) -> Cover {
+pub fn covering<'a>(
+    rings: impl IntoIterator<Item = &'a HartRing>,
+    start_us: u64,
+    end_us: u64,
+    bound_us: u64,
+) -> Cover {
     covering_with(rings, &[], start_us, end_us, bound_us)
 }
 
@@ -172,24 +177,26 @@ pub fn covering(rings: &[HartRing], start_us: u64, end_us: u64, bound_us: u64) -
 /// fell due (or has run with interrupts off), and a ring cannot show it until the hart takes the interrupt, which a test that judges
 /// its window at once would never see (T287: a window ended with two harts still stopped by the host, their sleepers' wakes overdue,
 /// and the pause was not seen). The window ends at the moment of judging, so an overdue span always meets it.
-pub fn covering_with(
-    rings: &[HartRing],
+pub fn covering_with<'a>(
+    rings: impl IntoIterator<Item = &'a HartRing>,
     overdue: &[u64],
     start_us: u64,
     end_us: u64,
     bound_us: u64,
 ) -> Cover {
+    let mut harts = 0usize;
     let mut late: alloc::vec::Vec<(usize, u64)> = rings
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(h, r)| {
+            harts = h.saturating_add(1);
             let now = overdue.get(h).copied().unwrap_or(0);
             (h, r.worst_in(start_us, end_us).max(now))
         })
         .filter(|&(_, l)| l > bound_us)
         .collect();
     late.sort_unstable_by_key(|&(_, l)| core::cmp::Reverse(l));
-    let need = if rings.len() >= 2 { 2 } else { 1 };
+    let need = if harts >= 2 { 2 } else { 1 };
     match late.first() {
         None => Cover::None,
         Some(&(hart, late_us)) if late.len() >= need => Cover::Pause { hart, late_us },

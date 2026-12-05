@@ -1,0 +1,166 @@
+//! The collector (KSC6, OD297 layer 4, KERNEL-V1-SPEC 4.6 as amended on 2026-12-05, INVARIANTS SW1): a kernel thread that runs the reachability passes
+//! that free objects nothing can reach (cycles of channel ends queued in each other's channels), so that **no system call and no process exit runs a pass**.
+//!
+//! * **Triggers only ask.** A creating call that finds the object count past the threshold of the last pass (`Registry::collect_due`), a teardown whose drain no
+//!   pass has begun after (`Registry::request_pass_after`) and a creation short of room (`Registry::room_step`) set the registry's `wanted` flag, in the section
+//!   that made the decision, and wake the thread. The thread sleeps in `wait_deadline_private`, which looks at the flag under the big lock and, finding
+//!   nothing, registers its sleep in that same section; every setter of the flag sets it under that lock and wakes after, so no request is lost between the look
+//!   and the sleep (SCHED-SMP-SPEC 3.7; when the object domain leaves the big lock, `obj-split`, the thread moves to the prepare-first form); a request made while a pass runs stays until that pass has
+//!   ended and a new one has begun (a pass that began before the request does not cover it).
+//! * **One unit, one section, one preemption point** (KW1): the thread begins a pass or runs one slice of it (`UserState::collect_unit`; a slice is 256 slots
+//!   or marked objects, one process table's 256 slots of roots, or a bounded part of what the freeing left owed), and passes `irq::window()` before the next.
+//!   A pass never restarts: what the graph does meanwhile is marked by the barrier and what became garbage meanwhile is left for the next pass.
+//! * **Its priority is a background one, and a caller that needs room lends its own.** The thread runs at [`COLLECTOR_PRIO`], below a default user thread
+//!   (10): a pass over a large registry never delays a thread that has work, and one that is asked for by a threshold or a teardown happens when a hart has
+//!   nothing better to do. A creating call that is short of room does not wait for it to be scheduled: each round it begins the pass if none runs, or runs one
+//!   slice of the running one (`UserState::help_unit`), at **its own** priority, and is then made again by the kernel after a preemption point
+//!   (`trap::room_restart`, the pattern of the fence's restart, OD284); it answers QUOTA or NO_MEMORY only when a pass that began after its shortage has ended
+//!   and freed nothing. So a busy system cannot starve the collection that a refusal waits for (the work is lent to the waiter, as the fence lends its waiter's
+//!   priority to a walker), and an idle one runs the passes that nothing waits for.
+//! * **Nothing here takes a lock of its own**: the thread takes the object lock once for each unit, as a system call does, and never holds it across a unit.
+
+use super::*;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// The collector's base priority: below a default user thread (10), above the idle thread. The background passes (a threshold, a teardown's request) take what
+/// the machine has to spare; a creation short of room does the work itself (`help_unit`), at its own priority.
+pub const COLLECTOR_PRIO: kcore::sched::Prio = 8;
+
+/// The priority the collector is lifted to while garbage has outrun the passes (`Registry::overdue`: the count is half as much again as the threshold the last pass left),
+/// until a pass ends and the count is back under it: above every ordinary thread (the top of the normal range), below the real-time ones. A busy system cannot
+/// starve the collection that bounds the garbage (the amendment to 4.6), and an idle or lightly loaded one never sees the lift (OD301).
+pub const BOOST_PRIO: kcore::sched::Prio = kcore::sched::PRIO_NORMAL_MAX;
+
+/// Is the thread lifted now?
+static BOOSTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The marked objects, the slots or the roots one slice of a pass covers (the figure of the old 4.6: an implementation choice, not contract).
+pub const SLICE_BUDGET: usize = 256;
+
+/// The collector thread's id (0 before it is made).
+static TID: AtomicU64 = AtomicU64::new(0);
+
+/// Passes begun, and slices run, by the collector thread and by creating calls that were short of room (`debug_stat` 320 to 323: the suite's check that no
+/// call pays for a pass reads them), and the passes that ended (324).
+static PASSES_BY_COLLECTOR: AtomicU64 = AtomicU64::new(0);
+static SLICES_BY_COLLECTOR: AtomicU64 = AtomicU64::new(0);
+static PASSES_BY_CALLERS: AtomicU64 = AtomicU64::new(0);
+static SLICES_BY_CALLERS: AtomicU64 = AtomicU64::new(0);
+static PASSES_ENDED: AtomicU64 = AtomicU64::new(0);
+/// The instructions the collector thread retired in its units (`debug_stat` 328): the suite's cost rows take the thread's own work off a window it ran in, so that
+/// a figure says what the call cost and not what the pass it asked for did (KSC6).
+static INSTRET_BY_COLLECTOR: AtomicU64 = AtomicU64::new(0);
+
+/// Make the collector thread (boot, once the scheduler runs and before the first user thread: it is a kernel thread that lives as long as the kernel, so it is part
+/// of the threads' baseline the end-of-suite check compares with).
+pub fn start() {
+    if TID.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    let tid = thread::spawn_free("collector", COLLECTOR_PRIO, main, 0);
+    TID.store(tid, Ordering::Release);
+}
+
+/// Wake the collector: a pass is asked for (the registry's `wanted` flag was set in the section that decided so; this only wakes the thread, which looks at the
+/// flag under the object lock before it sleeps again, so a wake that arrives before it has gone to sleep is not lost).
+pub fn kick() {
+    let tid = TID.load(Ordering::Acquire);
+    if tid != 0 {
+        thread::wake(tid);
+    }
+}
+
+/// Lift the thread to [`BOOST_PRIO`] when garbage has outrun the passes (`urgent`, read by the caller). **Called in the section that read it** (the flag and the
+/// priority change are one step against the collector's own lowering, which is made in its sections: two harts cannot leave the flag and the priority apart).
+pub fn lift_in_section(urgent: bool) {
+    let tid = TID.load(Ordering::Acquire);
+    if tid != 0 && urgent && !BOOSTED.swap(true, Ordering::AcqRel) {
+        thread::set_priority(tid, BOOST_PRIO);
+    }
+}
+
+/// Is a pass running or asked for? (The end-of-suite checks and the suite's waits.)
+pub fn busy() -> bool {
+    locked_state(|s| s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0)
+}
+
+/// Count one unit of work done by the collector (`by_caller` false) or by a creating call's round.
+fn count(unit: ksys::Unit, by_caller: bool) {
+    let (passes, slices) = if by_caller {
+        (&PASSES_BY_CALLERS, &SLICES_BY_CALLERS)
+    } else {
+        (&PASSES_BY_COLLECTOR, &SLICES_BY_COLLECTOR)
+    };
+    match unit {
+        ksys::Unit::Began => {
+            passes.fetch_add(1, Ordering::Relaxed);
+        }
+        ksys::Unit::Slice(step) => {
+            slices.fetch_add(1, Ordering::Relaxed);
+            if matches!(step, kcore::object::SweepStep::Done(_)) {
+                PASSES_ENDED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        ksys::Unit::Release | ksys::Unit::Idle => {}
+    }
+}
+
+/// The thread: sleep until a pass runs or is asked for, then do one unit, clean up what it destroyed and pass a preemption point.
+fn main(_: usize) {
+    loop {
+        // (the look and the registration of the sleep are one step against any waker: `wait_deadline_private` prepares to block first, then looks)
+        thread::wait_deadline_private(
+            || with_state(|s| s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0),
+            u64::MAX,
+        );
+        let before = crate::arch::instret();
+        // (the lift ends when a pass ends, finished or not, or when the count is under the mark: it is lowered in the section that read the count)
+        let unit = locked_state(|s| {
+            let unit = s.collect_unit(SLICE_BUDGET);
+            let ended = matches!(unit, ksys::Unit::Slice(kcore::object::SweepStep::Done(_)));
+            if (ended || !s.objs.overdue()) && BOOSTED.swap(false, Ordering::AcqRel) {
+                thread::set_priority(thread::current(), COLLECTOR_PRIO);
+            }
+            unit
+        });
+        INSTRET_BY_COLLECTOR.fetch_add(
+            crate::arch::instret().wrapping_sub(before),
+            Ordering::Relaxed,
+        );
+        count(unit, false);
+        if matches!(unit, ksys::Unit::Slice(_) | ksys::Unit::Release) {
+            // (what a unit destroyed: the pages of a VMO, a process whose last handle was in a cycle, the waiters of the peers it closed; the commit of the wakes
+            // is the section's own, `commit_if_dirty`)
+            notify();
+        }
+        // (KW1: a preemption point between two units)
+        irq::window();
+    }
+}
+
+/// One round of a creating call that is short of room (`trap::room_restart`): begin the pass if none runs, or run one slice of it, in a section of its own.
+/// (the registry's `room_step`, asked in the section that refused the call, decides when the call answers).
+pub fn help() {
+    let unit = locked_state(|s| s.help_unit(SLICE_BUDGET));
+    count(unit, true);
+    // (the collector is asked as well: on another hart it runs the pass beside the call)
+    kick();
+}
+
+/// `debug_stat` 320 to 326 and 328: the passes begun by the collector (320) and by creating calls (321), the slices run by each (322, 323), the passes that ended (324) and
+/// the live objects (325). `None` for any other selector.
+#[inline(never)]
+pub fn stat(s: &UserState, which: u64) -> Option<u64> {
+    Some(match which {
+        320 => PASSES_BY_COLLECTOR.load(Ordering::Relaxed),
+        321 => PASSES_BY_CALLERS.load(Ordering::Relaxed),
+        322 => SLICES_BY_COLLECTOR.load(Ordering::Relaxed),
+        323 => SLICES_BY_CALLERS.load(Ordering::Relaxed),
+        324 => PASSES_ENDED.load(Ordering::Relaxed),
+        325 => s.objs.live() as u64,
+        // 326: 1 while a pass runs or is asked for
+        326 => u64::from(s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0),
+        328 => INSTRET_BY_COLLECTOR.load(Ordering::Relaxed),
+        _ => return None,
+    })
+}

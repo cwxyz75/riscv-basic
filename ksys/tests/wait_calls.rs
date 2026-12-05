@@ -1284,3 +1284,98 @@ fn a_shared_pi_lock_starts_again_with_the_owner_it_finds_and_answers_retry_after
     let r: Result<(), _> = pi_lock_rechecking(Some(2), |_| Err(Status::BadState));
     assert_eq!(r, Err(Status::BadState));
 }
+
+/// KSC3: a process's first `futex_wait` makes its index of buckets (the room the enqueue needs, so the enqueue allocates nothing for it); each sleeper's
+/// bucket is in it while it sleeps there, and `forget_process_quiet` by the index takes the sleepers out and empties it.
+#[test]
+fn futex_wait_makes_the_process_index_and_the_end_of_the_process_uses_it() {
+    let mut w = world();
+    w.poke(MEM, &5u32.to_le_bytes());
+    w.poke(MEM + 0x40, &5u32.to_le_bytes());
+    {
+        let p = w.us.procs.get(&1).unwrap();
+        assert!(p.aspace.held_ref().futex_index_if_any().is_none());
+    }
+    slept(wait_in(&mut w, 1, 40, [MEM, 5, 9, 0, 0, 0]));
+    slept(wait_in(&mut w, 1, 41, [MEM, 5, 9, 0, 0, 0]));
+    slept(wait_in(&mut w, 1, 42, [MEM + 0x40, 5, 9, 0, 0, 0]));
+    let index =
+        w.us.procs
+            .get(&1)
+            .unwrap()
+            .aspace
+            .held_ref()
+            .futex_index_if_any()
+            .cloned()
+            .expect("the first wait made the process's index");
+    let mut buckets = vec![
+        w.futexes.bucket_of(Key::private(1, MEM)),
+        w.futexes.bucket_of(Key::private(1, MEM + 0x40)),
+    ];
+    buckets.sort();
+    buckets.dedup();
+    assert_eq!(index.count(), buckets.len());
+    assert_eq!(w.futexes.len(), 3);
+    // a wake of one word takes both sleepers there: its bucket leaves the index unless the other word is in it too
+    assert_eq!(wake(&w, 1, [MEM, 9, 0, 0, 0, 0]).unwrap().len(), 2);
+    assert_eq!(index.count(), 1.max(buckets.len() - 1));
+    w.futexes.forget_process_quiet(1, &index);
+    assert!(w.futexes.is_empty() && index.is_empty());
+}
+
+/// KSC3 (T216 (1)): the lookup the give-up of a PI waiter makes finds the lock word of the futex only when it is translated now and the address still names
+/// the futex, and commits nothing.
+#[test]
+fn the_pi_give_up_finds_its_word_by_translation_alone() {
+    let mut w = world();
+    let key = Key::private(1, MEM);
+    // the page is not there (a lazily backed page nobody touched): nothing is found, and nothing is made
+    {
+        let own = ksys::Spaces::one(&w.us.procs, 1);
+        assert_eq!(ksys::futex_pi_peek(&own, &w.mm, 1, MEM, key), None);
+    }
+    // the lock call resolved it for writing (the page is committed)
+    let word = {
+        let mut own = ksys::Spaces::one(&w.us.procs, 1);
+        ksys::futex_pi_resolve(
+            &w.us,
+            &mut own,
+            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            1,
+            MEM,
+            0,
+            true,
+        )
+        .unwrap()
+    };
+    let frames_before = w.mm.db.free_count();
+    let own = ksys::Spaces::one(&w.us.procs, 1);
+    let found = ksys::futex_pi_peek(&own, &w.mm, 1, MEM, key).expect("the page is there");
+    assert_eq!((found.pa, found.key), (word.pa, key));
+    assert_eq!(
+        ksys::futex_pi_peek(&own, &w.mm, 1, MEM + 8, key),
+        None,
+        "another address does not name this futex"
+    );
+    assert_eq!(
+        ksys::futex_pi_peek(&own, &w.mm, 1, MEM, Key::private(1, MEM + 8)),
+        None,
+        "nor another key at this address"
+    );
+    assert_eq!(
+        ksys::futex_pi_peek(&own, &w.mm, 1, MEM + 0x1000, Key::private(1, MEM + 0x1000)),
+        None,
+        "a page nobody has touched is not there"
+    );
+    assert_eq!(
+        ksys::futex_pi_peek(&own, &w.mm, 2, MEM, key),
+        None,
+        "a process the call does not hold"
+    );
+    drop(own);
+    assert_eq!(
+        w.mm.db.free_count(),
+        frames_before,
+        "the lookups made no frame"
+    );
+}

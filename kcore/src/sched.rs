@@ -233,8 +233,8 @@ struct Thread {
     hart: Option<usize>,
 }
 
-/// The most harts the core handles (the pokes are a bitmask).
-pub const MAX_SCHED_HARTS: usize = 64;
+/// The most harts the core handles (OD279: the pokes are a hart set sized from the count).
+pub const MAX_SCHED_HARTS: usize = crate::harts::MAX_HARTS;
 
 pub struct Sched<C: SchedClass> {
     class: C,
@@ -249,7 +249,7 @@ pub struct Sched<C: SchedClass> {
     slice_left: Vec<u32>,
     resched_pending: Vec<bool>,
     /// Harts that were marked since the last [`Sched::take_pokes`].
-    pokes: u64,
+    pokes: crate::harts::HartSet,
     /// How many times the class returned something the core had to reject.
     pub bad_picks: u32,
 }
@@ -267,7 +267,7 @@ impl<C: SchedClass> Sched<C> {
 
     /// A scheduler for `harts` harts (1 to [`MAX_SCHED_HARTS`]).
     pub fn with_harts(class: C, harts: usize) -> Sched<C> {
-        assert!((1..=MAX_SCHED_HARTS).contains(&harts), "1 to 64 harts");
+        assert!((1..=MAX_SCHED_HARTS).contains(&harts), "1 to 4096 harts");
         Sched {
             class,
             threads: BTreeMap::new(),
@@ -277,7 +277,7 @@ impl<C: SchedClass> Sched<C> {
             timers: BTreeSet::new(),
             slice_left: alloc::vec![TIMESLICE_TICKS; harts],
             resched_pending: alloc::vec![false; harts],
-            pokes: 0,
+            pokes: crate::harts::HartSet::new(harts),
             bad_picks: 0,
         }
     }
@@ -303,7 +303,7 @@ impl<C: SchedClass> Sched<C> {
     pub fn resched_pending(&self, hart: usize) -> bool {
         self.resched_pending[hart]
     }
-    /// The harts to send a reschedule IPI to (bitmask by hart index), clearing the set.
+    /// The harts to send a reschedule IPI to (a set by hart index), clearing it.
     /// Forget that hart `hart` was marked: the poke for it was not (and will not be) sent because the hart is not
     /// part of the scheduler yet. Without this the mark would suppress every later poke until the hart called
     /// `reschedule_on` itself (T65).
@@ -311,8 +311,9 @@ impl<C: SchedClass> Sched<C> {
         self.resched_pending[hart] = false;
     }
 
-    pub fn take_pokes(&mut self) -> u64 {
-        core::mem::take(&mut self.pokes)
+    pub fn take_pokes(&mut self) -> crate::harts::HartSet {
+        let n = self.pokes.harts();
+        core::mem::replace(&mut self.pokes, crate::harts::HartSet::new(n))
     }
     pub fn state(&self, tid: Tid) -> Option<State> {
         self.threads.get(&tid).map(|t| t.state)
@@ -432,7 +433,7 @@ impl<C: SchedClass> Sched<C> {
                 self.reschedule_on(h);
             } else if !self.resched_pending[h] {
                 self.resched_pending[h] = true;
-                self.pokes |= 1 << h;
+                self.pokes.insert(h);
             }
         }
     }
@@ -643,7 +644,7 @@ impl<C: SchedClass> Sched<C> {
             };
             if better && !self.resched_pending[h] {
                 self.resched_pending[h] = true;
-                self.pokes |= 1 << h;
+                self.pokes.insert(h);
             }
         }
     }

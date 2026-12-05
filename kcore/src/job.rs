@@ -24,9 +24,9 @@ pub const UNLIMITED: u64 = u64::MAX;
 /// The kernel heap one thread record holds beyond its kernel stack (the thread, its scheduler entry, its node in the donation graph, start
 /// state, wait and handle bookkeeping, and the kernel crate's own entry, `KERNEL_THREAD_BYTES`), charged to the thread's job as `KernelBytes` for
 /// as long as the thread lives (T294). The heap is counted as the allocator charges it (`charged_bytes`), amortised over the tables' growth.
-/// Held by `ksys/tests/record_bytes.rs` (a counting allocator; the next class down, 2048, fails it) and, on the machine, by the suite's
+/// Held by `ksys/tests/record_bytes.rs` (a counting allocator, with the threads pinned, the worst case of the run queue's index, T339: 4096 fails it at 32 threads, which held 5752 each) and, on the machine, by the suite's
 /// `kernel_records_are_charged_for_what_they_hold` (T254).
-pub const THREAD_RECORD_BYTES: u64 = 4096;
+pub const THREAD_RECORD_BYTES: u64 = 6144;
 /// The part of `THREAD_RECORD_BYTES` the kernel crate holds itself and the host cannot build: the thread's entry in the kernel's thread table
 /// (a `BTreeMap` of `KThread`s) and its boxed context. `kernel/src/thread.rs` asserts at compile time that the two fit (`btree_entry_bytes`,
 /// `charged_bytes`); `ksys/tests/record_bytes.rs` adds it to what the host measures.
@@ -54,6 +54,12 @@ impl JobId {
 
     pub fn index(self) -> u32 {
         self.0
+    }
+
+    /// The job with index `i`: for a tag that went out as `index()` and came back (KSC4, the log of dead exception-channel peers). It need not name a live job;
+    /// the caller's own lookup says.
+    pub fn from_index(i: u32) -> JobId {
+        JobId(i)
     }
 }
 

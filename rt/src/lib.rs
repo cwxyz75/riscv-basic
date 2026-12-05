@@ -436,6 +436,25 @@ pub mod sys {
             0
         }
     }
+    /// `debug_stat` with an argument (`which` 327 sets the object cap on a test kernel, KSC6): the counter's value.
+    pub fn debug_stat2(which: u64, arg: u64) -> u64 {
+        let r = syscall(
+            DEBUG_STAT,
+            [
+                crate::debug::handle() as usize,
+                which as usize,
+                arg as usize,
+                0,
+                0,
+                0,
+            ],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            0
+        }
+    }
     /// `memory_pressure_create(resource)`: a memory-pressure object (T320); its level signals are `signals::PRESSURE_NORMAL`, `PRESSURE_LOW` and `PRESSURE_CRITICAL`.
     pub fn memory_pressure_create(resource: u64) -> Ret {
         syscall(MEMORY_PRESSURE_CREATE, [resource as usize, 0, 0, 0, 0, 0])

@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-futex feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-futex feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -148,10 +148,18 @@ os-aarch64-check:
 # a shared key with the pid in it, a requeue that loses a sleeper, a bitset that is ignored (the host model), and, under loom and shuttle, a requeue that lets go of
 # its first bucket early, a give-up that looks under the old key only, a requeue that does not record where it sent a sleeper, and a destroy that makes one pass
 os-models-futex:
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test attention_concurrency --target-dir target/loom
+	# KSC2's negative controls: the process's attention word bumped before the mark, and a quiet return that compares before it publishes (loom)
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-attention-bump-first --test attention_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-attention-bump-first was not caught by attention_concurrency'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-attention-publish-late --test attention_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-attention-publish-late was not caught by attention_concurrency'; exit 1; fi
 	# T335 F's negative control (in this target, the shorter job: the models job is held to 10 minutes): the process clocks' free list of slots without its count of changes (a slot handed out twice)
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-clock-pop-aba was not caught by cpu_clock_concurrency'; exit 1; fi
+	# KSC6's negative controls (OD301), host tests of the collector model: a pass that restarts when the graph changes (`fault-collect-restart`), and a creating call that runs its whole pass in its round (`fault-collect-help-whole`)
+	@cargo test -p ksys --features fault-collect-restart --test collector_model --target-dir target/neg-collect --no-run >/dev/null 2>&1 || { echo 'fault-collect-restart does not build against collector_model'; exit 1; }; if cargo test -p ksys --features fault-collect-restart --test collector_model --target-dir target/neg-collect >/dev/null 2>&1; then echo 'fault-collect-restart was not caught by collector_model'; exit 1; fi
+	@cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect --no-run >/dev/null 2>&1 || { echo 'fault-collect-help-whole does not build against collector_model'; exit 1; }; if cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect >/dev/null 2>&1; then echo 'fault-collect-help-whole was not caught by collector_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-key-pid was not caught by futex_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-requeue-loses was not caught by futex_model'; exit 1; fi
+	@if cargo test -p kcore --features fault-futex-moved-to-drops --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-moved-to-drops was not caught by futex_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-bitset-ignored --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-bitset-ignored was not caught by futex_model'; exit 1; fi
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (loom)'; exit 1; fi
@@ -162,11 +170,26 @@ os-models-futex:
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (shuttle)'; exit 1; fi
 
-# The loom and shuttle model checkers alone (CI runs them as their own job, parallel to the host tests).
-os-models:
+# The loom and shuttle model checkers alone. CI runs them as two jobs, `models (loom)` (os-models-loom) and `models (shuttle)` (os-models-shuttle: the
+# negative controls of the model checkers and the shuttle runs), side by side, because together they took over the 10 minutes of a job (TESTING.md, "Budgets").
+os-models: os-models-loom os-models-shuttle
+
+os-models-loom:
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test spin_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p netring --release --test doorbell_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --target-dir target/loom
+
+os-models-shuttle:
 	@if cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline >/dev/null 2>&1; then echo 'fault-offline-skip-blocked was not caught by sched_offline'; exit 1; fi
 	# SC2's negative control: with no hart ever marked overloaded the masks' acceptance test must fail
 	@if cargo test -p kcore --features fault-skip-overloaded --test sched_masks --target-dir target/neg-overloaded >/dev/null 2>&1; then echo 'fault-skip-overloaded was not caught by sched_masks'; exit 1; fi
+	# KSC5's negative control (OD279): a hart set that drops the harts from 64 up (the u64 mask of before) must fail the 65 and 128 hart walks of the scheduler and the set's own property tests
+	@cargo test -p kcore --features fault-hartset-low-word --test sched2_kernel_walk --target-dir target/neg-hartset --no-run >/dev/null 2>&1 || { echo 'fault-hartset-low-word does not build against sched2_kernel_walk'; exit 1; }; if cargo test -p kcore --features fault-hartset-low-word --test sched2_kernel_walk --target-dir target/neg-hartset >/dev/null 2>&1; then echo 'fault-hartset-low-word was not caught by sched2_kernel_walk'; exit 1; fi
+	@cargo test -p kcore --features fault-hartset-low-word --test hartset --target-dir target/neg-hartset --no-run >/dev/null 2>&1 || { echo 'fault-hartset-low-word does not build against hartset'; exit 1; }; if cargo test -p kcore --features fault-hartset-low-word --test hartset --target-dir target/neg-hartset >/dev/null 2>&1; then echo 'fault-hartset-low-word was not caught by hartset'; exit 1; fi
+	@cargo test -p kcore --features fault-hartset-low-word --test asid_model --target-dir target/neg-hartset --no-run >/dev/null 2>&1 || { echo 'fault-hartset-low-word does not build against asid_model'; exit 1; }; if cargo test -p kcore --features fault-hartset-low-word --test asid_model --target-dir target/neg-hartset >/dev/null 2>&1; then echo 'fault-hartset-low-word was not caught by asid_model'; exit 1; fi
 	# OF2's negative controls: the process CPU clocks with relaxed orderings (loom) and `set_cpu_alarm` that does not look for a thread that moved (shuttle)
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-cpuclock-relaxed --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-cpuclock-relaxed was not caught by cpu_clock_concurrency'; exit 1; fi
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-cpu-alarm-no-retry --test cpu_clock_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-cpu-alarm-no-retry was not caught by cpu_clock_concurrency'; exit 1; fi
@@ -180,14 +203,8 @@ os-models:
 	@if RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle >/dev/null 2>&1; then echo 'fault-port-no-binder-wake was not caught by port_concurrency'; exit 1; fi
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
 	@if cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi >/dev/null 2>&1; then echo 'fault-iommu-msi-basic was not caught by iodomain_vectors_model'; exit 1; fi
-	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test spin_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p netring --release --test doorbell_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test spin_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
@@ -213,7 +230,7 @@ os-models:
 # refuses a file in none or in two).
 MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls pager_calls place_anywhere narrow_calls rights_table fence_lend
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
-MIRI_KSYS_3 := thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls
+MIRI_KSYS_3 := collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model
 MIRI_IOMMU_5 := iova_props sim_conformance
@@ -278,7 +295,12 @@ os-ktest-4: kernel-main
 OS_KBIG_ELF := target/os-kbig/$(KERNEL_TARGET)/debug/kernel
 os-ktest-big: os-user
 	cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig
-	OS_RAM=4G OS_KFAST=1 OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=300 python3 scripts/os_boot_test.py $(OS_KBIG_ELF)
+	OS_KPART=rest OS_RAM=4G OS_KFAST=1 OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=300 python3 scripts/os_boot_test.py $(OS_KBIG_ELF)
+
+# The other half of the 4 GiB boot (it outgrew 300 s as one): the one test that makes 33,000 threads, alone, after the kernel's own tests. A separate CI job.
+os-ktest-big-threads: os-user
+	cd kernel && cargo build --features latency-trace --target-dir ../target/os-kbig
+	OS_KPART=threads OS_RAM=4G OS_KFAST=1 OS_SHARD=k OS_SMP=4 OS_BOOT_TIMEOUT=300 python3 scripts/os_boot_test.py $(OS_KBIG_ELF)
 
 OS_KREL_ELF := target/os-krelease/$(KERNEL_TARGET)/release/kernel
 os-ktest-release:
@@ -666,13 +688,13 @@ epic-bisect:
 # Tier 0, the feature gate (OD144, TESTING.md): what a pull request into an epic branch must pass. Format, the docs check, clippy,
 # the host tests, the model checkers, and a build of everything for the target. Nothing here starts QEMU (the docs check refuses it).
 # CI runs it (the `host`, `models` and `build` jobs); it is not a local routine.
-FEATURE_TARGETS := fmt-check docs-check lint test os-models os-models-futex os-aarch64-check build os-release
+FEATURE_TARGETS := fmt-check docs-check lint test os-models-loom os-models-shuttle os-models-futex os-aarch64-check build os-release
 feature: $(FEATURE_TARGETS)
 
 # Tier 1, the epic gate (OD144, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, then the
 # boots: the suite on the default machine at four harts, the kernel-only boots, the instruction counts, the home computer's boot,
 # the release smoke.
-SMOKE_TARGETS := $(FEATURE_TARGETS) home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-shuffle os-count os-release-smoke
+SMOKE_TARGETS := $(FEATURE_TARGETS) home-boot-test os-boot-test-smoke os-ktest os-ktest-big os-ktest-big-threads os-ktest-release os-ktest-release-content os-ktest-entry-neg os-ktest-shuffle os-count os-release-smoke
 smoke: $(SMOKE_TARGETS)
 
 # Tier 2 (soak): the full matrix, every negative control, the serial sessions. Never required, and run ONLY when the

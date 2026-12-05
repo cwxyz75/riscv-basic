@@ -326,3 +326,31 @@ fn a_cpu_hit_on_a_hart_that_goes_offline_moves_to_an_online_hart() {
         "the hit was lost when its hart went offline"
     );
 }
+
+/// OD279 (SMP6): the last online hart is decided on a count, not on one word. With 65 harts every hart but 5 and 64 goes offline: the two that are left are in
+/// different words, and the second to go is refused whichever it is; the count and the set agree throughout (`audit`).
+#[test]
+fn the_last_online_hart_stays_when_the_last_two_are_in_different_words() {
+    let s = Sched2::new(65, FixedPrio::new);
+    s.adopt_current_on(0, attr(20), None).unwrap();
+    for h in (0..65).filter(|&h| h != 5 && h != 64) {
+        if h == 0 {
+            continue;
+        }
+        s.begin_offline(h).unwrap();
+    }
+    s.begin_offline(0).unwrap_or(());
+    s.audit(true).unwrap();
+    // exactly two online now (the boot thread's hart 0 may be refused only for a pinned thread: it is not pinned)
+    assert_eq!(s.begin_offline(64), Ok(()));
+    assert_eq!(
+        s.begin_offline(5),
+        Err(Error::BadState),
+        "the last hart is refused"
+    );
+    s.audit(true).unwrap();
+    s.set_online(64, true);
+    assert_eq!(s.begin_offline(5), Ok(()));
+    assert_eq!(s.begin_offline(64), Err(Error::BadState));
+    s.audit(true).unwrap();
+}

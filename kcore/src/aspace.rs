@@ -7221,6 +7221,9 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// every path that writes an entry to less notes it here, and the shootdown that follows flushes exactly these, by the ASIDs the space ran under.
     /// Under the space's `AS` lock like the rest of it.
     batch: crate::unmapbatch::UnmapBatch,
+    /// The futex buckets this process has sleepers in (KSC3): made by the process's first `futex_wait` (`futex_index`), shared with each of its sleepers'
+    /// records in the buckets, which keep it exact (`kcore::futex::ProcIndex`); the end of the process visits those buckets alone.
+    futex_index: Option<alloc::sync::Arc<crate::futex::ProcIndex>>,
 }
 
 /// The next owner id.
@@ -7265,7 +7268,27 @@ impl<F: PageTableFormat> AddressSpace<F> {
             main_stack: (0, 0),
             replace_token: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
+            futex_index: None,
         }
+    }
+
+    /// The process's index of the futex buckets it sleeps in: the one it has, or one made now for a table of `buckets` buckets (the reportable step of a
+    /// `futex_wait`, which can be refused for want of memory: the enqueue that follows allocates nothing for it).
+    pub fn futex_index(
+        &mut self,
+        buckets: usize,
+    ) -> Result<alloc::sync::Arc<crate::futex::ProcIndex>, crate::fmap::NoMem> {
+        if let Some(i) = &self.futex_index {
+            return Ok(i.clone());
+        }
+        let i = crate::futex::ProcIndex::new(buckets)?;
+        self.futex_index = Some(i.clone());
+        Ok(i)
+    }
+
+    /// The process's index of the futex buckets it sleeps in, if it has ever waited on a futex.
+    pub fn futex_index_if_any(&self) -> Option<&alloc::sync::Arc<crate::futex::ProcIndex>> {
+        self.futex_index.as_ref()
     }
 
     /// This space's id in the VMOs' lists of mappings.
@@ -7304,6 +7327,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             main_stack: (0, 0),
             replace_token: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
+            futex_index: None,
         }
     }
 

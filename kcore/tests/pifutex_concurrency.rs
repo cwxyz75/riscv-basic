@@ -71,7 +71,7 @@ fn timeout_races_unlock() {
         let mut g = b.lock().unwrap();
         let (pi, d) = &mut *g;
         if pi.still_waiting(2) {
-            pi.cancel(d, 2, &mut |_| {});
+            pi.cancel(d, 2, Some(&W(w.0.clone())), &mut |_| {});
             None
         } else {
             pi.take_outcome(2)
@@ -103,17 +103,22 @@ fn death_races_timeout() {
     let dier = thread::spawn(move || {
         let mut g = b2.lock().unwrap();
         let (pi, d) = &mut *g;
-        let (woken, _) = pi.owner_died(d, 1, |_| None);
-        if !woken.is_empty() {
+        let mut poison = false;
+        while let Some((donor, key)) = d.pi_donor(1) {
+            poison |= pi.owner_died_one(d, (1, donor), key, None, &mut |_| {});
+        }
+        let mut woken = 0;
+        pi.drain_wake_into(|w| woken += w.len());
+        if poison {
             PiFutexes::poison(&word);
         }
-        woken.iter().map(|(_, w)| w.len()).sum::<usize>()
+        woken
     });
     let gave_up = {
         let mut g = b.lock().unwrap();
         let (pi, d) = &mut *g;
         let mut n = 0;
-        pi.cancel(d, 2, &mut |c| n += c.len());
+        pi.cancel(d, 2, None::<&W>, &mut |c| n += c.len());
         let changed = n != 0;
         changed
     };
@@ -149,4 +154,75 @@ fn shuttle_timeout_races_unlock() {
 #[test]
 fn shuttle_death_races_timeout() {
     shuttle::check_random(death_races_timeout, 3000);
+}
+
+/// T216 (1): the last waiter gives up (the word is found for it and cleared) while the owner unlocks in user mode, by the compare-and-swap of its id to 0
+/// that the kernel is not asked about, and while a new waiter locks. Whatever the order: a futex with a waiter queued has `WAITERS` set (so the user-mode
+/// unlock fails and falls to the kernel: no lost wake), and one with none queued has it clear; the lock is never freed with a waiter queued.
+fn giveup_races_user_unlock_and_a_new_lock() {
+    let (b, w) = setup();
+    {
+        let mut g = b.lock().unwrap();
+        g.1.add_thread(3, 30).unwrap(); // the late waiter
+    }
+    let (b2, b3) = (b.clone(), b.clone());
+    let (wu, wl) = (W(w.0.clone()), W(w.0.clone()));
+    // the owner's fast path: a compare-and-swap of its id to 0, with no lock of the bucket (user mode)
+    let unlocker = thread::spawn(move || {
+        if wu.cas(1, 0).is_ok() {
+            return true;
+        }
+        // (it fell to the kernel: the unlock call, under the bucket lock)
+        let mut g = b2.lock().unwrap();
+        let (pi, d) = &mut *g;
+        let _ = pi.unlock(d, &wu, KEY, 1, &mut |_| {});
+        false
+    });
+    let late = thread::spawn(move || {
+        let mut g = b3.lock().unwrap();
+        let (pi, d) = &mut *g;
+        // (the lock call the kernel gets when the fast-path compare-and-swap of 0 to its id fails)
+        matches!(
+            pi.lock(d, &wl, KEY, 3, |_| true, true, &mut |_| {}),
+            Ok(Lock::Blocked)
+        )
+    });
+    {
+        let mut g = b.lock().unwrap();
+        let (pi, d) = &mut *g;
+        pi.cancel(d, 2, Some(&W(w.0.clone())), &mut |_| {});
+    }
+    let fast = unlocker.join().unwrap();
+    let queued = late.join().unwrap();
+    let mut g = b.lock().unwrap();
+    let (pi, d) = &mut *g;
+    let word = w.0.load(Ordering::SeqCst);
+    assert!(!pi.still_waiting(2), "the waiter that gave up is gone");
+    if pi.still_waiting(3) {
+        assert!(queued, "queued only by its own lock");
+        assert!(
+            word & kcore::pifutex::WAITERS != 0,
+            "a waiter is queued and the word says so: {word:#x}"
+        );
+        assert!(word & OWNER_MASK != 0, "and the lock is held by somebody");
+    } else {
+        // (nobody queued: it was handed the lock, or it found the word free and took it, or it never queued)
+        assert!(
+            word & kcore::pifutex::WAITERS == 0,
+            "no waiter and no WAITERS bit: {word:#x} (fast unlock {fast})"
+        );
+    }
+    d.audit().unwrap();
+    pi.audit(d).unwrap();
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_giveup_races_user_unlock_and_a_new_lock() {
+    loom::model(giveup_races_user_unlock_and_a_new_lock);
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_giveup_races_user_unlock_and_a_new_lock() {
+    shuttle::check_random(giveup_races_user_unlock_and_a_new_lock, 3000);
 }

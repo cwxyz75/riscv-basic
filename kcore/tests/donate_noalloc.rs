@@ -49,7 +49,22 @@ fn donating_revoking_retargeting_and_removing_allocate_nothing() {
         for _ in 0..2000 {
             let (a, b) = (rng.below(40) + 1, rng.below(40) + 1);
             let at = allocs();
-            match rng.below(5) {
+            match rng.below(6) {
+                5 => {
+                    // KSC3: the unlock's hand-over (the new owner ended its donation first) and the death's search for the PI futexes it owned
+                    d.revoke(b);
+                    let mut donors = [0u64; 40];
+                    let mut n = 0;
+                    for x in d.donors(a) {
+                        donors[n] = x;
+                        n += 1;
+                    }
+                    let at = allocs();
+                    d.hand_over(a, b, donors[..n].iter().copied(), &mut |_| {});
+                    let _ = (d.has_donors(a), d.pi_donor(a));
+                    spent += allocs() - at;
+                    continue;
+                }
                 0 | 1 => {
                     let _ = d.donate(a, b);
                 }

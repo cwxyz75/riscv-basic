@@ -78,6 +78,8 @@ pub fn install_hooks() {
         relax: crate::bkl::Machine::relax,
         acquired,
         released: crate::bkl::Machine::released,
+        cycles: crate::bkl::Machine::cycles,
+        counted: crate::bkl::Machine::counted,
     };
     klock::aslock::install(&HOOKS);
 }

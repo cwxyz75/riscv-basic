@@ -33,6 +33,10 @@ BOOT = {
     ("kernel/src/thread.rs", "timer_report"),
     ("kernel/src/thread.rs", "report_threads"),
     ("kernel/src/smp.rs", "start_secondaries"),
+    # OD279: the per-hart tables, made once at boot from the device tree (an element is built on the stack, then moved to the heap)
+    ("kernel/src/smp.rs", "size_for"),
+    ("kernel/src/percpu.rs", "init"),
+    ("kcore/src/sched_smp.rs", "over"),
     ("kernel/src/entropy.rs", "init"),
     ("kernel/src/dtb.rs", "ff_report"),
     ("kernel/src/dtb.rs", "require_extensions"),
@@ -41,6 +45,8 @@ BOOT = {
     ("kernel/src/arch/riscv64/iommu.rs", "init"),
     ("kernel/src/arch/riscv64/iommu.rs", "selftest"),
     ("kernel/src/user/mod.rs", "fresh_state"),
+    # the futex buckets, made once at boot by `fresh_state` (a bucket is built on the stack, then moved into the table)
+    ("kernel/src/user/waits.rs", "init_futex_buckets"),
     ("kernel/src/user/mod.rs", "report_processes"),
     ("kernel/src/user/dying.rs", "report"),
     ("kernel/src/user/loader.rs", "start_locked"),
@@ -52,15 +58,19 @@ BOOT = {
     # a process record put in the table by the boot loader (`kernel::user::loader::start_locked`) and by the host tests
     ("ksys/src/proc.rs", "put_process"),
     # kcore: the device tree, the ELF images and the IOMMU tables are read by boot code only; the audits are the tests' invariant checks
-    ("kcore/src/aiatree.rs", "discover"),
+    ("kcore/src/aiatree.rs", "discover_with"),
     ("kcore/src/iommutree.rs", "pci_memory_windows"),
     ("kcore/src/iommutree.rs", "discover"),
     ("kcore/src/iommutree.rs", "highest_address"),
     ("kcore/src/fdt.rs", "scan"),
     ("kcore/src/fdt.rs", "test_finisher_base"),
     ("kcore/src/fdt.rs", "walk_props"),
-    ("kcore/src/fdt.rs", "parse"),
-    ("kcore/src/fdt.rs", "cache_block_sizes"),
+    # T340: the walker under the parses, the parse without `/cpus`, the harts read a node at a time (boot code only: a `CpuRef` is a few KiB)
+    ("kcore/src/fdt.rs", "walk"),
+    ("kcore/src/fdt.rs", "parse_skipping"),
+    ("kcore/src/fdt.rs", "for_each_cpu"),
+    ("kcore/src/fdt.rs", "cpu_intc_harts"),
+    ("kcore/src/fdt.rs", "cache_cpu"),
     ("kcore/src/isa.rs", "extensions_of"),
     ("kcore/src/devwin.rs", "device_windows"),
     ("kcore/src/frame.rs", "with_ranges"),

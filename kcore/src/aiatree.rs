@@ -64,24 +64,16 @@ pub(crate) fn phandle(n: &Node) -> Option<u32> {
         .or_else(|| n.cells("linux,phandle").first().copied())
 }
 
-/// The hart id of the CPU whose interrupt-controller child has phandle `ph`: the `reg` of the parent of the node that has that phandle.
-fn hart_of_intc(nodes: &[Node], ph: u32) -> Option<u32> {
-    let intc = nodes
-        .iter()
-        .find(|n| n.path.starts_with("/cpus/") && phandle(n) == Some(ph))?;
-    let cpu_path = &intc.path[..intc.path.rfind('/')?];
-    nodes
-        .iter()
-        .find(|n| n.path == cpu_path)?
-        .cells("reg")
-        .first()
-        .copied()
-}
-
 /// Find the supervisor-domain APLIC (the one without children, with `msi-parent`: message-signalled delivery needs an IMSIC) and what goes
 /// with it. `None` for a tree with no such controller (an APLIC in direct mode only, a PLIC machine, no interrupt controller).
-#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the tree's AIA, read once at boot)
 pub fn discover(nodes: &[Node]) -> Option<Aia> {
+    discover_with(nodes, &crate::fdt::IntcHarts::from_nodes(nodes))
+}
+
+/// [`discover`] with the CPU interrupt controllers given (`intc`: which hart each belongs to), for a tree whose `/cpus` was not kept
+/// ([`crate::fdt::parse_boot`], [`crate::fdt::cpu_intc_harts`]; T340).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the tree's AIA, read once at boot)
+pub fn discover_with(nodes: &[Node], intc: &crate::fdt::IntcHarts) -> Option<Aia> {
     let aplic = nodes
         .iter()
         .find(|n| n.is_compatible("riscv,aplic") && n.prop("riscv,children").is_none())?;
@@ -127,7 +119,7 @@ pub fn discover(nodes: &[Node]) -> Option<Aia> {
         if *irq != 9 {
             return None;
         }
-        hart_order.push(hart_of_intc(nodes, *ph)?);
+        hart_order.push(intc.hart(*ph)?);
     }
     // one page per file, all inside the node's register window; a hart index is 14 bits in an APLIC target word
     if hart_order.is_empty()

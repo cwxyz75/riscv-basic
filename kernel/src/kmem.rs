@@ -276,15 +276,14 @@ struct OpSlot(core::cell::UnsafeCell<Option<FrameHeld>>);
 // SAFETY: each slot is used by one hart only (its index), with interrupts off while it holds a guard (above); no two harts reach one slot.
 unsafe impl Sync for OpSlot {}
 
-static OP_HELD: [OpSlot; crate::percpu::MAX_HARTS] =
-    [const { OpSlot(core::cell::UnsafeCell::new(None)) }; crate::percpu::MAX_HARTS];
+static OP_HELD: crate::percpu::Table<OpSlot> =
+    crate::percpu::Table::new(OpSlot(core::cell::UnsafeCell::new(None)), || {
+        OpSlot(core::cell::UnsafeCell::new(None))
+    });
 
-/// This hart's slot in [`OP_HELD`].
-#[allow(clippy::expect_used)] // INVARIANT: a hart's index is below MAX_HARTS
+/// This hart's slot in [`OP_HELD`] (a table sized for the machine's harts, `size_for`).
 fn op_slot() -> &'static OpSlot {
-    OP_HELD
-        .get(crate::percpu::this().index.load(Ordering::Relaxed))
-        .expect("a hart index below MAX_HARTS")
+    OP_HELD.get(crate::percpu::this().index.load(Ordering::Relaxed))
 }
 
 impl FrameSource for SectionLeaf {
@@ -345,19 +344,40 @@ struct MmSlot {
 // refuses a second claim): no two references to one view exist; `init` writes every slot once, on the boot hart before any other hart runs.
 unsafe impl Sync for MmSlot {}
 
-static SECTION_MM: [MmSlot; crate::percpu::MAX_HARTS] = [const {
-    MmSlot {
-        mm: core::cell::UnsafeCell::new(None),
-        claimed: core::sync::atomic::AtomicBool::new(false),
-    }
-}; crate::percpu::MAX_HARTS];
+static SECTION_MM: crate::percpu::Table<MmSlot> =
+    crate::percpu::Table::new(MmSlot::empty(), MmSlot::empty);
 
-/// This hart's slot in [`SECTION_MM`].
-#[allow(clippy::expect_used)] // INVARIANT: a hart's index is below MAX_HARTS
+impl MmSlot {
+    const fn empty() -> MmSlot {
+        MmSlot {
+            mm: core::cell::UnsafeCell::new(None),
+            claimed: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+/// This hart's slot in [`SECTION_MM`] (a table sized for the machine's harts, `size_for`).
 fn mm_slot() -> &'static MmSlot {
-    SECTION_MM
-        .get(crate::percpu::this().index.load(Ordering::Relaxed))
-        .expect("a hart index below MAX_HARTS")
+    SECTION_MM.get(crate::percpu::this().index.load(Ordering::Relaxed))
+}
+
+/// Size the per-hart tables of this module for `harts` harts (OD279, `smp::size_for`: boot, one hart, before any session): the operation slots, and the section views of
+/// every hart but the boot hart's (which `init` made with the frame database).
+#[allow(clippy::expect_used)] // INVARIANT: boot only; the frame database exists since `init`
+pub fn size_for(harts: usize) {
+    OP_HELD.init(harts);
+    SECTION_MM.init(harts);
+    let mut g = FRAMES.lock();
+    let mm = g.as_mut().expect("the frame database exists (kmem::init)");
+    for slot in SECTION_MM.iter().skip(1) {
+        // SAFETY: boot, one hart, before any other hart runs: nothing reaches the slots yet (`MmSlot`).
+        unsafe {
+            *slot.mm.get() = mm
+                .db
+                .view(alloc::boxed::Box::new(SectionLeaf))
+                .map(|db| Mm { db, mem: DirectMap })
+        };
+    }
 }
 
 /// A memory section's claim on its hart's section view (`section_mm_claim`): neither `Copy` nor `Clone` nor `Send`, so at most one exists on a hart
@@ -683,7 +703,7 @@ pub fn frame_free_sole(pfn: u64) {
 
 /// Frames the harts' caches hold (free for the leak oracles).
 pub fn cached_frames() -> usize {
-    (0..crate::percpu::MAX_HARTS)
+    (0..crate::percpu::count())
         .map(|i| crate::percpu::hart(i).frame_cache.mirror())
         .sum()
 }
@@ -948,13 +968,16 @@ pub fn init() {
     // (the console, the test finisher, the APLIC's pages and the IOMMU's registers, all found in the tree) and minus RAM and everything
     // reserved. The windows themselves are built only once the IOMMU denies every device (`build_windows`, IOMMU-SPEC 2.4).
     {
-        let nodes = crate::dtb::dtb_blob()
-            .and_then(|b| kcore::fdt::parse(b).ok())
-            .unwrap_or_default();
+        let nodes: &'static [kcore::fdt::Node] = crate::dtb::boot_tree().unwrap_or_default();
         let ram: alloc::vec::Vec<(u64, u64)> =
             memory.iter().chain(reserved.iter()).copied().collect();
-        crate::iommu::discover(&nodes, &ram);
-        crate::aia::discover(&nodes, &ram, crate::iommu::kernel_sources());
+        crate::iommu::discover(nodes, &ram);
+        crate::aia::discover(
+            nodes,
+            &crate::dtb::intc_harts(),
+            &ram,
+            crate::iommu::kernel_sources(),
+        );
         let mut driven: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
         driven.extend(crate::console::base().map(|b| (b, 0x1000)));
         driven.extend(crate::finisher::base().map(|b| (b, 0x1000)));
@@ -965,7 +988,7 @@ pub fn init() {
         for host in nodes.iter().filter(|n| {
             n.is_compatible(kcore::iommutree::PCI_HOST)
                 && n.prop("iommu-map").is_some()
-                && !kcore::iommutree::fully_behind_the_iommu(n, &nodes)
+                && !kcore::iommutree::fully_behind_the_iommu(n, nodes)
         }) {
             use core::fmt::Write;
             let _ = writeln!(
@@ -1070,7 +1093,8 @@ pub fn init() {
     )
     .dma_total_pages;
     *JOBS.lock() = Some(kcore::job::Jobs::new());
-    for slot in &SECTION_MM {
+    // (the boot hart's view; the other harts' are made by `size_for` once the device tree's hart count is known)
+    for slot in SECTION_MM.iter() {
         // SAFETY: boot, one hart, before any session: nothing reaches the slots yet (`MmSlot`).
         unsafe {
             *slot.mm.get() = mm
@@ -1116,7 +1140,7 @@ static mut WINDOWS: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
 /// `init` until then.
 #[allow(clippy::type_complexity)]
 static mut WINDOW_INPUTS: Option<(
-    alloc::vec::Vec<kcore::fdt::Node>,
+    &'static [kcore::fdt::Node],
     alloc::vec::Vec<(u64, u64)>,
     alloc::vec::Vec<(u64, u64)>,
 )> = None;
@@ -1132,7 +1156,7 @@ pub fn build_windows() {
     // SAFETY: boot code, one hart, before any other hart or thread runs and before anything reads `WINDOWS`.
     unsafe {
         if let Some((nodes, driven, ram)) = (*addr_of_mut!(WINDOW_INPUTS)).take() {
-            *addr_of_mut!(WINDOWS) = kcore::devwin::device_windows(&nodes, &driven, &ram);
+            *addr_of_mut!(WINDOWS) = kcore::devwin::device_windows(nodes, &driven, &ram);
         }
     }
 }

@@ -7,7 +7,6 @@ horizon: long
 complexity: H
 change_risk: H
 epic: wake-observers
-blocked_by: [KSC0]
 refs: [OD275, OD277, W-SPEC, SCHED-SMP-SPEC, C3, C3b, PK1, PQ1, docs/prompts/sync-scale.md]
 ---
 

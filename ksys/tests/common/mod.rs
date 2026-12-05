@@ -293,7 +293,7 @@ impl ksys::Machine for WorldMachine<'_> {
         _cell: &klock::aslock::AsCell,
         _batch: &kcore::unmapbatch::UnmapBatch,
         _remote: bool,
-    ) -> u64 {
+    ) -> usize {
         0
     }
     fn harts_online(&self) -> u64 {

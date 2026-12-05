@@ -29,9 +29,9 @@ impl Machine for Tlb {
         cell: &klock::aslock::AsCell,
         _batch: &kcore::unmapbatch::UnmapBatch,
         _remote: bool,
-    ) -> u64 {
+    ) -> usize {
         self.asked += 1;
-        cell.ran_on().targets_after_change()
+        cell.ran_on().targets_after_change().count()
     }
 }
 

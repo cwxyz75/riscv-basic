@@ -41,13 +41,15 @@ pub(super) fn user_thread_main(token: usize) {
     crate::percpu::this()
         .active_aspace
         .store(token, Ordering::SeqCst);
+    // (published under the lock and before any later mark can be read as absent: a kill that lands after this unlock finds this hart published and kicks it;
+    // the lock-free calls read it too: L14)
     crate::percpu::this()
         .cur_pid
-        .store(ts.pid, Ordering::Relaxed); // (the lock-free calls read it: L14)
-                                           // The lock is released here, with interrupts still off: only `enter_user`'s own instructions
-                                           // (loads from this thread's stack and CSR writes) run before `sret`.
-                                           // (EX1) the image the thread starts from (the spawner's or an earlier `thread_write_state`'s, or the one made at registration), with its FP and
-                                           // vector state loaded if a write gave it any, in this hart's entry frame
+        .store(ts.pid, Ordering::SeqCst);
+    // The lock is released here, with interrupts still off: only `enter_user`'s own instructions
+    // (loads from this thread's stack and CSR writes) run before `sret`.
+    // (EX1) the image the thread starts from (the spawner's or an earlier `thread_write_state`'s, or the one made at registration), with its FP and
+    // vector state loaded if a write gave it any, in this hart's entry frame
     let entry_frame = entry_frame_of(&ts);
     crate::bkl::unlock();
     user_mode_entered();
@@ -120,17 +122,11 @@ fn enter_token(pid: u64) -> u64 {
 fn entry_frame_of(ts: &ksys::ThreadStart) -> *const crate::trap::TrapFrame {
     let hart = crate::percpu::this().index.load(Ordering::Relaxed);
     // SAFETY: the pointer is to this hart's one element, made without a reference to the array (the others' elements may be read by their harts
-    // meanwhile: a hart reads its own in `enter_user_frame`, after it dropped the lock), and the hart index is below the array's length (one element per hart). This hart alone writes it:
+    // meanwhile: a hart reads its own in `enter_user_frame`, after it dropped the lock), and the hart index is below the table's length (one element per hart). This hart alone writes it:
     // the object lock is held and interrupts are off, the hart index was read after the last switch point of this thread, and the element is read
     // again only by this hart's own `enter_user_frame` (T242), so this is the one reference to it while it lives. (Written in place, not built on the
     // stack and copied: KT13.)
-    let slot = unsafe {
-        &mut *ENTRY_FRAMES
-            .0
-            .get()
-            .cast::<crate::trap::TrapFrame>()
-            .add(hart)
-    };
+    let slot = unsafe { &mut *ENTRY_FRAMES.get(hart).0.get() };
     let written = with_state(|s| {
         s.thread_mut(thread::current())
             .and_then(|t| t.initial_regs.take())
@@ -166,12 +162,19 @@ fn start_image(ts: &ksys::ThreadStart) -> [u64; 32] {
 
 /// A hart's frame for the drop to user mode: the register image a new thread starts from is built here (not on the stack the assembly then
 /// copies it onto), used by this hart alone with interrupts off between the fill and the jump.
-struct EntryFrames(core::cell::UnsafeCell<[crate::trap::TrapFrame; crate::percpu::MAX_HARTS]>);
+struct EntryFrame(core::cell::UnsafeCell<crate::trap::TrapFrame>);
 // SAFETY: each hart touches only its own element, with interrupts off.
-unsafe impl Sync for EntryFrames {}
-static ENTRY_FRAMES: EntryFrames = EntryFrames(core::cell::UnsafeCell::new(
-    [const { crate::trap::TrapFrame::ZERO }; crate::percpu::MAX_HARTS],
-));
+unsafe impl Sync for EntryFrame {}
+/// One per hart: a table sized at boot from the device tree (OD279).
+static ENTRY_FRAMES: crate::percpu::Table<EntryFrame> = crate::percpu::Table::new(
+    EntryFrame(core::cell::UnsafeCell::new(crate::trap::TrapFrame::ZERO)),
+    || EntryFrame(core::cell::UnsafeCell::new(crate::trap::TrapFrame::ZERO)),
+);
+
+/// Size the per-hart entry frames (OD279).
+pub fn size_for(harts: usize) {
+    ENTRY_FRAMES.init(harts);
+}
 
 /// Wait for a process's thread to finish, tear the process down, and return its exit code.
 pub fn finish(pid: u64, tid: Tid) -> i32 {
@@ -316,6 +319,8 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
     any_state(|s| {
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
         let process = s.procs.remove(&pid);
+        // (the buckets it has sleepers in, which the end of the process visits and no others: KSC3)
+        let mut futex_index = None;
         if let Some(p) = process.as_ref() {
             // (it is no longer one of its job's processes, so no `job_kill` or exception channel looks at it; it still holds its use of the job until
             // `teardown_end`, so the chain is whole: T335 F)
@@ -326,6 +331,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
             let (charge, regions) = {
                 let held = klock::aslock::AsCell::hold(&p.aspace);
                 let a = held.get();
+                futex_index = a.futex_index_if_any().cloned();
                 (a.table_pages().saturating_add(1), a.regions_paid())
             };
             crate::ledger::dying_begin(pid, p.aspace.root(), (charge, regions));
@@ -336,15 +342,15 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
         }
         // nobody of this process sleeps on a futex any more (a killed sleeper has normally left
         // already; this is the backstop)
-        futex_table().forget_process_quiet(pid);
+        if let Some(index) = futex_index {
+            futex_table().forget_process_quiet(pid, &index);
+        }
         process
     })
 }
 
-/// The handles one slice of a teardown closes, and the objects one slice of its sweep looks at (T206: SCHED-SMP-SPEC X4, no section proportional to
-/// what the process held or to the live objects of the system).
+/// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held).
 const TEARDOWN_HANDLES: usize = 256;
-const TEARDOWN_SWEEP: usize = 256;
 
 #[inline(never)]
 pub(super) fn teardown_objects(process: &mut Process) {
@@ -388,35 +394,15 @@ pub(super) fn teardown_objects(process: &mut Process) {
         }
         irq::window(); // (T206: interrupts are taken between the slices)
     };
-    // 2. anything still alive that nothing can reach (reference cycles): the sweep as the state machine of MM10, a slice per critical section. The roots
-    // are shaded a process table per slice (T206), the kernel's own table last; a handle made or moved once the sweep has begun marks its object (that is
-    // what the machine's barrier is for). Any sweep that began after the drain above collects what this process left, whoever began it: a running sweep
-    // is helped a slice at a time, and one is begun only when none has begun since the drain (T265, T278: many processes ending at once share sweeps
-    // instead of each running a pass over every live object after the others).
-    if !leaves_nothing {
-        loop {
-            let covered = locked_state(|s| {
-                match kcore::object::collect_step(mark, s.objs.sweep_epoch(), s.objs.sweep_active())
-                {
-                    kcore::object::CollectStep::Covered => true,
-                    kcore::object::CollectStep::Help => {
-                        let _ = s.sweep_slice(TEARDOWN_SWEEP);
-                        false
-                    }
-                    kcore::object::CollectStep::Start => {
-                        // (a sweep that cannot begin, for want of memory for its pending state, is tried again after the window)
-                        let _ = s.sweep_start();
-                        false
-                    }
-                }
-            });
-            if covered {
-                break;
-            }
-            irq::window();
-        }
+    // 2. anything still alive that nothing can reach (reference cycles) is the collector's (KSC6, OD297 layer 4): this teardown asks for a pass, in the
+    // section that decides whether one that began after its drain exists, and goes on: it runs no slice of a pass and waits for none. A pass that began after the
+    // drain (`mark` was read in the section that finished it, T265) no longer has these handles among its roots and covers it; an older one does not, so the
+    // request stays until a pass begins (T265, T278: many processes ending at once share the passes that begin after their drains). What the pass frees is
+    // freed after this process is gone, which is garbage's nature: nothing can reach it.
+    if !leaves_nothing && locked_state(|s| s.objs.request_pass_after(mark)) {
+        super::collector::kick();
     }
-    // (T206: what the sweep's freeing left owed is paid before the process is over, a bounded slice per critical section; a job exception channel whose
+    // (T206: what this drain's releases left owed (and any a pass's freeing left that the collector has not paid yet) is paid before the process is over, a bounded slice per critical section; a job exception channel whose
     // user end those slices freed has its kernel end reaped then, and what that leaves owed is paid the same way)
     loop {
         while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
@@ -483,10 +469,13 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // (KT9, T177: the address-space cell goes back to the pool when the space is out of it)
     // (the harts that ran the space, taken before the cell is vacated: its threads are all gone, so no hart can install it again, and a hart that ran it
     // and went offline since has flushed; OD158 (1), TLB2: each chunk's shootdown below reaches these)
-    let ran = process.aspace.ran_on().targets_after_change();
+    // (OD279: the bits stay in the vacated cell, which keeps them until it is armed again, so no set is made here: a teardown allocates nothing it cannot be refused)
     let asids = process.aspace.asids().snapshot_after_change();
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
-    teardown_mappings(pid, aspace, ran, &asids);
+    {
+        let ran = process.aspace.ran_on().after_change();
+        teardown_mappings(pid, aspace, &ran, &asids);
+    }
     teardown_vmos(&mut process);
     // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
     super::calls::drain_dying();
@@ -505,7 +494,7 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
 fn teardown_mappings(
     pid: u64,
     mut aspace: kcore::aspace::AddressSpace,
-    ran: u64,
+    ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
     // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
@@ -544,7 +533,7 @@ fn teardown_mappings(
 #[inline(never)]
 fn teardown_user_chunk(
     aspace: &mut kcore::aspace::AddressSpace,
-    ran: u64,
+    ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) -> bool {
     let mut mem = crate::vmofam::Session::call();
@@ -565,7 +554,7 @@ fn teardown_user_chunk(
 #[inline(never)]
 fn teardown_tables_chunk(
     aspace: &mut kcore::aspace::AddressSpace,
-    ran: u64,
+    ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) -> bool {
     let mut f_g = kmem::frames();
@@ -579,7 +568,7 @@ fn teardown_tables_chunk(
 fn teardown_finish(
     pid: u64,
     mut aspace: kcore::aspace::AddressSpace,
-    ran: u64,
+    ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
     let mut f_g = kmem::frames();
@@ -780,17 +769,29 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     }
     if whole {
         p.exit_code.get_or_insert(code);
-        p.killed.get_or_insert(code);
-        dying::note(pid, dying::Stage::Ending);
-        bump_attention();
-        // (siblings spinning in user mode on other harts must be told: with no periodic tick (L13) nothing else would stop them)
-        if !cfg!(feature = "fault-skip-kill-ipi") {
-            crate::smp::kick_others();
-        }
+        mark_whole_exit(p, pid, code);
     } else if p.threads_alive() == 0 {
         p.exit_code.get_or_insert(code);
     }
     Some((pid, p.detached, p.threads_alive(), first))
+}
+
+/// A whole-process exit's mark (`killed`) and the attention it raises: siblings spinning in user mode on other harts must be told (with no periodic tick,
+/// L13, nothing else would stop them). KSC2: the process's word moves after the mark, and the harts that run a thread of the process are kicked, no others.
+/// A frame of its own (KT13).
+#[inline(never)]
+fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
+    // (the cell's own reference: the mark below borrows the process whole)
+    let cell = p.aspace.clone();
+    crate::smp::raise_attention(
+        cell.attention(),
+        pid,
+        !cfg!(feature = "fault-skip-kill-ipi"),
+        || {
+            p.killed.get_or_insert(code);
+            dying::note(pid, dying::Stage::Ending);
+        },
+    );
 }
 
 /// The leaving thread's record goes, and with it its flags, its suspend state, its register images and its pending interrupt: its process and its
@@ -835,10 +836,11 @@ pub(crate) fn job_of_thread(tid: Tid) -> Option<JobId> {
 
 /// Charge the growth of the calling thread's handle table to its process's job (MM5; `HandleTable::settle_growth`): a job that cannot pay
 /// leaves the table unable to grow, so the calls that insert handles say QUOTA (OD188).
-pub(super) fn settle_handle_table(growth_at_entry: u64) {
-    // (the usual syscall grew no table anywhere while it ran: two loads and out, before the big lock is touched. `growth_at_entry` is the
-    // count when this call began, kept by the call itself, so a thread that was switched to another hart meanwhile still compares its own)
-    if kcore::handle::growth_events() == growth_at_entry && kcore::handle::clamped_tables() == 0 {
+pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
+    // (the usual syscall grew nothing in its own process's table: two loads and out, before the big lock is touched. KSC4: the record is that table's, which the
+    // call read through the hart when it began, so a table that grew anywhere else, or a thread switched to another hart meanwhile, change nothing. No record
+    // (a hart with no process published): the section looks)
+    if growth.is_some_and(|g| !g.unsettled()) {
         return;
     }
     locked_state(|s| {
@@ -848,9 +850,6 @@ pub(super) fn settle_handle_table(growth_at_entry: u64) {
         let Some(p) = s.procs.get_mut(&pid) else {
             return;
         };
-        if p.handles.slot_bytes() == p.handles.charged() {
-            return; // (the usual case: no growth, nothing to take)
-        }
         let job = p.job;
         let mut j_g = kmem::jobs();
         let j = j_g.parts();
@@ -890,7 +889,12 @@ pub(super) fn park_while_stopped() {
         // (one lookup of the process for all three questions: this runs on every return to user mode)
         let (killed, stopped, suspended) = any_state(|s| {
             let tid = thread::current();
-            let p = s.pid_of(tid).and_then(|pid| s.procs.get(&pid));
+            let pid = s.pid_of(tid);
+            let p = pid.and_then(|pid| s.procs.get(&pid));
+            // (KSC2, K6: this hart publishes the process and reads its attention word **before** the marks below: a kill, stop or suspend that lands after
+            // this is told to this hart by its kick, or moves the word this hart will find moved at its next trap. A pass after a sleep, perhaps on another
+            // hart, publishes there)
+            super::trap::publish_running(pid.unwrap_or(0), p.map(|p| &p.aspace));
             (
                 p.and_then(|p| p.killed),
                 p.is_some_and(|p| p.stopped),

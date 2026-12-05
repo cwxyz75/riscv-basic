@@ -93,6 +93,10 @@ fn note_release(class: Class, instance: u32) {
 pub fn lock_taken(class: Class) {
     note_acquire(class, 0);
 }
+/// The console's take, counted once it is the hart's (`waited`: the time from its first look at the held lock, 0 when it was free).
+pub fn lock_counted(class: Class, contended: bool, waited: u64) {
+    count_take(class, contended, waited);
+}
 pub fn lock_released(class: Class) {
     note_release(class, 0);
 }
@@ -166,12 +170,21 @@ pub fn lock() {
     #[cfg(feature = "latency-trace")]
     let asked = crate::timer::now();
     let spins = core::cell::Cell::new(0u64);
+    // (KSC1: the take is contended when it had to look twice, and its wait is timed from the first look)
+    let first_wait = core::cell::Cell::new(0u64);
     LOCK.lock(me, &percpu::this().bkl_depth, || {
+        if first_wait.get() == 0 {
+            first_wait.set(crate::timer::now().max(1));
+        }
         core::hint::spin_loop();
         let mut n = spins.get();
         spin_watchdog(&mut n, "the big kernel lock", true);
         spins.set(n);
     });
+    match first_wait.get() {
+        0 => count_take(Class::Obj, false, 0),
+        t0 => count_take(Class::Obj, true, crate::timer::now().saturating_sub(t0)),
+    }
     OWNER.store(me as usize + 1, Ordering::Relaxed);
     percpu::this().bkl_takes.fetch_add(1, Ordering::Relaxed);
     #[cfg(debug_assertions)]
@@ -185,6 +198,11 @@ pub fn lock() {
 
 /// Does this hart hold the lock now (for real: unlike `held`, false before `enforce` too)?
 pub fn holds() -> bool {
+    // (the lock is held with interrupts off alone: with them on, the caller is a thread that may be moved to another hart between `who()` and the look, and
+    // would be told that the hart it lands on holds the lock, so `ensure` would run its closure unlocked)
+    if crate::irq::enabled() {
+        return false;
+    }
     LOCK.held_by(who())
 }
 
@@ -211,6 +229,7 @@ pub fn try_lock() -> bool {
         OWNER.store(me as usize + 1, Ordering::Relaxed);
         if !reentrant {
             percpu::this().bkl_takes.fetch_add(1, Ordering::Relaxed); // (an outermost take, as `lock` counts it: the spin report reads it)
+            count_take(Class::Obj, false, 0);
         }
         true
     } else {
@@ -292,7 +311,7 @@ fn takes_of(owner: u64) -> u64 {
     owner
         .checked_sub(1)
         .and_then(|h| usize::try_from(h).ok())
-        .filter(|&h| h < crate::smp::started().min(percpu::MAX_HARTS))
+        .filter(|&h| h < crate::smp::started())
         .map_or(0, |h| percpu::hart(h).bkl_takes.load(Ordering::Relaxed))
 }
 
@@ -340,6 +359,13 @@ pub fn is_free() -> bool {
 /// The machine `klock`'s locks run on: this kernel's interrupt control, hart identity and order checker.
 pub struct Machine;
 
+/// Count a take of a lock of `class` on this hart (KSC1: `debug_stat` 310 to 315). Every lock that reaches the order checker comes through here
+/// (the `klock` spin locks by `Machine::counted`, the object lock and the console's by their own take).
+#[inline(always)]
+fn count_take(class: Class, contended: bool, waited: u64) {
+    percpu::this().lock_stats.record(class, contended, waited);
+}
+
 /// Count a take of one of the three memory locks on this hart (T304, `PerHart::mem_takes`): what the suite's lock-narrowing tests read.
 #[inline(always)]
 fn count_mem_take(class: Class) {
@@ -385,6 +411,12 @@ impl klock::Machine for Machine {
         note_acquire(class, instance);
         count_mem_take(class);
         crate::chaos::point(crate::chaos::Point::Acquired);
+    }
+    fn cycles() -> u64 {
+        crate::timer::now()
+    }
+    fn counted(class: Class, contended: bool, waited: u64) {
+        count_take(class, contended, waited);
     }
     fn released(class: Class, instance: u32) {
         note_release(class, instance);

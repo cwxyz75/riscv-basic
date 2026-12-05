@@ -198,6 +198,8 @@ pub fn init_state() {
 #[cold]
 #[inline(never)]
 fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
+    // (KSC3, OD298: the futex buckets, sized by the harts started, before any thread can wait)
+    waits::init_futex_buckets(crate::smp::started());
     let mut s = UserState::with_irq_slots(crate::aia::slots());
     // the backstops (PL8): derived from the RAM the machine has, the kernel-stack window's slots bounding the threads
     let b = kcore::limits::Backstops::for_ram(
@@ -457,10 +459,12 @@ fn process_name(s: &UserState, pid: u64) -> kcore::name::DisplayName {
 /// may hold the state), so it never waits and never reads state another reference is changing. `None` otherwise. **Display only (NM1).**
 pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
     // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when this hart holds no lock at all)
+    let was = irq::save_and_disable();
+    // (interrupts off for the reads: the hart's lock record is read by its own hart with interrupts off alone)
     if crate::bkl::holds() || !crate::percpu::this().held.with(|h| h.is_empty()) {
+        irq::restore(was);
         return None;
     }
-    let was = irq::save_and_disable();
     let name = if crate::bkl::try_lock() {
         // (the object lock is ours, taken just above, and this hart did not hold it before, so no closure up this stack has the state open)
         let n = Some(locked_state(|s| process_name(s, pid)));
@@ -522,6 +526,7 @@ pub enum LoadError {
 
 mod aslocks;
 mod calls;
+pub(crate) mod collector;
 pub(crate) mod dying;
 mod fence;
 mod kobjects;
@@ -545,8 +550,14 @@ pub use loader::*;
 pub use syslib::publish_harts_online;
 #[allow(unused_imports)]
 pub use trap::*;
+
 #[allow(unused_imports)]
 pub use waits::*;
+
+/// Size the user layer's per-hart tables from the device tree's hart count (OD279; the timer hints are made later, at `init`, when the harts have started).
+pub fn size_for(harts: usize) {
+    lifecycle::size_for(harts);
+}
 #[allow(unused_imports)]
 pub use wake::*;
 

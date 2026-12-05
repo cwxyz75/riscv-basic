@@ -27,10 +27,10 @@ impl Machine for Tlb {
         cell: &klock::aslock::AsCell,
         _batch: &kcore::unmapbatch::UnmapBatch,
         _remote: bool,
-    ) -> u64 {
+    ) -> usize {
         let harts = cell.ran_on().targets_after_change();
-        self.asked.push(harts);
-        harts
+        self.asked.push(harts.word(0));
+        harts.count()
     }
 }
 
@@ -853,4 +853,71 @@ fn a_writeback_begin_holds_no_space_and_protects_the_mappers_one_at_a_time() {
             "process {pid} still writes"
         );
     }
+}
+
+/// KSC4: the pagers whose request channel lost its reader are found from the registry's log of destroyed peers, not by a look at every pager. The index
+/// (`closed_pagers_indexed`) must equal the scan it replaced (`closed_pagers_scan`) after every step of a random run of creating pagers, closing a
+/// channel's user end, destroying a pager and reaping.
+#[test]
+fn the_index_of_dead_pager_channels_equals_the_scan_after_random_operations() {
+    let mut w = world();
+    // (pager ids count from 1 in creation order: the vector's index plus one)
+    let mut made = vec![(w.pager, w.chan)];
+    let mut open = vec![true];
+    let mut gone = vec![false];
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut reaped = 0;
+    for step in 0..600 {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let pick = (seed >> 40) as usize;
+        match (seed >> 33) % 5 {
+            0 if made.len() < 28 => {
+                let r = pager_create(&mut w.us, &mut w.jobs, 1, [0; 6]).unwrap();
+                made.push(r);
+                open.push(true);
+                gone.push(false);
+            }
+            1 | 2 => {
+                let i = pick % made.len();
+                if open[i] {
+                    let p = w.us.procs.get_mut(&1).unwrap();
+                    p.handles.close(&mut w.us.objs, Handle(made[i].1)).unwrap();
+                    open[i] = false;
+                }
+            }
+            3 => {
+                let i = pick % made.len();
+                if !gone[i] {
+                    pager_destroyed(
+                        &mut w.us,
+                        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                        i as u64 + 1,
+                    );
+                    gone[i] = true;
+                }
+            }
+            _ => {
+                let want = closed_pagers_scan(&w.us);
+                reaped += want.len();
+                reap_closed_channels(
+                    &mut w.us,
+                    &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                );
+                for p in want {
+                    assert!(!w.us.pagers.exists(p), "step {step}: pager {p} was reaped");
+                }
+                assert!(closed_pagers_scan(&w.us).is_empty());
+            }
+        }
+        assert_eq!(
+            closed_pagers_indexed(&w.us),
+            closed_pagers_scan(&w.us),
+            "step {step}: the index is the scan"
+        );
+    }
+    assert!(reaped > 3, "the run reaped some pagers ({reaped})");
+    // (the watch room: every armed watch has its place in the log, so logging never overflowed)
+    assert!(!w.us.objs.closed_overflow_take(kcore::object::CLOSE_PAGER));
 }

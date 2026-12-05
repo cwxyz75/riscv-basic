@@ -55,15 +55,15 @@ impl Machine for Tlb {
         cell: &klock::aslock::AsCell,
         _batch: &kcore::unmapbatch::UnmapBatch,
         remote: bool,
-    ) -> u64 {
+    ) -> usize {
         let harts = cell.ran_on().targets_after_change();
         if remote {
             self.shootdowns += 1;
-            self.asked.push(harts);
+            self.asked.push(harts.word(0));
         }
         self.flushes += 1;
         if remote {
-            harts
+            harts.count()
         } else {
             0
         }
@@ -73,7 +73,7 @@ impl Machine for Tlb {
     }
     fn icache_sync_space(&mut self, cell: &klock::aslock::AsCell) {
         self.icache_spaces
-            .push(cell.ran_on().targets_after_change());
+            .push(cell.ran_on().targets_after_change().word(0));
     }
     fn random_below(&mut self, _n: u64) -> u64 {
         self.randoms += 1;

@@ -15,6 +15,7 @@ pub mod aia {
     }
     pub fn discover(
         nodes: &[kcore::fdt::Node],
+        intc: &kcore::fdt::IntcHarts,
         ram: &[(u64, u64)],
         kernel: alloc::vec::Vec<KernelSource>,
     ) {
@@ -438,13 +439,24 @@ pub mod cpu {
     pub fn tlb_flush_asid(asid: u16) {
         unimplemented!()
     }
-    /// Have the harts in `set` (a bit per hart index) drop cached translations: of `asid` (`None`: of every ASID), of the byte range `(start, length)`
-    /// (`None`: all of them). Returns the harts reached. (A stub: AR1c.)
-    pub fn tlb_shootdown(set: u64, asid: Option<u16>, range: Option<(u64, u64)>) -> u64 {
+    /// Have the harts in `set` drop cached translations: of `asid` (`None`: of every ASID), of the byte range `(start, length)`
+    /// (`None`: all of them). (A stub: AR1c.)
+    pub fn tlb_shootdown(
+        in_set: &dyn Fn(usize) -> bool,
+        asid: Option<u16>,
+        range: Option<(u64, u64)>,
+    ) {
         unimplemented!()
     }
-    /// Have the harts in `set` make their instruction fetches agree with memory. Returns the harts reached. (A stub: AR1c.)
-    pub fn icache_shootdown(set: u64) -> u64 {
+    /// Have the harts in `set` make their instruction fetches agree with memory. (A stub: AR1c.)
+    pub fn icache_shootdown(in_set: &dyn Fn(usize) -> bool) {
+        unimplemented!()
+    }
+    /// Record the order of the `started` harts by their ids for the remote fences. (A stub: AR1c.)
+    pub fn size_for(harts: usize) {
+        unimplemented!()
+    }
+    pub fn set_rfence_order(started: usize) {
         unimplemented!()
     }
     pub fn enable_cache_block_ops() -> bool {
@@ -454,6 +466,9 @@ pub mod cpu {
         unimplemented!()
     }
     pub fn seed_csr_read() -> usize {
+        unimplemented!()
+    }
+    pub fn instret() -> u64 {
         unimplemented!()
     }
     #[cfg(feature = "fatal-trap-demo")]

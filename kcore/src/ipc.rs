@@ -47,7 +47,14 @@ impl Message {
 }
 
 impl Channel {
+    /// The data bytes queued here (KSC4: kept with the queue, so a signal evaluation and a write's room test are O(1); `queue_scan` is the sum it replaced, the
+    /// oracle of the tests).
     fn queued_bytes(&self) -> usize {
+        self.queued
+    }
+
+    /// The sum of the queue's data bytes, walked (the oracle of `queued`).
+    fn queue_scan(&self) -> usize {
         self.queue.iter().map(|m| m.data.len()).sum()
     }
 
@@ -76,7 +83,12 @@ pub struct Channel {
     peer: Option<ObjId>,
     /// Messages written by the peer, waiting to be read from this end.
     queue: VecDeque<Message>,
+    /// The data bytes of `queue`, kept with it (KSC4): added where a message is queued, taken off where one leaves.
+    queued: usize,
     peer_closed: bool,
+    /// The owner's watch of the death of this end's peer (KSC4): the kind and tag the registry logs when the peer is destroyed (`Registry::close_watch_reserve`).
+    /// Armed until then, so an end that is destroyed first leaves the registry's count.
+    close_tag: Option<(usize, u64)>,
     /// The serial the next queued message gets (OD161).
     next_serial: u64,
     /// The kernel bytes charged for room kept on this end's queue (`channel_reserve_queue`: an exception channel's user end, T257), credited with
@@ -729,9 +741,16 @@ impl Object for KObj {
     fn record_bytes(&self) -> u64 {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
-            KObj::Timer(_) => crate::timer::RECORD_BYTES,
+            KObj::Timer(_) => crate::timer::record_bytes(),
             KObj::Channel(c) => c.reserved,
             _ => 0,
+        }
+    }
+
+    fn close_watch(&self) -> Option<(usize, u64)> {
+        match self {
+            KObj::Channel(c) => c.close_tag,
+            _ => None,
         }
     }
 
@@ -740,6 +759,7 @@ impl Object for KObj {
             KObj::Channel(c) => {
                 c.peer = None;
                 c.peer_closed = true;
+                c.close_tag = None;
             }
             KObj::Socket(s) => {
                 s.peer = None;
@@ -826,13 +846,18 @@ impl<'a> Quota<'a> {
                 .map_err(|e| e.status())?;
         }
         settle(reg, self.jobs);
-        // (room for the object's destruction to record itself, before anything is charged or made: KT9)
-        reg.reserve_for(n as usize)?;
+        // (room for the object's destruction to record itself, before anything is charged or made: KT9. KSC6: a refusal for the registry's room, the job's
+        // objects or its kernel bytes is for room that garbage may hold: the kernel waits for a pass before it answers)
+        if let Err(e) = reg.reserve_for(n as usize) {
+            reg.note_short();
+            return Err(e);
+        }
         match self.job() {
             Some(job) => {
-                self.jobs
-                    .charge(job, Resource::Objects, n)
-                    .map_err(|e| e.status())?;
+                if let Err(e) = self.jobs.charge(job, Resource::Objects, n) {
+                    reg.note_short();
+                    return Err(e.status());
+                }
                 // (the bodies' memory: all or nothing with the count)
                 if self
                     .jobs
@@ -844,6 +869,7 @@ impl<'a> Quota<'a> {
                     .is_err()
                 {
                     self.jobs.credit(job, Resource::Objects, n);
+                    reg.note_short();
                     return Err(Status::Quota);
                 }
                 // each charged object holds a use of its job until its credit is applied
@@ -916,8 +942,11 @@ fn create_room(reg: &Kobjs, table: &mut HandleTable, n: usize) -> Result<(), Sta
     if table.room() < n {
         return Err(Status::Quota);
     }
-    // (the promised objects count: their room is kept, T257; and so do the koids left, CNT1)
-    reg.admit(n)?;
+    // (the promised objects count: their room is kept, T257; and so do the koids left, CNT1. KSC6: a refusal here is for room garbage may hold)
+    if let Err(e) = reg.admit(n) {
+        reg.note_short();
+        return Err(e);
+    }
     table.reserve(n).map_err(|_| Status::NoMemory)?;
     Ok(())
 }
@@ -1136,7 +1165,9 @@ fn new_channel_end(reg: &mut Kobjs, job: Option<JobId>) -> ObjId {
         KObj::Channel(Channel {
             peer: None,
             queue: VecDeque::new(),
+            queued: 0,
             peer_closed: false,
+            close_tag: None,
             next_serial: 0,
             reserved: 0,
             name: crate::name::DisplayName::EMPTY,
@@ -1355,6 +1386,7 @@ fn enqueue_message(
     if let Some(KObj::Channel(p)) = reg.get_mut(peer) {
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
+        p.queued = p.queued.saturating_add(bytes.len());
         p.queue.push_back(Message {
             data: bytes,
             handles: entries,
@@ -1621,6 +1653,7 @@ fn commit_take(reg: &mut Kobjs, jobs: &mut Jobs, me: ObjId, i: usize) -> Vec<u8>
         unreachable!()
     };
     let msg = c.queue.remove(i).expect("found");
+    c.queued = c.queued.saturating_sub(msg.data.len());
     if let Some((caller, call)) = msg.caller {
         // a call's request was read: its reader is lent the caller's priority (the kernel does it after the call, L22)
         reg.note_dequeued_call(caller, call);
@@ -3390,7 +3423,7 @@ pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
 }
 
 /// A new timer, homed on the calling hart, with a handle carrying `Rights::TIMER` (OF1): charged to `q`'s job as an object (and for its record in the timer table,
-/// `timer::RECORD_BYTES`), under the creation policy's TIMER bit. The slot and its entry in every hart's queue are made here, the one place a timer can say
+/// `timer::record_bytes`), under the creation policy's TIMER bit. The slot and its entry in every hart's queue are made here, the one place a timer can say
 /// NO_MEMORY; everything after allocates nothing. The slack starts at the creating thread's (`env.slack`, SCHED-SMP-SPEC 4.11, amendment 2026-12-03).
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn timer_create_in(
@@ -3401,7 +3434,7 @@ pub fn timer_create_in(
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
     let slot = reg.timers.alloc(env.hart, env.slack)?;
-    if let Err(e) = q.objects_with(reg, 1, crate::timer::RECORD_BYTES, abi::deny::TIMER) {
+    if let Err(e) = q.objects_with(reg, 1, crate::timer::record_bytes(), abi::deny::TIMER) {
         reg.timers.destroy(slot);
         return Err(e);
     }
@@ -4227,4 +4260,38 @@ pub fn port_queue(
     payload: [u8; abi::port_packet::PAYLOAD_BYTES],
 ) -> Result<(), Status> {
     port_queue_in(reg, table, port, key, payload, &mut Jobs::new())
+}
+
+/// KSC4: ask the registry to log the destruction of the peer of channel end `h` (a handle in `table`) under `(kind, tag)` (`object::CLOSE_PAGER`, ...), so that
+/// the owner finds the ends whose peer has gone from a list of those, not by looking at every end it keeps. Room for the log entry is made here
+/// (`NoMemory`), and nothing is changed on an error. `BadHandle` for a handle that is not a live channel end, `BadState` for an end whose peer has gone already.
+pub fn channel_watch_peer_close(
+    reg: &mut Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    kind: usize,
+    tag: u64,
+) -> Result<(), Status> {
+    let obj = table.get(h).map_err(|_| Status::BadHandle)?.obj;
+    match reg.get(obj) {
+        Some(KObj::Channel(c)) if c.peer_closed || c.close_tag.is_some() => {
+            return Err(Status::BadState)
+        }
+        Some(KObj::Channel(_)) => {}
+        _ => return Err(Status::BadHandle),
+    }
+    reg.close_watch_reserve(kind)?;
+    if let Some(KObj::Channel(c)) = reg.get_mut(obj) {
+        c.close_tag = Some((kind, tag));
+    }
+    Ok(())
+}
+
+/// The two figures of the data bytes queued at channel end `obj`: the one kept with the queue, and the queue summed (KSC4: they are always equal; the
+/// tests compare them after random operations). `None` for an object that is not a live channel end.
+pub fn channel_queued_check(reg: &Kobjs, obj: ObjId) -> Option<(usize, usize)> {
+    match reg.get(obj) {
+        Some(KObj::Channel(c)) => Some((c.queued_bytes(), c.queue_scan())),
+        _ => None,
+    }
 }

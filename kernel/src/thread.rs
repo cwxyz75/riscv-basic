@@ -184,10 +184,13 @@ pub fn set_user_name(tid: Tid, name: kcore::name::DisplayName) -> bool {
 /// table is taken, has no such thread or the thread is a kernel thread (it has no process); never waits.
 pub fn try_user_label(tid: Tid) -> Option<(kcore::name::DisplayName, u64)> {
     // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when taking `TT` is legal now)
-    if crate::percpu::this()
+    // (interrupts off for the read: the hart's lock record is read by its own hart with interrupts off alone)
+    let was = irq::save_and_disable();
+    let illegal = crate::percpu::this()
         .held
-        .with(|h| h.check(klock::Class::Tt, 0).is_err())
-    {
+        .with(|h| h.check(klock::Class::Tt, 0).is_err());
+    irq::restore(was);
+    if illegal {
         return None;
     }
     let g = KERNEL.try_lock()?;
@@ -481,7 +484,7 @@ fn idle_stat(which: u64) -> u64 {
     if which == 215 {
         return crate::irq::WINDOWS.load(Relaxed);
     }
-    (0..crate::percpu::MAX_HARTS)
+    (0..crate::percpu::count())
         .map(|h| {
             let p = crate::percpu::hart(h);
             match which {
@@ -644,8 +647,7 @@ fn hart_idle_step() -> bool {
             let timers_left = crate::user::timers::evacuate(hart());
             let left = sched().evacuate(hart()).saturating_add(timers_left);
             // (what moved away may be a sleeper whose timer is now on a hart asleep with nothing armed, or a thread queued there: those harts are marked and must look)
-            let pokes = sched().take_pokes();
-            send_pokes(pokes, hart());
+            send_pokes(hart());
             if left != 0 {
                 return true;
             }
@@ -998,14 +1000,14 @@ pub fn take_spawn_pin() -> Option<usize> {
 /// (`kstack.rs`).
 ///
 /// **This cannot fail for want of a slot (OD294).** The window's kernel part (`kcore::kwindow::kernel_slots`) has a slot for each kernel thread the kernel's
-/// own code makes (the boot hart's idle thread, the boot loader's first program and the serial bridge beside it, and in a test kernel the self-tests' threads), a user thread's stack is
+/// own code makes (the boot hart's idle thread, the boot loader's first program and the serial bridge beside it, the collector, and in a test kernel the self-tests' threads), a user thread's stack is
 /// counted against the other part (the thread backstop, until it is reaped), and no call a program can make creates a kernel thread. What is left is memory
 /// for the stack's four frames, which these callers have at boot or, in a test kernel, from the kernel's reserve (`limits::RESERVE_KERNEL_THREADS`); a kernel
 /// that has none cannot run, and a debug kernel says which of the two it was.
 #[allow(clippy::panic)] // INVARIANT: see above: not reachable from a program; frames for a kernel thread's stack at boot (or from the reserve): running out is the kernel's own bug
 fn new_kthread(name: &'static str, entry: fn(usize), arg: usize, detached: bool) -> KThread {
     let Some(stack) = crate::kstack::alloc() else {
-        panic!("no memory for a kernel thread's stack (a slot is reserved for it: the frames are what ran out)");
+        panic!("no stack for a kernel thread (the window's kernel slots, `kwindow::BOOT_THREADS`, or the memory for its frames, ran out)");
     };
     kthread_on(stack, name, entry, arg, detached)
 }
@@ -1042,12 +1044,8 @@ fn finish_switch() {
 /// lock but the scheduler's own (interrupts off), so the resumed thread runs it before it waits for the big kernel lock.
 fn switch_done() {
     let h = hart();
-    let pokes = {
-        let sc = sched();
-        sc.switched(h);
-        sc.take_pokes()
-    };
-    send_pokes(pokes, h);
+    sched().switched(h);
+    send_pokes(h);
     program_timer();
     // a mark that is still set (a wake that came after this hart's last settle) must not be left without its flag
     if sched().resched_pending(h) {
@@ -1106,11 +1104,8 @@ fn drop_reaped(tid: Tid, gone: Option<KThread>) {
 /// the return to user mode, or the thread's own block, yield or exit. Interrupts are off; the big kernel lock is held except on the quiet `futex_wake` path (L14).
 fn note_resched() {
     let h = hart();
-    let (pokes, switch) = {
-        let sc = sched();
-        (sc.take_pokes(), sc.resched_pending(h))
-    };
-    send_pokes(pokes, h);
+    let switch = sched().resched_pending(h);
+    send_pokes(h);
     if switch {
         crate::percpu::this()
             .need_resched
@@ -1142,11 +1137,8 @@ pub fn preempt_point() {
 fn pick_next() -> Option<(*mut Context, *const Context)> {
     let mut k = kernel();
     let h = hart();
-    let (pokes, next) = {
-        let sc = sched();
-        (sc.take_pokes(), sc.current_on(h))
-    };
-    send_pokes(pokes, h);
+    let next = sched().current_on(h);
+    send_pokes(h);
     let running = running_here();
     if next == running {
         return None;
@@ -1241,27 +1233,29 @@ pub fn switch_if_designated() {
     reschedule();
 }
 
-/// Send a reschedule IPI to every hart in the bitmask (by dense index) except `me`.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: pokes is a non-zero mask of harts (the loop condition), so pokes - 1 cannot underflow
-fn send_pokes(mut pokes: u64, me: usize) {
+/// Send a reschedule IPI to every hart the scheduler owes a poke (a set by dense index, taken here: `Sched2::drain_pokes` hands each hart to one taker, a word at a
+/// time, allocating nothing), except `me` unless the poke is for this hart itself.
+fn send_pokes(me: usize) {
     #[cfg(feature = "fault-skip-poke")]
     {
-        let _ = (&mut pokes, me);
-        return; // negative control (L11d): every poke is lost
+        let _ = me;
+        sched().drain_pokes(|_| {}); // negative control (L11d): every poke is lost
+        return;
     }
-    // A poke for this hart itself (another hart marked it after this hart's own settle began, and this hart took the mask first):
-    // the mark is real and `pending` is set, so the hart must look again: an IPI to itself, taken as soon as interrupts are on.
-    if pokes & (1 << me) != 0 {
-        crate::smp::send_ipi(me, crate::percpu::IPI_RESCHED);
-    }
-    pokes &= !(1 << me);
-    while pokes != 0 {
-        let i = pokes.trailing_zeros() as usize;
-        pokes &= pokes - 1;
-        // (the scheduler marks only harts that have joined it, so every poke is for a hart that is up)
-        if i < crate::smp::started() && crate::percpu::hart(i).online.load(Ordering::Acquire) {
-            crate::smp::send_ipi(i, crate::percpu::IPI_RESCHED);
-        }
+    #[cfg(not(feature = "fault-skip-poke"))]
+    {
+        sched().drain_pokes(|i| {
+            if i == me {
+                // A poke for this hart itself (another hart marked it after this hart's own settle began, and this hart took the set first):
+                // the mark is real and `pending` is set, so the hart must look again: an IPI to itself, taken as soon as interrupts are on.
+                crate::smp::send_ipi(me, crate::percpu::IPI_RESCHED);
+            } else if i < crate::smp::started()
+                && crate::percpu::hart(i).online.load(Ordering::Acquire)
+            {
+                // (the scheduler marks only harts that have joined it, so every poke is for a hart that is up)
+                crate::smp::send_ipi(i, crate::percpu::IPI_RESCHED);
+            }
+        });
     }
 }
 
@@ -1278,16 +1272,16 @@ pub fn reschedule_this_hart() {
 /// (the caller then takes the big lock and calls `reschedule`); most of the time it need not.
 pub fn reschedule_fast() -> bool {
     let h = hart();
-    let (pokes, switch) = {
+    let switch = {
         let sc = sched();
         sc.reschedule_on(h);
         let switch = sc.current_on(h) != running_here();
         if !switch {
             sc.switched(h); // no switch after all: nothing is in transit
         }
-        (sc.take_pokes(), switch)
+        switch
     };
-    send_pokes(pokes, h);
+    send_pokes(h);
     program_timer();
     switch
 }
@@ -1348,25 +1342,21 @@ fn dump_thread(t: Tid) {
 /// one that counted (`kcore::watchdog`): a hart the host did not run (an oversubscribed host, the host-stall injector) is not the
 /// scheduler's fault, and the sample is void. A hart that shows no progress for 10 s while the thread waits is reported as stalled.
 #[cfg(debug_assertions)]
-#[allow(clippy::indexing_slicing)] // INVARIANT: the per-hart arrays are indexed `% MAX_HARTS`
 fn starvation_watchdog(h: usize, now: u64) {
     use kcore::watchdog::{Verdict, Watchdog};
-    /// Each sampling hart's `kcore::watchdog::Watchdog`, as its five words; only that hart touches its row (in its timer handler,
-    /// interrupts off).
-    static STATE: [[core::sync::atomic::AtomicU64; 5]; crate::percpu::MAX_HARTS] =
-        [const { [const { core::sync::atomic::AtomicU64::new(0) }; 5] }; crate::percpu::MAX_HARTS];
-    let h = h % crate::percpu::MAX_HARTS;
-    if now.saturating_sub(WD_AT[h].load(Ordering::Relaxed)) < WATCHDOG_PERIOD {
+    let wd_at = WD_AT.get(h);
+    if now.saturating_sub(wd_at.load(Ordering::Relaxed)) < WATCHDOG_PERIOD {
         return;
     }
-    WD_AT[h].store(now, Ordering::Relaxed);
+    wd_at.store(now, Ordering::Relaxed);
     let found = sched().starved(now, 500 * MS);
-    let row = &STATE[h];
+    let row = WD_STATE.get(h);
+    #[allow(clippy::indexing_slicing)] // INVARIANT: `from_fn` indexes the row's own length
     let mut w = Watchdog::from_words(core::array::from_fn(|i| row[i].load(Ordering::Relaxed)));
     let started = crate::smp::started();
     let verdict = w.sample(now, found, |x| {
         // (a hart's progress: the interrupts it took, read racily from another hart: a hint, used for this rule only)
-        if x < started.min(crate::percpu::MAX_HARTS) {
+        if x < started {
             let p = crate::percpu::hart(x);
             p.timer_ticks
                 .load(Ordering::Relaxed)
@@ -1496,8 +1486,24 @@ fn thread_record_text(tid: Tid) -> alloc::string::String {
 #[cfg(debug_assertions)]
 const WATCHDOG_PERIOD: u64 = 100 * MS;
 #[cfg(debug_assertions)]
-static WD_AT: [AtomicU64; crate::percpu::MAX_HARTS] =
-    [const { AtomicU64::new(0) }; crate::percpu::MAX_HARTS];
+static WD_AT: crate::percpu::Table<AtomicU64> =
+    crate::percpu::Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+/// Each sampling hart's `kcore::watchdog::Watchdog`, as its five words; only that hart touches its row (in its timer handler, interrupts off).
+#[cfg(debug_assertions)]
+static WD_STATE: crate::percpu::Table<[AtomicU64; 5]> =
+    crate::percpu::Table::new([const { AtomicU64::new(0) }; 5], || {
+        [const { AtomicU64::new(0) }; 5]
+    });
+
+/// Size the scheduler's per-hart tables for `harts` harts (OD279, `smp::size_for`).
+pub fn size_for(harts: usize) {
+    #[cfg(debug_assertions)]
+    {
+        WD_AT.init(harts);
+        WD_STATE.init(harts);
+    }
+    let _ = harts;
+}
 
 /// Arm this hart's one-shot timer (L13: there is no periodic tick) for the earliest of its scheduler's next event (a sleeper's hard
 /// expiry, a slice end when an equal peer waits) and, in debug builds while the hart has queued work, the next watchdog sample. Called
@@ -1514,7 +1520,7 @@ pub fn program_timer() -> Option<u64> {
     #[cfg(debug_assertions)]
     if sched().queued_on(h) > 0 {
         let at = WD_AT
-            .get(h % crate::percpu::MAX_HARTS)
+            .try_get(h)
             .map_or(0, |a| a.load(Ordering::Relaxed))
             .saturating_add(WATCHDOG_PERIOD);
         ev = Some(ev.map_or(at, |e| e.min(at)));
@@ -1544,16 +1550,16 @@ pub fn timer_interrupt() -> bool {
     if sched().cpu_poll(h) {
         crate::user::timers::cpu_tick(h);
     }
-    let (pokes, switch) = {
+    let switch = {
         let sc = sched();
         sc.tick_on(h, now);
         let switch = sc.current_on(h) != running_here();
         if !switch {
             sc.switched(h); // the designation came back to the running thread: nothing is in transit
         }
-        (sc.take_pokes(), switch)
+        switch
     };
-    send_pokes(pokes, h);
+    send_pokes(h);
     program_timer();
     switch
 }
@@ -1620,16 +1626,16 @@ pub fn yield_now() {
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn yield_fast() -> bool {
     let h = hart();
-    let (pokes, switch) = {
+    let switch = {
         let sc = sched();
         sc.yield_on(h).expect("running thread");
         let switch = sc.current_on(h) != running_here();
         if !switch {
             sc.switched(h); // nothing in transit when the thread stays
         }
-        (sc.take_pokes(), switch)
+        switch
     };
-    send_pokes(pokes, h);
+    send_pokes(h);
     program_timer();
     switch
 }
@@ -2047,7 +2053,7 @@ pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bo
 /// `wait_deadline_futex` for the quiet path of L19: **no big kernel lock** (the thread table is `TT`, the scheduler has its own locks, the switch
 /// releases a lock the thread does not hold). Interrupts are off (it runs inside a trap). `ready` must be readable with no lock. The thread
 /// prepares to block before it looks, as the full version does; nothing else of the full version is needed (the caller took the quiet path only
-/// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the attention epoch moved).
+/// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the running process's attention word moved).
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
     let mut slept = false;
@@ -2284,6 +2290,17 @@ pub fn wake_stat(which: u64) -> u64 {
         // the host has room, so two boots on one host do not collide), as `kcore::testlog::host_ports` packs them; 0 when the line has none
         15 => {
             crate::dtb::boot_arg_value("hostports=").map_or(0, |v| kcore::testlog::host_ports(&v))
+        }
+        // 340: which half of the 4 GiB kernel-only boot the kernel line asks for (`kpart=rest`: 1, every Kernel test but the thread-window one;
+        // `kpart=threads`: 2, that one test alone; 0 for any other boot: it runs with the rest). The 4 GiB boot outgrew its 300 s budget as one boot (TESTING.md, Budgets)
+        340 => {
+            if crate::dtb::boot_arg_present("kpart=rest") {
+                1
+            } else if crate::dtb::boot_arg_present("kpart=threads") {
+                2
+            } else {
+                0
+            }
         }
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
         // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test); CI runs the two as parallel jobs (TESTING.md, OD121)

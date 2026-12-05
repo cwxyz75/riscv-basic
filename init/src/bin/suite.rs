@@ -137,11 +137,11 @@ fn mem_takes_here() -> Option<(u64, [u64; 3])> {
         sys::debug_stat(242),
         sys::debug_stat(243),
     ];
-    let hart = r[0] >> 56;
-    if r.iter().any(|v| v >> 56 != hart) {
+    let hart = r[0] >> 48;
+    if r.iter().any(|v| v >> 48 != hart) {
         return None;
     }
-    let low = (1u64 << 56) - 1;
+    let low = (1u64 << 48) - 1;
     Some((hart, [r[0] & low, r[1] & low, r[2] & low]))
 }
 
@@ -182,6 +182,336 @@ fn mem_takes_of(
         let _ = core::fmt::Write::write_str(&mut d, "no attempt stayed on one hart");
         d
     })
+}
+
+/// KSC1 (OD275: acceptance is structural): the lock-take counters of the calling hart, per lock class, as `debug_stat` 310 to 312 give them (the class
+/// numbers are `klock::Class`'s, 1 to 17: `OBJ` is 1, `AS` 2). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
+/// closure between two and says what it cost, with the cost of the readings' own sections measured beside it (`least` and `net` take them out).
+#[derive(Clone, Copy)]
+struct LockTakes {
+    /// The hart the readings were made on.
+    hart: u64,
+    /// Per class (index = number less one): takes, contended takes, the time the contended ones waited.
+    per: [[u64; 3]; LockTakes::CLASSES],
+}
+
+impl LockTakes {
+    const CLASSES: usize = 17;
+    /// The class numbers the tests name.
+    const OBJ: usize = 0;
+    const AS: usize = 1;
+
+    fn read(which: u64, class: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [
+                rt::debug::handle() as usize,
+                which as usize,
+                class + 1,
+                0,
+                0,
+                0,
+            ],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+
+    /// Every class's counters on the calling hart; `None` when the readings were not all made on one hart. (Each reading is a `debug_stat` call, which
+    /// takes one section of `OBJ` for its handle check after it reads: so the readings of a snapshot are `OBJ` takes in the delta to the next one.)
+    fn snapshot() -> Option<LockTakes> {
+        let mut t = LockTakes {
+            hart: u64::MAX,
+            per: [[0; 3]; LockTakes::CLASSES],
+        };
+        let low = (1u64 << 48) - 1;
+        for class in 0..LockTakes::CLASSES {
+            for (field, which) in [310u64, 311, 312].into_iter().enumerate() {
+                let v = Self::read(which, class);
+                if v == u64::MAX {
+                    return None;
+                }
+                if t.hart == u64::MAX {
+                    t.hart = v >> 48;
+                } else if v >> 48 != t.hart {
+                    return None;
+                }
+                t.per[class][field] = v & low;
+            }
+        }
+        Some(t)
+    }
+
+    /// What was counted between `before` and a snapshot taken now: the raw difference, with the readings' own sections of `OBJ` in it. `None` when the two
+    /// were on different harts.
+    fn delta(before: &LockTakes) -> Option<LockTakes> {
+        let now = Self::snapshot()?;
+        if now.hart != before.hart {
+            return None;
+        }
+        let mut d = now;
+        for (c, row) in d.per.iter_mut().enumerate() {
+            for (f, v) in row.iter_mut().enumerate() {
+                *v = v.wrapping_sub(before.per[c][f]);
+            }
+        }
+        Some(d)
+    }
+
+    /// One bracket of `f`: the raw delta it cost, and the raw delta an empty bracket cost just before it (the readings' own sections). `None` when a
+    /// snapshot was on another hart than the first (a thread that moved away and back inside `f` is not seen; the least over attempts is what a test
+    /// keeps, see `LockTakes::least`).
+    fn bracket(f: &mut dyn FnMut() -> Outcome) -> Result<Option<(LockTakes, LockTakes)>, Detail> {
+        let Some(a) = Self::snapshot() else {
+            return Ok(None);
+        };
+        let Some(own) = Self::delta(&a) else {
+            return Ok(None);
+        };
+        let Some(b) = Self::snapshot() else {
+            return Ok(None);
+        };
+        f()?;
+        let Some(raw) = Self::delta(&b) else {
+            return Ok(None);
+        };
+        Ok((raw.hart == own.hart).then_some((own, raw)))
+    }
+
+    /// The element-wise least of two deltas: extra takes from the hart's other work (a tick, a tail, another thread) only add, to the bracket and to
+    /// its calibration alike, so the least of each over several attempts converges on the true value.
+    fn least(self, other: &LockTakes) -> LockTakes {
+        let mut r = self;
+        for (c, row) in r.per.iter_mut().enumerate() {
+            for (f, v) in row.iter_mut().enumerate() {
+                *v = (*v).min(other.per[c][f]);
+            }
+        }
+        r
+    }
+
+    /// `raw` less `own`, class by class.
+    fn net(raw: &LockTakes, own: &LockTakes) -> LockTakes {
+        let mut r = *raw;
+        for (c, row) in r.per.iter_mut().enumerate() {
+            for (f, v) in row.iter_mut().enumerate() {
+                *v = v.saturating_sub(own.per[c][f]);
+            }
+        }
+        r
+    }
+
+    fn takes(&self, class: usize) -> u64 {
+        self.per[class][0]
+    }
+}
+
+/// KSC1: the lock-take counters count per class, exactly. On one hart, a `handle_duplicate` and a `handle_close` of an event take `OBJ` exactly as
+/// many times as the code makes sections, and never `AS`.
+///
+/// The sections, read from `kernel/src/arch/riscv64/trap.rs` and `kernel/src/user/trap.rs`. Every call, whatever it is, costs 4 outside its own
+/// sections: the trap entry (`bkl::lock` around `fp::trap_entry`, 1) and the way back to user mode (`park_while_stopped`, `apply_pending_regs` and
+/// `activate_current`, one section each: 3); the tail's own take happens only when a switch, the heap or a kill is pending, which can only add
+/// (hence the least of several attempts). Then:
+/// * `handle_duplicate` (`object_call`): the call's section (`irq::without(dispatch)`, 1) and `commit_wake` (1; the call is not in the list that
+///   runs `notify`, and a duplicate grows no table, so `settle_handle_table` returns before the lock): 2.
+/// * `handle_close` (`object_call`): the call's section (1), the release of what the close left owed (`release_step`, one `locked_state`: 1, the close of
+///   a duplicate leaves nothing owed), the reap of closed job exception channels (`locked_state`, 1, nothing owed after), `notify` (`bkl::ensure`: 1)
+///   and `commit_wake` (1): 5.
+///
+/// So 4 + 2 + 4 + 5 = 15 in all (a first boot of this test read 6 for the duplicate alone and 9 for the close alone, which is how the fixed 4 was
+/// found: a count by reading only the call's own path had said 7). Two controls: an empty bracket costs nothing (the readings' own sections are taken out), and a call over memory (`vmo_write` into a
+/// new VMO takes the caller's `AS`) moves the `AS` counter, so the zero below is not a counter that never moves.
+fn lock_takes_are_counted_per_class() -> Outcome {
+    const OBJ_SECTIONS: u64 = (4 + 2) + (4 + 5);
+    let e = event()?;
+    // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
+    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ok(sys::handle_close(d), "close")?;
+    // over up to eight attempts (a thread moved between harts, or another thread's takes on the same hart, which can only add): the least raw delta and
+    // the least calibration delta of each bracket are kept, and the one is taken from the other
+    let mut least: [Option<(LockTakes, LockTakes)>; 3] = [None, None, None];
+    for _ in 0..8 {
+        let empty = LockTakes::bracket(&mut || Ok(()))?;
+        let pair = LockTakes::bracket(&mut || {
+            let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+            ok(sys::handle_close(d), "close")?;
+            Ok(())
+        })?;
+        let byte = [1u8];
+        let memory = LockTakes::bracket(&mut || {
+            let v = vmo(1)?;
+            ensure_eq!(
+                st(sys::vmo_write(v, 0, byte.as_ptr(), 1)),
+                Some(S::Ok),
+                "a write that commits a page"
+            );
+            ok(sys::handle_close(v), "close the VMO")?;
+            Ok(())
+        })?;
+        for (slot, got) in least.iter_mut().zip([empty, pair, memory]) {
+            let Some((own, raw)) = got else { continue };
+            *slot = Some(match *slot {
+                Some((o, r)) => (o.least(&own), r.least(&raw)),
+                None => (own, raw),
+            });
+        }
+        let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::OBJ));
+        if net(0) == Some(0) && net(1) == Some(OBJ_SECTIONS) {
+            break;
+        }
+    }
+    let [Some(empty), Some(pair), Some(memory)] =
+        least.map(|l| l.map(|(o, r)| LockTakes::net(&r, &o)))
+    else {
+        return Err(detail("no attempt stayed on one hart"));
+    };
+    ensure_eq!(
+        empty.takes(LockTakes::OBJ),
+        0,
+        "OBJ takes of an empty bracket (the readings' own, taken out)"
+    );
+    ensure_eq!(
+        pair.takes(LockTakes::OBJ),
+        OBJ_SECTIONS,
+        "OBJ takes by handle_duplicate and handle_close"
+    );
+    ensure_eq!(
+        pair.takes(LockTakes::AS),
+        0,
+        "AS takes by handle_duplicate and handle_close"
+    );
+    ensure!(
+        memory.takes(LockTakes::AS) >= 1,
+        "a vmo_write took no AS: the counter does not move"
+    );
+    Ok(())
+}
+
+/// KSC2 (K6): attention is per process. A kill, a stop and a continue of one process (P, a child blocked in a call) send no inter-hart interrupt to a hart
+/// that runs another (this process, Q: a spinner thread on every other hart), and no user trap on those harts finds its process's attention word moved,
+/// so none takes the full path for it. The counters are the machine's per hart (`debug_stat` 316: kicks sent to the hart, 317: traps from user mode that
+/// found the running process's word moved, read for hart `h` as the third argument). The positive control: a kill of a process with a thread on each
+/// hart kicks, and its harts' traps find the word moved, so neither counter is one that never moves. With one hart there is no other hart and the test
+/// passes without looking. (An attempt in which P's thread had left a stale record of itself on a hart that went idle meanwhile is run again, at most
+/// three times: a stale record only over-kicks an idle hart, which is allowed; a kick of every hart, the old behaviour, fails every attempt.)
+fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static STARTED: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn spinner(_arg: usize) -> ! {
+        STARTED.fetch_add(1, Ordering::SeqCst);
+        while STOP.load(Ordering::SeqCst) == 0 {
+            core::hint::spin_loop();
+        }
+        sys::thread_exit(0)
+    }
+    fn counter(which: u64, hart: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, which as usize, hart, 0, 0, 0],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    fn all(which: u64, harts: usize) -> Vec<u64> {
+        (0..harts).map(|h| counter(which, h)).collect()
+    }
+    fn disband(spinners: &mut Vec<u64>) {
+        STOP.store(1, Ordering::SeqCst);
+        for t in spinners.drain(..) {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+            sys::handle_close(t);
+        }
+    }
+    let harts = job_use(root_job()?, R::Processors)?.0 as usize;
+    if harts < 2 {
+        return Ok(());
+    }
+    // the positive control: a process with a thread on every hart is killed, and the counters move
+    let (mut kicked, mut found) = (false, false);
+    for _ in 0..8 {
+        let (p, mine) = launch(71)?;
+        let mut ts = Vec::new();
+        for i in 0..harts {
+            ts.push(child_thread(p, i as u64, 71)?);
+        }
+        ensure!(reports_arrive(mine, 500), "the child's threads count");
+        let (k0, f0) = (all(316, harts), all(317, harts));
+        ensure_eq!(
+            st(sys::process_kill(p, -4)),
+            Some(S::Ok),
+            "kill the counting child"
+        );
+        wait_ended(p, 1000)?;
+        for t in ts {
+            thread_ended_with(t, -4)?;
+        }
+        sys::handle_close(p);
+        sys::handle_close(mine);
+        kicked |= all(316, harts) != k0;
+        found |= all(317, harts) != f0;
+        if kicked && found {
+            break;
+        }
+    }
+    ensure!(kicked, "the kill of a process with threads on every hart sent no attention kick: the counter never moves");
+    ensure!(
+        found,
+        "no hart's trap found the killed process's word moved: the counter never moves"
+    );
+    // the test: P blocked in a call is stopped, continued and killed while Q's spinners run on every other hart
+    let mut last = Detail::new();
+    for attempt in 0..3 {
+        let (p, mine) = launch(16)?;
+        nap(10)?; // (it has run and blocked)
+        STOP.store(0, Ordering::SeqCst);
+        STARTED.store(0, Ordering::SeqCst);
+        let mut spinners = Vec::new();
+        for n in 1..harts as u32 {
+            spinners.push(new_thread(spinner, 0)?);
+            let until = sys::clock_get() + 5_000;
+            while STARTED.load(Ordering::SeqCst) < n {
+                if sys::clock_get() > until {
+                    disband(&mut spinners);
+                    return Err(detail("a spinner did not start within 5 s"));
+                }
+                sys::thread_yield();
+            }
+        }
+        nap(10)?; // (the spinners are running)
+        let (k0, f0) = (all(316, harts), all(317, harts));
+        let r = (|| -> Outcome {
+            ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P");
+            nap(5)?;
+            ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
+            nap(5)?;
+            ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
+            wait_ended(p, 1000)
+        })();
+        let (k1, f1) = (all(316, harts), all(317, harts));
+        disband(&mut spinners);
+        sys::handle_close(p);
+        sys::handle_close(mine);
+        r?;
+        if k1 == k0 && f1 == f0 {
+            return Ok(());
+        }
+        last = Detail::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut last,
+            format_args!(
+                "attempt {attempt}: a stop, a continue and a kill of P, with Q's spinners on the other harts, kicked {k0:?} -> {k1:?} and \
+                 found the word moved {f0:?} -> {f1:?} (per hart): the harts that run Q were not to be told"
+            ),
+        );
+    }
+    Err(last)
 }
 
 /// T304 (T204): a call that touches no memory takes none of the three memory locks. A thousand `handle_duplicate` and `handle_close` of an
@@ -7975,6 +8305,11 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
             memd_climb(jb, &mut held.0, 2, crit)?;
         }
     }
+    let mut trace = alloc::format!(
+        "crit={crit} a0={}/{}",
+        sys::debug_stat(285),
+        sys::debug_stat(245)
+    );
     ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
     ensure!(
         steady >= 4,
@@ -7987,8 +8322,20 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
         "the unmarked hog's commit is refused"
     );
     let mut memd = MemdRig::start(false)?;
+    trace += &alloc::format!(
+        " a1={}/{}/{}",
+        sys::debug_stat(285),
+        sys::debug_stat(245),
+        sys::debug_stat(280)
+    );
     // a session whose job is `jb`, offering `jb` for marking: the policy does not honour offers
     let scope = memd.scope(jb, Some(jb))?;
+    trace += &alloc::format!(
+        " a2={}/{}/{}",
+        sys::debug_stat(285),
+        sys::debug_stat(245),
+        sys::debug_stat(280)
+    );
     ensure_eq!(
         scope.marked,
         0,
@@ -7996,11 +8343,34 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     );
     let me = MemdRig::client(scope.listener)?;
     rt::io::nap(700);
-    let before = MemdRig::stat(memd.ctl)?;
+    let mut before = MemdRig::stat(memd.ctl)?;
+    // The machine's idle work can still give back more than the CRITICAL band (a quarter of its mark) after the steady spell above (CI saw `memd` come
+    // up at LOW on a loaded runner, with this test's hogs untouched), and that is the machine's timing, not `memd`'s policy: top the level up again, each
+    // time from what is free now, until `memd` itself reports CRITICAL (it follows the pressure event). What is asserted is that at CRITICAL, with nothing
+    // marked, `memd` ends nothing.
+    for _ in 0..20 {
+        if before.level == proto::memd::Level::Critical {
+            break;
+        }
+        trace += &alloc::format!(
+            " re-climb at {}/{}",
+            sys::debug_stat(285),
+            sys::debug_stat(280)
+        );
+        memd_climb(jb, &mut held.0, 2, crit)?;
+        rt::io::nap(100);
+        before = MemdRig::stat(memd.ctl)?;
+    }
+    trace += &alloc::format!(
+        " a3={}/{}/{}",
+        sys::debug_stat(285),
+        sys::debug_stat(245),
+        sys::debug_stat(280)
+    );
     ensure_eq!(
         (before.kills, before.marks, before.level),
         (0, 0, proto::memd::Level::Critical),
-        "memd is at CRITICAL with nothing marked: it ends nothing"
+        "memd is at CRITICAL with nothing marked: it ends nothing {trace}"
     );
     ensure!(memd_alive(pa) && memd_alive(pb), "both hogs are alive");
     // `init`'s control connection marks the smaller hog; a client connection cannot
@@ -20563,6 +20933,166 @@ fn cycles_do_not_grow_memory() -> Outcome {
     Ok(())
 }
 
+/// One round of garbage: two channels hold each other's ends in their queues and every handle is closed (two unreachable objects left, `cycles_do_not_grow_memory`'s loop).
+fn make_cycle() -> Outcome {
+    let (x, w) = channel()?;
+    let (z, y) = channel()?;
+    ok(
+        sys::channel_write(y, core::ptr::null(), 0, [x].as_ptr(), 1),
+        "write x",
+    )?;
+    ok(
+        sys::channel_write(w, core::ptr::null(), 0, [z].as_ptr(), 1),
+        "write z",
+    )?;
+    ok(sys::handle_close(w), "close w")?;
+    ok(sys::handle_close(y), "close y")?;
+    Ok(())
+}
+
+/// KSC6 (OD297 layer 4): the collector frees cycles of channels and no call pays for it while it has room; a call short of room waits for a pass and is served
+/// or refused by its result.
+///
+/// A. with room (the cap is lowered to leave 600 more objects than are live), cycles are made until the collector has begun a pass (the threshold only asks) and the
+/// thread is left to sleep: the collector began and ended a pass, no call began one or ran a slice (`debug_stat` 320 to 324), and the live objects came back.
+/// B. with no room left and garbage filling it, the next creation is served after a pass in which the call lent its work (321 or 323 moved).
+/// C. with live objects filling the cap, a creation is refused NO_MEMORY or QUOTA after at most a few passes (it does not wait for ever).
+fn a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass() -> Outcome {
+    settle_collector()?;
+    let old_cap = sys::debug_stat2(327, 0);
+    let before = sys::debug_stat(325);
+    ensure!(
+        sys::debug_stat2(327, before + 600) == old_cap,
+        "the object cap was not lowered"
+    );
+    let r = collector_phases(before);
+    sys::debug_stat2(327, old_cap);
+    r
+}
+
+fn collector_phases(before: u64) -> Outcome {
+    // A
+    let (began, by_callers, slices_by_callers, ended) = (
+        sys::debug_stat(320),
+        sys::debug_stat(321),
+        sys::debug_stat(323),
+        sys::debug_stat(324),
+    );
+    let mut rounds = 0u64;
+    while sys::debug_stat(326) == 0 && sys::debug_stat(320) == began {
+        ensure!(
+            rounds < 332,
+            "no pass was asked for after {rounds} rounds of garbage"
+        );
+        make_cycle()?;
+        rounds += 1;
+    }
+    settle_collector()?;
+    let after = sys::debug_stat(325);
+    ensure!(
+        sys::debug_stat(320) > began && sys::debug_stat(324) > ended,
+        "the collector began no pass and ended none ({} began, {} ended, since {began} and {ended})",
+        sys::debug_stat(320),
+        sys::debug_stat(324)
+    );
+    ensure_eq!(
+        sys::debug_stat(321),
+        by_callers,
+        "no call began a pass of its own"
+    );
+    ensure_eq!(
+        sys::debug_stat(323),
+        slices_by_callers,
+        "no call ran a slice of a pass"
+    );
+    // (what the pass left is what other work made meanwhile; the creations after the pass began are born marked: a few)
+    ensure!(
+        rounds >= 1 && after <= before + 48,
+        "{rounds} rounds of cycles left {after} live objects after the collector's pass, from {before} before"
+    );
+    // B: no room, garbage in it. (A pass that ends while the garbage is made, on another hart, frees it: the attempt is made again, a few times)
+    let mut attempts = 0;
+    let (live, c321, c323, c324, made) = loop {
+        attempts += 1;
+        ensure!(
+            attempts <= 6,
+            "a pass ended during every attempt at making garbage"
+        );
+        settle_collector()?;
+        sys::debug_stat2(327, before + 600);
+        let live = sys::debug_stat(325);
+        let (c321, c323, c324) = (
+            sys::debug_stat(321),
+            sys::debug_stat(323),
+            sys::debug_stat(324),
+        );
+        let mut made = 0u64;
+        while made < 90 {
+            make_cycle()?;
+            made += 1;
+        }
+        // (the room that is left is taken, so that the next creation is short: the cap is the live objects)
+        let now = sys::debug_stat(325);
+        ensure!(
+            sys::debug_stat2(327, now) != 0,
+            "the cap would not lower to the live objects"
+        );
+        if sys::debug_stat(324) == c324 {
+            break (live, c321, c323, c324, made);
+        }
+    };
+    let r = sys::channel_create();
+    ensure_eq!(
+        r.status,
+        0,
+        "a creation short of room, with garbage to free, was refused (it waits for a pass)"
+    );
+    sys::handle_close(r.a1 as u64);
+    sys::handle_close(r.a2 as u64);
+    ensure!(
+        sys::debug_stat(321) > c321 || sys::debug_stat(323) > c323 || sys::debug_stat(324) > c324,
+        "no pass ran for a call that was short of room"
+    );
+    settle_collector()?;
+    ensure!(
+        sys::debug_stat(325) <= live + 48,
+        "the garbage {made} rounds made was not freed ({} live from {live})",
+        sys::debug_stat(325)
+    );
+    // C: live objects fill the cap
+    let mut held = Closing(Vec::new());
+    while let Ok(e) = event() {
+        held.0.push(e);
+    }
+    let (p0, e0) = (sys::debug_stat(321), sys::debug_stat(324));
+    let r = sys::channel_create();
+    ensure!(
+        r.status == S::NoMemory.code() || r.status == S::Quota.code(),
+        "a creation at a cap full of live objects answered {}",
+        r.status
+    );
+    ensure!(
+        sys::debug_stat(324) - e0 <= 6 && sys::debug_stat(321) - p0 <= 6,
+        "a refusal took {} passes",
+        sys::debug_stat(324) - e0
+    );
+    Ok(())
+}
+
+/// Wait (bounded) for the collector to have no pass running or asked for.
+fn settle_collector() -> Outcome {
+    let mut waited = 0;
+    while sys::debug_stat(326) != 0 {
+        ensure!(
+            waited < 30_000,
+            "the collector still had a pass running or asked for after {waited} ms"
+        );
+        nap(5)?;
+        waited += 5;
+    }
+    Ok(())
+}
+
 // ---- S4.5: jobs and limits ----
 
 // --- The block driver (S6b) -----------------------------------------------------------------
@@ -32313,6 +32843,82 @@ fn a_pi_futex_works_at_every_thread_id() -> Outcome {
     Ok(())
 }
 
+extern "C" fn pi_gives_up(_: usize) -> ! {
+    let r = sys::futex_lock_pi(PI_WORD.as_ptr(), sys::clock_get() + 40).status;
+    PI_RESULT_A.store(i64::from(r) as u64, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// T258 (T216 (1)): a waiter that gives up (its deadline) and is the last one leaves the word clean: the kernel clears the waiters bit, so the owner's unlock
+/// is the user-mode compare-and-swap again and not a call. While another waiter is still queued the bit stays (the owner's unlock then falls to the kernel
+/// and hands the lock over).
+fn a_pi_unlock_after_a_give_up_stays_in_user_mode() -> Outcome {
+    const WAITERS: u64 = 1 << 63;
+    pi_reset();
+    let me = pi_my_tid();
+    ensure_eq!(pi_lock(&PI_WORD, u64::MAX), 0, "a free lock is taken");
+    // one waiter, which gives up at its deadline
+    let t = new_thread(pi_gives_up, 0)?;
+    let until = sys::clock_get() + 5_000;
+    while PI_WORD.load(Ordering::SeqCst) & WAITERS == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    ensure!(
+        PI_WORD.load(Ordering::SeqCst) & WAITERS != 0,
+        "the waiter queued (the waiters bit is set)"
+    );
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(t);
+    ensure_eq!(
+        PI_RESULT_A.load(Ordering::SeqCst) as i64,
+        i64::from(S::TimedOut.code()),
+        "the waiter timed out"
+    );
+    ensure_eq!(
+        PI_WORD.load(Ordering::SeqCst),
+        me,
+        "its give-up as the last waiter cleared the waiters bit"
+    );
+    ensure!(
+        PI_WORD
+            .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok(),
+        "the owner's unlock is a compare-and-swap in user mode"
+    );
+    // two waiters, the first of which gives up: the bit stays for the second, and the unlock hands the lock to it
+    pi_reset();
+    ensure_eq!(pi_lock(&PI_WORD, u64::MAX), 0, "taken again");
+    let stays = new_thread(pi_high_waiter, 0)?;
+    // (the one that stays is queued before the other starts, so that the give-up is not the last waiter's)
+    let until = sys::clock_get() + 5_000;
+    while PI_WORD.load(Ordering::SeqCst) & WAITERS == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    ensure!(
+        PI_WORD.load(Ordering::SeqCst) & WAITERS != 0,
+        "the waiter that stays queued"
+    );
+    let t = new_thread(pi_gives_up, 0)?;
+    let until = sys::clock_get() + 5_000;
+    while PI_RESULT_A.load(Ordering::SeqCst) != i64::from(S::TimedOut.code()) as u64
+        && sys::clock_get() < until
+    {
+        nap_ticks(1);
+    }
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(t);
+    ensure_eq!(
+        PI_WORD.load(Ordering::SeqCst),
+        me | WAITERS,
+        "a waiter is still queued: the bit stays"
+    );
+    ensure_eq!(pi_unlock(&PI_WORD), 0, "the unlock hands the lock over");
+    sys::object_wait(stays, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(stays);
+    ensure_eq!(PI_WORD.load(Ordering::SeqCst), 0, "and the word ends free");
+    Ok(())
+}
+
 extern "C" fn pi_dying_owner(_: usize) -> ! {
     pi_lock(&PI_WORD, u64::MAX);
     PI_STATE.store(1, Ordering::SeqCst);
@@ -34031,13 +34637,21 @@ fn a_chain_of_processes_each_holding_the_next_ends_without_nesting() -> Outcome 
             }
         }
     }
+    // (the spares are killed and waited for, not just closed: a process whose last handle closes ends in its own time, and its credit would still be
+    // in the job's count when the next check reads it: 97 against 96 on a local boot)
+    let mut ended: Result<(), Detail> = Ok(());
     for _ in 0..SPARE {
         if let Some(h) = chain.pop() {
+            let _ = sys::process_kill(h, -1);
+            if let Err(d) = wait_signal(h, sig::TERMINATED, 5_000, "a spare process ended") {
+                ended = Err(d);
+            }
             sys::handle_close(h);
         }
     }
     let n = chain.len();
     let built = (|| {
+        ended?;
         ensure!(
             n >= LEAST,
             "only {n} links (process creation refused with {refused:?})"
@@ -38364,11 +38978,21 @@ fn instr_per_op(ops: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Result<u
     for _ in 0..2 {
         f()?;
     }
+    // (KSC6: what the collector thread retired in the window is its own work, a pass that a trigger asked for, and not the operation's: a measured operation that
+    // sleeps lets it run, and the figure says what the operation cost)
+    let one_hart = sys::debug_stat(274).count_ones() == 1;
+    let c0 = if one_hart { collector_instret() } else { 0 };
     let t0 = instret();
     for _ in 0..ops {
         f()?;
     }
-    Ok((instret() - t0) / ops.max(1))
+    let spent = instret() - t0;
+    let by_collector = if one_hart {
+        collector_instret().saturating_sub(c0)
+    } else {
+        0
+    };
+    Ok(spent.saturating_sub(by_collector) / ops.max(1))
 }
 
 /// Is the counter exact? One hart (the counter is a hart's own), and the same fixed operation measured three times reads the same: under `-icount shift=0`
@@ -38851,6 +39475,231 @@ fn scale_futex_shared_row(n: u64) -> Result<Figures, Detail> {
     scale_futex(n, true)
 }
 
+/// The instructions of the kill and the end of a process started in mode `arg` (the least of six, after two that warm the paths: a timer tick that falls in
+/// the window, or a sweep that is helped there, only adds): the child says `r` on its channel when it is about to sleep (`ready`), or is given a moment to start.
+fn kill_and_end_cost(arg: u64, ready: bool) -> Result<u64, Detail> {
+    let mut least = u64::MAX;
+    for i in 0..8u64 {
+        let (p, m) = launch(arg)?;
+        let r = (|| -> Result<u64, Detail> {
+            if ready {
+                let up = sys::object_wait(m, sig::READABLE, sys::clock_get() + SLOW_MS);
+                ensure_eq!(up.status, 0, "the victim says it is about to sleep");
+            }
+            nap(4)?; // (it enters its sleep)
+            let i0 = instret();
+            ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
+            wait_ended(p, 60_000)?;
+            Ok(instret() - i0)
+        })();
+        if r.is_err() {
+            sys::process_kill(p, 9);
+            sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
+        }
+        sys::handle_close(p);
+        sys::handle_close(m);
+        let instr = r?;
+        if i >= 2 {
+            least = least.min(instr);
+        }
+    }
+    Ok(least)
+}
+
+/// KSC3 (F4, `futex_sleepers_elsewhere`): the end of a process that sleeps on a futex costs the same whatever the other processes' sleepers are. `n`
+/// threads of a helper process each sleep on a private word of their own (`crash` mode 152), so the helper has sleepers in every bucket. The end of any process costs more with more threads in the system (the
+/// reclaim sweep of its teardown looks at every object, a thread's among them), so the figure is what the victim's own sleeper adds: the end of a victim with
+/// one sleeper of its own (mode 151) less the end of one without (mode 16). A teardown that looked in every bucket, or through every sleeper, for the
+/// victim's would add to it with the helper's.
+fn scale_futex_sleepers_elsewhere(n: u64) -> Result<Figures, Detail> {
+    let (h, hm) = launch(16)?;
+    let mut ts = Vec::new();
+    let r = (|| -> Result<Figures, Detail> {
+        nap(2)?;
+        let entry = child_entry(h)?;
+        let rec = rt::SpawnArgs {
+            entry,
+            arg: 152,
+            stack_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        for i in 0..n {
+            let r = sys::thread_spawn(h, &rec);
+            ensure!(
+                r.status == 0,
+                "thread_spawn in the helper: status {} after {i} threads",
+                r.status
+            );
+            ts.push(r.a1 as u64);
+        }
+        nap(20)?; // (the sleepers start and sleep)
+        let with = kill_and_end_cost(151, true)?;
+        let without = kill_and_end_cost(16, false)?;
+        println!("scale_futex_sleepers_elsewhere: {n} sleepers elsewhere: the end of a process costs {with} with a sleeper of its own, {without} without");
+        Ok(vec![("own_sleeper_adds", with.saturating_sub(without))])
+    })();
+    sys::process_kill(h, 9);
+    sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 20_000);
+    for t in ts {
+        sys::handle_close(t);
+    }
+    sys::handle_close(h);
+    sys::handle_close(hm);
+    r
+}
+
+/// The words of the PI locks the holder thread of `scale_pi_keys_elsewhere` owns (one for each waiter), and how many of them.
+static SCALE_PI_WORDS: [AtomicU64; 1100] = [const { AtomicU64::new(0) }; 1100];
+static SCALE_PI_N: AtomicU64 = AtomicU64::new(0);
+/// The holder has taken its locks.
+static SCALE_PI_HELD: AtomicU32 = AtomicU32::new(0);
+
+/// `arg` is an event: take every lock of `SCALE_PI_WORDS` (by compare-and-swap: free words), say so, and hold them (parked on the event) until it signals,
+/// then end still holding them (the owner's death, with the waiters of every one).
+extern "C" fn scale_pi_holder(arg: u64, _tid: u64) -> ! {
+    let me = pi_my_tid();
+    for w in SCALE_PI_WORDS
+        .iter()
+        .take(SCALE_PI_N.load(Ordering::SeqCst) as usize)
+    {
+        let _ = w.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    SCALE_PI_HELD.store(1, Ordering::SeqCst);
+    sys::object_wait(arg, 1 << 24, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// `arg` is the address of a PI lock word its holder owns: wait for it (queued, and lending its priority to the holder) until the holder's end.
+extern "C" fn scale_pi_waiter(arg: u64, _tid: u64) -> ! {
+    SCALE_ASLEEP.fetch_add(1, Ordering::SeqCst);
+    sys::futex_lock_pi(arg as *const u64, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// A thread that ends at once.
+extern "C" fn scale_pi_ends(_arg: u64, _tid: u64) -> ! {
+    sys::thread_exit(0)
+}
+
+/// The owner of the baseline: it takes the lock `PI_WORD`, says so, and ends holding it (nobody waits).
+extern "C" fn scale_pi_owner_alone(_arg: u64, _tid: u64) -> ! {
+    pi_lock(&PI_WORD, u64::MAX);
+    PI_STATE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The owner thread of the measured lock: it takes the lock `PI_WORD`, says so, and ends once its lock has a waiter, still holding it.
+extern "C" fn scale_pi_owner(_arg: u64, _tid: u64) -> ! {
+    pi_lock(&PI_WORD, u64::MAX);
+    PI_STATE.store(1, Ordering::SeqCst);
+    let until = sys::clock_get() + SLOW_MS;
+    while PI_WORD.load(Ordering::SeqCst) & (1 << 63) == 0 && sys::clock_get() < until {
+        sys::thread_yield();
+    }
+    sys::thread_exit(0)
+}
+
+/// The waiter of the measured lock: queued on `PI_WORD` until its owner ends (BAD_STATE: the owner died).
+extern "C" fn scale_pi_lone_waiter(_arg: u64, _tid: u64) -> ! {
+    sys::futex_lock_pi(PI_WORD.as_ptr(), sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// KSC3 (PF1, `pi_keys_elsewhere`): the end of a thread that owns a PI futex with a waiter costs the same whatever PI futexes other threads hold. One
+/// thread holds `n` locks with a waiter on each; the measured thread owns one of its own with one waiter and ends: its death finds its futex by its
+/// donor in the donation graph, not by looking through every bucket's records. The figure is what the lock adds to two threads that start and end: the
+/// threads' own cost grows a little with the number of threads in the system.
+fn scale_pi_keys_elsewhere(n: u64) -> Result<Figures, Detail> {
+    ensure!(n as usize <= SCALE_PI_WORDS.len(), "{n} locks fit the row");
+    for w in SCALE_PI_WORDS.iter() {
+        w.store(0, Ordering::SeqCst);
+    }
+    SCALE_PI_N.store(n, Ordering::SeqCst);
+    SCALE_PI_HELD.store(0, Ordering::SeqCst);
+    let ev = event()?;
+    let mut ts = Vec::new();
+    let r = (|| -> Result<Figures, Detail> {
+        let me = me()?;
+        let top = [own_stack()?, own_stack()?];
+        let one = |entry: extern "C" fn(u64, u64) -> !, arg: u64| -> Result<u64, Detail> {
+            let rec = rt::SpawnArgs {
+                arg,
+                stack_bytes: 16 * 1024,
+                ..spawn_rec(entry)
+            };
+            let r = sys::thread_spawn(me, &rec);
+            ensure!(r.status == 0, "thread_spawn: status {}", r.status);
+            Ok(r.a1 as u64)
+        };
+        // (the measured pair run on stacks mapped once: a thread's own stack is a mapping, whose placement among a thousand costs more than the end)
+        let fixed = |entry: extern "C" fn(u64, u64) -> !, top: u64| -> Result<u64, Detail> {
+            let r = sys::thread_on_stack(me, entry as *const () as usize as u64, top, 0);
+            ensure!(r.status == 0, "thread_on_stack: status {}", r.status);
+            Ok(r.a1 as u64)
+        };
+        ts.push(one(scale_pi_holder, ev)?);
+        let until = sys::clock_get() + SLOW_MS;
+        while SCALE_PI_HELD.load(Ordering::SeqCst) == 0 {
+            ensure!(sys::clock_get() < until, "the holder took its locks");
+            sys::thread_yield();
+        }
+        SCALE_ASLEEP.store(0, Ordering::SeqCst);
+        for w in SCALE_PI_WORDS.iter().take(n as usize) {
+            ts.push(one(scale_pi_waiter, w.as_ptr() as u64)?);
+        }
+        let t0 = sys::clock_get();
+        while SCALE_ASLEEP.load(Ordering::SeqCst) < n {
+            ensure!(sys::clock_get() < t0 + SLOW_MS, "the waiters are queued");
+            nap(2)?;
+        }
+        nap(2)?; // (the last of them queues)
+                 // (the same two threads, with no waiter on the lock: what threads and their switches cost in a system of this many, taken off)
+        let plain = instr_per_op(6, || {
+            PI_WORD.store(0, Ordering::SeqCst);
+            PI_STATE.store(0, Ordering::SeqCst);
+            let a = fixed(scale_pi_owner_alone, top[0])?;
+            let t0 = sys::clock_get();
+            while PI_STATE.load(Ordering::SeqCst) == 0 {
+                ensure!(sys::clock_get() < t0 + SLOW_MS, "the owner took its lock");
+                sys::thread_yield();
+            }
+            let b = fixed(scale_pi_ends, top[1])?;
+            for t in [a, b] {
+                let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+                ensure_eq!(w.status, 0, "a thread ended");
+                sys::handle_close(t);
+            }
+            Ok(())
+        })?;
+        let cost = instr_per_op(6, || {
+            PI_WORD.store(0, Ordering::SeqCst);
+            PI_STATE.store(0, Ordering::SeqCst);
+            let owner = fixed(scale_pi_owner, top[0])?;
+            let t0 = sys::clock_get();
+            while PI_STATE.load(Ordering::SeqCst) == 0 {
+                ensure!(sys::clock_get() < t0 + SLOW_MS, "the owner took its lock");
+                sys::thread_yield();
+            }
+            let waiter = fixed(scale_pi_lone_waiter, top[1])?;
+            for t in [owner, waiter] {
+                let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+                ensure_eq!(w.status, 0, "a thread ended");
+                sys::handle_close(t);
+            }
+            Ok(())
+        })?;
+        println!("scale_pi_keys_elsewhere: {n} locks held elsewhere: the owner and waiter cost {cost}, the same two threads with no waiter {plain}");
+        Ok(vec![("owner_end_adds", cost.saturating_sub(plain))])
+    })();
+    // (also after a failure: the holder ends and its waiters with it)
+    sys::event_signal(ev, 0, 1 << 24);
+    let joined = scale_join_sleepers(ts);
+    sys::handle_close(ev);
+    let figures = r?;
+    joined?;
+    Ok(figures)
+}
+
 /// Killing a process with n threads costs n times a constant (the instructions of the kill and the teardown, per thread), not n times n: the kill of a process
 /// with 2000 threads was minutes of guest time when every exit woke every sibling and scanned every thread (T290).
 fn scale_kill(n: u64) -> Result<Figures, Detail> {
@@ -38896,6 +39745,93 @@ fn scale_kill(n: u64) -> Result<Figures, Detail> {
     sys::handle_close(p);
     sys::handle_close(m);
     r
+}
+
+/// What the collector retired in its own units so far (`debug_stat` 328; 0 on a kernel without one).
+fn collector_instret() -> u64 {
+    sys::debug_stat(328)
+}
+
+/// KSC6: how many live objects the big size of a row holds (`exact`: the most the cap and the handle table allow, leaving room for the rest of the suite;
+/// elsewhere a few thousand, enough to show what the row does).
+fn scale_big_objects(exact: bool) -> u64 {
+    if !exact {
+        return 4_000;
+    }
+    let cap = sys::debug_stat(120);
+    let live = sys::debug_stat(325);
+    cap.saturating_sub(live + 4_000).clamp(8_000, 100_000)
+}
+
+/// KSC6: a process that ends costs what it owns, not what the rest of the system holds. `n` events are live elsewhere (in this process), a child that holds
+/// a handle and a thread is killed, and the instructions from the kill to the child's end are counted, less what the collector thread retired meanwhile
+/// (the pass its teardown asks for is the collector's: it is a pass over the `n` objects, and it is not the exit's cost). Before the collector, the teardown
+/// ran a pass of its own, which marked all `n`.
+fn scale_exit_with_live_objects(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(event()?);
+    }
+    let mut instr = Vec::new();
+    for _ in 0..3 {
+        settle_collector()?;
+        let (p, m) = launch(16)?;
+        let r = (|| -> Result<u64, Detail> {
+            nap(2)?;
+            let (c0, i0) = (collector_instret(), instret());
+            ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
+            wait_ended(p, 60_000)?;
+            let (c1, i1) = (collector_instret(), instret());
+            Ok((i1 - i0).saturating_sub(c1 - c0))
+        })();
+        if r.is_err() {
+            sys::process_kill(p, 9);
+            sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
+        }
+        sys::handle_close(p);
+        sys::handle_close(m);
+        instr.push(r?);
+    }
+    instr.sort();
+    Ok(vec![("exit", instr[1])])
+}
+
+/// KSC6: a creating call near the object cap costs what it costs far from it. `n` events are live and the cap is lowered to a few more than they are (the
+/// test kernels' `debug_stat` 327), so that every create is made with a threshold below the live count (the old code ran a whole pass in the call, each time):
+/// the call only asks the collector, which runs when this thread sleeps.
+fn scale_create_near_the_cap(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(event()?);
+    }
+    settle_collector()?;
+    let live = sys::debug_stat(325);
+    let promised_margin = 2;
+    let old = sys::debug_stat(327);
+    sys::debug_stat2(327, live + promised_margin);
+    // (a value below what is live changes nothing and answers the cap as it is)
+    let lowered = sys::debug_stat2(327, 0);
+    if lowered != live + promised_margin {
+        sys::debug_stat2(327, old);
+        return Err(detail(
+            "the object cap was not lowered (a test kernel's debug_stat 327)",
+        ));
+    }
+    let (by_callers, slices_by_callers) = (sys::debug_stat(321), sys::debug_stat(323));
+    let one = instr_per_op(1000, || {
+        let e = event()?;
+        sys::handle_close(e);
+        Ok(())
+    });
+    // (a creation with room runs no slice of a pass, however near the cap it is: only the collector does)
+    if sys::debug_stat(321) != by_callers || sys::debug_stat(323) != slices_by_callers {
+        sys::debug_stat2(327, old);
+        return Err(detail(
+            "a creating call with room ran a pass or a slice of one",
+        ));
+    }
+    sys::debug_stat2(327, old);
+    Ok(vec![("create_close", one?)])
 }
 
 /// T335 check 4 (ASC5): many processes, and the calls that took every process's address space until the lift (a limit of 64 processes). N = min(3000,
@@ -39169,6 +40105,10 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
             Ok(())
         })?,
     ));
+    // (the threads that row started have their first turn at a slice end of this one, one hart, which lands in a later window and adds their start-up, about 13
+    // million instructions of a debug build in all, to one operation of the rows after: red smoke 47542710100, which any change to the counts moves. They run to
+    // their wait here, outside every window, as the other rows' children do)
+    nap(2)?;
     out.push((
         "snapshot_child",
         instr_per_op(8, || {
@@ -39257,6 +40197,55 @@ fn scale_mappers(n: u64) -> Result<Figures, Detail> {
     ])
 }
 
+/// KSC4, the `notify_with_pagers` row: `n` pagers exist (each with a request channel whose user end is open), and a `channel_write` and `channel_read` on an unrelated
+/// pair of channels, each of which ends in a notify, cost the same with 1 as with 64: a notify looks at the pagers that died, not at every pager.
+fn scale_notify_with_pagers(n: u64) -> Result<Figures, Detail> {
+    let (a, b) = channel()?;
+    let mut held = Closing(vec![a, b]);
+    for _ in 0..n {
+        let r = ok(sys::pager_create(), "pager_create")?;
+        held.0.push(r.a1 as u64);
+        held.0.push(r.a2 as u64);
+    }
+    let mut buf = [0u8; 16];
+    let write_read = instr_per_op(16, || {
+        ok(
+            sys::channel_write(a, buf.as_ptr(), 16, core::ptr::null(), 0),
+            "write",
+        )?;
+        let r = sys::channel_read(b, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        ensure_eq!(r.status, 0, "read");
+        Ok(())
+    })?;
+    Ok(vec![("write_read", write_read)])
+}
+
+/// KSC4, the `close_with_exception_channels` row: `n` jobs each hold an exception channel (its user end open), and the close of a handle to an event costs the
+/// same with 1 as with 128 of them: a close looks at the channels that closed, not at every job's.
+fn scale_close_with_exception_channels(n: u64) -> Result<Figures, Detail> {
+    let root = root_job()?;
+    let parent = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut held = Closing(vec![parent, root]);
+    // (the jobs and their channels' user ends go with the row, the channels first)
+    let r = (|| -> Result<Figures, Detail> {
+        for _ in 0..n {
+            let j = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
+            held.0.push(j);
+            let c = ok(sys::job_exception_channel(j), "a job's channel")?.a1 as u64;
+            held.0.push(c);
+        }
+        let close = instr_per_op(16, || {
+            let e = event()?;
+            ok(sys::handle_close(e), "close")?;
+            Ok(())
+        })?;
+        Ok(vec![("event_create_close", close)])
+    })();
+    // (the user ends and the jobs close in the reverse of the order they were made)
+    held.0.reverse();
+    r
+}
+
 /// T192 (part 2): the cost of an operation at n = 64 and n = 1024 of what it involves must not grow by more than a few instructions for each object more (`MAX_GROWTH_PER_OBJECT`; the kill's per-thread figure may not double) (judged where the counter is exact, `counter_is_exact`;
 /// `make os-count`). The CPU timers are bounded by the kernel's 256, so their row is 16 and 128; the kill is 100 and 800.
 fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
@@ -39319,6 +40308,27 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
+    // (these two rows make a thousand threads each, which cost about 13 s of guest time at four harts on the 4 GiB shard, and their figures are judged
+    // only where the counter is exact: elsewhere they run at 128, enough to check what they do and cheap enough for the 4 GiB shard's budget)
+    let elsewhere_big = if exact { 1024 } else { 128 };
+    // (KSC3: the end of a process with a sleeper, and of a thread that owns a PI futex with a waiter, find their own sleepers and keys by index)
+    // (the figures are what a futex or a lock adds to a baseline that grows with the number of threads, by the depth of the tables: they may not double)
+    scaling_row(
+        "futex_sleepers_elsewhere",
+        (16, elsewhere_big),
+        scale_futex_sleepers_elsewhere,
+        true,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row(
+        "pi_keys_elsewhere",
+        (16, elsewhere_big),
+        scale_pi_keys_elsewhere,
+        true,
+        exact,
+        &mut bad,
+    )?;
     // (T335 check 5: nothing an operation does visits the other processes; a walk over a VMO's mappers costs per mapper)
     scaling_row(
         "idle_processes",
@@ -39329,7 +40339,42 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         &mut bad,
     )?;
     scaling_row("mappers", (16, 192), scale_mappers, true, exact, &mut bad)?;
+    // (KSC4: a notify looks at the pagers that died, and a close at the job exception channels that closed, not at every one there is)
+    scaling_row(
+        "notify_with_pagers",
+        (1, 64),
+        scale_notify_with_pagers,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row(
+        "close_with_exception_channels",
+        (1, if exact { 128 } else { 32 }),
+        scale_close_with_exception_channels,
+        false,
+        exact,
+        &mut bad,
+    )?;
     scaling_row("kill", (100, 800), scale_kill, true, exact, &mut bad)?;
+    // (KSC6, OD297: no call or exit runs a pass: a process's end and a create near the cap cost what they own, whatever the count of objects elsewhere)
+    let big = scale_big_objects(exact);
+    scaling_row(
+        "exit_with_live_objects",
+        (1_000, big),
+        scale_exit_with_live_objects,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row(
+        "create_near_the_cap",
+        (1_000, big),
+        scale_create_near_the_cap,
+        false,
+        exact,
+        &mut bad,
+    )?;
     for b in &bad {
         println!("scaling: {b}");
     }
@@ -39372,6 +40417,10 @@ pub fn app_main() -> i32 {
         (
             "handle_calls_take_no_memory_lock",
             handle_calls_take_no_memory_lock,
+        ),
+        (
+            "lock_takes_are_counted_per_class",
+            lock_takes_are_counted_per_class,
         ),
         (
             "channel_create_takes_only_the_job_ledger",
@@ -39505,6 +40554,10 @@ pub fn app_main() -> i32 {
         (
             "process_suspend_stops_every_thread_on_every_hart",
             process_suspend_stops_every_thread_on_every_hart,
+        ),
+        (
+            "killing_one_process_leaves_other_harts_quiet",
+            killing_one_process_leaves_other_harts_quiet,
         ),
         (
             "a_stopped_process_with_parked_threads_is_killed_without_a_resume",
@@ -39697,6 +40750,10 @@ pub fn app_main() -> i32 {
         (
             "a_pi_futex_works_at_every_thread_id",
             a_pi_futex_works_at_every_thread_id,
+        ),
+        (
+            "a_pi_unlock_after_a_give_up_stays_in_user_mode",
+            a_pi_unlock_after_a_give_up_stays_in_user_mode,
         ),
         ("shared_futex_wakes_across_processes", shared_futex_wakes_across_processes),
         ("a_cloned_shared_region_shares_its_futex", a_cloned_shared_region_shares_its_futex),
@@ -40140,6 +41197,10 @@ pub fn app_main() -> i32 {
         ("stack_grows_lazily", stack_grows_lazily),
         ("syscall_layer_bounds", syscall_layer_bounds),
         ("cycles_do_not_grow_memory", cycles_do_not_grow_memory),
+        (
+            "a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass",
+            a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass,
+        ),
         (
             "job_syscalls_check_handles_rights_and_arguments",
             job_syscalls_check_handles_rights_and_arguments,
@@ -40946,6 +42007,10 @@ pub fn app_main() -> i32 {
     const END_OF_RANGE: &str = "counters_refuse_at_their_end";
     // (the stress test that starts children needs the program image the first of these fetches: shard b runs that one too)
     const PREREQ_OF_B: &str = "fetch_the_program_image";
+    // The 4 GiB kernel-only boot runs as two boots (`kpart=rest`, 1: every Kernel test but this one; `kpart=threads`, 2: this one alone): it is 98 s of guest time
+    // by itself and the one boot outgrew its 300 s. Any other boot (`kpart` absent, 0) runs it with the rest.
+    const BIG_THREADS: &str = "more_threads_than_the_old_stack_window_held";
+    let kpart = sys::debug_stat(340);
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
     let in_b = |n: &str| {
@@ -40968,6 +42033,9 @@ pub fn app_main() -> i32 {
             continue;
         }
         if (shard == 5) != (*name == EXHAUST) {
+            continue;
+        }
+        if (kpart == 1 && *name == BIG_THREADS) || (kpart == 2 && *name != BIG_THREADS) {
             continue;
         }
         // the end-of-range counter boot (`shard=e`, 6; T261 A5): its one test and the image fetch it launches children from; no other boot runs it

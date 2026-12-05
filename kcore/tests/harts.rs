@@ -3,7 +3,7 @@
 mod common;
 use common::Dt;
 use kcore::fdt;
-use kcore::harts::{hart_ids, sbi_hart_masks};
+use kcore::harts::{boot_ids, hart_ids, sbi_hart_masks, MAX_HARTS};
 
 const FOUR: &[u8] = include_bytes!("fixtures/virt-aia-smp4.dtb");
 
@@ -69,4 +69,38 @@ fn the_hart_masks_group_ids_by_sixty_four_with_the_base_of_each_group() {
         vec![(1 | 2 | 1 << 63, 0), (1, 64), (1 << 8, 192)],
         "any order, duplicates once, ascending bases"
     );
+}
+
+/// OD279: a tree that lists more than `MAX_HARTS` harts is refused with a message that names both numbers; it is never cut to fit. One more than
+/// the limit is refused, the limit itself is taken whole (every id, the last one included).
+#[test]
+fn a_tree_with_4097_harts_is_refused_and_one_with_4096_is_taken_whole() {
+    let list = |n: u32| -> Vec<(u32, &'static str, &'static str)> {
+        (0..n).map(|i| (i, "riscv", "")).collect()
+    };
+    let over = cpus(&list(MAX_HARTS as u32 + 1));
+    assert!(
+        over.len() <= fdt::MAX_BOOT_DTB_BYTES,
+        "the boot reads a tree this big"
+    );
+    let nodes = fdt::parse(&over).unwrap();
+    let err = boot_ids(&nodes, 0).expect_err("4097 harts must be refused");
+    assert_eq!(err.found, MAX_HARTS + 1);
+    let msg = err.to_string();
+    assert!(msg.contains("4097") && msg.contains("4096"), "{msg}");
+
+    let at = cpus(&list(MAX_HARTS as u32));
+    let nodes = fdt::parse(&at).unwrap();
+    let ids = boot_ids(&nodes, 0).unwrap().unwrap();
+    assert_eq!(ids.len(), MAX_HARTS);
+    assert_eq!(ids.last(), Some(&(MAX_HARTS as u32 - 1)));
+
+    // a disabled hart does not count against the limit
+    let mut l = list(MAX_HARTS as u32);
+    l.push((9999, "riscv", "disabled"));
+    let t = cpus(&l);
+    let nodes = fdt::parse(&t).unwrap();
+    assert_eq!(boot_ids(&nodes, 0).unwrap().unwrap().len(), MAX_HARTS);
+    // and a tree that does not list the boot hart is `Ok(None)`, as `hart_ids` says
+    assert_eq!(boot_ids(&nodes, 9999).unwrap(), None);
 }

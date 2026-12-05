@@ -147,6 +147,8 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         );
     }
     heap::init_frames(); // (the early-boot arena is done: from here the heap's frames come from the leaf, paid for, T271)
+                         // OD279: the hart count comes from the device tree (a tree with more than 4096 is refused here), and every per-hart table is made for it
+    let hart_ids = smp::size_for(hart_id);
     if !RELEASE {
         let (used, cap, frees, refused) = heap::arena_stats();
         let _ = writeln!(
@@ -180,7 +182,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     }
     // S5a: start the other harts (they only idle and count interrupts until S5c).
     chaos::init(); // (KT7: no effect unless built with the `chaos` feature and booted with `chaos=<seed>`)
-    let harts = smp::start_secondaries(hart_id);
+    let harts = smp::start_secondaries(&hart_ids);
     if harts > 1 && !RELEASE {
         let _ = writeln!(out, "harts online: {}", smp::online());
     }
@@ -270,6 +272,8 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
             Err(detail) => tally.record(name, Err(&detail)),
         }
     }
+    // (KSC6, OD297: the collector, the kernel thread that runs the reachability passes; made before the first user thread, so it is in the threads' baseline)
+    user::collector::start();
     ledger::init();
     let before = user::reported();
     #[cfg(all(feature = "interactive", not(feature = "release-suite")))]

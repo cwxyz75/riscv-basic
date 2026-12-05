@@ -210,7 +210,8 @@ fn a_threads_record_pays_for_what_it_holds() {
             .unwrap();
             tid += 1;
             ksys::thread_registered_by_spawner(&mut us, tid, &mut s);
-            let t = sched.spawn_on(0, attr, None).unwrap();
+            // (pinned: the worst case of the run queue's index, `PrioQueues::pinned` and `pins`, T339)
+            let t = sched.spawn_on(0, attr, Some(0)).unwrap();
             pi.reserve_thread().unwrap();
             pi.add_thread(t, 10).unwrap();
         }

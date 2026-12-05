@@ -67,7 +67,8 @@ fn random_waits_wakes_and_forgets_agree_with_the_list() {
 
 // ---- OF4: shared keys, bitsets and requeue, against the same kind of reference ----
 
-use kcore::futex::{key_of, FutexTable, Key, LocalBuckets, Mapped, ALL_BITS};
+use kcore::futex::{key_of, FutexTable, Key, LocalBuckets, Mapped, ProcIndex, ALL_BITS};
+use std::sync::Arc;
 
 /// One sleeper of the reference: arrival order is the order in the list, and a queue is the sleepers of one key in that order.
 #[derive(Clone, Copy)]
@@ -95,11 +96,27 @@ struct Held {
     mark: u64,
 }
 
+/// KSC3: the table's size is the hart count's (`buckets_for`), and nothing in it caps at 64: the same walk at 64, 256 and 4096 buckets.
 #[test]
-fn shared_keys_bitsets_and_requeue_agree_with_the_reference() {
-    for seed in 0..SEEDS {
+fn shared_keys_bitsets_and_requeue_agree_with_the_reference_at_64_buckets() {
+    shared_keys_walk(64, SEEDS);
+}
+
+#[test]
+fn shared_keys_bitsets_and_requeue_agree_with_the_reference_at_256_buckets() {
+    shared_keys_walk(256, SEEDS / 3);
+}
+
+#[test]
+fn shared_keys_bitsets_and_requeue_agree_with_the_reference_at_4096_buckets() {
+    shared_keys_walk(4096, SEEDS / 15);
+}
+
+fn shared_keys_walk(buckets: usize, seeds: u64) {
+    for seed in 0..seeds {
         let mut rng = Rng::new(seed ^ 0x0f4);
-        let t = FutexTable::new(LocalBuckets::new());
+        let t = FutexTable::new(LocalBuckets::with_buckets(buckets));
+        let index: Vec<Arc<ProcIndex>> = (0..3).map(|_| ProcIndex::new(buckets).unwrap()).collect();
         let mut model: Vec<Ref> = vec![];
         let mut held: Vec<Option<Held>> = vec![None; 12];
         for step in 0..STEPS {
@@ -111,10 +128,17 @@ fn shared_keys_bitsets_and_requeue_agree_with_the_reference() {
                         continue; // (a thread sleeps on one word at a time)
                     }
                     let key = random_key(&mut rng);
-                    let pid = 1 + rng.below(3);
+                    // (a private futex's sleeper is a thread of the key's process)
+                    let pid = key.pid().unwrap_or(1 + rng.below(3));
                     let mask = [1, 2, 3, 4, ALL_BITS][rng.below(5) as usize];
                     let mark = t
-                        .enqueue_if(key, (pid, mask), who, || true)
+                        .enqueue_indexed(
+                            key,
+                            (pid, mask),
+                            who,
+                            Some(&index[pid as usize - 1]),
+                            || true,
+                        )
                         .unwrap()
                         .expect("the check said yes");
                     held[who as usize] = Some(Held { key, mark });
@@ -193,7 +217,7 @@ fn shared_keys_bitsets_and_requeue_agree_with_the_reference() {
                     let pid = 1 + rng.below(3);
                     let mut want: Vec<u64> = model
                         .iter()
-                        .filter(|e| e.key.pid() == Some(pid) || (e.key.is_shared() && e.pid == pid))
+                        .filter(|e| e.pid == pid)
                         .map(|e| e.who)
                         .collect();
                     model.retain(|e| !want.contains(&e.who));
@@ -203,8 +227,13 @@ fn shared_keys_bitsets_and_requeue_agree_with_the_reference() {
                         got.sort();
                         assert_eq!(got, want, "{ctx}");
                     } else {
-                        t.forget_process_quiet(pid);
+                        // (by the process's index: the buckets it names are the only ones visited)
+                        t.forget_process_quiet(pid, &index[pid as usize - 1]);
                     }
+                    assert!(
+                        index[pid as usize - 1].is_empty(),
+                        "{ctx}: the index of process {pid} is empty once its sleepers are gone"
+                    );
                 }
                 _ => {
                     // the plain wake of the old tests: every bit
@@ -231,15 +260,30 @@ fn shared_keys_bitsets_and_requeue_agree_with_the_reference() {
                     "{ctx}: sleeper {who}"
                 );
             }
-            // the index of a process's shared sleepers has exactly those of the model, summed over the buckets
-            for pid in 1..=3u64 {
-                let mut indexed = 0;
-                t.for_each_bucket(|f| indexed += f.shared_indexed(pid));
-                let want = model
-                    .iter()
-                    .filter(|e| e.key.is_shared() && e.pid == pid)
-                    .count();
-                assert_eq!(indexed, want, "{ctx}: the index of process {pid}");
+            // the by-process set of each bucket has exactly the model's sleepers of the process, summed over the buckets, and the process's index names
+            // exactly the buckets that hold one of them (the whole table is looked at every step at 64 buckets, every 16th at more)
+            if buckets <= 64 || step % 16 == 0 {
+                for pid in 1..=3u64 {
+                    let mut indexed = 0;
+                    t.for_each_bucket(|f| indexed += f.indexed(pid));
+                    let want = model.iter().filter(|e| e.pid == pid).count();
+                    assert_eq!(indexed, want, "{ctx}: the sleepers of process {pid}");
+                    let mut named = std::collections::BTreeSet::new();
+                    let mut at = 0;
+                    while let Some(b) = index[pid as usize - 1].next_bucket(at) {
+                        named.insert(b);
+                        at = b + 1;
+                    }
+                    let held: std::collections::BTreeSet<usize> = model
+                        .iter()
+                        .filter(|e| e.pid == pid)
+                        .map(|e| t.bucket_of(e.key))
+                        .collect();
+                    assert_eq!(
+                        named, held,
+                        "{ctx}: the buckets process {pid} has sleepers in"
+                    );
+                }
             }
         }
     }
@@ -296,4 +340,111 @@ fn a_bitset_wake_names_its_sleepers() {
     assert_eq!(t.wake_with(k, 9, 0b10, |p| got.extend_from_slice(p)), 1);
     assert_eq!(got, [4]);
     assert_eq!(t.wake(k, 9).unwrap().to_vec(), [1, 5], "the rest, in order");
+}
+
+/// Buckets that count how many times a bucket's lock is taken.
+struct Counting {
+    inner: LocalBuckets,
+    takes: std::cell::Cell<usize>,
+}
+
+impl kcore::futex::Buckets for Counting {
+    fn count(&self) -> usize {
+        self.inner.count()
+    }
+    fn with<R>(&self, b: usize, f: impl FnOnce(&mut kcore::futex::Futexes) -> R) -> R {
+        self.takes.set(self.takes.get() + 1);
+        self.inner.with(b, f)
+    }
+    fn requeue_epoch(&self) -> &std::sync::atomic::AtomicU64 {
+        self.inner.requeue_epoch()
+    }
+}
+
+/// KSC3: the end of a process visits the buckets it has sleepers in and no others, whatever the other processes hold: the same visits with 16 and with
+/// 1500 sleepers of other processes spread over the table (the old sweep took every bucket, and in each searched every sleeper for the process's).
+#[test]
+fn the_end_of_a_process_visits_only_its_own_buckets() {
+    for others in [16u64, 1500] {
+        let n = 1024;
+        let t = FutexTable::new(Counting {
+            inner: LocalBuckets::with_buckets(n),
+            takes: std::cell::Cell::new(0),
+        });
+        let mine = ProcIndex::new(n).unwrap();
+        let theirs = ProcIndex::new(n).unwrap();
+        // process 1: five sleepers on one futex, one on each of two others (private), and one on a shared futex
+        let keys = [
+            Key::private(1, 0x1000),
+            Key::private(1, 0x2000),
+            Key::private(1, 0x3040),
+            Key::shared(7, 0x80),
+        ];
+        let mut who = 0;
+        for (i, k) in keys.iter().enumerate() {
+            for _ in 0..(if i == 0 { 5 } else { 1 }) {
+                who += 1;
+                t.enqueue_indexed(*k, (1, ALL_BITS), who, Some(&mine), || true)
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+        for i in 0..others {
+            who += 1;
+            let k = Key::private(2 + i % 50, 0x1000 + 4 * i);
+            t.enqueue_indexed(k, (k.pid().unwrap(), ALL_BITS), who, Some(&theirs), || true)
+                .unwrap()
+                .unwrap();
+        }
+        let its_buckets = mine.count();
+        assert!((1..=4).contains(&its_buckets));
+        let before = t.len();
+        let takes0 = t.buckets_ref().takes.get();
+        t.forget_process_quiet(1, &mine);
+        let visits = t.buckets_ref().takes.get() - takes0;
+        assert_eq!(
+            t.len(),
+            before - 8,
+            "exactly its eight sleepers left, {others} others stayed"
+        );
+        assert!(mine.is_empty());
+        assert_eq!(
+            visits, its_buckets,
+            "{others} others: one visit to each bucket it had sleepers in (a sweep of the table is {n})"
+        );
+    }
+}
+
+/// A requeue chain longer than the 64 buckets a bit mask could name, and a sleeper that gave up after it: `leave` and `still_queued` find it where it is
+/// (the set of destinations `moved_to` has no cap), and a full pass (`search_all`, the answer when the set of buckets cannot be had) finds it too.
+#[test]
+fn a_sleeper_moved_through_many_buckets_is_found_by_its_first_one() {
+    let n = 4096;
+    let t = FutexTable::new(LocalBuckets::with_buckets(n));
+    let first = Key::private(1, 0x1000);
+    let mark = t
+        .enqueue_if(first, (1, ALL_BITS), 1, || true)
+        .unwrap()
+        .unwrap();
+    // thirty chains of requeues from the key a sleeper is on to a key in a new bucket, so the bucket numbers a mask of 64 bits cannot hold are used
+    let mut at = first;
+    let mut seen = std::collections::BTreeSet::new();
+    seen.insert(t.bucket_of(at));
+    let mut i = 1u64;
+    while seen.len() < 90 {
+        let next = Key::private(1, 0x1000 + 64 * i);
+        i += 1;
+        if seen.contains(&t.bucket_of(next)) {
+            continue;
+        }
+        seen.insert(t.bucket_of(next));
+        let r = t.requeue((at, next), (0, 1), || true, |_| {}).unwrap();
+        assert_eq!(r, Some((0, 1)));
+        at = next;
+    }
+    assert!(seen.len() > 64);
+    assert!(t.still_queued(first, mark, 1), "found, ninety buckets on");
+    assert_eq!(t.leave_at(first, mark, 1), kcore::futex::Left::Moved);
+    assert!(!t.still_queued(first, mark, 1));
+    assert_eq!(t.len(), 0);
 }

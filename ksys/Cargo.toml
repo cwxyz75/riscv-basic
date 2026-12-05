@@ -11,6 +11,12 @@ kcore = { path = "../kcore" }
 iommucore = { path = "../iommucore" }
 klock = { path = "../klock" }
 
+[features]
+# KSC6's negative controls (`tests/collector_model.rs` must fail with each): a pass that starts over when the graph changes (kcore's), and a creating call that
+# finishes the pass itself instead of one slice
+fault-collect-restart = ["kcore/fault-collect-restart"]
+fault-collect-help-whole = []
+
 [dev-dependencies]
 kfuzz-gen = { path = "../kfuzz-gen" }
 iommucore = { path = "../iommucore", features = ["sim"] }

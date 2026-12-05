@@ -88,8 +88,15 @@ static mut WORK: alloc::vec::Vec<AtomicBool> = alloc::vec::Vec::new();
 /// Per interrupt file: the index (`percpu`) of the hart that owns it, once that hart brought it up (`usize::MAX` before).
 static mut HART_OF_FILE: alloc::vec::Vec<AtomicUsize> = alloc::vec::Vec::new();
 /// Per hart (`percpu` index): its interrupt file, once brought up (`usize::MAX` before).
-static FILE_OF_HART: [AtomicUsize; crate::percpu::MAX_HARTS] =
-    [const { AtomicUsize::new(usize::MAX) }; crate::percpu::MAX_HARTS];
+static FILE_OF_HART: crate::percpu::Table<AtomicUsize> =
+    crate::percpu::Table::new(AtomicUsize::new(usize::MAX), || {
+        AtomicUsize::new(usize::MAX)
+    });
+
+/// Size the per-hart file table (OD279).
+pub fn size_for(harts: usize) {
+    FILE_OF_HART.init(harts);
+}
 
 /// Debug builds: the table is open in a `with_table` closure (the object lock makes this one flag for the machine).
 #[cfg(debug_assertions)]
@@ -131,7 +138,7 @@ fn hart_of_file(file: usize) -> Option<usize> {
 fn this_file() -> Option<usize> {
     let me = crate::percpu::this().index.load(Ordering::Relaxed);
     FILE_OF_HART
-        .get(me)
+        .try_get(me)
         .map(|a| a.load(Ordering::Acquire))
         .filter(|&f| f != usize::MAX)
 }
@@ -142,10 +149,11 @@ fn this_file() -> Option<usize> {
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 pub fn discover(
     nodes: &[kcore::fdt::Node],
+    intc: &kcore::fdt::IntcHarts,
     ram: &[(u64, u64)],
     kernel: alloc::vec::Vec<KernelSource>,
 ) {
-    let Some(aia) = kcore::aiatree::discover(nodes) else {
+    let Some(aia) = kcore::aiatree::discover_with(nodes, intc) else {
         return;
     };
     let imsic_bytes = aia.hart_order.len() as u64 * 0x1000;
@@ -445,7 +453,7 @@ pub fn init_hart() {
             seie = in(reg) 1usize << 9,
         );
     }
-    if let (Some(f), Some(slot)) = (file, FILE_OF_HART.get(me)) {
+    if let (Some(f), Some(slot)) = (file, FILE_OF_HART.try_get(me)) {
         // SAFETY: as `work_flag`.
         if let Some(h) = unsafe { (&*core::ptr::addr_of!(HART_OF_FILE)).get(f) } {
             h.store(me, Ordering::Release);
@@ -782,7 +790,7 @@ pub fn release(irq: u32) {
 /// first that the hart may go).
 pub fn evacuate_locked(v: usize) -> Result<(), abi::status::Status> {
     let Some(file) = FILE_OF_HART
-        .get(v)
+        .try_get(v)
         .map(|a| a.load(Ordering::Acquire))
         .filter(|&f| f != usize::MAX)
     else {

@@ -39,11 +39,8 @@ struct World {
 }
 
 /// What `send_pokes` does in the kernel: an IPI to every poked hart that is up.
-fn send_pokes(w: &World, mut pokes: u64, me: usize) {
-    pokes &= !(1 << me);
-    while pokes != 0 {
-        let i = pokes.trailing_zeros() as usize;
-        pokes &= pokes - 1;
+fn send_pokes(w: &World, pokes: kcore::harts::HartSet, me: usize) {
+    for i in pokes.iter().filter(|&i| i != me) {
         if w.v == Variant::DropPokes {
             continue;
         }

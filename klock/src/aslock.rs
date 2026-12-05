@@ -24,6 +24,10 @@ pub struct Hooks {
     pub relax: fn(),
     pub acquired: fn(Class, u32),
     pub released: fn(Class, u32),
+    /// The machine's clock (KSC1).
+    pub cycles: fn() -> u64,
+    /// A take was made: contended or not, and the clock units it waited (KSC1).
+    pub counted: fn(Class, bool, u64),
 }
 
 fn no_irq() -> bool {
@@ -35,6 +39,10 @@ fn hart0() -> usize {
 }
 fn nothing() {}
 fn no_note(_: Class, _: u32) {}
+fn no_cycles() -> u64 {
+    0
+}
+fn no_count(_: Class, _: bool, _: u64) {}
 
 /// The hooks before the kernel installs its own: one hart, nothing to disable, no checker (the host tests).
 static DEFAULT: Hooks = Hooks {
@@ -44,6 +52,8 @@ static DEFAULT: Hooks = Hooks {
     relax: nothing,
     acquired: no_note,
     released: no_note,
+    cycles: no_cycles,
+    counted: no_count,
 };
 
 static HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
@@ -81,6 +91,12 @@ impl Machine for HookMachine {
     fn released(class: Class, instance: u32) {
         (hooks().released)(class, instance)
     }
+    fn cycles() -> u64 {
+        (hooks().cycles)()
+    }
+    fn counted(class: Class, contended: bool, waited: u64) {
+        (hooks().counted)(class, contended, waited)
+    }
 }
 
 /// One process's address space behind its `AS` lock (the instance is the process id).
@@ -100,15 +116,50 @@ pub struct AsCell {
     /// the tag was refreshed. Written by the install paths before their `satp` write (under the object lock, where the tag changes), read by the unmapper after
     /// it changed the table, like `ran_on`; it belongs to the cell, so a pooled cell starts every process with an empty set.
     asids: kcore::asid::AsidSet,
+    /// The process's attention word (KSC2, K6: `kcore::attention`): moved under the object lock after a kill, a stop or a suspend of one of its threads is
+    /// marked, read with no lock by the harts that run its threads. It belongs to the cell, which lives while one of the process's threads does, so the
+    /// quiet paths reach it through the hart's `cur_as`.
+    attention: kcore::attention::Word,
+    /// The growth record of the process's handle table (KSC4, `kcore::handle::Growth`): the table holds a share (`HandleTable::with_growth`), and the end of every call
+    /// reads it with no lock through the hart's `cur_as`, to know whether this process's table grew (its job is charged then). It belongs to the cell, like the
+    /// attention word, so a pooled cell starts every process with the record of its last, which the new table settles at its first growth.
+    handle_growth: Arc<kcore::handle::Growth>,
 }
 
 impl AsCell {
     pub fn new(pid: u64, aspace: AddressSpace) -> AsCell {
+        AsCell::with_growth(pid, aspace, Arc::new(kcore::handle::Growth::new()))
+    }
+
+    /// `new`, keeping the growth record `growth` (a cell armed or vacated keeps its record, which its process's table shares: nothing is allocated).
+    pub fn with_growth(
+        pid: u64,
+        aspace: AddressSpace,
+        growth: Arc<kcore::handle::Growth>,
+    ) -> AsCell {
+        // (the set is for the machine's hart count, which the boot recorded before it made the pool: `kcore::harts::boot_harts`)
+        AsCell::with_parts(
+            pid,
+            aspace,
+            growth,
+            kcore::ranon::RanOn::new(kcore::harts::boot_harts()),
+        )
+    }
+
+    /// `with_growth`, keeping the `ran_on` set `ran_on` (its size kept; `arm` empties it, `vacate` leaves its bits for the teardown that is flushing the space): a cell armed or vacated allocates nothing.
+    fn with_parts(
+        pid: u64,
+        aspace: AddressSpace,
+        growth: Arc<kcore::handle::Growth>,
+        ran_on: kcore::ranon::RanOn,
+    ) -> AsCell {
         AsCell {
             root: aspace.table().root(),
             tables: aspace.table_counter(),
-            ran_on: kcore::ranon::RanOn::new(),
+            ran_on,
             asids: kcore::asid::AsidSet::new(),
+            attention: kcore::attention::Word::new(),
+            handle_growth: growth,
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }
@@ -135,7 +186,10 @@ impl AsCell {
     pub fn arm(this: &mut Arc<AsCell>, pid: u64, aspace: AddressSpace) -> Result<(), AddressSpace> {
         match Arc::get_mut(this) {
             Some(cell) => {
-                *cell = AsCell::new(pid, aspace);
+                // (the old cell's `ran_on` goes into the new one, emptied: nothing is allocated)
+                let mut ran_on = core::mem::take(&mut cell.ran_on);
+                ran_on.reset();
+                *cell = AsCell::with_parts(pid, aspace, cell.handle_growth.clone(), ran_on);
                 Ok(())
             }
             None => Err(aspace),
@@ -149,7 +203,13 @@ impl AsCell {
         match Arc::get_mut(this) {
             Some(cell) => {
                 // (the vacated cell keeps its counter: nothing is allocated)
-                let vacant = AsCell::new(0, AddressSpace::vacant_in(cell.tables.clone()));
+                let ran_on = core::mem::take(&mut cell.ran_on);
+                let vacant = AsCell::with_parts(
+                    0,
+                    AddressSpace::vacant_in(cell.tables.clone()),
+                    cell.handle_growth.clone(),
+                    ran_on,
+                );
                 core::mem::replace(cell, vacant).lock.into_inner()
             }
             None => panic!("an address space torn down while another holder has it"),
@@ -164,6 +224,16 @@ impl AsCell {
     /// The ASIDs the space may be cached under (see the field): the install paths `note` the tag into it, the flushes read it.
     pub fn asids(&self) -> &kcore::asid::AsidSet {
         &self.asids
+    }
+
+    /// The growth record of the process's handle table (see the field).
+    pub fn handle_growth(&self) -> &Arc<kcore::handle::Growth> {
+        &self.handle_growth
+    }
+
+    /// The process's attention word (see the field).
+    pub fn attention(&self) -> &kcore::attention::Word {
+        &self.attention
     }
 
     /// The page-table root of the space: fixed for its life, readable with no lock.

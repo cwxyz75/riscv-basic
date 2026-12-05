@@ -435,7 +435,7 @@ mod payer {
             _: &klock::aslock::AsCell,
             _: &kcore::unmapbatch::UnmapBatch,
             _: bool,
-        ) -> u64 {
+        ) -> usize {
             0
         }
     }

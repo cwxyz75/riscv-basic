@@ -4,6 +4,7 @@
 mod common;
 use common::{Rng, SEEDS, STEPS};
 use kcore::sched::*;
+use std::collections::BTreeSet;
 
 /// A scheduler with one pinned idle thread per hart already running on it.
 fn world<C: SchedClass>(class: C, harts: usize) -> (Sched<C>, Vec<Tid>) {
@@ -18,16 +19,15 @@ fn world<C: SchedClass>(class: C, harts: usize) -> (Sched<C>, Vec<Tid>) {
 /// What the harts would do on their IPIs: each hart that was *poked* reschedules itself. A hart
 /// that is marked pending but was never poked is not served (it would wait for its next timer
 /// tick in the kernel): `owed` is the set of poked harts not yet served, kept by the caller.
-fn serve_pokes<C: SchedClass>(s: &mut Sched<C>, owed: &mut u64) {
+fn serve_pokes<C: SchedClass>(s: &mut Sched<C>, owed: &mut BTreeSet<usize>) {
     // (serving one hart can queue a thread another hart should take: go on until nothing is left)
     for _ in 0..100 {
-        *owed |= s.take_pokes();
-        if *owed == 0 {
+        owed.extend(s.take_pokes().iter());
+        if owed.is_empty() {
             return;
         }
         for h in 0..s.harts() {
-            if *owed & (1 << h) != 0 {
-                *owed &= !(1 << h);
+            if owed.remove(&h) {
                 s.reschedule_on(h);
             }
         }
@@ -61,7 +61,11 @@ fn a_wake_on_one_hart_never_changes_another_harts_current() {
         "hart 1's current is untouched by hart 0's spawn"
     );
     assert!(s.resched_pending(1));
-    assert_eq!(s.take_pokes(), 0b10, "hart 1 is poked, hart 0 is not");
+    assert_eq!(
+        s.take_pokes().iter().collect::<Vec<_>>(),
+        [1],
+        "hart 1 is poked, hart 0 is not"
+    );
     s.audit().unwrap();
     s.reschedule_on(1);
     assert_eq!(s.current_on(1), Some(b));
@@ -80,7 +84,7 @@ fn a_pinned_thread_runs_only_on_its_hart() {
     let p = s.spawn_on(0, 7, Some(2)).unwrap();
     assert_ne!(s.current_on(0), Some(p));
     assert_ne!(s.current_on(1), Some(p));
-    serve_pokes(&mut s, &mut 0);
+    serve_pokes(&mut s, &mut BTreeSet::new());
     assert_eq!(s.current_on(2), Some(p));
     // when hart 2 yields it, no other hart takes it
     s.yield_current_on(2).unwrap();
@@ -96,7 +100,7 @@ fn a_pinned_thread_runs_only_on_its_hart() {
 fn equal_priority_threads_spread_over_idle_harts_and_a_thread_runs_on_one_hart_only() {
     let (mut s, _idle) = world(FixedPriority::new(), 4);
     let ts: Vec<Tid> = (0..4).map(|_| s.spawn_on(0, 4, None).unwrap()).collect();
-    serve_pokes(&mut s, &mut 0);
+    serve_pokes(&mut s, &mut BTreeSet::new());
     let mut on: Vec<Tid> = (0..4).map(|h| s.current_on(h).unwrap()).collect();
     on.sort();
     let mut want = ts.clone();
@@ -111,7 +115,7 @@ fn random_run<C: SchedClass>(make: impl Fn() -> C, strict_priority: bool) {
             let mut rng = Rng::new(seed * 8 + harts as u64);
             let (mut s, idle) = world(make(), harts);
             let mut live: Vec<Tid> = Vec::new(); // non-idle, not exited
-            let mut owed = 0u64; // harts poked and not yet served
+            let mut owed = BTreeSet::new(); // harts poked and not yet served
             for step in 0..STEPS {
                 let ctx = format!(
                     "class {} harts {harts} seed {seed} step {step}",
@@ -163,12 +167,12 @@ fn random_run<C: SchedClass>(make: impl Fn() -> C, strict_priority: bool) {
                     9 => s.tick_slice(h),
                     _ => serve_pokes(&mut s, &mut owed),
                 }
-                owed |= s.take_pokes();
+                owed.extend(s.take_pokes().iter());
                 // every hart that is marked pending has been poked (a missed poke would leave it
                 // waiting for its next timer tick)
                 for g in 0..harts {
                     assert!(
-                        !s.resched_pending(g) || owed & (1 << g) != 0,
+                        !s.resched_pending(g) || owed.contains(&g),
                         "{ctx}: hart {g} is pending but was never poked"
                     );
                 }
@@ -199,7 +203,7 @@ fn random_run<C: SchedClass>(make: impl Fn() -> C, strict_priority: bool) {
 }
 
 /// Serve every pending reschedule, then check the strong property for the priority policy.
-fn world_copy_check<C: SchedClass>(s: &mut Sched<C>, owed: &mut u64, ctx: &str) {
+fn world_copy_check<C: SchedClass>(s: &mut Sched<C>, owed: &mut BTreeSet<usize>, ctx: &str) {
     serve_pokes(s, owed);
     // `audit` now has no pending excuse left: it fails if a better thread waits for any hart
     for h in 0..s.harts() {
@@ -233,13 +237,13 @@ fn a_rotated_thread_is_offered_to_the_other_harts() {
     let a = s.spawn_on(0, 5, None).unwrap();
     let b = s.spawn_on(0, 5, Some(0)).unwrap();
     let low = s.spawn_on(1, 3, Some(1)).unwrap();
-    let mut owed = 0;
+    let mut owed = BTreeSet::new();
     serve_pokes(&mut s, &mut owed);
     assert_eq!(s.current_on(1), Some(low).or(s.current_on(1)));
     // run hart 0's slice out: the other 5 takes over and the first goes back in the queue
     for _ in 0..TIMESLICE_TICKS + 1 {
         s.tick_slice(0);
-        owed |= s.take_pokes();
+        owed.extend(s.take_pokes().iter());
     }
     serve_pokes(&mut s, &mut owed);
     assert!(
@@ -279,16 +283,13 @@ fn a_wake_after_prepare_is_not_lost_across_harts() {
 
 #[test]
 fn sixty_four_harts_spread_threads_and_the_poke_mask_reaches_the_last_hart() {
-    // SC1: the poke set is a 64-bit mask; hart 63 is the last bit. One thread per hart, all spawned by hart 0.
+    // SC1: hart 63 is the last bit of the first word of the poke set. One thread per hart, all spawned by hart 0.
     let (mut s, _idle) = world(FixedPriority::new(), 64);
     let ts: Vec<Tid> = (0..64).map(|_| s.spawn_on(0, 4, None).unwrap()).collect();
-    let mut owed = 0u64;
+    let mut owed = BTreeSet::new();
     let pokes = s.take_pokes();
-    assert!(
-        pokes & (1 << 63) != 0,
-        "hart 63 was poked (the mask has its bit)"
-    );
-    owed |= pokes;
+    assert!(pokes.contains(63), "hart 63 was poked (the set has it)");
+    owed.extend(pokes.iter());
     serve_pokes(&mut s, &mut owed);
     let mut on: Vec<Tid> = (0..64).map(|h| s.current_on(h).unwrap()).collect();
     on.sort();
@@ -296,4 +297,32 @@ fn sixty_four_harts_spread_threads_and_the_poke_mask_reaches_the_last_hart() {
     want.sort();
     assert_eq!(on, want, "sixty-four threads on sixty-four harts");
     s.audit().unwrap();
+}
+
+#[test]
+fn harts_past_the_first_word_are_poked_and_run_threads() {
+    // KSC5 (OD279): the poke set is sized from the hart count; the first hart of the second word, the last of the third and a count that is not a multiple
+    // of 64 each get their thread and their poke.
+    for harts in [65usize, 128, 130] {
+        let (mut s, _idle) = world(FixedPriority::new(), harts);
+        let ts: Vec<Tid> = (0..harts)
+            .map(|_| s.spawn_on(0, 4, None).unwrap())
+            .collect();
+        let mut owed = BTreeSet::new();
+        let pokes = s.take_pokes();
+        assert_eq!(pokes.harts(), harts);
+        assert!(pokes.contains(harts - 1), "hart {} was poked", harts - 1);
+        assert!(
+            pokes.contains(64),
+            "hart 64 (the first of the second word) was poked"
+        );
+        owed.extend(pokes.iter());
+        serve_pokes(&mut s, &mut owed);
+        let mut on: Vec<Tid> = (0..harts).map(|h| s.current_on(h).unwrap()).collect();
+        on.sort();
+        let mut want = ts.clone();
+        want.sort();
+        assert_eq!(on, want, "{harts} threads on {harts} harts");
+        s.audit().unwrap();
+    }
 }

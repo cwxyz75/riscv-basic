@@ -12,7 +12,7 @@ use crate::sched2::{Time, RT_WINDOW};
 use crate::sync::{AtomicU64, Ordering};
 use alloc::vec::Vec;
 
-const USED_BITS: u32 = 36; // up to 68 s of RT time in a window: 64 harts at 100 ms is 6.4 s
+const USED_BITS: u32 = 36; // up to 68 s of RT time in a window. A job's budget is at most one window (100 ms, `job::RT_WINDOW_NS`), however many harts it runs on (4096 at most, OD279: 410 s if every one ran RT the whole window), and `used` saturates, so a figure past 68 s still reads as over the budget
 const USED_MASK: u64 = (1 << USED_BITS) - 1;
 const WINDOW_MAX: u64 = (1 << (64 - USED_BITS)) - 1;
 

@@ -8,16 +8,19 @@
 //! A waiter is queued in effective-priority order (FIFO among equals) and **donates** to the owner; the unlock hands the lock to the head, revokes
 //! its donation and retargets the others to it, so the highest-priority waiter always gets the lock (PF2). While a thread is queued the word names
 //! a live thread and the graph holds the waiter's edge to it (PF1). A waiter that times out, is killed or interrupted leaves the queue
-//! (`cancel`) and is revoked; the word's `WAITERS` bit is left as it is (the next unlock finds no queue and writes 0).
+//! (`cancel`) and is revoked; the last one to leave a futex clears the word's `WAITERS` bit (one compare-and-swap, under the bucket lock that every
+//! enqueue also takes, so a waiter that arrives later sets it again: PF1), so the owner's next user-mode unlock succeeds with no call.
 //!
-//! The kernel owner's death (`owner_died`) poisons the word (`OWNER_DIED`, owner kept) and wakes every waiter, which reports BAD_STATE.
-//! The kernel never guesses a recovery.
+//! The kernel owner's death poisons the word (`OWNER_DIED`, owner kept) and wakes every waiter, which reports BAD_STATE (`owner_died_one`, a futex
+//! at a time: the owner's donors name the futexes, `Donations::pi_donor`, so nothing looks in the buckets). The kernel never guesses a recovery.
+//!
+//! The compare-and-swap loops of `lock` and `unlock` try at most [`SETTLE_TRIES`] times against a word that other harts keep changing, and then
+//! answer [`PiError::Unsettled`] (SHOULD_WAIT) before they have changed anything; `poison` gives up after as many.
 
 use crate::chunkvec::ChunkVec;
 use crate::donate::{Change, DonateError, Donations};
 use crate::fmap::FMap;
 use crate::sched::Tid;
-use alloc::vec::Vec;
 
 /// Where the priority changes of an operation go as it makes them (the kernel applies each list under the graph's lock): nothing is collected.
 pub type Sink<'a> = &'a mut dyn FnMut(&[Change]);
@@ -28,6 +31,9 @@ pub const OWNER_DIED: u64 = 1 << 62;
 pub const WAITERS: u64 = 1 << 63;
 pub use crate::sched::MAX_TID;
 const _: () = assert!(MAX_TID == OWNER_MASK, "every thread id fits the owner bits");
+
+/// How many times `lock`, `unlock` and `poison` look at a word that changed under them before they stop trying.
+pub const SETTLE_TRIES: usize = 16;
 
 /// A PI futex: a private one (a process and an address in its address space) or a shared one (a VMO and an offset): the same key as the plain futexes
 /// (OF4).
@@ -50,6 +56,9 @@ pub enum PiError {
     /// `lock` could not reserve the room it needs to queue the caller: NO_MEMORY, nothing changed (the word included). Everything after a
     /// successful reservation (hand-over, cancel, death) allocates nothing (T248).
     NoMemory,
+    /// The word changed under the call `SETTLE_TRIES` times in a row (another hart kept storing to it): SHOULD_WAIT, try again. Nothing was queued or
+    /// handed over.
+    Unsettled,
 }
 
 /// What `lock` did.
@@ -217,7 +226,13 @@ impl PiFutexes {
     {
         let key = key.into();
         debug_assert!(me != 0 && me <= MAX_TID, "a thread id fits the lock word");
+        let mut tries = 0usize;
         loop {
+            // (the bound is checked here, before anything is changed: a pass that went round has queued and handed over nothing)
+            if tries >= SETTLE_TRIES {
+                return Err(PiError::Unsettled);
+            }
+            tries = tries.saturating_add(1);
             let v = w.load();
             if v == 0 {
                 if w.cas(0, me).is_ok() {
@@ -251,7 +266,24 @@ impl PiFutexes {
                 continue; // the word changed: look again
             }
             // (the word names another owner than the record does: user code stored to it outside the protocol; the old waiters are ended)
-            return self.block_on(d, key, me, owner, spare, sink);
+            let r = self.block_on(d, key, me, owner, spare, sink);
+            if r.is_err() {
+                // (refused after `WAITERS` was set: nobody is queued for it)
+                self.clear_waiters(w, key);
+            }
+            return r;
+        }
+    }
+
+    /// The word of `key` loses its `WAITERS` bit when no waiter is queued for it (one compare-and-swap: a failure means somebody else moved the word, and
+    /// a poisoned word keeps the state it has). The caller holds the key's bucket lock, which every enqueue takes too.
+    fn clear_waiters<W: Word>(&self, w: &W, key: Key) {
+        if self.recs.get(&key).is_some() {
+            return;
+        }
+        let v = w.load();
+        if v & WAITERS != 0 && v & OWNER_DIED == 0 {
+            let _ = w.cas(v, v & !WAITERS);
         }
     }
 
@@ -268,7 +300,7 @@ impl PiFutexes {
     ) -> Result<Lock, PiError> {
         self.enqueue_waiter(d, key, me, owner, spare, sink);
         let mut ch = crate::donate::Changes::default();
-        match d.donate_into(me, owner, &mut ch) {
+        match d.donate_pi_into(me, owner, key, &mut ch) {
             Ok(()) => {
                 sink(ch.as_slice());
                 Ok(Lock::Blocked)
@@ -324,7 +356,12 @@ impl PiFutexes {
     ) -> Result<Unlock, PiError> {
         let key = key.into();
         debug_assert!(me != 0 && me <= MAX_TID, "a thread id fits the lock word");
+        let mut tries = 0usize;
         loop {
+            if tries >= SETTLE_TRIES {
+                return Err(PiError::Unsettled);
+            }
+            tries = tries.saturating_add(1);
             let v = w.load();
             if v & OWNER_DIED != 0 || v & OWNER_MASK != me {
                 return Err(PiError::NotOwner);
@@ -349,19 +386,18 @@ impl PiFutexes {
             if w.cas(v, new).is_err() {
                 continue; // a waiter set `WAITERS` meanwhile: again
             }
-            self.hand_off(d, key, at, first, more, sink);
+            self.hand_off(d, key, (me, at, first), more, sink);
             return Ok(Unlock::Handed { to: first });
         }
     }
 
-    /// `unlock`'s hand-off of `key` to `first` (at `at` in its queue; `more`: others still wait): it is granted, its donation goes, and every other
-    /// waiter's donation moves to it (a frame of its own: KT13).
+    /// `unlock`'s hand-off of `key` by `old` to `first` (at `at` in its queue; `more`: others still wait): it is granted, its donation goes, and every
+    /// other waiter's donation moves to it, in one step (`Donations::hand_over`: linear in the waiters; a frame of its own: KT13).
     fn hand_off(
         &mut self,
         d: &mut Donations,
         key: Key,
-        at: usize,
-        first: Tid,
+        (old, at, first): (Tid, usize, Tid),
         more: bool,
         sink: Sink<'_>,
     ) {
@@ -375,10 +411,8 @@ impl PiFutexes {
         let mut ch = crate::donate::Changes::default();
         d.revoke_into(first, &mut ch);
         sink(ch.as_slice());
-        for &t in &rec.waiters {
-            // (each waiter's lend moves from the old owner to the new one)
-            retarget_to(d, t, first, sink);
-        }
+        // (each waiter's lend moves from the old owner to the new one, and the priorities are derived once from each)
+        d.hand_over(old, first, rec.waiters.iter().copied(), &mut |c| sink(c));
         if more {
             rec.owner = first;
         } else {
@@ -398,43 +432,71 @@ impl PiFutexes {
     }
 
     /// `who`, queued, gives up (a timeout, a kill, an interrupt): it leaves the queue and its donation is revoked (the priorities that moved go to
-    /// `sink`); nothing if it was not queued (it was handed the lock or woken meanwhile).
-    pub fn cancel(&mut self, d: &mut Donations, who: Tid, sink: Sink<'_>) {
-        if self.still_waiting(who) && self.leave_queue(who) {
+    /// `sink`); nothing if it was not queued (it was handed the lock or woken meanwhile). The last waiter to leave a futex clears the word's `WAITERS`
+    /// bit with one compare-and-swap (T216 (1)): `word` is the word the caller found for the key, translated only (nothing committed), under the
+    /// caller's address-space lock; `None` when it could not (the process is gone, the page is not there): the bit stays and the owner's next unlock
+    /// falls to the kernel once, which finds no queue and writes 0.
+    pub fn cancel<W: Word>(
+        &mut self,
+        d: &mut Donations,
+        who: Tid,
+        word: Option<&W>,
+        sink: Sink<'_>,
+    ) {
+        if !self.still_waiting(who) {
+            return;
+        }
+        let Some(key) = self.waiting.get(&who).map(|w| w.key) else {
+            return;
+        };
+        if self.leave_queue(who) {
             sink(d.revoke(who).as_slice());
+            if let Some(w) = word {
+                self.clear_waiters(w, key);
+            }
         }
     }
 
-    /// The keys of the PI futexes with waiters that `owner` owns (the kernel reads their words, outside the bucket lock, before `owner_died`).
-    pub fn owned_keys(&self, owner: Tid) -> Vec<Key> {
-        self.recs
-            .iter()
-            .filter(|(_, r)| r.owner == owner)
-            .map(|(&k, _)| k)
-            .collect()
+    /// The key `who` is queued on, if it is queued and has not been given an outcome (the give-up path finds its word by it).
+    pub fn queued_key(&self, who: Tid) -> Option<Key> {
+        self.waiting
+            .get(&who)
+            .filter(|w| w.outcome.is_none())
+            .map(|w| w.key)
     }
 
-    /// The key of one PI futex with waiters that `owner` owns (none when there is none): the owner's death takes them one at a time, allocating
-    /// nothing.
-    pub fn first_owned_key(&self, owner: Tid) -> Option<Key> {
-        self.recs
-            .iter()
-            .find(|(_, r)| r.owner == owner)
-            .map(|(&k, _)| k)
-    }
-
-    /// Thread `dead` has gone: the record of `key` (which it owns) ends. `word` is the word's value now (`None` if its page is gone). The waiters
-    /// end with `Died`, their donations are revoked (to `sink`) and they are in `drain_wake`. Returns whether the word is to be poisoned (`OWNER_DIED`:
-    /// the word still names the dead thread or is gone); a word that names someone else is left alone (the record is dissolved). Allocates nothing.
+    /// Thread `dead` has gone: the record of `key` (which it owns) ends. `donor` is the waiter of it that named the key (`Donations::pi_donor`). `word` is
+    /// the word's value now (`None` if its page is gone). The waiters end with `Died`, their donations are revoked (to `sink`) and they are in
+    /// `drain_wake`. Returns whether the word is to be poisoned (`OWNER_DIED`: the word still names the dead thread or is gone); a word that names
+    /// someone else is left alone (the record is dissolved). A `donor` still lending to `dead` afterwards (it left the queue meanwhile, or the record
+    /// was not the dead thread's: PF1 says neither happens with the donor's edge in place) is revoked, so the loop that asks for the next donor ends.
+    /// Allocates nothing.
     pub fn owner_died_one(
         &mut self,
         d: &mut Donations,
-        dead: Tid,
+        (dead, donor): (Tid, Tid),
         key: impl Into<Key>,
         word: Option<u64>,
         sink: Sink<'_>,
     ) -> bool {
         let key = key.into();
+        let poison = self.end_record_of(d, dead, key, word, sink);
+        // (a donor whose edge does not name this key is left to its own record: it is not this futex's waiter)
+        if d.target(donor) == Some(dead) && d.pi_key(donor) == Some(key) {
+            sink(d.revoke(donor).as_slice());
+        }
+        poison
+    }
+
+    /// `owner_died_one`'s end of the record.
+    fn end_record_of(
+        &mut self,
+        d: &mut Donations,
+        dead: Tid,
+        key: Key,
+        word: Option<u64>,
+        sink: Sink<'_>,
+    ) -> bool {
         if self.recs.get(&key).is_none_or(|r| r.owner != dead) {
             return false;
         }
@@ -456,56 +518,16 @@ impl PiFutexes {
         true
     }
 
-    /// Thread `dead` has gone: every PI futex it owned that has waiters is poisoned. `word_of(key)` is the word's current value (or `None` if its
-    /// page is gone). Returns, for each, its key and the waiters to wake (they leave the queue, their donations are revoked), and the priorities
-    /// that moved. The caller sets `OWNER_DIED` in the words (`poison`).
-    pub fn owner_died(
-        &mut self,
-        d: &mut Donations,
-        dead: Tid,
-        word_of: impl Fn(Key) -> Option<u64>,
-    ) -> (Vec<(Key, ChunkVec<Tid>)>, Vec<Change>) {
-        let mut out = Vec::new();
-        let mut changes = Vec::new();
-        for key in self.owned_keys(dead) {
-            // a word that no longer names the dead thread (user stores handed it on outside the protocol) is not its lock any more: the record
-            // is dissolved (its waiters end with `Died` and are in `drain_wake`) and the word is left alone; a word that is gone (its page) or
-            // still names the dead thread is poisoned
-            if word_of(key).is_some_and(|v| v & OWNER_MASK != dead) {
-                self.dissolve(d, key, &mut |c| changes.extend_from_slice(c));
-                continue;
-            }
-            let Some(rec) = self.recs.remove(&key) else {
-                continue;
-            };
-            let woken = rec.waiters; // (as it was queued: in blocks of at most the stated order, OD227 point 7)
-            for &t in &woken {
-                self.waiter_died(d, t, &mut changes);
-            }
-            out.push((key, woken));
-        }
-        (out, changes)
-    }
-
     /// Mark the word of a poisoned futex: `OWNER_DIED`, owner kept, no `WAITERS`.
+    /// A word that other harts keep changing is given up on after `SETTLE_TRIES` looks (its waiters have ended with `Died` already, and the next
+    /// `lock` finds the owner gone and poisons it: the kernel's `Owner::Gone`).
     pub fn poison<W: Word>(w: &W) {
-        loop {
+        for _ in 0..SETTLE_TRIES {
             let v = w.load();
             if w.cas(v, (v | OWNER_DIED) & !WAITERS).is_ok() {
                 return;
             }
         }
-    }
-
-    /// Waiter `t`'s futex went with its owner: it wakes with `Died`, and its donation goes (the changes are added to `changes`; a frame of its own
-    /// for its change list: KT13).
-    fn waiter_died(&mut self, d: &mut Donations, t: Tid, changes: &mut Vec<Change>) {
-        if let Some(w) = self.waiting.get_mut(&t) {
-            w.outcome = Some(Outcome::Died);
-        }
-        let mut ch = crate::donate::Changes::default();
-        d.revoke_into(t, &mut ch);
-        changes.extend_from_slice(ch.as_slice());
     }
 
     /// How many threads are queued (a leak counter for tests).
@@ -569,14 +591,6 @@ impl PiFutexes {
             }
         }
         true
-    }
-}
-
-/// Move `t`'s donation to `to` and tell the sink what changed (a refused move changes nothing). A frame of its own for its change list (KT13).
-fn retarget_to(d: &mut Donations, t: Tid, to: Tid, sink: Sink<'_>) {
-    let mut ch = crate::donate::Changes::default();
-    if d.retarget_into(t, to, &mut ch).is_ok() {
-        sink(ch.as_slice());
     }
 }
 

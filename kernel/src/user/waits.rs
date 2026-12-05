@@ -160,44 +160,65 @@ pub(super) fn object_wait(a: [u64; 6]) -> Reply {
     ksys::object_wait_report(seen, &w, take_interrupt)
 }
 
-/// The futex buckets (L14): sixty-four locks of class `Futex`, a key to its bucket by hash. A bucket's lock is taken alone, except by `futex_requeue`
-/// (OF4), which holds two, the lower index first (the lock's instance is the bucket's index, and the checker admits two of the class only in ascending
-/// order). The count of requeues that moved a sleeper is beside them: a sleeper that looks for itself after one reads it (`kcore::futex`).
-pub(super) struct KBuckets(
-    [klock::Spin<kcore::futex::Futexes, crate::bkl::Machine>; kcore::futex::BUCKETS],
-    kcore::sync::AtomicU64,
-);
-
-/// The array of the buckets, each with its own index as its instance (a const list: nothing of unsafe or of a loop at the static's initialisation).
-macro_rules! buckets {
-    ($($i:literal)*) => {
-        [$(klock::Spin::new(klock::Class::Futex, $i, kcore::futex::Futexes::new())),*]
-    };
+/// The futex buckets (L14): `max(64, next_pow2(16 * harts))` locks of class `Futex` (OD298), made once at boot (`init_futex_buckets`, after the harts are
+/// counted), a key to its bucket by hash. A bucket's lock is taken alone, except by `futex_requeue` (OF4), which holds two, the lower index first (the
+/// lock's instance is the bucket's index, and the checker admits two of the class only in ascending order). The count of requeues that moved a sleeper
+/// is beside them: a sleeper that looks for itself after one reads it (`kcore::futex`).
+pub(super) struct KBuckets {
+    locks: &'static [klock::Spin<kcore::futex::Futexes, crate::bkl::Machine>],
+    epoch: kcore::sync::AtomicU64,
 }
 
-static FUTEX: KBuckets = KBuckets(
-    buckets!(
-        0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
-        32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
-    ),
-    kcore::sync::AtomicU64::new(0),
-);
+/// The table, once `init_futex_buckets` has made it (a leaked allocation: it lives as long as the kernel).
+static FUTEX: core::sync::atomic::AtomicPtr<KBuckets> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Make the buckets for a machine of `harts` harts (boot, once, before any thread can wait on a futex: the boot hart, with the harts started and the
+/// heap up). The allocation is the boot's: a machine without the memory for it does not start.
+#[allow(clippy::large_stack_frames)]
+// KT13: boot or test only, on a stack nothing else is under (a bucket is built on the stack and moved into the table)
+#[cold]
+#[inline(never)]
+pub(super) fn init_futex_buckets(harts: usize) {
+    let n = kcore::futex::buckets_for(harts);
+    let mut locks = alloc::vec::Vec::with_capacity(n);
+    for i in 0..n as u32 {
+        locks.push(klock::Spin::new(
+            klock::Class::Futex,
+            i,
+            kcore::futex::Futexes::at(i),
+        ));
+    }
+    let table = alloc::boxed::Box::leak(alloc::boxed::Box::new(KBuckets {
+        locks: alloc::vec::Vec::leak(locks),
+        epoch: kcore::sync::AtomicU64::new(0),
+    }));
+    let was = FUTEX.swap(table, Ordering::AcqRel);
+    assert!(was.is_null(), "the futex buckets are made once");
+}
 
 impl kcore::futex::Buckets for &'static KBuckets {
-    #[allow(clippy::indexing_slicing)] // INVARIANT: the table asks for b < BUCKETS, the array's length
+    fn count(&self) -> usize {
+        self.locks.len()
+    }
+
+    #[allow(clippy::indexing_slicing)] // INVARIANT: the table asks for b < count(), the slice's length
     fn with<R>(&self, b: usize, f: impl FnOnce(&mut kcore::futex::Futexes) -> R) -> R {
-        f(&mut self.0[b].lock())
+        f(&mut self.locks[b].lock())
     }
 
     fn requeue_epoch(&self) -> &kcore::sync::AtomicU64 {
-        &self.1
+        &self.epoch
     }
 }
 
 /// The futex table (`kcore::futex::FutexTable` over the bucket locks). Callable with interrupts on or off, with or without the big kernel
 /// lock: each operation takes one bucket's lock.
 pub(super) fn futex_table() -> kcore::futex::FutexTable<&'static KBuckets> {
-    kcore::futex::FutexTable::new(&FUTEX)
+    let p = FUTEX.load(Ordering::Acquire);
+    assert!(!p.is_null(), "the futex buckets are made at boot");
+    // SAFETY: `p` is the leaked box `init_futex_buckets` stored (never freed, never replaced), published by the swap's release.
+    kcore::futex::FutexTable::new(unsafe { &*p })
 }
 
 /// `futex_wait(addr, expected, deadline, flags, bitset)` (S7b, SYSCALLS.md): sleep on the 32-bit word at `addr`
@@ -213,7 +234,7 @@ pub(super) fn futex_wait(a: [u64; 6]) -> Reply {
         let mut own = AsLocks::one(s, me);
         let w = {
             let mut mem = crate::vmofam::Session::call();
-            ksys::futex_wait_resolve(s, &mut own, &mut mem, me, a)?
+            ksys::futex_wait_resolve(s, &mut own, &mut mem, me, (a, futex_table().bucket_count()))?
         }; // (the memory locks are let go: `FUTEX` is before them in the order)
         Ok(ksys::futex_wait_enqueue(
             &futex_table(),
@@ -241,14 +262,13 @@ pub(super) fn futex_wait(a: [u64; 6]) -> Reply {
     irq::without(|| ksys::futex_wait_report(&futex_table(), key, mark, who, take_interrupt))
 }
 
-/// Has any PI futex ever been locked with a waiter? A thread's exit looks for PI futexes it owns only after that (one load otherwise).
-static PI_USED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
 fn pi_status(e: kcore::pifutex::PiError) -> Status {
     match e {
         kcore::pifutex::PiError::BadState => Status::BadState,
         kcore::pifutex::PiError::NotOwner => Status::AccessDenied,
         kcore::pifutex::PiError::NoMemory => Status::NoMemory,
+        // (the word changed under the call every time it looked: another hart keeps storing to it, SYSCALLS.md)
+        kcore::pifutex::PiError::Unsettled => Status::ShouldWait,
     }
 }
 
@@ -317,12 +337,7 @@ fn pi_lock_step(
         r
     });
     match r {
-        Ok(outcome) => {
-            if outcome == PiStep::Done(Some(false)) {
-                PI_USED.store(true, Ordering::Relaxed);
-            }
-            Ok(outcome)
-        }
+        Ok(outcome) => Ok(outcome),
         Err(e) => Err(pi_status(e)),
     }
 }
@@ -449,22 +464,40 @@ pub(super) fn futex_lock_pi(a: [u64; 6]) -> Reply {
         deadline,
     );
     // how it ended: the owner handed the lock over or died (an outcome waits for us), or we give up (a deadline, a kill, an interrupt)
-    let ended = irq::without(|| {
-        futex_table().with_key(key, |f| {
-            if f.pi.still_waiting(who) {
-                thread::pi_op(|d, sink| f.pi.cancel(d, who, sink));
-                None
-            } else {
-                f.pi.take_outcome(who)
-            }
-        })
-    });
+    let ended = locked_state(|s| pi_ended(s, who, a[0], key));
     match ended {
         Some(kcore::pifutex::Outcome::Granted) => Ok((None, None)),
         Some(kcore::pifutex::Outcome::Died) => fail(Status::BadState),
         None if take_interrupt() => fail(Status::Interrupted),
         None => fail(Status::TimedOut),
     }
+}
+
+/// How the wait of `who` on the PI futex `key` (the word at `addr`) ended, under the big lock; if it gives up, it leaves the queue, and the last to leave
+/// clears the word's `WAITERS` bit (T258): the word is found first, **translated only**, under the caller's `AS` lock (the caller of a process that is
+/// going finds none: the bit stays, and the owner's next unlock falls to the kernel once), and the bucket lock and the donation graph's come after it.
+#[inline(never)]
+fn pi_ended(s: &mut UserState, who: Tid, addr: u64, key: Key) -> Option<kcore::pifutex::Outcome> {
+    let me = caller_pid(s).ok();
+    let own = me.map(|m| AsLocks::one(s, m));
+    let word = match (&own, me) {
+        (Some(own), Some(me)) => {
+            let mut mem = crate::vmofam::Session::local();
+            ksys::futex_pi_peek(own, mem.mm(), me, addr, key)
+        } // (the memory locks are let go: `FUTEX` is before them)
+        _ => None,
+    };
+    let word = word.map(|w| kmem::PhysWord(w.pa));
+    irq::off(|| {
+        futex_table().with_key(key, |f| {
+            if f.pi.still_waiting(who) {
+                thread::pi_op(|d, sink| f.pi.cancel(d, who, word.as_ref(), sink));
+                None
+            } else {
+                f.pi.take_outcome(who)
+            }
+        })
+    })
 }
 
 /// `futex_unlock_pi(addr, flags)`: hand the lock to the waiter with the best effective priority (waking it), or free it.
@@ -481,68 +514,58 @@ pub(super) fn futex_unlock_pi(a: [u64; 6]) -> Reply {
     })
 }
 
-/// The lock word of the PI futex `key` that a thread of process `pid` owned, found for the poisoning at its end (the big lock held; no allocation unless the
-/// word's page must be faulted in, which only a private word's can need).
+/// The lock word of the PI futex `key` that a thread of process `pid` owned, found for the poisoning at its end (the big lock and `pid`'s `AS` lock held; no
+/// allocation unless the word's page must be faulted in, which only a private word's can need).
 #[inline(never)]
-fn pi_word_of(s: &mut UserState, pid: u64, key: Key) -> Option<ksys::PiWord> {
-    // (the `AS` locks first, then a local session, so the memory locks are let go before the spaces' (the order reversed); a local session: a page of
-    // a pager's VMO that is not there is a need this thread, which is leaving, does not wait for)
+fn pi_word_of(s: &UserState, own: &mut ksys::Spaces, pid: u64, key: Key) -> Option<ksys::PiWord> {
+    // (a local session, so the memory locks are let go on return, before the bucket lock: a page of a pager's VMO that is not there is a need this thread,
+    // which is leaving, does not wait for)
+    let mut mem = crate::vmofam::Session::local();
     match key {
         // (T257: a lookup first, which allocates nothing; the full resolve, which may fault the page in and may be refused for want of
         // memory, only for a word whose page is not there: then the word is not poisoned, and the waiters still get OWNER_DIED from the record)
-        Key::Private { addr, .. } => {
-            let mut own = AsLocks::one(s, pid);
-            let mut mem = crate::vmofam::Session::local();
-            ksys::futex_pi_word_present(s, &own, mem.mm(), pid, addr)
-                .ok_or(Status::InvalidArgs)
-                .or_else(|_| ksys::futex_pi_resolve(s, &mut own, &mut mem, pid, addr, 0, false))
-                .ok()
-        }
+        Key::Private { addr, .. } => ksys::futex_pi_word_present(s, own, mem.mm(), pid, addr)
+            .ok_or(Status::InvalidArgs)
+            .or_else(|_| ksys::futex_pi_resolve(s, own, &mut mem, pid, addr, 0, false))
+            .ok(),
         // a shared word is found through the dying owner's own process (its space alone: T335 slice D), by its writable mapping with the page
         // present, or else in the VMO, a page the VMO owns; nothing is faulted in or allocated. With neither, the word is not poisoned here, and the
         // next lock of it poisons it (`PiFutexes::lock` finds the owner not live)
         Key::Shared { vmo, offset } => {
-            let own = AsLocks::one(s, pid);
-            let mut mem = crate::vmofam::Session::local();
-            ksys::futex_pi_word_of_owner(&own, &mut mem, pid, (vmo, offset))
+            ksys::futex_pi_word_of_owner(own, &mut mem, pid, (vmo, offset))
         }
     }
 }
 
+/// One PI futex that dead thread `tid` of process `pid` owned, which `donor` waits for: the record ends under its bucket's lock (its waiters get
+/// BAD_STATE), and the word is poisoned **inside the owner's `AS` region** (T258: the page cannot go between the lookup and the write; what the word says
+/// now is read outside the bucket lock, the memory locks being after it).
+#[inline(never)]
+fn pi_owner_ended(s: &mut UserState, (tid, pid): (Tid, u64), donor: Tid, key: Key) {
+    let mut own = AsLocks::one(s, pid);
+    let word = pi_word_of(s, &mut own, pid, key);
+    let value = word.map(|w| kcore::pifutex::Word::load(&kmem::PhysWord(w.pa)));
+    let poison = futex_table().with_key(key, |f| {
+        let p = thread::pi_op(|d, sink| f.pi.owner_died_one(d, (tid, donor), key, value, sink));
+        f.pi.drain_wake_into(thread::wake_many_quiet);
+        p
+    });
+    if let (true, Some(w)) = (poison, word) {
+        // (a word found in the VMO, with no mapping, has its page written first: a write-out ends, a pager's page is dirty. The big lock and the
+        // `AS` lock are held from the lookup to here, so the frame is the one looked up)
+        ksys::futex_pi_word_poisoned(&mut crate::vmofam::Session::local(), &w);
+        kcore::pifutex::PiFutexes::poison(&kmem::PhysWord(w.pa));
+    }
+}
+
 /// A user thread has gone (big lock held): the PI futexes it owned that had waiters are poisoned (`OWNER_DIED`) and their waiters woken to report
-/// BAD_STATE; and it leaves the donation graph.
+/// BAD_STATE; and it leaves the donation graph. The futexes it owned are found through its donors (a waiter's edge names the futex it waits for), one at
+/// a time and nothing collected; a thread nobody lends to is not looked up at all, and no bucket is visited for it (KSC3, PF1).
 pub(super) fn pi_thread_gone(s: &mut UserState, tid: Tid, pid: u64) {
-    if PI_USED.load(Ordering::Relaxed) {
-        // the PI futexes with waiters that it owns, one at a time (nothing is collected): what the word says now is read outside the bucket
-        // locks (the memory locks are after them), the record ends under its bucket's lock, and the word is poisoned outside it again
-        loop {
-            let mut next = None;
-            futex_table().for_each_bucket(|f| {
-                if next.is_none() {
-                    next = f.pi.first_owned_key(tid);
-                }
-            });
-            let Some(key) = next else {
-                break;
-            };
-            let word = pi_word_of(s, pid, key);
-            let value = word.map(|w| kcore::pifutex::Word::load(&kmem::PhysWord(w.pa)));
-            let mut poison = false;
-            futex_table().for_each_bucket(|f| {
-                if f.pi.first_owned_key(tid) == Some(key) {
-                    poison = thread::pi_op(|d, sink| f.pi.owner_died_one(d, tid, key, value, sink));
-                    f.pi.drain_wake_into(thread::wake_many_quiet);
-                }
-            });
-            if poison {
-                if let Some(w) = word {
-                    // (a word found in the VMO, with no mapping, has its page written first: a write-out ends, a pager's page is dirty. The big lock
-                    // is held from the lookup to here, so the frame is the one looked up)
-                    ksys::futex_pi_word_poisoned(&mut crate::vmofam::Session::local(), &w);
-                    kcore::pifutex::PiFutexes::poison(&kmem::PhysWord(w.pa));
-                }
-            }
-        }
+    // (T70, hazard 7: each turn takes the donation lock alone and lets it go before `pi_owner_ended` takes the address-space and bucket locks; a donor that
+    // left meanwhile is simply not found next time, and `owner_died_one` revokes one that did not end, so the loop ends)
+    while let Some((donor, key)) = irq::off(|| thread::pi_op(|d, _| d.pi_donor(tid))) {
+        pi_owner_ended(s, (tid, pid), donor, key);
     }
     thread::pi_gone(tid);
 }

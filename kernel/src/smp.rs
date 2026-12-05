@@ -5,21 +5,22 @@
 
 use crate::arch::sbi::*;
 use crate::console::Console;
-use crate::percpu::{self, IPI_RESCHED, MAX_HARTS};
+use crate::percpu::{self, IPI_RESCHED};
 use crate::{irq, kmem, timer};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use kcore::harts::HartSet;
 
-/// Per-hart boot stacks: 32 KiB each, like every kernel thread, with a canary at the bottom
-/// (`stack_canaries_intact` checks it).
+/// Per-hart boot stacks: 32 KiB each, like every kernel thread, with a canary at the bottom (`stack_canaries_intact` checks it). The boot hart's is the linker's
+/// (`kmem::boot_stack`); each secondary's is made on the heap (OD279: a table sized from the device tree's count, not a static array of 64) before its hart is
+/// started, and its address is in the direct map, which the early table maps too, so the entry assembly can use it before the hart installs the kernel table.
 pub const CANARY: u64 = 0xdead_beef_cafe_f00d;
 const STACK_BYTES: usize = 32 * 1024;
-#[repr(C, align(16))]
-struct BootStacks([[u8; STACK_BYTES]; MAX_HARTS]);
-static mut BOOT_STACKS: BootStacks = BootStacks([[0; STACK_BYTES]; MAX_HARTS]);
-/// The top of each hart's boot stack (virtual addresses), read by the entry assembly.
+/// The top of each hart's boot stack (direct-map addresses; entry 0 unused), read by the entry assembly through this pointer: an array of `percpu::count()` entries, made by
+/// `size_for`, never freed. Null until then.
 #[no_mangle]
-static mut SECONDARY_STACK_TOPS: [usize; MAX_HARTS] = [0; MAX_HARTS];
+static SECONDARY_STACK_TOPS: core::sync::atomic::AtomicPtr<AtomicUsize> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// Harts found and started (including the boot hart).
 static STARTED: AtomicUsize = AtomicUsize::new(1);
@@ -107,34 +108,93 @@ pub fn send_ipi(index: usize, reason: u32) {
     crate::aia::send_ipi(target.hart_id.load(Ordering::Relaxed));
 }
 
-/// Find the other harts and start them. Needs `kmem::init` (the kernel table) and the heap.
-/// Returns how many harts run (the boot hart included).
-#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
-pub fn start_secondaries(boot_hart_id: usize) -> usize {
-    // (L18, T205 (4): the boot hart's ASID width, which the allocator will hand out from and every secondary must match; the kernel table is
-    // installed and interrupts are off)
-    ASID_BITS.store(crate::arch::asid_bits(), Ordering::Relaxed);
-    // SAFETY: only this function writes the table, once, before any secondary starts; the stacks
-    // are private statics.
-    unsafe {
-        let stacks = core::ptr::addr_of_mut!(BOOT_STACKS) as usize;
-        for i in 0..MAX_HARTS {
-            (*core::ptr::addr_of_mut!(SECONDARY_STACK_TOPS))[i] = stacks + (i + 1) * STACK_BYTES;
-            *((stacks + i * STACK_BYTES) as *mut u64) = CANARY;
-        }
+/// The device tree's harts (OD279): the firmware ids it lists under `/cpus`, the boot hart first, or just the boot hart when the tree does not list it (said on the
+/// console). A tree that lists more than `kcore::harts::MAX_HARTS` is refused here, with a message, and the boot stops: no hart is left out.
+fn listed_harts(boot_hart_id: usize) -> alloc::vec::Vec<u32> {
+    // (the tree's harts are read a node at a time and never held, T340)
+    let parsed =
+        crate::dtb::dtb_blob().map(|b| kcore::harts::boot_ids_from_blob(b, boot_hart_id as u32));
+    // (a tree too big for the parser's limits is a tree with too many of something: refused like one with too many harts, not read as one hart)
+    if let Some(Err(kcore::fdt::FdtError::TooBig)) = parsed {
+        panic!(
+            "the device tree is larger than the limits allow (at most {} harts)",
+            kcore::harts::MAX_HARTS
+        );
     }
-    let entry_phys = secondary_entry as *const () as usize - crate::arch::kernel_delta() as usize;
-    // the harts the tree lists (any ids, any order; the boot hart is index 0): a hart's index is its place in this list
-    let ids: alloc::vec::Vec<u32> = crate::dtb::dtb_blob()
-        .and_then(|b| kcore::fdt::parse(b).ok())
-        .and_then(|nodes| kcore::harts::hart_ids(&nodes, boot_hart_id as u32))
-        .unwrap_or_else(|| {
+    let ids = parsed.and_then(Result::ok);
+    match ids {
+        Some(Err(too_many)) => panic!("{too_many}"),
+        Some(Ok(Some(ids))) => ids,
+        _ => {
             let _ = writeln!(
                 Console,
                 "the tree does not list the boot hart {boot_hart_id}: one hart"
             );
             alloc::vec![boot_hart_id as u32]
-        });
+        }
+    }
+}
+
+/// Size every per-hart table for the machine (OD279, KSC5): the count is the harts the device tree lists. Once, on the boot hart, after the heap has frames
+/// (`heap::init_frames`) and before any other hart starts. Returns the firmware ids the tree lists (boot hart first), which `start_secondaries` starts.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+pub fn size_for(boot_hart_id: usize) -> alloc::vec::Vec<u32> {
+    let ids = listed_harts(boot_hart_id);
+    let count = ids.len();
+    percpu::size_for(count);
+    crate::thread::size_for(count);
+    crate::kmem::size_for(count);
+    crate::stalldiag::size_for(count);
+    crate::pause::size_for(count);
+    crate::latency::size_for(count);
+    crate::chaos::size_for(count);
+    crate::user::size_for(count);
+    crate::arch::size_for(count);
+    #[cfg(not(feature = "release"))]
+    crate::smp_tests::size_for(count);
+    let tops: alloc::vec::Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+    let tops: &'static mut [AtomicUsize] = alloc::boxed::Box::leak(tops.into_boxed_slice());
+    SECONDARY_STACK_TOPS.store(tops.as_mut_ptr(), Ordering::Release);
+    ids
+}
+
+/// Make hart `index`'s boot stack (zeroed, with its canary at the bottom) and publish its top for the entry assembly.
+fn make_boot_stack(index: usize) {
+    let layout = core::alloc::Layout::from_size_align(STACK_BYTES, 16);
+    let Ok(layout) = layout else { return };
+    // SAFETY: the layout has a non-zero size; the stack is zeroed memory nothing else points at, and lives for ever.
+    let base = unsafe { alloc::alloc::alloc_zeroed(layout) };
+    assert!(!base.is_null(), "the boot stack of hart {index}");
+    // SAFETY: the first word of the block just made.
+    unsafe { (base as *mut u64).write(CANARY) };
+    let tops = SECONDARY_STACK_TOPS.load(Ordering::Acquire);
+    assert!(
+        !tops.is_null() && index < percpu::count(),
+        "hart {index} has no boot stack slot"
+    );
+    // SAFETY: `index` is below the `percpu::count()` entries `size_for` made; the entry is written before this hart is started (the firmware's `hart_start` orders it).
+    unsafe { &*tops.add(index) }.store(base as usize + STACK_BYTES, Ordering::SeqCst);
+}
+
+/// The top of hart `index`'s boot stack (0: it has none, the boot hart's is the linker's).
+fn boot_stack_top(index: usize) -> usize {
+    let tops = SECONDARY_STACK_TOPS.load(Ordering::Acquire);
+    if tops.is_null() || index == 0 || index >= percpu::count() {
+        return 0;
+    }
+    // SAFETY: as `make_boot_stack`.
+    unsafe { &*tops.add(index) }.load(Ordering::Relaxed)
+}
+
+/// Find the other harts and start them: `ids` is what `size_for` returned. Needs `kmem::init` (the kernel table) and the heap.
+/// Returns how many harts run (the boot hart included).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+pub fn start_secondaries(ids: &[u32]) -> usize {
+    // (L18, T205 (4): the boot hart's ASID width, which the allocator will hand out from and every secondary must match; the kernel table is
+    // installed and interrupts are off)
+    ASID_BITS.store(crate::arch::asid_bits(), Ordering::Relaxed);
+    let entry_phys = secondary_entry as *const () as usize - crate::arch::kernel_delta() as usize;
+    // the harts the tree lists (any ids, any order; the boot hart is index 0): a hart's index is its place in this list
     let mut next = 1;
     for &id in ids.iter().skip(1) {
         let id = id as usize;
@@ -142,13 +202,8 @@ pub fn start_secondaries(boot_hart_id: usize) -> usize {
         if r.error != 0 {
             continue; // no such hart
         }
-        if next >= MAX_HARTS {
-            let _ = writeln!(
-                Console,
-                "more than {MAX_HARTS} harts: the rest are left stopped"
-            );
-            break;
-        }
+        // (`next` is below the count the tables were sized for: it counts harts the tree lists, and the tree's listing is what sized them)
+        debug_assert!(next < percpu::count());
         if r.value != HSM_STOPPED {
             // already running or starting: not ours to start
             let _ = writeln!(
@@ -167,6 +222,9 @@ pub fn start_secondaries(boot_hart_id: usize) -> usize {
         // of an IPI needs its hart id before then, so set it here too
         percpu::hart(next).hart_id.store(id, Ordering::Relaxed);
         percpu::hart(next).index.store(next, Ordering::Relaxed);
+        if boot_stack_top(next) == 0 {
+            make_boot_stack(next); // (a slot whose start failed keeps its stack for the next id)
+        }
         let start = sbi(EID_HSM, FID_HART_START, id, entry_phys, next);
         if start.error == 0 {
             next += 1;
@@ -175,6 +233,7 @@ pub fn start_secondaries(boot_hart_id: usize) -> usize {
         }
     }
     STARTED.store(next, Ordering::SeqCst);
+    crate::arch::set_rfence_order(next);
     // wait (bounded) for every started hart
     let deadline = timer::now() + timer::cycles_from_ns(2_000_000_000 + 100_000_000 * next as u64); // 2 s and 0.1 s per hart (emulated harts start slowly)
     for i in 1..next {
@@ -188,26 +247,26 @@ pub fn start_secondaries(boot_hart_id: usize) -> usize {
     next
 }
 
-/// Are the canaries at the bottom of every started hart's boot stack intact?
+/// Are the canaries at the bottom of every started hart's boot stack intact? (The boot hart's stack is the linker's and has none.)
 pub fn stack_canaries_intact() -> bool {
-    let stacks = core::ptr::addr_of!(BOOT_STACKS) as usize;
-    // SAFETY: reads the first word of each started hart's stack, a private static.
-    (0..started()).all(|i| unsafe { *((stacks + i * STACK_BYTES) as *const u64) } == CANARY)
+    (1..started()).all(|i| match boot_stack(i) {
+        // SAFETY: reads the first word of a started secondary's stack, a block `make_boot_stack` made (at least `STACK_BYTES` long, its bottom the canary) and never frees.
+        Some((low, _)) => (unsafe { *(low as usize as *const u64) }) == CANARY,
+        None => false, // (a started hart has a stack: one without is not intact)
+    })
 }
 
 /// Hart `index`'s boot stack, `[low, high)`, where it starts and its idle thread runs (T266: the panic trace's bounds). The boot hart's
-/// is the linker's; a secondary's is its slot of `BOOT_STACKS` (whose first word is the canary).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: index < MAX_HARTS, so the slot is inside BOOT_STACKS
+/// is the linker's; a secondary's is the block `make_boot_stack` made for it (whose first word is the canary).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a started hart's top is at least STACK_BYTES (a block of that size ends there)
 pub fn boot_stack(index: usize) -> Option<(u64, u64)> {
     if index == 0 {
         return Some(kmem::boot_stack());
     }
-    if index >= MAX_HARTS {
-        return None;
+    match boot_stack_top(index) {
+        0 => None,
+        top => Some(((top - STACK_BYTES) as u64, top as u64)),
     }
-    let stacks = core::ptr::addr_of!(BOOT_STACKS) as u64;
-    let low = stacks + (index * STACK_BYTES) as u64;
-    Some((low, low + STACK_BYTES as u64))
 }
 
 /// How many harts were started (the boot hart included).
@@ -222,15 +281,25 @@ pub fn online() -> usize {
         .count()
 }
 
-/// The online harts as a mask (a bit per hart index, as `kcore::ranon`'s masks are).
-pub fn online_mask() -> u64 {
-    (0..started().min(64)).fold(0u64, |m, i| {
+/// Is hart `index` online?
+pub fn is_online(index: usize) -> bool {
+    index < started() && percpu::hart(index).online.load(Ordering::Acquire)
+}
+
+/// The online harts as a set (OD279: sized for the machine, `percpu::count()`; a hart index is its bit, as in `kcore::ranon`'s sets).
+pub fn online_set() -> HartSet {
+    let mut set = HartSet::new(percpu::count());
+    for i in 0..started() {
         if percpu::hart(i).online.load(Ordering::Acquire) {
-            m | (1u64 << i)
-        } else {
-            m
+            set.insert(i);
         }
-    })
+    }
+    set
+}
+
+/// Word `i` of the online set (harts `64 * i` to `64 * i + 63`): what `debug_stat` 274 answers.
+pub fn online_word(i: usize) -> u64 {
+    online_set().word(i)
 }
 
 #[allow(dead_code)]
@@ -334,7 +403,7 @@ pub fn shootdown() {
     }
     // a whole flush of every ASID on every other online hart
     let me = percpu::this().index.load(Ordering::Relaxed);
-    crate::arch::tlb_shootdown(online_mask() & !(1u64 << me), None, None);
+    crate::arch::tlb_shootdown(&|i| i != me && is_online(i), None, None);
 }
 
 /// Flush the translations of one user space that changed (T312, OD158 (1), TLB2, SCHED-SMP-SPEC 3.10): `batch` is what the space's table changed (taken from
@@ -346,55 +415,60 @@ pub fn flush_space(
     cell: &klock::aslock::AsCell,
     batch: &kcore::unmapbatch::UnmapBatch,
     remote: bool,
-) -> u64 {
+) -> usize {
     if batch.is_empty() {
         return 0; // (nothing changed since the last flush: no hart can cache what was not taken away)
     }
     let ran_on = cell.ran_on();
-    // (the harts first, then the ASIDs, each after a full fence that follows the change: a hart or an ASID noted later walks the changed table)
-    let targets = ran_on.targets_after_change();
+    // (the harts first, then the ASIDs, each after a full fence that follows the change: a hart or an ASID noted later walks the changed table; the set is read a bit at
+    // a time and nothing is allocated: this runs under locks the heap must not be entered under, OD279)
+    let ran = ran_on.after_change();
     let asids = cell.asids().snapshot_after_change();
-    let reached = flush_steps(targets, &asids, batch, remote, Some(ran_on));
-    ran_on.record_fence(reached);
-    reached
+    flush_steps(&ran, &asids, batch, remote, Some(ran_on))
 }
 
 /// `flush_space` for a space that is no longer in a cell (a teardown: `targets` and `asids` were read when its threads were gone). The steps are not
 /// counted anywhere.
 pub fn flush_gone_space(
-    targets: u64,
+    targets: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
     batch: &kcore::unmapbatch::UnmapBatch,
-) -> u64 {
+) -> usize {
     flush_steps(targets, asids, batch, true, None)
 }
 
 /// The steps of `batch` for `asids`: on the other online harts of `targets` (when `remote`) through the firmware, and on this hart.
 fn flush_steps(
-    targets: u64,
+    ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
     batch: &kcore::unmapbatch::UnmapBatch,
     remote: bool,
     stats: Option<&kcore::ranon::RanOn>,
-) -> u64 {
+) -> usize {
     use kcore::unmapbatch::Step;
     let remote = remote && !cfg!(feature = "fault-skip-shootdown"); // (the negative control leaves the other harts out)
     let me = percpu::this().index.load(Ordering::Relaxed);
-    // one read of the online set for the whole plan: a hart that comes online part-way starts with a full flush (T260) and is not in a later step's group
-    let set = kcore::ranon::targets(targets, online_mask(), me);
-    let mut reached = 0u64;
+    // (OD279: the set is a test of one hart, `kcore::ranon::is_target`, and nothing is allocated. A hart that comes online part-way starts with a full flush (T260), so
+    // being in a later step's group costs it an extra fence and nothing else; one that went offline flushed everything before it cleared its flag, so it is skipped)
+    let in_set = |i: usize| kcore::ranon::is_target(ran(i), is_online(i), i, me);
+    let any = remote && (0..started()).any(in_set);
+    let mut issued = false;
     batch.plan(asids, |step| {
         if let Some(s) = stats {
             s.record_step(&step);
         }
-        if remote && set != 0 {
-            reached |= match step {
-                Step::WholeTlb => crate::arch::tlb_shootdown(set, None, None),
-                Step::Asid(a) => crate::arch::tlb_shootdown(set, Some(a), None),
-                Step::Range { asid, range } => {
-                    crate::arch::tlb_shootdown(set, Some(asid), Some((range.start, range.bytes())))
-                }
-            };
+        if any {
+            match step {
+                Step::WholeTlb => crate::arch::tlb_shootdown(&in_set, None, None),
+                Step::Asid(a) => crate::arch::tlb_shootdown(&in_set, Some(a), None),
+                Step::Range { asid, range } => crate::arch::tlb_shootdown(
+                    &in_set,
+                    Some(asid),
+                    Some((range.start, range.bytes())),
+                ),
+            }
+            // (every hart of the set was asked: the firmware call does not return until it has fenced them all, or the call fails and the kernel stops)
+            issued = true;
         }
         match step {
             Step::WholeTlb => crate::arch::tlb_flush_all(),
@@ -404,15 +478,19 @@ fn flush_steps(
             }
         }
     });
-    reached
+    // what was reached: the harts of the set when a remote step was made (none otherwise)
+    let reached = |i: usize| issued && in_set(i);
+    if let Some(s) = stats {
+        s.record_fence_where(started(), reached);
+    }
+    (0..started()).filter(|&i| reached(i)).count()
 }
 
 /// Have every hart in `ran` (the set that ran a space, a bit per index) that is online flushed everything for a generation newer than `gen` since it last
 /// installed a tag of it (`asid_seen`)? If so, none caches a translation under an ASID of generation `gen` or older (`kcore::asid::AsidSet::prune`).
-pub fn flushed_beyond(ran: u64, gen: u64) -> bool {
-    let live = ran & online_mask();
-    (0..started().min(64))
-        .all(|i| live & (1u64 << i) == 0 || percpu::hart(i).asid_seen.load(Ordering::Relaxed) > gen)
+pub fn flushed_beyond(ran: &kcore::ranon::RanOn, gen: u64) -> bool {
+    ran.peek_iter()
+        .all(|i| !is_online(i) || percpu::hart(i).asid_seen.load(Ordering::Relaxed) > gen)
 }
 
 /// Executable pages made visible by a fault, and the times the instruction caches were synchronised for them (PL7): counters for the
@@ -429,7 +507,7 @@ pub fn icache_sync(pages: u64) {
     ICACHE_SYNCS.fetch_add(1, Ordering::Relaxed);
     crate::arch::icache_flush_local();
     let me = percpu::this().index.load(Ordering::Relaxed);
-    crate::arch::icache_shootdown(online_mask() & !(1u64 << me));
+    crate::arch::icache_shootdown(&|i| i != me && is_online(i));
 }
 
 /// `process_sync_icache` (T208): `fence.i` here and SBI `remote_fence_i` on every other online hart that has run the space of `cell` (its `ran_on`, SCHED-SMP-SPEC 3.10,
@@ -438,12 +516,12 @@ pub fn icache_sync(pages: u64) {
 /// `icache_sync`'s (`debug_stat` 111).
 pub fn icache_sync_space(cell: &klock::aslock::AsCell) {
     ICACHE_SYNCS.fetch_add(1, Ordering::Relaxed);
-    let targets = cell.ran_on().targets_after_change();
+    let ran = cell.ran_on().after_change();
     crate::arch::icache_flush_local();
     let me = percpu::this().index.load(Ordering::Relaxed);
-    let set = kcore::ranon::targets(targets, online_mask(), me);
-    if set != 0 {
-        crate::arch::icache_shootdown(set);
+    let in_set = |i: usize| kcore::ranon::is_target(ran(i), is_online(i), i, me);
+    if (0..started()).any(in_set) {
+        crate::arch::icache_shootdown(&in_set);
     }
 }
 
@@ -466,6 +544,39 @@ pub fn kick_others() {
             send_ipi(i, IPI_RESCHED);
         }
     }
+}
+
+/// KSC2 (K6): raise the attention of process `pid`, whose word is `word`: run `mark` (the kill, stop or suspend marks, under the object lock), bump the
+/// word, and tell the harts that run a thread of the process (`cur_pid`, published at every return to user mode) to look at their run state. No other hart
+/// is sent anything, and no other process's word moves (`kcore::attention::raise` has the protocol). `kick` false is the fault build's kill without its
+/// IPI (`fault-skip-kill-ipi`): the word moves and nobody is told.
+pub fn raise_attention<R>(
+    word: &kcore::attention::Word,
+    pid: u64,
+    kick: bool,
+    mark: impl FnOnce() -> R,
+) -> R {
+    let me = percpu::this().index.load(Ordering::Relaxed);
+    kcore::attention::raise(
+        word,
+        pid,
+        started(),
+        mark,
+        |i| {
+            let h = percpu::hart(i);
+            if kick && i != me && h.in_sched.load(Ordering::Acquire) {
+                h.cur_pid.load(Ordering::SeqCst)
+            } else {
+                0 // (a pid is never 0: no kick)
+            }
+        },
+        |i| {
+            percpu::hart(i)
+                .attention_kicks
+                .fetch_add(1, Ordering::Relaxed);
+            send_ipi(i, IPI_RESCHED);
+        },
+    )
 }
 
 /// Does the firmware support a default retentive `hart_suspend`? Learned by trying once: unsupported (or an error) turns it off for good.

@@ -394,8 +394,13 @@ pub fn set_stack_window(lo: u64, hi: u64) {
 }
 
 /// Per hart: the last kernel fault answered with a flush of a stale page (T241), to tell a second fault at the same place from a stale entry.
-static STALE_RETRY: [AtomicU64; crate::percpu::MAX_HARTS] =
-    [const { AtomicU64::new(0) }; crate::percpu::MAX_HARTS];
+static STALE_RETRY: crate::percpu::Table<AtomicU64> =
+    crate::percpu::Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+
+/// Size the per-hart table (OD279).
+pub fn size_for(harts: usize) {
+    STALE_RETRY.init(harts);
+}
 static LOG_ACCESS: AtomicU64 = AtomicU64::new(0);
 static LOG_ADDR: AtomicU64 = AtomicU64::new(0);
 static LOG_ERROR: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -497,7 +502,7 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
     if (n != nr::THREAD_YIELD && n != nr::FUTEX_WAKE && n != nr::FUTEX_WAIT)
         || shared
         || !crate::fp::light_save(frame)
-        || !crate::user::user_return_is_quiet()
+        || !crate::user::user_return_is_quiet_uncounted()
         || !crate::user::call_from_library(frame.pc())
     {
         return false;
@@ -578,7 +583,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // The scheduler's tick (SCHED-SMP-SPEC task 12). Its work is done under the scheduler's own lock. A tick that
         // interrupted **kernel code** (an idle hart, a kernel thread) takes the big kernel lock only if the hart has to
         // switch threads. A tick that interrupted **user mode** takes it only when something needs it (L12b, below): the return
-        // to user mode is where a killed process dies (`activate_current`), which needs the lock, so a kill moves an epoch the tick looks at.
+        // to user mode is where a killed process dies (`activate_current`), which needs the lock, so a kill moves the process's attention word, which the tick looks at (KSC2).
         // (A thread whose state is in this hart's FP or vector registers returns with no lock: `fp::return_to_user`, T166.)
         crate::percpu::this()
             .timer_ticks
@@ -632,7 +637,13 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::bkl::lock();
         crate::fp::trap_entry(frame);
         crate::bkl::unlock();
-        let entry_epoch = crate::user::syscall_entry_epoch();
+        // (KSC2: a `futex_wait` that began on the quiet path may have slept and woken on another hart, whose `cur_as` and `attention_seen` belong to another
+        // thread: its tail takes the full path, which is where the call that did not finish quietly ends anyway)
+        let entry_epoch = if frame.arg(17) as usize == abi::syscall::FUTEX_WAIT {
+            None
+        } else {
+            crate::user::syscall_entry_epoch()
+        };
         trap_body(frame);
         // The tail takes the lock only when there is something to do under it: a switch a wake asked for, the heap below its mark, or a return that is
         // not quiet (a kill, a stop or a suspend recorded, the thread's space not installed on this hart). What the call touched was committed to the
@@ -904,7 +915,7 @@ fn stale_entry(frame: &TrapFrame, access: Access) -> bool {
         });
     let key = frame.sepc ^ frame.stval.rotate_left(17) | 1;
     let seen = STALE_RETRY
-        .get(hart)
+        .try_get(hart)
         .map(|s| s.swap(key, Ordering::Relaxed));
     if allowed && seen != Some(key) {
         // SAFETY: `sfence.vma` with an address drops this hart's cached translations of that page for every ASID; no other effect.
@@ -912,7 +923,7 @@ fn stale_entry(frame: &TrapFrame, access: Access) -> bool {
         return true;
     }
     if !allowed {
-        if let Some(s) = STALE_RETRY.get(hart) {
+        if let Some(s) = STALE_RETRY.try_get(hart) {
             s.store(0, Ordering::Relaxed);
         }
     }

@@ -25,7 +25,7 @@ pub fn kill_target(
 }
 
 /// `process_suspend` / `process_resume`: set the stopped flag of the target (and of its object) and return its pid. An ended or
-/// killed process is BAD_STATE. The caller bumps the attention epoch and, to stop, kicks the other harts.
+/// killed process is BAD_STATE. The caller moves the process's attention word and, to stop, kicks the harts that run its threads.
 pub fn stop_target(
     objs: &mut Kobjs,
     procs: &mut crate::ProcTable,
