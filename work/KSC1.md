@@ -7,7 +7,6 @@ horizon: long
 complexity: M
 change_risk: L
 epic: kernel-scans
-blocked_by: [Q-SWEEP]
 refs: [KSC0, OD275, T267, T70, klock, docs/prompts/sync-scale.md]
 ---
 
