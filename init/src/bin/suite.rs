@@ -39950,11 +39950,14 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
+    // (these two rows make a thousand threads each, which cost about 13 s of guest time at four harts on the 4 GiB shard, and their figures are judged
+    // only where the counter is exact: elsewhere they run at 128, enough to check what they do and cheap enough for the 4 GiB shard's budget)
+    let elsewhere_big = if exact { 1024 } else { 128 };
     // (KSC3: the end of a process with a sleeper, and of a thread that owns a PI futex with a waiter, find their own sleepers and keys by index)
     // (the figures are what a futex or a lock adds to a baseline that grows with the number of threads, by the depth of the tables: they may not double)
     scaling_row(
         "futex_sleepers_elsewhere",
-        (16, 1024),
+        (16, elsewhere_big),
         scale_futex_sleepers_elsewhere,
         true,
         exact,
@@ -39962,7 +39965,7 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
     )?;
     scaling_row(
         "pi_keys_elsewhere",
-        (16, 1024),
+        (16, elsewhere_big),
         scale_pi_keys_elsewhere,
         true,
         exact,
