@@ -1926,3 +1926,4 @@ rewritten call by call as each change lands. Full semantics: `docs/specs/KERNEL-
 - **Features are probed by calling.** A program asks whether the kernel does something by making the call and reading the status (`NOT_SUPPORTED`, `BAD_SYSCALL`
   from `sys_raw`), not by comparing versions.
 - The list of the released symbols is `libsys/symbols-v1.txt`; `cargo test -p libsys` fails when one of them is missing from the built library.
+
