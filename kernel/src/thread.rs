@@ -184,10 +184,13 @@ pub fn set_user_name(tid: Tid, name: kcore::name::DisplayName) -> bool {
 /// table is taken, has no such thread or the thread is a kernel thread (it has no process); never waits.
 pub fn try_user_label(tid: Tid) -> Option<(kcore::name::DisplayName, u64)> {
     // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when taking `TT` is legal now)
-    if crate::percpu::this()
+    // (interrupts off for the read: the hart's lock record is read by its own hart with interrupts off alone)
+    let was = irq::save_and_disable();
+    let illegal = crate::percpu::this()
         .held
-        .with(|h| h.check(klock::Class::Tt, 0).is_err())
-    {
+        .with(|h| h.check(klock::Class::Tt, 0).is_err());
+    irq::restore(was);
+    if illegal {
         return None;
     }
     let g = KERNEL.try_lock()?;

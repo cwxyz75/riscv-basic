@@ -88,15 +88,23 @@ pub static WINDOWS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 #[track_caller]
 pub fn window() {
     use core::sync::atomic::Ordering;
-    let me = crate::percpu::this();
-    debug_assert!(!crate::bkl::holds(), "irq::window with the big lock held");
-    debug_assert!(
-        me.held.with(|h| h.is_empty()),
-        "irq::window with a lock held"
-    );
-    if enabled() {
+    // (the checks read this hart's records, which a hart's own thread may read with interrupts off alone: a kernel thread (the collector, a
+    // process's exit teardown) calls with them on, and a tick between `this()` and the read can resume it on another hart, whose record belongs to
+    // whatever that hart holds, red smoke 47539347817. So they are off from before the hart is read until the checks are done)
+    let was = save_and_disable();
+    {
+        let me = crate::percpu::this();
+        debug_assert!(!crate::bkl::holds(), "irq::window with the big lock held");
+        debug_assert!(
+            me.held.with(|h| h.is_empty()),
+            "irq::window with a lock held"
+        );
+    }
+    if was {
+        restore(was);
         return; // (not a trap context: the caller's own interrupts are on and a tick is taken anyway)
     }
+    let me = crate::percpu::this();
     WINDOWS.fetch_add(1, Ordering::Relaxed);
     // (AC6: the windows of this thread's call, `debug_stat` 300 reads the last call's; a thread's own counter, carried across a switch)
     me.call_windows.fetch_add(1, Ordering::Relaxed);

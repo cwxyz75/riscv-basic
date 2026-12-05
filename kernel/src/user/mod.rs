@@ -459,10 +459,12 @@ fn process_name(s: &UserState, pid: u64) -> kcore::name::DisplayName {
 /// may hold the state), so it never waits and never reads state another reference is changing. `None` otherwise. **Display only (NM1).**
 pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
     // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when this hart holds no lock at all)
+    let was = irq::save_and_disable();
+    // (interrupts off for the reads: the hart's lock record is read by its own hart with interrupts off alone)
     if crate::bkl::holds() || !crate::percpu::this().held.with(|h| h.is_empty()) {
+        irq::restore(was);
         return None;
     }
-    let was = irq::save_and_disable();
     let name = if crate::bkl::try_lock() {
         // (the object lock is ours, taken just above, and this hart did not hold it before, so no closure up this stack has the state open)
         let n = Some(locked_state(|s| process_name(s, pid)));
