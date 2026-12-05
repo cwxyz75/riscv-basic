@@ -856,3 +856,28 @@ Section 4.6 ("The reachability sweep") is replaced by this:
 
 The figure of 256 objects per locked section and the sweep epoch of the old 4.6 remain implementation choices of the collector (OD entries),
 not contract.
+
+## Amendment 2026-12-05 (second): a refusal for want of room is honest, not omniscient (OD297, OD301, SFU7) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-05, after the kernel-scans epic: "I think we can
+update the kernel spec ... the calls may find nothing to free, but due to GC/settling there may in fact be memory that will become freeable
+momentarily; that is, the methods are honest, but unaware of background work", the wording left to the manager); an agent may not amend a spec without
+it.** It clarifies item 4 of the amendment of 2026-12-05 above ("Collection runs in the background"); nothing else in that amendment changes.
+
+1. **What the refusal says.** QUOTA or NO_MEMORY from a call that is short of room (an object count or a job's object quota that is full, the pages
+   of a job or of the machine, a channel's queue meter) says: *at the moment of the refusal, the kernel found nothing it could free for this call.*
+   It does not say that nothing is about to be freed. Collection, the payment of what a teardown or a pass's freeing left owed, and the release of
+   memory that was in flight are work of the background (the collector thread, item 4, and the teardown payments), which a call does not wait for and
+   cannot see; memory may become available a moment after a refusal. The refusal is **honest** about what the call could do, and **unaware** of the
+   background work.
+2. **Two kinds of call, one promise.** A creating call that is short of room because the *objects* are out (the object cap or the job's object quota)
+   advances a running pass by at most one bounded slice, is made again by the kernel after a preemption point, and answers only when a pass that began
+   after its shortage has finished and freed nothing (item 4, unchanged). The other calls that can be refused for want of room, `vmo_create`,
+   `process_create`, `thread_spawn`, `job_create` and a `channel_write` against the queue meter, **answer at once** and wait for nothing: no lock is
+   held across a wait, and no call waits for the collector. Both kinds are honest in the sense of item 1.
+3. **A refusal helps its retry.** Every refusal for want of room asks the collector for a pass and lifts its priority (the trigger of item 4)
+   before the call answers, so that a caller that retries meets the memory the pass freed. A caller therefore **may retry** after QUOTA or NO_MEMORY
+   from these calls; it must not treat the status as permanent until a retry made after a collection has also been refused. SYSCALLS.md says so in
+   each call's error list.
+4. **The memory-pressure signal** (the levels `memd` reads) is also a trigger of the collector (the same request and the same lift), so that a
+   shortage of pages reaches the collector although no object count has moved.
