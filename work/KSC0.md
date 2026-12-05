@@ -7,7 +7,6 @@ horizon: long
 complexity: H
 change_risk: H
 epic: kernel-scans
-blocked_by: [T335]
 refs: [OD275, OD279, T267, T258, KERNEL-V1-SPEC, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 ---
 
@@ -19,9 +18,12 @@ reads. It starts when `as-scale` (T335) has landed on `main`.
 
 ## The children, in order
 
+**First: Q-SWEEP** (owner, 2026-12-04). How the kernel collects unreachable objects at scale is decided before any child starts;
+KSC1 is blocked by it, and KSC4 item 4 is rewritten to fit the answer.
+
 | # | Item | What | Size (lines of diff) | Review | Blocked by |
 |---|---|---|---|---|---|
-| 1 | KSC1 | Per-class lock-take counters, and the per-syscall total time beside `OBJ`'s wait (T252's M1) | 400-700 | default | none (the epic starts after T335) |
+| 1 | KSC1 | Per-class lock-take counters, and the per-syscall total time beside `OBJ`'s wait (T252's M1) | 400-700 | default | Q-SWEEP (the epic starts after T335) |
 | 2 | KSC2 | Attention per process: kill, stop and suspend reach only the harts running that process | 500-800 | **Fable** | KSC1 |
 | 3 | KSC3 | Futexes: buckets sized at boot, no 64-bucket mask, a process's sleepers and a thread's PI keys found by index | 800-1200 | **Fable**; **smoke by hand after it** | KSC2 |
 | 4 | KSC4 | Indexed scans: pager ends, job exception channels, per-table growth, sweep hysteresis, a channel's queued bytes | 500-800 | default | KSC3 |
