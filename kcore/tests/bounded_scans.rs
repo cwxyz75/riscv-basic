@@ -269,7 +269,7 @@ fn churned_look(restart: bool) -> Option<usize> {
         vmos.looks_restart_on_change(true);
     }
     let key = key_of(root, ja, 3);
-    let bound = 300 / STRANGER_BUDGET + 4;
+    let bound = 300 / STRANGER_BUDGET + 2;
     let mut keep = Vec::new();
     for call in 1..=bound * 4 {
         match vmos.strangers_check(&key, &job_of) {
@@ -294,7 +294,7 @@ fn churned_look(restart: bool) -> Option<usize> {
 #[test]
 fn a_look_under_churn_is_done_in_a_bounded_number_of_calls() {
     let calls = churned_look(false).expect("the look did not finish under churn");
-    assert!(calls <= 300 / STRANGER_BUDGET + 4, "{calls} calls");
+    assert!(calls <= 300 / STRANGER_BUDGET + 2, "{calls} calls");
 }
 
 #[test]
@@ -313,8 +313,9 @@ fn many_more_than_four_looks_under_way_all_complete() {
     let keys: Vec<StrangerKey> = (0..12).map(|i| key_of(root, ja, i)).collect();
     let mut done = vec![false; keys.len()];
     for _ in 0..1000 {
-        // (every look advances a call at a time, round and round)
+        // (every look, a thread's of its own, advances a call at a time, round and round)
         for (i, k) in keys.iter().enumerate() {
+            vmos.set_logger(1 + i as u64);
             if !done[i] && vmos.strangers_check(k, &job_of) != Strangers::More {
                 done[i] = true;
             }
@@ -402,4 +403,44 @@ fn a_merge_behind_the_cursor_that_grows_over_an_unreached_entry_is_found() {
     }
     assert_eq!(r, Strangers::Found, "the merge hid the stranger's mapping");
     std::mem::forget(a);
+}
+
+/// A stranger that mapped behind the cursor and went again leaves nothing behind: the same thread's next call with the same question is Clear (a stale
+/// `found` would refuse a fork for a mapping that is not there). A thread killed before it asks again takes its look with it.
+#[test]
+fn a_stranger_that_mapped_and_went_does_not_refuse_a_later_call_and_a_killed_threads_look_goes() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 4000),
+        mem: FakeMem::default(),
+    };
+    let (mut vmos, mut jobs, root, ja, jb) = bare_family(300);
+    let job_of = |o: u64| Some(if o >= 700 { jb } else { ja });
+    let key = key_of(root, ja, 3);
+    vmos.set_logger(9);
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    let mut stranger = mapper(&mut mm, &mut vmos, &mut jobs, (700, jb), (root, 3));
+    stranger
+        .unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, PAGE)
+        .unwrap();
+    let mut r = Strangers::More;
+    for _ in 0..100 {
+        r = vmos.strangers_check(&key, &job_of);
+        if r != Strangers::More {
+            break;
+        }
+    }
+    assert_eq!(
+        r,
+        Strangers::Clear,
+        "a mapping that is gone refused the call"
+    );
+    // (a thread killed before it asks again)
+    vmos.set_logger(11);
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    vmos.strangers_abandon(11);
+    vmos.set_logger(12);
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    vmos.strangers_abandon(12);
+    std::mem::forget(stranger);
 }

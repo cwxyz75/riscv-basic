@@ -1348,15 +1348,17 @@ pub struct StrangerCursor {
     after: Option<(u64, u64)>,
 }
 
-/// A look under way, kept in the store: one for each call that is making a stranger check (calls that ask the same share it).
+/// A look under way, kept in the store: **one for each thread** that is making a stranger check (the section's logger, `Vmos::set_logger`), so the
+/// looks are as many as the threads in the middle of such a call, and a thread's next check with another key replaces its look.
 #[derive(Clone, Copy, Debug)]
 pub struct StrangerLook {
-    /// What the kernel's restart names it by (`PagerNeed::page` of the `LOOK_PAGER` need), so that a thread killed before it asks again can end it.
-    id: u64,
+    /// The thread; what the kernel's restart names it by (`PagerNeed::page` of the `LOOK_PAGER` need), so that a thread killed before it asks again can end it.
+    tid: u64,
     key: StrangerKey,
     cursor: StrangerCursor,
-    /// A mapping by a stranger was made behind the cursor since the look began (`Vmos::look_note`): the answer is `Found`, whatever the rest of the look sees.
-    found: bool,
+    /// A mapping by a stranger was made behind the cursor since the look began (`Vmos::look_note`): `(node, owner)` of it. The answer is `Found` while
+    /// that owner still maps the window in the node, whatever the rest of the look sees.
+    found: Option<(u64, u64)>,
     /// The store's call count when the look last ran.
     used: u64,
 }
@@ -1365,7 +1367,6 @@ pub struct StrangerLook {
 #[derive(Debug, Default)]
 pub struct StrangerLooks {
     clock: u64,
-    next_id: u64,
     /// **For the model tests only**: a negative control that starts every look over at any mapping made, as OD291 did.
     restart_on_change: bool,
     looks: alloc::vec::Vec<StrangerLook>,
@@ -1854,7 +1855,7 @@ impl Vmos {
     /// that have gone by the node hear of it here (`look_note`).
     fn maps_insert(&mut self, id: u64, key: (u64, u64), m: MapRef, meter: Option<JobId>) {
         if self.stranger_looks.is_some() {
-            self.look_note(id, m, meter);
+            self.look_note(id, key.0, m, meter);
         }
         if let Some(v) = Self::vmo_in(&mut self.slots, id) {
             v.maps.insert_reserved(key, m);
@@ -2126,7 +2127,7 @@ impl Vmos {
     /// `Found` whatever else it sees (V1: the change the check admits comes with the call that answers `Clear`). A mapping the cursor has not reached is
     /// seen by the scan. One test for each look in progress. A frame of its own (KT13).
     #[inline(never)]
-    fn look_note(&mut self, id: u64, m: MapRef, meter: Option<JobId>) {
+    fn look_note(&mut self, id: u64, owner: u64, m: MapRef, meter: Option<JobId>) {
         let Some(mut looks) = self.stranger_looks.take() else {
             return;
         };
@@ -2135,10 +2136,10 @@ impl Vmos {
         for l in looks.looks.iter_mut() {
             if restart {
                 l.cursor = StrangerCursor::default();
-                l.found = false;
+                l.found = None;
                 continue;
             }
-            if l.found || at.is_none_or(|i| i > l.cursor.slot) {
+            if l.found.is_some() || at.is_none_or(|i| i > l.cursor.slot) {
                 continue;
             }
             let mut left = usize::MAX;
@@ -2155,7 +2156,7 @@ impl Vmos {
                 && lo < m.vmo_page.saturating_add(m.pages)
                 && meter.is_some_and(|j| j != l.key.job)
             {
-                l.found = true;
+                l.found = Some((id, owner));
             }
         }
         self.stranger_looks = Some(looks);
@@ -2173,10 +2174,10 @@ impl Vmos {
         }
     }
 
-    /// The look `id` (the `LOOK_PAGER` need's `page`) is not going to be asked for again (the thread that made the call was killed): it goes.
-    pub fn strangers_abandon(&mut self, id: u64) {
+    /// Thread `tid`'s look (the `LOOK_PAGER` need's `page`) is not going to be asked for again (the thread that made the call was killed): it goes.
+    pub fn strangers_abandon(&mut self, tid: u64) {
         if let Some(l) = self.stranger_looks.as_mut() {
-            l.looks.retain(|k| k.id != id);
+            l.looks.retain(|k| k.tid != tid);
         }
         self.drop_looks_if_empty();
     }
@@ -2194,49 +2195,92 @@ impl Vmos {
 
     /// The stranger check for the pages `first .. first + pages` of VMO `id` against mappings by a process not of `job`, **a bounded look
     /// a call** (KW1, ASF1, OD291, OD292): `More` says the look's budget (`STRANGER_BUDGET`) ended with the cursor kept in the family's store, so that the
-    /// call that answers RETRY and the next one asking the same (`id`, window and `job`) go on from there; `Found` and `Clear` end the look. **A look
-    /// survives concurrent changes** and so is done in at most (slots / budget) calls whatever the family's mappings do meanwhile: a mapping by a stranger
-    /// made behind its cursor records itself in the look (`look_note`), a merge of an owner's regions behind it is seen by the resume's look at the entry
-    /// before its place (`strangers_entries`), and what the cursor has not reached it sees. The store keeps one look for each call under way, a list with
-    /// no fixed length; a look nobody asks for in `STRANGER_LOOK_TTL` calls (a call that went away) is dropped.
+    /// call that answers RETRY and the same thread's next one asking the same (`id`, window and `job`) go on from there; `Found` and `Clear` end the look.
+    /// **A look survives concurrent changes**: a mapping by a stranger made behind its cursor records itself in the look (`look_note`), a merge of an
+    /// owner's regions behind it is seen by the resume's look at the entry before its place (`strangers_entries`), and what the cursor has not reached it
+    /// sees, so it is done after as many calls as its units take (a slot, a link climbed and an entry are a unit each, up to 66 units a node of the deepest
+    /// family) unless processes of the family's own job keep adding nodes and entries ahead of it faster than it passes them (finite: the limits on
+    /// regions and VMOs). The store keeps **one look for each thread** (`Vmos::set_logger`: the thread whose section this is), a list with no fixed length
+    /// that is as long as the threads in the middle of such a call; a thread's check for another question replaces its look, the kernel ends the look of a
+    /// thread killed before it asked again, and a look nobody asks for in `STRANGER_LOOK_TTL` calls of the store is dropped.
     pub fn strangers_check(
         &mut self,
         key: &StrangerKey,
         job_of: &dyn Fn(u64) -> Option<JobId>,
     ) -> Strangers {
         let mut look = self.look_take(key);
-        if look.found {
+        if look.found.is_some() {
             self.drop_looks_if_empty();
             return Strangers::Found;
         }
         let r = self.strangers_step(key, &mut look.cursor, STRANGER_BUDGET, job_of);
         if r != Strangers::More {
             self.drop_looks_if_empty();
-            return if look.found { Strangers::Found } else { r };
+            return r;
         }
         self.look_keep(look)
     }
 
-    /// The look for `key` taken out of the store (a new one when the call has none); expired looks go (a frame of its own: KT13).
+    /// The calling thread's look taken out of the store (a new one when it has none, or its own was for another question); expired looks go. A `found`
+    /// whose mapping is gone (its owner unmapped the window meanwhile) is cleared, so a stale one does not refuse a later call. A frame of its own (KT13).
     #[inline(never)]
     fn look_take(&mut self, key: &StrangerKey) -> StrangerLook {
-        let mut look = None;
-        if let Some(l) = self.stranger_looks.as_mut() {
-            l.clock = l.clock.wrapping_add(1);
-            let now = l.clock;
-            l.looks
-                .retain(|k| now.wrapping_sub(k.used) <= STRANGER_LOOK_TTL);
-            if let Some(i) = l.looks.iter().position(|k| k.key == *key) {
-                look = Some(l.looks.remove(i));
-            }
-        }
-        look.unwrap_or(StrangerLook {
-            id: 0,
+        let mut look = self.look_find(key).unwrap_or(StrangerLook {
+            tid: self.logger,
             key: *key,
             cursor: StrangerCursor::default(),
-            found: false,
+            found: None,
             used: 0,
-        })
+        });
+        if let Some((node, owner)) = look.found {
+            if !self.owner_still_shows(key, node, owner) {
+                look.found = None;
+            }
+        }
+        look
+    }
+
+    /// The calling thread's look for `key`, out of the store, if it has one (expired looks go); one for another question is dropped. A frame of its own
+    /// (KT13).
+    #[inline(never)]
+    fn look_find(&mut self, key: &StrangerKey) -> Option<StrangerLook> {
+        let tid = self.logger;
+        let l = self.stranger_looks.as_mut()?;
+        l.clock = l.clock.wrapping_add(1);
+        let now = l.clock;
+        l.looks
+            .retain(|k| now.wrapping_sub(k.used) <= STRANGER_LOOK_TTL);
+        let i = l.looks.iter().position(|k| k.tid == tid)?;
+        let k = l.looks.remove(i);
+        (k.key == *key).then_some(k)
+    }
+
+    /// Does `owner` still map pages of the window `key` asks about in node `node`? A run of entries longer than a budget answers yes (the conservative
+    /// side: a refusal, not a miss). A frame of its own (KT13).
+    #[inline(never)]
+    fn owner_still_shows(&self, key: &StrangerKey, node: u64, owner: u64) -> bool {
+        let mut left = STRANGER_BUDGET;
+        let Some(v) = self.vmo(node) else {
+            return false;
+        };
+        let Some(base) = self.base_under(key.id, node, v, &mut left) else {
+            return false;
+        };
+        let end = key.first.saturating_add(key.pages);
+        if end <= base {
+            return false;
+        }
+        let (lo, hi) = (key.first.saturating_sub(base), end.saturating_sub(base));
+        for (_, m) in v.maps.range((owner, 0)..=(owner, u64::MAX)) {
+            if left == 0 {
+                return true;
+            }
+            left = left.saturating_sub(1);
+            if m.vmo_page < hi && lo < m.vmo_page.saturating_add(m.pages) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Keep `look` (the budget ended) and post the need that makes the kernel ask again: `More`, or `NoRoom` when the heap has none for it (a frame of its
@@ -2252,17 +2296,14 @@ impl Vmos {
         let Some(l) = self.stranger_looks.as_mut() else {
             return Strangers::NoRoom;
         };
-        if look.id == 0 {
-            l.next_id = l.next_id.wrapping_add(1).max(1);
-            look.id = l.next_id;
-        }
         look.used = l.clock;
         if l.looks.try_reserve(1).is_err() {
+            self.drop_looks_if_empty();
             return Strangers::NoRoom;
         }
-        let (id, vmo) = (look.id, look.key.id);
+        let (id, vmo) = (look.tid, look.key.id);
         l.looks.push(look);
-        // (the call answers RETRY: the kernel asks the thread to make it again after a point, and names the look by its id if the thread is killed first)
+        // (the call answers RETRY: the kernel asks the thread to make it again after a point, and names the look by its thread if the thread is killed first)
         self.need = Some(PagerNeed {
             pager: LOOK_PAGER,
             vmo,
