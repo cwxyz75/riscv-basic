@@ -544,6 +544,16 @@ fn idle_main(_: usize) {
             irq::restore(was);
             continue;
         }
+        // (the debug build's audit of the books, asked for by every sixteenth process teardown: made here, where it costs no call its time, T335)
+        #[cfg(debug_assertions)]
+        if crate::ledger::debug_asked()
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::restore(was);
+            crate::ledger::debug_audit_if_asked();
+            continue;
+        }
         // (T321, OD251, the shape of OD218's batch: while the memory-pressure level is LOW or worse, an idle hart drops clean pages of pagers' VMOs, a leaf of
         // a page index at a time, each batch under the locks it needs with a shootdown for each address space it changed, then a fresh look)
         if kcore::reclaim::RECLAIM_PENDING.load(Ordering::Acquire)
