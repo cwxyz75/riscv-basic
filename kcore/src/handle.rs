@@ -50,21 +50,47 @@ impl ClonePlan {
     }
 }
 
-/// How many times any handle table has grown a slot (MM5): a counter the kernel compares with what a hart last saw, so a syscall that
-/// grew nothing anywhere costs two loads, not a look at the process.
+/// One handle table's growth record (MM5, KSC4): the slots the table has grown (`events`), the count the last settle with its job saw (`settled`) and whether
+/// the table is clamped (its job could not pay). The kernel reads it with no lock at the end of every call, through the process's address-space cell
+/// (which owns it; the table holds a share), so a call that grew nothing in its own process's table costs two loads, whatever any other table does.
+/// It is the record of one table (OD275: a cost that follows the objects of the call, not those of the rest of the system).
 // (`core`'s atomics, not `crate::sync`'s: the model checkers' atomics cannot be built in a static, and these counters are no part of a modelled protocol)
-static GROWTH_EVENTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-/// How many tables are clamped by `settle_growth` now (their job could not pay): while any is, every settle looks again.
-static CLAMPED_TABLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Slot growths so far, in all tables.
-pub fn growth_events() -> u64 {
-    GROWTH_EVENTS.load(core::sync::atomic::Ordering::Relaxed)
+pub struct Growth {
+    events: core::sync::atomic::AtomicU64,
+    settled: core::sync::atomic::AtomicU64,
+    clamped: core::sync::atomic::AtomicBool,
 }
 
-/// Tables that are clamped now.
-pub fn clamped_tables() -> u64 {
-    CLAMPED_TABLES.load(core::sync::atomic::Ordering::Relaxed)
+impl Growth {
+    pub fn new() -> Growth {
+        Growth {
+            events: core::sync::atomic::AtomicU64::new(0),
+            settled: core::sync::atomic::AtomicU64::new(0),
+            clamped: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Does the table have growth its job has not been charged for, or is it clamped (every settle looks again until a grant)? Two loads.
+    pub fn unsettled(&self) -> bool {
+        use core::sync::atomic::Ordering::Acquire;
+        self.events.load(Acquire) != self.settled.load(Acquire) || self.clamped.load(Acquire)
+    }
+
+    /// Slot growths of the table so far.
+    pub fn events(&self) -> u64 {
+        self.events.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Is the table clamped now?
+    pub fn is_clamped(&self) -> bool {
+        self.clamped.load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Default for Growth {
+    fn default() -> Self {
+        Growth::new()
+    }
 }
 
 /// The next table's identity (L21c): a binding of a port names the table and handle it was made through.
@@ -90,12 +116,16 @@ pub struct HandleTable {
     clamped: bool,
     /// Where `drain_some` goes on (T206): the slots below it have been looked at.
     drain_next: usize,
+    /// This table's growth record (KSC4); a process's table shares the one its address-space cell keeps (`with_growth`).
+    growth: alloc::sync::Arc<Growth>,
 }
 
 impl Drop for HandleTable {
     fn drop(&mut self) {
         if self.clamped {
-            CLAMPED_TABLES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            self.growth
+                .clamped
+                .store(false, core::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -103,7 +133,13 @@ impl Drop for HandleTable {
 impl HandleTable {
     /// A table that holds at most `limit` handles (capped at 2^24 - 1 by the encoding). It grows on demand: nothing is sized for the limit.
     pub fn new(limit: usize) -> HandleTable {
+        HandleTable::with_growth(limit, alloc::sync::Arc::new(Growth::new()))
+    }
+
+    /// `new`, with the growth record given (a process's table shares the record of its address-space cell, which the kernel reads with no lock, KSC4); allocates nothing.
+    pub fn with_growth(limit: usize, growth: alloc::sync::Arc<Growth>) -> HandleTable {
         HandleTable {
+            growth,
             id: NEXT_TABLE.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             slots: ChunkVec::new(),
             free: ChunkVec::new(),
@@ -116,6 +152,11 @@ impl HandleTable {
             slot_cap: MAX_SLOTS,
             drain_next: 0,
         }
+    }
+
+    /// The table's growth record (KSC4).
+    pub fn growth(&self) -> &alloc::sync::Arc<Growth> {
+        &self.growth
     }
 
     /// The table's identity (L21c).
@@ -177,6 +218,9 @@ impl HandleTable {
     /// is QUOTA) until a later call is granted; the growth that already happened stays pending, so the overshoot is bounded by one
     /// call's insertions (per thread: threads of one process that each have an unsettled call add up, bounded by the thread limit). Called after the calls that can insert, never in the middle of one.
     pub fn settle_growth(&mut self, charge: impl FnOnce(u64) -> bool) {
+        use core::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        // (the growth the record counts now is the growth this settle sees: a slot is added only in a section that holds the object lock, as this runs)
+        let seen = self.growth.events.load(Acquire);
         let have = self.slot_bytes();
         let pending = have.saturating_sub(self.charged);
         if pending == 0 || charge(pending) {
@@ -186,15 +230,17 @@ impl HandleTable {
             self.limit = self.full_limit;
             if self.clamped {
                 self.clamped = false;
-                CLAMPED_TABLES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                self.growth.clamped.store(false, Release);
             }
         } else {
             self.limit = self.slots.len().max(self.live).min(self.full_limit);
             if !self.clamped {
                 self.clamped = true;
-                CLAMPED_TABLES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                self.growth.clamped.store(true, Release);
             }
         }
+        // (a refusal is not unsettled growth for the fast path to find: the table is clamped, which it reads, until a later settle is granted)
+        self.growth.settled.fetch_max(seen, AcqRel);
     }
 
     pub fn len(&self) -> usize {
@@ -266,7 +312,9 @@ impl HandleTable {
                     return Err(Status::Quota);
                 }
                 self.reserve(1)?;
-                GROWTH_EVENTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                self.growth
+                    .events
+                    .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
                 self.slots.push(Slot {
                     gen: self.first_gen,
                     entry,

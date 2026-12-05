@@ -854,10 +854,11 @@ pub(crate) fn job_of_thread(tid: Tid) -> Option<JobId> {
 
 /// Charge the growth of the calling thread's handle table to its process's job (MM5; `HandleTable::settle_growth`): a job that cannot pay
 /// leaves the table unable to grow, so the calls that insert handles say QUOTA (OD188).
-pub(super) fn settle_handle_table(growth_at_entry: u64) {
-    // (the usual syscall grew no table anywhere while it ran: two loads and out, before the big lock is touched. `growth_at_entry` is the
-    // count when this call began, kept by the call itself, so a thread that was switched to another hart meanwhile still compares its own)
-    if kcore::handle::growth_events() == growth_at_entry && kcore::handle::clamped_tables() == 0 {
+pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
+    // (the usual syscall grew nothing in its own process's table: two loads and out, before the big lock is touched. KSC4: the record is that table's, which the
+    // call read through the hart when it began, so a table that grew anywhere else, or a thread switched to another hart meanwhile, change nothing. No record
+    // (a hart with no process published): the section looks)
+    if growth.is_some_and(|g| !g.unsettled()) {
         return;
     }
     locked_state(|s| {
@@ -867,9 +868,6 @@ pub(super) fn settle_handle_table(growth_at_entry: u64) {
         let Some(p) = s.procs.get_mut(&pid) else {
             return;
         };
-        if p.handles.slot_bytes() == p.handles.charged() {
-            return; // (the usual case: no growth, nothing to take)
-        }
         let job = p.job;
         let mut j_g = kmem::jobs();
         let j = j_g.parts();

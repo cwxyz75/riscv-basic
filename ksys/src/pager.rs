@@ -88,7 +88,7 @@ fn pager_make(
         ..
     } = us;
     let mut q = Quota::new(jobs, payer);
-    let (kernel_end, user_end) = ipc::channel_create_in(objs, ktable, &mut q)?;
+    let (kernel_end, user_end) = request_channel(objs, ktable, &mut q, id)?;
     let entry = ktable
         .remove_for_transfer(objs, user_end)
         .map_err(|_| Status::BadState)?;
@@ -113,6 +113,24 @@ fn pager_make(
             Err(e)
         }
     }
+}
+
+/// The pager's request channel: both ends, with the kernel's end logged when the user end goes (KSC4: `reap_closed_channels` finds it without a look at every
+/// pager's). Nothing is left on an error. A frame of its own (KT13).
+#[inline(never)]
+fn request_channel(
+    objs: &mut ipc::Kobjs,
+    ktable: &mut kcore::handle::HandleTable,
+    q: &mut Quota<'_>,
+    id: u64,
+) -> Result<(abi::Handle, abi::Handle), Status> {
+    let (kernel_end, user_end) = ipc::channel_create_in(objs, ktable, q)?;
+    ipc::channel_watch_peer_close(objs, ktable, kernel_end, kcore::object::CLOSE_PAGER, id)
+        .inspect_err(|_| {
+            let _ = ktable.close(objs, kernel_end);
+            let _ = ktable.close(objs, user_end);
+        })?;
+    Ok((kernel_end, user_end))
 }
 
 /// What a supply or a failure needs of its arguments: the pager, the VMO (one of that pager's), and the page range.
@@ -554,27 +572,72 @@ pub fn pager_wait_begin<M: PhysMem>(
     Ok(())
 }
 
-/// The request channel of a pager lost its reader (its user end's last handle went): the pager is dead and every wait for its pages fails.
-/// The kernel calls this after objects were destroyed; an empty table costs one test.
-pub fn reap_closed_channels<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>) {
-    if us.pager_ends.is_empty() {
-        return;
-    }
-    loop {
-        let UserState {
-            objs,
-            ktable,
-            pager_ends,
-            pagers,
-            ..
-        } = &*us;
-        let Some(p) = pager_ends
+/// The pagers whose request channel has lost its reader, as the scan finds them: every pager of `pager_ends` that is still alive and whose channel's user end
+/// is gone (KSC4: the index `reap_closed_channels` takes them from replaced this look at every pager; it stays as the oracle of the tests, and as the
+/// fallback should the log have lost an entry).
+pub fn closed_pagers_scan(us: &UserState) -> Vec<u64> {
+    let mut v: Vec<u64> = us
+        .pager_ends
+        .iter()
+        .filter(|(p, h)| {
+            us.pagers.exists(**p) && ipc::channel_peer_closed(&us.objs, &us.ktable, **h)
+        })
+        .map(|(p, _)| *p)
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// The pagers the index names (the registry's log of destroyed request-channel peers), kept only where the entry is not stale: the pagers
+/// `closed_pagers_scan` finds, if the index is whole (the tests compare the two).
+pub fn closed_pagers_indexed(us: &UserState) -> Vec<u64> {
+    let mut v: Vec<u64> = us
+        .objs
+        .closed_pending(kcore::object::CLOSE_PAGER)
+        .iter()
+        .map(|&(_, tag)| tag)
+        .filter(|p| pager_is_closed(us, *p))
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Is pager `p` alive with a request channel that has lost its reader?
+fn pager_is_closed(us: &UserState, p: u64) -> bool {
+    us.pagers.exists(p)
+        && us
+            .pager_ends
+            .get(&p)
+            .is_some_and(|h| ipc::channel_peer_closed(&us.objs, &us.ktable, *h))
+}
+
+/// The next pager whose request channel the index says has lost its reader (`scan`: the log lost an entry, so look at every pager). A stale entry (the pager is
+/// gone) is skipped.
+fn next_closed_pager(us: &mut UserState, scan: bool) -> Option<u64> {
+    if scan {
+        return us
+            .pager_ends
             .iter()
-            .find(|(p, h)| pagers.exists(**p) && ipc::channel_peer_closed(objs, ktable, **h))
-            .map(|(p, _)| *p)
-        else {
-            return;
-        };
+            .find(|(p, h)| {
+                us.pagers.exists(**p) && ipc::channel_peer_closed(&us.objs, &us.ktable, **h)
+            })
+            .map(|(p, _)| *p);
+    }
+    while let Some((_, tag)) = us.objs.closed_take(kcore::object::CLOSE_PAGER) {
+        if pager_is_closed(us, tag) {
+            return Some(tag);
+        }
+    }
+    None
+}
+
+/// The request channel of a pager lost its reader (its user end's last handle went): the pager is dead and every wait for its pages fails.
+/// The kernel calls this after objects were destroyed. KSC4: the pagers come from the registry's log of destroyed peers, so a notify costs what the
+/// pagers that died cost (one test of an empty log otherwise), not a look at every pager's channel.
+pub fn reap_closed_channels<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>) {
+    let scan = us.objs.closed_overflow_take(kcore::object::CLOSE_PAGER);
+    while let Some(p) = next_closed_pager(us, scan) {
         pager_gone(us, mem, p);
     }
 }

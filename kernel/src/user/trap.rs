@@ -89,6 +89,19 @@ fn running_word() -> Option<(&'static kcore::attention::Word, u64)> {
     Some((cell.attention(), me.attention_seen.load(Ordering::SeqCst)))
 }
 
+/// The running process's handle-table growth record through the hart's `cur_as` (KSC4); `None` when the hart has no process. Read at the start of a call, before anything
+/// in it can sleep: the record is the process's own, not the hart's, so it stays valid for the call wherever the thread runs after.
+fn running_growth() -> Option<&'static kcore::handle::Growth> {
+    let cell = crate::percpu::this().cur_as.load(Ordering::Acquire);
+    if cell.is_null() {
+        return None;
+    }
+    // SAFETY: as `running_word`: a trap from user mode, so this hart runs a thread of the process `cur_as` names, and the cell (with the record it owns) lives while a
+    // thread of its process does, and this one is. The reference is not kept past the call.
+    let cell = unsafe { &*cell };
+    Some(&**cell.handle_growth())
+}
+
 /// Make the calling thread's process the current address space, just before returning to
 /// user mode. Needed because the hart's address space belongs to whichever user thread last ran:
 /// threads of different processes are switched between, and the kernel half is shared so
@@ -1711,8 +1724,11 @@ fn device_domain_call(
 /// their sum, is on the stack: KT13, T289), then the charge for what it added to the caller's handle table.
 pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     let began = crate::latency::syscall_begin(frame.arg(17) as usize);
-    let growth_at_entry = kcore::handle::growth_events();
     let n = frame.arg(17) as usize;
+    // (KSC4: the record of this process's table, not of every table: a table that grew elsewhere costs this call nothing. A `futex_wait` may have begun on the
+    // quiet path and slept, and `cur_as` is then another thread's (arch trap.rs): it asks for no record, and it inserts no handle, so it settles nothing)
+    let settles = n != abi::syscall::FUTEX_WAIT;
+    let growth = if settles { running_growth() } else { None };
     let a = syscall_args(frame);
     dispatch_call(frame, n, a);
     // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, and the commit
@@ -1744,7 +1760,9 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
         UNKNOWN_CALLS.fetch_add(1, Ordering::Relaxed);
     }
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
-    settle_handle_table(growth_at_entry);
+    if settles {
+        settle_handle_table(growth);
+    }
     crate::latency::syscall_end(n, began);
 }
 

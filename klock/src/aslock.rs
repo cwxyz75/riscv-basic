@@ -120,16 +120,30 @@ pub struct AsCell {
     /// marked, read with no lock by the harts that run its threads. It belongs to the cell, which lives while one of the process's threads does, so the
     /// quiet paths reach it through the hart's `cur_as`.
     attention: kcore::attention::Word,
+    /// The growth record of the process's handle table (KSC4, `kcore::handle::Growth`): the table holds a share (`HandleTable::with_growth`), and the end of every call
+    /// reads it with no lock through the hart's `cur_as`, to know whether this process's table grew (its job is charged then). It belongs to the cell, like the
+    /// attention word, so a pooled cell starts every process with the record of its last, which the new table settles at its first growth.
+    handle_growth: Arc<kcore::handle::Growth>,
 }
 
 impl AsCell {
     pub fn new(pid: u64, aspace: AddressSpace) -> AsCell {
+        AsCell::with_growth(pid, aspace, Arc::new(kcore::handle::Growth::new()))
+    }
+
+    /// `new`, keeping the growth record `growth` (a cell armed or vacated keeps its record, which its process's table shares: nothing is allocated).
+    pub fn with_growth(
+        pid: u64,
+        aspace: AddressSpace,
+        growth: Arc<kcore::handle::Growth>,
+    ) -> AsCell {
         AsCell {
             root: aspace.table().root(),
             tables: aspace.table_counter(),
             ran_on: kcore::ranon::RanOn::new(),
             asids: kcore::asid::AsidSet::new(),
             attention: kcore::attention::Word::new(),
+            handle_growth: growth,
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }
@@ -156,7 +170,7 @@ impl AsCell {
     pub fn arm(this: &mut Arc<AsCell>, pid: u64, aspace: AddressSpace) -> Result<(), AddressSpace> {
         match Arc::get_mut(this) {
             Some(cell) => {
-                *cell = AsCell::new(pid, aspace);
+                *cell = AsCell::with_growth(pid, aspace, cell.handle_growth.clone());
                 Ok(())
             }
             None => Err(aspace),
@@ -170,7 +184,11 @@ impl AsCell {
         match Arc::get_mut(this) {
             Some(cell) => {
                 // (the vacated cell keeps its counter: nothing is allocated)
-                let vacant = AsCell::new(0, AddressSpace::vacant_in(cell.tables.clone()));
+                let vacant = AsCell::with_growth(
+                    0,
+                    AddressSpace::vacant_in(cell.tables.clone()),
+                    cell.handle_growth.clone(),
+                );
                 core::mem::replace(cell, vacant).lock.into_inner()
             }
             None => panic!("an address space torn down while another holder has it"),
@@ -185,6 +203,11 @@ impl AsCell {
     /// The ASIDs the space may be cached under (see the field): the install paths `note` the tag into it, the flushes read it.
     pub fn asids(&self) -> &kcore::asid::AsidSet {
         &self.asids
+    }
+
+    /// The growth record of the process's handle table (see the field).
+    pub fn handle_growth(&self) -> &Arc<kcore::handle::Growth> {
+        &self.handle_growth
     }
 
     /// The process's attention word (see the field).

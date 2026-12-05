@@ -55,6 +55,12 @@ impl JobId {
     pub fn index(self) -> u32 {
         self.0
     }
+
+    /// The job with index `i`: for a tag that went out as `index()` and came back (KSC4, the log of dead exception-channel peers). It need not name a live job;
+    /// the caller's own lookup says.
+    pub fn from_index(i: u32) -> JobId {
+        JobId(i)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -39888,6 +39888,55 @@ fn scale_mappers(n: u64) -> Result<Figures, Detail> {
     ])
 }
 
+/// KSC4, the `notify_with_pagers` row: `n` pagers exist (each with a request channel whose user end is open), and a `channel_write` and `channel_read` on an unrelated
+/// pair of channels, each of which ends in a notify, cost the same with 1 as with 64: a notify looks at the pagers that died, not at every pager.
+fn scale_notify_with_pagers(n: u64) -> Result<Figures, Detail> {
+    let (a, b) = channel()?;
+    let mut held = Closing(vec![a, b]);
+    for _ in 0..n {
+        let r = ok(sys::pager_create(), "pager_create")?;
+        held.0.push(r.a1 as u64);
+        held.0.push(r.a2 as u64);
+    }
+    let mut buf = [0u8; 16];
+    let write_read = instr_per_op(16, || {
+        ok(
+            sys::channel_write(a, buf.as_ptr(), 16, core::ptr::null(), 0),
+            "write",
+        )?;
+        let r = sys::channel_read(b, buf.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        ensure_eq!(r.status, 0, "read");
+        Ok(())
+    })?;
+    Ok(vec![("write_read", write_read)])
+}
+
+/// KSC4, the `close_with_exception_channels` row: `n` jobs each hold an exception channel (its user end open), and the close of a handle to an event costs the
+/// same with 1 as with 128 of them: a close looks at the channels that closed, not at every job's.
+fn scale_close_with_exception_channels(n: u64) -> Result<Figures, Detail> {
+    let root = root_job()?;
+    let parent = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let mut held = Closing(vec![parent, root]);
+    // (the jobs and their channels' user ends go with the row, the channels first)
+    let r = (|| -> Result<Figures, Detail> {
+        for _ in 0..n {
+            let j = job(parent, u64::MAX, u64::MAX, u64::MAX)?;
+            held.0.push(j);
+            let c = ok(sys::job_exception_channel(j), "a job's channel")?.a1 as u64;
+            held.0.push(c);
+        }
+        let close = instr_per_op(16, || {
+            let e = event()?;
+            ok(sys::handle_close(e), "close")?;
+            Ok(())
+        })?;
+        Ok(vec![("event_create_close", close)])
+    })();
+    // (the user ends and the jobs close in the reverse of the order they were made)
+    held.0.reverse();
+    r
+}
+
 /// T192 (part 2): the cost of an operation at n = 64 and n = 1024 of what it involves must not grow by more than a few instructions for each object more (`MAX_GROWTH_PER_OBJECT`; the kill's per-thread figure may not double) (judged where the counter is exact, `counter_is_exact`;
 /// `make os-count`). The CPU timers are bounded by the kernel's 256, so their row is 16 and 128; the kill is 100 and 800.
 fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
@@ -39981,6 +40030,23 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         &mut bad,
     )?;
     scaling_row("mappers", (16, 192), scale_mappers, true, exact, &mut bad)?;
+    // (KSC4: a notify looks at the pagers that died, and a close at the job exception channels that closed, not at every one there is)
+    scaling_row(
+        "notify_with_pagers",
+        (1, 64),
+        scale_notify_with_pagers,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row(
+        "close_with_exception_channels",
+        (1, if exact { 128 } else { 32 }),
+        scale_close_with_exception_channels,
+        false,
+        exact,
+        &mut bad,
+    )?;
     scaling_row("kill", (100, 800), scale_kill, true, exact, &mut bad)?;
     for b in &bad {
         println!("scaling: {b}");

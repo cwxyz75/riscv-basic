@@ -670,3 +670,78 @@ fn a_part_scanned_process_that_goes_does_not_move_the_next_ones_start() {
         "process 2 starts at slot 0"
     );
 }
+
+/// KSC4: the job exception channels whose user end closed are found from the registry's log of destroyed peers, not by a look at every job's. The index
+/// (`closed_job_channels_indexed`) must equal the scan it replaced after every step of a random run of giving jobs channels, closing their user ends,
+/// replacing a channel and reaping.
+#[test]
+fn the_index_of_dead_job_channels_equals_the_scan_after_random_operations() {
+    let mut w = world();
+    fn q(jobs: &mut kcore::job::Jobs) -> Quota<'_> {
+        Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
+    }
+    // (jobs with a handle each, in process 1; each may have a channel whose user end is `chans[i]`)
+    let mut jobs_h: Vec<u64> = Vec::new();
+    let mut chans: Vec<Option<u64>> = Vec::new();
+    let mut seed = 0x1234_5678_9ABC_DEF1_u64;
+    let mut reaped = 0;
+    for step in 0..600 {
+        seed = seed
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let pick = (seed >> 40) as usize;
+        match (seed >> 33) % 5 {
+            0 if jobs_h.len() < 12 => {
+                let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+                let p1 = w.us.procs.get_mut(&1).unwrap();
+                let h = ipc::job_object_create(
+                    &mut w.us.objs,
+                    &mut p1.handles,
+                    j,
+                    Rights::JOB,
+                    &mut q(&mut w.jobs),
+                )
+                .unwrap()
+                .0;
+                jobs_h.push(h);
+                chans.push(None);
+            }
+            1 if !jobs_h.is_empty() => {
+                // a channel for a job (or a new one over a closed one)
+                let i = pick % jobs_h.len();
+                if let Ok(c) =
+                    exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(jobs_h[i]))
+                {
+                    chans[i] = Some(c);
+                }
+            }
+            2 | 3 if !jobs_h.is_empty() => {
+                let i = pick % jobs_h.len();
+                if let Some(c) = chans[i].take() {
+                    w.us.procs
+                        .get_mut(&1)
+                        .unwrap()
+                        .handles
+                        .close(&mut w.us.objs, Handle(c))
+                        .unwrap();
+                }
+            }
+            _ => {
+                let want = exception::closed_job_channels_scan(&w.us);
+                reaped += want.len();
+                exception::reap_closed_job_channels(&mut w.us);
+                assert!(
+                    exception::closed_job_channels_scan(&w.us).is_empty(),
+                    "step {step}: every dead channel was reaped"
+                );
+            }
+        }
+        assert_eq!(
+            exception::closed_job_channels_indexed(&w.us),
+            exception::closed_job_channels_scan(&w.us),
+            "step {step}: the index is the scan"
+        );
+    }
+    assert!(reaped > 3, "the run reaped some channels ({reaped})");
+    assert!(!w.us.objs.closed_overflow_take(kcore::object::CLOSE_JOB_EXC));
+}

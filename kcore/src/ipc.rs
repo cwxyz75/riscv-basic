@@ -47,7 +47,14 @@ impl Message {
 }
 
 impl Channel {
+    /// The data bytes queued here (KSC4: kept with the queue, so a signal evaluation and a write's room test are O(1); `queue_scan` is the sum it replaced, the
+    /// oracle of the tests).
     fn queued_bytes(&self) -> usize {
+        self.queued
+    }
+
+    /// The sum of the queue's data bytes, walked (the oracle of `queued`).
+    fn queue_scan(&self) -> usize {
         self.queue.iter().map(|m| m.data.len()).sum()
     }
 
@@ -76,7 +83,12 @@ pub struct Channel {
     peer: Option<ObjId>,
     /// Messages written by the peer, waiting to be read from this end.
     queue: VecDeque<Message>,
+    /// The data bytes of `queue`, kept with it (KSC4): added where a message is queued, taken off where one leaves.
+    queued: usize,
     peer_closed: bool,
+    /// The owner's watch of the death of this end's peer (KSC4): the kind and tag the registry logs when the peer is destroyed (`Registry::close_watch_reserve`).
+    /// Armed until then, so an end that is destroyed first leaves the registry's count.
+    close_tag: Option<(usize, u64)>,
     /// The serial the next queued message gets (OD161).
     next_serial: u64,
     /// The kernel bytes charged for room kept on this end's queue (`channel_reserve_queue`: an exception channel's user end, T257), credited with
@@ -735,11 +747,19 @@ impl Object for KObj {
         }
     }
 
+    fn close_watch(&self) -> Option<(usize, u64)> {
+        match self {
+            KObj::Channel(c) => c.close_tag,
+            _ => None,
+        }
+    }
+
     fn peer_destroyed(&mut self) {
         match self {
             KObj::Channel(c) => {
                 c.peer = None;
                 c.peer_closed = true;
+                c.close_tag = None;
             }
             KObj::Socket(s) => {
                 s.peer = None;
@@ -1136,7 +1156,9 @@ fn new_channel_end(reg: &mut Kobjs, job: Option<JobId>) -> ObjId {
         KObj::Channel(Channel {
             peer: None,
             queue: VecDeque::new(),
+            queued: 0,
             peer_closed: false,
+            close_tag: None,
             next_serial: 0,
             reserved: 0,
             name: crate::name::DisplayName::EMPTY,
@@ -1355,6 +1377,7 @@ fn enqueue_message(
     if let Some(KObj::Channel(p)) = reg.get_mut(peer) {
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
+        p.queued = p.queued.saturating_add(bytes.len());
         p.queue.push_back(Message {
             data: bytes,
             handles: entries,
@@ -1621,6 +1644,7 @@ fn commit_take(reg: &mut Kobjs, jobs: &mut Jobs, me: ObjId, i: usize) -> Vec<u8>
         unreachable!()
     };
     let msg = c.queue.remove(i).expect("found");
+    c.queued = c.queued.saturating_sub(msg.data.len());
     if let Some((caller, call)) = msg.caller {
         // a call's request was read: its reader is lent the caller's priority (the kernel does it after the call, L22)
         reg.note_dequeued_call(caller, call);
@@ -4227,4 +4251,38 @@ pub fn port_queue(
     payload: [u8; abi::port_packet::PAYLOAD_BYTES],
 ) -> Result<(), Status> {
     port_queue_in(reg, table, port, key, payload, &mut Jobs::new())
+}
+
+/// KSC4: ask the registry to log the destruction of the peer of channel end `h` (a handle in `table`) under `(kind, tag)` (`object::CLOSE_PAGER`, ...), so that
+/// the owner finds the ends whose peer has gone from a list of those, not by looking at every end it keeps. Room for the log entry is made here
+/// (`NoMemory`), and nothing is changed on an error. `BadHandle` for a handle that is not a live channel end, `BadState` for an end whose peer has gone already.
+pub fn channel_watch_peer_close(
+    reg: &mut Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    kind: usize,
+    tag: u64,
+) -> Result<(), Status> {
+    let obj = table.get(h).map_err(|_| Status::BadHandle)?.obj;
+    match reg.get(obj) {
+        Some(KObj::Channel(c)) if c.peer_closed || c.close_tag.is_some() => {
+            return Err(Status::BadState)
+        }
+        Some(KObj::Channel(_)) => {}
+        _ => return Err(Status::BadHandle),
+    }
+    reg.close_watch_reserve(kind)?;
+    if let Some(KObj::Channel(c)) = reg.get_mut(obj) {
+        c.close_tag = Some((kind, tag));
+    }
+    Ok(())
+}
+
+/// The two figures of the data bytes queued at channel end `obj`: the one kept with the queue, and the queue summed (KSC4: they are always equal; the
+/// tests compare them after random operations). `None` for an object that is not a live channel end.
+pub fn channel_queued_check(reg: &Kobjs, obj: ObjId) -> Option<(usize, usize)> {
+    match reg.get(obj) {
+        Some(KObj::Channel(c)) => Some((c.queued_bytes(), c.queue_scan())),
+        _ => None,
+    }
 }
