@@ -70,7 +70,7 @@ BOOT = {
     ("kcore/src/fdt.rs", "parse_skipping"),
     ("kcore/src/fdt.rs", "for_each_cpu"),
     ("kcore/src/fdt.rs", "cpu_intc_harts"),
-    ("kcore/src/fdt.rs", "cpu"),
+    ("kcore/src/fdt.rs", "cache_cpu"),
     ("kcore/src/isa.rs", "extensions_of"),
     ("kcore/src/devwin.rs", "device_windows"),
     ("kcore/src/frame.rs", "with_ranges"),

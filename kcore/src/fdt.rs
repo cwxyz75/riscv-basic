@@ -785,8 +785,8 @@ impl Props for CpuRef<'_> {
 }
 
 /// Call `each` for every child of the `/cpus` node, one at a time, when the child's node closes (its properties are all known). Nothing is kept
-/// between calls and nothing is allocated, whatever the hart count: the tree's harts are read at a cost of one node (T340). The same limits as
-/// [`parse`]; a tree whose structure is bad is an error, though `each` may already have seen the nodes before the fault.
+/// between calls and nothing is allocated, whatever the hart count: the tree's harts are read at a cost of one node (T340). The structural limits of
+/// [`parse`] (not its retained-byte one: nothing is retained); a tree whose structure is bad is an error, though `each` may already have seen the nodes before the fault.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 // INVARIANT: `depth` indexes `names` only below MAX_DEPTH, which `walk` enforces before it reports a node
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a `CpuRef` is a few KiB)
@@ -865,7 +865,7 @@ impl IntcHarts {
 }
 
 /// [`IntcHarts`] read from the blob, a cpu at a time (T340): a child of a `/cpus` child that has a `phandle` is that cpu's interrupt controller, which is
-/// where the RISC-V binding puts it. Memory: eight bytes a hart.
+/// where the RISC-V binding puts it (a node at another depth, or a cpu without a `reg`, is not matched; [`IntcHarts::from_nodes`] reads the same shape from a parsed tree except for a duplicate or malformed phandle). Memory: eight bytes a hart.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 // INVARIANT: `depth` indexes `names` only below MAX_DEPTH, which `walk` enforces before it reports a node
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
@@ -966,7 +966,7 @@ pub enum CacheBlockError {
     },
 }
 
-/// The cache-block check, one hart at a time (T340): feed it every hart with [`CacheScan::cpu`], then [`CacheScan::finish`].
+/// The cache-block check, one hart at a time (T340): feed it every hart with [`CacheScan::cache_cpu`], then [`CacheScan::finish`].
 #[derive(Debug, Default)]
 pub struct CacheScan {
     first: Option<[u32; 2]>,
@@ -982,7 +982,7 @@ impl CacheScan {
 
     /// Check one `cpu` node (a node without `device_type = "cpu"` is not a hart). The first fault found stays the error.
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (`dtb::require_extensions`)
-    pub fn cpu(&mut self, cpu: &(impl Props + ?Sized)) {
+    pub fn cache_cpu(&mut self, cpu: &(impl Props + ?Sized)) {
         if self.fault.is_some() || !crate::isa::has_cpu_type(cpu) {
             return;
         }
@@ -1033,7 +1033,7 @@ impl CacheScan {
 pub fn cache_block_sizes(nodes: &[Node]) -> Result<CacheBlocks, CacheBlockError> {
     let mut scan = CacheScan::new();
     for cpu in nodes.iter().filter(|n| crate::isa::is_cpu(n)) {
-        scan.cpu(cpu);
+        scan.cache_cpu(cpu);
     }
     scan.finish()
 }

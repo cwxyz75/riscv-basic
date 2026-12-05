@@ -59,7 +59,11 @@ fn has_sv39(cpu: &(impl Props + ?Sized)) -> bool {
 
 /// Is this node a hart (`device_type = "cpu"` under `/cpus`)?
 pub(crate) fn is_cpu(n: &Node) -> bool {
-    n.path.starts_with("/cpus/") && has_cpu_type(n)
+    // (a direct child of `/cpus`, as `fdt::for_each_cpu` reports them: the one rule for the whole-tree and the one-at-a-time readers)
+    n.path
+        .strip_prefix("/cpus/")
+        .is_some_and(|name| !name.contains('/'))
+        && has_cpu_type(n)
 }
 
 /// Does the node say `device_type = "cpu"`?

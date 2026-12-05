@@ -220,7 +220,7 @@ fn the_early_boot_finds_what_the_whole_parse_finds() {
         let mut seen = 0;
         fdt::for_each_cpu(&blob, |c| {
             ext.cpu(c);
-            cache.cpu(c);
+            cache.cache_cpu(c);
             seen += 1;
         })
         .unwrap();
@@ -275,4 +275,37 @@ fn hostile_blobs_never_panic_the_boot_readers() {
             check(&c);
         }
     }
+}
+
+/// The kernel's early boot does not parse the whole tree: no call of `kcore::fdt::parse(` is left in `kernel/src` (the model in `early_boot` above is only as good as this).
+#[test]
+fn the_kernel_never_parses_the_whole_tree() {
+    fn walk(dir: &std::path::Path, hits: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(&p, hits);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let s = std::fs::read_to_string(&p).unwrap();
+                for (n, l) in s.lines().enumerate() {
+                    let code = l.split("//").next().unwrap();
+                    if code.contains("fdt::parse(")
+                        || code.contains("fdt::parse)")
+                        || code.contains("fdt::parse ")
+                    {
+                        hits.push(format!("{}:{}", p.display(), n + 1));
+                    }
+                }
+            }
+        }
+    }
+    let mut hits = vec![];
+    walk(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernel/src"),
+        &mut hits,
+    );
+    assert!(
+        hits.is_empty(),
+        "the kernel parses the whole tree (T340: parse_boot, for_each_cpu): {hits:?}"
+    );
 }

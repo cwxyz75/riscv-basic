@@ -21,14 +21,17 @@ static FIRST: AtomicU64 = AtomicU64::new(0);
 fn hart_has_zkr(blob: Option<&[u8]>, hart_id: usize) -> bool {
     let mut zkr = false;
     if let Some(b) = blob {
-        let _ = kcore::fdt::for_each_cpu(b, |n| {
+        let read = kcore::fdt::for_each_cpu(b, |n| {
             use kcore::fdt::Props;
-            if n.cells("reg").last().map(|&r| r as usize) == Some(hart_id)
+            if n.u32_prop("reg").map(|r| r as usize) == Some(hart_id)
                 && kcore::isa::extensions_of(n).iter().any(|e| e == "zkr")
             {
                 zkr = true;
             }
         });
+        if read.is_err() {
+            return false; // (a tree that cannot be read has no harts, as before)
+        }
     }
     zkr
 }

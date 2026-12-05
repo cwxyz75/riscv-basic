@@ -119,7 +119,7 @@ pub fn require_extensions() {
     let mut cache = kcore::fdt::CacheScan::new();
     if kcore::fdt::for_each_cpu(blob, |cpu| {
         extensions.cpu(cpu);
-        cache.cpu(cpu);
+        cache.cache_cpu(cpu);
     })
     .is_err()
     {
