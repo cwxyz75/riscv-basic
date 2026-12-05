@@ -238,6 +238,8 @@ pub struct Registry<T: Object> {
     ended_at: u64,
     /// The objects the last pass that ended freed (0 for one that ended unfinished, T177).
     last_freed: usize,
+    /// The passes that ended unfinished (T177: for want of memory), counted; a waiting creation is answered when one ends (KSC6).
+    unfinished: u64,
     /// KSC6: the last creating call was refused for want of room that garbage may hold (the registry's cap, the job's objects or kernel bytes), as opposed to a
     /// full handle table: set where the refusal is made (which holds the registry by `&`), read and cleared by the kernel after the call.
     short: core::sync::atomic::AtomicBool,
@@ -277,12 +279,34 @@ enum Phase {
 /// One per call, made fresh for each call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RoomWait {
-    covered_by: Option<u64>,
+    /// The events the pass this call waits for must have covered (`NONE`: the call has not waited yet).
+    covered_by: u64,
+    /// The registry's count of passes that ended unfinished (T177: no memory to finish) when the call first waited (its low 32 bits: only a change matters).
+    unfinished_seen: u32,
+    /// The covering passes that ended and left the retry refused again (at most [`ROOM_PASSES`]: a refusal of a call whose own limit is what it met is not
+    /// held up for ever by other processes' garbage).
+    passes: u8,
+    /// The call has waited at least once (`unfinished_seen` is set).
+    started: bool,
+    /// The decision of the last refused attempt, made in the section that refused it: wait for a pass and make the call again (the kernel's `room_decide`).
+    pub wait: bool,
 }
 
+/// The covering passes a creating call waits through before its refusal stands (a job's own limit, or a thief that takes every freed slot, would otherwise
+/// hold it for as long as other processes make garbage).
+pub const ROOM_PASSES: u8 = 2;
+
 impl RoomWait {
+    const NONE: u64 = u64::MAX;
+
     pub const fn new() -> RoomWait {
-        RoomWait { covered_by: None }
+        RoomWait {
+            covered_by: RoomWait::NONE,
+            unfinished_seen: 0,
+            passes: 0,
+            started: false,
+            wait: false,
+        }
     }
 }
 
@@ -377,6 +401,7 @@ impl<T: Object> Registry<T> {
             began_at: 0,
             ended_at: 0,
             last_freed: 0,
+            unfinished: 0,
             short: core::sync::atomic::AtomicBool::new(false),
             slices: 0,
             #[cfg(feature = "fault-collect-restart")]
@@ -1242,8 +1267,13 @@ impl<T: Object> Registry<T> {
         self.wanted
     }
 
+    /// Has garbage outrun the passes? (the count has passed half as much again as the threshold the last pass left: the collector is lifted above the ordinary threads until a pass ends, KSC6, OD301.)
+    pub fn overdue(&self) -> bool {
+        self.live > self.threshold.saturating_add(self.threshold / 2)
+    }
+
     /// The threshold trigger (called by a creating call, in the section that created): garbage may have piled up when the count has passed the threshold of the
-    /// last pass (`max(live * 2, SWEEP_MIN)` of its end, kept below the cap, OD39), and no pass runs (a running one resets the threshold when it ends). Asks for a
+    /// last pass (`max(live * 2, SWEEP_MIN)` of its end, kept below the cap, OD37), and no pass runs (a running one resets the threshold when it ends). Asks for a
     /// pass; true when the caller must wake the collector. **Does no sweep work.**
     pub fn collect_due(&mut self) -> bool {
         self.phase == Phase::Idle && self.needs_sweep() && self.want_pass()
@@ -1308,27 +1338,36 @@ impl<T: Object> Registry<T> {
             return RoomStep::Answer;
         }
         let seen = self.events;
+        // (a pass that ended unfinished, for want of memory, is not a pass that looked at everything: the call is answered, NO_MEMORY being true)
+        if !w.started {
+            w.started = true;
+            w.unfinished_seen = self.unfinished as u32;
+        }
+        if self.unfinished as u32 != w.unfinished_seen {
+            return RoomStep::Answer;
+        }
         match w.covered_by {
             // the first refusal: wait for a pass that began after the last drop, unless one has already
-            None => {
+            RoomWait::NONE => {
                 if self.ended_at >= seen {
                     return RoomStep::Answer;
                 }
             }
-            Some(target) => {
+            target => {
                 if self.ended_at < target {
                     // (the pass has not ended: still waiting)
                     self.want_pass();
                     return RoomStep::Wait;
                 }
-                // a pass that began after the shortage has ended and the call was refused again: answer if it freed nothing, or if a new pass could
-                // free nothing more
-                if self.last_freed == 0 || self.ended_at >= seen {
+                // a pass that began after the shortage has ended and the call was refused again: answer if it freed nothing, if a new pass could free
+                // nothing more, or if the call has been through its share of passes
+                w.passes = w.passes.saturating_add(1);
+                if self.last_freed == 0 || self.ended_at >= seen || w.passes >= ROOM_PASSES {
                     return RoomStep::Answer;
                 }
             }
         }
-        w.covered_by = Some(seen);
+        w.covered_by = seen;
         self.want_pass();
         RoomStep::Wait
     }
@@ -1474,7 +1513,7 @@ impl<T: Object> Registry<T> {
             self.mark_incomplete = false;
             self.phase = Phase::Idle;
             self.swept = 0;
-            self.pass_ended(0);
+            self.unfinished = self.unfinished.wrapping_add(1);
             return SweepStep::Done(0);
         }
         self.phase = Phase::Freeing;
@@ -1483,7 +1522,7 @@ impl<T: Object> Registry<T> {
         self.release_step(RELEASE_UNITS);
         if abandoned {
             self.phase = Phase::Idle;
-            self.pass_ended(0);
+            self.unfinished = self.unfinished.wrapping_add(1);
             return SweepStep::Done(self.swept);
         }
         if self.cursor < self.slots.len() {
@@ -1500,8 +1539,8 @@ impl<T: Object> Registry<T> {
         SweepStep::Done(self.swept)
     }
 
-    /// A pass ended (finished, or ended unfinished for want of memory, T177), having freed `freed` objects: the events it covered are covered, and a creation
-    /// that waited for it may answer if the retry fails again.
+    /// A pass finished, having freed `freed` objects: the events it covered are covered, and a creation that waited for it may answer if the retry fails again. (A pass
+    /// that ended unfinished for want of memory, T177, covers nothing: it only counts, in `unfinished`.)
     fn pass_ended(&mut self, freed: usize) {
         self.ended_at = self.began_at;
         self.last_freed = freed;

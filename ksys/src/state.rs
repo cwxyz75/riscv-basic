@@ -109,6 +109,9 @@ pub struct UserState {
     pub swap: kcore::swap::Swap,
     /// The kernel's end of each job's exception channel (EX2; handles in `ktable`).
     pub job_exc: kcore::fmap::FMap<kcore::job::JobId, abi::Handle>,
+    /// The creating calls that are short of room (KSC6): what each has waited through (`Registry::room_step`), by thread, kept across the attempts of one call and
+    /// gone when it is answered, succeeds or the thread ends (`unregister_thread`). Filled only by a refusal (an allocation that fails answers the call at once).
+    pub room_waits: kcore::fmap::FMap<Tid, kcore::object::RoomWait>,
     /// The next exception serial.
     pub next_exc: u64,
     /// Thread starts waiting for their thread to run, by token.
@@ -266,6 +269,11 @@ impl UserState {
         if self.objs.pass_wanted() && self.sweep_start() {
             return Unit::Began;
         }
+        // (what a pass's freeing left owed and its slices did not pay: a bounded part, so that no handle_close or exit has to pay for a pass)
+        if self.objs.owed() > 0 {
+            self.objs.release_step(kcore::object::RELEASE_UNITS);
+            return Unit::Release;
+        }
         Unit::Idle
     }
 
@@ -326,6 +334,7 @@ impl UserState {
             root_scan_next: 0,
             root_cursor: 0,
             job_exc: kcore::fmap::FMap::new(),
+            room_waits: kcore::fmap::FMap::new(),
             pagers: kcore::pager::Pagers::new(),
             pager_ends: kcore::fmap::FMap::new(),
             next_pager: 1,
@@ -501,9 +510,16 @@ impl UserState {
     /// records cannot disagree (T191); a process already out of the table (a teardown walks its own set) has no set to keep.
     #[inline(never)]
     pub fn unregister_thread(&mut self, tid: Tid, jobs: &mut kcore::job::Jobs) -> Option<UThread> {
+        self.drop_room_wait(tid);
         let mut t = self.threads.remove(&tid)?;
         self.unregister_rest(tid, &mut t, jobs);
         Some(t)
+    }
+
+    /// A thread's wait for room goes with it (a frame of its own: KT13).
+    #[inline(never)]
+    fn drop_room_wait(&mut self, tid: Tid) {
+        self.room_waits.remove(&tid);
     }
 
     /// `unregister_thread`'s accounts of the record taken out (a frame of its own: KT13, the record is large).
@@ -590,6 +606,8 @@ pub fn set_interrupt_in(
 /// What one unit of the collector's work did (`UserState::collect_unit`, `help_unit`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {
+    /// The references a pass's freeing left owed, a bounded part paid.
+    Release,
     /// Nothing to do: no pass runs and none is asked for (or one could not begin).
     Idle,
     /// A pass began.

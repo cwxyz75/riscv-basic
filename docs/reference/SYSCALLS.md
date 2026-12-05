@@ -1716,11 +1716,20 @@ bytes of the object, not a full handle table) wakes the collector and **waits fo
 collection to have had its chance**: each round it begins the pass if none runs or runs one
 slice of the running one, at its own priority, and is made again by the kernel after a
 preemption point (the pattern of the fence's restart, OD284; the call has changed nothing
-meanwhile). It answers QUOTA or NO_MEMORY only when a pass that **began after its shortage**
-has ended and freed nothing (the refusal stands: nothing it could have freed was freed), or
-when the shortage is of a kind no pass cures. So a refusal is never given while garbage that
-existed at the shortage is still in the registry, and the work a refusal waits for is its own
-(a busy system cannot starve it). A call with room does no sweep work at all.
+meanwhile; the decision to wait is made in the section that refused it). It answers QUOTA or
+NO_MEMORY when a pass that **began after its shortage** has ended and freed nothing, or when
+nothing was dropped since a pass began, or after two such passes whose retries failed again
+(other threads that take every slot a pass frees do not hold a refusal for ever), or when a
+pass ended unfinished for want of memory, or when the shortage is of a kind no pass cures (a
+full handle table is answered at once). Garbage that existed at the shortage is therefore
+never left in the registry by a refusal that a pass could have cured, other than through those
+bounds, and the work a refusal waits for is its own. A call with room does no sweep work at all.
+The collector runs at a background priority and is **lifted above the ordinary threads while
+garbage has outrun the passes** (the count is half as much again as the threshold the last pass
+left, until a pass ends), so a busy system cannot starve the collection that bounds the garbage.
+The other calls that may be refused for want of room (`vmo_create`, `process_create`,
+`thread_spawn`, `job_create`, a channel write against the queue meter) are answered at once, as they
+were before the collector.
 
 Tests: `cycles_are_swept`, `a_sweep_gives_back_the_references_doomed_objects_held`,
 `a_process_cannot_grow_kernel_memory_by_making_cycles`, `random_channels_agree_with_the_model`.

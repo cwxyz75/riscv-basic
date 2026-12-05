@@ -164,7 +164,7 @@ impl Model {
                     self.passes_ended += 1;
                 }
             }
-            Unit::Idle => {}
+            Unit::Idle | Unit::Release => {}
         }
         // a pass never restarts: the epoch is the number of passes that began
         assert_eq!(
@@ -603,6 +603,41 @@ fn a_retry_that_fails_after_a_pass_that_freed_something_waits_for_one_more() {
     }
 }
 
+/// Other threads that take every slot a pass frees and make garbage of it do not hold a refusal for ever: it stands after `ROOM_PASSES` covering passes.
+#[test]
+fn a_thief_that_never_stops_does_not_hold_a_refusal_for_ever() {
+    let mut m = Model::new(24, 4);
+    let mut t = HandleTable::new(64);
+    let mut keep = HandleTable::new(64);
+    while cycle(&mut m.us.objs, &mut t).is_some() {}
+    while !t.drain_some(&mut m.us.objs, 8) {}
+    while event_create(&mut m.us.objs, &mut keep).is_ok() {}
+    let mut wait = RoomWait::new();
+    let mut t2 = HandleTable::new(8);
+    let mut passes = 0;
+    loop {
+        assert!(channel_create(&mut m.us.objs, &mut t2).is_err());
+        let short = m.us.objs.take_short();
+        match m.us.objs.room_step(&mut wait, short) {
+            RoomStep::Answer => break,
+            RoomStep::Wait => {
+                let ended = m.passes_ended;
+                while m.passes_ended == ended {
+                    let _ = m.unit(true);
+                }
+                passes += 1;
+                assert!(passes <= 4, "the refusal was held through {passes} passes");
+                // (a thief takes the room the pass made and makes garbage of it again)
+                let mut thief = HandleTable::new(64);
+                while cycle(&mut m.us.objs, &mut thief).is_some() {}
+                while !thief.drain_some(&mut m.us.objs, 8) {}
+                while event_create(&mut m.us.objs, &mut keep).is_ok() {}
+            }
+        }
+    }
+    assert!(passes >= 1);
+}
+
 /// The threshold asks and nothing else does: cycles are made and let go with the creating calls' trigger and a collector that gets a unit now and then, with
 /// the cap far away. The garbage stays within a constant factor of the live set (OD37), so the trigger woke the collector, and the passes ran in slices without
 /// a call running one.
@@ -610,6 +645,36 @@ fn a_retry_that_fails_after_a_pass_that_freed_something_waits_for_one_more() {
 fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
     let mut m = Model::new(100_000, 16);
     let mut most_live = 0;
+    // (garbage that outruns the collector is "overdue", which lifts the thread's priority in the kernel; with no unit run at all it must become so)
+    {
+        let mut n = 0;
+        while !m.us.objs.overdue() && n < 400 {
+            let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
+            if cycle(&mut m.us.objs, &mut m.us.ktable).is_some() {
+                m.after_create();
+                let mine: Vec<abi::Handle> =
+                    m.us.ktable
+                        .handle_values()
+                        .filter(|h| !before.contains(&h.0))
+                        .collect();
+                for h in mine {
+                    let _ = m.us.ktable.close(&mut m.us.objs, h);
+                }
+            }
+            n += 1;
+        }
+        assert!(
+            m.us.objs.overdue(),
+            "400 cycles with no collector unit were never overdue"
+        );
+        while m.us.objs.sweep_active() || m.us.objs.pass_wanted() {
+            let _ = m.unit(false);
+        }
+        assert!(
+            !m.us.objs.overdue(),
+            "a pass ended and the count is still overdue"
+        );
+    }
     for _ in 0..(if cfg!(miri) { 400u32 } else { 4000 }) {
         let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
         if cycle(&mut m.us.objs, &mut m.us.ktable).is_some() {

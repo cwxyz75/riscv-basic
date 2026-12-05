@@ -20893,14 +20893,45 @@ fn cycles_do_not_grow_memory() -> Outcome {
     Ok(())
 }
 
-/// KSC6 (OD297 layer 4): a cycle of channels (each end in the other's queue, every handle closed) is freed by the collector thread, and no call of this test
-/// pays for the pass. Garbage is made until the collector is asked for a pass (a creating call past the threshold only asks), then this thread sleeps and the live
-/// objects are read back: the pass must have been begun by the collector (`debug_stat` 320), the callers' counters (321, 323) must not have moved, and what the
-/// pass freed must show in the count of live objects (325).
+/// One round of garbage: two channels hold each other's ends in their queues and every handle is closed (two unreachable objects left, `cycles_do_not_grow_memory`'s loop).
+fn make_cycle() -> Outcome {
+    let (x, w) = channel()?;
+    let (z, y) = channel()?;
+    ok(
+        sys::channel_write(y, core::ptr::null(), 0, [x].as_ptr(), 1),
+        "write x",
+    )?;
+    ok(
+        sys::channel_write(w, core::ptr::null(), 0, [z].as_ptr(), 1),
+        "write z",
+    )?;
+    ok(sys::handle_close(w), "close w")?;
+    ok(sys::handle_close(y), "close y")?;
+    Ok(())
+}
+
+/// KSC6 (OD297 layer 4): the collector frees cycles of channels and no call pays for it while it has room; a call short of room waits for a pass and is served
+/// or refused by its result.
+///
+/// A. with room (the cap is lowered to leave 600 more objects than are live), cycles are made until the collector has begun a pass (the threshold only asks) and the
+/// thread is left to sleep: the collector began and ended a pass, no call began one or ran a slice (`debug_stat` 320 to 324), and the live objects came back.
+/// B. with no room left and garbage filling it, the next creation is served after a pass in which the call lent its work (321 or 323 moved).
+/// C. with live objects filling the cap, a creation is refused NO_MEMORY or QUOTA after at most a few passes (it does not wait for ever).
 fn a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass() -> Outcome {
-    // (a pass left from earlier work ends first, so that the figures start from an idle collector)
     settle_collector()?;
+    let old_cap = sys::debug_stat2(327, 0);
     let before = sys::debug_stat(325);
+    ensure!(
+        sys::debug_stat2(327, before + 600) == old_cap,
+        "the object cap was not lowered"
+    );
+    let r = collector_phases(before);
+    sys::debug_stat2(327, old_cap);
+    r
+}
+
+fn collector_phases(before: u64) -> Outcome {
+    // A
     let (began, by_callers, slices_by_callers, ended) = (
         sys::debug_stat(320),
         sys::debug_stat(321),
@@ -20908,25 +20939,12 @@ fn a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass() -
         sys::debug_stat(324),
     );
     let mut rounds = 0u64;
-    // (at most the cap's worth: the threshold is kept below it)
-    let most = sys::debug_stat(120) / 2 + 64;
     while sys::debug_stat(326) == 0 && sys::debug_stat(320) == began {
         ensure!(
-            rounds < most,
+            rounds < 300,
             "no pass was asked for after {rounds} rounds of garbage"
         );
-        let (x, w) = channel()?;
-        let (z, y) = channel()?;
-        ok(
-            sys::channel_write(y, core::ptr::null(), 0, [x].as_ptr(), 1),
-            "write x",
-        )?;
-        ok(
-            sys::channel_write(w, core::ptr::null(), 0, [z].as_ptr(), 1),
-            "write z",
-        )?;
-        ok(sys::handle_close(w), "close w")?;
-        ok(sys::handle_close(y), "close y")?;
+        make_cycle()?;
         rounds += 1;
     }
     settle_collector()?;
@@ -20947,11 +20965,63 @@ fn a_cycle_of_channels_is_freed_by_the_collector_and_no_call_pays_for_a_pass() -
         slices_by_callers,
         "no call ran a slice of a pass"
     );
-    // (the garbage was two objects a round; what the pass left is what other work made meanwhile)
+    // (what the pass left is what other work made meanwhile; the creations after the pass began are born marked: a few)
     ensure!(
-        rounds >= 100 && after <= before + 48,
-        "{rounds} rounds of cycles (about {} objects) left {after} live objects after the collector's pass, from {before} before",
-        rounds * 2
+        rounds >= 1 && after <= before + 48,
+        "{rounds} rounds of cycles left {after} live objects after the collector's pass, from {before} before"
+    );
+    // B: no room, garbage in it
+    let live = sys::debug_stat(325);
+    let (c321, c323, c324) = (
+        sys::debug_stat(321),
+        sys::debug_stat(323),
+        sys::debug_stat(324),
+    );
+    let mut made = 0u64;
+    while made < 90 {
+        make_cycle()?;
+        made += 1;
+    }
+    // (the room that is left is taken, so that the next creation is short: the cap is the live objects)
+    let now = sys::debug_stat(325);
+    ensure!(
+        sys::debug_stat2(327, now) != 0,
+        "the cap would not lower to the live objects"
+    );
+    let r = sys::channel_create();
+    ensure_eq!(
+        r.status,
+        0,
+        "a creation short of room, with garbage to free, was refused (it waits for a pass)"
+    );
+    sys::handle_close(r.a1 as u64);
+    sys::handle_close(r.a2 as u64);
+    ensure!(
+        sys::debug_stat(321) > c321 || sys::debug_stat(323) > c323 || sys::debug_stat(324) > c324,
+        "no pass ran for a call that was short of room"
+    );
+    settle_collector()?;
+    ensure!(
+        sys::debug_stat(325) <= live + 48,
+        "the garbage {made} rounds made was not freed ({} live from {live})",
+        sys::debug_stat(325)
+    );
+    // C: live objects fill the cap
+    let mut held = Closing(Vec::new());
+    while let Ok(e) = event() {
+        held.0.push(e);
+    }
+    let (p0, e0) = (sys::debug_stat(321), sys::debug_stat(324));
+    let r = sys::channel_create();
+    ensure!(
+        r.status == S::NoMemory.code() || r.status == S::Quota.code(),
+        "a creation at a cap full of live objects answered {}",
+        r.status
+    );
+    ensure!(
+        sys::debug_stat(324) - e0 <= 6 && sys::debug_stat(321) - p0 <= 6,
+        "a refusal took {} passes",
+        sys::debug_stat(324) - e0
     );
     Ok(())
 }
@@ -38849,13 +38919,19 @@ fn instr_per_op(ops: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Result<u
     }
     // (KSC6: what the collector thread retired in the window is its own work, a pass that a trigger asked for, and not the operation's: a measured operation that
     // sleeps lets it run, and the figure says what the operation cost)
-    let c0 = collector_instret();
+    let one_hart = sys::debug_stat(274).count_ones() == 1;
+    let c0 = if one_hart { collector_instret() } else { 0 };
     let t0 = instret();
     for _ in 0..ops {
         f()?;
     }
     let spent = instret() - t0;
-    Ok(spent.saturating_sub(collector_instret().saturating_sub(c0)) / ops.max(1))
+    let by_collector = if one_hart {
+        collector_instret().saturating_sub(c0)
+    } else {
+        0
+    };
+    Ok(spent.saturating_sub(by_collector) / ops.max(1))
 }
 
 /// Is the counter exact? One hart (the counter is a hart's own), and the same fixed operation measured three times reads the same: under `-icount shift=0`
@@ -39680,11 +39756,19 @@ fn scale_create_near_the_cap(n: u64) -> Result<Figures, Detail> {
             "the object cap was not lowered (a test kernel's debug_stat 327)",
         ));
     }
+    let (by_callers, slices_by_callers) = (sys::debug_stat(321), sys::debug_stat(323));
     let one = instr_per_op(1000, || {
         let e = event()?;
         sys::handle_close(e);
         Ok(())
     });
+    // (a creation with room runs no slice of a pass, however near the cap it is: only the collector does)
+    if sys::debug_stat(321) != by_callers || sys::debug_stat(323) != slices_by_callers {
+        sys::debug_stat2(327, old);
+        return Err(detail(
+            "a creating call with room ran a pass or a slice of one",
+        ));
+    }
     sys::debug_stat2(327, old);
     Ok(vec![("create_close", one?)])
 }

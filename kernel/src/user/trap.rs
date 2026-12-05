@@ -576,11 +576,9 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     if let Some(v) = fault_alloc_stat(s, a) {
         return Ok((Some(v), None));
     }
-    // 327 (KSC6, test kernels and the release-suite kernel; a release kernel answers 0): the object cap, set to `a2` unless that is below what is live and
-    // promised, and the cap it replaced answered, so a row can take creating calls to the cap with a few objects (the cap is RAM / 4096)
     // 320 to 326 and 328 (KSC6): the collector's counters (the passes begun and the instructions retired by the thread and by creating calls short of room, the passes
     // ended, the live objects, whether a pass runs or is asked for); 327 (test kernels, above): the object cap, set to `a2` unless that is below what is live and
-    // promised, and the cap it replaced answered, so a row can take a creating call to the cap with few objects
+    // promised, and the cap it replaced answered (the cap is RAM / 4096), so a row can take a creating call to the cap with few objects
     Ok((Some(stat_or_collector(s, me, a)), None))
 }
 
@@ -1787,8 +1785,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
     }
     // (KSC6: a creating call refused for want of room that garbage may hold waits for a pass that began after the refusal, a bounded slice a round, and is made
     // again, so the caller sees QUOTA or NO_MEMORY only when such a pass freed nothing)
-    let mut room = kcore::object::RoomWait::new();
-    while room_restart(frame, n, &mut room) {
+    while room_restart(frame, n) {
         dispatch_call(frame, n, a);
     }
     if frame.arg(10) as i64 == i64::from(Status::BadSyscall.code())
@@ -2071,7 +2068,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             // a replaced handle's old value names nothing: waits on it end
             | nr::HANDLE_REPLACE
             | nr::EVENT_SIGNAL
-            // creating objects can sweep garbage, which closes peers
+            // (creating calls: a creation no longer runs a pass; the list is kept as it was, and `notify` finds nothing to do for one that woke nobody)
             | nr::CHANNEL_CREATE
             | nr::EVENT_CREATE
             | nr::SOCKET_CREATE
@@ -2085,7 +2082,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             | nr::PORT_REARM
             // (OF3) a user packet: the port is readable
             | nr::PORT_QUEUE
-            // (OF1) a timer's arming, cancelling and taking change its signal; creating one can sweep garbage too
+            // (OF1) a timer's arming, cancelling and taking change its signal; creating one asks the collector when garbage may have piled up
             | nr::TIMER_CREATE
             | nr::TIMER_SET
             | nr::TIMER_CANCEL
@@ -2166,11 +2163,7 @@ fn is_creating(n: usize) -> bool {
 /// since a pass began; a refusal that is not for room (a full handle table, a policy) is answered at once. False when the call is answered or the thread was killed.
 /// A frame of its own (KT13).
 #[inline(never)]
-fn room_restart(
-    frame: &crate::trap::TrapFrame,
-    n: usize,
-    wait: &mut kcore::object::RoomWait,
-) -> bool {
+fn room_restart(frame: &crate::trap::TrapFrame, n: usize) -> bool {
     let status = frame.arg(10) as i64;
     if !is_creating(n)
         || (status != i64::from(Status::Quota.code())
@@ -2178,9 +2171,21 @@ fn room_restart(
     {
         return false;
     }
+    // (the decision was made in the section that refused the call, `dispatch`: the shortage the admission noted and the pass counts it was judged against are
+    // that section's, whatever other harts did meanwhile)
     let wait_on = locked_state(|s| {
-        let short = s.objs.take_short();
-        s.objs.room_step(wait, short) == kcore::object::RoomStep::Wait
+        let tid = thread::current();
+        match s.room_waits.get_mut(&tid) {
+            Some(w) if w.wait => {
+                w.wait = false;
+                true
+            }
+            Some(_) => {
+                s.room_waits.remove(&tid);
+                false
+            }
+            None => false,
+        }
     });
     if !wait_on {
         return false;
@@ -2193,6 +2198,26 @@ fn room_restart(
     irq::without(super::lifecycle::killed_now).is_none()
 }
 
+/// A creating call's attempt has an answer (`r`), in the section that made it: a refusal for want of room (QUOTA or NO_MEMORY with a shortage the admission noted)
+/// asks `Registry::room_step` whether it stands, there, so that the shortage, the events and the passes it is judged against are those of the refusal; the thread's
+/// record keeps the decision for `room_restart`. Any other answer clears the call's wait.
+#[inline(never)]
+fn room_decide(s: &mut UserState, r: &Reply) {
+    let tid = thread::current();
+    let refused = matches!(r, Err((Status::Quota | Status::NoMemory, _, _)));
+    let short = s.objs.take_short();
+    if !refused {
+        s.room_waits.remove(&tid);
+        return;
+    }
+    let mut w = s.room_waits.get(&tid).copied().unwrap_or_default();
+    w.wait = s.objs.room_step(&mut w, short) == kcore::object::RoomStep::Wait;
+    // (an allocation that fails answers the call at once: it waits for nothing it could not be tracked for)
+    if s.room_waits.try_insert(tid, w).is_err() {
+        s.room_waits.remove(&tid);
+    }
+}
+
 pub(super) fn dispatch(
     n: usize,
     a: [u64; 6],
@@ -2200,18 +2225,23 @@ pub(super) fn dispatch(
     deferred: &mut Option<ksys::Deferred>,
 ) -> Reply {
     let creating = is_creating(n);
-    let (r, kick) = with_state(|s| {
+    let (r, kick, urgent) = with_state(|s| {
         if creating {
             // (KSC6: a refusal an earlier call noted does not count for this one)
             s.objs.clear_short();
         }
         let r = dispatch_in(s, n, a, staged, deferred);
+        if creating {
+            room_decide(s, &r);
+        }
         // (KSC6, the threshold trigger: when garbage may have piled up the collector is asked, in the section that made the object. **It does no sweep work**: a
         // creation with room costs what it cost before, whatever the registry holds)
-        (r, creating && s.objs.collect_due())
+        let due = creating && s.objs.collect_due();
+        let urgent = creating && s.objs.overdue();
+        (r, due || urgent, urgent)
     });
     if kick {
-        super::collector::kick();
+        super::collector::kick_urgent(urgent);
     }
     if matches!(n, nr::TIMER_SET | nr::TIMER_TAKE) {
         // (OF1; `timer_take` re-homes a periodic timer here) the timer is homed on this hart and may be due before whatever this hart's hardware timer was armed for: arm it again, in the section that armed

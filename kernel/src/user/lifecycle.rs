@@ -402,7 +402,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
     if !leaves_nothing && locked_state(|s| s.objs.request_pass_after(mark)) {
         super::collector::kick();
     }
-    // (T206: what the sweep's freeing left owed is paid before the process is over, a bounded slice per critical section; a job exception channel whose
+    // (T206: what this drain's releases left owed (and any a pass's freeing left that the collector has not paid yet) is paid before the process is over, a bounded slice per critical section; a job exception channel whose
     // user end those slices freed has its kernel end reaped then, and what that leaves owed is paid the same way)
     loop {
         while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
