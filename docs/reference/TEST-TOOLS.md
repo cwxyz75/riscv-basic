@@ -209,7 +209,7 @@ and returns what it cost per class, so a test asserts "this call takes `OBJ` n t
 | Target | What |
 |---|---|
 | `make test` | the host tests of every crate, and the demo pictures against the independent renderer |
-| `make os-models` | the lock, latch, futex, park, idle and run-queue protocols under the loom and shuttle model checkers |
+| `make os-models` | the lock, latch, futex, park, idle and run-queue protocols under the loom and shuttle model checkers: `make os-models-loom` and `make os-models-shuttle` (the shuttle runs and the model checkers' negative controls), two jobs of their own in CI (`models` and `models (shuttle)`; together they took over one job's 10 minutes, about 5 minutes each) |
 | `make os-models-futex` | OF4: the futex table's negative controls (the seven faults of `kcore`'s `fault-futex-*` features, each of which a model or loom or shuttle test must catch), a job of their own in CI (`models (futex)`) because eleven rebuilds of `kcore` do not fit `models`' budget |
 | `make os-aarch64-check` | the kernel compiles against the AArch64 stub (the architecture boundary is complete) |
 | `make lint` | clippy with warnings denied: `lint-host` (the host crates) and `lint-target` (the home kernel, the user programs, the OS kernel with its panic-finding deny list) |
