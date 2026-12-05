@@ -198,6 +198,11 @@ pub fn lock() {
 
 /// Does this hart hold the lock now (for real: unlike `held`, false before `enforce` too)?
 pub fn holds() -> bool {
+    // (the lock is held with interrupts off alone: with them on, the caller is a thread that may be moved to another hart between `who()` and the look, and
+    // would be told that the hart it lands on holds the lock, so `ensure` would run its closure unlocked)
+    if crate::irq::enabled() {
+        return false;
+    }
     LOCK.held_by(who())
 }
 

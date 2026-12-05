@@ -108,7 +108,14 @@ pub struct HeldCell(core::cell::UnsafeCell<klock::Held>);
 unsafe impl Sync for HeldCell {}
 
 impl HeldCell {
+    #[track_caller]
     pub fn with<R>(&self, f: impl FnOnce(&mut klock::Held) -> R) -> R {
+        // (the cell is this hart's: a thread that is interrupted with interrupts on can resume on another hart and read that hart's, which
+        // another thread is changing, so every use is made with interrupts off: the rule above, checked)
+        debug_assert!(
+            !crate::arch::irq::enabled(),
+            "a hart's lock record is read with interrupts on (the thread may move to another hart and read that one's)"
+        );
         // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry (the closure takes no locks).
         f(unsafe { &mut *self.0.get() })
     }
