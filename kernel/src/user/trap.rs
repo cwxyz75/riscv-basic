@@ -1652,8 +1652,13 @@ fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
     // (ASF1, OD291: a bounded look's budget ended and its cursor is kept in the family: a preemption point, nothing held, then the call again)
     if need.pager == kcore::aspace::LOOK_PAGER {
         crate::irq::window();
-        // (a thread that was killed meanwhile does not make the call again: the kill ends it on its way out)
-        return irq::without(super::lifecycle::killed_now).is_none();
+        // (a thread that was killed meanwhile does not make the call again, and the look its call kept in the family goes: the kill ends the thread on its
+        // way out)
+        if irq::without(super::lifecycle::killed_now).is_some() {
+            super::calls::look_abandon(need.vmo, need.page);
+            return false;
+        }
+        return true;
     }
     if need.pager != kcore::aspace::FENCE_PAGER {
         irq::without(|| crate::vmofam::put_need(need));

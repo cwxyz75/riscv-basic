@@ -211,10 +211,151 @@ fn the_stranger_check_of_a_large_family_is_kept_between_calls_and_each_call_is_b
     );
 }
 
-/// The two holes the review found: a mapping a stranger makes behind the cursor in the calls between a look's parts, and a merge of an owner's regions behind
-/// it, must start the look over (V1: the change the check admits comes with the call that answers Clear).
+// ---- looks that survive concurrent changes (ASF1 follow-up, OD292) ----
+
+/// A root of 16 pages with `k` PRIVATE children and no mapping, in job `ja`; and the job `jb` of strangers.
+fn bare_family(k: u64) -> (Vmos, Jobs, u64, JobId, JobId) {
+    let mut vmos = Vmos::new();
+    let mut jobs = Jobs::new();
+    let ja = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let jb = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    vmos.reserve_one().unwrap();
+    let root = vmos.create_in(&mut jobs, 16, ja).unwrap();
+    for _ in 0..k {
+        vmos.reserve_n(2).unwrap();
+        let c = vmos
+            .child_prepare(&mut jobs, root, 0, 16, ja, ChildMode::Private)
+            .unwrap();
+        vmos.child_attach(&mut jobs, c, root, 0, 16, ChildMode::Private);
+    }
+    (vmos, jobs, root, ja, jb)
+}
+
+fn key_of(root: u64, ja: JobId, first: u64) -> StrangerKey {
+    StrangerKey {
+        id: root,
+        first,
+        pages: 1,
+        job: ja,
+    }
+}
+
+/// A space of job `job` and owner `owner` (metered to it, as a process's is) mapping page `page` of `vmo`.
+fn mapper(
+    mm: &mut Mm<FakeMem>,
+    vmos: &mut Vmos,
+    jobs: &mut Jobs,
+    (owner, job): (u64, JobId),
+    (vmo, page): (u64, u64),
+) -> AddressSpace {
+    let mut a = AddressSpace::new(PageTable::new(mm).unwrap());
+    a.set_owner_fresh(owner);
+    a.set_meter(job);
+    a.reserve_regions(jobs, 1).unwrap();
+    a.map_region(vmos, BASE, 1, vmo, page, Perms::R).unwrap();
+    a
+}
+
+/// Churn while a look runs: between every call a space of the family's own job maps (the stream of mappings that made OD291's look start over without
+/// end). The look is done in at most slots / budget + a few calls; with the control (`looks_restart_on_change`) it never is.
+fn churned_look(restart: bool) -> Option<usize> {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 4000),
+        mem: FakeMem::default(),
+    };
+    let (mut vmos, mut jobs, root, ja, _jb) = bare_family(300);
+    let job_of = |_: u64| Some(ja);
+    if restart {
+        vmos.looks_restart_on_change(true);
+    }
+    let key = key_of(root, ja, 3);
+    let bound = 300 / STRANGER_BUDGET + 4;
+    let mut keep = Vec::new();
+    for call in 1..=bound * 4 {
+        match vmos.strangers_check(&key, &job_of) {
+            Strangers::Clear => return Some(call),
+            Strangers::Found => panic!("no stranger maps"),
+            Strangers::More => {}
+            Strangers::NoRoom => panic!("no room"),
+        }
+        // (a mapping by the family's own job, behind the cursor, between the calls)
+        keep.push(mapper(
+            &mut mm,
+            &mut vmos,
+            &mut jobs,
+            (100 + call as u64, ja),
+            (root, 8),
+        ));
+    }
+    std::mem::forget(keep);
+    None
+}
+
 #[test]
-fn a_look_started_over_by_a_mapping_made_behind_its_cursor_sees_it() {
+fn a_look_under_churn_is_done_in_a_bounded_number_of_calls() {
+    let calls = churned_look(false).expect("the look did not finish under churn");
+    assert!(calls <= 300 / STRANGER_BUDGET + 4, "{calls} calls");
+}
+
+#[test]
+fn negative_control_a_look_that_starts_over_at_a_mapping_never_finishes_under_churn() {
+    assert_eq!(
+        churned_look(true),
+        None,
+        "the restart behaviour went unnoticed"
+    );
+}
+
+#[test]
+fn many_more_than_four_looks_under_way_all_complete() {
+    let (mut vmos, _jobs, root, ja, _jb) = bare_family(300);
+    let job_of = |_: u64| Some(ja);
+    let keys: Vec<StrangerKey> = (0..12).map(|i| key_of(root, ja, i)).collect();
+    let mut done = vec![false; keys.len()];
+    for _ in 0..1000 {
+        // (every look advances a call at a time, round and round)
+        for (i, k) in keys.iter().enumerate() {
+            if !done[i] && vmos.strangers_check(k, &job_of) != Strangers::More {
+                done[i] = true;
+            }
+        }
+        if done.iter().all(|d| *d) {
+            return;
+        }
+    }
+    panic!("looks lost: {done:?}");
+}
+
+/// V1: a stranger that maps behind the cursor in the calls between a look's parts is found (the change the check admits comes with the call that
+/// answers Clear); one that maps ahead of it is seen by the scan; one of the family's own job is neither.
+#[test]
+fn a_stranger_that_maps_behind_the_cursor_during_a_look_is_found() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 4000),
+        mem: FakeMem::default(),
+    };
+    let (mut vmos, mut jobs, root, ja, jb) = bare_family(300);
+    let job_of = |o: u64| Some(if o >= 700 { jb } else { ja });
+    let key = key_of(root, ja, 3);
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    let own = mapper(&mut mm, &mut vmos, &mut jobs, (600, ja), (root, 3));
+    let stranger = mapper(&mut mm, &mut vmos, &mut jobs, (700, jb), (root, 3));
+    let mut r = Strangers::More;
+    for _ in 0..100 {
+        r = vmos.strangers_check(&key, &job_of);
+        if r != Strangers::More {
+            break;
+        }
+    }
+    assert_eq!(r, Strangers::Found, "the stranger's mapping was missed");
+    std::mem::forget((own, stranger));
+}
+
+/// A merge of a stranger's regions behind the cursor: the entry the cursor passed grows over the one it has not reached (`merge_pair` keeps the lower
+/// key); the resume looks at the entry before its place again.
+#[test]
+fn a_merge_behind_the_cursor_that_grows_over_an_unreached_entry_is_found() {
     let mut mm = Mm {
         db: FrameDb::new(4000, 4000),
         mem: FakeMem::default(),
@@ -224,36 +365,41 @@ fn a_look_started_over_by_a_mapping_made_behind_its_cursor_sees_it() {
     let ja = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let jb = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     vmos.reserve_one().unwrap();
-    let root = vmos.create_in(&mut jobs, 16, ja).unwrap();
-    // (a family over the direct look's 64 nodes, so that the slots are scanned and the look is kept)
-    for _ in 0..200 {
-        vmos.reserve_n(2).unwrap();
-        let c = vmos
-            .child_prepare(&mut jobs, root, 0, 16, ja, ChildMode::Private)
-            .unwrap();
-        vmos.child_attach(&mut jobs, c, root, 0, 16, ChildMode::Private);
-    }
-    let job_of = |o: u64| Some(if o == 7 { jb } else { ja });
+    let v = vmos.create_in(&mut jobs, 16, ja).unwrap();
+    let job_of = |_: u64| Some(jb);
+    // (a stranger maps pages 0..2 at BASE and 4..6 two pages beyond a gap: the window is page 5 only)
+    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
+    a.set_owner_fresh(5);
+    a.set_meter(jb);
+    a.reserve_regions(&mut jobs, 3).unwrap();
+    a.map_region(&mut vmos, BASE, 2, v, 0, Perms::R).unwrap();
+    a.map_region(&mut vmos, BASE + 4 * PAGE, 2, v, 4, Perms::R)
+        .unwrap();
     let key = StrangerKey {
-        id: root,
-        first: 0,
-        pages: 16,
+        id: v,
+        first: 5,
+        pages: 1,
         job: ja,
     };
-    // (the first calls pass the root's slot with nothing mapped)
-    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
-    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
-    // (a stranger maps the root now, behind the cursor)
-    let mut a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
-    a.set_owner_fresh(7);
-    a.map_region(&mut vmos, BASE, 4, root, 0, Perms::R).unwrap();
+    let mut cur = StrangerCursor::default();
+    // (the first call of a budget of 1 only finds the subtree too big for the direct look; the second passes the first entry and stops)
+    for _ in 0..2 {
+        assert_eq!(
+            vmos.strangers_step(&key, &mut cur, 1, &job_of),
+            Strangers::More
+        );
+    }
+    // (the gap is mapped and joined: the first entry now covers pages 0..6)
+    a.map_region(&mut vmos, BASE + 2 * PAGE, 2, v, 2, Perms::R)
+        .unwrap();
+    a.merge_near(&mut mm, &mut vmos, &mut jobs, BASE, BASE + 8 * PAGE);
     let mut r = Strangers::More;
-    for _ in 0..1000 {
-        r = vmos.strangers_check(&key, &job_of);
+    for _ in 0..20 {
+        r = vmos.strangers_step(&key, &mut cur, 1, &job_of);
         if r != Strangers::More {
             break;
         }
     }
-    assert_eq!(r, Strangers::Found, "the stranger's mapping was missed");
+    assert_eq!(r, Strangers::Found, "the merge hid the stranger's mapping");
     std::mem::forget(a);
 }
