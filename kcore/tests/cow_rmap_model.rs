@@ -2375,3 +2375,76 @@ fn a_walk_over_a_family_of_65535_nodes_does_bounded_work_a_step_and_each_node_on
         "only {steps} steps for {slots} slots"
     );
 }
+
+/// One owner with thousands of regions on one VMO, none meeting the walked pages but the last: no step looks at more than its budget (a budget check
+/// in the middle of a node's list), and the merge the review found (a region merged into an entry the cursor passed) cannot hide the owner.
+#[test]
+fn a_walk_through_a_long_list_of_entries_does_bounded_work_a_step_and_still_finds_the_owner() {
+    let mut w = W::new(4);
+    w.vmos.reserve_one().unwrap();
+    let big = w.vmos.create_in(&mut w.jobs, 6000, w.job).unwrap();
+    let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    a.set_owner_fresh(w.next_owner);
+    for i in 0..3000u64 {
+        a.map_region(&mut w.vmos, BASE + i * 2 * PAGE, 1, big, 3000 + i, Perms::R)
+            .unwrap();
+    }
+    a.map_region(&mut w.vmos, BASE + 7000 * PAGE, 1, big, 0, Perms::R)
+        .unwrap();
+    w.spaces.push(Space {
+        owner: w.next_owner,
+        a,
+        next_slot: 1,
+    });
+    let mut walk = MapperWalk::new(&w.vmos, big, 0, 1);
+    let (mut visits, mut steps, mut most) = (0, 0u64, 0u64);
+    loop {
+        let before = walk.work();
+        let r = walk.next(&w.vmos);
+        most = most.max(walk.work() - before);
+        steps += 1;
+        match r {
+            WalkStep::Visit(_) => visits += 1,
+            WalkStep::NotYet => {}
+            WalkStep::Done => break,
+        }
+    }
+    assert!(
+        most <= WALK_BUDGET + STEP_SLACK,
+        "a step looked at {most} units"
+    );
+    assert!(visits >= 1, "the owner was never visited");
+    // (the budget ends in the middle of the owner's run: the owner is visited then, and its run is passed)
+    assert!(steps >= 2, "{steps} steps");
+}
+
+/// The merge the review found: owner maps pages [0,2) and [4,8); the walk of [4,8) is paused after the first entry; the owner then maps [2,4), the three
+/// merge into the first key. The owner must still be visited.
+#[test]
+fn a_region_merged_into_an_entry_the_walk_passed_is_still_visited() {
+    let mut w = W::new(5);
+    w.vmos.reserve_one().unwrap();
+    let v = w.vmos.create_in(&mut w.jobs, 16, w.job).unwrap();
+    let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    a.set_owner_fresh(w.next_owner);
+    a.map_region(&mut w.vmos, BASE, 2, v, 0, Perms::R).unwrap();
+    a.map_region(&mut w.vmos, BASE + 4 * PAGE, 4, v, 4, Perms::R)
+        .unwrap();
+    w.spaces.push(Space {
+        owner: w.next_owner,
+        a,
+        next_slot: 1,
+    });
+    let mut walk = MapperWalk::new(&w.vmos, v, 4, 4).with_budget(1);
+    // (the first step passes the first entry, which does not meet pages 4..8)
+    let first = walk.next(&w.vmos);
+    let sp = &mut w.spaces[0].a;
+    sp.map_region(&mut w.vmos, BASE + 2 * PAGE, 2, v, 2, Perms::R)
+        .unwrap();
+    sp.merge_near(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, BASE + 8 * PAGE);
+    let mut visited = matches!(first, WalkStep::Visit(_));
+    while walk.next_visit(&w.vmos).is_some() {
+        visited = true;
+    }
+    assert!(visited, "the owner was skipped after its entries merged");
+}

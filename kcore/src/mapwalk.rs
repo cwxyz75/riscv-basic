@@ -255,7 +255,6 @@ impl MapperWalk {
             if self.node != 0 {
                 match self.in_node(vmos) {
                     InNode::Found(v) => return WalkStep::Visit(v),
-                    InNode::More => return WalkStep::NotYet,
                     InNode::End => {}
                 }
                 self.node = 0;
@@ -318,7 +317,18 @@ impl MapperWalk {
             }
             self.after = Some((o, b));
             if self.spent >= self.budget {
-                return InNode::More;
+                // (the budget ends in the middle of an owner's run. A merge of the owner's regions (`merge_pair` keeps the lower key) can grow an entry the
+                // cursor has passed over a later one that meets the pages, which a resume past the entry would never see: so the owner is visited now,
+                // whether or not an entry passed met the pages: a visit covers all the owner's regions of the node, and is idempotent. The run's rest is
+                // passed)
+                self.after = Some((o, u64::MAX));
+                return InNode::Found(Visit {
+                    owner: o,
+                    node: self.node,
+                    base: self.base,
+                    first: self.first,
+                    pages: self.pages,
+                });
             }
         }
         InNode::End
@@ -357,7 +367,5 @@ impl MapperWalk {
 /// What `MapperWalk::in_node` found.
 enum InNode {
     Found(Visit),
-    /// The budget is spent in the middle of the node's list.
-    More,
     End,
 }

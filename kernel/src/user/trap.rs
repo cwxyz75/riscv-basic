@@ -1009,7 +1009,7 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     kmem::flush_pages(m.first, m.last, crate::arch::aspace_current_asid());
     // The log's sync takes the big lock and can switch threads, so it is the full return to user mode (`activate_current` after a switch).
     if log_pending {
-        // (under the big lock, as the full fault path runs it: X7 keeps `irq::window` off a page fault's path, so the walk has no switch point here)
+        // (under the big lock, as the full fault path runs it: X7 keeps `irq::window` off a page fault's path, so the sync's points are the big lock's release and a switch point, `copy_sync_point`)
         crate::bkl::lock();
         super::calls::cow_sync();
         commit_wake();

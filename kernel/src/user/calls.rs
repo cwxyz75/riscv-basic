@@ -620,7 +620,7 @@ fn reclaim_step(between: Between) -> Option<u64> {
 ///
 /// **One hold of the object lock for the run** (so that no switch point parks the thread with the VMO busy and its frames detached: a pager's supply and a
 /// mapping of the VMO would answer RETRY until it ran again; the run is at most one batch of 64 pages, as a decommit's), **except where the walk of B
-/// says `NotYet`** (ASF1, KW1, OD290): the walk's step budget is spent, so the hold ends there, this pass's own point (`between`) is passed, and the
+/// says `NotYet` or has made `DROP_HOLD_VISITS` visits** (ASF1, KW1, OD290): the hold ends there, this pass's own point (`between`) is passed, and the
 /// next hold takes the walk up from its cursor. A small family's drop is the one hold it was; one with more mappings than a budget covers is a hold for
 /// each budget's worth of steps. A frame of its own (KT13).
 #[inline(never)]
@@ -632,6 +632,9 @@ fn reclaim_drop(step: &ksys::reclaim::Step, between: Between) -> u64 {
     }
     drop.dropped
 }
+
+/// The visits of the drop's walk one hold makes at most (ASF1, OD290): with the walker's budget per step, a bounded hold.
+const DROP_HOLD_VISITS: u32 = 16;
 
 /// Where `reclaim_drop` is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -672,6 +675,9 @@ fn reclaim_drop_hold(
     run: &mut DropRun,
     batch: &mut ksys::RangeBatch,
 ) -> bool {
+    // (the visits this hold has made: a budget bounds each `next`, and a walk whose every step finds a visit never says `NotYet`, so the hold ends after a
+    // constant number of visits as well)
+    let mut visits = 0u32;
     loop {
         match run.at {
             DropAt::Begin => {
@@ -704,6 +710,10 @@ fn reclaim_drop_hold(
                         reclaim_in(s, Some(v.owner), |c| {
                             ksys::vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, batch, v)
                         });
+                        visits = visits.saturating_add(1);
+                        if visits >= DROP_HOLD_VISITS {
+                            return false;
+                        }
                     }
                     WalkStep::NotYet => return false,
                     WalkStep::Done => {
@@ -1578,8 +1588,7 @@ pub(crate) fn drain_dying() {
 /// hart that ran the space (MM8), then, for each family it logged into (`kcore::cowsync::Owed`), each entry **it** logged is taken under the family's
 /// lock alone and walked over the node's mappings and every node's below it (`MapperWalk`, node-major, the bound read in the hold that took the entry),
 /// one space at a time: the owner's `AS` alone, then the family's, its translations of that node cleared and its harts shot down before the locks go
-/// (TLB2), with a switch point between spaces when the big lock is not held (the tails of `block` and the quiet paths hold it: no switch point there, as
-/// before). No other thread takes these entries, so when this returns nothing the thread logged is shown stale anywhere, and it may run on. Never more
+/// (TLB2), with a point between sections (`copy_sync_point`: a preemption point, or with the big lock held the lock's release and a switch point). No other thread takes these entries, so when this returns nothing the thread logged is shown stale anywhere, and it may run on. Never more
 /// than one `AS` at a time; none is held by the caller. A frame of its own (KT13).
 #[inline(never)]
 fn copy_sync() {
