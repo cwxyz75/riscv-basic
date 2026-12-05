@@ -846,13 +846,18 @@ impl<'a> Quota<'a> {
                 .map_err(|e| e.status())?;
         }
         settle(reg, self.jobs);
-        // (room for the object's destruction to record itself, before anything is charged or made: KT9)
-        reg.reserve_for(n as usize)?;
+        // (room for the object's destruction to record itself, before anything is charged or made: KT9. KSC6: a refusal for the registry's room, the job's
+        // objects or its kernel bytes is for room that garbage may hold: the kernel waits for a pass before it answers)
+        if let Err(e) = reg.reserve_for(n as usize) {
+            reg.note_short();
+            return Err(e);
+        }
         match self.job() {
             Some(job) => {
-                self.jobs
-                    .charge(job, Resource::Objects, n)
-                    .map_err(|e| e.status())?;
+                if let Err(e) = self.jobs.charge(job, Resource::Objects, n) {
+                    reg.note_short();
+                    return Err(e.status());
+                }
                 // (the bodies' memory: all or nothing with the count)
                 if self
                     .jobs
@@ -864,6 +869,7 @@ impl<'a> Quota<'a> {
                     .is_err()
                 {
                     self.jobs.credit(job, Resource::Objects, n);
+                    reg.note_short();
                     return Err(Status::Quota);
                 }
                 // each charged object holds a use of its job until its credit is applied
@@ -936,8 +942,11 @@ fn create_room(reg: &Kobjs, table: &mut HandleTable, n: usize) -> Result<(), Sta
     if table.room() < n {
         return Err(Status::Quota);
     }
-    // (the promised objects count: their room is kept, T257; and so do the koids left, CNT1)
-    reg.admit(n)?;
+    // (the promised objects count: their room is kept, T257; and so do the koids left, CNT1. KSC6: a refusal here is for room garbage may hold)
+    if let Err(e) = reg.admit(n) {
+        reg.note_short();
+        return Err(e);
+    }
     table.reserve(n).map_err(|_| Status::NoMemory)?;
     Ok(())
 }

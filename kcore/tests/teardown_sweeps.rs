@@ -1,8 +1,9 @@
-//! T265 (T278): many processes that end at once share the sweeps that collect what they leave. Each dying process holds an unreachable
+//! T265 (T278, KSC6): many processes that end at once share the passes that collect what they leave. Each dying process holds an unreachable
 //! cycle once its handles are drained (a channel end queued in its own queue); its teardown is a slice-at-a-time actor that drains its
-//! table and then follows `kcore::object::collect_step` until it is covered. The actors run interleaved in a seeded random order, with a
-//! living table whose objects must survive. The properties:
-//!  * an actor that is covered has its cycle freed (safety: the shared sweep really collected it);
+//! table and then **asks for a pass** (`Registry::request_pass_after`) and ends: a collector actor, which runs when the seeded order says, begins
+//! the passes that are asked for and runs their slices. An actor's cycle is checked once a pass that began after its drain has ended. The
+//! actors run interleaved in a seeded random order, with a living table whose objects must survive. The properties:
+//!  * a cycle whose drain a pass began after is freed when that pass ends (safety: the shared pass really collected it);
 //!  * nothing a living handle reaches is freed;
 //!  * twenty teardowns whose drains end close together begin a handful of sweeps, not twenty (the old protocol, in which each teardown
 //!    finishes the running sweep and then begins its own, begins exactly one per teardown: the comparison run below).
@@ -10,7 +11,7 @@ mod common;
 use common::Rng;
 use kcore::handle::HandleTable;
 use kcore::ipc::{channel_create, channel_write, event_create, Kobjs};
-use kcore::object::{collect_step, CollectStep, ObjId, SweepStep};
+use kcore::object::{ObjId, SweepStep};
 
 /// One dying process's teardown.
 struct Actor {
@@ -20,6 +21,8 @@ struct Actor {
     mark: Option<u64>,
     /// The old protocol only: whether this actor has begun its own sweep.
     began: bool,
+    /// The new protocol: whether this actor has asked for its pass.
+    asked: bool,
     done: bool,
 }
 
@@ -40,6 +43,7 @@ fn dying_process(reg: &mut Kobjs) -> Actor {
         cycle: ids,
         mark: None,
         began: false,
+        asked: false,
         done: false,
     }
 }
@@ -101,22 +105,26 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
         let mark = actors[i].mark.unwrap_or(0);
         let budget = 1 + rng.below(4) as usize;
         if shared {
-            match collect_step(mark, reg.sweep_epoch(), reg.sweep_active()) {
-                CollectStep::Covered => {
-                    for &id in &actors[i].cycle {
-                        assert!(
-                            reg.get(id).is_none(),
-                            "{ctx}: covered, but its cycle {id:?} is alive"
-                        );
-                    }
-                    actors[i].done = true;
+            // (the teardown: it asks once, in the section that read its mark, and is over; it checks nothing of the pass, which is not its business)
+            if !actors[i].asked {
+                actors[i].asked = true;
+                let _kick = reg.request_pass_after(mark);
+            }
+            // (the collector's turn: a slice of the running pass, or the beginning of one that is asked for; a pass that began after this actor's drain and has
+            // ended must have freed its cycle)
+            if reg.sweep_active() {
+                let _ = reg.sweep_step(budget);
+            } else if reg.pass_wanted() {
+                assert!(reg.sweep_begin(&roots(&living)), "{ctx}: no pass ran");
+            }
+            if reg.sweep_epoch() > mark && !reg.sweep_active() {
+                for &id in &actors[i].cycle {
+                    assert!(
+                        reg.get(id).is_none(),
+                        "{ctx}: a pass began after the drain and ended, but its cycle {id:?} is alive"
+                    );
                 }
-                CollectStep::Help => {
-                    let _ = reg.sweep_step(budget);
-                }
-                CollectStep::Start => {
-                    assert!(reg.sweep_begin(&roots(&living)), "{ctx}: no sweep ran");
-                }
+                actors[i].done = true;
             }
         } else {
             // the protocol before T265: finish a sweep another began, then begin one's own and run it to the end

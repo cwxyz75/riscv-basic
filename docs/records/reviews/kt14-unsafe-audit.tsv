@@ -338,3 +338,4 @@ kernel/src/arch/riscv64/sbi.rs	673ba853acd1	ok	[KSC5, OD279] `k < n` where `n` i
 kernel/src/user/lifecycle.rs	101f64ee74f5	ok	[KSC5, OD279] the one reference to this hart's entry frame (interrupts off, object lock held, only this hart's `enter_user_frame` reads it after); the table has an element for every hart (`get` asserts the index)
 kernel/src/user/lifecycle.rs	e7d78f61e666	ok	[KSC5, OD279] each hart touches only its own element, with interrupts off (the contract on `entry_frame_of`)
 kernel/src/user/timers.rs	0ca8e866ae8c	ok	[KSC5, OD279] the pointer is null or the `Box` leaked once by `init` (never freed or moved): a shared reference to it is valid for ever
+kernel/src/arch/riscv64/cpu.rs	dab19c52b052	ok	[KSC6] `rdinstret` reads a counter CSR and writes nothing (no memory, no stack); firmware lets S-mode read it

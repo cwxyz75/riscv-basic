@@ -122,6 +122,14 @@ pub fn seed_csr_read() -> usize {
     v
 }
 
+/// This hart's retired-instruction counter (`rdinstret`; the suite reads it from user mode in test builds, and the collector's units bracket their work with it, KSC6).
+pub fn instret() -> u64 {
+    let v: u64;
+    // SAFETY: `rdinstret` reads a counter CSR and writes nothing; firmware lets S-mode read it (the counter is enabled for user mode in test builds, which needs the S-mode read).
+    unsafe { asm!("rdinstret {}", out(reg) v, options(nomem, nostack)) };
+    v
+}
+
 /// Enable the cache-block instructions for user mode on this hart (PL3): `senvcfg.CBZE` (`cbo.zero`), `CBCFE` (`cbo.clean` and `cbo.flush`) and `CBIE`
 /// = 01 (`cbo.inval` executes as a flush). Returns whether every bit stuck: M-mode has to allow them first (`menvcfg`), and a hart without the
 /// extensions keeps them zero.

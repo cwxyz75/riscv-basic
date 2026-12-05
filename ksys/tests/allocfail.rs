@@ -1519,7 +1519,7 @@ fn uscenarios() -> Vec<UScenario> {
 }
 
 /// `request_kill` of process `pid`, which has not started, as the kernel does it (`wake.rs` `request_kill_held`, then `lifecycle.rs` `teardown`):
-/// out of the table, its handles drained and the kernel's ends closed, a sweep for what it left, the dead objects' cleanup, its address space
+/// out of the table, its handles drained and the kernel's ends closed, a pass asked for (and run by the collector), the dead objects' cleanup, its address space
 /// and VMOs, its credits, and its object TERMINATED. An allocation anywhere here would be one a kill cannot refuse.
 fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     use kcore::job::Resource;
@@ -1545,23 +1545,14 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
         let _ = w.us.ktable.close(&mut w.us.objs, end);
     }
     ksys::exception::reap_closed_job_channels(&mut w.us);
+    // KSC6: the teardown asks for a pass in the section that read its mark, allocates nothing for it and is over; the collector's pass runs after it, here under
+    // the same failing allocator (a pass that finds no memory ends without freeing what is reachable, T177)
     let mark = w.us.objs.sweep_epoch();
-    // the sweep (the kernel tries a refused start again after a window: here, a refusal is the allocation the scenario looks for)
+    let _kick = w.us.objs.request_pass_after(mark);
     let mut steps = 0;
-    loop {
-        match kcore::object::collect_step(mark, w.us.objs.sweep_epoch(), w.us.objs.sweep_active()) {
-            kcore::object::CollectStep::Covered => break,
-            kcore::object::CollectStep::Help => {
-                let _ = w.us.sweep_slice(256);
-            }
-            kcore::object::CollectStep::Start => {
-                if !w.us.sweep_start() {
-                    return Err(abi::status::Status::NoMemory);
-                }
-            }
-        }
+    while w.us.collect_unit(256) != ksys::Unit::Idle {
         steps += 1;
-        assert!(steps < 10_000, "the sweep does not end");
+        assert!(steps < 10_000, "the pass does not end");
     }
     while !w.us.objs.release_step(kcore::object::RELEASE_UNITS) {}
     w.cleanup();

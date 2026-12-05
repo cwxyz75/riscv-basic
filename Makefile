@@ -154,6 +154,9 @@ os-models-futex:
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-attention-publish-late --test attention_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-attention-publish-late was not caught by attention_concurrency'; exit 1; fi
 	# T335 F's negative control (in this target, the shorter job: the models job is held to 10 minutes): the process clocks' free list of slots without its count of changes (a slot handed out twice)
 	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-clock-pop-aba was not caught by cpu_clock_concurrency'; exit 1; fi
+	# KSC6's negative controls (OD301), host tests of the collector model: a pass that restarts when the graph changes (`fault-collect-restart`), and a creating call that runs its whole pass in its round (`fault-collect-help-whole`)
+	@cargo test -p ksys --features fault-collect-restart --test collector_model --target-dir target/neg-collect --no-run >/dev/null 2>&1 || { echo 'fault-collect-restart does not build against collector_model'; exit 1; }; if cargo test -p ksys --features fault-collect-restart --test collector_model --target-dir target/neg-collect >/dev/null 2>&1; then echo 'fault-collect-restart was not caught by collector_model'; exit 1; fi
+	@cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect --no-run >/dev/null 2>&1 || { echo 'fault-collect-help-whole does not build against collector_model'; exit 1; }; if cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect >/dev/null 2>&1; then echo 'fault-collect-help-whole was not caught by collector_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-key-pid was not caught by futex_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-requeue-loses was not caught by futex_model'; exit 1; fi
 	@if cargo test -p kcore --features fault-futex-moved-to-drops --test futex_model --target-dir target/neg-futex >/dev/null 2>&1; then echo 'fault-futex-moved-to-drops was not caught by futex_model'; exit 1; fi
@@ -227,7 +230,7 @@ os-models-shuttle:
 # refuses a file in none or in two).
 MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls pager_calls place_anywhere narrow_calls rights_table fence_lend
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
-MIRI_KSYS_3 := thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls
+MIRI_KSYS_3 := collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model
 MIRI_IOMMU_5 := iova_props sim_conformance

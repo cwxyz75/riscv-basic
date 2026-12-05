@@ -524,6 +524,7 @@ pub enum LoadError {
 
 mod aslocks;
 mod calls;
+pub(crate) mod collector;
 pub(crate) mod dying;
 mod fence;
 mod kobjects;

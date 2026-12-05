@@ -349,10 +349,8 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
     })
 }
 
-/// The handles one slice of a teardown closes, and the objects one slice of its sweep looks at (T206: SCHED-SMP-SPEC X4, no section proportional to
-/// what the process held or to the live objects of the system).
+/// The handles one slice of a teardown closes (T206: SCHED-SMP-SPEC X4, no section proportional to what the process held).
 const TEARDOWN_HANDLES: usize = 256;
-const TEARDOWN_SWEEP: usize = 256;
 
 #[inline(never)]
 pub(super) fn teardown_objects(process: &mut Process) {
@@ -396,35 +394,15 @@ pub(super) fn teardown_objects(process: &mut Process) {
         }
         irq::window(); // (T206: interrupts are taken between the slices)
     };
-    // 2. anything still alive that nothing can reach (reference cycles): the sweep as the state machine of MM10, a slice per critical section. The roots
-    // are shaded a process table per slice (T206), the kernel's own table last; a handle made or moved once the sweep has begun marks its object (that is
-    // what the machine's barrier is for). Any sweep that began after the drain above collects what this process left, whoever began it: a running sweep
-    // is helped a slice at a time, and one is begun only when none has begun since the drain (T265, T278: many processes ending at once share sweeps
-    // instead of each running a pass over every live object after the others).
-    if !leaves_nothing {
-        loop {
-            let covered = locked_state(|s| {
-                match kcore::object::collect_step(mark, s.objs.sweep_epoch(), s.objs.sweep_active())
-                {
-                    kcore::object::CollectStep::Covered => true,
-                    kcore::object::CollectStep::Help => {
-                        let _ = s.sweep_slice(TEARDOWN_SWEEP);
-                        false
-                    }
-                    kcore::object::CollectStep::Start => {
-                        // (a sweep that cannot begin, for want of memory for its pending state, is tried again after the window)
-                        let _ = s.sweep_start();
-                        false
-                    }
-                }
-            });
-            if covered {
-                break;
-            }
-            irq::window();
-        }
+    // 2. anything still alive that nothing can reach (reference cycles) is the collector's (KSC6, OD297 layer 4): this teardown asks for a pass, in the
+    // section that decides whether one that began after its drain exists, and goes on: it runs no slice of a pass and waits for none. A pass that began after the
+    // drain (`mark` was read in the section that finished it, T265) no longer has these handles among its roots and covers it; an older one does not, so the
+    // request stays until a pass begins (T265, T278: many processes ending at once share the passes that begin after their drains). What the pass frees is
+    // freed after this process is gone, which is garbage's nature: nothing can reach it.
+    if !leaves_nothing && locked_state(|s| s.objs.request_pass_after(mark)) {
+        super::collector::kick();
     }
-    // (T206: what the sweep's freeing left owed is paid before the process is over, a bounded slice per critical section; a job exception channel whose
+    // (T206: what this drain's releases left owed (and any a pass's freeing left that the collector has not paid yet) is paid before the process is over, a bounded slice per critical section; a job exception channel whose
     // user end those slices freed has its kernel end reaped then, and what that leaves owed is paid the same way)
     loop {
         while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {

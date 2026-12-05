@@ -283,6 +283,14 @@ pub fn run_all() -> Report {
         || user::process_count() == 0 && user::job_ledger().1 == 0,
         thread::now_ns().saturating_add(LEAK_RESAMPLE_TICKS.saturating_mul(MS)),
     );
+    // (KSC6, OD297: what the last teardowns left unreachable is the collector's, and it runs when it is asked and a hart is free: wait, bounded, for it to have
+    // run, so the checks below see the objects its pass frees; a collector that never runs fails them, which is the point of them)
+    for _ in 0..LEAK_RESAMPLE_TICKS {
+        if !user::collector::busy() {
+            break;
+        }
+        thread::sleep_ns(MS);
+    }
     let took = thread::ticks().wrapping_sub(t0);
     if took > SETTLE_BUDGET_TICKS {
         // (slower than a few times what a quiet host takes: say where each process is, so a slow stage names itself before any check fails)

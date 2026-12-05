@@ -434,7 +434,7 @@ is woken (`process_kill`, `job_kill`).
 
 **What stays atomic on purpose.** Some walks bounded by a backstop are one section because slicing them would let another thread see a half-made
 state an invariant forbids: `job_set_sched`'s clamp of every thread of the job and below it (PR1: no thread is above its job's maximum at any moment),
-the reachability sweep's start and a teardown's final section (SW1), the commit of the wakes a section made (C3b, W1').
+the reachability sweep's start (one section, SW1: the collector's unit) and a teardown's final section, the commit of the wakes a section made (C3b, W1').
 
 The kernel does not touch the user's `sp`, `gp` or `tp` (it has its own stack and uses no thread pointer). Handles are full 64-bit registers (a value
 that names nothing is BAD_HANDLE from the table). Arguments declared 32-bit (rights, signal masks, `txid`) must fit in 32 bits: a value with higher bits
@@ -1696,13 +1696,41 @@ the last reference goes, the object is destroyed: a channel endpoint's queued me
 are dropped (their handles released in turn, iteratively, so nesting depth is no
 problem), and its peer gets PEER_CLOSED. A **cycle** (two endpoints each queued in the
 other's channel, with no handle to either) cannot be freed by counting; the kernel
-reclaims such garbage by reachability from every process's handle table when a process
-dies, and also **under pressure**: before creating a kernel object the kernel asks
-`Registry::needs_sweep` (the object count has doubled since the last sweep) and, if so,
-sweeps from every process's table. Without that, one process making cycles in a loop
-could grow kernel memory without bound while it is still alive; with it the garbage stays
-within a constant factor of the live set (decision OD37). A sweep returns the references
-that destroyed objects held on survivors, so survivors are still freed correctly.
+reclaims such garbage by reachability from every process's handle table, in passes run
+**by the collector thread, never by a system call or a process exit** (KSC6, OD297 layer 4,
+OD301). A creating call (`channel_create`, `event_create`, `socket_create`, `port_create`,
+`interrupt_create`, `timer_create`) that finds the object count past the threshold of the last
+pass (`max(live * 2, SWEEP_MIN)` at its end, kept below the cap, OD37) only **asks**: it sets a flag in
+the section that created and wakes the thread; it runs no sweep work. A process end that
+dropped references asks for a pass that began after its drain and returns (a pass that began
+after the drain covers it; many ends at once share the passes that begin after their drains,
+T265/T278), so what a cycle held is freed after the process is gone, which garbage allows. The thread runs
+one slice of a pass in a critical section and passes a preemption point before the next
+(KW1; a slice is 256 slots, marked objects or roots); a pass never restarts because the
+graph changed (the barrier marks what moves, and what became garbage meanwhile is the next
+pass's); garbage stays within a constant factor of the live set. A reference counted away
+by the pass's own freeing returns to survivors, so they are freed correctly.
+
+**A creating call short of room** (a registry or job object count at its limit, the kernel
+bytes of the object, not a full handle table) wakes the collector and **waits for the
+collection to have had its chance**: each round it begins the pass if none runs or runs one
+slice of the running one, at its own priority, and is made again by the kernel after a
+preemption point (the pattern of the fence's restart, OD284; the call has changed nothing
+meanwhile; the decision to wait is made in the section that refused it). It answers QUOTA or
+NO_MEMORY when a pass that **began after its shortage** has ended and freed nothing, or when
+nothing was dropped since a pass began, or after two such passes whose retries failed again
+(other threads that take every slot a pass frees do not hold a refusal for ever), or when a
+pass ended unfinished for want of memory, or when the shortage is of a kind no pass cures (a
+full handle table is answered at once). Garbage that existed at the shortage is therefore
+never left in the registry by a refusal that a pass could have cured, other than through those
+bounds, and the work a refusal waits for is its own. A call with room does no sweep work at all.
+The collector runs at a background priority and is **lifted above the ordinary threads while
+garbage has outrun the passes** (the count is half as much again as the threshold the last pass
+left, until a pass ends), so a busy system cannot starve the collection that bounds the garbage.
+The other calls that may be refused for want of room (`vmo_create`, `process_create`,
+`thread_spawn`, `job_create`, a channel write against the queue meter) are answered at once, as they
+were before the collector.
+
 Tests: `cycles_are_swept`, `a_sweep_gives_back_the_references_doomed_objects_held`,
 `a_process_cannot_grow_kernel_memory_by_making_cycles`, `random_channels_agree_with_the_model`.
 
