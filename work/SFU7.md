@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: scans-followup
-blocked_by: [T342]
+blocked_by: [SFU6]
 refs: [SFU0, KSC6, OD297, OD301, OD236, KERNEL-V1-SPEC, kernel/src/user/collector.rs, kcore/src/object.rs, kcore/src/pressure.rs, docs/records/notes/2026-12-05-object-collection-design.md, docs/reference/SYSCALLS.md, docs/reference/INVARIANTS.md]
 ---
 
@@ -28,10 +28,9 @@ answer NO_MEMORY/QUOTA at once without asking for a pass (OD301 (1)). The owner 
 3. **The contract** goes in SYSCALLS.md (in place, a reference doc): NO_MEMORY or QUOTA from those calls can be transient; a retry after a
    collection may succeed. INVARIANTS SW1 and the "Object lifetime" section follow if their text names the triggers.
 
-**Note for the owner (no action by the engineer):** KERNEL-V1-SPEC's 2026-12-05 replacement of 4.6, item 4, says a creating call short of room
-answers QUOTA/NO_MEMORY only when a finished pass found nothing to free; decision 2 keeps the five calls answering at once. If those five count
-as "creating calls" in the spec's sense, the spec and the code differ; that is for the owner to settle (an amendment, or a reading recorded in
-an OD). The engineer builds decision 2 and does not edit the spec.
+**The spec.** KERNEL-V1-SPEC's 2026-12-05 replacement of 4.6, item 4, says a creating call short of room answers QUOTA/NO_MEMORY only when a
+finished pass found nothing to free. The owner is amending 4.6 so that decision 2 (no new waits) is consistent with it; **the manager makes that
+amendment, not the engineer. This ticket must not edit any spec file.** Build to the amended text.
 
 **Acceptance, written first.**
 - Host: a case in the sweep/trigger model (`ksys/tests/collector_model.rs`): a pressure level of Low/Critical with the object count under the
@@ -44,4 +43,7 @@ an OD). The engineer builds decision 2 and does not edit the spec.
   `ksys`'s dispatch, or the lock-take counters of KSC1 around a refused call: the same `OBJ` takes as before, no sleep).
 - An OD entry (amending OD301's (1)) records both decisions and the levels chosen.
 
-**Review.** **Fable** (collector, scheduling priority, the creating calls). **PR.** One PR into `epic/scans-followup`.
+**Ships with T342 in ONE PR** (owner, 2026-12-05): one engineer, one Fable review, T342's change first and this ticket's after it in the same
+PR. Both items are started together once SFU6 has merged.
+
+**Review.** **Fable**, one review for the PR with T342 (collector, scheduling priority, the creating calls, the retained DTB VMO).
