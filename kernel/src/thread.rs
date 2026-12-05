@@ -804,7 +804,7 @@ pub fn spawn_detached(name: &'static str, prio: Prio, entry: fn(usize), arg: usi
 pub static DEFAULT_AFFINITY: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
-fn default_affinity() -> Option<usize> {
+pub fn default_affinity() -> Option<usize> {
     let a = DEFAULT_AFFINITY.load(Ordering::Relaxed);
     (a != usize::MAX).then_some(a)
 }
@@ -821,7 +821,7 @@ pub fn tid_headroom(margin: u64) -> bool {
     sched().tid_headroom(margin)
 }
 
-/// Create one of the boot's kernel threads (SFU2): it takes the [`BootKthread`] it is, so the window's slot for it is counted (`kwindow::BOOT_THREADS`).
+/// Create one of the boot's kernel threads (SFU2; `affinity` as the creator had it: `default_affinity()` for the console's bridge, `None` (any hart) for the collector): it takes the [`BootKthread`] it is, so the window's slot for it is counted (`kwindow::BOOT_THREADS`).
 /// `scripts/check_docs.py` refuses the creation of a kernel thread outside this file and the self-tests that does not come through here.
 pub fn spawn_boot(
     kind: BootKthread,
@@ -829,9 +829,10 @@ pub fn spawn_boot(
     prio: Prio,
     entry: fn(usize),
     arg: usize,
+    affinity: Option<usize>,
 ) -> Tid {
     let thread = new_boot_kthread(kind, name, entry, arg);
-    register_kthread(thread, prio, default_affinity(), 0)
+    register_kthread(thread, prio, affinity, 0)
 }
 
 /// `spawn_boot` for a thread born with its process's CPU clock (OF2): the first thread of a program the boot loader starts.

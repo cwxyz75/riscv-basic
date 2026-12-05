@@ -63,6 +63,7 @@ pub fn start() {
         COLLECTOR_PRIO,
         main,
         0,
+        None,
     );
     TID.store(tid, Ordering::Release);
 }

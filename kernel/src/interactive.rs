@@ -127,6 +127,7 @@ pub fn run() -> crate::report::Report {
             20,
             bridge_main,
             0,
+            thread::default_affinity(),
         );
         thread::check_boot_kthreads(true); // (the first program's thread and the bridge are alive: the window's kernel part is the boot's own, SFU2)
         let code = user::finish(pid, tid);
