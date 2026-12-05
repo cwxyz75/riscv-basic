@@ -318,6 +318,8 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
     any_state(|s| {
         // (the process's own set of live threads says which entries go: no walk of every thread in the system, T191)
         let process = s.procs.remove(&pid);
+        // (the buckets it has sleepers in, which the end of the process visits and no others: KSC3)
+        let mut futex_index = None;
         if let Some(p) = process.as_ref() {
             // (it is no longer one of its job's processes, so no `job_kill` or exception channel looks at it; it still holds its use of the job until
             // `teardown_end`, so the chain is whole: T335 F)
@@ -328,6 +330,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
             let (charge, regions) = {
                 let held = klock::aslock::AsCell::hold(&p.aspace);
                 let a = held.get();
+                futex_index = a.futex_index_if_any().cloned();
                 (a.table_pages().saturating_add(1), a.regions_paid())
             };
             crate::ledger::dying_begin(pid, p.aspace.root(), (charge, regions));
@@ -338,7 +341,9 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
         }
         // nobody of this process sleeps on a futex any more (a killed sleeper has normally left
         // already; this is the backstop)
-        futex_table().forget_process_quiet(pid);
+        if let Some(index) = futex_index {
+            futex_table().forget_process_quiet(pid, &index);
+        }
         process
     })
 }

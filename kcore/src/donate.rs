@@ -16,16 +16,19 @@
 //! * **DN3** an edge exists only while its donor is in the wait that made it (the kernel's side: every wait exit
 //!   revokes; `remove_thread` drops a dying thread's edges).
 //!
-//! Unused until tasks 22 and 23 produce edges (the stub stage).
+//! A thread blocked on a PI futex donates by an edge that carries the futex's key (`donate_pi`): the owner's death finds the futexes it owned
+//! from its own donors (`pi_donor`), not by looking in every futex bucket (KSC3, T218 (2)).
 #![allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
     clippy::indexing_slicing
-)] // INVARIANT: the donation graph is not wired into the kernel yet (task 22): every lookup is of a thread that `add_thread` put in `nodes` and `audit` checks that; the item arrays are sized for the longest chain
+)] // INVARIANT: every lookup is of a thread that `add_thread` put in `nodes` and `audit` checks that; the item arrays are sized for the longest chain
 
 use crate::fmap::{FMap, NoMem};
+use crate::futex::Key;
 use crate::sched::{Prio, Tid};
 use alloc::string::String;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The longest chain of donations: a donor, then up to this many hops to the thread that finally runs.
 pub const MAX_DONATION_DEPTH: usize = 8;
@@ -85,6 +88,8 @@ struct Node {
     base: Prio,
     eff: Prio,
     out: Option<Tid>,
+    /// The PI futex the out-edge is for (the waiter of a PI futex lends to its owner), none for the edge of a call or a fence.
+    pi_key: Option<Key>,
     /// The donors to this thread: the head of an intrusive list through the donors' own `next_in`/`prev_in` (a thread lends to at most one, so it
     /// is on at most one list).
     first_in: Option<Tid>,
@@ -95,11 +100,25 @@ struct Node {
 #[derive(Default)]
 pub struct Donations {
     nodes: FMap<Tid, Node>,
+    /// The edges and donors visited by every operation so far: a count, not a clock, for the tests' work bounds (KSC3).
+    work: AtomicU64,
 }
 
 impl Donations {
     pub const fn new() -> Donations {
-        Donations { nodes: FMap::new() }
+        Donations {
+            nodes: FMap::new(),
+            work: AtomicU64::new(0),
+        }
+    }
+
+    /// The edges and donors the operations have visited so far (the tests bound the work of one operation by the difference of two reads).
+    pub fn work(&self) -> u64 {
+        self.work.load(Ordering::Relaxed)
+    }
+
+    fn visit(&self) {
+        self.work.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Room for one more thread: the spawner's reportable step. The `add_thread` that follows, in the same critical section, allocates nothing.
@@ -116,6 +135,7 @@ impl Donations {
                     base,
                     eff: base,
                     out: None,
+                    pi_key: None,
                     first_in: None,
                     next_in: None,
                     prev_in: None,
@@ -134,6 +154,7 @@ impl Donations {
 
     /// Put `from` at the head of `to`'s list of donors.
     fn link(&mut self, from: Tid, to: Tid) {
+        self.visit();
         let head = self.nodes[&to].first_in;
         if let Some(h) = head {
             self.nodes.get_mut(&h).expect("donor exists").prev_in = Some(from);
@@ -147,8 +168,10 @@ impl Donations {
 
     /// Take `from` off its target's list (its `out` is cleared); the target, if there was one.
     fn unlink(&mut self, from: Tid) -> Option<Tid> {
+        self.visit();
         let n = self.nodes.get_mut(&from)?;
         let to = n.out.take()?;
+        n.pi_key = None;
         let (next, prev) = (n.next_in.take(), n.prev_in.take());
         match prev {
             Some(p) => self.nodes.get_mut(&p).expect("donor exists").next_in = next,
@@ -209,6 +232,7 @@ impl Donations {
     fn up(&self, mut tid: Tid) -> usize {
         let mut n = 0;
         while let Some(next) = self.nodes[&tid].out {
+            self.visit();
             n += 1;
             tid = next;
         }
@@ -266,6 +290,80 @@ impl Donations {
         self.link(from, to);
         self.propagate(to, out);
         Ok(())
+    }
+
+    /// `donate_into` for a waiter of the PI futex `key`: the edge carries the key (`pi_donor`).
+    pub fn donate_pi_into(
+        &mut self,
+        from: Tid,
+        to: Tid,
+        key: Key,
+        out: &mut Changes,
+    ) -> Result<(), DonateError> {
+        self.donate_into(from, to, out)?;
+        if let Some(n) = self.nodes.get_mut(&from) {
+            n.pi_key = Some(key);
+        }
+        Ok(())
+    }
+
+    /// Does anybody lend to `tid`? (A thread that owns a PI futex with waiters has a donor: PF1.)
+    pub fn has_donors(&self, tid: Tid) -> bool {
+        self.nodes.get(&tid).is_some_and(|n| n.first_in.is_some())
+    }
+
+    /// A donor of `owner` that waits for a PI futex, and the futex's key: where the owner's death looks for the futexes it owned. The donors are
+    /// walked from the most recent; the edges of calls and fences are passed over (so the look is as long as the run of such edges in front of the first PI waiter, bounded by
+    /// the owner's donors, not constant: PF1 counts the walk in `work`, and the owner's death asks once per futex it owned).
+    pub fn pi_donor(&self, owner: Tid) -> Option<(Tid, Key)> {
+        self.ins(owner)
+            .find_map(|d| self.nodes.get(&d).and_then(|n| n.pi_key).map(|k| (d, k)))
+    }
+
+    /// The PI futex `from` waits for, if it is a PI waiter with an edge.
+    pub fn pi_key(&self, from: Tid) -> Option<Key> {
+        self.nodes.get(&from).and_then(|n| n.pi_key)
+    }
+
+    /// The PI futex's unlock hands the lock over (T218 (1), KSC3): every thread of `waiters` (each lending to `old`, the owner that is unlocking)
+    /// lends to `new` instead, in one step. Each move is two list operations; the priorities are derived once from `old` and once from `new`, so the
+    /// work is linear in the waiters (one `retarget` each is quadratic: it derives the maximum over the growing donors of `new` every time). It cannot be
+    /// refused: `new` has just ended its own donation (it lends to nobody, so nothing closes a cycle) and each waiter's chain already fitted under `old`,
+    /// which is no shorter than `new`'s (none). A waiter that does not lend to `old` is left as it is. The changes go to `sink`, `old`'s chain first.
+    pub fn hand_over(
+        &mut self,
+        old: Tid,
+        new: Tid,
+        waiters: impl Iterator<Item = Tid>,
+        sink: &mut dyn FnMut(&[Change]),
+    ) {
+        if !self.nodes.contains_key(&new) || self.nodes[&new].out.is_some() {
+            return; // (the caller revoked `new` first; nothing to move to otherwise)
+        }
+        for t in waiters {
+            let Some(n) = self.nodes.get(&t) else {
+                continue;
+            };
+            if n.out != Some(old) || t == new {
+                continue;
+            }
+            let tag = n.pi_key;
+            self.unlink(t);
+            self.link(t, new);
+            if let Some(n) = self.nodes.get_mut(&t) {
+                n.pi_key = tag;
+            }
+        }
+        self.propagate_to(old, sink);
+        self.propagate_to(new, sink);
+    }
+
+    /// Derive the priorities from `t` up its chain and hand the changes to `sink` (a frame of its own: a change list is a few hundred bytes, KT13).
+    #[inline(never)]
+    fn propagate_to(&mut self, t: Tid, sink: &mut dyn FnMut(&[Change])) {
+        let mut ch = Changes::new();
+        self.propagate(t, &mut ch);
+        sink(ch.as_slice());
     }
 
     /// End `from`'s donation (its wait ended): whatever it lifted drops back.
@@ -330,7 +428,7 @@ impl Donations {
 
     /// The move of `retarget_into`: revoke, donate, and the net list (a thread lowered by the revoke and raised back by the donation did not
     /// change), in the order the changes propagated; on a refusal the old edge is restored.
-    #[allow(clippy::indexing_slicing)] // INVARIANT: a changed thread is a node (DN1)
+    #[inline(never)]
     fn retarget_move(
         &mut self,
         from: Tid,
@@ -339,16 +437,35 @@ impl Donations {
         before: &[(Tid, Prio)],
         all: &mut Changes,
     ) -> Result<(), DonateError> {
+        let tag = self.nodes.get(&from).and_then(|n| n.pi_key);
         let mut first = Changes::new();
         self.revoke_into(from, &mut first);
+        self.retarget_donate((from, to, old, tag), (first.as_slice(), before), all)
+    }
+
+    /// The second half of `retarget_move` (a frame of its own: the change lists are a few hundred bytes each, KT13): the donation and the net list.
+    #[allow(clippy::indexing_slicing)] // INVARIANT: a changed thread is a node (DN1)
+    #[inline(never)]
+    fn retarget_donate(
+        &mut self,
+        (from, to, old, tag): (Tid, Tid, Option<Tid>, Option<Key>),
+        (first, before): (&[Change], &[(Tid, Prio)]),
+        all: &mut Changes,
+    ) -> Result<(), DonateError> {
         let mut second = Changes::new();
         if let Err(e) = self.donate_into(from, to, &mut second) {
             if let Some(o) = old {
                 let _ = self.donate_into(from, o, &mut second); // (restores the edge; cannot fail: it existed a moment ago; its changes undo the revoke's and are dropped)
+                if let Some(n) = self.nodes.get_mut(&from) {
+                    n.pi_key = tag;
+                }
             }
             return Err(e);
         }
-        self.net_changes(first.as_slice(), before, all);
+        if let Some(n) = self.nodes.get_mut(&from) {
+            n.pi_key = tag;
+        }
+        self.net_changes(first, before, all);
         self.net_changes(second.as_slice(), before, all);
         Ok(())
     }
@@ -396,6 +513,9 @@ impl Donations {
                 if !self.nodes.contains_key(&o) || !self.ins(o).any(|d| d == t) {
                     return Err(alloc::format!("edge {t} -> {o} has no mirror"));
                 }
+            }
+            if n.pi_key.is_some() && n.out.is_none() {
+                return Err(alloc::format!("thread {t} has a PI futex key and no edge"));
             }
             let mut prev = None;
             let mut seen = 0usize;
@@ -450,6 +570,7 @@ impl Iterator for Ins<'_> {
     type Item = Tid;
     fn next(&mut self) -> Option<Tid> {
         let cur = self.next?;
+        self.g.visit();
         self.next = self.g.nodes.get(&cur).and_then(|n| n.next_in);
         Some(cur)
     }

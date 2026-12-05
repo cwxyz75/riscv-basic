@@ -372,7 +372,7 @@ fn shared_mapping<M: PhysMem>(
 }
 
 /// The word `futex_wait` is about: where it is in physical memory, resolved and made resident (L14).
-#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FutexWord {
     /// The user address.
     pub addr: u64,
@@ -384,6 +384,9 @@ pub struct FutexWord {
     pub deadline: u64,
     /// The bits the sleeper answers to (`futex_wake`'s bitset).
     pub mask: u32,
+    /// The process's index of the buckets it sleeps in, made here if it is the process's first wait (KSC3): the room the enqueue needs for it, so that the
+    /// enqueue allocates nothing for it, and the end of the process finds its sleepers by it.
+    pub index: alloc::sync::Arc<kcore::futex::ProcIndex>,
 }
 
 /// First half of `futex_wait(addr, expected, deadline, flags, bitset)` (the big kernel lock held, and the memory locks, which are let go before the second
@@ -394,12 +397,12 @@ pub fn futex_wait_resolve<M: PhysMem>(
     spaces: &mut crate::Spaces,
     mem: &mut dyn MemAccess<M>,
     me: u64,
-    a: [u64; 6],
+    (a, buckets): ([u64; 6], usize),
 ) -> Result<FutexWord, Status> {
     if !us.procs.contains_key(&me) {
         return Err(Status::BadState);
     }
-    futex_wait_resolve_in(spaces.get_mut(me), mem, me, a)
+    futex_wait_resolve_in(spaces.get_mut(me), mem, me, (a, buckets))
 }
 
 /// `futex_wait_resolve` on an address space the caller holds the lock of (the quiet path of L19 has no `UserState`: it reaches the space through
@@ -408,7 +411,7 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
     space: &mut kcore::aspace::AddressSpace,
     mem: &mut dyn MemAccess<M>,
     me: u64,
-    a: [u64; 6],
+    (a, buckets): ([u64; 6], usize),
 ) -> Result<FutexWord, Status> {
     let (addr, expected, deadline) = (a[0], a[1], a[2]);
     let fl = futex_flags(a[3], a[4], true)?;
@@ -434,6 +437,8 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
         }
     };
     let pa = kcore::usercopy::resolve_user_word_in(space, mem, addr)?;
+    // (the process's index of its futex buckets: the one reportable allocation of a wait, made where it can be refused, KT9)
+    let index = space.futex_index(buckets).map_err(|_| Status::NoMemory)?;
     Ok(FutexWord {
         addr,
         key: kcore::futex::key_of(fl.shared, me, addr, &mapped),
@@ -441,6 +446,7 @@ pub fn futex_wait_resolve_in<M: PhysMem>(
         expected: expected as u32,
         deadline,
         mask: fl.mask,
+        index,
     })
 }
 
@@ -469,7 +475,7 @@ pub fn futex_wait_enqueue<M: PhysMem, B: Buckets>(
             },
         );
     }
-    match table.enqueue_if(w.key, (me, w.mask), who, || {
+    match table.enqueue_indexed(w.key, (me, w.mask), who, Some(&w.index), || {
         read_word(mem, w.pa) == w.expected
     }) {
         Ok(Some(mark)) => FutexCheck::Sleep { key: w.key, mark },
@@ -489,7 +495,7 @@ pub fn futex_wait_check<M: PhysMem, B: Buckets>(
     who: u64,
     a: [u64; 6],
 ) -> Result<FutexCheck, Status> {
-    let w = futex_wait_resolve(us, spaces, mem, me, a)?;
+    let w = futex_wait_resolve(us, spaces, mem, me, (a, table.bucket_count()))?;
     Ok(futex_wait_enqueue(table, &mem.mm().mem, me, who, &w))
 }
 
@@ -584,6 +590,40 @@ pub fn futex_pi_word_present<M: PhysMem>(
         pa,
         key: Key::private(me, addr),
     })
+}
+
+/// The word of PI futex `key` that a thread of process `me` has given up waiting for at `addr` (a timeout, a kill, an interrupt), **translated only**: the
+/// page must be mapped and user-writable now, and `addr` must still name the futex (a private one is the process and the address; a shared one is the VMO
+/// and the offset of the mapping there now). Nothing is committed, no copy-on-write is broken and no pager need is raised: a thread on its way out of the
+/// call does not make pages. `None` for anything else, and the waiter's give-up clears no bit then (`PiFutexes::cancel`). The caller holds `me`'s space
+/// (`spaces`) and the big kernel lock, so the frame stays.
+pub fn futex_pi_peek<M: PhysMem>(
+    spaces: &crate::Spaces,
+    mm: &kcore::Mm<M>,
+    me: u64,
+    addr: u64,
+    key: Key,
+) -> Option<PiWord> {
+    if !spaces.holds(me) {
+        return None;
+    }
+    let space = spaces.get(me);
+    let names_it = match key {
+        Key::Private { pid, addr: a } => pid == me && a == addr,
+        Key::Shared { .. } => space.futex_region(addr).is_some_and(|r| {
+            let m = Mapped {
+                vmo: r.vmo,
+                vmo_page: r.vmo_page,
+                start: r.start,
+            };
+            kcore::futex::key_of(true, me, addr, &m) == key
+        }),
+    };
+    if !names_it {
+        return None;
+    }
+    let pa = kcore::usercopy::resolve_user_word_present(space, mm, addr)?;
+    Some(PiWord { addr, pa, key })
 }
 
 /// The word of the **shared** PI futex `(vmo, offset)` whose owner, a thread of process `pid`, has ended (T335 slice D, F5): found through `pid`'s own

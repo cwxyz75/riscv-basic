@@ -848,6 +848,22 @@ pub fn app_main() -> i32 {
         146 => return file_mapper(),
         // OF4: a second process that maps a VMO its parent hands it and runs shared futex calls on command
         149 => return futex_peer(),
+        // KSC3: a child with one sleeper on a private futex (the suite's `futex_sleepers_elsewhere` row): it says `r` on the bootstrap channel and sleeps
+        151 => {
+            static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            rt::sys::channel_write(rt::BOOTSTRAP, b"r".as_ptr(), 1, core::ptr::null(), 0);
+            loop {
+                rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
+            }
+        }
+        // KSC3: a thread of a child that sleeps on a private futex until it is killed (the suite's `futex_sleepers_elsewhere` row: the other processes' sleepers, each on a word of its own)
+        152 => {
+            // (a word of its own on its own stack: the helper's sleepers are spread over the buckets, as a process's many threads' are)
+            let w = core::sync::atomic::AtomicU32::new(0);
+            loop {
+                rt::sys::futex_wait(w.as_ptr(), 0, u64::MAX);
+            }
+        }
         // OF4: a clone of a parent's region (`process_clone_region` SHARE, a forked child's MAP_SHARED mapping) sleeps on a shared futex in it
         150 => return cloned_futex_waiter(),
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the

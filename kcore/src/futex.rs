@@ -6,13 +6,174 @@
 //! lock; a sleeper leaves the table when it is woken, times out, is killed or its process ends. A thread
 //! waits on at most one address at a time.
 //!
-//! L14: the table is 64 buckets by hash of the key (`FutexTable`), each its own lock in the kernel (class
-//! `FUTEX`, SCHED-SMP-SPEC 3.3, one at a time except for a requeue, which takes two, the lower first), so `futex_wake` needs no big kernel lock and wakes on
-//! different words do not meet. `Futexes` is one bucket and is the unit the model tests check.
+//! L14: the table is a power of two of buckets by hash of the key (`FutexTable`; at least 64 and 16 for each hart, `buckets_for`), each its own lock in
+//! the kernel (class `FUTEX`, SCHED-SMP-SPEC 3.3, one at a time except for a requeue, which takes two, the lower first), so `futex_wake` needs no big
+//! kernel lock and wakes on different words do not meet. `Futexes` is one bucket and is the unit the model tests check.
+//!
+//! KSC3: a process's sleepers are found by index. Each bucket keeps its sleepers by process (`by_pid`), and each process has a `ProcIndex`, the set of
+//! buckets it has sleepers in, which every sleeper's record shares and the bucket keeps exact under its lock (a wait and a requeue's arrival set a
+//! bit, the last departure of the process from a bucket clears it), so the end of a process visits those buckets alone, one at a time.
 
 use crate::chunkvec::ChunkVec;
 use crate::fmap::{FMap, FSet, NoMem};
+use crate::sync::{AtomicU64, Ordering};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+/// The fewest buckets a table has.
+pub const MIN_BUCKETS: usize = 64;
+/// The most harts the bucket count follows (OD279).
+pub const MAX_BUCKET_HARTS: usize = 4096;
+
+/// The number of buckets for a machine of `harts` harts (OD298): a power of two, `max(64, next_pow2(16 * harts))`, so that the buckets a hart's wakes
+/// and waits meet stay few as the machine grows (16 for each hart), and the hash's mask is one `and`.
+pub const fn buckets_for(harts: usize) -> usize {
+    let h = if harts > MAX_BUCKET_HARTS {
+        MAX_BUCKET_HARTS
+    } else {
+        harts
+    };
+    let want = h.saturating_mul(16).next_power_of_two();
+    if want < MIN_BUCKETS {
+        MIN_BUCKETS
+    } else {
+        want
+    }
+}
+
+/// The buckets one process has sleepers in (KSC3): a bit for each bucket, set under the bucket's lock when a sleeper of the process arrives there (a wait,
+/// or a requeue moving it in) and cleared under the same lock when the last one of the process leaves it (a wake, a give-up, a requeue moving it out).
+/// So it names exactly the buckets that hold a sleeper of the process, at every moment the buckets' locks are not held (the end of a process looks at
+/// each bucket named, one at a time, and again if a requeue moved a sleeper meanwhile). Shared by the process's address space and its sleepers' records
+/// (an `Arc`: a requeue of a shared futex's sleeper, made by another process, reaches it through the sleeper's record).
+pub struct ProcIndex {
+    words: Vec<AtomicU64>,
+}
+
+impl core::fmt::Debug for ProcIndex {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "ProcIndex({} buckets)",
+            self.words.len().saturating_mul(64)
+        )
+    }
+}
+
+impl ProcIndex {
+    /// An empty index for a table of `buckets` buckets. The one allocation of the process's futex waits, made at the point where a wait may be refused
+    /// (the bits are reserved fallibly; the `Arc`'s own header is the small allocation any shared record of the kernel makes).
+    pub fn new(buckets: usize) -> Result<Arc<ProcIndex>, NoMem> {
+        let n = buckets.div_ceil(64);
+        let mut words = Vec::new();
+        words.try_reserve_exact(n).map_err(|_| NoMem)?;
+        for _ in 0..n {
+            words.push(AtomicU64::new(0));
+        }
+        Ok(Arc::new(ProcIndex { words }))
+    }
+
+    fn mark(&self, b: usize) {
+        if let Some(w) = self.words.get(b / 64) {
+            w.fetch_or(1u64 << (b % 64), Ordering::SeqCst);
+        }
+    }
+
+    fn unmark(&self, b: usize) {
+        if let Some(w) = self.words.get(b / 64) {
+            w.fetch_and(!(1u64 << (b % 64)), Ordering::SeqCst);
+        }
+    }
+
+    /// The first bucket at or after `from` that the process has sleepers in.
+    pub fn next_bucket(&self, from: usize) -> Option<usize> {
+        let mut i = from / 64;
+        let mut mask = !0u64 << (from % 64);
+        while let Some(w) = self.words.get(i) {
+            let bits = w.load(Ordering::SeqCst) & mask;
+            if bits != 0 {
+                return Some(
+                    i.saturating_mul(64)
+                        .saturating_add(bits.trailing_zeros() as usize),
+                );
+            }
+            i = i.saturating_add(1);
+            mask = !0;
+        }
+        None
+    }
+
+    /// Does the process have no sleeper in any bucket?
+    pub fn is_empty(&self) -> bool {
+        self.next_bucket(0).is_none()
+    }
+
+    /// How many buckets the process has sleepers in.
+    pub fn count(&self) -> usize {
+        self.words
+            .iter()
+            .map(|w| w.load(Ordering::SeqCst).count_ones() as usize)
+            .sum()
+    }
+}
+
+/// A set of bucket numbers for the search of a requeued sleeper: inline for the table sizes of machines up to 16 harts, on the heap above (a failure to
+/// get it is the caller's to answer: `FutexTable::search` falls back to a full pass).
+struct Bits {
+    inline: [u64; Bits::INLINE_WORDS],
+    heap: Vec<u64>,
+    words: usize,
+}
+
+impl Bits {
+    const INLINE_WORDS: usize = 4;
+
+    fn new(n: usize) -> Option<Bits> {
+        let words = n.div_ceil(64);
+        let mut heap = Vec::new();
+        if words > Self::INLINE_WORDS {
+            heap.try_reserve_exact(words).ok()?;
+            heap.resize(words, 0);
+        }
+        Some(Bits {
+            inline: [0; Self::INLINE_WORDS],
+            heap,
+            words,
+        })
+    }
+
+    fn slice(&mut self) -> &mut [u64] {
+        if self.words > Self::INLINE_WORDS {
+            &mut self.heap
+        } else {
+            &mut self.inline
+        }
+    }
+
+    fn set(&mut self, b: usize) {
+        if let Some(w) = self.slice().get_mut(b / 64) {
+            *w |= 1u64 << (b % 64);
+        }
+    }
+
+    fn get(&mut self, b: usize) -> bool {
+        self.slice()
+            .get(b / 64)
+            .is_some_and(|w| w & (1u64 << (b % 64)) != 0)
+    }
+
+    /// The lowest bucket in the set, taken out of it.
+    fn take_first(&mut self) -> Option<usize> {
+        for (i, w) in self.slice().iter_mut().enumerate() {
+            if *w != 0 {
+                let b = w.trailing_zeros() as usize;
+                *w &= w.wrapping_sub(1);
+                return Some(i.saturating_mul(64).saturating_add(b));
+            }
+        }
+        None
+    }
+}
 
 /// A futex (OF4): a **private** one is a process and an address in its address space; a **shared** one is a VMO (by its id, which is never reused: CNT1)
 /// and a byte offset in it, so that two processes that map one VMO at different addresses name the same futex, and a private and a shared futex
@@ -124,6 +285,11 @@ impl Queue {
         self.items.try_reserve(n).map_err(|_| NoMem)
     }
 
+    /// The oldest sleeper.
+    fn front(&self) -> Option<Waiter> {
+        self.items.get(self.head).copied()
+    }
+
     /// After `try_reserve`.
     fn push_back(&mut self, w: Waiter) {
         self.items.push(w);
@@ -198,29 +364,32 @@ impl Queue {
     }
 }
 
-/// A sleeper: the futex it sleeps on, its process (a shared key does not name one: the index of a dying process's sleepers needs it), and the
-/// bits it waits for (a wake with a bitset that shares none with them leaves it asleep).
-#[derive(Clone, Copy, Debug)]
+/// A sleeper: the futex it sleeps on, its process (a shared key does not name one), the bits it waits for (a wake with a bitset that shares none with
+/// them leaves it asleep) and its process's index of buckets, if the waiter has one (every sleeper of the kernel does; the host tests' plain waits do not).
+#[derive(Clone, Debug)]
 struct Sleep {
     key: Key,
     pid: u64,
     mask: u32,
+    index: Option<Arc<ProcIndex>>,
 }
 
 #[derive(Default)]
 pub struct Futexes {
     queues: FMap<Key, Queue>,
     sleeping_on: FMap<Waiter, Sleep>,
-    /// The sleepers of **shared** futexes, by process (OF4): a dying process's are found by a search of this set, not by a walk of every sleeper. (A
-    /// private sleeper's process is in its key, and the walk for those stays what it was, T258.)
-    shared_pids: FSet<(u64, Waiter)>,
+    /// The sleepers of every kind by process: a dying process's are found by a search of this set, and the process's index of buckets is kept exact by
+    /// it (the last sleeper of a process to leave clears the bucket's bit).
+    by_pid: FSet<(u64, Waiter)>,
     /// How many requeues have moved a sleeper out of this bucket: a sleeper that did not find itself where it queued asks whether this changed since it
     /// did (`FutexTable::still_queued`), and only then looks in the other buckets.
     moved_out: u64,
-    /// The buckets a requeue has moved a sleeper of this one to (bit `b` for bucket `b`; never cleared: a superset of where a sleeper that queued here
-    /// may be). The search for a requeued sleeper follows these from its own bucket, so that it looks in the few buckets the sleepers went to and not
-    /// in all of them, and one requeue between two words costs the sleepers of other buckets nothing.
-    moved_to: u64,
+    /// The buckets a requeue has moved a sleeper of this one to (never cleared: a superset of where a sleeper that queued here may be). The search for a
+    /// requeued sleeper follows these from its own bucket, so that it looks in the few buckets the sleepers went to and not in all of them, and one
+    /// requeue between two words costs the sleepers of other buckets nothing. A set with fallible growth, so no number of buckets caps it (KSC3).
+    moved_to: FSet<u32>,
+    /// This bucket's number (its lock's instance): the bit a sleeper's arrival sets in its process's index.
+    bucket: u32,
     /// The priority-inheritance futexes of this bucket (L23): a different protocol on the same keys, under the same lock.
     pub pi: crate::pifutex::PiFutexes,
 }
@@ -263,12 +432,18 @@ impl<'a> Batch<'a> {
 
 impl Futexes {
     pub const fn new() -> Futexes {
+        Futexes::at(0)
+    }
+
+    /// Bucket number `bucket` of a table.
+    pub const fn at(bucket: u32) -> Futexes {
         Futexes {
             queues: FMap::new(),
             sleeping_on: FMap::new(),
-            shared_pids: FSet::new(),
+            by_pid: FSet::new(),
             moved_out: 0,
-            moved_to: 0,
+            moved_to: FSet::new(),
+            bucket,
             pi: crate::pifutex::PiFutexes::new(),
         }
     }
@@ -276,7 +451,7 @@ impl Futexes {
     /// Put `who` to sleep on `key`, for every bit. (See `wait_masked`; the sleeper's process is the key's, or 0 for a shared key.)
     pub fn wait(&mut self, key: impl Into<Key>, who: Waiter) -> Result<bool, NoMem> {
         let key = key.into();
-        self.wait_masked(key, key.pid().unwrap_or(0), ALL_BITS, who)
+        self.wait_masked(key, key.pid().unwrap_or(0), ALL_BITS, who, None)
     }
 
     /// Put `who`, of process `pid`, to sleep on `key`, to be woken by a wake whose bitset shares a bit with `mask`. A thread already sleeping is moved (it
@@ -288,23 +463,32 @@ impl Futexes {
         pid: u64,
         mask: u32,
         who: Waiter,
+        index: Option<&Arc<ProcIndex>>,
     ) -> Result<bool, NoMem> {
+        // (the sleeper of a private futex is a thread of the key's own process)
+        let pid = key.pid().unwrap_or(pid);
         let fresh = !self.forget(who);
         self.reserve_arrival(key)?;
         if let Some(q) = self.queues.get_mut(&key) {
             q.push_back(who);
         }
-        self.arrived(who, Sleep { key, pid, mask });
+        self.arrived(
+            who,
+            Sleep {
+                key,
+                pid,
+                mask,
+                index: index.cloned(),
+            },
+        );
         Ok(fresh)
     }
 
-    /// Room for one more sleeper on `key`: its record, its queue (made empty if there is none) and, for a shared key, its place in the index.
+    /// Room for one more sleeper on `key`: its record, its queue (made empty if there is none) and its place in the index of its process.
     #[inline(never)]
     fn reserve_arrival(&mut self, key: Key) -> Result<(), NoMem> {
         self.sleeping_on.reserve(1)?;
-        if key.is_shared() {
-            self.shared_pids.reserve(1)?;
-        }
+        self.by_pid.reserve(1)?;
         match self.queues.get_mut(&key) {
             Some(q) => q.try_reserve(1),
             None => {
@@ -319,10 +503,26 @@ impl Futexes {
 
     /// The record of a sleeper that has been put on its queue (after `reserve_arrival`).
     fn arrived(&mut self, who: Waiter, s: Sleep) {
-        if s.key.is_shared() {
-            self.shared_pids.insert_reserved((s.pid, who));
+        self.by_pid.insert_reserved((s.pid, who));
+        if let Some(i) = &s.index {
+            i.mark(self.bucket as usize);
         }
         self.sleeping_on.insert_reserved(who, s);
+    }
+
+    /// A sleeper's record has left `sleeping_on` (a wake, a give-up, a requeue's detach): out of the by-process set, and when it was its process's last
+    /// sleeper in this bucket, out of the process's index. (A free function over the parts: a wake drains a queue while it holds them.)
+    fn departed(by_pid: &mut FSet<(u64, Waiter)>, bucket: u32, who: Waiter, s: &Sleep) {
+        by_pid.remove(&(s.pid, who));
+        if let Some(i) = &s.index {
+            if by_pid
+                .range((s.pid, 0)..=(s.pid, Waiter::MAX))
+                .next()
+                .is_none()
+            {
+                i.unmark(bucket as usize);
+            }
+        }
     }
 
     /// Wake up to `count` sleepers on `key` whose bits share one with `mask`, oldest first; they leave the table, and `then` is run on them (a few at a
@@ -346,7 +546,8 @@ impl Futexes {
         let Futexes {
             queues,
             sleeping_on,
-            shared_pids,
+            by_pid,
+            bucket,
             ..
         } = self;
         let Some(q) = queues.get_mut(&key) else {
@@ -354,16 +555,13 @@ impl Futexes {
         };
         let mut batch = Batch::new(then);
         q.drain_matching(count, &mut |w| {
-            let Some(s) = sleeping_on.get(&w).copied() else {
+            if sleeping_on.get(&w).is_none_or(|s| s.mask & mask == 0) {
+                return false;
+            }
+            let Some(s) = sleeping_on.remove(&w) else {
                 return false;
             };
-            if s.mask & mask == 0 {
-                return false;
-            }
-            sleeping_on.remove(&w);
-            if s.key.is_shared() {
-                shared_pids.remove(&(s.pid, w));
-            }
+            Self::departed(by_pid, *bucket, w, &s);
             batch.push(w);
             true
         });
@@ -422,6 +620,7 @@ impl Futexes {
         (k1, k2): (Key, Key),
         (wake, requeue): (u64, u64),
         then: &mut dyn FnMut(&[Waiter]),
+        bump: &dyn Fn(),
     ) -> Result<(usize, usize), NoMem> {
         let have = src.queued_on(k1);
         if have == 0 {
@@ -435,8 +634,9 @@ impl Futexes {
         // is an error only if it did nothing at all)
         let mut n_move = n_move;
         if n_move > 0 {
+            // (the arrival's room at the destination, and the room for the note of where the sleepers went: both before anything is moved)
             let room = match dst.as_deref_mut() {
-                Some(d) => d.reserve_arrival(k2),
+                Some(d) => src.moved_to.reserve(1).and_then(|()| d.reserve_arrival(k2)),
                 None => src.reserve_arrival(k2),
             };
             if room.is_err() {
@@ -447,12 +647,17 @@ impl Futexes {
             }
         }
         let woken = src.wake_into(k1, n_wake as u64, ALL_BITS, then);
-        let moved = Self::move_front(src, &mut dst, (k1, k2), n_move);
+        let moved = Self::move_front(src, &mut dst, (k1, k2), n_move, bump);
         if moved > 0 {
             src.moved_out = src.moved_out.wrapping_add(1);
             // (the negative control `fault-futex-requeue-no-mask`: where the sleepers went is not recorded, so a search that follows the record misses them)
             if !cfg!(feature = "fault-futex-requeue-no-mask") {
-                src.moved_to |= 1u64 << bucket_of(k2);
+                if let Some(d) = dst.as_deref() {
+                    // (the negative control `fault-futex-moved-to-drops`: only the first destination of a bucket is kept, the later ones are dropped)
+                    if !cfg!(feature = "fault-futex-moved-to-drops") || src.moved_to.is_empty() {
+                        src.moved_to.insert_reserved(d.bucket);
+                    }
+                }
             }
         }
         src.drop_if_empty(k1);
@@ -471,6 +676,7 @@ impl Futexes {
         dst: &mut Option<&mut Futexes>,
         (k1, k2): (Key, Key),
         n: usize,
+        bump: &dyn Fn(),
     ) -> usize {
         let mut moved = 0usize;
         while moved < n {
@@ -481,7 +687,19 @@ impl Futexes {
             if reserved.is_err() {
                 break; // (the rest stay where they are: the caller is told how many moved)
             }
-            let Some((w, s)) = src.detach_front(k1) else {
+            // (the destination's bit is set in the sleeper's process's index before the source's can be cleared: a reader of the index that holds no
+            // bucket lock, the end of a process, never sees the sleeper in neither, and the epoch that the requeue bumps after the moves then says it moved)
+            if let (Some(d), Some(w)) = (dst.as_deref(), src.queues.get(&k1).and_then(Queue::front))
+            {
+                if let Some(i) = src.sleeping_on.get(&w).and_then(|s| s.index.as_ref()) {
+                    i.mark(d.bucket as usize);
+                }
+            }
+            // (and the requeue is counted in the epoch after that bit is set and before any bit is cleared: a reader of the index that read it word by word,
+            // and saw neither bucket's bit, read the epoch before it began and reads it again after the clearing it saw: the count has changed)
+            // (before every sleeper's detach, not the first's alone: a reader that began after an earlier bump must still see the count change)
+            bump();
+            let Some((w, s)) = src.detach_front(k1, dst.is_none()) else {
                 break;
             };
             moved = moved.saturating_add(1);
@@ -500,11 +718,14 @@ impl Futexes {
 
     /// The oldest sleeper of `key` leaves the table, with its record (for a requeue, which puts it back with `attach`).
     #[inline(never)]
-    fn detach_front(&mut self, key: Key) -> Option<(Waiter, Sleep)> {
+    fn detach_front(&mut self, key: Key, stays_here: bool) -> Option<(Waiter, Sleep)> {
         let w = self.queues.get_mut(&key)?.pop_front()?;
         let s = self.sleeping_on.remove(&w)?;
-        if s.key.is_shared() {
-            self.shared_pids.remove(&(s.pid, w));
+        if stays_here {
+            // (a move within one bucket: the sleeper is back in the bucket at once, so the process's bit is never cleared)
+            self.by_pid.remove(&(s.pid, w));
+        } else {
+            Self::departed(&mut self.by_pid, self.bucket, w, &s);
         }
         Some((w, s))
     }
@@ -532,9 +753,7 @@ impl Futexes {
     /// `forget`, saying which futex the sleeper was on.
     fn forget_key(&mut self, who: Waiter) -> Option<Key> {
         let s = self.sleeping_on.remove(&who)?;
-        if s.key.is_shared() {
-            self.shared_pids.remove(&(s.pid, who));
-        }
+        Self::departed(&mut self.by_pid, self.bucket, who, &s);
         if let Some(q) = self.queues.get_mut(&s.key) {
             q.retain(|&w| w != who);
             if q.is_empty() {
@@ -544,44 +763,59 @@ impl Futexes {
         Some(s.key)
     }
 
-    /// Everyone sleeping in process `pid` leaves (the process is gone); returns them. The sleepers of shared futexes are found by the index, the
-    /// others (whose process is in their key) by a walk.
+    /// Everyone sleeping in process `pid` leaves (the process is gone); returns them. Found by the bucket's set of sleepers by process.
     pub fn forget_process(&mut self, pid: u64) -> Vec<Waiter> {
-        let mut gone: Vec<Waiter> = self
-            .shared_pids
+        let gone: Vec<Waiter> = self
+            .by_pid
             .range((pid, 0)..=(pid, Waiter::MAX))
             .map(|&(_, w)| w)
             .collect();
-        gone.extend(
-            self.sleeping_on
-                .iter()
-                .filter(|(_, s)| s.key.pid() == Some(pid))
-                .map(|(&w, _)| w),
-        );
         for &w in &gone {
             self.forget(w);
         }
         gone
     }
 
-    /// `forget_process` without the list: one sleeper at a time, nothing allocated (a teardown's backstop must not fail for want of memory).
+    /// `forget_process` without the list: nothing allocated (a teardown's backstop must not fail for want of memory), and work in proportion to the
+    /// process's own sleepers here: they are taken from the by-process set, and all of one queue's in one pass of it (a futex a thousand of the process's
+    /// threads sleep on costs one pass, not a thousand).
     pub fn forget_process_quiet(&mut self, pid: u64) {
         loop {
             let first = self
-                .shared_pids
+                .by_pid
                 .range((pid, 0)..=(pid, Waiter::MAX))
                 .next()
                 .map(|&(_, w)| w);
             let Some(w) = first else { break };
-            self.forget(w);
-        }
-        while let Some(w) = self
-            .sleeping_on
-            .iter()
-            .find(|(_, s)| s.key.pid() == Some(pid))
-            .map(|(&w, _)| w)
-        {
-            self.forget(w);
+            let Some(key) = self.sleeping_on.get(&w).map(|s| s.key) else {
+                self.by_pid.remove(&(pid, w)); // (cannot be: the set and the records agree)
+                continue;
+            };
+            let Futexes {
+                queues,
+                sleeping_on,
+                by_pid,
+                bucket,
+                ..
+            } = self;
+            if let Some(q) = queues.get_mut(&key) {
+                q.retain(|&x| {
+                    let mine = sleeping_on.get(&x).is_some_and(|s| s.pid == pid);
+                    if mine {
+                        if let Some(s) = sleeping_on.remove(&x) {
+                            Self::departed(by_pid, *bucket, x, &s);
+                        }
+                    }
+                    !mine
+                });
+                if q.is_empty() {
+                    queues.remove(&key);
+                }
+            }
+            // (a sleeper on no queue, which cannot be: it would be listed for ever)
+            if let Some(s) = sleeping_on.remove(&w) {
+                Self::departed(by_pid, *bucket, w, &s);
+            }
         }
     }
 
@@ -599,22 +833,23 @@ impl Futexes {
         self.sleeping_on.is_empty()
     }
 
-    /// The shared sleepers of process `pid` the index holds (the model's check that the index and the table agree).
-    pub fn shared_indexed(&self, pid: u64) -> usize {
-        self.shared_pids
-            .range((pid, 0)..=(pid, Waiter::MAX))
-            .count()
+    /// The sleepers of process `pid` the by-process set holds (the model's check that the set and the table agree).
+    pub fn indexed(&self, pid: u64) -> usize {
+        self.by_pid.range((pid, 0)..=(pid, Waiter::MAX)).count()
+    }
+
+    /// The sleepers the by-process set holds (a check that it is no larger than the table).
+    pub fn indexed_total(&self) -> usize {
+        self.by_pid.len()
     }
 }
 
-/// How many buckets the table has.
-pub const BUCKETS: usize = 64;
-const _: () = assert!(BUCKETS <= 64, "a bucket's `moved_to` is one bit per bucket");
-
-/// The bucket of a key: a hash of the process (or VMO) and the address (or offset), and of which kind it is, so that the words of one process spread
-/// (a word is 4-aligned: its low two bits carry nothing) and a private and a shared key with the same numbers do not pile into one bucket.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: wrapping multiplication and a shift of a u64
-pub fn bucket_of(key: impl Into<Key>) -> usize {
+/// The bucket of a key in a table of `buckets` buckets (a power of two: `buckets_for`): a hash of the process (or VMO) and the address (or offset), and of
+/// which kind it is, so that the words of one process spread (a word is 4-aligned: its low two bits carry nothing) and a private and a shared key with
+/// the same numbers do not pile into one bucket.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: wrapping multiplication and a shift of a u64; `buckets` is a power of two, at least 1
+pub fn bucket_of(key: impl Into<Key>, buckets: usize) -> usize {
+    debug_assert!(buckets.is_power_of_two());
     let (tag, id, at) = match key.into() {
         Key::Private { pid, addr } => (0u64, pid, addr),
         Key::Shared { vmo, offset } => (1u64, vmo, offset),
@@ -623,12 +858,15 @@ pub fn bucket_of(key: impl Into<Key>) -> usize {
         .wrapping_add(id.wrapping_mul(0x9e37_79b9_7f4a_7c15))
         .wrapping_add(tag.wrapping_mul(0xc2b2_ae3d_27d4_eb4f))
         .wrapping_mul(0xff51_afd7_ed55_8ccd);
-    ((h >> 32) as usize) % BUCKETS
+    ((h >> 32) as usize) & (buckets - 1)
 }
 
-/// What the table needs from its locks: run `f` on bucket `b` (`b < BUCKETS`) with that bucket's lock held. The kernel implements it with one
+/// What the table needs from its locks: run `f` on bucket `b` (`b < count()`) with that bucket's lock held. The kernel implements it with one
 /// spinlock per bucket; the host tests with plain cells.
 pub trait Buckets {
+    /// How many buckets there are: a power of two, the same for as long as the table lives.
+    fn count(&self) -> usize;
+
     /// Run `f` with bucket `b` locked. A requeue takes two buckets, the lower first, by nesting two calls: the implementation allows that
     /// (the kernel's checker takes the bucket's index as the lock's instance, and two of the class only in ascending order).
     fn with<R>(&self, b: usize, f: impl FnOnce(&mut Futexes) -> R) -> R;
@@ -638,7 +876,7 @@ pub trait Buckets {
     fn requeue_epoch(&self) -> &crate::sync::AtomicU64;
 }
 
-/// The futex table: 64 buckets behind `Buckets`. Every operation takes the one bucket its key hashes to, except `requeue`, which takes two in
+/// The futex table: a power of two of buckets behind `Buckets`. Every operation takes the one bucket its key hashes to, except `requeue`, which takes two in
 /// ascending order, and the ones that look at everything (`forget_process`, `len`, and a sleeper's search for itself after a requeue), which take
 /// them one after another.
 pub struct FutexTable<B: Buckets> {
@@ -648,6 +886,21 @@ pub struct FutexTable<B: Buckets> {
 impl<B: Buckets> FutexTable<B> {
     pub const fn new(buckets: B) -> Self {
         FutexTable { buckets }
+    }
+
+    /// The locks behind the table (the host tests read what their own `Buckets` counted).
+    pub fn buckets_ref(&self) -> &B {
+        &self.buckets
+    }
+
+    /// How many buckets the table has.
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.count()
+    }
+
+    /// The bucket of `key`.
+    pub fn bucket_of(&self, key: impl Into<Key>) -> usize {
+        bucket_of(key, self.buckets.count())
     }
 
     /// The futex wait's one step: under the key's lock, `check` (the kernel reads the user word and compares it) and, if it says yes, `who`,
@@ -660,11 +913,24 @@ impl<B: Buckets> FutexTable<B> {
         who: Waiter,
         check: impl FnOnce() -> bool,
     ) -> Result<Option<u64>, NoMem> {
-        self.buckets.with(bucket_of(key), |f| {
+        self.enqueue_indexed(key, (pid, mask), who, None, check)
+    }
+
+    /// `enqueue_if` for a sleeper whose process has an index of buckets (`ProcIndex`): the bucket is in it while the sleeper is there. The kernel's
+    /// waits all come this way.
+    pub fn enqueue_indexed(
+        &self,
+        key: Key,
+        (pid, mask): (u64, u32),
+        who: Waiter,
+        index: Option<&Arc<ProcIndex>>,
+        check: impl FnOnce() -> bool,
+    ) -> Result<Option<u64>, NoMem> {
+        self.buckets.with(self.bucket_of(key), |f| {
             if !check() {
                 return Ok(None);
             }
-            let fresh = f.wait_masked(key, pid, mask, who)?;
+            let fresh = f.wait_masked(key, pid, mask, who, index)?;
             debug_assert!(fresh, "a thread sleeps on one futex at a time");
             Ok(Some(f.moved_out))
         })
@@ -685,12 +951,12 @@ impl<B: Buckets> FutexTable<B> {
 
     /// Run `f` on the bucket of `key` with its lock held (the PI futexes and anything else that works on a bucket as a whole).
     pub fn with_key<R>(&self, key: impl Into<Key>, f: impl FnOnce(&mut Futexes) -> R) -> R {
-        self.buckets.with(bucket_of(key), f)
+        self.buckets.with(self.bucket_of(key), f)
     }
 
     /// Run `f` on every bucket, one after another (never two at once).
     pub fn for_each_bucket(&self, mut f: impl FnMut(&mut Futexes)) {
-        for b in 0..BUCKETS {
+        for b in 0..self.buckets.count() {
             self.buckets.with(b, &mut f);
         }
     }
@@ -698,7 +964,7 @@ impl<B: Buckets> FutexTable<B> {
     /// Queue `who` on `key` unconditionally (a test hook and the models).
     pub fn wait(&self, key: impl Into<Key>, who: Waiter) -> Result<bool, NoMem> {
         let key = key.into();
-        self.buckets.with(bucket_of(key), |f| f.wait(key, who))
+        self.buckets.with(self.bucket_of(key), |f| f.wait(key, who))
     }
 
     /// Wake up to `count` sleepers on `key` whose bits share one with `mask`, oldest first, and run `then` on them (a few at a time, in order) **with
@@ -712,14 +978,16 @@ impl<B: Buckets> FutexTable<B> {
         mut then: impl FnMut(&[Waiter]),
     ) -> usize {
         let key = key.into();
-        self.buckets
-            .with(bucket_of(key), |f| f.wake_into(key, count, mask, &mut then))
+        self.buckets.with(self.bucket_of(key), |f| {
+            f.wake_into(key, count, mask, &mut then)
+        })
     }
 
     /// Wake up to `count` sleepers on `key`, oldest first; they leave the table.
     pub fn wake(&self, key: impl Into<Key>, count: u64) -> Result<ChunkVec<Waiter>, NoMem> {
         let key = key.into();
-        self.buckets.with(bucket_of(key), |f| f.wake(key, count))
+        self.buckets
+            .with(self.bucket_of(key), |f| f.wake(key, count))
     }
 
     /// `futex_requeue` (OF4): with both buckets locked (the lower first), `check` reads the first word and compares it; if it says no, nothing is done
@@ -733,13 +1001,16 @@ impl<B: Buckets> FutexTable<B> {
         mut then: impl FnMut(&[Waiter]),
     ) -> Result<Option<(usize, usize)>, NoMem> {
         let (k1, k2) = keys;
-        let (b1, b2) = (bucket_of(k1), bucket_of(k2));
+        let (b1, b2) = (self.bucket_of(k1), self.bucket_of(k2));
+        let bump = || {
+            self.buckets
+                .requeue_epoch()
+                .fetch_add(1, crate::sync::Ordering::SeqCst);
+        };
         let finish = |r: Result<(usize, usize), NoMem>| -> Result<Option<(usize, usize)>, NoMem> {
             let (woken, moved) = r?;
             if moved > 0 {
-                self.buckets
-                    .requeue_epoch()
-                    .fetch_add(1, crate::sync::Ordering::SeqCst);
+                bump();
             }
             Ok(Some((woken, moved)))
         };
@@ -748,7 +1019,7 @@ impl<B: Buckets> FutexTable<B> {
                 if !check() {
                     return Ok(None);
                 }
-                finish(Futexes::requeue(f, None, keys, counts, &mut then))
+                finish(Futexes::requeue(f, None, keys, counts, &mut then, &bump))
             });
         }
         if cfg!(feature = "fault-futex-requeue-two-phase") {
@@ -762,7 +1033,9 @@ impl<B: Buckets> FutexTable<B> {
                 let woken = f.wake_into(k1, n_wake as u64, ALL_BITS, &mut then);
                 let mut out = Vec::new();
                 while out.len() < counts.1 as usize {
-                    let Some(x) = f.detach_front(k1) else { break };
+                    let Some(x) = f.detach_front(k1, false) else {
+                        break;
+                    };
                     out.push(x);
                 }
                 f.drop_if_empty(k1);
@@ -788,7 +1061,14 @@ impl<B: Buckets> FutexTable<B> {
                     return Ok(None);
                 }
                 let (src, dst) = if b1 < b2 { (flo, fhi) } else { (fhi, flo) };
-                finish(Futexes::requeue(src, Some(dst), keys, counts, &mut then))
+                finish(Futexes::requeue(
+                    src,
+                    Some(dst),
+                    keys,
+                    counts,
+                    &mut then,
+                    &bump,
+                ))
             })
         })
     }
@@ -796,10 +1076,10 @@ impl<B: Buckets> FutexTable<B> {
     /// Is the sleeper `who`, which queued on `key` and got `mark` from `enqueue_if`, still asleep? (A requeue may have moved it to another bucket: when
     /// its own no longer holds it, and a requeue has moved a sleeper out of that bucket since it queued, it is looked for where the requeues sent sleepers.)
     pub fn still_queued(&self, key: Key, mark: u64, who: Waiter) -> bool {
-        let (here, moved) = self
-            .buckets
-            .with(bucket_of(key), |f| (f.contains(who), f.moved_out != mark));
-        here || (moved && self.search(bucket_of(key), who, false).is_some())
+        let (here, moved) = self.buckets.with(self.bucket_of(key), |f| {
+            (f.contains(who), f.moved_out != mark)
+        });
+        here || (moved && self.search(self.bucket_of(key), who, false).is_some())
     }
 
     /// `who`, which queued on `key` and got `mark`, stops sleeping (timed out, killed, interrupted): true if it was in the table (it was not if a wake had
@@ -811,14 +1091,14 @@ impl<B: Buckets> FutexTable<B> {
     /// `leave`, saying where the sleeper was: on the futex it queued on, on another (a requeue moved it: its wait was never about the word it now
     /// sleeps on, and a caller that would start the wait again must not), or nowhere (a wake had taken it out).
     pub fn leave_at(&self, key: Key, mark: u64, who: Waiter) -> Left {
-        let (gone, moved) = self.buckets.with(bucket_of(key), |f| {
+        let (gone, moved) = self.buckets.with(self.bucket_of(key), |f| {
             let g = f.forget_key(who);
             (g, f.moved_out != mark)
         });
         // (the negative control `fault-futex-leave-no-search`: a requeued sleeper is looked for under its old key only)
         let found = gone.or_else(|| {
             if moved && !cfg!(feature = "fault-futex-leave-no-search") {
-                self.search(bucket_of(key), who, true)
+                self.search(self.bucket_of(key), who, true)
             } else {
                 None
             }
@@ -834,29 +1114,75 @@ impl<B: Buckets> FutexTable<B> {
     /// Look for `who` from the bucket `home` it queued in, through the buckets the requeues sent sleepers to (each bucket's `moved_to`, followed until no new
     /// bucket is named); with `remove` it is taken out where it is found. Returns the futex it sleeps on, if it was found.
     ///
-    /// One look is enough, whatever requeues run meanwhile: a requeue records the destination in the source's `moved_to` in the same locked section
-    /// that moves the sleeper there (both buckets held), so a look that finds a bucket the sleeper has left has read the next bucket from it, and that
-    /// bucket's lock is not free before the move has been made; by induction along the sleeper's path it is found where it is.
+    /// One look finds a sleeper that moves forward, whatever requeues run meanwhile: a requeue records the destination in the source's `moved_to` in the
+    /// same locked section that moves the sleeper there (both buckets held), so a look that finds a bucket the sleeper has left has read the next bucket
+    /// from it, and that bucket's lock is not free before the move has been made; by induction along the sleeper's path it is found where it is. A sleeper
+    /// requeued **back** to a bucket the look has left (a path that returns to a bucket) is not: the look reads the requeue epoch first and repeats when it
+    /// has moved by the end of a look that found nothing, as `search_all` does. (No cap on the number of buckets: the buckets named are a set, `Bits`; when
+    /// that cannot be had for want of memory the look is a full pass.)
     fn search(&self, home: usize, who: Waiter, remove: bool) -> Option<Key> {
-        let (mut seen, mut todo) = (0u64, 1u64 << home);
-        while todo != 0 {
-            let b = todo.trailing_zeros() as usize;
-            todo &= todo.wrapping_sub(1);
-            seen |= 1u64 << b;
-            let (found, sent) = self.buckets.with(b, |f| {
+        loop {
+            let e = self.epoch();
+            let found = self.search_once(home, who, remove);
+            if found.is_some() || self.epoch() == e {
+                return found;
+            }
+        }
+    }
+
+    /// One walk of `search`.
+    fn search_once(&self, home: usize, who: Waiter, remove: bool) -> Option<Key> {
+        let n = self.buckets.count();
+        let (Some(mut seen), Some(mut todo)) = (Bits::new(n), Bits::new(n)) else {
+            return self.search_all(who, remove);
+        };
+        todo.set(home);
+        while let Some(b) = todo.take_first() {
+            seen.set(b);
+            let found = self.buckets.with(b, |f| {
                 let found = if remove {
                     f.forget_key(who)
                 } else {
                     f.sleeping_on.get(&who).map(|s| s.key)
                 };
-                (found, f.moved_to)
+                if found.is_none() {
+                    for &d in f.moved_to.iter() {
+                        if !seen.get(d as usize) {
+                            todo.set(d as usize);
+                        }
+                    }
+                }
+                found
             });
             if found.is_some() {
                 return found;
             }
-            todo |= sent & !seen;
         }
         None
+    }
+
+    /// `search` by a pass over every bucket, one after another, again if a requeue moved a sleeper meanwhile (the requeue counts in the epoch inside its
+    /// locks, so a sleeper that moved from a bucket not yet looked at into one already looked at is not missed).
+    #[inline(never)]
+    fn search_all(&self, who: Waiter, remove: bool) -> Option<Key> {
+        loop {
+            let e = self.epoch();
+            for b in 0..self.buckets.count() {
+                let found = self.buckets.with(b, |f| {
+                    if remove {
+                        f.forget_key(who)
+                    } else {
+                        f.sleeping_on.get(&who).map(|s| s.key)
+                    }
+                });
+                if found.is_some() {
+                    return found;
+                }
+            }
+            if self.epoch() == e {
+                return None;
+            }
+        }
     }
 
     fn epoch(&self) -> u64 {
@@ -867,21 +1193,21 @@ impl<B: Buckets> FutexTable<B> {
 
     /// `who`, which sleeps on `key` and has never been requeued, stops sleeping (a test hook and the models of the plain table).
     pub fn forget(&self, key: impl Into<Key>, who: Waiter) -> bool {
-        self.buckets.with(bucket_of(key), |f| f.forget(who))
+        self.buckets.with(self.bucket_of(key), |f| f.forget(who))
     }
 
     /// Is `who` still asleep on `key` (it has never been requeued)?
     pub fn contains(&self, key: impl Into<Key>, who: Waiter) -> bool {
-        self.buckets.with(bucket_of(key), |f| f.contains(who))
+        self.buckets.with(self.bucket_of(key), |f| f.contains(who))
     }
 
-    /// Everyone sleeping in process `pid` leaves (the process is gone); returns them. One bucket at a time, and again if a requeue moved a sleeper
-    /// meanwhile (so that none is left in a bucket already looked at).
+    /// Everyone sleeping in process `pid` leaves (the process is gone); returns them. Every bucket, one at a time, and again if a requeue moved a sleeper
+    /// meanwhile (so that none is left in a bucket already looked at). The reference form of the tests; the kernel's is `forget_process_quiet`.
     pub fn forget_process(&self, pid: u64) -> Vec<Waiter> {
         let mut gone = Vec::new();
         loop {
             let e = self.epoch();
-            for b in 0..BUCKETS {
+            for b in 0..self.buckets.count() {
                 gone.extend(self.buckets.with(b, |f| f.forget_process(pid)));
             }
             // (the negative control `fault-futex-destroy-one-pass`: one look, whatever a requeue moved meanwhile)
@@ -891,12 +1217,16 @@ impl<B: Buckets> FutexTable<B> {
         }
     }
 
-    /// `forget_process` for a caller that does not need the list: allocates nothing.
-    pub fn forget_process_quiet(&self, pid: u64) {
+    /// The end of process `pid`: its sleepers leave the table, found by the process's index (`ProcIndex`), so that the buckets visited are those it has
+    /// sleepers in and nothing in proportion to the other processes' sleepers or the number of buckets is done; allocates nothing. A requeue that moves
+    /// one of its sleepers meanwhile (a shared futex: another process's call) is met by a second look at the buckets the index names now.
+    pub fn forget_process_quiet(&self, pid: u64, index: &ProcIndex) {
         loop {
             let e = self.epoch();
-            for b in 0..BUCKETS {
+            let mut from = 0;
+            while let Some(b) = index.next_bucket(from) {
                 self.buckets.with(b, |f| f.forget_process_quiet(pid));
+                from = b.saturating_add(1);
             }
             if self.epoch() == e || cfg!(feature = "fault-futex-destroy-one-pass") {
                 return;
@@ -906,7 +1236,7 @@ impl<B: Buckets> FutexTable<B> {
 
     /// How many sleepers there are (a leak counter for tests). Not one instant: the buckets are counted one after another.
     pub fn len(&self) -> usize {
-        (0..BUCKETS)
+        (0..self.buckets.count())
             .map(|b| self.buckets.with(b, |f| f.len()))
             .sum()
     }
@@ -931,9 +1261,18 @@ pub enum Left {
 pub struct LocalBuckets(Vec<core::cell::RefCell<Futexes>>, crate::sync::AtomicU64);
 
 impl LocalBuckets {
+    /// The least a table has: `MIN_BUCKETS`.
     pub fn new() -> Self {
+        Self::with_buckets(MIN_BUCKETS)
+    }
+
+    /// `n` buckets (a power of two).
+    pub fn with_buckets(n: usize) -> Self {
+        assert!(n.is_power_of_two(), "the bucket count is a power of two");
         LocalBuckets(
-            (0..BUCKETS).map(|_| Default::default()).collect(),
+            (0..n)
+                .map(|b| core::cell::RefCell::new(Futexes::at(b as u32)))
+                .collect(),
             crate::sync::AtomicU64::new(0),
         )
     }
@@ -946,7 +1285,11 @@ impl Default for LocalBuckets {
 }
 
 impl Buckets for LocalBuckets {
-    #[allow(clippy::indexing_slicing)] // INVARIANT: b < BUCKETS, the length of the vector
+    fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    #[allow(clippy::indexing_slicing)] // INVARIANT: b < count(), the length of the vector
     fn with<R>(&self, b: usize, f: impl FnOnce(&mut Futexes) -> R) -> R {
         f(&mut self.0[b].borrow_mut())
     }
@@ -1045,8 +1388,12 @@ mod tests {
         }
         assert_eq!(t.len(), keys.len());
         let used: alloc::collections::BTreeSet<usize> =
-            keys.iter().map(|&k| bucket_of(k)).collect();
-        assert!(used.len() > BUCKETS / 2, "the hash spreads: {}", used.len());
+            keys.iter().map(|&k| t.bucket_of(k)).collect();
+        assert!(
+            used.len() > MIN_BUCKETS / 2,
+            "the hash spreads: {}",
+            used.len()
+        );
         assert!(
             !t.wait_if((1, 8), 999, || false).unwrap(),
             "a refused check queues nothing"
@@ -1130,5 +1477,35 @@ mod tests {
         woken.slices().for_each(|s| seen.extend_from_slice(s));
         assert_eq!(seen, model.into_iter().collect::<Vec<_>>());
         assert!(f.is_empty());
+    }
+
+    /// `search_all`, the full pass that answers when the set of buckets cannot be had: finds a requeued sleeper, takes it out when asked, and says no for
+    /// a thread that sleeps nowhere.
+    #[test]
+    fn a_full_pass_finds_a_requeued_sleeper() {
+        let t = FutexTable::new(LocalBuckets::with_buckets(256));
+        let (a, b) = (Key::private(1, 0x1000), Key::private(1, 0x2040));
+        t.enqueue_if(a, (1, ALL_BITS), 7, || true).unwrap().unwrap();
+        assert_eq!(t.requeue((a, b), (0, 1), || true, |_| {}), Ok(Some((0, 1))));
+        assert_eq!(t.search_all(7, false), Some(b));
+        assert_eq!(t.search_all(8, false), None);
+        assert_eq!(t.search_all(7, true), Some(b));
+        assert!(t.is_empty());
+    }
+
+    #[test]
+    fn the_bucket_count_follows_the_harts_in_powers_of_two() {
+        assert_eq!(buckets_for(0), 64);
+        assert_eq!(buckets_for(1), 64);
+        assert_eq!(buckets_for(4), 64);
+        assert_eq!(buckets_for(5), 128);
+        assert_eq!(buckets_for(16), 256);
+        assert_eq!(buckets_for(64), 1024);
+        assert_eq!(buckets_for(4096), 65536);
+        assert_eq!(buckets_for(1 << 40), 65536, "capped at OD279's 4096 harts");
+        for h in 0..=300 {
+            let n = buckets_for(h);
+            assert!(n.is_power_of_two() && n >= 64 && n >= 16 * h);
+        }
     }
 }
