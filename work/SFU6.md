@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: M
 epic: scans-followup
-blocked_by: [SFU5]
+blocked_by: [SFU3]
 refs: [SFU0, KSC6, OD301, OD140, OD160, kernel/src/user/collector.rs, docs/reference/TESTING.md]
 ---
 

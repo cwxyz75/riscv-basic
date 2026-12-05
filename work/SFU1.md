@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: scans-followup
-refs: [SFU0, Q-CICHECKS, OD144, docs/reference/TESTING.md, docs/reference/TEST-TOOLS.md]
+refs: [SFU0, Q-CICHECKS (answered), OD144, docs/reference/TESTING.md, docs/reference/TEST-TOOLS.md]
 ---
 
 **Why (the owner, 2026-12-05).** Doc-only pull requests, including those into `main`, must not run the expensive jobs: they are strictly
@@ -54,7 +54,10 @@ only `*.md` files, but `host`, `host (rest)`, `models`, `models (shuttle)` and `
   alone runs `host`. (c) one touching a `.md` and a `.rs` file runs everything. (d) one changing only `ci.yml` runs everything. Close them all.
   The path into `main` is shown by the first doc-only PR into `main` after the epic lands (the manager notes its checks in the epic's report).
 
-**Not in this ticket:** which checks are required (`Q-CICHECKS`; a settings change only the owner makes). If the owner adds `docs` and
-`changes` as required checks, nothing here changes.
+**Required checks (the owner's answer to Q-CICHECKS, 2026-12-05).** Main gate: add `host (rest)`, `kernel (ktest 4 GiB, latency)`,
+`kernel (ktest 4 GiB, threads)`, `kernel (ktest release content)`, `changes` and `docs`. Epic gate (`epic/**`): add `changes` and `docs`. The
+manager applies the rulesets for the jobs that exist today. **SFU1's closing step:** once the `docs` job exists **on `main`** (after the epic
+lands), add `docs` to both rulesets (`gh api -X PUT repos/cwxyz75/riscv-basic/rulesets/27730451` and `.../27745614`, keeping the rest of each
+list), and not before: a required check that never runs blocks every PR. The manager does this step if the engineer has finished.
 
 **Review.** Opus (CI, not kernel). **PR.** One PR into `epic/scans-followup`.
