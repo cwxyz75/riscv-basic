@@ -288,9 +288,16 @@ impl PrioQueues {
     #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mask's bits are levels below 64, so 63 - leading_zeros does not underflow
     pub fn top_where(&self, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
+        self.top_where_in(!0, ok)
+    }
+    /// `top_where` over the levels `levels` names (bit `p`: level `p`), the others not looked at at all: a caller that knows no thread of a level
+    /// can satisfy `ok` says so here, where `ok` would be asked of every thread of the level (tens of thousands queued at one level, with a lock held).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mask's bits are levels below 64, so 63 - leading_zeros does not underflow
+    pub fn top_where_in(&self, levels: u64, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
         // (the occupied levels only, best first, from the mask: a scan of every level's empty map cost a call per level on every push,
         // pull and placement, KT5)
-        let mut left = self.mask;
+        let mut left = self.mask & levels;
         while left != 0 {
             let p = 63 - left.leading_zeros() as Prio;
             left &= !(1u64 << p);
@@ -305,6 +312,14 @@ impl PrioQueues {
     }
     pub fn len(&self) -> usize {
         self.at.len()
+    }
+    /// The queued threads (in no order), until `f` returns true.
+    pub fn each(&self, f: &mut dyn FnMut(Tid) -> bool) {
+        for &t in self.at.keys() {
+            if f(t) {
+                return;
+            }
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.mask == 0
@@ -322,6 +337,10 @@ pub trait Class {
     /// The effective priority of the best queued thread.
     fn top(&self) -> Option<Prio>;
     fn top_where(&self, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)>;
+    /// `top_where` over the levels `levels` names (bit `p`: effective priority `p`); a class that does not queue by level asks `ok` of every thread.
+    fn top_where_in(&self, _levels: u64, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
+        self.top_where(ok)
+    }
     /// Should a queued thread of this class replace `cur` right now?
     fn preempts(&self, cur: &ThreadSched, now: Time) -> bool;
     /// Would a thread of priority `cand`, queued here, displace a running thread of effective priority `cur_eff`?
@@ -336,6 +355,8 @@ pub trait Class {
     fn next_event(&self, cur: &ThreadSched, now: Time) -> Option<Time>;
     fn contains(&self, tid: Tid) -> bool;
     fn len(&self) -> usize;
+    /// The queued threads, in no order, until `f` returns true (a cost in the queue's length, not in the hart's thread count).
+    fn each_queued(&self, f: &mut dyn FnMut(Tid) -> bool);
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -398,6 +419,9 @@ impl Class for FixedPrio {
     fn top_where(&self, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
         self.q.top_where(ok)
     }
+    fn top_where_in(&self, levels: u64, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
+        self.q.top_where_in(levels, ok)
+    }
     fn preempts(&self, cur: &ThreadSched, _now: Time) -> bool {
         self.q.top().is_some_and(|p| p > cur.eff)
     }
@@ -428,6 +452,9 @@ impl Class for FixedPrio {
     }
     fn len(&self) -> usize {
         self.q.len()
+    }
+    fn each_queued(&self, f: &mut dyn FnMut(Tid) -> bool) {
+        self.q.each(f);
     }
 }
 
@@ -518,6 +545,13 @@ impl Class for RoundRobin {
     fn len(&self) -> usize {
         self.q.len()
     }
+    fn each_queued(&self, f: &mut dyn FnMut(Tid) -> bool) {
+        for &(t, _) in &self.q {
+            if f(t) {
+                return;
+            }
+        }
+    }
 }
 
 /// The real-time band: fixed priority 32 to 63, FIFO within a level; a preempted thread returns to the front of its
@@ -559,6 +593,9 @@ impl Class for RtClass {
     fn top_where(&self, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
         self.q.top_where(ok)
     }
+    fn top_where_in(&self, levels: u64, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
+        self.q.top_where_in(levels, ok)
+    }
     fn preempts(&self, cur: &ThreadSched, _now: Time) -> bool {
         self.q.top().is_some_and(|p| p > cur.eff)
     }
@@ -588,6 +625,9 @@ impl Class for RtClass {
     }
     fn len(&self) -> usize {
         self.q.len()
+    }
+    fn each_queued(&self, f: &mut dyn FnMut(Tid) -> bool) {
+        self.q.each(f);
     }
 }
 
@@ -1624,6 +1664,18 @@ impl<N: Class> HartRq<N> {
     pub(crate) fn tids(&self) -> impl Iterator<Item = Tid> + '_ {
         self.threads.keys().copied()
     }
+    /// The queued threads (runnable, in a run queue), in no order, until `f` returns true: a cost in the queues' length, where `tids` and
+    /// `is_queued` cost the hart's whole thread count (the blocked threads of a process with tens of thousands of them).
+    pub(crate) fn each_queued(&self, f: &mut dyn FnMut(Tid) -> bool) {
+        let mut stop = false;
+        self.rt.each_queued(&mut |t| {
+            stop = f(t);
+            stop
+        });
+        if !stop {
+            self.normal.each_queued(f);
+        }
+    }
     /// The effective priority of what runs here (0 for the idle thread).
     #[allow(clippy::indexing_slicing)] // INVARIANT: `c` is the current thread, which has a record
     pub(crate) fn cur_eff(&self) -> Prio {
@@ -1725,6 +1777,16 @@ impl<N: Class> HartRq<N> {
     /// The best queued thread that satisfies `ok`.
     pub(crate) fn queued_top_where(&self, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
         self.rt.top_where(ok).or_else(|| self.normal.top_where(ok))
+    }
+    /// `queued_top_where` over the levels `levels` names only (see `PrioQueues::top_where_in`).
+    pub(crate) fn queued_top_where_in(
+        &self,
+        levels: u64,
+        ok: &dyn Fn(Tid) -> bool,
+    ) -> Option<(Tid, Prio)> {
+        self.rt
+            .top_where_in(levels, ok)
+            .or_else(|| self.normal.top_where_in(levels, ok))
     }
     /// Set the clock without running timers (a hart joining the scheduler).
     pub(crate) fn set_now(&mut self, now: Time) {
