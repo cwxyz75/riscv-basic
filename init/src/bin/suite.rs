@@ -8436,7 +8436,8 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
             sys::clock_get() < until,
             "memd ended the marked hog within 10 s {trace}"
         );
-        if sys::debug_stat(280) < 2 {
+        // (only while the victim still holds its pages: TERMINATED is raised after its memory is back, and a climb then would take those pages again)
+        if sys::debug_stat(280) < 2 && job_use(ja, R::Pages)?.0 > 0 {
             at(&mut trace, "re-climb after the mark");
             memd_climb(jb, &mut held.0, 2, crit)?;
         }
