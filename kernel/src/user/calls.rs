@@ -1728,11 +1728,15 @@ pub(super) fn process_stop(a: [u64; 6], stop: bool) -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let tpid = ksys::stop_target(&mut s.objs, &mut s.procs, me, ph, stop)
             .map_err(|e| (e, None, None))?;
-        bump_attention();
-        if stop {
-            // a thread running user code on another hart parks at its next trap: the flag is set first and the kick comes
-            // in the same locked region (as for a kill)
-            crate::smp::kick_others();
+        // (KSC2: the process's word moves after the mark, which `stop_target` made; a stop kicks the harts that run a thread of it, a resume none)
+        if let Some(p) = s.procs.get(&tpid) {
+            if stop {
+                // a thread running user code on another hart parks at its next trap: the flag is set first and the kick comes
+                // in the same locked region (as for a kill)
+                crate::smp::raise_attention(p.aspace.attention(), tpid, true, || ());
+            } else {
+                p.aspace.attention().bump();
+            }
         }
         Ok(tpid)
     })?;
@@ -2090,11 +2094,15 @@ pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
 pub(super) fn thread_suspend_call(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::thread_suspend(s, me, thread::current(), a[0], thread::is_blocked)
+        let (tid, _) = ksys::thread_suspend(s, me, thread::current(), a[0], thread::is_blocked)
             .map_err(|e| (e, None, None))?;
         sync_suspends(s);
-        bump_attention();
-        crate::smp::kick_others();
+        // (KSC2: the suspend's marks are made; the word of the thread's process moves, and the harts that run a thread of it are kicked)
+        if let Some(pid) = s.pid_of(tid) {
+            if let Some(p) = s.procs.get(&pid) {
+                crate::smp::raise_attention(p.aspace.attention(), pid, true, || ());
+            }
+        }
         Ok((None, None))
     })
 }

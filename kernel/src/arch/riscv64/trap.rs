@@ -578,7 +578,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // The scheduler's tick (SCHED-SMP-SPEC task 12). Its work is done under the scheduler's own lock. A tick that
         // interrupted **kernel code** (an idle hart, a kernel thread) takes the big kernel lock only if the hart has to
         // switch threads. A tick that interrupted **user mode** takes it only when something needs it (L12b, below): the return
-        // to user mode is where a killed process dies (`activate_current`), which needs the lock, so a kill moves an epoch the tick looks at.
+        // to user mode is where a killed process dies (`activate_current`), which needs the lock, so a kill moves the process's attention word, which the tick looks at (KSC2).
         // (A thread whose state is in this hart's FP or vector registers returns with no lock: `fp::return_to_user`, T166.)
         crate::percpu::this()
             .timer_ticks

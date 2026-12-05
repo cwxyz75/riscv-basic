@@ -391,6 +391,129 @@ fn lock_takes_are_counted_per_class() -> Outcome {
     Ok(())
 }
 
+/// KSC2 (K6): attention is per process. A kill, a stop and a continue of one process (P, a child blocked in a call) send no inter-hart interrupt to a hart
+/// that runs another (this process, Q: a spinner thread on every other hart), and no user trap on those harts finds its process's attention word moved,
+/// so none takes the full path for it. The counters are the machine's per hart (`debug_stat` 316: kicks sent to the hart, 317: traps from user mode that
+/// found the running process's word moved, read for hart `h` as the third argument). The positive control: a kill of a process with a thread on each
+/// hart kicks, and its harts' traps find the word moved, so neither counter is one that never moves. With one hart there is no other hart and the test
+/// passes without looking. (An attempt in which P's thread had left a stale record of itself on a hart that went idle meanwhile is run again, at most
+/// three times: a stale record only over-kicks an idle hart, which is allowed; a kick of every hart, the old behaviour, fails every attempt.)
+fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static STARTED: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn spinner(_arg: usize) -> ! {
+        STARTED.fetch_add(1, Ordering::SeqCst);
+        while STOP.load(Ordering::SeqCst) == 0 {
+            core::hint::spin_loop();
+        }
+        sys::thread_exit(0)
+    }
+    fn counter(which: u64, hart: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, which as usize, hart, 0, 0, 0],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    fn all(which: u64, harts: usize) -> Vec<u64> {
+        (0..harts).map(|h| counter(which, h)).collect()
+    }
+    fn disband(spinners: &mut Vec<u64>) {
+        STOP.store(1, Ordering::SeqCst);
+        for t in spinners.drain(..) {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+            sys::handle_close(t);
+        }
+    }
+    let harts = job_use(root_job()?, R::Processors)?.0 as usize;
+    if harts < 2 {
+        return Ok(());
+    }
+    // the positive control: a process with a thread on every hart is killed, and the counters move
+    let (mut kicked, mut found) = (false, false);
+    for _ in 0..8 {
+        let (p, mine) = launch(71)?;
+        let mut ts = Vec::new();
+        for i in 0..harts {
+            ts.push(child_thread(p, i as u64, 71)?);
+        }
+        ensure!(reports_arrive(mine, 500), "the child's threads count");
+        let (k0, f0) = (all(316, harts), all(317, harts));
+        ensure_eq!(
+            st(sys::process_kill(p, -4)),
+            Some(S::Ok),
+            "kill the counting child"
+        );
+        wait_ended(p, 1000)?;
+        for t in ts {
+            thread_ended_with(t, -4)?;
+        }
+        sys::handle_close(p);
+        sys::handle_close(mine);
+        kicked |= all(316, harts) != k0;
+        found |= all(317, harts) != f0;
+        if kicked && found {
+            break;
+        }
+    }
+    ensure!(kicked, "the kill of a process with threads on every hart sent no attention kick: the counter never moves");
+    ensure!(
+        found,
+        "no hart's trap found the killed process's word moved: the counter never moves"
+    );
+    // the test: P blocked in a call is stopped, continued and killed while Q's spinners run on every other hart
+    let mut last = Detail::new();
+    for attempt in 0..3 {
+        let (p, mine) = launch(16)?;
+        nap(10)?; // (it has run and blocked)
+        STOP.store(0, Ordering::SeqCst);
+        STARTED.store(0, Ordering::SeqCst);
+        let mut spinners = Vec::new();
+        for n in 1..harts as u32 {
+            spinners.push(new_thread(spinner, 0)?);
+            let until = sys::clock_get() + 5_000;
+            while STARTED.load(Ordering::SeqCst) < n {
+                if sys::clock_get() > until {
+                    disband(&mut spinners);
+                    return Err(detail("a spinner did not start within 5 s"));
+                }
+                sys::thread_yield();
+            }
+        }
+        nap(10)?; // (the spinners are running)
+        let (k0, f0) = (all(316, harts), all(317, harts));
+        let r = (|| -> Outcome {
+            ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P");
+            nap(5)?;
+            ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
+            nap(5)?;
+            ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
+            wait_ended(p, 1000)
+        })();
+        let (k1, f1) = (all(316, harts), all(317, harts));
+        disband(&mut spinners);
+        sys::handle_close(p);
+        sys::handle_close(mine);
+        r?;
+        if k1 == k0 && f1 == f0 {
+            return Ok(());
+        }
+        last = Detail::new();
+        let _ = core::fmt::Write::write_fmt(
+            &mut last,
+            format_args!(
+                "attempt {attempt}: a stop, a continue and a kill of P, with Q's spinners on the other harts, kicked {k0:?} -> {k1:?} and \
+                 found the word moved {f0:?} -> {f1:?} (per hart): the harts that run Q were not to be told"
+            ),
+        );
+    }
+    Err(last)
+}
+
 /// T304 (T204): a call that touches no memory takes none of the three memory locks. A thousand `handle_duplicate` and `handle_close` of an
 /// event, and a thousand `event_signal`s, cost no take of `VMO`, `JOBS` or `FRAME` on the caller's hart (`debug_stat` 241 to 243, counted by
 /// the locks' own acquire hook, so a side door to memory is seen too). A release kernel counts nothing and answers 0.
@@ -39716,6 +39839,10 @@ pub fn app_main() -> i32 {
         (
             "process_suspend_stops_every_thread_on_every_hart",
             process_suspend_stops_every_thread_on_every_hart,
+        ),
+        (
+            "killing_one_process_leaves_other_harts_quiet",
+            killing_one_process_leaves_other_harts_quiet,
         ),
         (
             "a_stopped_process_with_parked_threads_is_killed_without_a_resume",

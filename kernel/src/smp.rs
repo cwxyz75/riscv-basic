@@ -468,6 +468,39 @@ pub fn kick_others() {
     }
 }
 
+/// KSC2 (K6): raise the attention of process `pid`, whose word is `word`: run `mark` (the kill, stop or suspend marks, under the object lock), bump the
+/// word, and tell the harts that run a thread of the process (`cur_pid`, published at every return to user mode) to look at their run state. No other hart
+/// is sent anything, and no other process's word moves (`kcore::attention::raise` has the protocol). `kick` false is the fault build's kill without its
+/// IPI (`fault-skip-kill-ipi`): the word moves and nobody is told.
+pub fn raise_attention<R>(
+    word: &kcore::attention::Word,
+    pid: u64,
+    kick: bool,
+    mark: impl FnOnce() -> R,
+) -> R {
+    let me = percpu::this().index.load(Ordering::Relaxed);
+    kcore::attention::raise(
+        word,
+        pid,
+        started().min(percpu::MAX_HARTS),
+        mark,
+        |i| {
+            let h = percpu::hart(i);
+            if kick && i != me && h.in_sched.load(Ordering::Acquire) {
+                h.cur_pid.load(Ordering::SeqCst)
+            } else {
+                0 // (a pid is never 0: no kick)
+            }
+        },
+        |i| {
+            percpu::hart(i)
+                .attention_kicks
+                .fetch_add(1, Ordering::Relaxed);
+            send_ipi(i, IPI_RESCHED);
+        },
+    )
+}
+
 /// Does the firmware support a default retentive `hart_suspend`? Learned by trying once: unsupported (or an error) turns it off for good.
 static SUSPEND_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 

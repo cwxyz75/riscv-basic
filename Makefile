@@ -185,6 +185,10 @@ os-models:
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test spin_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test attention_concurrency --target-dir target/loom
+	# KSC2's negative controls: the process's attention word bumped before the mark, and a quiet return that compares before it publishes (loom)
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-attention-bump-first --test attention_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-attention-bump-first was not caught by attention_concurrency'; exit 1; fi
+	@if RUSTFLAGS="--cfg loom" cargo test -p kcore --release --features fault-attention-publish-late --test attention_concurrency --target-dir target/neg-loom >/dev/null 2>&1; then echo 'fault-attention-publish-late was not caught by attention_concurrency'; exit 1; fi
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --target-dir target/loom
