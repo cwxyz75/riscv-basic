@@ -160,4 +160,8 @@ about tests or boots changes.
 - a schedule, push or pull-request trigger on `soak.yml` or `overnight.yml`, or any trigger there but a manual dispatch; a dispatch
   input that is not a piece input; a piece job without its 120-minute limit, its guard or `make soak-piece` / `make
   overnight-piece` (which refuse a target outside the tier), and a whole-tier job that would also run in a piece
-  (`check_docs.py --self-test` plants each of these).
+  (`check_docs.py --self-test` plants each of these);
+- (SFU2) a negative control in the `Makefile` (a `cargo test --features fault-...` that must fail) that does not go through `scripts/neg_control.sh`,
+  which builds it first with the compiler's output shown (a feature that no longer compiles is an error, not a "caught"); and a kernel thread made
+  in `kernel/src` outside `thread.rs` and the self-test files without a `kcore::kwindow::BootKthread` (`thread::spawn_boot`), the list whose length is
+  the window's kernel slots, `BOOT_THREADS` (OD303; the kernel also checks at boot that the kernel stacks in use are exactly the boot's own).

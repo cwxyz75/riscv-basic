@@ -121,7 +121,14 @@ pub fn run() -> crate::report::Report {
         end.close();
         // SAFETY: the bridge thread has not been spawned yet; it takes this once.
         unsafe { *core::ptr::addr_of_mut!(BRIDGE_SOCKET) = Some(ksock) };
-        let bridge = thread::spawn("serial", 20, bridge_main, 0);
+        let bridge = thread::spawn_boot(
+            kcore::kwindow::BootKthread::SerialBridge,
+            "serial",
+            20,
+            bridge_main,
+            0,
+        );
+        thread::check_boot_kthreads(true); // (the first program's thread and the bridge are alive: the window's kernel part is the boot's own, SFU2)
         let code = user::finish(pid, tid);
         STOP.store(true, core::sync::atomic::Ordering::Relaxed);
         thread::join(bridge);

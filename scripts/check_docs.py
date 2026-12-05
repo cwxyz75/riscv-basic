@@ -674,7 +674,8 @@ ATOMICS = {
     "klock/src/aslock.rs": (3, "the installed machine hooks of the address-space lock: one pointer, stored once at boot and read with acquire (L17)"),
     "kernel/src/bkl.rs": (13, "the big kernel lock's owner and checker state"),
     "kernel/src/chaos.rs": (11, "the chaos feature's per-hart generator states, enable flag, point mask and delay counter (KT7: test-build diagnostics, no code without the feature); KSC5 (OD279): the per-hart generator table is a `percpu::Table`, sized at boot"),
-    "kernel/src/latency.rs": (32, "latency trace counters (diagnostics only; KSC1 added the per-syscall call count and total time); KSC5 (OD279): the per-hart tables are `percpu::Table`s sized at boot"),
+    "kcore/src/latrace.rs": (27, "the latency trace's per-syscall tables (diagnostics only; SFU2: moved out of kernel/src/latency.rs so that the accounting is tested on the host; relaxed counters, no ordering is relied on)"),
+    "kernel/src/latency.rs": (19, "latency trace counters (diagnostics only; KSC1 added the per-syscall call count and total time); KSC5 (OD279): the per-hart tables are `percpu::Table`s sized at boot"),
     "kernel/src/stalldiag.rs": (21, "the stall report (T324 follow-up): diagnostics only, read and written racily by the harts' idle loops, a heartbeat flag per hart and the console output counts it compares; KSC5 (OD279): the per-hart tables are `percpu::Table`s sized at boot"),
     "kernel/src/pause.rs": (8, "T284 pause detector: each hart's armed deadline (written by that hart only), its sample ring, the heartbeat's end time and the sentinel's length (diagnostics only); KSC5 (OD279): the armed table is a `percpu::Table`, sized at boot"),
     "kernel/src/user/lifecycle.rs": (6, "the number of threads with suspend state (EX1): a copy of the table's size, read with no lock by `thread::block` so that a kernel thread that blocks holding a lock the big lock must not be taken under pays one load; the table itself is under the big lock; and the kernel thread waiting for teardowns (T308: one word, written by the waiter under the big lock and read by a teardown's end under it)"),
@@ -850,6 +851,97 @@ def check_workflows():
 # PL4 (KERNEL-V1-SPEC 2.3): nothing in the kernel assumes where RAM is, how big it is, or where the image was loaded; all of it comes from the
 # device tree and from the early boot code. The literals below may appear only in test code (the kernel's self-tests and `*_tests.rs`).
 RAM_LITERAL_RE = re.compile(r"\bRAM_SIZE\b|\bRAM_BASE\b|\bKERNEL_PHYS\b|\bKERNEL_OFFSET\b|0x8000_0000|0x8000_00|0x80000000|0x8020_0000|0x80200000")
+
+
+# SFU2 (OD303): every kernel thread the boot makes is a `kcore::kwindow::BootKthread`, whose count is the window's kernel part (`BOOT_THREADS`). Outside
+# `thread.rs` and the self-test code, a kernel thread is made by `thread::spawn_boot`/`spawn_boot_clocked` only.
+KTHREAD_CALL_RE = re.compile(r"\b(?:thread::)?(?:spawn|spawn_free|spawn_free_clocked|spawn_detached|spawn_on)\(|\bnew_kthread\(")
+
+
+def boot_kthread_problems(files):
+    """`files`: (path relative to the root, text). The self-tests (`*_tests.rs`, `selftest.rs`) and `thread.rs` itself may make threads freely."""
+    out = []
+    for path, text in files:
+        base = os.path.basename(path)
+        if base == "thread.rs" or base == "selftest.rs" or base.endswith("_tests.rs"):
+            continue
+        lines = text.splitlines()
+        for n, line in enumerate(lines, 1):
+            code = line.split("//", 1)[0]
+            if KTHREAD_CALL_RE.search(code) and "SFU2: not a boot thread" not in line and "SFU2: not a boot thread" not in (lines[n - 2] if n > 1 else ""):
+                out.append(f"{path}:{n}: makes a kernel thread without a `BootKthread` (`thread::spawn_boot`; kcore/src/kwindow.rs: the window's kernel slots are counted from that list, SFU2, OD303)")
+    return out
+
+
+def check_boot_kthreads():
+    files = []
+    for dp, _, fs in os.walk(os.path.join(ROOT, "kernel", "src")):
+        for f in fs:
+            if f.endswith(".rs"):
+                path = os.path.join(dp, f)
+                files.append((os.path.relpath(path, ROOT), open(path).read()))
+    return boot_kthread_problems(files)
+
+
+def boot_kthread_self_test():
+    """Plant a fifth boot thread made the old way: refused; the same call in a self-test file, or through `spawn_boot`, accepted."""
+    bad = [("kernel/src/user/x.rs", "    let t = thread::spawn_free(\"fifth\", 5, main, 0);\n"),
+           ("kernel/src/x.rs", "    let k = new_kthread(\"x\", f, 0, false);\n"),
+           ("kernel/src/x.rs", "    thread::spawn_free_clocked(\"x\", 1, f, 0, c);\n")]
+    good = [("kernel/src/smp_tests.rs", "    thread::spawn_free(\"x\", 5, main, 0);\n"),
+            ("kernel/src/thread.rs", "    new_kthread(a, b, c, d)\n"),
+            ("kernel/src/user/x.rs", "    thread::spawn_boot(BootKthread::Collector, \"c\", 5, main, 0);\n"),
+            ("kernel/src/x.rs", "    // thread::spawn_free(\"x\", 5, main, 0) in a comment\n")]
+    for f in bad:
+        if not boot_kthread_problems([f]):
+            raise SystemExit(f"self-test: the boot-thread rule accepts {f[1].strip()}")
+    for f in good:
+        if boot_kthread_problems([f]):
+            raise SystemExit(f"self-test: the boot-thread rule refuses {f[1].strip()}")
+    if check_boot_kthreads():
+        raise SystemExit("the kernel fails the boot-thread rule: " + "; ".join(check_boot_kthreads()))
+    return len(bad) + len(good)
+
+
+def negative_control_problems(makefile):
+    """SFU2 (KSC2 review): a negative control (`cargo test ... --features fault-X`, which must FAIL) goes through scripts/neg_control.sh, which builds it first with
+    the compiler's output shown. Written as `if cargo test ... >/dev/null 2>&1; then echo 'not caught'`, a feature that no longer compiles reads as a test that failed."""
+    out = []
+    for n, line in enumerate(makefile.splitlines(), 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if re.search(r"cargo test\b.*--features\s+\S*fault-", line) and "scripts/neg_control.sh" not in line:
+            out.append(f"Makefile:{n}: a negative control (cargo test --features fault-...) must run through scripts/neg_control.sh, which builds it first (SFU2)")
+        if re.search(r"fault-\S*.*>/dev/null 2>&1", line) and "scripts/neg_control.sh" not in line:
+            out.append(f"Makefile:{n}: a fault feature's output goes to /dev/null without the build step of scripts/neg_control.sh (SFU2)")
+    return out
+
+
+def negative_control_self_test():
+    """Plant the old shapes: both are refused; the real Makefile and the script's own form are accepted. Then the script itself: a control that does not build is an error."""
+    old = "\t@if cargo test -p kcore --features fault-x --test t >/dev/null 2>&1; then echo 'x was not caught'; exit 1; fi\n"
+    old2 = "\t@RUSTFLAGS=\"--cfg loom\" cargo test -p kcore --release --features fault-x --test t --no-run >/dev/null 2>&1 || { echo 'x'; exit 1; }; if cargo test -p kcore --features fault-x --test t >/dev/null 2>&1; then echo y; fi\n"
+    good = "\t@RUSTFLAGS=\"--cfg loom\" scripts/neg_control.sh 'x was not caught' cargo test -p kcore --features fault-x --test t\n"
+    for what, text in {"the old if-form": old, "a build hidden in /dev/null": old2}.items():
+        if not negative_control_problems(text):
+            raise SystemExit(f"self-test: the negative-control rule accepts {what}")
+    if negative_control_problems(good):
+        raise SystemExit("self-test: the negative-control rule refuses the script's own form")
+    if negative_control_problems(read("Makefile")):
+        raise SystemExit("the Makefile fails the negative-control rule: " + "; ".join(negative_control_problems(read("Makefile"))))
+    import subprocess
+    # a control whose build fails is an error, a control whose test passes is an error, one whose test fails is accepted (the commands are stand-ins)
+    script = os.path.join(ROOT, "scripts", "neg_control.sh")
+    def run(*cmd):
+        r = subprocess.run([script, "msg", *cmd], capture_output=True, text=True)
+        return r.returncode if "does not build" not in r.stderr else 100
+    if run("sh", "-c", 'if [ "$1" = --no-run ]; then exit 1; fi; exit 1', "arg0") != 100:
+        raise SystemExit("self-test: neg_control.sh does not report a control that does not build")
+    if run("sh", "-c", "exit 0") == 0:
+        raise SystemExit("self-test: neg_control.sh accepts a control whose test passes")
+    if run("sh", "-c", 'if [ "$1" = --no-run ]; then exit 0; fi; exit 1', "arg0") != 0:
+        raise SystemExit("self-test: neg_control.sh refuses a control that builds and fails")
+    return 6
 
 
 def check_ram_literals():
@@ -1141,7 +1233,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -1160,5 +1252,7 @@ if __name__ == "__main__":
         print(f"check_work_classes self-test passed ({planted} planted faults refused)")
         print(f"display_names self-test passed ({display_names_self_test()} planted faults refused)")
         print(f"ci_changes guards self-test passed ({ci_changes_self_test()} planted faults refused)")
+        print(f"negative-control rule self-test passed ({negative_control_self_test()} planted faults refused)")
+        print(f"boot-thread rule self-test passed ({boot_kthread_self_test()} planted cases)")
         sys.exit(dispatch_self_test())
     sys.exit(main())
