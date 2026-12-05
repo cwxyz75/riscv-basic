@@ -697,10 +697,9 @@ impl Futexes {
             }
             // (and the requeue is counted in the epoch after that bit is set and before any bit is cleared: a reader of the index that read it word by word,
             // and saw neither bucket's bit, read the epoch before it began and reads it again after the clearing it saw: the count has changed)
-            if moved == 0 {
-                bump();
-            }
-            let Some((w, s)) = src.detach_front(k1) else {
+            // (before every sleeper's detach, not the first's alone: a reader that began after an earlier bump must still see the count change)
+            bump();
+            let Some((w, s)) = src.detach_front(k1, dst.is_none()) else {
                 break;
             };
             moved = moved.saturating_add(1);
@@ -719,10 +718,15 @@ impl Futexes {
 
     /// The oldest sleeper of `key` leaves the table, with its record (for a requeue, which puts it back with `attach`).
     #[inline(never)]
-    fn detach_front(&mut self, key: Key) -> Option<(Waiter, Sleep)> {
+    fn detach_front(&mut self, key: Key, stays_here: bool) -> Option<(Waiter, Sleep)> {
         let w = self.queues.get_mut(&key)?.pop_front()?;
         let s = self.sleeping_on.remove(&w)?;
-        Self::departed(&mut self.by_pid, self.bucket, w, &s);
+        if stays_here {
+            // (a move within one bucket: the sleeper is back in the bucket at once, so the process's bit is never cleared)
+            self.by_pid.remove(&(s.pid, w));
+        } else {
+            Self::departed(&mut self.by_pid, self.bucket, w, &s);
+        }
         Some((w, s))
     }
 
@@ -1029,7 +1033,9 @@ impl<B: Buckets> FutexTable<B> {
                 let woken = f.wake_into(k1, n_wake as u64, ALL_BITS, &mut then);
                 let mut out = Vec::new();
                 while out.len() < counts.1 as usize {
-                    let Some(x) = f.detach_front(k1) else { break };
+                    let Some(x) = f.detach_front(k1, false) else {
+                        break;
+                    };
                     out.push(x);
                 }
                 f.drop_if_empty(k1);

@@ -513,6 +513,48 @@ fn shuttle_quiet_destroy_of_one_requeued_sleeper() {
     }
 }
 
+/// Two sleepers of two processes, requeued in one call: the end of the second's process (whose sleeper is moved after the first's) finds it. The epoch is
+/// bumped before each sleeper's detach, so a reader that began after the first sleeper's bump sees the count change for the second's clearing.
+fn quiet_destroy_of_the_second_processs_sleeper(n: usize, first_is_lower: bool) {
+    let (k1, k2) = keys(n, first_is_lower);
+    let t = table(n);
+    let (p5, p6) = (ProcIndex::new(n).unwrap(), ProcIndex::new(n).unwrap());
+    t.enqueue_indexed(k1, (5, ALL_BITS), 1, Some(&p5), || true)
+        .unwrap()
+        .unwrap();
+    t.enqueue_indexed(k1, (6, ALL_BITS), 2, Some(&p6), || true)
+        .unwrap()
+        .unwrap();
+    let ta = t.clone();
+    let a = thread::spawn(move || {
+        ta.requeue((k1, k2), (0, 2), || true, |_| {})
+            .unwrap()
+            .unwrap()
+    });
+    t.forget_process_quiet(6, &p6);
+    a.join().unwrap();
+    t.forget_process_quiet(5, &p5);
+    assert!(t.is_empty(), "the second process's sleeper was missed");
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_quiet_destroy_of_the_second_processs_sleeper() {
+    for lower in [false, true] {
+        model(move || quiet_destroy_of_the_second_processs_sleeper(N256, lower));
+    }
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_quiet_destroy_of_the_second_processs_sleeper() {
+    for lower in [false, true] {
+        shuttle::check_random(
+            move || quiet_destroy_of_the_second_processs_sleeper(N256, lower),
+            3000,
+        );
+    }
+}
+
 /// A sleeper that gives up while a requeue sends it to a second bucket and back (the second requeue's destination is the bucket the first left): the
 /// look from its own bucket may pass the first before the sleeper returns to it, and finds it only by looking again (the requeue epoch moved).
 fn give_up_finds_a_sleeper_requeued_there_and_back(n: usize, first_is_lower: bool) {
