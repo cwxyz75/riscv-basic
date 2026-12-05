@@ -309,16 +309,9 @@ fn supply_sides<M: PhysMem>(
     let d = mem.fam(vmo).vmos.supply_side(vmo, first, count);
     let f = mem.fam(src);
     let s = f.vmos.supply_side(src, sfirst, count);
-    let others = f.vmos.job_of(src).map(|src_job| {
-        f.vmos.maps_other_job(src, sfirst, count, src_job, &|o| {
-            us.procs.get(&o).map(|p| p.job)
-        })
-    });
-    match others {
-        None => return Err(Status::BadHandle),
-        Some(true) => return Err(Status::BadState),
-        Some(false) => {}
-    }
+    let src_job = f.vmos.job_of(src).ok_or(Status::BadHandle)?;
+    // (the stranger check, a bounded look: RETRY when its budget ends, nothing changed, KW1)
+    crate::proc::stranger_verdict(&us.procs, &mut *f.vmos, src, (sfirst, count), src_job)?;
     kcore::aspace::supply_judge(d, first, s, sfirst, count).map_err(map_vmo_error)
 }
 

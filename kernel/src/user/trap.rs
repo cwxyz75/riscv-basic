@@ -1649,6 +1649,11 @@ fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
     let Some(need) = irq::without(crate::vmofam::take_need) else {
         return false;
     };
+    // (ASF1, OD291: a bounded look's budget ended and its cursor is kept in the family: a preemption point, nothing held, then the call again)
+    if need.pager == kcore::aspace::LOOK_PAGER {
+        crate::irq::window();
+        return true;
+    }
     if need.pager != kcore::aspace::FENCE_PAGER {
         irq::without(|| crate::vmofam::put_need(need));
         return false;

@@ -139,12 +139,34 @@ impl W {
         let sp = &mut self.spaces[i];
         let at = BASE + sp.next_slot * SLOT * PAGE;
         sp.next_slot += 1;
-        if sp
-            .a
-            .map_region(&mut self.vmos, at, pages, id, first, Perms::RW)
-            .is_err()
-        {
-            return;
+        // (often as a run of small adjacent regions that a merge can join: the entries of one owner on one node are then many, and the walk's cursor can
+        // stop between them)
+        let piece = if self.rng.chance(45) {
+            1 + self.rng.below(3)
+        } else {
+            pages
+        };
+        let mut off = 0;
+        while off < pages {
+            let n = piece.min(pages - off);
+            if sp
+                .a
+                .map_region(
+                    &mut self.vmos,
+                    at + off * PAGE,
+                    n,
+                    id,
+                    first + off,
+                    Perms::RW,
+                )
+                .is_err()
+            {
+                if off == 0 {
+                    return;
+                }
+                break;
+            }
+            off += n;
         }
         for p in 0..pages {
             if self.rng.chance(70) {
@@ -166,7 +188,7 @@ impl W {
 
     /// One random operation on the families and the spaces.
     fn op(&mut self) {
-        match self.rng.below(100) {
+        match self.rng.below(126) {
             0..=19 => self.new_space(None),
             20..=34 if !self.spaces.is_empty() => {
                 let i = self.rng.below(self.spaces.len() as u64) as usize;
@@ -248,8 +270,62 @@ impl W {
                 let (id, _) = self.nodes.swap_remove(i);
                 self.vmos.release(&mut self.mm, &mut self.jobs, id).unwrap();
             }
+            100..=113 if !self.spaces.is_empty() => self.map_adjacent(),
+            114..=125 => {
+                // every space joins what it can (as the merges after a `process_map` or `process_protect` do)
+                for sp in &mut self.spaces {
+                    sp.a.merge_near(
+                        &mut self.mm,
+                        &mut self.vmos,
+                        &mut self.jobs,
+                        BASE,
+                        BASE + sp.next_slot * SLOT * PAGE,
+                    );
+                }
+            }
             _ => {}
         }
+    }
+
+    /// A region of a space grows by a neighbour: a new region of the same node right after (or before) an existing one, its pages the next (or the
+    /// previous) pages of the node, then the space merges what it can (`merge_near`, as `process_map` and `process_protect` do). The merge keeps the
+    /// lower key and grows it: the entries a walk's cursor has passed over can come to hold pages of ones it has not reached (ASF1 review).
+    fn map_adjacent(&mut self) {
+        let i = self.rng.below(self.spaces.len() as u64) as usize;
+        let rs = self.spaces[i].a.regions_info();
+        if rs.is_empty() {
+            return;
+        }
+        let r = rs[self.rng.below(rs.len() as u64) as usize];
+        let Some(&(_, size)) = self.nodes.iter().find(|(id, _)| *id == r.vmo) else {
+            return;
+        };
+        let n = 1 + self.rng.below(4);
+        let (at, first) = if self.rng.chance(50) {
+            (r.start + r.pages * PAGE, r.vmo_page + r.pages)
+        } else {
+            let Some(first) = r.vmo_page.checked_sub(n) else {
+                return;
+            };
+            (r.start - n * PAGE, first)
+        };
+        if first + n > size {
+            return;
+        }
+        if self.spaces[i]
+            .a
+            .map_region(&mut self.vmos, at, n, r.vmo, first, Perms::RW)
+            .is_err()
+        {
+            return;
+        }
+        let (lo, hi) = (
+            r.start.saturating_sub(8 * PAGE),
+            r.start + (r.pages + 8) * PAGE,
+        );
+        self.spaces[i]
+            .a
+            .merge_near(&mut self.mm, &mut self.vmos, &mut self.jobs, lo, hi);
     }
 
     /// The `(node, owner)` pairs whose window meets pages `first .. first + pages` of VMO `top` (the reference: every owner of every node).

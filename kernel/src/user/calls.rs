@@ -618,138 +618,37 @@ fn reclaim_step(between: Between) -> Option<u64> {
 /// The drop of a step's run: the kernel's own decommit of a pager VMO's pages, as `vmo_range_call` runs it for the call (A the pages leave the index, B
 /// every mapping goes and is shot down, C the frames go back, the pager VMO's job is credited), with no caller. Returns the pages dropped.
 ///
-/// **One hold of the object lock for the run** (so that no switch point parks the thread with the VMO busy and its frames detached: a pager's supply and a
-/// mapping of the VMO would answer RETRY until it ran again; the run is at most one batch of 64 pages, as a decommit's), **except where the walk of B
-/// says `NotYet` or has made `DROP_HOLD_VISITS` visits** (ASF1, KW1, OD290): the hold ends there, this pass's own point (`between`) is passed, and the
-/// next hold takes the walk up from its cursor. A small family's drop is the one hold it was; one with more mappings than a budget covers is a hold for
-/// each budget's worth of steps. A frame of its own (KT13).
+/// **One hold of the object lock per `ksys::reclaim::reclaim_drop_hold`**, which is the whole run for a walk that fits its budget and ends at a `NotYet` of
+/// the walk or `DROP_HOLD_VISITS` visits (ASF1, KW1, OD290, OD291): this pass's own point (`between`) is passed there, and the next hold takes the walk up
+/// from its cursor. The VMO stays busy across that point, as a `vmo_decommit`'s does across its windows. A frame of its own (KT13).
 #[inline(never)]
 fn reclaim_drop(step: &ksys::reclaim::Step, between: Between) -> u64 {
-    let mut drop = DropRun::new();
+    let mut run = ksys::reclaim::DropRun::new();
     let mut batch = ksys::RangeBatch::EMPTY;
-    while !locked_state(|s| reclaim_drop_hold(s, step, &mut drop, &mut batch)) {
+    while !locked_state(|s| {
+        ksys::reclaim::reclaim_drop_hold(
+            &mut HeldSections(s),
+            step,
+            &mut run,
+            &mut batch,
+            ksys::reclaim::DROP_HOLD_VISITS,
+        )
+    }) {
         between.point();
     }
-    drop.dropped
+    run.dropped
 }
 
-/// The visits of the drop's walk one hold makes at most (ASF1, OD290): with the walker's budget per step, a bounded hold.
-const DROP_HOLD_VISITS: u32 = 16;
+/// The kernel's sections of a drop (`ksys::reclaim::DropSections`): one hold of the object lock, in which each part is a `reclaim_in` section.
+struct HeldSections<'a>(&'a mut UserState);
 
-/// Where `reclaim_drop` is.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DropAt {
-    Begin,
-    Take,
-    Walk,
-    Finish,
-    End,
-    Over,
-}
-
-/// What `reclaim_drop` keeps from one hold to the next (the batch itself is in its caller's frame: KT13).
-struct DropRun {
-    at: DropAt,
-    call: Option<ksys::RangeCall>,
-    dropped: u64,
-    ok: bool,
-}
-
-impl DropRun {
-    fn new() -> DropRun {
-        DropRun {
-            at: DropAt::Begin,
-            call: None,
-            dropped: 0,
-            ok: true,
-        }
-    }
-}
-
-/// One hold of the drop: from where `run` is to the end of the run, or to a `NotYet` of the walk (`false`: asked again after a point). A frame of its
-/// own (KT13).
-#[inline(never)]
-fn reclaim_drop_hold(
-    s: &mut UserState,
-    step: &ksys::reclaim::Step,
-    run: &mut DropRun,
-    batch: &mut ksys::RangeBatch,
-) -> bool {
-    // (the visits this hold has made: a budget bounds each `next`, and a walk whose every step finds a visit never says `NotYet`, so the hold ends after a
-    // constant number of visits as well)
-    let mut visits = 0u32;
-    loop {
-        match run.at {
-            DropAt::Begin => {
-                run.call = reclaim_in(s, None, |c| ksys::reclaim::reclaim_begin(c, step));
-                run.at = if run.call.is_some() {
-                    DropAt::Take
-                } else {
-                    DropAt::Over
-                };
-            }
-            DropAt::Take => {
-                let Some(call) = run.call else {
-                    run.at = DropAt::Over;
-                    continue;
-                };
-                if reclaim_in(s, None, |c| ksys::vmo_range_take(c, call, batch)).is_err() {
-                    run.ok = false;
-                    run.at = DropAt::End;
-                } else {
-                    run.at = DropAt::Walk;
-                }
-            }
-            DropAt::Walk => {
-                let Some(call) = run.call else {
-                    run.at = DropAt::Over;
-                    continue;
-                };
-                match reclaim_in(s, None, |c| ksys::vmo_range_next_owner(c, call, batch)) {
-                    WalkStep::Visit(v) => {
-                        reclaim_in(s, Some(v.owner), |c| {
-                            ksys::vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, batch, v)
-                        });
-                        visits = visits.saturating_add(1);
-                        if visits >= DROP_HOLD_VISITS {
-                            return false;
-                        }
-                    }
-                    WalkStep::NotYet => return false,
-                    WalkStep::Done => {
-                        run.dropped = run.dropped.saturating_add(batch.pages());
-                        run.at = DropAt::Finish;
-                    }
-                }
-            }
-            DropAt::Finish => {
-                let Some(call) = run.call else {
-                    run.at = DropAt::Over;
-                    continue;
-                };
-                match reclaim_in(s, None, |c| {
-                    ksys::vmo_range_finish(c, nr::VMO_DECOMMIT, call, batch)
-                }) {
-                    Ok(true) => run.at = DropAt::End,
-                    Ok(false) => run.at = DropAt::Take,
-                    Err(_) => {
-                        run.ok = false;
-                        run.at = DropAt::End;
-                    }
-                }
-            }
-            DropAt::End => {
-                if let Some(call) = run.call {
-                    let dropped = run.dropped;
-                    let ok = run.ok;
-                    reclaim_in(s, None, |c| {
-                        ksys::reclaim::reclaim_end(c, call, dropped, ok)
-                    });
-                }
-                run.at = DropAt::Over;
-            }
-            DropAt::Over => return true,
-        }
+impl ksys::reclaim::DropSections<kmem::DirectMap, KernelMachine> for HeldSections<'_> {
+    fn section<R>(
+        &mut self,
+        own: Option<u64>,
+        f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+    ) -> R {
+        reclaim_in(self.0, own, f)
     }
 }
 
@@ -1610,12 +1509,21 @@ fn copy_sync() {
         });
     }
     while let Some(fam) = crate::percpu::owed(|_, o| o.next_family()) {
+        // (where the look at the family's copy log has got to: kept across the thread's entries, so the family's log is looked at once, `COPY_SCAN_BUDGET`
+        // entries a section)
+        let mut cursor = usize::MAX;
         loop {
             let mut w = ksys::VmoWalk::EMPTY;
-            if !copy_section(None, |ctx| {
-                ksys::walks::copy_next_in(ctx, (fam, me), &mut w)
+            match copy_section(None, |ctx| {
+                ksys::walks::copy_next_in(ctx, (fam, me), &mut cursor, &mut w)
             }) {
-                break;
+                ksys::walks::CopyNext::Begun => {}
+                // (the look's budget is spent, KW1: the same point as between two sections of a walk)
+                ksys::walks::CopyNext::More => {
+                    copy_sync_point();
+                    continue;
+                }
+                ksys::walks::CopyNext::None => break,
             }
             loop {
                 match copy_section(None, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {

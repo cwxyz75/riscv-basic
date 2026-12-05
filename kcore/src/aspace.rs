@@ -1265,7 +1265,7 @@ pub struct Vmos {
     /// indices, so that the free list asks the heap for nothing however many VMOs come and go (T305 A, after OD203: a `Vec` of 4 bytes a slot
     /// doubled as the table once did). A slot retired at the end of its generation (CNT1) is never put on it.
     free_head: u32,
-    live: usize,
+    live: u32,
     /// Pages held by live DMA VMOs.
     dma_pages: u64,
     /// The first slot with a dying VMO (index + 1, 0 for none).
@@ -1283,6 +1283,8 @@ pub struct Vmos {
     /// count), neighbouring pages coalesced (a `vmo_commit` of a large VMO is one entry), each with the thread that logged it (T335 (5), OD285). That
     /// thread, and only it, takes its entries (`copy_sync_begin`) and walks each over the node's mappings before it runs on (COW1).
     copy_log: alloc::vec::Vec<CopyEntry>,
+    /// The stranger checks under way (`strangers_check`), made when the first is kept and gone when none is, so that a family with none holds one word.
+    stranger_looks: Option<crate::fbox::FBox<StrangerLooks>>,
     /// The thread whose fault or call this section runs (`set_logger`, by the holder of the families as it opens the section): the logger of what the
     /// section logs. 0 when nobody set it (the host tests, which then sync as thread 0).
     logger: u64,
@@ -1292,11 +1294,14 @@ pub struct Vmos {
     /// `refuse_logging`: a change that would be logged is refused with `FaultError::NoMemory`, as when the log has no room, KT9), and above
     /// `SYNCING_SHIFT` the copy walks under way in this family (`copy_sync_begin` to `copy_sync_end`: their entries are out of the log but not every
     /// space has been visited, so a takeover still waits and the family is not empty, OD285 (10)).
+    /// **Three flags are kept in its low bits** (so that three bools do not make the record a word longer, OD285 (12)): `F_ZERO_PINNED` (the zero frame was
+    /// made by `ensure_zero`, the kernel, at boot: it stays when the last VMO goes; a lazily made one goes with it), `F_RECLAIM_DUE` (a clean page of a
+    /// pager's VMO of this family may be there for the reclaim sweep, T321: set when pages are supplied or cleaned and while a sweep still finds clean
+    /// pages; the holder of the families keeps the family on a list while it is set) and `F_SWAP_DUE` (a resident anonymous page may be there for the
+    /// swap-out sweep, T324: set when a frame is made for a page or read back, and while a sweep still finds some; kept on a list as `F_RECLAIM_DUE`'s).
     copy_state: u32,
     /// The frame a read of a page nobody has committed maps, read-only, in a VMO that inherits (nothing is committed for such a read).
     zero: Option<Pfn>,
-    /// The zero frame was made by `ensure_zero` (the kernel, at boot): it stays when the last VMO goes. A lazily made one goes with it.
-    zero_pinned: bool,
     /// The last page a pager must supply that an access found absent (set by `page_for`; the kernel takes it after a call that failed with it).
     need: Option<PagerNeed>,
     /// Pager VMOs with a dirty notice owed to their pager's channel (T317, `Vmo::notice_due`): the kernel looks for them after every call and fault
@@ -1307,15 +1312,9 @@ pub struct Vmos {
     /// (A slot index fits 32 bits: an id carries it in at most 32, `id_at`; kept narrow so the store's record stays within its size class, OD285 (12).)
     rc_slot: u32,
     rc_page: u64,
-    /// A clean page of a pager's VMO of this family may be there for the reclaim sweep (T321): set when pages are supplied or cleaned and while a sweep
-    /// still finds clean pages; the holder of the families keeps the family on a list while it is set (`vmofam`'s reclaim list, as the copy log's).
-    reclaim_due: bool,
     /// The swap-out sweep's place (T324): as `rc_slot`, `rc_page`, over the anonymous pages of the family's plain VMOs.
     sw_slot: u32,
     sw_page: u64,
-    /// A resident anonymous page of this family may be there for the swap-out sweep (T324): set when a frame is made for a page (`page_make`) or read back,
-    /// and while a sweep still finds some; the holder of the families keeps the family on a list while it is set, as `reclaim_due`'s.
-    swap_due: bool,
     /// What the holder of the families gave this one to find it again with no lookup (the kernel: its lock's address); every region that maps one of
     /// its VMOs keeps it (`AddressSpace::family_key_at`). 0 in a store of every VMO.
     fam_key: u64,
@@ -1326,6 +1325,98 @@ const SUBTREE_DESCENT_NODES: usize = 64;
 /// The deepest the descent goes (links below the walked VMO): a deeper subtree is scanned for instead, so the descent's recursion is at most this many
 /// frames (KT13).
 const SUBTREE_DESCENT_DEPTH: usize = 8;
+
+/// The units one `Vmos::strangers_check` looks at (KW1): slots, links and entries.
+pub const STRANGER_BUDGET: usize = 128;
+/// The stranger looks a store keeps under way (`Vmos::strangers_check`).
+pub const STRANGER_SLOTS: usize = 4;
+
+/// What a stranger check asks (`Vmos::strangers_check`): pages `first .. first + pages` of VMO `id` against mappings by a process not of `job`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StrangerKey {
+    pub id: u64,
+    pub first: u64,
+    pub pages: u64,
+    pub job: JobId,
+}
+
+/// Where a stranger check has got to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrangerCursor {
+    started: bool,
+    slot: usize,
+    after: Option<(u64, u64)>,
+}
+
+/// A look under way, kept in the store.
+#[derive(Clone, Copy, Debug)]
+pub struct StrangerLook {
+    key: StrangerKey,
+    cursor: StrangerCursor,
+}
+
+/// The looks a store keeps, the least recently used first.
+#[derive(Debug, Default)]
+pub struct StrangerLooks {
+    slots: [Option<StrangerLook>; STRANGER_SLOTS],
+}
+
+impl StrangerLooks {
+    /// The store's looks, made fallibly (a frame of its own: KT13).
+    #[inline(never)]
+    fn made() -> Option<crate::fbox::FBox<StrangerLooks>> {
+        crate::fbox::FBox::try_new(StrangerLooks::default()).ok()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    /// Take the look for `key` out, if there is one.
+    fn take(&mut self, key: &StrangerKey) -> Option<StrangerCursor> {
+        let i = self
+            .slots
+            .iter()
+            .position(|l| l.as_ref().is_some_and(|l| l.key == *key))?;
+        let l = self.slots.get_mut(i).and_then(Option::take)?;
+        // (the rest keep their order, the free place goes to the end)
+        self.slots.get_mut(i..).unwrap_or_default().rotate_left(1);
+        Some(l.cursor)
+    }
+
+    /// Keep `look` as the most recently used; a full store drops the least.
+    fn keep(&mut self, look: StrangerLook) {
+        let n = self.slots.iter().take_while(|l| l.is_some()).count();
+        let at = if n >= STRANGER_SLOTS {
+            self.slots.rotate_left(1);
+            STRANGER_SLOTS.saturating_sub(1)
+        } else {
+            n
+        };
+        if let Some(place) = self.slots.get_mut(at) {
+            *place = Some(look);
+        }
+    }
+}
+
+/// What a look of the stranger check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strangers {
+    /// A process of another job maps pages of the window.
+    Found,
+    /// None does (as far as the look has gone: the cursor passed every node).
+    Clear,
+    /// The budget ended: ask again.
+    More,
+    /// The budget ended and the store has no room to keep the look (the heap is out): NO_MEMORY, nothing changed.
+    NoRoom,
+}
+
+/// What `Vmos::strangers_below` carries down the subtree.
+struct Direct {
+    left: usize,
+    found: bool,
+}
 
 /// What `Vmos::subtree_max` carries down the subtree.
 struct MaxBelow {
@@ -1360,7 +1451,12 @@ const FAMILY_GEN_MAX: u32 = 0xffff;
 const OWE_LOGGED: u32 = 1;
 const OWE_REPLACED: u32 = 2;
 const OWE_REFUSED: u32 = 4;
-const SYNCING_SHIFT: u32 = 3;
+const SYNCING_SHIFT: u32 = 6;
+/// Flags kept in `Vmos::copy_state` below the count of walks (so that three bools do not make the record a word longer: the family's cell has a byte
+/// budget, `vmofam::FAMILY_CELL_BYTES`).
+const F_ZERO_PINNED: u32 = 8;
+const F_RECLAIM_DUE: u32 = 16;
+const F_SWAP_DUE: u32 = 32;
 
 /// One entry of a family's copy log (T335 (5), OD285): pages `first .. first + count` of VMO `node` became visible or were replaced (MM8), so a
 /// translation of them in `node` or a node below it may show older contents; thread `tid` logged it and is the one that syncs it.
@@ -1371,6 +1467,30 @@ pub struct CopyEntry {
     pub first: u64,
     pub count: u64,
 }
+
+/// What `Vmos::take_copy_within` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyTake {
+    /// An entry of the thread: `(node, first, count)`.
+    Entry(u64, u64, u64),
+    /// The budget ended: ask again from the cursor, after the caller's point.
+    More,
+    /// The thread has no entry left in this family.
+    None,
+}
+
+/// What `Vmos::copy_sync_begin_within` found.
+pub enum CopyBegin {
+    /// An entry was taken and its walk begun.
+    Walk(crate::mapwalk::MapperWalk),
+    /// The budget ended: ask again from the cursor, after the caller's point.
+    More,
+    /// The thread has nothing left to sync in this family.
+    None,
+}
+
+/// The entries of a family's copy log one section looks at (KW1): `Vmos::take_copy_within`'s budget.
+pub const COPY_SCAN_BUDGET: usize = 128;
 
 /// How many walks over a VMO's mappings have ended (T335 slice C: `snapshot_unfence`, `protect_end`, `supply_end`): a thread that a walk held off
 /// (`FaultError::Fenced`) read it when it was refused (the fence's need, `FENCE_PAGER`, carries it) and sleeps until it moves.
@@ -1385,6 +1505,11 @@ fn walk_ended() {
 /// `PagerNeed { pager: FENCE_PAGER, vmo, page: WALKS_ENDED as it was then }`, and the kernel, instead of asking a pager, waits for `WALKS_ENDED` to move
 /// and makes the call again. No pager has this id (pager ids count up from 1).
 pub const FENCE_PAGER: u64 = u64::MAX;
+
+/// The pager of a `PagerNeed` that says a **bounded look's budget ended** (ASF1, OD291: `Vmos::strangers_check` answered `More`): the call answered RETRY
+/// with nothing changed and its look kept in the family's store, and the kernel makes the call again after a preemption point, so that the caller never
+/// sees it. No pager has this id either.
+pub const LOOK_PAGER: u64 = u64::MAX - 1;
 
 /// Set when `Vmos::need` holds a page a pager must supply: the kernel looks here after every call, so the common case costs one load and no lock.
 pub static PAGER_NEED_PENDING: core::sync::atomic::AtomicBool =
@@ -1475,9 +1600,23 @@ impl Vmos {
                 ..SlotTable::default()
             },
             zero,
-            zero_pinned: zero.is_some(),
+            copy_state: if zero.is_some() { F_ZERO_PINNED } else { 0 },
             fam_key: key,
             ..Vmos::default()
+        }
+    }
+
+    /// Is flag `f` (`F_*`) of `copy_state` set?
+    fn bit(&self, f: u32) -> bool {
+        self.copy_state & f != 0
+    }
+
+    /// Set or clear flag `f` of `copy_state`.
+    fn set_bit(&mut self, f: u32, on: bool) {
+        if on {
+            self.copy_state |= f;
+        } else {
+            self.copy_state &= !f;
         }
     }
 
@@ -1552,7 +1691,7 @@ impl Vmos {
             Some(i) => i,
             None => self.new_slot(),
         };
-        self.live += 1;
+        self.live = self.live.saturating_add(1);
         let Some(slot) = self.slots.get_mut(i) else {
             return 0; // (not reached: `i` is a slot)
         };
@@ -1687,7 +1826,7 @@ impl Vmos {
         if !retire {
             slot.gen += 1;
         }
-        self.live -= 1;
+        self.live = self.live.saturating_sub(1);
         Some((i, retire))
     }
 
@@ -1772,8 +1911,8 @@ impl Vmos {
 
     /// Does a mapping by a process whose job is not `job` show pages `first .. first + pages` of VMO `id`, in `id` or any node below it (V4: a PRIVATE
     /// child shows its source's pages through its own mappings)? `job_of` names the job of an owner (a process id); an owner it does not know has no
-    /// mapping to speak of. Reads the lists of mappings only, so it needs no address-space lock. Allocates nothing.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: end > base was checked
+    /// mapping to speak of. Reads the lists of mappings only, so it needs no address-space lock. Allocates nothing. **The whole answer in one go** (the
+    /// host tests' and models' form, and the reference of `strangers_check`): the kernel's calls use `strangers_check`, a bounded look a section.
     pub fn maps_other_job(
         &self,
         id: u64,
@@ -1782,30 +1921,252 @@ impl Vmos {
         job: JobId,
         job_of: &dyn Fn(u64) -> Option<JobId>,
     ) -> bool {
-        let end = first.saturating_add(pages);
-        let mut found = false;
-        self.for_each_below(id, 0, &mut |d, base| {
-            if found {
-                return;
+        let key = StrangerKey {
+            id,
+            first,
+            pages,
+            job,
+        };
+        let mut cur = StrangerCursor::default();
+        loop {
+            match self.strangers_step(&key, &mut cur, usize::MAX, job_of) {
+                Strangers::Found => return true,
+                Strangers::Clear => return false,
+                Strangers::More | Strangers::NoRoom => {}
             }
-            let Some(v) = self.vmo(d) else { return };
-            // (the node's window of the pages asked for: node page p is the VMO's page p + base)
-            if end <= base {
-                return;
+        }
+    }
+
+    /// One look of the stranger check (V1, `maps_other_job`'s question) at **no more than `budget` units** (a slot passed, a link climbed, an entry looked
+    /// at; KW1, ASF1, OD291): the slots of the family from the cursor, for each node below `key.id` (a subtree of at most `SUBTREE_DESCENT_NODES` nodes is
+    /// looked at directly, at the first look), then its entries. `More`: the budget ended, and the cursor says where to go on.
+    pub fn strangers_step(
+        &self,
+        key: &StrangerKey,
+        cur: &mut StrangerCursor,
+        budget: usize,
+        job_of: &dyn Fn(u64) -> Option<JobId>,
+    ) -> Strangers {
+        let mut left = budget;
+        // (the first look at a small subtree: its nodes and their entries, with no walk of the family's slots)
+        if !cur.started {
+            cur.started = true;
+            let mut direct = Direct {
+                left: budget.min(SUBTREE_DESCENT_NODES.saturating_mul(2)),
+                found: false,
+            };
+            if self.strangers_below(key, (key.id, 0), SUBTREE_DESCENT_DEPTH, &mut direct, job_of) {
+                return if direct.found {
+                    Strangers::Found
+                } else {
+                    Strangers::Clear
+                };
             }
-            let lo = first.saturating_sub(base);
-            let hi = end - base;
-            for (&(owner, _), m) in v.maps.iter() {
+            left = left.saturating_sub(SUBTREE_DESCENT_NODES.saturating_mul(2));
+        }
+        let mut i = cur.slot;
+        while i < self.slots.len() {
+            if left == 0 {
+                cur.slot = i;
+                return Strangers::More;
+            }
+            left = left.saturating_sub(1);
+            let Some(v) = self
+                .slots
+                .get(i)
+                .and_then(|s| s.vmo.as_ref().map(|v| (s.gen, v)))
+                .filter(|(_, v)| !v.maps.is_empty())
+            else {
+                i = i.saturating_add(1);
+                cur.after = None;
+                continue;
+            };
+            let (gen, v) = v;
+            match self.strangers_node(key, (self.id_at(i, gen), v), cur, &mut left, job_of) {
+                Some(Strangers::Found) => return Strangers::Found,
+                Some(_) => {
+                    cur.slot = i;
+                    return Strangers::More;
+                }
+                None => {}
+            }
+            cur.after = None;
+            i = i.saturating_add(1);
+        }
+        cur.slot = i;
+        Strangers::Clear
+    }
+
+    /// `strangers_step`'s look at one node of the family's slots (`id`, its record `v`): `None` when it is passed (not below `key.id`, not showing the window, or
+    /// its entries all looked at), `Found`, or `More` when the budget `left` ends inside it (the cursor keeps the entry). A frame of its own (KT13).
+    #[inline(never)]
+    fn strangers_node(
+        &self,
+        key: &StrangerKey,
+        (id, v): (u64, &Vmo),
+        cur: &mut StrangerCursor,
+        left: &mut usize,
+        job_of: &dyn Fn(u64) -> Option<JobId>,
+    ) -> Option<Strangers> {
+        let end = key.first.saturating_add(key.pages);
+        let base = self.base_under(key.id, id, v, left)?;
+        if end <= base {
+            return None;
+        }
+        let window = (key.first.saturating_sub(base), end.saturating_sub(base));
+        Self::strangers_entries(key, v, window, cur, left, job_of)
+    }
+
+    /// The base of node `id` (record `v`) under `root`: its links climbed, each a unit of `left`; `None` when it is not below it. A frame of its own (KT13).
+    #[inline(never)]
+    fn base_under(&self, root: u64, id: u64, v: &Vmo, left: &mut usize) -> Option<u64> {
+        let (mut at, mut base, mut link) = (id, 0u64, v.parent);
+        let mut climb = MAX_FAMILY_DEPTH.saturating_add(1);
+        loop {
+            if at == root {
+                return Some(base);
+            }
+            let l = link.filter(|_| climb > 0)?;
+            *left = left.saturating_sub(1);
+            climb = climb.saturating_sub(1);
+            base = base.saturating_add(l.offset);
+            at = l.id;
+            link = self.vmo(at).and_then(|p| p.parent);
+        }
+    }
+
+    /// The entries of node record `v` from the cursor that show pages `lo .. hi` of it, against `key.job` (a frame of its own: KT13).
+    #[inline(never)]
+    fn strangers_entries(
+        key: &StrangerKey,
+        v: &Vmo,
+        (lo, hi): (u64, u64),
+        cur: &mut StrangerCursor,
+        left: &mut usize,
+        job_of: &dyn Fn(u64) -> Option<JobId>,
+    ) -> Option<Strangers> {
+        use core::ops::Bound::{Excluded, Unbounded};
+        let from = cur.after.map_or(Unbounded, Excluded);
+        for (&(o, b), m) in v.maps.range((from, Unbounded)) {
+            *left = left.saturating_sub(1);
+            if lo < m.vmo_page.saturating_add(m.pages)
+                && m.vmo_page < hi
+                && job_of(o).is_some_and(|j| j != key.job)
+            {
+                return Some(Strangers::Found);
+            }
+            cur.after = Some((o, b));
+            if *left == 0 {
+                return Some(Strangers::More);
+            }
+        }
+        None
+    }
+
+    /// `strangers_step`'s direct look at the subtree of `key.id` from node `at` (`(id, base)`): `false` when it has more nodes and entries than `direct.left`
+    /// or is deeper than `depth` links (the caller scans the slots instead). At most `SUBTREE_DESCENT_DEPTH` frames (KT13).
+    fn strangers_below(
+        &self,
+        key: &StrangerKey,
+        (at, base): (u64, u64),
+        depth: usize,
+        direct: &mut Direct,
+        job_of: &dyn Fn(u64) -> Option<JobId>,
+    ) -> bool {
+        let Some(v) = self.vmo(at) else {
+            return true;
+        };
+        if direct.left == 0 {
+            return false;
+        }
+        direct.left = direct.left.saturating_sub(1);
+        let end = key.first.saturating_add(key.pages);
+        if end > base {
+            let lo = key.first.saturating_sub(base);
+            let hi = end.saturating_sub(base);
+            for (&(o, _), m) in v.maps.iter() {
+                if direct.left == 0 {
+                    return false;
+                }
+                direct.left = direct.left.saturating_sub(1);
                 if lo < m.vmo_page.saturating_add(m.pages)
                     && m.vmo_page < hi
-                    && job_of(owner).is_some_and(|j| j != job)
+                    && job_of(o).is_some_and(|j| j != key.job)
                 {
-                    found = true;
-                    return;
+                    direct.found = true;
+                    return true;
                 }
             }
+        }
+        if v.children.is_empty() {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        for &c in &v.children {
+            if let Some(l) = self.vmo(c).and_then(|cv| cv.parent) {
+                if !self.strangers_below(
+                    key,
+                    (c, base.saturating_add(l.offset)),
+                    depth.saturating_sub(1),
+                    direct,
+                    job_of,
+                ) {
+                    return false;
+                }
+                if direct.found {
+                    return true;
+                }
+            }
+        }
+        true
+    }
+
+    /// The stranger check for the pages `first .. first + pages` of VMO `id` against mappings by a process not of `job`, **a bounded look
+    /// a call** (KW1, ASF1, OD291): `More` says the look's budget (`STRANGER_BUDGET`) ended with the cursor kept in the family's store, so that the call
+    /// that answers RETRY and the next one asking the same (`id`, window and `job`: by whichever caller) go on from there; `Found` and `Clear` end the look. The store
+    /// keeps `STRANGER_SLOTS` looks under way (the least recently used is dropped for a new one), so a look is only lost to more than that many other
+    /// big checks of its family in between. A mapping made behind the cursor after the look passed its slot is a mapping made after the check, as
+    /// one made a moment after a one-section check always was.
+    pub fn strangers_check(
+        &mut self,
+        key: &StrangerKey,
+        job_of: &dyn Fn(u64) -> Option<JobId>,
+    ) -> Strangers {
+        let mut cur = self
+            .stranger_looks
+            .as_mut()
+            .and_then(|l| l.take(key))
+            .unwrap_or_default();
+        let r = self.strangers_step(key, &mut cur, STRANGER_BUDGET, job_of);
+        if r != Strangers::More {
+            // (no look under way: the family holds no heap for them)
+            if self.stranger_looks.as_ref().is_some_and(|l| l.is_empty()) {
+                self.stranger_looks = None;
+            }
+            return r;
+        }
+        if self.stranger_looks.is_none() {
+            match StrangerLooks::made() {
+                Some(b) => self.stranger_looks = Some(b),
+                None => return Strangers::NoRoom,
+            }
+        }
+        if let Some(l) = self.stranger_looks.as_mut() {
+            l.keep(StrangerLook {
+                key: *key,
+                cursor: cur,
+            });
+        }
+        // (the call answers RETRY: the kernel asks the thread to make it again after a point)
+        self.need = Some(PagerNeed {
+            pager: LOOK_PAGER,
+            vmo: key.id,
+            page: 0,
         });
-        found
+        self.flag(&PAGER_NEED_PENDING, true);
+        r
     }
 
     /// The greatest owner that maps VMO `id` or a node below it (0 for none): the bound of a walk that begins now (`mapwalk::MapperWalk::new`), read
@@ -2575,7 +2936,7 @@ impl Vmos {
 
     /// How many VMOs exist (a leak counter for tests).
     pub fn count(&self) -> usize {
-        self.live
+        self.live as usize
     }
 
     pub fn exists(&self, id: u64) -> bool {
@@ -2762,7 +3123,7 @@ impl Vmos {
             .committed
             .swap_in(page, pfn)?;
         // (a frame is a candidate of the swap-out sweep again)
-        self.swap_due = true;
+        self.set_bit(F_SWAP_DUE, true);
         Some(slot)
     }
 
@@ -2923,7 +3284,7 @@ impl Vmos {
             // again and a sweep that found nothing to take is due)
             if let Some(ended) = v.committed.used(page, v.pager.is_none()) {
                 if ended {
-                    self.swap_due = true;
+                    self.set_bit(F_SWAP_DUE, true);
                 }
                 return;
             }
@@ -2956,7 +3317,7 @@ impl Vmos {
     /// Is a reclaim sweep of this family due (a clean page of a pager's VMO may be there, T321)? The holder of the families keeps the family on its
     /// reclaim list while this is true.
     pub fn has_reclaim(&self) -> bool {
-        self.reclaim_due && !self.is_empty()
+        self.bit(F_RECLAIM_DUE) && !self.is_empty()
     }
 
     /// One step of the reclaim sweep (T321, NT's working-set aging with a standby list's oldest-first order, as a clock): in the family's pager VMOs, from the
@@ -3012,10 +3373,10 @@ impl Vmos {
                     let at = u32::try_from(i).unwrap_or(0);
                     if anon {
                         (self.sw_slot, self.sw_page) = (at, sc.next);
-                        self.swap_due = true;
+                        self.set_bit(F_SWAP_DUE, true);
                     } else {
                         (self.rc_slot, self.rc_page) = (at, sc.next);
-                        self.reclaim_due = true;
+                        self.set_bit(F_RECLAIM_DUE, true);
                     }
                     return Some(ReclaimPick {
                         vmo: id,
@@ -3030,22 +3391,22 @@ impl Vmos {
         }
         if anon {
             (self.sw_slot, self.sw_page) = (0, 0);
-            self.swap_due = false;
+            self.set_bit(F_SWAP_DUE, false);
         } else {
             (self.rc_slot, self.rc_page) = (0, 0);
-            self.reclaim_due = false;
+            self.set_bit(F_RECLAIM_DUE, false);
         }
         None
     }
 
     /// A swap area was attached: the resident pages this family already has are candidates of the swap-out sweep (T324).
     pub fn mark_swap_due(&mut self) {
-        self.swap_due = true;
+        self.set_bit(F_SWAP_DUE, true);
     }
 
     /// Is a swap-out sweep of this family due (a resident anonymous page may be there, T324)?
     pub fn has_swap(&self) -> bool {
-        self.swap_due && !self.is_empty()
+        self.bit(F_SWAP_DUE) && !self.is_empty()
     }
 
     /// One step of the swap-out sweep (T324): `reclaim_scan`'s over the resident anonymous pages (no pager, not LARGE, not a read-only child, not busy) of the
@@ -3198,7 +3559,7 @@ impl Vmos {
         }
         let cleaned = v.committed.end_writeback(first, end);
         if cleaned > 0 {
-            self.reclaim_due = true; // (the pages are clean now: the sweep may take them, T321)
+            self.set_bit(F_RECLAIM_DUE, true); // (the pages are clean now: the sweep may take them, T321)
         }
         Ok(cleaned)
     }
@@ -3568,7 +3929,7 @@ impl Vmos {
             done += 1;
         }
         if taken != 0 {
-            self.reclaim_due = true; // (clean pages are there for the sweep, T321)
+            self.copy_state |= F_RECLAIM_DUE; // (clean pages are there for the sweep, T321)
         }
         (taken, done, None)
     }
@@ -4324,7 +4685,7 @@ impl Vmos {
     }
 
     fn free_zero<M: PhysMem>(&mut self, mm: &mut Mm<M>) {
-        if self.zero_pinned {
+        if self.bit(F_ZERO_PINNED) {
             return;
         }
         if let Some(z) = self.zero.take() {
@@ -4461,22 +4822,71 @@ impl Vmos {
     }
 
     /// Take one of thread `tid`'s entries out of the log, `(node, first, count)`; `None` when it has none left. Another thread's entries stay for it.
+    /// **The whole log in one go** (the host tests' and models' form): the kernel's sync takes its entries with `take_copy_within`, a bounded look a
+    /// section.
     pub fn take_copy_of(&mut self, tid: u64) -> Option<(u64, u64, u64)> {
-        // (from the end: a thread's entries are the newest, as it syncs them before it runs on; the order of the rest does not matter)
-        let i = self.copy_log.iter().rposition(|e| e.tid == tid)?;
-        let e = self.copy_log.swap_remove(i);
-        Some((e.node, e.first, e.count))
+        let mut cursor = usize::MAX;
+        match self.take_copy_within(tid, &mut cursor, usize::MAX) {
+            CopyTake::Entry(n, f, c) => Some((n, f, c)),
+            CopyTake::More | CopyTake::None => None,
+        }
+    }
+
+    /// Take one of thread `tid`'s entries out of the log looking at **at most `budget` entries** (KW1, ASF1, OD291). The look goes from the end of the log
+    /// down, `cursor` being where it has got to (start it at `usize::MAX`, and keep it for the next call, also across the thread's entries): `More` says
+    /// the budget ended first, `None` that the thread has no entry below the cursor. Sound across sections because only thread `tid` logs entries of
+    /// `tid` (and it is the thread that is syncing): what lies above the cursor is another thread's, whatever is pushed, removed or moved there (a
+    /// `swap_remove` moves the last entry, which was looked at, or is below the cursor when the log shrank to it, and the cursor is clamped to the log).
+    pub fn take_copy_within(&mut self, tid: u64, cursor: &mut usize, budget: usize) -> CopyTake {
+        let mut i = (*cursor).min(self.copy_log.len());
+        let mut left = budget;
+        while i > 0 {
+            if left == 0 {
+                *cursor = i;
+                return CopyTake::More;
+            }
+            left = left.saturating_sub(1);
+            i = i.saturating_sub(1);
+            if self.copy_log.get(i).is_some_and(|e| e.tid == tid) {
+                let e = self.copy_log.swap_remove(i);
+                *cursor = i;
+                return CopyTake::Entry(e.node, e.first, e.count);
+            }
+        }
+        *cursor = 0;
+        CopyTake::None
+    }
+
+    /// `copy_sync_begin` looking at no more than `budget` entries of the log (`take_copy_within`).
+    pub fn copy_sync_begin_within(
+        &mut self,
+        tid: u64,
+        cursor: &mut usize,
+        budget: usize,
+    ) -> CopyBegin {
+        match self.take_copy_within(tid, cursor, budget) {
+            CopyTake::Entry(node, first, count) => {
+                CopyBegin::Walk(self.copy_walk_begin(node, first, count))
+            }
+            CopyTake::More => CopyBegin::More,
+            CopyTake::None => CopyBegin::None,
+        }
     }
 
     /// Take one of thread `tid`'s entries and begin, in this same hold, its walk over the mappings of the node and every node below it (the bound read
     /// now, after the change the entry records was committed: T335 (5)). `None`: the thread has nothing left to sync in this family.
     pub fn copy_sync_begin(&mut self, tid: u64) -> Option<crate::mapwalk::MapperWalk> {
         let (node, first, count) = self.take_copy_of(tid)?;
+        Some(self.copy_walk_begin(node, first, count))
+    }
+
+    /// The walk of an entry taken (`copy_sync_begin`'s second half).
+    fn copy_walk_begin(&mut self, node: u64, first: u64, count: u64) -> crate::mapwalk::MapperWalk {
         // (until `copy_sync_end`: the walk is under way, and the family keeps a pending invalidation)
         if self.syncing() < u32::MAX >> SYNCING_SHIFT {
             self.copy_state = self.copy_state.saturating_add(1 << SYNCING_SHIFT);
         }
-        Some(crate::mapwalk::MapperWalk::new(self, node, first, count))
+        crate::mapwalk::MapperWalk::new(self, node, first, count)
     }
 
     /// The end of a walk `copy_sync_begin` began, its last visit done (`WalkEnd::Copy`'s last section): the family is no longer being synced by it.
@@ -4535,7 +4945,7 @@ impl Vmos {
     /// The shared zero frame, made now (the kernel does it at boot so that a leak check that counts frames sees it in its baseline).
     pub fn ensure_zero<M: PhysMem>(&mut self, mm: &mut Mm<M>) {
         if self.zero_frame(mm).is_ok() {
-            self.zero_pinned = true;
+            self.set_bit(F_ZERO_PINNED, true);
         }
     }
 
@@ -6428,7 +6838,7 @@ impl Vmos {
         let pfn = vmo.new_page(mm, jobs, page)?;
         // (T324: a frame the swap-out sweep may take, once swap is attached)
         if crate::swap::on() {
-            self.swap_due = true;
+            self.set_bit(F_SWAP_DUE, true);
         }
         if stale_possible {
             self.log_copy(id, page);
