@@ -185,8 +185,8 @@ fn mem_takes_of(
 }
 
 /// KSC1 (OD275: acceptance is structural): the lock-take counters of the calling hart, per lock class, as `debug_stat` 310 to 312 give them (the class
-/// numbers are `klock::Class`'s, 1 to 17: `OBJ` is 1, `AS` 2). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `measure` brackets a
-/// closure and says what it cost, net of the readings' own sections.
+/// numbers are `klock::Class`'s, 1 to 17: `OBJ` is 1, `AS` 2). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
+/// closure between two and says what it cost, with the cost of the readings' own sections measured beside it (`least` and `net` take them out).
 #[derive(Clone, Copy)]
 struct LockTakes {
     /// The hart the readings were made on.
@@ -261,33 +261,47 @@ impl LockTakes {
         Some(d)
     }
 
-    /// What `f` cost on one hart: the counters between two snapshots with the cost of a snapshot's own readings taken out (measured, not assumed: an
-    /// empty bracket first, whose takes of `OBJ` are the readings'). `None` when a bracket moved between harts.
-    fn measure(f: &mut dyn FnMut() -> Outcome) -> Result<Option<LockTakes>, Detail> {
+    /// One bracket of `f`: the raw delta it cost, and the raw delta an empty bracket cost just before it (the readings' own sections). `None` when a
+    /// snapshot was on another hart than the first (a thread that moved away and back inside `f` is not seen; the least over attempts is what a test
+    /// keeps, see `LockTakes::least`).
+    fn bracket(f: &mut dyn FnMut() -> Outcome) -> Result<Option<(LockTakes, LockTakes)>, Detail> {
         let Some(a) = Self::snapshot() else {
             return Ok(None);
         };
         let Some(own) = Self::delta(&a) else {
             return Ok(None);
         };
-        // (the snapshot just taken to measure `own` is the one the bracket starts from: `own` includes the readings of the snapshot before it, and the next
-        // delta includes the readings of this one, the same number)
         let Some(b) = Self::snapshot() else {
             return Ok(None);
         };
         f()?;
-        let Some(mut d) = Self::delta(&b) else {
+        let Some(raw) = Self::delta(&b) else {
             return Ok(None);
         };
-        if d.hart != own.hart {
-            return Ok(None);
+        Ok((raw.hart == own.hart).then_some((own, raw)))
+    }
+
+    /// The element-wise least of two deltas: extra takes from the hart's other work (a tick, a tail, another thread) only add, to the bracket and to
+    /// its calibration alike, so the least of each over several attempts converges on the true value.
+    fn least(self, other: &LockTakes) -> LockTakes {
+        let mut r = self;
+        for (c, row) in r.per.iter_mut().enumerate() {
+            for (f, v) in row.iter_mut().enumerate() {
+                *v = (*v).min(other.per[c][f]);
+            }
         }
-        for (c, row) in d.per.iter_mut().enumerate() {
+        r
+    }
+
+    /// `raw` less `own`, class by class.
+    fn net(raw: &LockTakes, own: &LockTakes) -> LockTakes {
+        let mut r = *raw;
+        for (c, row) in r.per.iter_mut().enumerate() {
             for (f, v) in row.iter_mut().enumerate() {
                 *v = v.saturating_sub(own.per[c][f]);
             }
         }
-        Ok(Some(d))
+        r
     }
 
     fn takes(&self, class: usize) -> u64 {
@@ -317,17 +331,18 @@ fn lock_takes_are_counted_per_class() -> Outcome {
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
     let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
     ok(sys::handle_close(d), "close")?;
-    // over up to eight attempts (a thread moved between harts, or another thread's takes on the same hart, which can only add): the least is the call's
-    let mut best: [Option<LockTakes>; 3] = [None, None, None];
+    // over up to eight attempts (a thread moved between harts, or another thread's takes on the same hart, which can only add): the least raw delta and
+    // the least calibration delta of each bracket are kept, and the one is taken from the other
+    let mut least: [Option<(LockTakes, LockTakes)>; 3] = [None, None, None];
     for _ in 0..8 {
-        let empty = LockTakes::measure(&mut || Ok(()))?;
-        let pair = LockTakes::measure(&mut || {
+        let empty = LockTakes::bracket(&mut || Ok(()))?;
+        let pair = LockTakes::bracket(&mut || {
             let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
             ok(sys::handle_close(d), "close")?;
             Ok(())
         })?;
         let byte = [1u8];
-        let memory = LockTakes::measure(&mut || {
+        let memory = LockTakes::bracket(&mut || {
             let v = vmo(1)?;
             ensure_eq!(
                 st(sys::vmo_write(v, 0, byte.as_ptr(), 1)),
@@ -337,19 +352,21 @@ fn lock_takes_are_counted_per_class() -> Outcome {
             ok(sys::handle_close(v), "close the VMO")?;
             Ok(())
         })?;
-        for (slot, got) in best.iter_mut().zip([empty, pair, memory]) {
-            let Some(got) = got else { continue };
-            if slot.is_none_or(|b| got.takes(LockTakes::OBJ) < b.takes(LockTakes::OBJ)) {
-                *slot = Some(got);
-            }
+        for (slot, got) in least.iter_mut().zip([empty, pair, memory]) {
+            let Some((own, raw)) = got else { continue };
+            *slot = Some(match *slot {
+                Some((o, r)) => (o.least(&own), r.least(&raw)),
+                None => (own, raw),
+            });
         }
-        if best[0].is_some_and(|b| b.takes(LockTakes::OBJ) == 0)
-            && best[1].is_some_and(|b| b.takes(LockTakes::OBJ) == OBJ_SECTIONS)
-        {
+        let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::OBJ));
+        if net(0) == Some(0) && net(1) == Some(OBJ_SECTIONS) {
             break;
         }
     }
-    let [Some(empty), Some(pair), Some(memory)] = best else {
+    let [Some(empty), Some(pair), Some(memory)] =
+        least.map(|l| l.map(|(o, r)| LockTakes::net(&r, &o)))
+    else {
         return Err(detail("no attempt stayed on one hart"));
     };
     ensure_eq!(

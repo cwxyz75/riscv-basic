@@ -3,9 +3,11 @@
 //! big kernel lock was held and how long a take waited for it. Without the feature every function here is empty and
 //! inlined away, so the hot paths (`irq::without`, `bkl::lock`) cost nothing.
 //!
-//! Per syscall the trace also keeps the **total time** from the call's entry to its return (`SYS_TOTAL`, KSC1, T252's M1), so the share of a call's time
-//! spent in the big lock (`WAIT_TOTAL` + `HOLD_TOTAL`, over `SYS_TOTAL`) can be computed: a call that blocks counts the time it slept. The sections a call
-//! makes after the first release (its tail) are attributed to it as well: the attribution ends with the call, or when the hart switches threads.
+//! Per syscall the trace also keeps the **total time** from the call's entry to its return (`SYS_TOTAL`, KSC1, T252's M1), measured inside `syscall()`
+//! (the trap's entry section and its exit tail are outside it, and outside the attribution). A call that blocks counts the time it slept. The big-lock
+//! wait and hold of the sections the call makes are attributed to it up to the call's end, **except** that a switch ends the attribution on the hart
+//! (the next thread's sections are not this call's) and nothing restores it when the call resumes: for a call that blocks, `(WAIT_TOTAL + HOLD_TOTAL) /
+//! SYS_TOTAL` is a lower bound (the sections after the wake are booked to slot 0, with every unattributed section).
 //!
 //! Interrupts-off spans are measured at `irq::without` (the kernel's critical section, by far the common way) and
 //! around every trap; the site is the caller's `Location`. The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
@@ -122,12 +124,6 @@ mod on {
         CALLS[n].fetch_add(1, Relaxed);
         SYS_TOTAL[n].fetch_add(crate::timer::now().saturating_sub(began), Relaxed);
         clear_syscall();
-    }
-
-    /// Calls of syscall `n` that have returned, and the total time they took (the `time` counter's units).
-    pub fn syscall_total(n: usize) -> (u64, u64) {
-        let n = n.min(SYSCALLS - 1);
-        (CALLS[n].load(Relaxed), SYS_TOTAL[n].load(Relaxed))
     }
 
     /// A take of the big lock finished: it waited `waited` cycles; the hold begins now.
@@ -293,9 +289,6 @@ mod off {
     }
     #[inline(always)]
     pub fn syscall_end(_n: usize, _began: u64) {}
-    pub fn syscall_total(_n: usize) -> (u64, u64) {
-        (0, 0)
-    }
     #[inline(always)]
     pub fn bkl_acquired(_waited: u64) {}
     #[inline(always)]
