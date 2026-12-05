@@ -497,7 +497,7 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
     if (n != nr::THREAD_YIELD && n != nr::FUTEX_WAKE && n != nr::FUTEX_WAIT)
         || shared
         || !crate::fp::light_save(frame)
-        || !crate::user::user_return_is_quiet()
+        || !crate::user::user_return_is_quiet_uncounted()
         || !crate::user::call_from_library(frame.pc())
     {
         return false;
@@ -632,7 +632,13 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::bkl::lock();
         crate::fp::trap_entry(frame);
         crate::bkl::unlock();
-        let entry_epoch = crate::user::syscall_entry_epoch();
+        // (KSC2: a `futex_wait` that began on the quiet path may have slept and woken on another hart, whose `cur_as` and `attention_seen` belong to another
+        // thread: its tail takes the full path, which is where the call that did not finish quietly ends anyway)
+        let entry_epoch = if frame.arg(17) as usize == abi::syscall::FUTEX_WAIT {
+            None
+        } else {
+            crate::user::syscall_entry_epoch()
+        };
         trap_body(frame);
         // The tail takes the lock only when there is something to do under it: a switch a wake asked for, the heap below its mark, or a return that is
         // not quiet (a kill, a stop or a suspend recorded, the thread's space not installed on this hart). What the call touched was committed to the

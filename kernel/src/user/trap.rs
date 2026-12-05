@@ -83,7 +83,7 @@ fn running_word() -> Option<(&'static kcore::attention::Word, u64)> {
     if cell.is_null() {
         return None;
     }
-    // SAFETY: a trap from user mode, so this hart runs a thread of the process `cur_as` names (`publish_running` wrote it at the thread's last return to
+    // SAFETY: a trap from user mode that has not slept since (the callers' contract: `syscall_entry_epoch` is not asked after a quiet `futex_wait`), so this hart runs a thread of the process `cur_as` names (`publish_running` wrote it at the thread's last return to
     // user mode, with interrupts off); the cell lives while a thread of its process does, and this one is. The reference does not outlive the trap.
     let cell = unsafe { &*cell };
     Some((cell.attention(), me.attention_seen.load(Ordering::SeqCst)))
@@ -166,7 +166,7 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
 /// started under, and if it has not moved the process has not been marked killed or stopped, and none of its threads suspended, since. The
 /// thread's process, tag and token come from its own record (written by the full path), the tag must be of the allocator's current generation (a
 /// stale one needs a fresh ASID: the full path), and this hart flushes if it has not since the generation turned, exactly as `install_token_of`
-/// does. False: nothing was changed, and the caller takes the full path.
+/// does. False: nothing was changed but the hart's published process (harmless: the full path publishes it again), and the caller takes the full path.
 pub fn activate_current_quiet(seen: u64) -> bool {
     let me = crate::percpu::this();
     let Some(b) = thread::user_binding(thread::current()) else {
@@ -1226,7 +1226,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         return false;
     }
     // SAFETY: the hart runs a thread of the process the cell belongs to (`activate_current` recorded it), so its `Arc` is alive for the whole call; the
-    // thread keeps running on whichever hart after a sleep, but only the lock below is taken through the reference, before any sleep.
+    // thread keeps running on whichever hart after a sleep, but the reference is also read after a sleep, on whichever hart (the word, in `quiet_sleep`'s `ready` and `cell.attention()`): the cell lives while this thread does.
     let cell = unsafe { &*cell };
     let who = thread::current() as u64;
     let w = match futex_wait_enter(cell, a, pid, who) {
@@ -1306,7 +1306,12 @@ pub fn futex_wake_quiet(frame: &mut crate::trap::TrapFrame) {
 /// hart's `seen` and the running process's word are atomics, and the marks are set before the word moves. KSC2: the word is the running process's own,
 /// so a kill or stop of another process does not make this return take the full path.)
 pub fn user_return_is_quiet() -> bool {
-    syscall_entry_epoch().is_some()
+    entry_epoch(true).is_some()
+}
+
+/// `user_return_is_quiet` for a check that the same trap makes again if it fails (`lock_free_syscall`'s, then the full syscall path's): not counted in `debug_stat` 317.
+pub fn user_return_is_quiet_uncounted() -> bool {
+    entry_epoch(false).is_some()
 }
 
 /// The return to user mode of a thread that made a syscall, with **no big lock** (L20): true when the process's attention word has not moved since the call began
@@ -1325,12 +1330,16 @@ pub fn return_to_user_is_quiet(entry: Option<u64>) -> bool {
 /// The value of the running process's attention word a syscall begins under, if the thread's return to user mode just before it was quiet (see
 /// `return_to_user_is_quiet`).
 pub fn syscall_entry_epoch() -> Option<u64> {
+    entry_epoch(true)
+}
+
+fn entry_epoch(count: bool) -> Option<u64> {
     let (word, seen) = running_word()?;
     if word.load() == seen {
         Some(seen)
     } else {
         // (not the first entry of a thread, which has seen 0 and has not been told of anything: a word moved since the last return)
-        if seen != 0 {
+        if count && seen != 0 {
             crate::percpu::this()
                 .attention_full
                 .fetch_add(1, Ordering::Relaxed);
