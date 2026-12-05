@@ -704,6 +704,7 @@ fn a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed(
         Err(PiError::Unsettled)
     );
     assert!(pi.is_empty());
+    assert_eq!(own.loads.get(), SETTLE_TRIES, "bounded looks");
     // and with a waiter queued: nothing is handed over, the queue and the graph are as they were
     let w = W(Cell::new(0));
     assert_eq!(
@@ -719,6 +720,7 @@ fn a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed(
         pi.unlock(&mut d, &held_by_2, key, 2, &mut |_| {}),
         Err(PiError::Unsettled)
     );
+    assert_eq!(held_by_2.loads.get(), SETTLE_TRIES, "bounded looks");
     assert!(pi.still_waiting(3), "the waiter is still queued");
     assert_eq!(d.target(3), Some(2), "and still lends to the owner");
     d.audit().unwrap();

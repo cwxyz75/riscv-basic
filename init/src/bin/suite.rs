@@ -34224,8 +34224,10 @@ extern "C" fn shp_rewriter(arg: usize) -> ! {
 /// runs only with two or more, and it ends at the first answer. **Lock**: the word names one of 24 live threads of the process and changes, with the waiters bit
 /// clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed 23 times in 24), so a call that has to set the
 /// bit gives up with SHOULD_WAIT about half the time; the other calls queue and time out (TIMED_OUT). **Unlock**: the caller owns the word and the rewriter
-/// toggles its waiters bit, so each try of the clearing compare-and-swap fails about half the time, and 16 in a row is one call in 65,000: the calls go on for up
-/// to a minute, and about half a second is what they take on a debug kernel. The test depends on the rewriter running on a hart of its own at the same time as the call (two truly parallel vCPUs). Every other answer is a failure of the test.
+/// toggles its waiters bit, so each try of the clearing compare-and-swap fails about half the time, and 16 in a row is about one call in 65,000, and far
+/// fewer when the rewriter's vCPU shares host cores (SFU8: one CI boot made 1.7 million calls in a minute and never saw it): so the unlock row is not required
+/// to answer SHOULD_WAIT here (it is reported when it comes; the kcore model decides it) and every answer it gives must be one the call may give. The lock row
+/// is required, and depends on the rewriter running on a hart of its own at the same time as the call. Every other answer is a failure of the test.
 fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Outcome {
     if job_use(root_job()?, R::Processors)?.0 < 2 {
         return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
@@ -34291,14 +34293,21 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
         )?;
         SHP_WORD.store(me_tid, Ordering::SeqCst);
         SHP_GO.store(1, Ordering::SeqCst);
-        let (mut seen, mut calls) = (false, 0u32);
-        let until = sys::clock_get() + 60_000;
+        // (SHOULD_WAIT here needs 16 compare-and-swaps in a row to lose to the rewriter, about one call in 65,000, and the odds fall off
+        // steeply with the share of the time the rewriter's vCPU runs beside this one: on a loaded host it is never seen in minutes, SFU8. So the call is not
+        // required to answer it: the calls go on for a while, every answer must be one the call may give, and an answer of SHOULD_WAIT is reported when it
+        // comes. The unlock's SHOULD_WAIT is decided, deterministically, by `a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed`
+        // (kcore: a word that changes under every compare-and-swap), and its status is the lock row's `pi_status`, which this test does require.)
+        let (mut seen, mut calls, mut freed, mut denied) = (false, 0u32, 0u32, 0u32);
+        let until = sys::clock_get() + 8_000;
+        let t0 = sys::clock_get();
         while !seen && sys::clock_get() < until {
             calls += 1;
             match st(sys::futex_unlock_pi(SHP_WORD.as_ptr())) {
                 Some(S::ShouldWait) => seen = true,
                 // (a compare-and-swap that found the word as it had loaded it freed it: the next call may find the word 0 or the rewriter's again)
-                Some(S::Ok) | Some(S::AccessDenied) => {}
+                Some(S::Ok) => freed += 1,
+                Some(S::AccessDenied) => denied += 1,
                 other => {
                     SHP_STOP.store(1, Ordering::SeqCst);
                     let _ = sys::thread_set_sched(0, 10, 0);
@@ -34310,9 +34319,9 @@ fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Out
         }
         SHP_STOP.store(1, Ordering::SeqCst);
         ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
-        ensure!(
-            seen,
-            "futex_unlock_pi never answered SHOULD_WAIT in {calls} calls on a word that keeps changing"
+        println!(
+            "pi_unlock_should_wait: seen={seen} calls={calls} freed={freed} denied={denied} ms={}",
+            sys::clock_get() - t0
         );
         Ok(())
     })();
