@@ -1329,7 +1329,8 @@ impl<T: Object> Registry<T> {
 
     /// Is the lift still wanted? (Garbage has outrun the passes, or memory is CRITICAL: the collector goes back to its own priority when this is false, or a pass ends.)
     pub fn lift_wanted(&self, level: crate::pressure::Level) -> bool {
-        self.overdue() || level == crate::pressure::Level::Critical || self.lift_for
+        self.lift_for
+            || (!self.unproductive && (self.overdue() || level == crate::pressure::Level::Critical))
     }
 
     /// The threshold trigger (called by a creating call, in the section that created): garbage may have piled up when the count has passed the threshold of the
