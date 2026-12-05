@@ -567,9 +567,10 @@ impl KStack {
 #[allow(clippy::panic)] // INVARIANT: boot code: a machine whose window does not fit the region (RAM above the 64 GiB the direct map reaches, which the memory map refuses) cannot run
 fn plan(ram: u64) -> Window {
     let slots = kcore::kwindow::slots_for_ram(ram);
-    let off = crate::dtb::boot_arg_value("kaslr=").as_deref() == Some("off");
+    let off = !crate::RELEASE // (a release kernel carries no `kaslr=off`, KA1)
+        && crate::dtb::boot_arg_value("kaslr=").as_deref() == Some("off");
     let positions = kcore::kwindow::positions(slots);
-    let pick = if off {
+    let pick = if off || !crate::entropy::seeded() {
         0
     } else {
         crate::entropy::placement_below(positions)

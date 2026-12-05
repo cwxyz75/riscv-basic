@@ -37380,16 +37380,17 @@ fn more_threads_than_the_old_stack_window_held() -> Outcome {
             );
         }
     }
-    let live = job_use(root, R::Threads)?.0;
+    let live = job_use(root, R::Threads).map_or(0, |u| u.0);
     let made = ts.len() as u64;
     // (the threads are released whatever came out: they hold the process's stacks)
     let _ = sys::event_signal(ev, 0, 1 << 24);
     let mut joined = 0u64;
     for &t in &ts {
         let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
-        if w.status == 0 {
-            joined += 1;
+        if w.status != 0 {
+            break; // (the rest would each wait as long: the failure is reported below)
         }
+        joined += 1;
         sys::handle_close(t);
     }
     progress(
@@ -37399,9 +37400,13 @@ fn more_threads_than_the_old_stack_window_held() -> Outcome {
             sys::clock_get() - started
         ),
     );
-    sys::handle_close(ev);
-    sys::process_unmap_range(me, base, bytes);
-    sys::handle_close(v);
+    if joined == made {
+        // (with threads left, their event and stacks stay: closing them would turn a failure into a dead suite)
+        sys::handle_close(ev);
+        sys::process_unmap_range(me, base, bytes);
+        sys::handle_close(v);
+    }
+    sys::handle_close(root);
     if let Some(f) = failure {
         return Err(f);
     }
@@ -37411,10 +37416,11 @@ fn more_threads_than_the_old_stack_window_held() -> Outcome {
         "the job counts {live} threads with {THREADS} made over {before}"
     );
     ensure_eq!(joined, THREADS, "every thread ended");
+    let root = root_job()?;
     usage_settles(root, R::Threads, before, 1000)?; // (the root job counts the whole system: no event says its teardowns are done)
     sys::handle_close(root);
     // (the slots go back to the idle loop's trim, and the books agree: the walk oracle of the window, whose level-1 tables are one for each GiB of it)
-    stack_slots_trimmed()?;
+    stack_slots_trimmed_within(60_000)?;
     ensure_eq!(sys::debug_stat(230), 0, "the audit after");
     ensure_eq!(sys::debug_stat(246), 0, "the stack window's walk oracle");
     Ok(())
@@ -37451,12 +37457,17 @@ fn ten_thousand_threads_leak_nothing() -> Outcome {
 /// Wait until the free kernel-stack slots are at most the kernel's mark (64; the idle loop trims the rest, T303), so that no trim gives commit
 /// back in the middle of a test that drains it. The bound only says the idle loop is stuck.
 fn stack_slots_trimmed() -> Outcome {
+    stack_slots_trimmed_within(5000)
+}
+
+/// `stack_slots_trimmed` with the bound of the caller's (tens of thousands of free slots take the idle loop a batch of eight at a time).
+fn stack_slots_trimmed_within(ms: u64) -> Outcome {
     const KEEP_MIN: u64 = 64;
     let t0 = sys::clock_get();
     while sys::debug_stat(220) > KEEP_MIN {
         ensure!(
-            sys::clock_get() < t0 + 5000,
-            "the free kernel stack slots stayed at {} (mark {KEEP_MIN}) for 5 s: the idle loop trims nothing",
+            sys::clock_get() < t0 + ms,
+            "the free kernel stack slots stayed at {} (mark {KEEP_MIN}) for {ms} ms: the idle loop trims nothing",
             sys::debug_stat(220)
         );
         rt::io::nap(5);

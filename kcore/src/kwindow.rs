@@ -15,9 +15,10 @@ use abi::layout::{KSTACK_REGION_BASE, KSTACK_REGION_SIZE, KSTACK_SLOT_BYTES};
 /// Bytes of a top-level slot of the kernel half (one level-1 table covers it).
 pub const GIB: u64 = 1 << 30;
 
-/// The slots a window has beyond the user-thread backstop, for the kernel's own threads (an idle thread for each hart the kernel supports, 4096 at most,
-/// and the threads the kernel makes beside them: `limits::RESERVE_KERNEL_THREADS`). They cost address space only: a slot's tables and stack pages are
-/// made when it is first used.
+/// The slots a window has beyond the user-thread backstop: the kernel's own threads (`limits::RESERVE_KERNEL_THREADS` and the few boot makes; idle
+/// threads run on the harts' boot stacks) and the stacks of threads that have ended and are not reaped yet (the backstop counts a thread until it ends, its
+/// stack goes back at the reap). They cost address space only: a slot's tables and stack pages are made when it is first used. A user thread made while
+/// more stacks than this are unreaped is refused with NO_MEMORY, nothing done.
 pub const KERNEL_SLOTS: u64 = 4096 + 16;
 
 /// The slots of the window of a machine with `ram` bytes of memory: the user-thread backstop (RAM / 64 KiB, at least `abi::limits::MAX_USER_THREADS`,
@@ -91,7 +92,7 @@ const SPAN0: u64 = 2 * 1024 * 1024;
 /// `slot_bytes` long with `stack_pages` pages mapped at its top while it holds frames, in a window of `gibs` GiB that starts on a GiB boundary (a
 /// level-1 table covers each; they are made with the window, before the first slot, OD293): the mapped slots' stack pages, the `gibs` level-1 tables, and
 /// one level-0 table per 2 MiB of slots made. A trimmed slot (T303) gives its pages back and keeps its tables: kernel table frames are never freed.
-/// `slot_bytes` divides 2 MiB (the kernel's is 32 KiB: 64 slots a table). 0 until the first slot is made (the level-1 tables are made with it).
+/// `slot_bytes` divides 2 MiB (the kernel's is 32 KiB: 64 slots a table). 0 until the first slot is made (the level-1 tables are made with the window, just before it).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: mapped <= made <= the window's slot count, stack_pages a handful, slot_bytes a power of two dividing 2 MiB
 pub fn stack_window(made: u64, mapped: u64, stack_pages: u64, slot_bytes: u64, gibs: u64) -> u64 {
     if made == 0 {
