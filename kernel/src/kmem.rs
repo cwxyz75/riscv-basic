@@ -968,13 +968,16 @@ pub fn init() {
     // (the console, the test finisher, the APLIC's pages and the IOMMU's registers, all found in the tree) and minus RAM and everything
     // reserved. The windows themselves are built only once the IOMMU denies every device (`build_windows`, IOMMU-SPEC 2.4).
     {
-        let nodes = crate::dtb::dtb_blob()
-            .and_then(|b| kcore::fdt::parse(b).ok())
-            .unwrap_or_default();
+        let nodes: &'static [kcore::fdt::Node] = crate::dtb::boot_tree().unwrap_or_default();
         let ram: alloc::vec::Vec<(u64, u64)> =
             memory.iter().chain(reserved.iter()).copied().collect();
-        crate::iommu::discover(&nodes, &ram);
-        crate::aia::discover(&nodes, &ram, crate::iommu::kernel_sources());
+        crate::iommu::discover(nodes, &ram);
+        crate::aia::discover(
+            nodes,
+            &crate::dtb::intc_harts(),
+            &ram,
+            crate::iommu::kernel_sources(),
+        );
         let mut driven: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
         driven.extend(crate::console::base().map(|b| (b, 0x1000)));
         driven.extend(crate::finisher::base().map(|b| (b, 0x1000)));
@@ -985,7 +988,7 @@ pub fn init() {
         for host in nodes.iter().filter(|n| {
             n.is_compatible(kcore::iommutree::PCI_HOST)
                 && n.prop("iommu-map").is_some()
-                && !kcore::iommutree::fully_behind_the_iommu(n, &nodes)
+                && !kcore::iommutree::fully_behind_the_iommu(n, nodes)
         }) {
             use core::fmt::Write;
             let _ = writeln!(
@@ -1137,7 +1140,7 @@ static mut WINDOWS: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
 /// `init` until then.
 #[allow(clippy::type_complexity)]
 static mut WINDOW_INPUTS: Option<(
-    alloc::vec::Vec<kcore::fdt::Node>,
+    &'static [kcore::fdt::Node],
     alloc::vec::Vec<(u64, u64)>,
     alloc::vec::Vec<(u64, u64)>,
 )> = None;
@@ -1153,7 +1156,7 @@ pub fn build_windows() {
     // SAFETY: boot code, one hart, before any other hart or thread runs and before anything reads `WINDOWS`.
     unsafe {
         if let Some((nodes, driven, ram)) = (*addr_of_mut!(WINDOW_INPUTS)).take() {
-            *addr_of_mut!(WINDOWS) = kcore::devwin::device_windows(&nodes, &driven, &ram);
+            *addr_of_mut!(WINDOWS) = kcore::devwin::device_windows(nodes, &driven, &ram);
         }
     }
 }

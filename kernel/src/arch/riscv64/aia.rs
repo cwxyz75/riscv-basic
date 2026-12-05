@@ -149,10 +149,11 @@ fn this_file() -> Option<usize> {
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 pub fn discover(
     nodes: &[kcore::fdt::Node],
+    intc: &kcore::fdt::IntcHarts,
     ram: &[(u64, u64)],
     kernel: alloc::vec::Vec<KernelSource>,
 ) {
-    let Some(aia) = kcore::aiatree::discover(nodes) else {
+    let Some(aia) = kcore::aiatree::discover_with(nodes, intc) else {
         return;
     };
     let imsic_bytes = aia.hart_order.len() as u64 * 0x1000;

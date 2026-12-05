@@ -17,13 +17,20 @@ static ASLR_OFF: AtomicBool = AtomicBool::new(false);
 /// The first eight bytes the pool produced after it was keyed, for the boot tests (`debug_stat` 107).
 static FIRST: AtomicU64 = AtomicU64::new(0);
 
-/// Does `cpu` (the tree's node of the boot hart) list the Zkr extension?
-fn hart_has_zkr(nodes: &[kcore::fdt::Node], hart_id: usize) -> bool {
-    nodes.iter().any(|n| {
-        n.path.starts_with("/cpus/cpu")
-            && n.cells("reg").last().map(|&r| r as usize) == Some(hart_id)
-            && kcore::isa::extensions_of(n).iter().any(|e| e == "zkr")
-    })
+/// Does the boot hart's `cpu` node list the Zkr extension? Read a hart at a time, nothing kept (T340: the early-boot arena never reuses a free).
+fn hart_has_zkr(blob: Option<&[u8]>, hart_id: usize) -> bool {
+    let mut zkr = false;
+    if let Some(b) = blob {
+        let _ = kcore::fdt::for_each_cpu(b, |n| {
+            use kcore::fdt::Props;
+            if n.cells("reg").last().map(|&r| r as usize) == Some(hart_id)
+                && kcore::isa::extensions_of(n).iter().any(|e| e == "zkr")
+            {
+                zkr = true;
+            }
+        });
+    }
+    zkr
 }
 
 /// Up to 32 bytes from the `seed` CSR: 16 bits per read that says ES16, retrying while the source is gathering, giving up on a failure or
@@ -52,9 +59,6 @@ fn read_zkr(out: &mut [u8; 32]) -> usize {
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 pub fn init(boot_hart_id: usize) {
     let blob = crate::dtb::dtb_blob();
-    let nodes = blob
-        .and_then(|b| kcore::fdt::parse(b).ok())
-        .unwrap_or_default();
     let seeds = blob.and_then(kcore::fdt::chosen_seeds).unwrap_or_default();
     let slice = |r: Option<(usize, usize)>| -> &[u8] {
         match (blob, r) {
@@ -63,7 +67,7 @@ pub fn init(boot_hart_id: usize) {
         }
     };
     let mut zkr = [0u8; 32];
-    let zkr_len = if hart_has_zkr(&nodes, boot_hart_id) {
+    let zkr_len = if hart_has_zkr(blob, boot_hart_id) {
         read_zkr(&mut zkr)
     } else {
         0

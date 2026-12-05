@@ -15,6 +15,7 @@ pub mod aia {
     }
     pub fn discover(
         nodes: &[kcore::fdt::Node],
+        intc: &kcore::fdt::IntcHarts,
         ram: &[(u64, u64)],
         kernel: alloc::vec::Vec<KernelSource>,
     ) {

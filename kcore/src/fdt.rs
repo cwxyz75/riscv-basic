@@ -535,11 +535,27 @@ pub struct VirtioMmio {
     pub irq: u32,
 }
 
-/// Parse the whole tree. Everything is bounds-checked; limits above bound the cost.
+/// One thing the structure block says, in order (what [`walk`] hands its callback).
+#[derive(Clone, Copy)]
+enum Event<'a> {
+    /// A node opens: its name (the root's is empty).
+    Begin(&'a str),
+    /// A property of the innermost open node.
+    Prop(&'a str, &'a [u8]),
+    /// The innermost open node closes.
+    End,
+}
+
+/// Walk the structure block of `blob`, calling `f` for each node opening, property and node closing, in tree order. **Allocation-free**: the events borrow
+/// the blob. It checks the header and every offset, and enforces the limits that need no memory ([`MAX_NODES`], [`MAX_DEPTH`], [`MAX_PROPS_PER_NODE`],
+/// [`MAX_NAME`]); the parse's retained-byte limit is the parse's own. `f` returning an error stops the walk with it.
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 // INVARIANT: the blob is boot-loader data: every access is through checked `get` slices and offsets advance inside the structure block (a bad blob is an Err, fuzzed in fdt_golden)
-#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the tree is parsed by boot code only: `dtb::init_chosen` keeps what calls read later)
-pub fn parse(blob: &[u8]) -> Result<Vec<Node>, FdtError> {
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the callers' closures are inlined into it)
+fn walk<'a>(
+    blob: &'a [u8],
+    mut f: impl FnMut(Event<'a>) -> Result<(), FdtError>,
+) -> Result<(), FdtError> {
     if be32(blob, 0) != Some(MAGIC) {
         return Err(FdtError::BadHeader);
     }
@@ -566,10 +582,10 @@ pub fn parse(blob: &[u8]) -> Result<Vec<Node>, FdtError> {
         )
         .ok_or(FdtError::BadHeader)?;
     let bad = FdtError::BadStructure;
-    let mut nodes: Vec<Node> = Vec::new();
-    // per open node: (index in `nodes`, the cell counts its children use)
-    let mut stack: Vec<(usize, u32, u32)> = Vec::new();
-    let mut retained = 0usize;
+    // the properties each open node has had so far (a node's properties may follow its children's: the count is the node's whole)
+    let mut props = [0u16; MAX_DEPTH];
+    let mut depth = 0usize;
+    let mut nodes = 0usize;
     let mut at = 0usize;
     loop {
         match be32(structure, at).ok_or(bad)? {
@@ -583,13 +599,90 @@ pub fn parse(blob: &[u8]) -> Result<Vec<Node>, FdtError> {
                 at = at
                     .checked_add(4 + (len + 1).next_multiple_of(4))
                     .ok_or(bad)?;
-                if nodes.len() >= MAX_NODES || stack.len() >= MAX_DEPTH {
+                if nodes >= MAX_NODES || depth >= MAX_DEPTH {
                     return Err(FdtError::TooBig);
                 }
+                nodes += 1;
+                props[depth] = 0;
+                depth += 1;
+                f(Event::Begin(name))?;
+            }
+            2 => {
+                if depth == 0 {
+                    return Err(bad);
+                }
+                depth -= 1;
+                at += 4;
+                f(Event::End)?;
+            }
+            3 => {
+                let len = be32(structure, at + 4).ok_or(bad)? as usize;
+                let nameoff = be32(structure, at + 8).ok_or(bad)? as usize;
+                let end = at
+                    .checked_add(12)
+                    .and_then(|x| x.checked_add(len))
+                    .ok_or(bad)?;
+                let value = structure.get(at + 12..end).ok_or(bad)?;
+                let pname = strings.get(nameoff..).ok_or(bad)?;
+                let pend = pname.iter().position(|&b| b == 0).ok_or(bad)?;
+                if pend > MAX_NAME {
+                    return Err(FdtError::TooBig);
+                }
+                let pname = core::str::from_utf8(&pname[..pend]).map_err(|_| bad)?;
+                let top = depth.checked_sub(1).ok_or(bad)?;
+                if usize::from(props[top]) >= MAX_PROPS_PER_NODE {
+                    return Err(FdtError::TooBig);
+                }
+                props[top] += 1;
+                at = at.checked_add(12 + len.next_multiple_of(4)).ok_or(bad)?;
+                f(Event::Prop(pname, value))?;
+            }
+            4 => at += 4,
+            9 => return if depth == 0 { Ok(()) } else { Err(bad) },
+            _ => return Err(bad),
+        }
+    }
+}
+
+/// Parse the whole tree, every node. Everything is bounds-checked; the limits above bound the cost. Memory: about 4 to 5 KiB a `cpu` node; a boot before the heap has frames uses [`parse_boot`].
+pub fn parse(blob: &[u8]) -> Result<Vec<Node>, FdtError> {
+    parse_skipping(blob, None)
+}
+
+/// The tree **without what is under `/cpus`** (each hart's node and its interrupt controller, `cpu-map`): the nodes the early boot reads (memory, reserved
+/// memory, the devices, the interrupt controllers, `/cpus` itself with its `timebase-frequency`). The skipped nodes cost no memory at all, so the parse
+/// costs what the rest of the tree costs, not what the hart count does (T340): the early-boot arena never reuses a free, and 4096 harts are about 20 MiB
+/// as nodes. The harts are read by [`for_each_cpu`] and [`cpu_intc_harts`], which keep one hart at a time.
+pub fn parse_boot(blob: &[u8]) -> Result<Vec<Node>, FdtError> {
+    parse_skipping(blob, Some("/cpus"))
+}
+
+/// The cost of one skipped node in the stack of open nodes.
+const SKIPPED: usize = usize::MAX;
+
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+// INVARIANT: indices are the ones this function pushed (`nodes` only grows; `stack` entries name a node or SKIPPED, which is tested before use)
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the tree is parsed by boot code only: `dtb::boot_tree` keeps what calls read later)
+fn parse_skipping(blob: &[u8], skip_under: Option<&str>) -> Result<Vec<Node>, FdtError> {
+    let mut nodes: Vec<Node> = Vec::new();
+    // per open node: (index in `nodes` or SKIPPED, the cell counts its children use)
+    let mut stack: Vec<(usize, u32, u32)> = Vec::new();
+    let mut retained = 0usize;
+    walk(blob, |ev| {
+        match ev {
+            Event::Begin(name) => {
                 let (path, ac, sc) = match stack.last() {
                     None => (String::from("/"), 2, 1), // the root; the spec's defaults
+                    Some(&(SKIPPED, ..)) => {
+                        stack.push((SKIPPED, 0, 0));
+                        return Ok(());
+                    }
                     Some(&(p, pac, psc)) => {
                         let parent = &nodes[p].path;
+                        if skip_under == Some(parent.as_str()) {
+                            stack.push((SKIPPED, 0, 0));
+                            return Ok(());
+                        }
                         let mut path = parent.clone();
                         if !path.ends_with('/') {
                             path.push('/');
@@ -610,37 +703,23 @@ pub fn parse(blob: &[u8]) -> Result<Vec<Node>, FdtError> {
                 });
                 stack.push((nodes.len() - 1, 2, 1));
             }
-            2 => {
-                stack.pop().ok_or(bad)?;
-                at += 4;
+            Event::End => {
+                stack.pop().ok_or(FdtError::BadStructure)?;
             }
-            3 => {
-                let len = be32(structure, at + 4).ok_or(bad)? as usize;
-                let nameoff = be32(structure, at + 8).ok_or(bad)? as usize;
-                let end = at
-                    .checked_add(12)
-                    .and_then(|x| x.checked_add(len))
-                    .ok_or(bad)?;
-                let value = structure.get(at + 12..end).ok_or(bad)?;
-                let pname = strings.get(nameoff..).ok_or(bad)?;
-                let pend = pname.iter().position(|&b| b == 0).ok_or(bad)?;
-                if pend > MAX_NAME {
-                    return Err(FdtError::TooBig);
+            Event::Prop(pname, value) => {
+                let &(ni, _, _) = stack.last().ok_or(FdtError::BadStructure)?;
+                if ni == SKIPPED {
+                    return Ok(());
                 }
-                retained += pend + len;
+                retained += pname.len() + value.len();
                 if retained > MAX_RETAINED {
-                    return Err(FdtError::TooBig);
-                }
-                let pname = core::str::from_utf8(&pname[..pend]).map_err(|_| bad)?;
-                let &(ni, _, _) = stack.last().ok_or(bad)?;
-                if nodes[ni].props.len() >= MAX_PROPS_PER_NODE {
                     return Err(FdtError::TooBig);
                 }
                 // a node's own cell counts apply to its children
                 if pname == "#address-cells" || pname == "#size-cells" {
                     if let Some(w) = value.get(..4) {
                         let v = u32::from_be_bytes([w[0], w[1], w[2], w[3]]);
-                        let top = stack.last_mut().ok_or(bad)?;
+                        let top = stack.last_mut().ok_or(FdtError::BadStructure)?;
                         if pname == "#address-cells" {
                             top.1 = v;
                         } else {
@@ -649,19 +728,194 @@ pub fn parse(blob: &[u8]) -> Result<Vec<Node>, FdtError> {
                     }
                 }
                 nodes[ni].props.push((String::from(pname), value.to_vec()));
-                at = at.checked_add(12 + len.next_multiple_of(4)).ok_or(bad)?;
             }
-            4 => at += 4,
-            9 => {
-                return if stack.is_empty() {
-                    Ok(nodes)
-                } else {
-                    Err(bad)
-                };
-            }
-            _ => return Err(bad),
         }
+        Ok(())
+    })?;
+    Ok(nodes)
+}
+
+/// What a `cpu` node's properties are read through: a parsed [`Node`], or a [`CpuRef`] that borrows the blob.
+pub trait Props {
+    /// The value of property `name`.
+    fn prop(&self, name: &str) -> Option<&[u8]>;
+
+    /// Property `name` as one big-endian 32-bit cell (the first, if it has more).
+    fn u32_prop(&self, name: &str) -> Option<u32> {
+        let v = self.prop(name)?;
+        Some(u32::from_be_bytes(v.get(..4)?.try_into().ok()?))
     }
+
+    /// Property `name` as big-endian 32-bit cells (empty if absent; a trailing partial cell is dropped).
+    fn cells(&self, name: &str) -> Vec<u32> {
+        self.prop(name)
+            .map(|v| {
+                v.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_be_bytes(*c))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+impl Props for Node {
+    fn prop(&self, name: &str) -> Option<&[u8]> {
+        Node::prop(self, name)
+    }
+}
+
+/// One child of `/cpus` as [`for_each_cpu`] hands it over: its name and its own properties, **borrowing the blob** (nothing is allocated for it).
+pub struct CpuRef<'a> {
+    /// The node's name (`cpu@3`).
+    pub name: &'a str,
+    props: [(&'a str, &'a [u8]); MAX_PROPS_PER_NODE],
+    len: usize,
+}
+
+impl Props for CpuRef<'_> {
+    fn prop(&self, name: &str) -> Option<&[u8]> {
+        self.props
+            .get(..self.len)?
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|&(_, v)| v)
+    }
+}
+
+/// Call `each` for every child of the `/cpus` node, one at a time, when the child's node closes (its properties are all known). Nothing is kept
+/// between calls and nothing is allocated, whatever the hart count: the tree's harts are read at a cost of one node (T340). The same limits as
+/// [`parse`]; a tree whose structure is bad is an error, though `each` may already have seen the nodes before the fault.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+// INVARIANT: `depth` indexes `names` only below MAX_DEPTH, which `walk` enforces before it reports a node
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a `CpuRef` is a few KiB)
+pub fn for_each_cpu<'a>(blob: &'a [u8], mut each: impl FnMut(&CpuRef<'a>)) -> Result<(), FdtError> {
+    let mut names = [""; MAX_DEPTH];
+    let mut depth = 0usize;
+    let mut cpu = CpuRef {
+        name: "",
+        props: [("", &[]); MAX_PROPS_PER_NODE],
+        len: 0,
+    };
+    walk(blob, |ev| {
+        match ev {
+            Event::Begin(name) => {
+                names[depth] = name;
+                depth += 1;
+                if depth == 3 && names[1] == "cpus" {
+                    cpu.name = name;
+                    cpu.len = 0;
+                }
+            }
+            Event::Prop(pname, value) => {
+                // (the cpu's own properties only: a deeper node's are not its)
+                if depth == 3 && names[1] == "cpus" {
+                    if let Some(slot) = cpu.props.get_mut(cpu.len) {
+                        *slot = (pname, value);
+                        cpu.len += 1;
+                    }
+                }
+            }
+            Event::End => {
+                if depth == 3 && names[1] == "cpus" {
+                    each(&cpu);
+                }
+                depth -= 1;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The hart each CPU interrupt controller belongs to: `(phandle of the controller, the `reg` of the cpu node that has it as a child)`, sorted by phandle
+/// (the first in tree order wins among equals). What [`crate::aiatree::discover_with`] reads an IMSIC's `interrupts-extended` against.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IntcHarts(Vec<(u32, u32)>);
+
+impl IntcHarts {
+    /// The hart of the controller with phandle `ph`.
+    pub fn hart(&self, ph: u32) -> Option<u32> {
+        let at = self.0.partition_point(|&(p, _)| p < ph);
+        self.0.get(at).filter(|&&(p, _)| p == ph).map(|&(_, h)| h)
+    }
+
+    /// The controllers of a parsed tree (what `nodes` has under `/cpus`; empty for a tree from [`parse_boot`]).
+    pub fn from_nodes(nodes: &[Node]) -> IntcHarts {
+        let mut v = Vec::new();
+        for n in nodes {
+            let Some(ph) = crate::aiatree::phandle(n).filter(|_| n.path.starts_with("/cpus/"))
+            else {
+                continue;
+            };
+            let Some(cpu_path) = n.path.rfind('/').map(|i| &n.path[..i]) else {
+                continue;
+            };
+            let reg = nodes
+                .iter()
+                .find(|c| c.path == cpu_path)
+                .and_then(|c| c.cells("reg").first().copied());
+            if let Some(reg) = reg {
+                v.push((ph, reg));
+            }
+        }
+        v.sort_by_key(|&(p, _)| p);
+        IntcHarts(v)
+    }
+}
+
+/// [`IntcHarts`] read from the blob, a cpu at a time (T340): a child of a `/cpus` child that has a `phandle` is that cpu's interrupt controller, which is
+/// where the RISC-V binding puts it. Memory: eight bytes a hart.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+// INVARIANT: `depth` indexes `names` only below MAX_DEPTH, which `walk` enforces before it reports a node
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
+pub fn cpu_intc_harts(blob: &[u8]) -> Result<IntcHarts, FdtError> {
+    let mut names = [""; MAX_DEPTH];
+    let mut depth = 0usize;
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    // the cpu's `reg`, and where its controllers start in `out` (their hart is filled in when the cpu closes: `reg` may follow its children)
+    let mut reg: Option<u32> = None;
+    let mut first = 0usize;
+    walk(blob, |ev| {
+        let in_cpu = depth >= 3 && names[1] == "cpus";
+        match ev {
+            Event::Begin(name) => {
+                names[depth] = name;
+                depth += 1;
+                if depth == 3 && names[1] == "cpus" {
+                    reg = None;
+                    first = out.len();
+                }
+            }
+            Event::Prop(pname, value) => {
+                if depth == 3 && in_cpu && pname == "reg" {
+                    reg = value
+                        .get(..4)
+                        .map(|w| u32::from_be_bytes([w[0], w[1], w[2], w[3]]));
+                } else if depth == 4 && in_cpu && (pname == "phandle" || pname == "linux,phandle") {
+                    if let Some(w) = value.get(..4) {
+                        out.push((u32::from_be_bytes([w[0], w[1], w[2], w[3]]), u32::MAX));
+                    }
+                }
+            }
+            Event::End => {
+                if depth == 3 && in_cpu {
+                    match reg {
+                        Some(r) => {
+                            for e in out.get_mut(first..).unwrap_or_default() {
+                                e.1 = r;
+                            }
+                        }
+                        None => out.truncate(first),
+                    }
+                }
+                depth -= 1;
+            }
+        }
+        Ok(())
+    })?;
+    out.sort_by_key(|&(p, _)| p);
+    Ok(IntcHarts(out))
 }
 
 /// Every `virtio,mmio` slot in the tree, in tree order.
@@ -712,42 +966,76 @@ pub enum CacheBlockError {
     },
 }
 
-/// The cache-block sizes every hart of the tree declares (OD158 (4)): every hart (`/cpus/...`, `device_type = "cpu"`) must have both
-/// properties, each one cell holding a power of two, and the same values as every other (OD132: the harts are alike). The first fault found
-/// is the error.
-#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (`dtb::require_extensions` at boot keeps the two values)
-pub fn cache_block_sizes(nodes: &[Node]) -> Result<CacheBlocks, CacheBlockError> {
-    const PROPS: [&str; 2] = ["riscv,cbom-block-size", "riscv,cboz-block-size"];
-    let mut first: Option<[u32; 2]> = None;
-    for cpu in nodes.iter().filter(|n| crate::isa::is_cpu(n)) {
+/// The cache-block check, one hart at a time (T340): feed it every hart with [`CacheScan::cpu`], then [`CacheScan::finish`].
+#[derive(Debug, Default)]
+pub struct CacheScan {
+    first: Option<[u32; 2]>,
+    fault: Option<CacheBlockError>,
+}
+
+impl CacheScan {
+    const PROPS: [&'static str; 2] = ["riscv,cbom-block-size", "riscv,cboz-block-size"];
+
+    pub fn new() -> CacheScan {
+        CacheScan::default()
+    }
+
+    /// Check one `cpu` node (a node without `device_type = "cpu"` is not a hart). The first fault found stays the error.
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (`dtb::require_extensions`)
+    pub fn cpu(&mut self, cpu: &(impl Props + ?Sized)) {
+        if self.fault.is_some() || !crate::isa::has_cpu_type(cpu) {
+            return;
+        }
         let hart = cpu.u32_prop("reg").unwrap_or(u32::MAX);
         let mut sizes = [0u32; 2];
-        for (size, prop) in sizes.iter_mut().zip(PROPS) {
-            *size = cpu
+        for (size, prop) in sizes.iter_mut().zip(Self::PROPS) {
+            let Some(v) = cpu
                 .prop(prop)
                 .filter(|v| v.len() == 4)
                 .and_then(|_| cpu.u32_prop(prop))
                 .filter(|s| s.is_power_of_two() && *s >= 4)
-                .ok_or(CacheBlockError::Missing { hart, prop })?;
+            else {
+                self.fault = Some(CacheBlockError::Missing { hart, prop });
+                return;
+            };
+            *size = v;
         }
-        match first {
-            None => first = Some(sizes),
+        match self.first {
+            None => self.first = Some(sizes),
             Some(f) => {
-                for ((&size, &want), prop) in sizes.iter().zip(f.iter()).zip(PROPS) {
+                for ((&size, &want), prop) in sizes.iter().zip(f.iter()).zip(Self::PROPS) {
                     if size != want {
-                        return Err(CacheBlockError::Differ {
+                        self.fault = Some(CacheBlockError::Differ {
                             hart,
                             prop,
                             size,
                             first: want,
                         });
+                        return;
                     }
                 }
             }
         }
     }
-    let [cbom, cboz] = first.ok_or(CacheBlockError::NoHarts)?;
-    Ok(CacheBlocks { cbom, cboz })
+
+    pub fn finish(self) -> Result<CacheBlocks, CacheBlockError> {
+        if let Some(e) = self.fault {
+            return Err(e);
+        }
+        let [cbom, cboz] = self.first.ok_or(CacheBlockError::NoHarts)?;
+        Ok(CacheBlocks { cbom, cboz })
+    }
+}
+
+/// The cache-block sizes every hart of the tree declares (OD158 (4)): every hart (`/cpus/...`, `device_type = "cpu"`) must have both
+/// properties, each one cell holding a power of two, and the same values as every other (OD132: the harts are alike). The first fault found
+/// is the error.
+pub fn cache_block_sizes(nodes: &[Node]) -> Result<CacheBlocks, CacheBlockError> {
+    let mut scan = CacheScan::new();
+    for cpu in nodes.iter().filter(|n| crate::isa::is_cpu(n)) {
+        scan.cpu(cpu);
+    }
+    scan.finish()
 }
 
 #[cfg(test)]

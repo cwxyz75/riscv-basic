@@ -1,6 +1,6 @@
 //! The device tree OpenSBI hands the kernel (in `a1`), read from the top of RAM.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 /// The device tree's physical address (the pointer firmware passed in `a1`).
 pub static DTB: AtomicUsize = AtomicUsize::new(0);
@@ -55,11 +55,37 @@ pub fn dtb_blob() -> Option<&'static [u8]> {
 /// A list of `(address, size)` byte ranges.
 pub type Ranges = alloc::vec::Vec<(u64, u64)>;
 
+/// The tree the early boot reads, parsed **once** and kept (T340): every node but what is under `/cpus` (`kcore::fdt::parse_boot`), which cost about 4 to 5 KiB a hart
+/// in the early-boot arena, a bump allocator that never reuses a free, so a tree of a hundred harts filled it. The harts are read by `kcore::fdt::for_each_cpu`
+/// and `cpu_intc_harts` instead, one at a time. `None` for a tree that cannot be read (no tree, a bad one, one beyond the parser's limits).
+pub fn boot_tree() -> Option<&'static [kcore::fdt::Node]> {
+    // (boot code on the boot hart, before any other hart runs: the first call parses, every later one reads the result; a tree that cannot be read is not kept, and
+    // the caller that needs it stops the boot)
+    static TREE: AtomicPtr<alloc::vec::Vec<kcore::fdt::Node>> =
+        AtomicPtr::new(core::ptr::null_mut());
+    let p = TREE.load(Ordering::Acquire);
+    if !p.is_null() {
+        // SAFETY: `p` is the leaked box stored below: never freed, never written again.
+        return Some(unsafe { &*p }.as_slice());
+    }
+    let nodes = kcore::fdt::parse_boot(dtb_blob()?).ok()?;
+    let leaked = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(nodes));
+    TREE.store(leaked, Ordering::Release);
+    boot_tree()
+}
+
+/// The hart each CPU interrupt controller belongs to, read from the tree once (T340), for `kcore::aiatree::discover_with`.
+pub fn intc_harts() -> kcore::fdt::IntcHarts {
+    dtb_blob()
+        .and_then(|b| kcore::fdt::cpu_intc_harts(b).ok())
+        .unwrap_or_default()
+}
+
 pub fn memory_map() -> Option<(Ranges, Ranges)> {
     let blob = dtb_blob()?;
-    let nodes = kcore::fdt::parse(blob).ok()?;
-    let memory = kcore::fdt::memory_ranges(&nodes);
-    let mut reserved = kcore::fdt::reserved_ranges(&nodes);
+    let nodes = boot_tree()?;
+    let memory = kcore::fdt::memory_ranges(nodes);
+    let mut reserved = kcore::fdt::reserved_ranges(nodes);
     reserved.extend(kcore::fdt::reservation_block(blob));
     // the tree itself (its frames are mapped read-only, never handed out)
     reserved.push((DTB.load(Ordering::Relaxed) as u64, blob.len() as u64));
@@ -70,9 +96,8 @@ pub fn memory_map() -> Option<(Ranges, Ranges)> {
 /// the boot: nothing in the kernel assumes a rate.
 #[allow(clippy::expect_used)] // INVARIANT: boot-time refusal by design: without a rate the clock and every timer are meaningless
 pub fn init_timebase() {
-    let hz = dtb_blob()
-        .and_then(|b| kcore::fdt::parse(b).ok())
-        .and_then(|nodes| kcore::fdt::timebase_frequency(&nodes))
+    let hz = boot_tree()
+        .and_then(kcore::fdt::timebase_frequency)
         .expect("a timebase-frequency in the device tree");
     assert!(
         crate::timer::set_frequency(hz),
@@ -89,14 +114,22 @@ pub fn require_extensions() {
     let Some(blob) = dtb_blob() else {
         panic!("missing extension: no device tree to read the harts' extensions from");
     };
-    let Ok(nodes) = kcore::fdt::parse(blob) else {
+    // (a hart at a time: the tree's harts are not held, T340)
+    let mut extensions = kcore::isa::ExtensionScan::new();
+    let mut cache = kcore::fdt::CacheScan::new();
+    if kcore::fdt::for_each_cpu(blob, |cpu| {
+        extensions.cpu(cpu);
+        cache.cpu(cpu);
+    })
+    .is_err()
+    {
         panic!("missing extension: the device tree cannot be read");
-    };
-    if let Some((hart, name)) = kcore::isa::missing_extensions(&nodes).first() {
+    }
+    if let Some((hart, name)) = extensions.finish().first() {
         panic!("missing extension {name} (hart {hart}): the kernel requires RVA23S64 and the AIA (OD127)");
     }
     // OD158 (4), T261 B1: the cache-block sizes the system library's data page publishes, the same on every hart, or no boot
-    match kcore::fdt::cache_block_sizes(&nodes) {
+    match cache.finish() {
         Ok(b) => {
             CACHE_BLOCKS[0].store(b.cbom, Ordering::Relaxed);
             CACHE_BLOCKS[1].store(b.cboz, Ordering::Relaxed);
