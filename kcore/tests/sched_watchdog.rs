@@ -211,9 +211,8 @@ fn the_rule_counts_exactly_the_samples_with_progress() {
     }
 }
 
-/// The check walks the queued threads, not every record of the hart: a hart with many blocked threads (a process with tens of thousands, as the
-/// 4 GiB Kernel test holds) did the work of its whole thread count on every sample, with the run-queue lock held, and the boot never finished.
-/// The finding is the same with them there: the one queued thread is found among the blocked ones, and a blocked thread is never the finding.
+/// The check's answer with many blocked threads on the hart (a process with tens of thousands, as the 4 GiB Kernel test holds): the one queued thread is
+/// found among them. It pins the answer of `starved_on` after it began to walk the queued threads only; the cost is shown by the 4 GiB boot.
 #[test]
 fn the_check_finds_the_queued_thread_among_many_blocked_ones() {
     let s = Sched2::new(2, FixedPrio::new);

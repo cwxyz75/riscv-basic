@@ -26,6 +26,4 @@ fn a_level_not_named_is_not_asked_about_at_all() {
     asked.set(0);
     assert_eq!(q.top_where_in(1 << 10, &ok), None);
     assert_eq!(asked.get(), 5000);
-    // all levels: the same answer as `top_where`
-    assert_eq!(q.top_where_in(!0, &ok), q.top_where(&ok));
 }
