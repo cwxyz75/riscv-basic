@@ -109,3 +109,15 @@ fn the_tables_counter_is_the_cells_and_survives_arm_and_vacate() {
         space.finish_destroy_user(&mut mm);
     }
 }
+
+/// KSC4: a pooled cell keeps the growth record its process's handle table shares through `arm` and `vacate`.
+#[test]
+fn a_cell_keeps_its_growth_record_through_arm_and_vacate() {
+    use klock::aslock::AsCell;
+    let mut cell = std::sync::Arc::new(AsCell::vacant());
+    let g = cell.handle_growth().clone();
+    let space = AsCell::vacate(&mut cell);
+    assert!(std::sync::Arc::ptr_eq(&g, cell.handle_growth()), "vacate");
+    AsCell::arm(&mut cell, 7, space).ok().unwrap();
+    assert!(std::sync::Arc::ptr_eq(&g, cell.handle_growth()), "arm");
+}

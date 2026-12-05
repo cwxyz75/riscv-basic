@@ -186,8 +186,20 @@ impl HandleTable {
     /// Make room, in memory, for `n` more handles: the slots they may need and the free list that gives them back, so that neither growing nor
     /// closing a handle can fail for lack of memory after this returned `Ok` (KT9: a message must not be lost, nor a handle leaked, because an
     /// allocation failed half-way).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free.len() <= slots.len(), and both are below the encoding's 8191 slots
     pub fn reserve(&mut self, n: usize) -> Result<(), Status> {
+        let before = self.slot_bytes();
+        let r = self.reserve_room(n);
+        // (KSC4: capacity that grew is growth to settle even if the call then fails before it pushes a slot)
+        if self.slot_bytes() != before {
+            self.growth
+                .events
+                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        }
+        r
+    }
+
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: free.len() <= slots.len(), and both are below the encoding's 8191 slots
+    fn reserve_room(&mut self, n: usize) -> Result<(), Status> {
         let fresh = n.saturating_sub(self.free.len());
         self.slots
             .try_reserve(fresh)

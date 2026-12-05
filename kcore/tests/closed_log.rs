@@ -184,3 +184,30 @@ fn a_watch_without_room_overflows_the_log_and_the_flag_says_so_once() {
     assert_eq!(reg.closed_take(CLOSE_PAGER), Some((c, 9)));
     assert_eq!(reg.closed_take(CLOSE_PAGER), None);
 }
+
+/// Handles moved into queues and closed, then a sweep over the one root left: the accounting of watches agrees with the ends that live, whether the release or
+/// the sweep (`doom_slot`) freed their peers.
+#[test]
+fn the_sweep_ends_watches_and_logs_once() {
+    let mut reg = Kobjs::new();
+    let mut table = HandleTable::new(64);
+    // a watched kernel end whose user end is only reachable from a cycle
+    let (k, u) = ipc::channel_create(&mut reg, &mut table).unwrap();
+    ipc::channel_watch_peer_close(&mut reg, &table, k, CLOSE_PAGER, 5).unwrap();
+    let (x, y) = ipc::channel_create(&mut reg, &mut table).unwrap();
+    // u goes into x's peer's queue and y goes into ... the cycle: x and y each hold the other's end
+    let (a, b) = ipc::channel_create(&mut reg, &mut table).unwrap();
+    ipc::channel_write(&mut reg, &mut table, x, b"", &[u]).unwrap();
+    ipc::channel_write(&mut reg, &mut table, a, b"", &[y]).unwrap();
+    // close the handles to everything but k: x, a, b stay referenced by queued messages, y by a's peer queue
+    for h in [x, y, a, b] {
+        let _ = table.close(&mut reg, h);
+    }
+    let roots: Vec<ObjId> = vec![table.get(k).unwrap().obj];
+    reg.sweep(&roots);
+    // the cycle (x's peer's queue holds u; ...) is freed or not, whichever: the accounting must agree with the live ends
+    let alive = !ipc::channel_peer_closed(&reg, &table, k);
+    assert_eq!(reg.close_armed(CLOSE_PAGER), usize::from(alive));
+    assert_eq!(reg.closed_pending(CLOSE_PAGER).len(), usize::from(!alive));
+    assert!(!reg.closed_overflow_take(CLOSE_PAGER));
+}
