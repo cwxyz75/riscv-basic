@@ -71,7 +71,7 @@ fn growth_records_belong_to_their_tables() {
     event_create(&mut reg, &mut a).unwrap();
     assert!(ga.unsettled(), "a new slot is growth to settle");
     assert!(!gb.unsettled(), "b did not grow");
-    assert_eq!(ga.events(), 1);
+    assert!(ga.events() >= 1);
     assert_eq!(gb.events(), 0);
     // a refused settle clamps a, and only a
     a.settle_growth(|_| false);
@@ -81,8 +81,9 @@ fn growth_records_belong_to_their_tables() {
     );
     assert!(!gb.is_clamped() && !gb.unsettled());
     // growth in b while a is clamped does not make a's record move
+    let ea = ga.events();
     event_create(&mut reg, &mut b).unwrap();
-    assert_eq!(ga.events(), 1);
+    assert_eq!(ga.events(), ea);
     b.settle_growth(|_| true);
     assert!(!gb.unsettled(), "settled with its job");
     assert!(ga.unsettled(), "a still owes");
@@ -111,4 +112,18 @@ fn growth_records_belong_to_their_tables() {
     // a table made over a record shares it
     let c = HandleTable::with_growth(10, ga.clone());
     assert!(std::sync::Arc::ptr_eq(c.growth(), &ga));
+}
+
+/// KSC4: capacity a reserve grew is growth to settle even when no slot was pushed (the call that reserved failed after it).
+#[test]
+fn a_reserve_that_grew_the_table_is_growth() {
+    let mut t = HandleTable::new(100);
+    let g = t.growth().clone();
+    assert!(!g.unsettled());
+    t.reserve(40).unwrap();
+    assert!(g.unsettled(), "capacity grew with no slot pushed");
+    t.settle_growth(|_| true);
+    assert!(!g.unsettled());
+    t.reserve(40).unwrap();
+    assert!(!g.unsettled(), "room that is there already is no growth");
 }
