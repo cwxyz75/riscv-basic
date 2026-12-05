@@ -856,11 +856,12 @@ pub fn app_main() -> i32 {
                 rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
             }
         }
-        // KSC3: a thread of a child that sleeps on a private futex until it is killed (the suite's `futex_sleepers_elsewhere` row: the other processes' sleepers)
+        // KSC3: a thread of a child that sleeps on a private futex until it is killed (the suite's `futex_sleepers_elsewhere` row: the other processes' sleepers, each on a word of its own)
         152 => {
-            static W: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            // (a word of its own on its own stack: the helper's sleepers are spread over the buckets, as a process's many threads' are)
+            let w = core::sync::atomic::AtomicU32::new(0);
             loop {
-                rt::sys::futex_wait(W.as_ptr(), 0, u64::MAX);
+                rt::sys::futex_wait(w.as_ptr(), 0, u64::MAX);
             }
         }
         // OF4: a clone of a parent's region (`process_clone_region` SHARE, a forked child's MAP_SHARED mapping) sleeps on a shared futex in it

@@ -819,7 +819,11 @@ unsafe fn pi_lock(m: *mut Mutex_, wait: Wait) -> c_int {
                 return EINVAL;
             }
             // (woken to look again, or the kernel had no room for a queue: nothing changed)
-            Some(Status::Interrupted) | Some(Status::NoMemory) | Some(Status::Retry) => {
+            // (SHOULD_WAIT: the word changed under the kernel's look every time, another thread keeps storing to it: nothing was queued, look again)
+            Some(Status::Interrupted)
+            | Some(Status::NoMemory)
+            | Some(Status::Retry)
+            | Some(Status::ShouldWait) => {
                 rt::sys::thread_yield();
             }
             _ => return EINVAL,
@@ -849,11 +853,16 @@ unsafe fn pi_release(m: *mut Mutex_, kind: u32, tid: u64) {
     if w.compare_exchange(tid, 0, Ordering::Release, Ordering::Relaxed)
         .is_err()
     {
-        // (RETRY: nothing changed, the kernel waited for the word's page (a pager's): hand over again, or the waiters are never woken)
-        while Status::from_code(
-            rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind)).status,
-        ) == Some(Status::Retry)
-        {}
+        // (RETRY: nothing changed, the kernel waited for the word's page (a pager's): hand over again, or the waiters are never woken. SHOULD_WAIT: the
+        // word changed under the kernel's look every time and nothing was handed over: the same)
+        while matches!(
+            Status::from_code(
+                rt::sys::futex_unlock_pi_flags(w.as_ptr(), futex_flags_of(kind)).status,
+            ),
+            Some(Status::Retry) | Some(Status::ShouldWait)
+        ) {
+            rt::sys::thread_yield();
+        }
     }
 }
 

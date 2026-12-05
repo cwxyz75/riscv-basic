@@ -285,6 +285,11 @@ impl Queue {
         self.items.try_reserve(n).map_err(|_| NoMem)
     }
 
+    /// The oldest sleeper.
+    fn front(&self) -> Option<Waiter> {
+        self.items.get(self.head).copied()
+    }
+
     /// After `try_reserve`.
     fn push_back(&mut self, w: Waiter) {
         self.items.push(w);
@@ -615,6 +620,7 @@ impl Futexes {
         (k1, k2): (Key, Key),
         (wake, requeue): (u64, u64),
         then: &mut dyn FnMut(&[Waiter]),
+        bump: &dyn Fn(),
     ) -> Result<(usize, usize), NoMem> {
         let have = src.queued_on(k1);
         if have == 0 {
@@ -630,7 +636,7 @@ impl Futexes {
         if n_move > 0 {
             // (the arrival's room at the destination, and the room for the note of where the sleepers went: both before anything is moved)
             let room = match dst.as_deref_mut() {
-                Some(d) => d.reserve_arrival(k2).and_then(|()| src.moved_to.reserve(1)),
+                Some(d) => src.moved_to.reserve(1).and_then(|()| d.reserve_arrival(k2)),
                 None => src.reserve_arrival(k2),
             };
             if room.is_err() {
@@ -641,7 +647,7 @@ impl Futexes {
             }
         }
         let woken = src.wake_into(k1, n_wake as u64, ALL_BITS, then);
-        let moved = Self::move_front(src, &mut dst, (k1, k2), n_move);
+        let moved = Self::move_front(src, &mut dst, (k1, k2), n_move, bump);
         if moved > 0 {
             src.moved_out = src.moved_out.wrapping_add(1);
             // (the negative control `fault-futex-requeue-no-mask`: where the sleepers went is not recorded, so a search that follows the record misses them)
@@ -670,6 +676,7 @@ impl Futexes {
         dst: &mut Option<&mut Futexes>,
         (k1, k2): (Key, Key),
         n: usize,
+        bump: &dyn Fn(),
     ) -> usize {
         let mut moved = 0usize;
         while moved < n {
@@ -679,6 +686,19 @@ impl Futexes {
             };
             if reserved.is_err() {
                 break; // (the rest stay where they are: the caller is told how many moved)
+            }
+            // (the destination's bit is set in the sleeper's process's index before the source's can be cleared: a reader of the index that holds no
+            // bucket lock, the end of a process, never sees the sleeper in neither, and the epoch that the requeue bumps after the moves then says it moved)
+            if let (Some(d), Some(w)) = (dst.as_deref(), src.queues.get(&k1).and_then(Queue::front))
+            {
+                if let Some(i) = src.sleeping_on.get(&w).and_then(|s| s.index.as_ref()) {
+                    i.mark(d.bucket as usize);
+                }
+            }
+            // (and the requeue is counted in the epoch after that bit is set and before any bit is cleared: a reader of the index that read it word by word,
+            // and saw neither bucket's bit, read the epoch before it began and reads it again after the clearing it saw: the count has changed)
+            if moved == 0 {
+                bump();
             }
             let Some((w, s)) = src.detach_front(k1) else {
                 break;
@@ -978,12 +998,15 @@ impl<B: Buckets> FutexTable<B> {
     ) -> Result<Option<(usize, usize)>, NoMem> {
         let (k1, k2) = keys;
         let (b1, b2) = (self.bucket_of(k1), self.bucket_of(k2));
+        let bump = || {
+            self.buckets
+                .requeue_epoch()
+                .fetch_add(1, crate::sync::Ordering::SeqCst);
+        };
         let finish = |r: Result<(usize, usize), NoMem>| -> Result<Option<(usize, usize)>, NoMem> {
             let (woken, moved) = r?;
             if moved > 0 {
-                self.buckets
-                    .requeue_epoch()
-                    .fetch_add(1, crate::sync::Ordering::SeqCst);
+                bump();
             }
             Ok(Some((woken, moved)))
         };
@@ -992,7 +1015,7 @@ impl<B: Buckets> FutexTable<B> {
                 if !check() {
                     return Ok(None);
                 }
-                finish(Futexes::requeue(f, None, keys, counts, &mut then))
+                finish(Futexes::requeue(f, None, keys, counts, &mut then, &bump))
             });
         }
         if cfg!(feature = "fault-futex-requeue-two-phase") {
@@ -1032,7 +1055,14 @@ impl<B: Buckets> FutexTable<B> {
                     return Ok(None);
                 }
                 let (src, dst) = if b1 < b2 { (flo, fhi) } else { (fhi, flo) };
-                finish(Futexes::requeue(src, Some(dst), keys, counts, &mut then))
+                finish(Futexes::requeue(
+                    src,
+                    Some(dst),
+                    keys,
+                    counts,
+                    &mut then,
+                    &bump,
+                ))
             })
         })
     }
@@ -1078,11 +1108,24 @@ impl<B: Buckets> FutexTable<B> {
     /// Look for `who` from the bucket `home` it queued in, through the buckets the requeues sent sleepers to (each bucket's `moved_to`, followed until no new
     /// bucket is named); with `remove` it is taken out where it is found. Returns the futex it sleeps on, if it was found.
     ///
-    /// One look is enough, whatever requeues run meanwhile: a requeue records the destination in the source's `moved_to` in the same locked section
-    /// that moves the sleeper there (both buckets held), so a look that finds a bucket the sleeper has left has read the next bucket from it, and that
-    /// bucket's lock is not free before the move has been made; by induction along the sleeper's path it is found where it is. (No cap on the number of
-    /// buckets: the buckets named are a set, `Bits`; when that cannot be had for want of memory the look is a full pass, `search_all`.)
+    /// One look finds a sleeper that moves forward, whatever requeues run meanwhile: a requeue records the destination in the source's `moved_to` in the
+    /// same locked section that moves the sleeper there (both buckets held), so a look that finds a bucket the sleeper has left has read the next bucket
+    /// from it, and that bucket's lock is not free before the move has been made; by induction along the sleeper's path it is found where it is. A sleeper
+    /// requeued **back** to a bucket the look has left (a path that returns to a bucket) is not: the look reads the requeue epoch first and repeats when it
+    /// has moved by the end of a look that found nothing, as `search_all` does. (No cap on the number of buckets: the buckets named are a set, `Bits`; when
+    /// that cannot be had for want of memory the look is a full pass.)
     fn search(&self, home: usize, who: Waiter, remove: bool) -> Option<Key> {
+        loop {
+            let e = self.epoch();
+            let found = self.search_once(home, who, remove);
+            if found.is_some() || self.epoch() == e {
+                return found;
+            }
+        }
+    }
+
+    /// One walk of `search`.
+    fn search_once(&self, home: usize, who: Waiter, remove: bool) -> Option<Key> {
         let n = self.buckets.count();
         let (Some(mut seen), Some(mut todo)) = (Bits::new(n), Bits::new(n)) else {
             return self.search_all(who, remove);

@@ -313,7 +313,8 @@ impl Donations {
     }
 
     /// A donor of `owner` that waits for a PI futex, and the futex's key: where the owner's death looks for the futexes it owned. The donors are
-    /// walked from the most recent; the edges of calls and fences are passed over.
+    /// walked from the most recent; the edges of calls and fences are passed over (so the look is as long as the run of such edges in front of the first PI waiter, bounded by
+    /// the owner's donors, not constant: PF1 counts the walk in `work`, and the owner's death asks once per futex it owned).
     pub fn pi_donor(&self, owner: Tid) -> Option<(Tid, Key)> {
         self.ins(owner)
             .find_map(|d| self.nodes.get(&d).and_then(|n| n.pi_key).map(|k| (d, k)))

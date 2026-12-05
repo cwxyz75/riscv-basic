@@ -70,13 +70,17 @@ fn table(n: usize) -> Arc<Table> {
 /// Two shared keys whose buckets are in the order asked for: `first_is_lower` is whether the requeue's source bucket is below its destination's (a sweep of
 /// the buckets upwards meets a sleeper that a requeue moves down after it has passed, only when the source is the higher).
 fn keys(n: usize, first_is_lower: bool) -> (Key, Key) {
-    let a = Key::shared(7, 0x40);
-    for off in (0x44..0x4000u64).step_by(4) {
-        let b = Key::shared(7, off);
-        if bucket_of(a, n) != bucket_of(b, n)
-            && (bucket_of(a, n) < bucket_of(b, n)) == first_is_lower
-        {
-            return (a, b);
+    for first in (0x40..0x80u64).step_by(4) {
+        let a = Key::shared(7, first);
+        for off in (0x84..0x4000u64).step_by(4) {
+            let b = Key::shared(7, off);
+            // (in a table of more than 64 buckets, buckets of two words of a process's index: the bit a requeue clears and the one it sets are not in one word)
+            if bucket_of(a, n) != bucket_of(b, n)
+                && (bucket_of(a, n) < bucket_of(b, n)) == first_is_lower
+                && (n <= 64 || bucket_of(a, n) / 64 != bucket_of(b, n) / 64)
+            {
+                return (a, b);
+            }
         }
     }
     unreachable!("two keys in two buckets")
@@ -437,23 +441,29 @@ fn shuttle_the_races_at_256_buckets() {
 /// requeue made by another process (which reaches the process's index only through the sleepers' records): every sleeper of the process is taken out,
 /// the index is empty, and nothing is left, whichever bucket is lower (the sweep that has passed the destination finds the sleeper there on its second look).
 fn quiet_destroy_by_index_takes_requeued_sleepers(n: usize, first_is_lower: bool) {
+    quiet_destroy_of(n, first_is_lower, 2);
+}
+
+/// `quiet_destroy_by_index_takes_requeued_sleepers` with `sleepers` of them: with one, the moment the requeue has taken it out of the first bucket and not
+/// yet put it in the second leaves the process's index empty unless the destination's bit is set first.
+fn quiet_destroy_of(n: usize, first_is_lower: bool, sleepers: u64) {
     let (k1, k2) = keys(n, first_is_lower);
     let t = table(n);
     let index = ProcIndex::new(n).unwrap();
-    for w in [1u64, 2] {
+    for w in 1..=sleepers {
         t.enqueue_indexed(k1, (5, ALL_BITS), w, Some(&index), || true)
             .unwrap()
             .unwrap();
     }
     let ta = t.clone();
     let a = thread::spawn(move || {
-        ta.requeue((k1, k2), (0, 2), || true, |_| {})
+        ta.requeue((k1, k2), (0, sleepers), || true, |_| {})
             .unwrap()
             .unwrap()
     });
     t.forget_process_quiet(5, &index);
     a.join().unwrap();
-    assert!(t.is_empty(), "a sleeper of the dead process was missed");
+    assert!(t.is_empty(), "a sleeper of the dead process was missed: n={n} lower={first_is_lower} sleepers={sleepers} idx={}", index.count());
     assert!(
         index.is_empty(),
         "the process's index names a bucket it has no sleeper in"
@@ -482,5 +492,70 @@ fn shuttle_quiet_destroy_by_index_takes_requeued_sleepers() {
             move || quiet_destroy_by_index_takes_requeued_sleepers(n, true),
             3000,
         );
+    }
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_quiet_destroy_of_one_requeued_sleeper() {
+    for lower in [false, true] {
+        model(move || quiet_destroy_of(N64, lower, 1));
+        model(move || quiet_destroy_of(N256, lower, 1));
+    }
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_quiet_destroy_of_one_requeued_sleeper() {
+    for n in [N64, N256] {
+        for lower in [false, true] {
+            shuttle::check_random(move || quiet_destroy_of(n, lower, 1), 3000);
+        }
+    }
+}
+
+/// A sleeper that gives up while a requeue sends it to a second bucket and back (the second requeue's destination is the bucket the first left): the
+/// look from its own bucket may pass the first before the sleeper returns to it, and finds it only by looking again (the requeue epoch moved).
+fn give_up_finds_a_sleeper_requeued_there_and_back(n: usize, first_is_lower: bool) {
+    let (k1, k2) = keys(n, first_is_lower);
+    let t = table(n);
+    let mark = t
+        .enqueue_if(k1, (1, ALL_BITS), 9, || true)
+        .unwrap()
+        .unwrap();
+    let ta = t.clone();
+    let a = thread::spawn(move || {
+        ta.requeue((k1, k2), (0, 1), || true, |_| {})
+            .unwrap()
+            .unwrap();
+        ta.requeue((k2, k1), (0, 1), || true, |_| {})
+            .unwrap()
+            .unwrap();
+    });
+    let left = t.leave(k1, mark, 9);
+    a.join().unwrap();
+    assert!(left, "the sleeper was not found to be taken out");
+    assert!(
+        t.is_empty(),
+        "an entry is left for a thread that is no longer asleep"
+    );
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_give_up_finds_a_sleeper_requeued_there_and_back() {
+    for lower in [false, true] {
+        model(move || give_up_finds_a_sleeper_requeued_there_and_back(N64, lower));
+    }
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_give_up_finds_a_sleeper_requeued_there_and_back() {
+    for n in [N64, N256] {
+        for lower in [false, true] {
+            shuttle::check_random(
+                move || give_up_finds_a_sleeper_requeued_there_and_back(n, lower),
+                3000,
+            );
+        }
     }
 }

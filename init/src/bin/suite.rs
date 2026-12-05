@@ -32689,6 +32689,15 @@ fn a_pi_unlock_after_a_give_up_stays_in_user_mode() -> Outcome {
     pi_reset();
     ensure_eq!(pi_lock(&PI_WORD, u64::MAX), 0, "taken again");
     let stays = new_thread(pi_high_waiter, 0)?;
+    // (the one that stays is queued before the other starts, so that the give-up is not the last waiter's)
+    let until = sys::clock_get() + 5_000;
+    while PI_WORD.load(Ordering::SeqCst) & WAITERS == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    ensure!(
+        PI_WORD.load(Ordering::SeqCst) & WAITERS != 0,
+        "the waiter that stays queued"
+    );
     let t = new_thread(pi_gives_up, 0)?;
     let until = sys::clock_get() + 5_000;
     while PI_RESULT_A.load(Ordering::SeqCst) != i64::from(S::TimedOut.code()) as u64
@@ -39280,7 +39289,7 @@ fn kill_and_end_cost(arg: u64, ready: bool) -> Result<u64, Detail> {
 }
 
 /// KSC3 (F4, `futex_sleepers_elsewhere`): the end of a process that sleeps on a futex costs the same whatever the other processes' sleepers are. `n`
-/// threads of a helper process sleep on one private word (`crash` mode 152). The end of any process costs more with more threads in the system (the
+/// threads of a helper process each sleep on a private word of their own (`crash` mode 152), so the helper has sleepers in every bucket. The end of any process costs more with more threads in the system (the
 /// reclaim sweep of its teardown looks at every object, a thread's among them), so the figure is what the victim's own sleeper adds: the end of a victim with
 /// one sleeper of its own (mode 151) less the end of one without (mode 16). A teardown that looked in every bucket, or through every sleeper, for the
 /// victim's would add to it with the helper's.

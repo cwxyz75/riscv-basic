@@ -481,7 +481,8 @@ impl PiFutexes {
     ) -> bool {
         let key = key.into();
         let poison = self.end_record_of(d, dead, key, word, sink);
-        if d.target(donor) == Some(dead) {
+        // (a donor whose edge does not name this key is left to its own record: it is not this futex's waiter)
+        if d.target(donor) == Some(dead) && d.pi_key(donor) == Some(key) {
             sink(d.revoke(donor).as_slice());
         }
         poison
