@@ -1543,6 +1543,16 @@ fn copy_sync() {
     }
 }
 
+/// The stranger look (`kcore::aspace::Vmos::strangers_check`) a killed thread's call kept in the family of VMO `vmo` is not going to be asked for again:
+/// it goes (ASF1, OD292). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn look_abandon(vmo: u64, look: u64) {
+    any_state(|_| {
+        let mut mem = crate::vmofam::Session::local();
+        mem.fam(vmo).vmos.strangers_abandon(look);
+    });
+}
+
 /// The point between two sections of the copy sync (KW1, ASF1, OD290): in a call's tail a preemption point (`irq::window`); in a **page fault's tail, and
 /// wherever the caller holds the big lock** (X7 keeps a window off those), the big lock is let go and a switch point is passed as the reclaim pass's
 /// `Between::Switch` is (`bkl::released`, then `irq::without`'s own `preempt_point`), then taken again: nothing else is held, and the callers that hold
