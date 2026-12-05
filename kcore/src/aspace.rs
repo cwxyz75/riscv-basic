@@ -1356,11 +1356,53 @@ pub struct StrangerLook {
     tid: u64,
     key: StrangerKey,
     cursor: StrangerCursor,
-    /// A mapping by a stranger was made behind the cursor since the look began (`Vmos::look_note`): `(node, owner)` of it. The answer is `Found` while
-    /// that owner still maps the window in the node, whatever the rest of the look sees.
-    found: Option<(u64, u64)>,
+    /// The mappings by strangers made behind the cursor since the look began (`Vmos::look_note`). The answer is `Found` while any of them is still there,
+    /// whatever the rest of the look sees.
+    noted: Noted,
     /// The store's call count when the look last ran.
     used: u64,
+}
+
+impl StrangerLook {
+    fn fresh(tid: u64, key: StrangerKey) -> StrangerLook {
+        StrangerLook {
+            tid,
+            key,
+            cursor: StrangerCursor::default(),
+            noted: Noted::default(),
+            used: 0,
+        }
+    }
+}
+
+/// The `(node, owner)` of the strangers' mappings a look was told of: a few, and past them a sticky mark (five distinct strangers mapping the window
+/// behind the cursor in one look is refusal enough, and nothing has to grow in a hold that cannot fail).
+#[derive(Clone, Copy, Debug, Default)]
+struct Noted {
+    items: [(u64, u64); NOTED_MAX],
+    n: usize,
+    overflow: bool,
+}
+
+const NOTED_MAX: usize = 4;
+
+impl Noted {
+    fn is_empty(&self) -> bool {
+        self.n == 0 && !self.overflow
+    }
+
+    fn add(&mut self, node: u64, owner: u64) {
+        if self.items.iter().take(self.n).any(|&i| i == (node, owner)) {
+            return;
+        }
+        match self.items.get_mut(self.n) {
+            Some(place) => {
+                *place = (node, owner);
+                self.n = self.n.saturating_add(1);
+            }
+            None => self.overflow = true,
+        }
+    }
 }
 
 /// The looks a store keeps under way: a list that grows with the calls that are making a check, and holds nothing when none is (OD292).
@@ -2136,10 +2178,10 @@ impl Vmos {
         for l in looks.looks.iter_mut() {
             if restart {
                 l.cursor = StrangerCursor::default();
-                l.found = None;
+                l.noted = Noted::default();
                 continue;
             }
-            if l.found.is_some() || at.is_none_or(|i| i > l.cursor.slot) {
+            if l.noted.overflow || at.is_none_or(|i| i > l.cursor.slot) {
                 continue;
             }
             let mut left = usize::MAX;
@@ -2156,7 +2198,7 @@ impl Vmos {
                 && lo < m.vmo_page.saturating_add(m.pages)
                 && meter.is_some_and(|j| j != l.key.job)
             {
-                l.found = Some((id, owner));
+                l.noted.add(id, owner);
             }
         }
         self.stranger_looks = Some(looks);
@@ -2208,8 +2250,9 @@ impl Vmos {
         key: &StrangerKey,
         job_of: &dyn Fn(u64) -> Option<JobId>,
     ) -> Strangers {
-        let mut look = self.look_take(key);
-        if look.found.is_some() {
+        let mut look = StrangerLook::fresh(self.logger, *key);
+        self.look_take(key, &mut look);
+        if !look.noted.is_empty() {
             self.drop_looks_if_empty();
             return Strangers::Found;
         }
@@ -2218,41 +2261,53 @@ impl Vmos {
             self.drop_looks_if_empty();
             return r;
         }
-        self.look_keep(look)
+        self.look_keep(&look)
     }
 
-    /// The calling thread's look taken out of the store (a new one when it has none, or its own was for another question); expired looks go. A `found`
-    /// whose mapping is gone (its owner unmapped the window meanwhile) is cleared, so a stale one does not refuse a later call. A frame of its own (KT13).
+    /// The calling thread's look taken out of the store (a new one when it has none, or its own was for another question); expired looks go. A noted
+    /// stranger whose mapping is gone (its owner unmapped the window meanwhile) is dropped, so a stale one does not refuse a later call. A frame of its own (KT13).
     #[inline(never)]
-    fn look_take(&mut self, key: &StrangerKey) -> StrangerLook {
-        let mut look = self.look_find(key).unwrap_or(StrangerLook {
-            tid: self.logger,
-            key: *key,
-            cursor: StrangerCursor::default(),
-            found: None,
-            used: 0,
-        });
-        if let Some((node, owner)) = look.found {
-            if !self.owner_still_shows(key, node, owner) {
-                look.found = None;
+    fn look_take(&mut self, key: &StrangerKey, look: &mut StrangerLook) {
+        if !self.look_find(key, look) {
+            *look = StrangerLook::fresh(self.logger, *key);
+        }
+        // (a stranger that mapped and went does not refuse a later call: only those still there count; past the few, the mark stays)
+        let mut kept = 0;
+        for i in 0..look.noted.n {
+            let (node, owner) = look.noted.items.get(i).copied().unwrap_or_default();
+            if self.owner_still_shows(key, node, owner) {
+                if let Some(place) = look.noted.items.get_mut(kept) {
+                    *place = (node, owner);
+                }
+                kept = kept.saturating_add(1);
             }
         }
-        look
+        look.noted.n = kept;
     }
 
-    /// The calling thread's look for `key`, out of the store, if it has one (expired looks go); one for another question is dropped. A frame of its own
-    /// (KT13).
+    /// The calling thread's look for `key`, out of the store into `out`, if it has one (`false`: none; expired looks go; one for another question is
+    /// dropped). A frame of its own (KT13).
     #[inline(never)]
-    fn look_find(&mut self, key: &StrangerKey) -> Option<StrangerLook> {
+    fn look_find(&mut self, key: &StrangerKey, out: &mut StrangerLook) -> bool {
         let tid = self.logger;
-        let l = self.stranger_looks.as_mut()?;
+        let Some(l) = self.stranger_looks.as_mut() else {
+            return false;
+        };
         l.clock = l.clock.wrapping_add(1);
         let now = l.clock;
         l.looks
             .retain(|k| now.wrapping_sub(k.used) <= STRANGER_LOOK_TTL);
-        let i = l.looks.iter().position(|k| k.tid == tid)?;
-        let k = l.looks.remove(i);
-        (k.key == *key).then_some(k)
+        let Some(i) = l.looks.iter().position(|k| k.tid == tid) else {
+            return false;
+        };
+        let found = l.looks.get(i).is_some_and(|k| k.key == *key);
+        if found {
+            if let Some(k) = l.looks.get(i) {
+                *out = *k;
+            }
+        }
+        l.looks.remove(i);
+        found
     }
 
     /// Does `owner` still map pages of the window `key` asks about in node `node`? A run of entries longer than a budget answers yes (the conservative
@@ -2286,7 +2341,7 @@ impl Vmos {
     /// Keep `look` (the budget ended) and post the need that makes the kernel ask again: `More`, or `NoRoom` when the heap has none for it (a frame of its
     /// own: KT13).
     #[inline(never)]
-    fn look_keep(&mut self, mut look: StrangerLook) -> Strangers {
+    fn look_keep(&mut self, look: &StrangerLook) -> Strangers {
         if self.stranger_looks.is_none() {
             match StrangerLooks::made() {
                 Some(b) => self.stranger_looks = Some(b),
@@ -2296,13 +2351,13 @@ impl Vmos {
         let Some(l) = self.stranger_looks.as_mut() else {
             return Strangers::NoRoom;
         };
-        look.used = l.clock;
+        let used = l.clock;
         if l.looks.try_reserve(1).is_err() {
             self.drop_looks_if_empty();
             return Strangers::NoRoom;
         }
         let (id, vmo) = (look.tid, look.key.id);
-        l.looks.push(look);
+        l.looks.push(StrangerLook { used, ..*look });
         // (the call answers RETRY: the kernel asks the thread to make it again after a point, and names the look by its thread if the thread is killed first)
         self.need = Some(PagerNeed {
             pager: LOOK_PAGER,

@@ -444,3 +444,89 @@ fn a_stranger_that_mapped_and_went_does_not_refuse_a_later_call_and_a_killed_thr
     vmos.strangers_abandon(12);
     std::mem::forget(stranger);
 }
+
+/// Calls until the thread (`set_logger`) gets an answer for `key`.
+fn calls_to_finish(
+    vmos: &mut Vmos,
+    key: &StrangerKey,
+    job_of: &dyn Fn(u64) -> Option<JobId>,
+) -> (usize, Strangers) {
+    for n in 1..1000 {
+        let r = vmos.strangers_check(key, job_of);
+        if r != Strangers::More {
+            return (n, r);
+        }
+    }
+    panic!("no answer");
+}
+
+/// A thread's look is its own: another thread's identical question does not take it over; a question of another key replaces it; a killed thread's look is
+/// gone (the next question starts at the beginning).
+#[test]
+fn a_look_belongs_to_its_thread() {
+    let (mut vmos, _jobs, root, ja, _jb) = bare_family(300);
+    let job_of = |_: u64| Some(ja);
+    let key = key_of(root, ja, 3);
+    let (full, _) = {
+        vmos.set_logger(1);
+        calls_to_finish(&mut vmos, &key, &job_of)
+    };
+    assert!(full >= 3, "the family needs {full} calls");
+    // (thread 1 goes three calls in; thread 2's identical question starts at the beginning)
+    vmos.set_logger(1);
+    for _ in 0..full - 1 {
+        assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    }
+    vmos.set_logger(2);
+    assert_eq!(
+        vmos.strangers_check(&key, &job_of),
+        Strangers::More,
+        "thread 2 took over thread 1's look"
+    );
+    // (thread 1 asks another question: its look is replaced, and the first question starts again)
+    vmos.set_logger(1);
+    assert_eq!(
+        vmos.strangers_check(&key_of(root, ja, 4), &job_of),
+        Strangers::More
+    );
+    assert_eq!(
+        calls_to_finish(&mut vmos, &key, &job_of).0,
+        full,
+        "the replaced look was kept"
+    );
+    // (a killed thread's look goes: thread 3 is part-way, is abandoned, and starts again)
+    vmos.set_logger(3);
+    for _ in 0..full - 1 {
+        assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    }
+    vmos.strangers_abandon(3);
+    assert_eq!(
+        calls_to_finish(&mut vmos, &key, &job_of).0,
+        full,
+        "an abandoned look was kept"
+    );
+}
+
+/// Two strangers map behind the cursor, the first goes: the second is still found (a look that noted only the first would clear it with it).
+#[test]
+fn two_strangers_behind_the_cursor_one_gone_is_still_found() {
+    let mut mm = Mm {
+        db: FrameDb::new(4000, 4000),
+        mem: FakeMem::default(),
+    };
+    let (mut vmos, mut jobs, root, ja, jb) = bare_family(300);
+    let job_of = |o: u64| Some(if o >= 700 { jb } else { ja });
+    let key = key_of(root, ja, 3);
+    vmos.set_logger(1);
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    assert_eq!(vmos.strangers_check(&key, &job_of), Strangers::More);
+    let mut a = mapper(&mut mm, &mut vmos, &mut jobs, (700, jb), (root, 3));
+    let b = mapper(&mut mm, &mut vmos, &mut jobs, (701, jb), (root, 3));
+    a.unmap_range(&mut mm, &mut vmos, &mut jobs, BASE, PAGE)
+        .unwrap();
+    assert_eq!(
+        calls_to_finish(&mut vmos, &key, &job_of).1,
+        Strangers::Found
+    );
+    std::mem::forget((a, b));
+}
