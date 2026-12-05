@@ -203,6 +203,14 @@ pub enum Deq {
 /// each (T271 PR B, OD223).
 pub struct PrioQueues {
     levels: Vec<BTreeMap<u64, Tid>>,
+    /// T339: the same threads, by whom they may move to. A level's threads with no affinity (`movable`, by sequence number) and its pinned ones
+    /// (`pinned`, by the hart they are pinned to, then sequence number), so that "the first thread of this level that hart `h` may take" is a lookup in
+    /// two maps, not a walk past every thread pinned elsewhere (a walk with the queue's lock held, in the pull of an idle hart). Only the threads put
+    /// with `push_back_for` or `push_front_for` are indexed by their affinity; a thread put with `push_back` is movable.
+    movable: Vec<BTreeMap<u64, Tid>>,
+    pinned: Vec<BTreeMap<(u8, u64), Tid>>,
+    /// The hart each pinned queued thread is pinned to (`remove` finds its entry in `pinned` by it).
+    pins: BTreeMap<Tid, u8>,
     mask: u64,
     /// Each queued thread's place: its level in the top byte, its sequence number below (one word, so the index's nodes stay in a small size
     /// class: the scheduler's records are charged per thread, `THREAD_RECORD_BYTES`).
@@ -222,6 +230,9 @@ impl PrioQueues {
     pub fn new() -> PrioQueues {
         PrioQueues {
             levels: (0..=PRIO_MAX as usize).map(|_| BTreeMap::new()).collect(),
+            movable: (0..=PRIO_MAX as usize).map(|_| BTreeMap::new()).collect(),
+            pinned: (0..=PRIO_MAX as usize).map(|_| BTreeMap::new()).collect(),
+            pins: BTreeMap::new(),
             mask: 0,
             at: BTreeMap::new(),
             next_back: 1 << 55,
@@ -229,23 +240,39 @@ impl PrioQueues {
         }
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p <= PRIO_MAX = 63 and `levels` has 64 entries
-    fn put(&mut self, p: Prio, t: Tid, seq: u64) {
+    fn put(&mut self, p: Prio, t: Tid, seq: u64, pin: Option<u8>) {
         self.remove(t); // (a thread is queued once: a second push moves it)
         self.levels[p as usize].insert(seq, t);
+        match pin {
+            None => {
+                self.movable[p as usize].insert(seq, t);
+            }
+            Some(h) => {
+                self.pinned[p as usize].insert((h, seq), t);
+                self.pins.insert(t, h);
+            }
+        }
         self.mask |= 1 << p;
         self.at.insert(t, (u64::from(p) << 56) | seq);
     }
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^55 pushes would take centuries
     pub fn push_back(&mut self, p: Prio, t: Tid) {
+        self.push_back_for(p, t, None);
+    }
+    pub fn push_front(&mut self, p: Prio, t: Tid) {
+        self.push_front_for(p, t, None);
+    }
+    /// `push_back` of a thread pinned to hart `pin` (`None`: it may run anywhere).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^55 pushes would take centuries
+    pub fn push_back_for(&mut self, p: Prio, t: Tid, pin: Option<u8>) {
         let seq = self.next_back;
         self.next_back += 1;
-        self.put(p, t, seq);
+        self.put(p, t, seq, pin);
     }
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^55 pushes would take centuries
-    pub fn push_front(&mut self, p: Prio, t: Tid) {
+    pub fn push_front_for(&mut self, p: Prio, t: Tid, pin: Option<u8>) {
         let seq = self.next_front;
         self.next_front -= 1;
-        self.put(p, t, seq);
+        self.put(p, t, seq, pin);
     }
     /// The best queued level.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mask is non-zero, so leading_zeros <= 63
@@ -255,18 +282,17 @@ impl PrioQueues {
     #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
     pub fn pop_best(&mut self) -> Option<Tid> {
         let p = self.top()?;
-        let t = self.levels[p as usize].pop_first().map(|(_, t)| t);
+        let (seq, t) = self.levels[p as usize].pop_first()?;
+        self.unindex(p, seq, t);
         if self.levels[p as usize].is_empty() {
             self.mask &= !(1 << p);
             self.levels[p as usize] = BTreeMap::new(); // (an empty map keeps its root node; an idle queue holds nothing)
         }
-        if let Some(t) = t {
-            self.at.remove(&t);
-            if self.at.is_empty() {
-                self.at = BTreeMap::new();
-            }
+        self.at.remove(&t);
+        if self.at.is_empty() {
+            self.at = BTreeMap::new();
         }
-        t
+        Some(t)
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p <= PRIO_MAX = 63 and `levels` has 64 entries
     pub fn remove(&mut self, t: Tid) -> bool {
@@ -277,6 +303,7 @@ impl PrioQueues {
         if self.at.is_empty() {
             self.at = BTreeMap::new();
         }
+        self.unindex(p, seq, t);
         let level = &mut self.levels[p as usize];
         level.remove(&seq);
         if level.is_empty() {
@@ -284,6 +311,85 @@ impl PrioQueues {
             *level = BTreeMap::new();
         }
         true
+    }
+    /// Take thread `t` (at level `p`, sequence `seq`) out of the movable or pinned index (T339); the maps are let go when they empty, as `levels` are.
+    #[allow(clippy::indexing_slicing)] // INVARIANT: p is a level below 64 and the three vectors have 64 entries
+    fn unindex(&mut self, p: Prio, seq: u64, t: Tid) {
+        match self.pins.remove(&t) {
+            Some(h) => {
+                let m = &mut self.pinned[p as usize];
+                m.remove(&(h, seq));
+                if m.is_empty() {
+                    *m = BTreeMap::new();
+                }
+                if self.pins.is_empty() {
+                    self.pins = BTreeMap::new();
+                }
+            }
+            None => {
+                let m = &mut self.movable[p as usize];
+                m.remove(&seq);
+                if m.is_empty() {
+                    *m = BTreeMap::new();
+                }
+            }
+        }
+    }
+    /// The oldest thread of level `p` that `skip` does not refuse, with its sequence number (a frame of its own each: KT13).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
+    #[inline(never)]
+    fn first_any(&self, p: Prio, skip: &dyn Fn(Tid) -> bool) -> Option<(u64, Tid)> {
+        let m = self.levels.get(p as usize)?;
+        m.iter().find(|&(_, &t)| !skip(t)).map(|(&q, &t)| (q, t))
+    }
+    /// `first_any` among the threads of the level that may run anywhere.
+    #[inline(never)]
+    fn first_movable(&self, p: Prio, skip: &dyn Fn(Tid) -> bool) -> Option<(u64, Tid)> {
+        let m = self.movable.get(p as usize)?;
+        m.iter().find(|&(_, &t)| !skip(t)).map(|(&q, &t)| (q, t))
+    }
+    /// `first_any` among the threads of the level pinned to hart `h`.
+    #[inline(never)]
+    fn first_pinned(&self, p: Prio, h: u8, skip: &dyn Fn(Tid) -> bool) -> Option<(u64, Tid)> {
+        let m = self.pinned.get(p as usize)?;
+        m.range((h, 0)..=(h, u64::MAX))
+            .find(|&(_, &t)| !skip(t))
+            .map(|(&(_, q), &t)| (q, t))
+    }
+    /// The best queued thread (best level first, oldest first within it) that `sel` admits and `skip` does not refuse, over the levels `levels` names
+    /// (T339). The cost is the occupied levels and the threads `skip` refuses (the threads in transit: one per hart at most), **not** the threads `sel`
+    /// does not admit: those are in the other index, or past the range asked for, and are never looked at.
+    #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mask's bits are levels below 64, so 63 - leading_zeros does not underflow
+    pub fn top_for(
+        &self,
+        levels: u64,
+        sel: Sel,
+        skip: &dyn Fn(Tid) -> bool,
+    ) -> Option<(Tid, Prio)> {
+        let mut left = self.mask & levels;
+        while left != 0 {
+            let p = 63 - left.leading_zeros() as Prio;
+            left &= !(1u64 << p);
+            let found = match sel {
+                Sel::Any => self.first_any(p, skip),
+                Sel::Movable => self.first_movable(p, skip),
+                Sel::For(h) => {
+                    let (free, own) = (
+                        self.first_movable(p, skip),
+                        self.first_pinned(p, h as u8, skip),
+                    );
+                    match (free, own) {
+                        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                        (a, b) => a.or(b),
+                    }
+                }
+            };
+            if let Some((_, t)) = found {
+                return Some((t, p));
+            }
+        }
+        None
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p comes from the mask, so it is below 64
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the mask's bits are levels below 64, so 63 - leading_zeros does not underflow
@@ -326,6 +432,25 @@ impl PrioQueues {
     }
 }
 
+/// Which queued threads a look for work admits (T339): any, those that may run on any hart, or those hart `h` may run (no affinity, or pinned to `h`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sel {
+    Any,
+    Movable,
+    For(usize),
+}
+
+impl Sel {
+    /// Does a thread of this affinity pass?
+    pub fn admits(self, affinity: Option<u8>) -> bool {
+        match self {
+            Sel::Any => true,
+            Sel::Movable => affinity.is_none(),
+            Sel::For(h) => affinity.is_none_or(|a| a as usize == h),
+        }
+    }
+}
+
 /// A band's class (SCHED-SMP-SPEC 4.3).
 pub trait Class {
     fn name(&self) -> &'static str;
@@ -340,6 +465,18 @@ pub trait Class {
     /// `top_where` over the levels `levels` names (bit `p`: effective priority `p`); a class that does not queue by level asks `ok` of every thread.
     fn top_where_in(&self, _levels: u64, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
         self.top_where(ok)
+    }
+    /// The best queued thread over the levels `levels` names that `sel` admits and `skip` does not refuse (T339: the cost of the occupied levels and the
+    /// refused threads, not of the threads `sel` does not admit; `PrioQueues` keeps them apart). A class that does not index its queue by affinity asks
+    /// `slow` (does this thread's affinity pass `sel`?) of every thread.
+    fn top_for(
+        &self,
+        levels: u64,
+        sel: Sel,
+        skip: &dyn Fn(Tid) -> bool,
+        slow: &dyn Fn(Tid, Sel) -> bool,
+    ) -> Option<(Tid, Prio)> {
+        self.top_where_in(levels, &|t| !skip(t) && slow(t, sel))
     }
     /// Should a queued thread of this class replace `cur` right now?
     fn preempts(&self, cur: &ThreadSched, now: Time) -> bool;
@@ -366,17 +503,17 @@ fn enqueue_common(q: &mut PrioQueues, t: &mut ThreadSched, how: Enq, slice: Time
     match how {
         Enq::Preempted => {
             t.slice_left = t.slice_left.max(1);
-            q.push_front(t.eff, t.tid);
+            q.push_front_for(t.eff, t.tid, t.affinity);
         }
         // a priority change keeps the slice the thread had (it moves to the back of its new level, not a new turn); so does a
         // migration: moving harts is not a new turn either
         Enq::AttrChanged | Enq::Migrated => {
             t.slice_left = t.slice_left.max(1);
-            q.push_back(t.eff, t.tid);
+            q.push_back_for(t.eff, t.tid, t.affinity);
         }
         _ => {
             t.slice_left = slice;
-            q.push_back(t.eff, t.tid);
+            q.push_back_for(t.eff, t.tid, t.affinity);
         }
     }
 }
@@ -421,6 +558,15 @@ impl Class for FixedPrio {
     }
     fn top_where_in(&self, levels: u64, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
         self.q.top_where_in(levels, ok)
+    }
+    fn top_for(
+        &self,
+        levels: u64,
+        sel: Sel,
+        skip: &dyn Fn(Tid) -> bool,
+        _slow: &dyn Fn(Tid, Sel) -> bool,
+    ) -> Option<(Tid, Prio)> {
+        self.q.top_for(levels, sel, skip)
     }
     fn preempts(&self, cur: &ThreadSched, _now: Time) -> bool {
         self.q.top().is_some_and(|p| p > cur.eff)
@@ -595,6 +741,15 @@ impl Class for RtClass {
     }
     fn top_where_in(&self, levels: u64, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
         self.q.top_where_in(levels, ok)
+    }
+    fn top_for(
+        &self,
+        levels: u64,
+        sel: Sel,
+        skip: &dyn Fn(Tid) -> bool,
+        _slow: &dyn Fn(Tid, Sel) -> bool,
+    ) -> Option<(Tid, Prio)> {
+        self.q.top_for(levels, sel, skip)
     }
     fn preempts(&self, cur: &ThreadSched, _now: Time) -> bool {
         self.q.top().is_some_and(|p| p > cur.eff)
@@ -1774,19 +1929,18 @@ impl<N: Class> HartRq<N> {
         }
         self.rt.top().or_else(|| self.normal.top())
     }
-    /// The best queued thread that satisfies `ok`.
-    pub(crate) fn queued_top_where(&self, ok: &dyn Fn(Tid) -> bool) -> Option<(Tid, Prio)> {
-        self.rt.top_where(ok).or_else(|| self.normal.top_where(ok))
-    }
-    /// `queued_top_where` over the levels `levels` names only (see `PrioQueues::top_where_in`).
-    pub(crate) fn queued_top_where_in(
+    /// The best queued thread over the levels `levels` names that `sel` admits and `skip` refuses not (T339: `PrioQueues::top_for`, whose cost does not
+    /// grow with the threads `sel` does not admit; the real-time band, then the normal).
+    pub(crate) fn queued_top_for(
         &self,
         levels: u64,
-        ok: &dyn Fn(Tid) -> bool,
+        sel: Sel,
+        skip: &dyn Fn(Tid) -> bool,
     ) -> Option<(Tid, Prio)> {
+        let slow = |t: Tid, sel: Sel| self.record(t).is_some_and(|r| sel.admits(r.affinity));
         self.rt
-            .top_where_in(levels, ok)
-            .or_else(|| self.normal.top_where_in(levels, ok))
+            .top_for(levels, sel, skip, &slow)
+            .or_else(|| self.normal.top_for(levels, sel, skip, &slow))
     }
     /// Set the clock without running timers (a hart joining the scheduler).
     pub(crate) fn set_now(&mut self, now: Time) {
