@@ -1169,7 +1169,7 @@ impl<B: Buckets> FutexTable<B> {
     /// from it, and that bucket's lock is not free before the move has been made; by induction along the sleeper's path it is found where it is. A sleeper
     /// requeued **back** to a bucket the look has left (a path that returns to a bucket) is not: each bucket counts the sleepers requeues have moved into it
     /// (`arrived`), the look adds up the counts of the buckets it looked at as it looked, and repeats when the same buckets, looked at again at its end, add
-    /// up to more (SFU3: a requeue of other sleepers elsewhere does not make it repeat, which the global epoch did; `search_all`, the answer when the sets cannot
+    /// up to more (SFU3: the look is bounded by the arrivals into the buckets it looked at; a requeue of other sleepers elsewhere does not make it repeat, which the global epoch did; `search_all`, the answer when the sets cannot
     /// be had, still uses the epoch). (No cap on the number of buckets: the buckets named are a set, `Bits`, made once for the search; when that cannot be had for
     /// want of memory the look is a full pass.)
     fn search(&self, home: usize, who: Waiter, remove: bool) -> Option<Key> {

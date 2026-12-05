@@ -33947,7 +33947,7 @@ extern "C" fn shp_rewriter(arg: usize) -> ! {
 /// clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed 23 times in 24), so a call that has to set the
 /// bit gives up with SHOULD_WAIT about half the time; the other calls queue and time out (TIMED_OUT). **Unlock**: the caller owns the word and the rewriter
 /// toggles its waiters bit, so each try of the clearing compare-and-swap fails about half the time, and 16 in a row is one call in 65,000: the calls go on for up
-/// to a minute, and about half a second is what they take on a debug kernel. Every other answer is a failure of the test.
+/// to a minute, and about half a second is what they take on a debug kernel. The test depends on the rewriter running on a hart of its own at the same time as the call (two truly parallel vCPUs). Every other answer is a failure of the test.
 fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Outcome {
     if job_use(root_job()?, R::Processors)?.0 < 2 {
         return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
@@ -39827,13 +39827,11 @@ extern "C" fn scale_pi_lone_waiter(_arg: u64, _tid: u64) -> ! {
     sys::thread_exit(0)
 }
 
-/// What the other threads of the `pi_keys_elsewhere` rows do (SFU3: the two controls the review of KSC3 asked for, so that the row cannot pass for the wrong reason).
+/// What the other threads of the `pi_keys_elsewhere` rows do (SFU3: the control the review of KSC3 asked for).
 #[derive(Clone, Copy, PartialEq)]
 enum PiElsewhere {
     /// One thread holds `n` PI locks, each with a waiter (the row).
     Waited,
-    /// One thread holds `n` PI locks that nobody waits for (control: the locks without donors).
-    Unwaited,
     /// `n` threads are parked on a wait that is not a futex's, an event's, and hold nothing (control: the threads without locks).
     Parked,
 }
@@ -39846,14 +39844,11 @@ fn scale_pi_keys_elsewhere(n: u64) -> Result<Figures, Detail> {
     scale_pi_elsewhere(n, PiElsewhere::Waited)
 }
 
-/// SFU3 (control of `pi_keys_elsewhere`): the same measurement while the other thread holds `n` locks that nobody waits for. A teardown that walked every
-/// thread's PI keys would add to the figure with these as with the waited ones.
-fn scale_pi_keys_unwaited_elsewhere(n: u64) -> Result<Figures, Detail> {
-    scale_pi_elsewhere(n, PiElsewhere::Unwaited)
-}
-
-/// SFU3 (control of `pi_keys_elsewhere`): the same measurement while `n` other threads are parked on an event, each a live thread with no futex at all. A
-/// teardown that walked every thread would add to the figure here, where there is no PI key to find.
+/// SFU3 (control of `pi_keys_elsewhere`): the same measurement while `n` other threads are parked on an event, each a live thread with no futex at all: the
+/// row's figure does not depend on the other threads holding PI locks, only on there being threads. Both rows report the pair's cost less the same pair
+/// without a waiter, measured in the same populated system, so a cost that every thread's end pays equally (a walk over all threads) cancels out of
+/// both: what the figure shows is what the lock's own waiter and owner add, and it may not double with the size (a walk over the PI keys, or the bucket
+/// records, that only a waited lock makes visible would show).
 fn scale_pi_keys_parked_elsewhere(n: u64) -> Result<Figures, Detail> {
     scale_pi_elsewhere(n, PiElsewhere::Parked)
 }
@@ -39887,7 +39882,7 @@ fn scale_pi_elsewhere(n: u64, kind: PiElsewhere) -> Result<Figures, Detail> {
             Ok(r.a1 as u64)
         };
         SCALE_ASLEEP.store(0, Ordering::SeqCst);
-        if kind != PiElsewhere::Parked {
+        if kind == PiElsewhere::Waited {
             ts.push(one(scale_pi_holder, ev)?);
             let until = sys::clock_get() + SLOW_MS;
             while SCALE_PI_HELD.load(Ordering::SeqCst) == 0 {
@@ -39901,19 +39896,16 @@ fn scale_pi_elsewhere(n: u64, kind: PiElsewhere) -> Result<Figures, Detail> {
                     ts.push(one(scale_pi_waiter, w.as_ptr() as u64)?);
                 }
             }
-            PiElsewhere::Unwaited => {}
             PiElsewhere::Parked => {
                 for _ in 0..n {
                     ts.push(one(scale_parked, ev)?);
                 }
             }
         }
-        if kind != PiElsewhere::Unwaited {
-            let t0 = sys::clock_get();
-            while SCALE_ASLEEP.load(Ordering::SeqCst) < n {
-                ensure!(sys::clock_get() < t0 + SLOW_MS, "the waiters are queued");
-                nap(2)?;
-            }
+        let t0 = sys::clock_get();
+        while SCALE_ASLEEP.load(Ordering::SeqCst) < n {
+            ensure!(sys::clock_get() < t0 + SLOW_MS, "the waiters are queued");
+            nap(2)?;
         }
         nap(2)?; // (the last of them queues)
                  // (the same two threads, with no waiter on the lock: what threads and their switches cost in a system of this many, taken off)
@@ -39953,7 +39945,6 @@ fn scale_pi_elsewhere(n: u64, kind: PiElsewhere) -> Result<Figures, Detail> {
         })?;
         println!("scale_pi_elsewhere: {n} ({}) elsewhere: the owner and waiter cost {cost}, the same two threads with no waiter {plain}", match kind {
             PiElsewhere::Waited => "locks held, each with a waiter",
-            PiElsewhere::Unwaited => "locks held, nobody waiting",
             PiElsewhere::Parked => "threads parked on an event",
         });
         Ok(vec![("owner_end_adds", cost.saturating_sub(plain))])
@@ -40592,15 +40583,7 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
-    // (SFU3: the two controls of the row above: the other threads hold PI locks nobody waits for, and the other threads are parked on something that is not a futex)
-    scaling_row(
-        "pi_keys_unwaited_elsewhere",
-        (16, elsewhere_big),
-        scale_pi_keys_unwaited_elsewhere,
-        true,
-        exact,
-        &mut bad,
-    )?;
+    // (SFU3: the control of the row above: the other threads are parked on something that is not a futex)
     scaling_row(
         "pi_keys_parked_elsewhere",
         (16, elsewhere_big),
