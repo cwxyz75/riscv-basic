@@ -48,6 +48,8 @@ fn pressure_moved() -> bool {
 }
 
 pub(super) fn commit_wake_held(sync: bool) {
+    // (SFU7: the collector is woken after the section, when the pressure level moved to one that asks for a pass)
+    let mut wake_collector = false;
     // (the wakes are made in the same critical section as the commit, and as one batch: every woken thread
     // is runnable before any of them runs, T62)
     with_state(|s| {
@@ -59,6 +61,8 @@ pub(super) fn commit_wake_held(sync: bool) {
         if level != cell.shown() {
             ipc::sync_pressure_signals(objs, level);
             cell.set_shown(level);
+            // (SFU7, OD306: the level is a trigger of the collector, in the section that sees it move: LOW asks, CRITICAL asks and lifts)
+            wake_collector = super::collector::level_moved_objs(objs, level);
         }
         // bindings made through a handle that was just removed end (L21c); the ports they leave are touched, so the commit below looks at them
         let gone = objs.take_gone();
@@ -91,6 +95,9 @@ pub(super) fn commit_wake_held(sync: bool) {
         });
         waits.recycle(woken);
     });
+    if wake_collector {
+        super::collector::kick();
+    }
 }
 
 /// Clean up what the syscall destroyed and wake exactly the threads whose wait it ended (slice W: the

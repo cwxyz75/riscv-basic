@@ -2,7 +2,8 @@
 //! that free objects nothing can reach (cycles of channel ends queued in each other's channels), so that **no system call and no process exit runs a pass**.
 //!
 //! * **Triggers only ask.** A creating call that finds the object count past the threshold of the last pass (`Registry::collect_due`), a teardown whose drain no
-//!   pass has begun after (`Registry::request_pass_after`) and a creation short of room (`Registry::room_step`) set the registry's `wanted` flag, in the section
+//!   pass has begun after (`Registry::request_pass_after`), a creation short of room (`Registry::room_step`), the memory-pressure level at LOW or CRITICAL
+//!   (`Registry::on_pressure`) and the refusal of one of the five calls that answer at once (`Registry::on_refusal`, SFU7, OD306) set the registry's `wanted` flag, in the section
 //!   that made the decision, and wake the thread. The thread sleeps in `wait_deadline_private`, which looks at the flag under the big lock and, finding
 //!   nothing, registers its sleep in that same section; every setter of the flag sets it under that lock and wakes after, so no request is lost between the look
 //!   and the sleep (SCHED-SMP-SPEC 3.7; when the object domain leaves the big lock, `obj-split`, the thread moves to the prepare-first form); a request made while a pass runs stays until that pass has
@@ -50,6 +51,11 @@ static PASSES_ENDED: AtomicU64 = AtomicU64::new(0);
 /// The instructions the collector thread retired in its units (`debug_stat` 328): the suite's cost rows take the thread's own work off a window it ran in, so that
 /// a figure says what the call cost and not what the pass it asked for did (KSC6).
 static INSTRET_BY_COLLECTOR: AtomicU64 = AtomicU64::new(0);
+/// SFU7 (OD306): the refusals of the five calls that asked for a pass (`debug_stat` 329), the lifts of the thread to [`BOOST_PRIO`] (330) and the asks and lifts the
+/// memory-pressure level made (331).
+static REFUSAL_ASKS: AtomicU64 = AtomicU64::new(0);
+static LIFTS: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_ASKS: AtomicU64 = AtomicU64::new(0);
 
 /// Make the collector thread (boot, once the scheduler runs and before the first user thread: it is a kernel thread that lives as long as the kernel, so it is part
 /// of the threads' baseline the end-of-suite check compares with).
@@ -81,8 +87,68 @@ pub fn kick() {
 pub fn lift_in_section(urgent: bool) {
     let tid = TID.load(Ordering::Acquire);
     if tid != 0 && urgent && !BOOSTED.swap(true, Ordering::AcqRel) {
+        LIFTS.fetch_add(1, Ordering::Relaxed);
         thread::set_priority(tid, BOOST_PRIO);
     }
+}
+
+/// The collector's triggers, **in the section of the call or the commit that saw them** (the registry's flag is set and the thread lifted there; the caller wakes it
+/// after the section when this says so: no wait, no pass, no slice and no other lock). Three, all of which only ask:
+/// * the object count past the threshold of the last pass, for the six creating calls (`creating`, KSC6), lifting when it is half as much again (`overdue`);
+/// * the memory-pressure level (SFU7, OD306), whatever the call: LOW asks, CRITICAL asks and lifts (`Registry::on_pressure`; the level is memd's, `ledger::PRESSURE`);
+/// * the refusal of one of the five calls that answer QUOTA or NO_MEMORY at once (`status`: the answer's, if it was one; `ksys::ask_on_refusal`): asks and lifts.
+///   The last two ask only when an event came after the latest pass began (`Registry::garbage_possible`): there is something a pass could free.
+pub(super) fn triggers(
+    s: &mut UserState,
+    n: usize,
+    creating: bool,
+    status: Option<abi::status::Status>,
+) -> bool {
+    let mut wake = false;
+    let mut lift = false;
+    if creating {
+        wake |= s.objs.collect_due();
+        lift |= s.objs.overdue();
+    }
+    let level = crate::ledger::PRESSURE.level();
+    if level != kcore::pressure::Level::Normal {
+        let ask = s.objs.on_pressure(level);
+        if ask.wake || ask.lift {
+            PRESSURE_ASKS.fetch_add(1, Ordering::Relaxed);
+        }
+        wake |= ask.wake;
+        lift |= ask.lift;
+    }
+    let ask = ksys::ask_on_refusal(&mut s.objs, n, status);
+    if ask.wake || ask.lift {
+        REFUSAL_ASKS.fetch_add(1, Ordering::Relaxed);
+    }
+    wake |= ask.wake;
+    lift |= ask.lift;
+    // (lifted here, in the section that read it)
+    lift_in_section(lift);
+    wake
+}
+
+/// The memory-pressure level moved (the wake commit brings the pressure objects to it, in the section that sees the change, T320): the same trigger, once per change.
+/// Returns whether the caller wakes the collector (after the section).
+pub(super) fn level_moved_objs(objs: &mut ipc::Kobjs, level: kcore::pressure::Level) -> bool {
+    let ask = objs.on_pressure(level);
+    if ask.wake || ask.lift {
+        PRESSURE_ASKS.fetch_add(1, Ordering::Relaxed);
+    }
+    lift_in_section(ask.lift);
+    ask.wake
+}
+
+/// The refusal trigger for the calls that run in a section of their own (`process_create`, `thread_spawn` and the blocks of a LARGE `vmo_create`: not `dispatch`'s):
+/// called in that section with the status it is answering. Returns whether the caller wakes the collector after it.
+pub(super) fn refused_in_section(
+    s: &mut UserState,
+    n: usize,
+    status: Option<abi::status::Status>,
+) -> bool {
+    triggers(s, n, false, status)
 }
 
 /// Is a pass running or asked for? (The end-of-suite checks and the suite's waits.)
@@ -124,7 +190,9 @@ fn main(_: usize) {
         let unit = locked_state(|s| {
             let unit = s.collect_unit(SLICE_BUDGET);
             let ended = matches!(unit, ksys::Unit::Slice(kcore::object::SweepStep::Done(_)));
-            if (ended || !s.objs.overdue()) && BOOSTED.swap(false, Ordering::AcqRel) {
+            if (ended || !s.objs.lift_wanted(crate::ledger::PRESSURE.level()))
+                && BOOSTED.swap(false, Ordering::AcqRel)
+            {
                 thread::set_priority(thread::current(), COLLECTOR_PRIO);
             }
             unit
@@ -153,7 +221,7 @@ pub fn help() {
     kick();
 }
 
-/// `debug_stat` 320 to 326 and 328: the passes begun by the collector (320) and by creating calls (321), the slices run by each (322, 323), the passes that ended (324) and
+/// `debug_stat` 320 to 326 and 328 to 331: the passes begun by the collector (320) and by creating calls (321), the slices run by each (322, 323), the passes that ended (324) and
 /// the live objects (325). `None` for any other selector.
 #[inline(never)]
 pub fn stat(s: &UserState, which: u64) -> Option<u64> {
@@ -167,6 +235,9 @@ pub fn stat(s: &UserState, which: u64) -> Option<u64> {
         // 326: 1 while a pass runs or is asked for
         326 => u64::from(s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0),
         328 => INSTRET_BY_COLLECTOR.load(Ordering::Relaxed),
+        329 => REFUSAL_ASKS.load(Ordering::Relaxed),
+        330 => LIFTS.load(Ordering::Relaxed),
+        331 => PRESSURE_ASKS.load(Ordering::Relaxed),
         _ => return None,
     })
 }

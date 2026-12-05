@@ -150,8 +150,16 @@ fn early_boot(blob: &[u8]) -> (usize, Option<u64>, usize, usize, bool) {
 
 #[test]
 fn a_4096_hart_tree_is_read_by_the_early_boot_in_a_fraction_of_the_arena() {
-    let blob = machine(4096);
+    let blob = machine(kcore::harts::MAX_HARTS as u32);
     assert!(blob.len() <= fdt::MAX_BOOT_DTB_BYTES);
+    // T342: what the boot reads is what `resource_dtb` can hand out (the one number, in `abi`), so raising `MAX_HARTS` cannot outrun the cap again
+    assert!(
+        blob.len() <= abi::limits::MAX_DTB_BYTES,
+        "a MAX_HARTS-hart tree is {} bytes, over the {}-byte cap of resource_dtb",
+        blob.len(),
+        abi::limits::MAX_DTB_BYTES
+    );
+    assert_eq!(fdt::MAX_BOOT_DTB_BYTES, abi::limits::MAX_DTB_BYTES);
 
     // the old shape: the whole tree, parsed (five times: memory map, timebase, entropy, the devices, and the boot code that kept it) does not fit
     let (full, one_parse) = gross(|| fdt::parse(&blob).unwrap());

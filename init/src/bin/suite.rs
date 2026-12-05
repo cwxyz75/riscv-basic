@@ -2496,8 +2496,151 @@ fn a_timer_is_charged_to_its_job_with_its_queue_record() -> Outcome {
     r
 }
 
+/// SFU7 (OD306, SYSCALLS.md "Object lifetime"): garbage in a channel cycle that holds VMOs with frames, the job holding it at its page limit. A `vmo_create` that
+/// is refused answers at once (it waits for nothing, runs no pass and no slice), asks the collector for a pass in the section that refused it, and the retry meets
+/// what the pass freed, with no other call making a pass. The refusal's path gained no lock hold either: the object lock is taken as many times by a refusal that
+/// asks as by one that does not.
+fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Outcome {
+    const VMOS: u64 = 4;
+    const PAGES: u64 = 8;
+    let root = root_job()?;
+    // (room for the four VMOs and a little over: one more of eight pages is refused)
+    let j = job_kb(root, u64::MAX, u64::MAX, VMOS * PAGES + 2, u64::MAX)?;
+    let r = (|| {
+        // two pairs; the four VMOs, committed, go into the first pair's queue, then each pair's far end into the other's queue: b holds d and d holds b
+        let p1 = ok(sys::channel_create_in(j), "the first pair")?;
+        let p2 = ok(sys::channel_create_in(j), "the second pair")?;
+        let (a, b, c, d) = (p1.a1 as u64, p1.a2 as u64, p2.a1 as u64, p2.a2 as u64);
+        let page = [7u8; 4096];
+        for _ in 0..VMOS {
+            let v = ok(sys::vmo_create_in(PAGES, j), "a VMO of the garbage")?.a1 as u64;
+            ensure_eq!(
+                st(sys::vmo_write(v, 0, page.as_ptr(), 4096)),
+                Some(S::Ok),
+                "a frame of it"
+            );
+            ensure_eq!(
+                st(sys::channel_write(a, core::ptr::null(), 0, &v, 1)),
+                Some(S::Ok),
+                "the VMO into the queue"
+            );
+        }
+        ensure_eq!(
+            st(sys::channel_write(a, core::ptr::null(), 0, &d, 1)),
+            Some(S::Ok),
+            "d into b's queue"
+        );
+        ensure_eq!(
+            st(sys::channel_write(c, core::ptr::null(), 0, &b, 1)),
+            Some(S::Ok),
+            "b into d's queue"
+        );
+        sys::handle_close(a);
+        sys::handle_close(c);
+        // (what is left is garbage only a pass frees; the job is at its limit)
+        let (by_callers, slices_by_callers, by_collector, asks) = (
+            sys::debug_stat(321),
+            sys::debug_stat(323),
+            sys::debug_stat(320),
+            sys::debug_stat(329),
+        );
+        let first = sys::vmo_create_in(PAGES, j);
+        ensure_eq!(
+            st(first),
+            Some(S::Quota),
+            "a creation at the job's page limit, with the garbage not yet collected"
+        );
+        ensure!(sys::debug_stat(329) > asks, "the refusal asked for a pass");
+        // the retry, until the collector's pass has run (bounded: 2000 ticks of 1 ms)
+        let until = sys::clock_get() + 2000;
+        let made = loop {
+            let again = sys::vmo_create_in(PAGES, j);
+            if again.status == 0 {
+                break again;
+            }
+            ensure_eq!(
+                st(again),
+                Some(S::Quota),
+                "a refusal is QUOTA until it frees"
+            );
+            ensure!(
+                sys::clock_get() < until,
+                "the collector never freed the garbage the refusal asked about"
+            );
+            rt::io::nap(2);
+        };
+        sys::handle_close(made.a1 as u64);
+        ensure!(
+            sys::debug_stat(320) > by_collector,
+            "the collector began a pass"
+        );
+        ensure_eq!(
+            (sys::debug_stat(321), sys::debug_stat(323)),
+            (by_callers, slices_by_callers),
+            "no call made a pass or a slice: the retry met what the collector freed"
+        );
+        Ok(())
+    })();
+    r?;
+    // the refusal path took no more of the object lock for asking: a refused `vmo_create` that asks (an event came after the latest pass began) takes the lock
+    // as many times as one that has nothing to ask (a pass has begun since the last event)
+    let tiny = job(root, u64::MAX, u64::MAX, 0)?;
+    let settled = || -> Outcome {
+        let until = sys::clock_get() + 2000;
+        while sys::debug_stat(326) != 0 {
+            ensure!(sys::clock_get() < until, "the collector never went idle");
+            rt::io::nap(2);
+        }
+        Ok(())
+    };
+    let (mut quiet, mut asking): (Option<u64>, Option<u64>) = (None, None);
+    for _ in 0..8 {
+        // (an event, then a refusal that asks and a pass that covers it: the next refusal has nothing to ask for)
+        let p = ok(sys::channel_create(), "a pair")?;
+        sys::handle_close(p.a1 as u64);
+        sys::handle_close(p.a2 as u64);
+        // (the asking refusal)
+        let p = ok(sys::channel_create(), "a pair")?;
+        sys::handle_close(p.a1 as u64); // (the event: a reference dropped while its object lives on)
+        let slices = sys::debug_stat(323);
+        let b = LockTakes::bracket(&mut || {
+            ensure_eq!(st(sys::vmo_create_in(1, tiny)), Some(S::Quota), "a refusal");
+            Ok(())
+        })?;
+        ensure_eq!(sys::debug_stat(323), slices, "the refusal ran no slice");
+        if let Some((own, raw)) = b {
+            let t = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
+            asking = Some(asking.map_or(t, |x| x.min(t)));
+        }
+        sys::handle_close(p.a2 as u64);
+        settled()?;
+        // (the refusal with nothing to ask for: no event since the pass began)
+        let b = LockTakes::bracket(&mut || {
+            ensure_eq!(st(sys::vmo_create_in(1, tiny)), Some(S::Quota), "a refusal");
+            Ok(())
+        })?;
+        if let Some((own, raw)) = b {
+            let t = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
+            quiet = Some(quiet.map_or(t, |x| x.min(t)));
+        }
+        settled()?;
+    }
+    sys::handle_close(tiny);
+    sys::handle_close(j);
+    ensure!(
+        asking.is_some() && quiet.is_some(),
+        "no bracket stayed on one hart in eight attempts"
+    );
+    ensure_eq!(
+        asking,
+        quiet,
+        "the object lock's takes by a refusal that asks, and by one that has nothing to ask for"
+    );
+    Ok(())
+}
+
 /// T329 (SYSCALLS.md QUOTA): a creating call whose named job is at a limit is QUOTA with nothing charged or made. The channel, socket and port calls in a job
-/// allowed no objects (word 4 of the limits record, 0); `resource_dtb` in a job allowed no pages (its VMO's pages are charged first). The calls' NO_MEMORY rows are
+/// allowed no objects (word 4 of the limits record, 0); `resource_dtb` (a view of the kernel's one retained copy, T342) in a job allowed no objects. The calls' NO_MEMORY rows are
 /// `counters_refuse_at_their_end`'s (the end of the koids).
 fn creating_calls_at_a_job_limit_are_quota() -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
@@ -2506,7 +2649,7 @@ fn creating_calls_at_a_job_limit_are_quota() -> Outcome {
         let mut words = OPEN_LIMITS;
         words[4] = 0; // (objects)
         let no_objects = ok(sys::job_create(root, &words), "a job allowed no objects")?.a1 as u64;
-        let no_pages = job(root, u64::MAX, u64::MAX, 0)?;
+        let no_pages = job_kb(root, u64::MAX, u64::MAX, 0, u64::MAX)?; // (no pages, but kernel bytes for the objects)
         let r = (|| {
             let before = (objects_of(no_objects)?, objects_of(root)?);
             for (name, made) in [
@@ -2526,18 +2669,30 @@ fn creating_calls_at_a_job_limit_are_quota() -> Outcome {
                 before,
                 "the refused calls charged nothing"
             );
-            let pages = job_use(no_pages, R::Pages)?.0;
-            let dtb = sys::resource_dtb_in(res, no_pages);
+            // T342 (OD305): `resource_dtb` is a view of the kernel's one retained copy, so it is an object and no page: refused by a job allowed no objects
+            // (above, in the loop's company: nothing charged), and not by a job allowed no pages (nothing charged there either)
+            let dtb = sys::resource_dtb_in(res, no_objects);
             ensure_eq!(
                 st(dtb),
                 Some(S::Quota),
-                "resource_dtb in a job allowed no pages"
+                "resource_dtb in a job allowed no objects"
             );
             ensure_eq!(
-                (job_use(no_pages, R::Pages)?.0, objects_of(no_pages)?),
-                (pages, 0),
+                (objects_of(no_objects)?, objects_of(root)?),
+                before,
                 "the refused resource_dtb charged nothing"
             );
+            let pages = job_use(no_pages, R::Pages)?.0;
+            let dtb = ok(
+                sys::resource_dtb_in(res, no_pages),
+                "resource_dtb in a job allowed no pages",
+            )?;
+            ensure_eq!(
+                (job_use(no_pages, R::Pages)?.0, objects_of(no_pages)?),
+                (pages, 1),
+                "the view cost one object and no page"
+            );
+            sys::handle_close(dtb.a1 as u64);
             Ok(())
         })();
         sys::handle_close(no_pages);
@@ -5363,7 +5518,7 @@ fn counters_refuse_at_their_end() -> Outcome {
         Some(S::NoMemory),
         "the device tree's VMO"
     );
-    usage_settles(root, R::Pages, pages, 1000)?; // (the refused resource_dtb gave its pages back)
+    usage_settles(root, R::Pages, pages, 1000)?; // (the refused resource_dtb charged no page: its view is an object only, T342)
     sys::handle_close(res);
     ensure_eq!(
         st(sys::vmo_create_child(
@@ -28213,6 +28368,112 @@ fn no_dma_device_outside_the_iommu() -> Outcome {
     r
 }
 
+/// T342 (OD305): `resource_dtb` makes no copy. The kernel keeps one read-only VMO of the device tree, made at boot, and each call is a new object over it
+/// that shares its pages: two callers read the same bytes, the handle can neither write nor map writable (and no duplicate widens it), a writable private
+/// child of it leaves the original as it was, a view costs one object and no page (the root's pages stand still over a hundred calls), and a job's death
+/// takes no copy with it. (A tree over the old 256 KiB cap is the host's: `kcore/tests/fdt_boot_alloc.rs` holds a 4096-hart tree under `MAX_DTB_BYTES`,
+/// and `ksys/tests/vmo_calls.rs` shares a 3 MB VMO.)
+fn resource_dtb_is_a_read_only_view_of_one_retained_copy() -> Outcome {
+    let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
+    let root = root_job()?;
+    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
+    let a = ok(sys::resource_dtb(res), "the first view")?;
+    let b = ok(sys::resource_dtb(res), "the second view")?;
+    let (va, vb, len) = (a.a1 as u64, b.a1 as u64, a.a2);
+    ensure_eq!(b.a2, len, "the same length");
+    ensure!(va != vb, "two handles");
+    // the same bytes through each (the whole tree, in chunks)
+    let mut first = [0u8; 4096];
+    let mut second = [0u8; 4096];
+    let mut at = 0u64;
+    while at < len as u64 {
+        let n = (len as u64 - at).min(4096) as usize;
+        ensure_eq!(
+            st(sys::vmo_read(va, at, first.as_mut_ptr(), n)),
+            Some(S::Ok),
+            "read through the first view"
+        );
+        ensure_eq!(
+            st(sys::vmo_read(vb, at, second.as_mut_ptr(), n)),
+            Some(S::Ok),
+            "read through the second view"
+        );
+        ensure!(first[..n] == second[..n], "the views differ at {at}");
+        at += n as u64;
+    }
+    // neither can write, map writable, or be widened by a duplicate
+    for v in [va, vb] {
+        ensure_eq!(
+            st(sys::vmo_write(v, 0, first.as_ptr(), 8)),
+            Some(S::AccessDenied),
+            "write through a view"
+        );
+        let w = sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W);
+        ensure_eq!(st(w), Some(S::AccessDenied), "a writable mapping of a view");
+        ensure_eq!(
+            st(sys::handle_duplicate(v, rt::abi::rights::Rights::WRITE.0)),
+            Some(S::AccessDenied),
+            "a duplicate that adds WRITE"
+        );
+    }
+    // a writable private child writes its own pages: the tree is as it was
+    let child = ok(
+        sys::vmo_create_child(
+            va,
+            0,
+            4096,
+            0,
+            rt::abi::child_flags::PRIVATE | rt::abi::child_flags::WRITABLE,
+        ),
+        "a private writable child of a view",
+    )?
+    .a1 as u64;
+    let junk = [0xa5u8; 16];
+    ensure_eq!(
+        st(sys::vmo_write(child, 0, junk.as_ptr(), 16)),
+        Some(S::Ok),
+        "the child is its own"
+    );
+    ensure_eq!(
+        st(sys::vmo_read(vb, 0, second.as_mut_ptr(), 16)),
+        Some(S::Ok),
+        "read the tree again"
+    );
+    ensure!(
+        second[..4] == [0xd0, 0x0d, 0xfe, 0xed],
+        "the tree's magic stands"
+    );
+    ensure!(
+        second[..16] != junk[..],
+        "the child's write did not reach the tree"
+    );
+    sys::handle_close(child);
+    // no page is charged for a view, a hundred times over, and a view is one object
+    let pages = job_use(root, R::Pages)?.0;
+    for _ in 0..100 {
+        let v = ok(sys::resource_dtb(res), "a view")?;
+        sys::handle_close(v.a1 as u64);
+    }
+    usage_settles(root, R::Pages, pages, 1000)?;
+    // a job that had a view dies: the kernel's copy lives
+    let doomed = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let v = ok(sys::resource_dtb_in(res, doomed), "a view charged to a job")?;
+    sys::handle_close(v.a1 as u64);
+    sys::handle_close(doomed);
+    let again = ok(sys::resource_dtb(res), "a view after the job went")?;
+    ensure_eq!(again.a2, len, "the same tree");
+    ensure_eq!(
+        st(sys::vmo_read(again.a1 as u64, 0, second.as_mut_ptr(), 4)),
+        Some(S::Ok),
+        "read it"
+    );
+    ensure!(second[..4] == [0xd0, 0x0d, 0xfe, 0xed], "the magic");
+    for h in [again.a1 as u64, va, vb, res] {
+        sys::handle_close(h);
+    }
+    Ok(())
+}
+
 fn device_caps_need_the_resource() -> Outcome {
     let res = ok(rt::roots::resource(), "root resource")?.a1 as u64;
     let ev = event()?;
@@ -28285,7 +28546,7 @@ fn device_caps_need_the_resource() -> Outcome {
     let dtb = ok(sys::resource_dtb(res), "resource_dtb")?;
     let (dvmo, dlen) = (dtb.a1 as u64, dtb.a2);
     ensure!(
-        (40..=256 * 1024).contains(&dlen),
+        (40..=rt::abi::limits::MAX_DTB_BYTES).contains(&dlen),
         "a plausible length: {dlen}"
     );
     ensure_eq!(
@@ -42183,6 +42444,14 @@ pub fn app_main() -> i32 {
         (
             "creating_calls_at_a_job_limit_are_quota",
             creating_calls_at_a_job_limit_are_quota,
+        ),
+        (
+            "a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed",
+            a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed,
+        ),
+        (
+            "resource_dtb_is_a_read_only_view_of_one_retained_copy",
+            resource_dtb_is_a_read_only_view_of_one_retained_copy,
         ),
         (
             "job_quotas_stop_an_object_and_an_ipc_hog_and_everything_comes_back",

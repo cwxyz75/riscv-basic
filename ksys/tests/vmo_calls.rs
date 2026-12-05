@@ -381,3 +381,104 @@ fn a_jobs_large_page_limit_is_the_eighth_word() {
         Status::Quota
     );
 }
+
+/// T342 (OD305): `resource_dtb` shares one retained VMO. The kernel keeps the VMO it made at boot and each call is `ksys::vmo_view_object` over it: a tree of a
+/// 4096-hart machine's size (over the old 256 KiB cap) is read whole through two views, which show the same pages, neither can write or map writable, a
+/// refused view leaves the VMO's references as they were, and the views and their death never free the kernel's copy.
+#[test]
+fn views_of_one_retained_vmo_share_its_pages_and_none_can_write() {
+    let mut w = world_with_frames(256, 4000);
+    let len: usize = 3 * 1024 * 1024; // (a MAX_HARTS tree is about 2.9 MB: `kcore/tests/fdt_boot_alloc.rs`)
+    assert!(len > 256 * 1024);
+    let tree: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    let pages = (len as u64).div_ceil(4096);
+    // the kernel's copy: made once, charged to the root, the creator's reference kept
+    let id = w.vmos.create_in(&mut w.jobs, pages, JobId::ROOT).unwrap();
+    w.vmos.write(&mut w.mm, &mut w.jobs, id, 0, &tree).unwrap();
+    assert_eq!(w.vmos.refs(id), Some(1));
+    let root_pages = w.jobs.usage(JobId::ROOT).unwrap().pages;
+    let view = |w: &mut World| {
+        let payer = w.jobs.admit(JobId::ROOT, abi::deny::VMO).unwrap();
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        ksys::vmo_view_object(&mut w.objs, &mut w.handles, &mut mem, id, payer)
+    };
+    let (a, b) = (view(&mut w).unwrap().0, view(&mut w).unwrap().0);
+    assert_eq!(w.vmos.refs(id), Some(3), "a reference for each view");
+    assert_eq!(
+        w.jobs.usage(JobId::ROOT).unwrap().pages,
+        root_pages,
+        "no page is charged for a view"
+    );
+    assert_eq!(w.vmo_record(a).unwrap().size, pages * 4096);
+    assert_eq!(w.vmo_record(b).unwrap().size, pages * 4096);
+    // the rights: READ and MAP and the handle rights, no WRITE
+    for h in [a, b] {
+        let r = w.handles.get(abi::Handle(h)).unwrap().rights;
+        assert!(
+            r.contains(Rights::READ)
+                && r.contains(Rights::DUPLICATE)
+                && r.contains(Rights::TRANSFER)
+        );
+        assert!(!r.contains(Rights::WRITE), "no write right");
+        assert_eq!(
+            w.err(nr::VMO_WRITE, [h, 0, BASE, 8, 0, 0]),
+            Status::AccessDenied
+        );
+        // a duplicate cannot widen it
+        assert_eq!(
+            w.err(
+                nr::HANDLE_DUPLICATE,
+                [
+                    h,
+                    Rights::WRITE.0 as u64 | Rights::READ.0 as u64,
+                    0,
+                    0,
+                    0,
+                    0
+                ]
+            ),
+            Status::AccessDenied
+        );
+    }
+    // the same pages through either view: the first bytes, the middle and the last 64 KiB
+    for at in [0usize, len / 2, len - 65536] {
+        for h in [a, b] {
+            w.ok(nr::VMO_READ, [h, at as u64, BASE, 65536, 0, 0]);
+            assert_eq!(
+                w.peek(BASE, 65536),
+                tree[at..at + 65536],
+                "view {h} at {at}"
+            );
+        }
+    }
+    // a view's death and the death of both leave the kernel's copy
+    w.ok(nr::HANDLE_CLOSE, [a, 0, 0, 0, 0, 0]);
+    w.ok(nr::HANDLE_CLOSE, [b, 0, 0, 0, 0, 0]);
+    cleanup_keep(&mut w);
+    assert_eq!(
+        w.vmos.refs(id),
+        Some(1),
+        "only the kernel's reference is left"
+    );
+    assert_eq!(w.jobs.usage(JobId::ROOT).unwrap().pages, root_pages);
+    // a view the job refuses (no object left) takes no reference and charges nothing
+    let job = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                objects: 0,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let payer = w.jobs.admit(job, abi::deny::VMO).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let refused = ksys::vmo_view_object(&mut w.objs, &mut w.handles, &mut mem, id, payer);
+    assert_eq!(refused.unwrap_err(), Status::Quota);
+    assert_eq!(
+        w.vmos.refs(id),
+        Some(1),
+        "the refused view gave its reference back"
+    );
+}

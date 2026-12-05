@@ -201,7 +201,11 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     user::install_hooks(); // (the address-space locks run on this machine's interrupt state and order checker)
     bkl::enforce();
     user::init_state(); // (built here, on the boot stack, not by the first thread to touch it: KT13)
-                        // The other harts join the scheduler (each adopts its boot context as its idle thread).
+    if let Err(e) = user::retain_dtb() {
+        // (T342: `resource_dtb` then answers NOT_SUPPORTED; the machine has no memory to run on, so the boot says so and goes on to fail visibly)
+        let _ = writeln!(out, "could not keep the device tree: {e:?}");
+    }
+    // The other harts join the scheduler (each adopts its boot context as its idle thread).
     {
         let deadline = timer::now()
             + timer::cycles_from_ns(2_000_000_000 + 100_000_000 * smp::started() as u64);

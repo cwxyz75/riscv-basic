@@ -310,6 +310,14 @@ impl RoomWait {
     }
 }
 
+/// What a trigger that only asks decided (SFU7, OD306): `wake` when the collector must be woken (the asking is new: do it outside the section), `lift` when it must
+/// be lifted above the ordinary threads (`collector::lift_in_section`, in the section that decided).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ask {
+    pub wake: bool,
+    pub lift: bool,
+}
+
 /// What a refused creating call does next.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoomStep {
@@ -1270,6 +1278,45 @@ impl<T: Object> Registry<T> {
     /// Has garbage outrun the passes? (the count has passed half as much again as the threshold the last pass left: the collector is lifted above the ordinary threads until a pass ends, KSC6, OD301.)
     pub fn overdue(&self) -> bool {
         self.live > self.threshold.saturating_add(self.threshold / 2)
+    }
+
+    /// Can a pass that begins now free anything it could not before? Garbage is made only by an event (a reference dropped while its object lives on, a handle
+    /// moved into a message), and a pass that began after the last one has seen all the garbage there is; so a pass is worth asking for exactly when an event
+    /// came after the latest pass began (SFU7: the triggers that ask for want of memory ask only then, so a caller that is refused over and over, or a machine
+    /// that stays short of memory with nothing to collect, does not keep the collector running).
+    pub fn garbage_possible(&self) -> bool {
+        self.events != self.began_at
+    }
+
+    /// The memory-pressure trigger (SFU7, OD306), called in a section of a creating call and where the pressure level is brought to the objects: at LOW or CRITICAL
+    /// (the levels memd reads, `pressure::Level`; no frame-count threshold of its own) a pass is asked for if garbage may exist, and at CRITICAL (a refusal is close) the
+    /// collector is lifted as well. LOW only asks: the machine has time, and the thread at its background priority runs the pass when a hart has nothing better to do.
+    pub fn on_pressure(&mut self, level: crate::pressure::Level) -> Ask {
+        if level == crate::pressure::Level::Normal || !self.garbage_possible() {
+            return Ask::default();
+        }
+        Ask {
+            wake: self.want_pass(),
+            lift: level == crate::pressure::Level::Critical,
+        }
+    }
+
+    /// The trigger of a refusal (SFU7, OD306): `vmo_create`, `process_create`, `thread_spawn`, `job_create` and a `channel_write` against the queue meter answer QUOTA or
+    /// NO_MEMORY at once and wait for nothing; called in the section that refused the call, it asks for a pass (if garbage may exist) and lifts the collector, so
+    /// the caller's retry meets what the pass freed. **Does no sweep work.**
+    pub fn on_refusal(&mut self) -> Ask {
+        if !self.garbage_possible() {
+            return Ask::default();
+        }
+        Ask {
+            wake: self.want_pass(),
+            lift: true,
+        }
+    }
+
+    /// Is the lift still wanted? (Garbage has outrun the passes, or memory is CRITICAL: the collector goes back to its own priority when this is false, or a pass ends.)
+    pub fn lift_wanted(&self, level: crate::pressure::Level) -> bool {
+        self.overdue() || level == crate::pressure::Level::Critical
     }
 
     /// The threshold trigger (called by a creating call, in the section that created): garbage may have piled up when the count has passed the threshold of the

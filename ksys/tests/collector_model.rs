@@ -22,6 +22,8 @@ use kcore::object::{ObjId, Object, RoomStep, RoomWait, SweepStep};
 use ksys::{Unit, UserState};
 use std::collections::BTreeSet;
 
+mod common;
+
 struct Rng(u64);
 impl Rng {
     fn below(&mut self, n: u64) -> u64 {
@@ -714,4 +716,283 @@ fn a_full_handle_table_is_answered_at_once() {
     );
     assert_eq!(m.us.objs.sweep_epoch(), 0);
     assert!(!m.us.objs.pass_wanted());
+}
+
+// ---- SFU7 (OD306): memory pressure is a trigger, and the five calls that answer at once ask on a refusal ----------------------------------------------------
+
+use abi::status::Status;
+use abi::syscall as nr;
+use kcore::object::Ask;
+use kcore::pressure::Level;
+
+/// A model in which garbage may exist: a cycle was made and its handles closed (the events a pass has not seen), with no pass begun.
+fn with_garbage() -> Model {
+    let mut m = Model::new(100_000, 16);
+    let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
+    cycle(&mut m.us.objs, &mut m.us.ktable).unwrap();
+    let mine: Vec<abi::Handle> =
+        m.us.ktable
+            .handle_values()
+            .filter(|h| !before.contains(&h.0))
+            .collect();
+    for h in mine {
+        let _ = m.us.ktable.close(&mut m.us.objs, h);
+    }
+    assert!(m.us.objs.garbage_possible());
+    assert!(!m.us.objs.pass_wanted() && !m.us.objs.sweep_active());
+    assert!(
+        !m.us.objs.overdue(),
+        "the count is under the mark: the object-count trigger has nothing to say"
+    );
+    m
+}
+
+/// Run the collector until it is idle.
+fn settle(m: &mut Model) {
+    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() || m.us.objs.owed() > 0 {
+        let _ = m.unit(false);
+    }
+}
+
+/// The pressure level is a trigger (decision 1): LOW asks, CRITICAL asks and lifts, NORMAL does neither, and none of them does sweep work or asks twice or asks
+/// when no event came after the latest pass began (nothing to collect: a machine that stays short of memory does not keep the collector running).
+#[test]
+fn memory_pressure_asks_for_a_pass_and_critical_lifts_the_collector() {
+    // NORMAL: nothing, with garbage there
+    let mut m = with_garbage();
+    assert_eq!(m.us.objs.on_pressure(Level::Normal), Ask::default());
+    assert!(!m.us.objs.pass_wanted());
+    // LOW: asks (wake once), does not lift
+    let (slices, epoch) = (m.us.objs.slice_count(), m.us.objs.sweep_epoch());
+    assert_eq!(
+        m.us.objs.on_pressure(Level::Low),
+        Ask {
+            wake: true,
+            lift: false
+        }
+    );
+    assert!(m.us.objs.pass_wanted());
+    assert_eq!(
+        m.us.objs.on_pressure(Level::Low),
+        Ask::default(),
+        "the request is already made: no second wake"
+    );
+    assert_eq!(
+        (slices, epoch),
+        (m.us.objs.slice_count(), m.us.objs.sweep_epoch()),
+        "the trigger did sweep work"
+    );
+    // CRITICAL: asks (already asked: no new wake) and lifts
+    assert_eq!(
+        m.us.objs.on_pressure(Level::Critical),
+        Ask {
+            wake: false,
+            lift: true
+        }
+    );
+    settle(&mut m);
+    assert!(!m.us.objs.garbage_possible(), "the pass saw every event");
+    // nothing was dropped since: CRITICAL has nothing to ask for
+    for level in [Level::Low, Level::Critical] {
+        assert_eq!(
+            m.us.objs.on_pressure(level),
+            Ask::default(),
+            "{level:?} with no garbage possible"
+        );
+    }
+    assert!(!m.us.objs.pass_wanted());
+    // CRITICAL on a fresh garbage: asks and lifts at once
+    let mut m = with_garbage();
+    assert_eq!(
+        m.us.objs.on_pressure(Level::Critical),
+        Ask {
+            wake: true,
+            lift: true
+        }
+    );
+    assert!(m.us.objs.lift_wanted(Level::Critical));
+    assert!(
+        !m.us.objs.lift_wanted(Level::Low),
+        "LOW does not hold a lift"
+    );
+    // the pass the ask began is the collector's, a slice at a time, and it ends (the lift ends with it in the kernel)
+    let mut slices = 0;
+    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() {
+        let _ = m.unit(false);
+        slices += 1;
+        assert!(slices < 100);
+    }
+    assert!(m.us.objs.last_freed() > 0, "the cycle was freed");
+}
+
+/// A refusal of each of the five calls asks and lifts, in the section that refused it, and does no sweep work; any other call, and any other status, does not
+/// (decision 2). The three calls the host can run (`vmo_create`, `job_create` and `channel_write`) are refused for real, the other two (`process_create` and
+/// `thread_spawn` are the kernel's: the process table) by the status they answer.
+#[test]
+fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
+    use kcore::job::{JobId, Limits};
+    let asks = |m: &mut Model, n: usize, status: Option<Status>| {
+        ksys::ask_on_refusal(&mut m.us.objs, n, status)
+    };
+    let yes = Ask {
+        wake: true,
+        lift: true,
+    };
+    // the five, by name
+    assert_eq!(
+        ksys::ASK_ON_REFUSAL,
+        [
+            nr::VMO_CREATE,
+            nr::PROCESS_CREATE,
+            nr::THREAD_SPAWN,
+            nr::JOB_CREATE,
+            nr::CHANNEL_WRITE
+        ]
+    );
+    for n in ksys::ASK_ON_REFUSAL {
+        for status in [Status::Quota, Status::NoMemory] {
+            let mut m = with_garbage();
+            let (slices, epoch) = (m.us.objs.slice_count(), m.us.objs.sweep_epoch());
+            assert_eq!(
+                asks(&mut m, n, Some(status)),
+                yes,
+                "call {n} refused with {status:?}"
+            );
+            assert!(
+                m.us.objs.pass_wanted(),
+                "the wanted flag is set in the section"
+            );
+            assert_eq!(
+                (slices, epoch),
+                (m.us.objs.slice_count(), m.us.objs.sweep_epoch()),
+                "the refusal ran no pass and no slice"
+            );
+            // a second refusal while the first request stands: lifts again (idempotent), wakes nobody twice
+            assert_eq!(
+                asks(&mut m, n, Some(status)),
+                Ask {
+                    wake: false,
+                    lift: true
+                }
+            );
+        }
+        // other statuses and a success: nothing
+        for status in [
+            None,
+            Some(Status::BadHandle),
+            Some(Status::ShouldWait),
+            Some(Status::AccessDenied),
+        ] {
+            let mut m = with_garbage();
+            assert_eq!(
+                asks(&mut m, n, status),
+                Ask::default(),
+                "call {n}, {status:?}"
+            );
+            assert!(!m.us.objs.pass_wanted());
+        }
+        // with nothing to collect the refusal stands without a pass
+        let mut m = with_garbage();
+        m.us.objs.want_pass();
+        settle(&mut m);
+        assert!(!m.us.objs.garbage_possible());
+        assert_eq!(
+            asks(&mut m, n, Some(Status::Quota)),
+            Ask::default(),
+            "call {n} with no garbage possible"
+        );
+        assert!(!m.us.objs.pass_wanted());
+    }
+    // a call outside the five asks for nothing, whatever it answers (the six of KSC6 wait instead; `handle_duplicate` is neither)
+    let mut m = with_garbage();
+    for n in [
+        nr::CHANNEL_CREATE,
+        nr::HANDLE_DUPLICATE,
+        nr::VMO_CREATE_CHILD,
+        nr::CHANNEL_READ,
+    ] {
+        assert_eq!(
+            asks(&mut m, n, Some(Status::Quota)),
+            Ask::default(),
+            "call {n}"
+        );
+    }
+    assert!(!m.us.objs.pass_wanted());
+
+    // the three the host can run, refused for real by a job at its limits (the status is the call's own), then the decision over that status
+    let mut w = common::world();
+    let job = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                pages: 0,
+                jobs: 0,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.job = job;
+    let job_h = {
+        let mut q = kcore::ipc::Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
+        kcore::ipc::job_object_create(
+            &mut w.objs,
+            &mut w.handles,
+            job,
+            abi::rights::Rights::JOB,
+            &mut q,
+        )
+        .unwrap()
+        .0
+    };
+    let record: Vec<u8> = [u64::MAX; 6]
+        .iter()
+        .chain(&[0, u64::MAX])
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    w.poke(common::BASE, &record);
+    // (a job of its own for the channel: the queue meter is the job's `ipc_bytes`)
+    let metered = w
+        .jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                ipc_bytes: 64,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    w.job = metered;
+    let (x, _y) = w.pair(nr::CHANNEL_CREATE);
+    let writes = (0..64).find_map(|_| {
+        match w.call(nr::CHANNEL_WRITE, [x, common::BASE, 32, common::BASE, 0, 0]) {
+            Some(Err((s, _, _))) => Some(Some(s)),
+            _ => None,
+        }
+    });
+    w.job = job;
+    let refused = |w: &mut common::World, n: usize, args: [u64; 6]| -> Option<Status> {
+        match w.call(n, args) {
+            Some(Err((s, _, _))) => Some(s),
+            other => panic!("call {n} was meant to be refused: {other:?}"),
+        }
+    };
+    for (n, status) in [
+        (
+            nr::VMO_CREATE,
+            refused(&mut w, nr::VMO_CREATE, [4096, 0, 0, 0, 0, 0]),
+        ),
+        (
+            nr::JOB_CREATE,
+            refused(&mut w, nr::JOB_CREATE, [job_h, common::BASE, 64, 0, 0, 0]),
+        ),
+        (nr::CHANNEL_WRITE, writes.flatten()),
+    ] {
+        assert!(
+            matches!(status, Some(Status::Quota | Status::NoMemory)),
+            "call {n}: {status:?}"
+        );
+        let mut m = with_garbage(); // (the model's registry is not the world's: each refusal meets one with garbage in it)
+        assert_eq!(asks(&mut m, n, status), yes, "a real refusal of call {n}");
+    }
 }
