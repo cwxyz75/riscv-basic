@@ -1717,3 +1717,18 @@ SNAPSHOT or a supply, or a call that a walk would otherwise refuse) lends its ef
 in the same graph, under the same rules: DN1 and DN2 as written, a refused edge (a chain longer than 8 or a cycle) means the thread waits
 without lending, and DN3's revoke happens when the walk ends or the thread leaves its wait (a kill included). The fence's waiters sleep on the
 walk itself, with no fixed table and no timed look; the walk's end wakes them. OD284 records the mechanism.
+
+
+## Amendment 2026-12-04: the PI lock word is 64 bits; the kernel-stack window is sized at boot (OD289, as-scale-2) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-04, choosing the 64-bit PI lock word ("64 bit word ... Sold.") and the kernel-stack window sized at boot, for the as-scale-2 epic); an agent may not amend a spec without it.**
+
+1. **The PI lock word (4.8 and 8.4, `futex_lock_pi` and `futex_unlock_pi`) is 64 bits**, 8-byte aligned: 0 is free; otherwise bits 0-61 hold the
+   owner's thread id, bit 62 `OWNER_DIED`, bit 63 `WAITERS`. The user fast path is unchanged in shape (lock by compare-and-swap 0 to own tid, unlock
+   by compare-and-swap own tid to 0, on 64 bits). An address that is not 8-byte aligned answers INVALID_ARGS. The answer NOT_SUPPORTED for a thread id
+   that does not fit the word is withdrawn: every thread id fits (KERNEL-V1-SPEC's amendment of the same date). Plain futex words (`futex_wait`,
+   `futex_wake`, `futex_requeue`) stay 32 bits; a call that would treat one word as both (a requeue between a plain futex and a PI word, if a call
+   allows that) answers INVALID_ARGS. Shared PI words (OD270) are keyed and found as before, at their 8-byte address.
+2. **The kernel-stack window** (3.6's thread backstop, "capped by the kernel-stack window (32,768 slots)") is sized at boot: one slot for every user
+   thread the backstop allows (RAM / 64 KiB), placed in the kernel half with the rest of the layout; its page-table pages are made as slots are first
+   used and kept, as the slots' frames are. The figure 32,768 and the cap it names are withdrawn: the thread backstop is RAM / 64 KiB.
