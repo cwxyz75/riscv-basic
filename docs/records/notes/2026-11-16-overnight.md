@@ -81,3 +81,5 @@ wearing through the slots, a non-atomic symlink, overflow panics on hostile imag
 its naming plan are in #177), 5f (harness-built images, host `fsck` after exit, the independent checker T113), wiring `fsd` to
 `clockd` (T116). They are plumbing through `init`, the shell, the registry and the harness with boot tests each; I judged them
 better done awake. `fsd` itself is complete and tested; today the QEMU test hands it a block channel directly.
+
+SFU1 throwaway line.
