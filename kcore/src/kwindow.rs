@@ -17,11 +17,11 @@ pub const GIB: u64 = 1 << 30;
 
 /// The kernel threads that have a stack in the window, counted by what creates them (OD294): the idle thread of the boot hart (the other harts idle on
 /// their boot stacks), the first thread of the program the boot loader starts as the first user process (the kernel makes it itself), and the serial
-/// bridge the interactive console starts beside it (the release kernel runs it too): [`BOOT_THREADS`]; and in a kernel with its self-tests the threads
+/// bridge the interactive console starts beside it (the release kernel runs it too), and the collector (KSC6, OD297: made at boot, before the first user thread): [`BOOT_THREADS`]; and in a kernel with its self-tests the threads
 /// those start, at most [`SELF_TEST_THREADS`] at once. No user call makes a kernel thread, and a user thread's stack is not one of these (it is counted
 /// against the thread backstop, `kslots::Kind`), so these slots are never taken by a user pattern, and a kernel thread's creation never fails for want of
 /// a slot.
-pub const BOOT_THREADS: u64 = 3;
+pub const BOOT_THREADS: u64 = 4;
 /// The kernel threads a test kernel's self-tests have at once, at most: the largest set is a thread for each hart of a test machine (the matrix runs one to four; the self-tests are for those, and a larger machine runs the release kernel's boot) beside a dozen others,
 /// twice over. A debug kernel's assertion in `kstack::alloc` stops on the first kernel stack refused.
 pub const SELF_TEST_THREADS: u64 = 128;
@@ -244,6 +244,8 @@ mod tests {
             assert!(w.end() <= KSTACK_REGION_BASE + KSTACK_REGION_SIZE);
             assert!(positions(slots) >= 32, "a window of {slots} slots can move");
         }
+        // the boot's kernel threads: idle, the first program, the serial bridge and the collector (a release kernel has no others, and boots with exactly these)
+        assert_eq!(BOOT_THREADS, 4);
         assert_eq!(user_slots(256 * MIB), 4096);
         assert_eq!(user_slots(4 * GIB), 65536);
         assert_eq!(user_slots(64 * GIB), 1 << 20);
