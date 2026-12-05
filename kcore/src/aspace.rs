@@ -1327,6 +1327,23 @@ const SUBTREE_DESCENT_NODES: usize = 64;
 /// frames (KT13).
 const SUBTREE_DESCENT_DEPTH: usize = 8;
 
+/// What `Vmos::subtree_max` carries down the subtree.
+struct MaxBelow {
+    budget: usize,
+    best: u64,
+}
+
+/// What `Vmos::next_node_below` found, within the work it was given (`mapwalk`'s step budget).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NodeStep {
+    /// The next node: its slot, its id and its base under the walked VMO.
+    Found(usize, u64, u64),
+    /// No node is left: the walk is over.
+    End,
+    /// The work given was spent before one was found: the scan goes on from this slot.
+    More(usize),
+}
+
 /// What `Vmos::subtree_next` carries down the subtree.
 struct SubtreeNext {
     from: usize,
@@ -1791,19 +1808,48 @@ impl Vmos {
         found
     }
 
-    /// The greatest owner that maps VMO `id` or a node below it (0 for none): the bound of a walk that begins now (`mapwalk::MapperWalk::new`). `work`
-    /// counts the nodes looked at.
+    /// The greatest owner that maps VMO `id` or a node below it (0 for none): the bound of a walk that begins now (`mapwalk::MapperWalk::new`), read
+    /// in the hold that made the change, so it looks at **at most `SUBTREE_DESCENT_NODES` nodes** (KW1: a bound read over the whole subtree would be
+    /// the unbounded work the walk's budget removes from `next`). A subtree with more nodes or deeper links has **no bound** (`u64::MAX`): the
+    /// bound only spares the walk the owners that mapped after the change, whose visit is idempotent. `work` counts the nodes looked at.
     pub(crate) fn max_mapper_below(&self, id: u64, work: &mut u64) -> u64 {
-        let mut best = 0u64;
-        self.for_each_below(id, 0, &mut |d, _| {
-            *work = work.saturating_add(1);
-            if let Some(v) = self.vmo(d) {
-                if let Some((&(o, _), _)) = v.maps.iter().next_back() {
-                    best = best.max(o);
-                }
+        let mut st = MaxBelow {
+            budget: SUBTREE_DESCENT_NODES,
+            best: 0,
+        };
+        if self.subtree_max(id, SUBTREE_DESCENT_DEPTH, &mut st, work) {
+            st.best
+        } else {
+            u64::MAX
+        }
+    }
+
+    /// `max_mapper_below` by descent from node `id`. `false`: the subtree has more nodes than `st.budget` or is deeper than `depth` links. The
+    /// recursion is at most `SUBTREE_DESCENT_DEPTH` frames (KT13).
+    fn subtree_max(&self, id: u64, depth: usize, st: &mut MaxBelow, work: &mut u64) -> bool {
+        let Some(v) = self.vmo(id) else {
+            return true;
+        };
+        if st.budget == 0 {
+            return false;
+        }
+        st.budget = st.budget.saturating_sub(1);
+        *work = work.saturating_add(1);
+        if let Some((&(o, _), _)) = v.maps.iter().next_back() {
+            st.best = st.best.max(o);
+        }
+        if v.children.is_empty() {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        for &c in &v.children {
+            if !self.subtree_max(c, depth.saturating_sub(1), st, work) {
+                return false;
             }
-        });
-        best
+        }
+        true
     }
 
     /// The list of mappings of VMO `id` (`None`: no such VMO).
@@ -1818,32 +1864,33 @@ impl Vmos {
 
     /// The first node at slot `from` or after that is VMO `root` or below it, has a mapping and shows some of the pages `first .. first + pages` of
     /// `root`: its slot, its id and its base under `root` (`mapwalk`'s node order). Found by descent while `descend` holds and the subtree is small,
-    /// else by a scan of the slots. `work` counts the nodes and slots passed and the links climbed. Allocates nothing.
+    /// else by a scan of the slots. `work` counts the nodes and slots passed and the links climbed. **At most about `limit` units of work are done
+    /// by the scan** (KW1): when they are spent the answer is `NodeStep::More(slot)`, the slot to go on from; the descent is at most
+    /// `SUBTREE_DESCENT_NODES` nodes, and a slot is at most `MAX_FAMILY_DEPTH + 2` units. Allocates nothing.
     pub(crate) fn next_node_below(
         &self,
         root: u64,
         from: usize,
         (first, pages): (u64, u64),
         descend: &mut bool,
-        work: &mut u64,
-    ) -> Option<(usize, u64, u64)> {
+        (work, limit): (&mut u64, u64),
+    ) -> NodeStep {
         let end = first.saturating_add(pages);
+        let start = *work;
         // (a small subtree is searched by descent from `root`, so that a walk below a node of a large family costs its own subtree, not the family's
         // table; the answer is the same slot either way. A subtree found too large once is scanned for from then on (`descend` goes false), so a
         // large walk does not pay for a failed descent at every node)
         if *descend {
-            let mut small = SubtreeNext {
-                from,
-                end,
-                budget: SUBTREE_DESCENT_NODES,
-                best: None,
-            };
-            if self.subtree_next(root, 0, SUBTREE_DESCENT_DEPTH, &mut small, work) {
-                return small.best;
+            match self.descend_next(root, (from, end), work) {
+                Some(Some((i, id, base))) => return NodeStep::Found(i, id, base),
+                Some(None) => return NodeStep::End,
+                None => *descend = false,
             }
-            *descend = false;
         }
         for i in from..self.slots.len() {
+            if work.saturating_sub(start) >= limit {
+                return NodeStep::More(i);
+            }
             *work = work.saturating_add(1);
             let Some(slot) = self.slots.get(i) else {
                 continue;
@@ -1874,10 +1921,29 @@ impl Vmos {
                 link = self.vmo(cur).and_then(|p| p.parent);
             };
             if below && end > base {
-                return Some((i, id, base));
+                return NodeStep::Found(i, id, base);
             }
         }
-        None
+        NodeStep::End
+    }
+
+    /// `next_node_below`'s descent from `root`: `None`: the subtree is too large for it; else the least slot at `from` or after (a frame of its own:
+    /// KT13).
+    #[inline(never)]
+    fn descend_next(
+        &self,
+        root: u64,
+        (from, end): (usize, u64),
+        work: &mut u64,
+    ) -> Option<Option<(usize, u64, u64)>> {
+        let mut small = SubtreeNext {
+            from,
+            end,
+            budget: SUBTREE_DESCENT_NODES,
+            best: None,
+        };
+        self.subtree_next(root, 0, SUBTREE_DESCENT_DEPTH, &mut small, work)
+            .then_some(small.best)
     }
 
     /// `next_node_below` by descent from node `id` (at `base` under the walked VMO): the least slot at `sub.from` or after among the subtree's

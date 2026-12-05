@@ -22,7 +22,7 @@
 
 use crate::proc::{Machine, PCtx};
 use crate::{ProcTable, Spaces};
-use kcore::mapwalk::{MapperWalk, Visit};
+use kcore::mapwalk::{MapperWalk, Visit, WalkStep};
 use kcore::pagetable::PhysMem;
 use kcore::vmofam::MemAccess;
 
@@ -96,10 +96,17 @@ impl VmoWalk {
     }
 }
 
-/// The next space to visit (`None`: the walk is over), under the walked VMO's family lock and no `AS` lock.
-pub fn walk_next<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &mut VmoWalk) -> Option<Visit> {
+/// The next step of the walk, under the walked VMO's family lock and no `AS` lock: a space to visit, `NotYet` (the step's budget is spent: the caller
+/// lets go of every lock, passes a switch point and asks again, KW1) or `Done`.
+pub fn walk_next<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &mut VmoWalk) -> WalkStep {
     let f = mem.fam(w.vmo());
     w.walk.next(f.vmos)
+}
+
+/// The next space to visit, a `NotYet` asked again at once (`None`: the walk is over): the host tests' one-go forms, where nothing runs between two steps.
+pub fn walk_next_visit<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &mut VmoWalk) -> Option<Visit> {
+    let f = mem.fam(w.vmo());
+    w.walk.next_visit(f.vmos)
 }
 
 /// One visit: holding `v.owner`'s `AS` lock (and no other), then the family's, the space's mappings of the walk's pages of node `v.node` lose their
@@ -155,7 +162,7 @@ pub fn walk_all<M: PhysMem, X: Machine>(
     machine: &mut X,
     w: &mut VmoWalk,
 ) {
-    while let Some(v) = walk_next(mem, w) {
+    while let Some(v) = walk_next_visit(mem, w) {
         walk_visit((procs, &mut *spaces), mem, machine, w, v);
     }
 }
@@ -200,10 +207,7 @@ pub fn snapshot_walk_begin<M: PhysMem, X: Machine>(
 }
 
 /// `walk_next` in a call's context (a section that holds no `AS`).
-pub fn walk_next_in<M: PhysMem, X: Machine>(
-    c: &mut PCtx<'_, M, X>,
-    w: &mut VmoWalk,
-) -> Option<Visit> {
+pub fn walk_next_in<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, w: &mut VmoWalk) -> WalkStep {
     walk_next(&mut *c.mem, w)
 }
 
@@ -258,7 +262,7 @@ pub fn copy_sync_all<M: PhysMem, X: Machine>(
     let mut w = VmoWalk::EMPTY;
     let mut cleared = 0u64;
     while copy_next(mem, fam, tid, &mut w) {
-        while let Some(v) = walk_next(mem, &mut w) {
+        while let Some(v) = walk_next_visit(mem, &mut w) {
             cleared =
                 cleared.saturating_add(walk_visit((procs, &mut *spaces), mem, machine, &w, v));
         }

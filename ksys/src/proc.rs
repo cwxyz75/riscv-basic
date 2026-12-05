@@ -13,7 +13,7 @@ use kcore::aspace::Vmos;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs};
 use kcore::job::{JobId, Jobs, Payer};
-use kcore::mapwalk::{MapperWalk, Visit};
+use kcore::mapwalk::{MapperWalk, Visit, WalkStep};
 use kcore::pagetable::{Perms, PhysMem};
 use kcore::sched::Tid;
 use kcore::vmofam::MemAccess;
@@ -542,12 +542,13 @@ pub fn vmo_range_take<M: PhysMem, X: Machine>(
     Ok(())
 }
 
-/// The next space (and node) the batch's walk visits: one that maps some of the batch's span, in the VMO or a node below it. `None`: the walk is over.
+/// The next step of the batch's walk: a space (and node) that maps some of the batch's span, in the VMO or a node below it; `NotYet` (the step's budget
+/// is spent: the caller lets go, passes a switch point and asks again, KW1); or `Done`.
 pub fn vmo_range_next_owner<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     call: RangeCall,
     batch: &mut RangeBatch,
-) -> Option<Visit> {
+) -> WalkStep {
     batch.walk.next(c.mem.fam(call.id).vmos)
 }
 
@@ -575,8 +576,12 @@ pub fn vmo_range_unmap_all<M: PhysMem, X: Machine>(
     call: RangeCall,
     batch: &mut RangeBatch,
 ) {
-    while let Some(v) = vmo_range_next_owner(c, call, batch) {
-        vmo_range_unmap_owner(c, n, batch, v);
+    loop {
+        match vmo_range_next_owner(c, call, batch) {
+            WalkStep::Visit(v) => vmo_range_unmap_owner(c, n, batch, v),
+            WalkStep::NotYet => {}
+            WalkStep::Done => break,
+        }
     }
 }
 

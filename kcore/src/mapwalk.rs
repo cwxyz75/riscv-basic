@@ -27,9 +27,36 @@
 //! * a slot passed by the cursor and taken by a new node, an owner below the cursor that maps `n` afresh, an owner above `bound`: all are mappings
 //!   made after `t0`, whose translations show the changed state.
 //!
+//! **A step budget (KW1, OD289 (3)).** One [`MapperWalk::next`] does at most [`WALK_BUDGET`] units of work (a slot passed, a link climbed, an entry looked
+//! at, a node of a descent) plus [`STEP_SLACK`] for the one unit it was in the middle of, whatever the size of the family or of the list it is in. When
+//! the budget is spent before a visit is found it answers [`WalkStep::NotYet`] with the cursor kept (the slot or the entry it stopped at): the caller
+//! lets go of its locks, passes a switch point (a preemption point where its path has one) and calls again. A walk is the same visits in the same
+//! order whatever the budget (`kcore/tests/cow_rmap_model.rs` runs every walk with a budget of 1 and of 2); the work of a whole walk is the sum of its
+//! steps, each unit looked at once. The bound the walk reads in `new` looks at no more than 64 nodes (a larger subtree has no bound, which only costs
+//! visits of owners that mapped after the change).
+//!
 //! The walker allocates nothing and is `Copy`, so a caller keeps it in the record that carries the walk from one section to the next.
 
-use crate::aspace::Vmos;
+use crate::aspace::{NodeStep, Vmos};
+
+/// The work one `MapperWalk::next` does before it answers `WalkStep::NotYet` (KW1): slots passed, links climbed, entries looked at, nodes of a
+/// descent. A kernel constant; the cost of a hold of the family's lock in a walk, not the size of the family.
+pub const WALK_BUDGET: u64 = 128;
+
+/// What one step may do beyond its budget: the unit it is in the middle of when the budget is spent (a descent of at most 64 nodes, or a slot and the
+/// at most 65 links it climbs).
+pub const STEP_SLACK: u64 = 132;
+
+/// What one `MapperWalk::next` answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkStep {
+    /// The next `(node, owner)` to visit.
+    Visit(Visit),
+    /// The step's budget is spent: nothing was found yet, and the cursor is kept. Let go of every lock, pass a switch point and call `next` again.
+    NotYet,
+    /// The walk is over, and stays over.
+    Done,
+}
 
 /// One step of a walk: the space of process `owner` has a region on node `node` whose window meets the walk's pages. `base` is the node's place under
 /// the walked VMO: the VMO's page `p` is the node's page `p - base` (when `p >= base`).
@@ -89,8 +116,8 @@ pub struct MapperWalk {
     /// The node being walked (0: none yet, or the last one is done) and its base.
     node: u64,
     base: u64,
-    /// The last owner visited in `node` (`None`: none yet).
-    owner: Option<u64>,
+    /// The last entry of `node` looked at, `(owner, base)`; an owner visited has its whole run passed (`None`: none yet).
+    after: Option<(u64, u64)>,
     /// The slot the next node is looked for from.
     slot: usize,
     /// The VMO had no child when the walk first looked for a node: it is the only node, and the walk ends with it.
@@ -98,6 +125,9 @@ pub struct MapperWalk {
     /// The next node is looked for by descent from the VMO (until its subtree is found too large for it).
     descend: bool,
     done: bool,
+    /// The work one `next` does (`WALK_BUDGET`; the model tests run tiny ones) and what the current call has done.
+    budget: u64,
+    spent: u64,
     /// What the walk has looked at so far: diagnostic only (the cost check of `cow_rmap_model.rs`); nothing decides by it.
     work: u64,
 }
@@ -108,7 +138,7 @@ impl core::fmt::Debug for MapperWalk {
         write!(
             f,
             "MapperWalk {{ vmo: {:#x}, pages: {}+{}, bound: {}, at: ({:#x}, {:?}), done: {} }}",
-            self.vmo, self.first, self.pages, self.bound, self.node, self.owner, self.done
+            self.vmo, self.first, self.pages, self.bound, self.node, self.after, self.done
         )
     }
 }
@@ -123,11 +153,13 @@ impl MapperWalk {
         bound: 0,
         node: 0,
         base: 0,
-        owner: None,
+        after: None,
         slot: 0,
         alone: false,
         descend: true,
         done: true,
+        budget: WALK_BUDGET,
+        spent: 0,
         work: 0,
     };
 
@@ -162,7 +194,7 @@ impl MapperWalk {
         MapperWalk {
             node: vmo,
             base: 0,
-            owner: None,
+            after: None,
             alone: true,
             ..w
         }
@@ -181,7 +213,21 @@ impl MapperWalk {
         self
     }
 
-    /// The greatest owner the walk visits.
+    /// **For the model tests only**: the same walk with a step budget of `n` units (at least 1).
+    #[doc(hidden)]
+    pub fn with_budget(mut self, n: u64) -> MapperWalk {
+        self.budget = n.max(1);
+        self
+    }
+
+    /// **For the model tests only** (a negative control): the same walk that ignores its budget, as `next` did before the budget.
+    #[doc(hidden)]
+    pub fn ignoring_budget(mut self) -> MapperWalk {
+        self.budget = u64::MAX;
+        self
+    }
+
+    /// The greatest owner the walk visits (`u64::MAX`: the walk's subtree was too large for a bound).
     pub fn bound(&self) -> u64 {
         self.bound
     }
@@ -201,13 +247,16 @@ impl MapperWalk {
         self.done
     }
 
-    /// The next `(node, owner)` to visit, under the family's lock (no address-space lock is needed: the lists are kept under both). `None`: the walk is
-    /// over, and stays over.
-    pub fn next(&mut self, vmos: &Vmos) -> Option<Visit> {
+    /// The next step, under the family's lock (no address-space lock is needed: the lists are kept under both): a visit, `NotYet` (the step's budget
+    /// is spent: the caller lets go, passes a switch point and calls again) or `Done`. Does at most `WALK_BUDGET + STEP_SLACK` units of work.
+    pub fn next(&mut self, vmos: &Vmos) -> WalkStep {
+        self.spent = 0;
         while !self.done {
             if self.node != 0 {
-                if let Some(v) = self.in_node(vmos) {
-                    return Some(v);
+                match self.in_node(vmos) {
+                    InNode::Found(v) => return WalkStep::Visit(v),
+                    InNode::More => return WalkStep::NotYet,
+                    InNode::End => {}
                 }
                 self.node = 0;
                 if self.alone {
@@ -215,30 +264,51 @@ impl MapperWalk {
                     break;
                 }
             }
+            if self.spent >= self.budget {
+                return WalkStep::NotYet;
+            }
             self.next_node(vmos);
         }
-        None
+        WalkStep::Done
     }
 
-    /// The next owner above the cursor (and not above the bound) in the node being walked whose window meets the walk's pages (a frame of its own:
-    /// KT13).
+    /// The whole walk in one go: the next visit, taking `NotYet` as nothing to let go of. **For the one-go forms where nothing runs between two visits
+    /// (the host tests' and `ksys`'s `*_all`)**; the kernel's sections call `next` and end at `NotYet`.
+    pub fn next_visit(&mut self, vmos: &Vmos) -> Option<Visit> {
+        loop {
+            match self.next(vmos) {
+                WalkStep::Visit(v) => return Some(v),
+                WalkStep::NotYet => {}
+                WalkStep::Done => return None,
+            }
+        }
+    }
+
+    /// The next owner above the cursor (and not above the bound) in the node being walked whose window meets the walk's pages, within the budget
+    /// (a frame of its own: KT13).
     #[inline(never)]
-    fn in_node(&mut self, vmos: &Vmos) -> Option<Visit> {
+    fn in_node(&mut self, vmos: &Vmos) -> InNode {
         use core::ops::Bound::{Excluded, Unbounded};
-        let maps = vmos.maps_of(self.node)?;
-        let (lo, hi) = node_window(self.first, self.pages, self.base)?;
-        let from = match self.owner {
-            Some(o) => Excluded((o, u64::MAX)),
+        let Some(maps) = vmos.maps_of(self.node) else {
+            return InNode::End;
+        };
+        let Some((lo, hi)) = node_window(self.first, self.pages, self.base) else {
+            return InNode::End;
+        };
+        let from = match self.after {
+            Some(k) => Excluded(k),
             None => Unbounded,
         };
-        for (&(o, _), m) in maps.range((from, Unbounded)) {
+        for (&(o, b), m) in maps.range((from, Unbounded)) {
             self.work = self.work.saturating_add(1);
+            self.spent = self.spent.saturating_add(1);
             if o > self.bound {
                 break;
             }
             if m.vmo_page < hi && lo < m.vmo_page.saturating_add(m.pages) {
-                self.owner = Some(o);
-                return Some(Visit {
+                // (the owner's other entries in this node are passed: one visit of an owner for each node)
+                self.after = Some((o, u64::MAX));
+                return InNode::Found(Visit {
                     owner: o,
                     node: self.node,
                     base: self.base,
@@ -246,31 +316,48 @@ impl MapperWalk {
                     pages: self.pages,
                 });
             }
+            self.after = Some((o, b));
+            if self.spent >= self.budget {
+                return InNode::More;
+            }
         }
-        None
+        InNode::End
     }
 
-    /// Move to the next node below the VMO, or end the walk (a frame of its own: KT13).
+    /// Move to the next node below the VMO, or end the walk, within the budget left; a step that spends it ends with the cursor where the scan
+    /// stopped (a frame of its own: KT13).
     #[inline(never)]
     fn next_node(&mut self, vmos: &Vmos) {
         // (the first look: a VMO with no child is the only node below itself, whatever the family holds, so a leaf's walk costs its own list)
         if self.slot == 0 && !self.alone && vmos.childless(self.vmo) {
             self.alone = true;
-            (self.node, self.base, self.owner) = (self.vmo, 0, None);
+            (self.node, self.base, self.after) = (self.vmo, 0, None);
             return;
         }
-        match vmos.next_node_below(
+        let before = self.work;
+        let step = vmos.next_node_below(
             self.vmo,
             self.slot,
             (self.first, self.pages),
             &mut self.descend,
-            &mut self.work,
-        ) {
-            Some((slot, node, base)) => {
+            (&mut self.work, self.budget.saturating_sub(self.spent)),
+        );
+        self.spent = self.spent.saturating_add(self.work.saturating_sub(before));
+        match step {
+            NodeStep::Found(slot, node, base) => {
                 self.slot = slot.saturating_add(1);
-                (self.node, self.base, self.owner) = (node, base, None);
+                (self.node, self.base, self.after) = (node, base, None);
             }
-            None => self.done = true,
+            NodeStep::More(slot) => self.slot = slot,
+            NodeStep::End => self.done = true,
         }
     }
+}
+
+/// What `MapperWalk::in_node` found.
+enum InNode {
+    Found(Visit),
+    /// The budget is spent in the middle of the node's list.
+    More,
+    End,
 }

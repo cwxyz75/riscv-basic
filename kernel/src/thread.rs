@@ -2075,16 +2075,17 @@ pub fn wait_deadline_registered(
     let mut slept = false;
     loop {
         let result = crate::bkl::ensure(|| {
+            // (EX1, MM8) a thread that was suspended after it entered the call has stopped where it is, and the translations a copy made stale
+            // are dropped before it sleeps (both are one load when nothing is pending). **Before the look at `ready`**: the sync's points let go of the
+            // big lock between its sections (ASF1, OD290), and what the look found must still hold when the thread registers and sleeps
+            crate::user::suspend_blocks();
+            crate::user::cow_sync();
             if ready() {
                 return Some(true);
             }
             if now_ns() >= deadline {
                 return Some(false);
             }
-            // (EX1, MM8) a thread that was suspended after it entered the call has stopped where it is, and the translations a copy made stale
-            // are dropped before it sleeps (both are one load when nothing is pending)
-            crate::user::suspend_blocks();
-            crate::user::cow_sync();
             // (prepared before registering: the order of 3.7 — under the big lock nothing can interleave, but the
             // protocol is the one the later locks need)
             let _ = sched().prepare_block_on(hart());

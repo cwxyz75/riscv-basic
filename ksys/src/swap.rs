@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use kcore::frame::Pfn;
 use kcore::ipc;
 use kcore::job::SwapAttach;
-use kcore::mapwalk::{MapperWalk, Visit};
+use kcore::mapwalk::{MapperWalk, Visit, WalkStep};
 use kcore::pagetable::PhysMem;
 use kcore::swap::{self as ks, Kind, Read, Stage};
 use kcore::vmofam::MemAccess;
@@ -323,12 +323,13 @@ pub fn swap_out_begin<M: PhysMem, X: Machine>(
     Some((pfn, MapperWalk::new(c.mem.fam(vmo).vmos, vmo, page, 1)))
 }
 
-/// The next space (and node) that maps the page the walk is for, in the VMO or a node below it. `None`: the walk is over.
+/// The next step of the walk over the spaces that map the page, in the VMO or a node below it: a space (and node), `NotYet` (the step's budget is
+/// spent: the caller lets go, passes a switch point and asks again, KW1) or `Done`.
 pub fn swap_unmap_next<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     vmo: u64,
     walk: &mut MapperWalk,
-) -> Option<Visit> {
+) -> WalkStep {
     walk.next(c.mem.fam(vmo).vmos)
 }
 
