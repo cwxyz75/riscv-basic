@@ -23,7 +23,8 @@ another agent's checkout. The job includes:
   local QEMU boots per ticket**, both of the new test alone at one hart count: one to see it fail, one to see it pass. No
   full-shard boots and no runs at several hart counts "to be sure"; the epic gate covers those.
 * Making sure the PR is merged. Wait for CI with a bounded wait that also stops on a failure (for example
-  `timeout 1800 gh pr checks <n> --watch --fail-fast`), never a loop that waits only for the merge: a red check means
+  `gh pr checks <n> --watch --fail-fast`, run as a background command with your tool's own time limit: macOS has no
+  `timeout` command), never a loop that waits only for the merge: a red check means
   the PR will not merge, and the fix is yours. If auto-merge stalls while every check is green and the PR is clean,
   merge it yourself (`gh pr merge <n> --squash`). Report as soon as it has merged, with no further review passes or
   checks. Do not close the ticket (`work.py done`); the manager does that at the end of the epic.
