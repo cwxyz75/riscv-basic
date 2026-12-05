@@ -18,7 +18,7 @@ impl Rng {
 /// The reference: queued threads in queue order (level, then arrival), with their level and affinity.
 #[derive(Default)]
 struct Model {
-    order: Vec<(u64, u8, Option<u8>)>, // (tid, level, affinity), oldest first within a level (a front push goes first)
+    order: Vec<(u64, u8, Option<u16>)>, // (tid, level, affinity), oldest first within a level (a front push goes first)
 }
 
 impl Model {
@@ -51,7 +51,7 @@ fn top_for_agrees_with_the_scan_over_random_queues() {
                         if rng.next(3) == 0 {
                             None
                         } else {
-                            Some(rng.next(4) as u8)
+                            Some(rng.next(4) as u16)
                         },
                     );
                     let t = next;
@@ -131,7 +131,7 @@ fn a_level_of_threads_pinned_elsewhere_costs_nothing_to_look_at() {
     for n in [10u64, 1_000, 30_000] {
         let mut q = PrioQueues::new();
         for t in 1..=n {
-            q.push_back_for(5, t, Some(1 + (t % 3) as u8)); // pinned to harts 1 to 3
+            q.push_back_for(5, t, Some(1 + (t % 3) as u16)); // pinned to harts 1 to 3
         }
         let calls = Cell::new(0u64);
         let skip = |_t: u64| {

@@ -74,56 +74,88 @@ pub fn sbi5(eid: usize, fid: usize, a: [usize; 5]) -> SbiRet {
     SbiRet { error, value }
 }
 
-/// One SBI RFENCE call (`fid`) for the harts in `set` (a bit per hart index, every one already known to be online and not the caller), as the groups the
-/// firmware wants: one call per group of 64 hart ids sharing a base, not per hart. No array: the first hart of a group makes the call for the whole
-/// group (this runs on the deepest kernel path, the reap on a fresh thread: T173). Synchronous in M-mode, so it reaches a hart that spins with interrupts
-/// off. `start` and `size` are bytes (both 0: everything); `asid` is for function 2. Returns the harts reached, a bit per index.
-fn remote_rfence(fid: usize, set: u64, start: u64, size: u64, asid: u16) -> u64 {
-    let id_of = |i: usize| {
-        crate::percpu::hart(i)
+/// The harts in the order of their firmware ids (`rfence_order`'s table: hart indices, the lowest id first), which is the order `remote_rfence` walks them in, so that the
+/// harts of one group of 64 ids come together. Made once after the harts are started (`set_rfence_order`); until then every hart index in turn (correct, with a call for each
+/// run of equal groups).
+static RFENCE_ORDER: core::sync::atomic::AtomicPtr<u32> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static RFENCE_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Record the order of the `started` harts by firmware id (the boot, after the harts are started: indices below `started` are the harts that exist). One allocation, never
+/// freed; `remote_rfence` then makes one call for each group of 64 ids whatever order the tree listed them in, in time proportional to the harts, not to their squares.
+pub fn set_rfence_order(started: usize) {
+    use core::sync::atomic::Ordering;
+    let mut order: alloc::vec::Vec<u32> = (0..started as u32).collect();
+    order.sort_by_key(|&i| {
+        crate::percpu::hart(i as usize)
             .hart_id
-            .load(core::sync::atomic::Ordering::Relaxed)
-    };
-    let wanted = |i: usize| i < 64 && set & (1u64 << i) != 0;
-    let mut reached = 0u64;
-    for i in 0..64usize {
-        if !wanted(i) {
-            continue;
-        }
-        let base = id_of(i) & !63usize;
-        if (0..i).any(|j| wanted(j) && id_of(j) & !63usize == base) {
-            continue;
-        }
-        let mut mask = 0usize;
-        for j in i..64usize {
-            if wanted(j) && id_of(j) & !63usize == base {
-                mask |= 1usize << (id_of(j) & 63);
-                reached |= 1u64 << j;
-            }
-        }
+            .load(Ordering::Relaxed)
+    });
+    let order: &'static mut [u32] = alloc::boxed::Box::leak(order.into_boxed_slice());
+    RFENCE_LEN.store(order.len(), Ordering::Relaxed);
+    RFENCE_ORDER.store(order.as_mut_ptr(), Ordering::Release);
+}
+
+/// One SBI RFENCE call (`fid`) for the harts in `set` (every one already known to be online and not the caller), as the groups the firmware wants: one call per group of 64
+/// hart ids sharing a base, not per hart. No array: the walk is over the order the boot made (`set_rfence_order`), the first hart of a group opening it and the last
+/// closing it with the call. This runs on the deepest kernel path, the reap on a fresh thread (T173). Synchronous in M-mode, so it reaches a hart that spins with interrupts
+/// off. `start` and `size` are bytes (both 0: everything); `asid` is for function 2.
+fn remote_rfence(fid: usize, in_set: &dyn Fn(usize) -> bool, start: u64, size: u64, asid: u16) {
+    use core::sync::atomic::Ordering;
+    let id_of = |i: usize| crate::percpu::hart(i).hart_id.load(Ordering::Relaxed);
+    let call = |mask: usize, base: usize| {
         let r = sbi5(
             EID_RFENCE,
             fid,
             [mask, base, start as usize, size as usize, usize::from(asid)],
         );
         assert!(r.error == 0, "SBI remote fence {fid} failed ({})", r.error);
+    };
+    let order = RFENCE_ORDER.load(Ordering::Acquire);
+    let n = if order.is_null() {
+        crate::smp::started()
+    } else {
+        RFENCE_LEN.load(Ordering::Relaxed)
+    };
+    // (the group being built: its base and the harts in it as a mask; no hart yet: `open` is false)
+    let (mut open, mut base, mut mask) = (false, 0usize, 0usize);
+    for k in 0..n {
+        let i = if order.is_null() {
+            k
+        } else {
+            // SAFETY: `k` is below the `n` entries of the leaked order `set_rfence_order` made and stored (release, acquire above); it is never freed or moved.
+            unsafe { *order.add(k) as usize }
+        };
+        if !in_set(i) {
+            continue;
+        }
+        let id = id_of(i);
+        if open && id & !63usize != base {
+            call(mask, base);
+            mask = 0;
+        }
+        open = true;
+        base = id & !63usize;
+        mask |= 1usize << (id & 63);
     }
-    reached
+    if open {
+        call(mask, base);
+    }
 }
 
-/// Have the harts in `set` drop cached translations (T312, SCHED-SMP-SPEC 3.10): those of address space `asid` (`None`: of every ASID), for the byte range
-/// `(start, length)` (`None`: all of it). `remote_sfence_vma_asid` for an ASID, `remote_sfence_vma` for none. Returns the harts reached.
-pub fn tlb_shootdown(set: u64, asid: Option<u16>, range: Option<(u64, u64)>) -> u64 {
+/// Have the harts for which `in_set` holds (a hart index; no allocation, it runs under locks) drop cached translations (T312, SCHED-SMP-SPEC 3.10): those of address space `asid` (`None`: of every ASID), for the byte range
+/// `(start, length)` (`None`: all of it). `remote_sfence_vma_asid` for an ASID, `remote_sfence_vma` for none. Every hart of the set has been fenced when it returns.
+pub fn tlb_shootdown(in_set: &dyn Fn(usize) -> bool, asid: Option<u16>, range: Option<(u64, u64)>) {
     let (start, size) = range.unwrap_or((0, 0));
     match asid {
-        Some(a) => remote_rfence(FID_REMOTE_SFENCE_VMA_ASID, set, start, size, a),
-        None => remote_rfence(FID_REMOTE_SFENCE_VMA, set, start, size, 0),
+        Some(a) => remote_rfence(FID_REMOTE_SFENCE_VMA_ASID, in_set, start, size, a),
+        None => remote_rfence(FID_REMOTE_SFENCE_VMA, in_set, start, size, 0),
     }
 }
 
-/// Have the harts in `set` make their instruction fetches agree with memory (`remote_fence_i`). Returns the harts reached.
-pub fn icache_shootdown(set: u64) -> u64 {
-    remote_rfence(FID_REMOTE_FENCE_I, set, 0, 0, 0)
+/// Have the harts for which `in_set` holds make their instruction fetches agree with memory (`remote_fence_i`).
+pub fn icache_shootdown(in_set: &dyn Fn(usize) -> bool) {
+    remote_rfence(FID_REMOTE_FENCE_I, in_set, 0, 0, 0)
 }
 
 /// Whether the firmware has the debug console extension: 0 not asked yet, 1 yes, 2 no (then the legacy console putchar call is used).
@@ -188,7 +220,8 @@ secondary_entry:                 # a0 = hart id, a1 = dense hart index; paging o
     add  t0, t0, s2
     jr   t0
 3:
-    lla   t0, SECONDARY_STACK_TOPS
+    lla   t0, SECONDARY_STACK_TOPS   # the pointer to the array the boot made on the heap (the direct map, which the early table maps too)
+    ld    t0, 0(t0)
     slli t1, s1, 3
     add  t0, t0, t1
     ld   sp, 0(t0)

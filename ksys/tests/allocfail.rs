@@ -584,8 +584,10 @@ impl ksys::Machine for Tlb {
         cell: &klock::aslock::AsCell,
         _batch: &kcore::unmapbatch::UnmapBatch,
         _remote: bool,
-    ) -> u64 {
-        cell.ran_on().targets_after_change()
+    ) -> usize {
+        // (no allocation, as the kernel's `smp::flush_space`: this path cannot fail, KT9)
+        let ran = cell.ran_on().after_change();
+        (0..cell.ran_on().harts()).filter(|&h| ran(h)).count()
     }
     fn icache_sync(&mut self, _pages: u64) {}
     fn random_below(&mut self, _n: u64) -> u64 {

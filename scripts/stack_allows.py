@@ -33,6 +33,10 @@ BOOT = {
     ("kernel/src/thread.rs", "timer_report"),
     ("kernel/src/thread.rs", "report_threads"),
     ("kernel/src/smp.rs", "start_secondaries"),
+    # OD279: the per-hart tables, made once at boot from the device tree (an element is built on the stack, then moved to the heap)
+    ("kernel/src/smp.rs", "size_for"),
+    ("kernel/src/percpu.rs", "init"),
+    ("kcore/src/sched_smp.rs", "over"),
     ("kernel/src/entropy.rs", "init"),
     ("kernel/src/dtb.rs", "ff_report"),
     ("kernel/src/dtb.rs", "require_extensions"),

@@ -137,11 +137,11 @@ fn mem_takes_here() -> Option<(u64, [u64; 3])> {
         sys::debug_stat(242),
         sys::debug_stat(243),
     ];
-    let hart = r[0] >> 56;
-    if r.iter().any(|v| v >> 56 != hart) {
+    let hart = r[0] >> 48;
+    if r.iter().any(|v| v >> 48 != hart) {
         return None;
     }
-    let low = (1u64 << 56) - 1;
+    let low = (1u64 << 48) - 1;
     Some((hart, [r[0] & low, r[1] & low, r[2] & low]))
 }
 
@@ -227,7 +227,7 @@ impl LockTakes {
             hart: u64::MAX,
             per: [[0; 3]; LockTakes::CLASSES],
         };
-        let low = (1u64 << 56) - 1;
+        let low = (1u64 << 48) - 1;
         for class in 0..LockTakes::CLASSES {
             for (field, which) in [310u64, 311, 312].into_iter().enumerate() {
                 let v = Self::read(which, class);
@@ -235,8 +235,8 @@ impl LockTakes {
                     return None;
                 }
                 if t.hart == u64::MAX {
-                    t.hart = v >> 56;
-                } else if v >> 56 != t.hart {
+                    t.hart = v >> 48;
+                } else if v >> 48 != t.hart {
                     return None;
                 }
                 t.per[class][field] = v & low;

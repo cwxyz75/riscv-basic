@@ -11,6 +11,7 @@
 // (the walk indexes per-hart vectors by hart number and names each arm's operation for the failure message)
 #![allow(clippy::needless_range_loop, clippy::needless_late_init)]
 
+use kcore::harts::HartSet;
 use kcore::sched::{State, Tid};
 use kcore::sched2::{Class, FixedPrio, RoundRobin, SchedAttr, MS};
 use kcore::sched_smp::{Sched2, Waiters2};
@@ -87,7 +88,7 @@ impl<N: Class> World<N> {
                     self.carry[x] = true;
                 }
                 assert_eq!(
-                    pokes & (1 << x) != 0,
+                    pokes.contains(x),
                     new_mark,
                     "finishing hart {h}'s switch: marks and pokes disagree for hart {x}"
                 );
@@ -108,7 +109,7 @@ impl<N: Class> World<N> {
         let pokes = self.s.take_pokes();
         for h in 0..self.harts {
             let marked = self.s.resched_pending(h);
-            let bit = pokes & (1 << h) != 0;
+            let bit = pokes.contains(h);
             if marked && !before[h] && !self.carry[h] && !bit {
                 panic!(
                     "seed {seed} step {step} after {what}: hart {h} was marked with no poke owed"
@@ -240,6 +241,18 @@ impl<N: Class> World<N> {
 }
 
 fn walk<N: Class>(make: fn() -> N, rr: bool, harts: usize, seed: u64, steps: usize) {
+    walk_with(make, rr, harts, seed, steps, false)
+}
+
+/// `walk`; `wide` (KSC5, OD279: more than one word of harts) joins the harts from the highest down and often, so the harts past 63 hold threads and are marked and poked.
+fn walk_with<N: Class>(
+    make: fn() -> N,
+    rr: bool,
+    harts: usize,
+    seed: u64,
+    steps: usize,
+    wide: bool,
+) {
     let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut w = World {
         s: Sched2::new(harts, make),
@@ -297,13 +310,19 @@ fn walk<N: Class>(make: fn() -> N, rr: bool, harts: usize, seed: u64, steps: usi
         let before = w.pending();
         let what;
         let op = r.below(100);
+        let op = if wide && r.below(3) == 0 { 0 } else { op };
         if !(86..=99).contains(&op) {
             w.bkl_barrier();
         }
         match op {
             // a hart joins
             0..=4 => {
-                if let Some(h) = (1..harts).find(|&h| !w.joined[h]) {
+                let next = if wide {
+                    (1..harts).rev().find(|&h| !w.joined[h])
+                } else {
+                    (1..harts).find(|&h| !w.joined[h])
+                };
+                if let Some(h) = next {
                     w.s.set_clock(h, now);
                     clock[h] = now;
                     w.s.set_online(h, true);
@@ -467,6 +486,42 @@ fn kernel_style_walk_round_robin() {
     }
 }
 
+// KSC5 (OD279): the hart sets are sized from the count. The same walk at 65 harts (the first hart of a second word), 128 (two full words) and 4 (the QEMU machine),
+// with the audits (GP1, GP2, ID1, PK2, TR1) and the poke contract checked after every step as at any other count. The negative control `fault-hartset-low-word`
+// (a set that keeps only the harts below 64) fails the 65 and 128 rows: a mark for a hart past 63 owes no poke.
+#[test]
+fn kernel_style_walk_at_four_harts() {
+    for seed in 1..=10u64 {
+        walk_with(FixedPrio::new, false, 4, seed * 31, 300, true);
+        walk_with(RoundRobin::new, true, 4, seed * 37, 300, true);
+    }
+}
+
+#[test]
+fn kernel_style_walk_at_65_harts() {
+    for seed in 1..=8u64 {
+        walk_with(FixedPrio::new, false, 65, seed * 41, 800, true);
+        walk_with(RoundRobin::new, true, 65, seed * 43, 800, true);
+    }
+}
+
+#[test]
+fn kernel_style_walk_at_128_harts() {
+    for seed in 1..=6u64 {
+        walk_with(FixedPrio::new, false, 128, seed * 47, 1200, true);
+        walk_with(RoundRobin::new, true, 128, seed * 53, 1200, true);
+    }
+}
+
+/// Hart indices past 255 and past 4095 / 16: a thread's home, last hart and affinity are wider than a byte (OD279, up to 4096 harts).
+#[test]
+fn kernel_style_walk_at_300_harts() {
+    for seed in 1..=2u64 {
+        walk_with(FixedPrio::new, false, 300, seed * 59, 900, true);
+        walk_with(RoundRobin::new, true, 300, seed * 61, 900, true);
+    }
+}
+
 #[test]
 fn a_hart_that_has_not_joined_is_never_marked_and_picks_its_pinned_thread_up_when_it_joins() {
     let s = Sched2::new(2, FixedPrio::new);
@@ -493,12 +548,12 @@ fn a_hart_that_has_not_joined_is_never_marked_and_picks_its_pinned_thread_up_whe
         .unwrap();
     assert_eq!(s.home(p), Some(1));
     assert!(
-        !s.resched_pending(1) && s.take_pokes() == 0,
+        !s.resched_pending(1) && s.take_pokes().is_empty(),
         "an offline hart is not marked"
     );
     s.set_priority_on(0, p, 12).unwrap();
     assert!(
-        !s.resched_pending(1) && s.take_pokes() == 0,
+        !s.resched_pending(1) && s.take_pokes().is_empty(),
         "not by a priority change either"
     );
     let free = s
@@ -750,12 +805,17 @@ fn one_thread_marks_one_hart() {
         .unwrap();
     let pokes = s.take_pokes();
     assert_eq!(
-        pokes.count_ones(),
+        pokes.count(),
         1,
-        "one poke for one thread, got {pokes:#b}"
+        "one poke for one thread, got {:?}",
+        pokes.iter().collect::<Vec<_>>()
     );
     let h = s.home(t).unwrap();
-    assert_eq!(pokes, 1 << h, "and it is for the hart placement chose");
+    assert_eq!(
+        pokes,
+        HartSet::of(8, [h]),
+        "and it is for the hart placement chose"
+    );
 }
 
 #[test]

@@ -74,7 +74,7 @@ fn the_normal_band_is_the_old_fixed_priority_class() {
                         let (pa, pb) = (a.take_pokes(), b.take_pokes());
                         assert_eq!(pa, pb, "{ctx}: pokes");
                         for g in 0..harts {
-                            if pa & (1 << g) != 0 {
+                            if pa.contains(g) {
                                 a.reschedule_on(g);
                                 b.reschedule_on(g);
                             }

@@ -147,12 +147,12 @@ fn every_truncation_and_corruption_is_an_error_or_a_tree_never_a_panic() {
 
 #[test]
 fn the_limits_bound_a_hostile_tree() {
-    // 5000 empty nodes under the root: refused as too big, not parsed
+    // one more empty node than the limit (which leaves room for 4096 harts, OD279) under the root: refused as too big, not parsed
     let mut st: Vec<u8> = vec![];
     let w = |v: &mut Vec<u8>, x: u32| v.extend(x.to_be_bytes());
     w(&mut st, 1);
     st.extend([0u8; 4]);
-    for _ in 0..5000 {
+    for _ in 0..=fdt::MAX_NODES {
         w(&mut st, 1);
         st.extend(b"n\0\0\0");
         w(&mut st, 2);

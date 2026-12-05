@@ -59,11 +59,11 @@ pub fn check_hart() {
 struct FpState {
     tokens: Tokens,
     threads: BTreeMap<u64, FpThread>,
-    harts: [FpHart; crate::percpu::MAX_HARTS],
+    harts: alloc::vec::Vec<FpHart>,
     /// The vector unit's twin of the three fields above.
     vtokens: Tokens,
     vthreads: BTreeMap<u64, VecThread>,
-    vharts: [FpHart; crate::percpu::MAX_HARTS],
+    vharts: alloc::vec::Vec<FpHart>,
     /// What each user thread's FP and vector state was charged to its job's kernel bytes (MM5): credited when the thread ends.
     fp_charge: BTreeMap<u64, (kcore::job::JobId, u64)>,
     vec_charge: BTreeMap<u64, (kcore::job::JobId, u64)>,
@@ -74,19 +74,32 @@ struct FpState {
 struct Cell(UnsafeCell<FpState>);
 // SAFETY: every access holds the big kernel lock (asserted in `state`).
 unsafe impl Sync for Cell {}
-/// The bookkeeping, built at compile time (a kilobyte of per-hart arrays: never built on a stack, KT13); `set_tokens` sets what the boot
-/// arguments say.
+/// The bookkeeping, built at compile time (never built on a stack, KT13); `size_for` makes the per-hart entries once the hart count is
+/// known (OD279) and `set_tokens` sets what the boot arguments say.
 static STATE: Cell = Cell(UnsafeCell::new(FpState {
     tokens: Tokens::starting_at(0),
     threads: BTreeMap::new(),
-    harts: [const { FpHart::new() }; crate::percpu::MAX_HARTS],
+    harts: alloc::vec::Vec::new(),
     vtokens: Tokens::starting_at(0),
     vthreads: BTreeMap::new(),
-    vharts: [const { FpHart::new() }; crate::percpu::MAX_HARTS],
+    vharts: alloc::vec::Vec::new(),
     fp_charge: BTreeMap::new(),
     vec_charge: BTreeMap::new(),
     ready: false,
 }));
+
+/// Make one FP and one vector entry for each of the machine's harts (OD279): once, on the boot hart, before the others start and before any
+/// thread uses FP.
+pub fn size_for(harts: usize) {
+    // SAFETY: boot, one hart running, no thread yet: nothing else touches the state (the big lock is not taken this early, so `state()` is not used).
+    let s = unsafe { &mut *STATE.0.get() };
+    assert!(
+        s.harts.is_empty() && s.vharts.is_empty(),
+        "FP state is sized once"
+    );
+    s.harts.extend((0..harts).map(|_| FpHart::new()));
+    s.vharts.extend((0..harts).map(|_| FpHart::new()));
+}
 
 /// The token counters' first values, from the boot arguments (AB3: `ff=fptoken:` starts them near the 32-bit boundary), set once.
 #[cold]
@@ -298,6 +311,7 @@ fn hart() -> usize {
 
 /// This hart's register file now holds `tid`'s latest FP (`fp`) or vector state: record the claim, and drop the one the thread's previous holder
 /// hart had (that copy is stale now). Under the big lock.
+#[inline(never)] // (its own frame: the callers' frames are under KT13's 1 KiB)
 fn claim<R>(t: &mut kcore::fp::UnitThread<R>, harts: &mut [FpHart], tid: u64, h: usize, fp: bool) {
     if fp {
         kcore::fp::claim(&FpCells, t, harts, tid, h);
@@ -488,6 +502,65 @@ pub fn return_to_user_held(frame: &mut TrapFrame) {
     return_to_user_with(frame, true);
 }
 
+/// The FP half of `return_to_user_with` under the lock (a frame of its own: KT13).
+#[inline(never)]
+fn return_fp(s: &mut FpState, tid: u64, fsb: u64) -> Option<Fs> {
+    if fsb == 0 {
+        None
+    } else {
+        Some(match s.threads.get_mut(&tid) {
+            Some(t) => {
+                // (asked before the load: afterwards the hart holds the thread's state whatever it held. A state with no token, CNT1, is
+                // never "held" by the token, so the evidence that the unit has it is this hart's claim, which names the thread while its
+                // registers are the thread's latest: T166)
+                let here = s.harts[hart()].holds(t)
+                    || kcore::fp::ClaimCells::claim(&FpCells, hart()) == tid;
+                // (dirty state still in the unit, a trap that skipped `trap_entry`, is kept only when the unit is the thread's; otherwise the
+                // thread's saved copy is loaded)
+                let fs = s.harts[hart()].return_to_user_unsaved(
+                    t,
+                    &mut HartUnit,
+                    fsb == FS_DIRTY && here,
+                );
+                claim(t, &mut s.harts, tid, hart(), true);
+                debug_assert!(
+                    fsb != FS_DIRTY || here,
+                    "returning to a thread with unsaved dirty FP state that is not in this hart's unit"
+                );
+                fs
+            }
+            None => Fs::Off,
+        })
+    }
+}
+
+/// The FP half of `return_to_user_with` under the lock (a frame of its own: KT13).
+#[inline(never)]
+fn return_vec(s: &mut FpState, tid: u64, vsb: u64) -> Option<Fs> {
+    if vsb == 0 {
+        None
+    } else {
+        Some(match s.vthreads.get_mut(&tid) {
+            Some(t) => {
+                let here = s.vharts[hart()].holds(t)
+                    || kcore::fp::ClaimCells::claim(&VecCells, hart()) == tid;
+                let vs = s.vharts[hart()].return_to_user_unsaved(
+                    t,
+                    &mut VecHartUnit,
+                    vsb == VS_DIRTY && here,
+                );
+                claim(t, &mut s.vharts, tid, hart(), false);
+                debug_assert!(
+                    vsb != VS_DIRTY || here,
+                    "returning to a thread with unsaved dirty vector state that is not in this hart's unit"
+                );
+                vs
+            }
+            None => Fs::Off,
+        })
+    }
+}
+
 fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
     if frame.sstatus & (1 << 8) != 0 {
         return;
@@ -515,55 +588,8 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
         crate::bkl::lock();
     }
     let s = state();
-    let fs = if fsb == 0 {
-        None
-    } else {
-        Some(match s.threads.get_mut(&tid) {
-            Some(t) => {
-                // (asked before the load: afterwards the hart holds the thread's state whatever it held. A state with no token, CNT1, is
-                // never "held" by the token, so the evidence that the unit has it is this hart's claim, which names the thread while its
-                // registers are the thread's latest: T166)
-                let here = s.harts[hart()].holds(t)
-                    || kcore::fp::ClaimCells::claim(&FpCells, hart()) == tid;
-                // (dirty state still in the unit, a trap that skipped `trap_entry`, is kept only when the unit is the thread's; otherwise the
-                // thread's saved copy is loaded)
-                let fs = s.harts[hart()].return_to_user_unsaved(
-                    t,
-                    &mut HartUnit,
-                    fsb == FS_DIRTY && here,
-                );
-                claim(t, &mut s.harts, tid, hart(), true);
-                debug_assert!(
-                    fsb != FS_DIRTY || here,
-                    "returning to a thread with unsaved dirty FP state that is not in this hart's unit"
-                );
-                fs
-            }
-            None => Fs::Off,
-        })
-    };
-    let vs = if vsb == 0 {
-        None
-    } else {
-        Some(match s.vthreads.get_mut(&tid) {
-            Some(t) => {
-                let here = s.vharts[hart()].holds(t)
-                    || kcore::fp::ClaimCells::claim(&VecCells, hart()) == tid;
-                let vs = s.vharts[hart()].return_to_user_unsaved(
-                    t,
-                    &mut VecHartUnit,
-                    vsb == VS_DIRTY && here,
-                );
-                claim(t, &mut s.vharts, tid, hart(), false);
-                debug_assert!(
-                    vsb != VS_DIRTY || here,
-                    "returning to a thread with unsaved dirty vector state that is not in this hart's unit"
-                );
-                vs
-            }
-            None => Fs::Off,
-        })
-    };
+    let fs = return_fp(s, tid, fsb);
+    let vs = return_vec(s, tid, vsb);
     if !held {
         crate::bkl::unlock();
     }

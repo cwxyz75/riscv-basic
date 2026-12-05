@@ -27,7 +27,7 @@ pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) 
     }
     if p.aspace.asids().has_old() {
         // (the old ASIDs are dead once every online hart that ran the space has flushed for a newer generation: `HartGen`)
-        let ran = p.aspace.ran_on().peek();
+        let ran = p.aspace.ran_on();
         p.aspace
             .asids()
             .prune(|gen| crate::smp::flushed_beyond(ran, gen));
@@ -198,7 +198,7 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     }
     // (T312 review: a hart that has not run the space takes the full path, which notes the tag into the space's ASID set and `ran_on` together. A
     // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it)
-    if cell.ran_on().peek() & (1u64 << me.index.load(Ordering::Relaxed).min(63)) == 0 {
+    if !cell.ran_on().contains(me.index.load(Ordering::Relaxed)) {
         return false;
     }
     if b.tag.gen > me.asid_seen.load(Ordering::Relaxed)
@@ -682,12 +682,14 @@ fn stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
 fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
     // 271 to 274 (T261 PR 3, OD158 (1), TLB2: `ran_on`): the harts that have run the caller's own address space (a bit per hart index), the harts fenced in all
     // by the shootdowns made for it, the harts the last of them reached (a bit per index) and the harts that are online now. A test reads them around
-    // one call to see that a shootdown reaches the harts the space ran on and not the others.
+    // one call to see that a shootdown reaches the harts the space ran on and not the others. A set is a word per 64 harts (OD279): `a[2]` is the word wanted
+    // (0, the harts 0 to 63, when the caller passes nothing), and a word past the machine's harts answers 0.
+    let word = a[2] as usize;
     match a[1] {
-        271 => return Some(p.aspace.ran_on().peek()),
+        271 => return Some(p.aspace.ran_on().peek_word(word)),
         272 => return Some(p.aspace.ran_on().fenced()),
-        273 => return Some(p.aspace.ran_on().last_reached()),
-        274 => return Some(crate::smp::online_mask()),
+        273 => return Some(p.aspace.ran_on().last_reached_word(word)),
+        274 => return Some(crate::smp::online_word(word)),
         // 275 to 279 (T312): the flush steps made for the caller's space: ranges, whole ASIDs, whole TLBs, the pages the ranges named in all, and the ASIDs
         // the space may be cached under now
         275 => return Some(p.aspace.ran_on().steps().0),
@@ -763,7 +765,7 @@ fn kstack_stat(which: u64) -> Option<u64> {
 
 /// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 17: `OBJ` 1, `AS` 2, ...; all ones
 /// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
-/// calling hart since boot, as `(hart << 56) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
+/// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
 fn lock_stat_call(a: [u64; 6]) -> Reply {
     let v = if a[1] >= 316 {
@@ -786,16 +788,16 @@ fn lock_stat(which: u64, class: u64) -> u64 {
         311 | 314 => c.contended,
         _ => c.waited,
     };
-    let low = (1u64 << 56) - 1;
+    let low = (1u64 << 48) - 1;
     if which <= 312 {
         // (interrupts off, so the thread is not moved between the hart's index and its counters)
         let was = crate::irq::save_and_disable();
         let me = crate::percpu::this();
-        let v = ((me.index.load(Relaxed) as u64) << 56) | (field(me.lock_stats.get(class)) & low);
+        let v = ((me.index.load(Relaxed) as u64) << 48) | (field(me.lock_stats.get(class)) & low);
         crate::irq::restore(was);
         v
     } else {
-        (0..crate::smp::started().min(crate::percpu::MAX_HARTS))
+        (0..crate::smp::started())
             .map(|h| field(crate::percpu::hart(h).lock_stats.get(class)))
             .fold(0u64, u64::wrapping_add)
     }
@@ -809,7 +811,7 @@ fn lock_stat(which: u64, class: u64) -> u64 {
 fn attention_stat(which: u64, hart: u64) -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
     match usize::try_from(hart) {
-        Ok(h) if h < crate::smp::started().min(crate::percpu::MAX_HARTS) => {
+        Ok(h) if h < crate::smp::started() => {
             let p = crate::percpu::hart(h);
             if which == 316 {
                 p.attention_kicks.load(Relaxed)
@@ -822,7 +824,7 @@ fn attention_stat(which: u64, hart: u64) -> u64 {
 }
 
 /// `debug_stat` 241 to 243 (T304; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the takes of `VMO` (241),
-/// `JOBS` (242) and `FRAME` (243) on the calling hart since boot (`PerHart::mem_takes`), as (hart << 56) | takes, so a test can say how many
+/// `JOBS` (242) and `FRAME` (243) on the calling hart since boot (`PerHart::mem_takes`), as (hart << 48) | takes, so a test can say how many
 /// memory-lock takes a stretch of its calls cost on the hart it ran on, and see that it did not move. `None` for any other selector. A frame
 /// of its own (KT13).
 #[inline(never)]
@@ -836,7 +838,7 @@ fn mem_take_stat(which: u64) -> Option<u64> {
             .mem_takes
             .get(i as usize)
             .map_or(0, |c| c.load(core::sync::atomic::Ordering::Relaxed));
-        Some((hart << 56) | (takes & ((1 << 56) - 1)))
+        Some((hart << 48) | (takes & ((1 << 48) - 1)))
     }
     #[cfg(all(feature = "release", not(feature = "release-suite")))]
     {

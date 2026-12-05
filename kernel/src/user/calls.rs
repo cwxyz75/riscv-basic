@@ -259,7 +259,7 @@ impl ksys::Machine for KernelMachine {
         cell: &klock::aslock::AsCell,
         batch: &kcore::unmapbatch::UnmapBatch,
         remote: bool,
-    ) -> u64 {
+    ) -> usize {
         crate::smp::flush_space(cell, batch, remote)
     }
     fn icache_sync(&mut self, pages: u64) {

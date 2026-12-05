@@ -137,10 +137,26 @@ impl AsCell {
         aspace: AddressSpace,
         growth: Arc<kcore::handle::Growth>,
     ) -> AsCell {
+        // (the set is for the machine's hart count, which the boot recorded before it made the pool: `kcore::harts::boot_harts`)
+        AsCell::with_parts(
+            pid,
+            aspace,
+            growth,
+            kcore::ranon::RanOn::new(kcore::harts::boot_harts()),
+        )
+    }
+
+    /// `with_growth`, keeping the `ran_on` set `ran_on` (its size kept; `arm` empties it, `vacate` leaves its bits for the teardown that is flushing the space): a cell armed or vacated allocates nothing.
+    fn with_parts(
+        pid: u64,
+        aspace: AddressSpace,
+        growth: Arc<kcore::handle::Growth>,
+        ran_on: kcore::ranon::RanOn,
+    ) -> AsCell {
         AsCell {
             root: aspace.table().root(),
             tables: aspace.table_counter(),
-            ran_on: kcore::ranon::RanOn::new(),
+            ran_on,
             asids: kcore::asid::AsidSet::new(),
             attention: kcore::attention::Word::new(),
             handle_growth: growth,
@@ -170,7 +186,10 @@ impl AsCell {
     pub fn arm(this: &mut Arc<AsCell>, pid: u64, aspace: AddressSpace) -> Result<(), AddressSpace> {
         match Arc::get_mut(this) {
             Some(cell) => {
-                *cell = AsCell::with_growth(pid, aspace, cell.handle_growth.clone());
+                // (the old cell's `ran_on` goes into the new one, emptied: nothing is allocated)
+                let mut ran_on = core::mem::take(&mut cell.ran_on);
+                ran_on.reset();
+                *cell = AsCell::with_parts(pid, aspace, cell.handle_growth.clone(), ran_on);
                 Ok(())
             }
             None => Err(aspace),
@@ -184,10 +203,12 @@ impl AsCell {
         match Arc::get_mut(this) {
             Some(cell) => {
                 // (the vacated cell keeps its counter: nothing is allocated)
-                let vacant = AsCell::with_growth(
+                let ran_on = core::mem::take(&mut cell.ran_on);
+                let vacant = AsCell::with_parts(
                     0,
                     AddressSpace::vacant_in(cell.tables.clone()),
                     cell.handle_growth.clone(),
+                    ran_on,
                 );
                 core::mem::replace(cell, vacant).lock.into_inner()
             }

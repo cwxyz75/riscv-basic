@@ -55,7 +55,7 @@ impl Machine for Sched {
         _cell: &klock::aslock::AsCell,
         _batch: &kcore::unmapbatch::UnmapBatch,
         _remote: bool,
-    ) -> u64 {
+    ) -> usize {
         0
     }
     fn thread_cpu_ns(&self, tid: Tid) -> u64 {

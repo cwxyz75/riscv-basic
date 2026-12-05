@@ -394,8 +394,13 @@ pub fn set_stack_window(lo: u64, hi: u64) {
 }
 
 /// Per hart: the last kernel fault answered with a flush of a stale page (T241), to tell a second fault at the same place from a stale entry.
-static STALE_RETRY: [AtomicU64; crate::percpu::MAX_HARTS] =
-    [const { AtomicU64::new(0) }; crate::percpu::MAX_HARTS];
+static STALE_RETRY: crate::percpu::Table<AtomicU64> =
+    crate::percpu::Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+
+/// Size the per-hart table (OD279).
+pub fn size_for(harts: usize) {
+    STALE_RETRY.init(harts);
+}
 static LOG_ACCESS: AtomicU64 = AtomicU64::new(0);
 static LOG_ADDR: AtomicU64 = AtomicU64::new(0);
 static LOG_ERROR: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -910,7 +915,7 @@ fn stale_entry(frame: &TrapFrame, access: Access) -> bool {
         });
     let key = frame.sepc ^ frame.stval.rotate_left(17) | 1;
     let seen = STALE_RETRY
-        .get(hart)
+        .try_get(hart)
         .map(|s| s.swap(key, Ordering::Relaxed));
     if allowed && seen != Some(key) {
         // SAFETY: `sfence.vma` with an address drops this hart's cached translations of that page for every ASID; no other effect.
@@ -918,7 +923,7 @@ fn stale_entry(frame: &TrapFrame, access: Access) -> bool {
         return true;
     }
     if !allowed {
-        if let Some(s) = STALE_RETRY.get(hart) {
+        if let Some(s) = STALE_RETRY.try_get(hart) {
             s.store(0, Ordering::Relaxed);
         }
     }

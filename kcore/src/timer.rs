@@ -26,8 +26,8 @@ use crate::sync::{AtomicU64, Ordering};
 use abi::status::Status;
 use alloc::vec::Vec;
 
-/// The most harts (the hints are arrays of this size).
-pub const MAX_HARTS: usize = 64;
+/// The most harts (OD279): the hints and the queues are sized from the machine's count, not from this.
+pub use crate::harts::MAX_HARTS;
 /// A time that never comes: an unarmed or already signalled slot's key, and a `timer_set` deadline that disarms.
 pub const NEVER: u64 = u64::MAX;
 /// The most timers one `expire` fires (KW1: a storm is taken in batches).
@@ -45,26 +45,16 @@ pub const MAX_CPU_TIMERS: usize = 256;
 /// under the object lock whenever a heap's first entry changes, **read only as hints**: the lock is taken before anything is believed (a stale `soft` costs a
 /// lock taken for nothing; a stale `hard` an interrupt that finds nothing due).
 pub struct Hints {
-    soft: [AtomicU64; MAX_HARTS],
-    hard: [AtomicU64; MAX_HARTS],
+    soft: alloc::boxed::Box<[AtomicU64]>,
+    hard: alloc::boxed::Box<[AtomicU64]>,
 }
 
 impl Hints {
-    /// Hints for no timers.
-    #[cfg(not(any(loom, shuttle)))]
-    #[allow(clippy::large_stack_frames, clippy::new_without_default)] // KT13: a const fn that builds a static at compile time
-    pub const fn new() -> Hints {
+    /// Hints for no timers, for `harts` harts (the machine's count, from the device tree: sized once at boot, OD279).
+    pub fn new(harts: usize) -> Hints {
         Hints {
-            soft: [const { AtomicU64::new(NEVER) }; MAX_HARTS],
-            hard: [const { AtomicU64::new(NEVER) }; MAX_HARTS],
-        }
-    }
-    /// Hints for no timers (the model checkers' atomics are not `const`).
-    #[cfg(any(loom, shuttle))]
-    pub fn new() -> Hints {
-        Hints {
-            soft: core::array::from_fn(|_| AtomicU64::new(NEVER)),
-            hard: core::array::from_fn(|_| AtomicU64::new(NEVER)),
+            soft: (0..harts).map(|_| AtomicU64::new(NEVER)).collect(),
+            hard: (0..harts).map(|_| AtomicU64::new(NEVER)).collect(),
         }
     }
 
@@ -164,9 +154,13 @@ pub struct Env {
 }
 
 /// The kernel bytes a timer holds beyond its object body, charged to its job with the object (`Object::record_bytes`): its slot and its entry in each hart's
-/// queue (at the most harts there can be).
-pub const RECORD_BYTES: u64 =
-    crate::job::charged_bytes((core::mem::size_of::<Slot>() + 4 * MAX_HARTS) as u64);
+/// queue (as many harts as the machine has: the count the boot was sized for, `harts::boot_harts`, which does not change after the boot).
+pub fn record_bytes() -> u64 {
+    crate::job::charged_bytes(
+        (core::mem::size_of::<Slot>())
+            .saturating_add(4usize.saturating_mul(crate::harts::boot_harts())) as u64,
+    )
+}
 
 /// What `timer_set` asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

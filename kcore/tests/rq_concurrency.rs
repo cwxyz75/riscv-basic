@@ -121,7 +121,7 @@ impl World {
     fn deliver(&self, _h: usize) {
         let pokes = self.s.take_pokes();
         for x in 0..HARTS {
-            if pokes & (1 << x) != 0 {
+            if pokes.contains(x) {
                 self.ipi[x].store(true, Ordering::SeqCst);
             }
         }

@@ -36,10 +36,12 @@ pub fn point(_: Point) {}
 #[cfg(not(feature = "chaos"))]
 pub fn init() {}
 
+#[cfg(not(feature = "chaos"))]
+pub fn size_for(_: usize) {}
+
 #[cfg(feature = "chaos")]
 mod on {
     use super::Point;
-    use crate::percpu::MAX_HARTS;
     use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use kcore::chaos::Chaos;
 
@@ -47,7 +49,13 @@ mod on {
     /// Which hook points are live (bit per `Point`); the boot argument `chaospoints=<mask>` narrows it, to find the point a failing seed needs.
     static MASK: AtomicU64 = AtomicU64::new(!0);
     /// Each hart's generator state, touched only by that hart.
-    static STATE: [AtomicU64; MAX_HARTS] = [const { AtomicU64::new(0) }; MAX_HARTS];
+    static STATE: crate::percpu::Table<AtomicU64> =
+        crate::percpu::Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+
+    /// Size the per-hart generator table (OD279).
+    pub fn size_for(harts: usize) {
+        STATE.init(harts);
+    }
     /// How many delays were injected (a diagnostic the boot prints).
     pub static DELAYS: AtomicU64 = AtomicU64::new(0);
 
@@ -77,7 +85,7 @@ mod on {
             return;
         }
         let hart = crate::percpu::this().index.load(Ordering::Relaxed);
-        let Some(slot) = STATE.get(hart) else {
+        let Some(slot) = STATE.try_get(hart) else {
             return;
         };
         let mut g = Chaos::from_raw(slot.load(Ordering::Relaxed));
@@ -100,4 +108,4 @@ mod on {
 }
 
 #[cfg(feature = "chaos")]
-pub use on::{init, point};
+pub use on::{init, point, size_for};

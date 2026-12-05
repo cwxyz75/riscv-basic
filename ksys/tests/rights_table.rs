@@ -36,7 +36,7 @@ impl Machine for Tlb {
         _cell: &klock::aslock::AsCell,
         _batch: &kcore::unmapbatch::UnmapBatch,
         _remote: bool,
-    ) -> u64 {
+    ) -> usize {
         0
     }
     fn icache_sync(&mut self, _pages: u64) {}
