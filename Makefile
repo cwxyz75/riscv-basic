@@ -154,6 +154,8 @@ os-models-futex:
 	# KSC2's negative controls: the process's attention word bumped before the mark, and a quiet return that compares before it publishes (loom)
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-attention-bump-first was not caught by attention_concurrency' cargo test -p kcore --release --features fault-attention-bump-first --test attention_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-attention-publish-late was not caught by attention_concurrency' cargo test -p kcore --release --features fault-attention-publish-late --test attention_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-attention-weak-fence-scan was not caught by attention_concurrency' cargo test -p kcore --release --features fault-attention-weak-fence-scan --test attention_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-attention-weak-fence-publish was not caught by attention_concurrency' cargo test -p kcore --release --features fault-attention-weak-fence-publish --test attention_concurrency --target-dir target/neg-loom
 	# T335 F's negative control (in this target, the shorter job: the models job is held to 10 minutes): the process clocks' free list of slots without its count of changes (a slot handed out twice)
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-clock-pop-aba was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-clock-pop-aba --test cpu_clock_concurrency --target-dir target/neg-loom
 	# KSC6's negative controls (OD301), host tests of the collector model: a pass that restarts when the graph changes (`fault-collect-restart`), and a creating call that runs its whole pass in its round (`fault-collect-help-whole`)
@@ -167,10 +169,14 @@ os-models-futex:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-search-no-recheck was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-search-no-recheck --test futex_requeue_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (loom)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-two-phase was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-two-phase --test futex_requeue_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-leave-no-search was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-leave-no-search --test futex_requeue_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-destroy-one-pass was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-destroy-one-pass --test futex_requeue_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-requeue-no-mask was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-requeue-no-mask --test futex_requeue_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-search-no-recheck was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-search-no-recheck --test futex_requeue_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-shuttle
 
 # The loom and shuttle model checkers alone. CI runs them as two jobs, `models (loom)` (os-models-loom) and `models (shuttle)` (os-models-shuttle: the
 # negative controls of the model checkers and the shuttle runs), side by side, because together they took over the 10 minutes of a job (TESTING.md, "Budgets").
@@ -210,7 +216,7 @@ os-models-shuttle:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --test sched_offline_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle

@@ -396,8 +396,8 @@ fn lock_takes_are_counted_per_class() -> Outcome {
 /// so none takes the full path for it. The counters are the machine's per hart (`debug_stat` 316: kicks sent to the hart, 317: traps from user mode that
 /// found the running process's word moved, read for hart `h` as the third argument). The positive control: a kill of a process with a thread on each
 /// hart kicks, and its harts' traps find the word moved, so neither counter is one that never moves. With one hart there is no other hart and the test
-/// passes without looking. (An attempt in which P's thread had left a stale record of itself on a hart that went idle meanwhile is run again, at most
-/// three times: a stale record only over-kicks an idle hart, which is allowed; a kick of every hart, the old behaviour, fails every attempt.)
+/// passes without looking. (SFU3: a hart that goes idle, or runs a kernel thread, publishes no process, so an idle hart is not kicked either: the test has no
+/// second attempt. It also prints the instructions of a stop and a continue, each of which scans the harts: OD304.)
 fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
     static STARTED: AtomicU32 = AtomicU32::new(0);
@@ -465,53 +465,105 @@ fn killing_one_process_leaves_other_harts_quiet() -> Outcome {
         found,
         "no hart's trap found the killed process's word moved: the counter never moves"
     );
-    // the test: P blocked in a call is stopped, continued and killed while Q's spinners run on every other hart
-    let mut last = Detail::new();
-    for attempt in 0..3 {
-        let (p, mine) = launch(16)?;
-        nap(10)?; // (it has run and blocked)
-        STOP.store(0, Ordering::SeqCst);
-        STARTED.store(0, Ordering::SeqCst);
-        let mut spinners = Vec::new();
-        for n in 1..harts as u32 {
-            spinners.push(new_thread(spinner, 0)?);
-            let until = sys::clock_get() + 5_000;
-            while STARTED.load(Ordering::SeqCst) < n {
-                if sys::clock_get() > until {
-                    disband(&mut spinners);
-                    return Err(detail("a spinner did not start within 5 s"));
-                }
-                sys::thread_yield();
+    // the test: P blocked in a call is stopped, continued and killed while Q's spinners run on every other hart. One attempt (SFU3): a hart that went idle
+    // after running P's thread published nothing (the switch away clears it), so no hart that runs nothing of P is told either.
+    let (p, mine) = launch(16)?;
+    nap(10)?; // (it has run and blocked)
+    STOP.store(0, Ordering::SeqCst);
+    STARTED.store(0, Ordering::SeqCst);
+    let mut spinners = Vec::new();
+    for n in 1..harts as u32 {
+        spinners.push(new_thread(spinner, 0)?);
+        let until = sys::clock_get() + 5_000;
+        while STARTED.load(Ordering::SeqCst) < n {
+            if sys::clock_get() > until {
+                disband(&mut spinners);
+                return Err(detail("a spinner did not start within 5 s"));
             }
+            sys::thread_yield();
         }
-        nap(10)?; // (the spinners are running)
-        let (k0, f0) = (all(316, harts), all(317, harts));
-        let r = (|| -> Outcome {
-            ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P");
-            nap(5)?;
-            ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
-            nap(5)?;
-            ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
-            wait_ended(p, 1000)
-        })();
-        let (k1, f1) = (all(316, harts), all(317, harts));
-        disband(&mut spinners);
-        sys::handle_close(p);
-        sys::handle_close(mine);
-        r?;
-        if k1 == k0 && f1 == f0 {
-            return Ok(());
-        }
-        last = Detail::new();
-        let _ = core::fmt::Write::write_fmt(
-            &mut last,
-            format_args!(
-                "attempt {attempt}: a stop, a continue and a kill of P, with Q's spinners on the other harts, kicked {k0:?} -> {k1:?} and \
-                 found the word moved {f0:?} -> {f1:?} (per hart): the harts that run Q were not to be told"
-            ),
-        );
     }
-    Err(last)
+    nap(10)?; // (the spinners are running)
+    let (k0, f0) = (all(316, harts), all(317, harts));
+    let r = (|| -> Outcome {
+        ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P");
+        nap(5)?;
+        ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P");
+        nap(5)?;
+        // (SFU3: the measurement the decision of OD304 rests on: the instructions of a stop and a continue of a blocked process, each of which scans every hart's
+        // published process, at this many harts)
+        let per = instr_per_op(8, || {
+            ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop P again");
+            ensure_eq!(st(sys::process_resume(p)), Some(S::Ok), "continue P again");
+            Ok(())
+        })?;
+        println!("##BENCH attention_stop_continue_{harts}harts {per} instr");
+        ensure_eq!(st(sys::process_kill(p, -7)), Some(S::Ok), "kill P");
+        wait_ended(p, 1000)
+    })();
+    let (k1, f1) = (all(316, harts), all(317, harts));
+    disband(&mut spinners);
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    r?;
+    ensure!(
+        k1 == k0 && f1 == f0,
+        "a stop, a continue and a kill of P, with Q's spinners on the other harts, kicked {k0:?} -> {k1:?} and found the word moved {f0:?} -> {f1:?} (per hart): the harts that run Q, and the idle ones, were not to be told"
+    );
+    Ok(())
+}
+
+/// SFU3 (KSC2, K6): a hart that has stopped running a process publishes none, so a kill of that process sends it nothing. A process runs a counting thread on
+/// every hart; it is stopped, so each of those threads parks and its hart goes idle (the stop kicks them: it runs there); then it is killed, and no hart is kicked
+/// by the kill (`debug_stat` 316, kicks sent to each hart). A hart that kept the pid of the thread it last ran was kicked, idle as it was: a needless interrupt,
+/// and at 4096 harts a scan that finds the old ones as well. (With one hart there is no other hart to kick: the test passes without looking.)
+fn an_idle_hart_is_not_kicked_for_a_process_that_ran_there() -> Outcome {
+    fn kicks(harts: usize) -> Vec<u64> {
+        (0..harts)
+            .map(|h| {
+                let r = rt::syscall(
+                    rt::abi::syscall::DEBUG_STAT,
+                    [rt::debug::handle() as usize, 316, h, 0, 0, 0],
+                );
+                if r.status == 0 {
+                    r.a1 as u64
+                } else {
+                    u64::MAX
+                }
+            })
+            .collect()
+    }
+    let harts = job_use(root_job()?, R::Processors)?.0 as usize;
+    if harts < 2 {
+        return Ok(());
+    }
+    let (p, mine) = launch(71)?;
+    let mut ts = Vec::new();
+    for i in 1..harts {
+        ts.push(child_thread(p, i as u64, 71)?);
+    }
+    ensure!(reports_arrive(mine, 500), "the threads count");
+    nap(10)?; // (they have spread over the harts)
+    ensure_eq!(st(sys::process_suspend(p)), Some(S::Ok), "stop the process");
+    child_is_silent(mine, 40)?; // (every thread has parked: its hart idles)
+    let k0 = kicks(harts);
+    ensure_eq!(
+        st(sys::process_kill(p, -4)),
+        Some(S::Ok),
+        "kill the stopped process"
+    );
+    wait_ended(p, 1000)?;
+    for t in ts {
+        thread_ended_with(t, -4)?;
+    }
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    let k1 = kicks(harts);
+    ensure!(
+        k0 == k1,
+        "the kill of a process that no hart was running kicked harts: {k0:?} -> {k1:?} (per hart)"
+    );
+    Ok(())
 }
 
 /// T304 (T204): a call that touches no memory takes none of the three memory locks. A thousand `handle_duplicate` and `handle_close` of an
@@ -33844,6 +33896,159 @@ fn shared_pi_owner_death() -> Outcome {
     Ok(())
 }
 
+/// The lock word of the SHOULD_WAIT tests (SFU3), the live threads whose ids the rewriter stores into it, and the rewriter's controls.
+static SHP_WORD: AtomicU64 = AtomicU64::new(0);
+static SHP_TIDS: [AtomicU64; 24] = [const { AtomicU64::new(0) }; 24];
+static SHP_N: AtomicU32 = AtomicU32::new(0);
+static SHP_GO: AtomicU32 = AtomicU32::new(0);
+static SHP_STOP: AtomicU32 = AtomicU32::new(0);
+/// The tid the unlock test's word keeps naming (the unlocking thread's).
+static SHP_ME: AtomicU64 = AtomicU64::new(0);
+
+/// A live thread of the process, whose id is a possible owner of the word: it records its id and waits for the event `arg`.
+extern "C" fn shp_helper(arg: usize) -> ! {
+    let i = SHP_N.fetch_add(1, Ordering::SeqCst) as usize;
+    if let Some(slot) = SHP_TIDS.get(i) {
+        slot.store(pi_my_tid(), Ordering::SeqCst);
+    }
+    sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// The rewriter (another hart's thread): once told, it stores into the word as fast as it can, until stopped. `arg` 0: the ids of the live helpers by turns (a
+/// word that names a different live owner every time the kernel looks again); `arg` 1: the unlocking thread's id with the `WAITERS` bit and without, by turns.
+extern "C" fn shp_rewriter(arg: usize) -> ! {
+    while SHP_GO.load(Ordering::SeqCst) == 0 {
+        if SHP_STOP.load(Ordering::SeqCst) != 0 {
+            sys::thread_exit(0)
+        }
+        sys::thread_yield();
+    }
+    let n = SHP_N.load(Ordering::SeqCst) as usize;
+    let me = SHP_ME.load(Ordering::SeqCst);
+    while SHP_STOP.load(Ordering::SeqCst) == 0 {
+        if arg == 0 {
+            for t in SHP_TIDS.iter().take(n) {
+                SHP_WORD.store(t.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+        } else {
+            for _ in 0..64 {
+                SHP_WORD.store(me | (1 << 63), Ordering::Relaxed);
+                SHP_WORD.store(me, Ordering::Relaxed);
+            }
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// SFU3 (`futex_lock_pi` SHOULD_WAIT, `futex_unlock_pi` SHOULD_WAIT): "the word changed under the call `SETTLE_TRIES` times in a row: nothing was queued or
+/// handed over, call again". It is not "would block" (a poll of a held lock is TIMED_OUT): it needs another hart that keeps storing to the word, so the test
+/// runs only with two or more, and it ends at the first answer. **Lock**: the word names one of 24 live threads of the process and changes, with the waiters bit
+/// clear, to another of them each time the rewriter's store comes (a try that sets the bit finds the word changed 23 times in 24), so a call that has to set the
+/// bit gives up with SHOULD_WAIT about half the time; the other calls queue and time out (TIMED_OUT). **Unlock**: the caller owns the word and the rewriter
+/// toggles its waiters bit, so each try of the clearing compare-and-swap fails about half the time, and 16 in a row is one call in 65,000: the calls go on for up
+/// to a minute, and about half a second is what they take on a debug kernel. The test depends on the rewriter running on a hart of its own at the same time as the call (two truly parallel vCPUs). Every other answer is a failure of the test.
+fn pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing() -> Outcome {
+    if job_use(root_job()?, R::Processors)?.0 < 2 {
+        return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
+    }
+    let ev = event()?;
+    SHP_N.store(0, Ordering::SeqCst);
+    SHP_GO.store(0, Ordering::SeqCst);
+    SHP_STOP.store(0, Ordering::SeqCst);
+    SHP_WORD.store(0, Ordering::SeqCst);
+    let mut ts = Vec::new();
+    let r = (|| -> Outcome {
+        // the lock: a rewriter and 24 live threads whose ids the word names by turns
+        for _ in 0..SHP_TIDS.len() {
+            ts.push(new_thread(shp_helper, ev as usize)?);
+        }
+        let until = sys::clock_get() + 5_000;
+        while (SHP_N.load(Ordering::SeqCst) as usize) < SHP_TIDS.len() {
+            ensure!(sys::clock_get() < until, "the helpers did not start");
+            sys::thread_yield();
+        }
+        nap(2)?;
+        let rewriter = new_thread(shp_rewriter, 0)?;
+        ts.push(rewriter);
+        ok(
+            sys::thread_set_sched(0, 31, 0),
+            "main to the top of the normal band",
+        )?;
+        SHP_WORD.store(SHP_TIDS[0].load(Ordering::SeqCst), Ordering::SeqCst);
+        SHP_GO.store(1, Ordering::SeqCst);
+        let (mut seen, mut calls) = (false, 0u32);
+        let until = sys::clock_get() + 60_000;
+        while !seen && sys::clock_get() < until {
+            calls += 1;
+            match st(sys::futex_lock_pi(SHP_WORD.as_ptr(), sys::clock_get() + 1)) {
+                Some(S::ShouldWait) => seen = true,
+                Some(S::TimedOut) => {}
+                other => {
+                    SHP_STOP.store(1, Ordering::SeqCst);
+                    let _ = sys::thread_set_sched(0, 10, 0);
+                    return Err(detail(&format!(
+                        "futex_lock_pi of a word that keeps changing answered {other:?}"
+                    )));
+                }
+            }
+        }
+        SHP_STOP.store(1, Ordering::SeqCst);
+        ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
+        ensure!(
+            seen,
+            "futex_lock_pi never answered SHOULD_WAIT in {calls} calls on a word that keeps changing"
+        );
+        sys::object_wait(rewriter, sig::TERMINATED, sys::clock_get() + 5_000);
+        // the unlock: the caller owns the word, a rewriter toggles its waiters bit
+        let me_tid = pi_my_tid();
+        SHP_ME.store(me_tid, Ordering::SeqCst);
+        SHP_GO.store(0, Ordering::SeqCst);
+        SHP_STOP.store(0, Ordering::SeqCst);
+        let rewriter = new_thread(shp_rewriter, 1)?;
+        ts.push(rewriter);
+        ok(
+            sys::thread_set_sched(0, 31, 0),
+            "main to the top of the normal band",
+        )?;
+        SHP_WORD.store(me_tid, Ordering::SeqCst);
+        SHP_GO.store(1, Ordering::SeqCst);
+        let (mut seen, mut calls) = (false, 0u32);
+        let until = sys::clock_get() + 60_000;
+        while !seen && sys::clock_get() < until {
+            calls += 1;
+            match st(sys::futex_unlock_pi(SHP_WORD.as_ptr())) {
+                Some(S::ShouldWait) => seen = true,
+                // (a compare-and-swap that found the word as it had loaded it freed it: the next call may find the word 0 or the rewriter's again)
+                Some(S::Ok) | Some(S::AccessDenied) => {}
+                other => {
+                    SHP_STOP.store(1, Ordering::SeqCst);
+                    let _ = sys::thread_set_sched(0, 10, 0);
+                    return Err(detail(&format!(
+                        "futex_unlock_pi of a word that keeps changing answered {other:?}"
+                    )));
+                }
+            }
+        }
+        SHP_STOP.store(1, Ordering::SeqCst);
+        ok(sys::thread_set_sched(0, 10, 0), "main back to normal")?;
+        ensure!(
+            seen,
+            "futex_unlock_pi never answered SHOULD_WAIT in {calls} calls on a word that keeps changing"
+        );
+        Ok(())
+    })();
+    SHP_STOP.store(1, Ordering::SeqCst);
+    let _ = sys::thread_set_sched(0, 10, 0);
+    sys::event_signal(ev, 0, 1 << 24);
+    for t in ts {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 5_000);
+        sys::handle_close(t);
+    }
+    sys::handle_close(ev);
+    r
+}
+
 /// T335 slice D: a shared PI futex's lock holds the caller's address space and the word's owner's process's, read from the word before the locks. A
 /// third process that keeps rewriting the word (two live owners of two other processes, by turns) makes the owner under the bucket lock differ from
 /// the one whose space is held: the call starts again with it, and after 8 such rechecks answers RETRY, having changed nothing. Every answer is a poll's
@@ -39622,11 +39827,33 @@ extern "C" fn scale_pi_lone_waiter(_arg: u64, _tid: u64) -> ! {
     sys::thread_exit(0)
 }
 
+/// What the other threads of the `pi_keys_elsewhere` rows do (SFU3: the control the review of KSC3 asked for).
+#[derive(Clone, Copy, PartialEq)]
+enum PiElsewhere {
+    /// One thread holds `n` PI locks, each with a waiter (the row).
+    Waited,
+    /// `n` threads are parked on a wait that is not a futex's, an event's, and hold nothing (control: the threads without locks).
+    Parked,
+}
+
 /// KSC3 (PF1, `pi_keys_elsewhere`): the end of a thread that owns a PI futex with a waiter costs the same whatever PI futexes other threads hold. One
 /// thread holds `n` locks with a waiter on each; the measured thread owns one of its own with one waiter and ends: its death finds its futex by its
 /// donor in the donation graph, not by looking through every bucket's records. The figure is what the lock adds to two threads that start and end: the
 /// threads' own cost grows a little with the number of threads in the system.
 fn scale_pi_keys_elsewhere(n: u64) -> Result<Figures, Detail> {
+    scale_pi_elsewhere(n, PiElsewhere::Waited)
+}
+
+/// SFU3 (control of `pi_keys_elsewhere`): the same measurement while `n` other threads are parked on an event, each a live thread with no futex at all: the
+/// row's figure does not depend on the other threads holding PI locks, only on there being threads. Both rows report the pair's cost less the same pair
+/// without a waiter, measured in the same populated system, so a cost that every thread's end pays equally (a walk over all threads) cancels out of
+/// both: what the figure shows is what the lock's own waiter and owner add, and it may not double with the size (a walk over the PI keys, or the bucket
+/// records, that only a waited lock makes visible would show).
+fn scale_pi_keys_parked_elsewhere(n: u64) -> Result<Figures, Detail> {
+    scale_pi_elsewhere(n, PiElsewhere::Parked)
+}
+
+fn scale_pi_elsewhere(n: u64, kind: PiElsewhere) -> Result<Figures, Detail> {
     ensure!(n as usize <= SCALE_PI_WORDS.len(), "{n} locks fit the row");
     for w in SCALE_PI_WORDS.iter() {
         w.store(0, Ordering::SeqCst);
@@ -39654,15 +39881,26 @@ fn scale_pi_keys_elsewhere(n: u64) -> Result<Figures, Detail> {
             ensure!(r.status == 0, "thread_on_stack: status {}", r.status);
             Ok(r.a1 as u64)
         };
-        ts.push(one(scale_pi_holder, ev)?);
-        let until = sys::clock_get() + SLOW_MS;
-        while SCALE_PI_HELD.load(Ordering::SeqCst) == 0 {
-            ensure!(sys::clock_get() < until, "the holder took its locks");
-            sys::thread_yield();
-        }
         SCALE_ASLEEP.store(0, Ordering::SeqCst);
-        for w in SCALE_PI_WORDS.iter().take(n as usize) {
-            ts.push(one(scale_pi_waiter, w.as_ptr() as u64)?);
+        if kind == PiElsewhere::Waited {
+            ts.push(one(scale_pi_holder, ev)?);
+            let until = sys::clock_get() + SLOW_MS;
+            while SCALE_PI_HELD.load(Ordering::SeqCst) == 0 {
+                ensure!(sys::clock_get() < until, "the holder took its locks");
+                sys::thread_yield();
+            }
+        }
+        match kind {
+            PiElsewhere::Waited => {
+                for w in SCALE_PI_WORDS.iter().take(n as usize) {
+                    ts.push(one(scale_pi_waiter, w.as_ptr() as u64)?);
+                }
+            }
+            PiElsewhere::Parked => {
+                for _ in 0..n {
+                    ts.push(one(scale_parked, ev)?);
+                }
+            }
         }
         let t0 = sys::clock_get();
         while SCALE_ASLEEP.load(Ordering::SeqCst) < n {
@@ -39705,7 +39943,10 @@ fn scale_pi_keys_elsewhere(n: u64) -> Result<Figures, Detail> {
             }
             Ok(())
         })?;
-        println!("scale_pi_keys_elsewhere: {n} locks held elsewhere: the owner and waiter cost {cost}, the same two threads with no waiter {plain}");
+        println!("scale_pi_elsewhere: {n} ({}) elsewhere: the owner and waiter cost {cost}, the same two threads with no waiter {plain}", match kind {
+            PiElsewhere::Waited => "locks held, each with a waiter",
+            PiElsewhere::Parked => "threads parked on an event",
+        });
         Ok(vec![("owner_end_adds", cost.saturating_sub(plain))])
     })();
     // (also after a failure: the holder ends and its waiters with it)
@@ -40342,6 +40583,15 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
+    // (SFU3: the control of the row above: the other threads are parked on something that is not a futex)
+    scaling_row(
+        "pi_keys_parked_elsewhere",
+        (16, elsewhere_big),
+        scale_pi_keys_parked_elsewhere,
+        true,
+        exact,
+        &mut bad,
+    )?;
     // (T335 check 5: nothing an operation does visits the other processes; a walk over a VMO's mappers costs per mapper)
     scaling_row(
         "idle_processes",
@@ -40573,6 +40823,10 @@ pub fn app_main() -> i32 {
             killing_one_process_leaves_other_harts_quiet,
         ),
         (
+            "an_idle_hart_is_not_kicked_for_a_process_that_ran_there",
+            an_idle_hart_is_not_kicked_for_a_process_that_ran_there,
+        ),
+        (
             "a_stopped_process_with_parked_threads_is_killed_without_a_resume",
             a_stopped_process_with_parked_threads_is_killed_without_a_resume,
         ),
@@ -40777,6 +41031,10 @@ pub fn app_main() -> i32 {
         (
             "a_shared_pi_lock_whose_word_keeps_changing_answers_retry",
             a_shared_pi_lock_whose_word_keeps_changing_answers_retry,
+        ),
+        (
+            "pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing",
+            pi_lock_and_unlock_answer_should_wait_for_a_word_that_keeps_changing,
         ),
         ("futex_times_out_not_early", futex_times_out_not_early),
         ("futex_wake_counts_and_fifo", futex_wake_counts_and_fifo),

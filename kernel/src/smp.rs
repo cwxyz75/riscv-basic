@@ -451,7 +451,14 @@ fn flush_steps(
     // (OD279: the set is a test of one hart, `kcore::ranon::is_target`, and nothing is allocated. A hart that comes online part-way starts with a full flush (T260), so
     // being in a later step's group costs it an extra fence and nothing else; one that went offline flushed everything before it cleared its flag, so it is skipped)
     let in_set = |i: usize| kcore::ranon::is_target(ran(i), is_online(i), i, me);
-    let any = remote && (0..started()).any(in_set);
+    // (SFU3: the harts of the set are counted once, here, and that count is what the call returns when a step was issued; it was a second walk of every hart after the
+    // steps. A hart that changes state meanwhile was asked or not by the firmware call with the set as it stood then, as before)
+    let targets = if remote {
+        kcore::ranon::count_targets(started(), in_set)
+    } else {
+        0
+    };
+    let any = targets != 0;
     let mut issued = false;
     batch.plan(asids, |step| {
         if let Some(s) = stats {
@@ -479,11 +486,10 @@ fn flush_steps(
         }
     });
     // what was reached: the harts of the set when a remote step was made (none otherwise)
-    let reached = |i: usize| issued && in_set(i);
     if let Some(s) = stats {
-        s.record_fence_where(started(), reached);
+        s.record_fence_where(started(), |i| issued && in_set(i));
     }
-    (0..started()).filter(|&i| reached(i)).count()
+    kcore::ranon::reached(issued, targets)
 }
 
 /// Have every hart in `ran` (the set that ran a space, a bit per index) that is online flushed everything for a generation newer than `gen` since it last
@@ -563,9 +569,10 @@ pub fn raise_attention<R>(
         started(),
         mark,
         |i| {
-            let h = percpu::hart(i);
-            if kick && i != me && h.in_sched.load(Ordering::Acquire) {
-                h.cur_pid.load(Ordering::SeqCst)
+            // (SFU3: a hart publishes 0 whenever it runs no user thread, and the scheduler's switch clears it, so a hart in or out of the scheduler needs no check
+            // of its own: one load of the hart's word, and none for this hart. `kcore::attention::published_pid` is the function the loom model reads with)
+            if kick && i != me {
+                kcore::attention::published_pid(&percpu::hart(i).cur_pid)
             } else {
                 0 // (a pid is never 0: no kick)
             }

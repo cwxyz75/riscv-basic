@@ -1,7 +1,7 @@
 //! The attention words against a reference (KSC2, K6): harts run threads of processes, markers raise attention for a process, and the model checks what
 //! each hart and each kick must be: a kick reaches exactly the harts that run the target, a hart's trap is quiet exactly while its process's word has not
 //! moved since its activation, and no process's mark moves another's word.
-use kcore::attention::{enter, is_quiet, raise, Word};
+use kcore::attention::{enter, is_quiet, leave, published_pid, raise, Word};
 use kcore::sync::{AtomicU64, Ordering};
 
 const HARTS: usize = 16;
@@ -39,7 +39,7 @@ fn kicks_reach_exactly_the_harts_running_the_target_and_words_stay_per_process()
                     target as u64 + 1,
                     HARTS,
                     || {},
-                    |h| pid[h].load(Ordering::SeqCst),
+                    |h| published_pid(&pid[h]),
                     |h| kicked.push(h),
                 );
                 model_words[target] += 1;
@@ -48,6 +48,11 @@ fn kicks_reach_exactly_the_harts_running_the_target_and_words_stay_per_process()
                     kicked, want,
                     "seed {seed}: the kick reaches the harts that run the target"
                 );
+            } else if rng.next(4) == 0 {
+                // a hart stops running its process (SFU3: the idle thread or a kernel thread runs): no kick reaches it any more
+                let h = rng.next(HARTS);
+                leave(&pid[h]);
+                runs[h] = None;
             } else {
                 // a hart activates a thread of some process
                 let (h, p) = (rng.next(HARTS), rng.next(PROCS));
@@ -97,4 +102,47 @@ fn a_kick_does_not_depend_on_unrelated_processes() {
             "no other process's word moved"
         );
     }
+}
+
+/// SFU3 (OD304): the scan of a kill or a stop reads each hart's published process once, so its cost is the number of harts, and a hart that is idle (it has left)
+/// is read and not kicked. At 4096 harts, the most the kernel manages (OD279): 4096 reads and exactly the kicks of the harts that run the target.
+#[test]
+fn the_scan_reads_each_hart_once_and_kicks_only_the_harts_that_run_the_target() {
+    const BIG: usize = 4096;
+    let pid: Vec<AtomicU64> = (0..BIG).map(|_| AtomicU64::new(0)).collect();
+    let seen: Vec<AtomicU64> = (0..BIG).map(|_| AtomicU64::new(0)).collect();
+    let (target, other) = (Word::new(), Word::new());
+    for h in (0..BIG).step_by(7) {
+        enter(&pid[h], &seen[h], 7, &target);
+    }
+    for h in (3..BIG).step_by(11) {
+        enter(&pid[h], &seen[h], 9, &other);
+    }
+    // some of the target's harts have gone idle since
+    let idle: Vec<usize> = (0..BIG).step_by(7).filter(|h| h % 5 == 0).collect();
+    for &h in &idle {
+        leave(&pid[h]);
+    }
+    let (reads, mut kicked) = (std::cell::Cell::new(0usize), Vec::new());
+    raise(
+        &target,
+        7,
+        BIG,
+        || {},
+        |h| {
+            reads.set(reads.get() + 1);
+            published_pid(&pid[h])
+        },
+        |h| kicked.push(h),
+    );
+    assert_eq!(reads.get(), BIG, "one read for each hart");
+    // (a hart of the other process's stride that the first loop also named runs the other process)
+    let want: Vec<usize> = (0..BIG)
+        .step_by(7)
+        .filter(|h| !idle.contains(h) && h % 11 != 3)
+        .collect();
+    assert_eq!(
+        kicked, want,
+        "the harts that run the target, and no idle one"
+    );
 }

@@ -1250,6 +1250,10 @@ fn reschedule() {
     // a thread of some other process. Back to the kernel's own table; the return to user mode
     // loads the right one (`user::activate_current`).
     crate::kmem::use_kernel_table_if_needed();
+    // (SFU3, K6: this hart stops running the thread's process, whatever runs next (the idle thread, a kernel thread, a thread of another process), so a kill or a stop
+    // of that process kicks it no more: `kcore::attention::leave`. A thread of the process that returns to user mode on this hart publishes it again at its own return
+    // and reads the process's marks after that; a kick that is over-sent is harmless, and none is lost)
+    kcore::attention::leave(&crate::percpu::this().cur_pid);
     crate::latency::switch_out();
     // The lock does not follow the thread (SCHED-SMP-SPEC G4): this thread's depth stays on its stack, the lock is released here, and
     // the thread takes it back when it resumes. The thread it leaves is in transit (`Sched2::displaced`: any state) until the
