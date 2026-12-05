@@ -671,6 +671,7 @@ libc-gap: fetch-third-party
 docs-check:
 	python3 scripts/check_docs.py
 	python3 scripts/bench_compare.py --self-test
+	python3 scripts/syscall_tests.py --self-test
 	# T195: two boots at once get their own host fixture ports, and the kernel line tells each guest its own
 	python3 scripts/host_fixtures.py --self-test
 	# T284: the host-stall injector stops a process for the time asked, and says so (no emulator)
