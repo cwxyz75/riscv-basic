@@ -377,6 +377,7 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-release-content
+      - run: make os-ktest-window-neg
 
   # AB8: the negative control of the entry check, and the suite at shuffled syscall numbers (ABI_SHUFFLE_SEED).
   kernel-only-abi:
