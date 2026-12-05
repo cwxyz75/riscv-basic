@@ -39032,17 +39032,21 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
             Ok(())
         })?,
     ));
-    out.push((
-        "shared_pi",
-        instr_per_op(8, || {
-            ok(
-                sys::futex_lock_pi_flags(word, sys::clock_get() + 1000, FUTEX_SHARED),
-                "lock",
-            )?;
-            ok(sys::futex_unlock_pi_flags(word, FUTEX_SHARED), "unlock")?;
-            Ok(())
-        })?,
-    ));
+    // (the boots that start the thread ids near 2^32 give this thread an id that does not fit the PI word's 30 bits: the lock is NOT_SUPPORTED there, by
+    // design (`pi_ids_do_not_fit` tests that), so there is no cost of a lock to measure: the row has no such figure at either size)
+    if sys::thread_sched(0).a2 as u64 <= 0x3fff_ffff {
+        out.push((
+            "shared_pi",
+            instr_per_op(8, || {
+                ok(
+                    sys::futex_lock_pi_flags(word, sys::clock_get() + 1000, FUTEX_SHARED),
+                    "lock",
+                )?;
+                ok(sys::futex_unlock_pi_flags(word, FUTEX_SHARED), "unlock")?;
+                Ok(())
+            })?,
+        ));
+    }
     Ok(out)
 }
 
