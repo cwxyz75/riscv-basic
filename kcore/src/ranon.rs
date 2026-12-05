@@ -198,6 +198,21 @@ pub fn is_target(in_ran: bool, online: bool, hart: usize, me: usize) -> bool {
     in_ran && online && hart != me
 }
 
+/// How many harts of `0..harts` a shootdown asks (SFU3): counted once, as the set is decided, with the rule `in_set` applies to one hart; the count is what the
+/// flush reports once a step was issued, and `0` when none was (the set may be non-empty and no step needed): [`reached`].
+pub fn count_targets(harts: usize, in_set: impl Fn(usize) -> bool) -> usize {
+    (0..harts).filter(|&h| in_set(h)).count()
+}
+
+/// The harts a flush reached: the `targets` counted when it decided its set, if a step was issued, else none.
+pub const fn reached(issued: bool, targets: usize) -> usize {
+    if issued {
+        targets
+    } else {
+        0
+    }
+}
+
 /// The harts a shootdown reaches: those that ran the space (`ran_on`) and are online, less the caller (`me`, which flushes itself).
 pub fn targets(ran_on: &HartSet, online: &HartSet, me: usize) -> HartSet {
     let mut set = ran_on.clone();
@@ -206,4 +221,27 @@ pub fn targets(ran_on: &HartSet, online: &HartSet, me: usize) -> HartSet {
         set.remove(me);
     }
     set
+}
+
+#[cfg(all(test, not(any(loom, shuttle))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_count_of_the_set_is_the_harts_it_names_and_reached_needs_a_step() {
+        let ran = |h: usize| h.is_multiple_of(3);
+        let me = 3;
+        let in_set = |h: usize| is_target(ran(h), h != 9, h, me);
+        // harts 0, 6, 12 .. 4092: the multiples of three, less 3 (me) and 9 (offline)
+        let n = count_targets(4096, in_set);
+        assert_eq!(n, 4096usize.div_ceil(3) - 2);
+        assert_eq!(count_targets(4096, |_| false), 0);
+        assert_eq!(count_targets(0, |_| true), 0);
+        assert_eq!(reached(true, n), n);
+        assert_eq!(
+            reached(false, n),
+            0,
+            "no step was issued: no hart was reached"
+        );
+    }
 }

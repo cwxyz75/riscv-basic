@@ -48,6 +48,10 @@ pub const fn buckets_for(harts: usize) -> usize {
 /// (an `Arc`: a requeue of a shared futex's sleeper, made by another process, reaches it through the sleeper's record).
 pub struct ProcIndex {
     words: Vec<AtomicU64>,
+    /// How many times a requeue has moved a sleeper of this process into another bucket (SFU3): counted by the requeue after it set the destination's bit and
+    /// before it clears the source's. The end of the process repeats its pass while this moved during it, so that requeues of **other** processes' sleepers
+    /// (which touch other indexes) cannot make it go round again, and the passes are bounded by the moves of its own sleepers.
+    moves: AtomicU64,
 }
 
 impl core::fmt::Debug for ProcIndex {
@@ -70,13 +74,21 @@ impl ProcIndex {
         for _ in 0..n {
             words.push(AtomicU64::new(0));
         }
-        Ok(Arc::new(ProcIndex { words }))
+        Ok(Arc::new(ProcIndex {
+            words,
+            moves: AtomicU64::new(0),
+        }))
     }
 
     fn mark(&self, b: usize) {
         if let Some(w) = self.words.get(b / 64) {
             w.fetch_or(1u64 << (b % 64), Ordering::SeqCst);
         }
+    }
+
+    /// A requeue is moving one of the process's sleepers to another bucket (after `mark`, before `unmark`).
+    fn note_move(&self) {
+        self.moves.fetch_add(1, Ordering::SeqCst);
     }
 
     fn unmark(&self, b: usize) {
@@ -140,6 +152,30 @@ impl Bits {
             heap,
             words,
         })
+    }
+
+    /// Empty the set again (SFU3: one allocation for all the rounds of a search).
+    fn clear(&mut self) {
+        for w in self.slice() {
+            *w = 0;
+        }
+    }
+
+    /// The lowest bucket of the set at or after `from` (the set is left as it is).
+    fn next_set(&mut self, from: usize) -> Option<usize> {
+        let mut i = from / 64;
+        let mut mask = !0u64 << (from % 64);
+        loop {
+            let bits = *self.slice().get(i)? & mask;
+            if bits != 0 {
+                return Some(
+                    i.saturating_mul(64)
+                        .saturating_add(bits.trailing_zeros() as usize),
+                );
+            }
+            i = i.saturating_add(1);
+            mask = !0;
+        }
     }
 
     fn slice(&mut self) -> &mut [u64] {
@@ -384,6 +420,10 @@ pub struct Futexes {
     /// How many requeues have moved a sleeper out of this bucket: a sleeper that did not find itself where it queued asks whether this changed since it
     /// did (`FutexTable::still_queued`), and only then looks in the other buckets.
     moved_out: u64,
+    /// How many sleepers requeues have moved **into** this bucket (SFU3): a search for a requeued sleeper that looked here, and finds this changed when it
+    /// has looked everywhere it was led to, went wrong: the sleeper may have come in after the look (`FutexTable::search`). Counted under the lock, by the
+    /// requeue, as the sleeper is attached.
+    arrived: u64,
     /// The buckets a requeue has moved a sleeper of this one to (never cleared: a superset of where a sleeper that queued here may be). The search for a
     /// requeued sleeper follows these from its own bucket, so that it looks in the few buckets the sleepers went to and not in all of them, and one
     /// requeue between two words costs the sleepers of other buckets nothing. A set with fallible growth, so no number of buckets caps it (KSC3).
@@ -442,6 +482,7 @@ impl Futexes {
             sleeping_on: FMap::new(),
             by_pid: FSet::new(),
             moved_out: 0,
+            arrived: 0,
             moved_to: FSet::new(),
             bucket,
             pi: crate::pifutex::PiFutexes::new(),
@@ -693,6 +734,8 @@ impl Futexes {
             {
                 if let Some(i) = src.sleeping_on.get(&w).and_then(|s| s.index.as_ref()) {
                     i.mark(d.bucket as usize);
+                    // (SFU3: counted in the sleeper's own process's index, after the destination's bit is set and before any bit is cleared, as the epoch below is)
+                    i.note_move();
                 }
             }
             // (and the requeue is counted in the epoch after that bit is set and before any bit is cleared: a reader of the index that read it word by word,
@@ -709,11 +752,18 @@ impl Futexes {
             }
             let s = Sleep { key: k2, ..s };
             match dst.as_deref_mut() {
-                Some(d) => d.attach(k2, w, s),
-                None => src.attach(k2, w, s),
+                Some(d) => d.attach_requeued(k2, w, s),
+                None => src.attach_requeued(k2, w, s),
             }
         }
         moved
+    }
+
+    /// A requeued sleeper arrives here (SFU3: counted in `arrived`, under the lock, as it is queued: a search that looked at this bucket before it came goes round).
+    #[inline(never)]
+    fn attach_requeued(&mut self, key: Key, w: Waiter, s: Sleep) {
+        self.arrived = self.arrived.wrapping_add(1);
+        self.attach(key, w, s);
     }
 
     /// The oldest sleeper of `key` leaves the table, with its record (for a requeue, which puts it back with `attach`).
@@ -1117,48 +1167,61 @@ impl<B: Buckets> FutexTable<B> {
     /// One look finds a sleeper that moves forward, whatever requeues run meanwhile: a requeue records the destination in the source's `moved_to` in the
     /// same locked section that moves the sleeper there (both buckets held), so a look that finds a bucket the sleeper has left has read the next bucket
     /// from it, and that bucket's lock is not free before the move has been made; by induction along the sleeper's path it is found where it is. A sleeper
-    /// requeued **back** to a bucket the look has left (a path that returns to a bucket) is not: the look reads the requeue epoch first and repeats when it
-    /// has moved by the end of a look that found nothing, as `search_all` does. (No cap on the number of buckets: the buckets named are a set, `Bits`; when
-    /// that cannot be had for want of memory the look is a full pass.)
+    /// requeued **back** to a bucket the look has left (a path that returns to a bucket) is not: each bucket counts the sleepers requeues have moved into it
+    /// (`arrived`), the look adds up the counts of the buckets it looked at as it looked, and repeats when the same buckets, looked at again at its end, add
+    /// up to more (SFU3: a requeue of other sleepers elsewhere does not make it repeat, which the global epoch did; `search_all`, the answer when the sets cannot
+    /// be had, still uses the epoch). (No cap on the number of buckets: the buckets named are a set, `Bits`, made once for the search; when that cannot be had for
+    /// want of memory the look is a full pass.)
     fn search(&self, home: usize, who: Waiter, remove: bool) -> Option<Key> {
-        loop {
-            let e = self.epoch();
-            let found = self.search_once(home, who, remove);
-            if found.is_some() || self.epoch() == e {
-                return found;
-            }
-        }
-    }
-
-    /// One walk of `search`.
-    fn search_once(&self, home: usize, who: Waiter, remove: bool) -> Option<Key> {
         let n = self.buckets.count();
+        // (SFU3: the two sets are made once, for every round, and cleared between them; a failure to get them is the full pass)
         let (Some(mut seen), Some(mut todo)) = (Bits::new(n), Bits::new(n)) else {
             return self.search_all(who, remove);
         };
-        todo.set(home);
-        while let Some(b) = todo.take_first() {
-            seen.set(b);
-            let found = self.buckets.with(b, |f| {
-                let found = if remove {
-                    f.forget_key(who)
-                } else {
-                    f.sleeping_on.get(&who).map(|s| s.key)
-                };
-                if found.is_none() {
-                    for &d in f.moved_to.iter() {
-                        if !seen.get(d as usize) {
-                            todo.set(d as usize);
+        loop {
+            // (the arrivals the buckets of this round had when they were looked at, added up: a counter only rises, so the sum of the same buckets, looked at again
+            // after the round, is the same only if no requeue has moved a sleeper into any of them since. A requeue of sleepers into other buckets, whoever's they
+            // are, changes nothing here: the rounds are bounded by the arrivals into the buckets this search was led to)
+            let mut looked = 0u64;
+            todo.set(home);
+            while let Some(b) = todo.take_first() {
+                seen.set(b);
+                let found = self.buckets.with(b, |f| {
+                    looked = looked.wrapping_add(f.arrived);
+                    let found = if remove {
+                        f.forget_key(who)
+                    } else {
+                        f.sleeping_on.get(&who).map(|s| s.key)
+                    };
+                    if found.is_none() {
+                        for &d in f.moved_to.iter() {
+                            if !seen.get(d as usize) {
+                                todo.set(d as usize);
+                            }
                         }
                     }
+                    found
+                });
+                if found.is_some() {
+                    return found;
                 }
-                found
-            });
-            if found.is_some() {
-                return found;
             }
+            // (the negative control `fault-futex-search-no-recheck`: one round, whatever moved into the buckets meanwhile)
+            if cfg!(feature = "fault-futex-search-no-recheck") {
+                return None;
+            }
+            let mut again = 0u64;
+            let mut from = 0;
+            while let Some(b) = seen.next_set(from) {
+                again = again.wrapping_add(self.buckets.with(b, |f| f.arrived));
+                from = b.saturating_add(1);
+            }
+            if again == looked {
+                return None;
+            }
+            seen.clear();
+            todo.clear();
         }
-        None
     }
 
     /// `search` by a pass over every bucket, one after another, again if a requeue moved a sleeper meanwhile (the requeue counts in the epoch inside its
@@ -1221,15 +1284,32 @@ impl<B: Buckets> FutexTable<B> {
     /// sleepers in and nothing in proportion to the other processes' sleepers or the number of buckets is done; allocates nothing. A requeue that moves
     /// one of its sleepers meanwhile (a shared futex: another process's call) is met by a second look at the buckets the index names now.
     pub fn forget_process_quiet(&self, pid: u64, index: &ProcIndex) {
+        let _ = self.forget_process_quiet_passes(pid, index);
+    }
+
+    /// `forget_process_quiet`, saying how many passes over the index it made (SFU3: one, and one more for each requeue that moved a sleeper **of this process**
+    /// while it ran; the models check that a requeue of other processes' sleepers adds none).
+    pub fn forget_process_quiet_passes(&self, pid: u64, index: &ProcIndex) -> usize {
+        let mut passes = 0usize;
         loop {
-            let e = self.epoch();
+            passes = passes.saturating_add(1);
+            // (the process's own count of moves, not the table's: a requeue of another process's sleepers cannot make this pass go round again)
+            // (the negative control `fault-futex-pass-on-any-requeue`: the table's epoch, which every requeue of every process moves)
+            let moved = || {
+                if cfg!(feature = "fault-futex-pass-on-any-requeue") {
+                    self.epoch()
+                } else {
+                    index.moves.load(Ordering::SeqCst)
+                }
+            };
+            let e = moved();
             let mut from = 0;
             while let Some(b) = index.next_bucket(from) {
                 self.buckets.with(b, |f| f.forget_process_quiet(pid));
                 from = b.saturating_add(1);
             }
-            if self.epoch() == e || cfg!(feature = "fault-futex-destroy-one-pass") {
-                return;
+            if moved() == e || cfg!(feature = "fault-futex-destroy-one-pass") {
+                return passes;
             }
         }
     }
