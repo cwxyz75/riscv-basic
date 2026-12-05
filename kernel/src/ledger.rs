@@ -658,8 +658,10 @@ pub fn debug_audit_if_asked() -> bool {
     if !AUDIT_ASKED.swap(false, Ordering::AcqRel) {
         return false;
     }
-    if let Err(code) = crate::bkl::ensure(audit) {
-        panic!("frame ledger: identity L{code} does not hold after a process teardown");
+    // (`audit` takes the object lock for each reading itself, as `debug_stat` 230 does: no lock is held across its retries, so a hart that needs the lock to
+    // finish what the reading waits for, a swap write-out between its begin and its stage, can take it)
+    if let Err(code) = audit() {
+        panic!("frame ledger: identity L{code} does not hold (audit asked for by a process teardown; L4 is no still moment)");
     }
     true
 }
