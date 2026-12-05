@@ -210,3 +210,26 @@ fn the_rule_counts_exactly_the_samples_with_progress() {
         }
     }
 }
+
+/// The check's answer with many blocked threads on the hart (a process with tens of thousands, as the 4 GiB Kernel test holds): the one queued thread is
+/// found among them. It pins the answer of `starved_on` after it began to walk the queued threads only; the cost is shown by the 4 GiB boot.
+#[test]
+fn the_check_finds_the_queued_thread_among_many_blocked_ones() {
+    let s = Sched2::new(2, FixedPrio::new);
+    s.adopt_current_on(0, attr(20), None).unwrap();
+    for _ in 0..300 {
+        s.spawn_on(0, attr(10), Some(1)).unwrap();
+        let _ = s.take_pokes();
+        s.reschedule_on(1);
+        s.switched(1);
+        s.block_on(1).unwrap();
+        s.reschedule_on(1);
+        s.switched(1);
+    }
+    let t = s.spawn_on(0, attr(10), Some(1)).unwrap();
+    let _lost = s.take_pokes();
+    for h in 0..2 {
+        s.set_clock(h, 600 * MS);
+    }
+    assert_eq!(s.starved(now_of(&s), LIMIT), Some((t, 1, 1)));
+}

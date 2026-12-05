@@ -1522,13 +1522,16 @@ pub mod layout {
     /// First virtual address of the region the self-tests use for lazily
     /// committed memory (an otherwise empty top-level slot in the upper half).
     pub const LAZY_TEST_BASE: u64 = 0xffff_fff0_0000_0000;
-    /// The kernel-stack window (slice T): one top-level slot (1 GiB) of its own, carved into slots of
-    /// `KSTACK_SLOT_BYTES`. In each slot the lower half is **unmapped** (the guard: a stack that
-    /// overflows runs into it and faults) and the upper half is the stack. The trap entry recognises
-    /// a stack pointer in the guard half by arithmetic alone (see `kernel/src/arch/riscv64/trap.rs`), so the slot
-    /// size and the guard/stack split must stay powers of two.
-    pub const KSTACK_WINDOW_BASE: u64 = 0xffff_ffe0_0000_0000;
-    pub const KSTACK_WINDOW_SIZE: u64 = 1 << 30;
+    /// The region the kernel-stack window is placed in (slice T; OD293): the top-level slots 384 to 447, between the direct map at its furthest move and the
+    /// self-test region. The window itself is sized at boot (one `KSTACK_SLOT_BYTES` slot for every user thread the backstop allows, RAM / 64 KiB, and a few
+    /// for kernel threads: `kcore::kwindow`) and placed at a random whole GiB inside this region (HD3), so its base and size are boot-time values of the
+    /// kernel (`kernel/src/kstack.rs`), not constants of the ABI. In each slot the lower half is **unmapped** (the guard: a stack that overflows runs into it
+    /// and faults) and the upper half is the stack. The trap entry recognises a stack pointer in the guard half by arithmetic alone (the window's bounds are two
+    /// words it reads, see `kernel/src/arch/riscv64/trap.rs`), so the slot size and the guard/stack split must stay powers of two and a window starts on a
+    /// slot boundary.
+    pub const KSTACK_REGION_BASE: u64 = 0xffff_ffe0_0000_0000;
+    /// The bytes of the region (64 GiB: the largest window, for a machine of the 64 GiB the direct map reaches, takes 33 of them).
+    pub const KSTACK_REGION_SIZE: u64 = 64 << 30;
     pub const KSTACK_SLOT_BYTES: u64 = 32 * 1024;
     /// The mapped, usable part of a slot (the top half).
     pub const KSTACK_BYTES: u64 = KSTACK_SLOT_BYTES / 2;
@@ -1565,17 +1568,16 @@ mod tests {
         assert_eq!(slot(DIRECT_BASE), 256);
         assert_eq!(slot(KERNEL_VIRT_BASE), 510);
         assert_eq!(slot(LAZY_TEST_BASE), 448);
-        // the direct map's span, moved up by the most (64 GiB: `boot.rs` chooses k = 0 to 64), still ends where the stack window begins
+        // the direct map's span, moved up by the most (64 GiB: `boot.rs` chooses k = 0 to 64), still ends where the stack window's region begins
         assert_eq!(
             DIRECT_BASE + (64 << 30) + DIRECT_MAP_PHYS_LIMIT,
-            KSTACK_WINDOW_BASE
+            KSTACK_REGION_BASE
         );
-        assert_eq!(slot(KSTACK_WINDOW_BASE), 384);
-        assert_eq!((KSTACK_WINDOW_BASE as i64) >> 38, -1);
-        // the trap entry's guard test: `srai 30` of an address in the window is -128, and the window is
-        // exactly one top-level slot
-        assert_eq!((KSTACK_WINDOW_BASE as i64) >> 30, -128);
-        assert_eq!(KSTACK_WINDOW_SIZE, 1 << 30);
+        assert_eq!(slot(KSTACK_REGION_BASE), 384);
+        assert_eq!((KSTACK_REGION_BASE as i64) >> 38, -1);
+        // the region ends where the self-test region begins, whole top-level slots
+        assert_eq!(KSTACK_REGION_BASE + KSTACK_REGION_SIZE, LAZY_TEST_BASE);
+        assert_eq!(KSTACK_REGION_SIZE % (1 << 30), 0);
         assert!(KSTACK_SLOT_BYTES.is_power_of_two() && KSTACK_BYTES * 2 == KSTACK_SLOT_BYTES);
     }
 

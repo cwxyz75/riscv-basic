@@ -13219,7 +13219,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
         ("pi futex contended", || {
             // (T257: the word names a live sibling, so the lock waits, or says NO_MEMORY with the word and the queue as they were; the sibling
             // is let go and joined after)
-            static PIW: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            static PIW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
             let me = sys::process_self();
             let ev = sys::event_create();
             if me.status == 0 && ev.status == 0 {
@@ -13230,7 +13230,7 @@ fn kernel_allocation_failure_sweep() -> Outcome {
                 };
                 let t = sys::thread_spawn(me.a1 as u64, &rec);
                 if t.status == 0 {
-                    PIW.store(t.a2 as u32, Ordering::SeqCst);
+                    PIW.store(t.a2 as u64, Ordering::SeqCst);
                     let _ = sys::futex_lock_pi(PIW.as_ptr(), sys::clock_get() + 2);
                     PIW.store(0, Ordering::SeqCst);
                     sys::event_signal(ev.a1 as u64, 0, 1 << 24);
@@ -15548,7 +15548,6 @@ fn the_object_cap_is_reached_without_a_kernel_panic() -> Outcome {
 /// restated here, from the frame count the kernel reports (stat 102), so a change to either side fails the test.
 fn backstops_follow_the_ram_of_the_machine() -> Outcome {
     let ram = sys::debug_stat(102) * 4096;
-    let slots = 32768u64; // the kernel-stack window (1 GiB) over a 32 KiB slot
     ensure!(
         ram >= 64 << 20,
         "the machine has at least 64 MiB, it has {ram}"
@@ -15563,8 +15562,8 @@ fn backstops_follow_the_ram_of_the_machine() -> Outcome {
         ),
         (
             123,
-            (ram >> 16).min(slots).max(4096),
-            "user threads: RAM / 64 KiB, at most the stack window",
+            (ram >> 16).max(4096),
+            "user threads: RAM / 64 KiB (the stack window is sized to hold them, OD293)",
         ),
         (124, (ram / 16 / 4096).max(1024), "DMA pages: RAM / 16"),
     ];
@@ -31938,10 +31937,11 @@ fn a_real_time_thread_stays_responsive_while_hogs_run_and_a_normal_one_does_not(
 
 // --- The priority-inheritance futex (L23, SCHED-SMP-SPEC 4.8 and 6.2) ---------------------------------------------------------------
 //
-// The lock word is 0 (free) or the owner's tid; user code takes it with a compare-and-swap and calls the kernel only when that fails.
+// The lock word is 64 bits and 8-byte aligned (OD289): 0 (free) or the owner's tid (bits 0-61, so every thread id fits, the `ff=tid` boots' above 2^32
+// included), the owner-died bit 62 and the waiters bit 63; user code takes it with a compare-and-swap and calls the kernel only when that fails.
 
-static PI_WORD: AtomicU32 = AtomicU32::new(0);
-static PI_WORD2: AtomicU32 = AtomicU32::new(0);
+static PI_WORD: AtomicU64 = AtomicU64::new(0);
+static PI_WORD2: AtomicU64 = AtomicU64::new(0);
 static PI_STATE: AtomicU32 = AtomicU32::new(0);
 static PI_GO: AtomicU32 = AtomicU32::new(0);
 static PI_RELEASE: AtomicU32 = AtomicU32::new(0);
@@ -31949,12 +31949,12 @@ static PI_PROGRESS: AtomicU32 = AtomicU32::new(0);
 static PI_RESULT_A: AtomicU64 = AtomicU64::new(u64::MAX);
 static PI_RESULT_B: AtomicU64 = AtomicU64::new(u64::MAX);
 
-fn pi_my_tid() -> u32 {
-    sys::thread_sched(0).a2 as u32
+fn pi_my_tid() -> u64 {
+    sys::thread_sched(0).a2 as u64
 }
 
 /// Lock as a program does: the fast path, then the kernel. The status (0: owned).
-fn pi_lock(w: &AtomicU32, deadline_ms: u64) -> i64 {
+fn pi_lock(w: &AtomicU64, deadline_ms: u64) -> i64 {
     let me = pi_my_tid();
     if w.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
@@ -31964,7 +31964,7 @@ fn pi_lock(w: &AtomicU32, deadline_ms: u64) -> i64 {
     i64::from(sys::futex_lock_pi(w.as_ptr(), deadline_ms).status)
 }
 
-fn pi_unlock(w: &AtomicU32) -> i64 {
+fn pi_unlock(w: &AtomicU64) -> i64 {
     let me = pi_my_tid();
     if w.compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
@@ -31974,37 +31974,11 @@ fn pi_unlock(w: &AtomicU32) -> i64 {
     i64::from(sys::futex_unlock_pi(w.as_ptr()).status)
 }
 
-/// The boots that start the thread ids near 2^32 (`ff=tid:...`, the counters' fast-forward) give every thread an id that does not fit in the lock
-/// word's 30 bits: a PI futex is NOT_SUPPORTED there, and that is what is tested instead (SYSCALLS.md, T216).
-fn pi_ids_do_not_fit() -> Option<Outcome> {
-    if sys::thread_sched(0).a2 as u64 <= 0x3fff_ffff {
-        return None;
-    }
-    let p = PI_WORD.as_ptr();
-    Some((|| -> Outcome {
-        ensure_eq!(
-            st(sys::futex_lock_pi(p, sys::clock_get() + 50)),
-            Some(S::NotSupported),
-            "a thread id that does not fit cannot lock a PI futex"
-        );
-        ensure_eq!(
-            st(sys::futex_unlock_pi(p)),
-            Some(S::NotSupported),
-            "nor unlock one"
-        );
-        Ok(())
-    })())
-}
-
 fn pi_reset() {
-    for a in [
-        &PI_WORD,
-        &PI_WORD2,
-        &PI_STATE,
-        &PI_GO,
-        &PI_RELEASE,
-        &PI_PROGRESS,
-    ] {
+    for a in [&PI_WORD, &PI_WORD2] {
+        a.store(0, Ordering::SeqCst);
+    }
+    for a in [&PI_STATE, &PI_GO, &PI_RELEASE, &PI_PROGRESS] {
         a.store(0, Ordering::SeqCst);
     }
     PI_RESULT_A.store(u64::MAX, Ordering::SeqCst);
@@ -32206,9 +32180,6 @@ fn pi_futex_bounds_inversion() -> Outcome {
     if sys::debug_stat(127) == 1 {
         return Ok(()); // (round-robin starves nobody: the control cannot hold)
     }
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     pi_reset();
     let harts = job_use(root_job()?, R::Processors)?.0;
     ok(
@@ -32285,6 +32256,63 @@ fn pi_futex_bounds_inversion() -> Outcome {
     Ok(())
 }
 
+/// OD289, ASF3: the lock word is 64 bits and every thread id fits it. A lock by compare-and-swap, a contended lock (the kernel sets `WAITERS`, bit 63, and
+/// the owner bits keep the whole id), the owner's unlock handing the lock over (the word then names the waiter) and the waiter's unlock, with the ids
+/// the boot gives the threads: in the `ff=tid` boots (`os-ktest-small`) they are above 2^32, which answered NOT_SUPPORTED when the word held 30 bits.
+fn a_pi_futex_works_at_every_thread_id() -> Outcome {
+    const OWNER: u64 = (1 << 62) - 1;
+    const DIED: u64 = 1 << 62;
+    const WAITERS: u64 = 1 << 63;
+    pi_reset();
+    let me = pi_my_tid();
+    ensure!(
+        me != 0 && me <= OWNER,
+        "this thread's id {me:#x} fits the word's owner bits"
+    );
+    ensure_eq!(
+        pi_lock(&PI_WORD, u64::MAX),
+        0,
+        "a free lock is taken in user mode"
+    );
+    ensure_eq!(
+        PI_WORD.load(Ordering::SeqCst),
+        me,
+        "the word is the owner's whole id"
+    );
+    let waiter = new_thread(pi_high_waiter, 0)?;
+    let until = sys::clock_get() + 5_000;
+    while PI_WORD.load(Ordering::SeqCst) & WAITERS == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    let held = PI_WORD.load(Ordering::SeqCst);
+    ensure_eq!(
+        held,
+        me | WAITERS,
+        "a waiter queued: the owner bits are kept whole and the waiters bit is bit 63"
+    );
+    // the owner's compare-and-swap fails (the waiters bit is set): the kernel hands the lock to the waiter
+    ensure_eq!(pi_unlock(&PI_WORD), 0, "the owner's unlock");
+    // (the waiter, of higher priority, may run and let go before this thread looks: the word is then free, and the hand-over is shown by its result)
+    let handed = PI_WORD.load(Ordering::SeqCst);
+    ensure!(
+        handed & (DIED | WAITERS) == 0 && (handed & OWNER == 0 || handed & OWNER != me),
+        "the lock was not handed to the waiter: the word is {handed:#x}"
+    );
+    sys::object_wait(waiter, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(waiter);
+    ensure_eq!(
+        PI_RESULT_A.load(Ordering::SeqCst),
+        0,
+        "the waiter got the lock"
+    );
+    ensure_eq!(
+        PI_WORD.load(Ordering::SeqCst),
+        0,
+        "and let it go: the word is free"
+    );
+    Ok(())
+}
+
 extern "C" fn pi_dying_owner(_: usize) -> ! {
     pi_lock(&PI_WORD, u64::MAX);
     PI_STATE.store(1, Ordering::SeqCst);
@@ -32304,9 +32332,6 @@ extern "C" fn pi_waiter_a(_: usize) -> ! {
 
 /// An owner that exits holding the lock poisons it: the waiter is woken with BAD_STATE, and so is the next thread that asks.
 fn pi_futex_owner_death_poisons() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     pi_reset();
     let owner = new_thread(pi_dying_owner, 0)?;
     ensure!(
@@ -32336,7 +32361,7 @@ fn pi_futex_owner_death_poisons() -> Outcome {
         "the waiter was left to its deadline ({waited} ms of 5000), not woken by the owner's death"
     );
     ensure!(
-        PI_WORD.load(Ordering::SeqCst) & (1 << 30) != 0,
+        PI_WORD.load(Ordering::SeqCst) & (1 << 62) != 0,
         "the word does not say the owner died"
     );
     ensure_eq!(
@@ -32374,10 +32399,10 @@ extern "C" fn pi_deadlock_b(_: usize) -> ! {
         nap_ticks(1);
     }
     PI_STATE.fetch_or(2, Ordering::SeqCst);
-    // A is waiting for the second lock once the kernel has set its WAITERS bit (bit 31), which it does as it queues A (not a fixed nap: a
+    // A is waiting for the second lock once the kernel has set its WAITERS bit (bit 63), which it does as it queues A (not a fixed nap: a
     // slow start of A under load would make B's ask a plain wait instead of the cycle)
     let t0 = sys::clock_get();
-    while PI_WORD2.load(Ordering::SeqCst) & (1 << 31) == 0 && sys::clock_get() < t0 + 4_000 {
+    while PI_WORD2.load(Ordering::SeqCst) & (1 << 63) == 0 && sys::clock_get() < t0 + 4_000 {
         nap_ticks(1);
     }
     // A holds the first and waits for ours: waiting for it would close the cycle (the waits above give up after 4 s each and this one
@@ -32390,9 +32415,6 @@ extern "C" fn pi_deadlock_b(_: usize) -> ! {
 
 /// Two threads each hold a lock and ask for the other's: the second ask is refused with BAD_STATE at once (no sleep), and A gets its lock afterwards.
 fn pi_futex_deadlock_is_refused() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     pi_reset();
     let a = new_thread(pi_deadlock_a, 0)?;
     let b = new_thread(pi_deadlock_b, 0)?;
@@ -32423,29 +32445,57 @@ fn pi_futex_deadlock_is_refused() -> Outcome {
 
 /// The error cases: a bad address, a relock, a poll, and an unlock by a thread that does not own it.
 fn pi_futex_argument_errors() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     pi_reset();
     let p = PI_WORD.as_ptr();
     ensure_eq!(
         st(sys::futex_lock_pi(
-            (p as usize + 1) as *const u32,
+            (p as usize + 1) as *const u64,
             sys::clock_get() + 50
         )),
         Some(S::InvalidArgs),
         "a misaligned address"
     );
+    // (OD289: the word is 64 bits; 4-aligned is not enough, and the answer is the same for either call and for a shared one)
     ensure_eq!(
         st(sys::futex_lock_pi(
-            0x10 as *const u32,
+            (p as usize + 4) as *const u64,
+            sys::clock_get() + 50
+        )),
+        Some(S::InvalidArgs),
+        "a lock word that is only 4-aligned"
+    );
+    ensure_eq!(
+        st(sys::futex_unlock_pi((p as usize + 4) as *const u64)),
+        Some(S::InvalidArgs),
+        "an unlock of a word that is only 4-aligned"
+    );
+    ensure_eq!(
+        st(sys::futex_lock_pi_flags(
+            (p as usize + 4) as *const u64,
+            0,
+            FUTEX_SHARED
+        )),
+        Some(S::InvalidArgs),
+        "a shared lock of a word that is only 4-aligned"
+    );
+    ensure_eq!(
+        st(sys::futex_unlock_pi_flags(
+            (p as usize + 4) as *const u64,
+            FUTEX_SHARED
+        )),
+        Some(S::InvalidArgs),
+        "a shared unlock of a word that is only 4-aligned"
+    );
+    ensure_eq!(
+        st(sys::futex_lock_pi(
+            0x10 as *const u64,
             sys::clock_get() + 50
         )),
         Some(S::InvalidArgs),
         "an address below user memory"
     );
     ensure_eq!(
-        st(sys::futex_unlock_pi(0x7fff_ff00_0000 as *const u32)),
+        st(sys::futex_unlock_pi(0x7fff_ff00_0000 as *const u64)),
         Some(S::InvalidArgs),
         "an unmapped address"
     );
@@ -32833,7 +32883,7 @@ fn a_private_or_cow_mapping_refuses_the_shared_flag() -> Outcome {
         );
         ensure_eq!(
             st(sys::futex_lock_pi_flags(
-                (at + 64) as *const u32,
+                (at + 64) as *const u64,
                 0,
                 FUTEX_SHARED
             )),
@@ -33114,11 +33164,8 @@ fn requeue_moves_waiters() -> Outcome {
 /// OF4: a shared PI futex works across processes: a lock held in another process is waited for (priority lent to its owner), handed over by the owner's
 /// unlock, and when the owner's process ends holding it the waiter gets BAD_STATE and the word says the owner died.
 fn shared_pi_owner_death() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     let (v, base) = shared_page()?;
-    let w = (base + 128) as *const u32;
+    let w = (base + 128) as *const u64;
     let peer = start_fpeer(v, 3)?;
     // the peer takes the lock (in the kernel: the word is free), and unlocks it after a while: this lock waits for it and is handed it
     ensure_eq!(
@@ -33172,7 +33219,7 @@ fn shared_pi_owner_death() -> Outcome {
     // SAFETY: the page is mapped here read-write.
     let word = unsafe { core::ptr::read_volatile(w) };
     ensure!(
-        word & (1 << 30) != 0,
+        word & (1 << 62) != 0,
         "the word does not say the owner died"
     );
     ensure_eq!(
@@ -33197,24 +33244,22 @@ fn shared_pi_owner_death() -> Outcome {
 /// TIMED_OUT (the lock is held) or RETRY; RETRY is seen. This thread runs at the top of the normal band meanwhile, so that the rewriter runs on another hart
 /// at the same time; on one hart nothing runs beside the call, so the word cannot change under it.
 fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
-    if let Some(r) = pi_ids_do_not_fit() {
-        return r;
-    }
     if job_use(root_job()?, R::Processors)?.0 < 2 {
         return Ok(()); // (nothing runs beside the call on one hart: the word cannot change under it)
     }
     let (v, base) = shared_page()?;
-    let w = (base + 256) as *const u32;
+    let w = (base + 256) as *const u64;
     let (p1, p2) = (start_fpeer(v, 3)?, start_fpeer(v, 3)?);
     // each peer's thread id: it takes the lock (the word is its id), the word is read, it lets go
-    let mut tids = [0u32; 2];
+    let mut tids = [0u64; 2];
     for (peer, tid) in [&p1, &p2].into_iter().zip(tids.iter_mut()) {
         ensure_eq!(
             peer.call(b'L', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
             0,
             "a peer takes the lock"
         );
-        *tid = peer.call(b'G', 0, [256, 0, 0, 0, 0])?.1;
+        let (_, lo, hi) = peer.call(b'G', 0, [256, 0, 0, 0, 0])?;
+        *tid = u64::from(lo) | u64::from(hi) << 32;
         ensure_eq!(
             peer.call(b'U', FUTEX_SHARED, [256, 0, 0, 0, 0])?.0,
             0,
@@ -33227,11 +33272,14 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
     );
     // the first peer rewrites the word with the two ids by turns while this process polls the lock (the word names an owner before the first poll:
     // a free word would be taken)
-    let stop = (base + 260) as *mut u32;
+    // (the stop word at 272, and the two ids the rewriter stores by turns at 280 and 288: the peer's `b'F'` reads them from o2 + 8 and o2 + 16)
+    let stop = (base + 272) as *mut u32;
     // SAFETY: the page is mapped here read-write.
     unsafe {
-        core::ptr::write_volatile(w as *mut u32, tids[0]);
+        core::ptr::write_volatile(w as *mut u64, tids[0]);
         core::ptr::write_volatile(stop, 0);
+        core::ptr::write_volatile((base + 280) as *mut u64, tids[0]);
+        core::ptr::write_volatile((base + 288) as *mut u64, tids[1]);
     }
     // (this thread at the top of the normal band, above the peers: the rewriter, woken by the command, does not take this thread's hart but an idle
     // one, so the two run at once; the word can change under a call only then)
@@ -33239,7 +33287,7 @@ fn a_shared_pi_lock_whose_word_keeps_changing_answers_retry() -> Outcome {
         sys::thread_set_sched(0, 31, 0),
         "main to the top of the normal band",
     )?;
-    p1.send(b'F', 0, [256, 260, tids[0], 20_000, tids[1]])?;
+    p1.send(b'F', 0, [256, 272, 0, 20_000, 0])?;
     let (mut retries, mut held, mut polls) = (0u32, 0u32, 0u32);
     // (RETRY needs eight rewrites in a row to land between a try's look and its step: about one poll in 256 with the two running at once; a loaded
     // host runs them at once less often, so the polls may go on for up to 15 s, and the rewriter is told to stop as soon as one is seen)
@@ -37309,6 +37357,124 @@ fn two_thousand_threads_live() -> Outcome {
     Ok(())
 }
 
+/// A thread that waits for its event for as long as it takes (the test spawns tens of thousands of them, which takes minutes on QEMU's software CPU: a
+/// wait with a deadline would end the first ones before the last is made).
+extern "C" fn spawn_wait_event_forever(arg: u64, _tid: u64) -> ! {
+    while sys::object_wait(arg, 1 << 24, sys::clock_get() + SLOW_MS).status != 0 {}
+    sys::thread_exit(0)
+}
+
+/// OD289, OD293 (as-scale-2, ASF2; KERNEL-V1-SPEC 2.5 as amended on 2026-12-04): the kernel-stack window is sized at boot to hold a slot for every user
+/// thread the backstop allows (RAM / 64 KiB), so the backstop is the only limit: 65,536 threads on the 4 GiB machine, where the window was once a fixed
+/// 1 GiB of 32,768 slots. Past that old size, 33,000 threads live at once (each blocked on an event, on a stack of its own slice of one mapping, so the
+/// test needs no more than one region of the process), the job's thread level says so, and when they have ended the stack window's walk oracle and the
+/// frame ledger's audit agree and the slots are trimmed back. A machine with less memory has a smaller window and passes at once (its backstop is under the
+/// old size: the 4 GiB boot, `make os-ktest-big`, is the one that runs it).
+fn more_threads_than_the_old_stack_window_held() -> Outcome {
+    const OLD_SLOTS: u64 = 32768;
+    const THREADS: u64 = OLD_SLOTS + 232;
+    const STACK_PAGES: u64 = 4;
+    let backstop = sys::debug_stat(123);
+    if backstop < THREADS + 1024 {
+        return Ok(());
+    }
+    ensure_eq!(sys::debug_stat(230), 0, "the audit before");
+    let me = me()?;
+    let root = root_job()?;
+    let before = job_use(root, R::Threads)?.0;
+    let bytes = THREADS * STACK_PAGES * 4096;
+    let v = vmo(THREADS * STACK_PAGES)?;
+    let base = ok(
+        sys::process_map_anywhere(me, v, 0, bytes, PF_R | PF_W),
+        "map the threads' stacks",
+    )?
+    .a1 as u64;
+    let ev = event()?;
+    let mut ts: Vec<u64> = Vec::new();
+    ts.try_reserve(THREADS as usize)
+        .map_err(|_| msg_at(line!()))?;
+    let started = sys::clock_get();
+    let mut failure: Option<Detail> = None;
+    for i in 0..THREADS {
+        let rec = rt::SpawnArgs {
+            entry: spawn_wait_event_forever as *const () as usize as u64,
+            arg: ev,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: base + (i + 1) * STACK_PAGES * 4096,
+            ..rt::SpawnArgs::default()
+        };
+        let r = sys::thread_spawn(me, &rec);
+        if r.status != 0 {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!(
+                    "thread_spawn: status {} after {} threads (the backstop is {backstop})",
+                    r.status,
+                    ts.len()
+                ),
+            );
+            failure = Some(d);
+            break;
+        }
+        ts.push(r.a1 as u64);
+        if ts.len().is_multiple_of(4000) {
+            progress(
+                "more_threads_than_the_old_stack_window_held",
+                format_args!(
+                    "{} threads spawned, {} ms in",
+                    ts.len(),
+                    sys::clock_get() - started
+                ),
+            );
+        }
+    }
+    let live = job_use(root, R::Threads).map_or(0, |u| u.0);
+    let made = ts.len() as u64;
+    // (the threads are released whatever came out: they hold the process's stacks)
+    let _ = sys::event_signal(ev, 0, 1 << 24);
+    let mut joined = 0u64;
+    for &t in &ts {
+        let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+        if w.status != 0 {
+            break; // (the rest would each wait as long: the failure is reported below)
+        }
+        joined += 1;
+        sys::handle_close(t);
+    }
+    progress(
+        "more_threads_than_the_old_stack_window_held",
+        format_args!(
+            "{made} threads were live, {joined} joined, {} ms in",
+            sys::clock_get() - started
+        ),
+    );
+    if joined == made {
+        // (with threads left, their event and stacks stay: closing them would turn a failure into a dead suite)
+        sys::handle_close(ev);
+        sys::process_unmap_range(me, base, bytes);
+        sys::handle_close(v);
+    }
+    sys::handle_close(root);
+    if let Some(f) = failure {
+        return Err(f);
+    }
+    ensure_eq!(made, THREADS, "every thread was made");
+    ensure!(
+        live >= before + THREADS,
+        "the job counts {live} threads with {THREADS} made over {before}"
+    );
+    ensure_eq!(joined, THREADS, "every thread ended");
+    let root = root_job()?;
+    usage_settles(root, R::Threads, before, 1000)?; // (the root job counts the whole system: no event says its teardowns are done)
+    sys::handle_close(root);
+    // (the slots go back to the idle loop's trim, and the books agree: the walk oracle of the window, whose level-1 tables are one for each GiB of it)
+    stack_slots_trimmed_within(60_000)?;
+    ensure_eq!(sys::debug_stat(230), 0, "the audit after");
+    ensure_eq!(sys::debug_stat(246), 0, "the stack window's walk oracle");
+    Ok(())
+}
+
 /// Spawning and joining ten thousand times leaks nothing: page use, and (at the end of the suite) kernel threads,
 /// objects and frames, are where they began.
 fn ten_thousand_threads_leak_nothing() -> Outcome {
@@ -37340,12 +37506,17 @@ fn ten_thousand_threads_leak_nothing() -> Outcome {
 /// Wait until the free kernel-stack slots are at most the kernel's mark (64; the idle loop trims the rest, T303), so that no trim gives commit
 /// back in the middle of a test that drains it. The bound only says the idle loop is stuck.
 fn stack_slots_trimmed() -> Outcome {
+    stack_slots_trimmed_within(5000)
+}
+
+/// `stack_slots_trimmed` with the bound of the caller's (tens of thousands of free slots take the idle loop a batch of eight at a time).
+fn stack_slots_trimmed_within(ms: u64) -> Outcome {
     const KEEP_MIN: u64 = 64;
     let t0 = sys::clock_get();
     while sys::debug_stat(220) > KEEP_MIN {
         ensure!(
-            sys::clock_get() < t0 + 5000,
-            "the free kernel stack slots stayed at {} (mark {KEEP_MIN}) for 5 s: the idle loop trims nothing",
+            sys::clock_get() < t0 + ms,
+            "the free kernel stack slots stayed at {} (mark {KEEP_MIN}) for {ms} ms: the idle loop trims nothing",
             sys::debug_stat(220)
         );
         rt::io::nap(5);
@@ -38964,7 +39135,7 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
     held.0.push(unmapped);
     let (pi, pi_at) = shared_page()?;
     held.0.push(pi);
-    let word = pi_at as *const u32;
+    let word = pi_at as *const u64;
     let mut out: Figures = Vec::new();
     out.push((
         "map_unmap",
@@ -39032,21 +39203,18 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
             Ok(())
         })?,
     ));
-    // (the boots that start the thread ids near 2^32 give this thread an id that does not fit the PI word's 30 bits: the lock is NOT_SUPPORTED there, by
-    // design (`pi_ids_do_not_fit` tests that), so there is no cost of a lock to measure: the row has no such figure at either size)
-    if sys::thread_sched(0).a2 as u64 <= 0x3fff_ffff {
-        out.push((
-            "shared_pi",
-            instr_per_op(8, || {
-                ok(
-                    sys::futex_lock_pi_flags(word, sys::clock_get() + 1000, FUTEX_SHARED),
-                    "lock",
-                )?;
-                ok(sys::futex_unlock_pi_flags(word, FUTEX_SHARED), "unlock")?;
-                Ok(())
-            })?,
-        ));
-    }
+    // (OD289: every thread id fits the PI word, so the row has a figure in the boots that start the thread ids near 2^32 as in any other)
+    out.push((
+        "shared_pi",
+        instr_per_op(8, || {
+            ok(
+                sys::futex_lock_pi_flags(word, sys::clock_get() + 1000, FUTEX_SHARED),
+                "lock",
+            )?;
+            ok(sys::futex_unlock_pi_flags(word, FUTEX_SHARED), "unlock")?;
+            Ok(())
+        })?,
+    ));
     Ok(out)
 }
 
@@ -39526,6 +39694,10 @@ pub fn app_main() -> i32 {
         ("pi_futex_owner_death_poisons", pi_futex_owner_death_poisons),
         ("pi_futex_deadlock_is_refused", pi_futex_deadlock_is_refused),
         ("pi_futex_argument_errors", pi_futex_argument_errors),
+        (
+            "a_pi_futex_works_at_every_thread_id",
+            a_pi_futex_works_at_every_thread_id,
+        ),
         ("shared_futex_wakes_across_processes", shared_futex_wakes_across_processes),
         ("a_cloned_shared_region_shares_its_futex", a_cloned_shared_region_shares_its_futex),
         ("a_private_or_cow_mapping_refuses_the_shared_flag", a_private_or_cow_mapping_refuses_the_shared_flag),
@@ -40577,6 +40749,10 @@ pub fn app_main() -> i32 {
             thread_spawn_stacks_are_bounded_by_the_commit_and_reused,
         ),
         ("two_thousand_threads_live", two_thousand_threads_live),
+        (
+            "more_threads_than_the_old_stack_window_held",
+            more_threads_than_the_old_stack_window_held,
+        ),
         (
             "threads_until_the_commit_runs_out_get_no_memory",
             threads_until_the_commit_runs_out_get_no_memory,

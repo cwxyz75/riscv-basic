@@ -389,6 +389,11 @@ pub fn direct_shift() -> u64 {
     0
 }
 
+/// The kernel-stack window's bounds, for the trap entry's guard test (OD293).
+pub fn set_stack_window(_lo: u64, _hi: u64) {
+    unimplemented!()
+}
+
 pub fn kernel_delta() -> u64 {
     unimplemented!()
 }

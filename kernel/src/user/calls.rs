@@ -1,6 +1,7 @@
 //! The process, thread and job syscalls that need the scheduler (what the pure half in `ksys` decides, the kernel carries out).
 
 use super::*;
+use kcore::mapwalk::WalkStep;
 use kcore::vmofam::MemAccess;
 
 // ---------------------------------------------------------------------------
@@ -464,15 +465,21 @@ fn range_batch(
 }
 
 /// Part B of `vmo_range_call`: each process that maps the batch's span has it cleared, one address space (and one node of the family) at a time, found
-/// by the walk over the VMO's list of mappings (T335 A). A frame of its own (KT13).
+/// by the walk over the VMO's list of mappings (T335 A), in steps of the walker's budget with a preemption point at each `NotYet` (ASF1). A frame of
+/// its own (KT13).
 #[inline(never)]
 fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) -> Result<(), Status> {
     loop {
         let visit = match range_section(true, None, |ctx| {
             ksys::vmo_range_next_owner(ctx, call, batch)
         })? {
-            Some(v) => v,
-            None => return Ok(()),
+            WalkStep::Visit(v) => v,
+            // (the step's budget is spent, KW1: nothing is held; a preemption point, then the walk goes on from its cursor)
+            WalkStep::NotYet => {
+                irq::window();
+                continue;
+            }
+            WalkStep::Done => return Ok(()),
         };
         range_section(true, Some(visit.owner), |ctx| {
             ksys::vmo_range_unmap_owner(ctx, n, batch, visit)
@@ -504,11 +511,14 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
 #[inline(never)]
 pub(super) fn walk_run(mut w: ksys::VmoWalk) {
     loop {
-        let next = range_section(false, None, |ctx| ksys::walks::walk_next_in(ctx, &mut w))
-            .ok()
-            .flatten();
-        let Some(v) = next else {
-            break;
+        let v = match range_section(false, None, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
+            Ok(WalkStep::Visit(v)) => v,
+            // (the step's budget is spent, KW1: a preemption point with nothing held, then on from the cursor)
+            Ok(WalkStep::NotYet) => {
+                irq::window();
+                continue;
+            }
+            Ok(WalkStep::Done) | Err(_) => break,
         };
         let _ = range_section(false, Some(v.owner), |ctx| {
             ksys::walks::walk_visit_in(ctx, &w, v)
@@ -579,68 +589,66 @@ fn reclaim_in<R>(
 /// names, and drop the run of victims that no mapping showed used. Each part is a section of its own with nothing held between them (K5). Returns the pages
 /// dropped, `None` when no family is due. A frame of its own (KT13).
 #[inline(never)]
-fn reclaim_step() -> Option<u64> {
+fn reclaim_step(between: Between) -> Option<u64> {
     let mut step = match reclaim_section(None, ksys::reclaim::reclaim_pick) {
         ksys::reclaim::Picked::Nothing => return None,
         ksys::reclaim::Picked::Drained => return Some(0),
         ksys::reclaim::Picked::Step(st) => st,
     };
-    while let Some(v) = reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
-        reclaim_section(Some(v.owner), |c| {
-            ksys::reclaim::reclaim_age_owner(c, &mut step, v)
-        });
+    loop {
+        match reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
+            WalkStep::Visit(v) => {
+                reclaim_section(Some(v.owner), |c| {
+                    ksys::reclaim::reclaim_age_owner(c, &mut step, v)
+                });
+            }
+            // (the step's budget is spent, KW1: this pass's own point, nothing held)
+            WalkStep::NotYet => between.point(),
+            WalkStep::Done => break,
+        }
     }
     if !reclaim_section(None, |c| ksys::reclaim::reclaim_settle(c, &step)) {
         return Some(0);
     }
     // (one hold of the object lock for the whole run, so that no switch point parks the thread with the VMO busy and its frames detached: a pager's
     // supply and a mapping of the VMO would answer RETRY until it ran again. The run is at most one batch of 64 pages, as a decommit's)
-    Some(locked_state(|s| reclaim_drop(s, &step)))
+    Some(reclaim_drop(&step, between))
 }
 
 /// The drop of a step's run: the kernel's own decommit of a pager VMO's pages, as `vmo_range_call` runs it for the call (A the pages leave the index, B
 /// every mapping goes and is shot down, C the frames go back, the pager VMO's job is credited), with no caller. Returns the pages dropped.
+///
+/// **One hold of the object lock per `ksys::reclaim::reclaim_drop_hold`**, which is the whole run for a walk that fits its budget and ends at a `NotYet` of
+/// the walk or `DROP_HOLD_VISITS` visits (ASF1, KW1, OD290, OD291): this pass's own point (`between`) is passed there, and the next hold takes the walk up
+/// from its cursor. The VMO stays busy across that point, as a `vmo_decommit`'s does across its windows. A frame of its own (KT13).
 #[inline(never)]
-fn reclaim_drop(s: &mut UserState, step: &ksys::reclaim::Step) -> u64 {
-    let Some(call) = reclaim_in(s, None, |c| ksys::reclaim::reclaim_begin(c, step)) else {
-        return 0;
-    };
-    let mut dropped = 0u64;
-    let mut ok = true;
+fn reclaim_drop(step: &ksys::reclaim::Step, between: Between) -> u64 {
+    let mut run = ksys::reclaim::DropRun::new();
     let mut batch = ksys::RangeBatch::EMPTY;
-    loop {
-        if reclaim_in(s, None, |c| ksys::vmo_range_take(c, call, &mut batch)).is_err() {
-            ok = false;
-            break;
-        }
-        reclaim_unmap_all(s, call, &mut batch);
-        dropped = dropped.saturating_add(batch.pages());
-        let done = reclaim_in(s, None, |c| {
-            ksys::vmo_range_finish(c, nr::VMO_DECOMMIT, call, &mut batch)
-        });
-        match done {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(_) => {
-                ok = false;
-                break;
-            }
-        }
+    while !locked_state(|s| {
+        ksys::reclaim::reclaim_drop_hold(
+            &mut HeldSections(s),
+            step,
+            &mut run,
+            &mut batch,
+            ksys::reclaim::DROP_HOLD_VISITS,
+        )
+    }) {
+        between.point();
     }
-    reclaim_in(s, None, |c| {
-        ksys::reclaim::reclaim_end(c, call, dropped, ok)
-    });
-    dropped
+    run.dropped
 }
 
-/// Part B of the drop (`reclaim_drop`): every process that maps the pages taken has them cleared, one address space at a time, and the harts that ran it are
-/// shot down. A frame of its own (KT13).
-#[inline(never)]
-fn reclaim_unmap_all(s: &mut UserState, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) {
-    while let Some(v) = reclaim_in(s, None, |c| ksys::vmo_range_next_owner(c, call, batch)) {
-        reclaim_in(s, Some(v.owner), |c| {
-            ksys::vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, batch, v)
-        });
+/// The kernel's sections of a drop (`ksys::reclaim::DropSections`): one hold of the object lock, in which each part is a `reclaim_in` section.
+struct HeldSections<'a>(&'a mut UserState);
+
+impl ksys::reclaim::DropSections<kmem::DirectMap, KernelMachine> for HeldSections<'_> {
+    fn section<R>(
+        &mut self,
+        own: Option<u64>,
+        f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+    ) -> R {
+        reclaim_in(self.0, own, f)
     }
 }
 
@@ -679,7 +687,7 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
     kcore::reclaim::note_pass();
     while dropped < want && steps < max_steps {
         steps = steps.saturating_add(1);
-        match reclaim_step() {
+        match reclaim_step(between) {
             None => break,
             Some(n) => dropped = dropped.saturating_add(n),
         }
@@ -694,16 +702,23 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
 /// names, and write out the run of victims that no mapping showed used, a page at a time. Each part is a section of its own with nothing held between them
 /// (K5). Returns the pages whose write was queued, `None` when no family is due. A frame of its own (KT13).
 #[inline(never)]
-fn swap_step() -> Option<u64> {
+fn swap_step(between: Between) -> Option<u64> {
     let mut step = match reclaim_section(None, ksys::swap::swap_pick) {
         ksys::reclaim::Picked::Nothing => return None,
         ksys::reclaim::Picked::Drained => return Some(0),
         ksys::reclaim::Picked::Step(st) => st,
     };
-    while let Some(v) = reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
-        reclaim_section(Some(v.owner), |c| {
-            ksys::reclaim::reclaim_age_owner(c, &mut step, v)
-        });
+    loop {
+        match reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
+            WalkStep::Visit(v) => {
+                reclaim_section(Some(v.owner), |c| {
+                    ksys::reclaim::reclaim_age_owner(c, &mut step, v)
+                });
+            }
+            // (the step's budget is spent, KW1: this pass's own point, nothing held)
+            WalkStep::NotYet => between.point(),
+            WalkStep::Done => break,
+        }
     }
     let Some((first, end)) = reclaim_section(None, |c| ksys::swap::swap_settle(c, &step)) else {
         return Some(0);
@@ -712,7 +727,7 @@ fn swap_step() -> Option<u64> {
     let mut staged = 0u64;
     let mut page = first;
     while page < end {
-        match swap_out_page(vmo, page) {
+        match swap_out_page(vmo, page, between) {
             kcore::swap::Stage::Staged { .. } => staged = staged.saturating_add(1),
             kcore::swap::Stage::GivenUp => {}
             // (no window page or no slot: the rest of the run waits for an answer)
@@ -731,13 +746,20 @@ fn swap_step() -> Option<u64> {
 /// The write-out of one page (T324): begin (the page is in transit, its frame pinned), take every mapping of it away one address space at a time with the
 /// harts that ran it shot down (TLB2), and stage the write if nothing touched the page meanwhile. A frame of its own (KT13).
 #[inline(never)]
-fn swap_out_page(vmo: u64, page: u64) -> kcore::swap::Stage {
+fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
     let Some((pfn, mut walk)) = reclaim_section(None, |c| ksys::swap::swap_out_begin(c, vmo, page))
     else {
         return kcore::swap::Stage::GivenUp;
     };
-    while let Some(v) = reclaim_section(None, |c| ksys::swap::swap_unmap_next(c, vmo, &mut walk)) {
-        reclaim_section(Some(v.owner), |c| ksys::swap::swap_unmap_owner(c, v));
+    loop {
+        match reclaim_section(None, |c| ksys::swap::swap_unmap_next(c, vmo, &mut walk)) {
+            WalkStep::Visit(v) => {
+                reclaim_section(Some(v.owner), |c| ksys::swap::swap_unmap_owner(c, v))
+            }
+            // (the step's budget is spent, KW1: this pass's own point, nothing held; the page stays in transit, its frame pinned)
+            WalkStep::NotYet => between.point(),
+            WalkStep::Done => break,
+        }
     }
     locked_state(|s| {
         let _as = AsLocks::none();
@@ -755,7 +777,7 @@ pub(crate) fn swap_pass(want: u64, max_steps: u64, between: Between) -> u64 {
     let (mut staged, mut steps) = (0u64, 0u64);
     while staged < want && steps < max_steps {
         steps = steps.saturating_add(1);
-        match swap_step() {
+        match swap_step(between) {
             None => break,
             Some(n) => staged = staged.saturating_add(n),
         }
@@ -1465,8 +1487,7 @@ pub(crate) fn drain_dying() {
 /// hart that ran the space (MM8), then, for each family it logged into (`kcore::cowsync::Owed`), each entry **it** logged is taken under the family's
 /// lock alone and walked over the node's mappings and every node's below it (`MapperWalk`, node-major, the bound read in the hold that took the entry),
 /// one space at a time: the owner's `AS` alone, then the family's, its translations of that node cleared and its harts shot down before the locks go
-/// (TLB2), with a switch point between spaces when the big lock is not held (the tails of `block` and the quiet paths hold it: no switch point there, as
-/// before). No other thread takes these entries, so when this returns nothing the thread logged is shown stale anywhere, and it may run on. Never more
+/// (TLB2), with a point between sections (`copy_sync_point`: a preemption point, or with the big lock held the lock's release and a switch point). No other thread takes these entries, so when this returns nothing the thread logged is shown stale anywhere, and it may run on. Never more
 /// than one `AS` at a time; none is held by the caller. A frame of its own (KT13).
 #[inline(never)]
 fn copy_sync() {
@@ -1488,23 +1509,68 @@ fn copy_sync() {
         });
     }
     while let Some(fam) = crate::percpu::owed(|_, o| o.next_family()) {
+        // (where the look at the family's copy log has got to: kept across the thread's entries, so the family's log is looked at once, `COPY_SCAN_BUDGET`
+        // entries a section)
+        let mut cursor = usize::MAX;
         loop {
             let mut w = ksys::VmoWalk::EMPTY;
-            if !copy_section(None, |ctx| {
-                ksys::walks::copy_next_in(ctx, (fam, me), &mut w)
+            match copy_section(None, |ctx| {
+                ksys::walks::copy_next_in(ctx, (fam, me), &mut cursor, &mut w)
             }) {
-                break;
-            }
-            while let Some(v) = copy_section(None, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
-                copy_section(Some(v.owner), |ctx| ksys::walks::walk_visit_in(ctx, &w, v));
-                // (the switch point between two spaces, when nothing is held)
-                if !crate::bkl::holds() {
-                    irq::window();
+                ksys::walks::CopyNext::Begun => {}
+                // (the look's budget is spent, KW1: the same point as between two sections of a walk)
+                ksys::walks::CopyNext::More => {
+                    copy_sync_point();
+                    continue;
                 }
+                ksys::walks::CopyNext::None => break,
+            }
+            loop {
+                match copy_section(None, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
+                    WalkStep::Visit(v) => {
+                        copy_section(Some(v.owner), |ctx| ksys::walks::walk_visit_in(ctx, &w, v));
+                    }
+                    // (the step's budget is spent, KW1: the same point as between two spaces)
+                    WalkStep::NotYet => {}
+                    WalkStep::Done => break,
+                }
+                // (the point between two sections, with nothing held)
+                copy_sync_point();
             }
             // (the walk's end: its family no longer holds takeovers off for it, OD285 (10))
             copy_section(None, |ctx| ksys::walks::walk_end_in(ctx, &w));
         }
+    }
+}
+
+/// The stranger look (`kcore::aspace::Vmos::strangers_check`) a killed thread's call kept in the family of VMO `vmo` is not going to be asked for again:
+/// it goes (ASF1, OD292). A frame of its own (KT13).
+#[inline(never)]
+pub(super) fn look_abandon(vmo: u64, look: u64) {
+    any_state(|_| {
+        let mut mem = crate::vmofam::Session::local();
+        mem.fam(vmo).vmos.strangers_abandon(look);
+    });
+}
+
+/// The point between two sections of the copy sync (KW1, ASF1, OD290): in a call's tail a preemption point (`irq::window`); in a **page fault's tail, and
+/// wherever the caller holds the big lock** (X7 keeps a window off those), the big lock is let go and a switch point is passed as the reclaim pass's
+/// `Between::Switch` is (`bkl::released`, then `irq::without`'s own `preempt_point`), then taken again: nothing else is held, and the callers that hold
+/// the lock across a look at their own state do their sync first (`wait_deadline_registered`). So no stretch of the sync under the big lock is longer
+/// than one section, whatever the number of spaces that map what the thread copied.
+#[inline(never)]
+fn copy_sync_point() {
+    if crate::bkl::holds() {
+        // (the big lock is in the held stack itself: the check is made once it is let go)
+        crate::bkl::released(|| {
+            debug_assert!(
+                crate::percpu::this().held.with(|h| h.is_empty()),
+                "a copy sync's point with a lock held"
+            );
+            irq::without(|| {})
+        });
+    } else {
+        irq::window();
     }
 }
 

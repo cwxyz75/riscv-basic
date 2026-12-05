@@ -491,3 +491,101 @@ fn a_pinned_page_is_never_dropped() {
     assert_eq!(w.frames_held(), frames0);
     w.mm.db.audit().unwrap();
 }
+
+/// ASF1 (KW1, OD290): the drop of a run is a state machine of holds (`ksys::reclaim::reclaim_drop_hold`, which the kernel runs with a switch point between
+/// holds). With 140 children below the VMO (more slots than one walk budget) the walk of part B answers `NotYet`, and with `max_visits` 1 the visit limit
+/// ends a hold; either way the drop goes on from where it was, ends exactly once with the VMO free again, and drops what the one-hold drop does.
+#[test]
+fn a_drop_whose_walk_needs_a_second_hold_goes_on_and_ends_the_same_as_one_that_does_not() {
+    for (max_visits, children) in [(u32::MAX, 140u64), (1, 0), (u32::MAX, 0)] {
+        let mut w = world();
+        let (v, vh) = w.pager_vmo(7, 64);
+        {
+            let mut acc = w.fams.access(&mut w.mm, &mut w.jobs);
+            for _ in 0..children {
+                let f = acc.fam(v);
+                f.vmos.reserve_n(2).unwrap();
+                let c = f
+                    .vmos
+                    .child_prepare(
+                        f.jobs,
+                        v,
+                        0,
+                        64,
+                        JobId::ROOT,
+                        kcore::aspace::ChildMode::Private,
+                    )
+                    .unwrap();
+                f.vmos
+                    .child_attach(f.jobs, c, v, 0, 64, kcore::aspace::ChildMode::Private);
+            }
+        }
+        w.map(1, vh, VA, 64);
+        w.map(2, vh, VA, 64);
+        for pid in [1, 2] {
+            for p in 0..64 {
+                w.load(pid, VA + p * 4096);
+            }
+        }
+        // (round one ages everything: the pages were just supplied)
+        assert_eq!(w.reclaim(u64::MAX, 1), 0);
+        let frames = w.frames_held();
+        let (holds, run) = {
+            let mut c = PCtx {
+                spaces: &mut ksys::Spaces::every(&w.us.procs).unwrap(),
+                objs: &mut w.us.objs,
+                procs: &mut w.us.procs,
+                me: 1,
+                mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
+                machine: &mut w.tlb,
+            };
+            let step = (0..6)
+                .find_map(|_| match reclaim_pick(&mut c) {
+                    Picked::Step(s) if s.pick.run.is_some() => Some(s),
+                    _ => None,
+                })
+                .expect("a step with a run to drop");
+            let mut run = ksys::reclaim::DropRun::new();
+            let mut batch = ksys::RangeBatch::EMPTY;
+            let mut sections = ksys::reclaim::OneSection(&mut c);
+            let mut holds = 1u32;
+            while !ksys::reclaim::reclaim_drop_hold(
+                &mut sections,
+                &step,
+                &mut run,
+                &mut batch,
+                max_visits,
+            ) {
+                holds += 1;
+                assert!(holds < 10_000, "the drop makes no progress");
+            }
+            (holds, run)
+        };
+        if children > 0 || max_visits == 1 {
+            assert!(
+                holds > 1,
+                "children {children}, max_visits {max_visits}: one hold"
+            );
+        } else {
+            assert_eq!(holds, 1, "a walk that fits its budget is the one hold");
+        }
+        assert!(run.dropped > 0, "the run was dropped");
+        assert_eq!(run.at, ksys::reclaim::DropAt::Over);
+        let dropped = run.dropped;
+        for pid in [1, 2] {
+            for p in 0..dropped {
+                assert!(
+                    w.mapped(pid, VA + p * 4096).is_none(),
+                    "process {pid} still maps dropped page {p}"
+                );
+            }
+        }
+        assert_eq!(
+            frames - w.frames_held(),
+            dropped,
+            "the frames of the run went back"
+        );
+        // (the VMO is free again: a later pass can take it up)
+        assert!(w.reclaim(u64::MAX, 8) > 0 || w.state(v, 63).is_none());
+    }
+}

@@ -63,28 +63,28 @@ impl PhysMem for RamOnly {
     fn write_u64(&mut self, _pa: u64, _value: u64) {}
 }
 
-/// A 32-bit word of user memory reached by its physical address through the direct map, with atomic operations (the PI futex's lock word, L23: the
+/// A 64-bit word of user memory reached by its physical address through the direct map, with atomic operations (the PI futex's lock word, L23: the
 /// user stores to it with its own compare-and-swaps, so the kernel's reads and writes must be atomic too).
 pub struct PhysWord(pub u64);
 
 impl kcore::pifutex::Word for PhysWord {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: crate::kmem::direct_base() + pa: pa is a physical address inside RAM, which the direct map covers
-    fn load(&self) -> u32 {
-        // SAFETY: `self.0` is the physical address of a resident, 4-aligned user word that the caller keeps from going (the big kernel lock and
+    fn load(&self) -> u64 {
+        // SAFETY: `self.0` is the physical address of a resident, 8-aligned user word that the caller keeps from going (the big kernel lock and
         // the address-space lock were held when it was resolved, and the caller holds the big lock still); the direct map covers it.
         unsafe {
-            core::sync::atomic::AtomicU32::from_ptr(
-                (crate::kmem::direct_base() + self.0) as *mut u32,
+            core::sync::atomic::AtomicU64::from_ptr(
+                (crate::kmem::direct_base() + self.0) as *mut u64,
             )
         }
         .load(core::sync::atomic::Ordering::SeqCst)
     }
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `load`
-    fn cas(&self, old: u32, new: u32) -> Result<u32, u32> {
+    fn cas(&self, old: u64, new: u64) -> Result<u64, u64> {
         // SAFETY: as in `load`.
         unsafe {
-            core::sync::atomic::AtomicU32::from_ptr(
-                (crate::kmem::direct_base() + self.0) as *mut u32,
+            core::sync::atomic::AtomicU64::from_ptr(
+                (crate::kmem::direct_base() + self.0) as *mut u64,
             )
         }
         .compare_exchange(
@@ -1066,7 +1066,7 @@ pub fn init() {
     // (PL8) the DMA backstop is derived from RAM, like the others
     let dma_cap = kcore::limits::Backstops::for_ram(
         (memory_frames as u64).saturating_mul(PAGE_SIZE),
-        crate::kstack::MAX_SLOTS as usize,
+        kcore::kwindow::user_slots((memory_frames as u64).saturating_mul(PAGE_SIZE)) as usize,
     )
     .dma_total_pages;
     *JOBS.lock() = Some(kcore::job::Jobs::new());

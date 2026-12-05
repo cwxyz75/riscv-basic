@@ -248,7 +248,6 @@ fn pi_status(e: kcore::pifutex::PiError) -> Status {
     match e {
         kcore::pifutex::PiError::BadState => Status::BadState,
         kcore::pifutex::PiError::NotOwner => Status::AccessDenied,
-        kcore::pifutex::PiError::NoId => Status::NotSupported,
         kcore::pifutex::PiError::NoMemory => Status::NoMemory,
     }
 }
@@ -410,7 +409,7 @@ fn pi_owner_now(s: &UserState, me: u64, a: [u64; 6]) -> Result<Option<u64>, Stat
     let v = kcore::pifutex::Word::load(&kmem::PhysWord(w.pa));
     Ok(match v & kcore::pifutex::OWNER_MASK {
         0 => None,
-        t => s.pid_of(Tid::from(t)),
+        t => s.pid_of(t),
     })
 }
 
@@ -646,6 +645,14 @@ pub(super) fn wake_pager_waiters() {
 /// (the caller tries again) or the wait was cut short by a kill or an interrupt (the return to user mode ends the process, or the access is
 /// tried again); `Err` with the pager's status when the page cannot be had.
 pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Result<(), Status> {
+    // (ASF1, OD291: not a pager's page but a bounded look that ran out of budget: a preemption point, then try again)
+    if need.pager == kcore::aspace::LOOK_PAGER {
+        // (a point only where a call has one: a fault makes no bounded look of this kind)
+        if in_call {
+            irq::window();
+        }
+        return Ok(());
+    }
     // (T335 C: not a pager's page but a walk's fence: sleep until a walk has ended, then try again)
     if need.pager == kcore::aspace::FENCE_PAGER {
         // (a killed thread gives up: `channel_call` stops taking its reply again; the kill ends the thread on its way out)

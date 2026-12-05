@@ -7,7 +7,10 @@ const GIB: u64 = 1 << 30;
 
 #[test]
 fn a_large_machine_has_the_figures_of_the_table() {
-    let b = Backstops::for_ram(4 * GIB, 32768);
+    let b = Backstops::for_ram(
+        4 * GIB,
+        kcore::kwindow::slots_for_ram(4 * GIB, true) as usize,
+    );
     assert_eq!(b.objects, (4 * GIB / 4096) as usize);
     assert_eq!(b.ipc_bytes, (4 * GIB / 32) as usize);
     assert_eq!(
@@ -15,8 +18,8 @@ fn a_large_machine_has_the_figures_of_the_table() {
         "RAM / 1 MiB (T335: no call locks every space)"
     );
     assert_eq!(
-        b.user_threads, 32768,
-        "RAM / 64 KiB is 65536, the stack window has 32768 slots"
+        b.user_threads, 65536,
+        "RAM / 64 KiB (OD293: the stack window is sized to hold them, there is no second cap)"
     );
     assert_eq!(b.dma_total_pages, 4 * GIB / 16 / 4096);
 }

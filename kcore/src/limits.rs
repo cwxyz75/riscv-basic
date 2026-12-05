@@ -16,10 +16,10 @@ pub struct Backstops {
     pub objects: usize,
     /// Bytes queued in all channels and sockets: RAM / 32.
     pub ipc_bytes: usize,
-    /// Live processes: RAM / 1 MiB, at most 2^20 (no call takes every process's address space: T335). The kernel-stack window's slots bound the processes
-    /// that have a thread, a separate ceiling (`user_threads`).
+    /// Live processes: RAM / 1 MiB, at most 2^20 (no call takes every process's address space: T335). The processes that have a thread are bounded by
+    /// the user-thread backstop as well (`user_threads`).
     pub processes: usize,
-    /// Live user threads: RAM / 64 KiB, at most the slots of the kernel-stack window.
+    /// Live user threads: RAM / 64 KiB. The kernel-stack window is sized to hold a slot for each (`kwindow::user_slots`, OD294), so there is no second cap.
     pub user_threads: usize,
     /// Pages held by DMA VMOs: RAM / 16.
     pub dma_total_pages: u64,
@@ -35,7 +35,9 @@ impl Backstops {
         dma_total_pages: MAX_DMA_TOTAL_PAGES,
     };
 
-    /// The backstops of a machine with `ram` bytes of memory whose kernel-stack window has `stack_slots` slots (the table of KERNEL-V1-SPEC 2.5).
+    /// The backstops of a machine with `ram` bytes of memory whose kernel-stack window has `stack_slots` slots (the table of KERNEL-V1-SPEC 2.5; the
+    /// kernel's window always has room for every user thread, so `stack_slots` never lowers the backstop there, and a caller that has no window passes
+    /// `usize::MAX`).
     /// Every figure is at least the old constant's value, so a small machine is not worse off than before.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: divisions by constants; the casts are of values far below the target's usize
     pub fn for_ram(ram: u64, stack_slots: usize) -> Backstops {
@@ -81,7 +83,7 @@ pub fn class_n_reserve_frames(user_threads: usize) -> u64 {
 ///
 /// * a hart's frame cache holds up to `fcache::CACHE_MAX` frames that the frame ledger counts as free and no other hart can take (FC1), until the
 ///   hart's next safe point flushes it when frames are tight (`FRAMES_TIGHT`): `CACHE_MAX` for every hart;
-/// * the kernel-stack window's page tables: one level-1 table and one level-0 table per 64 slots, for the slots the user-thread backstop allows
+/// * the kernel-stack window's page tables: one level-1 table for each GiB of the window (made with it) and one level-0 table per 64 slots, for the slots the user-thread backstop allows
 ///   (`stack_slots`) and [`RESERVE_KERNEL_THREADS`] more, whose stacks too (a kernel thread's slot is made past the commit limit);
 /// * the class-N reserve ([`class_n_reserve_frames`] of the same backstop): the leaf's floor, which only class N may take (T271 PR B; the
 ///   kernel heap has no window of its own since then, so no page tables);
@@ -90,7 +92,9 @@ pub fn class_n_reserve_frames(user_threads: usize) -> u64 {
 pub fn kernel_reserve_frames(harts: usize, stack_slots: usize) -> u64 {
     let caches = crate::fcache::CACHE_MAX as u64 * harts as u64;
     let slots = stack_slots as u64 + RESERVE_KERNEL_THREADS;
-    let stack_tables = 1 + slots.div_ceil(64);
+    let stack_tables =
+        crate::kwindow::gibs(slots.saturating_add(crate::kwindow::kernel_slots(true)))
+            + slots.div_ceil(64);
     let kernel_stacks = RESERVE_KERNEL_THREADS * crate::job::STACK_FRAMES;
     caches
         + stack_tables

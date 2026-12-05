@@ -5,17 +5,18 @@ mod common;
 use common::{Rng, SEEDS, STEPS};
 use kcore::donate::Donations;
 use kcore::pifutex::{
-    fits, Lock, Outcome, Owner, PiError, PiFutexes, Unlock, Word, OWNER_DIED, OWNER_MASK,
+    Lock, Outcome, Owner, PiError, PiFutexes, Unlock, Word, MAX_TID, OWNER_DIED, OWNER_MASK,
+    WAITERS,
 };
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
-struct W(Cell<u32>);
+struct W(Cell<u64>);
 impl Word for W {
-    fn load(&self) -> u32 {
+    fn load(&self) -> u64 {
         self.0.get()
     }
-    fn cas(&self, old: u32, new: u32) -> Result<u32, u32> {
+    fn cas(&self, old: u64, new: u64) -> Result<u64, u64> {
         if self.0.get() == old {
             self.0.set(new);
             Ok(old)
@@ -183,7 +184,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                         .collect();
                     if !others.is_empty() {
                         let t2 = others[rng.below(others.len() as u64) as usize];
-                        words[k as usize].0.set(t2 as u32 | kcore::pifutex::WAITERS);
+                        words[k as usize].0.set(t2 | WAITERS);
                         r.stale.insert(k, t2);
                     }
                 }
@@ -256,7 +257,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                         r.owner.insert(k, first);
                         assert_eq!(
                             words[k as usize].0.get() & OWNER_MASK,
-                            first as u32,
+                            first,
                             "{ctx}: the word names the new owner"
                         );
                     }
@@ -359,22 +360,71 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
     }
 }
 
+/// OD289: the word is 64 bits and every thread id fits: the codec at ids near 2^62 - 1 (the last id, and ids that need bits above 32 and above 61 - 1),
+/// through lock, contention (`WAITERS`), hand-over, unlock and the owner's death (`OWNER_DIED`).
 #[test]
-fn a_thread_id_that_does_not_fit_cannot_use_a_pi_futex() {
-    let mut d = Donations::new();
-    let mut pi = PiFutexes::new();
-    let w = W(Cell::new(0));
-    let big = u64::from(OWNER_MASK) + 1;
-    d.add_thread(big, 5).unwrap();
-    assert!(!fits(big) && !fits(0) && fits(1));
-    assert_eq!(
-        pi.lock(&mut d, &w, (1, 0), big, |_| true, true, &mut |_| {}),
-        Err(PiError::NoId)
-    );
-    assert_eq!(
-        pi.unlock(&mut d, &w, (1, 0), big, &mut |_| {}),
-        Err(PiError::NoId)
-    );
+fn the_word_codec_at_thread_ids_near_2_pow_62() {
+    assert_eq!(MAX_TID, (1 << 62) - 1);
+    assert_eq!(OWNER_MASK, MAX_TID);
+    assert_eq!(OWNER_DIED, 1 << 62);
+    assert_eq!(WAITERS, 1 << 63);
+    for base in [MAX_TID - 2, 1 << 32, (1 << 32) - 1, 1 << 61] {
+        let (a, b, c) = (base, base + 1, base + 2);
+        let mut d = Donations::new();
+        for (t, p) in [(a, 5), (b, 9), (c, 7)] {
+            d.add_thread(t, p).unwrap();
+        }
+        let mut pi = PiFutexes::new();
+        let w = W(Cell::new(0));
+        let key = (1, 0x1000);
+        assert_eq!(
+            pi.lock(&mut d, &w, key, a, |_| true, true, &mut |_| {}),
+            Ok(Lock::Acquired)
+        );
+        assert_eq!(w.0.get(), a, "the word is the owner's id");
+        assert_eq!(
+            pi.lock(&mut d, &w, key, b, |_| true, true, &mut |_| {}),
+            Ok(Lock::Blocked)
+        );
+        assert_eq!(w.0.get(), a | WAITERS);
+        assert_eq!(
+            pi.lock(&mut d, &w, key, c, |_| true, true, &mut |_| {}),
+            Ok(Lock::Blocked)
+        );
+        // the best effective priority (b: 9) gets it, and c still waits
+        assert_eq!(
+            pi.unlock(&mut d, &w, key, a, &mut |_| {}),
+            Ok(Unlock::Handed { to: b })
+        );
+        assert_eq!(w.0.get(), b | WAITERS);
+        assert_eq!(pi.take_outcome(b), Some(Outcome::Granted));
+        assert_eq!(
+            pi.unlock(&mut d, &w, key, a, &mut |_| {}),
+            Err(PiError::NotOwner),
+            "the old owner no longer owns it"
+        );
+        // the owner dies with c queued: the word is poisoned, the owner bits are kept
+        let (woken, _) = pi.owner_died(&mut d, b, |_| Some(w.0.get()));
+        assert_eq!(woken.len(), 1);
+        PiFutexes::poison(&w);
+        assert_eq!(w.0.get(), b | OWNER_DIED, "owner kept, no WAITERS");
+        assert_eq!(pi.take_outcome(c), Some(Outcome::Died));
+        assert_eq!(
+            pi.lock(&mut d, &w, key, a, |_| true, true, &mut |_| {}),
+            Err(PiError::BadState)
+        );
+        // a free word: lock and unlock by the last id
+        let w2 = W(Cell::new(0));
+        assert_eq!(
+            pi.lock(&mut d, &w2, (1, 0x2000), c, |_| true, true, &mut |_| {}),
+            Ok(Lock::Acquired)
+        );
+        assert_eq!(
+            pi.unlock(&mut d, &w2, (1, 0x2000), c, &mut |_| {}),
+            Ok(Unlock::Free)
+        );
+        assert_eq!(w2.0.get(), 0);
+    }
 }
 
 #[test]

@@ -316,10 +316,10 @@ pub fn init(boot_prio: Prio) {
         // kernel-stack slot, which bounds the scheduler's records; the backstop is the one `user::fresh_state` derives)
         let b = kcore::limits::Backstops::for_ram(
             crate::kmem::stats().memory_frames.saturating_mul(4096),
-            crate::kstack::MAX_SLOTS as usize,
+            crate::kstack::max_slots() as usize,
         );
         b.processes
-            .saturating_add(crate::kstack::MAX_SLOTS as usize)
+            .saturating_add(crate::kstack::max_slots() as usize)
     })
     .with_clock(crate::timer::now_ns); // (charge the running thread at every settle: no tick does it)
                                        // a wake never switches: the hart looks at its queues at its next defined point (`preempt_point`, SCHED-SMP-SPEC X7)
@@ -996,9 +996,17 @@ pub fn take_spawn_pin() -> Option<usize> {
 
 /// A kernel thread's stack and first context. The stack comes from frames, not the heap, and has a guard page below it
 /// (`kstack.rs`).
-#[allow(clippy::expect_used)] // INVARIANT: memory for a kernel thread's stack at boot or at thread creation by kernel code that did not prepare one: running out is the kernel's own bug
+///
+/// **This cannot fail for want of a slot (OD294).** The window's kernel part (`kcore::kwindow::kernel_slots`) has a slot for each kernel thread the kernel's
+/// own code makes (the boot hart's idle thread, the boot loader's first program and the serial bridge beside it, and in a test kernel the self-tests' threads), a user thread's stack is
+/// counted against the other part (the thread backstop, until it is reaped), and no call a program can make creates a kernel thread. What is left is memory
+/// for the stack's four frames, which these callers have at boot or, in a test kernel, from the kernel's reserve (`limits::RESERVE_KERNEL_THREADS`); a kernel
+/// that has none cannot run, and a debug kernel says which of the two it was.
+#[allow(clippy::panic)] // INVARIANT: see above: not reachable from a program; frames for a kernel thread's stack at boot (or from the reserve): running out is the kernel's own bug
 fn new_kthread(name: &'static str, entry: fn(usize), arg: usize, detached: bool) -> KThread {
-    let stack = crate::kstack::alloc().expect("memory for a kernel stack");
+    let Some(stack) = crate::kstack::alloc() else {
+        panic!("no memory for a kernel thread's stack (a slot is reserved for it: the frames are what ran out)");
+    };
     kthread_on(stack, name, entry, arg, detached)
 }
 
@@ -2075,16 +2083,17 @@ pub fn wait_deadline_registered(
     let mut slept = false;
     loop {
         let result = crate::bkl::ensure(|| {
+            // (EX1, MM8) a thread that was suspended after it entered the call has stopped where it is, and the translations a copy made stale
+            // are dropped before it sleeps (both are one load when nothing is pending). **Before the look at `ready`**: the sync's points let go of the
+            // big lock between its sections (ASF1, OD290), and what the look found must still hold when the thread registers and sleeps
+            crate::user::suspend_blocks();
+            crate::user::cow_sync();
             if ready() {
                 return Some(true);
             }
             if now_ns() >= deadline {
                 return Some(false);
             }
-            // (EX1, MM8) a thread that was suspended after it entered the call has stopped where it is, and the translations a copy made stale
-            // are dropped before it sleeps (both are one load when nothing is pending)
-            crate::user::suspend_blocks();
-            crate::user::cow_sync();
             // (prepared before registering: the order of 3.7 — under the big lock nothing can interleave, but the
             // protocol is the one the later locks need)
             let _ = sched().prepare_block_on(hart());

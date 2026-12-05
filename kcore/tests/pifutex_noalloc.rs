@@ -42,12 +42,12 @@ fn allocs() -> usize {
     COUNT.with(|c| c.get())
 }
 
-struct W(Cell<u32>);
+struct W(Cell<u64>);
 impl Word for W {
-    fn load(&self) -> u32 {
+    fn load(&self) -> u64 {
         self.0.get()
     }
-    fn cas(&self, old: u32, new: u32) -> Result<u32, u32> {
+    fn cas(&self, old: u64, new: u64) -> Result<u64, u64> {
         if self.0.get() == old {
             self.0.set(new);
             Ok(old)
@@ -125,7 +125,7 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
                     if pi.still_waiting(t) {
                         continue;
                     }
-                    words[k].0.set(t as u32);
+                    words[k].0.set(t);
                     let at = allocs();
                     let r = pi.unlock(&mut d, &words[k], keys[k], t, &mut |_| {});
                     assert_eq!(allocs() - at, 0, "stale unlock {r:?}");
@@ -196,6 +196,11 @@ fn the_owner_death_finds_its_word_without_allocating() {
     // the owner locked the word on the first page: the page is there
     let word = base + 0x48;
     let pa = resolve_user_word_for_write(&mut a, &mut mm, &mut vmos, &mut jobs, word).unwrap();
+    assert_eq!(
+        resolve_user_word_for_write(&mut a, &mut mm, &mut vmos, &mut jobs, word + 4),
+        Err(abi::status::Status::InvalidArgs),
+        "a misaligned lock word is INVALID_ARGS"
+    );
     let _ = kcore::usercopy::read_user_u32(&mut a, &mut mm, &mut vmos, &mut jobs, base + 0x10_000);
     let at = allocs();
     assert_eq!(resolve_user_word_present(&a, &mm, word), Some(pa));
@@ -213,6 +218,11 @@ fn the_owner_death_finds_its_word_without_allocating() {
         resolve_user_word_present(&a, &mm, word + 1),
         None,
         "unaligned"
+    );
+    assert_eq!(
+        resolve_user_word_present(&a, &mm, word + 4),
+        None,
+        "4-aligned is not enough for the 64-bit word (OD289)"
     );
     assert_eq!(
         resolve_user_word_present(&a, &mm, 0x10),

@@ -160,7 +160,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     }
     fp::init_boot_hart(); // PL2: the vector register length (every other hart must agree)
     fp::enable_cache_block_ops_or_stop(); // PL3: cbo.zero and friends for user mode
-    kstack::init(); // the stack window's top-level page-table entry must exist before the kernel half is snapshotted
+    kstack::init(); // the stack window's top-level page-table entries must exist before the kernel half is snapshotted
     aia::init();
     // PL6: the AIA is required (the inter-hart interrupt is an IMSIC message, and there is no polling mode)
     assert!(
@@ -337,9 +337,11 @@ impl core::fmt::Display for Trace {
             emergency_top,
         );
         let boot = smp::boot_stack(index).unwrap_or((0, 0));
-        let Some((sp, top)) =
-            kcore::stackwalk::live_stack(arch::stack_pointer() as u64, &[boot, emergency])
-        else {
+        let Some((sp, top)) = kcore::stackwalk::live_stack(
+            arch::stack_pointer() as u64,
+            kstack::window(),
+            &[boot, emergency],
+        ) else {
             return Ok(());
         };
         let text = kmem::sections().text;

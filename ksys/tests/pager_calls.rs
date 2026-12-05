@@ -693,7 +693,7 @@ impl W {
     fn run_walk(&mut self, mut walk: ksys::VmoWalk) -> Vec<u64> {
         let mut owners = Vec::new();
         loop {
-            let v = ksys::walks::walk_next(
+            let v = ksys::walks::walk_next_visit(
                 &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
                 &mut walk,
             );

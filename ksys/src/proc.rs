@@ -13,7 +13,7 @@ use kcore::aspace::Vmos;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs};
 use kcore::job::{JobId, Jobs, Payer};
-use kcore::mapwalk::{MapperWalk, Visit};
+use kcore::mapwalk::{MapperWalk, Visit, WalkStep};
 use kcore::pagetable::{Perms, PhysMem};
 use kcore::sched::Tid;
 use kcore::vmofam::MemAccess;
@@ -434,7 +434,7 @@ fn range_start<M: PhysMem>(
     new_size: Option<u64>,
 ) -> Result<Option<RangeCall>, Status> {
     if count > 0 {
-        range_strangers(procs, f.vmos, id, (first, count), new_size.is_some())?;
+        range_strangers(procs, &mut *f.vmos, id, (first, count), new_size.is_some())?;
     }
     match f
         .vmos
@@ -461,7 +461,7 @@ fn range_start<M: PhysMem>(
 #[inline(never)]
 fn range_strangers(
     procs: &ProcTable,
-    vmos: &Vmos,
+    vmos: &mut Vmos,
     id: u64,
     (first, count): (u64, u64),
     resizing: bool,
@@ -469,13 +469,34 @@ fn range_strangers(
     let vmo_job = vmos.job_of(id).ok_or(Status::BadHandle)?;
     // (OD234, T317: a pager's VMO may be decommitted or shrunk under a stranger's mapping: the next touch of a page that is still inside is a request
     // to the pager, charged to nobody, and a touch past the new end is a fault, as a file's mapping past its end is, V4's pager exemption)
-    if !vmos.is_pager(id)
-        && (resizing || vmos.is_tracked(id))
-        && vmos.maps_other_job(id, first, count, vmo_job, &|o| procs.get(&o).map(|p| p.job))
-    {
-        return Err(Status::BadState);
+    if !vmos.is_pager(id) && (resizing || vmos.is_tracked(id)) {
+        return stranger_verdict(procs, vmos, id, (first, count), vmo_job);
     }
     Ok(())
+}
+
+/// The V1 check of strangers' mappings as a bounded look (KW1, ASF1, OD291: `Vmos::strangers_check`): `BadState` when a process of another job than
+/// `job` maps pages of the window; **RETRY when the look's budget ended** (nothing has changed: the look is kept in the VMO's family and the call made
+/// again goes on from it, as a call that a walk held off is). The family's small cases are answered in the one look.
+pub(crate) fn stranger_verdict(
+    procs: &ProcTable,
+    vmos: &mut Vmos,
+    id: u64,
+    (first, pages): (u64, u64),
+    job: JobId,
+) -> Result<(), Status> {
+    let key = kcore::aspace::StrangerKey {
+        id,
+        first,
+        pages,
+        job,
+    };
+    match vmos.strangers_check(&key, &|o| procs.get(&o).map(|p| p.job)) {
+        kcore::aspace::Strangers::Found => Err(Status::BadState),
+        kcore::aspace::Strangers::Clear => Ok(()),
+        kcore::aspace::Strangers::More => Err(Status::Retry),
+        kcore::aspace::Strangers::NoRoom => Err(Status::NoMemory),
+    }
 }
 
 /// One batch of a chunked decommit or shrink, in the three parts the kernel runs under different locks (T207 PR 3d): `vmo_range_take` (A: the frames
@@ -542,12 +563,13 @@ pub fn vmo_range_take<M: PhysMem, X: Machine>(
     Ok(())
 }
 
-/// The next space (and node) the batch's walk visits: one that maps some of the batch's span, in the VMO or a node below it. `None`: the walk is over.
+/// The next step of the batch's walk: a space (and node) that maps some of the batch's span, in the VMO or a node below it; `NotYet` (the step's budget
+/// is spent: the caller lets go, passes a switch point and asks again, KW1); or `Done`.
 pub fn vmo_range_next_owner<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     call: RangeCall,
     batch: &mut RangeBatch,
-) -> Option<Visit> {
+) -> WalkStep {
     batch.walk.next(c.mem.fam(call.id).vmos)
 }
 
@@ -575,8 +597,12 @@ pub fn vmo_range_unmap_all<M: PhysMem, X: Machine>(
     call: RangeCall,
     batch: &mut RangeBatch,
 ) {
-    while let Some(v) = vmo_range_next_owner(c, call, batch) {
-        vmo_range_unmap_owner(c, n, batch, v);
+    loop {
+        match vmo_range_next_owner(c, call, batch) {
+            WalkStep::Visit(v) => vmo_range_unmap_owner(c, n, batch, v),
+            WalkStep::NotYet => {}
+            WalkStep::Done => break,
+        }
     }
 }
 
@@ -2221,14 +2247,12 @@ fn child_source<M: PhysMem>(
         .is_ok_and(|e| e.rights.contains(Rights::WRITE));
     let job = ipc::payer_of(objs, &caller.handles, caller.job, job_handle)?;
     if mode == kcore::aspace::ChildMode::Snapshot {
-        let vmos = &*mem.fam(id).vmos;
+        let vmos = &mut *mem.fam(id).vmos;
         let vmo_job = vmos.job_of(id).ok_or(Status::BadHandle)?;
         if vmo_job != job {
             return Err(Status::AccessDenied);
         }
-        if vmos.maps_other_job(id, 0, u64::MAX, vmo_job, &|o| procs.get(&o).map(|p| p.job)) {
-            return Err(Status::BadState);
-        }
+        stranger_verdict(procs, vmos, id, (0, u64::MAX), vmo_job)?;
     }
     // (AC4: the job's creation policy, at the charge: the child's memory and its object are charged to the job the call names, the object through the payer, T329)
     let payer = mem
@@ -2535,7 +2559,7 @@ fn clone_v1<M: PhysMem>(
     (caller_job, target_job): (JobId, JobId),
     snapshot: bool,
 ) -> Result<JobId, Status> {
-    let vmos = &*mem.fam(region.vmo).vmos;
+    let vmos = &mut *mem.fam(region.vmo).vmos;
     let vid = region.vmo;
     let vmo_job = vmos.job_of(vid).ok_or(Status::BadHandle)?;
     if snapshot {
@@ -2544,9 +2568,7 @@ fn clone_v1<M: PhysMem>(
             return Err(Status::AccessDenied);
         }
         // (V1, as `vmo_create_child`)
-        if vmos.maps_other_job(vid, 0, u64::MAX, vmo_job, &|o| procs.get(&o).map(|p| p.job)) {
-            return Err(Status::BadState);
-        }
+        stranger_verdict(procs, vmos, vid, (0, u64::MAX), vmo_job)?;
     } else if vmo_job != caller_job
         && vmo_job != target_job
         && !vmos.stranger_may_map(vid, region.vmo_page, region.pages)

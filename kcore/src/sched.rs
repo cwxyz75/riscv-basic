@@ -32,6 +32,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 pub type Tid = u64;
+/// The largest thread id (2^62 - 1, OD289): the counter refuses past it, so every id fits the PI lock word's owner bits (bits 0 to 61) and the
+/// counter never wraps (CNT1).
+pub const MAX_TID: Tid = (1 << 62) - 1;
 pub type Prio = u8;
 
 /// The idle thread's priority; nothing else uses it.
@@ -340,9 +343,12 @@ impl<C: SchedClass> Sched<C> {
         if affinity.is_some_and(|h| h >= self.cur.len()) {
             return Err(SchedError::BadHart);
         }
-        // (CNT1: u64::MAX itself is never issued, so the counter never stops on an id it has handed out)
+        // (CNT1, OD289: ids stop at `MAX_TID`, so the counter never stops on an id it has handed out)
         let tid = self.next_tid;
-        self.next_tid = tid.checked_add(1).ok_or(SchedError::Exhausted)?;
+        if tid > MAX_TID {
+            return Err(SchedError::Exhausted);
+        }
+        self.next_tid = tid.saturating_add(1); // (tid <= MAX_TID: no saturation)
         self.threads.insert(
             tid,
             Thread {

@@ -1127,7 +1127,7 @@ fn a_loggers_walk_names_the_spaces_that_lost_a_translation() {
     assert!(vmos.has_copies_of(7) && !vmos.has_copies_of(0));
     let (mut named, mut visited, mut cleared) = (Vec::new(), Vec::new(), 0);
     while let Some(mut w) = vmos.copy_sync_begin(7) {
-        while let Some(v) = w.next(&vmos) {
+        while let Some(v) = w.next_visit(&vmos) {
             visited.push(v.owner);
             let (first, count) = v.span();
             let i = (v.owner - 1) as usize;

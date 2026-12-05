@@ -530,7 +530,7 @@ const NONCE_AT: i64 = 16;
 fn nonce() -> u64 {
     static COUNT: AtomicU64 = AtomicU64::new(1);
     rt::sys::clock_ns()
-        ^ (u64::from(crate::thread::my_tid()) << 40)
+        ^ (crate::thread::my_tid() << 40)
         ^ COUNT.fetch_add(1, Ordering::Relaxed).rotate_left(52)
 }
 

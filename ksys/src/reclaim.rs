@@ -16,12 +16,12 @@
 //! at a time. [`reclaim_all`] runs the steps one after another for the host tests, where nothing runs between them.
 
 use crate::proc::{
-    visit_owner, vmo_range_finish, vmo_range_take, vmo_range_unmap_all, Machine, PCtx, RangeBatch,
-    RangeCall, Shoot,
+    visit_owner, vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner,
+    Machine, PCtx, RangeBatch, RangeCall, Shoot,
 };
 use abi::syscall as nr;
 use kcore::aspace::{ReclaimPick, Vmos};
-use kcore::mapwalk::{MapperWalk, Visit};
+use kcore::mapwalk::{MapperWalk, Visit, WalkStep};
 use kcore::pagetable::PhysMem;
 
 /// What one step has in hand: the pick, the owners walked so far, and what the mappings showed.
@@ -94,11 +94,12 @@ pub fn reclaim_pick<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>) -> Picked {
     Picked::Step(Step::new(f.vmos, pick))
 }
 
-/// The next space (and node) the aging visits: one that maps some of the step's pages, in the VMO or a node below it. `None`: the walk is over.
+/// The next step of the aging's walk: a space (and node) that maps some of the step's pages, in the VMO or a node below it; `NotYet` (the step's budget
+/// is spent: the caller lets go, passes a switch point and asks again, KW1); or `Done`.
 pub fn reclaim_age_next<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     step: &mut Step,
-) -> Option<Visit> {
+) -> WalkStep {
     step.walk.next(c.mem.fam(step.pick.vmo).vmos)
 }
 
@@ -159,32 +160,156 @@ pub fn reclaim_end<M: PhysMem, X: Machine>(
     kcore::reclaim::note_dropped(dropped);
 }
 
-/// The whole drop of a run with no switch point between the parts (the host tests, where nothing else runs). Returns the pages dropped.
+/// The whole drop of a run with no switch point between the parts (the host tests, where nothing else runs). Returns the pages dropped. It is
+/// `reclaim_drop_hold` run until it says it is over, as the kernel runs it with a switch point between the holds.
 pub fn reclaim_drop_all<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, step: &Step) -> u64 {
-    let Some(call) = reclaim_begin(c, step) else {
-        return 0;
-    };
-    let mut dropped = 0u64;
-    let mut ok = true;
+    let mut run = DropRun::new();
     let mut batch = RangeBatch::EMPTY;
-    loop {
-        if vmo_range_take(c, call, &mut batch).is_err() {
-            ok = false;
-            break;
-        }
-        vmo_range_unmap_all(c, nr::VMO_DECOMMIT, call, &mut batch);
-        dropped = dropped.saturating_add(batch.pages());
-        match vmo_range_finish(c, nr::VMO_DECOMMIT, call, &mut batch) {
-            Ok(true) => break,
-            Ok(false) => {}
-            Err(_) => {
-                ok = false;
-                break;
-            }
+    let mut sections = OneSection(c);
+    while !reclaim_drop_hold(&mut sections, step, &mut run, &mut batch, DROP_HOLD_VISITS) {}
+    run.dropped
+}
+
+/// The visits of the drop's walk one hold makes at most (ASF1, OD290): with the walker's budget per step, a bounded hold.
+pub const DROP_HOLD_VISITS: u32 = 16;
+
+/// The sections a drop runs in: the kernel's (`reclaim_in`: the object lock it holds for the hold, the family's locks, and the address space of
+/// process `own` when there is one) or the host's (`OneSection`: one context that holds every space).
+pub trait DropSections<M: PhysMem, X: Machine> {
+    /// Run `f` as a section holding process `own`'s address space (none when `own` is `None`).
+    fn section<R>(&mut self, own: Option<u64>, f: impl FnOnce(&mut PCtx<'_, M, X>) -> R) -> R;
+}
+
+/// The host's sections: every call runs in the one context, which holds every space.
+pub struct OneSection<'a, 'b, M: PhysMem, X: Machine>(pub &'a mut PCtx<'b, M, X>);
+
+impl<M: PhysMem, X: Machine> DropSections<M, X> for OneSection<'_, '_, M, X> {
+    fn section<R>(&mut self, _own: Option<u64>, f: impl FnOnce(&mut PCtx<'_, M, X>) -> R) -> R {
+        f(&mut *self.0)
+    }
+}
+
+/// Where a drop is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DropAt {
+    Begin,
+    Take,
+    Walk,
+    Finish,
+    End,
+    Over,
+}
+
+/// What a drop keeps from one hold to the next (the batch itself is in its caller's frame: KT13).
+#[derive(Debug)]
+pub struct DropRun {
+    pub at: DropAt,
+    call: Option<RangeCall>,
+    pub dropped: u64,
+    ok: bool,
+}
+
+impl DropRun {
+    pub fn new() -> DropRun {
+        DropRun {
+            at: DropAt::Begin,
+            call: None,
+            dropped: 0,
+            ok: true,
         }
     }
-    reclaim_end(c, call, dropped, ok);
-    dropped
+}
+
+impl Default for DropRun {
+    fn default() -> DropRun {
+        DropRun::new()
+    }
+}
+
+/// One hold of the kernel's drop of a step's run (the module's part 3): from where `run` is to the end of the run (`true`), or to a `NotYet` of the walk
+/// of part B or `max_visits` visits of it (`false`: the caller passes its point and runs the next hold). The run is **one hold of the object lock**
+/// where the walk fits one budget (so that no switch point parks the thread with the VMO busy and its frames detached: a pager's supply and a mapping
+/// of the VMO would answer RETRY until it ran again; the run is at most one batch of 64 pages); a bigger walk ends the hold (ASF1, KW1, OD290). A frame
+/// of its own (KT13).
+#[inline(never)]
+pub fn reclaim_drop_hold<M: PhysMem, X: Machine, S: DropSections<M, X>>(
+    s: &mut S,
+    step: &Step,
+    run: &mut DropRun,
+    batch: &mut RangeBatch,
+    max_visits: u32,
+) -> bool {
+    // (the visits this hold has made: a budget bounds each `next`, and a walk whose every step finds a visit never says `NotYet`, so the hold ends after a
+    // constant number of visits as well)
+    let mut visits = 0u32;
+    loop {
+        match run.at {
+            DropAt::Begin => {
+                run.call = s.section(None, |c| reclaim_begin(c, step));
+                run.at = if run.call.is_some() {
+                    DropAt::Take
+                } else {
+                    DropAt::Over
+                };
+            }
+            DropAt::Take => {
+                let Some(call) = run.call else {
+                    run.at = DropAt::Over;
+                    continue;
+                };
+                if s.section(None, |c| vmo_range_take(c, call, batch)).is_err() {
+                    run.ok = false;
+                    run.at = DropAt::End;
+                } else {
+                    run.at = DropAt::Walk;
+                }
+            }
+            DropAt::Walk => {
+                let Some(call) = run.call else {
+                    run.at = DropAt::Over;
+                    continue;
+                };
+                match s.section(None, |c| vmo_range_next_owner(c, call, batch)) {
+                    WalkStep::Visit(v) => {
+                        s.section(Some(v.owner), |c| {
+                            vmo_range_unmap_owner(c, nr::VMO_DECOMMIT, batch, v)
+                        });
+                        visits = visits.saturating_add(1);
+                        if visits >= max_visits {
+                            return false;
+                        }
+                    }
+                    WalkStep::NotYet => return false,
+                    WalkStep::Done => {
+                        run.dropped = run.dropped.saturating_add(batch.pages());
+                        run.at = DropAt::Finish;
+                    }
+                }
+            }
+            DropAt::Finish => {
+                let Some(call) = run.call else {
+                    run.at = DropAt::Over;
+                    continue;
+                };
+                match s.section(None, |c| vmo_range_finish(c, nr::VMO_DECOMMIT, call, batch)) {
+                    Ok(true) => run.at = DropAt::End,
+                    Ok(false) => run.at = DropAt::Take,
+                    Err(_) => {
+                        run.ok = false;
+                        run.at = DropAt::End;
+                    }
+                }
+            }
+            DropAt::End => {
+                if let Some(call) = run.call {
+                    let (dropped, ok) = (run.dropped, run.ok);
+                    s.section(None, |c| reclaim_end(c, call, dropped, ok));
+                }
+                run.at = DropAt::Over;
+            }
+            DropAt::Over => return true,
+        }
+    }
 }
 
 /// One pass with no switch points (the host tests): steps until `want` pages were dropped, `max_steps` steps were taken, or no family is due.
@@ -203,8 +328,13 @@ pub fn reclaim_all<M: PhysMem, X: Machine>(
             Picked::Drained => continue,
             Picked::Step(s) => s,
         };
-        while let Some(v) = reclaim_age_next(c, &mut step) {
-            reclaim_age_owner(c, &mut step, v);
+        // (the host's one-go form: nothing runs between two steps, so a `NotYet` is asked again at once)
+        loop {
+            match reclaim_age_next(c, &mut step) {
+                WalkStep::Visit(v) => reclaim_age_owner(c, &mut step, v),
+                WalkStep::NotYet => {}
+                WalkStep::Done => break,
+            }
         }
         if reclaim_settle(c, &step) {
             dropped = dropped.saturating_add(reclaim_drop_all(c, &step));

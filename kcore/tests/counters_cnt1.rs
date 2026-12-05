@@ -2,6 +2,7 @@
 //! starting the counter near them (the `ff=` boot arguments do the same in the kernel).
 mod common;
 use kcore::object::{Object, Registry};
+use kcore::sched::MAX_TID;
 use kcore::sched2::{Error, FixedPrio, SchedAttr};
 use kcore::sched_smp::Sched2;
 
@@ -24,12 +25,13 @@ fn thread_ids_pass_the_32_bit_boundary_and_stop_at_the_end() {
     assert_eq!(a, u64::from(u32::MAX) - 1);
     assert_eq!(b, u64::from(u32::MAX));
     assert_eq!(c, u64::from(u32::MAX) + 1, "no wrap at 2^32");
-    s.fast_forward_tid(u64::MAX - 1);
+    s.fast_forward_tid(MAX_TID - 1);
+    let before_last = s.spawn_on(0, attr, None).unwrap();
+    assert_eq!(before_last, MAX_TID - 1);
     let last = s.spawn_on(0, attr, None).unwrap();
     assert_eq!(
-        last,
-        u64::MAX - 1,
-        "the last id handed out (u64::MAX itself is never issued)"
+        last, MAX_TID,
+        "the last id handed out is 2^62 - 1 (OD289: every id fits the PI lock word)"
     );
     assert_eq!(s.spawn_on(0, attr, None), Err(Error::Exhausted));
     assert_eq!(
@@ -186,14 +188,10 @@ fn koid_admission_refuses_at_the_end_and_no_koid_repeats() {
 fn the_legacy_schedulers_thread_ids_refuse_at_the_end() {
     use kcore::sched::{FixedPriority, Sched, SchedError};
     let mut s = Sched::new(FixedPriority::new());
-    s.fast_forward_tid(u64::MAX - 2);
-    assert_eq!(s.spawn(5), Ok(u64::MAX - 2));
-    assert_eq!(s.spawn(5), Ok(u64::MAX - 1));
-    assert_eq!(
-        s.spawn(5),
-        Err(SchedError::Exhausted),
-        "u64::MAX is not issued"
-    );
+    s.fast_forward_tid(kcore::sched::MAX_TID - 1);
+    assert_eq!(s.spawn(5), Ok(kcore::sched::MAX_TID - 1));
+    assert_eq!(s.spawn(5), Ok(kcore::sched::MAX_TID));
+    assert_eq!(s.spawn(5), Err(SchedError::Exhausted), "2^62 is not issued");
     assert_eq!(
         s.spawn(5),
         Err(SchedError::Exhausted),
@@ -270,4 +268,17 @@ fn a_family_tag_slot_retires_at_the_end_of_its_generations() {
     for old in &tags {
         assert!(f.index_of(*old).is_none());
     }
+}
+
+/// OD289: the thread-id counter's headroom stops at 2^62 - 1 too (a caller that cannot undo a spawn asks `tid_headroom` first), and the id
+/// every spawn gets fits the PI lock word's owner bits.
+#[test]
+fn the_thread_id_headroom_stops_at_the_pi_words_owner_bits() {
+    let s = Sched2::new(1, FixedPrio::new);
+    s.fast_forward_tid(MAX_TID - 100);
+    assert!(s.tid_headroom(100));
+    assert!(!s.tid_headroom(101), "the margin may not pass 2^62 - 1");
+    const { assert!(MAX_TID <= kcore::pifutex::OWNER_MASK) };
+    s.fast_forward_tid(1);
+    assert!(s.tid_headroom(4096));
 }

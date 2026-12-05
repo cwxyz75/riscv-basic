@@ -263,7 +263,7 @@ os-ktest-small: kernel-main
 	OS_SHARD=k python3 scripts/os_boot_test.py --selftest-k
 	# HD2: one hart under `aslr=off` (every placement the first fit; random placement runs at two and four harts)
 	OS_BOOT_ARGS="aslr=off" OS_SHARD=k OS_KFAST=1 OS_SMP=1 python3 scripts/os_boot_test.py $(OS_ELF)
-	# HD3: ten boots, at least six distinct slides and four distinct direct-map bases; `kaslr=off` gives one layout
+	# HD3: ten boots, at least six distinct slides, four distinct direct-map bases and four distinct kernel-stack window bases; `kaslr=off` gives one layout
 	python3 scripts/kaslr_check.py $(OS_ELF)
 	# AB3 (CNT1): two harts with every counter started 16 below 2^32, so the whole shard runs across the old 32-bit boundaries (counters
 	# from zero run at one and four harts). One boot, not two: the plain two-hart boot was a third copy of the shard (red smoke 46168818849)
@@ -325,12 +325,12 @@ os-ktest-exhaust-neg: os-user
 	OS_SHARD=x OS_SMP=2 python3 scripts/os_boot_test.py --neg $(OS_UNCHARGED_ELF) user_memory_is_refused_before_the_kernel_runs_dry
 
 # The end-of-range counter boot (T261 A5, CNT1, OD158 (2)): two harts with every counter started near the end of its range (thread ids 6143
-# from u64::MAX, koids 16 Ki from it, object and handle generations 16 from their last, FP and vector tokens one from it: the first state of each kind takes the last, a VMO family's slot
+# from 2^62 - 1 (OD289), koids 16 Ki from it, object and handle generations 16 from their last, FP and vector tokens one from it: the first state of each kind takes the last, a VMO family's slot
 # generation and the family tags' near theirs), shard `e`: the kernel's own tests but the scheduler and SMP ones, the suite's
 # `counters_refuse_at_their_end` (FP and vector state past the token end, VMOs across the generation ends, user threads to their refusal,
 # objects to the koid's end), the kernel's leak checks and `counters_stop_at_the_end`. A soak target: the owner runs it.
 os-ktest-counters-end: kernel-main
-	OS_BOOT_ARGS="ff=tid:0xffffffffffffe800,koid:0xffffffffffffbfff,objgen:0xffffffffffffffef,handlegen:0xffffffffef,fptoken:0xfffffffffffffffe,vmogen:0xfff0,vmotag:4090" OS_SHARD=e OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
+	OS_BOOT_ARGS="ff=tid:0x3fffffffffffe800,koid:0xffffffffffffbfff,objgen:0xffffffffffffffef,handlegen:0xffffffffef,fptoken:0xfffffffffffffffe,vmogen:0xfff0,vmotag:4090" OS_SHARD=e OS_SMP=2 python3 scripts/os_boot_test.py $(OS_ELF)
 
 # `make os-repeat TARGET=<target> N=<n>`: run a target N times with SOAK_JOBS=1 and print `pass/N` (KT2, OD140); the serial log of
 # every failing run is saved under target/repeat/. Over a soak target this is a soak run, which only the owner starts (OD142).
