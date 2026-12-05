@@ -547,8 +547,14 @@ pub use loader::*;
 pub use syslib::publish_harts_online;
 #[allow(unused_imports)]
 pub use trap::*;
+
 #[allow(unused_imports)]
 pub use waits::*;
+
+/// Size the user layer's per-hart tables from the device tree's hart count (OD279; the timer hints are made later, at `init`, when the harts have started).
+pub fn size_for(harts: usize) {
+    lifecycle::size_for(harts);
+}
 #[allow(unused_imports)]
 pub use wake::*;
 

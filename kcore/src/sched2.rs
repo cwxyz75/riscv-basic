@@ -66,18 +66,18 @@ pub struct SchedAttr {
 /// Which hart holds a thread's record: an atomic that travels in the record, so that a hart that moves the record (a pull, a
 /// migrating wake) updates it under the run-queue locks it holds, and a waker that holds no run-queue lock can read it (and
 /// re-check it under the lock, L11 design note section 3.1). The thread table (`sched_smp`) maps each thread to its `Home`.
-pub struct Home(crate::sync::AtomicU8);
+pub struct Home(crate::sync::AtomicU32);
 
 impl Home {
     pub fn new(hart: usize) -> Home {
-        Home(crate::sync::AtomicU8::new(hart as u8))
+        Home(crate::sync::AtomicU32::new(hart as u32))
     }
     pub fn get(&self) -> usize {
-        usize::from(self.0.load(crate::sync::Ordering::Acquire))
+        self.0.load(crate::sync::Ordering::Acquire) as usize
     }
     pub fn set(&self, hart: usize) {
         self.0
-            .store(hart as u8, core::sync::atomic::Ordering::Release);
+            .store(hart as u32, core::sync::atomic::Ordering::Release);
     }
 }
 
@@ -101,8 +101,8 @@ pub struct ThreadSched {
     /// The effective priority to go back to when the demotion ends.
     pub undemoted: Prio,
     pub state: State,
-    pub affinity: Option<u8>,
-    pub last_hart: u8,
+    pub affinity: Option<u16>,
+    pub last_hart: u16,
     pub slice_left: Time,
     pub deadline: Option<Time>,
     /// The hard expiry of `deadline` (soft expiry plus the slack at the time it was set): the hardware timer is programmed to the
@@ -208,9 +208,9 @@ pub struct PrioQueues {
     /// two maps, not a walk past every thread pinned elsewhere (a walk with the queue's lock held, in the pull of an idle hart). Only the threads put
     /// with `push_back_for` or `push_front_for` are indexed by their affinity; a thread put with `push_back` is movable.
     movable: Vec<BTreeMap<u64, Tid>>,
-    pinned: Vec<BTreeMap<(u8, u64), Tid>>,
+    pinned: Vec<BTreeMap<(u16, u64), Tid>>,
     /// The hart each pinned queued thread is pinned to (`remove` finds its entry in `pinned` by it).
-    pins: BTreeMap<Tid, u8>,
+    pins: BTreeMap<Tid, u16>,
     mask: u64,
     /// Each queued thread's place: its level in the top byte, its sequence number below (one word, so the index's nodes stay in a small size
     /// class: the scheduler's records are charged per thread, `THREAD_RECORD_BYTES`).
@@ -240,7 +240,7 @@ impl PrioQueues {
         }
     }
     #[allow(clippy::indexing_slicing)] // INVARIANT: p <= PRIO_MAX = 63 and `levels` has 64 entries
-    fn put(&mut self, p: Prio, t: Tid, seq: u64, pin: Option<u8>) {
+    fn put(&mut self, p: Prio, t: Tid, seq: u64, pin: Option<u16>) {
         self.remove(t); // (a thread is queued once: a second push moves it)
         self.levels[p as usize].insert(seq, t);
         match pin {
@@ -263,13 +263,13 @@ impl PrioQueues {
     }
     /// `push_back` of a thread pinned to hart `pin` (`None`: it may run anywhere).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^55 pushes would take centuries
-    pub fn push_back_for(&mut self, p: Prio, t: Tid, pin: Option<u8>) {
+    pub fn push_back_for(&mut self, p: Prio, t: Tid, pin: Option<u16>) {
         let seq = self.next_back;
         self.next_back += 1;
         self.put(p, t, seq, pin);
     }
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: 2^55 pushes would take centuries
-    pub fn push_front_for(&mut self, p: Prio, t: Tid, pin: Option<u8>) {
+    pub fn push_front_for(&mut self, p: Prio, t: Tid, pin: Option<u16>) {
         let seq = self.next_front;
         self.next_front -= 1;
         self.put(p, t, seq, pin);
@@ -373,7 +373,7 @@ impl PrioQueues {
     fn first_pinned(
         &self,
         p: Prio,
-        h: u8,
+        h: u16,
         skip: &dyn Fn(Tid) -> bool,
         steps: &core::cell::Cell<u64>,
     ) -> Option<(u64, Tid)> {
@@ -418,7 +418,7 @@ impl PrioQueues {
                 Sel::For(h) => {
                     let (free, own) = (
                         self.first_movable(p, skip, steps),
-                        self.first_pinned(p, h as u8, skip, steps),
+                        self.first_pinned(p, h as u16, skip, steps),
                     );
                     match (free, own) {
                         (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
@@ -483,7 +483,7 @@ pub enum Sel {
 
 impl Sel {
     /// Does a thread of this affinity pass?
-    pub fn admits(self, affinity: Option<u8>) -> bool {
+    pub fn admits(self, affinity: Option<u16>) -> bool {
         match self {
             Sel::Any => true,
             Sel::Movable => affinity.is_none(),
@@ -1787,8 +1787,8 @@ impl<N: Class> HartRq<N> {
         tid: Tid,
         attr: SchedAttr,
         state: State,
-        affinity: Option<u8>,
-        last_hart: u8,
+        affinity: Option<u16>,
+        last_hart: u16,
     ) -> Result<(), Error> {
         if attr.prio > PRIO_MAX {
             return Err(Error::BadPriority);
@@ -1825,7 +1825,7 @@ impl<N: Class> HartRq<N> {
 
     /// This hart's idle thread, with a caller-chosen id.
     #[allow(clippy::expect_used)] // INVARIANT: the priority 0 record is always valid
-    pub(crate) fn adopt_idle_as(&mut self, tid: Tid, hart: u8) {
+    pub(crate) fn adopt_idle_as(&mut self, tid: Tid, hart: u16) {
         self.fresh_as(
             tid,
             SchedAttr { prio: 0, rr: false },
@@ -1843,8 +1843,8 @@ impl<N: Class> HartRq<N> {
         &mut self,
         tid: Tid,
         attr: SchedAttr,
-        affinity: Option<u8>,
-        hart: u8,
+        affinity: Option<u16>,
+        hart: u16,
     ) -> Result<(), Error> {
         if self.cur.is_some_and(|c| Some(c) != self.idle) {
             return Err(Error::NoCurrent);
@@ -2070,7 +2070,7 @@ impl<N: Class> HartRq<N> {
     }
 
     /// Put a blocked thread's record here with its timers (PM1: the other end of `detach_blocked`). A deadline already passed fires at the next advance.
-    pub(crate) fn attach_blocked(&mut self, mut rec: ThreadSched, hart: u8) {
+    pub(crate) fn attach_blocked(&mut self, mut rec: ThreadSched, hart: u16) {
         rec.last_hart = hart;
         rec.home.set(usize::from(hart));
         let tid = rec.tid;
@@ -2108,7 +2108,7 @@ impl<N: Class> HartRq<N> {
     }
 
     /// Put a record here and queue it.
-    pub(crate) fn attach(&mut self, mut rec: ThreadSched, how: Enq, hart: u8) {
+    pub(crate) fn attach(&mut self, mut rec: ThreadSched, how: Enq, hart: u16) {
         rec.last_hart = hart;
         rec.home.set(usize::from(hart));
         let tid = rec.tid;

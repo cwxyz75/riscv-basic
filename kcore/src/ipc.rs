@@ -741,7 +741,7 @@ impl Object for KObj {
     fn record_bytes(&self) -> u64 {
         match self {
             KObj::Vmo(_) => crate::job::VMO_RECORD_BYTES,
-            KObj::Timer(_) => crate::timer::RECORD_BYTES,
+            KObj::Timer(_) => crate::timer::record_bytes(),
             KObj::Channel(c) => c.reserved,
             _ => 0,
         }
@@ -3414,7 +3414,7 @@ pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
 }
 
 /// A new timer, homed on the calling hart, with a handle carrying `Rights::TIMER` (OF1): charged to `q`'s job as an object (and for its record in the timer table,
-/// `timer::RECORD_BYTES`), under the creation policy's TIMER bit. The slot and its entry in every hart's queue are made here, the one place a timer can say
+/// `timer::record_bytes`), under the creation policy's TIMER bit. The slot and its entry in every hart's queue are made here, the one place a timer can say
 /// NO_MEMORY; everything after allocates nothing. The slack starts at the creating thread's (`env.slack`, SCHED-SMP-SPEC 4.11, amendment 2026-12-03).
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn timer_create_in(
@@ -3425,7 +3425,7 @@ pub fn timer_create_in(
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
     let slot = reg.timers.alloc(env.hart, env.slack)?;
-    if let Err(e) = q.objects_with(reg, 1, crate::timer::RECORD_BYTES, abi::deny::TIMER) {
+    if let Err(e) = q.objects_with(reg, 1, crate::timer::record_bytes(), abi::deny::TIMER) {
         reg.timers.destroy(slot);
         return Err(e);
     }

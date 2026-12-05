@@ -868,14 +868,9 @@ impl Vectors {
                 break; // (not reached: every state but Free and Retiring ends)
             }
         }
-        let mut asked: u64 = 0;
-        for (p, _) in ids.places_of(route) {
-            let bit = 1u64.checked_shl(u32::from(p.hart)).unwrap_or(0);
-            if asked & bit == 0 || bit == 0 {
-                h.ask(p.hart);
-                asked |= bit;
-            }
-        }
+        // (each hart once, without allocating: this path cannot fail, KT9. A route has a handful of places, so "no earlier place is on this hart" is the set; a
+        // `u64` mask would stop at hart 63, OD279)
+        ask_each_hart(ids, h, route);
         if let Some(r) = self.at_mut(v) {
             r.state = RState::Dead;
             r.busy = false;
@@ -987,4 +982,15 @@ fn current(ids: &MsiIds, n: u32) -> Option<(Place, bool)> {
         }
     }
     live.map(|p| (p, true))
+}
+
+/// Ask each hart that holds a place of `route` once, without allocating (a frame of its own: KT13). A route has a handful of places, so "no earlier place is on this
+/// hart" is the set; a `u64` mask would stop at hart 63 (OD279).
+#[inline(never)]
+fn ask_each_hart(ids: &MsiIds, h: &mut dyn Harts, route: Route) {
+    for (i, (p, _)) in ids.places_of(route).enumerate() {
+        if !ids.places_of(route).take(i).any(|(q, _)| q.hart == p.hart) {
+            h.ask(p.hart);
+        }
+    }
 }

@@ -338,14 +338,15 @@ pub fn test_finisher_base(blob: &[u8]) -> Option<u64> {
 use alloc::string::String;
 use alloc::vec::Vec;
 
-/// Limits that bound what a hostile tree can cost.
-pub const MAX_NODES: usize = 4096;
+/// Limits that bound what a hostile tree can cost. They leave room for a machine of `harts::MAX_HARTS` (4096) harts (OD279): two nodes
+/// each (the cpu and its interrupt controller) and a few hundred bytes of properties, and the rest of the tree on top.
+pub const MAX_NODES: usize = 16384;
 pub const MAX_DEPTH: usize = 16;
 pub const MAX_PROPS_PER_NODE: usize = 64;
 /// Longest node name and property name accepted (the specification says 31; QEMU's are shorter).
 pub const MAX_NAME: usize = 128;
 /// Most bytes the parse may retain in all (paths, property names and values together).
-pub const MAX_RETAINED: usize = 1024 * 1024;
+pub const MAX_RETAINED: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FdtError {

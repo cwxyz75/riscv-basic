@@ -306,7 +306,7 @@ fn takes_of(owner: u64) -> u64 {
     owner
         .checked_sub(1)
         .and_then(|h| usize::try_from(h).ok())
-        .filter(|&h| h < crate::smp::started().min(percpu::MAX_HARTS))
+        .filter(|&h| h < crate::smp::started())
         .map_or(0, |h| percpu::hart(h).bkl_takes.load(Ordering::Relaxed))
 }
 

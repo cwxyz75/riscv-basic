@@ -22,7 +22,7 @@ pub const GIB: u64 = 1 << 30;
 /// against the thread backstop, `kslots::Kind`), so these slots are never taken by a user pattern, and a kernel thread's creation never fails for want of
 /// a slot.
 pub const BOOT_THREADS: u64 = 3;
-/// The kernel threads a test kernel's self-tests have at once, at most: the largest set is a thread for each hart (`MAX_HARTS`, 64) beside a dozen others,
+/// The kernel threads a test kernel's self-tests have at once, at most: the largest set is a thread for each hart of a test machine (the matrix runs one to four; the self-tests are for those, and a larger machine runs the release kernel's boot) beside a dozen others,
 /// twice over. A debug kernel's assertion in `kstack::alloc` stops on the first kernel stack refused.
 pub const SELF_TEST_THREADS: u64 = 128;
 

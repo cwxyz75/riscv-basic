@@ -5,7 +5,15 @@
 use super::*;
 
 /// The per-hart look-ahead the tick and `program_timer` read with no lock (published by the table under the object lock).
-static TIMER_HINTS: kcore::timer::Hints = kcore::timer::Hints::new();
+/// The hints are made at `init` for the machine's hart count (OD279) and live for ever; null before.
+static TIMER_HINTS: core::sync::atomic::AtomicPtr<kcore::timer::Hints> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The hints, or `None` before `init`.
+fn hints() -> Option<&'static kcore::timer::Hints> {
+    // SAFETY: the pointer is null or the one `init` leaked (a `Box` made once, never freed or moved), so a shared reference to it is valid for ever.
+    unsafe { TIMER_HINTS.load(Ordering::Acquire).as_ref() }
+}
 
 /// Make the table serve every hart that was started and give it the hints (boot, with the user state, after the secondaries are up).
 #[allow(clippy::expect_used)] // INVARIANT: boot only, on a heap that has not been used yet
@@ -14,18 +22,22 @@ pub(super) fn init(objs: &mut ipc::Kobjs) {
     objs.timers
         .set_harts(crate::smp::started())
         .expect("the per-hart timer queues");
-    objs.timers.set_hints(&TIMER_HINTS);
+    let hints: &'static kcore::timer::Hints = alloc::boxed::Box::leak(alloc::boxed::Box::new(
+        kcore::timer::Hints::new(crate::smp::started()),
+    ));
+    TIMER_HINTS.store(core::ptr::from_ref(hints).cast_mut(), Ordering::Release);
+    objs.timers.set_hints(hints);
     objs.timers.set_cpu_source(crate::thread::cpu_source()); // (OF2)
 }
 
 /// Is a timer on `hart` due at `now`? Two loads, no lock; false before the user state exists.
 pub fn due(hart: usize, now: u64) -> bool {
-    super::USER_READY.load(Ordering::Acquire) && TIMER_HINTS.due(hart, now)
+    super::USER_READY.load(Ordering::Acquire) && hints().is_some_and(|h| h.due(hart, now))
 }
 
 /// The hard expiry of the first timer on `hart` (what its hardware timer must be armed for), or `None`. No lock.
 pub fn next_hard(hart: usize) -> Option<u64> {
-    TIMER_HINTS.hard(hart)
+    hints().and_then(|h| h.hard(hart))
 }
 
 /// Expire what is due on `hart` at `now` (the tick, trap context, interrupts off): under the object lock, at most one batch; the signalled timers' waiters
@@ -81,11 +93,11 @@ pub fn evacuate(from: usize) -> usize {
     if !super::USER_READY.load(Ordering::Acquire) {
         return 0;
     }
-    let mask = crate::smp::online_mask() & !(1u64 << from);
-    if mask == 0 {
+    // the first online hart but `from` (no set: the destination is the lowest index)
+    let Some(to) = (0..crate::smp::started()).find(|&i| i != from && crate::smp::is_online(i))
+    else {
         return 0; // (the last online hart cannot go offline: nothing to do)
-    }
-    let to = mask.trailing_zeros() as usize;
+    };
     let left = crate::bkl::ensure(|| with_state(|s| s.objs.timers.migrate(from, to, BUDGET)));
     crate::smp::send_ipi(to, crate::percpu::IPI_RESCHED);
     left

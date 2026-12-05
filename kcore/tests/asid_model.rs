@@ -123,10 +123,10 @@ fn without_the_flush_two_owners_do_share_an_asid_so_the_flush_is_what_the_rule_n
 
 mod ran_on {
     use super::Lcg;
+    use kcore::harts::HartSet;
     use kcore::ranon::{targets, RanOn};
     use std::collections::BTreeMap;
 
-    const HARTS: usize = 4;
     const SPACES: usize = 3;
     const PAGES: u64 = 4;
 
@@ -158,7 +158,7 @@ mod ran_on {
         space: usize,
         page: u64,
         frame: u64,
-        mask: Option<u64>,
+        mask: Option<HartSet>,
         step: u8,
     }
 
@@ -167,8 +167,9 @@ mod ran_on {
     struct Machine {
         tlb: Vec<BTreeMap<(usize, u64), u64>>,
         table: Vec<BTreeMap<u64, u64>>,
+        harts: usize,
         ran: Vec<RanOn>,
-        online: u64,
+        online: HartSet,
         next_frame: u64,
         fault: Fault,
         installing: Vec<Option<Install>>,
@@ -176,15 +177,16 @@ mod ran_on {
     }
 
     impl Machine {
-        fn new(fault: Fault) -> Machine {
+        fn new(fault: Fault, harts: usize) -> Machine {
             Machine {
-                tlb: vec![BTreeMap::new(); HARTS],
+                harts,
+                tlb: vec![BTreeMap::new(); harts],
                 table: vec![BTreeMap::new(); SPACES],
-                ran: (0..SPACES).map(|_| RanOn::new()).collect(),
-                online: (1 << HARTS) - 1,
+                ran: (0..SPACES).map(|_| RanOn::new(harts)).collect(),
+                online: HartSet::full(harts),
                 next_frame: 100,
                 fault,
-                installing: (0..HARTS).map(|_| None).collect(),
+                installing: (0..harts).map(|_| None).collect(),
                 unmapping: None,
             }
         }
@@ -224,15 +226,17 @@ mod ran_on {
             self.next_frame += 1;
             self.table[s].insert(page, self.next_frame);
         }
-        fn read_mask(&self, s: usize, me: usize) -> u64 {
+        fn read_mask(&self, s: usize, me: usize) -> HartSet {
             let ran = if self.fault == Fault::ReadMaskThenClear {
                 self.ran[s].peek()
             } else {
                 self.ran[s].targets_after_change()
             };
-            let mut harts = targets(ran, self.online, me);
-            if self.fault == Fault::DropOne && harts != 0 {
-                harts &= harts - 1;
+            let mut harts = targets(&ran, &self.online, me);
+            if self.fault == Fault::DropOne {
+                if let Some(first) = harts.first() {
+                    harts.remove(first);
+                }
             }
             harts
         }
@@ -254,13 +258,13 @@ mod ran_on {
             }
             let harts = if read_first {
                 self.table[u.space].remove(&u.page);
-                u.mask.unwrap_or(0)
+                u.mask.unwrap_or_else(|| HartSet::new(self.harts))
             } else {
                 self.read_mask(u.space, u.me)
             };
-            self.ran[u.space].record_fence(harts);
+            self.ran[u.space].record_fence(&harts);
             for (h, t) in self.tlb.iter_mut().enumerate() {
-                if harts & (1 << h) != 0 || h == u.me {
+                if harts.contains(h) || h == u.me {
                     t.clear();
                 }
             }
@@ -268,11 +272,11 @@ mod ran_on {
             for (h, t) in self.tlb.iter().enumerate() {
                 if let Some(f) = t.get(&(u.space, u.page)) {
                     return Some(format!(
-                        "hart {h} still maps frame {f} (page {} of space {}, freed was {}), ran_on {:#b}",
+                        "hart {h} still maps frame {f} (page {} of space {}, freed was {}), ran_on {:?}",
                         u.page,
                         u.space,
                         u.frame,
-                        self.ran[u.space].peek()
+                        self.ran[u.space].peek().iter().collect::<Vec<_>>()
                     ));
                 }
             }
@@ -285,33 +289,33 @@ mod ran_on {
             for r in &self.ran {
                 r.forget(h);
             }
-            self.online &= !(1 << h);
+            self.online.remove(h);
         }
         /// Hart `h` comes back with an empty TLB.
         fn online(&mut self, h: usize) {
             self.tlb[h].clear();
-            self.online |= 1 << h;
+            self.online.insert(h);
         }
     }
 
-    fn rounds(fault: Fault, seed: u64) -> Result<u32, String> {
+    fn rounds(fault: Fault, seed: u64, harts: usize) -> Result<u32, String> {
         let mut rng = Lcg(seed);
-        let mut m = Machine::new(fault);
+        let mut m = Machine::new(fault, harts);
         let mut checked = 0;
         for step in 0..900 {
-            let h = (rng.next() as usize) % HARTS;
+            let h = (rng.next() as usize) % harts;
             let s = (rng.next() as usize) % SPACES;
             let page = rng.next() % PAGES;
             match rng.next() % 10 {
                 0 | 1 => m.map(s, page),
                 2..=4 => {
-                    if m.online & (1 << h) != 0 {
+                    if m.online.contains(h) {
                         let s = m.installing[h].as_ref().map_or(s, |i| i.space);
                         m.install_step(h, s)
                     }
                 }
                 5 => {
-                    if m.online & (1 << h) != 0 && m.installing[h].is_none() {
+                    if m.online.contains(h) && m.installing[h].is_none() {
                         m.switch_away(h, s)
                     }
                 }
@@ -321,7 +325,7 @@ mod ran_on {
                             return Err(format!("seed {seed} step {step}: {e}"));
                         }
                         checked += 1;
-                    } else if m.online & (1 << h) != 0 && m.table[s].contains_key(&page) {
+                    } else if m.online.contains(h) && m.table[s].contains_key(&page) {
                         let frame = m.table[s][&page];
                         m.unmapping = Some(Unmap {
                             me: h,
@@ -338,9 +342,9 @@ mod ran_on {
                 }
                 _ => {
                     // a hart goes offline (never the last, and not the one in the middle of an unmap) or comes back
-                    if m.online & (1 << h) != 0 {
+                    if m.online.contains(h) {
                         let busy = m.unmapping.as_ref().is_some_and(|u| u.me == h);
-                        if m.online.count_ones() > 1 && !busy {
+                        if m.online.count() > 1 && !busy {
                             m.offline(h);
                         }
                     } else {
@@ -356,9 +360,20 @@ mod ran_on {
     fn a_shootdown_to_the_harts_that_ran_the_space_leaves_no_stale_translation() {
         let mut checked = 0;
         for seed in 1..=80 {
-            checked += rounds(Fault::Right, seed).unwrap_or_else(|e| panic!("{e}"));
+            checked += rounds(Fault::Right, seed, 4).unwrap_or_else(|e| panic!("{e}"));
         }
         assert!(checked > 1000, "the model unmapped {checked} pages");
+        // (KSC5, OD279: the same machine with a set that spans two words: 65 harts, and 130 with three)
+        for harts in [65usize, 130] {
+            let mut checked = 0;
+            for seed in 1..=40 {
+                checked += rounds(Fault::Right, seed, harts).unwrap_or_else(|e| panic!("{e}"));
+            }
+            assert!(
+                checked > 100,
+                "the model unmapped {checked} pages at {harts} harts"
+            );
+        }
     }
 
     #[test]
@@ -374,7 +389,7 @@ mod ran_on {
         ] {
             let caught = (1..=80)
                 .filter(|&seed| {
-                    rounds(fault, seed).is_err_and(|e| {
+                    rounds(fault, seed, 4).is_err_and(|e| {
                         assert!(e.contains("still maps"), "{fault:?}: {e}");
                         true
                     })
@@ -386,15 +401,15 @@ mod ran_on {
 
     #[test]
     fn a_hart_that_went_offline_is_out_of_every_set_and_comes_back_clean() {
-        let mut m = Machine::new(Fault::Right);
+        let mut m = Machine::new(Fault::Right, 4);
         m.map(0, 1);
         m.install_step(2, 0);
         m.install_step(2, 0);
         m.install_step(3, 0);
         m.install_step(3, 0);
-        assert_eq!(m.ran[0].peek(), 0b1100);
+        assert_eq!(m.ran[0].peek(), HartSet::of(4, [2, 3]));
         m.offline(2);
-        assert_eq!(m.ran[0].peek(), 0b1000, "hart 2 left the set");
+        assert_eq!(m.ran[0].peek(), HartSet::of(4, [3]), "hart 2 left the set");
         assert!(m.tlb[2].is_empty());
         // (a shootdown while hart 2 is out reaches hart 3 only; hart 2 is not online and has nothing)
         m.unmapping = Some(Unmap {
@@ -407,14 +422,14 @@ mod ran_on {
         });
         assert_eq!(m.unmap_step(), None);
         assert_eq!(m.unmap_step(), None);
-        assert_eq!(m.ran[0].last_reached(), 0b1000);
+        assert_eq!(m.ran[0].last_reached(), HartSet::of(4, [3]));
         // (back online it is empty, and not in the set until it runs the space again)
         m.online(2);
-        assert_eq!(m.ran[0].peek(), 0b1000);
+        assert_eq!(m.ran[0].peek(), HartSet::of(4, [3]));
         m.map(0, 2);
         m.install_step(2, 0);
         m.install_step(2, 0);
-        assert_eq!(m.ran[0].peek(), 0b1100);
+        assert_eq!(m.ran[0].peek(), HartSet::of(4, [2, 3]));
         m.unmapping = Some(Unmap {
             me: 0,
             space: 0,
@@ -425,16 +440,29 @@ mod ran_on {
         });
         assert_eq!(m.unmap_step(), None);
         assert_eq!(m.unmap_step(), None);
-        assert_eq!(m.ran[0].last_reached(), 0b1100);
+        assert_eq!(m.ran[0].last_reached(), HartSet::of(4, [2, 3]));
     }
 
     #[test]
     fn the_targets_are_the_set_less_the_offline_and_the_caller() {
-        assert_eq!(targets(0b1111, 0b1111, 0), 0b1110);
-        assert_eq!(targets(0b1111, 0b0111, 0), 0b0110);
-        assert_eq!(targets(0b0001, 0b1111, 0), 0, "a space that ran only here");
-        assert_eq!(targets(0b0100, 0b1111, 3), 0b0100);
-        assert_eq!(targets(u64::MAX, u64::MAX, 63), u64::MAX >> 1);
+        let set = |harts: usize, of: &[usize]| HartSet::of(harts, of.iter().copied());
+        let t = |ran: &HartSet, on: &HartSet, me| targets(ran, on, me).iter().collect::<Vec<_>>();
+        let all4 = HartSet::full(4);
+        assert_eq!(t(&all4, &all4, 0), [1, 2, 3]);
+        assert_eq!(t(&all4, &set(4, &[0, 1, 2]), 0), [1, 2]);
+        assert!(
+            t(&set(4, &[0]), &all4, 0).is_empty(),
+            "a space that ran only here"
+        );
+        assert_eq!(t(&set(4, &[2]), &all4, 3), [2]);
+        // two words and more: the last hart of the first word, the first of the second, the last of the third
+        let all130 = HartSet::full(130);
+        assert_eq!(t(&all130, &all130, 63).len(), 129);
+        assert_eq!(t(&set(130, &[63, 64, 129]), &all130, 64), [63, 129]);
+        assert_eq!(
+            t(&set(130, &[63, 64, 129]), &set(130, &[64, 129]), 0),
+            [64, 129]
+        );
     }
 }
 
@@ -443,6 +471,7 @@ mod ran_on {
 mod ranged {
     use super::Lcg;
     use kcore::asid::{AsTag, AsidSet, AsidSnapshot, Asids, HartGen};
+    use kcore::harts::HartSet;
     use kcore::ranon::{targets, RanOn};
     use kcore::unmapbatch::{Change, Step, UnmapBatch, BATCH_PAGES, PAGE};
     use std::collections::BTreeMap;
@@ -475,7 +504,7 @@ mod ranged {
         pages: Vec<u64>,
         frames: Vec<u64>,
         batch: UnmapBatch,
-        read: Option<(u64, AsidSnapshot)>,
+        read: Option<(HartSet, AsidSnapshot)>,
         step: u8,
     }
 
@@ -506,7 +535,7 @@ mod ranged {
                 hg: (0..HARTS).map(|_| HartGen::new()).collect(),
                 tag,
                 set: (0..SPACES).map(|_| AsidSet::new()).collect(),
-                ran: (0..SPACES).map(|_| RanOn::new()).collect(),
+                ran: (0..SPACES).map(|_| RanOn::new(HARTS)).collect(),
                 table: vec![BTreeMap::new(); SPACES],
                 tlb: vec![BTreeMap::new(); HARTS],
                 running: vec![None; HARTS],
@@ -533,9 +562,8 @@ mod ranged {
                 let ran = self.ran[s].peek();
                 let hg = &self.hg;
                 let all = self.fault == Fault::PruneAtOnce;
-                self.set[s].prune(|gen| {
-                    all || (0..HARTS).all(|i| ran & (1 << i) == 0 || hg[i].seen() > gen)
-                });
+                self.set[s]
+                    .prune(|gen| all || (0..HARTS).all(|i| !ran.contains(i) || hg[i].seen() > gen));
             }
             self.running[h] = Some((s, tag));
         }
@@ -544,7 +572,7 @@ mod ranged {
         /// `ran_on` (a first run on a hart takes the full path). True: go on to `quiet_finish`.
         fn quiet_check(&self, h: usize, s: usize, bound: AsTag) -> bool {
             bound.gen == self.asids.generation()
-                && (self.fault == Fault::QuietAnywhere || self.ran[s].peek() & (1 << h) != 0)
+                && (self.fault == Fault::QuietAnywhere || self.ran[s].contains(h))
         }
 
         /// The second half: note the hart and install the thread's bound tag, as it was (no refresh, no set note).
@@ -589,8 +617,8 @@ mod ranged {
         }
 
         fn flush(&mut self, u: &Unmap) {
-            let (harts, snap) = u.read.expect("read before the flush");
-            let reached = targets(harts, (1 << HARTS) - 1, u.me);
+            let (harts, snap) = u.read.clone().expect("read before the flush");
+            let reached = targets(&harts, &HartSet::full(HARTS), u.me);
             let mut batch = u.batch.clone();
             if self.fault == Fault::BigBatchAsRanges && batch.is_whole() {
                 batch = UnmapBatch::new();
@@ -614,7 +642,7 @@ mod ranged {
                 #[allow(clippy::needless_range_loop)]
                 // (the hart index is the bit in `reached` too)
                 for h in 0..HARTS {
-                    if reached & (1 << h) == 0 && h != u.me {
+                    if !reached.contains(h) && h != u.me {
                         continue;
                     }
                     match s {

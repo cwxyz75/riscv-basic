@@ -27,7 +27,7 @@ const PF_X: u64 = 4;
 pub trait Machine {
     /// Flush the translations of the user space in `cell` that `batch` names (what its table changed, `AddressSpace::take_batch`), by the ASIDs the
     /// space may be cached under and by range, on every hart that ran the space and on this one (T312, OD158 (1), TLB2); say which other harts it
-    /// reached. `remote` false leaves the other harts out (a negative control). Call it after the table changed, with the space that changed: a hart
+    /// reached (how many; `ran_on`'s `last_reached` has which). `remote` false leaves the other harts out (a negative control). Call it after the table changed, with the space that changed: a hart
     /// that ran only another space is not flushed, and a stale translation of this one would go unnoticed. The frames the change freed are given back
     /// only after it returns.
     fn shootdown_batch(
@@ -35,7 +35,7 @@ pub trait Machine {
         cell: &klock::aslock::AsCell,
         batch: &kcore::unmapbatch::UnmapBatch,
         remote: bool,
-    ) -> u64;
+    ) -> usize;
     /// Flush what `space` (the space in `cell`, held by the caller: `Spaces::parts`) changed since its last flush (its batch, taken here).
     fn shootdown_of(&mut self, (cell, space): (&klock::aslock::AsCell, &mut AddressSpace)) {
         let batch = space.take_batch();

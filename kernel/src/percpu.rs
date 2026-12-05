@@ -6,8 +6,93 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-/// Most harts the kernel manages (QEMU `-smp` up to this).
-pub const MAX_HARTS: usize = 64;
+/// A per-hart table sized at boot (OD279, KSC5): hart 0's element is in the image (the boot hart runs before there is a heap, and before the device tree's hart count
+/// is known), and the other harts' are made once, by `init`, from the count the tree gave, on the heap, never freed. Nothing is a static array of 64 any more; an index
+/// at or past the count is a bug (a panic), and a table before `init` has one element.
+///
+/// `init` runs on the boot hart before any other hart is started (`smp::size_for`), and the start of a hart (`hart_start`) orders it before that hart's first read:
+/// the pointer is stored with release and read with acquire all the same, so a table is never seen half made.
+pub struct Table<T: 'static> {
+    first: T,
+    rest: core::sync::atomic::AtomicPtr<T>,
+    len: AtomicUsize,
+    make: fn() -> T,
+}
+
+// SAFETY: `first` and the elements behind `rest` are shared by reference between harts like any static, and `T: Sync` is what that needs: no element is ever moved to
+// another hart after `init` made it (on the boot hart, before the others exist), and none is dropped. `rest` is written once (release) before the other harts exist.
+unsafe impl<T: Sync> Sync for Table<T> {}
+
+impl<T: 'static> Table<T> {
+    /// A table of one element (`first`, hart 0's); `make` makes each other hart's at `init`.
+    pub const fn new(first: T, make: fn() -> T) -> Table<T> {
+        Table {
+            first,
+            rest: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            len: AtomicUsize::new(1),
+            make,
+        }
+    }
+
+    /// Make the elements of harts 1 to `harts - 1` (once, at boot, before the other harts start).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an element is built on it, then moved to the heap)
+    pub fn init(&self, harts: usize) {
+        assert!(
+            self.len.load(Ordering::Relaxed) == 1 && self.rest.load(Ordering::Relaxed).is_null(),
+            "a per-hart table is sized once"
+        );
+        let mut v: alloc::vec::Vec<T> = alloc::vec::Vec::with_capacity(harts.saturating_sub(1));
+        for _ in 1..harts {
+            v.push((self.make)());
+        }
+        let slice: &'static mut [T] = alloc::boxed::Box::leak(v.into_boxed_slice());
+        self.rest.store(slice.as_mut_ptr(), Ordering::Release);
+        self.len.store(harts.max(1), Ordering::Release);
+    }
+
+    /// How many harts the table has an element for (1 before `init`).
+    pub fn len(&self) -> usize {
+        self.len.load(Ordering::Acquire)
+    }
+
+    /// Hart `h`'s element.
+    #[allow(clippy::panic, clippy::arithmetic_side_effects)] // INVARIANT: a hart index is below the count the table was sized for; h - 1 is below len - 1 there
+    pub fn get(&self, h: usize) -> &T {
+        if h == 0 {
+            return &self.first;
+        }
+        assert!(
+            h < self.len.load(Ordering::Acquire),
+            "hart {h} is past the table's {} harts",
+            self.len.load(Ordering::Relaxed)
+        );
+        // SAFETY: `len` was stored after `rest` (release, acquire above) and `h - 1` is below `len - 1`, so the slice `init` leaked has this element; it is never freed or moved.
+        unsafe { &*self.rest.load(Ordering::Acquire).add(h - 1) }
+    }
+
+    /// Hart `h`'s element, or `None` past the count.
+    pub fn try_get(&self, h: usize) -> Option<&T> {
+        (h < self.len()).then(|| self.get(h))
+    }
+
+    /// Every hart's element, hart 0 first.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        (0..self.len()).map(move |h| self.get(h))
+    }
+
+    /// Is `p` the address of one of the table's elements?
+    pub fn owns(&self, p: *const T) -> bool {
+        if core::ptr::eq(p, &self.first) {
+            return true;
+        }
+        let rest = self.rest.load(Ordering::Acquire);
+        let n = self.len().saturating_sub(1);
+        !rest.is_null()
+            && (rest as usize
+                ..(rest as usize).saturating_add(n.saturating_mul(core::mem::size_of::<T>())))
+                .contains(&(p as usize))
+    }
+}
 
 /// Why a hart was sent an IPI (bits of `PerHart::pending`).
 pub const IPI_RESCHED: u32 = 1;
@@ -369,19 +454,41 @@ impl PerHart {
     }
 }
 
-static HARTS: [PerHart; MAX_HARTS] = [const { PerHart::new() }; MAX_HARTS];
+static HARTS: Table<PerHart> = Table::new(PerHart::new(), PerHart::new);
 
-/// One emergency stack per hart (8 KiB: enough to print the overflow report and stop).
+/// One emergency stack per hart (8 KiB: enough to print the overflow report and stop). The boot hart's is in the image; the others' are made by `size_for`.
 pub const EMERGENCY_BYTES: usize = 8192;
 #[repr(align(16))]
 struct Emergency(#[allow(dead_code)] [u8; EMERGENCY_BYTES]);
 // (`static mut`, so it lives in writable memory: an immutable all-zero static would be placed in `.rodata`)
-static mut EMERGENCY: [Emergency; MAX_HARTS] =
-    [const { Emergency([0; EMERGENCY_BYTES]) }; MAX_HARTS];
+static mut EMERGENCY_BOOT: Emergency = Emergency([0; EMERGENCY_BYTES]);
+
+/// Size every per-hart table for `harts` harts (OD279): the machine's count from the device tree, at most `MAX_HARTS` (`kcore::harts::checked_count` refused more). Once,
+/// on the boot hart, on the heap (`heap::init_frames` is done), before any other hart is started: it makes each other hart's record and its emergency stack.
+pub fn size_for(harts: usize) {
+    kcore::harts::set_boot_harts(harts);
+    HARTS.init(harts);
+    for h in 1..HARTS.len() {
+        let layout = core::alloc::Layout::from_size_align(EMERGENCY_BYTES, 16);
+        // (a layout of two constants that are valid)
+        let Ok(layout) = layout else { continue };
+        // SAFETY: the layout has a non-zero size; the stack is zeroed memory nothing else points at, and lives for ever.
+        let base = unsafe { alloc::alloc::alloc_zeroed(layout) };
+        assert!(!base.is_null(), "the emergency stack of hart {h}");
+        hart(h)
+            .emergency_top
+            .store(base as u64 + EMERGENCY_BYTES as u64, Ordering::Relaxed);
+    }
+}
+
+/// How many harts the tables are sized for (the device tree's count; 1 before `size_for`).
+pub fn count() -> usize {
+    HARTS.len()
+}
 
 /// The record of hart `index`.
 pub fn hart(index: usize) -> &'static PerHart {
-    &HARTS[index]
+    HARTS.get(index)
 }
 
 /// The calling hart's record, through `tp`.
@@ -389,7 +496,7 @@ pub fn this() -> &'static PerHart {
     // `tp` holds `&PerHart` in kernel code (`bind`).
     let p = crate::arch::thread_pointer();
     debug_assert!(
-        HARTS.as_ptr_range().contains(&(p as *const PerHart)),
+        HARTS.owns(p as *const PerHart),
         "tp does not point at a PerHart"
     );
     // SAFETY: `tp` was set by `bind` to one of the `HARTS` entries, which live for ever.
@@ -399,14 +506,16 @@ pub fn this() -> &'static PerHart {
 /// Make the calling hart's `tp` point at its record and fill the record in. Called first thing on
 /// every hart, before it can take a trap.
 pub fn bind(index: usize, hart_id: usize) {
-    let h = &HARTS[index];
+    let h = HARTS.get(index);
     h.index.store(index, Ordering::Relaxed);
     h.hart_id.store(hart_id, Ordering::Relaxed);
-    h.emergency_top.store(
-        // SAFETY: only the address of the hart's own emergency stack is taken; nothing is read or written.
-        unsafe { core::ptr::addr_of_mut!(EMERGENCY[index]) } as u64 + EMERGENCY_BYTES as u64,
-        Ordering::Relaxed,
-    );
-    // SAFETY: `h` is this hart's own record, which lives for ever.
+    if index == 0 {
+        h.emergency_top.store(
+            // (only the address of the boot hart's own emergency stack is taken; nothing is read or written)
+            core::ptr::addr_of_mut!(EMERGENCY_BOOT) as u64 + EMERGENCY_BYTES as u64,
+            Ordering::Relaxed,
+        );
+    } // (the others' were made by `size_for`)
+      // SAFETY: `h` is this hart's own record, which lives for ever.
     unsafe { crate::arch::set_thread_pointer(h as *const PerHart as usize) };
 }

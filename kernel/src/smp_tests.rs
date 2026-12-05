@@ -27,14 +27,17 @@ fn wfi_returns_with_interrupts_masked() -> Result<(), String> {
 }
 
 static RT_ARRIVED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static RT_HARTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// Which harts ran a probe (a flag for each hart: a table sized for the machine, OD279).
+static RT_HARTS: percpu::Table<core::sync::atomic::AtomicBool> =
+    percpu::Table::new(core::sync::atomic::AtomicBool::new(false), || {
+        core::sync::atomic::AtomicBool::new(false)
+    });
 static RT_WAIT_FAILED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn rt_probe(n: usize) {
-    RT_HARTS.fetch_or(
-        1 << percpu::this().index.load(Ordering::Relaxed),
-        Ordering::SeqCst,
-    );
+    RT_HARTS
+        .get(percpu::this().index.load(Ordering::Relaxed))
+        .store(true, Ordering::SeqCst);
     RT_ARRIVED.fetch_add(1, Ordering::SeqCst);
     let deadline = thread::ticks() + 2000; // (well above the watchdog's 500 ms)
     while RT_ARRIVED.load(Ordering::SeqCst) < n {
@@ -53,7 +56,9 @@ fn rt_probe(n: usize) {
 fn rt_threads_take_the_harts() -> Result<(), String> {
     let n = smp::started();
     RT_ARRIVED.store(0, Ordering::SeqCst);
-    RT_HARTS.store(0, Ordering::SeqCst);
+    for f in RT_HARTS.iter() {
+        f.store(false, Ordering::SeqCst);
+    }
     RT_WAIT_FAILED.store(false, Ordering::SeqCst);
     let prio = crate::sched_tests::MAIN_PRIO + 10;
     let mut tids = alloc::vec::Vec::new();
@@ -68,18 +73,28 @@ fn rt_threads_take_the_harts() -> Result<(), String> {
     }
     if RT_WAIT_FAILED.load(Ordering::SeqCst) {
         return Err(format!(
-            "the real-time threads did not run at once on {n} harts (harts used: {:#b}; ipis {:?}; timer {:?}; online {:?})",
-            RT_HARTS.load(Ordering::SeqCst),
+            "the real-time threads did not run at once on {n} harts (harts used: {:?}; ipis {:?}; timer {:?}; online {:?})",
+            rt_harts_used(),
             (0..n).map(|i| percpu::hart(i).resched_ipis.load(Ordering::SeqCst)).collect::<alloc::vec::Vec<_>>(),
             (0..n).map(|i| percpu::hart(i).timer_ticks.load(Ordering::SeqCst)).collect::<alloc::vec::Vec<_>>(),
             (0..n).map(|i| percpu::hart(i).online.load(Ordering::SeqCst)).collect::<alloc::vec::Vec<_>>()
         ));
     }
-    let used = RT_HARTS.load(Ordering::SeqCst);
-    if used.count_ones() as usize != n {
-        return Err(format!("{n} threads ran on harts {used:#b}"));
+    let used = rt_harts_used();
+    if used.len() != n {
+        return Err(format!("{n} threads ran on harts {used:?}"));
     }
     Ok(())
+}
+
+/// The harts a probe ran on, lowest first.
+fn rt_harts_used() -> alloc::vec::Vec<usize> {
+    RT_HARTS
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.load(Ordering::SeqCst))
+        .map(|(h, _)| h)
+        .collect()
 }
 
 static SLEEPER_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -1019,8 +1034,8 @@ fn ipi_reaches_every_hart() -> Result<(), String> {
 /// each hart's share.
 fn bkl_is_exclusive_under_contention() -> Result<(), String> {
     use crate::bkl;
-    let n = smp::started().min(percpu::MAX_HARTS);
-    for d in &BKL_DONE {
+    let n = smp::started();
+    for d in BKL_DONE.iter() {
         d.store(0, Ordering::SeqCst);
     }
     smp::LOCK_COUNTER.store(0, Ordering::SeqCst);
@@ -1068,7 +1083,7 @@ fn bkl_run(n: usize, until: u64) -> Option<usize> {
         crate::irq::without(smp::racy_increment);
         mine += 1;
     }
-    BKL_DONE[0].store(mine, Ordering::SeqCst);
+    BKL_DONE.get(0).store(mine, Ordering::SeqCst);
     for (i, d) in BKL_DONE.iter().enumerate().take(n).skip(1) {
         // (a hart stops at `BKL_M`, or at the bound once it has made `BKL_MIN`: on a host short of cores that floor alone can take
         // seconds)
@@ -1086,8 +1101,10 @@ const BKL_BUDGET_MS: u64 = 2_000;
 /// How long the boot hart waits for each other hart's report once its own loop is done.
 const BKL_WAIT_S: u64 = 60;
 /// The increments each hart made in the exclusion test (static: the test's frame stays small, KT13).
-static BKL_DONE: [core::sync::atomic::AtomicU64; percpu::MAX_HARTS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_HARTS];
+static BKL_DONE: percpu::Table<core::sync::atomic::AtomicU64> =
+    percpu::Table::new(core::sync::atomic::AtomicU64::new(0), || {
+        core::sync::atomic::AtomicU64::new(0)
+    });
 
 /// How the exclusion test failed.
 enum BklFail {
@@ -1803,8 +1820,17 @@ fn churn_watch(_: usize) {
 }
 
 /// The big-lock takes of each hart at [`churn_watch`]'s last line.
-static CHURN_LAST_TAKES: [core::sync::atomic::AtomicU64; percpu::MAX_HARTS] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_HARTS];
+static CHURN_LAST_TAKES: percpu::Table<core::sync::atomic::AtomicU64> =
+    percpu::Table::new(core::sync::atomic::AtomicU64::new(0), || {
+        core::sync::atomic::AtomicU64::new(0)
+    });
+
+/// Size the tables of the boot tests for `harts` harts (OD279, `smp::size_for`).
+pub fn size_for(harts: usize) {
+    RT_HARTS.init(harts);
+    BKL_DONE.init(harts);
+    CHURN_LAST_TAKES.init(harts);
+}
 
 /// Each hart's big-lock takes since [`churn_watch`]'s last line, written as one list (and taken as the new mark as it is written).
 struct TakesSince;

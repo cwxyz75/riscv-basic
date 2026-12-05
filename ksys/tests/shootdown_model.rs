@@ -107,7 +107,7 @@ impl Machine for Harts {
         cell: &klock::aslock::AsCell,
         batch: &kcore::unmapbatch::UnmapBatch,
         remote: bool,
-    ) -> u64 {
+    ) -> usize {
         // (what the kernel's `smp::flush_space` does: nothing for no change; else the harts and the ASIDs, read after the change, and the plan's steps on
         // the harts reached and on the caller; every hart is online in this model)
         if batch.is_empty() {
@@ -117,9 +117,9 @@ impl Machine for Harts {
         let harts = cell.ran_on().targets_after_change();
         let asids = cell.asids().snapshot_after_change();
         let reached = if remote && !self.skip_remote {
-            kcore::ranon::targets(harts, (1 << HARTS) - 1, ME)
+            kcore::ranon::targets(&harts, &kcore::harts::HartSet::full(HARTS), ME)
         } else {
-            0
+            kcore::harts::HartSet::new(HARTS)
         };
         let mut steps = Vec::new();
         batch.plan(&asids, |s| steps.push(s));
@@ -131,14 +131,14 @@ impl Machine for Harts {
                 kcore::unmapbatch::Step::WholeTlb => self.steps.2 += 1,
             }
             for h in 0..HARTS {
-                if reached & (1 << h) != 0 || h == ME {
+                if reached.contains(h) || h == ME {
                     self.apply(h, s);
                 }
             }
         }
-        cell.ran_on().record_fence(reached);
-        self.last_reached = reached;
-        reached
+        cell.ran_on().record_fence(&reached);
+        self.last_reached = reached.word(0);
+        reached.count()
     }
     fn skip_shootdown(&self, call: usize) -> bool {
         self.skip_call == Some(call)
@@ -567,7 +567,7 @@ fn an_unmap_reaches_the_harts_that_ran_the_space_and_only_those() {
     w.harts.ran = vec![1, 2];
     w.every_hart_caches_everything();
     assert!(w.harts.tlb[1].len() == 1 && w.harts.tlb[2].len() == 1 && w.harts.tlb[3].is_empty());
-    assert_eq!(w.procs[&2].aspace.ran_on().peek(), 0b0110);
+    assert_eq!(w.procs[&2].aspace.ran_on().peek().word(0), 0b0110);
     w.call(nr::PROCESS_UNMAP, [ph, X, 0, 0, 0, 0]);
     assert_eq!(w.stale(), None);
     assert!(

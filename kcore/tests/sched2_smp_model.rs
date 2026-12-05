@@ -203,6 +203,24 @@ fn walk_with(harts: usize, seed: u64, steps: usize, policy: kcore::sched_smp::Po
         },
     );
     w.check("adopt", seed, 0);
+    // (KSC5, OD279: past eight harts the walk starts with a thread on every hart, so the harts past the first word hold threads, are marked and are poked)
+    if harts > 8 {
+        for _ in 1..harts {
+            let tid =
+                w.s.spawn_on(0, SchedAttr { prio: 4, rr: false }, None)
+                    .unwrap();
+            w.t.insert(
+                tid,
+                Ref {
+                    state: R::Runnable,
+                    prio: 4,
+                    pin: None,
+                },
+            );
+            w.drain();
+        }
+        w.check("prefill", seed, 0);
+    }
     for step in 1..=steps {
         let caller = r.below(harts as u64) as usize;
         w.finish(caller);
@@ -351,6 +369,23 @@ fn gp1_and_gp2_hold_on_random_walks_over_one_to_eight_harts() {
     for harts in 1..=8usize {
         for seed in 1..=60u64 {
             walk(harts, seed * 31 + harts as u64, 400);
+        }
+    }
+}
+
+// KSC5 (OD279): the same walks at 65 harts (the first hart of a second word) and 128 (two full words), under both placement policies. The negative control
+// `fault-hartset-low-word` fails them: the poke or the idle set that drops the harts from 64 up leaves a marked hart unpoked, or a hart past 63 never chosen.
+#[test]
+fn gp1_and_gp2_hold_on_random_walks_over_65_and_128_harts() {
+    for (harts, seeds) in [(65usize, 6u64), (128, 4)] {
+        for seed in 1..=seeds {
+            walk(harts, seed * 31 + harts as u64, 400);
+            walk_with(
+                harts,
+                seed * 37 + harts as u64,
+                400,
+                kcore::sched_smp::Policy::Pack,
+            );
         }
     }
 }
@@ -511,25 +546,38 @@ fn equal_priority_threads_are_not_pulled_back_and_forth() {
 }
 
 #[test]
-fn sixty_four_harts_poke_every_hart_including_the_last() {
-    // SC1: the scheduler the kernel runs keeps its pokes in a 64-bit mask; one thread per hart, spawned from hart 0
-    let mut w = World::new(64);
-    let mut poked = 0u64;
-    for _ in 0..64 {
-        let tid =
-            w.s.spawn_on(0, SchedAttr { prio: 4, rr: false }, None)
-                .unwrap();
-        w.t.insert(
-            tid,
-            Ref {
-                state: R::Runnable,
-                prio: 4,
-                pin: None,
-            },
+fn harts_are_poked_up_to_the_last_one_at_every_count_that_matters() {
+    // SC1, KSC5 (OD279): one thread per hart, spawned from hart 0; the last hart (hart 63 of one word, hart 64 the first of a second, hart 127 the last of two)
+    // is poked, and every hart is
+    for harts in [4usize, 64, 65, 128] {
+        let mut w = World::new(harts);
+        let mut poked = kcore::harts::HartSet::new(harts);
+        for _ in 0..harts {
+            let tid =
+                w.s.spawn_on(0, SchedAttr { prio: 4, rr: false }, None)
+                    .unwrap();
+            w.t.insert(
+                tid,
+                Ref {
+                    state: R::Runnable,
+                    prio: 4,
+                    pin: None,
+                },
+            );
+            poked.union_with(&w.s.take_pokes());
+            w.drain(); // (the poked hart takes the thread, so the next one goes to another idle hart)
+        }
+        assert!(
+            poked.contains(harts - 1),
+            "hart {} was poked at {harts} harts: {:?}",
+            harts - 1,
+            poked.iter().collect::<Vec<_>>()
         );
-        poked |= w.s.take_pokes();
-        w.drain(); // (the poked hart takes the thread, so the next one goes to another idle hart)
+        assert_eq!(
+            poked.count(),
+            harts - 1,
+            "every hart but the creator's own (hart 0 runs the creator) was poked"
+        );
+        w.check(&format!("{harts} harts"), 0, 0);
     }
-    assert!(poked & (1 << 63) != 0, "hart 63 was poked: {poked:#x}");
-    w.check("64 harts", 0, 0);
 }

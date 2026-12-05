@@ -27,10 +27,10 @@ impl Machine for Tlb {
         cell: &klock::aslock::AsCell,
         _batch: &kcore::unmapbatch::UnmapBatch,
         _remote: bool,
-    ) -> u64 {
+    ) -> usize {
         let harts = cell.ran_on().targets_after_change();
-        self.asked.push(harts);
-        harts
+        self.asked.push(harts.word(0));
+        harts.count()
     }
 }
 

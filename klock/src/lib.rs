@@ -299,7 +299,7 @@ fn owner_id<M: Machine>() -> u32 {
     match u32::try_from(hart) {
         Ok(id) if id < u32::MAX => id,
         #[allow(clippy::panic)]
-        // INVARIANT: hart indices are below MAX_HARTS (64); an index past u32::MAX - 1 is a kernel bug
+        // INVARIANT: hart indices are below MAX_HARTS (4096, OD279); an index past u32::MAX - 1 is a kernel bug
         _ => panic!("hart index {hart} has no ticket owner id"),
     }
 }

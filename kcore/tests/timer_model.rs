@@ -19,7 +19,7 @@ use kcore::timer::{Env, Hints, Spec, TimerSet, BATCH, NEVER};
 const HARTS: usize = 3;
 
 fn hints() -> &'static Hints {
-    Box::leak(Box::new(Hints::new()))
+    Box::leak(Box::new(Hints::new(HARTS)))
 }
 
 fn set_with_hints() -> (TimerSet, &'static Hints) {
@@ -759,7 +759,10 @@ fn creation_is_charged_and_destruction_credits_it() {
         .unwrap()
         .get(kcore::job::Resource::KernelBytes)
         - before;
-    assert_eq!(used, kcore::ipc::OBJECT_BYTES + kcore::timer::RECORD_BYTES);
+    assert_eq!(
+        used,
+        kcore::ipc::OBJECT_BYTES + kcore::timer::record_bytes()
+    );
     t.close(&mut reg, h).unwrap();
     settle(&mut reg, &mut jobs);
     assert_eq!(

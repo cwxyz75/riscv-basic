@@ -33,7 +33,7 @@ struct State {
 }
 
 fn setup() -> (Arc<Mutex<State>>, &'static Hints, u32) {
-    let hints: &'static Hints = Box::leak(Box::new(Hints::new()));
+    let hints: &'static Hints = Box::leak(Box::new(Hints::new(2)));
     let mut t = TimerSet::new();
     t.set_harts(2).unwrap();
     t.set_hints(hints);
@@ -274,7 +274,7 @@ fn a_set_races_the_charge_of_the_thread() {
         alarm: AtomicU64::new(u64::MAX),
         hit: AtomicBool::new(false),
     }));
-    let hints: &'static Hints = Box::leak(Box::new(Hints::new()));
+    let hints: &'static Hints = Box::leak(Box::new(Hints::new(1)));
     let mut t = TimerSet::new();
     t.set_harts(1).unwrap();
     t.set_hints(hints);

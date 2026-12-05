@@ -19,21 +19,32 @@ use core::panic::Location;
 #[cfg(feature = "latency-trace")]
 mod on {
     use super::*;
-    use crate::percpu::MAX_HARTS;
+    use crate::percpu::Table;
     use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering::Relaxed};
 
     pub const SYSCALLS: usize = 128;
 
-    static OFF_MAX: [AtomicU64; MAX_HARTS] = [const { AtomicU64::new(0) }; MAX_HARTS];
+    static OFF_MAX: Table<AtomicU64> = Table::new(AtomicU64::new(0), || AtomicU64::new(0));
     /// When the hart's current interrupts-off span began (0: none). A span ends when the code that began it
     /// returns *or when the hart switches threads* (a thread that blocks inside a critical section sleeps
     /// with the span still open in its own frame; the hart's span is what counts).
-    static OFF_START: [AtomicU64; MAX_HARTS] = [const { AtomicU64::new(0) }; MAX_HARTS];
-    static OFF_SITE: [AtomicPtr<Location<'static>>; MAX_HARTS] =
-        [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_HARTS];
+    static OFF_START: Table<AtomicU64> = Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+    static OFF_SITE: Table<AtomicPtr<Location<'static>>> =
+        Table::new(AtomicPtr::new(core::ptr::null_mut()), || {
+            AtomicPtr::new(core::ptr::null_mut())
+        });
     /// When the hart's current BKL hold began (0: not holding), and the syscall it is serving (0: none).
-    static ACQUIRED: [AtomicU64; MAX_HARTS] = [const { AtomicU64::new(0) }; MAX_HARTS];
-    static CURRENT: [AtomicU32; MAX_HARTS] = [const { AtomicU32::new(0) }; MAX_HARTS];
+    static ACQUIRED: Table<AtomicU64> = Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+    static CURRENT: Table<AtomicU32> = Table::new(AtomicU32::new(0), || AtomicU32::new(0));
+
+    /// Size the per-hart tables (OD279).
+    pub fn size_for(harts: usize) {
+        OFF_MAX.init(harts);
+        OFF_START.init(harts);
+        OFF_SITE.init(harts);
+        ACQUIRED.init(harts);
+        CURRENT.init(harts);
+    }
     static HOLDS: [AtomicU64; SYSCALLS] = [const { AtomicU64::new(0) }; SYSCALLS];
     static HOLD_TOTAL: [AtomicU64; SYSCALLS] = [const { AtomicU64::new(0) }; SYSCALLS];
     static HOLD_MAX: [AtomicU64; SYSCALLS] = [const { AtomicU64::new(0) }; SYSCALLS];
@@ -51,7 +62,7 @@ mod on {
     #[inline(always)]
     pub fn off_begin(was_enabled: bool) -> u64 {
         if was_enabled {
-            OFF_START[hart()].store(crate::timer::now(), Relaxed);
+            OFF_START.get(hart()).store(crate::timer::now(), Relaxed);
             1
         } else {
             0
@@ -63,9 +74,9 @@ mod on {
             return;
         }
         let span = crate::timer::now().saturating_sub(start);
-        if span > OFF_MAX[h].load(Relaxed) {
-            OFF_MAX[h].store(span, Relaxed);
-            OFF_SITE[h].store(site as *const _ as *mut _, Relaxed);
+        if span > OFF_MAX.get(h).load(Relaxed) {
+            OFF_MAX.get(h).store(span, Relaxed);
+            OFF_SITE.get(h).store(site as *const _ as *mut _, Relaxed);
         }
     }
 
@@ -75,7 +86,7 @@ mod on {
             return;
         }
         let h = hart();
-        record(h, OFF_START[h].swap(0, Relaxed), site);
+        record(h, OFF_START.get(h).swap(0, Relaxed), site);
     }
 
     /// The hart is about to switch threads: the span so far ends here (the next thread starts its own), at
@@ -83,9 +94,9 @@ mod on {
     #[track_caller]
     pub fn switch_out() {
         let h = hart();
-        record(h, OFF_START[h].swap(0, Relaxed), Location::caller());
+        record(h, OFF_START.get(h).swap(0, Relaxed), Location::caller());
         // (what this hart does next is not the call that is being switched out)
-        CURRENT[h].store(0, Relaxed);
+        CURRENT.get(h).store(0, Relaxed);
     }
 
     /// Interrupts are about to be turned on by something other than the end of a critical section (the idle loop,
@@ -93,20 +104,22 @@ mod on {
     #[track_caller]
     pub fn interrupts_on() {
         let h = hart();
-        record(h, OFF_START[h].swap(0, Relaxed), Location::caller());
+        record(h, OFF_START.get(h).swap(0, Relaxed), Location::caller());
     }
 
     /// A thread has just been resumed (or started) on this hart with interrupts still off: a span begins.
     pub fn switch_in() {
-        OFF_START[hart()].store(crate::timer::now(), Relaxed);
+        OFF_START.get(hart()).store(crate::timer::now(), Relaxed);
     }
 
     pub fn set_syscall(n: usize) {
-        CURRENT[hart()].store(n.min(SYSCALLS - 1) as u32, Relaxed);
+        CURRENT
+            .get(hart())
+            .store(n.min(SYSCALLS - 1) as u32, Relaxed);
     }
 
     pub fn clear_syscall() {
-        CURRENT[hart()].store(0, Relaxed);
+        CURRENT.get(hart()).store(0, Relaxed);
     }
 
     /// A syscall `n` begins: the attribution on this hart and the time to hand back to `syscall_end` (kept by the call itself, on its own stack, so a
@@ -128,20 +141,20 @@ mod on {
 
     /// A take of the big lock finished: it waited `waited` cycles; the hold begins now.
     pub fn bkl_acquired(waited: u64) {
-        let n = CURRENT[hart()].load(Relaxed) as usize;
+        let n = CURRENT.get(hart()).load(Relaxed) as usize;
         WAIT_TOTAL[n].fetch_add(waited, Relaxed);
         WAIT_MAX[n].fetch_max(waited, Relaxed);
-        ACQUIRED[hart()].store(crate::timer::now(), Relaxed);
+        ACQUIRED.get(hart()).store(crate::timer::now(), Relaxed);
     }
 
     /// The outermost release: record the hold against the syscall being served.
     pub fn bkl_released() {
-        let t0 = ACQUIRED[hart()].swap(0, Relaxed);
+        let t0 = ACQUIRED.get(hart()).swap(0, Relaxed);
         if t0 == 0 {
             return;
         }
         let held = crate::timer::now().saturating_sub(t0);
-        let n = CURRENT[hart()].load(Relaxed) as usize;
+        let n = CURRENT.get(hart()).load(Relaxed) as usize;
         HOLDS[n].fetch_add(1, Relaxed);
         HOLD_TOTAL[n].fetch_add(held, Relaxed);
         HOLD_MAX[n].fetch_max(held, Relaxed);
@@ -151,10 +164,10 @@ mod on {
     /// The longest interrupts-off span of any hart since the last `reset`: cycles and where it began.
     pub fn irq_off_max() -> (u64, Option<&'static Location<'static>>) {
         let mut best = (0, None);
-        for h in 0..MAX_HARTS {
-            let v = OFF_MAX[h].load(Relaxed);
+        for h in 0..crate::percpu::count() {
+            let v = OFF_MAX.get(h).load(Relaxed);
             if v > best.0 {
-                let p = OFF_SITE[h].load(Relaxed);
+                let p = OFF_SITE.get(h).load(Relaxed);
                 // SAFETY: the pointer was made from a `&'static Location` in `off_end` (or is null).
                 best = (v, unsafe { p.as_ref() });
             }
@@ -164,9 +177,9 @@ mod on {
 
     /// The longest interrupts-off span of hart `h` since the last `reset`.
     pub fn irq_off_max_on(h: usize) -> (u64, Option<&'static Location<'static>>) {
-        let p = OFF_SITE[h].load(Relaxed);
+        let p = OFF_SITE.get(h).load(Relaxed);
         // SAFETY: as in `irq_off_max`.
-        (OFF_MAX[h].load(Relaxed), unsafe { p.as_ref() })
+        (OFF_MAX.get(h).load(Relaxed), unsafe { p.as_ref() })
     }
 
     pub fn this_hart() -> usize {
@@ -199,8 +212,8 @@ mod on {
     }
 
     pub fn reset() {
-        for h in 0..MAX_HARTS {
-            OFF_MAX[h].store(0, Relaxed);
+        for h in 0..crate::percpu::count() {
+            OFF_MAX.get(h).store(0, Relaxed);
         }
     }
 
@@ -301,6 +314,7 @@ mod off {
     }
     pub fn reset() {}
     pub fn report() {}
+    pub fn size_for(_harts: usize) {}
 }
 
 #[cfg(not(feature = "latency-trace"))]

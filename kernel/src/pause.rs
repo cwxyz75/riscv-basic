@@ -17,15 +17,21 @@
 //! watches (`watch`) every hart keeps a deadline at most 1 ms ahead (a heartbeat). The recording runs in every kernel (one `time` read
 //! and a few relaxed atomics per arm); only the readout is for test kernels: `debug_stat` 216 to 218 (SYSCALLS.md).
 
-use crate::percpu::MAX_HARTS;
+use crate::percpu::Table;
 use core::sync::atomic::{AtomicU64, Ordering};
 use kcore::pause::HartRing;
 
 /// When each hart's timer interrupt is due by what it programmed (`time` counter cycles, `kcore::pause::rearm`; `u64::MAX`: nothing
 /// armed). Written by `armed` before the CSR, with interrupts off, so an interrupt taken afterwards is measured against the value that
 /// raised it or a later one (a lateness is never overstated).
-static ARMED: [AtomicU64; MAX_HARTS] = [const { AtomicU64::new(u64::MAX) }; MAX_HARTS];
-static RINGS: [HartRing; MAX_HARTS] = [const { HartRing::new() }; MAX_HARTS];
+static ARMED: Table<AtomicU64> = Table::new(AtomicU64::new(u64::MAX), || AtomicU64::new(u64::MAX));
+static RINGS: Table<HartRing> = Table::new(HartRing::new(), HartRing::new);
+
+/// Size the per-hart tables (OD279).
+pub fn size_for(harts: usize) {
+    ARMED.init(harts);
+    RINGS.init(harts);
+}
 /// While a timing test measures (until this `now_ns` time), every hart arms its timer at most `HEARTBEAT_NS` ahead (`cap`), so a hart
 /// that the host stops is late for an interrupt whatever it was doing: without it a hart that runs a thread with nothing else armed
 /// (tickless, L13) has no deadline that a pause could make late.
@@ -37,12 +43,12 @@ const SENTINEL_NS: u64 = 1_000_000;
 static SENTINEL_CYCLES: AtomicU64 = AtomicU64::new(0);
 
 fn hart() -> usize {
-    crate::percpu::this().index.load(Ordering::Relaxed) % MAX_HARTS
+    crate::percpu::this().index.load(Ordering::Relaxed)
 }
 
 fn record(h: usize, now: u64, late_cycles: u64) {
     let late_us = crate::timer::ns_from_cycles(late_cycles) / 1000;
-    if let Some(r) = RINGS.get(h) {
+    if let Some(r) = RINGS.try_get(h) {
         r.record(crate::timer::ns_at(now) / 1000, late_us);
     }
 }
@@ -53,7 +59,7 @@ fn record(h: usize, now: u64, late_cycles: u64) {
 /// lateness), unless an interrupt still pending was due earlier, which a re-arm must not hide.
 pub fn armed(cycles: u64) {
     let h = hart();
-    if let Some(a) = ARMED.get(h) {
+    if let Some(a) = ARMED.try_get(h) {
         let now = crate::timer::now();
         let (due, missed) = kcore::pause::rearm(a.load(Ordering::Relaxed), cycles, now);
         a.store(due, Ordering::Relaxed);
@@ -71,7 +77,7 @@ pub fn armed(cycles: u64) {
 pub fn timer_taken() {
     let h = hart();
     let now = crate::timer::now();
-    let Some(a) = ARMED.get(h) else {
+    let Some(a) = ARMED.try_get(h) else {
         return;
     };
     let armed = a.load(Ordering::Relaxed);
@@ -120,10 +126,8 @@ pub fn cap(ev: Option<u64>) -> Option<u64> {
     Some(ev.map_or(beat, |e| e.min(beat)))
 }
 
-fn rings() -> &'static [HartRing] {
-    RINGS
-        .get(..crate::smp::started().clamp(1, MAX_HARTS))
-        .unwrap_or(&[])
+fn rings() -> impl Iterator<Item = &'static HartRing> {
+    RINGS.iter().take(crate::smp::started().max(1))
 }
 
 /// Whether a pause covers `[start_ns, end_ns]` (the `now_ns` clock) for a test whose bound is `bound_us`: seen on two harts (on a
@@ -146,12 +150,14 @@ pub fn covering(start_ns: u64, end_ns: u64, bound_us: u64) -> kcore::pause::Cove
 pub fn overdue_now() -> alloc::vec::Vec<u64> {
     let me = hart();
     let now = crate::timer::now();
-    (0..crate::smp::started().clamp(1, MAX_HARTS))
+    (0..crate::smp::started().max(1))
         .map(|h| {
             if h == me || !crate::percpu::hart(h).online.load(Ordering::Acquire) {
                 return 0;
             }
-            let armed = ARMED.get(h).map_or(u64::MAX, |a| a.load(Ordering::Relaxed));
+            let armed = ARMED
+                .try_get(h)
+                .map_or(u64::MAX, |a| a.load(Ordering::Relaxed));
             if armed != u64::MAX && now > armed {
                 crate::timer::ns_from_cycles(now - armed) / 1000
             } else {
@@ -164,7 +170,7 @@ pub fn overdue_now() -> alloc::vec::Vec<u64> {
 /// This hart is going offline: nothing it armed is waited for any more (the hart takes no wakes), so it is not counted as overdue when it
 /// comes back before it re-arms.
 pub fn forget_armed() {
-    if let Some(a) = ARMED.get(hart()) {
+    if let Some(a) = ARMED.try_get(hart()) {
         a.store(u64::MAX, Ordering::Relaxed);
     }
 }
@@ -175,8 +181,10 @@ pub fn armed_report() -> alloc::string::String {
     use core::fmt::Write as _;
     let mut out = alloc::string::String::new();
     let now = crate::timer::now();
-    for h in 0..crate::smp::started().clamp(1, MAX_HARTS) {
-        let armed = ARMED.get(h).map_or(u64::MAX, |a| a.load(Ordering::Relaxed));
+    for h in 0..crate::smp::started().max(1) {
+        let armed = ARMED
+            .try_get(h)
+            .map_or(u64::MAX, |a| a.load(Ordering::Relaxed));
         if armed == u64::MAX {
             let _ = write!(out, " {h}: none");
         } else if armed >= now {

@@ -1180,7 +1180,7 @@ pub fn leak_oracle() -> usize {
     with_heaps(|h| {
         let mut used = h.run_frames * PAGE_SIZE as usize;
         for class in 0..slab::CLASSES {
-            let cached: usize = (0..crate::percpu::MAX_HARTS)
+            let cached: usize = (0..crate::percpu::count())
                 .map(|i| crate::percpu::hart(i).magazines.len(class))
                 .sum();
             used += (h.slab.objects_of(class).saturating_sub(cached) + h.promise.objects_of(class))

@@ -149,13 +149,14 @@ fn a_sync_wake_places_the_thread_on_the_wakers_hart() {
         "a sync wake did not place the thread on the waker's hart"
     );
     assert_eq!(
-        pokes, 0,
+        pokes.count(),
+        0,
         "a sync wake marked another hart: it is a hand-off, no IPI"
     );
     // the waker did not block after all: the marks that were left out are given now (hart 0 is idle and may run the thread)
     s.push_owed_on(1);
     assert_ne!(
-        s.take_pokes(),
+        s.take_pokes().count(),
         0,
         "the hand-off's marks were never owed to the idle hart"
     );

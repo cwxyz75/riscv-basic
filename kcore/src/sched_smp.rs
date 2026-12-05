@@ -17,6 +17,7 @@
 //!
 //! Pure: no locks, a simulated clock (`tick_on`).
 
+use crate::harts::{AtomicHartSet, HartSet};
 use crate::sched::{State, Tid, MAX_TID, PRIO_MAX};
 use crate::sched2::{Class, Enq, Error, HartRq, Home, Prio, SchedAttr, Sel, ThreadSched, Time};
 use crate::sync::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -27,8 +28,8 @@ use alloc::vec::Vec;
 use core::cell::{RefCell, RefMut};
 use core::ops::{Deref, DerefMut};
 
-/// The most harts (the poke set is a bitmask).
-pub const MAX_HARTS: usize = 64;
+/// The most harts (OD279: the hart sets are sized at boot from the device tree, at most this many).
+pub use crate::harts::MAX_HARTS;
 
 /// The thread table (the spec's `TT`): each thread's `Home`.
 pub type Table = BTreeMap<Tid, Arc<Home>>;
@@ -110,13 +111,16 @@ impl Policy {
     }
 }
 
-/// The three global masks of KERNEL-V1-SPEC 5.2 (bit `h` is hart `h`): `online` (the harts that are part of the scheduler), `idle` (online, nothing running but the idle
+/// The three global hart sets of KERNEL-V1-SPEC 5.2 (hart `h` is bit `h % 64` of word `h / 64`, OD279): `online` (the harts that are part of the scheduler), `idle` (online, nothing running but the idle
 /// thread, nothing queued) and `overloaded` (a thread queued there that the hart is not running). `idle` and `overloaded` are published when a hart's lock is released
 /// after a change, like the hints, and are **read only as hints**: every use is re-checked under the locks, so a stale bit costs a wasted look, never a wrong move.
 struct Masks {
-    online: AtomicU64,
-    idle: AtomicU64,
-    overloaded: AtomicU64,
+    online: AtomicHartSet,
+    /// How many harts `online` holds: the "is this the last online hart" decision of `begin_offline` cannot be made from several words as one step, so it is made on
+    /// this count (a compare-and-swap that never takes it below one), with the hart's own bit claimed first.
+    online_count: AtomicUsize,
+    idle: AtomicHartSet,
+    overloaded: AtomicHartSet,
 }
 
 /// What the other harts may read about hart `h` without its lock: published when `h`'s lock is released after a change, **read
@@ -159,7 +163,7 @@ struct Hq<'a, N: Class, R: Rqs<N> + 'a> {
     g: R::Guard<'a>,
     hint: &'a Hint,
     masks: &'a Masks,
-    bit: u64,
+    hart: usize,
     changed: bool,
 }
 
@@ -182,15 +186,15 @@ impl<N: Class, R: Rqs<N>> Drop for Hq<'_, N, R> {
             let queued = self.g.queued_len() > 0;
             let idle = !queued && self.g.cur_eff() == 0;
             if idle {
-                self.masks.idle.fetch_or(self.bit, Ordering::SeqCst);
+                self.masks.idle.insert(self.hart, Ordering::SeqCst);
             } else {
-                self.masks.idle.fetch_and(!self.bit, Ordering::SeqCst);
+                self.masks.idle.remove(self.hart, Ordering::SeqCst);
             }
             // (negative control: a hart that never says it has a queued thread is never pulled from, and a thread starves in the models)
             if queued && !cfg!(feature = "fault-skip-overloaded") {
-                self.masks.overloaded.fetch_or(self.bit, Ordering::SeqCst);
+                self.masks.overloaded.insert(self.hart, Ordering::SeqCst);
             } else {
-                self.masks.overloaded.fetch_and(!self.bit, Ordering::SeqCst);
+                self.masks.overloaded.remove(self.hart, Ordering::SeqCst);
             }
         }
     }
@@ -224,7 +228,7 @@ pub struct Sched2<N: Class, R: Rqs<N> = Local<N>> {
     deferred: AtomicBool,
     /// The time source of a tickless kernel (L13): when set, every settle first charges the hart's running thread up to it.
     clock: Option<fn() -> Time>,
-    pokes: AtomicU64,
+    pokes: AtomicHartSet,
     pulls: AtomicU64,
     settles: AtomicU64,
     marks: AtomicU64,
@@ -237,7 +241,7 @@ impl<N: Class> Sched2<N, Local<N>> {
     /// `harts` run queues (1 to [`MAX_HARTS`]), each with a normal class made by `make`. Every hart starts with its idle
     /// thread running (`idle(h)` gives its id).
     pub fn new(harts: usize, make: impl Fn() -> N) -> Sched2<N, Local<N>> {
-        assert!((1..=MAX_HARTS).contains(&harts), "1 to 64 harts");
+        assert!((1..=MAX_HARTS).contains(&harts), "1 to 4096 harts");
         Sched2::over(Local::new(harts, make))
     }
 }
@@ -245,21 +249,20 @@ impl<N: Class> Sched2<N, Local<N>> {
 impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     /// The scheduler over run queues that already exist (`rqs.len()` harts), each given its idle thread.
     #[allow(clippy::expect_used)] // INVARIANT: the record was just created on this hart
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the scheduler is built once)
     pub fn over(rqs: R) -> Sched2<N, R> {
         let harts = rqs.len();
-        assert!((1..=MAX_HARTS).contains(&harts), "1 to 64 harts");
+        assert!((1..=MAX_HARTS).contains(&harts), "1 to 4096 harts");
         let s = Sched2 {
             rqs,
             next_tid: AtomicU64::new(1),
             pending: (0..harts).map(|_| AtomicBool::new(false)).collect(),
             online: (0..harts).map(|_| AtomicBool::new(true)).collect(),
-            masks: {
-                let all = u64::MAX >> 64usize.saturating_sub(harts); // (harts is 1 to 64)
-                Masks {
-                    online: AtomicU64::new(all),
-                    idle: AtomicU64::new(all),
-                    overloaded: AtomicU64::new(0),
-                }
+            masks: Masks {
+                online: AtomicHartSet::full(harts),
+                online_count: AtomicUsize::new(harts),
+                idle: AtomicHartSet::full(harts),
+                overloaded: AtomicHartSet::new(harts),
             },
             policy: AtomicU8::new(Policy::Spread as u8),
             pull_looks: AtomicU64::new(0),
@@ -267,7 +270,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             transit: (0..harts).map(|_| AtomicU64::new(0)).collect(),
             deferred: AtomicBool::new(false),
             clock: None,
-            pokes: AtomicU64::new(0),
+            pokes: AtomicHartSet::new(harts),
             pulls: AtomicU64::new(0),
             settles: AtomicU64::new(0),
             marks: AtomicU64::new(0),
@@ -279,7 +282,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             let tid = s.alloc_tid().expect("a counter that starts at 1");
             let home = {
                 let mut q = s.lq(h);
-                q.adopt_idle_as(tid, h as u8);
+                q.adopt_idle_as(tid, h as u16);
                 q.record(tid).expect("just made").home.clone()
             };
             s.rqs.table().insert(tid, home);
@@ -328,7 +331,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             g: self.rqs.lock(x),
             hint: &self.hint[x],
             masks: &self.masks,
-            bit: 1u64 << x,
+            hart: x,
             changed: false,
         }
     }
@@ -374,11 +377,10 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         if v >= self.harts() {
             return true;
         }
-        let m = self.masks.online.load(Ordering::SeqCst);
-        if m & (1u64 << v) == 0 {
+        if !self.masks.online.contains(v, Ordering::SeqCst) {
             return false; // (already offline: `begin_offline` says OK)
         }
-        m & !(1u64 << v) == 0 || self.lq(v).has_pinned(v)
+        self.masks.online_count.load(Ordering::SeqCst) <= 1 || self.lq(v).has_pinned(v)
     }
 
     pub fn harts(&self) -> usize {
@@ -389,11 +391,11 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     pub fn set_online(&self, hart: usize, online: bool) {
         self.online[hart].store(online, Ordering::Release);
         if online {
-            self.masks.online.fetch_or(1 << hart, Ordering::AcqRel);
-        } else {
-            self.masks
-                .online
-                .fetch_and(!(1u64 << hart), Ordering::AcqRel);
+            if self.masks.online.insert(hart, Ordering::AcqRel) {
+                self.masks.online_count.fetch_add(1, Ordering::SeqCst);
+            }
+        } else if self.masks.online.remove(hart, Ordering::AcqRel) {
+            self.masks.online_count.fetch_sub(1, Ordering::SeqCst);
         }
     }
     /// The placement policy in force.
@@ -416,29 +418,37 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         if v >= self.harts() {
             return Err(Error::NoSuchThread);
         }
-        // (the last-hart check and the clearing of the bit are one step: two calls taking each other's hart offline cannot both pass)
+        // (the set spans several words, so "this is the last online hart" is decided on `online_count`, not on a read of the set: the count is taken down by a
+        // compare-and-swap that refuses to take it to zero, which is the one step two calls taking each other's hart offline cannot both pass, since the count they
+        // race on is one word; then the hart's own bit is claimed, and a call that finds it already clear gives its decrement back. A refused call has changed
+        // nothing, so the last hart's bit is never clear, not even for a moment)
         loop {
-            let m = self.masks.online.load(Ordering::SeqCst);
-            if m & (1u64 << v) == 0 {
+            if !self.masks.online.contains(v, Ordering::SeqCst) {
                 return Ok(()); // already offline
             }
-            if m & !(1u64 << v) == 0 {
+            let n = self.masks.online_count.load(Ordering::SeqCst);
+            if n <= 1 {
                 return Err(Error::BadState);
             }
             if self
                 .masks
-                .online
-                .compare_exchange(m, m & !(1u64 << v), Ordering::SeqCst, Ordering::SeqCst)
+                .online_count
+                .compare_exchange(n, n.saturating_sub(1), Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
                 break;
             }
         }
+        if !self.masks.online.remove(v, Ordering::SeqCst) {
+            self.masks.online_count.fetch_add(1, Ordering::SeqCst);
+            return Ok(()); // (another call took it offline between the look and the claim)
+        }
         {
             let mut q = self.lq(v);
             if q.has_pinned(v) {
                 drop(q);
-                self.masks.online.fetch_or(1u64 << v, Ordering::SeqCst);
+                self.masks.online.insert(v, Ordering::SeqCst);
+                self.masks.online_count.fetch_add(1, Ordering::SeqCst);
                 return Err(Error::BadState);
             }
             q.set_offline(true);
@@ -513,10 +523,10 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                     return false;
                 };
                 if blocked {
-                    dst.attach_blocked(r, dest as u8);
+                    dst.attach_blocked(r, dest as u16);
                     // (a sleeper's timer is now on `dest`, which may be asleep with nothing armed: it must look)
                 } else {
-                    dst.attach(r, Enq::Migrated, dest as u8);
+                    dst.attach(r, Enq::Migrated, dest as u16);
                 }
                 true
             }
@@ -579,9 +589,18 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     pub fn resched_pending(&self, hart: usize) -> bool {
         self.pending[hart].load(Ordering::Acquire)
     }
-    /// The harts to send a reschedule IPI to (bitmask), clearing the set.
-    pub fn take_pokes(&self) -> u64 {
-        self.pokes.swap(0, Ordering::AcqRel)
+    /// The harts to send a reschedule IPI to, clearing the set: each is handed to `each` once, lowest first, whoever else is taking at the same time (a word at a
+    /// time, one `swap` each: the ordering of a poke is its hart's bit's own). Allocates nothing: the kernel sends the IPIs from it. Returns how many.
+    pub fn drain_pokes(&self, each: impl FnMut(usize)) -> usize {
+        self.pokes.drain(Ordering::AcqRel, each)
+    }
+    /// The harts to send a reschedule IPI to, clearing the set (for the tests: [`Sched2::drain_pokes`] is the kernel's).
+    pub fn take_pokes(&self) -> HartSet {
+        let mut set = HartSet::new(self.harts());
+        self.drain_pokes(|h| {
+            set.insert(h);
+        });
+        set
     }
     pub fn state(&self, tid: Tid) -> Option<State> {
         self.read_record(tid, |r| r.state)
@@ -663,11 +682,8 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         // consumed). Only the harts the mask names are looked at, and only a thread this hart may take counts, so an idle hart does not spin on work that
         // is pinned elsewhere or in transit. The mask is published under the hart's lock, before it is let go (`Hq::drop`), so a bit that is clear here
         // is one that hart's last change cleared: the same answer the lock would have given, and a queue filled after this read sends its own mark.
-        let mut cand = self.masks.overloaded.load(Ordering::SeqCst) & !(1u64 << h);
-        while cand != 0 {
-            let g = cand.trailing_zeros() as usize;
-            cand &= cand.wrapping_sub(1);
-            if !self.is_online(g) {
+        for g in self.masks.overloaded.iter(Ordering::SeqCst) {
+            if g == h || !self.is_online(g) {
                 continue;
             }
             self.pull_looks.fetch_add(1, Ordering::Relaxed);
@@ -713,7 +729,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
 
     /// An online hart idle with nobody on the way to it that a thread of affinity `aff` may run on (`starved`).
     #[inline(never)]
-    fn idle_hart_for(&self, aff: Option<u8>) -> Option<usize> {
+    fn idle_hart_for(&self, aff: Option<u16>) -> Option<usize> {
         {
             {
                 (0..self.harts()).find(|&x| {
@@ -735,7 +751,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     /// run, and what is left is only as true as the charges; a thread of the process that started or woke on another hart since this hart last looked would
     /// otherwise leave the earlier arming late). A hit that found on another hart is moved to this one, whose next event is then now.
     pub fn next_event_on(&self, hart: usize) -> Option<Time> {
-        let parallel = u64::from(self.masks.online.load(Ordering::Acquire).count_ones());
+        let parallel = self.masks.online_count.load(Ordering::Acquire) as u64;
         if self.clocks.any_alarm() && self.clock.is_some() {
             self.charge_all();
             if self.take_all_cpu_hits() {
@@ -890,10 +906,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     /// `Pack`: the lowest-indexed online hart that runs something below `eff` (idle ones included), found from the masks and the running-priority hints; when every
     /// hart is busy with something at least as good, the `Spread` rule (which then leaves the thread queued where it was).
     fn select_pack(&self, last: usize, eff: Prio) -> usize {
-        let mut cand = self.masks.online.load(Ordering::Acquire);
-        while cand != 0 {
-            let h = cand.trailing_zeros() as usize;
-            cand &= cand.saturating_sub(1);
+        for h in self.masks.online.iter(Ordering::Acquire) {
             if self.view_cur(h) < eff {
                 return h;
             }
@@ -907,10 +920,12 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             return last;
         }
         // an idle hart from the mask (the lowest one with nothing running and nothing queued), without looking at the others
-        let idle =
-            self.masks.idle.load(Ordering::Acquire) & self.masks.online.load(Ordering::Acquire);
-        if idle != 0 {
-            let x = idle.trailing_zeros() as usize;
+        if let Some(x) = self
+            .masks
+            .idle
+            .iter_and(&self.masks.online, Ordering::Acquire)
+            .next()
+        {
             if self.view_cur(x) < eff {
                 return x;
             }
@@ -987,7 +1002,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                 .is_ok()
         {
             self.marks.fetch_add(1, Ordering::Relaxed);
-            self.pokes.fetch_or(1 << x, Ordering::AcqRel);
+            self.pokes.insert(x, Ordering::AcqRel);
         }
     }
 
@@ -1072,10 +1087,10 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     fn pull_work(&self, h: usize) -> usize {
         let mut n = 0;
         // only the harts that say they have a queued thread, lowest first (the mask is a hint: what is found is re-checked under the locks)
-        let mut cand = self.masks.overloaded.load(Ordering::SeqCst) & !(1u64 << h);
-        while cand != 0 {
-            let g = cand.trailing_zeros() as usize;
-            cand &= cand - 1;
+        for g in self.masks.overloaded.iter(Ordering::SeqCst) {
+            if g == h {
+                continue;
+            }
             self.pull_looks.fetch_add(1, Ordering::Relaxed);
             // look at `g` alone, then take both locks in order and look again before moving anything
             let found = {
@@ -1118,7 +1133,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         match again {
             Some((t2, p)) if p > mine => {
                 let rec = src.detach_queued(t2).expect("it was queued");
-                dst.attach(rec, Enq::Migrated, h as u8);
+                dst.attach(rec, Enq::Migrated, h as u16);
                 true
             }
             _ => false,
@@ -1230,7 +1245,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         let tid = self.alloc_tid()?;
         let home = {
             let mut q = self.lq(hart);
-            q.adopt_current_as(tid, attr, affinity.map(|a| a as u8), hart as u8)?;
+            q.adopt_current_as(tid, attr, affinity.map(|a| a as u16), hart as u16)?;
             q.record(tid).expect("just made").home.clone()
         };
         self.rqs.table().insert(tid, home);
@@ -1272,8 +1287,8 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             demoted_window: 0,
             undemoted: 0,
             state: State::Runnable,
-            affinity: affinity.map(|a| a as u8),
-            last_hart: caller as u8,
+            affinity: affinity.map(|a| a as u16),
+            last_hart: caller as u16,
             slice_left: 0,
             deadline: None,
             timer_hard: 0,
@@ -1301,8 +1316,8 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                 tid,
                 attr,
                 State::Runnable,
-                affinity.map(|a| a as u8),
-                target as u8,
+                affinity.map(|a| a as u16),
+                target as u16,
             )?;
             if clock != 0 {
                 q.set_pclock(tid, clock)?;
@@ -1575,7 +1590,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             Some(dst) if dst.is_offline() => Placed::Retry, // (it went offline since `select_hart` looked)
             Some(dst) => match src.detach_woken(tid) {
                 Ok((rec, slept)) => {
-                    dst.attach(rec, Enq::Wake { slept }, target as u8);
+                    dst.attach(rec, Enq::Wake { slept }, target as u16);
                     Placed::Queued(counts)
                 }
                 Err(e) => Placed::Err(e),
@@ -1730,7 +1745,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             return false; // it moved, or the picture changed, while no lock was held
         }
         let rec = src.detach_queued(tid).expect("it was queued");
-        dst.attach(rec, Enq::Migrated, h as u8);
+        dst.attach(rec, Enq::Migrated, h as u16);
         self.pulls.fetch_add(1, Ordering::Relaxed);
         true
     }
@@ -1800,7 +1815,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         // GP1, per class: no online hart runs something a waiting thread would displace there (priority order for the
         // fixed-priority and real-time classes; for round robin, work conservation: no hart idles while a thread it may
         // run waits)
-        let queued: Vec<(usize, Tid, Prio, Option<u8>)> = qs
+        let queued: Vec<(usize, Tid, Prio, Option<u16>)> = qs
             .iter()
             .enumerate()
             .flat_map(|(g, rq)| {

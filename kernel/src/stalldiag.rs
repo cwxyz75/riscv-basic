@@ -8,7 +8,6 @@
 //! pager waits, the object waits with the object's signals now, and the processes. A hart that idles with nothing armed arms a heartbeat `BEAT_NS` ahead,
 //! so the check runs even when no timer would ever fire. A boot without the argument arms nothing and checks nothing.
 
-use crate::percpu::MAX_HARTS;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 /// A hart with nothing armed wakes this often to look (nanoseconds).
@@ -27,9 +26,17 @@ static ON: AtomicU8 = AtomicU8::new(255);
 static SEEN_TAKES: AtomicU64 = AtomicU64::new(0);
 static SEEN_AT: AtomicU64 = AtomicU64::new(0);
 /// The hart is halted in its idle loop (between `before_halt` and `after_halt`).
-static HALTED: [AtomicBool; MAX_HARTS] = [const { AtomicBool::new(false) }; MAX_HARTS];
+static HALTED: crate::percpu::Table<AtomicBool> =
+    crate::percpu::Table::new(AtomicBool::new(false), || AtomicBool::new(false));
 /// When each hart last passed through its idle loop (nanoseconds, 0: never).
-static PASSED: [AtomicU64; MAX_HARTS] = [const { AtomicU64::new(0) }; MAX_HARTS];
+static PASSED: crate::percpu::Table<AtomicU64> =
+    crate::percpu::Table::new(AtomicU64::new(0), || AtomicU64::new(0));
+
+/// Size the tables for `harts` harts (OD279, `smp::size_for`).
+pub fn size_for(harts: usize) {
+    HALTED.init(harts);
+    PASSED.init(harts);
+}
 /// The console's output count when the last report ended (its own lines included): a new report needs output since, so a hang reports once and a slow
 /// test that was silent for a while does not use up the report of a later hang.
 /// Since when every look has found every hart idle (0: some look did not).
@@ -52,7 +59,7 @@ pub fn idle_pass(h: usize) {
         return;
     }
     let now = crate::timer::now_ns();
-    if let Some(a) = PASSED.get(h) {
+    if let Some(a) = PASSED.try_get(h) {
         a.store(now.max(1), Ordering::Relaxed);
     }
     check(h, now);
@@ -69,14 +76,14 @@ pub fn before_halt(h: usize, now: u64, ev: Option<u64>) {
     } else {
         BEAT.store(0, Ordering::Relaxed);
     }
-    if let Some(a) = HALTED.get(h) {
+    if let Some(a) = HALTED.try_get(h) {
         a.store(true, Ordering::SeqCst);
     }
 }
 
 /// The hart woke from its halt, interrupts still off.
 pub fn after_halt(h: usize, now: u64, work: impl FnOnce() -> bool) {
-    if let Some(a) = HALTED.get(h) {
+    if let Some(a) = HALTED.try_get(h) {
         a.store(false, Ordering::SeqCst);
     }
     // (a wake by the heartbeat itself that finds work queued: the heartbeat rescued a lost poke, which without it is a hang; say so)
@@ -106,12 +113,12 @@ fn check(h: usize, now: u64) {
     if now.saturating_sub(SEEN_AT.load(Ordering::Relaxed)) < QUIET_NS {
         return;
     }
-    let started = crate::smp::started().min(MAX_HARTS);
+    let started = crate::smp::started();
     let all_idle = (0..started).all(|x| {
         x == h
-            || HALTED.get(x).is_some_and(|a| a.load(Ordering::SeqCst))
+            || HALTED.try_get(x).is_some_and(|a| a.load(Ordering::SeqCst))
             || PASSED
-                .get(x)
+                .try_get(x)
                 .is_some_and(|a| now.saturating_sub(a.load(Ordering::Relaxed)) < RECENT_NS)
     });
     if !all_idle {
@@ -161,12 +168,12 @@ fn hart_line(h: usize, now: u64) {
     put("running", p.running.load(o));
     put(
         "halted",
-        u64::from(HALTED.get(h).is_some_and(|a| a.load(o))),
+        u64::from(HALTED.try_get(h).is_some_and(|a| a.load(o))),
     );
     put(
         "ms since idle pass",
         PASSED
-            .get(h)
+            .try_get(h)
             .map_or(0, |a| now.saturating_sub(a.load(o)) / 1_000_000),
     );
     put("timer ticks", p.timer_ticks.load(o));
