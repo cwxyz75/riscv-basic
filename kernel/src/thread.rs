@@ -2288,6 +2288,17 @@ pub fn wake_stat(which: u64) -> u64 {
         15 => {
             crate::dtb::boot_arg_value("hostports=").map_or(0, |v| kcore::testlog::host_ports(&v))
         }
+        // 340: which half of the 4 GiB kernel-only boot the kernel line asks for (`kpart=rest`: 1, every Kernel test but the thread-window one;
+        // `kpart=threads`: 2, that one test alone; 0 for any other boot: it runs with the rest). The 4 GiB boot outgrew its 300 s budget as one boot (TESTING.md, Budgets)
+        340 => {
+            if crate::dtb::boot_arg_present("kpart=rest") {
+                1
+            } else if crate::dtb::boot_arg_present("kpart=threads") {
+                2
+            } else {
+                0
+            }
+        }
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
         // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test); CI runs the two as parallel jobs (TESTING.md, OD121)
         13 => {

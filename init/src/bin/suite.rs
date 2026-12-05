@@ -8305,6 +8305,11 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
             memd_climb(jb, &mut held.0, 2, crit)?;
         }
     }
+    let mut trace = alloc::format!(
+        "crit={crit} a0={}/{}",
+        sys::debug_stat(285),
+        sys::debug_stat(245)
+    );
     ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
     ensure!(
         steady >= 4,
@@ -8317,8 +8322,20 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
         "the unmarked hog's commit is refused"
     );
     let mut memd = MemdRig::start(false)?;
+    trace += &alloc::format!(
+        " a1={}/{}/{}",
+        sys::debug_stat(285),
+        sys::debug_stat(245),
+        sys::debug_stat(280)
+    );
     // a session whose job is `jb`, offering `jb` for marking: the policy does not honour offers
     let scope = memd.scope(jb, Some(jb))?;
+    trace += &alloc::format!(
+        " a2={}/{}/{}",
+        sys::debug_stat(285),
+        sys::debug_stat(245),
+        sys::debug_stat(280)
+    );
     ensure_eq!(
         scope.marked,
         0,
@@ -8326,11 +8343,34 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     );
     let me = MemdRig::client(scope.listener)?;
     rt::io::nap(700);
-    let before = MemdRig::stat(memd.ctl)?;
+    let mut before = MemdRig::stat(memd.ctl)?;
+    // The machine's idle work can still give back more than the CRITICAL band (a quarter of its mark) after the steady spell above (CI saw `memd` come
+    // up at LOW on a loaded runner, with this test's hogs untouched), and that is the machine's timing, not `memd`'s policy: top the level up again, each
+    // time from what is free now, until `memd` itself reports CRITICAL (it follows the pressure event). What is asserted is that at CRITICAL, with nothing
+    // marked, `memd` ends nothing.
+    for _ in 0..20 {
+        if before.level == proto::memd::Level::Critical {
+            break;
+        }
+        trace += &alloc::format!(
+            " re-climb at {}/{}",
+            sys::debug_stat(285),
+            sys::debug_stat(280)
+        );
+        memd_climb(jb, &mut held.0, 2, crit)?;
+        rt::io::nap(100);
+        before = MemdRig::stat(memd.ctl)?;
+    }
+    trace += &alloc::format!(
+        " a3={}/{}/{}",
+        sys::debug_stat(285),
+        sys::debug_stat(245),
+        sys::debug_stat(280)
+    );
     ensure_eq!(
         (before.kills, before.marks, before.level),
         (0, 0, proto::memd::Level::Critical),
-        "memd is at CRITICAL with nothing marked: it ends nothing"
+        "memd is at CRITICAL with nothing marked: it ends nothing {trace}"
     );
     ensure!(memd_alive(pa) && memd_alive(pb), "both hogs are alive");
     // `init`'s control connection marks the smaller hog; a client connection cannot
@@ -34597,13 +34637,21 @@ fn a_chain_of_processes_each_holding_the_next_ends_without_nesting() -> Outcome 
             }
         }
     }
+    // (the spares are killed and waited for, not just closed: a process whose last handle closes ends in its own time, and its credit would still be
+    // in the job's count when the next check reads it: 97 against 96 on a local boot)
+    let mut ended: Result<(), Detail> = Ok(());
     for _ in 0..SPARE {
         if let Some(h) = chain.pop() {
+            let _ = sys::process_kill(h, -1);
+            if let Err(d) = wait_signal(h, sig::TERMINATED, 5_000, "a spare process ended") {
+                ended = Err(d);
+            }
             sys::handle_close(h);
         }
     }
     let n = chain.len();
     let built = (|| {
+        ended?;
         ensure!(
             n >= LEAST,
             "only {n} links (process creation refused with {refused:?})"
@@ -41955,6 +42003,10 @@ pub fn app_main() -> i32 {
     const END_OF_RANGE: &str = "counters_refuse_at_their_end";
     // (the stress test that starts children needs the program image the first of these fetches: shard b runs that one too)
     const PREREQ_OF_B: &str = "fetch_the_program_image";
+    // The 4 GiB kernel-only boot runs as two boots (`kpart=rest`, 1: every Kernel test but this one; `kpart=threads`, 2: this one alone): it is 98 s of guest time
+    // by itself and the one boot outgrew its 300 s. Any other boot (`kpart` absent, 0) runs it with the rest.
+    const BIG_THREADS: &str = "more_threads_than_the_old_stack_window_held";
+    let kpart = sys::debug_stat(340);
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
     let in_b = |n: &str| {
@@ -41977,6 +42029,9 @@ pub fn app_main() -> i32 {
             continue;
         }
         if (shard == 5) != (*name == EXHAUST) {
+            continue;
+        }
+        if (kpart == 1 && *name == BIG_THREADS) || (kpart == 2 && *name != BIG_THREADS) {
             continue;
         }
         // the end-of-range counter boot (`shard=e`, 6; T261 A5): its one test and the image fetch it launches children from; no other boot runs it
