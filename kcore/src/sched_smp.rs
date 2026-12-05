@@ -18,7 +18,7 @@
 //! Pure: no locks, a simulated clock (`tick_on`).
 
 use crate::sched::{State, Tid, MAX_TID, PRIO_MAX};
-use crate::sched2::{Class, Enq, Error, HartRq, Home, Prio, SchedAttr, ThreadSched, Time};
+use crate::sched2::{Class, Enq, Error, HartRq, Home, Prio, SchedAttr, Sel, ThreadSched, Time};
 use crate::sync::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -231,10 +231,6 @@ pub struct Sched2<N: Class, R: Rqs<N> = Local<N>> {
     /// The CPU clocks of the processes (OF2), shared by every hart's queue: a charge of a thread of a process adds to its record.
     clocks: Arc<crate::cpuclock::ClockTable>,
     _n: core::marker::PhantomData<N>,
-}
-
-fn allowed(rec: &ThreadSched, hart: usize) -> bool {
-    rec.affinity.is_none_or(|a| a as usize == hart)
 }
 
 impl<N: Class> Sched2<N, Local<N>> {
@@ -677,9 +673,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             self.pull_looks.fetch_add(1, Ordering::Relaxed);
             let src = self.lq(g);
             if src
-                .queued_top_where(&|t| {
-                    src.record(t).is_some_and(|r| allowed(r, h)) && !self.is_in_transit(t)
-                })
+                .queued_top_for(!0, Sel::For(h), &|t| self.is_in_transit(t))
                 .is_some()
             {
                 return true;
@@ -1086,9 +1080,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             // look at `g` alone, then take both locks in order and look again before moving anything
             let found = {
                 let src = self.lq(g);
-                src.queued_top_where(&|t| {
-                    src.record(t).is_some_and(|r| allowed(r, h)) && !self.is_in_transit(t)
-                })
+                src.queued_top_for(!0, Sel::For(h), &|t| self.is_in_transit(t))
             };
             let Some((tid, _)) = found else { continue };
             let moved = self.pull_one(h, g);
@@ -1108,7 +1100,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     }
 
     /// `pull_work`'s move from hart `g`, under both harts' locks: whether a thread came over (a frame of its own: KT13).
-    #[allow(clippy::expect_used)] // INVARIANT: a thread `queued_top_where` found under this lock is queued
+    #[allow(clippy::expect_used)] // INVARIANT: a thread `queued_top_for` found under this lock is queued
     #[inline(never)]
     fn pull_one(&self, h: usize, g: usize) -> bool {
         let (mut dst, mut src) = self.lq2(h, g);
@@ -1119,10 +1111,9 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         // (only the levels this hart would run and that beat `mine` are looked at: a level it would not run is not asked about thread by thread, with this
         // queue's lock held, which is what a long queue of equal threads behind a busy hart cost every pull and every other hart's lock)
         let above = u64::MAX.checked_shl(u32::from(mine) + 1).unwrap_or(0);
-        let again = src.queued_top_where_in(dst.would_run_mask() & above, &|t| {
-            src.record(t)
-                .is_some_and(|r| allowed(r, h) && dst.would_run(r.eff))
-                && !self.is_in_transit(t)
+        // (a thread's level is its effective priority, so the mask is `would_run` for every thread asked about; `allowed` is the index's `Sel::For`)
+        let again = src.queued_top_for(dst.would_run_mask() & above, Sel::For(h), &|t| {
+            self.is_in_transit(t)
         });
         match again {
             Some((t2, p)) if p > mine => {
@@ -1209,18 +1200,14 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     fn push_candidates(&self, g: usize) -> (Option<Tid>, Option<Tid>, Option<Tid>) {
         let src = self.lq(g);
         (
-            src.queued_top_where(&|t| !self.is_in_transit(t))
+            src.queued_top_for(!0, Sel::Any, &|t| self.is_in_transit(t))
                 .map(|(t, _)| t),
-            src.queued_top_where(&|t| {
-                !self.is_in_transit(t) && src.record(t).is_some_and(|r| r.affinity.is_none())
-            })
-            .map(|(t, _)| t),
+            src.queued_top_for(!0, Sel::Movable, &|t| self.is_in_transit(t))
+                .map(|(t, _)| t),
             // (the best normal one: below a real-time thread that other harts may not run, such as while their share is spent, it
             // would otherwise never be offered)
-            src.queued_top_where(&|t| {
-                !self.is_in_transit(t) && src.record(t).is_some_and(|r| r.eff < 32)
-            })
-            .map(|(t, _)| t),
+            src.queued_top_for((1u64 << 32) - 1, Sel::Any, &|t| self.is_in_transit(t))
+                .map(|(t, _)| t),
         )
     }
 
@@ -1715,11 +1702,8 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             return false;
         }
         let cur = self.view_cur(h);
-        let find = |src: &Hq<'_, N, R>| {
-            src.queued_top_where(&|t| {
-                src.record(t).is_some_and(|r| allowed(r, h)) && !self.is_in_transit(t)
-            })
-        };
+        let find =
+            |src: &Hq<'_, N, R>| src.queued_top_for(!0, Sel::For(h), &|t| self.is_in_transit(t));
         let found = find(&self.lq(g));
         let Some((tid, p)) = found else { return false };
         if p < cur {
@@ -1732,11 +1716,8 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     #[allow(clippy::expect_used, clippy::arithmetic_side_effects)] // INVARIANT: a thread found under this lock is queued; queue lengths are small
     #[inline(never)]
     fn balance_move(&self, h: usize, g: usize, tid: Tid, p: Prio) -> bool {
-        let find = |src: &Hq<'_, N, R>| {
-            src.queued_top_where(&|t| {
-                src.record(t).is_some_and(|r| allowed(r, h)) && !self.is_in_transit(t)
-            })
-        };
+        let find =
+            |src: &Hq<'_, N, R>| src.queued_top_for(!0, Sel::For(h), &|t| self.is_in_transit(t));
         let (mut dst, mut src) = self.lq2(h, g);
         if dst.is_offline() {
             return false;

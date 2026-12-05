@@ -690,6 +690,41 @@ fn round_robin_does_not_ping_pong_a_higher_priority_thread_between_harts() {
 }
 
 #[test]
+fn round_robin_settling_both_harts_every_time_does_not_ping_pong_either() {
+    // T339 review: the round-robin class asks `top_for` through the default, which must still hold the pull to the levels this hart would run
+    let s = Sched2::new(2, RoundRobin::new);
+    let _a = s
+        .adopt_current_on(0, SchedAttr { prio: 5, rr: false }, None)
+        .unwrap();
+    let b = s
+        .spawn_on(0, SchedAttr { prio: 7, rr: false }, None)
+        .unwrap();
+    s.reschedule_on(1);
+    assert_eq!(s.current_on(1), b);
+    let _t = s
+        .spawn_on(
+            0,
+            SchedAttr {
+                prio: 10,
+                rr: false,
+            },
+            None,
+        )
+        .unwrap();
+    for _ in 0..20 {
+        for h in 0..2 {
+            s.reschedule_on(h);
+        }
+    }
+    assert!(
+        s.pulls() <= 1,
+        "at most one pull, not a ping-pong: {}",
+        s.pulls()
+    );
+    s.audit(true).unwrap();
+}
+
+#[test]
 fn one_thread_marks_one_hart() {
     // review finding 2: eight harts, seven idle: a spawn owes one poke, not seven
     let s = Sched2::new(8, FixedPrio::new);
