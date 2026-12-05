@@ -52,6 +52,41 @@ fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights, payer: P
     }
 }
 
+/// A **shared** read-only view of VMO `id` (T342, OD305): an object over the same VMO with a handle carrying READ, MAP, DUPLICATE, TRANSFER and INSPECT (never WRITE,
+/// so no mapping is writable and no write is allowed through it; a child made from it copies on write and the original never changes), charged to `payer` as one
+/// object and no page. The object takes a reference of its own on the VMO (`retain`), and gives it back if the charge or the table refuses, so the VMO outlives
+/// every view and the holder of the reference that made it (the kernel's, for the device tree) keeps it for good. QUOTA, NO_MEMORY from the object's charge and the
+/// handle table; BAD_STATE if the VMO is gone (not reachable while its holder holds it).
+#[inline(never)]
+pub fn vmo_view_object<M: PhysMem>(
+    objs: &mut kcore::ipc::Kobjs,
+    handles: &mut kcore::handle::HandleTable,
+    mem: &mut dyn MemAccess<M>,
+    id: u64,
+    payer: Payer,
+) -> Result<Handle, Status> {
+    let rights = Rights(
+        Rights::READ.0
+            | VmoRights::MAP.bits()
+            | Rights::DUPLICATE.0
+            | Rights::TRANSFER.0
+            | Rights::INSPECT.0,
+    );
+    mem.fam(id).vmos.retain(id).map_err(|_| Status::BadState)?;
+    let made = ipc::vmo_object_create_with(
+        objs,
+        handles,
+        id,
+        rights,
+        &mut ipc::Quota::new(mem.jobs(), payer),
+    );
+    if made.is_err() {
+        let f = mem.fam(id);
+        let _ = f.vmos.release(f.mm, f.jobs, id);
+    }
+    made
+}
+
 /// `vmo_create(bytes, job, flags)`: a0 is a size in bytes, rounded up to whole pages; a1 the job the memory is charged to (a handle with
 /// MANAGE), or 0 for the caller's own.
 #[inline(never)]

@@ -154,6 +154,10 @@ pub struct UserState {
     /// The interrupt object that owns each source, by source number: sized once at boot to the controller's source count (`with_irq_slots`;
     /// empty without a controller) and never grown, so no syscall allocates here.
     pub irq_objs: alloc::vec::Vec<Option<kcore::object::ObjId>>,
+    /// The kernel's one retained copy of the device tree (T342, OD305): the VMO store id of a read-only VMO made once at boot (the firmware's seeds zeroed, its
+    /// pages charged to the root job, the kernel's own reference held for good), and the tree's length in bytes. `resource_dtb` makes an object over this
+    /// VMO with a reference of its own and copies nothing. `None`: the machine gave the kernel no tree, or there was no memory for the copy at boot.
+    pub dtb_vmo: Option<(u64, u64)>,
     /// Output of user programs, assembled into lines.
     pub line: String,
     pub pass: u32,
@@ -356,6 +360,7 @@ impl UserState {
             backstops: kcore::limits::Backstops::DEFAULT,
             waits: kcore::wait::WaitTable::new(),
             irq_objs: alloc::vec::Vec::new(),
+            dtb_vmo: None,
             line: String::new(),
             pass: 0,
             fail: 0,

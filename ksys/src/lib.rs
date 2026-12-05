@@ -70,7 +70,7 @@ pub use thread::{
 pub use vmo::{
     commit_right, vmo_and_rights, vmo_call, vmo_commit_resolved, vmo_create_large_abort,
     vmo_create_large_begin, vmo_create_large_finish, vmo_create_large_step, vmo_rw_resolved,
-    LargeMake,
+    vmo_view_object, LargeMake,
 };
 pub use wait::{
     channel_call_ready, channel_call_reply, channel_call_reply_deferred, channel_call_send,
@@ -102,6 +102,37 @@ use kcore::vmofam::MemAccess;
 pub type ReplyErr = (Status, Option<u64>, Option<u64>);
 /// A syscall's reply: the success values (`a1`, `a2`) or a failure.
 pub type Reply = Result<(Option<u64>, Option<u64>), ReplyErr>;
+
+/// The five calls that answer QUOTA or NO_MEMORY at once and wait for nothing, and so **ask** the collector for a pass when they refuse (SFU7, OD306): `vmo_create`,
+/// `process_create`, `thread_spawn`, `job_create` and `channel_write` (its refusal for the queue meter: QUOTA for the peer's job, NO_MEMORY for the budget). (The six
+/// creating calls of KSC6 wait for the pass and are not here.)
+pub const ASK_ON_REFUSAL: [usize; 5] = [
+    abi::syscall::VMO_CREATE,
+    abi::syscall::PROCESS_CREATE,
+    abi::syscall::THREAD_SPAWN,
+    abi::syscall::JOB_CREATE,
+    abi::syscall::CHANNEL_WRITE,
+];
+
+/// Is `n` one of [`ASK_ON_REFUSAL`]'s calls?
+pub fn asks_on_refusal(n: usize) -> bool {
+    ASK_ON_REFUSAL.contains(&n)
+}
+
+/// A refusal of status `status` (the reply's, if it was one) by call `n`, **in the section that refused it** (SFU7, OD306): QUOTA or NO_MEMORY from one of
+/// [`ASK_ON_REFUSAL`]'s calls asks for a pass and lifts the collector (`Registry::on_refusal`), when garbage may exist. The caller wakes the collector outside the
+/// section if `wake`, and lifts it in the section if `lift`. No wait, no sweep work, no other lock: the registry's flag is set under the lock the section holds.
+pub fn ask_on_refusal(
+    objs: &mut kcore::ipc::Kobjs,
+    n: usize,
+    status: Option<Status>,
+) -> kcore::object::Ask {
+    if asks_on_refusal(n) && matches!(status, Some(Status::Quota | Status::NoMemory)) {
+        objs.on_refusal()
+    } else {
+        kcore::object::Ask::default()
+    }
+}
 
 /// The negative-control kernels' switches (the `fault-*` features of `kernel`): each is off in every real kernel.
 #[derive(Clone, Copy, Default)]

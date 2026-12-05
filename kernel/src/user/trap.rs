@@ -2222,6 +2222,11 @@ fn room_decide(s: &mut UserState, r: &Reply) {
     }
 }
 
+/// The status of a refusal in `r` (`None` for a success).
+pub(super) fn status_of(r: &Reply) -> Option<Status> {
+    r.as_ref().err().map(|e| e.0)
+}
+
 pub(super) fn dispatch(
     n: usize,
     a: [u64; 6],
@@ -2239,12 +2244,10 @@ pub(super) fn dispatch(
             room_decide(s, &r);
         }
         // (KSC6, the threshold trigger: when garbage may have piled up the collector is asked, in the section that made the object. **It does no sweep work**: a
-        // creation with room costs what it cost before, whatever the registry holds)
-        let due = creating && s.objs.collect_due();
-        let urgent = creating && s.objs.overdue();
-        // (lifted here, in the section that read the count)
-        super::collector::lift_in_section(urgent);
-        (r, due)
+        // creation with room costs what it cost before, whatever the registry holds. SFU7: the memory-pressure level and the refusal of one of the five calls that
+        // answer at once ask too, and lift the thread, here, in the section that saw them; a refusal waits for nothing)
+        let kick = super::collector::triggers(s, n, creating, status_of(&r));
+        (r, kick)
     });
     if kick {
         super::collector::kick();
@@ -2279,14 +2282,16 @@ fn dispatch_in(
         objs,
         procs,
         irq_objs,
+        dtb_vmo,
         ..
     } = s;
+    let dtb = *dtb_vmo;
     let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
     // (T304, T204) the calls that touch no memory take none of the memory locks and not the caller's address space
     if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;
     }
-    wide_sections(objs, irq_objs, p, n, a, deferred)
+    wide_sections(objs, irq_objs, dtb, p, n, a, deferred)
 }
 
 /// The calls `narrow_sections` left: the kernel's own (before the section over memory, which they do not need), then the `ksys` calls over the
@@ -2295,6 +2300,7 @@ fn dispatch_in(
 fn wide_sections(
     objs: &mut ipc::Kobjs,
     irq_objs: &mut [Option<kcore::object::ObjId>],
+    dtb: Option<(u64, u64)>,
     p: &mut ksys::Process,
     n: usize,
     a: [u64; 6],
@@ -2303,7 +2309,7 @@ fn wide_sections(
     match n {
         // (`DEBUG_WRITE` is answered in `syscall`, before this table: it holds the big lock only for the handle and the tally)
         nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, p, a),
-        nr::RESOURCE_DTB => resource_dtb_call(objs, p, a),
+        nr::RESOURCE_DTB => resource_dtb_call(objs, dtb, p, a),
         nr::TIMER_SET => timer_set_call(objs, p, a),
         nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_objs, p, a),
         nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
@@ -2486,14 +2492,19 @@ fn set_placement_call(objs: &mut ipc::Kobjs, p: &ksys::Process, a: [u64; 6]) -> 
     }
 }
 
-/// `resource_dtb(resource, job)`: a VMO holding a copy of the device tree, its seeds zeroed, charged to the job `a[1]` names (a handle with MANAGE, or 0 for the
-/// caller's own, AC4), whose creation policy may forbid VMOs (ACCESS_DENIED, nothing made).
+/// `resource_dtb(resource, job)`: a read-only VMO object over the kernel's one retained copy of the device tree (T342, OD305), charged as an object to the job
+/// `a[1]` names (a handle with MANAGE, or 0 for the caller's own, AC4), whose creation policy may forbid VMOs (ACCESS_DENIED, nothing made). It copies nothing
+/// and charges no pages: the tree's pages were charged to the root job once, at boot, and the object holds a reference of its own on them.
 #[inline(never)]
-fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) -> Reply {
+fn resource_dtb_call(
+    objs: &mut ipc::Kobjs,
+    dtb: Option<(u64, u64)>,
+    p: &mut ksys::Process,
+    a: [u64; 6],
+) -> Reply {
     ipc::resource_of(objs, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
     let job = ipc::payer_of(objs, &p.handles, p.job, a[1]).map_err(|e| (e, None, None))?;
-    let Some(blob) = crate::dtb::dtb_blob().filter(|b| b.len() <= abi::limits::MAX_DTB_BYTES)
-    else {
+    let Some((id, len)) = dtb else {
         return fail(Status::NotSupported);
     };
     // (AC4: the job's creation policy, before anything is charged; the VMO's object takes the payer it gives, T329)
@@ -2501,18 +2512,13 @@ fn resource_dtb_call(objs: &mut ipc::Kobjs, p: &mut ksys::Process, a: [u64; 6]) 
         Ok(p) => p,
         Err(e) => return fail(ksys::job_status(e)),
     };
-    let id = match dtb_vmo(blob, job) {
-        Ok(id) => id,
-        Err(e) => return fail(e),
-    };
     match dtb_object(objs, p, id, payer) {
-        Ok(hd) => Ok((Some(hd.0), Some(blob.len() as u64))),
+        Ok(hd) => Ok((Some(hd.0), Some(len))),
         Err(e) => fail(e),
     }
 }
 
-/// `resource_dtb`'s VMO `id` as an object with a handle in `p`'s table; on a refusal the VMO goes again. A frame of its own (KT13: a section's
-/// session is a large local).
+/// The view object of `resource_dtb` (`ksys::vmo_view_object`) in a frame of its own (KT13: a section's session is a large local).
 #[inline(never)]
 fn dtb_object(
     objs: &mut ipc::Kobjs,
@@ -2520,49 +2526,23 @@ fn dtb_object(
     id: u64,
     payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
-    let rights = Rights(
-        Rights::READ.0
-            | abi::rights::VmoRights::MAP.bits()
-            | Rights::DUPLICATE.0
-            | Rights::TRANSFER.0
-            | Rights::INSPECT.0, // (its size: `object_get_info`'s VMO topic, AC5)
-    );
     let mut mem = crate::vmofam::Session::call();
-    let made = ipc::vmo_object_create_with(
-        objs,
-        &mut p.handles,
-        id,
-        rights,
-        &mut ipc::Quota::new(mem.jobs(), payer),
-    );
-    if made.is_err() {
-        let f = mem.fam(id);
-        let _ = f.vmos.release(f.mm, f.jobs, id);
-    }
-    made
+    ksys::vmo_view_object(objs, &mut p.handles, &mut mem, id, payer)
 }
 
-/// The VMO of `resource_dtb`, charged to `job`: the tree's bytes with the firmware's seeds zeroed (HD1: they are the kernel's), scrubbed in a heap copy
-/// first so that no frame of the VMO ever holds them. NO_MEMORY: no memory; QUOTA: the job is at a limit.
-#[inline(never)]
-fn dtb_vmo(blob: &[u8], job: JobId) -> Result<u64, Status> {
-    let pages = (blob.len() as u64).div_ceil(4096);
-    let copy = scrubbed_dtb(blob).ok_or(Status::NoMemory)?; // (first: a refusal leaves nothing to undo)
-    let mut mem = crate::vmofam::Session::call();
-    let k = mem.fresh()?;
-    k.vmos.reserve_one()?;
-    let id = k.vmos.create_in(k.jobs, pages, job).map_err(|e| match e {
-        kcore::aspace::VmoError::Quota => Status::Quota,
-        _ => Status::NoMemory,
-    })?;
-    if let Err(e) = k.vmos.write(k.mm, k.jobs, id, 0, &copy) {
-        let _ = k.vmos.release(k.mm, k.jobs, id);
-        return Err(match e {
-            kcore::aspace::VmoError::Quota => Status::Quota,
-            _ => Status::NoMemory,
-        });
-    }
-    Ok(id)
+/// Make the kernel's one retained copy of the device tree (T342, OD305), at boot after the user state: the tree's bytes with the firmware's seeds zeroed
+/// (HD1: they are the kernel's), scrubbed in a heap copy first so that no frame of the VMO ever holds them, in a VMO charged to the root job whole and
+/// held by the kernel's own reference for good (a job's death frees nothing of it). Says what it did on the console; no tree, or no memory for the
+/// copy, leaves `resource_dtb` answering NOT_SUPPORTED.
+pub(crate) fn retain_dtb() -> Result<(), Status> {
+    let Some(blob) = crate::dtb::dtb_blob().filter(|b| b.len() <= abi::limits::MAX_DTB_BYTES)
+    else {
+        return Ok(());
+    };
+    let copy = scrubbed_dtb(blob).ok_or(Status::NoMemory)?;
+    let id = crate::vmofam::vmo_with_bytes(&copy, JobId::ROOT)?;
+    locked_state(|s| s.dtb_vmo = Some((id, blob.len() as u64)));
+    Ok(())
 }
 
 /// A heap copy of the device tree with the firmware's seeds zeroed (HD1). `None`: no memory for it (a call-driven allocation of the tree's size, class
