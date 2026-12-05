@@ -34983,11 +34983,21 @@ fn prot_none_is_a_guard_page() -> Outcome {
 
 /// T306 (KERNEL-V1-SPEC 3.5 as amended 2026-11-30): `process_map` with REPLACE swaps a mapping while two sibling threads read it (crash mode
 /// 142): every read is the old contents or the new, never a hole (a fault would end the child) or a frame the old mapping gave back.
+///
+/// SFU2 (B3), the bound: the child makes 100 rounds, each a swap of eight pages and six read passes of two workers, and the rounds are the claim (a hole or a stale
+/// frame is a race, and each round is another chance to meet it, so they are not cut). It took 16.8 s of guest time in the smoke's four-hart boot (run 47553657481)
+/// and 49 s alone on a developer's machine, where it timed out in two of three full four-hart boots at the old bound of 60 s; the bound is 120 s, 7 times CI's
+/// figure and 2.4 times the slow machine's. The test prints what it took (`progress`) so that a figure past a third of the bound is seen before it fails.
 fn map_fixed_replace_is_atomic() -> Outcome {
+    let t0 = sys::clock_get();
     let (p, _m) = launch(142)?;
-    wait_ended(p, 60_000)?;
+    wait_ended(p, 120_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
+    progress(
+        "map_fixed_replace_is_atomic",
+        format_args!("the child took {} ms", sys::clock_get().saturating_sub(t0)),
+    );
     ensure_eq!(
         code,
         0,
@@ -38975,6 +38985,13 @@ fn instruction_counts_report() -> Outcome {
 
 /// Instructions per operation: `ops` runs of `f` between two `instret` reads, after two to warm the paths.
 fn instr_per_op(ops: u64, mut f: impl FnMut() -> Result<(), Detail>) -> Result<u64, Detail> {
+    // (SFU2: the settle. A thread a row starts has its first turn at the end of this thread's 10 ms slice, on one hart, and so lands in the counted window of
+    // whichever row is running then, adding its start-up (about 13 million instructions of a debug build in all, for the `idle_processes` row's threads) to one
+    // operation of a later row: red smoke 47542710100, the `shared_pi` row at 44.5 times, which #837 mended with a nap in that one row. Done once here for every
+    // row: this thread gives up the hart for a moment before the row's first call, so that whatever an earlier row started runs to its wait outside every window,
+    // as the other rows' children do, and the row begins on a fresh slice. It is before the warm-up, not between it and the window: a row whose own warm-up wakes
+    // threads (the futex rows) is measured with them still waiting to run, as it was before the settle)
+    nap(2)?;
     for _ in 0..2 {
         f()?;
     }
@@ -40105,10 +40122,6 @@ fn scale_idle_processes(n: u64) -> Result<Figures, Detail> {
             Ok(())
         })?,
     ));
-    // (the threads that row started have their first turn at a slice end of this one, one hart, which lands in a later window and adds their start-up, about 13
-    // million instructions of a debug build in all, to one operation of the rows after: red smoke 47542710100, which any change to the counts moves. They run to
-    // their wait here, outside every window, as the other rows' children do)
-    nap(2)?;
     out.push((
         "snapshot_child",
         instr_per_op(8, || {

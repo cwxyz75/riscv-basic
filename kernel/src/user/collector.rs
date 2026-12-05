@@ -57,7 +57,13 @@ pub fn start() {
     if TID.load(Ordering::Acquire) != 0 {
         return;
     }
-    let tid = thread::spawn_free("collector", COLLECTOR_PRIO, main, 0);
+    let tid = thread::spawn_boot(
+        kcore::kwindow::BootKthread::Collector,
+        "collector",
+        COLLECTOR_PRIO,
+        main,
+        0,
+    );
     TID.store(tid, Ordering::Release);
 }
 

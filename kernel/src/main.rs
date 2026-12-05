@@ -253,6 +253,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
             core::hint::black_box(&pad);
             recurse(depth + 1) + usize::from(pad[0])
         }
+        // (SFU2: not a boot thread: a demo feature)
         let t = thread::spawn(
             "overflow",
             10,
@@ -274,6 +275,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     }
     // (KSC6, OD297: the collector, the kernel thread that runs the reachability passes; made before the first user thread, so it is in the threads' baseline)
     user::collector::start();
+    thread::check_boot_kthreads(false); // (SFU2: the kernel threads alive are the boot hart's idle thread and the collector: the window's count, `kwindow::BOOT_THREADS_BEFORE_FIRST_USER`)
     ledger::init();
     let before = user::reported();
     #[cfg(all(feature = "interactive", not(feature = "release-suite")))]
