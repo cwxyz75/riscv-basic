@@ -186,11 +186,11 @@ fn main(_: usize) {
             u64::MAX,
         );
         let before = crate::arch::instret();
-        // (the lift ends when a pass ends, finished or not, or when the count is under the mark: it is lowered in the section that read the count)
+        // (the lift ends when the pass it was asked for has ended and nothing asks again, the count is under the mark and the level is not CRITICAL (`Registry::lift_wanted`):
+        // it is lowered in the section that read that)
         let unit = locked_state(|s| {
             let unit = s.collect_unit(SLICE_BUDGET);
-            let ended = matches!(unit, ksys::Unit::Slice(kcore::object::SweepStep::Done(_)));
-            if (ended || !s.objs.lift_wanted(crate::ledger::PRESSURE.level()))
+            if !s.objs.lift_wanted(crate::ledger::PRESSURE.level())
                 && BOOSTED.swap(false, Ordering::AcqRel)
             {
                 thread::set_priority(thread::current(), COLLECTOR_PRIO);

@@ -48,7 +48,8 @@ fn pressure_moved() -> bool {
 }
 
 pub(super) fn commit_wake_held(sync: bool) {
-    // (SFU7: the collector is woken after the section, when the pressure level moved to one that asks for a pass)
+    // (SFU7: the collector is woken after this closure, when the pressure level moved to one that asks for a pass; the commit runs with the object lock still held by
+    // the enclosing section, as its own wakes do)
     let mut wake_collector = false;
     // (the wakes are made in the same critical section as the commit, and as one batch: every woken thread
     // is runnable before any of them runs, T62)

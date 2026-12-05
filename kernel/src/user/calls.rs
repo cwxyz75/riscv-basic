@@ -921,7 +921,11 @@ pub(super) fn vmo_create_large_call(a: [u64; 6]) -> Reply {
         // (the switch point: nothing is held; another hart takes the locks, and a thread that was woken runs)
         irq::window();
     }
-    match large_section(true, |ctx| ksys::vmo_create_large_finish(ctx, make)) {
+    match large_section_asking(
+        true,
+        |ctx| ksys::vmo_create_large_finish(ctx, make),
+        |r| r.as_ref().err().map(|e| e.0),
+    ) {
         Ok(r) => r,
         // (the caller went while the blocks were taken: the finish did not run, so the VMO is still here to give back)
         Err(e) => give_back(e),
@@ -1820,15 +1824,17 @@ fn spawn_registered(
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn thread_spawn(a: [u64; 6]) -> Reply {
     let pin = thread::take_spawn_pin(); // (T226: the test-only pin is consumed by this call, whatever its outcome)
-    if !thread::user_thread_ids_left() {
-        return bad(Status::NoMemory);
-    }
-    // One critical section (KT9): the kernel stack first (NO_MEMORY with nothing changed), the call, the spawn and the spawner's half of the registration.
-    // The new thread's first act is to take the object lock, so it cannot run a line of `user_thread_main` (or exit) before that half is done (L20).
-    // (SFU7: a refusal asks the collector for a pass in this very section and wakes it after; it waits for nothing)
+                                        // One critical section (KT9): the kernel stack first (NO_MEMORY with nothing changed), the call, the spawn and the spawner's half of the registration.
+                                        // The new thread's first act is to take the object lock, so it cannot run a line of `user_thread_main` (or exit) before that half is done (L20).
+                                        // (SFU7: a refusal, the ids check included, asks the collector for a pass in this very section and wakes it after; it waits for nothing. A pass can free a
+                                        // process only a cycle held, and its threads' ids come back)
     let mut wake = false;
     let r = locked_state(|s| {
-        let r = thread_spawn_locked(s, a, pin);
+        let r = if thread::user_thread_ids_left() {
+            thread_spawn_locked(s, a, pin)
+        } else {
+            Err((Status::NoMemory, None, None))
+        };
         let status = r.as_ref().err().map(|e| e.0);
         wake = collector::refused_in_section(s, nr::THREAD_SPAWN, status);
         r

@@ -2506,6 +2506,12 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
     let root = root_job()?;
     // (room for the four VMOs and a little over: one more of eight pages is refused)
     let j = job_kb(root, u64::MAX, u64::MAX, VMOS * PAGES + 2, u64::MAX)?;
+    // (the collector idle first: a pass that begins between the garbage and the first refusal would free it, and the refusal would not be one)
+    let until = sys::clock_get() + 2000;
+    while sys::debug_stat(326) != 0 {
+        ensure!(sys::clock_get() < until, "the collector never went idle");
+        rt::io::nap(2);
+    }
     let r = (|| {
         // two pairs; the four VMOs, committed, go into the first pair's queue, then each pair's far end into the other's queue: b holds d and d holds b
         let p1 = ok(sys::channel_create_in(j), "the first pair")?;
@@ -28458,8 +28464,8 @@ fn resource_dtb_is_a_read_only_view_of_one_retained_copy() -> Outcome {
     // a job that had a view dies: the kernel's copy lives
     let doomed = job(root, u64::MAX, u64::MAX, u64::MAX)?;
     let v = ok(sys::resource_dtb_in(res, doomed), "a view charged to a job")?;
+    sys::handle_close(doomed); // (the view is alive when the job's handle goes, and goes after it)
     sys::handle_close(v.a1 as u64);
-    sys::handle_close(doomed);
     let again = ok(sys::resource_dtb(res), "a view after the job went")?;
     ensure_eq!(again.a2, len, "the same tree");
     ensure_eq!(

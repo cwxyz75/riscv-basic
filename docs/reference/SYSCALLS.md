@@ -746,6 +746,8 @@ closing the last handle to a VMO frees it once nothing maps it.
 
 ### vmo_create(bytes, job, flags) -> status, handle
 
+**QUOTA or NO_MEMORY from this call can be transient** (SFU7, OD306): the refusal is answered at once, asks the collector for a pass in the section that refused it, and a retry after a collection may succeed ("Object lifetime").
+
 New zero-filled VMO, **charged to a job for its whole size when it is made** (OD192, T297): `job` is
 a job handle with MANAGE, or 0 for the caller's own job (a creation policy that denies VMOs there is ACCESS_DENIED, after the handle checks). The charge is the VMO's pages and the leaves of its page index (one leaf of kernel bytes per 64 pages, `kcore::pagemap::LEAF_BYTES`: 780 bytes, its 64 slots at their size class and its share of the index's chunks), and the machine's commit is charged the kernel heap's frames for those leaves (OD228: `kcore::pagemap::PROMISE_LEAF_BYTES` a leaf, kept by the heap as headroom only a build of a promised leaf takes; a commit with no room for them is NO_MEMORY), so a touch of any of its pages afterwards takes a frame the machine has promised and never fails for want of one, and never charges anyone. `flags` (MM6): bit 0 `RESIZABLE` makes the VMO's size changeable (`vmo_set_size`); bit 1 `RESERVE` makes a **reserve** VMO (OD192): nothing is charged for its pages when it is made, `vmo_commit` commits pages and charges them, and a touch of a page nobody committed is a page fault that ends the process (a `vmo_write` of such a page is BAD_STATE, a `vmo_read` of it reads zeros, and a kernel copy to or from it through a user pointer is INVALID_ARGS); bit 2 `LARGE` makes a **large-page VMO** (T318, OD235 (6), NT's `MEM_LARGE_PAGES`; ABI version 8; see below); any other bit is INVALID_ARGS. The handle carries the VMO rights (DUPLICATE, TRANSFER, READ, WRITE, EXECUTE, MAP, RESIZE; a LARGE VMO's handle has no RESIZE), and **COMMIT only for a RESERVE VMO** (OD213 (6), T307: RESERVE is the opt-in, since committing an ordinary VMO spends nobody's quota; the right to charge a job by committing is the RESERVE creator's, to narrow away before handing the VMO on). The size is in bytes, rounded up to whole pages (the VMO topic of `object_get_info` reports the rounded size). Errors: INVALID_ARGS (`bytes` is 0 or
 above `abi::user::TOP`); BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`job`: no MANAGE, or a creation policy that denies VMOs there or above it); QUOTA (the job's pages, kernel bytes or objects: a job at one of its limits, or one above it); NO_MEMORY (the machine's commit limit: no more pages can be promised, or the object cap). A refused create changes nothing. **LARGE** (T318): `bytes` must be a whole number of 2 MiB blocks (`abi::vmo_flags::LARGE_BLOCK_BYTES`) and LARGE comes alone (not with RESIZABLE or RESERVE): INVALID_ARGS otherwise. Every block is committed **at the call**, as 512 physically contiguous frames aligned to 2 MiB taken from the allocator, zeroed and entered in the VMO's index (the call takes them a block at a time, with the locks let go between blocks, so it is not an atomic step for the machine, but the VMO is not reachable until it is whole); the VMO is charged whole as an ordinary one is (its pages, its index leaves) and its pages are also counted as the job's **large pages** (the JOB topic's `large_pages_used`), which the job and every ancestor may hold only up to their `large_pages` limit (the eighth word of the limits record: `u64::MAX` none of its own, 0 none allowed; the grant NT makes with `SeLockMemoryPrivilege`): QUOTA when that limit is spent; NO_MEMORY when the allocator has no aligned block (large pages need contiguous memory, and a machine that has run a while may have none: NT's `MEM_LARGE_PAGES` fails the same way), with every block taken so far given back and nothing charged. A LARGE VMO is never reclaimed or swapped, has no child (`vmo_create_child` refuses it), is never resized or decommitted (it is not RESIZABLE and its handle has no RESIZE: `vmo_set_size` and `vmo_decommit` refuse it, see their entries), and is not a pager's, device or DMA VMO. A mapping of it uses 2 MiB leaves (`process_map`, below). The machine's commit limit is its RAM less the kernel's own reserve, which is outside the ledger: since T255 (OD216) the kernel's heap, the IOMMU's frames and the kernel-stack slots are charged against the commit as the kernel's own, and the reserve is only what the commit cannot cover (the stack window's page tables, the harts' frame caches and the class-N reserve the heap draws on for what must not fail, OD223, sized from the harts and the user-thread backstop: `debug_stat` 236 and 240), so a user's commit can be refused (NO_MEMORY) by the kernel's own use, and the kernel's heap by the users'. Tests: `vmo_*` in `init`, `kcore/tests/commit_model.rs`, `a_machine_filled_from_several_jobs_is_refused_at_calls_and_no_page_fails`, `a_touch_of_an_uncommitted_reserve_page_ends_the_toucher`; LARGE: `kcore/tests/large_vmo.rs`, `vmo_create_large_rows` and `a_jobs_large_page_limit_is_the_eighth_word` (`ksys/tests/vmo_calls.rs`), `a_large_vmo_maps_with_no_level_zero_tables`, `a_large_vmo_refuses_children_and_partial_protect` and `a_jobs_large_page_limit_refuses_one_more` in `init`.
@@ -880,7 +882,7 @@ kernel keeps one copy** (T342, OD305): at boot it makes a VMO of the scrubbed tr
 over that same VMO (the VMO store's reference count, so the pages are shared by every holder: a read through one handle is a read of the pages every other sees) and copies nothing. So the call charges **one
 object** (and its record bytes) to the named job and **no page**, takes no memory for a copy (no NO_MEMORY from one), and a job's death, or the close of every view, frees nothing of the kernel's copy. No
 handle carries WRITE and none can be given it (a duplicate or a replacement cannot add a right: ACCESS_DENIED; `process_map` with W is ACCESS_DENIED), so the pages never change after boot; a child made
-from a view (`vmo_create_child`) copies on write into pages of its own. `resource` needs MANAGE. `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits and creation policy the object is charged to (AC4, P5).
+from a view (`vmo_create_child`) copies on write into pages of its own (a SNAPSHOT child is charged to the VMO's job, the root, so only a caller with that authority makes one). `resource` needs MANAGE. `job` is a job handle with MANAGE, or 0 for the caller's own job: the job whose limits and creation policy the object is charged to (AC4, P5).
 Errors, in order: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED (`resource` without MANAGE, or `job` without MANAGE or a job that denies VMOs); NOT_SUPPORTED if the kernel found no tree at boot (or one over `MAX_DTB_BYTES`,
 16 MiB, which the boot refuses: the number is shared with `kcore::fdt::MAX_BOOT_DTB_BYTES`, and a host test holds a `MAX_HARTS`-hart tree, about 3 MB, under it); QUOTA if the named job is out of objects or its handle table
 is full; NO_MEMORY if the kernel has no memory for the object or its handle (or its koids are at their end). The tree is data from the firmware: the reader (`kcore::fdt::parse`) is hostile-input safe.
@@ -1067,6 +1069,8 @@ whose domain was destroyed or that is being revoked, or whose move did not compl
 IO8, its file disabled so that it sends nothing); NO_MEMORY (the calling hart's file has no free identity: nothing changed).
 
 ### process_create(job) -> status, handle
+
+**QUOTA or NO_MEMORY from this call can be transient** (SFU7, OD306): the refusal is answered at once, asks the collector for a pass in the section that refused it, and a retry after a collection may succeed ("Object lifetime").
 
 A new, empty, not yet started process: an address space with nothing mapped and an empty handle
 table, charged to a job (S4.5): `job` is a job handle with MANAGE, or 0 for the caller's own
@@ -1277,6 +1281,8 @@ port's job. A job
 record lives while any process, VMO, job object or child job holds it.
 
 ### job_create(parent, limits, size) -> status, handle
+
+**QUOTA or NO_MEMORY from this call can be transient** (SFU7, OD306): the refusal is answered at once, asks the collector for a pass in the section that refused it, and a retry after a collection may succeed ("Object lifetime").
 
 A child of `parent` (MANAGE) with the limits record of `size` bytes at `limits`, a versioned `(ptr, size)` record ("Versioned records", AC3). **The record** is little-endian `u64` words, `abi::job_limits`: the first
 version is words 0 to 7 (`MIN_BYTES`, 64): processes, threads, pages, jobs, objects, queued IPC bytes, kernel bytes (OD213 (8)) and large pages (the pages of LARGE VMOs the job and below it
@@ -1577,6 +1583,8 @@ Tests: `channel_basics`, `channel_model`.
 
 ### channel_write(channel, bytes, nbytes, handles, nhandles) -> status
 
+**QUOTA or NO_MEMORY from this call can be transient** (SFU7, OD306): the refusal is answered at once, asks the collector for a pass in the section that refused it, and a retry after a collection may succeed ("Object lifetime").
+
 Queues a message on the peer. The listed handles leave the caller's table and travel in
 the message; they appear in the receiver's table when it reads.
 Rights: `channel` needs WRITE; every listed handle needs TRANSFER.
@@ -1812,6 +1820,8 @@ destination buffer of a read while the read is copying, the read fails with INVA
 takes nothing until its copy has succeeded)."
 
 ### thread_spawn(process, args, size) -> status, handle, tid
+
+**QUOTA or NO_MEMORY from this call can be transient** (SFU7, OD306): the refusal is answered at once, asks the collector for a pass in the section that refused it, and a retry after a collection may succeed ("Object lifetime").
 
 Create and start a thread in a running process, with its stack. `args` and `size` are a versioned `(ptr, size)` record ("Versioned records", AC3), 56 bytes in its first and only version, `abi::spawn::ARGS_BYTES` (the reserved word at offset 56 is gone; a longer record is read with a zero tail), little endian:
 

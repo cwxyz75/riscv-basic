@@ -812,8 +812,8 @@ fn memory_pressure_asks_for_a_pass_and_critical_lifts_the_collector() {
     );
     assert!(m.us.objs.lift_wanted(Level::Critical));
     assert!(
-        !m.us.objs.lift_wanted(Level::Low),
-        "LOW does not hold a lift"
+        m.us.objs.lift_wanted(Level::Low),
+        "the lift asked for holds until the pass ends, whatever the level does"
     );
     // the pass the ask began is the collector's, a slice at a time, and it ends (the lift ends with it in the kernel)
     let mut slices = 0;
@@ -823,6 +823,98 @@ fn memory_pressure_asks_for_a_pass_and_critical_lifts_the_collector() {
         assert!(slices < 100);
     }
     assert!(m.us.objs.last_freed() > 0, "the cycle was freed");
+    assert!(
+        !m.us.objs.lift_wanted(Level::Low),
+        "the lift ended with the pass"
+    );
+}
+
+/// An event with nothing to free: a pair, one end closed while the other is held.
+fn idle_event(m: &mut Model) {
+    let h = event_create(&mut m.us.objs, &mut m.us.ktable).unwrap();
+    let d =
+        m.us.ktable
+            .duplicate(&mut m.us.objs, h, abi::rights::Rights::SAME)
+            .unwrap();
+    let _ = m.us.ktable.close(&mut m.us.objs, d); // (a reference dropped while the object lives on)
+}
+
+/// The lift a refusal asks for lasts until a pass that began after the request has ended (not one unit of it); a refusal while a pass is already running lifts too,
+/// and wakes nobody (that pass began before the refusal's garbage was made, so the next is wanted); a pass that frees nothing earns no lift for the next ask, which
+/// still asks (a program that refuses itself over and over cannot hold the collector up).
+#[test]
+fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
+    let mut m = with_garbage();
+    assert_eq!(
+        m.us.objs.on_refusal(),
+        Ask {
+            wake: true,
+            lift: true
+        }
+    );
+    let mut units = 0;
+    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() {
+        assert!(
+            m.us.objs.lift_wanted(Level::Normal),
+            "lowered before the pass ended (unit {units})"
+        );
+        let _ = m.unit(false);
+        units += 1;
+    }
+    assert!(units > 2);
+    assert!(
+        !m.us.objs.lift_wanted(Level::Normal),
+        "the lift ended with the pass"
+    );
+    // a refusal while a pass runs
+    let mut m = with_garbage();
+    m.us.objs.want_pass();
+    let _ = m.unit(false);
+    assert!(m.us.objs.sweep_active() && !m.us.objs.garbage_possible());
+    assert_eq!(
+        m.us.objs.on_refusal(),
+        Ask {
+            wake: false,
+            lift: true
+        },
+        "the running pass is hurried"
+    );
+    settle(&mut m);
+    // unproductive: a pass that frees nothing
+    idle_event(&mut m);
+    m.us.objs.want_pass();
+    settle(&mut m);
+    assert_eq!(m.us.objs.last_freed(), 0);
+    idle_event(&mut m);
+    assert_eq!(
+        m.us.objs.on_refusal(),
+        Ask {
+            wake: true,
+            lift: false
+        }
+    );
+    assert!(!m.us.objs.lift_wanted(Level::Normal));
+    // a pass that frees something earns it back
+    let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
+    cycle(&mut m.us.objs, &mut m.us.ktable).unwrap();
+    let mine: Vec<abi::Handle> =
+        m.us.ktable
+            .handle_values()
+            .filter(|h| !before.contains(&h.0))
+            .collect();
+    for h in mine {
+        let _ = m.us.ktable.close(&mut m.us.objs, h);
+    }
+    settle(&mut m);
+    assert!(m.us.objs.last_freed() > 0);
+    idle_event(&mut m);
+    assert_eq!(
+        m.us.objs.on_refusal(),
+        Ask {
+            wake: true,
+            lift: true
+        }
+    );
 }
 
 /// A refusal of each of the five calls asks and lifts, in the section that refused it, and does no sweep work; any other call, and any other status, does not
