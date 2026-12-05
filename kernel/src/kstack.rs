@@ -1,5 +1,5 @@
 //! Kernel stacks from frames (slice T, T-SPEC.md section 4). A kernel thread's stack is four frames
-//! mapped into a window of its own (`abi::layout::KSTACK_WINDOW_BASE`), at the top of a 32 KiB slot whose
+//! mapped into a window of its own (sized and placed at boot, below), at the top of a 32 KiB slot whose
 //! lower half stays **unmapped**: a stack that overflows runs into the guard and faults, and the trap
 //! entry (`trap.rs`) recognises that and stops with a report on a per-hart emergency stack instead of
 //! corrupting a neighbour. Stacks no longer come out of the kernel heap.
@@ -31,16 +31,32 @@
     clippy::unreachable
 )] // KT3 (KERNEL-V1-SPEC 7.4): no panic a program can cause; remaining sites carry `#[allow] // INVARIANT:` (scripts/kernel_allows.py)
 
-use abi::layout::{KSTACK_BYTES, KSTACK_SLOT_BYTES, KSTACK_WINDOW_BASE, KSTACK_WINDOW_SIZE};
+use abi::layout::{KSTACK_BYTES, KSTACK_SLOT_BYTES};
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kcore::frame::PAGE_SIZE;
 use kcore::kslots::{Mapped, Refused, SlotPages, SlotSet, TRIM_BATCH};
+use kcore::kwindow::Window;
 use kcore::pagetable::Perms;
 
 const PAGES: u64 = KSTACK_BYTES / PAGE_SIZE;
-/// How many slots the window holds.
-pub const MAX_SLOTS: u32 = (KSTACK_WINDOW_SIZE / KSTACK_SLOT_BYTES) as u32;
+/// The window's first address and its slot count: boot-time values (OD293), set once by [`init`] on the boot hart before any slot is made and read
+/// with no lock afterwards.
+static WINDOW_BASE: AtomicU64 = AtomicU64::new(0);
+static WINDOW_SLOTS: AtomicU64 = AtomicU64::new(0);
+
+/// The kernel-stack window of this boot (empty until [`init`] places it).
+pub fn window() -> Window {
+    Window {
+        base: WINDOW_BASE.load(Ordering::Relaxed),
+        slots: WINDOW_SLOTS.load(Ordering::Relaxed),
+    }
+}
+
+/// How many slots the window holds: a slot for every user thread the backstop allows and a few for the kernel's own threads (`kcore::kwindow`).
+pub fn max_slots() -> u32 {
+    u32::try_from(WINDOW_SLOTS.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
+}
 
 struct Slots {
     /// Which slots are in use, free (mapped) and unmapped (`kcore::kslots`). Both its lists keep room for every slot made, so a free or a trim
@@ -73,7 +89,7 @@ static SLOTS: klock::Spin<Slots, crate::bkl::Machine> = klock::Spin::new(
     klock::Class::Kstack,
     0,
     Slots {
-        set: SlotSet::new(MAX_SLOTS),
+        set: SlotSet::new(0), // (sized by `init`)
         refused: 0,
         over_commit: 0,
         trimmed: 0,
@@ -121,9 +137,9 @@ impl KStack {
     }
 }
 
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot < the window's slot count (the allocator hands out indices below it)
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: slot < the window's slot count (the allocator hands out indices below it), and the window ends inside the region
 fn slot_base(slot: u32) -> u64 {
-    KSTACK_WINDOW_BASE + u64::from(slot) * KSTACK_SLOT_BYTES
+    WINDOW_BASE.load(Ordering::Relaxed) + u64::from(slot) * KSTACK_SLOT_BYTES
 }
 
 /// The lowest stack page of `slot` (its stack pages are the top `PAGES` pages of the slot).
@@ -545,13 +561,71 @@ impl KStack {
     }
 }
 
-/// Make the first slot now (boot, before the kernel half is snapshotted), so the window's top-level
-/// page-table entry exists; the slot goes on the free list.
+/// Size and place the window (boot, once, on the boot hart, before any slot is made; OD293): a slot for every user thread the backstop allows and a few for
+/// the kernel's (`kcore::kwindow::slots_for_ram` of the machine's memory), at a random whole GiB of the region the layout gives it (HD3: the first position
+/// under `kaslr=off`, with no seed or under `aslr=off`). The trap entry is told its bounds.
+#[allow(clippy::panic)] // INVARIANT: boot code: a machine whose window does not fit the region (RAM above the 64 GiB the direct map reaches, which the memory map refuses) cannot run
+fn plan(ram: u64) -> Window {
+    let slots = kcore::kwindow::slots_for_ram(ram);
+    let off = crate::dtb::boot_arg_value("kaslr=").as_deref() == Some("off");
+    let positions = kcore::kwindow::positions(slots);
+    let pick = if off {
+        0
+    } else {
+        crate::entropy::placement_below(positions)
+    };
+    let Some(w) = kcore::kwindow::window_at(slots, pick) else {
+        panic!("the kernel-stack window of {slots} slots does not fit its region ({positions} positions)");
+    };
+    WINDOW_BASE.store(w.base, Ordering::Relaxed);
+    WINDOW_SLOTS.store(w.slots, Ordering::Relaxed);
+    crate::arch::set_stack_window(w.base, w.end());
+    if !crate::RELEASE {
+        use core::fmt::Write;
+        let _ = writeln!(
+            crate::console::Console,
+            "kaslr: stack window at {:#x}, {} slots",
+            w.base,
+            w.slots
+        );
+    }
+    w
+}
+
+/// Make the window's top-level page-table entries, one level-1 table for each GiB of it: the user address spaces copy the kernel half's top-level entries
+/// when they are made (OD41), so every entry the window will ever need must exist before the kernel half is snapshotted. The level-0 tables are made as
+/// slots are first used. All or nothing (the caller holds no lock).
+#[allow(clippy::panic)] // INVARIANT: boot code: the kernel half needs its window's entries to run threads, and the frames are there at boot
+fn build_window_tables(w: Window) {
+    let _kpt = crate::kmem::KPT.lock();
+    let mut k_g = crate::kmem::frames();
+    let k = k_g.parts();
+    // (every 2 MiB slot is "mapped by a block", so no level-0 table is built: the walk stops at the level-1 tables)
+    let built = crate::kmem::kernel_table().build_tables_by(
+        k.mm,
+        w.base,
+        w.gibs().saturating_mul(kcore::kwindow::GIB / PAGE_SIZE),
+        &|_| true,
+    );
+    match built {
+        Ok(n) if n == w.gibs() => {}
+        other => panic!(
+            "the kernel-stack window's {} top-level tables: {other:?}",
+            w.gibs()
+        ),
+    }
+}
+
+/// Place the window and make its first slot now (boot, before the kernel half is snapshotted), so the window's top-level page-table entries exist; the
+/// slot goes on the free list.
 #[allow(clippy::panic)] // INVARIANT: boot code: the first slot must exist for the boot thread to get a stack
 pub fn init() {
+    let w = plan(crate::kmem::stats().memory_frames.saturating_mul(PAGE_SIZE));
+    build_window_tables(w);
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.parts();
     let mut s = slots();
+    s.set.set_max(max_slots());
     let slot = match s.set.take_mapped(&mut Map) {
         Ok(slot) => slot,
         Err(e) => panic!("memory for the first kernel stack slot: {e:?}"),
@@ -626,8 +700,8 @@ pub fn leaf_frames_held() -> usize {
     MAPPED.load(Ordering::Relaxed) as usize * (PAGES as usize)
 }
 
-/// The frames the stack window holds: the mapped slots' pages, plus the page-table frames under every slot made: one level-1 table for the
-/// window and one level-0 table per 64 slots (2 MiB of window), which stay when a slot is trimmed. The arithmetic is
+/// The frames the stack window holds: the mapped slots' pages, plus the page-table frames under it: one level-1 table for each GiB of the window (made
+/// with it) and one level-0 table per 64 slots made (2 MiB of window), which stay when a slot is trimmed. The arithmetic is
 /// `kcore::kwindow::stack_window`, proved by Kani against a page-by-page count, holes included.
 fn formula(s: &Slots) -> usize {
     usize::try_from(kcore::kwindow::stack_window(
@@ -635,6 +709,7 @@ fn formula(s: &Slots) -> usize {
         u64::from(s.set.mapped()),
         PAGES,
         KSTACK_SLOT_BYTES,
+        window().gibs(),
     ))
     .unwrap_or(usize::MAX)
 }
@@ -649,12 +724,9 @@ pub fn frames_walked() -> (usize, usize) {
     let _kpt = crate::kmem::KPT.lock();
     let mut k_g = crate::kmem::frames();
     let k = k_g.parts();
+    let w = window();
     let walked = crate::kmem::kernel_table()
-        .frames_in_range(
-            k.mm,
-            KSTACK_WINDOW_BASE,
-            KSTACK_WINDOW_BASE.wrapping_add(KSTACK_WINDOW_SIZE),
-        )
+        .frames_in_range(k.mm, w.base, w.end())
         .total();
     (usize::try_from(walked).unwrap_or(usize::MAX), formula(&s))
 }

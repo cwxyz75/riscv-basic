@@ -360,7 +360,7 @@ fn set_commit_limit(t: &Terms) {
     let ram = total * kcore::frame::PAGE_SIZE;
     let harts = crate::smp::started();
     let slots =
-        kcore::limits::Backstops::for_ram(ram, crate::kstack::MAX_SLOTS as usize).user_threads;
+        kcore::limits::Backstops::for_ram(ram, crate::kstack::max_slots() as usize).user_threads;
     let reserve = kcore::limits::kernel_reserve_frames(harts, slots);
     let unbacked = t.committed.saturating_sub(backed(t));
     let room = t.free.saturating_sub(unbacked).saturating_sub(reserve);

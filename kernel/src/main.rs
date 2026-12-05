@@ -337,9 +337,11 @@ impl core::fmt::Display for Trace {
             emergency_top,
         );
         let boot = smp::boot_stack(index).unwrap_or((0, 0));
-        let Some((sp, top)) =
-            kcore::stackwalk::live_stack(arch::stack_pointer() as u64, &[boot, emergency])
-        else {
+        let Some((sp, top)) = kcore::stackwalk::live_stack(
+            arch::stack_pointer() as u64,
+            kstack::window(),
+            &[boot, emergency],
+        ) else {
             return Ok(());
         };
         let text = kmem::sections().text;

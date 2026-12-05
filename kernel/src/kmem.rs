@@ -1066,7 +1066,7 @@ pub fn init() {
     // (PL8) the DMA backstop is derived from RAM, like the others
     let dma_cap = kcore::limits::Backstops::for_ram(
         (memory_frames as u64).saturating_mul(PAGE_SIZE),
-        crate::kstack::MAX_SLOTS as usize,
+        kcore::kwindow::slots_for_ram((memory_frames as u64).saturating_mul(PAGE_SIZE)) as usize,
     )
     .dma_total_pages;
     *JOBS.lock() = Some(kcore::job::Jobs::new());

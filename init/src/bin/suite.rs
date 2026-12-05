@@ -15548,7 +15548,6 @@ fn the_object_cap_is_reached_without_a_kernel_panic() -> Outcome {
 /// restated here, from the frame count the kernel reports (stat 102), so a change to either side fails the test.
 fn backstops_follow_the_ram_of_the_machine() -> Outcome {
     let ram = sys::debug_stat(102) * 4096;
-    let slots = 32768u64; // the kernel-stack window (1 GiB) over a 32 KiB slot
     ensure!(
         ram >= 64 << 20,
         "the machine has at least 64 MiB, it has {ram}"
@@ -15563,8 +15562,8 @@ fn backstops_follow_the_ram_of_the_machine() -> Outcome {
         ),
         (
             123,
-            (ram >> 16).min(slots).max(4096),
-            "user threads: RAM / 64 KiB, at most the stack window",
+            (ram >> 16).max(4096),
+            "user threads: RAM / 64 KiB (the stack window is sized to hold them, OD293)",
         ),
         (124, (ram / 16 / 4096).max(1024), "DMA pages: RAM / 16"),
     ];
@@ -37309,6 +37308,118 @@ fn two_thousand_threads_live() -> Outcome {
     Ok(())
 }
 
+/// A thread that waits for its event for as long as it takes (the test spawns tens of thousands of them, which takes minutes on QEMU's software CPU: a
+/// wait with a deadline would end the first ones before the last is made).
+extern "C" fn spawn_wait_event_forever(arg: u64, _tid: u64) -> ! {
+    while sys::object_wait(arg, 1 << 24, sys::clock_get() + SLOW_MS).status != 0 {}
+    sys::thread_exit(0)
+}
+
+/// OD289, OD293 (as-scale-2, ASF2; KERNEL-V1-SPEC 2.5 as amended on 2026-12-04): the kernel-stack window is sized at boot to hold a slot for every user
+/// thread the backstop allows (RAM / 64 KiB), so the backstop is the only limit: 65,536 threads on the 4 GiB machine, where the window was once a fixed
+/// 1 GiB of 32,768 slots. Past that old size, 33,000 threads live at once (each blocked on an event, on a stack of its own slice of one mapping, so the
+/// test needs no more than one region of the process), the job's thread level says so, and when they have ended the stack window's walk oracle and the
+/// frame ledger's audit agree and the slots are trimmed back. A machine with less memory has a smaller window and passes at once (its backstop is under the
+/// old size: the 4 GiB boot, `make os-ktest-big`, is the one that runs it).
+fn more_threads_than_the_old_stack_window_held() -> Outcome {
+    const OLD_SLOTS: u64 = 32768;
+    const THREADS: u64 = OLD_SLOTS + 232;
+    const STACK_PAGES: u64 = 4;
+    let backstop = sys::debug_stat(123);
+    if backstop < THREADS + 1024 {
+        return Ok(());
+    }
+    ensure_eq!(sys::debug_stat(230), 0, "the audit before");
+    let me = me()?;
+    let root = root_job()?;
+    let before = job_use(root, R::Threads)?.0;
+    let bytes = THREADS * STACK_PAGES * 4096;
+    let v = vmo(THREADS * STACK_PAGES)?;
+    let base = ok(
+        sys::process_map_anywhere(me, v, 0, bytes, PF_R | PF_W),
+        "map the threads' stacks",
+    )?
+    .a1 as u64;
+    let ev = event()?;
+    let mut ts: Vec<u64> = Vec::new();
+    ts.try_reserve(THREADS as usize)
+        .map_err(|_| msg_at(line!()))?;
+    let started = sys::clock_get();
+    let mut failure: Option<Detail> = None;
+    for i in 0..THREADS {
+        let rec = rt::SpawnArgs {
+            entry: spawn_wait_event_forever as *const () as usize as u64,
+            arg: ev,
+            flags: rt::abi::spawn::CALLER_STACK,
+            sp: base + (i + 1) * STACK_PAGES * 4096,
+            ..rt::SpawnArgs::default()
+        };
+        let r = sys::thread_spawn(me, &rec);
+        if r.status != 0 {
+            let mut d = Detail::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut d,
+                format_args!(
+                    "thread_spawn: status {} after {} threads (the backstop is {backstop})",
+                    r.status,
+                    ts.len()
+                ),
+            );
+            failure = Some(d);
+            break;
+        }
+        ts.push(r.a1 as u64);
+        if ts.len().is_multiple_of(4000) {
+            progress(
+                "more_threads_than_the_old_stack_window_held",
+                format_args!(
+                    "{} threads spawned, {} ms in",
+                    ts.len(),
+                    sys::clock_get() - started
+                ),
+            );
+        }
+    }
+    let live = job_use(root, R::Threads)?.0;
+    let made = ts.len() as u64;
+    // (the threads are released whatever came out: they hold the process's stacks)
+    let _ = sys::event_signal(ev, 0, 1 << 24);
+    let mut joined = 0u64;
+    for &t in &ts {
+        let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+        if w.status == 0 {
+            joined += 1;
+        }
+        sys::handle_close(t);
+    }
+    progress(
+        "more_threads_than_the_old_stack_window_held",
+        format_args!(
+            "{made} threads were live, {joined} joined, {} ms in",
+            sys::clock_get() - started
+        ),
+    );
+    sys::handle_close(ev);
+    sys::process_unmap_range(me, base, bytes);
+    sys::handle_close(v);
+    if let Some(f) = failure {
+        return Err(f);
+    }
+    ensure_eq!(made, THREADS, "every thread was made");
+    ensure!(
+        live >= before + THREADS,
+        "the job counts {live} threads with {THREADS} made over {before}"
+    );
+    ensure_eq!(joined, THREADS, "every thread ended");
+    usage_settles(root, R::Threads, before, 1000)?; // (the root job counts the whole system: no event says its teardowns are done)
+    sys::handle_close(root);
+    // (the slots go back to the idle loop's trim, and the books agree: the walk oracle of the window, whose level-1 tables are one for each GiB of it)
+    stack_slots_trimmed()?;
+    ensure_eq!(sys::debug_stat(230), 0, "the audit after");
+    ensure_eq!(sys::debug_stat(246), 0, "the stack window's walk oracle");
+    Ok(())
+}
+
 /// Spawning and joining ten thousand times leaks nothing: page use, and (at the end of the suite) kernel threads,
 /// objects and frames, are where they began.
 fn ten_thousand_threads_leak_nothing() -> Outcome {
@@ -40577,6 +40688,10 @@ pub fn app_main() -> i32 {
             thread_spawn_stacks_are_bounded_by_the_commit_and_reused,
         ),
         ("two_thousand_threads_live", two_thousand_threads_live),
+        (
+            "more_threads_than_the_old_stack_window_held",
+            more_threads_than_the_old_stack_window_held,
+        ),
         (
             "threads_until_the_commit_runs_out_get_no_memory",
             threads_until_the_commit_runs_out_get_no_memory,

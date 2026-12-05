@@ -160,14 +160,20 @@ trap_entry:
                                  # kernel: tp = 0 (sscratch is 0 in the kernel), sscratch = &PerHart
     bnez  tp, 2f                 # nonzero: we came from user mode
     csrrw tp, sscratch, tp       # from the kernel: undo (tp = &PerHart again, sscratch = 0)
-    # Kernel stack overflow check (slice T): is sp inside the guard half of a kernel-stack slot? Pure
-    # arithmetic, no memory: the window is the top-level slot 0xffffffe000000000 (arithmetic shift by 30
-    # gives -128 for every address in it), and in a 32 KiB slot the lower 16 KiB are the unmapped guard
-    # (bit 14 of the address is clear). t0 is parked in sscratch (0 in the kernel) while it is used.
+    # Kernel stack overflow check (slice T): is sp inside the guard half of a kernel-stack slot? Arithmetic and two loads of the window's bounds
+    # (KSTACK_WINDOW_LO and _HI, set once at boot: the window is sized and placed at boot, OD293); the bounds are zero until then, so no sp is in
+    # the window (a kernel sp is negative, and below lo as a signed difference; any other is not below hi). A signed difference sp - lo or sp - hi is
+    # exact: both are kernel addresses less than 2^63 apart. In a 32 KiB slot the lower 16 KiB are the unmapped guard (bit 14 of the address is
+    # clear; the window starts on a GiB). t0 is parked in sscratch (0 in the kernel) while it is used.
     csrw sscratch, t0
-    srai t0, sp, 30
-    addi t0, t0, 128
-    bnez t0, 5f                  # not in the window: a normal kernel trap
+    lla  t0, KSTACK_WINDOW_LO
+    ld   t0, 0(t0)
+    sub  t0, sp, t0
+    bltz t0, 5f                  # below the window: a normal kernel trap
+    lla  t0, KSTACK_WINDOW_HI
+    ld   t0, 0(t0)
+    sub  t0, sp, t0
+    bgez t0, 5f                  # at or above its end: a normal kernel trap
     slli t0, sp, 49
     srli t0, t0, 63              # bit 14 of sp (0: guard half, 1: stack half)
     bnez t0, 5f
@@ -372,6 +378,20 @@ pub fn init() {
 // thread that made it (its tid plus one; 0: none), so a fault of any other thread,
 // on this hart or another, stays fatal while one thread waits for its own (T303).
 static EXPECT: AtomicU64 = AtomicU64::new(0);
+
+/// The kernel-stack window's first address and its end (OD293: sized and placed at boot, `kstack::init`), which `trap_entry` reads to tell a stack
+/// pointer in a slot's guard from any other kernel one. Zero until the window is placed: nothing is in it then.
+#[no_mangle]
+static KSTACK_WINDOW_LO: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+static KSTACK_WINDOW_HI: AtomicU64 = AtomicU64::new(0);
+
+/// Tell the trap entry where the kernel-stack window is: `[lo, hi)`. Once, at boot on the first hart, before any stack of the window is in use and
+/// before another hart runs.
+pub fn set_stack_window(lo: u64, hi: u64) {
+    KSTACK_WINDOW_HI.store(hi, Ordering::Relaxed);
+    KSTACK_WINDOW_LO.store(lo, Ordering::Relaxed);
+}
 
 /// Per hart: the last kernel fault answered with a flush of a stale page (T241), to tell a second fault at the same place from a stale entry.
 static STALE_RETRY: [AtomicU64; crate::percpu::MAX_HARTS] =
