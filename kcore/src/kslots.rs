@@ -56,21 +56,46 @@ pub trait SlotPages {
     fn release(&mut self);
 }
 
+/// Who a stack is for (OD294). The window has a part for each: user threads' stacks, as many as the thread backstop allows, and kernel threads' stacks,
+/// as many as the kernel's own creators of threads need. Neither part can use the other's slots, so a stream of user threads cannot take the slot a
+/// kernel thread needs, and a kernel thread's creation cannot fail for want of a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    User,
+    Kernel,
+}
+
 /// The slots of the window. See the module comment.
 pub struct SlotSet {
     max: u32,
+    /// The stacks out for user threads (from their creation until their stack is freed, which is the reap of the thread, not its exit) and for
+    /// kernel threads, and the most of each (`admit`).
+    user_out: u32,
+    user_cap: u32,
+    kernel_out: u32,
+    kernel_cap: u32,
     next: u32,
     mapped: u32,
-    /// The two lists, in blocks of the stated order (OD227 point 7), grown as slots are made (the window of a 4 GiB machine has 69,648 slots).
+    /// The two lists, in blocks of the stated order (OD227 point 7), grown as slots are made (the window of a 4 GiB machine has 65,602 slots with the self-tests' part).
     free: ChunkVec<(u32, u32)>,
     unmapped: ChunkVec<u32>,
 }
 
 impl SlotSet {
-    /// A window of `max` slots, none made.
+    /// A window of `max` slots, none made, whose admissions (`admit`) allow `max` user stacks and no kernel one (a model that does not admit uses the
+    /// slots directly).
     pub const fn new(max: u32) -> SlotSet {
+        SlotSet::with_caps(max, 0)
+    }
+
+    /// A window of `user` slots for user threads' stacks and `kernel` for kernel threads', none made.
+    pub const fn with_caps(user: u32, kernel: u32) -> SlotSet {
         SlotSet {
-            max,
+            max: user.saturating_add(kernel),
+            user_out: 0,
+            user_cap: user,
+            kernel_out: 0,
+            kernel_cap: kernel,
             next: 0,
             mapped: 0,
             free: ChunkVec::new(),
@@ -78,10 +103,47 @@ impl SlotSet {
         }
     }
 
-    /// Size the window: `max` slots (the kernel sets it once at boot, when it has found the memory and placed the window, before any slot is made).
-    pub fn set_max(&mut self, max: u32) {
+    /// Size the window: `user` slots for user threads' stacks and `kernel` for kernel threads' (the kernel sets them once at boot, when it has found the
+    /// memory and placed the window, before any slot is made).
+    pub fn set_caps(&mut self, user: u32, kernel: u32) {
         debug_assert!(self.next == 0, "the window is sized before its first slot");
-        self.max = max;
+        self.user_cap = user;
+        self.kernel_cap = kernel;
+        self.max = user.saturating_add(kernel);
+    }
+
+    /// May a stack for `kind` be taken? Counts it against its part of the window when it may: the caller then takes a slot (which exists: the parts add up
+    /// to the window, and a slot is out only to a counted stack) and calls [`SlotSet::release`] when the stack is freed, or when it did not get one. A user stack
+    /// counts from its creation until it is freed, which is the reap of its thread: so the threads that live and the threads that ended and are not reaped yet
+    /// together never pass the user part, which is the thread backstop.
+    pub fn admit(&mut self, kind: Kind) -> bool {
+        let (out, cap) = match kind {
+            Kind::User => (&mut self.user_out, self.user_cap),
+            Kind::Kernel => (&mut self.kernel_out, self.kernel_cap),
+        };
+        if *out >= cap {
+            return false;
+        }
+        *out = out.saturating_add(1);
+        true
+    }
+
+    /// A counted stack of `kind` is freed, or was not made.
+    pub fn release(&mut self, kind: Kind) {
+        let out = match kind {
+            Kind::User => &mut self.user_out,
+            Kind::Kernel => &mut self.kernel_out,
+        };
+        debug_assert!(*out > 0, "a stack released that was not admitted");
+        *out = out.saturating_sub(1);
+    }
+
+    /// The stacks counted out for `kind`.
+    pub fn out(&self, kind: Kind) -> u32 {
+        match kind {
+            Kind::User => self.user_out,
+            Kind::Kernel => self.kernel_out,
+        }
     }
 
     /// The slots ever made (the tables under the window cover slots `0..next`, and stay).

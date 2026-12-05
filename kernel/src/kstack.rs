@@ -35,7 +35,7 @@ use abi::layout::{KSTACK_BYTES, KSTACK_SLOT_BYTES};
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kcore::frame::PAGE_SIZE;
-use kcore::kslots::{Mapped, Refused, SlotPages, SlotSet, TRIM_BATCH};
+use kcore::kslots::{Kind, Mapped, Refused, SlotPages, SlotSet, TRIM_BATCH};
 use kcore::kwindow::Window;
 use kcore::pagetable::Perms;
 
@@ -53,7 +53,7 @@ pub fn window() -> Window {
     }
 }
 
-/// How many slots the window holds: a slot for every user thread the backstop allows and a few for the kernel's own threads (`kcore::kwindow`).
+/// How many slots the window holds: a slot for every user thread the backstop allows and a part of its own for the kernel's own threads (`kcore::kwindow::kernel_slots`, OD294).
 pub fn max_slots() -> u32 {
     u32::try_from(WINDOW_SLOTS.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
 }
@@ -121,6 +121,8 @@ fn note(s: &Slots) {
 /// One kernel stack: a slot of the window. Dereferences to the stack's words (lowest address first).
 pub struct KStack {
     slot: u32,
+    /// Whose stack it is: freeing it gives back that part of the window (`SlotSet::admit`, OD294).
+    kind: Kind,
 }
 
 impl KStack {
@@ -179,6 +181,7 @@ impl Drop for KStack {
         // (no allocation: the set keeps the list's room at the slot count, `SlotSet::free`; a trim is left to a safe point, `trim`)
         let mut s = slots();
         s.set.free(slot, poisoned);
+        s.set.release(self.kind);
         note(&s);
     }
 }
@@ -429,16 +432,16 @@ impl SlotPages for Trim<'_> {
 /// How many kernel stacks are in use (one per thread).
 pub static LIVE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// A zeroed kernel stack for a kernel thread, or `None` if there is no slot or no memory. A slot is mapped whatever the commit says (a kernel
+/// A zeroed kernel stack for a kernel thread, or `None` if there is no memory (a slot is always there: OD294). A slot is mapped whatever the commit says (a kernel
 /// thread is the kernel's own; the reserve keeps room for a few, `limits::kernel_reserve_frames`).
 pub fn alloc() -> Option<KStack> {
-    alloc_in(false)
+    alloc_in(false, Kind::Kernel)
 }
 
 /// A zeroed kernel stack for a user thread (`thread::prepare_user_thread`), or `None` if there is no slot, no memory, or (when a slot must be
 /// mapped) no room in the machine's commit for its frames: the call that wanted the thread is refused with NO_MEMORY, nothing done (T255).
 pub fn alloc_for_user() -> Option<KStack> {
-    alloc_in(true)
+    alloc_in(true, Kind::User)
 }
 
 /// The slots' frames are inside the machine's commit (T255, OD216): a user thread pays for its stack while it lives (`ksys::charge_thread`,
@@ -446,7 +449,34 @@ pub fn alloc_for_user() -> Option<KStack> {
 /// frames the slots hold, which this module tells the job ledger as it maps or trims a slot (`Jobs::set_stack_frames`, under `JOBS`, which is
 /// taken before the slot lock). A free slot is reused with no lock but the slot lock; a slot is mapped (an unmapped one first, else a new one)
 /// only when none is free.
-fn alloc_in(metered: bool) -> Option<KStack> {
+fn alloc_in(metered: bool, kind: Kind) -> Option<KStack> {
+    // (OD294: the window has a part for user threads' stacks, as many as the thread backstop allows, which count until the stack is freed at the reap, and a
+    // part for kernel threads', as many as the kernel's creators need: a stack is admitted against its own part first, so a user pattern cannot take a
+    // kernel thread's slot, and a slot exists for every admitted stack)
+    if !slots().set.admit(kind) {
+        debug_assert!(
+            kind == Kind::User,
+            "more kernel threads' stacks than the window has slots for them (`kcore::kwindow::kernel_slots`)"
+        );
+        return None;
+    }
+    match alloc_slot(metered) {
+        Some((slot, poisoned)) => {
+            LIVE.fetch_add(1, Ordering::Relaxed);
+            let mut stack = KStack { slot, kind };
+            check_poison(slot, stack.bottom(), poisoned);
+            stack.fill(0); // a recycled stack starts clean (and `thread::stack_high_water` relies on it)
+            Some(stack)
+        }
+        None => {
+            slots().set.release(kind);
+            None
+        }
+    }
+}
+
+/// A slot for an admitted stack: a free one, else a mapped one (an unmapped slot first, else a new one); `None` for want of memory (the stack is not made).
+fn alloc_slot(metered: bool) -> Option<(u32, u32)> {
     let reused = {
         let mut s = slots();
         let r = s.set.take_free();
@@ -472,7 +502,10 @@ fn alloc_in(metered: bool) -> Option<KStack> {
                     }
                     let slot = match s.set.take_mapped(&mut Map) {
                         Ok(slot) => slot,
-                        Err(Refused::Full) => return None,
+                        Err(Refused::Full) => {
+                            debug_assert!(false, "a slot for an admitted stack (OD294)");
+                            return None;
+                        }
                         Err(Refused::NoMemory) => {
                             s.refused = s.refused.saturating_add(1);
                             return None;
@@ -492,11 +525,7 @@ fn alloc_in(metered: bool) -> Option<KStack> {
             }
         }
     };
-    LIVE.fetch_add(1, Ordering::Relaxed);
-    let mut stack = KStack { slot };
-    check_poison(slot, stack.bottom(), poisoned);
-    stack.fill(0); // a recycled stack starts clean (and `thread::stack_high_water` relies on it)
-    Some(stack)
+    Some((slot, poisoned))
 }
 
 /// Are more slots free than the set keeps? A lock-free look for the idle loop.
@@ -532,7 +561,7 @@ fn trimmed(s: &mut Slots, n: usize, own: u64, now: u64) {
 /// [`unpark`]: the test's sibling keeps reading its address after the trim, and only a fault is the right answer there.
 #[cfg(not(feature = "release"))]
 pub fn free_and_trim(stack: KStack) {
-    let (slot, bottom) = (stack.slot, stack.bottom());
+    let (slot, bottom, kind) = (stack.slot, stack.bottom(), stack.kind);
     core::mem::forget(stack); // (freed here, by hand, as `Drop` does, but inside the locks)
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.parts();
@@ -540,6 +569,7 @@ pub fn free_and_trim(stack: KStack) {
     let poisoned = poison(bottom);
     LIVE.fetch_sub(1, Ordering::Relaxed);
     s.set.free(slot, poisoned);
+    s.set.release(kind);
     let own = jobs.jobs.stack_own();
     let done = s.set.trim_slot_parked(&mut Trim::new(jobs.jobs), slot);
     debug_assert!(done, "the slot just freed is free");
@@ -566,7 +596,7 @@ impl KStack {
 /// under `kaslr=off`, with no seed or under `aslr=off`). The trap entry is told its bounds.
 #[allow(clippy::panic)] // INVARIANT: boot code: a machine whose window does not fit the region (RAM above the 64 GiB the direct map reaches, which the memory map refuses) cannot run
 fn plan(ram: u64) -> Window {
-    let slots = kcore::kwindow::slots_for_ram(ram);
+    let slots = kcore::kwindow::slots_for_ram(ram, !crate::RELEASE);
     let off = !crate::RELEASE // (a release kernel carries no `kaslr=off`, KA1)
         && crate::dtb::boot_arg_value("kaslr=").as_deref() == Some("off");
     let positions = kcore::kwindow::positions(slots);
@@ -621,12 +651,16 @@ fn build_window_tables(w: Window) {
 /// slot goes on the free list.
 #[allow(clippy::panic)] // INVARIANT: boot code: the first slot must exist for the boot thread to get a stack
 pub fn init() {
-    let w = plan(crate::kmem::stats().memory_frames.saturating_mul(PAGE_SIZE));
+    let ram = crate::kmem::stats().memory_frames.saturating_mul(PAGE_SIZE);
+    let w = plan(ram);
     build_window_tables(w);
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.parts();
     let mut s = slots();
-    s.set.set_max(max_slots());
+    s.set.set_caps(
+        u32::try_from(kcore::kwindow::user_slots(ram)).unwrap_or(u32::MAX),
+        u32::try_from(kcore::kwindow::kernel_slots(!crate::RELEASE)).unwrap_or(u32::MAX),
+    );
     let slot = match s.set.take_mapped(&mut Map) {
         Ok(slot) => slot,
         Err(e) => panic!("memory for the first kernel stack slot: {e:?}"),
@@ -660,7 +694,7 @@ pub fn slots_trimmed() -> u64 {
 #[cfg(not(feature = "release"))]
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the caller passes a word index inside the stack (checked below)
 pub fn free_written(stack: KStack, word: usize, value: u64) {
-    let (slot, bottom) = (stack.slot, stack.bottom());
+    let (slot, bottom, kind) = (stack.slot, stack.bottom(), stack.kind);
     core::mem::forget(stack); // (freed here, by hand)
     let poisoned = poison(bottom);
     if word < (KSTACK_BYTES / 8) as usize {
@@ -672,6 +706,7 @@ pub fn free_written(stack: KStack, word: usize, value: u64) {
     LIVE.fetch_sub(1, Ordering::Relaxed);
     let mut s = slots();
     s.set.free(slot, poisoned);
+    s.set.release(kind);
     note(&s);
 }
 

@@ -34,7 +34,7 @@ another agent's checkout. The job includes:
 Reviews are expensive (a Fable review especially), so a PR gets one review, and a second only when the fixes need it.
 
 1. **One first review per PR**, by a fresh-context agent. Use a **Fable** reviewer when the ticket's `complexity` or
-   `change_risk` is H, or when the change is kernel or security code; otherwise an **Opus** reviewer.
+   `change_risk` is H, or when the change is kernel or security code; otherwise an **Opus** reviewer. A follow-up PR on a ticket that has already had its first review (one the manager asks for after the ticket's PR merged) is a later review of that ticket: its review is by an **Opus** reviewer.
 2. **A re-review only when the fixes are complex enough to need their own review**: new or changed concurrency, lock or
    wake logic, or a changed protocol or state machine. Mechanical fixes, comment and documentation fixes and added tests
    get no re-review.

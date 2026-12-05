@@ -7,13 +7,13 @@ use kcore::stackwalk::{live_stack, window_top};
 
 /// The windows the kernel can have: the smallest, a mid one at its last position, one that spans several GiB.
 fn windows() -> Vec<Window> {
-    [4096 + 4112, 65536 + 4112, 1 << 20]
+    [4096 + 2, 65536 + 66, 1 << 20]
         .into_iter()
         .map(|slots| {
             let last = kcore::kwindow::positions(slots) - 1;
             window_at(slots, last).unwrap()
         })
-        .chain([window_at(8208, 0).unwrap()])
+        .chain([window_at(4162, 0).unwrap()])
         .collect()
 }
 
@@ -45,7 +45,7 @@ fn every_word_of_a_slot_maps_to_its_own_stack_or_to_nothing() {
 
 #[test]
 fn outside_the_window_only_the_given_stacks_count() {
-    let w = window_at(8208, 3).unwrap();
+    let w = window_at(4162, 3).unwrap();
     assert_eq!(window_top(w.base - 8, w), None);
     assert_eq!(window_top(w.end(), w), None);
     assert_eq!(live_stack(w.base - 8, w, &[]), None);
@@ -75,7 +75,7 @@ fn outside_the_window_only_the_given_stacks_count() {
 #[test]
 fn a_window_address_ignores_the_ranges() {
     // (a range that overlaps the window must not widen a slot's stack into its guard)
-    let w = window_at(8208, 7).unwrap();
+    let w = window_at(4162, 7).unwrap();
     let base = w.base + 5 * KSTACK_SLOT_BYTES;
     let wide = [(w.base, w.end())];
     assert_eq!(live_stack(base + 8, w, &wide), None);
