@@ -491,10 +491,13 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // (KT9, T177: the address-space cell goes back to the pool when the space is out of it)
     // (the harts that ran the space, taken before the cell is vacated: its threads are all gone, so no hart can install it again, and a hart that ran it
     // and went offline since has flushed; OD158 (1), TLB2: each chunk's shootdown below reaches these)
-    let ran = process.aspace.ran_on().targets_after_change();
+    // (OD279: the bits stay in the vacated cell, which keeps them until it is armed again, so no set is made here: a teardown allocates nothing it cannot be refused)
     let asids = process.aspace.asids().snapshot_after_change();
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
-    teardown_mappings(pid, aspace, &ran, &asids);
+    {
+        let ran = process.aspace.ran_on().after_change();
+        teardown_mappings(pid, aspace, &ran, &asids);
+    }
     teardown_vmos(&mut process);
     // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
     super::calls::drain_dying();
@@ -513,7 +516,7 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
 fn teardown_mappings(
     pid: u64,
     mut aspace: kcore::aspace::AddressSpace,
-    ran: &kcore::harts::HartSet,
+    ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
     // 1. the mappings, a chunk at a time. Each chunk is unmapped and shot down in one interrupts-off section under the memory locks (TLB2: nothing it
@@ -552,7 +555,7 @@ fn teardown_mappings(
 #[inline(never)]
 fn teardown_user_chunk(
     aspace: &mut kcore::aspace::AddressSpace,
-    ran: &kcore::harts::HartSet,
+    ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) -> bool {
     let mut mem = crate::vmofam::Session::call();
@@ -573,7 +576,7 @@ fn teardown_user_chunk(
 #[inline(never)]
 fn teardown_tables_chunk(
     aspace: &mut kcore::aspace::AddressSpace,
-    ran: &kcore::harts::HartSet,
+    ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) -> bool {
     let mut f_g = kmem::frames();
@@ -587,7 +590,7 @@ fn teardown_tables_chunk(
 fn teardown_finish(
     pid: u64,
     mut aspace: kcore::aspace::AddressSpace,
-    ran: &kcore::harts::HartSet,
+    ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
     let mut f_g = kmem::frames();

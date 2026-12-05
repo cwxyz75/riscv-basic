@@ -146,14 +146,13 @@ impl AsCell {
         )
     }
 
-    /// `with_growth`, keeping the `ran_on` set `ran_on` (emptied here, its size kept): a cell armed or vacated allocates nothing.
+    /// `with_growth`, keeping the `ran_on` set `ran_on` (its size kept; `arm` empties it, `vacate` leaves its bits for the teardown that is flushing the space): a cell armed or vacated allocates nothing.
     fn with_parts(
         pid: u64,
         aspace: AddressSpace,
         growth: Arc<kcore::handle::Growth>,
-        mut ran_on: kcore::ranon::RanOn,
+        ran_on: kcore::ranon::RanOn,
     ) -> AsCell {
-        ran_on.reset();
         AsCell {
             root: aspace.table().root(),
             tables: aspace.table_counter(),
@@ -188,7 +187,8 @@ impl AsCell {
         match Arc::get_mut(this) {
             Some(cell) => {
                 // (the old cell's `ran_on` goes into the new one, emptied: nothing is allocated)
-                let ran_on = core::mem::take(&mut cell.ran_on);
+                let mut ran_on = core::mem::take(&mut cell.ran_on);
+                ran_on.reset();
                 *cell = AsCell::with_parts(pid, aspace, cell.handle_growth.clone(), ran_on);
                 Ok(())
             }

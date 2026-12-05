@@ -79,6 +79,10 @@ fn a_tree_with_4097_harts_is_refused_and_one_with_4096_is_taken_whole() {
         (0..n).map(|i| (i, "riscv", "")).collect()
     };
     let over = cpus(&list(MAX_HARTS as u32 + 1));
+    assert!(
+        over.len() <= fdt::MAX_BOOT_DTB_BYTES,
+        "the boot reads a tree this big"
+    );
     let nodes = fdt::parse(&over).unwrap();
     let err = boot_ids(&nodes, 0).expect_err("4097 harts must be refused");
     assert_eq!(err.found, MAX_HARTS + 1);

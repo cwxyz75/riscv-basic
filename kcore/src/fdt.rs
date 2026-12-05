@@ -347,6 +347,9 @@ pub const MAX_PROPS_PER_NODE: usize = 64;
 pub const MAX_NAME: usize = 128;
 /// Most bytes the parse may retain in all (paths, property names and values together).
 pub const MAX_RETAINED: usize = 8 * 1024 * 1024;
+/// The longest tree the boot reads (OD279: a 4096-hart tree is about 1.5 KiB a hart, so well over the 256 KiB `abi::limits::MAX_DTB_BYTES` that bounds the copy a
+/// program can fetch); a larger one is refused at boot.
+pub const MAX_BOOT_DTB_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FdtError {

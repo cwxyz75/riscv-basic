@@ -25,7 +25,7 @@ pub fn locate(dtb: usize) -> Option<(u64, usize)> {
             u32::from_be_bytes([*head.add(4), *head.add(5), *head.add(6), *head.add(7)]) as usize,
         )
     };
-    if magic != 0xd00d_feed || !(40..=abi::limits::MAX_DTB_BYTES).contains(&total) {
+    if magic != 0xd00d_feed || !(40..=kcore::fdt::MAX_BOOT_DTB_BYTES).contains(&total) {
         return None;
     }
     if (dtb as u64).saturating_add(total as u64) > abi::layout::DIRECT_MAP_PHYS_LIMIT {

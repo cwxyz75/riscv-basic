@@ -394,8 +394,12 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             if self.masks.online.insert(hart, Ordering::AcqRel) {
                 self.masks.online_count.fetch_add(1, Ordering::SeqCst);
             }
-        } else if self.masks.online.remove(hart, Ordering::AcqRel) {
+        } else if self.masks.online.contains(hart, Ordering::SeqCst) {
+            // (count first, as `begin_offline`: the count is never above the bits set, so no call can take the last hart down on a count that is too high)
             self.masks.online_count.fetch_sub(1, Ordering::SeqCst);
+            if !self.masks.online.remove(hart, Ordering::AcqRel) {
+                self.masks.online_count.fetch_add(1, Ordering::SeqCst);
+            }
         }
     }
     /// The placement policy in force.
@@ -1766,6 +1770,18 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
     pub fn audit(&self, quiescent: bool) -> Result<(), String> {
         let n = self.harts();
+        if quiescent {
+            // (SMP6: the count `begin_offline` decides the last hart on is the number of bits set, once no call is between its two steps)
+            let (c, bits) = (
+                self.masks.online_count.load(Ordering::SeqCst),
+                self.masks.online.count(Ordering::SeqCst),
+            );
+            if c != bits {
+                return Err(alloc::format!(
+                    "online_count {c} but {bits} harts are in the online set"
+                ));
+            }
+        }
         let table = self.rqs.table(); // (`TT` is ahead of `RQ` in the order)
         let qs: Vec<Hq<'_, N, R>> = (0..n).map(|x| self.lq(x)).collect();
         for (h, rq) in qs.iter().enumerate() {

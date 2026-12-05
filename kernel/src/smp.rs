@@ -220,7 +220,9 @@ pub fn start_secondaries(ids: &[u32]) -> usize {
         // of an IPI needs its hart id before then, so set it here too
         percpu::hart(next).hart_id.store(id, Ordering::Relaxed);
         percpu::hart(next).index.store(next, Ordering::Relaxed);
-        make_boot_stack(next);
+        if boot_stack_top(next) == 0 {
+            make_boot_stack(next); // (a slot whose start failed keeps its stack for the next id)
+        }
         let start = sbi(EID_HSM, FID_HART_START, id, entry_phys, next);
         if start.error == 0 {
             next += 1;
@@ -426,11 +428,11 @@ pub fn flush_space(
 /// `flush_space` for a space that is no longer in a cell (a teardown: `targets` and `asids` were read when its threads were gone). The steps are not
 /// counted anywhere.
 pub fn flush_gone_space(
-    targets: &HartSet,
+    targets: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
     batch: &kcore::unmapbatch::UnmapBatch,
 ) -> usize {
-    flush_steps(&|i| targets.contains(i), asids, batch, true, None)
+    flush_steps(targets, asids, batch, true, None)
 }
 
 /// The steps of `batch` for `asids`: on the other online harts of `targets` (when `remote`) through the firmware, and on this hart.
@@ -445,7 +447,7 @@ fn flush_steps(
     let remote = remote && !cfg!(feature = "fault-skip-shootdown"); // (the negative control leaves the other harts out)
     let me = percpu::this().index.load(Ordering::Relaxed);
     // (OD279: the set is a test of one hart, `kcore::ranon::is_target`, and nothing is allocated. A hart that comes online part-way starts with a full flush (T260), so
-    // being in a later step's group costs it an extra fence and nothing else; one that went offline is idle and still takes the fence)
+    // being in a later step's group costs it an extra fence and nothing else; one that went offline flushed everything before it cleared its flag, so it is skipped)
     let in_set = |i: usize| kcore::ranon::is_target(ran(i), is_online(i), i, me);
     let any = remote && (0..started()).any(in_set);
     let mut issued = false;
