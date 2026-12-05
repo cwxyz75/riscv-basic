@@ -111,7 +111,9 @@ pub fn send_ipi(index: usize, reason: u32) {
 /// The device tree's harts (OD279): the firmware ids it lists under `/cpus`, the boot hart first, or just the boot hart when the tree does not list it (said on the
 /// console). A tree that lists more than `kcore::harts::MAX_HARTS` is refused here, with a message, and the boot stops: no hart is left out.
 fn listed_harts(boot_hart_id: usize) -> alloc::vec::Vec<u32> {
-    let parsed = crate::dtb::dtb_blob().map(kcore::fdt::parse);
+    // (the tree's harts are read a node at a time and never held, T340)
+    let parsed =
+        crate::dtb::dtb_blob().map(|b| kcore::harts::boot_ids_from_blob(b, boot_hart_id as u32));
     // (a tree too big for the parser's limits is a tree with too many of something: refused like one with too many harts, not read as one hart)
     if let Some(Err(kcore::fdt::FdtError::TooBig)) = parsed {
         panic!(
@@ -119,8 +121,8 @@ fn listed_harts(boot_hart_id: usize) -> alloc::vec::Vec<u32> {
             kcore::harts::MAX_HARTS
         );
     }
-    let nodes = parsed.and_then(Result::ok);
-    match nodes.map(|n| kcore::harts::boot_ids(&n, boot_hart_id as u32)) {
+    let ids = parsed.and_then(Result::ok);
+    match ids {
         Some(Err(too_many)) => panic!("{too_many}"),
         Some(Ok(Some(ids))) => ids,
         _ => {

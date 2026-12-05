@@ -403,17 +403,22 @@ impl AtomicHartSet {
     }
 }
 
-/// The firmware ids of the harts the tree lists under `/cpus` (`cpu@*` nodes whose `compatible` names a RISC-V hart and whose `status` is not
-/// disabled), the boot hart `boot_id` first and the others in tree order. `None` when the tree does not list the boot hart (the caller then
-/// has only the boot hart).
-pub fn hart_ids(nodes: &[Node], boot_id: u32) -> Option<Vec<u32>> {
-    let mut ids: Vec<u32> = Vec::new();
-    for n in nodes {
-        let Some(name) = n.path.strip_prefix("/cpus/") else {
-            continue;
-        };
-        if name.contains('/') || !(name == "cpu" || name.starts_with("cpu@")) {
-            continue;
+/// The usable harts, one `cpu` node at a time (T340: the boot reads the harts without keeping them): feed it every child of `/cpus` with [`HartScan::cpu`], then
+/// [`HartScan::finish`] with the boot hart.
+#[derive(Debug, Default)]
+pub struct HartScan {
+    ids: Vec<u32>,
+}
+
+impl HartScan {
+    pub fn new() -> HartScan {
+        HartScan::default()
+    }
+
+    /// One child of `/cpus`, named `name`: a hart if it is `cpu` or `cpu@*`, its `compatible` names a RISC-V hart, its `status` is not disabled and its `reg` is one cell.
+    pub fn cpu(&mut self, name: &str, n: &(impl crate::fdt::Props + ?Sized)) {
+        if !(name == "cpu" || name.starts_with("cpu@")) {
+            return;
         }
         let riscv = n
             .prop("compatible")
@@ -424,16 +429,41 @@ pub fn hart_ids(nodes: &[Node], boot_id: u32) -> Option<Vec<u32>> {
         // `reg` is one cell (the hart id) under `#address-cells = <1>`, which the RISC-V binding fixes
         let cells = n.cells("reg");
         let &[id] = cells.as_slice() else {
-            continue;
+            return;
         };
-        if riscv && usable && !ids.contains(&id) {
-            ids.push(id);
+        if riscv && usable && !self.ids.contains(&id) {
+            self.ids.push(id);
         }
     }
-    let at = ids.iter().position(|&i| i == boot_id)?;
-    ids.remove(at);
-    ids.insert(0, boot_id);
-    Some(ids)
+
+    /// How many distinct harts so far.
+    pub fn count(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// The ids, the boot hart `boot_id` first and the others in tree order; `None` when the tree does not list the boot hart.
+    pub fn finish(mut self, boot_id: u32) -> Option<Vec<u32>> {
+        let at = self.ids.iter().position(|&i| i == boot_id)?;
+        self.ids.remove(at);
+        self.ids.insert(0, boot_id);
+        Some(self.ids)
+    }
+}
+
+/// The firmware ids of the harts the tree lists under `/cpus` (`cpu@*` nodes whose `compatible` names a RISC-V hart and whose `status` is not
+/// disabled), the boot hart `boot_id` first and the others in tree order. `None` when the tree does not list the boot hart (the caller then
+/// has only the boot hart).
+pub fn hart_ids(nodes: &[Node], boot_id: u32) -> Option<Vec<u32>> {
+    let mut scan = HartScan::new();
+    for n in nodes {
+        let Some(name) = n.path.strip_prefix("/cpus/") else {
+            continue;
+        };
+        if !name.contains('/') {
+            scan.cpu(name, n);
+        }
+    }
+    scan.finish(boot_id)
 }
 
 /// [`hart_ids`] for the boot (OD279): the usable harts the tree lists, or `TooManyHarts` when there are more than [`MAX_HARTS`]. The boot stops with the
@@ -444,6 +474,21 @@ pub fn boot_ids(nodes: &[Node], boot_id: u32) -> Result<Option<Vec<u32>>, TooMan
         checked_count(v.len())?;
     }
     Ok(ids)
+}
+
+/// [`boot_ids`] read from the blob, a hart at a time (T340): the tree's harts are never held. `Err` (outer) is a tree [`crate::fdt::for_each_cpu`] cannot read;
+/// the caller decides what that means (the boot refuses one that is too big and takes one hart for any other fault).
+pub fn boot_ids_from_blob(
+    blob: &[u8],
+    boot_id: u32,
+) -> Result<Result<Option<Vec<u32>>, TooManyHarts>, crate::fdt::FdtError> {
+    let mut scan = HartScan::new();
+    crate::fdt::for_each_cpu(blob, |cpu| scan.cpu(cpu.name, cpu))?;
+    let ids = scan.finish(boot_id);
+    Ok(match &ids {
+        Some(v) => checked_count(v.len()).map(|_| ids),
+        None => Ok(None),
+    })
 }
 
 /// Call `each(hart_mask, hart_mask_base)` for the harts `ids`, the pairs the firmware's remote-fence calls want: one per group of 64

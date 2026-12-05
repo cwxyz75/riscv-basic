@@ -58,15 +58,19 @@ BOOT = {
     # a process record put in the table by the boot loader (`kernel::user::loader::start_locked`) and by the host tests
     ("ksys/src/proc.rs", "put_process"),
     # kcore: the device tree, the ELF images and the IOMMU tables are read by boot code only; the audits are the tests' invariant checks
-    ("kcore/src/aiatree.rs", "discover"),
+    ("kcore/src/aiatree.rs", "discover_with"),
     ("kcore/src/iommutree.rs", "pci_memory_windows"),
     ("kcore/src/iommutree.rs", "discover"),
     ("kcore/src/iommutree.rs", "highest_address"),
     ("kcore/src/fdt.rs", "scan"),
     ("kcore/src/fdt.rs", "test_finisher_base"),
     ("kcore/src/fdt.rs", "walk_props"),
-    ("kcore/src/fdt.rs", "parse"),
-    ("kcore/src/fdt.rs", "cache_block_sizes"),
+    # T340: the walker under the parses, the parse without `/cpus`, the harts read a node at a time (boot code only: a `CpuRef` is a few KiB)
+    ("kcore/src/fdt.rs", "walk"),
+    ("kcore/src/fdt.rs", "parse_skipping"),
+    ("kcore/src/fdt.rs", "for_each_cpu"),
+    ("kcore/src/fdt.rs", "cpu_intc_harts"),
+    ("kcore/src/fdt.rs", "cache_cpu"),
     ("kcore/src/isa.rs", "extensions_of"),
     ("kcore/src/devwin.rs", "device_windows"),
     ("kcore/src/frame.rs", "with_ranges"),
