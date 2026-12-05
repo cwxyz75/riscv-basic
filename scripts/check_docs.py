@@ -468,6 +468,21 @@ CI_CONSTANT_JOBS = ("changes", "docs")
 FAIL_CLOSED = "needs.changes.result != 'success'"
 
 
+_FC = "needs.changes.result != 'success'"
+_O = "needs.changes.outputs."
+_QS = "needs.qemu.result == 'success'"
+# The only `if:` conditions a job of ci.yml may have (exact, so an inverted or `&&` form is refused): tier 0, the builds, the tool build, the boots.
+CI_IFS = {
+    f"${{{{ !cancelled() && ({_FC} || {_O}docs_only != 'true') }}}}",
+    f"${{{{ !cancelled() && ({_FC} || {_O}os == 'true' || {_O}home == 'true') }}}}",
+    f"${{{{ !cancelled() && ({_FC} || {_O}os == 'true') }}}}",
+    f"${{{{ !cancelled() && ({_FC} || ({_O}smoke == 'true' && ({_O}os == 'true' || {_O}home == 'true'))) }}}}",
+    f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && {_O}os == 'true')) }}}}",
+    f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && {_O}home == 'true')) }}}}",
+    f"${{{{ !cancelled() && {_QS} && ({_FC} || ({_O}smoke == 'true' && {_O}os == 'true' && github.event_name == 'pull_request')) }}}}",
+}
+
+
 def ci_jobs(text):
     return {j.split(":", 1)[0].strip(): j for j in re.split(r"^  (?=[a-z][\w-]*:\s*$)", text.split("\njobs:\n", 1)[-1], flags=re.M)[1:]}
 
@@ -494,6 +509,8 @@ def ci_changes_problems(ci):
         c = cond.group(1)
         if FAIL_CLOSED not in c or "!cancelled()" not in c:
             out.append(f"ci.yml: job {name}'s `if:` must be `!cancelled() && ({FAIL_CLOSED} || ...)`: a failed scan must run it (SFU1)")
+        if c.strip() not in CI_IFS:
+            out.append(f"ci.yml: job {name}'s `if:` is not one of the exact conditions (CI_IFS in check_docs.py): a wrong one skips a job that must run (SFU1)")
         if not re.search(r"needs\.changes\.outputs\.(docs_only|smoke|os|home)", c):
             out.append(f"ci.yml: job {name}'s `if:` does not test what `changes` found (SFU1)")
         if name != TOOL_BUILD_JOB and re.search(r"needs:.*\bqemu\b", job) and "needs.qemu.result == 'success'" not in c:
@@ -504,6 +521,11 @@ def ci_changes_problems(ci):
     for cmd in ("scripts/check_docs.py", "scripts/work.py check"):
         if d and cmd not in d:
             out.append(f"ci.yml: the `docs` job does not run `{cmd}` (SFU1)")
+    for name in CI_CONSTANT_JOBS:
+        if re.search(r"\|\|\s*true|continue-on-error", jobs.get(name, "")):
+            out.append(f"ci.yml: the `{name}` job must not swallow a failure (`|| true`, continue-on-error; SFU1)")
+    if d and "fetch-depth: 0" not in d:
+        out.append("ci.yml: the `docs` job needs `fetch-depth: 0` (the append-only check of docs/records compares with origin/main; SFU1)")
     if d and re.search(r"cargo|rustup|rust-cache", d):
         out.append("ci.yml: the `docs` job is Python only (no Rust toolchain; SFU1)")
     c = jobs.get("changes", "")
@@ -545,28 +567,39 @@ def ci_changes_self_test():
     """Plant each failure in a copy of ci.yml: the rules refuse it. Then the script's own self-test."""
     ci = read(".github/workflows/ci.yml")
     jobs = ci_jobs(ci)
-    plants = {}
+    plants = {}  # what -> (text, a substring of the problem it must raise)
     host = jobs["host"]
-    plants["a tier-0 job without `needs: changes`"] = ci.replace(host, host.replace("    needs: changes\n", "", 1))
-    plants["a tier-0 job that does not run when `changes` fails"] = ci.replace(host, host.replace(f"{FAIL_CLOSED} || ", ""))
-    plants["a tier-0 job without !cancelled()"] = ci.replace(host, host.replace("!cancelled() && ", ""))
-    plants["a tier-0 job without an `if:`"] = ci.replace(host, re.sub(r"^    if:.*\n", "", host, flags=re.M))
+    def plant(what, old, new_, want, text=None):
+        plants[what] = (ci.replace(old, new_) if text is None else text, want)
+    plant("a tier-0 job without `needs: changes`", host, host.replace("    needs: changes\n", "", 1), "does not need `changes`")
+    plant("a tier-0 job that does not run when `changes` fails", host, host.replace(f"{FAIL_CLOSED} || ", ""), "must be `!cancelled()")
+    plant("a tier-0 job without !cancelled()", host, host.replace("!cancelled() && ", ""), "must be `!cancelled()")
+    plant("a tier-0 job without an `if:`", host, re.sub(r"^    if:.*\n", "", host, flags=re.M), "has no `if:`")
+    plant("a tier-0 job that never runs when the scan succeeds", host, host.replace(f"{FAIL_CLOSED} || ", f"{FAIL_CLOSED} && "), "exact conditions")
+    plant("a tier-0 job with the polarity inverted", host, host.replace("docs_only != 'true'", "docs_only == 'true'"), "exact conditions")
+    plant("a tier-0 job whose `if:` tests nothing `changes` found", host, re.sub(r"^    if:.*$", "    if: ${{ !cancelled() && needs.changes.result != 'success' }}", host, flags=re.M), "does not test what `changes` found")
     k = jobs["kernel"]
-    plants["a boot job that does not require the tool build"] = ci.replace(k, k.replace("needs.qemu.result == 'success' && ", ""))
-    plants["a job that does not need `changes`"] = ci.replace(jobs["build"], jobs["build"].replace("needs: changes", "needs: qemu"))
+    plant("a boot job that does not require the tool build", k, k.replace("needs.qemu.result == 'success' && ", ""), "needs.qemu.result")
+    plant("a job that does not need `changes`", jobs["build"], jobs["build"].replace("needs: changes", "needs: qemu"), "does not need `changes`")
     dj = jobs["docs"]
-    plants["a `docs` job with an `if:`"] = ci.replace(dj, dj.replace("    runs-on", "    if: ${{ always() }}\n    runs-on", 1))
-    plants["a `docs` job that needs `changes`"] = ci.replace(dj, dj.replace("    runs-on", "    needs: changes\n    runs-on", 1))
-    plants["a `docs` job that skips work.py check"] = ci.replace(dj, dj.replace("work.py check", "work.py ready"))
-    plants["a `docs` job with a toolchain"] = ci.replace(dj, dj + "      - run: cargo fmt\n")
-    plants["the docs check run in `host` too"] = ci.replace(host, host + "      - run: python3 scripts/check_docs.py\n")
+    plant("a `docs` job with an `if:`", dj, dj.replace("    runs-on", "    if: ${{ always() }}\n    runs-on", 1), "must never skip")
+    plant("a `docs` job that needs `changes`", dj, dj.replace("    runs-on", "    needs: changes\n    runs-on", 1), "must never skip")
+    plant("a `docs` job that skips work.py check", dj, dj.replace("work.py check", "work.py ready"), "work.py check")
+    plant("a `docs` job that skips the docs check", dj, dj.replace("scripts/check_docs.py", "scripts/x.py"), "scripts/check_docs.py")
+    plant("a `docs` job with a toolchain", dj, dj + "      - run: cargo fmt\n", "Python only")
+    plant("a `docs` job that swallows a failure", dj, dj.replace("check_docs.py\n", "check_docs.py || true\n", 1), "swallow a failure")
+    plant("a shallow `docs` checkout", dj, dj.replace("fetch-depth: 0", "fetch-depth: 1"), "fetch-depth: 0")
+    plant("the docs check run in `host` too", host, host + "      - run: python3 scripts/check_docs.py\n", "runs the docs check")
     ch = jobs["changes"]
-    plants["a `changes` job that does not run the script"] = ci.replace(ch, ch.replace("scripts/ci_changes.py", "true"))
+    plant("a `changes` job that does not run the script", ch, ch.replace("scripts/ci_changes.py", "true"), "must run scripts/ci_changes.py")
+    plant("a `changes` job that does not export `docs_only`", ch, ch.replace("docs_only", "doc_only"), "export `docs_only`")
+    plant("no `docs` job", dj, "", "`docs` is missing")
     if ci_changes_problems(ci):
         raise SystemExit("ci.yml fails its own SFU1 rules: " + "; ".join(ci_changes_problems(ci)))
-    for what, text in plants.items():
-        if text == ci or not ci_changes_problems(text):
-            raise SystemExit(f"self-test: the SFU1 rules accept {what}")
+    for what, (text, want) in plants.items():
+        got = ci_changes_problems(text)
+        if text == ci or not any(want in g for g in got):
+            raise SystemExit(f"self-test: the SFU1 rules do not refuse {what} (wanted {want!r}, got {got})")
     sys.path.insert(0, os.path.join(ROOT, "scripts"))
     import ci_changes
     if ci_changes.self_test():

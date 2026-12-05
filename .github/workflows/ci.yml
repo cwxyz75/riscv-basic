@@ -49,6 +49,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the append-only check of docs/records compares with origin/main
       - run: python3 scripts/check_docs.py
       - run: python3 scripts/work.py check
       - run: python3 scripts/check_docs.py --self-test
