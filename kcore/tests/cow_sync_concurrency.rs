@@ -146,7 +146,7 @@ mod real {
             loop {
                 let v = {
                     let f = w.fam.lock().unwrap();
-                    walk.next(&f.vmos)
+                    walk.next_visit(&f.vmos)
                 };
                 let Some(v) = v else { break };
                 // (one space at a time: its `AS`, then the family's)

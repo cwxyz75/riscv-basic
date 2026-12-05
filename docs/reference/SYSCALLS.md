@@ -420,7 +420,9 @@ release paid), as in a lock-free retry; neither returns RETRY, since nothing abo
 **Walks over a VMO's mappings** (T335, OD281, OD283, OD284). A call that changes what every mapping of a VMO's pages may show (`vmo_decommit` and a shrink, a
 SNAPSHOT of `vmo_create_child` or `process_clone_region`, `pager_supply`, `pager_writeback_begin`; the kernel's reclaim and swap-out) makes the change in
 one section and then visits the spaces that map the pages **one at a time**, found by the VMO's list of mappings (`kcore::mapwalk`): each step finds
-the next space under the family's lock alone (bounded by the family, `FAMILY_MAX_VMOS`), then changes that space's mappings holding its `AS` lock alone
+the next space under the family's lock alone (**at most `mapwalk::WALK_BUDGET` units of work**, 128: a slot passed, a link climbed, an entry looked at; a step
+that spends it answers `NotYet` with its cursor kept, and the caller lets go and passes a preemption point, or in a page fault's tail the big lock's release and
+a switch point, before it asks again: ASF1, OD290), then changes that space's mappings holding its `AS` lock alone
 and shoots its harts down (bounded by its regions), with a preemption point between two spaces: `sliced(mappings, 1)`. Meanwhile the VMO is marked:
 another call that would change its pages, its family or its writeback state, and for a SNAPSHOT a write that would copy a page of the source or the
 child (a user store faults, a kernel copy is refused), waits for the walk's last section (the thread sleeps, and the store or the call is made again), lending the walker its effective priority meanwhile (OD284: the donation graph, as a PI futex's waiter; a walker of low priority is not kept off its hart by a busier thread while it holds off a better one), which

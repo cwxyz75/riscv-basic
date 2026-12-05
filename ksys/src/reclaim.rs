@@ -21,7 +21,7 @@ use crate::proc::{
 };
 use abi::syscall as nr;
 use kcore::aspace::{ReclaimPick, Vmos};
-use kcore::mapwalk::{MapperWalk, Visit};
+use kcore::mapwalk::{MapperWalk, Visit, WalkStep};
 use kcore::pagetable::PhysMem;
 
 /// What one step has in hand: the pick, the owners walked so far, and what the mappings showed.
@@ -94,11 +94,12 @@ pub fn reclaim_pick<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>) -> Picked {
     Picked::Step(Step::new(f.vmos, pick))
 }
 
-/// The next space (and node) the aging visits: one that maps some of the step's pages, in the VMO or a node below it. `None`: the walk is over.
+/// The next step of the aging's walk: a space (and node) that maps some of the step's pages, in the VMO or a node below it; `NotYet` (the step's budget
+/// is spent: the caller lets go, passes a switch point and asks again, KW1); or `Done`.
 pub fn reclaim_age_next<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     step: &mut Step,
-) -> Option<Visit> {
+) -> WalkStep {
     step.walk.next(c.mem.fam(step.pick.vmo).vmos)
 }
 
@@ -203,8 +204,13 @@ pub fn reclaim_all<M: PhysMem, X: Machine>(
             Picked::Drained => continue,
             Picked::Step(s) => s,
         };
-        while let Some(v) = reclaim_age_next(c, &mut step) {
-            reclaim_age_owner(c, &mut step, v);
+        // (the host's one-go form: nothing runs between two steps, so a `NotYet` is asked again at once)
+        loop {
+            match reclaim_age_next(c, &mut step) {
+                WalkStep::Visit(v) => reclaim_age_owner(c, &mut step, v),
+                WalkStep::NotYet => {}
+                WalkStep::Done => break,
+            }
         }
         if reclaim_settle(c, &step) {
             dropped = dropped.saturating_add(reclaim_drop_all(c, &step));

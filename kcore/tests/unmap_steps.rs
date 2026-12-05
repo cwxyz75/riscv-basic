@@ -302,7 +302,7 @@ fn the_list_names_the_owners_and_finds_a_mapping_by_another_job() {
     let owners = |first, pages| {
         let mut w = MapperWalk::new(&vmos, id, first, pages);
         let mut v = Vec::new();
-        while let Some(x) = w.next(&vmos) {
+        while let Some(x) = w.next_visit(&vmos) {
             v.push(x.owner);
         }
         (w.bound(), v)

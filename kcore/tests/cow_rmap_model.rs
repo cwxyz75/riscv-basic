@@ -26,7 +26,7 @@ use common::{FakeMem, Rng};
 use kcore::aspace::{Access, AddressSpace, ChildMode, Vmos};
 use kcore::frame::{FrameDb, Pfn};
 use kcore::job::{JobId, Jobs, Limits};
-use kcore::mapwalk::{MapperWalk, Visit};
+use kcore::mapwalk::{MapperWalk, Visit, WalkStep, STEP_SLACK, WALK_BUDGET};
 use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
 use std::collections::{BTreeSet, HashSet};
@@ -294,7 +294,7 @@ impl W {
 
     /// A walk over pages `first .. first + pages` of `top`, begun now, by descent or (`RealScan`) by the slot scan.
     fn walk(&self, top: u64, first: u64, pages: u64, walker: Walker) -> MapperWalk {
-        let w = MapperWalk::new(&self.vmos, top, first, pages);
+        let w = budgeted(MapperWalk::new(&self.vmos, top, first, pages));
         if walker == Walker::RealScan {
             w.without_descent()
         } else {
@@ -347,7 +347,12 @@ impl W {
             }
             let v = match walker {
                 Walker::StopAtFirst if !visited.is_empty() => None,
-                _ => walk.next(&self.vmos).map(Step::of),
+                _ => match step(&mut walk, &self.vmos) {
+                    WalkStep::Visit(v) => Some(Step::of(v)),
+                    // (the section ends: the loop's next round runs operations, as the kernel's switch point lets others run)
+                    WalkStep::NotYet => continue,
+                    WalkStep::Done => None,
+                },
             };
             let Some(v) = v else { break };
             visited.insert((v.node, v.owner));
@@ -428,7 +433,11 @@ impl W {
         loop {
             let v = match walker {
                 Walker::StopAtFirst if !visited.is_empty() => None,
-                _ => walk.next(&self.vmos),
+                _ => match step(&mut walk, &self.vmos) {
+                    WalkStep::Visit(v) => Some(v),
+                    WalkStep::NotYet => continue,
+                    WalkStep::Done => None,
+                },
             };
             let Some(v) = v else { break };
             visited.insert((v.node, v.owner));
@@ -485,7 +494,7 @@ impl W {
             let mut frames = [0 as Pfn; kcore::aspace::RANGE_STEP];
             // the change, and the walk begun in its hold (or, for the negative control, before it with a mapping in between)
             let early = (walker == Walker::BoundBefore)
-                .then(|| MapperWalk::new(&self.vmos, top, first, end - first));
+                .then(|| budgeted(MapperWalk::new(&self.vmos, top, first, end - first)));
             self.new_space(Some((top, size)));
             let st = self
                 .vmos
@@ -514,7 +523,11 @@ impl W {
                         owner_major_next(&self.vmos, top, (lo, hi - lo), &mut om_cursor, bound)
                     }
                     Walker::StopAtFirst if !visited.is_empty() => None,
-                    _ => walk.next(&self.vmos).map(Step::of),
+                    _ => match step(&mut walk, &self.vmos) {
+                        WalkStep::Visit(v) => Some(Step::of(v)),
+                        WalkStep::NotYet => continue,
+                        WalkStep::Done => None,
+                    },
                 };
                 let Some(v) = v else { break };
                 visited.insert((v.node, v.owner));
@@ -549,6 +562,40 @@ thread_local! {
     /// Swap-outs whose page was still in transit at the end of a walk that visited someone: the runs where the stale check had something to catch.
     /// Per thread, so each test (a thread of its own) counts its own.
     static LIVE_SWAPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// The step budget the walks of this test thread run with (0: the kernel's `WALK_BUDGET`), and whether they ignore it (a negative control).
+    static BUDGET: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((0, false)) };
+    /// The steps that answered `NotYet` on this thread.
+    static NOT_YET: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `w` with the budget this test thread asked for.
+fn budgeted(w: MapperWalk) -> MapperWalk {
+    match BUDGET.with(|b| b.get()) {
+        (0, _) => w,
+        (n, false) => w.with_budget(n),
+        (n, true) => w.with_budget(n).ignoring_budget(),
+    }
+}
+
+/// One step of `walk`, counting the `NotYet`s, and **checking KW1**: the step looked at no more than its budget and the slack of the unit it was in
+/// the middle of (`MapperWalk::work`, counted by the walker itself).
+fn step(walk: &mut MapperWalk, vmos: &Vmos) -> WalkStep {
+    let before = walk.work();
+    let r = walk.next(vmos);
+    let asked = BUDGET.with(|b| b.get()).0;
+    let limit = if asked == 0 { WALK_BUDGET } else { asked } + STEP_SLACK;
+    let did = walk.work() - before;
+    assert!(
+        did <= limit,
+        "one step looked at {did} units, more than its budget allows ({limit})"
+    );
+    if r == WalkStep::NotYet {
+        NOT_YET.with(|c| c.set(c.get() + 1));
+    }
+    r
 }
 
 /// One visit, as the apply takes it: the owner, the node and the walk's pages as pages of the node.
@@ -793,7 +840,7 @@ fn private_fan(k: u64) -> (usize, u64) {
     }
     let mut walk = MapperWalk::new(&w.vmos, w.root, 0, ROOT_PAGES);
     let mut visits = 0;
-    while let Some(v) = walk.next(&w.vmos) {
+    while let Some(v) = walk.next_visit(&w.vmos) {
         visits += 1;
         w.apply(&Step::of(v));
     }
@@ -840,7 +887,7 @@ fn small_in_large(k: u64) -> (usize, u64) {
     }
     let mut walk = MapperWalk::new(&w.vmos, mid, 0, ROOT_PAGES);
     let mut visits = 0;
-    while walk.next(&w.vmos).is_some() {
+    while walk.next_visit(&w.vmos).is_some() {
         visits += 1;
     }
     (visits, walk.work())
@@ -946,7 +993,7 @@ fn the_aging_window_of_a_node_below_at_and_above_the_leaf() {
     let above = node_at(&mut w, 11);
     let mut walk = MapperWalk::new(&w.vmos, w.root, 8, 10);
     let mut seen = 0;
-    while let Some(v) = walk.next(&w.vmos) {
+    while let Some(v) = walk.next_visit(&w.vmos) {
         let got = v.age_window(8, 0b1011);
         if v.node == below {
             assert_eq!(
@@ -1228,9 +1275,11 @@ impl W {
                     }
                 }
             }
-            let w = walk.get_or_insert_with(|| MapperWalk::own(&self.vmos, src, 0, size));
-            let Some(v) = w.next(&self.vmos) else {
-                break;
+            let w = walk.get_or_insert_with(|| budgeted(MapperWalk::own(&self.vmos, src, 0, size)));
+            let v = match step(w, &self.vmos) {
+                WalkStep::Visit(v) => v,
+                WalkStep::NotYet => continue,
+                WalkStep::Done => break,
             };
             let (first, count) = v.span();
             if let Some(sp) = self.spaces.iter_mut().find(|s| s.owner == v.owner) {
@@ -1506,14 +1555,16 @@ impl W {
         if !fenced {
             self.vmos.supply_end(src);
         }
-        let mut walk = MapperWalk::own(&self.vmos, src, 0, size);
+        let mut walk = budgeted(MapperWalk::own(&self.vmos, src, 0, size));
         loop {
             for _ in 0..self.rng.below(4) {
                 self.touch_op((src, size));
                 self.audit()?;
             }
-            let Some(v) = walk.next(&self.vmos) else {
-                break;
+            let v = match step(&mut walk, &self.vmos) {
+                WalkStep::Visit(v) => v,
+                WalkStep::NotYet => continue,
+                WalkStep::Done => break,
             };
             let (first, count) = v.span();
             if let Some(sp) = self.spaces.iter_mut().find(|s| s.owner == v.owner) {
@@ -1573,7 +1624,7 @@ impl W {
             return Ok(());
         }
         self.vmos.protect_begin(pv).map_err(|e| format!("{e:?}"))?;
-        let mut walk = MapperWalk::own(&self.vmos, pv, 0, size);
+        let mut walk = budgeted(MapperWalk::own(&self.vmos, pv, 0, size));
         let mut visits = 0;
         loop {
             for _ in 0..self.rng.below(4) {
@@ -1583,8 +1634,10 @@ impl W {
             if stop_at_first && visits > 0 {
                 break;
             }
-            let Some(v) = walk.next(&self.vmos) else {
-                break;
+            let v = match step(&mut walk, &self.vmos) {
+                WalkStep::Visit(v) => v,
+                WalkStep::NotYet => continue,
+                WalkStep::Done => break,
             };
             visits += 1;
             let (first, count) = v.span();
@@ -1915,7 +1968,7 @@ impl L {
             return Ok(());
         }
         if let Some(mut walk) = lg.walk.take() {
-            if let Some(v) = walk.next(&self.w.vmos) {
+            if let Some(v) = walk.next_visit(&self.w.vmos) {
                 self.loggers[t as usize].walk = Some(walk);
                 let (first, count) = v.span();
                 let W { spaces, mm, .. } = &mut self.w;
@@ -2172,7 +2225,7 @@ fn no_takeover_of_a_frame_while_the_copy_that_replaced_it_is_being_walked() {
         !(bt.pfn == f && bt.perms.write && s1.pfn == f),
         "B writes into the frame the root's other mapper still reads"
     );
-    while let Some(v) = walk.next(&w.vmos) {
+    while let Some(v) = walk.next_visit(&w.vmos) {
         let (first, count) = v.span();
         let W { spaces, mm, .. } = &mut w;
         if let Some(sp) = spaces.iter_mut().find(|s| s.owner == v.owner) {
@@ -2184,4 +2237,214 @@ fn no_takeover_of_a_frame_while_the_copy_that_replaced_it_is_being_walked() {
         !w.vmos.has_copies_of(1),
         "thread 1 synced its own; thread 2's copy, if any, is its own to sync"
     );
+}
+
+// ---- ASF1 (as-scale-2, OD289 (3), KW1): the walker's step budget ----
+//
+// `MapperWalk::next` does at most `WALK_BUDGET` units of work (plus the slack of the unit it is in) and answers `NotYet` with its cursor kept. Every walk
+// above (the decommit's, swap-out's, aging's, a SNAPSHOT's, a supply's and a writeback's) is run again with a budget of 1 and of 2, with the same
+// operations between steps and ML1 checked after each (`step` also checks every step's work against the budget). The negative control ignores the
+// budget: no step answers `NotYet`, which the step-count assertion catches.
+
+/// All the walks of the model with a budget of `budget` units a step (`ignore`: the control, which asks for the budget and then ignores it). `Err`:
+/// a check failed, or no step ever answered `NotYet` (a budget that does nothing).
+fn run_tiny(budget: u64, ignore: bool) -> Result<(), String> {
+    BUDGET.with(|b| b.set((budget, ignore)));
+    NOT_YET.with(|c| c.set(0));
+    let r: Result<(), String> = (|| {
+        for seed in 0..SEEDS {
+            run(seed, Walker::Real)?;
+            run(seed, Walker::RealScan)?;
+            run_snapshot(seed, true)?;
+            run_pager_walks(seed, true, true)?;
+        }
+        Ok(())
+    })();
+    let n = NOT_YET.with(|c| c.get());
+    BUDGET.with(|b| b.set((0, false)));
+    r?;
+    eprintln!("budget {budget}, ignored {ignore}: {n} steps answered NotYet");
+    if n < SEEDS {
+        return Err(format!(
+            "only {n} steps answered NotYet with a budget of {budget}: the budget is not applied"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn every_walk_with_a_budget_of_one_visits_every_owner_and_leaves_nothing_stale() {
+    if let Err(e) = run_tiny(1, false) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn every_walk_with_a_budget_of_two_visits_every_owner_and_leaves_nothing_stale() {
+    if let Err(e) = run_tiny(2, false) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn negative_control_a_walk_that_ignores_its_budget_is_caught_by_the_step_count() {
+    // (caught either by the step's own work assertion, which panics, or by the step count)
+    let caught = std::panic::catch_unwind(|| run_tiny(1, true)).is_err_or_else_err();
+    BUDGET.with(|b| b.set((0, false)));
+    assert!(caught, "a walk that ignored its budget went unnoticed");
+}
+
+/// `catch_unwind`'s answer as "the check failed".
+trait Caught {
+    fn is_err_or_else_err(&self) -> bool;
+}
+
+impl Caught for std::thread::Result<Result<(), String>> {
+    fn is_err_or_else_err(&self) -> bool {
+        !matches!(self, Ok(Ok(())))
+    }
+}
+
+/// The cost of a walk over a family of 65,533 nodes (the most one family holds, less the root's own and two spare): `k` of the root's children are
+/// mapped, each by a space of its own, and one more space maps the root. The subtree is far over the descent's 64 nodes, so the walk scans the slots.
+/// Returns `(visits, steps, the most one step looked at, the walk's whole work, the work `new` did)`.
+fn huge_family(k: u64) -> (usize, u64, u64, u64, u64) {
+    let mut w = W::new(3);
+    commit_root(&mut w);
+    let kids = kcore::aspace::FAMILY_MAX_VMOS as u64 - 3;
+    let every = kids / k;
+    for i in 0..kids {
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(
+                &mut w.jobs,
+                w.root,
+                0,
+                ROOT_PAGES,
+                w.job,
+                ChildMode::Private,
+            )
+            .unwrap();
+        w.vmos
+            .child_attach(&mut w.jobs, c, w.root, 0, ROOT_PAGES, ChildMode::Private);
+        if i % every == 0 && i / every < k {
+            w.new_space(Some((c, ROOT_PAGES)));
+        }
+    }
+    let mut walk = MapperWalk::new(&w.vmos, w.root, 0, ROOT_PAGES);
+    let begun = walk.work();
+    assert_eq!(walk.bound(), u64::MAX, "a subtree too large has no bound");
+    let (mut visits, mut steps, mut most) = (0usize, 0u64, 0u64);
+    loop {
+        let before = walk.work();
+        let r = walk.next(&w.vmos);
+        most = most.max(walk.work() - before);
+        steps += 1;
+        match r {
+            WalkStep::Visit(_) => visits += 1,
+            WalkStep::NotYet => {}
+            WalkStep::Done => break,
+        }
+    }
+    (visits, steps, most, walk.work() - begun, begun)
+}
+
+#[test]
+fn a_walk_over_a_family_of_65535_nodes_does_bounded_work_a_step_and_each_node_once() {
+    let (v, steps, most, total, begun) = huge_family(40);
+    // (the root's own mapper (space 0) and the mapped children: each visited once)
+    assert!(v >= 40, "visits {v}");
+    assert!(
+        most <= WALK_BUDGET + STEP_SLACK,
+        "one step looked at {most} units, over the budget {WALK_BUDGET} and its slack"
+    );
+    assert!(
+        begun <= 64,
+        "`new` looked at {begun} nodes, over the 64 a bound reads"
+    );
+    // (O(slots + mappings): every slot once, and for each mapped node its links; no slot is looked at twice)
+    let slots = kcore::aspace::FAMILY_MAX_VMOS as u64;
+    assert!(
+        total <= slots + 4 * v as u64 + 64,
+        "whole walk {total}, for {slots} slots and {v} visits"
+    );
+    // (and it was done in budget-sized steps: a walk that did it all in one would be the unbounded hold)
+    assert!(
+        steps >= slots / (WALK_BUDGET + STEP_SLACK),
+        "only {steps} steps for {slots} slots"
+    );
+}
+
+/// One owner with thousands of regions on one VMO, none meeting the walked pages but the last: no step looks at more than its budget (a budget check
+/// in the middle of a node's list), and the merge the review found (a region merged into an entry the cursor passed) cannot hide the owner.
+#[test]
+fn a_walk_through_a_long_list_of_entries_does_bounded_work_a_step_and_still_finds_the_owner() {
+    let mut w = W::new(4);
+    w.vmos.reserve_one().unwrap();
+    let big = w.vmos.create_in(&mut w.jobs, 6000, w.job).unwrap();
+    let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    a.set_owner_fresh(w.next_owner);
+    for i in 0..3000u64 {
+        a.map_region(&mut w.vmos, BASE + i * 2 * PAGE, 1, big, 3000 + i, Perms::R)
+            .unwrap();
+    }
+    a.map_region(&mut w.vmos, BASE + 7000 * PAGE, 1, big, 0, Perms::R)
+        .unwrap();
+    w.spaces.push(Space {
+        owner: w.next_owner,
+        a,
+        next_slot: 1,
+    });
+    let mut walk = MapperWalk::new(&w.vmos, big, 0, 1);
+    let (mut visits, mut steps, mut most) = (0, 0u64, 0u64);
+    loop {
+        let before = walk.work();
+        let r = walk.next(&w.vmos);
+        most = most.max(walk.work() - before);
+        steps += 1;
+        match r {
+            WalkStep::Visit(_) => visits += 1,
+            WalkStep::NotYet => {}
+            WalkStep::Done => break,
+        }
+    }
+    assert!(
+        most <= WALK_BUDGET + STEP_SLACK,
+        "a step looked at {most} units"
+    );
+    assert!(visits >= 1, "the owner was never visited");
+    // (the budget ends in the middle of the owner's run: the owner is visited then, and its run is passed)
+    assert!(steps >= 2, "{steps} steps");
+}
+
+/// The merge the review found: owner maps pages [0,2) and [4,8); the walk of [4,8) is paused after the first entry; the owner then maps [2,4), the three
+/// merge into the first key. The owner must still be visited.
+#[test]
+fn a_region_merged_into_an_entry_the_walk_passed_is_still_visited() {
+    let mut w = W::new(5);
+    w.vmos.reserve_one().unwrap();
+    let v = w.vmos.create_in(&mut w.jobs, 16, w.job).unwrap();
+    let mut a = AddressSpace::new(PageTable::new(&mut w.mm).unwrap());
+    a.set_owner_fresh(w.next_owner);
+    a.map_region(&mut w.vmos, BASE, 2, v, 0, Perms::R).unwrap();
+    a.map_region(&mut w.vmos, BASE + 4 * PAGE, 4, v, 4, Perms::R)
+        .unwrap();
+    w.spaces.push(Space {
+        owner: w.next_owner,
+        a,
+        next_slot: 1,
+    });
+    let mut walk = MapperWalk::new(&w.vmos, v, 4, 4).with_budget(1);
+    // (the first step passes the first entry, which does not meet pages 4..8)
+    let first = walk.next(&w.vmos);
+    let sp = &mut w.spaces[0].a;
+    sp.map_region(&mut w.vmos, BASE + 2 * PAGE, 2, v, 2, Perms::R)
+        .unwrap();
+    sp.merge_near(&mut w.mm, &mut w.vmos, &mut w.jobs, BASE, BASE + 8 * PAGE);
+    let mut visited = matches!(first, WalkStep::Visit(_));
+    while walk.next_visit(&w.vmos).is_some() {
+        visited = true;
+    }
+    assert!(visited, "the owner was skipped after its entries merged");
 }

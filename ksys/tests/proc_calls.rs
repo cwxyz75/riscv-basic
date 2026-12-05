@@ -4582,7 +4582,11 @@ impl W {
                 ksys::walks::walk_next_in(c, &mut walk)
             });
             assert!(held.is_empty(), "a walk's next holds no space: {held:?}");
-            let Some(v) = v else { break };
+            let v = match v {
+                kcore::mapwalk::WalkStep::Visit(v) => v,
+                kcore::mapwalk::WalkStep::NotYet => continue,
+                kcore::mapwalk::WalkStep::Done => break,
+            };
             let (held, _) = self.holding(ksys::SpaceNeed::One(v.owner), |c| {
                 ksys::walks::walk_visit_in(c, &walk, v)
             });
