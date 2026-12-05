@@ -1121,7 +1121,7 @@ fn futex_wait_enter(cell: &klock::aslock::AsCell, a: [u64; 6], pid: u64, who: u6
     let r = {
         // (a local session, as the quiet fault's: the slot is the kernel copies' on other harts)
         let mut mem = crate::vmofam::Session::local();
-        ksys::futex_wait_resolve_in(space, &mut mem, pid, a)
+        ksys::futex_wait_resolve_in(space, &mut mem, pid, (a, futex_table().bucket_count()))
     };
     let Ok(w) = r else {
         return QuietEnter::Fallback; // (the full path finds the same error, or the pager need, and acts on it)

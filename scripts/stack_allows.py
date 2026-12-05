@@ -41,6 +41,8 @@ BOOT = {
     ("kernel/src/arch/riscv64/iommu.rs", "init"),
     ("kernel/src/arch/riscv64/iommu.rs", "selftest"),
     ("kernel/src/user/mod.rs", "fresh_state"),
+    # the futex buckets, made once at boot by `fresh_state` (a bucket is built on the stack, then moved into the table)
+    ("kernel/src/user/waits.rs", "init_futex_buckets"),
     ("kernel/src/user/mod.rs", "report_processes"),
     ("kernel/src/user/dying.rs", "report"),
     ("kernel/src/user/loader.rs", "start_locked"),

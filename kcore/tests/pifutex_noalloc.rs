@@ -140,13 +140,13 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
                     if pi.still_waiting(t) {
                         continue;
                     }
-                    while let Some(key) = pi.first_owned_key(t) {
+                    while let Some((donor, key)) = d.pi_donor(t) {
                         let word = keys
                             .iter()
                             .position(|k| *k == key)
                             .map(|i| words[i].0.get());
                         let at = allocs();
-                        let poison = pi.owner_died_one(&mut d, t, key, word, &mut |_| {});
+                        let poison = pi.owner_died_one(&mut d, (t, donor), key, word, &mut |_| {});
                         assert_eq!(allocs() - at, 0, "owner_died_one");
                         if poison {
                             if let Some(i) = keys.iter().position(|k| *k == key) {
@@ -161,7 +161,18 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
                 }
                 _ => {
                     let at = allocs();
-                    pi.cancel(&mut d, t, &mut |_| {});
+                    // (with the word found, as the kernel's give-up finds it, or without)
+                    if rng.below(4) == 0 {
+                        pi.cancel(&mut d, t, None::<&W>, &mut |_| {});
+                    } else {
+                        let kk = pi
+                            .queued_key(t)
+                            .and_then(|q| keys.iter().position(|x| *x == q));
+                        match kk {
+                            Some(i) => pi.cancel(&mut d, t, Some(&words[i]), &mut |_| {}),
+                            None => pi.cancel(&mut d, t, None::<&W>, &mut |_| {}),
+                        }
+                    }
                     assert_eq!(allocs() - at, 0, "cancel");
                 }
             }

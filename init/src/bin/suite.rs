@@ -32643,6 +32643,73 @@ fn a_pi_futex_works_at_every_thread_id() -> Outcome {
     Ok(())
 }
 
+extern "C" fn pi_gives_up(_: usize) -> ! {
+    let r = sys::futex_lock_pi(PI_WORD.as_ptr(), sys::clock_get() + 40).status;
+    PI_RESULT_A.store(i64::from(r) as u64, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// T258 (T216 (1)): a waiter that gives up (its deadline) and is the last one leaves the word clean: the kernel clears the waiters bit, so the owner's unlock
+/// is the user-mode compare-and-swap again and not a call. While another waiter is still queued the bit stays (the owner's unlock then falls to the kernel
+/// and hands the lock over).
+fn a_pi_unlock_after_a_give_up_stays_in_user_mode() -> Outcome {
+    const WAITERS: u64 = 1 << 63;
+    pi_reset();
+    let me = pi_my_tid();
+    ensure_eq!(pi_lock(&PI_WORD, u64::MAX), 0, "a free lock is taken");
+    // one waiter, which gives up at its deadline
+    let t = new_thread(pi_gives_up, 0)?;
+    let until = sys::clock_get() + 5_000;
+    while PI_WORD.load(Ordering::SeqCst) & WAITERS == 0 && sys::clock_get() < until {
+        nap_ticks(1);
+    }
+    ensure!(
+        PI_WORD.load(Ordering::SeqCst) & WAITERS != 0,
+        "the waiter queued (the waiters bit is set)"
+    );
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(t);
+    ensure_eq!(
+        PI_RESULT_A.load(Ordering::SeqCst) as i64,
+        i64::from(S::TimedOut.code()),
+        "the waiter timed out"
+    );
+    ensure_eq!(
+        PI_WORD.load(Ordering::SeqCst),
+        me,
+        "its give-up as the last waiter cleared the waiters bit"
+    );
+    ensure!(
+        PI_WORD
+            .compare_exchange(me, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok(),
+        "the owner's unlock is a compare-and-swap in user mode"
+    );
+    // two waiters, the first of which gives up: the bit stays for the second, and the unlock hands the lock to it
+    pi_reset();
+    ensure_eq!(pi_lock(&PI_WORD, u64::MAX), 0, "taken again");
+    let stays = new_thread(pi_high_waiter, 0)?;
+    let t = new_thread(pi_gives_up, 0)?;
+    let until = sys::clock_get() + 5_000;
+    while PI_RESULT_A.load(Ordering::SeqCst) != i64::from(S::TimedOut.code()) as u64
+        && sys::clock_get() < until
+    {
+        nap_ticks(1);
+    }
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(t);
+    ensure_eq!(
+        PI_WORD.load(Ordering::SeqCst),
+        me | WAITERS,
+        "a waiter is still queued: the bit stays"
+    );
+    ensure_eq!(pi_unlock(&PI_WORD), 0, "the unlock hands the lock over");
+    sys::object_wait(stays, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(stays);
+    ensure_eq!(PI_WORD.load(Ordering::SeqCst), 0, "and the word ends free");
+    Ok(())
+}
+
 extern "C" fn pi_dying_owner(_: usize) -> ! {
     pi_lock(&PI_WORD, u64::MAX);
     PI_STATE.store(1, Ordering::SeqCst);
@@ -39181,6 +39248,231 @@ fn scale_futex_shared_row(n: u64) -> Result<Figures, Detail> {
     scale_futex(n, true)
 }
 
+/// The instructions of the kill and the end of a process started in mode `arg` (the least of six, after two that warm the paths: a timer tick that falls in
+/// the window, or a sweep that is helped there, only adds): the child says `r` on its channel when it is about to sleep (`ready`), or is given a moment to start.
+fn kill_and_end_cost(arg: u64, ready: bool) -> Result<u64, Detail> {
+    let mut least = u64::MAX;
+    for i in 0..8u64 {
+        let (p, m) = launch(arg)?;
+        let r = (|| -> Result<u64, Detail> {
+            if ready {
+                let up = sys::object_wait(m, sig::READABLE, sys::clock_get() + SLOW_MS);
+                ensure_eq!(up.status, 0, "the victim says it is about to sleep");
+            }
+            nap(4)?; // (it enters its sleep)
+            let i0 = instret();
+            ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
+            wait_ended(p, 60_000)?;
+            Ok(instret() - i0)
+        })();
+        if r.is_err() {
+            sys::process_kill(p, 9);
+            sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
+        }
+        sys::handle_close(p);
+        sys::handle_close(m);
+        let instr = r?;
+        if i >= 2 {
+            least = least.min(instr);
+        }
+    }
+    Ok(least)
+}
+
+/// KSC3 (F4, `futex_sleepers_elsewhere`): the end of a process that sleeps on a futex costs the same whatever the other processes' sleepers are. `n`
+/// threads of a helper process sleep on one private word (`crash` mode 152). The end of any process costs more with more threads in the system (the
+/// reclaim sweep of its teardown looks at every object, a thread's among them), so the figure is what the victim's own sleeper adds: the end of a victim with
+/// one sleeper of its own (mode 151) less the end of one without (mode 16). A teardown that looked in every bucket, or through every sleeper, for the
+/// victim's would add to it with the helper's.
+fn scale_futex_sleepers_elsewhere(n: u64) -> Result<Figures, Detail> {
+    let (h, hm) = launch(16)?;
+    let mut ts = Vec::new();
+    let r = (|| -> Result<Figures, Detail> {
+        nap(2)?;
+        let entry = child_entry(h)?;
+        let rec = rt::SpawnArgs {
+            entry,
+            arg: 152,
+            stack_bytes: 16 * 1024,
+            ..Default::default()
+        };
+        for i in 0..n {
+            let r = sys::thread_spawn(h, &rec);
+            ensure!(
+                r.status == 0,
+                "thread_spawn in the helper: status {} after {i} threads",
+                r.status
+            );
+            ts.push(r.a1 as u64);
+        }
+        nap(20)?; // (the sleepers start and sleep)
+        let with = kill_and_end_cost(151, true)?;
+        let without = kill_and_end_cost(16, false)?;
+        println!("scale_futex_sleepers_elsewhere: {n} sleepers elsewhere: the end of a process costs {with} with a sleeper of its own, {without} without");
+        Ok(vec![("own_sleeper_adds", with.saturating_sub(without))])
+    })();
+    sys::process_kill(h, 9);
+    sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 20_000);
+    for t in ts {
+        sys::handle_close(t);
+    }
+    sys::handle_close(h);
+    sys::handle_close(hm);
+    r
+}
+
+/// The words of the PI locks the holder thread of `scale_pi_keys_elsewhere` owns (one for each waiter), and how many of them.
+static SCALE_PI_WORDS: [AtomicU64; 1100] = [const { AtomicU64::new(0) }; 1100];
+static SCALE_PI_N: AtomicU64 = AtomicU64::new(0);
+/// The holder has taken its locks.
+static SCALE_PI_HELD: AtomicU32 = AtomicU32::new(0);
+
+/// `arg` is an event: take every lock of `SCALE_PI_WORDS` (by compare-and-swap: free words), say so, and hold them (parked on the event) until it signals,
+/// then end still holding them (the owner's death, with the waiters of every one).
+extern "C" fn scale_pi_holder(arg: u64, _tid: u64) -> ! {
+    let me = pi_my_tid();
+    for w in SCALE_PI_WORDS
+        .iter()
+        .take(SCALE_PI_N.load(Ordering::SeqCst) as usize)
+    {
+        let _ = w.compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    SCALE_PI_HELD.store(1, Ordering::SeqCst);
+    sys::object_wait(arg, 1 << 24, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// `arg` is the address of a PI lock word its holder owns: wait for it (queued, and lending its priority to the holder) until the holder's end.
+extern "C" fn scale_pi_waiter(arg: u64, _tid: u64) -> ! {
+    SCALE_ASLEEP.fetch_add(1, Ordering::SeqCst);
+    sys::futex_lock_pi(arg as *const u64, sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// A thread that ends at once.
+extern "C" fn scale_pi_ends(_arg: u64, _tid: u64) -> ! {
+    sys::thread_exit(0)
+}
+
+/// The owner of the baseline: it takes the lock `PI_WORD`, says so, and ends holding it (nobody waits).
+extern "C" fn scale_pi_owner_alone(_arg: u64, _tid: u64) -> ! {
+    pi_lock(&PI_WORD, u64::MAX);
+    PI_STATE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The owner thread of the measured lock: it takes the lock `PI_WORD`, says so, and ends once its lock has a waiter, still holding it.
+extern "C" fn scale_pi_owner(_arg: u64, _tid: u64) -> ! {
+    pi_lock(&PI_WORD, u64::MAX);
+    PI_STATE.store(1, Ordering::SeqCst);
+    let until = sys::clock_get() + SLOW_MS;
+    while PI_WORD.load(Ordering::SeqCst) & (1 << 63) == 0 && sys::clock_get() < until {
+        sys::thread_yield();
+    }
+    sys::thread_exit(0)
+}
+
+/// The waiter of the measured lock: queued on `PI_WORD` until its owner ends (BAD_STATE: the owner died).
+extern "C" fn scale_pi_lone_waiter(_arg: u64, _tid: u64) -> ! {
+    sys::futex_lock_pi(PI_WORD.as_ptr(), sys::clock_get() + SLOW_MS);
+    sys::thread_exit(0)
+}
+
+/// KSC3 (PF1, `pi_keys_elsewhere`): the end of a thread that owns a PI futex with a waiter costs the same whatever PI futexes other threads hold. One
+/// thread holds `n` locks with a waiter on each; the measured thread owns one of its own with one waiter and ends: its death finds its futex by its
+/// donor in the donation graph, not by looking through every bucket's records. The figure is what the lock adds to two threads that start and end: the
+/// threads' own cost grows a little with the number of threads in the system.
+fn scale_pi_keys_elsewhere(n: u64) -> Result<Figures, Detail> {
+    ensure!(n as usize <= SCALE_PI_WORDS.len(), "{n} locks fit the row");
+    for w in SCALE_PI_WORDS.iter() {
+        w.store(0, Ordering::SeqCst);
+    }
+    SCALE_PI_N.store(n, Ordering::SeqCst);
+    SCALE_PI_HELD.store(0, Ordering::SeqCst);
+    let ev = event()?;
+    let mut ts = Vec::new();
+    let r = (|| -> Result<Figures, Detail> {
+        let me = me()?;
+        let top = [own_stack()?, own_stack()?];
+        let one = |entry: extern "C" fn(u64, u64) -> !, arg: u64| -> Result<u64, Detail> {
+            let rec = rt::SpawnArgs {
+                arg,
+                stack_bytes: 16 * 1024,
+                ..spawn_rec(entry)
+            };
+            let r = sys::thread_spawn(me, &rec);
+            ensure!(r.status == 0, "thread_spawn: status {}", r.status);
+            Ok(r.a1 as u64)
+        };
+        // (the measured pair run on stacks mapped once: a thread's own stack is a mapping, whose placement among a thousand costs more than the end)
+        let fixed = |entry: extern "C" fn(u64, u64) -> !, top: u64| -> Result<u64, Detail> {
+            let r = sys::thread_on_stack(me, entry as *const () as usize as u64, top, 0);
+            ensure!(r.status == 0, "thread_on_stack: status {}", r.status);
+            Ok(r.a1 as u64)
+        };
+        ts.push(one(scale_pi_holder, ev)?);
+        let until = sys::clock_get() + SLOW_MS;
+        while SCALE_PI_HELD.load(Ordering::SeqCst) == 0 {
+            ensure!(sys::clock_get() < until, "the holder took its locks");
+            sys::thread_yield();
+        }
+        SCALE_ASLEEP.store(0, Ordering::SeqCst);
+        for w in SCALE_PI_WORDS.iter().take(n as usize) {
+            ts.push(one(scale_pi_waiter, w.as_ptr() as u64)?);
+        }
+        let t0 = sys::clock_get();
+        while SCALE_ASLEEP.load(Ordering::SeqCst) < n {
+            ensure!(sys::clock_get() < t0 + SLOW_MS, "the waiters are queued");
+            nap(2)?;
+        }
+        nap(2)?; // (the last of them queues)
+                 // (the same two threads, with no waiter on the lock: what threads and their switches cost in a system of this many, taken off)
+        let plain = instr_per_op(6, || {
+            PI_WORD.store(0, Ordering::SeqCst);
+            PI_STATE.store(0, Ordering::SeqCst);
+            let a = fixed(scale_pi_owner_alone, top[0])?;
+            let t0 = sys::clock_get();
+            while PI_STATE.load(Ordering::SeqCst) == 0 {
+                ensure!(sys::clock_get() < t0 + SLOW_MS, "the owner took its lock");
+                sys::thread_yield();
+            }
+            let b = fixed(scale_pi_ends, top[1])?;
+            for t in [a, b] {
+                let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+                ensure_eq!(w.status, 0, "a thread ended");
+                sys::handle_close(t);
+            }
+            Ok(())
+        })?;
+        let cost = instr_per_op(6, || {
+            PI_WORD.store(0, Ordering::SeqCst);
+            PI_STATE.store(0, Ordering::SeqCst);
+            let owner = fixed(scale_pi_owner, top[0])?;
+            let t0 = sys::clock_get();
+            while PI_STATE.load(Ordering::SeqCst) == 0 {
+                ensure!(sys::clock_get() < t0 + SLOW_MS, "the owner took its lock");
+                sys::thread_yield();
+            }
+            let waiter = fixed(scale_pi_lone_waiter, top[1])?;
+            for t in [owner, waiter] {
+                let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
+                ensure_eq!(w.status, 0, "a thread ended");
+                sys::handle_close(t);
+            }
+            Ok(())
+        })?;
+        println!("scale_pi_keys_elsewhere: {n} locks held elsewhere: the owner and waiter cost {cost}, the same two threads with no waiter {plain}");
+        Ok(vec![("owner_end_adds", cost.saturating_sub(plain))])
+    })();
+    // (also after a failure: the holder ends and its waiters with it)
+    sys::event_signal(ev, 0, 1 << 24);
+    let joined = scale_join_sleepers(ts);
+    sys::handle_close(ev);
+    let figures = r?;
+    joined?;
+    Ok(figures)
+}
+
 /// Killing a process with n threads costs n times a constant (the instructions of the kill and the teardown, per thread), not n times n: the kill of a process
 /// with 2000 threads was minutes of guest time when every exit woke every sibling and scanned every thread (T290).
 fn scale_kill(n: u64) -> Result<Figures, Detail> {
@@ -39649,6 +39941,24 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
+    // (KSC3: the end of a process with a sleeper, and of a thread that owns a PI futex with a waiter, find their own sleepers and keys by index)
+    // (the figures are what a futex or a lock adds to a baseline that grows with the number of threads, by the depth of the tables: they may not double)
+    scaling_row(
+        "futex_sleepers_elsewhere",
+        (16, 1024),
+        scale_futex_sleepers_elsewhere,
+        true,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row(
+        "pi_keys_elsewhere",
+        (16, 1024),
+        scale_pi_keys_elsewhere,
+        true,
+        exact,
+        &mut bad,
+    )?;
     // (T335 check 5: nothing an operation does visits the other processes; a walk over a VMO's mappers costs per mapper)
     scaling_row(
         "idle_processes",
@@ -40035,6 +40345,10 @@ pub fn app_main() -> i32 {
         (
             "a_pi_futex_works_at_every_thread_id",
             a_pi_futex_works_at_every_thread_id,
+        ),
+        (
+            "a_pi_unlock_after_a_give_up_stays_in_user_mode",
+            a_pi_unlock_after_a_give_up_stays_in_user_mode,
         ),
         ("shared_futex_wakes_across_processes", shared_futex_wakes_across_processes),
         ("a_cloned_shared_region_shares_its_futex", a_cloned_shared_region_shares_its_futex),

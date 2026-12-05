@@ -198,6 +198,8 @@ pub fn init_state() {
 #[cold]
 #[inline(never)]
 fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
+    // (KSC3, OD298: the futex buckets, sized by the harts started, before any thread can wait)
+    waits::init_futex_buckets(crate::smp::started());
     let mut s = UserState::with_irq_slots(crate::aia::slots());
     // the backstops (PL8): derived from the RAM the machine has, the kernel-stack window's slots bounding the threads
     let b = kcore::limits::Backstops::for_ram(
