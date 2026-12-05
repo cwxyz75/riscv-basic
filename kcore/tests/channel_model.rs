@@ -81,6 +81,13 @@ fn run(seed: u64) {
             !q.is_empty(),
             "{ctx}: READABLE"
         );
+        // (KSC4: the bytes kept with y's queue are the queue's sum, which is the model's)
+        let yo = table.get(y).unwrap().obj;
+        assert_eq!(
+            ipc::channel_queued_check(&reg, yo),
+            Some((q.iter().sum::<usize>(), q.iter().sum::<usize>())),
+            "{ctx}: the queued bytes kept are the sum"
+        );
     }
 }
 

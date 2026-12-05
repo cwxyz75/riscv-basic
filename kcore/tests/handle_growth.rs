@@ -56,26 +56,59 @@ fn growth_is_charged_in_step_and_a_refusal_stops_the_table_growing_until_it_is_p
     );
 }
 
+/// KSC4: a table's growth record is its own. Another table's growth, clamp or drop moves nothing here, so a call that grew nothing in its own table does
+/// not take the settle's section whatever the rest of the system does.
 #[test]
-fn growth_and_clamp_counters_move_with_the_tables() {
-    use kcore::handle::{clamped_tables, growth_events};
-    let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+fn growth_records_belong_to_their_tables() {
     let mut reg = Kobjs::new();
-    let mut t = HandleTable::new(100);
-    let g0 = growth_events();
-    event_create(&mut reg, &mut t).unwrap();
-    assert!(growth_events() > g0, "a new slot is a growth event");
-    // (the counters are process-wide: the tests of this file run one at a time)
-    let c0 = clamped_tables();
-    t.settle_growth(|_| false);
-    assert_eq!(clamped_tables(), c0 + 1, "a refusal clamps the table");
-    t.settle_growth(|_| true);
-    assert_eq!(clamped_tables(), c0, "a grant lifts it");
-    t.settle_growth(|_| false);
-    drop(t);
-    assert_eq!(
-        clamped_tables(),
-        c0,
-        "a dropped clamped table is not counted any more"
+    let mut a = HandleTable::new(100);
+    let mut b = HandleTable::new(100);
+    let (ga, gb) = (a.growth().clone(), b.growth().clone());
+    assert!(
+        !ga.unsettled() && !gb.unsettled(),
+        "a new table owes nothing"
     );
+    event_create(&mut reg, &mut a).unwrap();
+    assert!(ga.unsettled(), "a new slot is growth to settle");
+    assert!(!gb.unsettled(), "b did not grow");
+    assert_eq!(ga.events(), 1);
+    assert_eq!(gb.events(), 0);
+    // a refused settle clamps a, and only a
+    a.settle_growth(|_| false);
+    assert!(
+        ga.is_clamped() && ga.unsettled(),
+        "a clamp is looked at again"
+    );
+    assert!(!gb.is_clamped() && !gb.unsettled());
+    // growth in b while a is clamped does not make a's record move
+    event_create(&mut reg, &mut b).unwrap();
+    assert_eq!(ga.events(), 1);
+    b.settle_growth(|_| true);
+    assert!(!gb.unsettled(), "settled with its job");
+    assert!(ga.unsettled(), "a still owes");
+    // a grant settles a
+    a.settle_growth(|_| true);
+    assert!(!ga.is_clamped() && !ga.unsettled());
+    // reusing a slot is not growth
+    let h = event_create(&mut reg, &mut a).unwrap();
+    a.settle_growth(|_| true);
+    a.close(&mut reg, h).unwrap();
+    let before = ga.events();
+    event_create(&mut reg, &mut a).unwrap();
+    assert_eq!(ga.events(), before, "a free slot is reused");
+    assert!(!ga.unsettled());
+    // a dropped clamped table is not counted any more
+    for _ in 0..20 {
+        event_create(&mut reg, &mut b).unwrap();
+    }
+    b.settle_growth(|_| false);
+    assert!(gb.is_clamped());
+    drop(b);
+    assert!(
+        !gb.is_clamped(),
+        "a dropped clamped table leaves its record clear"
+    );
+    // a table made over a record shares it
+    let c = HandleTable::with_growth(10, ga.clone());
+    assert!(std::sync::Arc::ptr_eq(c.growth(), &ga));
 }

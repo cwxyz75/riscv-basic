@@ -78,6 +78,11 @@ pub trait Object {
     }
     /// Called when the peer has been destroyed.
     fn peer_destroyed(&mut self) {}
+    /// The owner's watch of this object's peer (KSC4), while it is armed: `(kind, tag)`. When the peer is destroyed the registry logs `(this id, tag)` under
+    /// `kind` (`closed_take`), so the owner finds the objects whose peer has gone without a look at every object it keeps. `peer_destroyed` disarms it.
+    fn close_watch(&self) -> Option<(usize, u64)> {
+        None
+    }
     /// The objects this one watches (a port's bound objects, L21c), each with the slot of the binding that names it (OF3): called when it is destroyed, so that
     /// their `watchers` counts and the reverse index go back down.
     fn for_each_watched(&self, _f: &mut dyn FnMut(ObjId, u32)) {}
@@ -218,6 +223,25 @@ pub struct Registry<T: Object> {
     promised: usize,
     /// The timers' deadlines (OF1), one queue per hart: reached only under the object lock, like the registry itself.
     pub timers: crate::timer::TimerSet,
+    /// The logs of peer-close watches (KSC4).
+    closed: [CloseLog; CLOSE_KINDS],
+}
+
+/// The kinds of peer-close watch (KSC4, `Object::close_watch`): a pager's request channel (the kernel's end, tagged with the pager), and a job's exception channel
+/// (tagged with the job). One log each, so that a reaper takes only its own.
+pub const CLOSE_KINDS: usize = 2;
+pub const CLOSE_PAGER: usize = 0;
+pub const CLOSE_JOB_EXC: usize = 1;
+
+/// One kind's log of destroyed peers (KSC4): the watched objects whose peer has gone and that the owner has not taken yet.
+#[derive(Default)]
+struct CloseLog {
+    /// `(the watched object, its tag)`, in the order the peers went.
+    log: Vec<(ObjId, u64)>,
+    /// Watches armed (their peer is alive): each will log once, so the log's room is its length and this.
+    armed: usize,
+    /// An entry could not be logged (the room made at each watch was not enough, which is a defect): the owner looks at everything it keeps once.
+    overflow: bool,
 }
 
 /// The phases of an incremental sweep (MM10, KERNEL-V1-SPEC 4.6).
@@ -332,6 +356,7 @@ impl<T: Object> Registry<T> {
             mark_incomplete: false,
             promised: 0,
             timers: crate::timer::TimerSet::new(),
+            closed: Default::default(),
         };
         r.prealloc();
         r
@@ -951,10 +976,9 @@ impl<T: Object> Registry<T> {
             if work.try_reserve(obj.held_count()).is_ok() {
                 obj.held(&mut |r| work.push(r));
             }
+            self.watch_ended(&obj);
             if let Some(peer) = obj.peer() {
-                if let Some(p) = self.get_mut(peer) {
-                    p.peer_destroyed();
-                }
+                self.peer_gone(peer);
             }
             self.untrack(&obj, id);
             if obj.needs_cleanup() {
@@ -965,6 +989,70 @@ impl<T: Object> Registry<T> {
         self.work = work;
         self.last_units = units;
         done
+    }
+
+    /// Make room for one more peer-close watch of `kind` (KSC4): the log can then hold the entry of every armed watch, so logging one allocates nothing (KT9).
+    /// The caller arms the watch on its object in the same section (`Object::close_watch`); the count follows the object's life.
+    pub fn close_watch_reserve(&mut self, kind: usize) -> Result<(), abi::status::Status> {
+        let w = self
+            .closed
+            .get_mut(kind)
+            .ok_or(abi::status::Status::InvalidArgs)?;
+        w.log
+            .try_reserve(w.armed.saturating_add(1))
+            .map_err(|_| abi::status::Status::NoMemory)?;
+        w.armed = w.armed.saturating_add(1);
+        Ok(())
+    }
+
+    /// The next watched object of `kind` whose peer has been destroyed, with its tag (it may itself have been destroyed since: the owner checks).
+    pub fn closed_take(&mut self, kind: usize) -> Option<(ObjId, u64)> {
+        self.closed.get_mut(kind)?.log.pop()
+    }
+
+    /// The entries `closed_take` would return for `kind` (the tests compare them with a scan).
+    pub fn closed_pending(&self, kind: usize) -> &[(ObjId, u64)] {
+        self.closed.get(kind).map_or(&[], |w| w.log.as_slice())
+    }
+
+    /// Did logging for `kind` fail since the last call (a defect: the room made at each watch is meant to be enough)? The owner then looks at every object it keeps.
+    pub fn closed_overflow_take(&mut self, kind: usize) -> bool {
+        self.closed
+            .get_mut(kind)
+            .is_some_and(|w| core::mem::take(&mut w.overflow))
+    }
+
+    /// Watches of `kind` armed now (the tests).
+    pub fn close_armed(&self, kind: usize) -> usize {
+        self.closed.get(kind).map_or(0, |w| w.armed)
+    }
+
+    /// The peer of `peer` was destroyed: tell it, and log it for its owner if it was watched. Allocates nothing (the log has room for every armed watch).
+    fn peer_gone(&mut self, peer: ObjId) {
+        let Some(p) = self.get_mut(peer) else {
+            return;
+        };
+        let watch = p.close_watch();
+        p.peer_destroyed();
+        if let Some((kind, tag)) = watch {
+            if let Some(w) = self.closed.get_mut(kind) {
+                w.armed = w.armed.saturating_sub(1);
+                if w.log.len() < w.log.capacity() {
+                    w.log.push((peer, tag));
+                } else {
+                    w.overflow = true;
+                }
+            }
+        }
+    }
+
+    /// A watched object is destroyed with its peer alive: its watch is no more.
+    fn watch_ended(&mut self, obj: &T) {
+        if let Some((kind, _)) = obj.close_watch() {
+            if let Some(w) = self.closed.get_mut(kind) {
+                w.armed = w.armed.saturating_sub(1);
+            }
+        }
     }
 
     /// How many references the last `release_step` (or `release_bounded`) looked at: never more than its budget.
@@ -1335,9 +1423,7 @@ impl<T: Object> Registry<T> {
             self.cursor = end;
         }
         for peer in peers {
-            if let Some(p) = self.get_mut(peer) {
-                p.peer_destroyed();
-            }
+            self.peer_gone(peer);
         }
         // (T206: the references the doomed objects held are owed, and a bounded number are paid now; `owed` says what is left)
         for id in dropped_refs {
@@ -1369,6 +1455,7 @@ impl<T: Object> Registry<T> {
         let obj = slot.obj.take().expect("live");
         self.dirty_log_doomed(id);
         self.untrack(&obj, id);
+        self.watch_ended(&obj);
         let slot = &mut self.slots[index as usize];
         if let Some(job) = slot.job.take() {
             self.credits

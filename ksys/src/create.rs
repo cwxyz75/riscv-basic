@@ -189,7 +189,10 @@ fn make_record(
 ) -> Result<FBox<Process>, Status> {
     us.procs.reserve(1).map_err(|_| Status::NoMemory)?;
     let cell = us.as_pool.pop().ok_or(Status::NoMemory)?;
-    let Ok(handles) = FBox::try_new(HandleTable::new(MAX_HANDLES)) else {
+    let Ok(handles) = FBox::try_new(HandleTable::with_growth(
+        MAX_HANDLES,
+        cell.handle_growth().clone(),
+    )) else {
         us.as_pool.push(cell);
         return Err(Status::NoMemory);
     };
