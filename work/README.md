@@ -80,3 +80,4 @@ you update what pointed at it), cycles in `blocked_by`, and more than 15 near-te
 - An item lives in one place. Other items, specs and code refer to it by id; they do not copy its text.
 - Design belongs in a spec (or an amendment to one) and decisions in `docs/records/decisions.md`, not in an item. An item
   may say "see FS-SPEC 8" instead of restating it.
+
