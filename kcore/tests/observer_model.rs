@@ -27,6 +27,7 @@ use kcore::ipc::*;
 use kcore::job::Jobs;
 use kcore::object::ObjId;
 use kcore::observe::{ObsKind, Via};
+use kcore::pressure::Level;
 use kcore::wait::WaitTable;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,6 +72,22 @@ enum Op {
     Dup(usize, Handle),
     Drain(usize),
     Sweep,
+    Proc(usize, u64),
+    Thr(usize, u64),
+    Press(usize),
+    ProcTerm(usize, Handle),
+    ProcStop(usize, Handle, bool),
+    ThrSusp(usize, Handle, bool),
+    ThrTerm(usize, Handle),
+    Pressure(u8),
+}
+
+fn level(n: u8) -> Level {
+    match n {
+        0 => Level::Normal,
+        1 => Level::Low,
+        _ => Level::Critical,
+    }
 }
 
 /// Apply `op` to a world; what it returned, as text (the two worlds must say the same).
@@ -124,6 +141,51 @@ fn apply(w: &mut World, op: &Op) -> String {
             tables[*t].drain(reg);
             String::new()
         }
+        Op::Proc(t, pid) => format!(
+            "{:?}",
+            process_object_create(reg, &mut tables[*t], *pid, false).map(|r| r.0)
+        ),
+        Op::Thr(t, pid) => format!(
+            "{:?}",
+            thread_object_create(reg, &mut tables[*t], *pid).map(|r| r.0)
+        ),
+        Op::Press(t) => format!(
+            "{:?}",
+            pressure_object_create_in(
+                reg,
+                &mut tables[*t],
+                Level::Normal,
+                &mut Quota::uncharged(&mut Jobs::new())
+            )
+        ),
+        Op::ProcTerm(t, h) => {
+            if let Ok(e) = tables[*t].get(*h) {
+                process_mark_terminated(reg, e.obj, 3);
+            }
+            String::new()
+        }
+        Op::ProcStop(t, h, b) => {
+            if let Ok(e) = tables[*t].get(*h) {
+                process_set_stopped(reg, e.obj, *b);
+            }
+            String::new()
+        }
+        Op::ThrSusp(t, h, b) => {
+            if let Ok(e) = tables[*t].get(*h) {
+                thread_set_suspended(reg, e.obj, *b);
+            }
+            String::new()
+        }
+        Op::ThrTerm(t, h) => {
+            if let Ok(e) = tables[*t].get(*h) {
+                thread_mark_terminated(reg, e.obj, 1);
+            }
+            String::new()
+        }
+        Op::Pressure(l) => {
+            sync_pressure_signals(reg, level(*l));
+            String::new()
+        }
         Op::Sweep => {
             let roots: Vec<ObjId> = tables.iter().flat_map(|t| t.objects()).collect();
             reg.sweep(&roots);
@@ -152,6 +214,8 @@ struct Waiting {
     handle: Handle,
     obj: ObjId,
     kind: Kind,
+    /// Waits with no handle (`Via::NONE`): no handle removal reaches it.
+    none: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +223,18 @@ enum Kind {
     Mask(u32),
     Poller(u32),
     Call(u32),
+}
+
+/// The `Via` of a wait in the new world.
+fn via_of(nw: &World, w: &Waiting) -> Via {
+    if w.none {
+        Via::NONE
+    } else {
+        Via {
+            table: nw.tables[w.table].id(),
+            handle: w.handle.0,
+        }
+    }
 }
 
 fn predicate(reg: &Kobjs, w: &Waiting) -> bool {
@@ -178,6 +254,9 @@ struct Cov {
     call_wakes: usize,
     poller_wakes: usize,
     port_lists_nonempty: usize,
+    none_wakes: usize,
+    dup_calls: usize,
+    other_kinds: usize,
 }
 
 fn run(seed: u64, cov: &mut Cov) {
@@ -192,13 +271,14 @@ fn run(seed: u64, cov: &mut Cov) {
     let mut polls: Vec<ObjId> = Vec::new();
     let mut pairs: Vec<(usize, Handle, Handle)> = Vec::new();
     let mut calls: Vec<(usize, Handle, Handle, u32)> = Vec::new(); // (table, the caller's end, the server's end, txid)
-    let mut next_txid = 1u32;
+                                                                   // each port's ready list at the end of the last step: a port whose list changed is named in the answer
+    let mut lists: BTreeMap<ObjId, Vec<(bool, u64)>> = BTreeMap::new();
     for step in 0..STEPS {
         let ti = rng.below(2) as usize;
         let ctx = |what: &str| format!("seed {seed} step {step} {what}");
         // --- the operation
         let mut call_started: Option<(u64, Waiting)> = None;
-        let op: Option<Op> = match rng.below(25) {
+        let op: Option<Op> = match rng.below(32) {
             0 => Some(Op::Chan(ti)),
             1 => Some(Op::Sock(ti)),
             2 => Some(Op::Event(ti)),
@@ -226,6 +306,8 @@ fn run(seed: u64, cov: &mut Cov) {
                         signals::WRITABLE,
                         1 << 24,
                         1 << 25,
+                        signals::TERMINATED,
+                        signals::PRESSURE_LOW,
                     ];
                     let flags = if rng.chance(25) {
                         abi::port_flags::ONESHOT
@@ -236,7 +318,7 @@ fn run(seed: u64, cov: &mut Cov) {
                         ti,
                         p,
                         o,
-                        masks[rng.below(5) as usize],
+                        masks[rng.below(7) as usize],
                         rng.below(6),
                         flags,
                     ))
@@ -250,7 +332,7 @@ fn run(seed: u64, cov: &mut Cov) {
             15 => pick(&mut rng, &rf.tables[ti]).map(|p| Op::Rearm(ti, p, rng.below(6))),
             16 => pick(&mut rng, &rf.tables[ti]).map(|p| Op::Queue(ti, p, rng.below(6))),
             17 => pick(&mut rng, &rf.tables[ti]).map(|h| Op::Shutdown(ti, h)),
-            18 => {
+            18 | 29 | 30 => {
                 // a call: a thread writes a request numbered `txid` on one end of a pair and waits for the reply on that end
                 let free: Vec<u64> = (1..=6u64).filter(|t| !blocked.contains_key(t)).collect();
                 if pairs.is_empty() || free.is_empty() {
@@ -259,14 +341,20 @@ fn run(seed: u64, cov: &mut Cov) {
                     let (pt, a, b) = pairs[rng.below(pairs.len() as u64) as usize];
                     let (mine, theirs) = if rng.chance(50) { (a, b) } else { (b, a) };
                     let t = free[rng.below(free.len() as u64) as usize];
-                    let txid = next_txid;
-                    next_txid += 1;
-                    if let Ok(e) = rf.tables[pt].get(mine) {
+                    let txid = 1 + rng.below(2) as u32;
+                    // (the reply of an earlier call with this number, unread, would end the wait at once: the kernel does not block then)
+                    let fresh = rf.tables[pt]
+                        .get(mine)
+                        .is_ok_and(|e| !channel_has_txid(&rf.reg, e.obj, txid));
+                    if !fresh {
+                        None
+                    } else if let Ok(e) = rf.tables[pt].get(mine) {
                         let w = Waiting {
                             table: pt,
                             handle: mine,
                             obj: e.obj,
                             kind: Kind::Call(txid),
+                            none: false,
                         };
                         call_started = Some((t, w));
                         calls.push((pt, mine, theirs, txid));
@@ -299,6 +387,16 @@ fn run(seed: u64, cov: &mut Cov) {
                 Op::Sweep
             }),
             22 | 23 => pick(&mut rng, &rf.tables[ti]).map(|h| Op::Dup(ti, h)),
+            24 => Some(Op::Proc(ti, 1 + rng.below(4))),
+            25 => Some(Op::Thr(ti, 1 + rng.below(4))),
+            26 => Some(Op::Press(ti)),
+            27 => pick(&mut rng, &rf.tables[ti]).map(|h| match rng.below(4) {
+                0 => Op::ProcTerm(ti, h),
+                1 => Op::ProcStop(ti, h, rng.chance(50)),
+                2 => Op::ThrSusp(ti, h, rng.chance(50)),
+                _ => Op::ThrTerm(ti, h),
+            }),
+            28 => Some(Op::Pressure(rng.below(3) as u8)),
             _ => None,
         };
         let mut said = (String::new(), String::new());
@@ -334,17 +432,12 @@ fn run(seed: u64, cov: &mut Cov) {
                 waits.admit(t).unwrap();
                 waits.register_call(t, w.obj, x);
                 nw.reg.obs_admit(t).unwrap();
+                if nw.reg.obs_call_waits(w.obj, x) {
+                    cov.dup_calls += 1;
+                }
                 assert!(nw
                     .reg
-                    .obs_register(
-                        t,
-                        w.obj,
-                        ObsKind::Call(x),
-                        Via {
-                            table: nw.tables[w.table].id(),
-                            handle: w.handle.0
-                        }
-                    )
+                    .obs_register(t, w.obj, ObsKind::Call(x), via_of(&nw, &w))
                     .unwrap());
                 blocked.insert(t, w);
             }
@@ -388,6 +481,7 @@ fn run(seed: u64, cov: &mut Cov) {
             "{}",
             ctx("a thread named twice in one answer")
         );
+        let ports_named: BTreeSet<ObjId> = note.ports.iter().copied().collect();
         nw.reg.recycle_notify(note);
         assert_eq!(nw.reg.obs_lost(), 0, "{}", ctx("a wake found no room"));
 
@@ -414,11 +508,14 @@ fn run(seed: u64, cov: &mut Cov) {
                     Kind::Poller(_) => cov.poller_wakes += 1,
                     Kind::Mask(_) => {}
                 }
+                if w.none {
+                    cov.none_wakes += 1;
+                }
                 continue;
             }
             cov.ref_only += 1;
             // the reference woke it and the new code did not: it must be a spurious wake
-            let removed = rf.tables[w.table].get(w.handle).is_err();
+            let removed = !w.none && rf.tables[w.table].get(w.handle).is_err();
             assert!(
                 !removed,
                 "{}",
@@ -449,22 +546,14 @@ fn run(seed: u64, cov: &mut Cov) {
                 Kind::Call(x) => waits.register_call(*t, w.obj, x),
             }
             // (and in the new world, so that the two keep one arrival order)
-            let (okind, via) = match w.kind {
-                Kind::Mask(m) => (ObsKind::Mask(m), w.handle),
-                Kind::Poller(m) => (ObsKind::Poller(m), w.handle),
-                Kind::Call(x) => (ObsKind::Call(x), w.handle),
+            let okind = match w.kind {
+                Kind::Mask(m) => ObsKind::Mask(m),
+                Kind::Poller(m) => ObsKind::Poller(m),
+                Kind::Call(x) => ObsKind::Call(x),
             };
             assert!(nw
                 .reg
-                .obs_register(
-                    *t,
-                    w.obj,
-                    okind,
-                    Via {
-                        table: nw.tables[w.table].id(),
-                        handle: via.0
-                    }
-                )
+                .obs_register(*t, w.obj, okind, via_of(&nw, &w))
                 .unwrap());
         }
         for t in &woken_new {
@@ -510,6 +599,17 @@ fn run(seed: u64, cov: &mut Cov) {
                 if !port_ready_list(&nw.reg, id).is_empty() {
                     cov.port_lists_nonempty += 1;
                 }
+                let now = port_ready_list(&nw.reg, id);
+                if lists.get(&id).map_or(!now.is_empty(), |l| *l != now) {
+                    assert!(
+                        ports_named.contains(&id),
+                        "{}",
+                        ctx(&format!(
+                            "{op:?}: the list of {id:?} changed and the answer does not name it"
+                        ))
+                    );
+                }
+                lists.insert(id, now);
                 let listed: BTreeSet<u64> = port_ready_list(&nw.reg, id)
                     .into_iter()
                     .filter(|(p, _)| !p)
@@ -528,6 +628,18 @@ fn run(seed: u64, cov: &mut Cov) {
         nw.reg
             .obs_audit()
             .unwrap_or_else(|e| panic!("{}", ctx(&format!("{op:?}: audit: {e}"))));
+        // a reply the map holds is still queued (its entry goes when it is read, or with its end)
+        for (pt, mine, _, txid) in &calls {
+            if let Ok(e) = nw.tables[*pt].get(*mine) {
+                if nw.reg.obs_call_serial(e.obj, *txid).is_some() {
+                    assert!(
+                        channel_has_txid(&nw.reg, e.obj, *txid),
+                        "{}",
+                        ctx(&format!("a call entry of {txid} outlives its reply"))
+                    );
+                }
+            }
+        }
         waits
             .audit(|o| rf.reg.get(o).is_some())
             .unwrap_or_else(|e| panic!("{}", ctx(&format!("wait table audit: {e}"))));
@@ -551,7 +663,11 @@ fn run(seed: u64, cov: &mut Cov) {
                             signals::PEER_CLOSED,
                             1 << 24,
                             1 << 25,
-                        ][rng.below(5) as usize],
+                            signals::TERMINATED,
+                            signals::SUSPENDED,
+                            signals::PRESSURE_LOW,
+                            signals::PRESSURE_CRITICAL,
+                        ][rng.below(9) as usize],
                     )
                 };
                 let w = Waiting {
@@ -559,15 +675,16 @@ fn run(seed: u64, cov: &mut Cov) {
                     handle: h,
                     obj,
                     kind,
+                    none: rng.chance(20),
                 };
                 if predicate(&rf.reg, &w) {
                     continue; // (the predicate holds: it does not block)
                 }
                 waits.admit(t).unwrap();
                 nw.reg.obs_admit(t).unwrap();
-                let (okind, via) = match kind {
-                    Kind::Mask(m) => (ObsKind::Mask(m), h),
-                    Kind::Poller(m) => (ObsKind::Poller(m), h),
+                let okind = match kind {
+                    Kind::Mask(m) => ObsKind::Mask(m),
+                    Kind::Poller(m) => ObsKind::Poller(m),
                     Kind::Call(_) => unreachable!(),
                 };
                 match kind {
@@ -576,18 +693,11 @@ fn run(seed: u64, cov: &mut Cov) {
                     Kind::Poller(m) => waits.register_poller(t, obj, m),
                     Kind::Call(_) => unreachable!(),
                 }
-                assert!(nw
-                    .reg
-                    .obs_register(
-                        t,
-                        obj,
-                        okind,
-                        Via {
-                            table: nw.tables[ti].id(),
-                            handle: via.0
-                        }
-                    )
-                    .unwrap());
+                assert!(nw.reg.obs_register(t, obj, okind, via_of(&nw, &w)).unwrap());
+                if !matches!(kind, Kind::Mask(m) if m == signals::READABLE || m == signals::WRITABLE || m == signals::PEER_CLOSED || m & (3 << 24) != 0)
+                {
+                    cov.other_kinds += 1;
+                }
                 blocked.insert(t, w);
             }
         }
@@ -617,4 +727,8 @@ fn observers_wake_what_the_wait_table_wakes_and_keep_the_ports_in_order() {
         "{cov:?}"
     );
     assert!(cov.ref_only > 0 && cov.port_lists_nonempty > 100, "{cov:?}");
+    assert!(
+        cov.none_wakes > 3 && cov.dup_calls > 20 && cov.other_kinds > 3,
+        "{cov:?}"
+    );
 }

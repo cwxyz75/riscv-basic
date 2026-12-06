@@ -236,3 +236,35 @@ fn a_handle_removal_a_reply_and_a_destruction_allocate_nothing() {
     r.reg.recycle_notify(n);
     r.reg.obs_audit().unwrap();
 }
+
+#[test]
+fn a_section_that_starts_while_an_answer_is_out_loses_nothing() {
+    let mut r = rig();
+    let dup = r.t.duplicate(&mut r.reg, r.event, Rights::SAME).unwrap();
+    register(&mut r, dup);
+    event_signal(&mut r.reg, &r.t, r.event, 0, MASK).unwrap();
+    // the first answer is out (its wakes not yet made); another section changes things and takes its own
+    let first = r.reg.take_notify();
+    let co = r.t.get(r.chan.0).unwrap().obj;
+    r.reg.obs_call_arrived(co, 9, 0);
+    let second = r.reg.take_notify();
+    assert_eq!(second.threads.iter().copied().collect::<Vec<_>>(), vec![5]);
+    assert_eq!(first.threads.len(), 4);
+    r.reg.recycle_notify(first);
+    r.reg.recycle_notify(second);
+    assert_eq!(r.reg.obs_lost(), 0);
+    r.reg.obs_audit().unwrap();
+}
+
+#[test]
+fn observing_is_refused_while_a_binding_list_is_behind_its_word() {
+    let mut reg = Kobjs::new();
+    let mut t = HandleTable::new(16);
+    let event = event_create(&mut reg, &mut t).unwrap();
+    let port = port_create(&mut reg, &mut t).unwrap();
+    port_bind(&mut reg, &t, port, event, u64::from(MASK), 7).unwrap();
+    event_signal(&mut reg, &t, event, 0, MASK).unwrap();
+    assert!(reg.bound_unsynced());
+    assert!(reg.obs_enable().is_err());
+    assert!(!reg.observing());
+}

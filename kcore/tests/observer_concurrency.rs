@@ -20,7 +20,7 @@ use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::{event_create, event_signal, Kobjs};
 use kcore::object::ObjId;
-use kcore::observe::{ObsKind, Via};
+use kcore::observe::{Notify, ObsKind, Via};
 use kcore::park::Park;
 use kcore::sync::{AtomicU32, Ordering};
 
@@ -172,12 +172,18 @@ fn finished(w: &World) {
     w.switched.notify_all();
 }
 
-/// Take what the section collected, in the section.
-fn answer(o: &mut Objects) -> Vec<u64> {
-    let n = o.reg.take_notify();
+/// Take what the section collected, in the section (the value leaves with it; the wakes are made, and the answer given back, later).
+fn answer(o: &mut Objects) -> Notify {
+    o.reg.take_notify()
+}
+
+/// After the section: wake the threads the answer names, then give the answer back in a section of its own (another changer may have run between).
+fn act(w: &World, n: Notify) {
     let ids: Vec<u64> = n.threads.iter().copied().collect();
-    o.reg.recycle_notify(n);
-    ids
+    wake(w, &ids);
+    let mut g = w.objs.lock().unwrap();
+    g.reg.recycle_notify(n);
+    assert_eq!(g.reg.obs_lost(), 0, "a wake found no room in the answer");
 }
 
 fn mutator(w: Arc<World>) {
@@ -187,7 +193,8 @@ fn mutator(w: Arc<World>) {
             let Objects { reg, table, h, .. } = &mut *g;
             event_signal(reg, table, h[0], 0, BIT_SET).unwrap();
             // (the answer is dropped with the section)
-            let _ = answer(&mut g);
+            let n = answer(&mut g);
+            g.reg.recycle_notify(n);
         }
         thread::yield_now();
         // the wake is decided from what is still listed, after the section: the section took the waiter off its list
@@ -203,25 +210,25 @@ fn mutator(w: Arc<World>) {
         };
         wake(&w, &ids);
     } else {
-        let ids = {
+        let n = {
             let mut g = w.objs.lock().unwrap();
             let Objects { reg, table, h, .. } = &mut *g;
             event_signal(reg, table, h[0], 0, BIT_SET).unwrap();
             answer(&mut g)
         };
-        wake(&w, &ids);
+        act(&w, n);
     }
     finished(&w);
 }
 
 fn closer(w: Arc<World>) {
-    let ids = {
+    let n = {
         let mut g = w.objs.lock().unwrap();
         let Objects { reg, table, h, .. } = &mut *g;
         table.close(reg, h[1]).unwrap();
         answer(&mut g)
     };
-    wake(&w, &ids);
+    act(&w, n);
     finished(&w);
 }
 

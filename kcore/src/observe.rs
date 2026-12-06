@@ -27,6 +27,9 @@ pub type Tid = u64;
 
 pub(crate) const NIL: u32 = u32::MAX;
 
+/// How many answers may be outstanding (taken and not yet given back) at once: a section per hart, and the wakes of the last one.
+const SPARES: usize = 8;
+
 /// What an observer waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObsKind {
@@ -68,13 +71,15 @@ struct Rec {
     on: Option<On>,
     next: u32,
     prev: u32,
+    /// The next waiter for the same call (same end, same transaction id): the chain of a map entry.
+    cnext: u32,
 }
 
 /// A call's entry in its end's map.
 #[derive(Clone, Copy)]
 struct CallEnt {
-    /// The registered record (`NIL` once the reply woke the caller: the entry then stays until the reply is read).
-    rec: u32,
+    /// The waiters, chained through `Rec::cnext` (`NIL`: none; after the reply woke them the entry stays, with the serial, until the reply is read).
+    head: u32,
     /// The serial of the reply, once it was queued.
     serial: Option<u64>,
 }
@@ -106,6 +111,9 @@ pub struct Observers {
     calls: FMap<(ObjId, u32), CallEnt>,
     registered: usize,
     out: Notify,
+    /// Emptied answers, sized for every admitted thread and live port, which `take_notify` hands out in turn (so that a section that starts while
+    /// another's answer is still being acted on has room). At most `SPARES` answers are outstanding.
+    spares: ChunkVec<Notify>,
     /// The ports that have given their baton in this section (a port wakes one poller per section).
     baton: ChunkVec<ObjId>,
     /// Live ports (the room of `out.ports`).
@@ -116,10 +124,14 @@ pub struct Observers {
 
 impl<T: Object> Registry<T> {
     /// Turn observing on: the stored words of the live objects are brought up to date (without a notification), and from here every mutation settles.
-    /// Fails without memory for the room of the live ports.
+    /// Fails without memory for the room of the live ports and the answers, and with `NoMem` when a binding's list was left out of date by the
+    /// dirty log (`bound_unsynced`: the log is to be drained first, so that the lists start equal to what the words say).
     pub fn obs_enable(&mut self) -> Result<(), NoMem> {
         if self.obs.enabled {
             return Ok(());
+        }
+        if self.bound_unsynced() {
+            return Err(NoMem);
         }
         let mut ports = 0usize;
         for i in 0..self.slots.len() {
@@ -132,13 +144,13 @@ impl<T: Object> Registry<T> {
             }
         }
         self.obs.ports = ports;
-        let want = ports;
-        if self.obs.out.ports.capacity() < want {
-            self.obs
-                .out
-                .ports
-                .try_reserve(want.saturating_sub(self.obs.out.ports.len()))
-                .map_err(|_| NoMem)?;
+        self.obs.spares.try_reserve(SPARES)?;
+        let (t, p) = (self.obs.idx.len(), ports);
+        fit(&mut self.obs.out, t, p)?;
+        while self.obs.spares.len() < SPARES {
+            let mut n = Notify::default();
+            fit(&mut n, t, p)?;
+            self.obs.spares.push(n);
         }
         self.obs.enabled = true;
         for i in 0..self.slots.len() {
@@ -180,9 +192,7 @@ impl<T: Object> Registry<T> {
         let need = o.recs.len().saturating_add(1);
         o.recs.try_reserve(1)?;
         o.free.try_reserve(need.saturating_sub(o.free.len()))?;
-        o.out
-            .threads
-            .try_reserve(admitted.saturating_sub(o.out.threads.len()))?;
+        o.grow_answers(admitted)?;
         o.baton
             .try_reserve(admitted.saturating_sub(o.baton.len()))?;
         let fresh = Rec {
@@ -190,6 +200,7 @@ impl<T: Object> Registry<T> {
             on: None,
             next: NIL,
             prev: NIL,
+            cnext: NIL,
         };
         let slot = match o.free.pop() {
             Some(s) => {
@@ -230,6 +241,9 @@ impl<T: Object> Registry<T> {
         kind: ObsKind,
         via: Via,
     ) -> Result<bool, NoMem> {
+        if !self.obs.enabled {
+            return Err(NoMem);
+        }
         let Some(&rec) = self.obs.idx.get(&thread) else {
             debug_assert!(false, "a thread registers only after it is admitted");
             return Err(NoMem);
@@ -246,14 +260,23 @@ impl<T: Object> Registry<T> {
         }
         self.list_append(obj.index(), rec);
         if let ObsKind::Call(txid) = kind {
-            // (two calls waiting on one end for one number: the transaction ids are the caller's to make unique)
-            debug_assert!(
-                !self.obs_call_waits(obj, txid),
-                "a transaction id is waited for once per end"
-            );
-            self.obs
-                .calls
-                .insert_reserved((obj, txid), CallEnt { rec, serial: None });
+            // (callers waiting for one number on one end are woken together: the entry chains them)
+            let head = match self.obs.calls.get_mut(&(obj, txid)) {
+                Some(e) => core::mem::replace(&mut e.head, rec),
+                None => {
+                    self.obs.calls.insert_reserved(
+                        (obj, txid),
+                        CallEnt {
+                            head: rec,
+                            serial: None,
+                        },
+                    );
+                    NIL
+                }
+            };
+            if let Some(r) = self.obs.recs.get_mut(rec as usize) {
+                r.cnext = head;
+            }
         }
         self.obs.registered = self.obs.registered.saturating_add(1);
         Ok(true)
@@ -287,7 +310,7 @@ impl<T: Object> Registry<T> {
         self.obs
             .calls
             .get(&(end, txid))
-            .is_some_and(|e| e.rec != NIL)
+            .is_some_and(|e| e.head != NIL)
     }
 
     /// Room for one more port's notice (an R point of `port_create`): the answer can then name every live port. A no-op when not observing.
@@ -295,32 +318,45 @@ impl<T: Object> Registry<T> {
         if !self.obs.enabled {
             return Ok(());
         }
-        let want = self.obs.ports.saturating_add(1);
-        if self.obs.out.ports.capacity() < want {
-            self.obs
-                .out
-                .ports
-                .try_reserve(want.saturating_sub(self.obs.out.ports.len()))?;
+        let (t, want) = (self.obs.idx.len(), self.obs.ports.saturating_add(1));
+        fit(&mut self.obs.out, t, want)?;
+        for n in self.obs.spares.iter_mut() {
+            fit(n, t, want)?;
         }
         self.obs.ports = want;
         Ok(())
     }
 
-    /// The answer so far (the threads to wake, the ports that changed), emptied here. Give it back with `recycle_notify` once acted on.
+    /// The answer so far (the threads to wake, the ports that changed), emptied here: what comes next collects in an emptied answer of its own (a spare),
+    /// so a section that starts before this one's wakes are made loses none. Give it back with `recycle_notify` once acted on. At most `SPARES` answers
+    /// may be outstanding.
     pub fn take_notify(&mut self) -> Notify {
         self.obs.baton.clear();
-        core::mem::take(&mut self.obs.out)
+        let next = match self.obs.spares.pop() {
+            Some(n) => n,
+            None => {
+                debug_assert!(
+                    false,
+                    "more answers outstanding than the registry has spares"
+                );
+                self.obs.lost = self.obs.lost.saturating_add(1);
+                Notify::default()
+            }
+        };
+        core::mem::replace(&mut self.obs.out, next)
     }
 
-    /// The answer, emptied, for the next section's use (so that taking it allocated nothing, and the next section's pushes allocate nothing).
+    /// The answer, emptied, for a later section's use. (Its room is topped up if a thread or a port was made while it was out, which allocates only
+    /// then.)
     pub fn recycle_notify(&mut self, mut n: Notify) {
         n.threads.clear();
         n.ports.clear();
-        if n.threads.capacity() >= self.obs.out.threads.capacity() {
-            self.obs.out.threads = n.threads;
+        if self.obs.spares.len() >= self.obs.spares.capacity() {
+            return;
         }
-        if n.ports.capacity() >= self.obs.out.ports.capacity() {
-            self.obs.out.ports = n.ports;
+        let (t, p) = (self.obs.idx.len(), self.obs.ports);
+        if fit(&mut n, t, p).is_ok() {
+            self.obs.spares.push(n);
         }
     }
 
@@ -464,8 +500,8 @@ impl<T: Object> Registry<T> {
         }
     }
 
-    /// A message whose first four bytes are `txid` was queued at channel end `end`, with `serial`: the call waiting for that reply, if any, is woken
-    /// (and its registration removed; the entry stays, with the serial, until the reply is read: `obs_call_taken`).
+    /// A message whose first four bytes are `txid` was queued at channel end `end`, with `serial`: the calls waiting for that reply, if any, are woken
+    /// (their registrations removed; the entry stays, with the serial, until the reply is read: `obs_call_taken`).
     pub fn obs_call_arrived(&mut self, end: ObjId, txid: u32, serial: u64) {
         if !self.obs.enabled {
             return;
@@ -473,18 +509,22 @@ impl<T: Object> Registry<T> {
         let Some(ent) = self.obs.calls.get_mut(&(end, txid)) else {
             return;
         };
-        if ent.serial.is_some() {
-            return; // (a second reply with the same number: the first stays the one a read by number finds)
+        if ent.serial.is_none() {
+            ent.serial = Some(serial); // (a second reply with the same number: the first stays the one a read by number finds)
         }
-        ent.serial = Some(serial);
-        let rec = core::mem::replace(&mut ent.rec, NIL);
-        if rec == NIL {
-            return;
-        }
-        let thread = self.obs.recs.get(rec as usize).map(|r| r.thread);
-        self.unregister_keep(rec);
-        if let Some(t) = thread {
-            self.collect(t);
+        let mut cur = core::mem::replace(&mut ent.head, NIL);
+        while cur != NIL {
+            let Some(r) = self.obs.recs.get(cur as usize) else {
+                break;
+            };
+            let (thread, next) = (r.thread, r.cnext);
+            let rec = cur;
+            cur = next;
+            self.unregister_keep(rec);
+            if let Some(r) = self.obs.recs.get_mut(rec as usize) {
+                r.cnext = NIL;
+            }
+            self.collect(thread);
         }
     }
 
@@ -493,13 +533,15 @@ impl<T: Object> Registry<T> {
         if !self.obs.enabled {
             return;
         }
-        if self
-            .obs
-            .calls
-            .get(&(end, txid))
-            .is_some_and(|e| e.serial == Some(serial))
-        {
-            self.obs.calls.remove(&(end, txid));
+        let key = (end, txid);
+        let Some(e) = self.obs.calls.get_mut(&key) else {
+            return;
+        };
+        if e.serial == Some(serial) {
+            e.serial = None;
+            if e.head == NIL {
+                self.obs.calls.remove(&key);
+            }
         }
     }
 
@@ -595,9 +637,45 @@ impl<T: Object> Registry<T> {
     fn unregister(&mut self, rec: u32) -> Option<On> {
         let on = self.unregister_keep(rec)?;
         if let ObsKind::Call(txid) = on.kind {
-            self.obs.calls.remove(&(on.obj, txid));
+            self.chain_remove((on.obj, txid), rec);
         }
         Some(on)
+    }
+
+    /// Take `rec` out of the chain of the call entry `key` (the entry goes when it has no waiter and no reply).
+    fn chain_remove(&mut self, key: (ObjId, u32), rec: u32) {
+        let next = self.obs.recs.get(rec as usize).map_or(NIL, |r| r.cnext);
+        let Some(head) = self.obs.calls.get(&key).map(|e| e.head) else {
+            return;
+        };
+        if head == rec {
+            if let Some(e) = self.obs.calls.get_mut(&key) {
+                e.head = next;
+            }
+        } else {
+            let mut cur = head;
+            while cur != NIL {
+                let after = self.obs.recs.get(cur as usize).map_or(NIL, |r| r.cnext);
+                if after == rec {
+                    if let Some(r) = self.obs.recs.get_mut(cur as usize) {
+                        r.cnext = next;
+                    }
+                    break;
+                }
+                cur = after;
+            }
+        }
+        if let Some(r) = self.obs.recs.get_mut(rec as usize) {
+            r.cnext = NIL;
+        }
+        if self
+            .obs
+            .calls
+            .get(&key)
+            .is_some_and(|e| e.head == NIL && e.serial.is_none())
+        {
+            self.obs.calls.remove(&key);
+        }
     }
 
     /// `unregister`, leaving a call's map entry.
@@ -704,24 +782,63 @@ impl<T: Object> Registry<T> {
                 )
             })
             .count();
-        let entries_waiting = self.obs.calls.values().filter(|e| e.rec != NIL).count();
-        if waiting != entries_waiting {
+        let mut chained = 0usize;
+        for (&(end, txid), ent) in self.obs.calls.iter() {
+            if ent.head == NIL && ent.serial.is_none() {
+                return Err("an empty call entry".into());
+            }
+            if self.slot_ref(end).is_none() {
+                return Err("a call entry of a dead end".into());
+            }
+            let mut cur = ent.head;
+            while cur != NIL {
+                match self.obs.recs.get(cur as usize) {
+                    Some(r) => match r.on {
+                        Some(On {
+                            obj,
+                            kind: ObsKind::Call(t),
+                            ..
+                        }) if obj == end && t == txid => {}
+                        _ => {
+                            return Err(
+                                "the call map names a record that does not wait for it".into()
+                            )
+                        }
+                    },
+                    None => return Err("the call map names a record that does not exist".into()),
+                }
+                chained = chained.saturating_add(1);
+                if chained > self.obs.recs.len() {
+                    return Err("a call chain loops".into());
+                }
+                cur = self.obs.recs.get(cur as usize).map_or(NIL, |r| r.cnext);
+            }
+        }
+        if waiting != chained {
             return Err("the call map and the registrations disagree".into());
         }
-        for (&(end, txid), ent) in self.obs.calls.iter() {
-            if ent.rec == NIL {
-                if ent.serial.is_none() || self.slot_ref(end).is_none() {
-                    return Err("a call entry with no waiter has no reply or no end".into());
-                }
-                continue;
-            }
-            match self.obs.recs.get(ent.rec as usize).and_then(|r| r.on) {
-                Some(On {
-                    obj,
-                    kind: ObsKind::Call(t),
-                    ..
-                }) if obj == end && t == txid => {}
-                _ => return Err("the call map names a record that does not wait for it".into()),
+        Ok(())
+    }
+}
+
+/// Make `n` roomy enough for `threads` admitted threads and `ports` live ports (it allocates only to grow).
+#[inline(never)]
+fn fit(n: &mut Notify, threads: usize, ports: usize) -> Result<(), NoMem> {
+    n.threads
+        .try_reserve(threads.saturating_sub(n.threads.len()))?;
+    n.ports.try_reserve(ports.saturating_sub(n.ports.len()))?;
+    Ok(())
+}
+
+impl Observers {
+    /// Room in the answers (the one collecting and the spares) for `threads` admitted threads.
+    #[inline(never)]
+    fn grow_answers(&mut self, threads: usize) -> Result<(), NoMem> {
+        if self.enabled {
+            let ports = self.ports;
+            fit(&mut self.out, threads, ports)?;
+            for n in self.spares.iter_mut() {
+                fit(n, threads, ports)?;
             }
         }
         Ok(())
