@@ -1,39 +1,40 @@
 ---
 id: OSP5
 kind: slice
-title: "obj-split 5: OBJ0 only for what has no owner; the &'static mut accessors gone; the structural acceptance; scaling recorded; docs"
+title: "obj-split 5: no OBJ0 for objects: slots from per-hart caches, atomic koids, the process table by epoch, pagers, interrupt objects and exception channels under their own locks"
 area: sched
 horizon: long
 complexity: H
 change_risk: H
 epic: obj-split
 blocked_by: [OSP4]
-refs: [OSP0, OD275, OD276, T70, T267, KERNEL-V1-SPEC, SCHED-SMP-SPEC, K1, K5, K6, G1, docs/prompts/sync-scale.md]
+refs: [OSP0, OD276, OD312, OD316, CNT1, SW1, KSC4, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 ---
 
-**What.**
-- **What stays under `OBJ0`.** Object create and destroy, the slot map, the sweep, process-table writes, the pagers' table,
-  interrupt objects and job exception channels: what SCHED-SMP-SPEC (b) leaves under `OBJ0`.
-  - Processes are looked up by id under an epoch.
-  - Pager and interrupt calls take `OBJ0` only for their own tables; their objects' state is under the object's lock.
-- **The accessors go.** `user::state()`, `with_state` and `any_state` hand out `&'static mut UserState` today. They go: shared
-  state is reachable only through a lock guard or an epoch pin (KERNEL-V1-SPEC 6's condition).
-- **K6's quiet-path probes** (`n_suspended`, `n_interrupts`, attention since KSC2) are re-checked against the new locks; T70
-  hazard 7.
-- **The structural acceptance (OD275)** is written as suite tests that read KSC1's counters:
-  - `hot_calls_take_no_global_lock`: `channel_call` with its reply, `channel_write` and `channel_read`, `port_wait_many` that
-    blocks and is woken, `object_wait` on an event, `event_signal`, `timer_set`, a private and a shared futex wait and wake. Each
-    takes no `OBJ0` and holds at most two `OBJ` instances.
-  - New T192 cost-growth rows: `call_with_objects_elsewhere` (a `channel_call` round trip costs the same with 16 and 4096 live
-    objects and 64 other processes) and `wait_with_harts_busy` (unchanged at 1 and 4 harts within the harness's rule).
-- **Scaling recorded, not gated.** `pair_scaling_*` keeps printing. Record the epic gate's numbers in `bench/scaling.tsv` from
-  the CI log of the epic's pull request, as a closing commit. Floors stay as they are; no new gate.
-- **Docs in place.**
-  - INVARIANTS: the lock-order section rewritten as the order in force (the "planned" table folds in for these classes); K1 to
-    K6 and G1 retired or rewritten; C3b; X3. Every row this epic changed is checked.
-  - SYSCALLS.md: execution model.
-  - TEST-TOOLS.md: the counters.
+**What.** OD316 and SCHED-SMP-SPEC amendment of 2026-12-06 (e): everything OD276 had left under a residual `OBJ0` gets an owner.
 
-**Acceptance, written first.** The two suite tests above fail today (`OBJ0` is taken by every call). Every earlier test stays green.
+1. **Object slots.**
+   - The registry's slot table is chunked; its chunks never move.
+   - Each hart keeps a cache of free slots; a create takes a slot from it, and a destroy returns the slot through the epoch (OSP2)
+     to the freeing hart's cache.
+   - A cache refills or drains in batches from a shared free list. Growing the table by a chunk takes the growth lock once per
+     chunk. State each batch size.
+   - Slot generations are per slot, retired at the last generation (CNT1).
+2. **Koids.** An atomic counter, keeping CNT1's admission (refuse when the koids left would not cover what the call promises).
+3. **The process table.** Read under an epoch and written under per-shard locks. The engineer chooses the sharding (at least four
+   shards per hart) and records it in an OD entry. Lookups by process id (owners in walks, `pid_of`) take no lock.
+4. **Pagers, interrupt objects, job exception channels.** Their state is under their own object's lock. KSC4's indices (pager
+   ends by object, exception records by object) live in the object they are about, under its lock.
+5. **Object creation and destruction** (`channel_create`, `port_create`, `event_create`, `timer_create`, `vmo_create`'s object
+   part, the last close) take no `OBJ0`. Ledger charges still take `JOBS` until `ledger-scale`; that is expected here.
+
+**Acceptance, written first.**
+- A model of the slot caches against a reference allocator under loom and shuttle: no slot handed out twice, none lost, a
+  retired slot never reused while a pinned reader can reach it. Negative controls: reuse without the epoch; a drain that races a
+  refill without the shared list's lock.
+- The process-table model under loom: a lookup concurrent with exit never returns a reclaimed record.
+- Suite `object_create_and_close_take_no_global_lock`: KSC1's counters around 1,000 creates and closes of each kind on two harts
+  show no `OBJ0` take and at most one slot-table growth take per chunk. It fails today.
+- The existing creation, quota and collector tests stay green.
 
 **Review.** **Fable**, in this PR. **PR.** One PR into `epic/obj-split`.

@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: H
 epic: ipc-fast
-blocked_by: [OSP0]
-refs: [OD275, OD278, W-SPEC, SCHED-SMP-SPEC, T268, DC1, PQ1, F3, docs/prompts/sync-scale.md]
+blocked_by: [TTB0]
+refs: [OD275, OD278, OD312, W-SPEC, SCHED-SMP-SPEC, T268, DC1, PQ1, F3, docs/prompts/sync-scale.md]
 ---
 
 **Purpose.** The fifth and last kernel epic (OD275, OD278; read `docs/prompts/sync-scale.md`, W-SPEC's amendment of 2026-12-04 item 4
@@ -17,7 +17,7 @@ and SCHED-SMP-SPEC's amendment (c)). Once the lock is split, this epic builds th
 - `channel_call` takes at most two lock sections;
 - a port wakes its waiters by priority, then most recent first, and may carry an NT-style concurrency limit, with its scheduler
   hook;
-- a shared futex's wait and wake leave the global lock, so `rt::ring` doorbells (SIO1) cost no `OBJ0`.
+- a shared futex's wait and wake leave the global lock, so `rt::ring` doorbells (SIO1) take no lock of one instance.
 
 It starts when `obj-split` has landed. When it lands, FZ1 is unblocked by this program.
 
@@ -27,7 +27,8 @@ It starts when `obj-split` has landed. When it lands, FZ1 is unblocked by this p
 |---|---|---|---|---|---|
 | 1 | IPF1 | `channel_call` in two sections; the reply-and-wait call (ABI); `rt::service::run` uses it and `port_wait_many` | 900-1400 | **Fable** | none (the epic starts after OSP0) |
 | 2 | IPF2 | A port's waiters by priority then LIFO; the concurrency limit (ABI) and the scheduler hook | 1000-1500 | **Fable**; **smoke by hand after it** | IPF1 |
-| 3 | IPF3 | Shared futex wait and wake with no `OBJ0` | 500-900 | **Fable** | IPF2 |
+| 3 | IPF3 | Shared futex wait and wake with no lock of one instance | 500-900 | **Fable** | IPF2 |
+| 4 | IPF4 | The system-wide structural test of the no-global-lock rule (OD312); the lock order in force; scaling recorded | 400-700 | default | IPF3 |
 
 ## How each is checked
 
@@ -41,3 +42,5 @@ It starts when `obj-split` has landed. When it lands, FZ1 is unblocked by this p
 
 Every child merged with its review, the checkpoint smoke after IPF2 green, and the epic gate green. The manager closes the children
 and this item, and removes it from FZ1's `blocked_by`. FZ1 is then blocked by nothing from this program.
+
+**2026-12-06 (OD312).** This epic now starts after `thread-tables` (it was after `obj-split`), and ends with IPF4: the system-wide test that no hot path takes a lock with one instance.

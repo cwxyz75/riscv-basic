@@ -17,7 +17,7 @@ refs: [OSP0, OD276, T70, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 - **Order by `ObjId`.** Every operation on two objects names them in `ObjId` order in its `kcore` signature (`channel_write_from`,
   `port_bind_flags_in`, the pair operations).
 - **Group by domain.** `UserState`'s fields are grouped behind accessors into the domains of SCHED-SMP-SPEC amendment (b):
-  - global (`OBJ0`);
+  - the slot allocator and koids (per-hart caches and an atomic after OSP5, OD316);
   - handle tables (`HT`);
   - per object (`OBJ`, `PORTQ`);
   - timers (`TIMERQ`);

@@ -42,7 +42,8 @@ refs: [OSP0, OD276, OD277, T70, W-SPEC, PQ1, TM1, DC1, PK1, X3, X7, KW1, docs/pr
 - `kcore/tests/timer_model.rs` extended: expiry against set, cancel and destroy with the two-step expiry. Negative control: raise
   the signal under `TIMERQ` without the timer's lock.
 - Suite `pairs_on_different_harts_share_no_lock`: two `channel_call` pairs on two harts. KSC1's counters show no contended take of
-  any class but their own pair's, and no `OBJ0` take.
+  any class but their own pair's and the classes later epics remove (OD312: `JOBS`, `FRAME`, `PALLOC`, `HEAP`, `VMOSTORE`, `Tt`, `PI`), and
+  no `OBJ0` take.
 - Suite `a_big_message_is_copied_outside_the_lock`: the channel's lock hold time for a 64 KiB write is that of a small one, within
   the latency trace's resolution.
 - Existing channel, socket, port, timer and call suites stay green (CI).

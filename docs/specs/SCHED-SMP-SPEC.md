@@ -1732,3 +1732,29 @@ walk itself, with no fixed table and no timed look; the walk's end wakes them. O
 2. **The kernel-stack window** (3.6's thread backstop, "capped by the kernel-stack window (32,768 slots)") is sized at boot: one slot for every user
    thread the backstop allows (RAM / 64 KiB), placed in the kernel half with the rest of the layout; its page-table pages are made as slots are first
    used and kept, as the slots' frames are. The figure 32,768 and the cap it names are withdrawn: the thread backstop is RAM / 64 KiB.
+
+## Amendment 2026-12-06: no single-instance lock on a hot path (OD312 to OD316) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-06); an agent may not amend a spec without it.**
+
+**(e) The rule.** No lock with a single system-wide instance, or a fixed handful of instances, is taken on a path that a program's steady-state work reaches: system calls, page faults, wakes, switches, and timer and device interrupts. The exceptions are:
+1. a refill or drain of a per-hart cache from a shared pool, at most one take per batch;
+2. a background kernel thread's own state, and a creating call that helps it only when short of room;
+3. a lock per hardware unit;
+4. administrative calls.
+
+The changes to the order of 3.3 as amended on 2026-12-04 (b):
+- **There is no `OBJ0` class (OD316).** What part (b) put under it moves:
+  - object slots come from per-hart caches, with a growth lock per chunk;
+  - koids come from an atomic counter;
+  - the process table is read under an epoch and written under per-shard locks;
+  - pagers, interrupt objects and job exception channels are under their own objects' locks;
+  - the collector's state is under its own lock.
+
+  The entry, return and interrupt paths take no object lock.
+- **`JOBS` is deleted (OD313).** A job's usage is atomic counters charged along its ancestors, with a per-hart stock. The job tree's structure is under per-job locks, parent before child, placed where `JOBS` stood.
+- **`PI` becomes one lock per thread (OD314).** Two at once, ascending thread id, to make or end an edge. A chain walk holds one at a time.
+- **`TT` is not taken by a switch, a reap or a wake (OD315 (8)).** Records are found under an epoch. Insert and remove take a per-shard lock in the class's place.
+- **`FRAME` is taken by no hot path (OD315 (1)):** frame records are atomic. **`PALLOC`, `HEAP` and `KSTACK` 0** are taken only by a refill or drain of a per-hart cache (OD315 (2), (5), (6)). **`VMOSTORE`** is taken only by its background consumers (OD315 (4)). **`ENTROPY`** is taken only to rekey a per-hart generator (OD315 (7)).
+
+The check is structural (OD275, OD312): per-class lock-take counters show zero takes of these classes on the hot operations, and at most one take per batch for refills.
