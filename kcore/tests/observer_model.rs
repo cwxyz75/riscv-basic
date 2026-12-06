@@ -631,7 +631,7 @@ fn run(seed: u64, cov: &mut Cov) {
         // a reply the map holds is still queued (its entry goes when it is read, or with its end)
         for (pt, mine, _, txid) in &calls {
             if let Ok(e) = nw.tables[*pt].get(*mine) {
-                if nw.reg.obs_call_serial(e.obj, *txid).is_some() {
+                if nw.reg.obs_call_replied(e.obj, *txid) {
                     assert!(
                         channel_has_txid(&nw.reg, e.obj, *txid),
                         "{}",

@@ -28,7 +28,7 @@ pub type Tid = u64;
 pub(crate) const NIL: u32 = u32::MAX;
 
 /// How many answers may be outstanding (taken and not yet given back) at once: a section per hart, and the wakes of the last one.
-const SPARES: usize = 8;
+const SPARES: usize = 8; // (at least; one more than the harts the machine was sized for, when that is more)
 
 /// What an observer waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +82,9 @@ struct CallEnt {
     head: u32,
     /// The serial of the reply, once it was queued.
     serial: Option<u64>,
+    /// How many replies with this number were queued since the entry was made and not yet read (a read of one not counted here may undercount: the
+    /// entry then goes early and a read by number scans, as it does for a number no call waited for).
+    queued: u32,
 }
 
 /// What a mutation (or a section of them) asks the caller to do once the locks are let go: the threads to wake, by id, and the ports whose ready list
@@ -144,10 +147,11 @@ impl<T: Object> Registry<T> {
             }
         }
         self.obs.ports = ports;
-        self.obs.spares.try_reserve(SPARES)?;
+        let spares = SPARES.max(crate::harts::boot_harts().saturating_add(1));
+        self.obs.spares.try_reserve(spares)?;
         let (t, p) = (self.obs.idx.len(), ports);
         fit(&mut self.obs.out, t, p)?;
-        while self.obs.spares.len() < SPARES {
+        while self.obs.spares.len() < spares {
             let mut n = Notify::default();
             fit(&mut n, t, p)?;
             self.obs.spares.push(n);
@@ -232,8 +236,8 @@ impl<T: Object> Registry<T> {
     }
 
     /// `thread` (admitted) waits for `kind` on `obj`, through `via`, replacing any earlier registration of its own. The caller has evaluated the
-    /// predicate in the same section (PK1). `Ok(false)`: the object is gone (the caller returns BAD_HANDLE). `Err`: no room for a `Call`'s map entry,
-    /// and nothing changed.
+    /// predicate in the same section (PK1). `Ok(false)`: the object is gone (the caller returns BAD_HANDLE). `Err`: no room for a `Call`'s map entry, or
+    /// the registry does not observe (the caller does not call it then), and nothing changed.
     pub fn obs_register(
         &mut self,
         thread: Tid,
@@ -269,6 +273,7 @@ impl<T: Object> Registry<T> {
                         CallEnt {
                             head: rec,
                             serial: None,
+                            queued: 0,
                         },
                     );
                     NIL
@@ -355,9 +360,10 @@ impl<T: Object> Registry<T> {
             return;
         }
         let (t, p) = (self.obs.idx.len(), self.obs.ports);
-        if fit(&mut n, t, p).is_ok() {
-            self.obs.spares.push(n);
-        }
+        // (kept even when its room could not be topped up: a spare short of room is counted as lost wakes by the audit, a spare dropped is every later
+        // section's)
+        let _ = fit(&mut n, t, p);
+        self.obs.spares.push(n);
     }
 
     /// Is anything waiting to be taken?
@@ -509,6 +515,7 @@ impl<T: Object> Registry<T> {
         let Some(ent) = self.obs.calls.get_mut(&(end, txid)) else {
             return;
         };
+        ent.queued = ent.queued.saturating_add(1);
         if ent.serial.is_none() {
             ent.serial = Some(serial); // (a second reply with the same number: the first stays the one a read by number finds)
         }
@@ -539,10 +546,20 @@ impl<T: Object> Registry<T> {
         };
         if e.serial == Some(serial) {
             e.serial = None;
-            if e.head == NIL {
-                self.obs.calls.remove(&key);
-            }
         }
+        // (a reply other than the one the entry remembers is read: one fewer is queued)
+        e.queued = e.queued.saturating_sub(1);
+        if e.head == NIL && e.queued == 0 {
+            self.obs.calls.remove(&key);
+        }
+    }
+
+    /// Is a reply with `txid` queued at `end` that a call's entry counted (so a call that registers now must not wait)?
+    pub fn obs_call_replied(&self, end: ObjId, txid: u32) -> bool {
+        self.obs
+            .calls
+            .get(&(end, txid))
+            .is_some_and(|e| e.queued > 0)
     }
 
     /// The serial of the reply a call on `end` with `txid` received, if it has and it is still queued.
@@ -672,7 +689,7 @@ impl<T: Object> Registry<T> {
             .obs
             .calls
             .get(&key)
-            .is_some_and(|e| e.head == NIL && e.serial.is_none())
+            .is_some_and(|e| e.head == NIL && e.queued == 0)
         {
             self.obs.calls.remove(&key);
         }
@@ -784,7 +801,7 @@ impl<T: Object> Registry<T> {
             .count();
         let mut chained = 0usize;
         for (&(end, txid), ent) in self.obs.calls.iter() {
-            if ent.head == NIL && ent.serial.is_none() {
+            if ent.head == NIL && ent.queued == 0 {
                 return Err("an empty call entry".into());
             }
             if self.slot_ref(end).is_none() {

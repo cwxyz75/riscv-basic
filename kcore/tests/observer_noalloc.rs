@@ -268,3 +268,30 @@ fn observing_is_refused_while_a_binding_list_is_behind_its_word() {
     assert!(reg.obs_enable().is_err());
     assert!(!reg.observing());
 }
+
+#[test]
+fn more_answers_out_than_eight_lose_nothing_and_a_second_reply_stays_counted() {
+    let mut r = rig();
+    let mut out = Vec::new();
+    for _ in 0..12 {
+        out.push(r.reg.take_notify());
+    }
+    event_signal(&mut r.reg, &r.t, r.event, 0, MASK).unwrap();
+    assert_eq!(r.reg.obs_lost(), 0);
+    for n in out {
+        r.reg.recycle_notify(n);
+    }
+    let n = r.reg.take_notify();
+    r.reg.recycle_notify(n);
+    // two replies with one number: reading the first leaves the second counted
+    let dup = r.t.duplicate(&mut r.reg, r.event, Rights::SAME).unwrap();
+    register(&mut r, dup);
+    let co = r.t.get(r.chan.0).unwrap().obj;
+    r.reg.obs_call_arrived(co, 9, 10);
+    r.reg.obs_call_arrived(co, 9, 11);
+    r.reg.obs_call_taken(co, 9, 10);
+    assert!(r.reg.obs_call_replied(co, 9));
+    r.reg.obs_call_taken(co, 9, 11);
+    assert!(!r.reg.obs_call_replied(co, 9));
+    r.reg.obs_audit().unwrap();
+}
