@@ -1585,7 +1585,9 @@ fn enqueue_message(
     cost: usize,
 ) {
     let mut arrived = None;
+    let mut writer = None;
     let queued = with_channel(reg, peer, |p| {
+        writer = p.peer;
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
         p.queued = p.queued.saturating_add(bytes.len());
@@ -1604,8 +1606,8 @@ fn enqueue_message(
     if let Some((txid, serial)) = arrived {
         reg.obs_call_arrived(peer, txid, serial);
     }
-    // (WOB3: a message that arrives asserts READABLE of the peer's end, whether or not it was up)
-    reg.settle_asserting(peer, signals::READABLE);
+    // (WOB3: a message that arrives asserts READABLE of the peer's end, whether or not it was up; the pair settled in one take, OSP4)
+    reg.settle_with_peer(peer, writer, signals::READABLE);
 }
 
 /// `channel_enqueue`'s charge of a message of `data_len` bytes and `nhandles` handles to `peer`'s job, and the room on its queue (undone on a
@@ -1890,19 +1892,19 @@ fn commit_take(
     me: ObjId,
     i: usize,
 ) -> (Vec<u8>, Option<(u64, u64)>) {
-    let msg = reg
+    let (msg, peer) = reg
         .with_obj(me, |o| {
             let KObj::Channel(c) = o else { unreachable!() };
             let msg = c.queue.remove(i).expect("found");
             c.queued = c.queued.saturating_sub(msg.data.len());
-            msg
+            (msg, c.peer)
         })
         .expect("resolved");
     // (WOB1) a call's reply was read: its entry is complete; the end's READABLE, and the peer's WRITABLE, may have changed
     if let Some(txid) = txid_of(&msg.data) {
         reg.obs_call_taken(me, txid, msg.serial);
     }
-    reg.settle(me);
+    reg.settle_with_peer(me, peer, 0);
     reg.meter_sub(msg.cost());
     credit_bytes(reg, jobs, me, msg.cost());
     // (a call's request was read: its reader is lent the caller's priority, by the reader's caller after the call, L22)
@@ -1994,8 +1996,8 @@ pub fn event_signal(
         return Err(Status::InvalidArgs);
     }
     with_event(reg, ev_id, |e| e.signals = (e.signals & !clear) | set);
-    // (WOB3: the bits it sets are asserted, whether or not they were up)
-    reg.settle_asserting(ev_id, set);
+    // (WOB3: the bits it sets are asserted, whether or not they were up; an event has no peer)
+    reg.settle_with_peer(ev_id, None, set);
     Ok(())
 }
 
@@ -2521,7 +2523,7 @@ fn socket_append(
     })
     .ok_or(Status::PeerClosed)??;
     // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
-    reg.settle_asserting(peer, signals::READABLE);
+    reg.settle_with_peer(peer, Some(route.from()), signals::READABLE);
     reg.meter_add(data.len());
     charge_bytes_unchecked(reg, jobs, peer, data.len());
     Ok(data.len())
@@ -2611,7 +2613,7 @@ pub fn socket_commit(
     if me != claim.obj {
         return Err(CommitError::Moved);
     }
-    with_socket(reg, me, |s| {
+    let peer = with_socket(reg, me, |s| {
         if s.taken != claim.mark || s.buf.len() < n {
             return Err(CommitError::Moved);
         }
@@ -2621,10 +2623,10 @@ pub fn socket_commit(
             // give the memory back: an idle socket holds nothing
             s.buf = VecDeque::new();
         }
-        Ok(())
+        Ok(s.peer)
     })
     .ok_or(CommitError::from(Status::BadHandle))??;
-    reg.settle(me);
+    reg.settle_with_peer(me, peer, 0);
     reg.meter_sub(n);
     credit_bytes(reg, jobs, me, n);
     Ok(())

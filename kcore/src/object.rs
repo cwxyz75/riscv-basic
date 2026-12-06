@@ -1119,53 +1119,7 @@ impl<T: Object> Registry<T> {
         b: ObjId,
         f: impl FnOnce(Option<&mut Slot<T>>, Option<&mut Slot<T>>) -> R,
     ) -> R {
-        fn live<T>(s: &mut Slot<T>, id: ObjId) -> Option<&mut Slot<T>> {
-            (s.gen == id.gen && s.obj.is_some()).then_some(s)
-        }
-        let mut f = Some(f);
-        let mut out = None;
-        let n = self.cells.len();
-        let (in_a, in_b) = ((a.index as usize) < n, (b.index as usize) < n);
-        if in_a && in_b && a.index == b.index {
-            self.cells.with(a.index, &mut |s| {
-                if let Some(f) = f.take() {
-                    out = Some(if s.gen == a.gen && s.obj.is_some() {
-                        f(Some(s), None)
-                    } else if s.gen == b.gen && s.obj.is_some() {
-                        f(None, Some(s))
-                    } else {
-                        f(None, None)
-                    });
-                }
-            });
-        } else if in_a && in_b {
-            let (lo, hi) = if a.index < b.index {
-                (a.index, b.index)
-            } else {
-                (b.index, a.index)
-            };
-            self.cells.with2(lo, hi, &mut |x, y| {
-                if let Some(f) = f.take() {
-                    let (sa, sb) = if a.index < b.index { (x, y) } else { (y, x) };
-                    out = Some(f(live(sa, a), live(sb, b)));
-                }
-            });
-        } else if in_a || in_b {
-            // (one id names a slot never made: it is not live)
-            let one = if in_a { a } else { b };
-            self.cells.with(one.index, &mut |s| {
-                if let Some(f) = f.take() {
-                    let l = live(s, one);
-                    out = Some(if in_a { f(l, None) } else { f(None, l) });
-                }
-            });
-        }
-        match (out, f.take()) {
-            (Some(r), _) => r,
-            (None, Some(f)) => f(None, None),
-            // (not reached: `out` is set by the closure that took `f`)
-            (None, None) => f_taken_without_result(),
-        }
+        slot_pair(&*self.cells, a, b, f)
     }
 
     /// `with_slot_pair` for the objects: `f` gets `a`'s and `b`'s objects (`None` for one that is not live), both locked, the lower index first.
@@ -2168,5 +2122,62 @@ impl<T: Object> Registry<T> {
         if obj.needs_cleanup() {
             self.bury(obj);
         }
+    }
+}
+
+/// `Registry::with_slot_pair` over a store of cells alone (so a caller can hold other parts of the registry while it runs): `f` gets `a`'s and `b`'s
+/// slots (`None` for one that is not live), both locked, the lower index first; `a == b`'s index takes one lock.
+pub(crate) fn slot_pair<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    a: ObjId,
+    b: ObjId,
+    f: impl FnOnce(Option<&mut Slot<T>>, Option<&mut Slot<T>>) -> R,
+) -> R {
+    fn live<T>(s: &mut Slot<T>, id: ObjId) -> Option<&mut Slot<T>> {
+        (s.gen == id.gen && s.obj.is_some()).then_some(s)
+    }
+    let mut f = Some(f);
+    let mut out = None;
+    let n = cells.len();
+    let (in_a, in_b) = ((a.index as usize) < n, (b.index as usize) < n);
+    if in_a && in_b && a.index == b.index {
+        cells.with(a.index, &mut |s| {
+            if let Some(f) = f.take() {
+                out = Some(if s.gen == a.gen && s.obj.is_some() {
+                    f(Some(s), None)
+                } else if s.gen == b.gen && s.obj.is_some() {
+                    f(None, Some(s))
+                } else {
+                    f(None, None)
+                });
+            }
+        });
+    } else if in_a && in_b {
+        let (lo, hi) = if a.index < b.index {
+            (a.index, b.index)
+        } else {
+            (b.index, a.index)
+        };
+        cells.with2(lo, hi, &mut |x, y| {
+            if let Some(f) = f.take() {
+                let (sa, sb) = if a.index < b.index { (x, y) } else { (y, x) };
+                out = Some(f(live(sa, a), live(sb, b)));
+            }
+        });
+    } else if in_a || in_b {
+        // (one id names a slot never made: it is not live)
+        let one = if in_a { a } else { b };
+        cells.with(one.index, &mut |s| {
+            if let Some(f) = f.take() {
+                let l = live(s, one);
+                out = Some(if in_a { f(l, None) } else { f(None, l) });
+            }
+        });
+    }
+    match (out, f.take()) {
+        (Some(r), _) => r,
+        (None, Some(f)) => f(None, None),
+        // (not reached: `out` is set by the closure that took `f`)
+        (None, None) => f_taken_without_result(),
     }
 }

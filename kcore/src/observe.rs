@@ -20,7 +20,7 @@
 
 use crate::chunkvec::ChunkVec;
 use crate::fmap::{FMap, NoMem};
-use crate::object::{ObjId, Object, Registry};
+use crate::object::{ObjId, Object, Registry, Slot};
 use crate::obsrec::{On, Rec};
 
 /// A thread id as the kernel names it.
@@ -362,17 +362,82 @@ impl<T: Object> Registry<T> {
             return;
         }
         let peer = self.with_obj(id, |o| o.peer()).flatten();
-        match peer {
-            Some(p) if p < id => {
-                self.settle_one(p, 0);
-                self.settle_one(id, bits);
-            }
-            Some(p) => {
-                self.settle_one(id, bits);
-                self.settle_one(p, 0);
-            }
-            None => self.settle_one(id, bits),
+        self.settle_with_peer(id, peer, bits);
+    }
+
+    /// `settle_asserting` of `id`, whose peer (if it has one) the caller knows: the two words are worked out, stored and their lists evaluated in **one
+    /// take** of the pair's locks (OSP4: one take per logical operation), and the bindings of either are told after it, the lower object's first.
+    pub fn settle_with_peer(&mut self, id: ObjId, peer: Option<ObjId>, bits: u32) {
+        if !self.obs.enabled {
+            return;
         }
+        let peer = peer.filter(|&p| p != id);
+        let other = peer.unwrap_or(id);
+        let (mine, theirs) = self.settle_words(id, peer, bits);
+        let mut casc = [(id, mine), (other, theirs)];
+        if peer.is_some_and(|p| p < id) {
+            casc.swap(0, 1);
+        }
+        for (oid, r) in casc {
+            if let Some((true, word, asserted)) = r {
+                self.cascade(oid, Some(word), asserted);
+            }
+        }
+    }
+
+    /// `settle_with_peer`'s take: the words stored and the lists evaluated; `(watched, word, asserted)` of each (a frame of its own: KT13).
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
+    fn settle_words(
+        &mut self,
+        id: ObjId,
+        peer: Option<ObjId>,
+        bits: u32,
+    ) -> (Option<(bool, u32, u32)>, Option<(bool, u32, u32)>) {
+        let Registry {
+            cells,
+            obs,
+            shared,
+            timers,
+            ..
+        } = self;
+        let recs = &shared.recs;
+        // (the words, stored and evaluated under the pair's locks: `(watched, word, asserted)` of each)
+        let other = peer.unwrap_or(id);
+        crate::object::slot_pair(&**cells, id, other, |a, b| {
+            let b = if peer.is_some() { b } else { None };
+            let (wa, wb) = {
+                let oa = a.as_ref().and_then(|s| s.obj.as_ref());
+                let ob = b.as_ref().and_then(|s| s.obj.as_ref());
+                (
+                    oa.map(|o| o.signal_word(ob, timers)),
+                    ob.map(|o| o.signal_word(oa, timers)),
+                )
+            };
+            // (the lower object's list first, as two settles in order did)
+            let mut rb = None;
+            let lower_first = peer.is_none_or(|p| id < p);
+            let mut one = |s: Option<&mut Slot<T>>, w: Option<u32>, oid: ObjId, bits: u32| {
+                let (s, w) = (s?, w?);
+                let rose = w & !s.sig;
+                s.sig = w;
+                obs.eval_in(recs, s, oid, w);
+                Some((s.watchers > 0, w, (bits & w) | rose))
+            };
+            let ra = if lower_first {
+                let ra = one(a, wa, id, bits);
+                if let Some(p) = peer {
+                    rb = one(b, wb, p, 0);
+                }
+                ra
+            } else {
+                if let Some(p) = peer {
+                    rb = one(b, wb, p, 0);
+                }
+                one(a, wa, id, bits)
+            };
+            (ra, rb)
+        })
     }
 
     /// `settle` of a port whose ready list changed: it is also named in the answer (once), for its waiters to be considered.
@@ -398,18 +463,53 @@ impl<T: Object> Registry<T> {
     /// Store `id`'s word and notify what it concerns: the thread observers its mask meets, the bindings (each tells its port, which is settled). `asserted`
     /// is what the mutation wrote to 1 without a rise (`settle_asserting`); the bits that rose are asserted as well.
     fn settle_one(&mut self, id: ObjId, asserted: u32) {
-        let Some(word) = self.derived_word(id) else {
+        // (a port, or an object with no peer: one take of its lock; one with a peer is worked out against it, under the pair's)
+        let peer = self.with_obj(id, |o| o.peer()).flatten();
+        if let Some(p) = peer.filter(|&p| p != id) {
+            let Registry {
+                cells,
+                obs,
+                shared,
+                timers,
+                ..
+            } = self;
+            let r = crate::object::slot_pair(&**cells, id, p, |a, b| {
+                let a = a?;
+                let word = {
+                    let ob = b.as_ref().and_then(|s| s.obj.as_ref());
+                    a.obj.as_ref()?.signal_word(ob, timers)
+                };
+                let rose = word & !a.sig;
+                a.sig = word;
+                obs.eval_in(&shared.recs, a, id, word);
+                Some((a.watchers > 0, word, (asserted & word) | rose))
+            });
+            if let Some((true, word, asserted)) = r {
+                self.cascade(id, Some(word), asserted);
+            }
             return;
-        };
-        let Some((watched, index, asserted)) = self.with_slot(id, |s| {
+        }
+        let Registry {
+            cells,
+            obs,
+            shared,
+            timers,
+            ..
+        } = self;
+        let mut r = None;
+        cells.with(id.index(), &mut |s| {
+            if s.gen != id.gen() {
+                return;
+            }
+            let Some(word) = s.obj.as_ref().map(|o| o.signal_word(None, timers)) else {
+                return;
+            };
             let rose = word & !s.sig;
             s.sig = word;
-            (s.watchers > 0, id.index(), (asserted & word) | rose)
-        }) else {
-            return;
-        };
-        self.eval_list(index, id, word);
-        if watched {
+            obs.eval_in(&shared.recs, s, id, word);
+            r = Some((s.watchers > 0, word, (asserted & word) | rose));
+        });
+        if let Some((true, word, asserted)) = r {
             self.cascade(id, Some(word), asserted);
         }
     }
@@ -448,40 +548,6 @@ impl<T: Object> Registry<T> {
             return;
         }
         self.settle_one(port, 0);
-    }
-
-    /// Notify the observers on `id`'s list (its slot `index`) against `word`: a `Mask` observer whose mask is met, a `Poller` whose mask is met (one per
-    /// port per section: the baton), a `Call` when the peer has gone. Each is removed and its thread collected.
-    fn eval_list(&mut self, index: u32, id: ObjId, word: u32) {
-        let mut cur = self.at(index, |s| s.ohead).unwrap_or(NIL);
-        while cur != NIL {
-            let Some(r) = self.shared.recs.get(cur) else {
-                break;
-            };
-            let slot = cur;
-            cur = r.next;
-            let Some(on) = r.on else { continue };
-            let hit = match on.kind {
-                ObsKind::Mask(m) => word & m != 0,
-                ObsKind::Poller(m) => {
-                    word & m != 0 && {
-                        if self.obs.baton.contains(&id) {
-                            false
-                        } else if self.obs.baton.len() < self.obs.baton.capacity() {
-                            self.obs.baton.push(id);
-                            true
-                        } else {
-                            true // (no room to remember it: wake this one, and the polls pass it on)
-                        }
-                    }
-                }
-                ObsKind::Call(_) => word & abi::signals::PEER_CLOSED != 0,
-            };
-            if hit {
-                self.unregister(slot);
-                self.collect(r.thread);
-            }
-        }
     }
 
     /// A message whose first four bytes are `txid` was queued at channel end `end`, with `serial`: the calls waiting for that reply, if any, are woken
@@ -597,12 +663,7 @@ impl<T: Object> Registry<T> {
     }
 
     fn collect(&mut self, thread: Tid) {
-        if self.obs.out.threads.len() < self.obs.out.threads.capacity() {
-            self.obs.out.threads.push(thread);
-        } else {
-            debug_assert!(false, "the answer has room for every admitted thread");
-            self.obs.lost = self.obs.lost.saturating_add(1);
-        }
+        self.obs.collect_in(thread);
     }
 
     // --- the lists ---
@@ -634,34 +695,8 @@ impl<T: Object> Registry<T> {
 
     /// Take `rec` out of the chain of the call entry `key` (the entry goes when it has no waiter and no reply).
     fn chain_remove(&mut self, key: (ObjId, u32), rec: u32) {
-        let next = self.shared.recs.cnext(rec);
-        let Some(head) = self.obs.calls.get(&key).map(|e| e.head) else {
-            return;
-        };
-        if head == rec {
-            if let Some(e) = self.obs.calls.get_mut(&key) {
-                e.head = next;
-            }
-        } else {
-            let mut cur = head;
-            while cur != NIL {
-                let after = self.shared.recs.cnext(cur);
-                if after == rec {
-                    self.shared.recs.set_cnext(cur, next);
-                    break;
-                }
-                cur = after;
-            }
-        }
-        self.shared.recs.set_cnext(rec, NIL);
-        if self
-            .obs
-            .calls
-            .get(&key)
-            .is_some_and(|e| e.head == NIL && e.queued == 0)
-        {
-            self.obs.calls.remove(&key);
-        }
+        let Registry { obs, shared, .. } = self;
+        obs.chain_remove_in(&shared.recs, key, rec);
     }
 
     /// `unregister`, leaving a call's map entry.
@@ -863,6 +898,105 @@ fn fit(n: &mut Notify, threads: usize, ports: usize) -> Result<(), NoMem> {
 }
 
 impl Observers {
+    /// `eval_list` with the object's slot in hand (its lock held): the records on its list whose predicate `word` meets are taken off the list (and their call
+    /// chains) and their threads collected. Takes no lock.
+    #[inline(never)]
+    fn eval_in<T>(
+        &mut self,
+        recs: &crate::obsrec::RecArena,
+        slot: &mut Slot<T>,
+        id: ObjId,
+        word: u32,
+    ) {
+        let mut cur = slot.ohead;
+        while cur != NIL {
+            let Some(r) = recs.get(cur) else {
+                break;
+            };
+            let at = cur;
+            cur = r.next;
+            let Some(on) = r.on else { continue };
+            let hit = match on.kind {
+                ObsKind::Mask(m) => word & m != 0,
+                ObsKind::Poller(m) => {
+                    word & m != 0 && {
+                        if self.baton.contains(&id) {
+                            false
+                        } else if self.baton.len() < self.baton.capacity() {
+                            self.baton.push(id);
+                            true
+                        } else {
+                            true // (no room to remember it: wake this one, and the polls pass it on)
+                        }
+                    }
+                }
+                ObsKind::Call(_) => word & abi::signals::PEER_CLOSED != 0,
+            };
+            if hit {
+                // (off the list, with the slot in hand)
+                let (prev, next) = (r.prev, r.next);
+                if prev != NIL {
+                    recs.set_next(prev, next);
+                } else {
+                    slot.ohead = next;
+                }
+                if next != NIL {
+                    recs.set_prev(next, prev);
+                } else {
+                    slot.otail = prev;
+                }
+                recs.set_on(at, None);
+                recs.set_next(at, NIL);
+                recs.set_prev(at, NIL);
+                self.registered = self.registered.saturating_sub(1);
+                if let ObsKind::Call(txid) = on.kind {
+                    self.chain_remove_in(recs, (on.obj, txid), at);
+                }
+                self.collect_in(r.thread);
+            }
+        }
+    }
+
+    /// Take `rec` out of the chain of the call entry `key` (the entry goes when it has no waiter and no reply).
+    fn chain_remove_in(&mut self, recs: &crate::obsrec::RecArena, key: (ObjId, u32), rec: u32) {
+        let next = recs.cnext(rec);
+        let Some(head) = self.calls.get(&key).map(|e| e.head) else {
+            return;
+        };
+        if head == rec {
+            if let Some(e) = self.calls.get_mut(&key) {
+                e.head = next;
+            }
+        } else {
+            let mut cur = head;
+            while cur != NIL {
+                let after = recs.cnext(cur);
+                if after == rec {
+                    recs.set_cnext(cur, next);
+                    break;
+                }
+                cur = after;
+            }
+        }
+        recs.set_cnext(rec, NIL);
+        if self
+            .calls
+            .get(&key)
+            .is_some_and(|e| e.head == NIL && e.queued == 0)
+        {
+            self.calls.remove(&key);
+        }
+    }
+
+    fn collect_in(&mut self, thread: Tid) {
+        if self.out.threads.len() < self.out.threads.capacity() {
+            self.out.threads.push(thread);
+        } else {
+            debug_assert!(false, "the answer has room for every admitted thread");
+            self.lost = self.lost.saturating_add(1);
+        }
+    }
+
     /// Room in the answers (the one collecting and the spares) for `threads` admitted threads.
     #[inline(never)]
     fn grow_answers(&mut self, threads: usize) -> Result<(), NoMem> {
