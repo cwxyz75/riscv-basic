@@ -8529,6 +8529,8 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     };
     let mut trace = alloc::format!("crit={crit}");
     at(&mut trace, "a0");
+    // (T343: `debug_stat` 286, the level's changes: none from here to the kill, so memd starting, and the heap rebalancing with it, never takes the level out of CRITICAL)
+    let changes0 = sys::debug_stat(286);
     ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
     ensure!(
         steady >= 4,
@@ -8557,6 +8559,11 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     rt::io::nap(700);
     let before = MemdRig::stat(memd.ctl)?;
     at(&mut trace, "a3");
+    ensure_eq!(
+        sys::debug_stat(286),
+        changes0,
+        "the level did not change from CRITICAL until the mark {trace}"
+    );
     ensure_eq!(
         (before.kills, before.marks, before.level),
         (0, 0, proto::memd::Level::Critical),

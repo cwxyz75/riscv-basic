@@ -452,3 +452,71 @@ fn a_rebalance_does_not_lift_critical() {
     jobs.credit(JobId::ROOT, Resource::Pages, t.critical_exit);
     assert_ne!(jobs.pressure_level(), Level::Critical);
 }
+
+/// Review: the charge side. Headroom below its target topped up while the input sits just above CRITICAL's mark: no dip, no level change.
+#[test]
+fn a_top_up_does_not_dip_into_critical() {
+    let ram = 65_536u64;
+    let t = Thresholds::for_ram(ram);
+    let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
+    cell.set_thresholds(t);
+    let mut jobs = Jobs::new();
+    jobs.set_pressure(cell);
+    jobs.set_commit_limit(ram);
+    let mut heap = Heap { ordinary: 0 };
+    heap.ordinary += jobs.charge_heap_upto(0, 600);
+    // input = room + 600 - 1024 = critical_enter + 5 (NORMAL or LOW, not CRITICAL)
+    let room = t.critical_enter + 5 + TARGET - 600;
+    jobs.charge(JobId::ROOT, Resource::Pages, jobs.commit_room() - room)
+        .unwrap();
+    assert_ne!(jobs.pressure_level(), Level::Critical);
+    let changes = cell.changes();
+    heap.rebalance(&mut jobs);
+    assert_eq!(heap.ordinary, TARGET);
+    assert_eq!(cell.available(), t.critical_enter + 5);
+    assert_eq!(cell.changes(), changes, "no dip, no level change");
+}
+
+/// SFU6 at both RAM sizes the ticket names (65536 and 16384 pages): the headroom rests at 2046 with the commit used up; `at_jobs`'s credit of the surplus
+/// (the commit is short of it) moves no level, and the level then reaches CRITICAL by real use alone (at 16384 pages `critical_enter` is 256, below the
+/// 1022 the float alone holds the input at, so without the credit CRITICAL is unreachable).
+#[test]
+fn a_surplus_credit_moves_no_level_and_critical_stays_reachable() {
+    for ram in [65_536u64, 16_384] {
+        let t = Thresholds::for_ram(ram);
+        let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
+        cell.set_thresholds(t);
+        let mut jobs = Jobs::new();
+        jobs.set_pressure(cell);
+        jobs.set_commit_limit(ram);
+        let mut heap = Heap { ordinary: 0 };
+        heap.ordinary += jobs.charge_heap_upto(0, 2046);
+        // the commit used up
+        jobs.charge(JobId::ROOT, Resource::Pages, jobs.commit_room())
+            .unwrap();
+        let level = jobs.pressure_level();
+        let changes = cell.changes();
+        // `at_jobs`: short of room for the surplus above the target, so rebalance
+        assert!(jobs.commit_room() < heap.ordinary - TARGET);
+        heap.rebalance(&mut jobs);
+        assert_eq!(heap.ordinary, TARGET);
+        assert_eq!(
+            jobs.commit_room(),
+            2046 - TARGET,
+            "the surplus is commit again"
+        );
+        assert_eq!(jobs.pressure_level(), level, "ram {ram}");
+        assert_eq!(
+            cell.changes(),
+            changes,
+            "ram {ram}: the credit moved no level"
+        );
+        // real use takes the rest of the way to CRITICAL
+        let avail = cell.available();
+        if avail >= t.critical_enter {
+            jobs.charge(JobId::ROOT, Resource::Pages, avail - t.critical_enter + 1)
+                .unwrap();
+        }
+        assert_eq!(jobs.pressure_level(), Level::Critical, "ram {ram}");
+    }
+}

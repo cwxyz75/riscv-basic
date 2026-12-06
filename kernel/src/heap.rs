@@ -623,7 +623,12 @@ fn large_alloc(layout: Layout) -> *mut u8 {
                     CHARGES_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            take_run(h, order, class, promised)
+            let p = take_run(h, order, class, promised);
+            // (the run took headroom: the float follows, under the same hold)
+            if CHARGED {
+                jobs.set_heap_float(h.acct.ordinary());
+            }
+            p
         });
         drop(jobs_g);
         p
@@ -1057,10 +1062,17 @@ pub fn at_jobs(jobs: &mut kcore::job::Jobs) {
     }
     let h = HEADROOM_HINT.load(Ordering::Relaxed);
     // (OD308: the pressure input's float is the headroom as of this take: the heap used it without `JOBS` since the last one)
-    jobs.set_heap_float(h as u64);
+    if CHARGED {
+        jobs.set_heap_float(h as u64);
+    }
     let owed = h < HEADROOM_LOW || DRAWN_HINT.load(Ordering::Relaxed) != 0;
     // (a surplus, a large run just freed, is credited here too, so a commit later in the same call is not refused for it)
-    if (owed && !headroom_backing_off()) || h > HEADROOM_HIGH {
+    // (OD308, review: the input counts the headroom at its target, so a commit that is short of room must be able to take the surplus above the target back
+    // as commit, or CRITICAL is unreachable while the heap rests between its target and its high mark; the credit moves no level)
+    let short = CHARGED
+        && h > HEADROOM_TARGET
+        && jobs.commit_room() < h.saturating_sub(HEADROOM_TARGET) as u64;
+    if (owed && !headroom_backing_off()) || h > HEADROOM_HIGH || short {
         with_heaps(|h| rebalance(h, jobs));
     }
 }
@@ -1121,6 +1133,15 @@ fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
         PROMISE_MOVED.store(true, Ordering::Relaxed);
     }
     let mut short = false;
+    let target = HEADROOM_TARGET as u64;
+    // (a surplus is credited first: the commit it gives back pays for the repay of what was drawn, which a full commit would otherwise refuse, T343 review)
+    let over = h.acct.ordinary();
+    if over > target {
+        let given = h.acct.surplus(target);
+        if CHARGED && given > 0 {
+            jobs.credit_heap(over, given);
+        }
+    }
     if drawn > 0 {
         let paid = if CHARGED {
             jobs.charge_own_upto(kcore::job::Own::Heap, drawn)
@@ -1131,7 +1152,6 @@ fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
         short |= paid < drawn;
     }
     let have = h.acct.ordinary();
-    let target = HEADROOM_TARGET as u64;
     if have < target {
         let want = target - have;
         let paid = if CHARGED {
@@ -1144,12 +1164,7 @@ fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
             HEADROOM_REFUSED.fetch_add(1, Ordering::Relaxed);
             short = true;
         }
-    } else if have > target {
-        let given = h.acct.surplus(target);
-        if CHARGED && given > 0 {
-            jobs.credit_heap(have, given);
-        }
-    } else {
+    } else if CHARGED {
         // (nothing to move: the float is the headroom as it stands, for a safe point that took `JOBS` itself, OD308)
         jobs.set_heap_float(have);
     }
