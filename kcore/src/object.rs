@@ -307,7 +307,7 @@ pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>() + core::mem::s
 pub struct Registry<T: Object> {
     pub(crate) cells: alloc::sync::Arc<dyn SlotCells<T>>,
     /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the meter, the garbage events, the sweep's phase and epoch.
-    shared: alloc::sync::Arc<Shared<T>>,
+    pub(crate) shared: alloc::sync::Arc<Shared<T>>,
     /// The observers of the objects (WOB1, `kcore::observe`).
     pub(crate) obs: alloc::boxed::Box<crate::observe::Observers>,
     /// The koid the next object gets (a counter from 1; test builds start it high, `fast_forward_koid`).
@@ -423,6 +423,9 @@ enum Phase {
     Freeing = 2,
 }
 
+/// The observer records a registry's table starts with (the host tests' registries; the kernel sizes its own at boot, `Registry::set_obs_capacity`).
+const OBS_RECS_FIRST: usize = 16;
+
 /// The mark bit of a **grey** object (OSP4 phase 2): shaded through [`Shared::shade`] with no `&mut Registry`, its references not followed yet. A slot's
 /// mark is `epoch` (black: reached, and followed or about to be from the marker's own list), `epoch | GREY` (grey: reached, waiting for the marker to find
 /// it), or anything else (white). The marking phase does not end while any slot is grey ([`Shared::greys`]): the marker scans the cells for them a slice
@@ -457,6 +460,8 @@ pub struct Shared<T: Object> {
     epoch: AtomicU64,
     /// Slots whose mark is grey (each swap to grey adds one, each swap from grey takes one).
     greys: AtomicUsize,
+    /// The observer records, one per admitted thread (`kcore::obsrec`): reached under the lock of the object whose list a record is on.
+    pub(crate) recs: crate::obsrec::RecArena,
 }
 
 impl<T: Object> Shared<T> {
@@ -470,7 +475,28 @@ impl<T: Object> Shared<T> {
             phase: AtomicU8::new(Phase::Idle as u8),
             epoch: AtomicU64::new(0),
             greys: AtomicUsize::new(0),
+            recs: crate::obsrec::RecArena::new(OBS_RECS_FIRST),
         }
+    }
+
+    /// The same, with a table of `cap` observer records holding this one's (growth of the table, while the registry is its only owner).
+    fn with_recs(&self, cap: usize) -> Shared<T> {
+        Shared {
+            cells: self.cells.clone(),
+            meter: AtomicUsize::new(self.meter()),
+            ipc_cap: AtomicUsize::new(self.ipc_cap()),
+            events: AtomicU64::new(self.events()),
+            port_units: AtomicU64::new(self.port_units()),
+            phase: AtomicU8::new(self.phase.load(SeqCst)),
+            epoch: AtomicU64::new(self.epoch()),
+            greys: AtomicUsize::new(self.greys()),
+            recs: self.recs.grown(cap),
+        }
+    }
+
+    /// The observer records.
+    pub fn recs(&self) -> &crate::obsrec::RecArena {
+        &self.recs
     }
 
     /// The slots.
@@ -1849,6 +1875,22 @@ impl<T: Object> Registry<T> {
     /// What calls reach with no `&mut Registry` (OSP4 phase 2): the kernel keeps a clone.
     pub fn shared(&self) -> &alloc::sync::Arc<Shared<T>> {
         &self.shared
+    }
+
+    /// Room for `cap` observer records (one per admitted thread). Only while the registry is the only owner of its shared part (boot, before the kernel
+    /// takes its clone; the tests): `NoMem` otherwise, or for a smaller `cap`, which changes nothing.
+    pub fn set_obs_capacity(&mut self, cap: usize) -> Result<(), crate::fmap::NoMem> {
+        if cap <= self.shared.recs.capacity() {
+            return Ok(());
+        }
+        let grown = self.shared.with_recs(cap);
+        match alloc::sync::Arc::get_mut(&mut self.shared) {
+            Some(s) => {
+                *s = grown;
+                Ok(())
+            }
+            None => Err(crate::fmap::NoMem),
+        }
     }
 
     /// Debug check of the sweep's invariant (a) (T206): while a sweep runs, an object that goes into a queued message is not white (it was shaded

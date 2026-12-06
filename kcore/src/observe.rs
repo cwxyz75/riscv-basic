@@ -21,11 +21,12 @@
 use crate::chunkvec::ChunkVec;
 use crate::fmap::{FMap, NoMem};
 use crate::object::{ObjId, Object, Registry};
+use crate::obsrec::{On, Rec};
 
 /// A thread id as the kernel names it.
 pub type Tid = u64;
 
-pub(crate) const NIL: u32 = u32::MAX;
+pub(crate) const NIL: u32 = crate::obsrec::NIL;
 
 /// How many answers may be outstanding (taken and not yet given back) at once: a section per hart, and the wakes of the last one.
 const SPARES: usize = 8; // (at least; one more than the harts the machine was sized for, when that is more)
@@ -55,24 +56,6 @@ impl Via {
         table: 0,
         handle: 0,
     };
-}
-
-#[derive(Clone, Copy)]
-struct On {
-    obj: ObjId,
-    kind: ObsKind,
-    via: Via,
-}
-
-/// One admitted thread's wait record: where it waits, if it does, and its place in its object's list (arrival order).
-#[derive(Clone, Copy)]
-struct Rec {
-    thread: Tid,
-    on: Option<On>,
-    next: u32,
-    prev: u32,
-    /// The next waiter for the same call (same end, same transaction id): the chain of a map entry.
-    cnext: u32,
 }
 
 /// A call's entry in its end's map.
@@ -106,7 +89,8 @@ impl Notify {
 #[derive(Default)]
 pub struct Observers {
     pub(crate) enabled: bool,
-    recs: ChunkVec<Rec>,
+    /// Records of the shared table handed out so far (`Shared::recs`, OSP4 phase 2): every index below it was a thread's.
+    used: u32,
     free: ChunkVec<u32>,
     idx: FMap<Tid, u32>,
     /// The calls of each channel end, by transaction id: the waiting record and, once the reply was queued, its serial (so a read by transaction id
@@ -191,32 +175,26 @@ impl<T: Object> Registry<T> {
         }
         let admitted = o.idx.len().saturating_add(1);
         o.idx.reserve(1)?;
-        let need = o.recs.len().saturating_add(1);
-        o.recs.try_reserve(1)?;
+        let need = (o.used as usize).saturating_add(1);
         o.free.try_reserve(need.saturating_sub(o.free.len()))?;
         o.grow_answers(admitted)?;
         o.baton
             .try_reserve(admitted.saturating_sub(o.baton.len()))?;
-        let fresh = Rec {
-            thread,
-            on: None,
-            next: NIL,
-            prev: NIL,
-            cnext: NIL,
-        };
-        let slot = match o.free.pop() {
-            Some(s) => {
-                if let Some(r) = o.recs.get_mut(s as usize) {
-                    *r = fresh;
-                }
-                s
-            }
+        // (a record of the shared table: a free one, or the next; the table grows only while the registry owns it alone, the kernel's is sized at boot)
+        let slot = match self.obs.free.pop() {
+            Some(s) => s,
             None => {
-                o.recs.push(fresh);
-                u32::try_from(o.recs.len().saturating_sub(1)).unwrap_or(NIL)
+                let next = self.obs.used;
+                if next as usize >= self.shared.recs.capacity() {
+                    let cap = self.shared.recs.capacity().saturating_mul(2).max(16);
+                    self.set_obs_capacity(cap)?;
+                }
+                self.obs.used = next.saturating_add(1);
+                next
             }
         };
-        o.idx.insert_reserved(thread, slot);
+        self.shared.recs.set(slot, Rec::fresh(thread));
+        self.obs.idx.insert_reserved(thread, slot);
         Ok(())
     }
 
@@ -224,9 +202,7 @@ impl<T: Object> Registry<T> {
     pub fn obs_retire(&mut self, thread: Tid) {
         self.obs_forget(thread);
         if let Some(slot) = self.obs.idx.remove(&thread) {
-            if let Some(r) = self.obs.recs.get_mut(slot as usize) {
-                r.thread = u64::MAX;
-            }
+            self.shared.recs.set(slot, Rec::fresh(u64::MAX));
             if self.obs.free.len() < self.obs.free.capacity() {
                 self.obs.free.push(slot);
             }
@@ -257,9 +233,7 @@ impl<T: Object> Registry<T> {
             self.obs.calls.reserve(1)?;
         }
         self.obs_forget(thread);
-        if let Some(r) = self.obs.recs.get_mut(rec as usize) {
-            r.on = Some(On { obj, kind, via });
-        }
+        self.shared.recs.set_on(rec, Some(On { obj, kind, via }));
         self.list_append(obj.index(), rec);
         if let ObsKind::Call(txid) = kind {
             // (callers waiting for one number on one end are woken together: the entry chains them)
@@ -277,9 +251,7 @@ impl<T: Object> Registry<T> {
                     NIL
                 }
             };
-            if let Some(r) = self.obs.recs.get_mut(rec as usize) {
-                r.cnext = head;
-            }
+            self.shared.recs.set_cnext(rec, head);
         }
         self.obs.registered = self.obs.registered.saturating_add(1);
         Ok(true)
@@ -296,9 +268,9 @@ impl<T: Object> Registry<T> {
     /// Where `thread` waits, if it does: the object, what for and through which handle.
     pub fn obs_registration(&self, thread: Tid) -> Option<(ObjId, ObsKind, Via)> {
         let rec = *self.obs.idx.get(&thread)?;
-        self.obs
+        self.shared
             .recs
-            .get(rec as usize)
+            .get(rec)
             .and_then(|r| r.on)
             .map(|on| (on.obj, on.kind, on.via))
     }
@@ -483,7 +455,7 @@ impl<T: Object> Registry<T> {
     fn eval_list(&mut self, index: u32, id: ObjId, word: u32) {
         let mut cur = self.at(index, |s| s.ohead).unwrap_or(NIL);
         while cur != NIL {
-            let Some(r) = self.obs.recs.get(cur as usize).copied() else {
+            let Some(r) = self.shared.recs.get(cur) else {
                 break;
             };
             let slot = cur;
@@ -527,16 +499,14 @@ impl<T: Object> Registry<T> {
         }
         let mut cur = core::mem::replace(&mut ent.head, NIL);
         while cur != NIL {
-            let Some(r) = self.obs.recs.get(cur as usize) else {
+            let Some(r) = self.shared.recs.get(cur) else {
                 break;
             };
             let (thread, next) = (r.thread, r.cnext);
             let rec = cur;
             cur = next;
             self.unregister_keep(rec);
-            if let Some(r) = self.obs.recs.get_mut(rec as usize) {
-                r.cnext = NIL;
-            }
+            self.shared.recs.set_cnext(rec, NIL);
             self.collect(thread);
         }
     }
@@ -581,7 +551,7 @@ impl<T: Object> Registry<T> {
         }
         let mut cur = self.with_slot(obj, |s| s.ohead).unwrap_or(NIL);
         while cur != NIL {
-            let Some(r) = self.obs.recs.get(cur as usize).copied() else {
+            let Some(r) = self.shared.recs.get(cur) else {
                 break;
             };
             let slot = cur;
@@ -602,7 +572,7 @@ impl<T: Object> Registry<T> {
         }
         let mut cur = self.at(id.index(), |s| s.ohead).unwrap_or(NIL);
         while cur != NIL {
-            let Some(r) = self.obs.recs.get(cur as usize).copied() else {
+            let Some(r) = self.shared.recs.get(cur) else {
                 break;
             };
             let slot = cur;
@@ -640,14 +610,10 @@ impl<T: Object> Registry<T> {
     /// Append record `rec` at the tail of the list of slot `index`.
     fn list_append(&mut self, index: u32, rec: u32) {
         let tail = self.at(index, |s| s.otail).unwrap_or(NIL);
-        if let Some(r) = self.obs.recs.get_mut(rec as usize) {
-            r.prev = tail;
-            r.next = NIL;
-        }
+        self.shared.recs.set_prev(rec, tail);
+        self.shared.recs.set_next(rec, NIL);
         if tail != NIL {
-            if let Some(t) = self.obs.recs.get_mut(tail as usize) {
-                t.next = rec;
-            }
+            self.shared.recs.set_next(tail, rec);
         }
         self.at(index, |s| {
             if tail == NIL {
@@ -668,7 +634,7 @@ impl<T: Object> Registry<T> {
 
     /// Take `rec` out of the chain of the call entry `key` (the entry goes when it has no waiter and no reply).
     fn chain_remove(&mut self, key: (ObjId, u32), rec: u32) {
-        let next = self.obs.recs.get(rec as usize).map_or(NIL, |r| r.cnext);
+        let next = self.shared.recs.cnext(rec);
         let Some(head) = self.obs.calls.get(&key).map(|e| e.head) else {
             return;
         };
@@ -679,19 +645,15 @@ impl<T: Object> Registry<T> {
         } else {
             let mut cur = head;
             while cur != NIL {
-                let after = self.obs.recs.get(cur as usize).map_or(NIL, |r| r.cnext);
+                let after = self.shared.recs.cnext(cur);
                 if after == rec {
-                    if let Some(r) = self.obs.recs.get_mut(cur as usize) {
-                        r.cnext = next;
-                    }
+                    self.shared.recs.set_cnext(cur, next);
                     break;
                 }
                 cur = after;
             }
         }
-        if let Some(r) = self.obs.recs.get_mut(rec as usize) {
-            r.cnext = NIL;
-        }
+        self.shared.recs.set_cnext(rec, NIL);
         if self
             .obs
             .calls
@@ -705,19 +667,15 @@ impl<T: Object> Registry<T> {
     /// `unregister`, leaving a call's map entry.
     fn unregister_keep(&mut self, rec: u32) -> Option<On> {
         let (on, prev, next) = {
-            let r = self.obs.recs.get(rec as usize)?;
+            let r = self.shared.recs.get(rec)?;
             (r.on?, r.prev, r.next)
         };
         let index = on.obj.index();
         if prev != NIL {
-            if let Some(p) = self.obs.recs.get_mut(prev as usize) {
-                p.next = next;
-            }
+            self.shared.recs.set_next(prev, next);
         }
         if next != NIL {
-            if let Some(n) = self.obs.recs.get_mut(next as usize) {
-                n.prev = prev;
-            }
+            self.shared.recs.set_prev(next, prev);
         }
         if prev == NIL || next == NIL {
             self.at(index, |s| {
@@ -729,21 +687,17 @@ impl<T: Object> Registry<T> {
                 }
             });
         }
-        if let Some(r) = self.obs.recs.get_mut(rec as usize) {
-            r.on = None;
-            r.next = NIL;
-            r.prev = NIL;
-        }
+        self.shared.recs.set_on(rec, None);
+        self.shared.recs.set_next(rec, NIL);
+        self.shared.recs.set_prev(rec, NIL);
         self.obs.registered = self.obs.registered.saturating_sub(1);
         Some(on)
     }
 
     /// Every thread that waits now: (thread, object, what for, through which handle), for the stall report and the audits.
     pub fn obs_registrations(&self) -> alloc::vec::Vec<(Tid, ObjId, ObsKind, Via)> {
-        self.obs
-            .recs
-            .iter()
-            .filter_map(|r| r.on.map(|on| (r.thread, on.obj, on.kind, on.via)))
+        self.used_recs()
+            .filter_map(|(_, r)| r.on.map(|on| (r.thread, on.obj, on.kind, on.via)))
             .collect()
     }
 
@@ -752,7 +706,7 @@ impl<T: Object> Registry<T> {
     /// at a time and the poll passes the baton on, L21b.) An observer on a dead object is also a defect: its destruction wakes them all.
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the `wait-audit` debug feature and the tests: the report is formatted text)
     pub fn obs_audit_waiting(&self) -> Result<(), alloc::string::String> {
-        for r in self.obs.recs.iter() {
+        for (_, r) in self.used_recs() {
             let Some(on) = r.on else { continue };
             let Some(sig) = self.with_slot(on.obj, |s| s.sig) else {
                 return Err(alloc::format!("thread {} waits on a dead object", r.thread));
@@ -805,7 +759,7 @@ impl<T: Object> Registry<T> {
             }
             let (mut cur, mut prev) = (ohead, NIL);
             while cur != NIL {
-                let Some(r) = self.obs.recs.get(cur as usize) else {
+                let Some(r) = self.shared.recs.get(cur).filter(|_| cur < self.obs.used) else {
                     return Err("a list names a record that does not exist".into());
                 };
                 let Some(on) = r.on else {
@@ -832,7 +786,7 @@ impl<T: Object> Registry<T> {
                 listed = listed.saturating_add(1);
                 prev = cur;
                 cur = r.next;
-                if listed > self.obs.recs.len() {
+                if listed > self.obs.used as usize {
                     return Err("a list loops".into());
                 }
             }
@@ -844,10 +798,8 @@ impl<T: Object> Registry<T> {
             return Err("the lists and the count disagree".into());
         }
         let waiting = self
-            .obs
-            .recs
-            .iter()
-            .filter(|r| {
+            .used_recs()
+            .filter(|(_, r)| {
                 matches!(
                     r.on,
                     Some(On {
@@ -867,7 +819,7 @@ impl<T: Object> Registry<T> {
             }
             let mut cur = ent.head;
             while cur != NIL {
-                match self.obs.recs.get(cur as usize) {
+                match self.shared.recs.get(cur).filter(|_| cur < self.obs.used) {
                     Some(r) => match r.on {
                         Some(On {
                             obj,
@@ -883,16 +835,21 @@ impl<T: Object> Registry<T> {
                     None => return Err("the call map names a record that does not exist".into()),
                 }
                 chained = chained.saturating_add(1);
-                if chained > self.obs.recs.len() {
+                if chained > self.obs.used as usize {
                     return Err("a call chain loops".into());
                 }
-                cur = self.obs.recs.get(cur as usize).map_or(NIL, |r| r.cnext);
+                cur = self.shared.recs.cnext(cur);
             }
         }
         if waiting != chained {
             return Err("the call map and the registrations disagree".into());
         }
         Ok(())
+    }
+
+    /// The records handed out so far, with their indexes (audits and reports).
+    fn used_recs(&self) -> impl Iterator<Item = (u32, Rec)> + '_ {
+        (0..self.obs.used).filter_map(|i| self.shared.recs.get(i).map(|r| (i, r)))
     }
 }
 
