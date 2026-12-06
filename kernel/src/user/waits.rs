@@ -17,13 +17,13 @@ pub(super) fn signals_now(h: Handle) -> Result<u32, Status> {
 /// lock held, after the predicate was found false and the thread prepared to block: PK1). The registration is made **through** the handle (the table's identity
 /// and the handle's value), so that the handle's removal wakes this waiter and no other's. A handle that names nothing has no registration (its wait ended
 /// already: the predicate was true). Whether the thread is registered or needs no registration (false: no room, `thread::wait_deadline_registered` polls).
-pub(super) fn register_wait(thread: Tid, h: Handle, mask: u32) -> bool {
+pub(super) fn register_wait(thread: Tid, h: Handle, mask: u32) -> thread::Registered {
     register_wait_kind(thread, h, ObsKind::Mask(mask))
 }
 
 /// `register_wait` for a thread in `port_wait` or `port_wait_many`: it polls the port when it wakes, so the port wakes one such waiter at a time and relies on the
 /// poll to pass the wake on (L21b). Any other wait on a port (`object_wait` on its READABLE) is released with the rest and takes no baton.
-pub(super) fn register_poll_wait(thread: Tid, h: Handle) -> bool {
+pub(super) fn register_poll_wait(thread: Tid, h: Handle) -> thread::Registered {
     register_wait_kind(thread, h, ObsKind::Poller(abi::signals::READABLE))
 }
 
@@ -65,13 +65,13 @@ pub(super) fn admit_caller() -> Result<(), ReplyErr> {
     .map_err(|e| (e, None, None))
 }
 
-fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> bool {
+fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> thread::Registered {
     with_state(|s| {
         let Some(pid) = s.pid_of(thread) else {
-            return true;
+            return thread::Registered::Yes;
         };
         let Some(p) = s.procs.get(&pid) else {
-            return true;
+            return thread::Registered::Yes;
         };
         let via = Via {
             table: kcore::hview::Lookup::id(&*p.handles),
@@ -79,15 +79,20 @@ fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> bool {
         };
         match ipc::resolve(&s.objs, &p.handles, h, None, abi::rights::Rights::NONE).map(|r| r.id) {
             // (a port's READABLE follows what it binds: its own stored word does, kept by every binding's settle)
-            Ok(obj) => s.objs.obs_register(thread, obj, kind, via).is_ok(),
-            Err(_) => true,
+            Ok(obj) => match s.objs.obs_register(thread, obj, kind, via) {
+                Ok(true) => thread::Registered::Yes,
+                // (the predicate holds already, or the object went: the look is made again, no sleep)
+                Ok(false) => thread::Registered::Met,
+                Err(_) => thread::Registered::Poll,
+            },
+            Err(_) => thread::Registered::Yes,
         }
     })
 }
 
 /// Register `thread` to wait for the reply with `txid` on the channel end the calling process's handle `h` names (a `channel_call`, L21d): woken by that
 /// reply (found through the end's map, not by a look at its queue) or by the peer going. Whether it is registered (false: no room for the map's entry).
-pub(super) fn register_call_wait(thread: Tid, h: Handle, txid: u32) -> bool {
+pub(super) fn register_call_wait(thread: Tid, h: Handle, txid: u32) -> thread::Registered {
     register_wait_kind(thread, h, ObsKind::Call(txid))
 }
 

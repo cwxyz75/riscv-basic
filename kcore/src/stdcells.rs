@@ -16,8 +16,8 @@ extern crate std;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::object::{Object, Slot, SlotCells};
-use crate::sync::{AtomicBool, AtomicU64, Ordering};
+use crate::object::{Object, QCell, Slot, SlotCells};
+use crate::sync::{AtomicU64, Ordering};
 
 #[cfg(loom)]
 use loom::sync::{Mutex, RwLock};
@@ -28,11 +28,10 @@ use std::sync::{Mutex, RwLock};
 
 /// One slot: the published generation and liveness, the sweep's mark, the slot under its lock and what [`Object::Q`] keeps under a second one.
 struct Cell<T: Object> {
-    gen: AtomicU64,
-    live: AtomicBool,
+    word: AtomicU64,
     mark: AtomicU64,
     slot: Mutex<Slot<T>>,
-    q: Mutex<T::Q>,
+    q: Mutex<QCell<T::Q>>,
 }
 
 /// A [`SlotCells`] over standard mutexes, for the host tests.
@@ -136,32 +135,23 @@ where
         let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
         let i = u32::try_from(cells.len()).expect("a slot index fits in 32 bits");
         cells.push(Arc::new(Cell {
-            gen: AtomicU64::new(0),
-            live: AtomicBool::new(false),
+            word: AtomicU64::new(crate::object::pub_word(0, false)),
             mark: AtomicU64::new(0),
             slot: Mutex::new(slot),
-            q: Mutex::new(T::Q::default()),
+            q: Mutex::new(QCell::default()),
         }));
         i
     }
 
     fn published(&self, i: u32) -> Option<u64> {
-        let c = self.cell(i)?;
-        if !c.live.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(c.gen.load(Ordering::Acquire))
+        // (one word, generation and live bit together: see `object::pub_word`)
+        crate::object::pub_gen(self.cell(i)?.word.load(Ordering::Acquire))
     }
 
     fn publish(&self, i: u32, gen: u64, live: bool) {
         if let Some(c) = self.cell(i) {
-            if live {
-                c.gen.store(gen, Ordering::Release);
-                c.live.store(true, Ordering::Release);
-            } else {
-                c.live.store(false, Ordering::Release);
-                c.gen.store(gen, Ordering::Release);
-            }
+            c.word
+                .store(crate::object::pub_word(gen, live), Ordering::Release);
         }
     }
 
@@ -181,8 +171,11 @@ where
         f(&mut g);
     }
 
+    #[allow(clippy::panic)] // INVARIANT: as the kernel's store: a pair out of order is refused in every build
     fn with2(&self, lo: u32, hi: u32, f: &mut dyn FnMut(&mut Slot<T>, &mut Slot<T>)) {
-        debug_assert!(lo < hi, "two slots are taken in ascending order");
+        if lo >= hi {
+            panic!("two slots are taken in ascending order ({lo} then {hi})");
+        }
         let (Some(a), Some(b)) = (self.cell(lo), self.cell(hi)) else {
             return;
         };
@@ -193,7 +186,7 @@ where
         f(&mut ga, &mut gb);
     }
 
-    fn with_q(&self, i: u32, f: &mut dyn FnMut(&mut T::Q)) {
+    fn with_qcell(&self, i: u32, f: &mut dyn FnMut(&mut QCell<T::Q>)) {
         let Some(c) = self.cell(i) else { return };
         // (the second lock comes after the slot's in the order: it may be taken inside `with`, so it is not counted)
         let mut g = take(&c.q);

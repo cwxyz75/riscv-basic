@@ -197,21 +197,21 @@ impl<T: Object> Registry<T> {
         }
     }
 
-    /// `f` on the list of observers of the object in slot `index` (`q`: a port's, under its second lock), its stored word and its end's call map. By index:
-    /// a destroyed object's list is emptied this way.
-    fn with_list(&mut self, index: u32, q: bool, f: &mut ListFn<'_>) {
+    /// `f` on the list of observers of `id` (`q`: a port's, under its second lock, while it is `id`'s: a destroyed port's went with its state), its
+    /// stored word and its end's call map. The slot's list by index: a destroyed object's list is emptied this way.
+    fn with_list(&mut self, id: ObjId, q: bool, f: &mut ListFn<'_>) {
         let Registry {
             cells, obs, shared, ..
         } = self;
         let recs = &shared.recs;
         if q {
-            cells.with_q(index, &mut |qq| {
+            cells.with_q_of(id, &mut |qq| {
                 if let Some((ol, sig)) = T::q_list(qq) {
                     f(obs, recs, ol, sig, None);
                 }
             });
         } else {
-            cells.with(index, &mut |s| {
+            cells.with(id.index(), &mut |s| {
                 let Slot { ol, sig, obj, .. } = s;
                 f(obs, recs, ol, sig, obj.as_mut().and_then(|o| o.call_map()));
             });
@@ -261,9 +261,13 @@ impl<T: Object> Registry<T> {
         }
     }
 
-    /// `thread` (admitted) waits for `kind` on `obj`, through `via`, replacing any earlier registration of its own. The caller has evaluated the
-    /// predicate in the same section (PK1). `Ok(false)`: the object is gone (the caller returns BAD_HANDLE). `Err`: no room for a `Call`'s map entry, or
-    /// the registry does not observe (the caller does not call it then), and nothing changed.
+    /// `thread` (admitted) waits for `kind` on `obj`, through `via`, replacing any earlier registration of its own. The predicate is evaluated again
+    /// against the stored word (and, for a `Call`, the end's map) **under the lock of the list the record goes on**, in the take that appends it (PK1
+    /// with no lock around the caller's look and the registration, OSP4 review finding 4: a mutation settles in its own take, so between the caller's
+    /// look and this take it either has stored its word, which this sees, or comes after the append, and wakes the record). `Ok(true)`: registered.
+    /// `Ok(false)`: not registered, because the predicate already holds or the object is gone; the caller does not sleep but looks again (a gone
+    /// object's handle answers BAD_HANDLE). `Err`: no room for a `Call`'s map entry (made in the take that inserts it), or the registry does not
+    /// observe (the caller does not call it then): the thread is not registered (an earlier registration of its own is gone).
     pub fn obs_register(
         &mut self,
         thread: Tid,
@@ -281,18 +285,14 @@ impl<T: Object> Registry<T> {
         if !self.is_alive(obj) {
             return Ok(false);
         }
-        if let ObsKind::Call(_) = kind {
-            // (the room in the end's own map first, so a refusal changes nothing)
-            self.with_obj(obj, |o| o.call_map().map_or(Ok(()), |m| m.reserve(1)))
-                .unwrap_or(Ok(()))?;
-        }
         self.obs_forget(thread);
         // (on the object's list, and a call in its end's map, in one take of its lock; a port's waiters are under its second lock, taken after)
         let Registry {
             cells, obs, shared, ..
         } = self;
         let recs = &shared.recs;
-        let mut state = 0u8; // (0: gone, 1: registered, 2: a port)
+        // (0: gone, 1: registered, 2: a port, 3: the predicate holds already, 4: no room for a call's entry)
+        let mut state = 0u8;
         cells.with(obj.index(), &mut |s| {
             if s.gen != obj.gen() || s.obj.is_none() {
                 return;
@@ -301,13 +301,27 @@ impl<T: Object> Registry<T> {
                 state = 2;
                 return;
             }
+            let Slot {
+                ol, obj: o, sig, ..
+            } = s;
+            let mut map = o.as_mut().and_then(|o| o.call_map());
+            if met(kind, *sig, map.as_deref()) {
+                state = 3;
+                return;
+            }
+            // (a call's room in the end's own map, made in the take that inserts into it: OSP4 review finding 5)
+            if let (ObsKind::Call(_), Some(m)) = (kind, map.as_deref_mut()) {
+                if m.reserve(1).is_err() {
+                    state = 4;
+                    return;
+                }
+            }
             recs.set_on(rec, Some(On { obj, kind, via }));
             recs.set_q(rec, false);
-            let Slot { ol, obj: o, .. } = s;
             obs.append_in(recs, ol, rec);
             if let ObsKind::Call(txid) = kind {
                 // (callers waiting for one number on one end are woken together: the entry chains them)
-                if let Some(map) = o.as_mut().and_then(|o| o.call_map()) {
+                if let Some(map) = map {
                     let head = match map.get_mut(&txid) {
                         Some(e) => core::mem::replace(&mut e.head, rec),
                         None => {
@@ -328,17 +342,22 @@ impl<T: Object> Registry<T> {
             state = 1;
         });
         if state == 2 {
-            if cells.published(obj.index()) != Some(obj.gen()) {
-                return Ok(false);
-            }
-            cells.with_q(obj.index(), &mut |q| {
-                if let Some((ol, _)) = T::q_list(q) {
+            state = 0;
+            cells.with_q_of(obj, &mut |q| {
+                if let Some((ol, sig)) = T::q_list(q) {
+                    if met(kind, *sig, None) {
+                        state = 3;
+                        return;
+                    }
                     recs.set_on(rec, Some(On { obj, kind, via }));
                     recs.set_q(rec, true);
                     obs.append_in(recs, ol, rec);
                     state = 1;
                 }
             });
+        }
+        if state == 4 {
+            return Err(NoMem);
         }
         Ok(state == 1)
     }
@@ -462,12 +481,29 @@ impl<T: Object> Registry<T> {
     /// `settle_asserting` of `id`, whose peer (if it has one) the caller knows: the two words are worked out, stored and their lists evaluated in **one
     /// take** of the pair's locks (OSP4: one take per logical operation), and the bindings of either are told after it, the lower object's first.
     pub fn settle_with_peer(&mut self, id: ObjId, peer: Option<ObjId>, bits: u32) {
-        if !self.obs.enabled {
-            return;
-        }
+        let _ = self.with_pair_settled(id, peer, |_, _, _| Settled {
+            out: (),
+            changed: true,
+            asserted: bits,
+            arrived: None,
+        });
+    }
+
+    /// `f` on the slots of `id` and its peer `peer` (which the caller knows; `None` for an object with none, or a peer gone), then **in the same take**
+    /// of the pair's locks (ascending) the two words are stored and the lists evaluated, and the calls waiting for the reply `f` says it queued on `id`
+    /// are woken: a mutation and its settle are one take (OSP4 review finding 4), so a waiter registering between them cannot be lost (its
+    /// registration's look under the lock sees the stored word). The bindings of either are told after the take, the lower object's first. `None` when
+    /// `id` is not live (and `f` did not run). `f` says whether it changed anything ([`Settled::changed`]): a refusal settles nothing. `f` is given what
+    /// of the registry it may read in the take ([`SettleCx`]: the timers, the meter).
+    pub(crate) fn with_pair_settled<R>(
+        &mut self,
+        id: ObjId,
+        peer: Option<ObjId>,
+        f: impl FnOnce(&SettleCx<'_, T>, &mut Slot<T>, Option<&mut Slot<T>>) -> Settled<R>,
+    ) -> Option<R> {
         let peer = peer.filter(|&p| p != id);
         let other = peer.unwrap_or(id);
-        let (mine, theirs) = self.settle_words(id, peer, bits);
+        let (out, mine, theirs) = self.pair_settled_take(id, peer, f);
         let mut casc = [(id, mine), (other, theirs)];
         if peer.is_some_and(|p| p < id) {
             casc.swap(0, 1);
@@ -477,32 +513,51 @@ impl<T: Object> Registry<T> {
                 self.cascade(oid, Some(word), asserted);
             }
         }
+        out
     }
 
-    /// `settle_with_peer`'s take: the words stored and the lists evaluated; `(watched, word, asserted)` of each (a frame of its own: KT13).
+    /// `with_pair_settled`'s take: `f`, then the words stored and the lists evaluated; `f`'s answer and `(watched, word, asserted)` of each (a frame of its
+    /// own: KT13).
     #[inline(never)]
     #[allow(clippy::type_complexity)]
-    fn settle_words(
+    fn pair_settled_take<R>(
         &mut self,
         id: ObjId,
         peer: Option<ObjId>,
-        bits: u32,
-    ) -> (Option<(bool, u32, u32)>, Option<(bool, u32, u32)>) {
+        f: impl FnOnce(&SettleCx<'_, T>, &mut Slot<T>, Option<&mut Slot<T>>) -> Settled<R>,
+    ) -> (
+        Option<R>,
+        Option<(bool, u32, u32)>,
+        Option<(bool, u32, u32)>,
+    ) {
         let Registry {
-            cells, obs, shared, ..
+            cells,
+            obs,
+            shared,
+            timers,
+            ..
         } = self;
         let recs = &shared.recs;
-        // (the words, stored and evaluated under the pair's locks: `(watched, word, asserted)` of each)
+        let enabled = obs.enabled;
         let other = peer.unwrap_or(id);
         crate::object::slot_pair(&**cells, id, other, |a, b| {
-            let b = if peer.is_some() { b } else { None };
+            let mut b = if peer.is_some() { b } else { None };
+            let Some(a) = a else {
+                return (None, None, None);
+            };
+            let st = f(&SettleCx { timers, shared }, a, b.as_deref_mut());
+            if !enabled || !st.changed {
+                return (Some(st.out), None, None);
+            }
+            if let Some((txid, serial)) = st.arrived {
+                obs.call_arrived_in(recs, a, txid, serial);
+            }
             let (wa, wb) = {
-                let oa = a.as_ref().and_then(|s| s.obj.as_ref());
+                let oa = a.obj.as_ref();
                 let ob = b.as_ref().and_then(|s| s.obj.as_ref());
                 (oa.map(|o| o.signal_word(ob)), ob.map(|o| o.signal_word(oa)))
             };
             // (the lower object's list first, as two settles in order did)
-            let mut rb = None;
             let lower_first = peer.is_none_or(|p| id < p);
             let mut one = |s: Option<&mut Slot<T>>, w: Option<u32>, oid: ObjId, bits: u32| {
                 let (s, w) = (s?, w?);
@@ -511,22 +566,25 @@ impl<T: Object> Registry<T> {
                 let Slot {
                     ol, obj, watchers, ..
                 } = s;
-                obs.eval_in(recs, ol, obj.as_mut().and_then(|o| o.call_map()), oid, w);
+                obs.eval_in(
+                    recs,
+                    ol,
+                    obj.as_mut().and_then(|o| o.call_map()),
+                    oid,
+                    false,
+                    w,
+                );
                 Some((*watchers > 0, w, (bits & w) | rose))
             };
-            let ra = if lower_first {
-                let ra = one(a, wa, id, bits);
-                if let Some(p) = peer {
-                    rb = one(b, wb, p, 0);
-                }
-                ra
+            let (ra, rb);
+            if lower_first {
+                ra = one(Some(a), wa, id, st.asserted);
+                rb = peer.and_then(|p| one(b, wb, p, 0));
             } else {
-                if let Some(p) = peer {
-                    rb = one(b, wb, p, 0);
-                }
-                one(a, wa, id, bits)
-            };
-            (ra, rb)
+                rb = peer.and_then(|p| one(b, wb, p, 0));
+                ra = one(Some(a), wa, id, st.asserted);
+            }
+            (Some(st.out), ra, rb)
         })
     }
 
@@ -566,7 +624,7 @@ impl<T: Object> Registry<T> {
         let enabled = obs.enabled;
         let mut f = Some(f);
         let mut out = None;
-        cells.with_q(port.index(), &mut |q| {
+        cells.with_q_of(port, &mut |q| {
             let Some(f) = f.take() else { return };
             out = Some(f(q));
             if !enabled {
@@ -577,7 +635,7 @@ impl<T: Object> Registry<T> {
             };
             if let Some((ol, sig)) = T::q_list(q) {
                 *sig = word;
-                obs.eval_in(&shared.recs, ol, None, port, word);
+                obs.eval_in(&shared.recs, ol, None, port, true, word);
             }
         });
         if enabled && out.is_some() {
@@ -596,13 +654,13 @@ impl<T: Object> Registry<T> {
         if cells.published(port.index()) != Some(port.gen()) {
             return;
         }
-        cells.with_q(port.index(), &mut |q| {
+        cells.with_q_of(port, &mut |q| {
             let Some(word) = T::q_word(q) else {
                 return;
             };
             if let Some((ol, sig)) = T::q_list(q) {
                 *sig = word;
-                obs.eval_in(&shared.recs, ol, None, port, word);
+                obs.eval_in(&shared.recs, ol, None, port, true, word);
             }
         });
     }
@@ -615,12 +673,12 @@ impl<T: Object> Registry<T> {
         let binds = self.binds_to_scratch(obj);
         let mut at = 0usize;
         while let Some(&(port, _)) = binds.get(at) {
-            let end = binds.get(at..).map_or(at, |rest| {
-                at.saturating_add(rest.iter().take_while(|b| b.0 == port).count())
-            });
-            let group = binds.get(at..end).unwrap_or(&[]);
-            self.port_units_add(group.len() as u64);
-            let changed = self.port_told(port, group, signals, asserted);
+            let mut end = at;
+            while binds.get(end).is_some_and(|b| b.0 == port) {
+                end = end.saturating_add(1);
+            }
+            self.port_units_add(end.saturating_sub(at) as u64);
+            let changed = self.port_told(port, binds.iter_range(at, end), signals, asserted);
             if changed {
                 self.port_changed(port);
             }
@@ -634,7 +692,7 @@ impl<T: Object> Registry<T> {
     fn port_told(
         &mut self,
         port: ObjId,
-        group: &[(ObjId, u32)],
+        group: crate::chunkvec::Iter<'_, (ObjId, u32)>,
         signals: Option<u32>,
         asserted: u32,
     ) -> bool {
@@ -645,8 +703,8 @@ impl<T: Object> Registry<T> {
             return false;
         }
         let mut changed = false;
-        cells.with_q(port.index(), &mut |q| {
-            for &(_, slot) in group {
+        cells.with_q_of(port, &mut |q| {
+            for &(_, slot) in group.clone() {
                 changed |= T::q_binding_signals(q, slot, signals, asserted);
             }
             // (the negative control `fault-port-no-binder-wake`: a bound object's change does not settle the ports that bind it, so their waiters are never woken by it)
@@ -658,7 +716,7 @@ impl<T: Object> Registry<T> {
             };
             if let Some((ol, sig)) = T::q_list(q) {
                 *sig = word;
-                obs.eval_in(&shared.recs, ol, None, port, word);
+                obs.eval_in(&shared.recs, ol, None, port, true, word);
             }
         });
         changed
@@ -679,34 +737,6 @@ impl<T: Object> Registry<T> {
                 obs.call_arrived_in(&shared.recs, s, txid, serial);
             }
         });
-    }
-
-    /// `f` on `id`'s object under its lock, then, in the same take, the calls waiting for the reply `f` says it queued (`Some((txid, serial))`) are
-    /// woken (`obs_call_arrived`): a write is one take of the end's lock (OSP4).
-    pub(crate) fn with_obj_arrive<R>(
-        &mut self,
-        id: ObjId,
-        f: impl FnOnce(&mut T) -> (R, Option<(u32, u64)>),
-    ) -> Option<R> {
-        let Registry {
-            cells, obs, shared, ..
-        } = self;
-        let mut f = Some(f);
-        let mut out = None;
-        cells.with(id.index(), &mut |s| {
-            if s.gen != id.gen() {
-                return;
-            }
-            let (Some(o), Some(f)) = (s.obj.as_mut(), f.take()) else {
-                return;
-            };
-            let (r, arrived) = f(o);
-            if let Some((txid, serial)) = arrived {
-                obs.call_arrived_in(&shared.recs, s, txid, serial);
-            }
-            out = Some(r);
-        });
-        out
     }
 
     /// The message with `serial` was taken from `end`'s queue (its first four bytes were `txid`): a call's entry for it is complete.
@@ -747,7 +777,8 @@ impl<T: Object> Registry<T> {
             return;
         };
         let (index, gen) = (obj.index(), obj.gen());
-        self.with_list(index, port, &mut |obs, recs, ol, _, mut map| {
+        let of = ListOf { index, q: port };
+        self.with_list(obj, port, &mut |obs, recs, ol, _, mut map| {
             let mut cur = ol.head;
             while cur != NIL {
                 let Some(r) = recs.get(cur) else {
@@ -758,7 +789,7 @@ impl<T: Object> Registry<T> {
                 if r.on.is_some_and(|on| {
                     on.obj.gen() == gen && on.via.table == table && on.via.handle == handle
                 }) {
-                    obs.unregister_in(recs, ol, map.as_deref_mut(), at);
+                    obs.unregister_in(recs, ol, map.as_deref_mut(), at, of);
                     obs.collect_in(r.thread);
                 }
             }
@@ -773,11 +804,12 @@ impl<T: Object> Registry<T> {
         let drain = |obs: &mut Observers,
                      recs: &crate::obsrec::RecArena,
                      ol: &mut ObsList,
-                     sig: &mut u32| {
+                     sig: &mut u32,
+                     of: ListOf| {
             while ol.head != NIL {
                 let head = ol.head;
                 let thread = recs.thread(head);
-                if obs.unregister_in(recs, ol, None, head).is_none() {
+                if obs.unregister_in(recs, ol, None, head, of).is_none() {
                     break;
                 }
                 if let Some(t) = thread {
@@ -786,13 +818,14 @@ impl<T: Object> Registry<T> {
             }
             *sig = 0;
         };
-        self.with_list(id.index(), false, &mut |obs, recs, ol, sig, _| {
-            drain(obs, recs, ol, sig)
+        let index = id.index();
+        self.with_list(id, false, &mut |obs, recs, ol, sig, _| {
+            drain(obs, recs, ol, sig, ListOf { index, q: false })
         });
         // (a port's waiters were with its ready list, taken out with it)
         if let Some((ol, sig)) = q.and_then(|q| T::q_list(q)) {
             let Registry { obs, shared, .. } = self;
-            drain(obs, &shared.recs, ol, sig);
+            drain(obs, &shared.recs, ol, sig, ListOf { index, q: true });
         }
         // (a port that is gone has no waiters to consider: it leaves the answer, whose room is for the live ports)
         self.obs.out.ports.retain(|p| *p != id);
@@ -813,8 +846,13 @@ impl<T: Object> Registry<T> {
         let r = self.shared.recs.get(rec)?;
         let on = r.on?;
         let mut out = None;
-        self.with_list(on.obj.index(), r.q, &mut |obs, recs, ol, _, map| {
-            out = obs.unregister_in(recs, ol, map, rec);
+        let of = ListOf {
+            index: on.obj.index(),
+            q: r.q,
+        };
+        // (the record was read with no lock; `unregister_in` checks, under the list's lock, that it is still on this list)
+        self.with_list(on.obj, r.q, &mut |obs, recs, ol, _, map| {
+            out = obs.unregister_in(recs, ol, map, rec, of);
         });
         out
     }
@@ -878,10 +916,10 @@ impl<T: Object> Registry<T> {
             };
             let mut lists = alloc::vec![(sig, ol, false)];
             if port {
-                let mut qs = None;
-                self.cells.with_q(i as u32, &mut |q| {
-                    qs = T::q_list(q).map(|(ol, sig)| (*sig, *ol));
-                });
+                let qs = self
+                    .live_at(i)
+                    .and_then(|id| self.with_q(id, |q| T::q_list(q).map(|(ol, sig)| (*sig, *ol))))
+                    .flatten();
                 if let Some((qsig, qol)) = qs {
                     if let Some(first) = lists.first_mut() {
                         first.0 = qsig;
@@ -1018,6 +1056,42 @@ impl<T: Object> Registry<T> {
 }
 
 /// What `Registry::with_list` runs on a list: the observers, the records, the list, its stored word and its end's call map.
+/// What a mutation under [`Registry::with_pair_settled`] says of itself: its answer, whether it changed the object (a refusal settles nothing), the
+/// signals of the object it asserted (WOB3) and the reply it queued on it (`(txid, serial)`: the calls waiting for it are woken in the same take).
+/// What a mutation under [`Registry::with_pair_settled`] may reach of the registry while it holds the slots: its timers (a timer's clock and queues) and
+/// its shared words (the IPC meter, moved in the take that queues or takes the bytes, so a reader's take never runs before the writer's add).
+pub(crate) struct SettleCx<'a, T: Object> {
+    pub timers: &'a crate::timer::TimerSet,
+    pub shared: &'a crate::object::Shared<T>,
+}
+
+pub(crate) struct Settled<R> {
+    pub out: R,
+    pub changed: bool,
+    pub asserted: u32,
+    pub arrived: Option<(u32, u64)>,
+}
+
+/// Does the predicate of `kind` hold of an object whose stored word is `word` (and, for a `Call`, whose end's map is `map`)? What a waiter would be woken
+/// for (`Observers::eval_in`, `call_arrived_in`): `obs_register` asks it under the list's lock, so a record is never appended to wait for what is already
+/// true.
+fn met(kind: ObsKind, word: u32, map: Option<&CallMap>) -> bool {
+    match kind {
+        ObsKind::Mask(m) | ObsKind::Poller(m) => word & m != 0,
+        ObsKind::Call(txid) => {
+            word & abi::signals::PEER_CLOSED != 0
+                || map.and_then(|m| m.get(&txid)).is_some_and(|e| e.queued > 0)
+        }
+    }
+}
+
+/// Which list a record is unlinked from: the slot's index and whether it is the list kept under the second lock (a port's).
+#[derive(Clone, Copy, Debug)]
+struct ListOf {
+    index: u32,
+    q: bool,
+}
+
 type ListFn<'a> = dyn FnMut(&mut Observers, &crate::obsrec::RecArena, &mut ObsList, &mut u32, Option<&mut CallMap>)
     + 'a;
 
@@ -1102,8 +1176,13 @@ impl Observers {
         list: &mut ObsList,
         mut map: Option<&mut CallMap>,
         id: ObjId,
+        q: bool,
         word: u32,
     ) {
+        let of = ListOf {
+            index: id.index(),
+            q,
+        };
         let mut cur = list.head;
         while cur != NIL {
             let Some(r) = recs.get(cur) else {
@@ -1129,22 +1208,33 @@ impl Observers {
                 ObsKind::Call(_) => word & abi::signals::PEER_CLOSED != 0,
             };
             if hit {
-                self.unregister_in(recs, list, map.as_deref_mut(), at);
+                self.unregister_in(recs, list, map.as_deref_mut(), at, of);
                 self.collect_in(r.thread);
             }
         }
     }
 
     /// Record `rec` (on `list`) off the list, and off its call chain in `map` (the end's); what it waited on. Takes no lock: the caller holds the list's.
+    /// `of` names the list (`ListOf`): a record that is not registered on it (its `on` names another object, or the other of an object's two lists:
+    /// a record read with no lock that has moved since) is left alone and `None` returned (OSP4 review, finding 6).
     fn unregister_in(
         &mut self,
         recs: &crate::obsrec::RecArena,
         list: &mut ObsList,
         map: Option<&mut CallMap>,
         rec: u32,
+        of: ListOf,
     ) -> Option<On> {
         let r = recs.get(rec)?;
         let on = r.on?;
+        if on.obj.index() != of.index || r.q != of.q {
+            debug_assert!(
+                false,
+                "a record is unlinked from a list it is not on ({:?}, q {}, from slot {} q {})",
+                on.obj, r.q, of.index, of.q
+            );
+            return None;
+        }
         unlink(recs, list, rec, r.prev, r.next);
         self.registered = self.registered.saturating_sub(1);
         if let ObsKind::Call(txid) = on.kind {
