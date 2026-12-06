@@ -571,7 +571,7 @@ fn the_object_signal_follows_expiry_take_set_and_cancel() {
     let h = make(&mut reg, &mut t, &env);
     assert_eq!(t.get(h).unwrap().rights, Rights::TIMER);
     assert_eq!(
-        reg.get(t.get(h).unwrap().obj).map(|o| o.kind_code()),
+        reg.with_obj(t.get(h).unwrap().obj, |o| o.kind_code()),
         Some(abi::info::kind::TIMER)
     );
     let one_shot = |deadline| Spec {

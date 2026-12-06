@@ -10,6 +10,9 @@ abi = { path = "../abi" }
 iommucore = { path = "../iommucore" }
 
 [features]
+# OSP4: `kcore::stdcells`, a store of registry slots over the standard library's mutexes, for the host tests (`Registry::new()`, `Kobjs::new()`).
+# The crate's own tests turn it on through the dev-dependency on itself below; the kernel never does.
+std-cells = []
 # OSP3's negative controls: the published copy of a handle table (`kcore::hview`: `handle_concurrency`, loom and shuttle, must fail with each of the three) and the
 # shade of a new handle (`sweep_slices` must fail with it).
 fault-hview-no-recheck = []
@@ -84,6 +87,7 @@ shuttle = "0.8"
 # The model, concurrency and allocation tests of `kcore::iodomain` drive the simulated IOMMU as the hardware (IOMMU3).
 [dev-dependencies]
 iommucore = { path = "../iommucore", features = ["sim"] }
+kcore = { path = ".", features = ["std-cells"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)", "cfg(kani)"] }

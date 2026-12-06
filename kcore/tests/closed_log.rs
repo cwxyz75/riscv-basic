@@ -140,6 +140,7 @@ struct Mock {
     armed: bool,
 }
 impl Object for Mock {
+    type Q = ();
     fn held(&self, _out: &mut dyn FnMut(ObjId)) {}
     fn peer(&self) -> Option<ObjId> {
         self.peer
@@ -164,7 +165,7 @@ fn a_watch_without_room_overflows_the_log_and_the_flag_says_so_once() {
         peer: Some(a),
         armed: false,
     });
-    reg.get_mut(a).unwrap().peer = Some(b);
+    reg.with_obj(a, |o| o.peer = Some(b)).unwrap();
     reg.release(b);
     assert!(reg.closed_pending(CLOSE_PAGER).is_empty(), "nothing fit");
     assert!(reg.closed_overflow_take(CLOSE_PAGER));
@@ -178,7 +179,7 @@ fn a_watch_without_room_overflows_the_log_and_the_flag_says_so_once() {
         peer: Some(c),
         armed: false,
     });
-    reg.get_mut(c).unwrap().peer = Some(d);
+    reg.with_obj(c, |o| o.peer = Some(d)).unwrap();
     reg.close_watch_reserve(CLOSE_PAGER).unwrap();
     reg.release(d);
     assert_eq!(reg.closed_take(CLOSE_PAGER), Some((c, 9)));

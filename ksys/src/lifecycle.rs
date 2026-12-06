@@ -105,18 +105,18 @@ pub fn thread_target(
     }
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let handle = Handle(h);
-    let (pid, tid) = match ipc::resolve(
+    let (_, found) = ipc::resolve_with(
         objs,
         &caller.handles,
         handle,
         Some(abi::info::kind::THREAD),
         need,
-    )?
-    .obj
-    {
-        ipc::KObj::Thread(t) => (t.pid, t.tid),
-        _ => return Err(Status::WrongType),
-    };
+        |o| match o {
+            ipc::KObj::Thread(t) => Some((t.pid, t.tid)),
+            _ => None,
+        },
+    )?;
+    let (pid, tid) = found.ok_or(Status::WrongType)?;
     // (live: registered by its spawner and not yet ended)
     let tid = tid.filter(|t| procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
     match tid {

@@ -133,11 +133,10 @@ impl<T: Object> Registry<T> {
             return Ok(());
         }
         let mut ports = 0usize;
-        for i in 0..self.slots.len() {
+        for i in 0..self.cells.len() {
             if self
-                .slots
-                .get(i)
-                .is_some_and(|s| s.obj.as_ref().is_some_and(|o| o.is_port()))
+                .at(i as u32, |s| s.obj.as_ref().is_some_and(|o| o.is_port()))
+                .unwrap_or(false)
             {
                 ports = ports.saturating_add(1);
             }
@@ -153,12 +152,10 @@ impl<T: Object> Registry<T> {
             self.obs.spares.push(n);
         }
         self.obs.enabled = true;
-        for i in 0..self.slots.len() {
+        for i in 0..self.cells.len() {
             let Some(id) = self.live_at(i) else { continue };
             let word = self.derived_word(id).unwrap_or(0);
-            if let Some(s) = self.slots.get_mut(i) {
-                s.sig = word;
-            }
+            self.with_slot(id, |s| s.sig = word);
         }
         Ok(())
     }
@@ -170,14 +167,19 @@ impl<T: Object> Registry<T> {
 
     /// The word `id`'s object shows now, worked out from its own state and its peer's (`Object::signal_word`): what the stored word is kept equal to.
     pub fn derived_word(&self, id: ObjId) -> Option<u32> {
-        let o = self.get(id)?;
-        let peer = o.peer().and_then(|p| self.get(p));
-        Some(o.signal_word(peer, &self.timers))
+        // (the object and its peer under their locks, the lower first: its word follows its peer's state)
+        let peer = self.with_obj(id, |o| o.peer())?;
+        match peer {
+            Some(p) if p != id => self.with_pair(id, p, |o, peer| {
+                o.map(|o| o.signal_word(peer.map(|p| &*p), &self.timers))
+            }),
+            _ => self.with_obj(id, |o| o.signal_word(None, &self.timers)),
+        }
     }
 
     /// The stored signal word of `id` (None if it is gone). Meaningful once the registry observes.
     pub fn stored_signals(&self, id: ObjId) -> Option<u32> {
-        self.slot_ref(id).map(|s| s.sig)
+        self.with_slot(id, |s| s.sig)
     }
 
     /// Make a thread known (an R point: no memory is `NoMem`, and nothing has changed). Idempotent. It makes the thread's wait record and the room in
@@ -248,7 +250,7 @@ impl<T: Object> Registry<T> {
             debug_assert!(false, "a thread registers only after it is admitted");
             return Err(NoMem);
         };
-        if self.slot_ref(obj).is_none() {
+        if !self.is_alive(obj) {
             return Ok(false);
         }
         if let ObsKind::Call(_) = kind {
@@ -387,7 +389,7 @@ impl<T: Object> Registry<T> {
         if !self.obs.enabled {
             return;
         }
-        let peer = self.get(id).and_then(|o| o.peer());
+        let peer = self.with_obj(id, |o| o.peer()).flatten();
         match peer {
             Some(p) if p < id => {
                 self.settle_one(p, 0);
@@ -427,13 +429,12 @@ impl<T: Object> Registry<T> {
         let Some(word) = self.derived_word(id) else {
             return;
         };
-        let (watched, index, asserted) = match self.slot_mut_ref(id) {
-            Some(s) => {
-                let rose = word & !s.sig;
-                s.sig = word;
-                (s.watchers > 0, id.index(), (asserted & word) | rose)
-            }
-            None => return,
+        let Some((watched, index, asserted)) = self.with_slot(id, |s| {
+            let rose = word & !s.sig;
+            s.sig = word;
+            (s.watchers > 0, id.index(), (asserted & word) | rose)
+        }) else {
+            return;
         };
         self.eval_list(index, id, word);
         if watched {
@@ -457,13 +458,9 @@ impl<T: Object> Registry<T> {
                 last = Some(port);
                 changed = false;
             }
-            if let Some(s) = self.slots.get_mut(port.index() as usize) {
-                if s.gen == port.gen() {
-                    if let Some(o) = s.obj.as_mut() {
-                        changed |= o.binding_signals(slot, signals, asserted);
-                    }
-                }
-            }
+            changed |= self
+                .with_obj(port, |o| o.binding_signals(slot, signals, asserted))
+                .unwrap_or(false);
         }
         if let Some(lp) = last {
             self.finish_port(lp, changed);
@@ -484,7 +481,7 @@ impl<T: Object> Registry<T> {
     /// Notify the observers on `id`'s list (its slot `index`) against `word`: a `Mask` observer whose mask is met, a `Poller` whose mask is met (one per
     /// port per section: the baton), a `Call` when the peer has gone. Each is removed and its thread collected.
     fn eval_list(&mut self, index: u32, id: ObjId, word: u32) {
-        let mut cur = self.slots.get(index as usize).map_or(NIL, |s| s.ohead);
+        let mut cur = self.at(index, |s| s.ohead).unwrap_or(NIL);
         while cur != NIL {
             let Some(r) = self.obs.recs.get(cur as usize).copied() else {
                 break;
@@ -582,7 +579,7 @@ impl<T: Object> Registry<T> {
         if !self.obs.enabled {
             return;
         }
-        let mut cur = self.slot_ref(obj).map_or(NIL, |s| s.ohead);
+        let mut cur = self.with_slot(obj, |s| s.ohead).unwrap_or(NIL);
         while cur != NIL {
             let Some(r) = self.obs.recs.get(cur as usize).copied() else {
                 break;
@@ -603,7 +600,7 @@ impl<T: Object> Registry<T> {
         if !self.obs.enabled {
             return;
         }
-        let mut cur = self.slots.get(id.index() as usize).map_or(NIL, |s| s.ohead);
+        let mut cur = self.at(id.index(), |s| s.ohead).unwrap_or(NIL);
         while cur != NIL {
             let Some(r) = self.obs.recs.get(cur as usize).copied() else {
                 break;
@@ -613,9 +610,7 @@ impl<T: Object> Registry<T> {
             self.unregister(slot);
             self.collect(r.thread);
         }
-        if let Some(s) = self.slots.get_mut(id.index() as usize) {
-            s.sig = 0;
-        }
+        self.at(id.index(), |s| s.sig = 0);
         // (a port that is gone has no waiters to consider: it leaves the answer, whose room is for the live ports)
         self.obs.out.ports.retain(|p| *p != id);
         // (the calls of the end: their replies go with it)
@@ -644,21 +639,22 @@ impl<T: Object> Registry<T> {
 
     /// Append record `rec` at the tail of the list of slot `index`.
     fn list_append(&mut self, index: u32, rec: u32) {
-        let tail = self.slots.get(index as usize).map_or(NIL, |s| s.otail);
+        let tail = self.at(index, |s| s.otail).unwrap_or(NIL);
         if let Some(r) = self.obs.recs.get_mut(rec as usize) {
             r.prev = tail;
             r.next = NIL;
         }
-        if tail == NIL {
-            if let Some(s) = self.slots.get_mut(index as usize) {
+        if tail != NIL {
+            if let Some(t) = self.obs.recs.get_mut(tail as usize) {
+                t.next = rec;
+            }
+        }
+        self.at(index, |s| {
+            if tail == NIL {
                 s.ohead = rec;
             }
-        } else if let Some(t) = self.obs.recs.get_mut(tail as usize) {
-            t.next = rec;
-        }
-        if let Some(s) = self.slots.get_mut(index as usize) {
             s.otail = rec;
-        }
+        });
     }
 
     /// Take record `rec` out of its object's list and its map; what it waited on.
@@ -713,19 +709,25 @@ impl<T: Object> Registry<T> {
             (r.on?, r.prev, r.next)
         };
         let index = on.obj.index();
-        if prev == NIL {
-            if let Some(s) = self.slots.get_mut(index as usize) {
-                s.ohead = next;
+        if prev != NIL {
+            if let Some(p) = self.obs.recs.get_mut(prev as usize) {
+                p.next = next;
             }
-        } else if let Some(p) = self.obs.recs.get_mut(prev as usize) {
-            p.next = next;
         }
-        if next == NIL {
-            if let Some(s) = self.slots.get_mut(index as usize) {
-                s.otail = prev;
+        if next != NIL {
+            if let Some(n) = self.obs.recs.get_mut(next as usize) {
+                n.prev = prev;
             }
-        } else if let Some(n) = self.obs.recs.get_mut(next as usize) {
-            n.prev = prev;
+        }
+        if prev == NIL || next == NIL {
+            self.at(index, |s| {
+                if prev == NIL {
+                    s.ohead = next;
+                }
+                if next == NIL {
+                    s.otail = prev;
+                }
+            });
         }
         if let Some(r) = self.obs.recs.get_mut(rec as usize) {
             r.on = None;
@@ -752,21 +754,20 @@ impl<T: Object> Registry<T> {
     pub fn obs_audit_waiting(&self) -> Result<(), alloc::string::String> {
         for r in self.obs.recs.iter() {
             let Some(on) = r.on else { continue };
-            let Some(slot) = self.slot_ref(on.obj) else {
+            let Some(sig) = self.with_slot(on.obj, |s| s.sig) else {
                 return Err(alloc::format!("thread {} waits on a dead object", r.thread));
             };
             match on.kind {
-                ObsKind::Mask(m) if slot.sig & m != 0 => {
+                ObsKind::Mask(m) if sig & m != 0 => {
                     return Err(alloc::format!(
                         "thread {} waits for {m:#x} on {:?}, whose word is {:#x}, and was not woken",
                         r.thread,
                         on.obj,
-                        slot.sig
+                        sig
                     ));
                 }
                 ObsKind::Call(t)
-                    if slot.sig & abi::signals::PEER_CLOSED != 0
-                        || self.obs_call_replied(on.obj, t) =>
+                    if sig & abi::signals::PEER_CLOSED != 0 || self.obs_call_replied(on.obj, t) =>
                 {
                     return Err(alloc::format!(
                         "thread {} waits for the reply {t} on {:?}, which came or whose peer went, and was not woken",
@@ -788,19 +789,21 @@ impl<T: Object> Registry<T> {
             return Err("a wake found no room in the answer".into());
         }
         let mut listed = 0usize;
-        for i in 0..self.slots.len() {
-            let Some(s) = self.slots.get(i) else { continue };
+        for i in 0..self.cells.len() {
+            let Some((sig, ohead, otail)) = self.at(i as u32, |s| (s.sig, s.ohead, s.otail)) else {
+                continue;
+            };
             if let Some(id) = self.live_at(i) {
                 if let Some(w) = self.derived_word(id) {
-                    if w != s.sig {
+                    if w != sig {
                         return Err(alloc::format!(
                             "{id:?}: the stored word is {:#x}, its state derives {w:#x}",
-                            s.sig
+                            sig
                         ));
                     }
                 }
             }
-            let (mut cur, mut prev) = (s.ohead, NIL);
+            let (mut cur, mut prev) = (ohead, NIL);
             while cur != NIL {
                 let Some(r) = self.obs.recs.get(cur as usize) else {
                     return Err("a list names a record that does not exist".into());
@@ -823,7 +826,7 @@ impl<T: Object> Registry<T> {
                         r.thread
                     ));
                 }
-                if self.slot_ref(on.obj).is_none() {
+                if !self.is_alive(on.obj) {
                     return Err(alloc::format!("thread {} waits on a dead object", r.thread));
                 }
                 listed = listed.saturating_add(1);
@@ -833,7 +836,7 @@ impl<T: Object> Registry<T> {
                     return Err("a list loops".into());
                 }
             }
-            if prev != s.otail {
+            if prev != otail {
                 return Err(alloc::format!("list {i} has the wrong tail"));
             }
         }
@@ -859,7 +862,7 @@ impl<T: Object> Registry<T> {
             if ent.head == NIL && ent.queued == 0 {
                 return Err("an empty call entry".into());
             }
-            if self.slot_ref(end).is_none() {
+            if !self.is_alive(end) {
                 return Err("a call entry of a dead end".into());
             }
             let mut cur = ent.head;

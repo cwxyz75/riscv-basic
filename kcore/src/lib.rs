@@ -84,6 +84,8 @@ pub mod sched2;
 pub mod sched_smp;
 pub mod slab;
 pub mod stackwalk;
+#[cfg(feature = "std-cells")]
+pub mod stdcells;
 pub mod suspend;
 pub mod swap;
 pub mod sync;

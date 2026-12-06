@@ -60,7 +60,10 @@ pub use proc::{
     ProtectCall, RangeBatch, RangeCall, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan,
     UnmapCall, MAP_INFO_SLICE_LEAVES, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
-pub use state::{set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, Unit, UserState};
+pub use state::{
+    host_cells, host_kobjs, set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, Unit,
+    UserState,
+};
 pub use thread::{
     charge_thread, clamp_prio, credit_thread, initial_general, new_start, process_start,
     process_start_record, process_start_sections, thread_at_return, thread_blocks,
@@ -552,11 +555,12 @@ fn socket_copy_out<M: PhysMem>(
     n: usize,
     at: u64,
 ) -> Result<(), Status> {
-    if let Some((x, y)) = ipc::claimed_stream(c.objs, claim, n) {
+    // (copied under the end's lock: the destination was checked writable before the claim, so the copy does not wait)
+    ipc::claimed_stream(c.objs, claim, n, |x, y| {
         copy_to_user_in(c.aspace, &mut *c.mem, at, x)?;
-        copy_to_user_in(c.aspace, &mut *c.mem, at + x.len() as u64, y)?;
-    }
-    Ok(())
+        copy_to_user_in(c.aspace, &mut *c.mem, at + x.len() as u64, y)
+    })
+    .unwrap_or(Ok(()))
 }
 
 /// A big socket read left for the caller to copy out with the object lock let go (T215): the claimed bytes copied into `deferred`.
@@ -571,10 +575,10 @@ fn defer_socket_read(
     let mut data: Vec<u8> = Vec::new();
     data.try_reserve_exact(n)
         .map_err(|_| (Status::NoMemory, None, None))?;
-    if let Some((x, y)) = ipc::claimed_stream(objs, &claim, n) {
+    ipc::claimed_stream(objs, &claim, n, |x, y| {
         data.extend_from_slice(x);
         data.extend_from_slice(y);
-    }
+    });
     *deferred = Some(Deferred {
         bytes_at: a[1],
         data,
@@ -842,8 +846,11 @@ fn read_copy<M: PhysMem>(
             deferred,
         );
     }
-    let bytes = ipc::claimed_bytes(objs, &claim).unwrap_or(&[]);
-    copy_to_user_in(aspace, mem, bytes_at, bytes)?;
+    // (copied under the channel's lock: both destinations were checked writable above, so the copy does not wait)
+    ipc::claimed_bytes(objs, &claim, |bytes| {
+        copy_to_user_in(aspace, mem, bytes_at, bytes)
+    })
+    .unwrap_or(Ok(()))?;
     Ok(false)
 }
 
@@ -858,7 +865,7 @@ fn defer_channel_read(
     let mut data: Vec<u8> = Vec::new();
     data.try_reserve_exact(nbytes)
         .map_err(|_| Status::NoMemory)?;
-    data.extend_from_slice(ipc::claimed_bytes(objs, &claim).unwrap_or(&[]));
+    ipc::claimed_bytes(objs, &claim, |b| data.extend_from_slice(b));
     *deferred = Some(Deferred {
         bytes_at,
         data,

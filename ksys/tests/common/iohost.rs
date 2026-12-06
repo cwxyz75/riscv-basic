@@ -495,7 +495,10 @@ impl<'m> Host<'m> {
     }
     /// Is interrupt object `h` signalled (INTERRUPT)?
     pub fn interrupt_pending(&self, h: u64) -> bool {
-        matches!(self.w.objs.get(self.obj_of(h)), Some(KObj::Interrupt(i)) if i.fired)
+        self.w.objs.with_obj(
+            self.obj_of(h),
+            |o| matches!(o, KObj::Interrupt(i) if i.fired),
+        ) == Some(true)
     }
 
     pub fn resource(&mut self) -> u64 {
@@ -549,8 +552,11 @@ impl<'m> Host<'m> {
     }
     pub fn job_of(&self, h: u64) -> JobId {
         let e = self.w.handles.get(Handle(h)).unwrap();
-        match self.w.objs.get(e.obj) {
-            Some(KObj::Job(j)) => j.id,
+        match self.w.objs.with_obj(e.obj, |o| match o {
+            KObj::Job(j) => Some(j.id),
+            _ => None,
+        }) {
+            Some(Some(id)) => id,
             _ => panic!("not a job"),
         }
     }
@@ -558,8 +564,11 @@ impl<'m> Host<'m> {
         self.w.handles.get(Handle(h)).unwrap().obj
     }
     pub fn vmo_id(&self, h: u64) -> u64 {
-        match self.w.objs.get(self.obj_of(h)) {
-            Some(KObj::Vmo(id)) => *id,
+        match self.w.objs.with_obj(self.obj_of(h), |o| match o {
+            KObj::Vmo(id) => Some(*id),
+            _ => None,
+        }) {
+            Some(Some(id)) => id,
             _ => panic!("not a VMO"),
         }
     }

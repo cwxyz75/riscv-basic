@@ -575,7 +575,7 @@ fn shuttle_destroy_against_the_notice_interrupt() {
             {
                 let o = s.k.obj.lock().unwrap();
                 assert!(
-                    matches!(o.objs.get(s.obj), Some(KObj::Interrupt(_))),
+                    o.objs.with_obj(s.obj, |x| matches!(x, KObj::Interrupt(_))) == Some(true),
                     "the handle stays, dead"
                 );
             }

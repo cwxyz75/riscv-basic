@@ -95,7 +95,7 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
                 // earlier may have freed it already, since a dying table is not a root, as in the kernel)
                 if reg.sweep_epoch() == start {
                     assert!(
-                        actors[i].cycle.iter().any(|&id| reg.get(id).is_some()),
+                        actors[i].cycle.iter().any(|&id| reg.is_alive(id)),
                         "{ctx}: the cycle went with the handles"
                     );
                 }
@@ -120,7 +120,7 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
             if reg.sweep_epoch() > mark && !reg.sweep_active() {
                 for &id in &actors[i].cycle {
                     assert!(
-                        reg.get(id).is_none(),
+                        !reg.is_alive(id),
                         "{ctx}: a pass began after the drain and ended, but its cycle {id:?} is alive"
                     );
                 }
@@ -148,10 +148,10 @@ fn run(seed: u64, n: usize, shared: bool) -> u64 {
             if !seen.insert(id) {
                 continue;
             }
-            let obj = reg
-                .get(id)
-                .unwrap_or_else(|| panic!("{ctx}: a living object {id:?} was freed"));
-            kcore::object::Object::held(obj, &mut |r| work.push(r));
+            reg.with_obj(id, |obj| {
+                kcore::object::Object::held(obj, &mut |r| work.push(r))
+            })
+            .unwrap_or_else(|| panic!("{ctx}: a living object {id:?} was freed"));
         }
     }
     reg.sweep_epoch() - start

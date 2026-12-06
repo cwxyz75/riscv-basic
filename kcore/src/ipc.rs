@@ -664,16 +664,19 @@ impl KObj {
 /// Replace the display name of the object `obj` holds in its record, whole (OF6; `false`: the kind keeps none there, or the object is gone). **For display
 /// only (NM1).** No allocation and nothing that can fail: the name was checked when its `DisplayName` was made, so the replacement is atomic.
 pub fn set_display_name(reg: &mut Kobjs, obj: ObjId, name: crate::name::DisplayName) -> bool {
-    match reg.get_mut(obj).and_then(KObj::display_name_mut) {
+    reg.with_obj(obj, |o| match o.display_name_mut() {
         Some(slot) => {
             *slot = name;
             true
         }
         None => false,
-    }
+    })
+    .unwrap_or(false)
 }
 
 impl Object for KObj {
+    type Q = ();
+
     fn kind_rights_mask(&self) -> u32 {
         use abi::rights::{DomainRights, JobRights, ProcessRights, TimerRights, VmoRights};
         match self {
@@ -825,16 +828,37 @@ impl Object for KObj {
 
 pub type Kobjs = Registry<KObj>;
 
-/// What a handle resolved to (OSP1, T70 section 3): the object it names, the handle's rights, and the object's body. It borrows the registry, so what
-/// it holds is valid for the one section that resolved it and no longer. **The one way from a handle to an object**: every lookup in the kernel
-/// (`kcore::ipc`'s own `*_of` family included) goes through [`resolve`], so that the day an object has a lock of its own, and a table has a lock of
-/// its own, there is one place that takes them (the order is the table's, then the object's: `HT` then `OBJ`, OD276).
+/// Run `f` on the body of a live object of one kind under its lock (`OBJ`, OSP4): `None` when `id` is not a live object of that kind (and `f` did not run).
+macro_rules! with_kind {
+    ($name:ident, $variant:ident, $ty:ty) => {
+        #[allow(dead_code)]
+        pub(crate) fn $name<R>(reg: &Kobjs, id: ObjId, f: impl FnOnce(&mut $ty) -> R) -> Option<R> {
+            reg.with_obj(id, |o| match o {
+                KObj::$variant(x) => Some(f(x)),
+                _ => None,
+            })
+            .flatten()
+        }
+    };
+}
+with_kind!(with_channel, Channel, Channel);
+with_kind!(with_socket, Socket, SocketEnd);
+with_kind!(with_port, Port, PortObj);
+with_kind!(with_event, Event, Event);
+with_kind!(with_process, Process, ProcessObj);
+with_kind!(with_thread, Thread, ThreadObj);
+with_kind!(with_interrupt, Interrupt, IrqObj);
+with_kind!(with_exception, Exception, ExceptionObj);
+with_kind!(with_timer, Timer, TimerObj);
+with_kind!(with_iodomain, IoDomain, IoDomainObj);
+
+/// What a handle resolved to (OSP1, T70 section 3): the object it names and the handle's rights. **The one way from a handle to an object**: every
+/// lookup in the kernel (`kcore::ipc`'s own `*_of` family included) goes through [`resolve`] or [`resolve_with`], which reads the object's body under
+/// its own lock (`OBJ`, OSP4) after the table's lookup (the order is the table's, then the object's: `HT` then `OBJ`, OD276).
 #[derive(Clone, Copy)]
-pub struct ObjRef<'a> {
+pub struct ObjRef {
     /// The object's id.
     pub id: ObjId,
-    /// The object.
-    pub obj: &'a KObj,
     /// The rights of the handle that named it.
     pub rights: Rights,
 }
@@ -842,26 +866,56 @@ pub struct ObjRef<'a> {
 /// Resolve `h` in `table` to the object it names, of kind `kind` (`abi::info::kind`; `None` for any), through a handle that carries `need`. The errors come in
 /// this order, which every call's documentation relies on: BAD_HANDLE (not a handle of the table, or the object is gone), WRONG_TYPE (the object is of
 /// another kind), ACCESS_DENIED (the handle lacks `need`).
-pub fn resolve<'a>(
-    reg: &'a Kobjs,
+pub fn resolve(
+    reg: &Kobjs,
     table: &dyn Lookup,
     h: Handle,
     kind: Option<u64>,
     need: Rights,
-) -> Result<ObjRef<'a>, Status> {
+) -> Result<ObjRef, Status> {
+    resolve_with(reg, table, h, kind, need, |_| ()).map(|(r, ())| r)
+}
+
+/// `resolve_with` for a caller that wants only what `f` makes of the object (under its lock), `f`'s error coming after the handle's.
+fn resolve_map<R>(
+    reg: &Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    kind: Option<u64>,
+    need: Rights,
+    f: impl FnOnce(&mut KObj) -> Result<R, Status>,
+) -> Result<R, Status> {
+    resolve_with(reg, table, h, kind, need, f).and_then(|(_, r)| r)
+}
+
+/// [`resolve`], and `f` run on the object under its lock in the same take (the errors and their order are `resolve`'s, decided before `f` runs).
+pub fn resolve_with<R>(
+    reg: &Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    kind: Option<u64>,
+    need: Rights,
+    f: impl FnOnce(&mut KObj) -> R,
+) -> Result<(ObjRef, R), Status> {
     let entry = table.get(h)?;
-    let obj = reg.get(entry.obj).ok_or(Status::BadHandle)?;
-    if kind.is_some_and(|k| obj.kind_code() != k) {
-        return Err(Status::WrongType);
-    }
-    if !entry.rights.contains(need) {
-        return Err(Status::AccessDenied);
-    }
-    Ok(ObjRef {
-        id: entry.obj,
-        obj,
-        rights: entry.rights,
-    })
+    let r = reg
+        .with_obj(entry.obj, |obj| {
+            if kind.is_some_and(|k| obj.kind_code() != k) {
+                return Err(Status::WrongType);
+            }
+            if !entry.rights.contains(need) {
+                return Err(Status::AccessDenied);
+            }
+            Ok(f(obj))
+        })
+        .ok_or(Status::BadHandle)??;
+    Ok((
+        ObjRef {
+            id: entry.obj,
+            rights: entry.rights,
+        },
+        r,
+    ))
 }
 
 /// The handle's own entry (its object and its rights) in `table`, through a handle that carries `need`: [`resolve`] without the object, for a caller that
@@ -876,7 +930,7 @@ pub fn resolve_entry(table: &dyn Lookup, h: Handle, need: Rights) -> Result<Entr
 
 /// The kind of the object `id` is, if it is live (`abi::info::kind`): what a caller that holds an id (not a handle) asks instead of indexing the registry.
 pub fn kind_of(reg: &Kobjs, id: ObjId) -> Option<u64> {
-    reg.get(id).map(KObj::kind_code)
+    reg.with_obj(id, |o| o.kind_code())
 }
 
 /// Is `id` a live object of kind `kind` (`abi::info::kind`)?
@@ -886,38 +940,42 @@ pub fn is_kind(reg: &Kobjs, id: ObjId, kind: u64) -> bool {
 
 /// The index of the object `id`'s kind in the kernel's diagnostic tables (`KObj::kind_index`), if it is live.
 pub fn kind_index_of(reg: &Kobjs, id: ObjId) -> Option<usize> {
-    reg.get(id).map(KObj::kind_index)
+    reg.with_obj(id, |o| o.kind_index())
 }
 
 /// The display name of the object `id` (OF6; display only, NM1), if it is live and its kind keeps one in its own record.
 pub fn display_name_of(reg: &Kobjs, id: ObjId) -> Option<crate::name::DisplayName> {
-    reg.get(id)?.display_name().copied()
+    reg.with_obj(id, |o| o.display_name().copied()).flatten()
 }
 
 /// The pid and whether it ended, of the process object `id` (None for anything else).
 pub fn process_object_state(reg: &Kobjs, id: ObjId) -> Option<(u64, bool)> {
-    match reg.get(id) {
-        Some(KObj::Process(p)) => Some((p.pid, p.terminated)),
+    reg.with_obj(id, |o| match o {
+        KObj::Process(p) => Some((p.pid, p.terminated)),
         _ => None,
-    }
+    })
+    .flatten()
 }
 
 /// Does the process object `id` die with its last handle (`kill_on_close`: the creator's view of a child)?
 pub fn process_kill_on_close(reg: &Kobjs, id: ObjId) -> bool {
-    matches!(reg.get(id), Some(KObj::Process(p)) if p.kill_on_close)
+    reg.with_obj(id, |o| matches!(o, KObj::Process(p) if p.kill_on_close))
+        .unwrap_or(false)
 }
 
 /// The kernel thread the thread object `id` stands for, if it has one (`None` for anything else).
 pub fn thread_object_tid(reg: &Kobjs, id: ObjId) -> Option<u64> {
-    match reg.get(id) {
-        Some(KObj::Thread(t)) => t.tid,
+    reg.with_obj(id, |o| match o {
+        KObj::Thread(t) => t.tid,
         _ => None,
-    }
+    })
+    .flatten()
 }
 
 /// Is `id` the live interrupt object of source `irq`?
 pub fn interrupt_owns(reg: &Kobjs, id: ObjId, irq: u32) -> bool {
-    matches!(reg.get(id), Some(KObj::Interrupt(i)) if i.irq == irq)
+    reg.with_obj(id, |o| matches!(o, KObj::Interrupt(i) if i.irq == irq))
+        .unwrap_or(false)
 }
 
 /// The kernel memory one object body holds, in bytes (MM5): the size of the object (`KObj`) and the registry slot around it, at the allocator's
@@ -1139,10 +1197,7 @@ pub fn channel_reserve_queue(
 ) -> Result<(), Status> {
     let me = channel_of(reg, table, h, Rights::NONE)?;
     let job = reg.job_of(me);
-    let KObj::Channel(c) = reg.get(me).expect("resolved") else {
-        unreachable!()
-    };
-    if c.reserved != 0 {
+    if with_channel(reg, me, |c| c.reserved != 0).unwrap_or(true) {
         return Ok(());
     }
     let bytes = queue_room_bytes(MAX_QUEUED_MSGS);
@@ -1151,17 +1206,21 @@ pub fn channel_reserve_queue(
         jobs.charge(job, Resource::KernelBytes, bytes)
             .map_err(|e| e.status())?;
     }
-    let KObj::Channel(c) = reg.get_mut(me).expect("resolved") else {
-        unreachable!()
-    };
-    let more = MAX_QUEUED_MSGS.saturating_sub(c.queue.len());
-    if c.queue.try_reserve_exact(more).is_err() {
+    let kept = with_channel(reg, me, |c| {
+        let more = MAX_QUEUED_MSGS.saturating_sub(c.queue.len());
+        if c.queue.try_reserve_exact(more).is_err() {
+            return false;
+        }
+        c.reserved = bytes;
+        true
+    })
+    .unwrap_or(false);
+    if !kept {
         if let Some(job) = job {
             jobs.credit(job, Resource::KernelBytes, bytes);
         }
         return Err(Status::NoMemory);
     }
-    c.reserved = bytes;
     Ok(())
 }
 
@@ -1258,18 +1317,15 @@ fn exception_peer(
     len: usize,
 ) -> Result<ObjId, Status> {
     let me = channel_of(reg, table, ch, Rights::WRITE)?;
-    let Some(KObj::Channel(this)) = reg.get(me) else {
-        return Err(Status::BadHandle);
-    };
-    let peer = this.peer.ok_or(Status::PeerClosed)?;
-    match reg.get(peer) {
-        Some(KObj::Channel(p)) => {
-            if p.queue.len() >= p.queue.capacity() || !p.has_room_for(len) {
-                return Err(Status::ShouldWait);
-            }
-            Ok(peer)
-        }
-        _ => Err(Status::PeerClosed),
+    let peer = with_channel(reg, me, |this| this.peer)
+        .ok_or(Status::BadHandle)?
+        .ok_or(Status::PeerClosed)?;
+    match with_channel(reg, peer, |p| {
+        p.queue.len() >= p.queue.capacity() || !p.has_room_for(len)
+    }) {
+        Some(true) => Err(Status::ShouldWait),
+        Some(false) => Ok(peer),
+        None => Err(Status::PeerClosed),
     }
 }
 
@@ -1326,11 +1382,12 @@ pub fn channel_create_in(
     q.objects(reg, 2, abi::deny::CHANNEL)?;
     let a = new_channel_end(reg, q.job());
     let b = new_channel_end(reg, q.job());
-    for (me, other) in [(a, b), (b, a)] {
-        if let Some(KObj::Channel(c)) = reg.get_mut(me) {
-            c.peer = Some(other);
+    reg.with_pair(a, b, |x, y| {
+        if let (Some(KObj::Channel(x)), Some(KObj::Channel(y))) = (x, y) {
+            x.peer = Some(b);
+            y.peer = Some(a);
         }
-    }
+    });
     reg.settle(a);
     let ha = table
         .insert(reg, a, Rights::CHANNEL)
@@ -1400,9 +1457,9 @@ fn channel_write_checks(
     let ch_entry = table.get(ch)?;
     handles_resolve(table, handles)?;
     // WRONG_TYPE.
-    match reg.get(ch_entry.obj) {
-        Some(KObj::Channel(_)) => {}
-        Some(_) => return Err(Status::WrongType),
+    match reg.with_obj(ch_entry.obj, |o| matches!(o, KObj::Channel(_))) {
+        Some(true) => {}
+        Some(false) => return Err(Status::WrongType),
         None => return Err(Status::BadHandle),
     }
     // ACCESS_DENIED: WRITE on the channel, TRANSFER on each listed handle.
@@ -1451,10 +1508,12 @@ fn write_peer(
     handles: &[Handle],
     data_len: usize,
 ) -> Result<ObjId, Status> {
-    let KObj::Channel(this) = reg.get(me).expect("resolved") else {
-        unreachable!()
-    };
-    let peer = this.peer;
+    let peer = reg
+        .with_obj(me, |o| match o {
+            KObj::Channel(this) => this.peer,
+            _ => unreachable!(),
+        })
+        .expect("resolved");
     // NOT_SUPPORTED: an endpoint of this very channel in the list. Sending either end
     // through the channel would put it in its own queue, a self-cycle.
     for &h in handles {
@@ -1464,13 +1523,10 @@ fn write_peer(
         }
     }
     let peer = peer.ok_or(Status::PeerClosed)?;
-    match reg.get(peer) {
-        Some(KObj::Channel(p)) => {
-            if !p.has_room_for(data_len) {
-                return Err(Status::ShouldWait);
-            }
-        }
-        _ => return Err(Status::PeerClosed),
+    match with_channel(reg, peer, |p| p.has_room_for(data_len)) {
+        Some(true) => {}
+        Some(false) => return Err(Status::ShouldWait),
+        None => return Err(Status::PeerClosed),
     }
     // The system-wide budget for queued data (a user must not be able to exhaust kernel memory).
     Ok(peer)
@@ -1526,7 +1582,7 @@ fn enqueue_message(
     cost: usize,
 ) {
     let mut arrived = None;
-    if let Some(KObj::Channel(p)) = reg.get_mut(peer) {
+    let queued = with_channel(reg, peer, |p| {
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
         p.queued = p.queued.saturating_add(bytes.len());
@@ -1537,6 +1593,8 @@ fn enqueue_message(
             caller,
             serial,
         });
+    });
+    if queued.is_some() {
         reg.meter_add(cost);
     }
     // (WOB1) the peer's word, and the writer's WRITABLE, follow; the call waiting for this reply, if any, is woken
@@ -1570,13 +1628,10 @@ fn enqueue_charge(
         credit_bytes(reg, jobs, peer, cost);
         Err(e)
     };
-    match reg.get_mut(peer) {
-        Some(KObj::Channel(p)) => {
-            if p.queue.try_reserve(1).is_err() {
-                return undo(reg, jobs, Status::NoMemory);
-            }
-        }
-        _ => return undo(reg, jobs, Status::PeerClosed),
+    match with_channel(reg, peer, |p| p.queue.try_reserve(1).is_ok()) {
+        Some(true) => {}
+        Some(false) => return undo(reg, jobs, Status::NoMemory),
+        None => return undo(reg, jobs, Status::PeerClosed),
     }
     // Allocate before committing, so running out of memory changes nothing.
     Ok(cost)
@@ -1625,10 +1680,11 @@ fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
     }
 }
 
-/// `pick`, through the end's call map when the read is for a transaction id a call waits for (WOB1): the reply's serial is known, so the message is found
-/// by a search of the queue's serials (they rise along it), not a look at every message. A read for a number no call waits for scans, as before.
-fn pick_via(reg: &Kobjs, me: ObjId, q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
-    if let Some(serial) = txid.and_then(|t| reg.obs_call_serial(me, t)) {
+/// `pick`, through the end's call map when the read is for a transaction id a call waits for (WOB1): the reply's serial is known (`serial`, from
+/// `obs_call_serial`, looked up before the channel's lock is taken), so the message is found by a search of the queue's serials (they rise along it), not
+/// a look at every message. A read for a number no call waits for scans, as before.
+fn pick_at(serial: Option<u64>, q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
+    if let Some(serial) = serial {
         let at = q.partition_point(|m| m.serial < serial);
         if q.get(at).is_some_and(|m| m.serial == serial) {
             return Some(at);
@@ -1650,48 +1706,50 @@ pub fn channel_claim(
     max_handles: usize,
 ) -> Result<(ReadClaim, usize, usize), ReadError> {
     let me = channel_of(reg, table, ch, Rights::READ)?;
-    let KObj::Channel(c) = reg.get(me).expect("resolved") else {
-        unreachable!()
-    };
-    let Some(i) = pick_via(reg, me, &c.queue, txid) else {
-        // Nothing to deliver. If the peer is gone nothing more can ever arrive, so say so,
-        // even when other, non-matching messages remain queued (a `txid` read).
-        return Err(if c.peer_closed {
-            Status::PeerClosed
-        } else {
-            Status::ShouldWait
+    let serial = txid.and_then(|t| reg.obs_call_serial(me, t));
+    reg.with_obj(me, |o| {
+        let KObj::Channel(c) = o else { unreachable!() };
+        let Some(i) = pick_at(serial, &c.queue, txid) else {
+            // Nothing to deliver. If the peer is gone nothing more can ever arrive, so say so,
+            // even when other, non-matching messages remain queued (a `txid` read).
+            return Err(if c.peer_closed {
+                Status::PeerClosed
+            } else {
+                Status::ShouldWait
+            }
+            .into());
+        };
+        let msg = &c.queue[i];
+        if msg.data.len() > max_bytes || msg.handles.len() > max_handles {
+            return Err(ReadError::TooSmall {
+                bytes: msg.data.len(),
+                handles: msg.handles.len(),
+            });
         }
-        .into());
-    };
-    let msg = &c.queue[i];
-    if msg.data.len() > max_bytes || msg.handles.len() > max_handles {
-        return Err(ReadError::TooSmall {
-            bytes: msg.data.len(),
-            handles: msg.handles.len(),
-        });
-    }
-    if table.room() < msg.handles.len() {
-        return Err(Status::Quota.into());
-    }
-    Ok((
-        ReadClaim {
-            obj: me,
-            mark: msg.serial,
-        },
-        msg.data.len(),
-        msg.handles.len(),
-    ))
+        if table.room() < msg.handles.len() {
+            return Err(Status::Quota.into());
+        }
+        Ok((
+            ReadClaim {
+                obj: me,
+                mark: msg.serial,
+            },
+            msg.data.len(),
+            msg.handles.len(),
+        ))
+    })
+    .expect("resolved")
 }
 
-/// The bytes of the message `claim` names, while it is still queued (`None` once it has gone).
-pub fn claimed_bytes<'a>(reg: &'a Kobjs, claim: &ReadClaim) -> Option<&'a [u8]> {
-    let Some(KObj::Channel(c)) = reg.get(claim.obj) else {
-        return None;
-    };
-    c.queue
-        .iter()
-        .find(|m| m.serial == claim.mark)
-        .map(|m| m.data.as_slice())
+/// `f` over the bytes of the message `claim` names, while it is still queued (`None` once it has gone), under the channel's lock.
+pub fn claimed_bytes<R>(reg: &Kobjs, claim: &ReadClaim, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    with_channel(reg, claim.obj, |c| {
+        c.queue
+            .iter()
+            .find(|m| m.serial == claim.mark)
+            .map(|m| f(m.data.as_slice()))
+    })
+    .flatten()
 }
 
 /// Take the message `claim` names (OD161: the commit of peek, copy, commit): its handles go into the caller's table, `put` writes their
@@ -1785,11 +1843,11 @@ fn commit_room(table: &mut HandleTable, n: usize) -> Result<Vec<Handle>, Status>
 fn commit_entries(reg: &Kobjs, me: ObjId, i: usize, n: usize) -> Result<Vec<Entry>, Status> {
     let mut list: Vec<Entry> = Vec::new();
     list.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-    if let Some(KObj::Channel(c)) = reg.get(me) {
+    with_channel(reg, me, |c| {
         if let Some(m) = c.queue.get(i) {
             list.extend_from_slice(&m.handles);
         }
-    }
+    });
     Ok(list)
 }
 
@@ -1806,23 +1864,27 @@ fn commit_find(
     if me != claim.obj {
         return Err(CommitError::Moved);
     }
-    let KObj::Channel(c) = reg.get(me).expect("resolved") else {
-        unreachable!()
-    };
-    let Some(i) = c.queue.iter().position(|m| m.serial == claim.mark) else {
-        return Err(CommitError::Moved);
-    };
-    Ok((me, i, c.queue.get(i).map_or(0, |m| m.handles.len())))
+    reg.with_obj(me, |o| {
+        let KObj::Channel(c) = o else { unreachable!() };
+        let Some(i) = c.queue.iter().position(|m| m.serial == claim.mark) else {
+            return Err(CommitError::Moved);
+        };
+        Ok((me, i, c.queue.get(i).map_or(0, |m| m.handles.len())))
+    })
+    .expect("resolved")
 }
 
 /// `channel_commit`'s removal of the message at `i` (its handles were moved): its bytes come off the meter and the queue's job; its data.
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: the message was found at `i` under the same lock
 fn commit_take(reg: &mut Kobjs, jobs: &mut Jobs, me: ObjId, i: usize) -> Vec<u8> {
-    let KObj::Channel(c) = reg.get_mut(me).expect("resolved") else {
-        unreachable!()
-    };
-    let msg = c.queue.remove(i).expect("found");
-    c.queued = c.queued.saturating_sub(msg.data.len());
+    let msg = reg
+        .with_obj(me, |o| {
+            let KObj::Channel(c) = o else { unreachable!() };
+            let msg = c.queue.remove(i).expect("found");
+            c.queued = c.queued.saturating_sub(msg.data.len());
+            msg
+        })
+        .expect("resolved");
     // (WOB1) a call's reply was read: its entry is complete; the end's READABLE, and the peer's WRITABLE, may have changed
     if let Some(txid) = txid_of(&msg.data) {
         reg.obs_call_taken(me, txid, msg.serial);
@@ -1921,9 +1983,7 @@ pub fn event_signal(
     if (clear | set) & !signals::USER_MASK != 0 {
         return Err(Status::InvalidArgs);
     }
-    if let Some(KObj::Event(e)) = reg.get_mut(ev_id) {
-        e.signals = (e.signals & !clear) | set;
-    }
+    with_event(reg, ev_id, |e| e.signals = (e.signals & !clear) | set);
     // (WOB3: the bits it sets are asserted, whether or not they were up)
     reg.settle_asserting(ev_id, set);
     Ok(())
@@ -1950,8 +2010,8 @@ pub fn audit_bound_index(reg: &Kobjs) -> Result<(), alloc::string::String> {
     }
     let mut bindings = 0usize;
     for port in reg.live_ids().iter().copied() {
-        if let Some(KObj::Port(p)) = reg.get(port) {
-            bindings = bindings.saturating_add(p.bindings);
+        if let Some(n) = with_port(reg, port, |p| p.bindings) {
+            bindings = bindings.saturating_add(n);
         }
         port_audit(reg, port)?;
     }
@@ -1969,150 +2029,154 @@ pub fn audit_bound_index(reg: &Kobjs) -> Result<(), alloc::string::String> {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: counts of slots, bounded by the system-wide budget
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
 pub fn port_audit(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String> {
-    let Some(KObj::Port(p)) = reg.get(port) else {
-        return Ok(());
-    };
-    let (mut nb, mut np, mut nfree, mut ndead) = (0usize, 0usize, 0usize, 0usize);
-    for (i, s) in p.slots.iter().enumerate() {
-        let i = i as u32;
-        match &s.item {
-            Item::Free => {
-                nfree += 1;
-                if s.listed {
-                    return Err(alloc::format!("{port:?}: free slot {i} is listed"));
-                }
-            }
-            Item::Packet(_) => {
-                np += 1;
-                if !s.listed {
-                    return Err(alloc::format!("{port:?}: packet slot {i} is not listed"));
-                }
-            }
-            Item::Binding(b) => {
-                nb += 1;
-                if p.keys.as_ref().and_then(|m| m.get(&b.key)) != Some(&i) {
-                    return Err(alloc::format!(
-                        "{port:?}: binding {i} (key {}) is not in the key index",
-                        b.key
-                    ));
-                }
-                if !reg.bound_has(b.obj, port, i) {
-                    return Err(alloc::format!(
-                        "{port:?}: binding {i} of {:?} is not in the index",
-                        b.obj
-                    ));
-                }
-                if b.dead {
-                    ndead += 1;
+    let sigs = bound_signals(reg, port);
+    reg.with_obj(port, |o| {
+        let KObj::Port(p) = o else {
+            return Ok(());
+        };
+        let (mut nb, mut np, mut nfree, mut ndead) = (0usize, 0usize, 0usize, 0usize);
+        for (i, s) in p.slots.iter().enumerate() {
+            let i = i as u32;
+            match &s.item {
+                Item::Free => {
+                    nfree += 1;
                     if s.listed {
-                        return Err(alloc::format!("{port:?}: dead binding {i} is listed"));
+                        return Err(alloc::format!("{port:?}: free slot {i} is listed"));
                     }
                 }
-                // P1: listed exactly when ready
-                let ready = b.is_ready(object_signals(reg, b.obj));
-                if !b.edge && b.pending != 0 {
-                    return Err(alloc::format!(
-                        "{port:?}: level binding {i} (key {}) has pending bits",
-                        b.key
-                    ));
+                Item::Packet(_) => {
+                    np += 1;
+                    if !s.listed {
+                        return Err(alloc::format!("{port:?}: packet slot {i} is not listed"));
+                    }
                 }
-                if ready != s.listed {
-                    return Err(alloc::format!(
-                        "{port:?}: binding {i} (key {}) ready {ready} but listed {}",
-                        b.key,
-                        s.listed
-                    ));
+                Item::Binding(b) => {
+                    nb += 1;
+                    if p.keys.as_ref().and_then(|m| m.get(&b.key)) != Some(&i) {
+                        return Err(alloc::format!(
+                            "{port:?}: binding {i} (key {}) is not in the key index",
+                            b.key
+                        ));
+                    }
+                    if !reg.bound_has(b.obj, port, i) {
+                        return Err(alloc::format!(
+                            "{port:?}: binding {i} of {:?} is not in the index",
+                            b.obj
+                        ));
+                    }
+                    if b.dead {
+                        ndead += 1;
+                        if s.listed {
+                            return Err(alloc::format!("{port:?}: dead binding {i} is listed"));
+                        }
+                    }
+                    // P1: listed exactly when ready
+                    let ready = b.is_ready(signals_in(&sigs, b.obj));
+                    if !b.edge && b.pending != 0 {
+                        return Err(alloc::format!(
+                            "{port:?}: level binding {i} (key {}) has pending bits",
+                            b.key
+                        ));
+                    }
+                    if ready != s.listed {
+                        return Err(alloc::format!(
+                            "{port:?}: binding {i} (key {}) ready {ready} but listed {}",
+                            b.key,
+                            s.listed
+                        ));
+                    }
                 }
             }
         }
-    }
-    if (nb, np) != (p.bindings, p.packets) || nfree + nb + np != p.slots.len() {
-        return Err(alloc::format!(
-            "{port:?}: counts say {} bindings and {} packets, the slots hold {nb} and {np} ({nfree} free of {})",
-            p.bindings,
-            p.packets,
-            p.slots.len()
-        ));
-    }
-    // the ready list: links both ways, the head and tail, the length
-    let (mut cur, mut prev, mut n) = (p.head, NIL, 0usize);
-    while cur != NIL {
-        let Some(s) = p.slots.get(cur as usize) else {
-            return Err(alloc::format!("{port:?}: the list names slot {cur}"));
-        };
-        if !s.listed || s.prev != prev {
-            return Err(alloc::format!("{port:?}: slot {cur} is linked wrongly"));
+        if (nb, np) != (p.bindings, p.packets) || nfree + nb + np != p.slots.len() {
+            return Err(alloc::format!(
+                "{port:?}: counts say {} bindings and {} packets, the slots hold {nb} and {np} ({nfree} free of {})",
+                p.bindings,
+                p.packets,
+                p.slots.len()
+            ));
         }
-        n += 1;
-        if n > p.slots.len() {
-            return Err(alloc::format!("{port:?}: the list loops"));
+        // the ready list: links both ways, the head and tail, the length
+        let (mut cur, mut prev, mut n) = (p.head, NIL, 0usize);
+        while cur != NIL {
+            let Some(s) = p.slots.get(cur as usize) else {
+                return Err(alloc::format!("{port:?}: the list names slot {cur}"));
+            };
+            if !s.listed || s.prev != prev {
+                return Err(alloc::format!("{port:?}: slot {cur} is linked wrongly"));
+            }
+            n += 1;
+            if n > p.slots.len() {
+                return Err(alloc::format!("{port:?}: the list loops"));
+            }
+            prev = cur;
+            cur = s.next;
         }
-        prev = cur;
-        cur = s.next;
-    }
-    if prev != p.tail || n != p.listed {
-        return Err(alloc::format!(
-            "{port:?}: the list has {n} slots, ends at {prev}; the port says {} and {}",
-            p.listed,
-            p.tail
-        ));
-    }
-    if p.slots.iter().filter(|s| s.listed).count() != n {
-        return Err(alloc::format!(
-            "{port:?}: a slot is listed and not in the list"
-        ));
-    }
-    // the dead chain and the free list
-    let (mut cur, mut k) = (p.dead, 0usize);
-    while cur != NIL {
-        match p.binding(cur) {
-            Some(b) if b.dead => {}
-            _ => return Err(alloc::format!("{port:?}: the dead chain names slot {cur}")),
+        if prev != p.tail || n != p.listed {
+            return Err(alloc::format!(
+                "{port:?}: the list has {n} slots, ends at {prev}; the port says {} and {}",
+                p.listed,
+                p.tail
+            ));
         }
-        k += 1;
-        if k > ndead {
-            return Err(alloc::format!("{port:?}: the dead chain is too long"));
+        if p.slots.iter().filter(|s| s.listed).count() != n {
+            return Err(alloc::format!(
+                "{port:?}: a slot is listed and not in the list"
+            ));
         }
-        cur = p.slots.get(cur as usize).map_or(NIL, |s| s.link);
-    }
-    if k != ndead {
-        return Err(alloc::format!(
-            "{port:?}: the dead chain has {k}, {ndead} are dead"
-        ));
-    }
-    let (mut cur, mut k) = (p.free, 0usize);
-    while cur != NIL {
-        match p.slots.get(cur as usize) {
-            Some(PortSlot {
-                item: Item::Free,
-                link,
-                ..
-            }) => cur = *link,
-            _ => return Err(alloc::format!("{port:?}: the free list names slot {cur}")),
+        // the dead chain and the free list
+        let (mut cur, mut k) = (p.dead, 0usize);
+        while cur != NIL {
+            match p.binding(cur) {
+                Some(b) if b.dead => {}
+                _ => return Err(alloc::format!("{port:?}: the dead chain names slot {cur}")),
+            }
+            k += 1;
+            if k > ndead {
+                return Err(alloc::format!("{port:?}: the dead chain is too long"));
+            }
+            cur = p.slots.get(cur as usize).map_or(NIL, |s| s.link);
         }
-        k += 1;
-        if k > nfree {
-            return Err(alloc::format!("{port:?}: the free list is too long"));
+        if k != ndead {
+            return Err(alloc::format!(
+                "{port:?}: the dead chain has {k}, {ndead} are dead"
+            ));
         }
-    }
-    if k != nfree {
-        return Err(alloc::format!(
-            "{port:?}: the free list has {k}, {nfree} are free"
-        ));
-    }
-    if p.keys.as_ref().map_or(0, |m| m.len()) != nb {
-        return Err(alloc::format!(
-            "{port:?}: the key index has {}, {nb} are bound",
-            p.keys.as_ref().map_or(0, |m| m.len())
-        ));
-    }
-    Ok(())
+        let (mut cur, mut k) = (p.free, 0usize);
+        while cur != NIL {
+            match p.slots.get(cur as usize) {
+                Some(PortSlot {
+                    item: Item::Free,
+                    link,
+                    ..
+                }) => cur = *link,
+                _ => return Err(alloc::format!("{port:?}: the free list names slot {cur}")),
+            }
+            k += 1;
+            if k > nfree {
+                return Err(alloc::format!("{port:?}: the free list is too long"));
+            }
+        }
+        if k != nfree {
+            return Err(alloc::format!(
+                "{port:?}: the free list has {k}, {nfree} are free"
+            ));
+        }
+        if p.keys.as_ref().map_or(0, |m| m.len()) != nb {
+            return Err(alloc::format!(
+                "{port:?}: the key index has {}, {nb} are bound",
+                p.keys.as_ref().map_or(0, |m| m.len())
+            ));
+        }
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
 }
 
 /// The ready list of a port, oldest first: `(is a user packet, key)` (the test oracle's other half: `port_scan_ready`).
 pub fn port_ready_list(reg: &Kobjs, port: ObjId) -> Vec<(bool, u64)> {
     let mut out = Vec::new();
-    if let Some(KObj::Port(p)) = reg.get(port) {
+    with_port(reg, port, |p| {
         let mut cur = p.head;
         while let Some(s) = p.slots.get(cur as usize) {
             match &s.item {
@@ -2125,58 +2189,63 @@ pub fn port_ready_list(reg: &Kobjs, port: ObjId) -> Vec<(bool, u64)> {
                 break;
             }
         }
-    }
+    });
     out
 }
 
 /// The keys of the bindings of a port that are ready now, found by the scan of every binding (P1's definition; `port_ready_list` must name the same bindings).
 pub fn port_scan_ready(reg: &Kobjs, port: ObjId) -> Vec<u64> {
-    match reg.get(port) {
-        Some(KObj::Port(p)) => scan_ready(reg, p).collect(),
-        _ => Vec::new(),
-    }
+    let sigs = bound_signals(reg, port);
+    with_port(reg, port, |p| scan_ready(&sigs, p).collect()).unwrap_or_default()
 }
 
 /// How many bindings and user packets a port holds (tests).
 pub fn port_counts(reg: &Kobjs, port: ObjId) -> (usize, usize) {
-    match reg.get(port) {
-        Some(KObj::Port(p)) => (p.bindings, p.packets),
-        _ => (0, 0),
-    }
+    with_port(reg, port, |p| (p.bindings, p.packets)).unwrap_or((0, 0))
 }
 
 /// The objects a port binds (empty for anything that is not a live port).
 pub fn port_bound_objects(reg: &Kobjs, port: ObjId) -> Vec<ObjId> {
-    match reg.get(port) {
-        Some(KObj::Port(p)) => p
-            .slots
+    with_port(reg, port, |p| {
+        p.slots
             .iter()
             .filter_map(|s| match &s.item {
                 Item::Binding(b) => Some(b.obj),
                 _ => None,
             })
-            .collect(),
-        _ => Vec::new(),
-    }
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+/// The signal words of the objects a port binds, read before the port is locked (no object is locked under another: OSP4), for the audit
+/// and the scan.
+fn bound_signals(reg: &Kobjs, port: ObjId) -> alloc::collections::BTreeMap<ObjId, Option<u32>> {
+    port_bound_objects(reg, port)
+        .into_iter()
+        .map(|o| (o, object_signals(reg, o)))
+        .collect()
+}
+
+/// An object's signal word in a table `bound_signals` made.
+fn signals_in(sigs: &alloc::collections::BTreeMap<ObjId, Option<u32>>, obj: ObjId) -> Option<u32> {
+    sigs.get(&obj).copied().flatten()
 }
 
 /// Is there a message with transaction id `txid` (its first four bytes, little endian) queued at channel end `obj`? (`channel_call`'s wait, L21d.)
 pub fn channel_has_txid(reg: &Kobjs, obj: ObjId, txid: u32) -> bool {
-    match reg.get(obj) {
-        Some(KObj::Channel(c)) => c
-            .queue
+    with_channel(reg, obj, |c| {
+        c.queue
             .iter()
-            .any(|m| m.data.get(..4) == Some(&txid.to_le_bytes()[..])),
-        _ => false,
-    }
+            .any(|m| m.data.get(..4) == Some(&txid.to_le_bytes()[..]))
+    })
+    .unwrap_or(false)
 }
 
 /// The signal word of a live object (None if it is gone).
 fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
-    let o = reg.get(obj)?;
     // (a port's READABLE is its ready list's being non-empty, which every mutation keeps exact: `settle`'s cascade, P1)
-    let peer = o.peer().and_then(|p| reg.get(p));
-    Some(signal_word(o, peer, &reg.timers))
+    reg.derived_word(obj)
 }
 
 /// The signal word `o` shows from its own state, its peer's and the timers' (the derivation every signal is kept equal to: WOB1's stored word is this,
@@ -2284,9 +2353,12 @@ fn signal_word(o: &KObj, peer: Option<&KObj>, timers: &crate::timer::TimerSet) -
 
 /// The keys of the bindings of `p` that are ready now, found by looking at every binding: the definition of "ready" that the ready list is kept equal to (P1).
 /// The test oracle, and the fallback for a port that has to look again.
-fn scan_ready<'a>(reg: &'a Kobjs, p: &'a PortObj) -> impl Iterator<Item = u64> + 'a {
+fn scan_ready<'a>(
+    sigs: &'a alloc::collections::BTreeMap<ObjId, Option<u32>>,
+    p: &'a PortObj,
+) -> impl Iterator<Item = u64> + 'a {
     p.slots.iter().filter_map(move |s| match &s.item {
-        Item::Binding(b) if b.is_ready(object_signals(reg, b.obj)) => Some(b.key),
+        Item::Binding(b) if b.is_ready(signals_in(sigs, b.obj)) => Some(b.key),
         _ => None,
     })
 }
@@ -2322,11 +2394,12 @@ pub fn socket_create_in(
     q.objects(reg, 2, abi::deny::SOCKET)?;
     let a = new_socket_end(reg, q.job());
     let b = new_socket_end(reg, q.job());
-    for (me, other) in [(a, b), (b, a)] {
-        if let Some(KObj::Socket(s)) = reg.get_mut(me) {
-            s.peer = Some(other);
+    reg.with_pair(a, b, |x, y| {
+        if let (Some(KObj::Socket(x)), Some(KObj::Socket(y))) = (x, y) {
+            x.peer = Some(b);
+            y.peer = Some(a);
         }
-    }
+    });
     reg.settle(a);
     let ha = table
         .insert(reg, a, Rights::SOCKET)
@@ -2368,9 +2441,8 @@ pub fn socket_write_in(
     }
     let meter = reg.meter();
     let peer = socket_write_peer(reg, me)?;
-    let end_room = match reg.get(peer) {
-        Some(KObj::Socket(p)) => SOCKET_BUFFER - p.buf.len(),
-        _ => return Err(Status::PeerClosed),
+    let Some(end_room) = with_socket(reg, peer, |p| SOCKET_BUFFER - p.buf.len()) else {
+        return Err(Status::PeerClosed);
     };
     if data.is_empty() {
         return Ok(0);
@@ -2393,14 +2465,11 @@ pub fn socket_write_in(
 
 /// The peer a write on socket `me` goes to: BAD_STATE for a socket shut for writing, PEER_CLOSED without one.
 fn socket_write_peer(reg: &Kobjs, me: ObjId) -> Result<ObjId, Status> {
-    if matches!(reg.get(me), Some(KObj::Socket(s)) if s.shut) {
-        return Err(Status::BadState);
+    match with_socket(reg, me, |s| (s.shut, s.peer_closed, s.peer)) {
+        Some((true, _, _)) => Err(Status::BadState),
+        Some((false, false, peer)) => peer.ok_or(Status::PeerClosed),
+        _ => Err(Status::PeerClosed),
     }
-    match reg.get(me) {
-        Some(KObj::Socket(s)) if !s.peer_closed => s.peer,
-        _ => None,
-    }
-    .ok_or(Status::PeerClosed)
 }
 
 /// What the IPC backstop and the job of `peer` still allow a socket write (`meter` read before), NO_MEMORY for the backstop's nothing and QUOTA for the job's.
@@ -2426,20 +2495,21 @@ fn socket_append(
     data: &[u8],
 ) -> Result<usize, Status> {
     let peer = route.to();
-    let Some(KObj::Socket(p)) = reg.get_mut(peer) else {
-        return Err(Status::PeerClosed);
-    };
-    // Grow by doubling, but never past the buffer's bound, so the buffer is one block of at most 64 KiB (OD227 point 7).
-    let want = p.buf.len().saturating_add(data.len());
-    if want > p.buf.capacity() {
-        let to = want
-            .max(p.buf.capacity().saturating_mul(2))
-            .min(SOCKET_BUFFER.max(want));
-        p.buf
-            .try_reserve_exact(to.saturating_sub(p.buf.len()))
-            .map_err(|_| Status::NoMemory)?;
-    }
-    p.buf.extend(data);
+    with_socket(reg, peer, |p| {
+        // Grow by doubling, but never past the buffer's bound, so the buffer is one block of at most 64 KiB (OD227 point 7).
+        let want = p.buf.len().saturating_add(data.len());
+        if want > p.buf.capacity() {
+            let to = want
+                .max(p.buf.capacity().saturating_mul(2))
+                .min(SOCKET_BUFFER.max(want));
+            p.buf
+                .try_reserve_exact(to.saturating_sub(p.buf.len()))
+                .map_err(|_| Status::NoMemory)?;
+        }
+        p.buf.extend(data);
+        Ok(())
+    })
+    .ok_or(Status::PeerClosed)??;
     // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
     reg.settle_asserting(peer, signals::READABLE);
     reg.meter_add(data.len());
@@ -2470,42 +2540,50 @@ pub fn socket_claim(
     if max > SOCKET_BUFFER {
         return Err(Status::TooBig);
     }
-    let Some(KObj::Socket(s)) = reg.get(me) else {
-        return Err(Status::BadHandle);
-    };
-    let claim = ReadClaim {
-        obj: me,
-        mark: s.taken,
-    };
-    if max == 0 {
-        return Ok((claim, 0));
-    }
-    if s.buf.is_empty() {
-        let peer_shut = matches!(s.peer.and_then(|p| reg.get(p)), Some(KObj::Socket(p)) if p.shut);
-        return Err(if s.peer_closed || peer_shut {
+    let looked = with_socket(reg, me, |s| {
+        let claim = ReadClaim {
+            obj: me,
+            mark: s.taken,
+        };
+        if max == 0 {
+            return Ok((claim, 0));
+        }
+        if s.buf.is_empty() {
+            return Err((s.peer_closed, s.peer));
+        }
+        Ok((claim, max.min(s.buf.len())))
+    })
+    .ok_or(Status::BadHandle)?;
+    looked.map_err(|(peer_closed, peer)| {
+        // (the peer's state after this end's lock is let go: no object is locked under another)
+        let peer_shut = peer
+            .and_then(|p| with_socket(reg, p, |p| p.shut))
+            .unwrap_or(false);
+        if peer_closed || peer_shut {
             Status::PeerClosed
         } else {
             Status::ShouldWait
-        });
-    }
-    Ok((claim, max.min(s.buf.len())))
+        }
+    })
 }
 
-/// The first `n` bytes `claim` names, as the buffer's two halves (`None` once another read has taken from the end since the claim).
-pub fn claimed_stream<'a>(
-    reg: &'a Kobjs,
+/// `f` over the first `n` bytes `claim` names, as the buffer's two halves, under the end's lock (`None` once another read has taken from the
+/// end since the claim).
+pub fn claimed_stream<R>(
+    reg: &Kobjs,
     claim: &ReadClaim,
     n: usize,
-) -> Option<(&'a [u8], &'a [u8])> {
-    let Some(KObj::Socket(s)) = reg.get(claim.obj) else {
-        return None;
-    };
-    if s.taken != claim.mark || s.buf.len() < n {
-        return None;
-    }
-    let (a, b) = s.buf.as_slices();
-    let first = n.min(a.len());
-    Some((a.get(..first)?, b.get(..n.saturating_sub(first))?))
+    f: impl FnOnce(&[u8], &[u8]) -> R,
+) -> Option<R> {
+    with_socket(reg, claim.obj, |s| {
+        if s.taken != claim.mark || s.buf.len() < n {
+            return None;
+        }
+        let (a, b) = s.buf.as_slices();
+        let first = n.min(a.len());
+        Some(f(a.get(..first)?, b.get(..n.saturating_sub(first))?))
+    })
+    .flatten()
 }
 
 /// Take the `n` bytes `claim` names (the commit of peek, copy, commit). `Moved`: another read took from this end after the claim, so the
@@ -2523,18 +2601,19 @@ pub fn socket_commit(
     if me != claim.obj {
         return Err(CommitError::Moved);
     }
-    let Some(KObj::Socket(s)) = reg.get_mut(me) else {
-        return Err(Status::BadHandle.into());
-    };
-    if s.taken != claim.mark || s.buf.len() < n {
-        return Err(CommitError::Moved);
-    }
-    s.buf.drain(..n);
-    s.taken += n as u64;
-    if s.buf.is_empty() {
-        // give the memory back: an idle socket holds nothing
-        s.buf = VecDeque::new();
-    }
+    with_socket(reg, me, |s| {
+        if s.taken != claim.mark || s.buf.len() < n {
+            return Err(CommitError::Moved);
+        }
+        s.buf.drain(..n);
+        s.taken += n as u64;
+        if s.buf.is_empty() {
+            // give the memory back: an idle socket holds nothing
+            s.buf = VecDeque::new();
+        }
+        Ok(())
+    })
+    .ok_or(CommitError::from(Status::BadHandle))??;
     reg.settle(me);
     reg.meter_sub(n);
     credit_bytes(reg, jobs, me, n);
@@ -2553,10 +2632,10 @@ pub fn socket_read_in(
     // (the result is allocated before anything leaves the buffer, so a failed allocation loses no data)
     let mut out: Vec<u8> = Vec::new();
     out.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-    if let Some((a, b)) = claimed_stream(reg, &claim, n) {
+    claimed_stream(reg, &claim, n, |a, b| {
         out.extend_from_slice(a);
         out.extend_from_slice(b);
-    }
+    });
     socket_commit(reg, table, h, &claim, n, jobs).map_err(|e| match e {
         CommitError::Status(st) => st,
         // (not reached: nothing runs between this claim and its commit)
@@ -2570,9 +2649,7 @@ pub fn socket_read_in(
 /// Rights: WRITE.
 pub fn socket_shutdown(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
     let me = socket_of(reg, table, h, Rights::WRITE)?;
-    if let Some(KObj::Socket(s)) = reg.get_mut(me) {
-        s.shut = true;
-    }
+    with_socket(reg, me, |s| s.shut = true);
     reg.settle(me);
     Ok(())
 }
@@ -2605,22 +2682,27 @@ pub fn port_create_in(
 fn prune_port(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId) {
     let mut removed = 0usize;
     loop {
-        let (slot, obj) = match reg.get(port_obj) {
-            Some(KObj::Port(p)) if p.dead != NIL => {
-                let i = p.dead;
-                match p.binding(i) {
-                    Some(b) => (i, b.obj),
-                    None => return, // (the audit names this)
-                }
+        // (one take of the port per dead binding: the binding is looked at and unlinked under the same lock)
+        let step = with_port(reg, port_obj, |p| {
+            if p.dead == NIL {
+                return None;
             }
-            _ => break,
-        };
-        if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
+            let slot = p.dead;
+            let Some(obj) = p.binding(slot).map(|b| b.obj) else {
+                return Some(None); // (the audit names this)
+            };
             p.dead = p.slots.get(slot as usize).map_or(NIL, |s| s.link);
             p.list_remove(slot);
             p.free_slot(slot);
             p.bindings = p.bindings.saturating_sub(1);
-        }
+            Some(Some((slot, obj)))
+        })
+        .flatten();
+        let (slot, obj) = match step {
+            None => break,
+            Some(None) => return,
+            Some(Some(found)) => found,
+        };
         reg.bound_remove(obj, port_obj, slot);
         reg.watch_adjust(obj, -1);
         removed = removed.saturating_add(1);
@@ -2673,18 +2755,14 @@ fn bind_checks(
     let pe = table.get(port)?;
     let oe = table.get(object)?;
     let port_obj = port_of(reg, table, port, Rights::MANAGE)?;
-    match reg.get(oe.obj) {
-        Some(_) => {}
-        None => return Err(Status::BadHandle),
-    }
+    let Some(is_port) = reg.with_obj(oe.obj, |o| matches!(o, KObj::Port(_))) else {
+        return Err(Status::BadHandle);
+    };
     if !oe.rights.contains(Rights::WAIT) {
         return Err(Status::AccessDenied);
     }
     let _ = pe;
-    if mask == 0
-        || mask > u64::from(u32::MAX)
-        || (mask as u32) & !signals::WAITABLE != 0
-        || matches!(reg.get(oe.obj), Some(KObj::Port(_)))
+    if mask == 0 || mask > u64::from(u32::MAX) || (mask as u32) & !signals::WAITABLE != 0 || is_port
     {
         return Err(Status::InvalidArgs);
     }
@@ -2709,47 +2787,46 @@ fn bind_add(
     let port_obj = route.to();
     let obj = route.from();
     prune_port(reg, jobs, port_obj);
-    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
-        return Err(Status::BadHandle);
-    };
-    if p.find_key(key).is_some() {
-        return Err(Status::InvalidArgs);
-    }
-    // (KW1, AC7: a binding costs the system-wide queued-data backstop too, as a queued message does, so a port's list, which `port_wait_many`,
-    // `object_signals` and the commit of a bound object walk, is bounded by a figure the kernel fixes even for a job with no queued-data limit)
-    if reg.meter().saturating_add(BINDING_COST) > reg.ipc_cap() {
-        return Err(Status::NoMemory);
-    }
-    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
-        return Err(Status::BadHandle);
-    };
-    p.room(true).map_err(|_| Status::NoMemory)?;
+    let over = reg.meter().saturating_add(BINDING_COST) > reg.ipc_cap();
+    with_port(reg, port_obj, |p| {
+        if p.find_key(key).is_some() {
+            return Err(Status::InvalidArgs);
+        }
+        // (KW1, AC7: a binding costs the system-wide queued-data backstop too, as a queued message does, so a port's list, which `port_wait_many`,
+        // `object_signals` and the commit of a bound object walk, is bounded by a figure the kernel fixes even for a job with no queued-data limit)
+        if over {
+            return Err(Status::NoMemory);
+        }
+        p.room(true).map_err(|_| Status::NoMemory)
+    })
+    .ok_or(Status::BadHandle)??;
     reg.bound_reserve().map_err(|_| Status::NoMemory)?;
     // a binding costs queued-data budget of the port's job, like a queued message would
     charge_bytes(reg, jobs, port_obj, BINDING_COST)?;
     // (OF3) ready already? then it joins the list now, behind what is waiting: it became ready when it was bound
     let signals = object_signals(reg, obj);
-    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
-        return Err(Status::BadHandle);
-    };
-    let slot = p.take_slot(Item::Binding(Binding {
-        via,
-        obj,
-        mask,
-        key,
-        oneshot: flags & abi::port_flags::ONESHOT != 0,
-        edge: flags & abi::port_flags::EDGE != 0,
-        // (an EDGE binding reports, once, the bits of its mask that are set when it is made: Linux's first report of EPOLLET)
-        pending: if flags & abi::port_flags::EDGE != 0 {
-            signals.unwrap_or(0) & mask
-        } else {
-            0
-        },
-        armed: true,
-        dead: false,
-    }));
-    p.bindings = p.bindings.saturating_add(1);
-    p.note(slot, signals);
+    let slot = with_port(reg, port_obj, |p| {
+        let slot = p.take_slot(Item::Binding(Binding {
+            via,
+            obj,
+            mask,
+            key,
+            oneshot: flags & abi::port_flags::ONESHOT != 0,
+            edge: flags & abi::port_flags::EDGE != 0,
+            // (an EDGE binding reports, once, the bits of its mask that are set when it is made: Linux's first report of EPOLLET)
+            pending: if flags & abi::port_flags::EDGE != 0 {
+                signals.unwrap_or(0) & mask
+            } else {
+                0
+            },
+            armed: true,
+            dead: false,
+        }));
+        p.bindings = p.bindings.saturating_add(1);
+        p.note(slot, signals);
+        slot
+    })
+    .ok_or(Status::BadHandle)?;
     reg.meter_add(BINDING_COST);
     reg.watch_adjust(obj, 1);
     reg.bound_add(obj, port_obj, slot);
@@ -2800,10 +2877,7 @@ fn end_object_bindings(
     while let Some((port, slot)) = reg.bound_next(obj, after) {
         after = Some((port, slot));
         reg.port_units_add(1);
-        let via = match reg.get(port) {
-            Some(KObj::Port(p)) => p.binding(slot).map(|b| b.via),
-            _ => None,
-        };
+        let via = with_port(reg, port, |p| p.binding(slot).map(|b| b.via)).flatten();
         let Some(via) = via else { continue };
         if !gone.contains(&(obj, via.0, via.1)) {
             continue;
@@ -2818,7 +2892,7 @@ fn end_object_bindings(
 /// Binding `slot` of `port`, which names `obj`, is removed: out of the ready list, its slot freed, its entry of the index and its watch gone (the caller
 /// settles the meter and the charge).
 fn remove_binding(reg: &mut Kobjs, port: ObjId, slot: u32, obj: ObjId) {
-    if let Some(KObj::Port(p)) = reg.get_mut(port) {
+    with_port(reg, port, |p| {
         let dead = p.binding(slot).is_some_and(|b| b.dead);
         if dead {
             // (off the dead chain too: it is a singly linked chain, found by walking; a dead binding ended by its handle going is rare)
@@ -2839,7 +2913,7 @@ fn remove_binding(reg: &mut Kobjs, port: ObjId, slot: u32, obj: ObjId) {
         p.list_remove(slot);
         p.free_slot(slot);
         p.bindings = p.bindings.saturating_sub(1);
-    }
+    });
     reg.bound_remove(obj, port, slot);
     reg.watch_adjust(obj, -1);
 }
@@ -2853,11 +2927,11 @@ pub fn port_unbind_in(
 ) -> Result<(), Status> {
     let port_obj = port_of(reg, table, port, Rights::MANAGE)?;
     prune_port(reg, jobs, port_obj);
-    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
-        return Err(Status::BadHandle);
-    };
-    let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
-    let gone_obj = p.binding(at).ok_or(Status::InvalidArgs)?.obj;
+    let (at, gone_obj) = with_port(reg, port_obj, |p| {
+        let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
+        Ok((at, p.binding(at).ok_or(Status::InvalidArgs)?.obj))
+    })
+    .ok_or(Status::BadHandle)??;
     remove_binding(reg, port_obj, at, gone_obj);
     reg.meter_sub(BINDING_COST);
     credit_bytes(reg, jobs, port_obj, BINDING_COST);
@@ -2876,14 +2950,19 @@ fn take_head(
     port_obj: ObjId,
     user_ok: bool,
 ) -> Result<Option<PortItem>, Status> {
-    let (head, is_packet) = match reg.get(port_obj) {
-        Some(KObj::Port(p)) if p.head == NIL => return Ok(None),
-        Some(KObj::Port(p)) => match p.slots.get(p.head as usize).map(|s| &s.item) {
-            Some(Item::Packet(_)) => (p.head, true),
-            Some(Item::Binding(_)) => (p.head, false),
-            _ => return Err(Status::BadState), // (a free slot in the list: the audit names this)
-        },
-        _ => return Err(Status::BadHandle),
+    let head = with_port(reg, port_obj, |p| {
+        if p.head == NIL {
+            return Ok(None);
+        }
+        match p.slots.get(p.head as usize).map(|s| &s.item) {
+            Some(Item::Packet(_)) => Ok(Some((p.head, true))),
+            Some(Item::Binding(_)) => Ok(Some((p.head, false))),
+            _ => Err(Status::BadState), // (a free slot in the list: the audit names this)
+        }
+    })
+    .ok_or(Status::BadHandle)??;
+    let Some((head, is_packet)) = head else {
+        return Ok(None);
     };
     reg.port_units_add(1);
     if is_packet {
@@ -2905,7 +2984,7 @@ fn take_packet(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId, head: u32) -> 
     };
     // (the negative control `fault-port-packet-twice`: the packet is reported and stays queued, so it is reported again)
     let keep = cfg!(feature = "fault-port-packet-twice");
-    if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
+    with_port(reg, port_obj, |p| {
         if let Some(Item::Packet(k)) = p.slots.get(head as usize).map(|s| &s.item) {
             item = PortItem::User {
                 key: k.key,
@@ -2917,7 +2996,7 @@ fn take_packet(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId, head: u32) -> 
             p.free_slot(head);
             p.packets = p.packets.saturating_sub(1);
         }
-    }
+    });
     if !keep {
         reg.meter_sub(PACKET_COST);
         // (the negative control `fault-port-no-credit`: the charge is not given back)
@@ -2931,12 +3010,11 @@ fn take_packet(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId, head: u32) -> 
 /// The head of the list is a binding: report it with the signals its object shows now; a level binding goes to the tail, a one-shot leaves the list.
 #[inline(never)] // (KT13)
 fn report_binding(reg: &mut Kobjs, port_obj: ObjId, head: u32) -> PortItem {
-    let Some((obj, mask, key, oneshot, edge, pending)) = (match reg.get(port_obj) {
-        Some(KObj::Port(p)) => p
-            .binding(head)
-            .map(|b| (b.obj, b.mask, b.key, b.oneshot, b.edge, b.pending)),
-        _ => None,
-    }) else {
+    let Some((obj, mask, key, oneshot, edge, pending)) = with_port(reg, port_obj, |p| {
+        p.binding(head)
+            .map(|b| (b.obj, b.mask, b.key, b.oneshot, b.edge, b.pending))
+    })
+    .flatten() else {
         return PortItem::Signal {
             key: 0,
             observed: 0,
@@ -2948,7 +3026,7 @@ fn report_binding(reg: &mut Kobjs, port_obj: ObjId, head: u32) -> PortItem {
     } else {
         object_signals(reg, obj).map_or(0, |s| s & mask)
     };
-    if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
+    with_port(reg, port_obj, |p| {
         if oneshot {
             p.list_remove(head);
             if let Some(b) = p.binding_mut(head) {
@@ -2966,7 +3044,7 @@ fn report_binding(reg: &mut Kobjs, port_obj: ObjId, head: u32) -> PortItem {
             p.list_push(head);
         }
         // (the negative control `fault-port-binding-starves`: it stays at the head, so the bindings behind it are never reported)
-    }
+    });
     PortItem::Signal { key, observed }
 }
 
@@ -3006,10 +3084,7 @@ pub fn port_poll_in(
 /// anything. Needs WAIT on the port.
 pub fn port_listed_in(reg: &Kobjs, table: &dyn Lookup, port: Handle) -> Result<usize, Status> {
     let port_obj = port_of(reg, table, port, Rights::WAIT)?;
-    match reg.get(port_obj) {
-        Some(KObj::Port(p)) => Ok(p.listed),
-        _ => Err(Status::BadHandle),
-    }
+    with_port(reg, port_obj, |p| p.listed).ok_or(Status::BadHandle)
 }
 
 /// Up to `max` items at once (`port_wait_many`, AB4): the oldest first, each at most once, as `max` successive `port_poll_one_in` calls would give them (a
@@ -3025,10 +3100,7 @@ pub fn port_poll_many_in(
 ) -> Result<Vec<PortItem>, Status> {
     let port_obj = port_of(reg, table, port, Rights::WAIT)?;
     prune_port(reg, jobs, port_obj);
-    let n = match reg.get(port_obj) {
-        Some(KObj::Port(p)) => p.listed.min(max),
-        _ => return Err(Status::BadHandle),
-    };
+    let n = with_port(reg, port_obj, |p| p.listed.min(max)).ok_or(Status::BadHandle)?;
     // (the list is reserved before anything is taken: NO_MEMORY here leaves the port as it was, T248)
     let mut out: Vec<PortItem> = Vec::new();
     out.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
@@ -3066,20 +3138,20 @@ pub fn port_queue_in(
     if reg.meter().saturating_add(PACKET_COST) > reg.ipc_cap() {
         return Err(Status::NoMemory);
     }
-    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
-        return Err(Status::BadHandle);
-    };
-    p.room(false).map_err(|_| Status::NoMemory)?;
+    with_port(reg, port_obj, |p| {
+        p.room(false).map_err(|_| Status::NoMemory)
+    })
+    .ok_or(Status::BadHandle)??;
     charge_bytes(reg, jobs, port_obj, PACKET_COST)?;
-    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
-        return Err(Status::BadHandle);
-    };
-    let slot = p.take_slot(Item::Packet(Packet { key, payload }));
-    p.packets = p.packets.saturating_add(1);
-    p.list_push(slot);
+    with_port(reg, port_obj, |p| {
+        let slot = p.take_slot(Item::Packet(Packet { key, payload }));
+        p.packets = p.packets.saturating_add(1);
+        p.list_push(slot);
+    })
+    .ok_or(Status::BadHandle)?;
     reg.settle_port(port_obj);
     reg.meter_add(PACKET_COST);
-    // (the port was borrowed with `get_mut`, which logged it as touched: the commit wakes its waiters)
+    // (`settle_port` wakes the port's waiters)
     Ok(())
 }
 
@@ -3094,22 +3166,20 @@ pub fn port_rearm_in(
 ) -> Result<(), Status> {
     let port_obj = port_of(reg, table, port, Rights::MANAGE)?;
     prune_port(reg, jobs, port_obj);
-    let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
-        return Err(Status::BadHandle);
-    };
-    let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
-    let obj = match p.binding_mut(at) {
-        Some(b) => {
-            b.armed = true;
-            b.obj
+    let (at, obj) = with_port(reg, port_obj, |p| {
+        let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
+        match p.binding_mut(at) {
+            Some(b) => {
+                b.armed = true;
+                Ok((at, b.obj))
+            }
+            None => Err(Status::InvalidArgs),
         }
-        None => return Err(Status::InvalidArgs),
-    };
-    // (ready at once if its object's signals match now: it joins the list, behind what is waiting)
+    })
+    .ok_or(Status::BadHandle)??;
+    // (ready at once if its object's signals match now: it joins the list, behind what is waiting; read with the port's lock let go)
     let signals = object_signals(reg, obj);
-    if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
-        p.note(at, signals);
-    }
+    with_port(reg, port_obj, |p| p.note(at, signals));
     reg.settle_port(port_obj);
     Ok(())
 }
@@ -3118,10 +3188,8 @@ pub fn port_rearm_in(
 /// gone): `(koid, peer_koid)`. A process can use it to see that two handles it holds are the two
 /// ends of one channel.
 pub fn object_info(reg: &Kobjs, table: &dyn Lookup, h: Handle) -> Result<(u64, u64), Status> {
-    let r = resolve(reg, table, h, None, Rights::NONE)?;
-    let peer = r
-        .obj
-        .peer()
+    let (r, peer) = resolve_with(reg, table, h, None, Rights::NONE, |o| o.peer())?;
+    let peer = peer
         .filter(|&p| reg.is_alive(p))
         .and_then(|p| reg.koid(p))
         .unwrap_or(0);
@@ -3245,11 +3313,18 @@ pub fn interrupt_kind_of(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, Option<VectorRef>), Status> {
-    let r = resolve(reg, table, h, Some(abi::info::kind::INTERRUPT), need)?;
-    match r.obj {
-        KObj::Interrupt(i) => Ok((r.id, i.vector)),
-        _ => Err(Status::WrongType),
-    }
+    let (r, v) = resolve_with(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::INTERRUPT),
+        need,
+        |o| match o {
+            KObj::Interrupt(i) => Ok(i.vector),
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    Ok((r.id, v?))
 }
 
 /// The source of an interrupt object handle that carries `need`.
@@ -3259,55 +3334,73 @@ pub fn interrupt_of(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, u32), Status> {
-    let r = resolve(reg, table, h, Some(abi::info::kind::INTERRUPT), need)?;
-    match r.obj {
-        KObj::Interrupt(i) => Ok((r.id, i.irq)),
-        _ => Err(Status::WrongType),
-    }
+    let (r, irq) = resolve_with(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::INTERRUPT),
+        need,
+        |o| match o {
+            KObj::Interrupt(i) => Ok(i.irq),
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    Ok((r.id, irq?))
 }
 
 /// The source fired: returns true if `obj` is a live interrupt object for `irq` that was not
 /// already waiting for its ack (the caller has already masked the source).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a u64 claim counter
 pub fn interrupt_fire(reg: &mut Kobjs, obj: ObjId, irq: u32) -> bool {
-    match reg.get_mut(obj) {
-        Some(KObj::Interrupt(i)) if i.irq == irq && i.vector.is_none() => {
+    let first = with_interrupt(reg, obj, |i| {
+        if i.irq == irq && i.vector.is_none() {
             i.claims += 1;
             let first = !i.fired;
             i.fired = true;
+            Some(first)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    match first {
+        Some(first) => {
             reg.settle_asserting(obj, signals::INTERRUPT);
             first
         }
-        _ => false,
+        None => false,
     }
 }
 
 /// Acknowledge: BAD_STATE unless the source fired. Returns the source to unmask and the number
 /// of claims so far.
 pub fn interrupt_ack(reg: &mut Kobjs, obj: ObjId) -> Result<(u32, u64), Status> {
-    match reg.get_mut(obj) {
-        Some(KObj::Interrupt(i)) if i.fired && i.vector.is_none() => {
+    let r = with_interrupt(reg, obj, |i| {
+        if i.fired && i.vector.is_none() {
             i.fired = false;
-            let r = (i.irq, i.claims);
-            reg.settle(obj);
-            Ok(r)
+            Ok((i.irq, i.claims))
+        } else {
+            Err(Status::BadState)
         }
-        Some(KObj::Interrupt(_)) => Err(Status::BadState),
-        _ => Err(Status::BadHandle),
-    }
+    })
+    .ok_or(Status::BadHandle)??;
+    reg.settle(obj);
+    Ok(r)
 }
 
 /// A message arrived for the vector object `obj` (a vector-routed interrupt, IOMMU-SPEC 8): count the claim and assert INTERRUPT (WOB3: each firing asserts).
 /// True if it was not already waiting for its ack; false for an object that is not a live vector interrupt (`kcore::iovec`).
 pub fn interrupt_vector_fire(reg: &mut Kobjs, obj: ObjId) -> bool {
-    let first = match reg.get_mut(obj) {
-        Some(KObj::Interrupt(i)) if i.vector.is_some() => {
+    let Some(first) = with_interrupt(reg, obj, |i| {
+        i.vector.is_some().then(|| {
             i.claims = i.claims.saturating_add(1);
             let first = !i.fired;
             i.fired = true;
             first
-        }
-        _ => return false,
+        })
+    })
+    .flatten() else {
+        return false;
     };
     reg.settle_asserting(obj, signals::INTERRUPT);
     first
@@ -3315,33 +3408,31 @@ pub fn interrupt_vector_fire(reg: &mut Kobjs, obj: ObjId) -> bool {
 
 /// Has the interrupt object `obj` fired and not been acknowledged yet (false for anything else)?
 pub fn interrupt_fired(reg: &Kobjs, obj: ObjId) -> bool {
-    matches!(reg.get(obj), Some(KObj::Interrupt(i)) if i.fired)
+    with_interrupt(reg, obj, |i| i.fired).unwrap_or(false)
 }
 
 /// The claims counted so far on the interrupt object `obj` (0 for anything else).
 pub fn interrupt_claims(reg: &Kobjs, obj: ObjId) -> u64 {
-    match reg.get(obj) {
-        Some(KObj::Interrupt(i)) => i.claims,
-        _ => 0,
-    }
+    with_interrupt(reg, obj, |i| i.claims).unwrap_or(0)
 }
 
 /// The vector route of the interrupt object `obj` (`None` for a wired source or anything else).
 pub fn interrupt_vector(reg: &Kobjs, obj: ObjId) -> Option<VectorRef> {
-    match reg.get(obj) {
-        Some(KObj::Interrupt(i)) => i.vector,
-        _ => None,
-    }
+    with_interrupt(reg, obj, |i| i.vector).flatten()
 }
 
 /// Acknowledge the vector interrupt object `obj`: clear `fired` and the INTERRUPT signal. BAD_STATE if it had not fired, BAD_HANDLE if it is not an
 /// interrupt object (`kcore::iovec`'s `ack`).
 pub fn interrupt_vector_clear(reg: &mut Kobjs, obj: ObjId) -> Result<(), Status> {
-    match reg.get_mut(obj) {
-        Some(KObj::Interrupt(i)) if i.fired => i.fired = false,
-        Some(KObj::Interrupt(_)) => return Err(Status::BadState),
-        _ => return Err(Status::BadHandle),
-    }
+    with_interrupt(reg, obj, |i| {
+        if i.fired {
+            i.fired = false;
+            Ok(())
+        } else {
+            Err(Status::BadState)
+        }
+    })
+    .ok_or(Status::BadHandle)??;
     reg.settle(obj);
     Ok(())
 }
@@ -3381,22 +3472,24 @@ pub fn iodomain_of(
     h: Handle,
     need: impl Into<Need<kind::Domain>>,
 ) -> Result<IoDomainRef, Status> {
-    let r = resolve(
+    let (r, d) = resolve_with(
         reg,
         table,
         h,
         Some(abi::info::kind::DEVICE_DOMAIN),
         need.into().rights(),
+        |o| match o {
+            KObj::IoDomain(d) => Ok((d.domain, d.job, d.destroyed)),
+            _ => Err(Status::WrongType),
+        },
     )?;
-    match r.obj {
-        KObj::IoDomain(d) => Ok(IoDomainRef {
-            obj: r.id,
-            domain: d.domain,
-            job: d.job,
-            destroyed: d.destroyed,
-        }),
-        _ => Err(Status::WrongType),
-    }
+    let (domain, job, destroyed) = d?;
+    Ok(IoDomainRef {
+        obj: r.id,
+        domain,
+        job,
+        destroyed,
+    })
 }
 
 /// Raise or clear DEVICE_FAULT on a device-domain object (the fault path and `iodomain_fault_read`); false if `obj` is not one.
@@ -3410,25 +3503,16 @@ pub fn iodomain_fault_added(reg: &mut Kobjs, obj: ObjId) -> bool {
 }
 
 fn iodomain_fault(reg: &mut Kobjs, obj: ObjId, fault: bool, assert: bool) -> bool {
-    match reg.get_mut(obj) {
-        Some(KObj::IoDomain(d)) => {
-            d.fault = fault;
-            reg.settle_asserting(obj, if assert { signals::DEVICE_FAULT } else { 0 });
-            true
-        }
-        _ => false,
+    if with_iodomain(reg, obj, |d| d.fault = fault).is_none() {
+        return false;
     }
+    reg.settle_asserting(obj, if assert { signals::DEVICE_FAULT } else { 0 });
+    true
 }
 
 /// Mark a device-domain object destroyed (`iodomain_destroy`); true if it was not already.
 pub fn iodomain_mark_destroyed(reg: &mut Kobjs, obj: ObjId) -> bool {
-    match reg.get_mut(obj) {
-        Some(KObj::IoDomain(d)) if !d.destroyed => {
-            d.destroyed = true;
-            true
-        }
-        _ => false,
-    }
+    with_iodomain(reg, obj, |d| !core::mem::replace(&mut d.destroyed, true)).unwrap_or(false)
 }
 
 /// Check that `h` is a root resource handle with MANAGE (the right to mint).
@@ -3507,11 +3591,17 @@ pub fn sync_job_signals(reg: &mut Kobjs, jobs: &Jobs, job: JobId) {
         let mut after = None;
         while let Some(o) = reg.tracked_next(key, after) {
             after = Some(o);
-            if matches!(reg.get(o), Some(KObj::Job(j)) if j.no_processes != want) {
-                // (`get_mut` logs the object as touched: the wait table looks at it at the next commit)
-                if let Some(KObj::Job(j)) = reg.get_mut(o) {
-                    j.no_processes = want;
-                }
+            // (one take: the object's word changes only when its flag does, and `settle` tells its observers)
+            let changed = reg
+                .with_obj(o, |obj| match obj {
+                    KObj::Job(j) if j.no_processes != want => {
+                        j.no_processes = want;
+                        true
+                    }
+                    _ => false,
+                })
+                .unwrap_or(false);
+            if changed {
                 reg.settle(o);
             }
         }
@@ -3538,17 +3628,23 @@ pub fn pressure_object_create_in(
 }
 
 /// Bring every pressure object up to date with `level` (T320): called at the wake commit, with the object lock held, when the level the ledger and
-/// the frame allocator noted differs from the one the objects show. Only the objects whose level changes are touched (`get_mut` logs them: the
-/// wait table looks at them in the same commit), so a waiter wakes once per change. Reads no lock of the ledger or the frames: `level` is the
+/// the frame allocator noted differs from the one the objects show. Only the objects whose level changes are touched (`settle` tells their
+/// observers in the same commit), so a waiter wakes once per change. Reads no lock of the ledger or the frames: `level` is the
 /// cell's word.
 pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
     let mut after = None;
     while let Some(o) = reg.tracked_next(PRESSURE_KEY, after) {
         after = Some(o);
-        if matches!(reg.get(o), Some(KObj::Pressure(p)) if p.level != level) {
-            if let Some(KObj::Pressure(p)) = reg.get_mut(o) {
-                p.level = level;
-            }
+        let changed = reg
+            .with_obj(o, |obj| match obj {
+                KObj::Pressure(p) if p.level != level => {
+                    p.level = level;
+                    true
+                }
+                _ => false,
+            })
+            .unwrap_or(false);
+        if changed {
             reg.settle(o);
         }
     }
@@ -3590,17 +3686,18 @@ fn timer_of(
     h: Handle,
     need: impl Into<Need<kind::Timer>>,
 ) -> Result<(ObjId, u32), Status> {
-    let r = resolve(
+    let (r, slot) = resolve_with(
         reg,
         table,
         h,
         Some(abi::info::kind::TIMER),
         need.into().rights(),
+        |o| match o {
+            KObj::Timer(t) => Ok(t.slot),
+            _ => Err(Status::WrongType),
+        },
     )?;
-    match r.obj {
-        KObj::Timer(t) => Ok((r.id, t.slot)),
-        _ => Err(Status::WrongType),
-    }
+    Ok((r.id, slot?))
 }
 
 /// The handle checks of `timer_set` alone (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), before the record is read: the record's errors come after them.
@@ -3618,31 +3715,27 @@ fn cpu_subject_of(
     h: Handle,
 ) -> Result<crate::timer::CpuSubject, Status> {
     use crate::timer::CpuSubject;
-    let r = resolve(reg, table, h, None, Rights::NONE)?;
-    let allowed = r.rights.contains(Rights::INSPECT);
-    match (clock, r.obj) {
-        (abi::timer::CLOCK_THREAD_CPU, KObj::Thread(t)) => {
-            if !allowed {
-                return Err(Status::AccessDenied);
-            }
-            Ok(match t.tid {
-                Some(tid) if !t.terminated && !t.gone => CpuSubject::Thread(tid),
-                _ => CpuSubject::Gone,
-            })
-        }
+    // (the subject is read under the object's lock; the right is checked after, in the same order: a kind that does not match is WRONG_TYPE first)
+    let (r, subject) = resolve_with(reg, table, h, None, Rights::NONE, |o| match (clock, o) {
+        (abi::timer::CLOCK_THREAD_CPU, KObj::Thread(t)) => Some(Ok(match t.tid {
+            Some(tid) if !t.terminated && !t.gone => CpuSubject::Thread(tid),
+            _ => CpuSubject::Gone,
+        })),
         (abi::timer::CLOCK_PROCESS_CPU, KObj::Process(p)) => {
-            if !allowed {
-                return Err(Status::AccessDenied);
-            }
-            if p.terminated || p.clock == crate::cpuclock::RELEASED {
+            Some(if p.terminated || p.clock == crate::cpuclock::RELEASED {
                 Ok(CpuSubject::Gone)
             } else if p.clock == 0 {
                 Err(Status::NoMemory)
             } else {
                 Ok(CpuSubject::Process(p.clock))
-            }
+            })
         }
-        _ => Err(Status::WrongType),
+        _ => None,
+    })?;
+    match subject {
+        None => Err(Status::WrongType),
+        Some(_) if !r.rights.contains(Rights::INSPECT) => Err(Status::AccessDenied),
+        Some(found) => found,
     }
 }
 
@@ -3773,18 +3866,17 @@ pub fn job_of(
     h: Handle,
     need: impl Into<Need<kind::Job>>,
 ) -> Result<JobId, Status> {
-    match resolve(
+    resolve_map(
         reg,
         table,
         h,
         Some(abi::info::kind::JOB),
         need.into().rights(),
-    )?
-    .obj
-    {
-        KObj::Job(j) => Ok(j.id),
-        _ => Err(Status::WrongType),
-    }
+        |o| match o {
+            KObj::Job(j) => Ok(j.id),
+            _ => Err(Status::WrongType),
+        },
+    )
 }
 
 /// The job a creating call charges (AC4, SYSCALLS.md P5): 0 is the caller's own job `own`; any other value must be a job handle with MANAGE (BAD_HANDLE, WRONG_TYPE,
@@ -3817,10 +3909,17 @@ pub fn pager_object_create_in(
 
 /// The pager id behind a pager handle that carries `need`.
 pub fn pager_of(reg: &Kobjs, table: &dyn Lookup, h: Handle, need: Rights) -> Result<u64, Status> {
-    match resolve(reg, table, h, Some(abi::info::kind::PAGER), need)?.obj {
-        KObj::Pager(id) => Ok(*id),
-        _ => Err(Status::WrongType),
-    }
+    resolve_map(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::PAGER),
+        need,
+        |o| match o {
+            KObj::Pager(id) => Ok(*id),
+            _ => Err(Status::WrongType),
+        },
+    )
 }
 
 /// The VMO store id behind a VMO handle that carries `need`.
@@ -3830,18 +3929,17 @@ pub fn vmo_of(
     h: Handle,
     need: impl Into<Need<kind::Vmo>>,
 ) -> Result<u64, Status> {
-    match resolve(
+    resolve_map(
         reg,
         table,
         h,
         Some(abi::info::kind::VMO),
         need.into().rights(),
-    )?
-    .obj
-    {
-        KObj::Vmo(id) => Ok(*id),
-        _ => Err(Status::WrongType),
-    }
+        |o| match o {
+            KObj::Vmo(id) => Ok(*id),
+            _ => Err(Status::WrongType),
+        },
+    )
 }
 
 /// A process object for `pid`, with a handle in `table` (default process rights).
@@ -3923,24 +4021,21 @@ pub fn process_object_create_own_in(
 /// Give the process object `obj` its CPU clock (OF2): the tag of the record the kernel took from the scheduler's `ClockTable` for the process. Every object that
 /// stands for the process (a creator's, a `process_self` view) carries the same tag.
 pub fn process_set_clock(reg: &mut Kobjs, obj: ObjId, clock: crate::cpuclock::ClockTag) {
-    if let Some(KObj::Process(p)) = reg.get_mut(obj) {
+    with_process(reg, obj, |p| {
         p.clock = clock;
-    }
+    });
 }
 
 /// Record that `hold` (a handle in the kernel's table) keeps the process object `obj` alive for the loader's process (see `ProcessObj::kernel_hold`).
 pub fn process_set_kernel_hold(reg: &mut Kobjs, obj: ObjId, hold: Handle) {
-    if let Some(KObj::Process(p)) = reg.get_mut(obj) {
+    with_process(reg, obj, |p| {
         p.kernel_hold = Some(hold);
-    }
+    });
 }
 
 /// Take the kernel's hold on the process object `obj` (once): the handle the teardown closes.
 pub fn process_take_kernel_hold(reg: &mut Kobjs, obj: ObjId) -> Option<Handle> {
-    match reg.get_mut(obj) {
-        Some(KObj::Process(p)) => p.kernel_hold.take(),
-        _ => None,
-    }
+    with_process(reg, obj, |p| p.kernel_hold.take()).flatten()
 }
 
 /// The process object behind a process handle that carries `need`: its id and state.
@@ -3950,33 +4045,35 @@ pub fn process_of(
     h: Handle,
     need: impl Into<Need<kind::Process>>,
 ) -> Result<(ObjId, u64, bool, i32), Status> {
-    let r = resolve(
+    let (r, p) = resolve_with(
         reg,
         table,
         h,
         Some(abi::info::kind::PROCESS),
         need.into().rights(),
+        |o| match o {
+            KObj::Process(p) => Ok((p.pid, p.terminated, p.exit_code)),
+            _ => Err(Status::WrongType),
+        },
     )?;
-    match r.obj {
-        KObj::Process(p) => Ok((r.id, p.pid, p.terminated, p.exit_code)),
-        _ => Err(Status::WrongType),
-    }
+    let (pid, terminated, code) = p?;
+    Ok((r.id, pid, terminated, code))
 }
 
 /// Record that the process behind `obj` has ended (raises TERMINATED).
 pub fn process_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
-    if let Some(KObj::Process(p)) = reg.get_mut(obj) {
+    with_process(reg, obj, |p| {
         p.terminated = true;
         p.exit_code = code;
-    }
+    });
     reg.settle(obj);
 }
 
 /// Record that the process behind `obj` was stopped or continued (raises or clears STOPPED).
 pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool) {
-    if let Some(KObj::Process(p)) = reg.get_mut(obj) {
+    with_process(reg, obj, |p| {
         p.stopped = stopped;
-    }
+    });
     reg.settle(obj);
 }
 
@@ -3984,28 +4081,28 @@ pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool) {
 /// Record the kernel thread a thread object stands for.
 /// The thread behind `obj` ended with its process (OF2): a timer set on its CPU clock now finds its subject gone.
 pub fn thread_set_gone(reg: &mut Kobjs, obj: ObjId) {
-    if let Some(KObj::Thread(t)) = reg.get_mut(obj) {
+    with_thread(reg, obj, |t| {
         t.gone = true;
-    }
+    });
 }
 
 /// The process behind `obj` has run at least `ns` (OF2: its CPU clock's total when it ends, which counts what its object's own sum may have missed).
 pub fn process_cpu_floor(reg: &mut Kobjs, obj: ObjId, ns: u64) {
-    if let Some(KObj::Process(p)) = reg.get_mut(obj) {
+    with_process(reg, obj, |p| {
         p.cpu_ns = p.cpu_ns.max(ns);
-    }
+    });
 }
 
 pub fn thread_set_tid(reg: &mut Kobjs, obj: ObjId, tid: u64) {
-    if let Some(KObj::Thread(t)) = reg.get_mut(obj) {
+    with_thread(reg, obj, |t| {
         t.tid = Some(tid);
-    }
+    });
 }
 
 pub fn thread_set_suspended(reg: &mut Kobjs, obj: ObjId, suspended: bool) {
-    if let Some(KObj::Thread(t)) = reg.get_mut(obj) {
+    with_thread(reg, obj, |t| {
         t.suspended = suspended && !t.terminated;
-    }
+    });
     reg.settle(obj);
 }
 
@@ -4035,11 +4132,14 @@ pub fn exception_of(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, ExceptionObj), Status> {
-    let r = resolve(reg, table, h, Some(abi::info::kind::EXCEPTION), need)?;
-    match r.obj {
-        KObj::Exception(e) => Ok((
-            r.id,
-            ExceptionObj {
+    let (r, e) = resolve_with(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::EXCEPTION),
+        need,
+        |o| match o {
+            KObj::Exception(e) => Ok(ExceptionObj {
                 pid: e.pid,
                 tid: e.tid,
                 kind: e.kind,
@@ -4049,28 +4149,36 @@ pub fn exception_of(
                 level: e.level,
                 serial: e.serial,
                 resolved: e.resolved,
-            },
-        )),
-        _ => Err(Status::WrongType),
-    }
+            }),
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    Ok((r.id, e?))
 }
 
 /// Mark the exception object resolved (it is acted on once).
 /// Has the peer of channel end `h` (a handle in `table`) closed its end?
 pub fn channel_peer_closed(reg: &Kobjs, table: &dyn Lookup, h: Handle) -> bool {
-    match resolve(reg, table, h, Some(abi::info::kind::CHANNEL), Rights::NONE) {
-        Ok(ObjRef {
-            obj: KObj::Channel(c),
-            ..
-        }) => c.peer_closed,
-        _ => true,
+    match resolve_with(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::CHANNEL),
+        Rights::NONE,
+        |o| match o {
+            KObj::Channel(c) => c.peer_closed,
+            _ => true,
+        },
+    ) {
+        Ok((_, closed)) => closed,
+        Err(_) => true,
     }
 }
 
 pub fn exception_set_resolved(reg: &mut Kobjs, obj: ObjId) {
-    if let Some(KObj::Exception(e)) = reg.get_mut(obj) {
+    with_exception(reg, obj, |e| {
         e.resolved = true;
-    }
+    });
 }
 
 /// A thread object for a user thread of `pid`, with a handle in `table` (default thread rights).
@@ -4140,10 +4248,17 @@ pub fn thread_of(
     h: Handle,
     need: Rights,
 ) -> Result<(bool, i32), Status> {
-    match resolve(reg, table, h, Some(abi::info::kind::THREAD), need)?.obj {
-        KObj::Thread(t) => Ok((t.terminated, t.exit_code)),
-        _ => Err(Status::WrongType),
-    }
+    resolve_map(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::THREAD),
+        need,
+        |o| match o {
+            KObj::Thread(t) => Ok((t.terminated, t.exit_code)),
+            _ => Err(Status::WrongType),
+        },
+    )
 }
 
 /// What the THREAD topic's CPU time needs (AB6): the thread object, its process, whether it has ended, and its final CPU nanoseconds (meaningful once ended).
@@ -4153,11 +4268,19 @@ pub fn thread_cpu_info(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, u64, bool, u64), Status> {
-    let r = resolve(reg, table, h, Some(abi::info::kind::THREAD), need)?;
-    match r.obj {
-        KObj::Thread(t) => Ok((r.id, t.pid, t.terminated, t.cpu_ns)),
-        _ => Err(Status::WrongType),
-    }
+    let (r, t) = resolve_with(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::THREAD),
+        need,
+        |o| match o {
+            KObj::Thread(t) => Ok((t.pid, t.terminated, t.cpu_ns)),
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    let (pid, terminated, ns) = t?;
+    Ok((r.id, pid, terminated, ns))
 }
 
 /// What the PROCESS topic's CPU time needs (AB6): its pid, whether it has ended, and the CPU nanoseconds of its ended threads (all of them once it has ended).
@@ -4167,10 +4290,17 @@ pub fn process_cpu_info(
     h: Handle,
     need: Rights,
 ) -> Result<(u64, bool, u64), Status> {
-    match resolve(reg, table, h, Some(abi::info::kind::PROCESS), need)?.obj {
-        KObj::Process(p) => Ok((p.pid, p.terminated, p.cpu_ns)),
-        _ => Err(Status::WrongType),
-    }
+    resolve_map(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::PROCESS),
+        need,
+        |o| match o {
+            KObj::Process(p) => Ok((p.pid, p.terminated, p.cpu_ns)),
+            _ => Err(Status::WrongType),
+        },
+    )
 }
 
 /// A thread ended having run `ns` nanoseconds: the thread object keeps it, and the process object's total grows by it.
@@ -4180,21 +4310,21 @@ pub fn thread_cpu_final(
     process_obj: Option<ObjId>,
     ns: u64,
 ) {
-    if let Some(KObj::Thread(t)) = thread_obj.and_then(|o| reg.get_mut(o)) {
-        t.cpu_ns = ns;
+    if let Some(o) = thread_obj {
+        with_thread(reg, o, |t| t.cpu_ns = ns);
     }
-    if let Some(KObj::Process(p)) = process_obj.and_then(|o| reg.get_mut(o)) {
-        p.cpu_ns = p.cpu_ns.saturating_add(ns);
+    if let Some(o) = process_obj {
+        with_process(reg, o, |p| p.cpu_ns = p.cpu_ns.saturating_add(ns));
     }
 }
 
 /// Record that the thread behind `obj` has ended (raises TERMINATED). A thread object that
 /// has already been destroyed (every handle closed) is ignored.
 pub fn thread_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
-    if let Some(KObj::Thread(t)) = reg.get_mut(obj) {
+    with_thread(reg, obj, |t| {
         t.terminated = true;
         t.exit_code = code;
-    }
+    });
     reg.settle(obj);
 }
 
@@ -4367,25 +4497,20 @@ pub fn channel_watch_peer_close(
     tag: u64,
 ) -> Result<(), Status> {
     let obj = table.get(h).map_err(|_| Status::BadHandle)?.obj;
-    match reg.get(obj) {
-        Some(KObj::Channel(c)) if c.peer_closed || c.close_tag.is_some() => {
-            return Err(Status::BadState)
-        }
-        Some(KObj::Channel(_)) => {}
-        _ => return Err(Status::BadHandle),
+    match with_channel(reg, obj, |c| c.peer_closed || c.close_tag.is_some()) {
+        Some(true) => return Err(Status::BadState),
+        Some(false) => {}
+        None => return Err(Status::BadHandle),
     }
     reg.close_watch_reserve(kind)?;
-    if let Some(KObj::Channel(c)) = reg.get_mut(obj) {
+    with_channel(reg, obj, |c| {
         c.close_tag = Some((kind, tag));
-    }
+    });
     Ok(())
 }
 
 /// The two figures of the data bytes queued at channel end `obj`: the one kept with the queue, and the queue summed (KSC4: they are always equal; the
 /// tests compare them after random operations). `None` for an object that is not a live channel end.
 pub fn channel_queued_check(reg: &Kobjs, obj: ObjId) -> Option<(usize, usize)> {
-    match reg.get(obj) {
-        Some(KObj::Channel(c)) => Some((c.queued_bytes(), c.queue_scan())),
-        _ => None,
-    }
+    with_channel(reg, obj, |c| (c.queued_bytes(), c.queue_scan()))
 }

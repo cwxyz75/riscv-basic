@@ -1748,16 +1748,18 @@ fn resolve_map_args(
     flags: u64,
 ) -> Result<(u64, u64, Perms), Status> {
     // (both handles are looked at first, so that BAD_HANDLE for either comes before WRONG_TYPE for either)
-    let pe = ipc::resolve(objs, &caller.handles, ph, None, Rights::NONE)?;
-    let ve = ipc::resolve(objs, &caller.handles, vh, None, Rights::NONE)?;
-    let tpid = match pe.obj {
-        ipc::KObj::Process(p) => p.pid,
-        _ => return Err(Status::WrongType),
-    };
-    let vid = match ve.obj {
-        ipc::KObj::Vmo(id) => *id,
-        _ => return Err(Status::WrongType),
-    };
+    let (pe, tpid) =
+        ipc::resolve_with(objs, &caller.handles, ph, None, Rights::NONE, |o| match o {
+            ipc::KObj::Process(p) => Some(p.pid),
+            _ => None,
+        })?;
+    let (ve, vid) =
+        ipc::resolve_with(objs, &caller.handles, vh, None, Rights::NONE, |o| match o {
+            ipc::KObj::Vmo(id) => Some(*id),
+            _ => None,
+        })?;
+    let tpid = tpid.ok_or(Status::WrongType)?;
+    let vid = vid.ok_or(Status::WrongType)?;
     let mut need = VmoRights::MAP | Rights::READ;
     if flags & PF_W != 0 {
         need = need | Rights::WRITE;

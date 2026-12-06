@@ -402,11 +402,18 @@ pub fn vmo_and_rights(
     handles: &dyn kcore::hview::Lookup,
     h: Handle,
 ) -> Result<(u64, Rights), Status> {
-    let r = ipc::resolve(objs, handles, h, Some(abi::info::kind::VMO), Rights::NONE)?;
-    match r.obj {
-        ipc::KObj::Vmo(id) => Ok((*id, r.rights)),
-        _ => Err(Status::WrongType),
-    }
+    let (r, id) = ipc::resolve_with(
+        objs,
+        handles,
+        h,
+        Some(abi::info::kind::VMO),
+        Rights::NONE,
+        |o| match o {
+            ipc::KObj::Vmo(id) => Some(*id),
+            _ => None,
+        },
+    )?;
+    Ok((id.ok_or(Status::WrongType)?, r.rights))
 }
 
 /// The right `vmo_commit` needs on a handle to VMO `id` (OD213 (6), OD159, T307 B): COMMIT for a RESERVE VMO, whose commit is where its job is charged

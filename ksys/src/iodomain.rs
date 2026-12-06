@@ -719,17 +719,20 @@ fn dma_vmo<M: PhysMem>(
     h: u64,
     writes: bool,
 ) -> Result<u64, Status> {
-    let r = ipc::resolve(
+    let (r, id) = ipc::resolve_with(
         objs,
         handles,
         Handle(h),
         Some(abi::info::kind::VMO),
         Rights::NONE,
+        |o| match o {
+            KObj::Vmo(id) => Some(*id),
+            _ => None,
+        },
     )?;
-    let KObj::Vmo(id) = r.obj else {
+    let Some(id) = id else {
         return Err(Status::WrongType);
     };
-    let id = *id;
     if mem.fam(id).vmos.kind(id) != Some(VmoKind::Dma) {
         return Err(Status::WrongType);
     }

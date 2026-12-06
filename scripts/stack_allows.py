@@ -56,6 +56,9 @@ BOOT = {
     # the user state: built once at boot by `kernel::user::fresh_state` (and by the host tests)
     ("ksys/src/state.rs", "with_irq_slots"),
     ("ksys/src/state.rs", "new"),
+    ("ksys/src/state.rs", "with_cells"),  # (OSP4: the kernel's user state over its store of object slots)
+    ("ksys/src/state.rs", "over"),
+    ("ksys/src/state.rs", "host_kobjs"),
     ("ksys/src/state.rs", "default"),
     # a process record put in the table by the boot loader (`kernel::user::loader::start_locked`) and by the host tests
     ("ksys/src/proc.rs", "put_process"),
@@ -84,6 +87,7 @@ BOOT = {
     ("kcore/src/iodomain.rs", "new"),
     # the object registry: made once at boot by `UserState::new` (and by the host tests)
     ("kcore/src/object.rs", "new"),
+    ("kcore/src/object.rs", "with_cells"),  # (OSP4: `new` over a given store of slots)
     ("kcore/src/aspace.rs", "audit_maps"),
     ("kcore/src/buddy.rs", "audit"),
     ("kcore/src/ipc.rs", "port_audit"),

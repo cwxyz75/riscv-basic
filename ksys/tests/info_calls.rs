@@ -143,7 +143,7 @@ fn world() -> W {
     ksys::put_process(&mut procs, 1, process(&mut mm, &kernel, JobId::ROOT, 1));
     ksys::put_process(&mut procs, 2, process(&mut mm, &kernel, JobId::ROOT, 2));
     let mut w = W {
-        objs: Kobjs::new(),
+        objs: ksys::host_kobjs(),
         procs,
         mm,
         vmos: Vmos::new(),
@@ -1126,10 +1126,13 @@ fn a_name_is_not_an_identity_two_objects_share_one_and_a_process_has_one_name() 
     assert_eq!(name_of(&mut w, view), b"daemon2");
     // (the view's own record was never written)
     let view_obj = w.handles().get(abi::Handle(view)).unwrap().obj;
-    assert!(matches!(
-        w.objs.get(view_obj),
-        Some(ipc::KObj::Process(p)) if p.name.as_bytes().is_empty()
-    ));
+    assert_eq!(
+        w.objs.with_obj(
+            view_obj,
+            |o| matches!(o, ipc::KObj::Process(p) if p.name.as_bytes().is_empty())
+        ),
+        Some(true)
+    );
 }
 
 #[test]

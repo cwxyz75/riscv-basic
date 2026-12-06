@@ -8,6 +8,14 @@ use klock::htcell::HtCell;
 use klock::htdir::Dir;
 use std::sync::Once;
 
+/// A registry over the kernel's kind of store of slots (OSP4), on the hook machine.
+fn objs() -> Kobjs {
+    Kobjs::with_cells(std::sync::Arc::new(klock::objcells::SpinCells::<
+        kcore::ipc::KObj,
+        klock::aslock::HookMachine,
+    >::new()))
+}
+
 /// The kernel's domain, installed once for this binary (one participant: the host's hart 0). Every test below runs on whichever thread, all of them as hart 0
 /// of a one-thread-at-a-time host: the tests share the domain's bag, so they take the lock.
 fn domain() -> std::sync::MutexGuard<'static, ()> {
@@ -125,7 +133,7 @@ fn a_retired_slot_comes_back_through_the_callback_after_the_epoch() {
 #[test]
 fn a_cell_looks_up_with_no_lock_and_a_change_goes_through_the_lock() {
     let _g = domain();
-    let mut reg = Kobjs::new();
+    let mut reg = objs();
     let cell = HtCell::standalone(7, 16);
     assert_eq!(cell.pid(), 7);
     let h = {
@@ -191,7 +199,7 @@ fn a_lookup_under_the_held_lock_answers_as_the_cells_do() {
     // stale handle, with the lock held and without it)
     let _g = domain();
     install_hooks();
-    let mut reg = Kobjs::new();
+    let mut reg = objs();
     let cell = HtCell::standalone(5, 16);
     let (live, closed, stale) = {
         let mut t = cell.lock();

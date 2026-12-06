@@ -652,7 +652,7 @@ fn pworld() -> PW {
     ksys::put_process(&mut procs, 1, pprocess(&mut mm, &kernel, 1));
     ksys::put_process(&mut procs, 2, pprocess(&mut mm, &kernel, 2));
     PW {
-        objs: kcore::ipc::Kobjs::new(),
+        objs: ksys::host_kobjs(),
         procs,
         mm,
         vmos: kcore::aspace::Vmos::new(),
@@ -1369,8 +1369,11 @@ fn uscenarios() -> Vec<UScenario> {
                 let eh = delivered(w);
                 let p = w.us.procs.get_mut(&1).unwrap();
                 let obj = p.handles.held_ref().get(abi::Handle(eh)).unwrap().obj;
-                let e = match w.us.objs.get(obj) {
-                    Some(kcore::ipc::KObj::Exception(e)) => e.clone(),
+                let e = match w.us.objs.with_obj(obj, |o| match o {
+                    kcore::ipc::KObj::Exception(e) => Some(e.clone()),
+                    _ => None,
+                }) {
+                    Some(Some(e)) => e,
                     _ => panic!("an exception"),
                 };
                 let _ = p.handles.held_mut().close(&mut w.us.objs, abi::Handle(eh));

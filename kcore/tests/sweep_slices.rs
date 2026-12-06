@@ -20,10 +20,10 @@ fn assert_reachable_is_alive(reg: &Kobjs, tables: &[&HandleTable], ctx: &str) {
         if !seen.insert(id) {
             continue;
         }
-        let obj = reg.get(id).unwrap_or_else(|| {
-            panic!("{ctx}: an object reachable from a handle was freed: {id:?}")
-        });
-        obj.held(&mut |r| work.push(r));
+        reg.with_obj(id, |obj| obj.held(&mut |r| work.push(r)))
+            .unwrap_or_else(|| {
+                panic!("{ctx}: an object reachable from a handle was freed: {id:?}")
+            });
     }
 }
 
@@ -192,12 +192,12 @@ fn an_object_made_while_a_sweep_runs_is_born_marked() {
     let id = reg.create(KObj::Vmo(0));
     while let SweepStep::More = reg.sweep_step(1) {}
     assert!(
-        reg.get(id).is_some(),
+        reg.is_alive(id),
         "an object made during a sweep survives that sweep"
     );
     // the next sweep, started after its birth, finds it unreachable
     assert_eq!(reg.sweep(&[]), 1);
-    assert!(reg.get(id).is_none());
+    assert!(!reg.is_alive(id));
 }
 
 /// T206 B: closing the head of a chain of 3,000 channels (each queues both ends of the next) is many bounded sections, not one: no call destroys
@@ -339,7 +339,7 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
         assert_reachable_is_alive(&reg, &[&t0], "after the sweep");
         let e = lookup_in(&*dirs[0], moved).expect("the inserted handle is published");
         assert!(
-            reg.get(e.obj).is_some(),
+            reg.is_alive(e.obj),
             "the event the inserted handle names was freed"
         );
     }

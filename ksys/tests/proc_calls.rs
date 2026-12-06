@@ -140,7 +140,7 @@ fn world_with(frames: usize) -> (W, u64) {
     ksys::put_process(&mut procs, 1, process(&mut mm, &kernel, JobId::ROOT, 1));
     ksys::put_process(&mut procs, 2, process(&mut mm, &kernel, JobId::ROOT, 2));
     let mut w = W {
-        objs: Kobjs::new(),
+        objs: ksys::host_kobjs(),
         procs,
         mm,
         vmos: Vmos::new(),
@@ -663,7 +663,10 @@ fn resource_swap_needs_the_root_resource_and_makes_a_narrower_one() {
     assert_eq!(w.objs.live(), before + 1);
     let entry = w.procs[&1].handles.held_ref().get(abi::Handle(sw)).unwrap();
     assert_eq!(entry.rights, Rights::RESOURCE);
-    assert!(matches!(w.objs.get(entry.obj), Some(ipc::KObj::Swap)));
+    assert_eq!(
+        w.objs.with_obj(entry.obj, |o| matches!(o, ipc::KObj::Swap)),
+        Some(true)
+    );
     // the swap resource is not the root resource
     assert_eq!(
         w.err(nr::RESOURCE_SWAP, [sw, 0, 0, 0, 0, 0]),
@@ -4166,8 +4169,11 @@ fn a_vmo_with_children_may_grow_and_may_not_shrink() {
             .held_ref()
             .get(abi::Handle(child))
             .unwrap();
-        match w.objs.get(e.obj) {
-            Some(ipc::KObj::Vmo(i)) => *i,
+        match w.objs.with_obj(e.obj, |o| match o {
+            ipc::KObj::Vmo(i) => Some(*i),
+            _ => None,
+        }) {
+            Some(Some(i)) => i,
             _ => panic!("a VMO"),
         }
     };

@@ -1161,9 +1161,9 @@ fn call_rights(
     handles: &dyn kcore::hview::Lookup,
     ch: Handle,
 ) -> Result<(), Status> {
-    let r = ipc::resolve(objs, handles, ch, None, Rights::NONE)?;
+    let (r, code) = ipc::resolve_with(objs, handles, ch, None, Rights::NONE, |o| o.kind_code())?;
     if !(r.rights.contains(Rights::READ) && r.rights.contains(Rights::WRITE)) {
-        if r.obj.kind_code() != abi::info::kind::CHANNEL {
+        if code != abi::info::kind::CHANNEL {
             return Err(Status::WrongType);
         }
         return Err(Status::AccessDenied);

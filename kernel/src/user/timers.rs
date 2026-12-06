@@ -175,19 +175,19 @@ pub mod probe {
     /// The hart `t` is homed on (where it will fire).
     pub fn homed_on(t: Handle) -> Option<usize> {
         locked_state(|s| {
-            match ipc::resolve(
+            let (_, slot) = ipc::resolve_with(
                 &s.objs,
                 &s.ktable,
                 t,
                 Some(abi::info::kind::TIMER),
                 abi::rights::Rights::NONE,
+                |o| match o {
+                    ipc::KObj::Timer(tm) => Some(tm.slot),
+                    _ => None,
+                },
             )
-            .ok()?
-            .obj
-            {
-                ipc::KObj::Timer(tm) => s.objs.timers.hart_of(tm.slot),
-                _ => None,
-            }
+            .ok()?;
+            s.objs.timers.hart_of(slot?)
         })
     }
 

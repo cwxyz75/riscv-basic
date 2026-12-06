@@ -146,7 +146,9 @@ impl ObjId {
 }
 
 /// What the registry needs from the objects it stores.
-pub trait Object {
+pub trait Object: Send + 'static {
+    /// What a slot keeps under its second lock (class `Portq`, OSP4): a port's queue, `()` for every other kind of registry.
+    type Q: Default + Send + 'static;
     /// The per-kind rights an object of this kind may be given (the bits of `abi::rights::KIND_MASK` it uses); the generic range is open to every
     /// kind. The default is every per-kind bit (a test object with no kind). `handle_duplicate` and `handle_replace` refuse a word with a bit outside
     /// it (AC2, INVARIANTS H3).
@@ -224,7 +226,7 @@ pub trait Object {
     }
 }
 
-pub(crate) struct Slot<T> {
+pub struct Slot<T> {
     pub(crate) gen: u64,
     /// The object's kernel id (`Registry::koid`): a counter from 1 assigned at creation, never reused (CNT1).
     koid: u64,
@@ -233,8 +235,6 @@ pub(crate) struct Slot<T> {
     /// The job this object is charged to (S4.5c), if it is charged at all. When the object is
     /// destroyed, one object and the bytes it still held are queued as credits for that job.
     job: Option<JobId>,
-    /// The epoch of the sweep that last marked this object reachable (MM10); an object created during a sweep gets the sweep's epoch.
-    mark: u64,
     /// How many port bindings name this object (L21c): a handle removed to an object that no port binds needs no look at the ports. It can run
     /// high (a port that died with its bindings does not hand them back), never low.
     pub(crate) watchers: u32,
@@ -245,12 +245,63 @@ pub(crate) struct Slot<T> {
     pub(crate) otail: u32,
 }
 
+impl<T> Slot<T> {
+    /// A slot that holds nothing (generation 0): what a store of cells fills a new block with before the registry places objects in it.
+    pub fn vacant() -> Slot<T> {
+        Slot {
+            gen: 0,
+            koid: 0,
+            refs: 0,
+            obj: None,
+            job: None,
+            watchers: 0,
+            sig: 0,
+            ohead: crate::observe::NIL,
+            otail: crate::observe::NIL,
+        }
+    }
+}
+
+/// The store of a registry's slots (OSP4, OD276, SCHED-SMP-SPEC amendment of 2026-12-04 (b)): each slot in a cell of its own, at an address that never
+/// changes once made, behind **its own lock** (class `Obj`, the instance is the slot's index, two at once only in ascending index), with a second lock
+/// for what [`Object::Q`] keeps (class `Portq`), and two words any hart may read with no lock: the published generation of a live slot and the sweep's
+/// mark. The kernel's store is `klock::objcells::SpinCells`; the host tests' is `StdCells` (feature `std-cells`).
+///
+/// The trait is object safe (`Registry` holds `Arc<dyn SlotCells<T>>`): a slot is reached only inside a closure, which runs with its lock held.
+/// A closure must not reach the same slot again (a second take of a lock: a panic or a deadlock), nor take a second slot of a lower index.
+pub trait SlotCells<T: Object>: Send + Sync {
+    /// Slots made so far (`push`ed): every index below it names a cell.
+    fn len(&self) -> usize;
+    /// No slot made yet.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Room for `total` slots: `push` up to it allocates nothing. Nothing changes on `Err`.
+    fn reserve(&self, total: usize) -> Result<(), crate::fmap::NoMem>;
+    /// Make the next slot, holding `slot` (room was reserved; one writer at a time: the registry's owner). Its index.
+    fn push(&self, slot: Slot<T>) -> u32;
+    /// The generation of slot `i` if it holds an object (published by [`SlotCells::publish`]; read with no lock).
+    fn published(&self, i: u32) -> Option<u64>;
+    /// Publish slot `i`'s state: it holds an object of generation `gen` (`live`), or it holds none.
+    fn publish(&self, i: u32, gen: u64, live: bool);
+    /// The sweep's mark of slot `i` (read with no lock).
+    fn mark(&self, i: u32) -> u64;
+    /// Set slot `i`'s mark to `m`; the mark it had.
+    fn swap_mark(&self, i: u32, m: u64) -> u64;
+    /// Run `f` on slot `i` under its lock (`f` is not run for an index past `len`).
+    fn with(&self, i: u32, f: &mut dyn FnMut(&mut Slot<T>));
+    /// Run `f` on slots `lo` and `hi` (`lo < hi`), both locked, the lower first.
+    fn with2(&self, lo: u32, hi: u32, f: &mut dyn FnMut(&mut Slot<T>, &mut Slot<T>));
+    /// Run `f` on what slot `i`'s second lock keeps (class `Portq`).
+    fn with_q(&self, i: u32, f: &mut dyn FnMut(&mut T::Q));
+}
+
 /// Bytes of bookkeeping the registry keeps around each object (its slot: generation, koid, count, the job the object is charged to), for the
 /// kernel-byte charge of an object (MM5).
-pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>();
+pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>() + core::mem::size_of::<u64>(); // (the mark, kept in the cell since OSP4)
 
 pub struct Registry<T: Object> {
-    pub(crate) slots: ChunkVec<Slot<T>>,
+    pub(crate) cells: alloc::sync::Arc<dyn SlotCells<T>>,
     /// The observers of the objects (WOB1, `kcore::observe`).
     pub(crate) obs: alloc::boxed::Box<crate::observe::Observers>,
     /// The koid the next object gets (a counter from 1; test builds start it high, `fast_forward_koid`).
@@ -445,6 +496,7 @@ pub enum SweepStep {
     Done(usize),
 }
 
+#[cfg(feature = "std-cells")]
 impl<T: Object> Default for Registry<T> {
     fn default() -> Self {
         Registry::new()
@@ -455,12 +507,19 @@ impl<T: Object> Default for Registry<T> {
 pub const RELEASE_UNITS: usize = 256;
 
 impl<T: Object> Registry<T> {
-    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the registry is made once, by `UserState::new`)
+    /// A registry over the host tests' store of cells (`StdCells`, feature `std-cells`).
+    #[cfg(feature = "std-cells")]
     pub fn new() -> Registry<T> {
+        Registry::with_cells(alloc::sync::Arc::new(crate::stdcells::StdCells::new()))
+    }
+
+    /// A registry whose slots live in `cells` (an empty store: the kernel's `klock::objcells::SpinCells`, OSP4).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the registry is made once, by `UserState::new`)
+    pub fn with_cells(cells: alloc::sync::Arc<dyn SlotCells<T>>) -> Registry<T> {
         let mut r = Registry {
             next_koid: 1,
             first_gen: 0,
-            slots: ChunkVec::new(),
+            cells,
             obs: Default::default(), // (boxed: the registry is made at boot, and its frame stays small, KT13)
             free: ChunkVec::new(),
             limbo: ChunkVec::new(),
@@ -518,7 +577,7 @@ impl<T: Object> Registry<T> {
     #[inline(never)]
     #[allow(clippy::panic)] // INVARIANT: boot and the tests make the registry; out of memory there nothing can run
     fn prealloc(&mut self) {
-        let ok = reserve_to(&mut self.slots, PREALLOC_SLOTS).is_ok()
+        let ok = self.cells.reserve(PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.free, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.limbo, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.credits, PREALLOC_SLOTS).is_ok()
@@ -537,7 +596,7 @@ impl<T: Object> Registry<T> {
     pub fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
         // (WOB1) the observers registered through this handle are woken, and only those
         self.obs_through(obj, table, handle);
-        if self.slot(obj).is_some_and(|s| s.watchers > 0) && self.gone.try_reserve(1).is_ok() {
+        if self.watch_count(obj) > 0 && self.gone.try_reserve(1).is_ok() {
             self.gone.push((obj, table, handle));
         }
     }
@@ -627,17 +686,14 @@ impl<T: Object> Registry<T> {
 
     /// How many slots the registry has (live or not): `live_at` walks them without allocating.
     pub fn slot_count(&self) -> usize {
-        self.slots.len()
+        self.cells.len()
     }
 
     /// The id of the live object in slot `i`, if there is one.
     pub fn live_at(&self, i: usize) -> Option<ObjId> {
-        let s = self.slots.get(i)?;
-        s.obj.as_ref()?;
-        Some(ObjId {
-            index: i as u32,
-            gen: s.gen,
-        })
+        let index = u32::try_from(i).ok()?;
+        let gen = self.cells.published(index)?;
+        Some(ObjId { index, gen })
     }
 
     /// Work the ports' ready lists have cost (see the field).
@@ -652,23 +708,23 @@ impl<T: Object> Registry<T> {
 
     /// One more (`delta` 1) or one fewer (`-1`) port binding names `obj`.
     pub fn watch_adjust(&mut self, obj: ObjId, delta: i32) {
-        if let Some(s) = self.slot_mut(obj) {
+        self.with_slot(obj, |s| {
             s.watchers = if delta >= 0 {
                 s.watchers.saturating_add(1)
             } else {
                 s.watchers.saturating_sub(1)
             };
-        }
+        });
     }
 
     /// How many port bindings name `obj` (at least: see `Slot::watchers`).
     pub fn watch_count(&self, obj: ObjId) -> u32 {
-        self.slot(obj).map_or(0, |s| s.watchers)
+        self.with_slot(obj, |s| s.watchers).unwrap_or(0)
     }
 
     /// The kernel id of a live object: a counter value from 1, assigned at creation, never reused (what `object_get_info`'s HANDLE_BASIC reports).
     pub fn koid(&self, id: ObjId) -> Option<u64> {
-        self.slot(id).map(|s| s.koid)
+        self.with_slot(id, |s| s.koid)
     }
 
     /// Room for `n` more objects (the admission every creating call makes first, PL8 and CNT1): NO_MEMORY when the live and promised objects
@@ -734,9 +790,7 @@ impl<T: Object> Registry<T> {
         // (WOB1) a new object shows what its own state shows (a pair's ends are settled when they are linked)
         if self.obs.enabled {
             let word = self.derived_word(id).unwrap_or(0);
-            if let Some(s) = self.slot_mut_ref(id) {
-                s.sig = word;
-            }
+            self.with_slot(id, |s| s.sig = word);
         }
         // (the room was made by `reserve_tracked`: the insert does not allocate)
         if let Some(key) = key {
@@ -744,7 +798,16 @@ impl<T: Object> Registry<T> {
         }
         id
     }
+}
 
+/// (`with_slot_pair`'s unreachable arm, a frame of its own: the closure that takes `f` always sets the result.)
+#[cold]
+#[allow(clippy::panic)] // INVARIANT: not reached: the store runs a closure it is given at most once, and the one that takes `f` sets the result
+fn f_taken_without_result() -> ! {
+    panic!("a slot closure ran without a result")
+}
+
+impl<T: Object> Registry<T> {
     /// A slot that has just been emptied (its generation moved on): to the free list, or to limbo when its reuse is deferred (OSP3).
     // (both lists were reserved for every slot, `reserve_tables`: the push does not allocate)
     fn give_slot(&mut self, index: u32) {
@@ -782,94 +845,192 @@ impl<T: Object> Registry<T> {
     #[allow(clippy::indexing_slicing)] // INVARIANT: `index` came out of this registry's limbo, so it is a slot
     pub fn reuse_slot(&mut self, index: u32) {
         debug_assert!(
-            self.slots[index as usize].obj.is_none(),
+            self.cells.published(index).is_none(),
             "a slot in limbo holds no object"
         );
         self.out = self.out.saturating_sub(1);
         self.free.push(index);
     }
 
-    /// `create_charged`'s slot: a free one reused, or a new one.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `create_charged`
+    /// `create_charged`'s slot: a free one reused, or a new one (both are published live before the id is returned).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `create_charged`
     fn place(&mut self, obj: T, job: Option<JobId>, koid: u64, born_mark: u64) -> ObjId {
         if let Some(index) = self.free.pop() {
-            let slot = &mut self.slots[index as usize];
-            slot.refs = 1;
-            slot.koid = koid;
-            slot.obj = Some(obj);
-            slot.job = job;
-            slot.mark = born_mark;
-            slot.watchers = 0;
-            slot.sig = 0;
-            slot.ohead = crate::observe::NIL;
-            slot.otail = crate::observe::NIL;
-            ObjId {
-                index,
-                gen: slot.gen,
-            }
+            let mut obj = Some(obj);
+            let gen = self
+                .at(index, |slot| {
+                    slot.refs = 1;
+                    slot.koid = koid;
+                    slot.obj = obj.take();
+                    slot.job = job;
+                    slot.watchers = 0;
+                    slot.sig = 0;
+                    slot.ohead = crate::observe::NIL;
+                    slot.otail = crate::observe::NIL;
+                    slot.gen
+                })
+                .unwrap_or(0);
+            self.cells.swap_mark(index, born_mark);
+            self.cells.publish(index, gen, true);
+            ObjId { index, gen }
         } else {
-            self.slots.push(Slot {
-                gen: self.first_gen,
+            let gen = self.first_gen;
+            let index = self.cells.push(Slot {
+                gen,
                 koid,
                 refs: 1,
                 obj: Some(obj),
                 job,
-                mark: born_mark,
                 watchers: 0,
                 sig: 0,
                 ohead: crate::observe::NIL,
                 otail: crate::observe::NIL,
             });
-            ObjId {
-                index: self.slots.len() as u32 - 1,
-                gen: self.first_gen,
-            }
+            self.cells.swap_mark(index, born_mark);
+            self.cells.publish(index, gen, true);
+            ObjId { index, gen }
         }
     }
 
-    pub(crate) fn slot_ref(&self, id: ObjId) -> Option<&Slot<T>> {
-        self.slot(id)
+    /// Run `f` on slot `i` under its lock, whatever it holds (`None`: no such slot).
+    pub(crate) fn at<R>(&self, i: u32, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.cells.with(i, &mut |s| {
+            if let Some(f) = f.take() {
+                out = Some(f(s));
+            }
+        });
+        out
     }
 
-    pub(crate) fn slot_mut_ref(&mut self, id: ObjId) -> Option<&mut Slot<T>> {
-        self.slot_mut(id)
+    /// Run `f` on the slot of live object `id` under its lock (`None`: `id` names no live object, and `f` did not run).
+    pub(crate) fn with_slot<R>(&self, id: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
+        self.at(id.index, |s| {
+            (s.gen == id.gen && s.obj.is_some()).then(|| f(s))
+        })
+        .flatten()
     }
 
-    fn slot(&self, id: ObjId) -> Option<&Slot<T>> {
-        self.slots
-            .get(id.index as usize)
-            .filter(|s| s.gen == id.gen && s.obj.is_some())
+    /// Run `f` on live object `id` under its lock (`OBJ`, OSP4): the one way to read or change an object. `None` when `id` names no live object (and `f`
+    /// did not run). `f` must not reach `id` again, nor an object of a lower index (the order), nor take what comes before `OBJ` (`HT`).
+    pub fn with_obj<R>(&self, id: ObjId, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        self.at(id.index, |s| {
+            if s.gen != id.gen {
+                return None;
+            }
+            s.obj.as_mut().map(f)
+        })
+        .flatten()
     }
 
-    fn slot_mut(&mut self, id: ObjId) -> Option<&mut Slot<T>> {
-        self.slots
-            .get_mut(id.index as usize)
-            .filter(|s| s.gen == id.gen && s.obj.is_some())
+    /// Run `f` on the slots of `a` and `b` (two ids: an object and its peer, a binding's object and its port), both locked, the lower index first (the
+    /// order two `OBJ` locks are taken in); `f` gets them in the order of the arguments, `None` for one that is not live. Two ids of one slot are one
+    /// object at most: the slot is locked once and given for the id it is live under.
+    pub(crate) fn with_slot_pair<R>(
+        &self,
+        a: ObjId,
+        b: ObjId,
+        f: impl FnOnce(Option<&mut Slot<T>>, Option<&mut Slot<T>>) -> R,
+    ) -> R {
+        fn live<T>(s: &mut Slot<T>, id: ObjId) -> Option<&mut Slot<T>> {
+            (s.gen == id.gen && s.obj.is_some()).then_some(s)
+        }
+        let mut f = Some(f);
+        let mut out = None;
+        let n = self.cells.len();
+        let (in_a, in_b) = ((a.index as usize) < n, (b.index as usize) < n);
+        if in_a && in_b && a.index == b.index {
+            self.cells.with(a.index, &mut |s| {
+                if let Some(f) = f.take() {
+                    out = Some(if s.gen == a.gen && s.obj.is_some() {
+                        f(Some(s), None)
+                    } else if s.gen == b.gen && s.obj.is_some() {
+                        f(None, Some(s))
+                    } else {
+                        f(None, None)
+                    });
+                }
+            });
+        } else if in_a && in_b {
+            let (lo, hi) = if a.index < b.index {
+                (a.index, b.index)
+            } else {
+                (b.index, a.index)
+            };
+            self.cells.with2(lo, hi, &mut |x, y| {
+                if let Some(f) = f.take() {
+                    let (sa, sb) = if a.index < b.index { (x, y) } else { (y, x) };
+                    out = Some(f(live(sa, a), live(sb, b)));
+                }
+            });
+        } else if in_a || in_b {
+            // (one id names a slot never made: it is not live)
+            let one = if in_a { a } else { b };
+            self.cells.with(one.index, &mut |s| {
+                if let Some(f) = f.take() {
+                    let l = live(s, one);
+                    out = Some(if in_a { f(l, None) } else { f(None, l) });
+                }
+            });
+        }
+        match (out, f.take()) {
+            (Some(r), _) => r,
+            (None, Some(f)) => f(None, None),
+            // (not reached: `out` is set by the closure that took `f`)
+            (None, None) => f_taken_without_result(),
+        }
     }
 
-    pub fn get(&self, id: ObjId) -> Option<&T> {
-        self.slot(id)?.obj.as_ref()
+    /// `with_slot_pair` for the objects: `f` gets `a`'s and `b`'s objects (`None` for one that is not live), both locked, the lower index first.
+    pub fn with_pair<R>(
+        &self,
+        a: ObjId,
+        b: ObjId,
+        f: impl FnOnce(Option<&mut T>, Option<&mut T>) -> R,
+    ) -> R {
+        self.with_slot_pair(a, b, |x, y| {
+            f(
+                x.and_then(|s| s.obj.as_mut()),
+                y.and_then(|s| s.obj.as_mut()),
+            )
+        })
     }
 
-    /// Mutable access. It notes nothing: a mutation that can change a signal ends in `settle` (or `settle_port`), which stores the word and notifies the observers
-    /// in the same section (WOB2: there is no log to be committed).
-    pub fn get_mut(&mut self, id: ObjId) -> Option<&mut T> {
-        self.slot_mut(id)?.obj.as_mut()
+    /// Run `f` on what live object `id`'s second lock keeps (class `Portq`). `None` when `id` names no live object.
+    pub fn with_q<R>(&self, id: ObjId, f: impl FnOnce(&mut T::Q) -> R) -> Option<R> {
+        if self.cells.published(id.index) != Some(id.gen) {
+            return None;
+        }
+        let mut f = Some(f);
+        let mut out = None;
+        self.cells.with_q(id.index, &mut |q| {
+            if let Some(f) = f.take() {
+                out = Some(f(q));
+            }
+        });
+        out
     }
 
+    /// The store of cells (the kernel keeps its concrete store besides, for the calls that run without the registry's owner, OSP4).
+    pub fn cells(&self) -> &alloc::sync::Arc<dyn SlotCells<T>> {
+        &self.cells
+    }
+
+    /// Is `id` a live object (its slot's published generation, read with no lock)?
     pub fn is_alive(&self, id: ObjId) -> bool {
-        self.slot(id).is_some()
+        self.cells.published(id.index) == Some(id.gen)
     }
 
     /// The per-kind rights bits object `id` accepts (`Object::kind_rights_mask`); 0 for an object that is gone (the handle table's duplicate and replace ask it,
     /// so that they do not index the registry themselves, OSP1).
     pub fn kind_rights_mask_of(&self, id: ObjId) -> u32 {
-        self.get(id).map_or(0, |o| o.kind_rights_mask())
+        self.with_obj(id, |o| o.kind_rights_mask()).unwrap_or(0)
     }
 
     /// The job a live object is charged to (`None`: it is not charged).
     pub fn job_of(&self, id: ObjId) -> Option<JobId> {
-        self.slot(id)?.job
+        self.with_slot(id, |s| s.job).flatten()
     }
 
     /// The credits still owed, without applying them (an audit reads them: a job's usage minus these is what live objects hold).
@@ -920,14 +1081,8 @@ impl<T: Object> Registry<T> {
     /// The number of live objects: the leak counter of the tests.
     /// Every live object's id (for tests and audits; O(slots); in blocks of the stated order, OD227 point 7).
     pub fn live_ids(&self) -> ChunkVec<ObjId> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.obj.is_some())
-            .map(|(i, s)| ObjId {
-                index: i as u32,
-                gen: s.gen,
-            })
+        (0..self.cells.len())
+            .filter_map(|i| self.live_at(i))
             .collect()
     }
 
@@ -936,19 +1091,13 @@ impl<T: Object> Registry<T> {
     }
 
     pub fn refs(&self, id: ObjId) -> Option<u32> {
-        self.slot(id).map(|s| s.refs)
+        self.with_slot(id, |s| s.refs)
     }
 
     /// Take another reference. `false` if the id is not live.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: refs is bounded by the handle quota
     pub fn retain(&mut self, id: ObjId) -> bool {
-        match self.slot_mut(id) {
-            Some(slot) => {
-                slot.refs += 1;
-                true
-            }
-            None => false,
-        }
+        self.with_slot(id, |slot| slot.refs += 1).is_some()
     }
 
     /// Drop a reference; destroy the object, and whatever that frees in turn, when
@@ -991,20 +1140,28 @@ impl<T: Object> Registry<T> {
         while units < budget {
             let Some(id) = work.pop() else { break };
             units += 1;
-            let Some(slot) = self.slot_mut(id) else {
+            // (the reference goes, and the object with it when it was the last: one take of the slot's lock)
+            let taken = self.with_slot(id, |slot| {
+                slot.refs -= 1;
+                if slot.refs > 0 {
+                    return None;
+                }
+                let obj = slot.obj.take();
+                let charged = slot.job.take();
+                // (CNT1: a slot whose generation is exhausted is retired, not wrapped)
+                let retire = slot.gen == u64::MAX;
+                slot.gen = slot.gen.saturating_add(1);
+                Some((obj, charged, retire, slot.gen))
+            });
+            let Some(taken) = taken else {
                 continue;
             };
-            slot.refs -= 1;
-            if slot.refs > 0 {
+            let Some((Some(obj), charged, retire, gen)) = taken else {
                 // (KSC6: a reference went and the object lives on: what a cycle's last outside holder does; the other event that can make garbage is a handle going into a queue, `note_transfer`)
                 self.note_event();
                 continue;
-            }
-            let obj = slot.obj.take().expect("slot was live");
-            let charged = slot.job.take();
-            // (CNT1: a slot whose generation is exhausted is retired, not wrapped)
-            let retire = slot.gen == u64::MAX;
-            slot.gen = slot.gen.saturating_add(1);
+            };
+            self.cells.publish(id.index, gen, false);
             self.obs_destroyed(id);
             if obj.is_port() {
                 self.obs_port_gone();
@@ -1080,11 +1237,13 @@ impl<T: Object> Registry<T> {
 
     /// The peer of `peer` was destroyed: tell it, and log it for its owner if it was watched. Allocates nothing (the log has room for every armed watch).
     fn peer_gone(&mut self, peer: ObjId) {
-        let Some(p) = self.get_mut(peer) else {
+        let Some(watch) = self.with_obj(peer, |p| {
+            let watch = p.close_watch();
+            p.peer_destroyed();
+            watch
+        }) else {
             return;
         };
-        let watch = p.close_watch();
-        p.peer_destroyed();
         // (WOB1) the survivor's word changes (PEER_CLOSED, no WRITABLE): its observers are notified in this section
         self.settle(peer);
         if let Some((kind, tag)) = watch {
@@ -1184,7 +1343,9 @@ impl<T: Object> Registry<T> {
 
     /// Room in every table for `want` objects.
     fn reserve_tables(&mut self, want: usize) -> Result<(), abi::status::Status> {
-        reserve_to(&mut self.slots, want)?;
+        self.cells
+            .reserve(want)
+            .map_err(|_| abi::status::Status::NoMemory)?;
         reserve_to(&mut self.free, want)?;
         reserve_to(&mut self.limbo, want)?;
         reserve_to(&mut self.credits, want)?;
@@ -1506,13 +1667,11 @@ impl<T: Object> Registry<T> {
             return;
         }
         let epoch = self.epoch;
-        let Some(slot) = self.slots.get_mut(id.index as usize) else {
-            return;
-        };
-        if slot.gen != id.gen || slot.obj.is_none() || slot.mark == epoch {
+        // (the mark is a word of the cell, outside the slot's lock: a shade takes no lock, OSP4)
+        if self.cells.published(id.index) != Some(id.gen) || self.cells.mark(id.index) == epoch {
             return;
         }
-        slot.mark = epoch;
+        self.cells.swap_mark(id.index, epoch);
         self.mark_work.push(id);
     }
 
@@ -1521,10 +1680,8 @@ impl<T: Object> Registry<T> {
     pub fn debug_assert_not_white(&self, id: ObjId) {
         debug_assert!(
             self.phase == Phase::Idle
-                || self
-                    .slots
-                    .get(id.index as usize)
-                    .is_none_or(|s| s.gen != id.gen || s.obj.is_none() || s.mark == self.epoch),
+                || self.cells.published(id.index) != Some(id.gen)
+                || self.cells.mark(id.index) == self.epoch,
             "a white object is going into a queued message during a sweep"
         );
     }
@@ -1578,7 +1735,7 @@ impl<T: Object> Registry<T> {
             self.pass_unfinished();
             return SweepStep::Done(self.swept);
         }
-        if self.cursor < self.slots.len() {
+        if self.cursor < self.cells.len() {
             return SweepStep::More;
         }
         // Never past the cap (garbage cycles must not be able to fill it), and never so close
@@ -1627,15 +1784,22 @@ impl<T: Object> Registry<T> {
             }
             let mut refs = core::mem::take(&mut self.scan);
             refs.clear();
-            let obj = self.slots[id.index as usize].obj.as_ref().expect("live");
             // (the room first: an object that holds more references than the buffer has room for cannot be followed under memory pressure, and
-            // an incomplete mark frees nothing)
-            if refs.try_reserve(obj.held_count()).is_err() {
+            // an incomplete mark frees nothing; the references are read under the object's lock)
+            let followed = self
+                .with_obj(id, |obj| {
+                    if refs.try_reserve(obj.held_count()).is_err() {
+                        return false;
+                    }
+                    obj.held(&mut |r| refs.push(r));
+                    true
+                })
+                .unwrap_or(true);
+            if !followed {
                 self.mark_incomplete = true;
                 self.scan = refs;
                 continue;
             }
-            obj.held(&mut |r| refs.push(r));
             for &r in &refs {
                 self.shade(r);
             }
@@ -1648,7 +1812,7 @@ impl<T: Object> Registry<T> {
     /// held. True when it ran out of memory for its lists and abandoned the sweep.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `sweep_step`
     fn free_some(&mut self, left: usize) -> bool {
-        let end = self.slots.len().min(self.cursor.saturating_add(left));
+        let end = self.cells.len().min(self.cursor.saturating_add(left));
         // (a doomed channel can hold thousands: blocks of the stated order, not one, OD227 point 7)
         let mut dropped_refs: ChunkVec<ObjId> = ChunkVec::new();
         let mut peers: Vec<ObjId> = Vec::new();
@@ -1658,17 +1822,21 @@ impl<T: Object> Registry<T> {
         while index < end {
             // (the next unmarked object, found a block at a time from where the last one was: a sweep passes every slot, and an index's
             // arithmetic per slot made the pass of a large registry several times a slice's, KT5)
-            let Some(next) = self
-                .slots
-                .position_in(index, end, |s| s.mark != epoch && s.obj.is_some())
-            else {
+            // (the published words, read with no lock: a slot is looked at under its lock only when it is to be doomed)
+            let Some(next) = (index..end).find(|&i| {
+                let i = i as u32;
+                self.cells.published(i).is_some() && self.cells.mark(i) != epoch
+            }) else {
                 break;
             };
             index = next;
-            let slot = &self.slots[index];
             // (T177: the room for what dooming this object collects, before it is doomed; without it the sweep stops between objects: what was
             // doomed is fully processed below, the rest waits for the next sweep)
-            let need = slot.obj.as_ref().map_or(0, |o| o.held_count());
+            let need = self
+                .at(index as u32, |s| {
+                    s.obj.as_ref().map_or(0, |o| o.held_count())
+                })
+                .unwrap_or(0);
             if dropped_refs.try_reserve(need).is_err() || peers.try_reserve(1).is_err() {
                 abandoned = true;
                 self.cursor = index;
@@ -1706,26 +1874,32 @@ impl<T: Object> Registry<T> {
         dropped_refs: &mut ChunkVec<ObjId>,
         peers: &mut Vec<ObjId>,
     ) {
-        let slot = &mut self.slots[index as usize];
-        let id = ObjId {
-            index,
-            gen: slot.gen,
+        // (the slot is emptied in one take of its lock: its object, its charge, its references and its generation)
+        let Some((id, Some(obj), job, retire)) = self.at(index, |slot| {
+            let id = ObjId {
+                index,
+                gen: slot.gen,
+            };
+            let obj = slot.obj.take();
+            let job = slot.job.take();
+            slot.refs = 0;
+            let retire = slot.gen == u64::MAX;
+            slot.gen = slot.gen.saturating_add(1);
+            (id, obj, job, retire)
+        }) else {
+            return;
         };
-        let obj = slot.obj.take().expect("live");
+        self.cells.publish(index, id.gen.saturating_add(1), false);
         self.obs_destroyed(id);
         if obj.is_port() {
             self.obs_port_gone();
         }
         self.untrack(&obj, id);
         self.watch_ended(&obj);
-        let slot = &mut self.slots[index as usize];
-        if let Some(job) = slot.job.take() {
+        if let Some(job) = job {
             self.credits
                 .push((job, obj.charged_bytes(), obj.record_bytes()));
         }
-        slot.refs = 0;
-        let retire = slot.gen == u64::MAX;
-        slot.gen = slot.gen.saturating_add(1);
         if !retire {
             self.give_slot(index);
         }

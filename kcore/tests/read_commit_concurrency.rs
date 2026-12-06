@@ -55,7 +55,10 @@ fn channel_reader(d: Arc<Mutex<Dom>>, y: Handle, fail_first: bool, p: Protocol, 
                     Err(_) => return,
                 },
                 _ => match ipc::channel_claim(reg, table, y, None, 64, 4) {
-                    Ok((c, _, _)) => (Some(c), ipc::claimed_bytes(reg, &c).unwrap().to_vec()),
+                    Ok((c, _, _)) => (
+                        Some(c),
+                        ipc::claimed_bytes(reg, &c, |b| b.to_vec()).unwrap(),
+                    ),
                     Err(_) => return,
                 },
             }
@@ -184,8 +187,8 @@ fn socket_reader(d: Arc<Mutex<Dom>>, t: Handle, fail_first: bool, p: Protocol) {
             let Dom { reg, table, .. } = &mut *g;
             match ipc::socket_claim(reg, table, t, 7) {
                 Ok((c, n)) => {
-                    let (a, b) = ipc::claimed_stream(reg, &c, n).unwrap();
-                    (c, n, [a, b].concat())
+                    let bytes = ipc::claimed_stream(reg, &c, n, |a, b| [a, b].concat()).unwrap();
+                    (c, n, bytes)
                 }
                 Err(Status::ShouldWait) => {
                     drop(g);

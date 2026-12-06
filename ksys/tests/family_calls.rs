@@ -50,7 +50,7 @@ fn fworld() -> FW {
         rw
     };
     FW {
-        objs: Kobjs::new(),
+        objs: ksys::host_kobjs(),
         handles: HandleTable::new(64),
         mm,
         fams,

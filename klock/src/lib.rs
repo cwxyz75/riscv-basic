@@ -30,6 +30,7 @@ pub mod epoch;
 pub mod htcell;
 pub mod htdir;
 pub mod kdomain;
+pub mod objcells;
 pub mod owner;
 pub mod stats;
 use core::cell::UnsafeCell;
