@@ -200,6 +200,43 @@ fn an_object_made_while_a_sweep_runs_is_born_marked() {
     assert!(!reg.is_alive(id));
 }
 
+/// OSP4 phase 2 (SW1): a handle in flight (taken out of its table, not yet in another) is kept by a grey shade made through `Shared` alone, on another
+/// thread that holds no `&mut Registry`: the marker finds the grey slot, the pass does not end while it is grey, and the object survives the pass
+/// although no table holds it. Negative control: without the shade the pass frees it.
+#[test]
+fn a_handle_in_flight_shaded_through_shared_keeps_its_object() {
+    for shade in [true, false] {
+        let mut reg = Kobjs::new();
+        let mut t = HandleTable::new(8);
+        let ev = event_create(&mut reg, &mut t).unwrap();
+        let id = t.objects().next().unwrap();
+        // (out of its table before the pass begins: its own barrier is a no-op then, so only the shade below can keep it)
+        let e = t.take_back(&mut reg, ev).unwrap();
+        assert!(reg.sweep_begin_pending());
+        // the barrier, from another thread, through the shared part only
+        let shared = reg.shared().clone();
+        std::thread::spawn(move || {
+            if shade {
+                shared.shade(id);
+            }
+        })
+        .join()
+        .unwrap();
+        // the roots are the (now empty) table
+        reg.sweep_roots_done();
+        while let SweepStep::More = reg.sweep_step(1) {}
+        assert_eq!(
+            reg.is_alive(id),
+            shade,
+            "a grey object is kept, a white one in flight is not (shade: {shade})"
+        );
+        assert_eq!(reg.shared().greys(), 0, "a pass ends with no grey slot");
+        if shade {
+            let _ = t.insert(&mut reg, e.obj, e.rights).unwrap();
+        }
+    }
+}
+
 /// T206 B: closing the head of a chain of 3,000 channels (each queues both ends of the next) is many bounded sections, not one: no call destroys
 /// more than twice the unit budget (the owed references of the last call, then the one it was given), the owed list shrinks to nothing, and
 /// everything is freed at the end. A stale owed id (a sweep freed the object first) is skipped.

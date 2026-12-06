@@ -335,8 +335,9 @@ impl HandleTable {
         }
         // (SW1: the new handle shades its object before the table holds it; a section that holds this table's `HT` and the registry's mark. The negative
         // control leaves it out: a handle moved out of a queued message mid-sweep then loses its object)
+        // (OSP4 phase 2: the barrier with no `&mut Registry`, `Shared::shade`: the object goes grey and the marker finds it, so an insert under `HT` alone shades)
         if !cfg!(feature = "fault-insert-no-shade") {
-            reg.shade(obj);
+            reg.shared().shade(obj);
         }
         let entry = Some(Entry { obj, rights });
         let slot = match self.free.pop() {
@@ -662,7 +663,7 @@ impl HandleTable {
         let entry = self.remove(slot);
         // (the deletion barrier of a sliced sweep, T206: the handle is on its way into a message, perhaps of a queue the marker has already passed, and the
         // table it left may be one whose roots the sweep has not shaded yet)
-        reg.shade(entry.obj);
+        reg.shared().shade(entry.obj);
         reg.note_transfer();
         reg.handle_gone(entry.obj, self.id, h.0);
         Ok(entry)

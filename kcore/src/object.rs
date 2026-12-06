@@ -12,6 +12,10 @@
 use crate::chunkvec::ChunkVec;
 use crate::job::JobId;
 use alloc::vec::Vec;
+use core::sync::atomic::{
+    AtomicU64, AtomicU8, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 
 /// Slots reserved when a registry is created (`abi::limits::MAX_OBJECTS`).
 const PREALLOC_SLOTS: usize = 16384;
@@ -302,6 +306,8 @@ pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>() + core::mem::s
 
 pub struct Registry<T: Object> {
     pub(crate) cells: alloc::sync::Arc<dyn SlotCells<T>>,
+    /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the meter, the garbage events, the sweep's phase and epoch.
+    shared: alloc::sync::Arc<Shared<T>>,
     /// The observers of the objects (WOB1, `kcore::observe`).
     pub(crate) obs: alloc::boxed::Box<crate::observe::Observers>,
     /// The koid the next object gets (a counter from 1; test builds start it high, `fast_forward_koid`).
@@ -322,13 +328,8 @@ pub struct Registry<T: Object> {
     threshold: usize,
     /// Destroyed objects that `needs_cleanup`, waiting for the owner.
     graveyard: ChunkVec<T>,
-    /// Sum of `meter()` over live objects (kept by the owner through `meter_add` /
-    /// `meter_sub` as data is queued and dequeued, and by destruction).
-    meter: usize,
     /// The most objects that may be live (the backstop, PL8: the default is `abi::limits::MAX_OBJECTS`; the kernel sets it from RAM at boot).
     cap: usize,
-    /// The most bytes that may be queued in all channels and sockets (PL8).
-    ipc_cap: usize,
     /// Credits for charged objects that were destroyed since the last `take_credits`:
     /// (job, bytes the object still held). One object per entry.
     credits: ChunkVec<(JobId, usize, u64)>,
@@ -338,9 +339,6 @@ pub struct Registry<T: Object> {
     /// release, so a wait registers nothing about the ports it waits on, and a port's ready list is brought up to date through it, one binding at a time.
     /// The key is (object, port, the binding's slot in the port); one entry per binding.
     bound_by: crate::fmap::FMap<(ObjId, ObjId, u32), ()>,
-    /// Entries the port notes and the polls looked at, since the registry was made (OF3: the cost of keeping the ready lists, as units the host tests hold to a
-    /// bound: a touch costs one unit per binding of the touched object, a poll one per packet taken).
-    port_units: u64,
     /// Handles removed since the last `take_gone` (L21c): the object, the identity of the table and the handle's value. Bindings of a port made through
     /// one of them end.
     gone: ChunkVec<(ObjId, u64, u64)>, // (a teardown can close thousands in one section: blocks of at most the stated order, OD227 point 7)
@@ -352,14 +350,12 @@ pub struct Registry<T: Object> {
     last_units: usize,
     /// The graveyard's twin: `drain_dead` hands out one and keeps the other, so its capacity survives (`recycle` returns it).
     spare: ChunkVec<T>,
-    /// Where a sweep is (MM10): `Idle`, marking reachable objects in slices, or freeing the unmarked ones in slices.
-    phase: Phase,
-    /// The number of the current (or last) sweep: an object whose `mark` equals it is reachable.
-    epoch: u64,
     /// Marked objects whose references have not been followed yet (the worklist of the marking phase).
     mark_work: ChunkVec<ObjId>,
     /// Where the freeing phase is up to in the slot table.
     cursor: usize,
+    /// Where the marker's search for grey slots is up to (`next_grey`).
+    grey_cursor: usize,
     /// The live objects that have a `track_key` (T308), ordered by key: added when made (room made by `reserve_tracked`), removed when destroyed.
     tracked: crate::fmap::FMap<(u64, ObjId), ()>,
     /// Scratch for the references of the object being scanned (kept between calls: a slice allocates only when an object holds more than before).
@@ -380,10 +376,6 @@ pub struct Registry<T: Object> {
     /// KSC6: a pass is asked for (by a threshold, a teardown or a creation short of room) and none has begun since; cleared when a pass begins, in the section that
     /// began it, so a request made before a pass begins is covered by it and one made after is not.
     wanted: bool,
-    /// KSC6: the events that can make garbage, since boot: a reference dropped while its object lives on (a holder going), and a handle moved into a message
-    /// (`note_transfer`). Garbage is made only by one of them (the last outside reference to a cycle going or going into a queue), so a pass that began after
-    /// the n-th has seen all the garbage the first n made.
-    events: u64,
     /// `events` when the running or last pass began.
     began_at: u64,
     /// SFU7: a refusal or CRITICAL memory asked for the collector to be lifted, and no pass that began after the request has ended (cleared by `pass_ended` and the
@@ -428,9 +420,202 @@ struct CloseLog {
 /// The phases of an incremental sweep (MM10, KERNEL-V1-SPEC 4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    Idle,
-    Marking,
-    Freeing,
+    Idle = 0,
+    Marking = 1,
+    Freeing = 2,
+}
+
+/// The mark bit of a **grey** object (OSP4 phase 2): shaded through [`Shared::shade`] with no `&mut Registry`, its references not followed yet. A slot's
+/// mark is `epoch` (black: reached, and followed or about to be from the marker's own list), `epoch | GREY` (grey: reached, waiting for the marker to find
+/// it), or anything else (white). The marking phase does not end while any slot is grey ([`Shared::greys`]): the marker scans the cells for them a slice
+/// at a time, blackens each with a swap and follows its references. The freeing phase frees only white slots, so a grey or black object is never freed.
+pub const GREY: u64 = 1 << 63;
+
+/// The part of a registry a call reaches with a shared reference (OSP4 phase 2, SCHED-SMP-SPEC amendment of 2026-12-04 (b)): the cells (each slot under
+/// its own lock), and the counters a hot call moves, as atomics: the IPC meter and its cap (PL8), the garbage-making events (KSC6), the port units (OF3)
+/// and the sweep's phase and epoch, with the count of grey slots, so the write barrier ([`Shared::shade`]) needs no `&mut Registry`.
+///
+/// **In-flight handles (SW1).** A handle moved out of a queued message into a table is taken out under the channel's lock and inserted under the reader's
+/// `HT` after it; between the two it is in neither place. The take-out shades it (grey) before the channel's lock is let go, so while a sweep runs the
+/// marker cannot miss it: a grey object is never freed, and a pass does not leave marking while a grey slot remains. A take-out made before the pass
+/// began needs no shade: the pass's roots are shaded from the tables after it began, and the kernel runs the take-out and the insert in one
+/// section with respect to the start of a pass (today: under `OBJ0`; with no `OBJ0`, inside an epoch pin that the pass's start waits out).
+pub struct Shared<T: Object> {
+    cells: alloc::sync::Arc<dyn SlotCells<T>>,
+    /// Sum of `meter()` over live objects (kept as data is queued and dequeued, and by destruction).
+    meter: AtomicUsize,
+    /// The most bytes that may be queued in all channels and sockets (PL8).
+    ipc_cap: AtomicUsize,
+    /// KSC6: the events that can make garbage, since boot: a reference dropped while its object lives on (a holder going), and a handle moved into a message
+    /// (`note_transfer`). Garbage is made only by one of them (the last outside reference to a cycle going or going into a queue), so a pass that began after
+    /// the n-th has seen all the garbage the first n made.
+    events: AtomicU64,
+    /// Entries the port notes and the polls looked at, since the registry was made (OF3: the cost of keeping the ready lists, as units the host tests hold to a
+    /// bound: a touch costs one unit per binding of the touched object, a poll one per packet taken).
+    port_units: AtomicU64,
+    /// Where a sweep is (MM10): `Idle`, marking reachable objects in slices, or freeing the unmarked ones in slices (a `Phase` as `u8`).
+    phase: AtomicU8,
+    /// The number of the current (or last) sweep: an object whose mark is it (or it with [`GREY`]) is reachable.
+    epoch: AtomicU64,
+    /// Slots whose mark is grey (each swap to grey adds one, each swap from grey takes one).
+    greys: AtomicUsize,
+}
+
+impl<T: Object> Shared<T> {
+    fn new(cells: alloc::sync::Arc<dyn SlotCells<T>>) -> Shared<T> {
+        Shared {
+            cells,
+            meter: AtomicUsize::new(0),
+            ipc_cap: AtomicUsize::new(abi::limits::MAX_IPC_BYTES),
+            events: AtomicU64::new(0),
+            port_units: AtomicU64::new(0),
+            phase: AtomicU8::new(Phase::Idle as u8),
+            epoch: AtomicU64::new(0),
+            greys: AtomicUsize::new(0),
+        }
+    }
+
+    /// The slots.
+    pub fn cells(&self) -> &dyn SlotCells<T> {
+        &*self.cells
+    }
+
+    /// Bytes currently counted by the meter.
+    pub fn meter(&self) -> usize {
+        self.meter.load(Relaxed)
+    }
+
+    /// The most bytes that may be queued in all channels and sockets together.
+    pub fn ipc_cap(&self) -> usize {
+        self.ipc_cap.load(Relaxed)
+    }
+
+    /// Add `n` bytes to the meter if they fit under the cap (the charge of a write, PL8): false, and nothing changed, when they do not.
+    pub fn meter_try_add(&self, n: usize) -> bool {
+        let cap = self.ipc_cap();
+        let mut m = self.meter.load(Relaxed);
+        loop {
+            let Some(t) = m.checked_add(n).filter(|&t| t <= cap) else {
+                return false;
+            };
+            match self.meter.compare_exchange_weak(m, t, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => m = now,
+            }
+        }
+    }
+
+    /// Add `n` bytes to the meter (no cap check: the caller checked).
+    pub fn meter_add(&self, n: usize) {
+        self.meter.fetch_add(n, Relaxed);
+    }
+
+    /// Take `n` bytes off the meter (never below zero).
+    pub fn meter_sub(&self, n: usize) {
+        let mut m = self.meter.load(Relaxed);
+        while let Err(now) =
+            self.meter
+                .compare_exchange_weak(m, m.saturating_sub(n), Relaxed, Relaxed)
+        {
+            m = now;
+        }
+    }
+
+    /// The garbage-making events so far (KSC6).
+    pub fn events(&self) -> u64 {
+        self.events.load(SeqCst)
+    }
+
+    /// Count a garbage-making event (KSC6): a reference dropped while its object lives on, a handle moved into a message.
+    pub fn note_event(&self) {
+        self.events.fetch_add(1, SeqCst);
+    }
+
+    /// The port units so far (OF3).
+    pub fn port_units(&self) -> u64 {
+        self.port_units.load(Relaxed)
+    }
+
+    /// Count `n` port units (OF3).
+    pub fn port_units_add(&self, n: u64) {
+        self.port_units.fetch_add(n, Relaxed);
+    }
+
+    fn phase(&self) -> Phase {
+        match self.phase.load(SeqCst) {
+            0 => Phase::Idle,
+            1 => Phase::Marking,
+            _ => Phase::Freeing,
+        }
+    }
+
+    fn set_phase(&self, p: Phase) {
+        self.phase.store(p as u8, SeqCst);
+    }
+
+    /// The number of the current (or last) sweep.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(SeqCst)
+    }
+
+    /// Is a sweep running?
+    pub fn sweep_active(&self) -> bool {
+        self.phase() != Phase::Idle
+    }
+
+    /// The slots that are grey now (a sweep's marking is not over while there are any).
+    pub fn greys(&self) -> usize {
+        self.greys.load(SeqCst)
+    }
+
+    /// The write barrier with no `&mut Registry` (OSP4 phase 2): if a sweep runs and `id` is a live object not reached yet, make it grey; the marker finds
+    /// it ([`GREY`]). Takes no lock; a no-op when no sweep runs or `id` is not live. Called under the lock of the object `id` was taken from (a message's
+    /// channel, a table's `HT`), before that lock is let go.
+    pub fn shade(&self, id: ObjId) {
+        if self.phase() == Phase::Idle {
+            return;
+        }
+        let epoch = self.epoch();
+        if self.cells.published(id.index) != Some(id.gen) {
+            return;
+        }
+        let m = self.cells.mark(id.index);
+        if m == epoch || m == epoch | GREY {
+            return;
+        }
+        // (the count first, then the mark: the count is never below the grey slots, so the marker never ends with one left)
+        self.greys.fetch_add(1, SeqCst);
+        let old = self.cells.swap_mark(id.index, epoch | GREY);
+        if old & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Set slot `i`'s mark to `m` (not grey), keeping the count of grey slots: what a slot's reuse and the marker do.
+    fn set_mark(&self, i: u32, m: u64) -> u64 {
+        let old = self.cells.swap_mark(i, m);
+        if old & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
+        old
+    }
+
+    /// Is slot `i` reached by the running (or last) sweep (black or grey)? (Not inlined: `free_some`'s frame stays small, KT13.)
+    #[inline(never)]
+    fn reached(&self, i: u32, epoch: u64) -> bool {
+        self.cells.mark(i) & !GREY == epoch
+    }
+
+    /// Make slot `i` black if it is grey: true when it was (its references are the caller's to follow).
+    /// (A grey mark of an earlier pass, which a pass that ended leaves nowhere, would be made white for this one.)
+    fn blacken(&self, i: u32, epoch: u64) -> bool {
+        let m = self.cells.mark(i);
+        if m & GREY == 0 {
+            return false;
+        }
+        let to = if m == epoch | GREY { epoch } else { m & !GREY };
+        self.set_mark(i, to) == epoch | GREY
+    }
 }
 
 /// What a creating call that was refused for want of room waits for (KSC6): the drops (`Registry::room_step`) a pass must have covered before the refusal may stand.
@@ -519,6 +704,7 @@ impl<T: Object> Registry<T> {
         let mut r = Registry {
             next_koid: 1,
             first_gen: 0,
+            shared: alloc::sync::Arc::new(Shared::new(cells.clone())),
             cells,
             obs: Default::default(), // (boxed: the registry is made at boot, and its frame stays small, KT13)
             free: ChunkVec::new(),
@@ -528,22 +714,18 @@ impl<T: Object> Registry<T> {
             live: 0,
             threshold: SWEEP_MIN,
             graveyard: ChunkVec::new(),
-            meter: 0,
             cap: abi::limits::MAX_OBJECTS,
-            ipc_cap: abi::limits::MAX_IPC_BYTES,
             credits: ChunkVec::new(),
             bound_by: crate::fmap::FMap::new(),
-            port_units: 0,
             gone: ChunkVec::new(),
             dequeued_calls: Vec::new(),
             work: ChunkVec::new(),
             slices_paid: 0,
             last_units: 0,
             spare: ChunkVec::new(),
-            phase: Phase::Idle,
-            epoch: 0,
             mark_work: ChunkVec::new(),
             cursor: 0,
+            grey_cursor: 0,
             tracked: crate::fmap::FMap::new(),
             scan: ChunkVec::with_capacity(64),
             swept: 0,
@@ -553,7 +735,6 @@ impl<T: Object> Registry<T> {
             timers: crate::timer::TimerSet::new(),
             closed: Default::default(),
             wanted: false,
-            events: 0,
             began_at: 0,
             ended_at: 0,
             last_freed: 0,
@@ -698,12 +879,12 @@ impl<T: Object> Registry<T> {
 
     /// Work the ports' ready lists have cost (see the field).
     pub fn port_units(&self) -> u64 {
-        self.port_units
+        self.shared.port_units()
     }
 
     /// Count `n` more units of port work (a poll's look at what it takes).
-    pub fn port_units_add(&mut self, n: u64) {
-        self.port_units = self.port_units.saturating_add(n);
+    pub fn port_units_add(&self, n: u64) {
+        self.shared.port_units_add(n);
     }
 
     /// One more (`delta` 1) or one fewer (`-1`) port binding names `obj`.
@@ -772,10 +953,10 @@ impl<T: Object> Registry<T> {
     pub fn create_charged(&mut self, obj: T, job: Option<JobId>) -> ObjId {
         self.live += 1;
         // (an object made while a sweep runs is reachable by definition: the sweep must not free it)
-        let born_mark = if self.phase == Phase::Idle {
+        let born_mark = if self.shared.phase() == Phase::Idle {
             0
         } else {
-            self.epoch
+            self.shared.epoch()
         };
         // (a u64 counter from 1 that never repeats, CNT1: `admit`, which every creating call passes first, refuses the creation that would need
         // the last value, u64::MAX, so it is never issued and the counter never stops on a value it has handed out)
@@ -870,7 +1051,7 @@ impl<T: Object> Registry<T> {
                     slot.gen
                 })
                 .unwrap_or(0);
-            self.cells.swap_mark(index, born_mark);
+            self.shared.set_mark(index, born_mark);
             self.cells.publish(index, gen, true);
             ObjId { index, gen }
         } else {
@@ -886,7 +1067,7 @@ impl<T: Object> Registry<T> {
                 ohead: crate::observe::NIL,
                 otail: crate::observe::NIL,
             });
-            self.cells.swap_mark(index, born_mark);
+            self.shared.set_mark(index, born_mark);
             self.cells.publish(index, gen, true);
             ObjId { index, gen }
         }
@@ -1050,14 +1231,14 @@ impl<T: Object> Registry<T> {
 
     /// The most bytes that may be queued in all channels and sockets together.
     pub fn ipc_cap(&self) -> usize {
-        self.ipc_cap
+        self.shared.ipc_cap()
     }
 
     /// Set the backstops (PL8, at boot, before objects exist in numbers): the tables grow as objects are made (`reserve_one`), so a large cap
     /// reserves nothing.
     pub fn set_caps(&mut self, objects: usize, ipc_bytes: usize) {
         self.cap = objects;
-        self.ipc_cap = ipc_bytes;
+        self.shared.ipc_cap.store(ipc_bytes, Relaxed);
         // (the threshold stays below the cap it was made for: a lowered cap, as a test kernel's row sets, is not one that garbage may fill before the next pass)
         self.threshold = self
             .threshold
@@ -1066,16 +1247,16 @@ impl<T: Object> Registry<T> {
 
     /// Bytes currently counted by the meter.
     pub fn meter(&self) -> usize {
-        self.meter
+        self.shared.meter()
     }
 
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the meter is bounded by the global IPC budget
-    pub fn meter_add(&mut self, n: usize) {
-        self.meter += n;
+    pub fn meter_add(&self, n: usize) {
+        self.shared.meter_add(n);
     }
 
-    pub fn meter_sub(&mut self, n: usize) {
-        self.meter = self.meter.saturating_sub(n);
+    pub fn meter_sub(&self, n: usize) {
+        self.shared.meter_sub(n);
     }
 
     /// The number of live objects: the leak counter of the tests.
@@ -1174,7 +1355,7 @@ impl<T: Object> Registry<T> {
                 self.give_slot(id.index);
             }
             self.live -= 1;
-            self.meter = self.meter.saturating_sub(obj.meter());
+            self.shared.meter_sub(obj.meter());
             obj.for_each_watched(&mut |o, slot| {
                 self.watch_adjust(o, -1);
                 self.bound_remove(o, id, slot);
@@ -1444,7 +1625,7 @@ impl<T: Object> Registry<T> {
     /// came after the latest pass began (SFU7: the triggers that ask for want of memory ask only then, so a caller that is refused over and over, or a machine
     /// that stays short of memory with nothing to collect, does not keep the collector running).
     pub fn garbage_possible(&self) -> bool {
-        self.events != self.began_at
+        self.shared.events() != self.began_at
     }
 
     /// The memory-pressure trigger (SFU7, OD306), called in a section of a creating call and where the pressure level is brought to the objects: at LOW or CRITICAL
@@ -1488,14 +1669,14 @@ impl<T: Object> Registry<T> {
     /// last pass (`max(live * 2, SWEEP_MIN)` of its end, kept below the cap, OD37), and no pass runs (a running one resets the threshold when it ends). Asks for a
     /// pass; true when the caller must wake the collector. **Does no sweep work.**
     pub fn collect_due(&mut self) -> bool {
-        self.phase == Phase::Idle && self.needs_sweep() && self.want_pass()
+        self.shared.phase() == Phase::Idle && self.needs_sweep() && self.want_pass()
     }
 
     /// The trigger of a teardown (KSC6): `mark` is [`Registry::sweep_epoch`] read in the section that finished the drain of the dying process's handles. A pass that
     /// began after it has the handles no longer among its roots and covers the teardown; otherwise one is asked for (an older pass, running or not, does not
     /// cover it). True when the caller must wake the collector. **Does no sweep work and waits for nothing** (the process ends; the pass is the collector's).
     pub fn request_pass_after(&mut self, mark: u64) -> bool {
-        self.epoch <= mark && self.want_pass()
+        self.shared.epoch() <= mark && self.want_pass()
     }
 
     /// A handle was taken out of a table to go into a message (`HandleTable::remove_for_transfer`): the object may now be held only by queues, so a cycle
@@ -1505,7 +1686,7 @@ impl<T: Object> Registry<T> {
     }
 
     fn note_event(&mut self) {
-        self.events = self.events.wrapping_add(1);
+        self.shared.note_event();
         #[cfg(feature = "fault-collect-restart")]
         {
             self.restart_due = true;
@@ -1549,7 +1730,7 @@ impl<T: Object> Registry<T> {
         if !short {
             return RoomStep::Answer;
         }
-        let seen = self.events;
+        let seen = self.shared.events();
         // (a pass that ended unfinished, for want of memory, is not a pass that looked at everything: the call is answered, NO_MEMORY being true)
         if !w.started {
             w.started = true;
@@ -1608,12 +1789,12 @@ impl<T: Object> Registry<T> {
 
     /// Is a sweep in progress (between `sweep_begin` and its last `sweep_step`)?
     pub fn sweep_active(&self) -> bool {
-        self.phase != Phase::Idle
+        self.shared.phase() != Phase::Idle
     }
 
     /// The number of the last sweep begun (0 before the first): with [`Registry::request_pass_after`], what lets several teardowns share the passes that begin after their drains.
     pub fn sweep_epoch(&self) -> u64 {
-        self.epoch
+        self.shared.epoch()
     }
 
     /// Start a sweep in slices (MM10, KERNEL-V1-SPEC 4.6): mark `roots` (the objects of every handle table, as for `sweep`) and return
@@ -1621,14 +1802,14 @@ impl<T: Object> Registry<T> {
     /// to an object must be shaded** (`HandleTable::insert` does it, which is why it takes the registry): a handle moved out of a queued
     /// message into a table would otherwise hide its object from the marker, which may already have passed the message's channel.
     pub fn sweep_begin(&mut self, roots: &[ObjId]) -> bool {
-        if self.phase != Phase::Idle {
+        if self.shared.phase() != Phase::Idle {
             return false;
         }
-        self.epoch = self.epoch.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
-                                                   // (KSC6: whatever asked for a pass before this moment is covered by it: the garbage it wanted gone was made by drops this pass has seen)
+        self.shared.epoch.fetch_add(1, SeqCst); // (a u64 counter: it does not wrap in any lifetime)
+                                                // (KSC6: whatever asked for a pass before this moment is covered by it: the garbage it wanted gone was made by drops this pass has seen)
         self.wanted = false;
-        self.began_at = self.events;
-        self.phase = Phase::Marking;
+        self.began_at = self.shared.events();
+        self.shared.set_phase(Phase::Marking);
         self.mark_work.clear();
         self.mark_incomplete = false;
         self.cursor = 0;
@@ -1663,25 +1844,41 @@ impl<T: Object> Registry<T> {
     /// Mark `id` reachable if a sweep is running and it is not marked yet (the write barrier of the incremental sweep; a no-op when no sweep
     /// runs or `id` is not a live object). Its references are followed in a later slice.
     pub fn shade(&mut self, id: ObjId) {
-        if self.phase == Phase::Idle {
+        if self.shared.phase() == Phase::Idle {
             return;
         }
-        let epoch = self.epoch;
+        let epoch = self.shared.epoch();
         // (the mark is a word of the cell, outside the slot's lock: a shade takes no lock, OSP4)
-        if self.cells.published(id.index) != Some(id.gen) || self.cells.mark(id.index) == epoch {
+        if self.cells.published(id.index) != Some(id.gen) {
             return;
         }
-        self.cells.swap_mark(id.index, epoch);
+        let m = self.cells.mark(id.index);
+        if m == epoch {
+            return;
+        }
+        if m == epoch | GREY {
+            // (grey through `Shared::shade`: blackened here and followed from the list, rather than found by the marker's scan)
+            if self.shared.blacken(id.index, epoch) {
+                self.mark_work.push(id);
+            }
+            return;
+        }
+        self.shared.set_mark(id.index, epoch);
         self.mark_work.push(id);
+    }
+
+    /// What calls reach with no `&mut Registry` (OSP4 phase 2): the kernel keeps a clone.
+    pub fn shared(&self) -> &alloc::sync::Arc<Shared<T>> {
+        &self.shared
     }
 
     /// Debug check of the sweep's invariant (a) (T206): while a sweep runs, an object that goes into a queued message is not white (it was shaded
     /// by `remove_for_transfer` or born during the sweep), or a black channel could hold the only path to an object the sweep then frees.
     pub fn debug_assert_not_white(&self, id: ObjId) {
         debug_assert!(
-            self.phase == Phase::Idle
+            self.shared.phase() == Phase::Idle
                 || self.cells.published(id.index) != Some(id.gen)
-                || self.cells.mark(id.index) == self.epoch,
+                || self.shared.reached(id.index, self.shared.epoch()),
             "a white object is going into a queued message during a sweep"
         );
     }
@@ -1695,7 +1892,7 @@ impl<T: Object> Registry<T> {
         clippy::indexing_slicing
     )] // INVARIANT: ids come from the registry's own slot table and index it; the cursor is below the slot count when used
     pub fn sweep_step(&mut self, budget: usize) -> SweepStep {
-        if self.phase == Phase::Idle {
+        if self.shared.phase() == Phase::Idle {
             return SweepStep::Done(0);
         }
         self.slices = self.slices.wrapping_add(1);
@@ -1703,34 +1900,34 @@ impl<T: Object> Registry<T> {
         #[cfg(feature = "fault-collect-restart")]
         if self.restart_due {
             self.restart_due = false;
-            self.epoch = self.epoch.saturating_add(1);
+            self.shared.epoch.fetch_add(1, SeqCst);
             self.mark_work.clear();
             self.cursor = 0;
             self.swept = 0;
-            self.phase = Phase::Marking;
+            self.shared.set_phase(Phase::Marking);
             self.roots_pending = true;
             return SweepStep::More;
         }
         // marking (also after a shade that reached a white object while freeing: its references must be followed before anything is freed)
         let left = self.mark_some(budget);
-        if !self.mark_work.is_empty() || self.roots_pending {
+        if !self.mark_work.is_empty() || self.roots_pending || self.shared.greys() > 0 {
             return SweepStep::More;
         }
         if self.mark_incomplete {
             // (T177: a reference could not be followed, so an unmarked object may be reachable: free nothing, and sweep again later)
             self.mark_incomplete = false;
-            self.phase = Phase::Idle;
+            self.shared.set_phase(Phase::Idle);
             self.swept = 0;
             self.unfinished = self.unfinished.wrapping_add(1);
             self.pass_unfinished();
             return SweepStep::Done(0);
         }
-        self.phase = Phase::Freeing;
+        self.shared.set_phase(Phase::Freeing);
         // freeing
         let abandoned = self.free_some(left);
         self.release_step(RELEASE_UNITS);
         if abandoned {
-            self.phase = Phase::Idle;
+            self.shared.set_phase(Phase::Idle);
             self.unfinished = self.unfinished.wrapping_add(1);
             self.pass_unfinished();
             return SweepStep::Done(self.swept);
@@ -1744,7 +1941,7 @@ impl<T: Object> Registry<T> {
         self.threshold = SWEEP_MIN
             .max(self.live * 2)
             .min(self.cap.saturating_sub(4).saturating_sub(self.promised));
-        self.phase = Phase::Idle;
+        self.shared.set_phase(Phase::Idle);
         self.pass_ended(self.swept);
         SweepStep::Done(self.swept)
     }
@@ -1775,7 +1972,7 @@ impl<T: Object> Registry<T> {
     fn mark_some(&mut self, budget: usize) -> usize {
         let mut left = budget;
         while left > 0 {
-            let Some(id) = self.mark_work.pop() else {
+            let Some(id) = self.mark_work.pop().or_else(|| self.next_grey(&mut left)) else {
                 break;
             };
             left -= 1;
@@ -1808,6 +2005,40 @@ impl<T: Object> Registry<T> {
         left
     }
 
+    /// The next grey slot (shaded through [`Shared::shade`]), blackened, found from where the last search ended; each slot looked at costs a unit of
+    /// `left`. None when there are no greys or the budget ran out first.
+    fn next_grey(&mut self, left: &mut usize) -> Option<ObjId> {
+        let epoch = self.shared.epoch();
+        let len = self.cells.len();
+        let mut lap = 0usize;
+        // (at most one lap of the cells per call: a grey being shaded on another hart is counted before it is marked, and found by a later call)
+        while *left > 0 && self.shared.greys() > 0 && lap < len {
+            lap = lap.saturating_add(1);
+            if self.grey_cursor >= len {
+                self.grey_cursor = 0;
+            }
+            let i = self.grey_cursor as u32;
+            self.grey_cursor = self.grey_cursor.saturating_add(1);
+            *left = left.saturating_sub(1);
+            if self.shared.blacken(i, epoch) {
+                if let Some(gen) = self.cells.published(i) {
+                    *left = left.saturating_add(1); // (the unit is paid by the object's own follow)
+                    return Some(ObjId { index: i, gen });
+                }
+            }
+        }
+        None
+    }
+
+    /// The first slot from `from` (below `end`) that holds an object the sweep of `epoch` has not reached (a frame of its own: KT13).
+    #[inline(never)]
+    fn next_white(&self, from: usize, end: usize, epoch: u64) -> Option<usize> {
+        (from..end).find(|&i| {
+            let i = i as u32;
+            self.cells.published(i).is_some() && !self.shared.reached(i, epoch)
+        })
+    }
+
     /// The freeing half of `sweep_step`: doom the unmarked objects from the cursor on, up to `left` slots, then tell their peers and drop what they
     /// held. True when it ran out of memory for its lists and abandoned the sweep.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `sweep_step`
@@ -1817,16 +2048,13 @@ impl<T: Object> Registry<T> {
         let mut dropped_refs: ChunkVec<ObjId> = ChunkVec::new();
         let mut peers: Vec<ObjId> = Vec::new();
         let mut abandoned = false;
-        let epoch = self.epoch;
+        let epoch = self.shared.epoch();
         let mut index = self.cursor;
         while index < end {
             // (the next unmarked object, found a block at a time from where the last one was: a sweep passes every slot, and an index's
             // arithmetic per slot made the pass of a large registry several times a slice's, KT5)
             // (the published words, read with no lock: a slot is looked at under its lock only when it is to be doomed)
-            let Some(next) = (index..end).find(|&i| {
-                let i = i as u32;
-                self.cells.published(i).is_some() && self.cells.mark(i) != epoch
-            }) else {
+            let Some(next) = self.next_white(index, end, epoch) else {
                 break;
             };
             index = next;
@@ -1904,7 +2132,7 @@ impl<T: Object> Registry<T> {
             self.give_slot(index);
         }
         self.live -= 1;
-        self.meter = self.meter.saturating_sub(obj.meter());
+        self.shared.meter_sub(obj.meter());
         obj.for_each_watched(&mut |o, slot| {
             self.watch_adjust(o, -1);
             self.bound_remove(o, id, slot);
