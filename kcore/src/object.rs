@@ -96,8 +96,9 @@ pub trait Object {
     fn for_each_watched(&self, _f: &mut dyn FnMut(ObjId, u32)) {}
     /// The signals of a bound object changed (it was touched), or it died (`None`): the binding in `slot` of this object, a port, takes note (OF3: the port's
     /// ready list follows its bindings). Called by `Registry::settle`'s cascade (`kcore::observe`) with the object's signals as they are now.
+    /// `asserted` is what the mutation asserted of the object's signals (WOB3: the bits it wrote to 1, a rise or not), which an EDGE binding accumulates.
     /// Returns whether the port's ready list changed.
-    fn binding_signals(&mut self, _slot: u32, _signals: Option<u32>) -> bool {
+    fn binding_signals(&mut self, _slot: u32, _signals: Option<u32>, _asserted: u32) -> bool {
         false
     }
     /// The signal word this object shows, from its own state, its peer's (if it has one and it is live) and the timer table (WOB1: what the stored word of

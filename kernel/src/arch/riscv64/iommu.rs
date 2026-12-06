@@ -403,7 +403,7 @@ fn fault_interrupt(_source: u32) -> bool {
             let out = store.fault(rec, now, second);
             if let Some(obj) = out.tag.and_then(kcore::object::ObjId::from_words) {
                 // (the waiters for DEVICE_FAULT are in the answer of this section: the settle is in the call, and the wake is made as the lock is let go)
-                crate::user::with_objs(|objs| kcore::ipc::iodomain_set_fault(objs, obj, true));
+                crate::user::with_objs(|objs| kcore::ipc::iodomain_fault_added(objs, obj));
             }
             LAST_DID.store(u64::from(rec.device_id), Ordering::Relaxed);
             LAST_IOVA.store(rec.iotval, Ordering::Relaxed);

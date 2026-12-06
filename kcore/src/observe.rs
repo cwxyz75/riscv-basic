@@ -377,20 +377,27 @@ impl<T: Object> Registry<T> {
     /// `id`'s mutation is complete: its stored word, and its peer's (whose word follows it), are brought up to date and their observers notified. A
     /// no-op when not observing.
     pub fn settle(&mut self, id: ObjId) {
+        self.settle_asserting(id, 0);
+    }
+
+    /// `settle`, for a mutation that **asserts** the signals `bits` of `id`: it writes them to 1, whether or not they were 1 (WOB3, W-SPEC amendment of
+    /// 2026-12-04 item 3: a message that arrives at a channel end or a socket, the bits `event_signal` sets, a timer's expiry, an interrupt). The EDGE bindings of
+    /// `id` that watch them are listed even when the bits did not rise; a rise alone is an assertion too (an EDGE binding is listed for it as well).
+    pub fn settle_asserting(&mut self, id: ObjId, bits: u32) {
         if !self.obs.enabled {
             return;
         }
         let peer = self.get(id).and_then(|o| o.peer());
         match peer {
             Some(p) if p < id => {
-                self.settle_one(p);
-                self.settle_one(id);
+                self.settle_one(p, 0);
+                self.settle_one(id, bits);
             }
             Some(p) => {
-                self.settle_one(id);
-                self.settle_one(p);
+                self.settle_one(id, bits);
+                self.settle_one(p, 0);
             }
-            None => self.settle_one(id),
+            None => self.settle_one(id, bits),
         }
     }
 
@@ -400,7 +407,7 @@ impl<T: Object> Registry<T> {
             return;
         }
         self.port_changed(port);
-        self.settle_one(port);
+        self.settle_one(port, 0);
     }
 
     fn port_changed(&mut self, port: ObjId) {
@@ -414,27 +421,29 @@ impl<T: Object> Registry<T> {
         }
     }
 
-    /// Store `id`'s word and notify what it concerns: the thread observers its mask meets, the bindings (each tells its port, which is settled).
-    fn settle_one(&mut self, id: ObjId) {
+    /// Store `id`'s word and notify what it concerns: the thread observers its mask meets, the bindings (each tells its port, which is settled). `asserted`
+    /// is what the mutation wrote to 1 without a rise (`settle_asserting`); the bits that rose are asserted as well.
+    fn settle_one(&mut self, id: ObjId, asserted: u32) {
         let Some(word) = self.derived_word(id) else {
             return;
         };
-        let (watched, index) = match self.slot_mut_ref(id) {
+        let (watched, index, asserted) = match self.slot_mut_ref(id) {
             Some(s) => {
+                let rose = word & !s.sig;
                 s.sig = word;
-                (s.watchers > 0, id.index())
+                (s.watchers > 0, id.index(), (asserted & word) | rose)
             }
             None => return,
         };
         self.eval_list(index, id, word);
         if watched {
-            self.cascade(id, Some(word));
+            self.cascade(id, Some(word), asserted);
         }
     }
 
     /// The bindings of `obj` are told its signals (`None`: it is gone), each port's list is brought up to date, and each port that lost or gained an
     /// entry is named in the answer and settled (once, after all its bindings of `obj`).
-    fn cascade(&mut self, obj: ObjId, signals: Option<u32>) {
+    fn cascade(&mut self, obj: ObjId, signals: Option<u32>, asserted: u32) {
         let mut after = None;
         let mut last: Option<ObjId> = None;
         let mut changed = false;
@@ -451,7 +460,7 @@ impl<T: Object> Registry<T> {
             if let Some(s) = self.slots.get_mut(port.index() as usize) {
                 if s.gen == port.gen() {
                     if let Some(o) = s.obj.as_mut() {
-                        changed |= o.binding_signals(slot, signals);
+                        changed |= o.binding_signals(slot, signals, asserted);
                     }
                 }
             }
@@ -469,7 +478,7 @@ impl<T: Object> Registry<T> {
         if cfg!(feature = "fault-port-no-binder-wake") {
             return;
         }
-        self.settle_one(port);
+        self.settle_one(port, 0);
     }
 
     /// Notify the observers on `id`'s list (its slot `index`) against `word`: a `Mask` observer whose mask is met, a `Poller` whose mask is met (one per
@@ -614,7 +623,7 @@ impl<T: Object> Registry<T> {
         while let Some((&k, _)) = self.obs.calls.range(lo..=hi).next() {
             self.obs.calls.remove(&k);
         }
-        self.cascade(id, None);
+        self.cascade(id, None, 0);
     }
 
     /// A port was destroyed (the room of the answer follows the live ports).

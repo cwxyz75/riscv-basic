@@ -280,6 +280,7 @@ fn run(lib: &Lib, r: &mut Report) {
     memory(lib, r);
     channels(lib, r);
     ports(lib, r);
+    edge_bindings(lib, r);
     futexes(lib, r);
     events(lib, r);
     timers(lib, r);
@@ -559,6 +560,90 @@ fn ports(lib: &Lib, r: &mut Report) {
         );
         lib.call("sys_handle_close", [c.a1, 0, 0, 0, 0, 0]);
         lib.call("sys_handle_close", [c.a2, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// WOB3 (ABI 22.1): `port_bind` takes `abi::port_flags::EDGE`. An EDGE binding reports the bits asserted since its last report, once for any number of
+/// arrivals, and is quiet until the next arrival whatever the level; `EDGE | ONESHOT` reports once and is disarmed until `port_rearm`, which does not
+/// report the level; a flag bit not defined is INVALID_ARGS.
+fn edge_bindings(lib: &Lib, r: &mut Report) {
+    use abi::port_flags::{EDGE, ONESHOT};
+    const READABLE: usize = 1;
+    let p = lib.call("sys_port_create", [0; 6]);
+    let c = lib.call("sys_channel_create", [0; 6]);
+    if p.status != 0 || c.status != 0 {
+        r.expect(lib, false, "edge: a port and a channel");
+        return;
+    }
+    let (port, a, b) = (p.a1, c.a1, c.a2);
+    let bind = |key: usize, flags: u64| {
+        lib.call("sys_port_bind", [port, b, READABLE, key, flags as usize, 0])
+            .status
+    };
+    r.expect(
+        lib,
+        bind(9, 4) == Status::InvalidArgs.code(),
+        "port_bind: a flag bit not defined is INVALID_ARGS",
+    );
+    r.expect(lib, bind(1, EDGE) == 0, "port_bind accepts EDGE");
+    let write = || lib.call("sys_channel_write", [a, b"m".as_ptr() as usize, 1, 0, 0, 0]);
+    let wait = || lib.call("sys_port_wait", [port, 0, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        wait().status == Status::TimedOut.code(),
+        "an EDGE binding of a quiet end reports nothing",
+    );
+    write();
+    write();
+    let w = wait();
+    r.expect(
+        lib,
+        w.status == 0 && w.a1 == 1 && w.a2 == READABLE,
+        "two arrivals are one EDGE report of the bits asserted",
+    );
+    r.expect(
+        lib,
+        wait().status == Status::TimedOut.code(),
+        "the EDGE binding is quiet while the end stays readable",
+    );
+    write();
+    let w = wait();
+    r.expect(
+        lib,
+        w.status == 0 && w.a1 == 1,
+        "a third arrival is reported, though READABLE never fell",
+    );
+    lib.call("sys_port_unbind", [port, 1, 0, 0, 0, 0]);
+    r.expect(
+        lib,
+        bind(2, EDGE | ONESHOT) == 0,
+        "port_bind accepts EDGE | ONESHOT",
+    );
+    r.expect(
+        lib,
+        wait().a1 == 2,
+        "EDGE | ONESHOT reports the bits set when it is made, once",
+    );
+    write();
+    r.expect(
+        lib,
+        wait().status == Status::TimedOut.code(),
+        "EDGE | ONESHOT is quiet until port_rearm",
+    );
+    r.expect(
+        lib,
+        lib.call("sys_port_rearm", [port, 2, 0, 0, 0, 0]).status == 0
+            && wait().status == Status::TimedOut.code(),
+        "port_rearm of an EDGE binding does not report the level",
+    );
+    write();
+    r.expect(
+        lib,
+        wait().a1 == 2,
+        "an arrival after the rearm is reported",
+    );
+    for h in [port, a, b] {
+        lib.call("sys_handle_close", [h, 0, 0, 0, 0, 0]);
     }
 }
 

@@ -368,7 +368,8 @@ pub(super) fn wake_threads_of(pid: u64) {
 }
 
 pub(super) fn request_kill(pid: u64, code: i32) {
-    // (the mark and the teardown in a section; the wakes of a running process's threads after it, sliced when the caller holds no lock: KW1)
+    // (the mark, or the exit code of a process that never started, in one section; that process's teardown after it, in sections of its own; the wakes of a running
+    // process's threads last, after every lock is let go and sliced when the caller holds none: KW1)
     if request_kill_held(pid, code) {
         wake_threads_of(pid);
     }
