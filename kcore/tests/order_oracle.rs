@@ -1,6 +1,6 @@
 //! The host's lock-order oracle (`kcore::order`, OSP4 part 2): a slot lock taken while a class after `OBJ` is held panics, as the kernel's checker does
 //! in a boot. The negative controls: each of the four classes, held by a guard, by the ledger's closure or by an open section, makes a take of an
-//! object panic; let go, the take passes.
+//! object panic; let go, the take passes. An address space taken under a memory lock panics too (`AS` before `VMO`, `JOBS` and `FRAME`).
 
 use kcore::handle::HandleTable;
 use kcore::ipc::{event_create, Kobjs};
@@ -30,8 +30,28 @@ fn a_slot_taken_under_each_later_class_panics() {
         assert!(!take(&reg, id), "{c:?} let go: the take passes");
         order::section_hold(c);
         assert!(take(&reg, id), "a take under a section's {c:?} panics");
+        // (a memory section's end lets its family, ledger and frames go; an address space is let go by its holder)
         order::section_end();
+        order::section_clear(c);
         assert!(!take(&reg, id), "the section ended: the take passes");
+    }
+}
+
+#[test]
+fn an_address_space_taken_under_a_memory_lock_panics() {
+    let take_as = || std::panic::catch_unwind(|| order::check_take(After::As)).is_err();
+    assert!(!take_as(), "nothing held: AS may be taken");
+    let a = order::hold(After::As);
+    assert!(
+        !take_as(),
+        "a second space under the first (two at once, ascending)"
+    );
+    drop(a);
+    for c in [After::Vmo, After::Jobs, After::Frame] {
+        let h = order::hold(c);
+        assert!(take_as(), "AS taken under {c:?} panics");
+        drop(h);
+        assert!(!take_as(), "{c:?} let go: AS may be taken");
     }
 }
 

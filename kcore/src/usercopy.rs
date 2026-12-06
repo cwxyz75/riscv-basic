@@ -50,6 +50,29 @@ fn resolve<M: PhysMem>(
     Ok((t.pfn << 12) | (va & (PAGE_SIZE - 1)))
 }
 
+/// A caller's way to an address space for a user copy (OSP4 part 2: `AS` comes after the object locks and before the memory locks): the space, its
+/// lock taken at the first reach if the holder did not hold it ([`SpaceAt::space`]), and let go after the copy ([`SpaceAt::let_go`]), so the caller's
+/// next object take finds it free. An `AddressSpace` itself is a space its caller holds already: on the host it marks the order oracle
+/// (`crate::order`), and nothing else.
+pub trait SpaceAt {
+    /// The space, its lock taken now if it was not held.
+    fn space(&mut self) -> &mut AddressSpace;
+    /// The copy is done: a lock `space` took is let go.
+    fn let_go(&mut self);
+}
+
+impl SpaceAt for AddressSpace {
+    fn space(&mut self) -> &mut AddressSpace {
+        crate::order::check_take(crate::order::After::As);
+        crate::order::section_hold(crate::order::After::As);
+        self
+    }
+
+    fn let_go(&mut self) {
+        crate::order::section_clear(crate::order::After::As);
+    }
+}
+
 /// The status a user copy reports for a fault the walk could not resolve (OD161; SYSCALLS.md, "Copying from and to user memory", whose
 /// table `kcore/tests/usercopy_status.rs` checks this against). A bad address is the status the caller would have met touching the memory
 /// itself (its own access would fault): INVALID_ARGS. NO_MEMORY is only real exhaustion of the machine, QUOTA only a job at its limit (OD188), RETRY only a page a pager owes (it has been waited for when the call returns: AC6) or a page a walk over its VMO's mappings holds off (T335 C). Every arm is
@@ -119,12 +142,14 @@ fn read_user_u32_in_sec<M: PhysMem>(
 /// `read_user_u32_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
 /// lock, which comes before the memory locks in the order, finds none of them held.
 pub fn read_user_u32_in<M: PhysMem>(
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn SpaceAt,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
 ) -> Result<u32, Status> {
-    let r = read_user_u32_in_sec(aspace, mem, va);
+    mem.end(); // (AS before the memory locks: a section the caller left open ends first)
+    let r = read_user_u32_in_sec(aspace.space(), mem, va);
     mem.end();
+    aspace.let_go();
     r
 }
 
@@ -157,12 +182,14 @@ fn resolve_user_word_in_sec<M: PhysMem>(
 /// `resolve_user_word_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
 /// lock, which comes before the memory locks in the order, finds none of them held.
 pub fn resolve_user_word_in<M: PhysMem>(
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn SpaceAt,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
 ) -> Result<u64, Status> {
-    let r = resolve_user_word_in_sec(aspace, mem, va);
+    mem.end(); // (AS before the memory locks: a section the caller left open ends first)
+    let r = resolve_user_word_in_sec(aspace.space(), mem, va);
     mem.end();
+    aspace.let_go();
     r
 }
 
@@ -194,12 +221,14 @@ fn resolve_user_word_for_write_in_sec<M: PhysMem>(
 /// `resolve_user_word_for_write_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
 /// lock, which comes before the memory locks in the order, finds none of them held.
 pub fn resolve_user_word_for_write_in<M: PhysMem>(
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn SpaceAt,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
 ) -> Result<u64, Status> {
-    let r = resolve_user_word_for_write_in_sec(aspace, mem, va);
+    mem.end(); // (AS before the memory locks: a section the caller left open ends first)
+    let r = resolve_user_word_for_write_in_sec(aspace.space(), mem, va);
     mem.end();
+    aspace.let_go();
     r
 }
 
@@ -266,13 +295,15 @@ fn copy_from_user_in_sec<M: PhysMem>(
 /// `copy_from_user_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
 /// lock, which comes before the memory locks in the order, finds none of them held.
 pub fn copy_from_user_in<M: PhysMem>(
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn SpaceAt,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
     len: usize,
 ) -> Result<Vec<u8>, Status> {
-    let r = copy_from_user_in_sec(aspace, mem, va, len);
+    mem.end(); // (AS before the memory locks: a section the caller left open ends first)
+    let r = copy_from_user_in_sec(aspace.space(), mem, va, len);
     mem.end();
+    aspace.let_go();
     r
 }
 
@@ -290,7 +321,7 @@ pub const VERSIONED_MAX: usize = 4096;
 /// The whole record is copied and checked here, before the caller has any effect: an error changes nothing. (Pure of the call: the pieces that
 /// decide are [`versioned_fit`] and [`versioned_finish`].)
 pub fn read_versioned_in<M: PhysMem>(
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn SpaceAt,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     ptr: u64,
     size: u64,
@@ -398,13 +429,15 @@ fn copy_to_user_in_sec<M: PhysMem>(
 /// `copy_to_user_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
 /// lock, which comes before the memory locks in the order, finds none of them held.
 pub fn copy_to_user_in<M: PhysMem>(
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn SpaceAt,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
     data: &[u8],
 ) -> Result<(), Status> {
-    let r = copy_to_user_in_sec(aspace, mem, va, data);
+    mem.end(); // (AS before the memory locks: a section the caller left open ends first)
+    let r = copy_to_user_in_sec(aspace.space(), mem, va, data);
     mem.end();
+    aspace.let_go();
     r
 }
 
@@ -453,13 +486,30 @@ fn verify_writable_in_sec<M: PhysMem>(
 /// `verify_writable_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
 /// lock, which comes before the memory locks in the order, finds none of them held.
 pub fn verify_writable_in<M: PhysMem>(
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn SpaceAt,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
     len: usize,
 ) -> Result<(), Status> {
-    let r = verify_writable_in_sec(aspace, mem, va, len);
+    mem.end(); // (AS before the memory locks: a section the caller left open ends first)
+    let r = verify_writable_in_sec(aspace.space(), mem, va, len);
     mem.end();
+    aspace.let_go();
+    r
+}
+
+/// `copy_to_user_verified` through a caller's space ([`SpaceAt`]): the space taken for the copy (an open section ended first: `AS` before the memory
+/// locks) and let go after it, with the frame database's section (OSP4 part 2).
+pub fn copy_to_user_verified_in<M: PhysMem>(
+    aspace: &mut dyn SpaceAt,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    data: &[u8],
+) -> Result<(), Status> {
+    mem.end();
+    let r = copy_to_user_verified(aspace.space(), mem.mm(), va, data);
+    mem.end();
+    aspace.let_go();
     r
 }
 

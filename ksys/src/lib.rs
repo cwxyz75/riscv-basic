@@ -95,7 +95,6 @@ use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::aspace::AddressSpace;
 use kcore::handle::HandleTable;
 use kcore::hview::Lookup;
 use kcore::ipc::{self, Kobjs, ReadError};
@@ -179,7 +178,8 @@ pub struct Ctx<'a, M: PhysMem> {
     pub handles: Handles<'a>,
     /// The job the process's new objects are charged to (the ledger is `jobs`).
     pub job: JobId,
-    pub aspace: &'a mut AddressSpace,
+    /// The caller's address space, its `AS` taken at each reach of user memory and let go after it (OSP4 part 2: after the object locks).
+    pub aspace: &'a mut dyn kcore::usercopy::SpaceAt,
     /// The VMOs (a family at a time, T305 B), the job ledger and the frames.
     pub mem: &'a mut dyn MemAccess<M>,
     pub faults: Faults,
@@ -782,7 +782,7 @@ fn claim_message(
 pub(crate) fn read_message<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &mut HandleTable,
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     ch: Handle,
     txid: Option<u32>,
@@ -793,16 +793,14 @@ pub(crate) fn read_message<M: PhysMem>(
     defer_out: bool,
     (deferred, lent): (&mut Option<Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
-    let (claim, nbytes, nhandles) =
-        claim_message(objs, handles, ch, txid, (max_bytes, max_handles))?;
-    let copy = read_copy(
-        objs,
-        (aspace, &mut *mem),
+    let (claim, nbytes, nhandles, copy) = claim_and_copy(
+        (objs, handles, aspace, mem),
+        (ch, txid),
         (bytes_at, handles_at),
-        (ch, claim, nbytes, nhandles),
+        (max_bytes, max_handles),
         defer_out,
         deferred,
-    );
+    )?;
     match copy {
         Err(e) => return fail(e),
         Ok(true) => return Ok((Some(nbytes as u64), Some(nhandles as u64))),
@@ -811,13 +809,43 @@ pub(crate) fn read_message<M: PhysMem>(
     commit_reply(objs, handles, aspace, mem, ch, &claim, handles_at, lent)
 }
 
+/// `read_message`'s claim, then its copy (`read_copy`): the claim, the message's length and handle count, and how the copy went. A frame of its own
+/// (KT13).
+#[allow(clippy::type_complexity)]
+#[inline(never)]
+fn claim_and_copy<M: PhysMem>(
+    (objs, handles, aspace, mem): (
+        &mut Kobjs,
+        &mut HandleTable,
+        &mut dyn kcore::usercopy::SpaceAt,
+        &mut dyn MemAccess<M>,
+    ),
+    (ch, txid): (Handle, Option<u32>),
+    (bytes_at, handles_at): (u64, u64),
+    (max_bytes, max_handles): (usize, usize),
+    defer_out: bool,
+    deferred: &mut Option<Deferred>,
+) -> Result<(ipc::ReadClaim, usize, usize, Result<bool, Status>), ReplyErr> {
+    let (claim, nbytes, nhandles) =
+        claim_message(objs, handles, ch, txid, (max_bytes, max_handles))?;
+    let copy = read_copy(
+        objs,
+        (aspace, mem),
+        (bytes_at, handles_at),
+        (ch, claim, nbytes, nhandles),
+        defer_out,
+        deferred,
+    );
+    Ok((claim, nbytes, nhandles, copy))
+}
+
 /// `read_message`'s commit of a message copied out here, as the call's reply. A frame of its own (KT13).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn commit_reply<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &mut HandleTable,
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     ch: Handle,
     claim: &ipc::ReadClaim,
@@ -837,7 +865,7 @@ fn commit_reply<M: PhysMem>(
 #[inline(never)]
 fn read_copy<M: PhysMem>(
     objs: &Kobjs,
-    (aspace, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     (bytes_at, handles_at): (u64, u64),
     (ch, claim, nbytes, nhandles): (Handle, ipc::ReadClaim, usize, usize),
     defer_out: bool,
@@ -887,7 +915,7 @@ fn defer_channel_read(
 /// copy's own page list, and a failure there is reported before the message is taken).
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: n <= MAX_MSG_HANDLES, so the slice is inside `words`
 fn put_handle_words<M: PhysMem>(
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     at: u64,
     hs: &[Handle],
@@ -912,7 +940,7 @@ fn handle_words(words: &mut [u8; MAX_MSG_HANDLES * 8], hs: &[Handle]) -> usize {
 fn commit_channel<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &mut HandleTable,
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     ch: Handle,
     claim: &ipc::ReadClaim,
@@ -960,7 +988,7 @@ fn commit_socket(
 /// the message (or the bytes) stays queued and the call reports the copy's status.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at + len <= d.data.len() (the slice's own bound), and bytes_at + at stays in the range verify_writable checked
 pub fn deferred_copy<M: PhysMem>(
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     d: &Deferred,
     at: usize,
@@ -980,7 +1008,7 @@ pub fn deferred_copy<M: PhysMem>(
 pub fn deferred_commit<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &mut HandleTable,
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     d: &Deferred,
     lent: &mut Option<(u64, u64)>,

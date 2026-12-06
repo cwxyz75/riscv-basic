@@ -299,7 +299,7 @@ fn a_port_poll_finds_a_ready_binding() {
         let mut own = ksys::Spaces::one(&w.us.procs, 1);
         ksys::port_poll_many(
             &mut w.us,
-            own.get_mut(1),
+            &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             h,
@@ -356,7 +356,7 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
         let mut own = ksys::Spaces::one(&w.us.procs, 1);
         ksys::port_poll_many(
             &mut w.us,
-            own.get_mut(1),
+            &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             1,
             port,
@@ -933,7 +933,7 @@ fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
     ksys::channel_call_reply(
         &mut w.us,
         (
-            own.get_mut(1),
+            &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         ),
         1,
@@ -947,7 +947,7 @@ fn send(w: &mut W, a: [u64; 6], interrupted: bool) -> Result<ksys::Call, Status>
     ksys::channel_call_send(
         &mut w.us,
         (
-            own.get_mut(1),
+            &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         ),
         1,
@@ -1139,7 +1139,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     let call = ksys::channel_call_send_staged(
         &mut w.us,
         (
-            own.get_mut(1),
+            &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         ),
         1,
@@ -1174,7 +1174,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     let r = ksys::channel_call_reply_deferred(
         &mut w.us,
         (
-            own.get_mut(1),
+            &mut own.of(1),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
         ),
         1,

@@ -10,7 +10,7 @@ use abi::Handle;
 use kcore::ipc;
 use kcore::job::Payer;
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::{copy_from_user_in, copy_to_user_verified, verify_writable_in};
+use kcore::usercopy::{copy_from_user_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
 
 /// `None`: `n` is not a VMO call (the caller handles it). Each call is a frame of its own (KT13): this one only routes.
@@ -496,7 +496,7 @@ pub fn vmo_commit_resolved<M: PhysMem>(
 // INVARIANT: a is [u64; 6] and every index is a constant below 6; len <= MAX_MSG_BYTES before any sum, and `checked_add` guards the VMO range
 pub fn vmo_rw_resolved<M: PhysMem>(
     writing: bool,
-    aspace: &mut kcore::aspace::AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     id: u64,
     a: [u64; 6],
@@ -513,7 +513,7 @@ pub fn vmo_rw_resolved<M: PhysMem>(
 #[inline(never)]
 fn vmo_rw_in<M: PhysMem>(
     writing: bool,
-    (aspace, mem): (&mut kcore::aspace::AddressSpace, &mut dyn MemAccess<M>),
+    (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     id: u64,
     a: &[u64; 6],
 ) -> Result<(), Status> {
@@ -562,7 +562,7 @@ fn vmo_write_bytes<M: PhysMem>(
 /// `vmo_read`'s copy: the destination checked, the bytes read into a buffer (allocated first), then copied out.
 #[inline(never)]
 fn vmo_read_out<M: PhysMem>(
-    (aspace, mem): (&mut kcore::aspace::AddressSpace, &mut dyn MemAccess<M>),
+    (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     id: u64,
     (offset, buf, len): (u64, u64, usize),
 ) -> Result<(), Status> {
@@ -579,5 +579,5 @@ fn vmo_read_out<M: PhysMem>(
                 _ => Status::InvalidArgs,
             })?;
     }
-    copy_to_user_verified(aspace, mem.mm(), buf, &data)
+    kcore::usercopy::copy_to_user_verified_in(aspace, mem, buf, &data)
 }

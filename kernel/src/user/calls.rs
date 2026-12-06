@@ -326,19 +326,29 @@ fn map_info_call(a: [u64; 6]) -> Reply {
     ) -> Result<R, Status> {
         locked_state(|s| -> Result<R, Status> {
             let me = caller_pid(s)?;
-            let mut machine = KernelMachine::default();
             let mut held = own(s, me)?;
-            let mut mem = crate::vmofam::Session::call();
-            let mut ctx = ksys::PCtx {
-                objs: &mut s.objs,
-                procs: &mut s.procs,
-                spaces: &mut held,
-                me,
-                mem: &mut mem,
-                machine: &mut machine,
-            };
-            Ok(f(&mut ctx))
+            Ok(run(s, me, &mut held, f))
         })
+    }
+    // (the context in a frame of its own: the spaces' record is the section's)
+    #[inline(never)]
+    fn run<R>(
+        s: &mut UserState,
+        me: u64,
+        held: &mut AsLocks,
+        f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+    ) -> R {
+        let mut machine = KernelMachine::default();
+        let mut mem = crate::vmofam::Session::call();
+        let mut ctx = ksys::PCtx {
+            objs: &mut s.objs,
+            procs: &mut s.procs,
+            spaces: held,
+            me,
+            mem: &mut mem,
+            machine: &mut machine,
+        };
+        f(&mut ctx)
     }
     let mut call = ksys::MapInfoCall::default();
     // (the first section: the handle resolved first, then the target's space alone, T335; the copy-on-write sync is the call's tail's, which every call runs)
@@ -2008,8 +2018,7 @@ pub(super) fn pager_query_dirty_call(a: [u64; 6]) -> Reply {
         if !own.holds(me) {
             return Err((Status::BadState, None, None));
         }
-        let (actual, avail) =
-            query_dirty_in(s, (me, own.get_mut(me)), a).map_err(|e| (e, None, None))?;
+        let (actual, avail) = query_dirty_in(s, (me, &mut *own), a).map_err(|e| (e, None, None))?;
         Ok((Some(actual), Some(avail)))
     })
 }
@@ -2018,7 +2027,7 @@ pub(super) fn pager_query_dirty_call(a: [u64; 6]) -> Reply {
 #[inline(never)]
 fn query_dirty_in(
     s: &mut UserState,
-    (me, space): (u64, &mut kcore::aspace::AddressSpace),
+    (me, space): (u64, &mut dyn kcore::usercopy::SpaceAt),
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
     ksys::pager::pager_query_dirty(s, space, &mut crate::vmofam::Session::call(), me, a)
@@ -2329,7 +2338,7 @@ fn copy_state_in(
         return Err(Status::BadState);
     }
     let mut mem = crate::vmofam::Session::call();
-    kcore::usercopy::copy_from_user_in(own.get_mut(me), &mut mem, buf, len)
+    kcore::usercopy::copy_from_user_in(&mut *own, &mut mem, buf, len)
 }
 
 /// A GENERAL write: into the starting image of a thread that has not run, else left for the thread to apply (`pending_regs`).
@@ -2441,7 +2450,7 @@ fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
         return Err((Status::BadState, None, None));
     }
     let mut mem = crate::vmofam::Session::call();
-    kcore::usercopy::copy_to_user_in(own.get_mut(me), &mut mem, buf, bytes)
+    kcore::usercopy::copy_to_user_in(&mut *own, &mut mem, buf, bytes)
         .map_err(|e| (e, None, None))?;
     Ok((None, None))
 }

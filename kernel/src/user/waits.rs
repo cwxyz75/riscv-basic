@@ -105,7 +105,7 @@ fn in_process<R>(f: impl FnOnce(&mut UserState, u64) -> Result<R, Status>) -> Re
 fn in_process_mem<R>(
     f: impl FnOnce(
         &mut UserState,
-        &mut AddressSpace,
+        &mut dyn kcore::usercopy::SpaceAt,
         &mut dyn MemAccess<kmem::DirectMap>,
         u64,
     ) -> Result<R, Status>,
@@ -113,12 +113,13 @@ fn in_process_mem<R>(
     locked_state(|s| {
         let me = caller_pid(s)?;
         let _ht = super::htlocks::TableLocks::one(s, me); // (the caller's table, for the calls that move handles: `HT` before `AS`)
-        let mut own = AsLocks::one(s, me); // (the caller's address space, before the memory locks)
+                                                          // (the caller's address space, taken at each reach of its memory: after the object locks, before the memory locks, OSP4 part 2)
+        let mut own = AsLocks::one(s, me);
         if !own.holds(me) {
             return Err(Status::BadState);
         }
         let mut mem = crate::vmofam::Session::call();
-        f(s, own.get_mut(me), &mut mem, me)
+        f(s, &mut *own, &mut mem, me)
     })
     .map_err(|e| (e, None, None))
 }
@@ -585,17 +586,14 @@ pub fn futex_wake(pid: u64, a: [u64; 6]) -> Reply {
     }
 }
 
-/// The first half of `futex_wake` of either kind: the arguments and the futex they name (the big lock and the caller's `AS` lock held; the memory locks of the
-/// lookup are let go on return: `FUTEX` is before them).
+/// The first half of `futex_wake` of either kind: the arguments and the futex they name (the big lock held, the caller's `AS` lock taken at the lookup's
+/// reach; the memory locks of the lookup and the space are let go on return: `FUTEX` is before them). Its own frame: the space's record is not the caller's.
 #[inline(never)]
-fn wake_resolve(
-    (s, own): (&UserState, &ksys::Spaces),
-    me: u64,
-    a: [u64; 6],
-) -> Result<(Key, ksys::WakeArgs), Status> {
+fn wake_resolve(s: &UserState, me: u64, a: [u64; 6]) -> Result<(Key, ksys::WakeArgs), Status> {
     if !s.procs.contains_key(&me) {
         return Err(Status::BadState);
     }
+    let own = AsLocks::one(s, me);
     let mut mem = crate::vmofam::Session::call();
     ksys::futex_wake_resolve(own.get(me), &mut mem, me, a)
 }
@@ -604,8 +602,7 @@ fn wake_resolve(
 pub(super) fn futex_wake_full(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let own = AsLocks::one(s, me);
-        let (key, w) = wake_resolve((s, &own), me, a).map_err(|e| (e, None, None))?;
+        let (key, w) = wake_resolve(s, me, a).map_err(|e| (e, None, None))?;
         let n = ksys::futex_wake_keyed(&futex_table(), key, &w, thread::wake_many_quiet);
         Ok((Some(n as u64), None))
     })
@@ -926,7 +923,7 @@ fn call_reply(call: &ksys::Call) -> Reply {
             let mut mem = crate::vmofam::Session::call();
             ksys::channel_call_reply_deferred(
                 s,
-                (own.get_mut(pid), &mut mem),
+                (&mut *own, &mut mem),
                 pid,
                 call,
                 &mut deferred,

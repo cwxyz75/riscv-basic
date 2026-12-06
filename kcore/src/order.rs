@@ -53,6 +53,16 @@ mod imp {
         });
     }
 
+    pub(super) fn held_after(after: After) -> Option<After> {
+        let all = [After::As, After::Vmo, After::Jobs, After::Frame];
+        all.into_iter()
+            .filter(|&c| c as usize > after as usize)
+            .find(|&c| {
+                HELD.with(|h| h.get(c as usize).is_some_and(|x| x.get() > 0))
+                    || SECTION.with(|s| s.get(c as usize).is_some_and(Cell::get))
+            })
+    }
+
     pub(super) fn held() -> Option<After> {
         let all = [After::As, After::Vmo, After::Jobs, After::Frame];
         all.into_iter().find(|&c| {
@@ -68,6 +78,9 @@ mod imp {
     pub(super) fn add(_c: After, _up: bool) {}
     pub(super) fn section(_c: After, _on: bool) {}
     pub(super) fn held() -> Option<After> {
+        None
+    }
+    pub(super) fn held_after(_after: After) -> Option<After> {
         None
     }
 }
@@ -99,16 +112,31 @@ pub fn section_hold(c: After) {
     imp::section(c, true);
 }
 
-/// The open section ends: what it held is let go.
+/// The open memory section ends: its family, ledger and frame database are let go. An address space is not the section's (`AS` comes before the
+/// memory locks and is let go by its own holder: `section_clear`).
 pub fn section_end() {
-    for c in [After::As, After::Vmo, After::Jobs, After::Frame] {
+    for c in [After::Vmo, After::Jobs, After::Frame] {
         imp::section(c, false);
     }
+}
+
+/// The section's hold of `c` alone ends (an address space let go between two reaches of user memory).
+pub fn section_clear(c: After) {
+    imp::section(c, false);
 }
 
 /// The class after `OBJ` this thread holds, if any.
 pub fn held() -> Option<After> {
     imp::held()
+}
+
+/// A lock of class `c` is about to be taken: panics when this thread holds a class after it (host builds with `std-cells` only).
+#[track_caller]
+#[allow(clippy::panic)] // INVARIANT: host tests only: a lock taken under a later class is the order violation the panic reports
+pub fn check_take(c: After) {
+    if let Some(h) = imp::held_after(c) {
+        panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2: AS before VMO, JOBS and FRAME)");
+    }
 }
 
 /// A slot lock (`OBJ`, or a port's `PORTQ`) is about to be taken: panics when this thread holds a lock that comes after it (host builds with

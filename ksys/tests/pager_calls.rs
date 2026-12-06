@@ -199,7 +199,7 @@ impl W {
         let mut own = ksys::Spaces::one(&self.us.procs, 1);
         pager_query_dirty(
             &mut self.us,
-            own.get_mut(1),
+            &mut own,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             1,
             a,

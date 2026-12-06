@@ -252,6 +252,9 @@ fn spawn_rest<M: PhysMem>(
     me: u64,
     args: &SpawnArgs,
 ) -> Result<Spawn, Status> {
+    // (the checks' space and section let go: the thread's object comes first, OSP4 part 2)
+    mem.end();
+    spaces.release();
     // (AC4: the process's job may forbid threads, to itself and below it: ACCESS_DENIED before anything is reserved, charged or made; the payer it gives is
     // what the thread's charges take, T329)
     let payer = mem
@@ -280,7 +283,9 @@ fn spawn_tail<M: PhysMem>(
     image: kcore::fbox::FBox<[u64; 32]>,
 ) -> Result<Spawn, Status> {
     let (stack, room) = spawn_stack_or_back(us, spaces, mem, (me, args), made)?;
-    mem.end(); // (the stack's section ends before the registration takes the thread's object: OBJ comes first)
+    // (the stack's section and the target's space end before the registration takes the thread's object: OBJ comes first)
+    mem.end();
+    spaces.release();
     Ok(spawn_register(us, args, (made, stack), image, room))
 }
 
@@ -414,7 +419,7 @@ fn spawn_record<M: PhysMem>(
         return Err(Status::BadState);
     }
     let raw = read_versioned_in(
-        spaces.get_mut(me),
+        &mut spaces.of(me),
         mem,
         ptr,
         size,
@@ -674,7 +679,9 @@ fn spawn_stack<M: PhysMem>(
             vmo,
         }),
         Err(e) => {
-            mem.end(); // (the stack's section ends before the handle to the thread's object goes: OBJ comes first)
+            // (the stack's section and the target's space end before the handle to the thread's object goes: OBJ comes first)
+            mem.end();
+            spaces.release();
             undo_spawn(made, procs, objs, mem.ledger(), (me, tjob));
             Err(e)
         }
@@ -869,12 +876,33 @@ pub fn process_start_sections<M: PhysMem>(
     me: u64,
     a: [u64; 6],
 ) -> Result<Spawn, Status> {
-    let rec = {
-        let mut own = crate::Spaces::one(&us.procs, me);
-        process_start_record(us, &mut own, mem, me, a)?
-    };
+    let rec = start_own_section(us, mem, me, a)?;
+    start_target_section(us, mem, map, me, &rec)
+}
+
+/// `process_start_sections`'s first section, holding the caller's space (a frame of its own: KT13).
+#[inline(never)]
+fn start_own_section<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    me: u64,
+    a: [u64; 6],
+) -> Result<StartRecord, Status> {
+    let mut own = crate::Spaces::one(&us.procs, me);
+    process_start_record(us, &mut own, mem, me, a)
+}
+
+/// `process_start_sections`'s second section, holding the target's space (a frame of its own: KT13).
+#[inline(never)]
+fn start_target_section<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    map: &mut dyn crate::StartMap<M>,
+    me: u64,
+    rec: &StartRecord,
+) -> Result<Spawn, Status> {
     let mut target = crate::Spaces::one(&us.procs, rec.target());
-    process_start(us, &mut target, mem, map, me, &rec)
+    process_start(us, &mut target, mem, map, me, rec)
 }
 
 /// `process_start` once its record `rec` is read ([`process_start_record`]); `spaces` holds the target's space. Everything else; the rest of the call
@@ -987,7 +1015,9 @@ fn start_lib_and_commit<M: PhysMem>(
         (tpid, tjob),
         a[5] & abi::start_features::NO_BOOTSTRAP != 0,
     )?;
-    mem.end(); // (the library's section ends before the commit moves the bootstrap handle: OBJ comes first)
+    // (the library's section and the target's space end before the commit moves the bootstrap handle: OBJ comes first)
+    mem.end();
+    spaces.release();
     start_commit(us, spaces, mem, map, (me, tpid, tjob), a, (lib, span))?;
     Ok(lib)
 }
@@ -1022,7 +1052,7 @@ fn start_record<M: PhysMem>(
         return Err(Status::BadState);
     }
     let raw = read_versioned_in(
-        spaces.get_mut(me),
+        &mut spaces.of(me),
         mem,
         ptr,
         size,

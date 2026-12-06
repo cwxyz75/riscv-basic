@@ -7,7 +7,7 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use alloc::vec::Vec;
-use kcore::aspace::{AddressSpace, PagerNeed, VmoError};
+use kcore::aspace::{PagerNeed, VmoError};
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs, Quota};
 #[allow(unused_imports)]
@@ -696,7 +696,7 @@ pub const MAX_DIRTY_RANGES: u64 = 256;
 /// VMO is the pager looking: the next page to go dirty is announced to it again (the request of kind WRITEBACK).
 pub fn pager_query_dirty<M: PhysMem>(
     us: &mut UserState,
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: [u64; 6],
@@ -704,7 +704,7 @@ pub fn pager_query_dirty<M: PhysMem>(
     let (vmo, first, count, entries) = query_args(us, space, mem, me, &a)?;
     let (bytes, actual, avail) = dirty_runs_bytes(mem, (vmo, first, count), entries)?;
     if actual > 0 {
-        kcore::usercopy::copy_to_user_verified(space, mem.mm(), a[4], &bytes)?;
+        kcore::usercopy::copy_to_user_verified_in(space, mem, a[4], &bytes)?;
     }
     Ok((actual as u64, avail as u64))
 }
@@ -714,7 +714,7 @@ pub fn pager_query_dirty<M: PhysMem>(
 #[inline(never)]
 fn query_args<M: PhysMem>(
     us: &UserState,
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     a: &[u64; 6],

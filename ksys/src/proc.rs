@@ -140,6 +140,15 @@ pub struct PCtx<'a, M: PhysMem, X: Machine> {
     pub machine: &'a mut X,
 }
 
+impl<M: PhysMem, X: Machine> PCtx<'_, M, X> {
+    /// The memory section and the address spaces let go (OSP4 part 2: what the call reaches next is an object's lock, which comes before both); a
+    /// later reach takes them again.
+    pub fn end(&mut self) {
+        self.mem.end();
+        self.spaces.release();
+    }
+}
+
 /// The process table: ordered by process id, with fallible growth (KT9: `FMap`, and a process record in an `FBox`, so that making a process can say no).
 pub type ProcTable = kcore::fmap::FMap<u64, kcore::fbox::FBox<Process>>;
 
@@ -414,7 +423,7 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
     a: [u64; 6],
 ) -> Result<Option<RangeCall>, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
     // (T326, OD241: WRITE says the contents may change, RESIZE that the size and the committed pages may: a file server's writable handle has the first
     // and never the second)
@@ -647,11 +656,13 @@ pub(crate) fn visit_in<M: PhysMem, X: Machine>(
     (visit, shoot): (&Visit, Shoot),
     apply: impl FnOnce(&mut AddressSpace, &mut Mm<M>) -> u64,
 ) -> u64 {
-    let mm = mem.fam(visit.node).mm;
     if !procs.contains_key(&visit.owner) {
         return 0;
     }
+    // (the owner's space before the family: `AS` comes before the memory locks, OSP4 part 2)
+    spaces.hold_before(mem);
     let (cell, space) = spaces.parts(visit.owner);
+    let mm = mem.fam(visit.node).mm;
     let changed = apply(space, mm);
     if changed != 0 {
         match shoot {
@@ -803,7 +814,7 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
     a: [u64; 6],
 ) -> Result<UnmapCall, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let PCtx { mem, spaces, .. } = c;
@@ -843,7 +854,7 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
     call: UnmapCall,
 ) -> Result<bool, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let PCtx {
         procs,
         mem,
@@ -976,7 +987,7 @@ pub fn tables_prepare<M: PhysMem, X: Machine>(
     a: &mut [u64; 6],
 ) -> Result<Option<TablePlan>, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     if n == nr::PROCESS_CLONE_REGION {
         let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
         if (a[3] != abi::clone_mode::SHARE && !snapshot) || !a[2].is_multiple_of(4096) {
@@ -1059,15 +1070,16 @@ pub fn tables_step<M: PhysMem, X: Machine>(
     plan: &mut TablePlan,
 ) -> Result<bool, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let PCtx {
         procs, mem, spaces, ..
     } = c;
-    let (jobs, mm) = mem.jobs_mm();
     if !procs.contains_key(&plan.tpid) {
         return Err(Status::BadState);
     }
+    // (the target's space before the ledger and the frames: `AS` comes first)
     let space = spaces.get_mut(plan.tpid);
+    let (jobs, mm) = mem.jobs_mm();
     // (a table freed since the last slice, by an unmap or another plan's undo while the lock was let go, may be one built here: begin again, which builds
     // the missing ones and finds the rest there)
     let now = space.prune_gen();
@@ -1114,6 +1126,8 @@ pub fn tables_current<M: PhysMem, X: Machine>(
     if c.spaces.get(plan.tpid).prune_gen() != plan.gen {
         return false;
     }
+    // (the space is let go before the checks below take their objects again: OSP4 part 2)
+    c.end();
     if n == nr::PROCESS_CLONE_REGION {
         let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
         // (an Err is the call's to report; the region read now is the one `clone_do` maps)
@@ -1136,7 +1150,7 @@ pub fn tables_undo_step<M: PhysMem, X: Machine>(
     plan: &mut TablePlan,
 ) -> bool {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     if plan.done == 0 {
         return true;
     }
@@ -1147,6 +1161,10 @@ pub fn tables_undo_step<M: PhysMem, X: Machine>(
         spaces,
         ..
     } = c;
+    // (the target's space before the ledger and the frames: `AS` comes first)
+    if procs.contains_key(&plan.tpid) {
+        spaces.hold_before(&mut **mem);
+    }
     let (jobs, mm) = mem.jobs_mm();
     let rem = plan.done % TABLE_CHUNK_PAGES;
     let take = if rem == 0 { TABLE_CHUNK_PAGES } else { rem };
@@ -1278,7 +1296,7 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
     a: [u64; 6],
 ) -> Result<ReplaceCall, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let (tpid, _, _, _, _) = replace_check(c, &a)?;
     let PCtx { mem, spaces, .. } = c;
     let space = spaces.get_mut(tpid);
@@ -1305,7 +1323,7 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
     call: &mut ReplaceCall,
 ) -> Result<bool, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let PCtx {
         procs,
         mem,
@@ -1351,7 +1369,7 @@ pub fn process_replace_end<M: PhysMem, X: Machine>(
     call: &ReplaceCall,
 ) -> Option<Result<(), Status>> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let (tpid, vid, perms, max_perms, koid) = match replace_check(c, a) {
         Ok(x) => x,
         Err(s) => return Some(Err(s)),
@@ -1441,7 +1459,7 @@ fn fam_large_geo<M: PhysMem>(
 /// A replacement refused or given up: the old regions as they were (`AddressSpace::replace_abort_in`). A target that is gone has nothing to put back.
 pub fn process_replace_abort<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, call: &ReplaceCall) {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let PCtx {
         procs, mem, spaces, ..
     } = c;
@@ -1523,7 +1541,7 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
     a: [u64; 6],
 ) -> Result<ProtectCall, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let (vaddr, length, flags) = (a[1], a[2], a[3]);
     let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
     if flags & !(PF_R | PF_W | PF_X) != 0
@@ -1561,7 +1579,7 @@ pub fn process_protect_step<M: PhysMem, X: Machine>(
     call: &mut ProtectCall,
 ) -> Result<bool, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let PCtx {
         procs,
         machine,
@@ -1856,7 +1874,7 @@ fn proc_call_in<M: PhysMem, X: Machine>(
     prebuilt: bool,
 ) -> Option<Reply> {
     // (a section of its own: what an earlier section of the call left open is let go, as the kernel's new session has nothing open; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let r = match n {
         nr::PROCESS_MAP => process_map(a, c, prebuilt),
         nr::VMO_CREATE_CHILD => vmo_create_child(a, c),
@@ -2845,7 +2863,7 @@ pub fn map_info_begin<M: PhysMem, X: Machine>(
     call: &mut MapInfoCall,
 ) -> Result<(), Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let PCtx {
         objs,
         procs,
@@ -2906,7 +2924,7 @@ pub fn map_info_count<M: PhysMem, X: Machine>(
     call: &mut MapInfoCall,
 ) -> bool {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     if call.at >= call.end {
         return true;
     }
@@ -2932,7 +2950,7 @@ pub fn map_info_finish<M: PhysMem, X: Machine>(
     call: &MapInfoCall,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
-    c.mem.end();
+    c.end();
     let PCtx {
         procs,
         mem,
@@ -2946,7 +2964,7 @@ pub fn map_info_finish<M: PhysMem, X: Machine>(
     if !procs.contains_key(me) {
         return Err(Status::BadState);
     }
-    kcore::usercopy::copy_to_user_in(spaces.get_mut(*me), mem, call.buf, out)
+    kcore::usercopy::copy_to_user_in(&mut spaces.of(*me), mem, call.buf, out)
         .map_err(|_| Status::InvalidArgs)?;
     Ok((Some(call.next), Some(n as u64)))
 }

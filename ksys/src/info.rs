@@ -12,7 +12,6 @@ use abi::info;
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
-use kcore::aspace::AddressSpace;
 
 use kcore::hview::Lookup;
 use kcore::ipc::{self, KObj, Kobjs};
@@ -57,7 +56,7 @@ pub(crate) fn object_get_info<M: PhysMem, X: Machine>(
             mem: &mut *c.mem,
             machine: &*c.machine,
         },
-        c.spaces.get_mut(c.me),
+        &mut c.spaces.of(c.me),
     )
 }
 
@@ -67,7 +66,7 @@ pub(crate) fn object_get_info<M: PhysMem, X: Machine>(
 pub fn object_get_info_in<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut InfoCtx<'_, M, X>,
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (topic, buf, size) = (a[1], a[2], a[3]);
     let mut record = [0u8; info::MAX_BYTES];
@@ -547,7 +546,7 @@ fn name_from_user<M: PhysMem, X: Machine>(
     if !c.procs.contains_key(&c.me) {
         return Err(Status::BadState);
     }
-    let bytes = kcore::usercopy::copy_from_user_in(c.spaces.get_mut(c.me), &mut *c.mem, ptr, len)?;
+    let bytes = kcore::usercopy::copy_from_user_in(&mut c.spaces.of(c.me), &mut *c.mem, ptr, len)?;
     DisplayName::new(&bytes).map_err(|_| Status::InvalidArgs)
 }
 
