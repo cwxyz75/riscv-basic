@@ -190,6 +190,11 @@ os-models-loom:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-epoch-retire-no-fence was not caught by epoch_concurrency' cargo test -p klock --release --features fault-epoch-retire-no-fence --test epoch_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-epoch-advance-no-fence was not caught by epoch_concurrency' cargo test -p klock --release --features fault-epoch-advance-no-fence --test epoch_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-epoch-ignore-participant was not caught by epoch_concurrency' cargo test -p klock --release --features fault-epoch-ignore-participant --test epoch_concurrency --target-dir target/neg-loom
+	# OSP3: the published copy of a handle table's slot (a sequence lock), and its three negative controls (a reader that does not look at the version again, a version stored before the words, a version stored without the fence that orders the removal before the new words)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test hview_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-publish-first was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-publish-first --test hview_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-no-fence was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-no-fence --test hview_concurrency --target-dir target/neg-loom
 	RUSTFLAGS="--cfg loom" cargo test -p netring --release --test doorbell_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
@@ -197,6 +202,8 @@ os-models-loom:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --test observer_concurrency --target-dir target/loom
 
 os-models-shuttle:
+	# OSP3's negative control: a handle table's insert that does not shade its object (the sweep's write barrier) must fail the sweep's slice tests, the one with an insert under another hart's slice included
+	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade
 	@scripts/neg_control.sh 'fault-offline-skip-blocked was not caught by sched_offline' cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline
 	# SC2's negative control: with no hart ever marked overloaded the masks' acceptance test must fail
 	@scripts/neg_control.sh 'fault-skip-overloaded was not caught by sched_masks' cargo test -p kcore --features fault-skip-overloaded --test sched_masks --target-dir target/neg-overloaded
@@ -221,6 +228,10 @@ os-models-shuttle:
 	# OSP2: the two controls shuttle can see (its memory is sequentially consistent, so the three fences are loom's alone)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-epoch-reclaim-early was not caught by epoch_concurrency (shuttle)' cargo test -p klock --release --features fault-epoch-reclaim-early --test epoch_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-epoch-ignore-participant was not caught by epoch_concurrency (shuttle)' cargo test -p klock --release --features fault-epoch-ignore-participant --test epoch_concurrency --target-dir target/neg-shuttle
+	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hview_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-publish-first was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-publish-first --test hview_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
