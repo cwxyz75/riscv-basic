@@ -623,7 +623,10 @@ fn large_alloc(layout: Layout) -> *mut u8 {
                     CHARGES_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            take_run(h, order, class, promised)
+            let p = take_run(h, order, class, promised);
+            // (the run took headroom: the float follows, under the same hold)
+            jobs.set_heap_float(h.acct.ordinary());
+            p
         });
         drop(jobs_g);
         p
@@ -1060,7 +1063,11 @@ pub fn at_jobs(jobs: &mut kcore::job::Jobs) {
     jobs.set_heap_float(h as u64);
     let owed = h < HEADROOM_LOW || DRAWN_HINT.load(Ordering::Relaxed) != 0;
     // (a surplus, a large run just freed, is credited here too, so a commit later in the same call is not refused for it)
-    if (owed && !headroom_backing_off()) || h > HEADROOM_HIGH {
+    // (OD308, review: the input counts the headroom at its target, so a commit that is short of room must be able to take the surplus above the target back
+    // as commit, or CRITICAL is unreachable while the heap rests between its target and its high mark; the credit moves no level)
+    let short =
+        h > HEADROOM_TARGET && jobs.commit_room() < h.saturating_sub(HEADROOM_TARGET) as u64;
+    if (owed && !headroom_backing_off()) || h > HEADROOM_HIGH || short {
         with_heaps(|h| rebalance(h, jobs));
     }
 }

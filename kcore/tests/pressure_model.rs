@@ -452,3 +452,27 @@ fn a_rebalance_does_not_lift_critical() {
     jobs.credit(JobId::ROOT, Resource::Pages, t.critical_exit);
     assert_ne!(jobs.pressure_level(), Level::Critical);
 }
+
+/// Review: the charge side. Headroom below its target topped up while the input sits just above CRITICAL's mark: no dip, no level change.
+#[test]
+fn a_top_up_does_not_dip_into_critical() {
+    let ram = 65_536u64;
+    let t = Thresholds::for_ram(ram);
+    let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
+    cell.set_thresholds(t);
+    let mut jobs = Jobs::new();
+    jobs.set_pressure(cell);
+    jobs.set_commit_limit(ram);
+    let mut heap = Heap { ordinary: 0 };
+    heap.ordinary += jobs.charge_heap_upto(0, 600);
+    // input = room + 600 - 1024 = critical_enter + 5 (NORMAL or LOW, not CRITICAL)
+    let room = t.critical_enter + 5 + TARGET - 600;
+    jobs.charge(JobId::ROOT, Resource::Pages, jobs.commit_room() - room)
+        .unwrap();
+    assert_ne!(jobs.pressure_level(), Level::Critical);
+    let changes = cell.changes();
+    heap.rebalance(&mut jobs);
+    assert_eq!(heap.ordinary, TARGET);
+    assert_eq!(cell.available(), t.critical_enter + 5);
+    assert_eq!(cell.changes(), changes, "no dip, no level change");
+}
