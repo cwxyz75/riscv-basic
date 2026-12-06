@@ -63,10 +63,11 @@ pub trait IoEnv {
     type R: Regs;
     /// `OBJ`, then `VMO`, `JOBS` and `FRAME` inside it. `None` (and `f` not run) if the caller's process is gone (BAD_STATE).
     fn obj<T>(&mut self, f: impl FnOnce(IoObj<'_, Self::M>) -> T) -> Option<T>;
-    /// `OBJ`, then `IOMMU` inside it (no memory lock: the fault signal is changed in the same section as the ring, 7.4). `None` as `obj`.
+    /// `OBJ`, with `IOMMU` taken at the first reach of `f`'s [`IommuAt`] (no memory lock: the fault signal is changed in the same section as the ring,
+    /// 7.4). An object is taken before `IOMMU` or after it is let go (OSP4 part 2: the object locks come before it). `None` as `obj`.
     fn obj_iommu<T>(
         &mut self,
-        f: impl FnOnce(&mut Kobjs, &HandleTable, &mut IoDomains, &Self::P, &mut Self::R) -> T,
+        f: impl FnOnce(&mut Kobjs, &HandleTable, &Self::P, &mut dyn IommuAt<Self::R>) -> T,
     ) -> Option<T>;
     /// The memory locks (a VMO family's, `JOBS` and `FRAME`, as `f` reaches them: T305 B).
     fn mem<T>(&mut self, f: impl FnOnce(&mut dyn MemAccess<Self::M>, &Self::P) -> T) -> T;
@@ -86,13 +87,24 @@ pub trait IoEnv {
     fn relax(&mut self);
     /// A fence did not complete within the bound or the queue failed: count it and say so (6.4), naming the device.
     fn fence_timeout(&mut self, device: Option<u32>);
-    /// `OBJ` with the interrupt side and `JOBS` (IOMMU7). `None` (and `f` not run) on a machine without interrupt identities.
+    /// `OBJ` with the interrupt side, and `JOBS` around each charge or credit (`IrqCtx::jobs`, IOMMU7). `None` (and `f` not run) on a machine
+    /// without interrupt identities.
     fn irq<T>(&mut self, f: impl FnOnce(IrqCtx<'_>, &Self::P) -> T) -> Option<T>;
-    /// `irq`, then `IOMMU` inside it, then `FRAME` inside that (an interrupt file's frame).
+    /// `irq`, with `IOMMU` and `FRAME` inside it (an interrupt file's frame) taken at the first reach of `f`'s [`IommuAt`]. An object or a charge is taken
+    /// before `IOMMU` or after it is let go (OSP4 part 2: `OBJ` and `JOBS` come before `IOMMU`).
     fn irq_iommu<T>(
         &mut self,
-        f: impl FnOnce(IrqCtx<'_>, &mut IoDomains, &Self::P, &mut Self::R, &mut FrameDb) -> T,
+        f: impl FnOnce(IrqCtx<'_>, &Self::P, &mut dyn IommuAt<Self::R>) -> T,
     ) -> Option<T>;
+}
+
+/// The IOMMU's state for a section of [`IoEnv::obj_iommu`] or [`IoEnv::irq_iommu`]: `IOMMU`, then `FRAME` inside it, taken at the first [`IommuAt::get`] and
+/// let go by [`IommuAt::let_go`] (a later reach takes them again) or at the section's end. An object lock or `JOBS` is never taken while they are held.
+pub trait IommuAt<R: Regs> {
+    /// The domain store, the registers and the frame database, taken if they are not held.
+    fn get(&mut self) -> (&mut IoDomains, &mut R, &mut FrameDb);
+    /// Let `FRAME` and `IOMMU` go, if they are held.
+    fn let_go(&mut self);
 }
 
 /// Table frames from the frame database, zeroed through the IOMMU's view of memory (inside `FRAME`).
@@ -412,7 +424,8 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
     if !wait(e, &mut w) {
         let Waiter::Destroy(x) = w else { return };
         // (IO8: the domain's vectors are leaked with it: their identities are never retired, an entry may stay cached)
-        let _ = e.irq_iommu(|c, s, mem, _, _| {
+        let _ = e.irq_iommu(|c, mem, io| {
+            let (s, _, _) = io.get();
             if s.destroy_abandon(&x) {
                 c.vecs.domain_leaked(mem, x.domain());
             }
@@ -422,7 +435,8 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
     let Waiter::Destroy(x) = w else { return };
     // 10.6 step 4: the fence is done, so no entry of the domain names an identity any more, cached or not: the vectors' routes end and
     // their identities are retired (OBJ), before the store hands the files over to be freed (IOMMU)
-    let det = match e.irq_iommu(|c, s, mem, _, _| {
+    let det = match e.irq_iommu(|c, mem, io| {
+        let (s, _, _) = io.get();
         if s.destroy_done(&x) {
             c.vecs.domain_gone(c.ids, c.harts, x.domain());
         }
@@ -597,9 +611,13 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer) -> Reply {
         Ok((h, obj)) => {
             // (the tag and the signal in one section, OBJ then IOMMU: a fault the device took between the attach and here is in the
             // ring with no object named, and raises DEVICE_FAULT now, 7.4)
-            let _ = e.obj_iommu(|objs, _, s, _, _| {
+            let _ = e.obj_iommu(|objs, _, _, io| {
+                let (s, _, _) = io.get();
                 s.set_tag(d, obj.to_words());
-                if s.has_faults(d) {
+                let faults = s.has_faults(d);
+                // (the object after `IOMMU`: no fault-queue interrupt comes between, it runs in an object section too)
+                io.let_go();
+                if faults {
                     ipc::iodomain_fault_added(objs, obj);
                 }
             });
@@ -954,11 +972,13 @@ fn unmap_in<E: IoEnv>(e: &mut E, d: DomainId, io_address: u64, pages: u64) -> Re
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let started = e.obj_iommu(
-        |objs, handles, s, mem, regs| -> Result<Option<Destroying>, Status> {
+        |objs, handles, mem, io| -> Result<Option<Destroying>, Status> {
             let d = ipc::iodomain_of(objs, handles, Handle(a[0]), DomainRights::IO_DESTROY)?;
             if !ipc::iodomain_mark_destroyed(objs, d.obj) {
                 return Ok(None);
             }
+            // (`IOMMU` after the object's mark, in the same object section)
+            let (s, regs, _) = io.get();
             Ok(s.destroy(mem, regs, DomainId::from_raw(d.domain)))
         },
     );
@@ -984,11 +1004,18 @@ pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
 /// change in one section (OBJ, then IOMMU), so a fault stored meanwhile is never hidden.
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_fault_read<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
-    e.obj_iommu(|objs, handles, s, _, _| -> Reply {
+    e.obj_iommu(|objs, handles, _, io| -> Reply {
         let d = ipc::iodomain_of(objs, handles, Handle(a[0]), Rights::INSPECT)
             .map_err(|x| (x, None, None))?;
-        let read = s.fault_read(DomainId::from_raw(d.domain)).ok().flatten();
+        let read = io
+            .get()
+            .0
+            .fault_read(DomainId::from_raw(d.domain))
+            .ok()
+            .flatten();
         let more = read.is_some_and(|r| r.more);
+        // (the signal after `IOMMU` is let go, in the same object section: the fault-queue interrupt, which adds to the ring, runs in one too)
+        io.let_go();
         ipc::iodomain_set_fault(objs, d.obj, more);
         let Some(r) = read else {
             return err(Status::ShouldWait);
@@ -1197,7 +1224,7 @@ fn wait_until<E: IoEnv>(e: &mut E, mut ready: impl FnMut(&mut E) -> bool) -> boo
 pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let index = a[1];
     let begun = e.irq_iommu(
-        |c, s, _, _, _| -> Result<(VectorRef, DomainId, u16, Payer), Status> {
+        |c, _, io| -> Result<(VectorRef, DomainId, u16, Payer), Status> {
             let (handles, _) = c.caller.ok_or(Status::BadState)?;
             let d = ipc::iodomain_of(c.objs, handles, Handle(a[0]), DomainRights::IO_GRANT)?;
             let k = u16::try_from(index)
@@ -1205,7 +1232,9 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
                 .filter(|&k| u64::from(k) < iod::IO_VECTOR_PAGES)
                 .ok_or(Status::InvalidArgs)?;
             let dom = DomainId::from_raw(d.domain);
-            if d.destroyed || s.vector_state(dom, k) != Some(iod::VectorState::Free) {
+            let free = io.get().0.vector_state(dom, k) == Some(iod::VectorState::Free);
+            io.let_go(); // (the charge's `JOBS` comes before `IOMMU`)
+            if d.destroyed || !free {
                 return Err(Status::BadState);
             }
             // (AC4: the interrupt this makes is charged to the domain's job, which may forbid interrupts: ACCESS_DENIED, nothing charged; the object takes
@@ -1275,10 +1304,10 @@ fn grant_in<E: IoEnv>(e: &mut E, v: VectorRef, d: DomainId, k: u16, payer: Payer
     }
     if !wait_vector(e, d, k) {
         // 6.4: the vector is leaked (IO8) and the call is NO_MEMORY
-        let _ = e.irq_iommu(|c, s, mem, _, _| c.vecs.abandon(s, mem, v));
+        let _ = e.irq_iommu(|c, mem, io| c.vecs.abandon(io.get().0, mem, v));
         return err(Status::NoMemory);
     }
-    let live = e.irq_iommu(|c, s, _, _, _| c.vecs.fenced(c.ids, c.harts, s, v));
+    let live = e.irq_iommu(|c, _, io| c.vecs.fenced(c.ids, c.harts, io.get().0, v));
     if live != Some(Ok(true)) {
         // (the domain's destruction began meanwhile: it ends the route after its own fence, 10.6)
         return err(Status::BadState);
@@ -1294,14 +1323,18 @@ fn grant_written<E: IoEnv>(
     written: &mut Option<Result<Ticket, IoError>>,
 ) -> bool {
     wait_until(e, |e| {
-        let w = e.irq_iommu(|c, s, mem, regs, db| {
-            // (a file frame, the first grant of its group of eight, only if the commit has room for it: T255)
+        let w = e.irq_iommu(|c, mem, io| {
+            // (a file frame, the first grant of its group of eight, only if the commit has room for it: T255; `JOBS` before `IOMMU`)
+            let room = u64::from(c.jobs.at(|j| j.commit_fits(1)));
+            let (s, regs, db) = io.get();
             let mut f = DbFrames { db, mem };
-            let mut k = Counted::new(&mut f, u64::from(c.jobs.at(|j| j.commit_fits(1))));
+            let mut k = Counted::new(&mut f, room);
             let r = c
                 .vecs
                 .grant_write(c.ids, &*c.harts, s, mem, regs, &mut k, v);
-            c.jobs.at(|j| settle_own_io(j, 0, k.net));
+            let net = k.net;
+            io.let_go();
+            c.jobs.at(|j| settle_own_io(j, 0, net));
             r
         });
         match w {
@@ -1322,7 +1355,7 @@ fn grant_written<E: IoEnv>(
 /// (AC4: the interrupt object is charged to `payer`, the domain's job, as the vector is)
 fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Reply {
     // the object, and the file armed: in one section with the route's state, so a destruction cannot come between
-    let made = e.irq_iommu(|c, s, mem, regs, _| -> Result<u64, Status> {
+    let made = e.irq_iommu(|c, mem, io| -> Result<u64, Status> {
         if c.vecs.state(v) != Some(RState::Live) {
             return Err(Status::BadState);
         }
@@ -1339,6 +1372,7 @@ fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Repl
             }
             Err(x) => {
                 // (no object: the vector is revoked like a closed one, and the call's drain completes it)
+                let (s, regs, _) = io.get();
                 let _ = c.vecs.revoke_orphan(s, mem, regs, v);
                 Err(x)
             }
@@ -1377,14 +1411,17 @@ pub fn settle_vectors<E: IoEnv>(e: &mut E) {
             continue;
         };
         if !wait_vector(e, d, k) {
-            let _ = e.irq_iommu(|c, s, mem, _, _| c.vecs.revoke_abandon(s, mem, v));
+            let _ = e.irq_iommu(|c, mem, io| c.vecs.revoke_abandon(io.get().0, mem, v));
             continue;
         }
-        let _ = e.irq_iommu(|c, s, mem, _, db| {
+        let _ = e.irq_iommu(|c, mem, io| {
+            let (s, _, db) = io.get();
             let mut f = DbFrames { db, mem };
             let mut k = Counted::new(&mut f, 0);
             let r = c.vecs.revoke_end(c.ids, c.harts, s, mem, &mut k, v);
-            c.jobs.at(|j| settle_own_io(j, 0, k.net));
+            let net = k.net;
+            io.let_go(); // (the credit's `JOBS` comes before `IOMMU`)
+            c.jobs.at(|j| settle_own_io(j, 0, net));
             r
         });
     }
@@ -1439,7 +1476,8 @@ fn resettle<E: IoEnv>(e: &mut E) {
 fn retarget<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
     let mut queued = None;
     let ok = wait_until(e, |e| {
-        let r = e.irq_iommu(|c, s, mem, regs, _| {
+        let r = e.irq_iommu(|c, mem, io| {
+            let (s, regs, _) = io.get();
             c.vecs.retarget_begin(c.ids, &*c.harts, s, mem, regs, v)
         });
         match r {
@@ -1464,10 +1502,10 @@ fn retarget<E: IoEnv>(e: &mut E, v: VectorRef) -> Result<(), MoveError> {
         return Err(MoveError::Dead);
     };
     if !wait_vector(e, d, k) {
-        let _ = e.irq_iommu(|c, s, mem, _, _| c.vecs.abandon(s, mem, v));
+        let _ = e.irq_iommu(|c, mem, io| c.vecs.abandon(io.get().0, mem, v));
         return Err(MoveError::Dead);
     }
-    match e.irq_iommu(|c, s, _, _, _| c.vecs.fenced(c.ids, c.harts, s, v)) {
+    match e.irq_iommu(|c, _, io| c.vecs.fenced(c.ids, c.harts, io.get().0, v)) {
         Some(Ok(true)) => Ok(()),
         _ => Err(MoveError::Dead),
     }

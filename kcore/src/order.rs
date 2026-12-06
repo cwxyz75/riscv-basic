@@ -1,5 +1,6 @@
 //! The host tests' lock-order oracle for the object locks (OSP4 part 2, SCHED-SMP-SPEC 3.3): `OBJ` and `PORTQ` come before the address space (`AS`), the
-//! VMO families (`VMO`), the job ledger (`JOBS`) and the frame database (`FRAME`), so no slot lock may be taken while one of those is held.
+//! VMO families (`VMO`), the job ledger (`JOBS`), the IOMMU (`IOMMU`) and the frame database (`FRAME`), so no slot lock may be taken while one of those is
+//! held; and each of those comes before the next ([`check_take`]).
 //!
 //! The kernel's order checker sees every take (`klock`'s `Machine::acquired`), but only in a boot. On the host the code that stands for those locks
 //! marks them here (`hold`, `section_hold`): the ledger's closures (`JobsAt::with`), a memory section's family, ledger and frame database
@@ -15,11 +16,13 @@ pub enum After {
     As = 0,
     Vmo = 1,
     Jobs = 2,
-    Frame = 3,
+    /// The IOMMU's store and registers (`ksys::iodomain::IommuAt`).
+    Iommu = 3,
+    Frame = 4,
 }
 
 #[allow(dead_code)] // (the host build's tables only)
-const KINDS: usize = 4;
+const KINDS: usize = 5;
 
 #[cfg(all(feature = "std-cells", not(any(loom, shuttle))))]
 mod imp {
@@ -54,7 +57,13 @@ mod imp {
     }
 
     pub(super) fn held_after(after: After) -> Option<After> {
-        let all = [After::As, After::Vmo, After::Jobs, After::Frame];
+        let all = [
+            After::As,
+            After::Vmo,
+            After::Jobs,
+            After::Iommu,
+            After::Frame,
+        ];
         all.into_iter()
             .filter(|&c| c as usize > after as usize)
             .find(|&c| {
@@ -64,7 +73,13 @@ mod imp {
     }
 
     pub(super) fn held() -> Option<After> {
-        let all = [After::As, After::Vmo, After::Jobs, After::Frame];
+        let all = [
+            After::As,
+            After::Vmo,
+            After::Jobs,
+            After::Iommu,
+            After::Frame,
+        ];
         all.into_iter().find(|&c| {
             HELD.with(|h| h.get(c as usize).is_some_and(|x| x.get() > 0))
                 || SECTION.with(|s| s.get(c as usize).is_some_and(Cell::get))
@@ -135,7 +150,7 @@ pub fn held() -> Option<After> {
 #[allow(clippy::panic)] // INVARIANT: host tests only: a lock taken under a later class is the order violation the panic reports
 pub fn check_take(c: After) {
     if let Some(h) = imp::held_after(c) {
-        panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2: AS before VMO, JOBS and FRAME)");
+        panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2: AS, VMO, JOBS, IOMMU, FRAME)");
     }
 }
 

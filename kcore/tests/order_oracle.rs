@@ -23,7 +23,13 @@ fn take(reg: &Kobjs, id: kcore::object::ObjId) -> bool {
 fn a_slot_taken_under_each_later_class_panics() {
     let (reg, _t, id) = world();
     assert!(!take(&reg, id), "no class held: the take passes");
-    for c in [After::As, After::Vmo, After::Jobs, After::Frame] {
+    for c in [
+        After::As,
+        After::Vmo,
+        After::Jobs,
+        After::Iommu,
+        After::Frame,
+    ] {
         let h = order::hold(c);
         assert!(take(&reg, id), "a take under {c:?} panics");
         drop(h);
@@ -47,7 +53,7 @@ fn an_address_space_taken_under_a_memory_lock_panics() {
         "a second space under the first (two at once, ascending)"
     );
     drop(a);
-    for c in [After::Vmo, After::Jobs, After::Frame] {
+    for c in [After::Vmo, After::Jobs, After::Iommu, After::Frame] {
         let h = order::hold(c);
         assert!(take_as(), "AS taken under {c:?} panics");
         drop(h);
@@ -70,4 +76,23 @@ fn the_ledgers_closure_holds_jobs() {
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reg.with_q(id, |_| ()))).is_err()
     );
+}
+
+#[test]
+fn the_ledger_taken_under_the_iommu_or_the_frames_panics() {
+    let mut jobs = Jobs::new();
+    let charge = |jobs: &mut Jobs| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let j: &mut dyn JobsAt = jobs;
+            j.at(|_| ());
+        }))
+        .is_err()
+    };
+    assert!(!charge(&mut jobs), "nothing held: the ledger may be taken");
+    for c in [After::Iommu, After::Frame] {
+        let h = order::hold(c);
+        assert!(charge(&mut jobs), "JOBS taken under {c:?} panics");
+        drop(h);
+        assert!(!charge(&mut jobs), "{c:?} let go: the ledger may be taken");
+    }
 }

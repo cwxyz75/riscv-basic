@@ -517,6 +517,7 @@ impl JobsAt for Jobs {
 
     fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
         // (the host's order oracle: `f` holds the ledger, `crate::order`)
+        crate::order::check_take(crate::order::After::Jobs);
         let _h = crate::order::hold(crate::order::After::Jobs);
         f(self)
     }
