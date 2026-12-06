@@ -1301,7 +1301,6 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
         n_interrupts,
         ..
     } = us;
-    objs.clear_dequeued_calls(); // (the reply is read here, not by a server: a note an earlier read left must not be attributed to a later one, L22)
     let Some(p) = procs.get_mut(&me) else {
         return fail(Status::BadState);
     };
@@ -1347,7 +1346,8 @@ fn call_reply_read<M: PhysMem>(
             c.rd_handles,
             c.rd_max_handles,
             defer_out,
-            deferred,
+            // (a reply is read here, not a request: it lends nothing, L22)
+            (deferred, &mut None),
         ),
         Err(ReadError::TooSmall { bytes, handles }) => Err((
             Status::BufferTooSmall,

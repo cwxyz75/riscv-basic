@@ -191,6 +191,9 @@ pub struct Ctx<'a, M: PhysMem> {
     /// `deferred` instead of copying it.
     pub defer_out: bool,
     pub deferred: Option<Deferred>,
+    /// The `channel_call` request a read took (L22, DC1): the calling thread and its call number, for the caller of the read to lend the reader that
+    /// thread's priority after the call. Set by the read alone.
+    pub lent: Option<(u64, u64)>,
 }
 
 /// What a write call's caller copied in for it (T215): the message or stream bytes, and the raw handle numbers of a message.
@@ -737,7 +740,7 @@ fn ipc_channel_read<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> R
         handles_at,
         mh,
         c.defer_out,
-        &mut c.deferred,
+        (&mut c.deferred, &mut c.lent),
     )
 }
 
@@ -786,7 +789,7 @@ pub(crate) fn read_message<M: PhysMem>(
     handles_at: u64,
     max_handles: usize,
     defer_out: bool,
-    deferred: &mut Option<Deferred>,
+    (deferred, lent): (&mut Option<Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
     let (claim, nbytes, nhandles) =
         claim_message(objs, handles, ch, txid, (max_bytes, max_handles))?;
@@ -803,11 +806,12 @@ pub(crate) fn read_message<M: PhysMem>(
         Ok(true) => return Ok((Some(nbytes as u64), Some(nhandles as u64))),
         Ok(false) => {}
     }
-    commit_reply(objs, handles, aspace, mem, ch, &claim, handles_at)
+    commit_reply(objs, handles, aspace, mem, ch, &claim, handles_at, lent)
 }
 
 /// `read_message`'s commit of a message copied out here, as the call's reply. A frame of its own (KT13).
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn commit_reply<M: PhysMem>(
     objs: &mut Kobjs,
     handles: &mut HandleTable,
@@ -816,8 +820,9 @@ fn commit_reply<M: PhysMem>(
     ch: Handle,
     claim: &ipc::ReadClaim,
     handles_at: u64,
+    lent: &mut Option<(u64, u64)>,
 ) -> Reply {
-    match commit_channel(objs, handles, aspace, mem, ch, claim, handles_at) {
+    match commit_channel(objs, handles, aspace, mem, ch, claim, handles_at, lent) {
         Committed::Done(r) => r,
         // (not reached: the object lock was held from the claim to here)
         Committed::Moved => fail(Status::BadState),
@@ -910,6 +915,7 @@ fn commit_channel<M: PhysMem>(
     ch: Handle,
     claim: &ipc::ReadClaim,
     handles_at: u64,
+    lent: &mut Option<(u64, u64)>,
 ) -> Committed {
     match ipc::channel_commit_with(
         objs,
@@ -921,7 +927,10 @@ fn commit_channel<M: PhysMem>(
         |mem| mem.jobs(),
     ) {
         Ok(r) => Committed::Done(Ok((
-            Some(r.data.len() as u64),
+            {
+                *lent = r.lent;
+                Some(r.data.len() as u64)
+            },
             Some(r.handles.len() as u64),
         ))),
         Err(ipc::CommitError::Moved) => Committed::Moved,
@@ -972,10 +981,11 @@ pub fn deferred_commit<M: PhysMem>(
     aspace: &mut AddressSpace,
     mem: &mut dyn MemAccess<M>,
     d: &Deferred,
+    lent: &mut Option<(u64, u64)>,
 ) -> Committed {
     match d.read {
         DeferredRead::Channel { ch, claim } => {
-            commit_channel(objs, handles, aspace, mem, ch, &claim, d.handles_at)
+            commit_channel(objs, handles, aspace, mem, ch, &claim, d.handles_at, lent)
         }
         DeferredRead::Socket { h, claim, n } => {
             commit_socket(objs, handles, mem.jobs(), h, &claim, n)

@@ -173,6 +173,7 @@ impl World {
             &mut self.aspace,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             d,
+            &mut None,
         ) {
             ksys::Committed::Done(r) => Some(r),
             ksys::Committed::Moved => None,
@@ -236,6 +237,7 @@ impl World {
             windows: &WINDOWS,
             defer_out,
             deferred: None,
+            lent: None,
         };
         let r = ipc_call(n, a, &mut c)
             .or_else(|| vmo_call(n, a, &mut c))

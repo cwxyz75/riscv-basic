@@ -1339,17 +1339,17 @@ fn a_calls_request_names_its_caller_to_whoever_reads_it() {
     msg.extend_from_slice(b"hi");
     channel_write_from(&mut reg, &mut t, a, &msg, &[], &mut jobs, Some((42, 100))).unwrap();
     channel_write_in(&mut reg, &mut t, a, &9u32.to_le_bytes(), &[], &mut jobs).unwrap();
-    // (the plain read takes the oldest: the call's request)
-    channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
-    assert_eq!(reg.take_dequeued_calls(), vec![(42, 100)]);
+    // (the plain read takes the oldest: the call's request; the read returns its caller, kept nowhere else, DC1)
+    let got = channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
+    assert_eq!(got.lent, Some((42, 100)));
     // the ordinary message names nobody
-    channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
-    assert!(reg.take_dequeued_calls().is_empty());
+    let got = channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
+    assert_eq!(got.lent, None);
     // a txid read of a call's request does too
     channel_write_from(&mut reg, &mut t, a, &msg, &[], &mut jobs, Some((43, 101))).unwrap();
-    channel_read_txid_in(&mut reg, &mut t, b, 7, 64, 0, &mut jobs).unwrap();
-    assert_eq!(reg.take_dequeued_calls(), vec![(43, 101)]);
-    // the notes are bounded and can be dropped
+    let got = channel_read_txid_in(&mut reg, &mut t, b, 7, 64, 0, &mut jobs).unwrap();
+    assert_eq!(got.lent, Some((43, 101)));
+    // each read names its own request's caller, not an earlier one's
     for i in 0..100 {
         channel_write_from(
             &mut reg,
@@ -1361,12 +1361,7 @@ fn a_calls_request_names_its_caller_to_whoever_reads_it() {
             Some((44, 200 + i)),
         )
         .unwrap();
-        channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
+        let got = channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
+        assert_eq!(got.lent, Some((44, 200 + i)));
     }
-    assert!(
-        reg.take_dequeued_calls().len() <= 64,
-        "a read nobody drains grew the list without bound"
-    );
-    reg.clear_dequeued_calls();
-    assert!(reg.take_dequeued_calls().is_empty());
 }

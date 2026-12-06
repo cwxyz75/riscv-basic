@@ -938,7 +938,7 @@ fn call_reply(call: &ksys::Call) -> Reply {
             // (OD161, as in `trap.rs`: the reply is claimed, not taken; the copy and the commit follow, and another read that took the reply in
             // between makes this one look for it again)
             crate::chaos::point(crate::chaos::Point::CopyOut);
-            match super::trap::finish_read(&d) {
+            match super::trap::finish_read(&d, &mut None) {
                 Some(done) => r = done,
                 None => {
                     // (another thread of the caller read the reply off the channel in between: the call waits again, to its deadline, rather than

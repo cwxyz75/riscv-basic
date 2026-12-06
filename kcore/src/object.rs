@@ -333,8 +333,6 @@ pub struct Registry<T: Object> {
     /// Credits for charged objects that were destroyed since the last `take_credits`:
     /// (job, bytes the object still held). One object per entry.
     credits: ChunkVec<(JobId, usize, u64)>,
-    /// Requests of `channel_call`s that were read since the last `take_dequeued_calls` (L22): the calling thread and the transaction id.
-    dequeued_calls: Vec<(u64, u64)>,
     /// Which bindings name which objects, kept from the bind to the unbind (KT9, T177, OF3): the wait table asks it which ports a touch of an object can
     /// release, so a wait registers nothing about the ports it waits on, and a port's ready list is brought up to date through it, one binding at a time.
     /// The key is (object, port, the binding's slot in the port); one entry per binding.
@@ -718,7 +716,6 @@ impl<T: Object> Registry<T> {
             credits: ChunkVec::new(),
             bound_by: crate::fmap::FMap::new(),
             gone: ChunkVec::new(),
-            dequeued_calls: Vec::new(),
             work: ChunkVec::new(),
             slices_paid: 0,
             last_units: 0,
@@ -780,24 +777,6 @@ impl<T: Object> Registry<T> {
         if self.watch_count(obj) > 0 && self.gone.try_reserve(1).is_ok() {
             self.gone.push((obj, table, handle));
         }
-    }
-
-    /// A `channel_call` request from thread `caller`, call number `call`, was just read (L22). The notes are bounded: a read that nobody drains
-    /// (the reply of a call, a kernel end's read) leaves at most this many.
-    pub fn note_dequeued_call(&mut self, caller: u64, call: u64) {
-        if self.dequeued_calls.len() < 64 && self.dequeued_calls.try_reserve(1).is_ok() {
-            self.dequeued_calls.push((caller, call));
-        }
-    }
-
-    /// The requests read since the last call, for lending their callers' priority to the readers.
-    pub fn take_dequeued_calls(&mut self) -> Vec<(u64, u64)> {
-        core::mem::take(&mut self.dequeued_calls)
-    }
-
-    /// Forget the notes (a read whose request is not a call's to be lent from: a reply, a kernel end's read).
-    pub fn clear_dequeued_calls(&mut self) {
-        self.dequeued_calls.clear();
     }
 
     /// Has a handle been removed whose bindings have not ended yet (`take_gone`)? The section's end (`user::wake`) ends them before the lock is let go.

@@ -1334,6 +1334,9 @@ fn exception_peer(
 pub struct Received {
     pub data: Vec<u8>,
     pub handles: Vec<Handle>,
+    /// The message was a `channel_call` request (L22): the calling thread and its call number, for the reader's caller to lend that thread's priority
+    /// to the reader (DC1: the kernel checks the call is still live in the section that donates). Returned to the reader, kept nowhere else.
+    pub lent: Option<(u64, u64)>,
 }
 
 /// Why a read could not deliver, with the sizes needed when the buffers were too small.
@@ -1786,8 +1789,12 @@ pub fn channel_commit_with<C: ?Sized>(
         commit_undo(reg, table, &handles);
         return Err(st.into());
     }
-    let data = commit_take(reg, ledger(cx), me, i);
-    Ok(Received { data, handles })
+    let (data, lent) = commit_take(reg, ledger(cx), me, i);
+    Ok(Received {
+        data,
+        handles,
+        lent,
+    })
 }
 
 /// The handles of the message at `i` of channel `me` (`n` of them) into the reader's table, in room reserved first: their numbers.
@@ -1874,9 +1881,15 @@ fn commit_find(
     .expect("resolved")
 }
 
-/// `channel_commit`'s removal of the message at `i` (its handles were moved): its bytes come off the meter and the queue's job; its data.
+/// `channel_commit`'s removal of the message at `i` (its handles were moved): its bytes come off the meter and the queue's job; its data, and the
+/// caller of a `channel_call` request (L22).
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: the message was found at `i` under the same lock
-fn commit_take(reg: &mut Kobjs, jobs: &mut Jobs, me: ObjId, i: usize) -> Vec<u8> {
+fn commit_take(
+    reg: &mut Kobjs,
+    jobs: &mut Jobs,
+    me: ObjId,
+    i: usize,
+) -> (Vec<u8>, Option<(u64, u64)>) {
     let msg = reg
         .with_obj(me, |o| {
             let KObj::Channel(c) = o else { unreachable!() };
@@ -1890,13 +1903,10 @@ fn commit_take(reg: &mut Kobjs, jobs: &mut Jobs, me: ObjId, i: usize) -> Vec<u8>
         reg.obs_call_taken(me, txid, msg.serial);
     }
     reg.settle(me);
-    if let Some((caller, call)) = msg.caller {
-        // a call's request was read: its reader is lent the caller's priority (the kernel does it after the call, L22)
-        reg.note_dequeued_call(caller, call);
-    }
     reg.meter_sub(msg.cost());
     credit_bytes(reg, jobs, me, msg.cost());
-    msg.data
+    // (a call's request was read: its reader is lent the caller's priority, by the reader's caller after the call, L22)
+    (msg.data, msg.caller)
 }
 
 /// Claim and commit in one step, for a caller that holds every lock across both (the kernel's own reads, the tests).
