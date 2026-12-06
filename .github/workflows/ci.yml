@@ -294,6 +294,27 @@ jobs:
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-4
 
+  kernel-only-4-swap:
+    name: kernel (ktest 4 harts, swap)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest4
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-4-swap
+
   kernel-only-big:
     name: kernel (ktest 4 GiB, latency)
     needs: [changes, qemu]

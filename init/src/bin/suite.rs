@@ -43071,6 +43071,13 @@ pub fn app_main() -> i32 {
     // The 4 GiB kernel-only boot runs as two boots (`kpart=rest`, 1: every Kernel test but this one; `kpart=threads`, 2: this one alone): it is 98 s of guest time
     // by itself and the one boot outgrew its 300 s. Any other boot (`kpart` absent, 0) runs it with the rest.
     const BIG_THREADS: &str = "more_threads_than_the_old_stack_window_held";
+    // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the three heavy swap tests; `kpart=swap`, 4:
+    // those three alone, 134 s of guest time between them): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
+    const SWAP_HEAVY: [&str; 3] = [
+        "committed_memory_beyond_ram_survives_on_swap",
+        "swapd_death_fails_only_the_pages_on_swap",
+        "a_fork_child_on_swap_sees_its_snapshot",
+    ];
     let kpart = sys::debug_stat(340);
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
@@ -43097,6 +43104,11 @@ pub fn app_main() -> i32 {
             continue;
         }
         if (kpart == 1 && *name == BIG_THREADS) || (kpart == 2 && *name != BIG_THREADS) {
+            continue;
+        }
+        if (kpart == 3 && SWAP_HEAVY.contains(name))
+            || (kpart == 4 && !SWAP_HEAVY.contains(name) && *name != PREREQ_OF_B)
+        {
             continue;
         }
         // the end-of-range counter boot (`shard=e`, 6; T261 A5): its one test and the image fetch it launches children from; no other boot runs it
