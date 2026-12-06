@@ -135,6 +135,31 @@ impl OwedCell {
     }
 }
 
+/// The wakes this hart owes: the answer its last section's end took from the registry (`kcore::observe::Notify`: the thread ids to wake), held here while they are
+/// made (after the object lock is let go) and until the next section on this hart gives its room back to the registry (WOB2: `user::wake`). Touched only by its
+/// own hart with interrupts off.
+pub struct WakeCell(core::cell::UnsafeCell<Option<kcore::observe::Notify>>);
+
+// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access.
+unsafe impl Sync for WakeCell {}
+
+impl WakeCell {
+    const fn new() -> WakeCell {
+        WakeCell(core::cell::UnsafeCell::new(None))
+    }
+
+    /// Run `f` on this hart's answer. Interrupts must be off (checked), and `f` takes no lock and does not switch.
+    #[track_caller]
+    pub fn with<R>(&self, f: impl FnOnce(&mut Option<kcore::observe::Notify>) -> R) -> R {
+        debug_assert!(
+            !crate::arch::irq::enabled(),
+            "a hart's wake record is used with interrupts on"
+        );
+        // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry (the closure takes no locks).
+        f(unsafe { &mut *self.0.get() })
+    }
+}
+
 /// The running thread's record (`OwedCell`) and its id, with interrupts off **before** the hart is read, so the thread cannot move between the read and
 /// the use (the closure takes no lock and does not switch).
 pub fn owed<R>(f: impl FnOnce(u64, &mut kcore::cowsync::Owed) -> R) -> R {
@@ -264,6 +289,12 @@ pub struct PerHart {
     pub last_call_windows: AtomicU64,
     /// What the running thread owes before it runs on (`OwedCell`).
     pub owed: OwedCell,
+    /// The wakes this hart owes after the object lock is let go (`WakeCell`), and whether they are a direct hand-off to this hart (a `channel_call` that
+    /// queued its request and blocks next, L24): set under the lock by the section that decided it, read and cleared by the same hart at its end.
+    pub wakes: WakeCell,
+    pub wake_sync: AtomicBool,
+    /// The collector is to be woken after the lock is let go (the section saw the pressure level move to one that asks for a pass, SFU7).
+    pub wake_kick: AtomicBool,
     /// The value of the running process's attention word (`AsCell::attention`, KSC2) this hart last saw at a return to user mode (0: none, a new
     /// thread's first entry): a trap from user mode that finds the word unchanged has no kill, stop or suspend to look for and needs no big lock
     /// (L12b). Published beside `cur_pid`, which says whose word it is (`kcore::attention`).
@@ -437,6 +468,9 @@ impl PerHart {
             call_windows: AtomicU64::new(0),
             last_call_windows: AtomicU64::new(0),
             owed: OwedCell::new(),
+            wakes: WakeCell::new(),
+            wake_sync: AtomicBool::new(false),
+            wake_kick: AtomicBool::new(false),
             attention_seen: AtomicU64::new(0),
             attention_kicks: AtomicU64::new(0),
             attention_full: AtomicU64::new(0),

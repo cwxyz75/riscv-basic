@@ -433,13 +433,13 @@ pub fn report_stall() {
 /// `report_stall`'s lines for the threads registered on an object (a frame of its own, KT13).
 #[inline(never)]
 fn stall_waits(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
-    for (t, o, k) in s.waits.registrations() {
+    for (t, o, k, via) in s.objs.obs_registrations() {
         let kind = s.objs.get(o).map_or("gone", |obj| {
             KIND_NAMES.get(kind_index(obj)).copied().unwrap_or("?")
         });
         let sig = ipc::signals_of_object(&s.objs, o);
         v.push(alloc::format!(
-            "waiter thread {t} on {kind} {o:?}: {k} (the object's signals now {sig:?})"
+            "waiter thread {t} on {kind} {o:?}: {k:?} through {via:?} (the object's signals now {sig:?})"
         ));
     }
 }

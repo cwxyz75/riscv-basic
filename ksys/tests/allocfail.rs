@@ -379,8 +379,8 @@ fn armed_cleanup(w: &mut World) {
         }
     }
     w.objs.recycle(dead);
-    let d = w.objs.take_dirty();
-    w.objs.recycle_dirty(d);
+    let n = w.objs.take_notify();
+    w.objs.recycle_notify(n);
 }
 
 /// The child: run one scenario with the `n`-th allocation failing (and, in the persistent mode, every one after it) and check what is left.
@@ -719,8 +719,8 @@ impl PW {
             }
             self.objs.recycle(dead);
         }
-        let d = self.objs.take_dirty();
-        self.objs.recycle_dirty(d);
+        let n = self.objs.take_notify();
+        self.objs.recycle_notify(n);
     }
 }
 
@@ -965,7 +965,6 @@ struct UW {
     jobs: kcore::job::Jobs,
     /// A handle in process 1 to process 2, with every right.
     ph: u64,
-    waits: kcore::wait::WaitTable,
 }
 
 /// Process 1 is the caller (a record page at `REC`), process 2 the target (code and data at `CODE`), `Created` or `Running`.
@@ -1020,7 +1019,6 @@ fn uworld(created: bool) -> UW {
         vmos,
         jobs,
         ph: h.0,
-        waits: kcore::wait::WaitTable::new(),
     }
 }
 
@@ -1042,8 +1040,8 @@ impl UW {
             }
             self.us.objs.recycle(dead);
         }
-        let d = self.us.objs.take_dirty();
-        self.us.objs.recycle_dirty(d);
+        let n = self.us.objs.take_notify();
+        self.us.objs.recycle_notify(n);
     }
     /// A channel end in process 1 (both ends its own).
     fn channel(&mut self) -> u64 {
@@ -1174,16 +1172,26 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, _| {
                         let obj = w.us.procs[&1].handles.objects().next().unwrap();
-                        w.waits
-                            .admit(7)
-                            .map_err(|_| abi::status::Status::NoMemory)?;
-                        w.waits.register(7, obj, 1);
-                        w.waits.forget(7);
-                        w.waits.register_port(7, obj, 1);
-                        w.waits.forget(7);
-                        w.waits.register_call(7, obj, 3);
-                        w.waits.forget(7);
-                        w.waits.retire(7);
+                        use kcore::observe::{ObsKind, Via};
+                        let nomem = |_| abi::status::Status::NoMemory;
+                        let r = (|| {
+                            w.us.objs.obs_admit(7).map_err(nomem)?;
+                            w.us.objs
+                                .obs_register(7, obj, ObsKind::Mask(1), Via::NONE)
+                                .map_err(nomem)?;
+                            w.us.objs.obs_forget(7);
+                            w.us.objs
+                                .obs_register(7, obj, ObsKind::Poller(1), Via::NONE)
+                                .map_err(nomem)?;
+                            w.us.objs.obs_forget(7);
+                            w.us.objs
+                                .obs_register(7, obj, ObsKind::Call(3), Via::NONE)
+                                .map_err(nomem)?;
+                            w.us.objs.obs_forget(7);
+                            Ok(())
+                        })();
+                        w.us.objs.obs_retire(7);
+                        r?;
                         Ok(())
                     },
                     0,

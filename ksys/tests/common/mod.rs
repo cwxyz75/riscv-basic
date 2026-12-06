@@ -405,12 +405,20 @@ pub fn narrow_call(
 
 /// What the kernel does after a call: free what died (a VMO's pages, a job's ledger record) and sweep what nothing can reach.
 pub fn cleanup(w: &mut World) {
-    let d = cleanup_keep(w);
-    w.objs.recycle_dirty(d);
+    cleanup_keep(w);
+    drain_answer(&mut w.objs);
 }
 
-/// `cleanup`, handing back the log of touched objects (the waits' commit reads it).
-pub fn cleanup_keep(w: &mut World) -> kcore::object::Dirty {
+/// The answer a section collected (the threads to wake, the ports that changed), taken and given back: what the kernel does at the end of every section.
+pub fn drain_answer(objs: &mut kcore::ipc::Kobjs) -> Vec<u64> {
+    let n = objs.take_notify();
+    let woken: Vec<u64> = n.threads.iter().copied().collect();
+    objs.recycle_notify(n);
+    woken
+}
+
+/// `cleanup`'s work, without taking the answer.
+pub fn cleanup_keep(w: &mut World) {
     for round in 0..3 {
         let mut dead = w.objs.drain_dead();
         if dead.is_empty() && round > 0 {
@@ -437,7 +445,6 @@ pub fn cleanup_keep(w: &mut World) -> kcore::object::Dirty {
             w.objs.sweep(&roots);
         }
     }
-    w.objs.take_dirty()
 }
 
 /// Every audit; the first problem found.

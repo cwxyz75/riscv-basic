@@ -68,7 +68,7 @@ impl Model {
     fn ready(&self, b: &MBind) -> bool {
         b.armed && self.evs[b.ev].alive() && self.evs[b.ev].on
     }
-    /// The kernel's commit (what `sync_ports` does): a binding that is ready and not waiting joins at epoch `(step, 0)`; one that is waiting and is not ready leaves.
+    /// The kernel's commit (what settling does): a binding that is ready and not waiting joins at epoch `(step, 0)`; one that is waiting and is not ready leaves.
     fn commit(&mut self, step: u64) {
         let binds = self.binds.clone();
         for b in &binds {
@@ -136,6 +136,7 @@ fn world(limit: u64) -> (World, Model) {
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, limits(limit)).unwrap();
     let mut reg = Kobjs::new();
+    reg.obs_enable().unwrap();
     let mut table = HandleTable::new(4000);
     let (port, evh) = {
         let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(job));
@@ -190,9 +191,7 @@ impl World {
         self.jobs.usage(self.job).unwrap().get(Resource::IpcBytes)
     }
     /// The commit: what the kernel does at the end of every critical section.
-    fn commit(&mut self) {
-        ipc::sync_ports(&mut self.reg);
-    }
+    fn commit(&mut self) {}
 }
 
 fn payload(rng: &mut Rng) -> [u8; 32] {
@@ -648,13 +647,11 @@ fn a_ports_signal_is_exact_before_the_commit() {
     assert_eq!(ipc::signals_of(&w.reg, &w.table, w.port).unwrap(), 0);
     ipc::event_signal(&mut w.reg, &w.table, w.evh[0][0], 0, MASK).unwrap();
     // no commit yet: the touch is still in the log
-    assert!(w.reg.bound_unsynced());
     assert_eq!(
         ipc::signals_of(&w.reg, &w.table, w.port).unwrap(),
         signals::READABLE
     );
     w.commit();
-    assert!(!w.reg.bound_unsynced());
     assert_eq!(
         ipc::signals_of(&w.reg, &w.table, w.port).unwrap(),
         signals::READABLE
@@ -816,6 +813,7 @@ fn the_system_budget_bounds_packets() {
 fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
     let mut jobs = Jobs::new();
     let mut reg = Kobjs::new();
+    reg.obs_enable().unwrap();
     let mut table = HandleTable::new(4000);
     let port = ipc::port_create(&mut reg, &mut table).unwrap();
     let n = 600usize;
@@ -838,7 +836,6 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
     for &e in &evs {
         ipc::event_signal(&mut reg, &table, e, 0, MASK).unwrap();
     }
-    assert!(reg.bound_unsynced());
     assert_eq!(
         ipc::signals_of(&reg, &table, port).unwrap(),
         signals::READABLE,
@@ -846,8 +843,6 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
     );
     // the commit alone (no port call): the overflow makes every port look at its bindings again at once, and the list is exact for the wait table that follows
     let po = table.get(port).unwrap().obj;
-    ipc::sync_ports(&mut reg);
-    assert!(!reg.bound_unsynced());
     ipc::port_audit(&reg, po).unwrap();
     assert_eq!(
         ipc::port_ready_list(&reg, po).len(),
@@ -857,10 +852,6 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
     assert_eq!(
         ipc::signals_of(&reg, &table, port).unwrap(),
         signals::READABLE
-    );
-    assert!(
-        !ipc::port_rescanning(&reg, po),
-        "and no port is left to scan on every later commit"
     );
     let got = ipc::port_poll_many_in(&mut reg, &table, port, &mut jobs, 64, true).unwrap();
     assert_eq!(got.len(), 64);
@@ -873,7 +864,6 @@ fn a_log_that_overflows_makes_the_port_look_at_every_binding_again() {
     );
     // and one cleared after it: the list follows
     ipc::event_signal(&mut reg, &table, evs[7], MASK, 0).unwrap();
-    ipc::sync_ports(&mut reg);
     ipc::audit_bound_index(&reg).unwrap();
     assert_eq!(ipc::port_ready_list(&reg, po).len(), n - 1);
 }
@@ -885,6 +875,7 @@ fn a_poll_and_a_touch_cost_the_same_with_ten_bindings_as_with_ten_thousand() {
     fn cost(n: usize) -> (u64, u64) {
         let mut jobs = Jobs::new();
         let mut reg = Kobjs::new();
+        reg.obs_enable().unwrap();
         let mut table = HandleTable::new(20_000);
         let port = ipc::port_create(&mut reg, &mut table).unwrap();
         let evs: Vec<Handle> = (0..n)
@@ -904,9 +895,8 @@ fn a_poll_and_a_touch_cost_the_same_with_ten_bindings_as_with_ten_thousand() {
             .unwrap();
         }
         // quiet: one signal, noted, then one poll
-        ipc::event_signal(&mut reg, &table, evs[n / 2], 0, MASK).unwrap();
         let before = reg.port_units();
-        ipc::sync_ports(&mut reg);
+        ipc::event_signal(&mut reg, &table, evs[n / 2], 0, MASK).unwrap();
         let touch = reg.port_units() - before;
         let before = reg.port_units();
         let got = ipc::port_poll_one_in(&mut reg, &table, port, &mut jobs, true).unwrap();
@@ -926,16 +916,29 @@ fn a_poll_and_a_touch_cost_the_same_with_ten_bindings_as_with_ten_thousand() {
     assert_eq!(big, (1, 1));
 }
 
-/// A queued packet is a touch of the port: the commit that follows wakes whoever waits on it (the wait table sees the port in the dirty log).
+/// A queued packet settles the port: a thread that waits on it is named in the answer of the section, once.
 #[test]
-fn queueing_a_packet_touches_the_port_so_its_waiters_wake() {
+fn queueing_a_packet_settles_the_port_so_its_waiters_wake() {
     let (mut w, _m) = world(UNLIMITED);
-    let _ = w.reg.take_dirty();
-    ipc::port_queue_in(&mut w.reg, &w.table, w.port, 1, [0; 32], &mut w.jobs).unwrap();
     let po = w.port_obj();
-    let d = w.reg.take_dirty();
-    assert!(
-        d.overflow || d.items.iter().any(|&(o, _)| o == po),
-        "the port is not in the dirty log after a packet was queued"
+    w.reg.obs_admit(5).unwrap();
+    assert!(w
+        .reg
+        .obs_register(
+            5,
+            po,
+            kcore::observe::ObsKind::Mask(signals::READABLE),
+            kcore::observe::Via::NONE
+        )
+        .unwrap());
+    let n = w.reg.take_notify();
+    w.reg.recycle_notify(n);
+    ipc::port_queue_in(&mut w.reg, &w.table, w.port, 1, [0; 32], &mut w.jobs).unwrap();
+    let n = w.reg.take_notify();
+    assert_eq!(
+        n.threads.to_vec(),
+        vec![5],
+        "the waiter of the port is woken"
     );
+    w.reg.recycle_notify(n);
 }

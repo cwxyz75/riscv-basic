@@ -56,7 +56,6 @@ pub fn tick(hart: usize, now: u64) {
         crate::percpu::hart(hart)
             .timer_fired
             .fetch_add(n as u64, Ordering::Relaxed);
-        wake::commit_wake_held(false);
     }
     if !held {
         crate::bkl::unlock();
@@ -76,7 +75,6 @@ pub fn cpu_tick(hart: usize) {
         crate::percpu::hart(hart)
             .timer_fired
             .fetch_add(n as u64, Ordering::Relaxed);
-        wake::commit_wake_held(false);
     }
     if n >= kcore::timer::BATCH {
         crate::thread::raise_cpu_hit(hart);

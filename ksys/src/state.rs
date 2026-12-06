@@ -147,9 +147,6 @@ pub struct UserState {
     pub root_scan_next: u64,
     /// The slot of the table (of the process the cursor is at, or the kernel's own) a root scan has reached (T206).
     pub root_cursor: usize,
-    /// Threads waiting on an object's signals (slice W step 3): woken by id when a touched object's
-    /// signals match, instead of by the global queue.
-    pub waits: kcore::wait::WaitTable,
     /// The interrupt object that owns each interrupt source (S6a-2).
     /// The interrupt object that owns each source, by source number: sized once at boot to the controller's source count (`with_irq_slots`;
     /// empty without a controller) and never grown, so no syscall allocates here.
@@ -358,7 +355,6 @@ impl UserState {
             // object cap, whose charges the objects themselves carry)
             ktable: HandleTable::new(abi::limits::MAX_OBJECTS),
             backstops: kcore::limits::Backstops::DEFAULT,
-            waits: kcore::wait::WaitTable::new(),
             irq_objs: alloc::vec::Vec::new(),
             dtb_vmo: None,
             line: String::new(),

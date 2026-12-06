@@ -95,7 +95,7 @@ pub trait Object {
     /// their `watchers` counts and the reverse index go back down.
     fn for_each_watched(&self, _f: &mut dyn FnMut(ObjId, u32)) {}
     /// The signals of a bound object changed (it was touched), or it died (`None`): the binding in `slot` of this object, a port, takes note (OF3: the port's
-    /// ready list follows its bindings). Called by [`Registry::bound_touched_apply`] with the object's signals as they are now.
+    /// ready list follows its bindings). Called by `Registry::settle`'s cascade (`kcore::observe`) with the object's signals as they are now.
     /// Returns whether the port's ready list changed.
     fn binding_signals(&mut self, _slot: u32, _signals: Option<u32>) -> bool {
         false
@@ -109,8 +109,6 @@ pub trait Object {
     fn is_port(&self) -> bool {
         false
     }
-    /// The log of touched bound objects overflowed (OF3): a port must look at every one of its bindings again before it trusts its ready list.
-    fn mark_rescan(&mut self) {}
     /// Does destroying this object require work the registry cannot do (freeing a VMO's
     /// pages, killing a process)? If so it is kept in the registry's graveyard for the owner
     /// to collect with [`Registry::drain_dead`].
@@ -194,25 +192,12 @@ pub struct Registry<T: Object> {
     /// Credits for charged objects that were destroyed since the last `take_credits`:
     /// (job, bytes the object still held). One object per entry.
     credits: ChunkVec<(JobId, usize, u64)>,
-    /// Objects whose signals or liveness may have changed since the last `take_dirty`, with a
-    /// *forced* flag (a handle to the object was removed: waiters must re-validate). Slice W step 1;
-    /// nothing consumes it yet.
-    dirty: Vec<(ObjId, bool)>,
-    /// The log filled up and was dropped: the consumer must treat every object as touched.
-    dirty_overflow: bool,
     /// Requests of `channel_call`s that were read since the last `take_dequeued_calls` (L22): the calling thread and the transaction id.
     dequeued_calls: Vec<(u64, u64)>,
     /// Which bindings name which objects, kept from the bind to the unbind (KT9, T177, OF3): the wait table asks it which ports a touch of an object can
     /// release, so a wait registers nothing about the ports it waits on, and a port's ready list is brought up to date through it, one binding at a time.
     /// The key is (object, port, the binding's slot in the port); one entry per binding.
     bound_by: crate::fmap::FMap<(ObjId, ObjId, u32), ()>,
-    /// Bound objects touched (or destroyed) since the ports last took note (OF3): an object some port binds (`Slot::watchers`) is logged here as well as in
-    /// `dirty`, so that `bound_touched_apply` can bring each port's ready list up to date from the binding index. The log is filled by `log`, which
-    /// allocates nothing (its room was made at creation); when it fills it overflows, and every port is then looked at in full.
-    bound_dirty: Vec<ObjId>,
-    bound_overflow: bool,
-    /// The log's twin (`take_bound_touched` swaps it in).
-    bound_spare: Vec<ObjId>,
     /// Entries the port notes and the polls looked at, since the registry was made (OF3: the cost of keeping the ready lists, as units the host tests hold to a
     /// bound: a touch costs one unit per binding of the touched object, a poll one per packet taken).
     port_units: u64,
@@ -223,8 +208,6 @@ pub struct Registry<T: Object> {
     work: ChunkVec<ObjId>,
     /// References the last `release_step` looked at (T206: the unit counter the host tests hold to the budget; a unit is one reference released).
     last_units: usize,
-    /// The dirty log's twin: `take_dirty` swaps it in (`recycle_dirty` gives the emptied log back), so taking the log allocates nothing.
-    dirty_spare: Vec<(ObjId, bool)>,
     /// The graveyard's twin: `drain_dead` hands out one and keeps the other, so its capacity survives (`recycle` returns it).
     spare: ChunkVec<T>,
     /// Where a sweep is (MM10): `Idle`, marking reachable objects in slices, or freeing the unmarked ones in slices.
@@ -371,23 +354,6 @@ pub enum SweepStep {
     Done(usize),
 }
 
-/// How many log entries are kept before the log is compacted and, failing that, dropped (the
-/// kernel drains it at the end of every syscall, so this is a safety net).
-const DIRTY_CAP: usize = 4096;
-
-/// What the dirty log reserves at creation and again after every `take_dirty`. The log never grows beyond what it holds: a log that is full is
-/// compacted and, failing that, dropped (`overflow`: every object counts as touched), so `log` cannot allocate (KT9).
-const DIRTY_RESERVE: usize = 256;
-
-/// What `take_dirty` returns.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Dirty {
-    /// The touched objects (live or since destroyed) and whether the touch was forced.
-    pub items: Vec<(ObjId, bool)>,
-    /// The log overflowed: assume every object was touched.
-    pub overflow: bool,
-}
-
 impl<T: Object> Default for Registry<T> {
     fn default() -> Self {
         Registry::new()
@@ -413,18 +379,12 @@ impl<T: Object> Registry<T> {
             cap: abi::limits::MAX_OBJECTS,
             ipc_cap: abi::limits::MAX_IPC_BYTES,
             credits: ChunkVec::new(),
-            dirty: Vec::with_capacity(DIRTY_RESERVE),
-            dirty_overflow: false,
             bound_by: crate::fmap::FMap::new(),
-            bound_dirty: Vec::with_capacity(DIRTY_RESERVE),
-            bound_overflow: false,
-            bound_spare: Vec::with_capacity(DIRTY_RESERVE),
             port_units: 0,
             gone: ChunkVec::new(),
             dequeued_calls: Vec::new(),
             work: ChunkVec::new(),
             last_units: 0,
-            dirty_spare: Vec::with_capacity(DIRTY_RESERVE),
             spare: ChunkVec::new(),
             phase: Phase::Idle,
             epoch: 0,
@@ -467,81 +427,12 @@ impl<T: Object> Registry<T> {
             && reserve_to(&mut self.free, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.credits, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.work, PREALLOC_SLOTS).is_ok()
-            && reserve_to(&mut self.mark_work, PREALLOC_SLOTS).is_ok();
+            && reserve_to(&mut self.mark_work, PREALLOC_SLOTS).is_ok()
+            // (WOB2: every registry observes; the answers' room is the registry's first, too)
+            && self.obs_enable().is_ok();
         if !ok {
             panic!("the object registry's first room");
         }
-    }
-
-    fn log(&mut self, id: ObjId, forced: bool) {
-        // (OF3) an object some port binds is also noted for the ports; a destroyed slot keeps its count until it is made again, so a dead object is noted too
-        if self
-            .slots
-            .get(id.index as usize)
-            .is_some_and(|s| s.watchers > 0)
-        {
-            self.log_bound(id);
-        }
-        if self.dirty.len() >= DIRTY_CAP.min(self.dirty.capacity()) {
-            self.dirty
-                .sort_unstable_by_key(|(i, f)| (i.index, i.gen, !*f));
-            self.dirty.dedup_by(|b, a| {
-                if a.0 == b.0 {
-                    a.1 |= b.1;
-                    true
-                } else {
-                    false
-                }
-            });
-            if self.dirty.len() >= DIRTY_CAP.min(self.dirty.capacity()) {
-                self.dirty.clear();
-                self.dirty_overflow = true;
-            }
-        }
-        if !self.dirty_overflow {
-            self.dirty.push((id, forced));
-        }
-    }
-
-    /// `log`'s second log (OF3): the same sort-and-compact when it is full, then the overflow flag.
-    fn log_bound(&mut self, id: ObjId) {
-        if self.bound_overflow {
-            return;
-        }
-        if self.bound_dirty.len() >= DIRTY_CAP.min(self.bound_dirty.capacity()) {
-            self.bound_dirty.sort_unstable_by_key(|i| (i.index, i.gen));
-            self.bound_dirty.dedup();
-            if self.bound_dirty.len() >= DIRTY_CAP.min(self.bound_dirty.capacity()) {
-                self.bound_dirty.clear();
-                self.bound_overflow = true;
-                return;
-            }
-        }
-        self.bound_dirty.push(id);
-    }
-
-    fn dirty_log_doomed(&mut self, id: ObjId) {
-        self.log(id, false);
-    }
-
-    /// Note that `id`'s signals may have changed: it and, since a channel or socket end's signals
-    /// derive from its peer, its peer (if alive). An id that is already gone is logged too (its
-    /// waiters must learn it died).
-    pub fn touch(&mut self, id: ObjId) {
-        self.log(id, false);
-        if let Some(peer) = self
-            .slot(id)
-            .and_then(|s| s.obj.as_ref())
-            .and_then(|o| o.peer())
-        {
-            self.log(peer, false);
-        }
-    }
-
-    /// Note that a handle to `id` was removed (closed, replaced, transferred away): waiters on it
-    /// wake whatever its signals say, to re-validate their handle.
-    pub fn touch_forced(&mut self, id: ObjId) {
-        self.log(id, true);
     }
 
     /// A handle to `obj` was removed (`table` is the table's identity, `handle` the value it had): remembered if some port binds the object, so that
@@ -573,16 +464,12 @@ impl<T: Object> Registry<T> {
         self.dequeued_calls.clear();
     }
 
-    /// The handles removed since the last call (oldest first), for ending the bindings made through them.
-    /// Is anything waiting for a commit (a touched object in the dirty log, an overflowed log, a handle removed whose bindings have not ended)? W1': the
-    /// kernel commits at the end of every outermost critical section, so this is false whenever the object lock is let go.
-    pub fn has_pending(&self) -> bool {
-        !self.dirty.is_empty()
-            || self.dirty_overflow
-            || !self.gone.is_empty()
-            || self.bound_unsynced()
+    /// Has a handle been removed whose bindings have not ended yet (`take_gone`)? The section's end (`user::wake`) ends them before the lock is let go.
+    pub fn gone_pending(&self) -> bool {
+        !self.gone.is_empty()
     }
 
+    /// The handles removed since the last call (oldest first), for ending the bindings made through them.
     pub fn take_gone(&mut self) -> ChunkVec<(ObjId, u64, u64)> {
         core::mem::take(&mut self.gone)
     }
@@ -600,21 +487,6 @@ impl<T: Object> Registry<T> {
     /// The binding in `slot` of `port` no longer names `obj` (removal never allocates).
     pub fn bound_remove(&mut self, obj: ObjId, port: ObjId, slot: u32) {
         self.bound_by.remove(&(obj, port, slot));
-    }
-
-    /// The ports that bind `obj`, each once (in the order of their ids).
-    pub fn for_each_binder(&self, obj: ObjId, f: &mut dyn FnMut(ObjId)) {
-        // (the negative control `fault-port-no-binder-wake`: a touch of a bound object does not evaluate the ports that bind it, so their waiters are never woken by it)
-        if cfg!(feature = "fault-port-no-binder-wake") {
-            return;
-        }
-        let mut last = None;
-        for (&(_, port, _), _) in self.bound_by.range(Self::bound_span(obj)) {
-            if last != Some(port) {
-                last = Some(port);
-                f(port);
-            }
-        }
     }
 
     /// The index keys of every binding of `obj`.
@@ -655,61 +527,6 @@ impl<T: Object> Registry<T> {
     /// How many bindings the index records (audits).
     pub fn bound_pairs(&self) -> usize {
         self.bound_by.len()
-    }
-
-    /// Have bound objects been touched that the ports have not taken note of (OF3)? The kernel's commit brings the ports up to date before the lock is
-    /// let go, so this is false then; a port's signal read while it is true is worked out from its bindings, not from its list.
-    pub fn bound_unsynced(&self) -> bool {
-        self.bound_overflow || !self.bound_dirty.is_empty()
-    }
-
-    /// Take the log of touched bound objects, sorted by id and without repeats, and whether it overflowed (then every port is to be looked at in full). It
-    /// allocates nothing: the twin takes the log's place (`recycle_bound_touched` gives the emptied vector back as the next twin).
-    pub fn take_bound_touched(&mut self) -> (Vec<ObjId>, bool) {
-        if self.bound_dirty.is_empty() && !self.bound_overflow {
-            return (Vec::new(), false);
-        }
-        core::mem::swap(&mut self.bound_dirty, &mut self.bound_spare);
-        let mut items = core::mem::take(&mut self.bound_spare);
-        if self.bound_dirty.capacity() == 0 {
-            // (a caller that did not recycle: a log with no room just overflows, which is safe)
-            let _ = self.bound_dirty.try_reserve_exact(DIRTY_RESERVE);
-        }
-        items.sort_unstable_by_key(|i| (i.index, i.gen));
-        items.dedup();
-        (items, core::mem::take(&mut self.bound_overflow))
-    }
-
-    /// The vector `take_bound_touched` returned, emptied, back as the twin.
-    pub fn recycle_bound_touched(&mut self, mut v: Vec<ObjId>) {
-        v.clear();
-        if self.bound_spare.capacity() < v.capacity() {
-            self.bound_spare = v;
-        }
-    }
-
-    /// Every binding of `obj` is told its signals (`signals`: `None` if `obj` is gone), by the port that owns it (`Object::binding_signals`): the work of keeping the
-    /// ports' ready lists, one unit per binding.
-    pub fn for_each_binding_mut(&mut self, obj: ObjId, signals: Option<u32>) {
-        for (&(_, port, slot), _) in self.bound_by.range(Self::bound_span(obj)) {
-            self.port_units = self.port_units.saturating_add(1);
-            if let Some(s) = self.slots.get_mut(port.index as usize) {
-                if s.gen == port.gen {
-                    if let Some(o) = s.obj.as_mut() {
-                        let _ = o.binding_signals(slot, signals);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Every live object is told to look again at what it follows (`Object::mark_rescan`): the log of touched bound objects overflowed.
-    pub fn mark_all_rescan(&mut self) {
-        for s in self.slots.iter_mut() {
-            if let Some(o) = s.obj.as_mut() {
-                o.mark_rescan();
-            }
-        }
     }
 
     /// How many slots the registry has (live or not): `live_at` walks them without allocating.
@@ -753,38 +570,6 @@ impl<T: Object> Registry<T> {
         self.slot(obj).map_or(0, |s| s.watchers)
     }
 
-    /// Everything touched since the last call, oldest first (duplicates possible).
-    pub fn take_dirty(&mut self) -> Dirty {
-        if self.dirty.is_empty() && !self.dirty_overflow {
-            return Dirty::default(); // (nothing logged: keep the room, and allocate nothing)
-        }
-        // the twin takes the log's place and the log goes out; `recycle_dirty` brings its emptied vector back as the next twin
-        core::mem::swap(&mut self.dirty, &mut self.dirty_spare);
-        let items = core::mem::take(&mut self.dirty_spare);
-        if self.dirty.capacity() == 0 {
-            // (a caller that did not recycle: make the room here, where a failure is harmless: a log with no room just overflows, which is safe)
-            let _ = self.dirty.try_reserve_exact(DIRTY_RESERVE);
-        }
-        Dirty {
-            items,
-            overflow: core::mem::take(&mut self.dirty_overflow),
-        }
-    }
-
-    /// Give back a `Dirty` once it has been used, so that the next `take_dirty` allocates nothing.
-    pub fn recycle_dirty(&mut self, d: Dirty) {
-        let mut v = d.items;
-        v.clear();
-        if self.dirty_spare.capacity() < v.capacity() {
-            self.dirty_spare = v;
-        }
-    }
-
-    /// The log without draining it (diagnostics).
-    pub fn peek_dirty(&self) -> &[(ObjId, bool)] {
-        &self.dirty
-    }
-
     /// The kernel id of a live object: a counter value from 1, assigned at creation, never reused (what `object_get_info`'s HANDLE_BASIC reports).
     pub fn koid(&self, id: ObjId) -> Option<u64> {
         self.slot(id).map(|s| s.koid)
@@ -816,16 +601,6 @@ impl<T: Object> Registry<T> {
     /// reuses.
     pub fn set_first_generation(&mut self, n: u64) {
         self.first_gen = n;
-    }
-
-    /// Did the dirty log run out of room since it was last taken (it then names nothing in particular: everything is to be looked at)?
-    pub fn dirty_overflowed(&self) -> bool {
-        self.dirty_overflow
-    }
-
-    /// Is anything waiting in the dirty log?
-    pub fn has_dirty(&self) -> bool {
-        !self.dirty.is_empty() || self.dirty_overflow
     }
 
     /// Store an object with one reference (the caller's, to be moved into a handle). It is not
@@ -936,12 +711,9 @@ impl<T: Object> Registry<T> {
         self.slot(id)?.obj.as_ref()
     }
 
-    /// Mutable access. Handing it out counts as a touch (the object and its peer), so a mutation
-    /// made through it cannot be missed by the consumer of the dirty log; a caller that only reads
-    /// should use `get`.
+    /// Mutable access. It notes nothing: a mutation that can change a signal ends in `settle` (or `settle_port`), which stores the word and notifies the observers
+    /// in the same section (WOB2: there is no log to be committed).
     pub fn get_mut(&mut self, id: ObjId) -> Option<&mut T> {
-        self.slot(id)?;
-        self.touch(id);
         self.slot_mut(id)?.obj.as_mut()
     }
 
@@ -1079,7 +851,6 @@ impl<T: Object> Registry<T> {
             // (CNT1: a slot whose generation is exhausted is retired, not wrapped)
             let retire = slot.gen == u64::MAX;
             slot.gen = slot.gen.saturating_add(1);
-            self.log(id, false);
             self.obs_destroyed(id);
             if obj.is_port() {
                 self.obs_port_gone();
@@ -1779,7 +1550,6 @@ impl<T: Object> Registry<T> {
             gen: slot.gen,
         };
         let obj = slot.obj.take().expect("live");
-        self.dirty_log_doomed(id);
         self.obs_destroyed(id);
         if obj.is_port() {
             self.obs_port_gone();

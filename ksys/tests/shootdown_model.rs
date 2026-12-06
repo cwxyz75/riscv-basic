@@ -671,8 +671,8 @@ impl World {
             }
         }
         self.objs.recycle(dead);
-        let d = self.objs.take_dirty();
-        self.objs.recycle_dirty(d);
+        let n = self.objs.take_notify();
+        self.objs.recycle_notify(n);
     }
 }
 

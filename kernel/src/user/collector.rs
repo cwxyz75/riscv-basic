@@ -78,7 +78,7 @@ pub fn start() {
 pub fn kick() {
     let tid = TID.load(Ordering::Acquire);
     if tid != 0 {
-        thread::wake(tid);
+        super::wake::wake_id(tid);
     }
 }
 

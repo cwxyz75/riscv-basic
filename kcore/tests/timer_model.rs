@@ -591,9 +591,10 @@ fn the_object_signal_follows_expiry_take_set_and_cancel() {
     env.now = 5_000;
     assert_eq!(timers_expire(&mut reg, 1, env.now), 1);
     assert_eq!(sig(&reg, &t, h), signals::SIGNALED);
-    assert!(
-        reg.has_pending(),
-        "the expiry is a touch: the wake commit sees it"
+    assert_eq!(
+        reg.stored_signals(t.get(h).unwrap().obj),
+        Some(signals::SIGNALED),
+        "the expiry settled the timer's word, so its observers were notified in the section"
     );
     assert_eq!(timer_take_in(&mut reg, &t, h, &env), Ok(1));
     assert_eq!(sig(&reg, &t, h), 0, "taking clears the level");

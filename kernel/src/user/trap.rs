@@ -1139,7 +1139,7 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         // (under the big lock, as the full fault path runs it: X7 keeps `irq::window` off a page fault's path, so the sync's points are the big lock's release and a switch point, `copy_sync_point`)
         crate::bkl::lock();
         super::calls::cow_sync();
-        commit_wake();
+        crate::bkl::flush_wakes();
         thread::preempt_point();
         activate_current(frame);
         crate::bkl::unlock();
@@ -1300,7 +1300,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     {
         crate::bkl::lock();
         super::calls::cow_sync();
-        commit_wake();
+        crate::bkl::flush_wakes();
         thread::preempt_point();
         activate_current(frame);
         crate::bkl::unlock();
@@ -1716,7 +1716,7 @@ fn raise_fault(f: ksys::exception::Fault) {
         true
     });
     if delivered {
-        commit_wake(); // the channel is readable now
+        crate::bkl::flush_wakes(); // the channel is readable now
         park_while_stopped();
     } else {
         exit_process(abi::arch::fault::exit_code(f.kind));
@@ -2007,12 +2007,7 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
             crate::iommu::first_wait(a[0]);
             object_wait(a)
         }
-        nr::PORT_WAIT_MANY => {
-            // (a poll moves the port's cursor, which counts as a touch)
-            let r = port_wait_many(a);
-            commit_wake();
-            r
-        }
+        nr::PORT_WAIT_MANY => port_wait_many(a),
         nr::FUTEX_WAIT => futex_wait(a),
         nr::FUTEX_LOCK_PI => futex_lock_pi(a),
         nr::FUTEX_UNLOCK_PI => futex_unlock_pi(a),
@@ -2109,9 +2104,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
         }
         notify();
     }
-    // Slice W step 3: wake the threads whose wait this syscall ended, by id (a handle removed
-    // by `replace` or sent away is a forced touch, made where it happens)
-    commit_wake();
+    // (the threads whose wait this syscall ended were woken at the end of the section that ended it)
     reply(frame, result);
 }
 

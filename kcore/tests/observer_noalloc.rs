@@ -257,19 +257,6 @@ fn a_section_that_starts_while_an_answer_is_out_loses_nothing() {
 }
 
 #[test]
-fn observing_is_refused_while_a_binding_list_is_behind_its_word() {
-    let mut reg = Kobjs::new();
-    let mut t = HandleTable::new(16);
-    let event = event_create(&mut reg, &mut t).unwrap();
-    let port = port_create(&mut reg, &mut t).unwrap();
-    port_bind(&mut reg, &t, port, event, u64::from(MASK), 7).unwrap();
-    event_signal(&mut reg, &t, event, 0, MASK).unwrap();
-    assert!(reg.bound_unsynced());
-    assert!(reg.obs_enable().is_err());
-    assert!(!reg.observing());
-}
-
-#[test]
 fn more_answers_out_than_eight_lose_nothing_and_a_second_reply_stays_counted() {
     let mut r = rig();
     let mut out = Vec::new();

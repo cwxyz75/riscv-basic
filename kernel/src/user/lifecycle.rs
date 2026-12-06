@@ -257,7 +257,7 @@ static TEARDOWN_WAITER: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 fn teardown_settled() {
     let t = TEARDOWN_WAITER.load(Ordering::Acquire);
     if t != 0 {
-        thread::wake(t);
+        super::wake::wake_id(t);
     }
 }
 
@@ -269,7 +269,10 @@ pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
     let me = thread::current();
     let held = thread::wait_deadline_registered(
         done,
-        || TEARDOWN_WAITER.store(me, Ordering::Release),
+        || {
+            TEARDOWN_WAITER.store(me, Ordering::Release);
+            true
+        },
         deadline,
     );
     TEARDOWN_WAITER.store(0, Ordering::Release);
@@ -802,7 +805,7 @@ fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
 #[inline(never)]
 fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::object::ObjId>)> {
     crate::fp::thread_gone(tid);
-    s.waits.retire(tid);
+    s.objs.obs_retire(tid);
     let rec = s.unregister_thread(tid, kmem::jobs().jobs()); // (its exception room goes back to its job: T257)
     sync_interrupts(s);
     sync_suspends(s);
@@ -918,7 +921,7 @@ pub(super) fn park_while_stopped() {
                 }
             });
         }
-        commit_wake(); // (wakes this trap made are committed before this thread sleeps, as at every blocking site)
+        crate::bkl::flush_wakes(); // (wakes this trap made are made before this thread sleeps, as at every blocking site)
         any_state(|s| {
             if let Some(t) = s.thread_mut(thread::current()) {
                 t.parked = true;
@@ -979,9 +982,8 @@ pub(crate) fn suspend_blocks() {
         let Some(pid) = s.pid_of(tid) else {
             return;
         };
-        if ksys::thread_blocks(s, pid, tid) {
-            commit_wake();
-        }
+        // (the SUSPENDED it raises is settled: its observers are woken as the section ends)
+        let _ = ksys::thread_blocks(s, pid, tid);
     });
 }
 

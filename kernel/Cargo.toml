@@ -89,9 +89,12 @@ fault-asid-reuse-no-flush = []
 fault-skip-kill-ipi = []
 # (slice A) forget to save dirty FP registers at a trap: the FP isolation test must fail.
 fault-skip-fp-save = []
-# (slice W) a handle removed by `replace` or sent away is not told to the wait table: a thread waiting on
-# it must then stay asleep, and the test that guards the forced wake must fail.
+# (slice W; WOB2) the waiters registered through a handle that `replace` removed are not woken: a thread waiting on
+# it must then stay asleep, and the test that guards the wake must fail.
 fault-skip-forced-touch = []
+# (W-SPEC amendment of 2026-12-04, item 5; WOB2) after every outermost critical section, every registered observer's predicate is evaluated
+# against the stored word of its object, and the kernel panics if one is true and the thread was not woken (a `Poller` behind the baton excepted).
+wait-audit = []
 # (L11d) the scheduler's negative controls: pokes are dropped (and an idle hart takes no tick, as in tickless idle, so the poke is its only
 # wake), a hart never pulls, an exiting thread's stack is freed before its switch completes (and its record kept: the poison of the freed
 # stack must stop the kernel, T164).

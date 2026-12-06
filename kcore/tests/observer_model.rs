@@ -1,16 +1,13 @@
-//! WOB1: the observer lists and the stored signal words against today's wait table (W-SPEC amendment of 2026-12-04, items 1, 2 and 5; OD277).
+//! WOB1/WOB2: the observer lists and the stored signal words against a predicate oracle (W-SPEC amendment of 2026-12-04, items 1, 2 and 5; OD277).
 //!
-//! Two registries run the same random sequence of operations (create, write, read, call, reply, close, replace, transfer, bind, unbind, rearm,
-//! destroy, kill): the **reference** is today's design kept as test code (the registry's dirty log committed by `WaitTable`, then the ports brought up
-//! to date from the touched bound objects), the other **observes** (`Registry::obs_enable`: a stored signal word per object, an observer list per
-//! object, wakes returned as a value, no log read at all). After every step:
+//! One registry (`Registry::obs_enable`: a stored signal word per object, an observer list per object, wakes returned as a value) runs a random
+//! sequence of operations (create, write, read, call, reply, close, replace, transfer, bind, unbind, rearm, destroy, kill) with threads that block on
+//! objects the way the kernel's waits do (check the predicate, register). The oracle is the predicate itself, computed from the objects' state. After
+//! every step:
 //!
-//! * the threads the new code woke are a subset of the reference's, and every thread the reference woke and the new code did not (the reference
-//!   wakes spuriously for a forced touch of another handle, and every waiter of a port when a handle to it goes) has a **false predicate**, waits
-//!   through a handle that still exists, and is not a call whose reply came; they are put back to sleep in the reference, so the two keep the same
-//!   threads asleep;
-//! * every thread still asleep in the new world has a false predicate (W4; a port's poller behind the baton may have a true one);
-//! * the ports' ready lists are equal, in order (PQ1), and each equals the scan of its bindings;
+//! * every thread woken has a **true predicate**, or waits through a handle that was removed (a close ends the wait); nobody is woken with a false one;
+//! * every thread still asleep has a false predicate (W4: no lost wake; a port's poller behind the baton may have a true one);
+//! * the ports' ready lists each equal the scan of their bindings, and a port whose list changed is named in the answer;
 //! * every stored word equals what the object's state derives, the observer lists and the call map are consistent (`obs_audit`), and no wake found
 //!   no room in the answer.
 //!
@@ -28,7 +25,6 @@ use kcore::job::Jobs;
 use kcore::object::ObjId;
 use kcore::observe::{ObsKind, Via};
 use kcore::pressure::Level;
-use kcore::wait::WaitTable;
 use std::collections::{BTreeMap, BTreeSet};
 
 struct World {
@@ -250,7 +246,6 @@ fn predicate(reg: &Kobjs, w: &Waiting) -> bool {
 #[derive(Default, Debug)]
 struct Cov {
     both: usize,
-    ref_only: usize,
     call_wakes: usize,
     poller_wakes: usize,
     port_lists_nonempty: usize,
@@ -261,10 +256,7 @@ struct Cov {
 
 fn run(seed: u64, cov: &mut Cov) {
     let mut rng = Rng::new(seed);
-    let mut rf = World::new(false);
     let mut nw = World::new(true);
-    let mut waits = WaitTable::new();
-    let mut jobs = Jobs::new();
     let mut njobs = Jobs::new();
     let mut blocked: BTreeMap<u64, Waiting> = BTreeMap::new();
     // the threads that have been woken and have yet to poll (a woken poller polls: the baton passes at the next commit)
@@ -283,21 +275,21 @@ fn run(seed: u64, cov: &mut Cov) {
             1 => Some(Op::Sock(ti)),
             2 => Some(Op::Event(ti)),
             3 => Some(Op::Port(ti)),
-            4 | 5 => pick(&mut rng, &rf.tables[ti]).map(|h| {
-                let carry = pick(&mut rng, &rf.tables[ti]).filter(|c| *c != h && rng.chance(30));
+            4 | 5 => pick(&mut rng, &nw.tables[ti]).map(|h| {
+                let carry = pick(&mut rng, &nw.tables[ti]).filter(|c| *c != h && rng.chance(30));
                 Op::Write(ti, h, b"m".to_vec(), carry.into_iter().collect())
             }),
-            6 => pick(&mut rng, &rf.tables[ti]).map(|h| Op::Read(ti, h)),
-            7 => pick(&mut rng, &rf.tables[ti]).map(|h| Op::SockWrite(ti, h)),
-            8 => pick(&mut rng, &rf.tables[ti]).map(|h| Op::SockRead(ti, h)),
-            9 => pick(&mut rng, &rf.tables[ti]).map(|h| {
+            6 => pick(&mut rng, &nw.tables[ti]).map(|h| Op::Read(ti, h)),
+            7 => pick(&mut rng, &nw.tables[ti]).map(|h| Op::SockWrite(ti, h)),
+            8 => pick(&mut rng, &nw.tables[ti]).map(|h| Op::SockRead(ti, h)),
+            9 => pick(&mut rng, &nw.tables[ti]).map(|h| {
                 let bit = 1 << (24 + rng.below(4));
                 let (clear, set) = if rng.chance(50) { (bit, 0) } else { (0, bit) };
                 Op::Signal(ti, h, clear, set)
             }),
             10 => match (
-                pick(&mut rng, &rf.tables[ti]),
-                pick(&mut rng, &rf.tables[ti]),
+                pick(&mut rng, &nw.tables[ti]),
+                pick(&mut rng, &nw.tables[ti]),
             ) {
                 (Some(p), Some(o)) => {
                     let masks = [
@@ -325,13 +317,13 @@ fn run(seed: u64, cov: &mut Cov) {
                 }
                 _ => None,
             },
-            11 => pick(&mut rng, &rf.tables[ti]).map(|h| Op::Close(ti, h)),
-            12 => pick(&mut rng, &rf.tables[ti]).map(|h| Op::Replace(ti, h)),
-            13 => pick(&mut rng, &rf.tables[ti]).map(|p| Op::Unbind(ti, p, rng.below(6))),
-            14 => pick(&mut rng, &rf.tables[ti]).map(|p| Op::Poll(ti, p)),
-            15 => pick(&mut rng, &rf.tables[ti]).map(|p| Op::Rearm(ti, p, rng.below(6))),
-            16 => pick(&mut rng, &rf.tables[ti]).map(|p| Op::Queue(ti, p, rng.below(6))),
-            17 => pick(&mut rng, &rf.tables[ti]).map(|h| Op::Shutdown(ti, h)),
+            11 => pick(&mut rng, &nw.tables[ti]).map(|h| Op::Close(ti, h)),
+            12 => pick(&mut rng, &nw.tables[ti]).map(|h| Op::Replace(ti, h)),
+            13 => pick(&mut rng, &nw.tables[ti]).map(|p| Op::Unbind(ti, p, rng.below(6))),
+            14 => pick(&mut rng, &nw.tables[ti]).map(|p| Op::Poll(ti, p)),
+            15 => pick(&mut rng, &nw.tables[ti]).map(|p| Op::Rearm(ti, p, rng.below(6))),
+            16 => pick(&mut rng, &nw.tables[ti]).map(|p| Op::Queue(ti, p, rng.below(6))),
+            17 => pick(&mut rng, &nw.tables[ti]).map(|h| Op::Shutdown(ti, h)),
             18 | 29 | 30 => {
                 // a call: a thread writes a request numbered `txid` on one end of a pair and waits for the reply on that end
                 let free: Vec<u64> = (1..=6u64).filter(|t| !blocked.contains_key(t)).collect();
@@ -343,12 +335,12 @@ fn run(seed: u64, cov: &mut Cov) {
                     let t = free[rng.below(free.len() as u64) as usize];
                     let txid = 1 + rng.below(2) as u32;
                     // (the reply of an earlier call with this number, unread, would end the wait at once: the kernel does not block then)
-                    let fresh = rf.tables[pt]
+                    let fresh = nw.tables[pt]
                         .get(mine)
-                        .is_ok_and(|e| !channel_has_txid(&rf.reg, e.obj, txid));
+                        .is_ok_and(|e| !channel_has_txid(&nw.reg, e.obj, txid));
                     if !fresh {
                         None
-                    } else if let Ok(e) = rf.tables[pt].get(mine) {
+                    } else if let Ok(e) = nw.tables[pt].get(mine) {
                         let w = Waiting {
                             table: pt,
                             handle: mine,
@@ -386,11 +378,11 @@ fn run(seed: u64, cov: &mut Cov) {
             } else {
                 Op::Sweep
             }),
-            22 | 23 => pick(&mut rng, &rf.tables[ti]).map(|h| Op::Dup(ti, h)),
+            22 | 23 => pick(&mut rng, &nw.tables[ti]).map(|h| Op::Dup(ti, h)),
             24 => Some(Op::Proc(ti, 1 + rng.below(4))),
             25 => Some(Op::Thr(ti, 1 + rng.below(4))),
             26 => Some(Op::Press(ti)),
-            27 => pick(&mut rng, &rf.tables[ti]).map(|h| match rng.below(4) {
+            27 => pick(&mut rng, &nw.tables[ti]).map(|h| match rng.below(4) {
                 0 => Op::ProcTerm(ti, h),
                 1 => Op::ProcStop(ti, h, rng.chance(50)),
                 2 => Op::ThrSusp(ti, h, rng.chance(50)),
@@ -401,13 +393,7 @@ fn run(seed: u64, cov: &mut Cov) {
         };
         let mut said = (String::new(), String::new());
         if let Some(op) = &op {
-            said = (apply(&mut rf, op), apply(&mut nw, op));
-            assert_eq!(
-                said.0,
-                said.1,
-                "{}",
-                ctx(&format!("{op:?}: the worlds differ"))
-            );
+            said = (apply(&mut nw, op), String::new());
             if let Op::Chan(_) | Op::Sock(_) = op {
                 if let (Op::Chan(t), true) = (op, said.0.starts_with("Ok((")) {
                     // "Ok((Handle(a), Handle(b)))"
@@ -429,8 +415,6 @@ fn run(seed: u64, cov: &mut Cov) {
                 let Kind::Call(x) = w.kind else {
                     unreachable!()
                 };
-                waits.admit(t).unwrap();
-                waits.register_call(t, w.obj, x);
                 nw.reg.obs_admit(t).unwrap();
                 if nw.reg.obs_call_waits(w.obj, x) {
                     cov.dup_calls += 1;
@@ -442,35 +426,11 @@ fn run(seed: u64, cov: &mut Cov) {
                 blocked.insert(t, w);
             }
         }
-        // --- the reference's commit (the kernel's: bindings of a removed handle end, the ports follow the touched objects, the table decides)
+        // --- the commit of the section: a woken poller's poll settles its port again (the baton passes)
         for obj in polls.drain(..) {
-            rf.reg.touch(obj); // (the woken poller's poll, noted)
             nw.reg.settle_port(obj);
         }
-        let gone = rf.reg.take_gone();
-        end_bindings_made_through(&mut rf.reg, &mut jobs, &gone);
-        sync_ports(&mut rf.reg);
-        let dirty = rf.reg.take_dirty();
-        let forced: BTreeSet<ObjId> = dirty
-            .items
-            .iter()
-            .filter(|(_, f)| *f)
-            .map(|(i, _)| *i)
-            .collect();
-        let woken_ref: BTreeSet<u64> = {
-            let reg = &rf.reg;
-            waits
-                .commit(
-                    |id| signals_of_object(reg, id),
-                    |id, f| reg.for_each_binder(id, f),
-                    |ch, txid| channel_has_txid(reg, ch, txid),
-                    dirty,
-                )
-                .iter()
-                .copied()
-                .collect()
-        };
-        // --- the new world: the same ends of bindings (the kernel's commit does it for the handles a section removed), then the answer
+        // --- the bindings made through the handles a section removed end (the kernel's commit does it), then the answer
         let gone = nw.reg.take_gone();
         end_bindings_made_through(&mut nw.reg, &mut njobs, &gone);
         let note = nw.reg.take_notify();
@@ -486,85 +446,28 @@ fn run(seed: u64, cov: &mut Cov) {
         assert_eq!(nw.reg.obs_lost(), 0, "{}", ctx("a wake found no room"));
 
         // --- the comparison
-        assert!(
-            woken_new.is_subset(&woken_ref),
-            "{}",
-            ctx(&format!(
-                "{op:?}: the new code woke {:?} the reference did not ({:?}; polls {polls:?})",
-                woken_new.difference(&woken_ref).collect::<Vec<_>>(),
-                woken_new
-                    .difference(&woken_ref)
-                    .map(|t| (blocked.get(t), signals_of_object(&rf.reg, blocked[t].obj)))
-                    .collect::<Vec<_>>()
-            ))
-        );
-        for t in &woken_ref {
-            let w = blocked.get(t).copied().expect("a woken thread was blocked");
-            if woken_new.contains(t) {
-                // (it ran: its record is free)
-                cov.both += 1;
-                match w.kind {
-                    Kind::Call(_) => cov.call_wakes += 1,
-                    Kind::Poller(_) => cov.poller_wakes += 1,
-                    Kind::Mask(_) => {}
-                }
-                if w.none {
-                    cov.none_wakes += 1;
-                }
-                continue;
-            }
-            cov.ref_only += 1;
-            // the reference woke it and the new code did not: it must be a spurious wake
-            let removed = !w.none && rf.tables[w.table].get(w.handle).is_err();
-            assert!(
-                !removed,
-                "{}",
-                ctx(&format!(
-                    "{op:?}: thread {t} waits through {:?}, which was removed, and was not woken",
-                    w.handle
-                ))
-            );
-            let poller_behind = matches!(w.kind, Kind::Poller(_)) && forced.contains(&w.obj);
-            assert!(
-                !predicate(&rf.reg, &w) || poller_behind,
-                "{}",
-                ctx(&format!(
-                    "{op:?}: thread {t} ({w:?}) has a true predicate and was not woken"
-                ))
-            );
-            // it goes back to sleep (it looked again and found nothing)
-            waits.admit(*t).unwrap();
-            match w.kind {
-                Kind::Mask(m) => {
-                    if matches!(rf.reg.get(w.obj), Some(KObj::Port(_))) {
-                        waits.register_port(*t, w.obj, m)
-                    } else {
-                        waits.register(*t, w.obj, m)
-                    }
-                }
-                Kind::Poller(m) => waits.register_poller(*t, w.obj, m),
-                Kind::Call(x) => waits.register_call(*t, w.obj, x),
-            }
-            // (and in the new world, so that the two keep one arrival order)
-            let okind = match w.kind {
-                Kind::Mask(m) => ObsKind::Mask(m),
-                Kind::Poller(m) => ObsKind::Poller(m),
-                Kind::Call(x) => ObsKind::Call(x),
-            };
-            assert!(nw
-                .reg
-                .obs_register(*t, w.obj, okind, via_of(&nw, &w))
-                .unwrap());
-        }
         for t in &woken_new {
-            if let Some(w) = blocked.remove(t) {
-                // a woken poller polls: the port is noted again at the next commit, in both worlds (the baton, L21b)
-                if matches!(w.kind, Kind::Poller(_))
-                    && rf.reg.is_alive(w.obj)
-                    && !forced.contains(&w.obj)
-                {
-                    polls.push(w.obj);
-                }
+            let w = blocked.remove(t).expect("a woken thread was blocked");
+            cov.both += 1;
+            match w.kind {
+                Kind::Call(_) => cov.call_wakes += 1,
+                Kind::Poller(_) => cov.poller_wakes += 1,
+                Kind::Mask(_) => {}
+            }
+            if w.none {
+                cov.none_wakes += 1;
+            }
+            let removed = !w.none && nw.tables[w.table].get(w.handle).is_err();
+            assert!(
+                predicate(&nw.reg, &w) || removed,
+                "{}",
+                ctx(&format!(
+                    "{op:?}: thread {t} ({w:?}) was woken with a false predicate and its handle in place"
+                ))
+            );
+            // a woken poller polls: the port is noted again at the next commit (the baton, L21b)
+            if matches!(w.kind, Kind::Poller(_)) && nw.reg.is_alive(w.obj) {
+                polls.push(w.obj);
             }
             assert!(nw.reg.obs_registration(*t).is_none());
         }
@@ -578,7 +481,8 @@ fn run(seed: u64, cov: &mut Cov) {
                 ))
             );
             let p = predicate(&nw.reg, w);
-            let behind_baton = matches!(w.kind, Kind::Poller(_));
+            // (a poller may sleep with a true predicate only behind the baton: a poller of its port was woken in this step and has yet to poll)
+            let behind_baton = matches!(w.kind, Kind::Poller(_)) && polls.contains(&w.obj);
             assert!(
                 !p || behind_baton,
                 "{}",
@@ -588,14 +492,8 @@ fn run(seed: u64, cov: &mut Cov) {
             );
         }
         // --- the ports and the words
-        for id in rf.reg.live_ids().iter().copied() {
-            if matches!(rf.reg.get(id), Some(KObj::Port(_))) {
-                assert_eq!(
-                    port_ready_list(&rf.reg, id),
-                    port_ready_list(&nw.reg, id),
-                    "{}",
-                    ctx(&format!("{op:?}: the ready list of {id:?} differs"))
-                );
+        for id in nw.reg.live_ids().iter().copied() {
+            if matches!(nw.reg.get(id), Some(KObj::Port(_))) {
                 if !port_ready_list(&nw.reg, id).is_empty() {
                     cov.port_lists_nonempty += 1;
                 }
@@ -624,7 +522,6 @@ fn run(seed: u64, cov: &mut Cov) {
                 );
             }
         }
-        assert_eq!(rf.reg.live_ids().len(), nw.reg.live_ids().len());
         nw.reg
             .obs_audit()
             .unwrap_or_else(|e| panic!("{}", ctx(&format!("{op:?}: audit: {e}"))));
@@ -640,17 +537,14 @@ fn run(seed: u64, cov: &mut Cov) {
                 }
             }
         }
-        waits
-            .audit(|o| rf.reg.get(o).is_some())
-            .unwrap_or_else(|e| panic!("{}", ctx(&format!("wait table audit: {e}"))));
         // --- some threads start to wait (only when their predicate is false, as the kernel does); some give up
         for t in 1..=6u64 {
             if !blocked.contains_key(&t) && rng.chance(30) {
-                let Some(h) = pick(&mut rng, &rf.tables[ti]) else {
+                let Some(h) = pick(&mut rng, &nw.tables[ti]) else {
                     continue;
                 };
-                let obj = rf.tables[ti].get(h).unwrap().obj;
-                let is_port = matches!(rf.reg.get(obj), Some(KObj::Port(_)));
+                let obj = nw.tables[ti].get(h).unwrap().obj;
+                let is_port = matches!(nw.reg.get(obj), Some(KObj::Port(_)));
                 let kind = if is_port && rng.chance(60) {
                     Kind::Poller(signals::READABLE)
                 } else if is_port {
@@ -677,22 +571,15 @@ fn run(seed: u64, cov: &mut Cov) {
                     kind,
                     none: rng.chance(20),
                 };
-                if predicate(&rf.reg, &w) {
+                if predicate(&nw.reg, &w) {
                     continue; // (the predicate holds: it does not block)
                 }
-                waits.admit(t).unwrap();
                 nw.reg.obs_admit(t).unwrap();
                 let okind = match kind {
                     Kind::Mask(m) => ObsKind::Mask(m),
                     Kind::Poller(m) => ObsKind::Poller(m),
                     Kind::Call(_) => unreachable!(),
                 };
-                match kind {
-                    Kind::Mask(m) if is_port => waits.register_port(t, obj, m),
-                    Kind::Mask(m) => waits.register(t, obj, m),
-                    Kind::Poller(m) => waits.register_poller(t, obj, m),
-                    Kind::Call(_) => unreachable!(),
-                }
                 assert!(nw.reg.obs_register(t, obj, okind, via_of(&nw, &w)).unwrap());
                 if !matches!(kind, Kind::Mask(m) if m == signals::READABLE || m == signals::WRITABLE || m == signals::PEER_CLOSED || m & (3 << 24) != 0)
                 {
@@ -704,7 +591,6 @@ fn run(seed: u64, cov: &mut Cov) {
         // a thread may give up (a timeout or a kill)
         if rng.chance(10) {
             if let Some((&t, _)) = blocked.iter().next() {
-                assert!(waits.forget(t));
                 assert!(nw.reg.obs_forget(t));
                 blocked.remove(&t);
             }
@@ -715,7 +601,7 @@ fn run(seed: u64, cov: &mut Cov) {
 }
 
 #[test]
-fn observers_wake_what_the_wait_table_wakes_and_keep_the_ports_in_order() {
+fn observers_wake_exactly_what_the_predicates_say_and_keep_the_ports_in_order() {
     let mut cov = Cov::default();
     for seed in 1..=SEEDS {
         run(seed, &mut cov);
@@ -726,7 +612,7 @@ fn observers_wake_what_the_wait_table_wakes_and_keep_the_ports_in_order() {
         cov.both > 50 && cov.call_wakes > 5 && cov.poller_wakes > 5,
         "{cov:?}"
     );
-    assert!(cov.ref_only > 0 && cov.port_lists_nonempty > 100, "{cov:?}");
+    assert!(cov.port_lists_nonempty > 100, "{cov:?}");
     assert!(
         cov.none_wakes > 3 && cov.dup_calls > 20 && cov.other_kinds > 3,
         "{cov:?}"

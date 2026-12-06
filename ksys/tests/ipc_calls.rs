@@ -609,18 +609,30 @@ fn event_signal_rows() {
 }
 
 #[test]
-fn replace_reports_the_touch_unless_the_negative_control_is_on() {
+fn replace_wakes_the_waiters_of_the_old_handle_unless_the_negative_control_is_on() {
     for skip in [false, true] {
         let mut w = world();
         w.faults.skip_forced_touch = skip;
         let ev = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
-        w.objs.take_dirty();
+        // a thread waits for a signal that never comes, through the handle
+        let obj = w.handles.get(abi::Handle(ev)).unwrap().obj;
+        w.objs.obs_admit(9).unwrap();
+        let via = kcore::observe::Via {
+            table: w.handles.id(),
+            handle: ev,
+        };
+        assert!(w
+            .objs
+            .obs_register(9, obj, kcore::observe::ObsKind::Mask(SIG0 as u32), via)
+            .unwrap());
         w.ok(nr::HANDLE_REPLACE, [ev, SAME, 0, 0, 0, 0]);
+        let n = w.objs.take_notify();
         assert_eq!(
-            w.objs.take_dirty().items.iter().any(|&(_, forced)| forced),
-            !skip,
+            n.threads.to_vec(),
+            if skip { vec![] } else { vec![9] },
             "skip_forced_touch = {skip}"
         );
+        w.objs.recycle_notify(n);
     }
 }
 
