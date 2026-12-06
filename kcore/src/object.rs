@@ -201,6 +201,33 @@ pub trait Object: Send + 'static {
     fn call_map_ref(&self) -> Option<&crate::observe::CallMap> {
         None
     }
+    /// What the object keeps under its second lock (a port's ready list, OSP4): its waiters and their stored word, when it keeps them there (`None`:
+    /// they are in the slot). A registry asks only of an object that `is_port`.
+    fn q_list(_q: &mut Self::Q) -> Option<(&mut crate::obsrec::ObsList, &mut u32)> {
+        None
+    }
+    /// The signal word what `Q` keeps shows (a port's READABLE), when it is the object's (`None`: the word is `signal_word`'s).
+    fn q_word(_q: &Self::Q) -> Option<u32> {
+        None
+    }
+    /// `binding_signals` of what `Q` keeps (a port's bindings, OF3).
+    fn q_binding_signals(
+        _q: &mut Self::Q,
+        _slot: u32,
+        _signals: Option<u32>,
+        _asserted: u32,
+    ) -> bool {
+        false
+    }
+    /// `for_each_watched` of what `Q` keeps.
+    fn q_for_each_watched(_q: &Self::Q, _f: &mut dyn FnMut(ObjId, u32)) {}
+    /// `meter` and `charged_bytes` of what `Q` keeps.
+    fn q_meter(_q: &Self::Q) -> usize {
+        0
+    }
+    fn q_charged(_q: &Self::Q) -> usize {
+        0
+    }
     /// Is this object a port (a port's notice has room in the registry's answer, WOB1)?
     fn is_port(&self) -> bool {
         false
@@ -258,8 +285,7 @@ pub struct Slot<T> {
     /// The stored signal word (WOB1: kept equal to what the object's state derives by `Registry::settle`, in a registry that observes) and the list of the
     /// observers waiting on the object (`kcore::observe`): head and tail records, `NIL` for none.
     pub(crate) sig: u32,
-    pub(crate) ohead: u32,
-    pub(crate) otail: u32,
+    pub(crate) ol: crate::obsrec::ObsList,
 }
 
 impl<T> Slot<T> {
@@ -274,8 +300,7 @@ impl<T> Slot<T> {
             watchers: 0,
             binds: Vec::new(),
             sig: 0,
-            ohead: crate::observe::NIL,
-            otail: crate::observe::NIL,
+            ol: crate::obsrec::ObsList::EMPTY,
         }
     }
 }
@@ -1116,8 +1141,7 @@ impl<T: Object> Registry<T> {
                     slot.watchers = 0;
                     slot.binds.clear();
                     slot.sig = 0;
-                    slot.ohead = crate::observe::NIL;
-                    slot.otail = crate::observe::NIL;
+                    slot.ol = crate::obsrec::ObsList::EMPTY;
                     slot.gen
                 })
                 .unwrap_or(0);
@@ -1135,8 +1159,7 @@ impl<T: Object> Registry<T> {
                 watchers: 0,
                 binds: Vec::new(),
                 sig: 0,
-                ohead: crate::observe::NIL,
-                otail: crate::observe::NIL,
+                ol: crate::obsrec::ObsList::EMPTY,
             });
             self.shared.set_mark(index, born_mark);
             self.cells.publish(index, gen, true);
@@ -1216,6 +1239,17 @@ impl<T: Object> Registry<T> {
             }
         });
         out
+    }
+
+    /// The bytes live object `id` holds of its job's queued-data budget: its body's and, for a port, what its second lock keeps (an audit's sum).
+    pub fn charged_bytes(&self, id: ObjId) -> Option<usize> {
+        let (bytes, port) = self.with_obj(id, |o| (o.charged_bytes(), o.is_port()))?;
+        let q = if port {
+            self.with_q(id, |q| T::q_charged(q)).unwrap_or(0)
+        } else {
+            0
+        };
+        Some(bytes.saturating_add(q))
     }
 
     /// The store of cells (the kernel keeps its concrete store besides, for the calls that run without the registry's owner, OSP4).
@@ -1368,19 +1402,23 @@ impl<T: Object> Registry<T> {
                 continue;
             };
             self.cells.publish(id.index, gen, false);
-            self.obs_destroyed(id);
+            // (what the object kept under its second lock goes with it: a port's ready list, its bindings and its waiters)
+            let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
             if obj.is_port() {
                 self.obs_port_gone();
             }
             if let Some(job) = charged {
-                self.credits
-                    .push((job, obj.charged_bytes(), obj.record_bytes()));
+                self.credits.push((
+                    job,
+                    obj.charged_bytes().saturating_add(q_charged),
+                    obj.record_bytes(),
+                ));
             }
             if !retire {
                 self.give_slot(id.index);
             }
             self.live -= 1;
-            self.shared.meter_sub(obj.meter());
+            self.shared.meter_sub(obj.meter().saturating_add(q_meter));
             obj.for_each_watched(&mut |o, slot| {
                 self.bound_remove(o, id, slot);
             });
@@ -1891,6 +1929,29 @@ impl<T: Object> Registry<T> {
         self.mark_work.push(id);
     }
 
+    /// What slot `index` keeps under its second lock, taken out (left empty) when `take` (a destroyed port's), else an empty one. By index: the slot's
+    /// generation has already moved on.
+    /// What a destroyed object `id` kept under its second lock goes with it (a port's ready list, bindings and waiters): its waiters are woken, the
+    /// objects it watched forget it, and `(charged, meter)` of what it held is returned (a frame of its own, KT13: a port's state is large).
+    #[inline(never)]
+    fn q_gone(&mut self, id: ObjId, port: bool) -> (usize, usize) {
+        let mut q = self.take_q(id.index, port);
+        self.obs_destroyed(id, Some(&mut q));
+        T::q_for_each_watched(&q, &mut |o, slot| {
+            self.bound_remove(o, id, slot);
+        });
+        (T::q_charged(&q), T::q_meter(&q))
+    }
+
+    fn take_q(&self, index: u32, take: bool) -> T::Q {
+        let mut out = T::Q::default();
+        if take {
+            self.cells
+                .with_q(index, &mut |q| core::mem::swap(q, &mut out));
+        }
+        out
+    }
+
     /// What calls reach with no `&mut Registry` (OSP4 phase 2): the kernel keeps a clone.
     pub fn shared(&self) -> &alloc::sync::Arc<Shared<T>> {
         &self.shared
@@ -2158,21 +2219,24 @@ impl<T: Object> Registry<T> {
             return;
         };
         self.cells.publish(index, id.gen.saturating_add(1), false);
-        self.obs_destroyed(id);
+        let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
         if obj.is_port() {
             self.obs_port_gone();
         }
         self.untrack(&obj, id);
         self.watch_ended(&obj);
         if let Some(job) = job {
-            self.credits
-                .push((job, obj.charged_bytes(), obj.record_bytes()));
+            self.credits.push((
+                job,
+                obj.charged_bytes().saturating_add(q_charged),
+                obj.record_bytes(),
+            ));
         }
         if !retire {
             self.give_slot(index);
         }
         self.live -= 1;
-        self.shared.meter_sub(obj.meter());
+        self.shared.meter_sub(obj.meter().saturating_add(q_meter));
         obj.for_each_watched(&mut |o, slot| {
             self.bound_remove(o, id, slot);
         });

@@ -520,7 +520,7 @@ pub fn audit(w: &mut World) -> Result<(), String> {
             jobs.push(j);
         }
         if let Some(j) = w.objs.job_of(id) {
-            let bytes = w.objs.with_obj(id, |o| o.charged_bytes()).unwrap_or(0);
+            let bytes = w.objs.charged_bytes(id).unwrap_or(0);
             charged.push((j, bytes));
             jobs.push(j);
         }

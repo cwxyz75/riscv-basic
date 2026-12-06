@@ -14,6 +14,27 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 /// No record (the end of a list or a chain).
 pub const NIL: u32 = u32::MAX;
 
+/// An object's list of observers (arrival order): its first and last records, `NIL` for none. Kept where the object's waiters are locked: in its slot
+/// (under `OBJ`), or, for a port, with its ready list (under `PORTQ`, `Object::q_list`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObsList {
+    pub head: u32,
+    pub tail: u32,
+}
+
+impl ObsList {
+    pub const EMPTY: ObsList = ObsList {
+        head: NIL,
+        tail: NIL,
+    };
+}
+
+impl Default for ObsList {
+    fn default() -> Self {
+        ObsList::EMPTY
+    }
+}
+
 /// What a registered record waits on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct On {
@@ -32,6 +53,8 @@ pub struct Rec {
     pub prev: u32,
     /// The next waiter for the same call (same end, same transaction id): the chain of a call entry.
     pub cnext: u32,
+    /// The record is on a list kept under the object's second lock (a port's waiters, `PORTQ`), not in its slot.
+    pub q: bool,
 }
 
 impl Rec {
@@ -42,6 +65,7 @@ impl Rec {
             next: NIL,
             prev: NIL,
             cnext: NIL,
+            q: false,
         }
     }
 }
@@ -50,6 +74,7 @@ impl Rec {
 struct Cell {
     thread: AtomicU64,
     on: AtomicBool,
+    q: AtomicBool,
     obj_index: AtomicU32,
     obj_gen: AtomicU64,
     /// The kind's tag in the high half, its mask or transaction id in the low.
@@ -66,6 +91,7 @@ impl Cell {
         Cell {
             thread: AtomicU64::new(u64::MAX),
             on: AtomicBool::new(false),
+            q: AtomicBool::new(false),
             obj_index: AtomicU32::new(0),
             obj_gen: AtomicU64::new(0),
             kind: AtomicU64::new(0),
@@ -132,6 +158,7 @@ impl RecArena {
             next: c.next.load(Relaxed),
             prev: c.prev.load(Relaxed),
             cnext: c.cnext.load(Relaxed),
+            q: c.q.load(Relaxed),
         })
     }
 
@@ -145,6 +172,14 @@ impl RecArena {
         c.next.store(r.next, Relaxed);
         c.prev.store(r.prev, Relaxed);
         c.cnext.store(r.cnext, Relaxed);
+        c.q.store(r.q, Relaxed);
+    }
+
+    /// Whether record `i` is on a list under the object's second lock.
+    pub fn set_q(&self, i: u32, q: bool) {
+        if let Some(c) = self.cells.get(i as usize) {
+            c.q.store(q, Relaxed);
+        }
     }
 
     /// What record `i` waits on.

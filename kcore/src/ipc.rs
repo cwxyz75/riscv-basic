@@ -345,8 +345,25 @@ pub struct PortObj {
     packets: usize,
     /// The chain of bindings whose object is gone (`binding_signals` found it dead) and that `prune_port` has yet to remove.
     dead: u32,
-    /// The display name (OF6, NM1: **for display only**).
-    name: crate::name::DisplayName,
+}
+
+/// What a port keeps under its second lock (`PORTQ`, OSP4 phase 2): its ready list and bindings (`port`, `None` in the cell of any other object), the
+/// threads that wait on it and the word they were last told. A bound object's touch reaches here with no lock of the port's slot (`OBJ`), so a port's
+/// waits and its bindings' cascade never take two slot locks.
+#[derive(Default)]
+pub struct PortQ {
+    pub(crate) port: Option<PortObj>,
+    ol: crate::obsrec::ObsList,
+    sig: u32,
+}
+
+impl PortQ {
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding and packet counts are bounded by the system-wide queued-data budget
+    fn charge(&self) -> usize {
+        self.port
+            .as_ref()
+            .map_or(0, |p| p.bindings * BINDING_COST + p.packets * PACKET_COST)
+    }
 }
 
 impl PortObj {
@@ -361,7 +378,6 @@ impl PortObj {
             bindings: 0,
             packets: 0,
             dead: NIL,
-            name: crate::name::DisplayName::EMPTY,
         }
     }
 
@@ -560,7 +576,8 @@ pub enum KObj {
     /// A pager (MM9): the id of its state in `kcore::pager::Pagers`.
     Pager(u64),
     Socket(SocketEnd),
-    Port(PortObj),
+    /// A port (its ready list, bindings and waiters are under its second lock: `PortQ`); the object keeps its display name.
+    Port(crate::name::DisplayName),
     /// A job (S4.5): the ledger id (the object holds one use of it) and its NO_PROCESSES signal.
     Job(JobObj),
     /// An interrupt source (S6a-2): its PLIC source number and whether it fired and awaits `ack`.
@@ -637,7 +654,7 @@ impl KObj {
         match self {
             KObj::Channel(c) => Some(&c.name),
             KObj::Process(p) => Some(&p.name),
-            KObj::Port(p) => Some(&p.name),
+            KObj::Port(n) => Some(n),
             KObj::Job(j) => Some(&j.name),
             KObj::Timer(t) => Some(&t.name),
             _ => None,
@@ -649,7 +666,7 @@ impl KObj {
         match self {
             KObj::Channel(c) => Some(&mut c.name),
             KObj::Process(p) => Some(&mut p.name),
-            KObj::Port(p) => Some(&mut p.name),
+            KObj::Port(n) => Some(n),
             KObj::Job(j) => Some(&mut j.name),
             KObj::Timer(t) => Some(&mut t.name),
             _ => None,
@@ -677,7 +694,7 @@ pub fn set_display_name(reg: &mut Kobjs, obj: ObjId, name: crate::name::DisplayN
 }
 
 impl Object for KObj {
-    type Q = ();
+    type Q = PortQ;
 
     fn kind_rights_mask(&self) -> u32 {
         use abi::rights::{DomainRights, JobRights, ProcessRights, TimerRights, VmoRights};
@@ -706,8 +723,8 @@ impl Object for KObj {
         }
     }
 
-    fn for_each_watched(&self, f: &mut dyn FnMut(ObjId, u32)) {
-        if let KObj::Port(p) = self {
+    fn q_for_each_watched(q: &PortQ, f: &mut dyn FnMut(ObjId, u32)) {
+        if let Some(p) = &q.port {
             for (i, s) in p.slots.iter().enumerate() {
                 if let Item::Binding(b) = &s.item {
                     f(b.obj, u32::try_from(i).unwrap_or(NIL));
@@ -716,18 +733,35 @@ impl Object for KObj {
         }
     }
 
-    fn binding_signals(&mut self, slot: u32, signals: Option<u32>, asserted: u32) -> bool {
-        if let KObj::Port(p) = self {
-            // (WOB3: an armed EDGE binding accumulates what the mutation asserted of its mask; a disarmed one ignores it)
-            if let Some(b) = p.binding_mut(slot) {
-                if b.edge && b.armed && !b.dead && signals.is_some() {
-                    b.pending |= asserted & b.mask;
-                }
+    fn q_binding_signals(q: &mut PortQ, slot: u32, signals: Option<u32>, asserted: u32) -> bool {
+        let Some(p) = q.port.as_mut() else {
+            return false;
+        };
+        // (WOB3: an armed EDGE binding accumulates what the mutation asserted of its mask; a disarmed one ignores it)
+        if let Some(b) = p.binding_mut(slot) {
+            if b.edge && b.armed && !b.dead && signals.is_some() {
+                b.pending |= asserted & b.mask;
             }
-            p.note(slot, signals)
-        } else {
-            false
         }
+        p.note(slot, signals)
+    }
+
+    fn q_list(q: &mut PortQ) -> Option<(&mut crate::obsrec::ObsList, &mut u32)> {
+        q.port.as_ref()?;
+        Some((&mut q.ol, &mut q.sig))
+    }
+
+    fn q_word(q: &PortQ) -> Option<u32> {
+        let p = q.port.as_ref()?;
+        Some(if p.readable() { signals::READABLE } else { 0 })
+    }
+
+    fn q_meter(q: &PortQ) -> usize {
+        q.charge()
+    }
+
+    fn q_charged(q: &PortQ) -> usize {
+        q.charge()
     }
 
     fn call_map(&mut self) -> Option<&mut crate::observe::CallMap> {
@@ -795,7 +829,6 @@ impl Object for KObj {
         match self {
             KObj::Channel(c) => c.queue.iter().map(Message::cost).sum(),
             KObj::Socket(s) => s.buf.len(),
-            KObj::Port(p) => p.bindings * BINDING_COST + p.packets * PACKET_COST,
             _ => 0,
         }
     }
@@ -805,7 +838,6 @@ impl Object for KObj {
         match self {
             KObj::Channel(c) => c.queue.iter().map(Message::cost).sum(),
             KObj::Socket(s) => s.buf.len(),
-            KObj::Port(p) => p.bindings * BINDING_COST + p.packets * PACKET_COST,
             _ => 0,
         }
     }
@@ -859,7 +891,11 @@ macro_rules! with_kind {
 }
 with_kind!(with_channel, Channel, Channel);
 with_kind!(with_socket, Socket, SocketEnd);
-with_kind!(with_port, Port, PortObj);
+
+/// Run `f` on a live port's ready list and bindings under its second lock (`PORTQ`, OSP4 phase 2): `None` when `id` is not a live port.
+pub(crate) fn with_port<R>(reg: &Kobjs, id: ObjId, f: impl FnOnce(&mut PortObj) -> R) -> Option<R> {
+    reg.with_q(id, |q| q.port.as_mut().map(f)).flatten()
+}
 with_kind!(with_event, Event, Event);
 with_kind!(with_process, Process, ProcessObj);
 with_kind!(with_thread, Thread, ThreadObj);
@@ -2060,27 +2096,21 @@ pub fn audit_bound_index(reg: &Kobjs) -> Result<(), alloc::string::String> {
 pub fn port_audit(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String> {
     let sigs = bound_signals(reg, port);
     // (each live object's own list names its bindings, OSP4: read first, a lock at a time; a dead object's list went with it)
-    let named: alloc::collections::BTreeSet<(ObjId, u32)> = reg
-        .with_obj(port, |o| match o {
-            KObj::Port(p) => p
-                .slots
-                .iter()
-                .enumerate()
-                .filter_map(|(i, s)| match &s.item {
-                    Item::Binding(b) => Some((b.obj, i as u32)),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            _ => Vec::new(),
-        })
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|&(obj, i)| reg.bound_has(obj, port, i) || !reg.is_alive(obj))
-        .collect();
-    reg.with_obj(port, |o| {
-        let KObj::Port(p) = o else {
-            return Ok(());
-        };
+    let named: alloc::collections::BTreeSet<(ObjId, u32)> = with_port(reg, port, |p| {
+        p.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match &s.item {
+                Item::Binding(b) => Some((b.obj, i as u32)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default()
+    .into_iter()
+    .filter(|&(obj, i)| reg.bound_has(obj, port, i) || !reg.is_alive(obj))
+    .collect();
+    with_port(reg, port, |p| {
         let (mut nb, mut np, mut nfree, mut ndead) = (0usize, 0usize, 0usize, 0usize);
         for (i, s) in p.slots.iter().enumerate() {
             let i = i as u32;
@@ -2388,13 +2418,8 @@ fn signal_word(o: &KObj, peer: Option<&KObj>, timers: &crate::timer::TimerSet) -
             }
             s
         }
-        KObj::Port(p) => {
-            if p.readable() {
-                signals::READABLE
-            } else {
-                0
-            }
-        }
+        // (a port's word is its ready list's, under its second lock: `Object::q_word`)
+        KObj::Port(_) => 0,
     }
 }
 
@@ -2717,7 +2742,13 @@ pub fn port_create_in(
     // (WOB1) the answer of a section has room to name this port
     reg.obs_port_made().map_err(|_| Status::NoMemory)?;
     q.objects(reg, 1, abi::deny::PORT)?;
-    let obj = reg.create_charged(KObj::Port(PortObj::new()), q.job());
+    let obj = reg.create_charged(KObj::Port(crate::name::DisplayName::EMPTY), q.job());
+    reg.with_q(obj, |pq| {
+        *pq = PortQ {
+            port: Some(PortObj::new()),
+            ..PortQ::default()
+        }
+    });
     Ok(table
         .insert(reg, obj, Rights::PORT)
         .expect("room was checked"))
@@ -2851,31 +2882,34 @@ fn bind_add(
     charge_bytes(reg, jobs, port_obj, BINDING_COST)?;
     // (OF3) ready already? then it joins the list now, behind what is waiting: it became ready when it was bound
     let signals = object_signals(reg, obj);
-    let slot = with_port(reg, port_obj, |p| {
-        let slot = p.take_slot(Item::Binding(Binding {
-            via,
-            obj,
-            mask,
-            key,
-            oneshot: flags & abi::port_flags::ONESHOT != 0,
-            edge: flags & abi::port_flags::EDGE != 0,
-            // (an EDGE binding reports, once, the bits of its mask that are set when it is made: Linux's first report of EPOLLET)
-            pending: if flags & abi::port_flags::EDGE != 0 {
-                signals.unwrap_or(0) & mask
-            } else {
-                0
-            },
-            armed: true,
-            dead: false,
-        }));
-        p.bindings = p.bindings.saturating_add(1);
-        p.note(slot, signals);
-        slot
-    })
-    .ok_or(Status::BadHandle)?;
+    // (the binding is made and the port's waiters told in one take of its second lock)
+    let slot = reg
+        .with_port_settled(port_obj, |q| {
+            let p = q.port.as_mut()?;
+            let slot = p.take_slot(Item::Binding(Binding {
+                via,
+                obj,
+                mask,
+                key,
+                oneshot: flags & abi::port_flags::ONESHOT != 0,
+                edge: flags & abi::port_flags::EDGE != 0,
+                // (an EDGE binding reports, once, the bits of its mask that are set when it is made: Linux's first report of EPOLLET)
+                pending: if flags & abi::port_flags::EDGE != 0 {
+                    signals.unwrap_or(0) & mask
+                } else {
+                    0
+                },
+                armed: true,
+                dead: false,
+            }));
+            p.bindings = p.bindings.saturating_add(1);
+            p.note(slot, signals);
+            Some(slot)
+        })
+        .flatten()
+        .ok_or(Status::BadHandle)?;
     reg.meter_add(BINDING_COST);
     reg.bound_add(obj, port_obj, slot);
-    reg.settle_port(port_obj);
     Ok(())
 }
 
@@ -3187,15 +3221,17 @@ pub fn port_queue_in(
     })
     .ok_or(Status::BadHandle)??;
     charge_bytes(reg, jobs, port_obj, PACKET_COST)?;
-    with_port(reg, port_obj, |p| {
-        let slot = p.take_slot(Item::Packet(Packet { key, payload }));
-        p.packets = p.packets.saturating_add(1);
-        p.list_push(slot);
+    // (the packet is listed and the port's waiters told in one take of its second lock)
+    reg.with_port_settled(port_obj, |q| {
+        q.port.as_mut().map(|p| {
+            let slot = p.take_slot(Item::Packet(Packet { key, payload }));
+            p.packets = p.packets.saturating_add(1);
+            p.list_push(slot);
+        })
     })
+    .flatten()
     .ok_or(Status::BadHandle)?;
-    reg.settle_port(port_obj);
     reg.meter_add(PACKET_COST);
-    // (`settle_port` wakes the port's waiters)
     Ok(())
 }
 
@@ -3223,8 +3259,7 @@ pub fn port_rearm_in(
     .ok_or(Status::BadHandle)??;
     // (ready at once if its object's signals match now: it joins the list, behind what is waiting; read with the port's lock let go)
     let signals = object_signals(reg, obj);
-    with_port(reg, port_obj, |p| p.note(at, signals));
-    reg.settle_port(port_obj);
+    reg.with_port_settled(port_obj, |q| q.port.as_mut().map(|p| p.note(at, signals)));
     Ok(())
 }
 
