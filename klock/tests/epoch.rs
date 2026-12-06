@@ -60,32 +60,45 @@ fn the_epoch_advances_when_every_hart_is_outside_a_section() {
 
 #[test]
 fn an_item_is_given_back_two_epochs_after_its_retire_and_not_before() {
+    // another hart is pinned at epoch 0: the epoch moves once and no more, so the item (tag 0) is not two epochs old, whatever a safe point tries
+    let d = std::sync::Arc::new(domain(2));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let d2 = d.clone();
+    let stuck = std::thread::spawn(move || {
+        on_hart(1);
+        let _pin = d2.pin();
+        ready_tx.send(()).unwrap();
+        stop_rx.recv().unwrap();
+    });
+    ready_rx.recv().unwrap();
     on_hart(0);
-    let d = domain(2);
     assert_eq!(d.retire(7), Ok(Retired::Queued));
     let mut got = vec![];
-    assert_eq!(d.reclaim(|x| got.push(x)), 0, "the same epoch");
-    d.advance();
-    assert_eq!(d.reclaim(|x| got.push(x)), 0, "one epoch on");
-    d.advance();
+    assert_eq!(d.reclaim(|x| got.push(x)), 0, "held back by the pin");
+    assert_eq!(d.epoch(), 1);
+    stop_tx.send(()).unwrap();
+    stuck.join().unwrap();
     assert_eq!(d.reclaim(|x| got.push(x)), 1, "two epochs on");
     assert_eq!(got, [7]);
+    assert_eq!(d.epoch(), 2);
     let s = d.bag_stats();
     assert_eq!((s.retired, s.reclaimed, s.pending, s.refused), (1, 1, 0, 0));
 }
 
 #[test]
-fn items_come_back_in_the_order_they_were_retired_and_by_age() {
+fn items_come_back_in_the_order_they_were_retired() {
     on_hart(0);
     let d = domain(1);
     d.retire(1).unwrap();
     d.advance();
     d.retire(2).unwrap();
-    d.advance();
     let mut got = vec![];
-    assert_eq!(d.reclaim(|x| got.push(x)), 1, "only the first is two old");
-    d.advance();
-    assert_eq!(d.reclaim(|x| got.push(x)), 1);
+    assert_eq!(
+        d.reclaim(|x| got.push(x)),
+        2,
+        "a safe point moves the epoch on"
+    );
     assert_eq!(got, [1, 2]);
 }
 
@@ -297,4 +310,39 @@ fn a_hart_that_never_reaches_a_safe_point_is_refused_at_the_bound_with_nobody_pi
         d.retire(refused.unwrap()).is_ok(),
         "the refused item is retired again"
     );
+}
+
+#[test]
+fn a_contract_following_hart_never_fills_a_big_bag_with_nobody_pinned() {
+    // the kernel's sizes (stride 48), and one whose room above the trigger is not a multiple of its stride: retire up to the contract's bound,
+    // reach a safe point, and the whole bag is given back; a refused retire moves the epoch so that reclaim and retry make progress
+    on_hart(0);
+    for cfg in [
+        Config::KERNEL,
+        Config {
+            bag_cap: 4096,
+            trigger: 1000,
+        },
+    ] {
+        let d: Domain<M, u32> = Domain::new(2, cfg);
+        let mut freed = 0;
+        for _ in 0..4 {
+            for i in 0..(cfg.bag_cap - cfg.trigger) as u32 {
+                assert!(d.retire(i).is_ok(), "refused inside the contract: {cfg:?}");
+            }
+            freed += d.reclaim(|_| {});
+        }
+        assert_eq!(freed, 4 * (cfg.bag_cap - cfg.trigger), "{cfg:?}");
+        assert_eq!(d.bag_stats().pending, 0);
+        // a full bag with the epoch stuck: refused retries still move it
+        for i in 0..cfg.bag_cap as u32 {
+            let _ = d.retire(i);
+        }
+        let _ = d.retire(0);
+        d.reclaim(|_| {});
+        assert!(
+            d.retire(1).is_ok(),
+            "reclaim and retry made no progress: {cfg:?}"
+        );
+    }
 }

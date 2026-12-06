@@ -273,7 +273,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         // past the trigger the epoch is pushed on at every `stride`th retire, a sixty-fourth of the room left (an advance is a look at every hart, and the
         // retire may hold locks): 48 for the kernel's bag, every retire for a small one
         let stride = (cap.saturating_sub(trigger) / 64).max(1);
-        if len >= trigger && len.wrapping_sub(trigger).checked_rem(stride) == Some(0) {
+        if len >= trigger && (!queued || len.wrapping_sub(trigger).checked_rem(stride) == Some(0)) {
             self.advance();
         }
         if !queued {
@@ -338,6 +338,19 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
     /// lock held (`f` is the caller's: it returns a slot to the registry's free list, a chunk to the allocator). Nothing here allocates.
     pub fn reclaim(&self, mut f: impl FnMut(T)) -> usize {
         let cap = self.cfg.bag_cap;
+        // a safe point moves the epoch itself (at most twice: one look at every hart each) until the newest item is due, so that a hart that follows
+        // the contract finds its whole bag due whenever nobody is pinned, whatever the stride of the retires' own attempts
+        for _ in 0..2 {
+            let newest_due = self.with_own(|o| {
+                let last = o.head.saturating_add(o.len).saturating_sub(1).checked_rem(cap).unwrap_or(0);
+                o.len == 0
+                    || matches!(o.ring.get(last), Some(Some((tag, _))) if Self::old_enough(*tag, self.global.load(Ordering::Acquire)))
+            });
+            if newest_due {
+                break;
+            }
+            self.advance();
+        }
         let g = self.global.load(Ordering::Acquire);
         let mut n = 0usize;
         loop {
