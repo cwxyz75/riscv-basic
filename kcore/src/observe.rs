@@ -60,7 +60,7 @@ impl Via {
 
 /// A call's entry in its end's map.
 #[derive(Clone, Copy)]
-struct CallEnt {
+pub struct CallEnt {
     /// The waiters, chained through `Rec::cnext` (`NIL`: none; after the reply woke them the entry stays, with the serial, until the reply is read).
     head: u32,
     /// The serial of the reply, once it was queued.
@@ -68,6 +68,19 @@ struct CallEnt {
     /// How many replies with this number were queued since the entry was made and not yet read (a read of one not counted here may undercount: the
     /// entry then goes early and a read by number scans, as it does for a number no call waited for).
     queued: u32,
+}
+
+/// A channel end's calls, by transaction id (OSP4 phase 2: in the end's own body, under its lock, `Object::call_map`; it goes with the end).
+pub type CallMap = FMap<u32, CallEnt>;
+
+/// A call map's entry for `txid` is done with (no waiter, no reply counted): it goes.
+fn call_tidy(map: &mut CallMap, txid: u32) {
+    if map
+        .get(&txid)
+        .is_some_and(|e| e.head == NIL && e.queued == 0)
+    {
+        map.remove(&txid);
+    }
 }
 
 /// What a mutation (or a section of them) asks the caller to do once the locks are let go: the threads to wake, by id, and the ports whose ready list
@@ -93,9 +106,6 @@ pub struct Observers {
     used: u32,
     free: ChunkVec<u32>,
     idx: FMap<Tid, u32>,
-    /// The calls of each channel end, by transaction id: the waiting record and, once the reply was queued, its serial (so a read by transaction id
-    /// finds it). Reserved when the call registers.
-    calls: FMap<(ObjId, u32), CallEnt>,
     registered: usize,
     out: Notify,
     /// Emptied answers, sized for every admitted thread and live port, which `take_notify` hands out in turn (so that a section that starts while
@@ -230,31 +240,46 @@ impl<T: Object> Registry<T> {
             return Ok(false);
         }
         if let ObsKind::Call(_) = kind {
-            self.obs.calls.reserve(1)?;
+            // (the room in the end's own map first, so a refusal changes nothing)
+            self.with_obj(obj, |o| o.call_map().map_or(Ok(()), |m| m.reserve(1)))
+                .unwrap_or(Ok(()))?;
         }
         self.obs_forget(thread);
-        self.shared.recs.set_on(rec, Some(On { obj, kind, via }));
-        self.list_append(obj.index(), rec);
-        if let ObsKind::Call(txid) = kind {
-            // (callers waiting for one number on one end are woken together: the entry chains them)
-            let head = match self.obs.calls.get_mut(&(obj, txid)) {
-                Some(e) => core::mem::replace(&mut e.head, rec),
-                None => {
-                    self.obs.calls.insert_reserved(
-                        (obj, txid),
-                        CallEnt {
-                            head: rec,
-                            serial: None,
-                            queued: 0,
-                        },
-                    );
-                    NIL
+        // (on the object's list, and a call in its end's map, in one take of its lock)
+        let Registry {
+            cells, obs, shared, ..
+        } = self;
+        let recs = &shared.recs;
+        let mut done = false;
+        cells.with(obj.index(), &mut |s| {
+            if s.gen != obj.gen() || s.obj.is_none() {
+                return;
+            }
+            recs.set_on(rec, Some(On { obj, kind, via }));
+            obs.append_in(recs, s, rec);
+            if let ObsKind::Call(txid) = kind {
+                // (callers waiting for one number on one end are woken together: the entry chains them)
+                if let Some(map) = s.obj.as_mut().and_then(|o| o.call_map()) {
+                    let head = match map.get_mut(&txid) {
+                        Some(e) => core::mem::replace(&mut e.head, rec),
+                        None => {
+                            map.insert_reserved(
+                                txid,
+                                CallEnt {
+                                    head: rec,
+                                    serial: None,
+                                    queued: 0,
+                                },
+                            );
+                            NIL
+                        }
+                    };
+                    recs.set_cnext(rec, head);
                 }
-            };
-            self.shared.recs.set_cnext(rec, head);
-        }
-        self.obs.registered = self.obs.registered.saturating_add(1);
-        Ok(true)
+            }
+            done = true;
+        });
+        Ok(done)
     }
 
     /// `thread` was woken another way (a timeout, a kill, or it finished): its registration goes. Whether it had one.
@@ -282,10 +307,12 @@ impl<T: Object> Registry<T> {
 
     /// Does a `Call` wait for transaction `txid` on `end`?
     pub fn obs_call_waits(&self, end: ObjId, txid: u32) -> bool {
-        self.obs
-            .calls
-            .get(&(end, txid))
-            .is_some_and(|e| e.head != NIL)
+        self.with_obj(end, |o| {
+            o.call_map_ref()
+                .and_then(|m| m.get(&txid))
+                .is_some_and(|e| e.head != NIL)
+        })
+        .unwrap_or(false)
     }
 
     /// Room for one more port's notice (an R point of `port_create`): the answer can then name every live port. A no-op when not observing.
@@ -552,30 +579,48 @@ impl<T: Object> Registry<T> {
     }
 
     /// A message whose first four bytes are `txid` was queued at channel end `end`, with `serial`: the calls waiting for that reply, if any, are woken
-    /// (their registrations removed; the entry stays, with the serial, until the reply is read: `obs_call_taken`).
+    /// (their registrations removed; the entry stays, with the serial, until the reply is read: `obs_call_taken`). One take of the end's lock; a caller
+    /// that holds the end's slot already uses [`Observers::call_arrived_in`].
     pub fn obs_call_arrived(&mut self, end: ObjId, txid: u32, serial: u64) {
         if !self.obs.enabled {
             return;
         }
-        let Some(ent) = self.obs.calls.get_mut(&(end, txid)) else {
-            return;
-        };
-        ent.queued = ent.queued.saturating_add(1);
-        if ent.serial.is_none() {
-            ent.serial = Some(serial); // (a second reply with the same number: the first stays the one a read by number finds)
-        }
-        let mut cur = core::mem::replace(&mut ent.head, NIL);
-        while cur != NIL {
-            let Some(r) = self.shared.recs.get(cur) else {
-                break;
+        let Registry {
+            cells, obs, shared, ..
+        } = self;
+        cells.with(end.index(), &mut |s| {
+            if s.gen == end.gen() {
+                obs.call_arrived_in(&shared.recs, s, txid, serial);
+            }
+        });
+    }
+
+    /// `f` on `id`'s object under its lock, then, in the same take, the calls waiting for the reply `f` says it queued (`Some((txid, serial))`) are
+    /// woken (`obs_call_arrived`): a write is one take of the end's lock (OSP4).
+    pub(crate) fn with_obj_arrive<R>(
+        &mut self,
+        id: ObjId,
+        f: impl FnOnce(&mut T) -> (R, Option<(u32, u64)>),
+    ) -> Option<R> {
+        let Registry {
+            cells, obs, shared, ..
+        } = self;
+        let mut f = Some(f);
+        let mut out = None;
+        cells.with(id.index(), &mut |s| {
+            if s.gen != id.gen() {
+                return;
+            }
+            let (Some(o), Some(f)) = (s.obj.as_mut(), f.take()) else {
+                return;
             };
-            let (thread, next) = (r.thread, r.cnext);
-            let rec = cur;
-            cur = next;
-            self.unregister_keep(rec);
-            self.shared.recs.set_cnext(rec, NIL);
-            self.collect(thread);
-        }
+            let (r, arrived) = f(o);
+            if let Some((txid, serial)) = arrived {
+                obs.call_arrived_in(&shared.recs, s, txid, serial);
+            }
+            out = Some(r);
+        });
+        out
     }
 
     /// The message with `serial` was taken from `end`'s queue (its first four bytes were `txid`): a call's entry for it is complete.
@@ -583,31 +628,27 @@ impl<T: Object> Registry<T> {
         if !self.obs.enabled {
             return;
         }
-        let key = (end, txid);
-        let Some(e) = self.obs.calls.get_mut(&key) else {
-            return;
-        };
-        if e.serial == Some(serial) {
-            e.serial = None;
-        }
-        // (a reply other than the one the entry remembers is read: one fewer is queued)
-        e.queued = e.queued.saturating_sub(1);
-        if e.head == NIL && e.queued == 0 {
-            self.obs.calls.remove(&key);
-        }
+        self.with_obj(end, |o| {
+            if let Some(m) = o.call_map() {
+                call_taken_in(m, txid, serial);
+            }
+        });
     }
 
     /// Is a reply with `txid` queued at `end` that a call's entry counted (so a call that registers now must not wait)?
     pub fn obs_call_replied(&self, end: ObjId, txid: u32) -> bool {
-        self.obs
-            .calls
-            .get(&(end, txid))
-            .is_some_and(|e| e.queued > 0)
+        self.with_obj(end, |o| {
+            o.call_map_ref()
+                .and_then(|m| m.get(&txid))
+                .is_some_and(|e| e.queued > 0)
+        })
+        .unwrap_or(false)
     }
 
     /// The serial of the reply a call on `end` with `txid` received, if it has and it is still queued.
     pub fn obs_call_serial(&self, end: ObjId, txid: u32) -> Option<u64> {
-        self.obs.calls.get(&(end, txid)).and_then(|e| e.serial)
+        self.with_obj(end, |o| call_serial_in(o.call_map_ref(), txid))
+            .flatten()
     }
 
     /// A handle to `obj` was removed (called by `handle_gone`): the observers registered through it are removed and woken (they return BAD_HANDLE); those
@@ -650,11 +691,7 @@ impl<T: Object> Registry<T> {
         self.at(id.index(), |s| s.sig = 0);
         // (a port that is gone has no waiters to consider: it leaves the answer, whose room is for the live ports)
         self.obs.out.ports.retain(|p| *p != id);
-        // (the calls of the end: their replies go with it)
-        let (lo, hi) = ((id, 0u32), (id, u32::MAX));
-        while let Some((&k, _)) = self.obs.calls.range(lo..=hi).next() {
-            self.obs.calls.remove(&k);
-        }
+        // (the calls of the end went with its body)
         self.cascade(id, None, 0);
     }
 
@@ -669,65 +706,18 @@ impl<T: Object> Registry<T> {
 
     // --- the lists ---
 
-    /// Append record `rec` at the tail of the list of slot `index`.
-    fn list_append(&mut self, index: u32, rec: u32) {
-        let tail = self.at(index, |s| s.otail).unwrap_or(NIL);
-        self.shared.recs.set_prev(rec, tail);
-        self.shared.recs.set_next(rec, NIL);
-        if tail != NIL {
-            self.shared.recs.set_next(tail, rec);
-        }
-        self.at(index, |s| {
-            if tail == NIL {
-                s.ohead = rec;
-            }
-            s.otail = rec;
-        });
-    }
-
-    /// Take record `rec` out of its object's list and its map; what it waited on.
+    /// Take record `rec` out of its object's list and its end's call map, in one take of the object's lock (whatever the slot's generation: a destroyed
+    /// object's list is emptied this way); what it waited on.
     fn unregister(&mut self, rec: u32) -> Option<On> {
-        let on = self.unregister_keep(rec)?;
-        if let ObsKind::Call(txid) = on.kind {
-            self.chain_remove((on.obj, txid), rec);
-        }
-        Some(on)
-    }
-
-    /// Take `rec` out of the chain of the call entry `key` (the entry goes when it has no waiter and no reply).
-    fn chain_remove(&mut self, key: (ObjId, u32), rec: u32) {
-        let Registry { obs, shared, .. } = self;
-        obs.chain_remove_in(&shared.recs, key, rec);
-    }
-
-    /// `unregister`, leaving a call's map entry.
-    fn unregister_keep(&mut self, rec: u32) -> Option<On> {
-        let (on, prev, next) = {
-            let r = self.shared.recs.get(rec)?;
-            (r.on?, r.prev, r.next)
-        };
-        let index = on.obj.index();
-        if prev != NIL {
-            self.shared.recs.set_next(prev, next);
-        }
-        if next != NIL {
-            self.shared.recs.set_prev(next, prev);
-        }
-        if prev == NIL || next == NIL {
-            self.at(index, |s| {
-                if prev == NIL {
-                    s.ohead = next;
-                }
-                if next == NIL {
-                    s.otail = prev;
-                }
-            });
-        }
-        self.shared.recs.set_on(rec, None);
-        self.shared.recs.set_next(rec, NIL);
-        self.shared.recs.set_prev(rec, NIL);
-        self.obs.registered = self.obs.registered.saturating_sub(1);
-        Some(on)
+        let on = self.shared.recs.get(rec)?.on?;
+        let Registry {
+            cells, obs, shared, ..
+        } = self;
+        let mut out = None;
+        cells.with(on.obj.index(), &mut |s| {
+            out = obs.unregister_in(&shared.recs, s, rec);
+        });
+        out
     }
 
     /// Every thread that waits now: (thread, object, what for, through which handle), for the stall report and the audits.
@@ -846,35 +836,45 @@ impl<T: Object> Registry<T> {
             })
             .count();
         let mut chained = 0usize;
-        for (&(end, txid), ent) in self.obs.calls.iter() {
-            if ent.head == NIL && ent.queued == 0 {
-                return Err("an empty call entry".into());
-            }
-            if !self.is_alive(end) {
-                return Err("a call entry of a dead end".into());
-            }
-            let mut cur = ent.head;
-            while cur != NIL {
-                match self.shared.recs.get(cur).filter(|_| cur < self.obs.used) {
-                    Some(r) => match r.on {
-                        Some(On {
-                            obj,
-                            kind: ObsKind::Call(t),
-                            ..
-                        }) if obj == end && t == txid => {}
-                        _ => {
-                            return Err(
-                                "the call map names a record that does not wait for it".into()
-                            )
+        for i in 0..self.cells.len() {
+            let Some(end) = self.live_at(i) else { continue };
+            // (the end's map, copied under its lock: the chains are followed after it is let go)
+            let ents: alloc::vec::Vec<(u32, CallEnt)> = self
+                .with_obj(end, |o| {
+                    o.call_map_ref()
+                        .map(|m| m.iter().map(|(&t, &e)| (t, e)).collect())
+                        .unwrap_or_default()
+                })
+                .unwrap_or_default();
+            for (txid, ent) in ents {
+                if ent.head == NIL && ent.queued == 0 {
+                    return Err("an empty call entry".into());
+                }
+                let mut cur = ent.head;
+                while cur != NIL {
+                    match self.shared.recs.get(cur).filter(|_| cur < self.obs.used) {
+                        Some(r) => match r.on {
+                            Some(On {
+                                obj,
+                                kind: ObsKind::Call(t),
+                                ..
+                            }) if obj == end && t == txid => {}
+                            _ => {
+                                return Err(
+                                    "the call map names a record that does not wait for it".into()
+                                )
+                            }
+                        },
+                        None => {
+                            return Err("the call map names a record that does not exist".into())
                         }
-                    },
-                    None => return Err("the call map names a record that does not exist".into()),
+                    }
+                    chained = chained.saturating_add(1);
+                    if chained > self.obs.used as usize {
+                        return Err("a call chain loops".into());
+                    }
+                    cur = self.shared.recs.cnext(cur);
                 }
-                chained = chained.saturating_add(1);
-                if chained > self.obs.used as usize {
-                    return Err("a call chain loops".into());
-                }
-                cur = self.shared.recs.cnext(cur);
             }
         }
         if waiting != chained {
@@ -887,6 +887,50 @@ impl<T: Object> Registry<T> {
     fn used_recs(&self) -> impl Iterator<Item = (u32, Rec)> + '_ {
         (0..self.obs.used).filter_map(|i| self.shared.recs.get(i).map(|r| (i, r)))
     }
+}
+
+/// Take `rec` out of the chain of `txid`'s entry in `map` (the entry goes when it has no waiter and no reply).
+fn chain_remove_map(recs: &crate::obsrec::RecArena, map: &mut CallMap, txid: u32, rec: u32) {
+    let next = recs.cnext(rec);
+    let Some(head) = map.get(&txid).map(|e| e.head) else {
+        recs.set_cnext(rec, NIL);
+        return;
+    };
+    if head == rec {
+        if let Some(e) = map.get_mut(&txid) {
+            e.head = next;
+        }
+    } else {
+        let mut cur = head;
+        while cur != NIL {
+            let after = recs.cnext(cur);
+            if after == rec {
+                recs.set_cnext(cur, next);
+                break;
+            }
+            cur = after;
+        }
+    }
+    recs.set_cnext(rec, NIL);
+    call_tidy(map, txid);
+}
+
+/// `obs_call_taken` on the end's map in hand (its lock held).
+pub fn call_taken_in(map: &mut CallMap, txid: u32, serial: u64) {
+    let Some(e) = map.get_mut(&txid) else {
+        return;
+    };
+    if e.serial == Some(serial) {
+        e.serial = None;
+    }
+    // (a reply other than the one the entry remembers is read: one fewer is queued)
+    e.queued = e.queued.saturating_sub(1);
+    call_tidy(map, txid);
+}
+
+/// `obs_call_serial` on the end's map in hand (its lock held).
+pub fn call_serial_in(map: Option<&CallMap>, txid: u32) -> Option<u64> {
+    map.and_then(|m| m.get(&txid)).and_then(|e| e.serial)
 }
 
 /// Make `n` roomy enough for `threads` admitted threads and `ports` live ports (it allocates only to grow).
@@ -902,7 +946,7 @@ impl Observers {
     /// `eval_list` with the object's slot in hand (its lock held): the records on its list whose predicate `word` meets are taken off the list (and their call
     /// chains) and their threads collected. Takes no lock.
     #[inline(never)]
-    fn eval_in<T>(
+    fn eval_in<T: Object>(
         &mut self,
         recs: &crate::obsrec::RecArena,
         slot: &mut Slot<T>,
@@ -934,58 +978,106 @@ impl Observers {
                 ObsKind::Call(_) => word & abi::signals::PEER_CLOSED != 0,
             };
             if hit {
-                // (off the list, with the slot in hand)
-                let (prev, next) = (r.prev, r.next);
-                if prev != NIL {
-                    recs.set_next(prev, next);
-                } else {
-                    slot.ohead = next;
-                }
-                if next != NIL {
-                    recs.set_prev(next, prev);
-                } else {
-                    slot.otail = prev;
-                }
-                recs.set_on(at, None);
-                recs.set_next(at, NIL);
-                recs.set_prev(at, NIL);
-                self.registered = self.registered.saturating_sub(1);
-                if let ObsKind::Call(txid) = on.kind {
-                    self.chain_remove_in(recs, (on.obj, txid), at);
-                }
+                self.unregister_in(recs, slot, at);
                 self.collect_in(r.thread);
             }
         }
     }
 
-    /// Take `rec` out of the chain of the call entry `key` (the entry goes when it has no waiter and no reply).
-    fn chain_remove_in(&mut self, recs: &crate::obsrec::RecArena, key: (ObjId, u32), rec: u32) {
-        let next = recs.cnext(rec);
-        let Some(head) = self.calls.get(&key).map(|e| e.head) else {
-            return;
-        };
-        if head == rec {
-            if let Some(e) = self.calls.get_mut(&key) {
-                e.head = next;
-            }
+    /// Record `rec` (on `slot`'s list) off the list, and off its call chain in the end's map; what it waited on. Takes no lock: the caller holds the slot's.
+    fn unregister_in<T: Object>(
+        &mut self,
+        recs: &crate::obsrec::RecArena,
+        slot: &mut Slot<T>,
+        rec: u32,
+    ) -> Option<On> {
+        let r = recs.get(rec)?;
+        let on = r.on?;
+        let (prev, next) = (r.prev, r.next);
+        if prev != NIL {
+            recs.set_next(prev, next);
         } else {
-            let mut cur = head;
-            while cur != NIL {
-                let after = recs.cnext(cur);
-                if after == rec {
-                    recs.set_cnext(cur, next);
-                    break;
-                }
-                cur = after;
+            slot.ohead = next;
+        }
+        if next != NIL {
+            recs.set_prev(next, prev);
+        } else {
+            slot.otail = prev;
+        }
+        recs.set_on(rec, None);
+        recs.set_next(rec, NIL);
+        recs.set_prev(rec, NIL);
+        self.registered = self.registered.saturating_sub(1);
+        if let ObsKind::Call(txid) = on.kind {
+            if let Some(map) = slot.obj.as_mut().and_then(|o| o.call_map()) {
+                chain_remove_map(recs, map, txid, rec);
+            } else {
+                recs.set_cnext(rec, NIL);
             }
         }
-        recs.set_cnext(rec, NIL);
-        if self
-            .calls
-            .get(&key)
-            .is_some_and(|e| e.head == NIL && e.queued == 0)
-        {
-            self.calls.remove(&key);
+        Some(on)
+    }
+
+    /// Record `rec` at the tail of `slot`'s list, registered. Takes no lock: the caller holds the slot's.
+    fn append_in<T>(&mut self, recs: &crate::obsrec::RecArena, slot: &mut Slot<T>, rec: u32) {
+        let tail = slot.otail;
+        recs.set_prev(rec, tail);
+        recs.set_next(rec, NIL);
+        if tail != NIL {
+            recs.set_next(tail, rec);
+        } else {
+            slot.ohead = rec;
+        }
+        slot.otail = rec;
+        self.registered = self.registered.saturating_add(1);
+    }
+
+    /// `obs_call_arrived` with the end's slot in hand (its lock held): the calls waiting for `txid` are woken and the entry keeps the serial.
+    pub fn call_arrived_in<T: Object>(
+        &mut self,
+        recs: &crate::obsrec::RecArena,
+        slot: &mut Slot<T>,
+        txid: u32,
+        serial: u64,
+    ) {
+        if !self.enabled {
+            return;
+        }
+        let Some(map) = slot.obj.as_mut().and_then(|o| o.call_map()) else {
+            return;
+        };
+        let Some(ent) = map.get_mut(&txid) else {
+            return;
+        };
+        ent.queued = ent.queued.saturating_add(1);
+        if ent.serial.is_none() {
+            ent.serial = Some(serial); // (a second reply with the same number: the first stays the one a read by number finds)
+        }
+        let mut cur = core::mem::replace(&mut ent.head, NIL);
+        while cur != NIL {
+            let Some(r) = recs.get(cur) else {
+                break;
+            };
+            let rec = cur;
+            cur = r.cnext;
+            recs.set_cnext(rec, NIL);
+            // (off the list; the chain was emptied above, so the map is not looked at again)
+            let (prev, next) = (r.prev, r.next);
+            if prev != NIL {
+                recs.set_next(prev, next);
+            } else {
+                slot.ohead = next;
+            }
+            if next != NIL {
+                recs.set_prev(next, prev);
+            } else {
+                slot.otail = prev;
+            }
+            recs.set_on(rec, None);
+            recs.set_next(rec, NIL);
+            recs.set_prev(rec, NIL);
+            self.registered = self.registered.saturating_sub(1);
+            self.collect_in(r.thread);
         }
     }
 

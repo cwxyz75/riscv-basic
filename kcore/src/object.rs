@@ -192,6 +192,15 @@ pub trait Object: Send + 'static {
     fn signal_word(&self, _peer: Option<&Self>, _timers: &crate::timer::TimerSet) -> u32 {
         0
     }
+    /// The calls waiting on this object (a channel end's, `kcore::observe::CallMap`, OSP4 phase 2: kept in the end's body, under its lock). None for
+    /// any other kind.
+    fn call_map(&mut self) -> Option<&mut crate::observe::CallMap> {
+        None
+    }
+    /// `call_map`, to read.
+    fn call_map_ref(&self) -> Option<&crate::observe::CallMap> {
+        None
+    }
     /// Is this object a port (a port's notice has room in the registry's answer, WOB1)?
     fn is_port(&self) -> bool {
         false

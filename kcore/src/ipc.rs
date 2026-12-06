@@ -95,6 +95,8 @@ pub struct Channel {
     /// The kernel bytes charged for room kept on this end's queue (`channel_reserve_queue`: an exception channel's user end, T257), credited with
     /// the object (`Object::record_bytes`).
     reserved: u64,
+    /// The calls waiting on this end, by transaction id (WOB1; OSP4 phase 2: here, under the end's lock, not in the registry).
+    calls: crate::observe::CallMap,
     /// The display name (OF6, NM1: **for display only**).
     name: crate::name::DisplayName,
 }
@@ -725,6 +727,20 @@ impl Object for KObj {
             p.note(slot, signals)
         } else {
             false
+        }
+    }
+
+    fn call_map(&mut self) -> Option<&mut crate::observe::CallMap> {
+        match self {
+            KObj::Channel(c) => Some(&mut c.calls),
+            _ => None,
+        }
+    }
+
+    fn call_map_ref(&self) -> Option<&crate::observe::CallMap> {
+        match self {
+            KObj::Channel(c) => Some(&c.calls),
+            _ => None,
         }
     }
 
@@ -1369,6 +1385,7 @@ fn new_channel_end(reg: &mut Kobjs, job: Option<JobId>) -> ObjId {
             next_serial: 0,
             reserved: 0,
             name: crate::name::DisplayName::EMPTY,
+            calls: crate::fmap::FMap::new(),
         }),
         job,
     )
@@ -1584,28 +1601,27 @@ fn enqueue_message(
     caller: Option<(u64, u64)>,
     cost: usize,
 ) {
-    let mut arrived = None;
-    let mut writer = None;
-    let queued = with_channel(reg, peer, |p| {
-        writer = p.peer;
+    // (one take of the end's lock: the message queued, and the call waiting for this reply, if any, woken: WOB1, OSP4)
+    #[allow(clippy::unreachable)] // INVARIANT: `peer` was resolved to a channel end by the caller
+    let writer = reg.with_obj_arrive(peer, |o| {
+        let KObj::Channel(p) = o else { unreachable!() };
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
         p.queued = p.queued.saturating_add(bytes.len());
-        arrived = txid_of(&bytes).map(|t| (t, serial));
+        let arrived = txid_of(&bytes).map(|t| (t, serial));
         p.queue.push_back(Message {
             data: bytes,
             handles: entries,
             caller,
             serial,
         });
+        (p.peer, arrived)
     });
-    if queued.is_some() {
+    if writer.is_some() {
         reg.meter_add(cost);
     }
-    // (WOB1) the peer's word, and the writer's WRITABLE, follow; the call waiting for this reply, if any, is woken
-    if let Some((txid, serial)) = arrived {
-        reg.obs_call_arrived(peer, txid, serial);
-    }
+    let writer = writer.flatten();
+    // (WOB1) the peer's word, and the writer's WRITABLE, follow
     // (WOB3: a message that arrives asserts READABLE of the peer's end, whether or not it was up; the pair settled in one take, OSP4)
     reg.settle_with_peer(peer, writer, signals::READABLE);
 }
@@ -1686,7 +1702,7 @@ fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
 }
 
 /// `pick`, through the end's call map when the read is for a transaction id a call waits for (WOB1): the reply's serial is known (`serial`, from
-/// `obs_call_serial`, looked up before the channel's lock is taken), so the message is found by a search of the queue's serials (they rise along it), not
+/// `obs_call_serial`, read from the end's own map under its lock), so the message is found by a search of the queue's serials (they rise along it), not
 /// a look at every message. A read for a number no call waits for scans, as before.
 fn pick_at(serial: Option<u64>, q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
     if let Some(serial) = serial {
@@ -1711,9 +1727,10 @@ pub fn channel_claim(
     max_handles: usize,
 ) -> Result<(ReadClaim, usize, usize), ReadError> {
     let me = channel_of(reg, table, ch, Rights::READ)?;
-    let serial = txid.and_then(|t| reg.obs_call_serial(me, t));
     reg.with_obj(me, |o| {
         let KObj::Channel(c) = o else { unreachable!() };
+        // (the serial a call's entry kept, read under the same lock: OSP4)
+        let serial = txid.and_then(|t| crate::observe::call_serial_in(Some(&c.calls), t));
         let Some(i) = pick_at(serial, &c.queue, txid) else {
             // Nothing to deliver. If the peer is gone nothing more can ever arrive, so say so,
             // even when other, non-matching messages remain queued (a `txid` read).
@@ -1897,13 +1914,14 @@ fn commit_take(
             let KObj::Channel(c) = o else { unreachable!() };
             let msg = c.queue.remove(i).expect("found");
             c.queued = c.queued.saturating_sub(msg.data.len());
+            // (WOB1) a call's reply was read: its entry is complete (in the same take, OSP4)
+            if let Some(txid) = txid_of(&msg.data) {
+                crate::observe::call_taken_in(&mut c.calls, txid, msg.serial);
+            }
             (msg, c.peer)
         })
         .expect("resolved");
-    // (WOB1) a call's reply was read: its entry is complete; the end's READABLE, and the peer's WRITABLE, may have changed
-    if let Some(txid) = txid_of(&msg.data) {
-        reg.obs_call_taken(me, txid, msg.serial);
-    }
+    // (WOB1) the end's READABLE, and the peer's WRITABLE, may have changed
     reg.settle_with_peer(me, peer, 0);
     reg.meter_sub(msg.cost());
     credit_bytes(reg, jobs, me, msg.cost());
