@@ -661,6 +661,9 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         284 => crate::ledger::PRESSURE.thresholds().critical_exit,
         285 => crate::ledger::PRESSURE.available(),
         286 => crate::ledger::PRESSURE.changes(),
+        // 332 (T343, OD308): the memory a commit can still be given, as it is refused: the smaller of the commit room and the free frames above the reserve, with no
+        // allowance for the kernel heap's headroom (285, the level's input, takes the heap's headroom at its target)
+        332 => crate::ledger::PRESSURE.commit_available(),
         // 287 to 291 (T321, OD251): the reclaim of clean pages of pagers' VMOs: the pages dropped since boot, the refaults of pages the aging took the
         // accessed flag from (the Svade fault a later use takes), the pages the sweep aged, the reclaim passes begun (a refused commit's, the idle loop's), and
         // the victims kept because a mapping showed them used. One load each, no lock.
@@ -1873,7 +1876,7 @@ fn retry_after_reclaim(frame: &crate::trap::TrapFrame, n: usize, a: [u64; 6], tr
     // for want of something else, a heap frame or an index leaf, still makes room. There is one pass and one retry (OD153): the pass takes enough that the
     // retry is not likely to fail on the margin)
     let want = pages
-        .saturating_sub(crate::ledger::PRESSURE.available())
+        .saturating_sub(crate::ledger::PRESSURE.commit_available())
         .saturating_add(pages / 128)
         .saturating_add(64)
         .clamp(kcore::reclaim::IDLE_BATCH, kcore::reclaim::PASS_MAX_PAGES);

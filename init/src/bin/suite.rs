@@ -8157,7 +8157,7 @@ fn swap_rig(body: impl FnOnce(&SwapRig) -> Outcome) -> Outcome {
     // (the commit the area adds is more than the frames the commit limit leaves over: what the limit does not count, the kernel's reserve and the slack of the
     // boot's promises, is a few thousand pages, and the pages beyond it have nowhere to be but swap)
     let slots = SW_SLOTS;
-    let free0 = sys::debug_stat(285);
+    let free0 = sys::debug_stat(332);
     let r = (|| -> Outcome {
         ok(
             sys::swap_attach(swap, pg, window, SW_WIN, slots, hog),
@@ -8257,9 +8257,9 @@ fn swapd_death_fails_only_the_pages_on_swap() -> Outcome {
         reclaim_settle();
         ensure_eq!(sys::debug_stat(296), 0, "no slot is left in use");
         ensure!(
-            sys::debug_stat(285) + r.ceiling / 2 >= r.free,
+            sys::debug_stat(332) + r.ceiling / 2 >= r.free,
             "the memory is back: {} for {}",
-            sys::debug_stat(285),
+            sys::debug_stat(332),
             r.free
         );
         Ok(())
@@ -8518,8 +8518,7 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
             memd_climb(jb, &mut held.0, 2, crit)?;
         }
     }
-    // (what the failure message says: the available pages, the level and the kernel heap's charged headroom (`debug_stat` 238) at each step. The headroom
-    // is why this is here: see the settle below)
+    // (what the failure message says: the available pages, the level and the kernel heap's charged headroom (`debug_stat` 238) at each step)
     let at = |t: &mut alloc::string::String, k: &str| {
         *t += &alloc::format!(
             " {k}={}/{}/{}",
@@ -8530,16 +8529,17 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     };
     let mut trace = alloc::format!("crit={crit}");
     at(&mut trace, "a0");
+    // (T343: `debug_stat` 286, the level's changes: none from here to the kill, so memd starting, and the heap rebalancing with it, never takes the level out of CRITICAL)
+    let changes0 = sys::debug_stat(286);
     ensure_eq!(sys::debug_stat(280), 2, "the machine is at CRITICAL");
     ensure!(
         steady >= 4,
         "the level held at CRITICAL once the machine's own reclaim had run out"
     );
     // NT's default: a commit that does not fit is refused
-    // (more than any credit the machine's own work can make while this runs, `SFU6`: a request that fits only if a heap credit lands between the read
-    // and the call is not a refused one)
+    // (a page more than the machine has: refused)
     ensure_eq!(
-        st(sys::vmo_create_in(sys::debug_stat(285) + 4096, jb)),
+        st(sys::vmo_create_in(sys::debug_stat(332) + 4096, jb)),
         Some(S::NoMemory),
         "the unmarked hog's commit is refused"
     );
@@ -8554,28 +8554,16 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
         "an offer is not honoured without the manifest's policy"
     );
     let me = MemdRig::client(scope.listener)?;
-    // **The machine can give commit back at any moment, and the level then leaves CRITICAL under this test's hands** (SFU6; red smoke 47534725951: `memd`
-    // came up at LOW, in a boot where the kernel's own level was CRITICAL a moment before). The cause, reproduced with the trace above (`a0=923/2/2046`,
-    // then `a1=1769/1/1025`: 846 pages more, the heap's headroom 1021 frames less, in two of five local boots, one hart, `aslr=off`): the kernel heap keeps charged headroom
-    // between `HEADROOM_LOW` and `HEADROOM_HIGH` (512 and 2048 frames) and a safe point credits what is above the high mark back to its target (1024), at
-    // once, as commit. A boot that leaves the heap just under the high mark (2046 frames) has it cross on the first net release of heap frames, and
-    // starting `memd` (its image read into a buffer and given back, its process) is that release. About a thousand pages is far more than CRITICAL's
-    // band (a quarter of its mark: 235 pages of a 256 MiB machine's 941), so the level goes to LOW: a design of the heap, not a race of the pressure
-    // cell (`kcore::pressure`'s settle is exact at quiescence, model-tested), and a credit of that size can fall at any step of a test that sits at the
-    // edge of a level. So the test does not try to keep the level where it put it: it puts it back (the same `memd_climb`), and asserts what it is about
-    // (`memd` ends nothing at CRITICAL while nothing is marked) over a window in which the level, in `memd`'s own eyes, did not leave CRITICAL: the wait of
-    // `memd`'s reaction time is made with the level at CRITICAL at its start and read at its end, and a wait that ended elsewhere is made again.
-    let mut before = MemdRig::stat(memd.ctl)?;
-    for _ in 0..20 {
-        memd_climb(jb, &mut held.0, 2, crit)?;
-        rt::io::nap(700);
-        before = MemdRig::stat(memd.ctl)?;
-        if before.level == proto::memd::Level::Critical && sys::debug_stat(280) == 2 {
-            break;
-        }
-        at(&mut trace, "re-climb");
-    }
+    // (the kernel heap's own rebalancing no longer moves the level, OD308, T343: the pressure input ignores transfers between its charged headroom and
+    // the free commit, so the level is where the test put it, and `memd` is asserted over a plain wait of its reaction time)
+    rt::io::nap(700);
+    let before = MemdRig::stat(memd.ctl)?;
     at(&mut trace, "a3");
+    ensure_eq!(
+        sys::debug_stat(286),
+        changes0,
+        "the level did not change from CRITICAL until the mark {trace}"
+    );
     ensure_eq!(
         (before.kills, before.marks, before.level),
         (0, 0, proto::memd::Level::Critical),
@@ -8589,19 +8577,13 @@ fn memd_ends_only_a_marked_hog() -> Outcome {
     let txid = memd.next_txid();
     let (status, _) = memd_call(memd.ctl, txid, proto::memd::OP_MARK, &[], &[h])?;
     ensure_eq!(status, proto::memd::status::OK, "the mark is accepted");
-    // (`memd` ends a marked job while the level holds at CRITICAL: a credit of the machine's own that took the level out meanwhile is put back, as above, and
-    // `memd`, which still has the mark, ends the job once the level holds again)
+    // (`memd` ends a marked job while the level holds at CRITICAL)
     let until = sys::clock_get() + 10_000;
     while memd_alive(pa) {
         ensure!(
             sys::clock_get() < until,
             "memd ended the marked hog within 10 s {trace}"
         );
-        // (only while the victim still holds its pages: TERMINATED is raised after its memory is back, and a climb then would take those pages again)
-        if sys::debug_stat(280) < 2 && job_use(ja, R::Pages)?.0 > 0 {
-            at(&mut trace, "re-climb after the mark");
-            memd_climb(jb, &mut held.0, 2, crit)?;
-        }
         rt::io::nap(50);
     }
     wait_ended(pa, 10_000)?;
@@ -12279,9 +12261,9 @@ struct RcRig {
 }
 
 /// The most pages a `vmo_create_in` of `hog` is given now: the machine's limit as a create meets it (the commit, the frames, the leaves of the page index),
-/// found by bisection between what is available (`debug_stat` 285) and nothing. Nothing is cached when this runs, or a refused probe would take it.
+/// found by bisection between what is available (`debug_stat` 332) and nothing. Nothing is cached when this runs, or a refused probe would take it.
 fn reclaim_ceiling(hog: u64) -> Result<u64, Detail> {
-    let (mut lo, mut hi) = (0u64, sys::debug_stat(285).saturating_add(4000));
+    let (mut lo, mut hi) = (0u64, sys::debug_stat(332).saturating_add(4000));
     ensure!(
         hi < u64::MAX / 8192,
         "the machine's available memory is known"
@@ -12306,7 +12288,7 @@ fn reclaim_ceiling(hog: u64) -> Result<u64, Detail> {
 fn reclaim_settle() {
     let (mut last, mut same) = (u64::MAX, 0);
     for _ in 0..400 {
-        let now = sys::debug_stat(285);
+        let now = sys::debug_stat(332);
         same = if now == last { same + 1 } else { 0 };
         if same >= 8 {
             return;
