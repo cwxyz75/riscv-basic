@@ -108,9 +108,12 @@ fn epoch_work(s: &mut UserState) {
 /// Debug builds: a `with_state` closure is open (the flag is the object lock's, so one for the machine).
 #[cfg(debug_assertions)]
 static STATE_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-/// The line and the hart of the open section (T309: a second open names both, so that the trace can tell a nested open on one hart from a lock let go
-/// with a section open): `hart << 32 | line`.
-static STATE_SITE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The line of the open section and its hart (T309: a second open names both, so that the trace can tell a nested open on one hart from a lock let go
+/// with a section open). The hart is kept as its record's address (`tp`, one register read on every open) and turned into a number only for the report.
+#[cfg(debug_assertions)]
+static STATE_SITE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[cfg(debug_assertions)]
+static STATE_HART: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
 #[cfg(debug_assertions)]
 struct StateOpen;
@@ -118,25 +121,30 @@ struct StateOpen;
 #[cfg(debug_assertions)]
 impl StateOpen {
     #[track_caller]
+    #[inline]
     fn enter() -> StateOpen {
-        #[allow(clippy::panic)]
-        // INVARIANT: only a kernel bug reaches it: `with_state` is called by kernel paths alone, none of which calls it again inside its closure whatever a program passes, and the check exists only in debug builds
         if STATE_OPEN.swap(true, Ordering::Relaxed) {
-            let at = core::panic::Location::caller();
-            let outer = STATE_SITE.load(Ordering::Relaxed);
-            let (outer_hart, outer_line) = (outer >> 32, outer & 0xffff_ffff);
-            panic!(
-                "with_state opened at {at} on hart {} inside the one opened at line {outer_line} of the same file or another on hart {outer_hart}: two live `&mut UserState` (T239, T309)",
-                crate::percpu::this().index.load(Ordering::Relaxed)
-            );
+            Self::nested(core::panic::Location::caller());
         }
-        let at = core::panic::Location::caller();
-        STATE_SITE.store(
-            (u64::from(crate::percpu::this().index.load(Ordering::Relaxed) as u32) << 32)
-                | u64::from(at.line()),
-            Ordering::Relaxed,
-        );
+        STATE_SITE.store(core::panic::Location::caller().line(), Ordering::Relaxed);
+        STATE_HART.store(crate::arch::thread_pointer(), Ordering::Relaxed);
         StateOpen
+    }
+
+    /// The report of a second open (a frame of its own, off the path of every open).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::panic)]
+    // INVARIANT: only a kernel bug reaches it: `with_state` is called by kernel paths alone, none of which calls it again inside its closure whatever a program passes, and the check exists only in debug builds
+    fn nested(at: &'static core::panic::Location<'static>) -> ! {
+        let outer_line = STATE_SITE.load(Ordering::Relaxed);
+        let outer = STATE_HART.load(Ordering::Relaxed);
+        // (the outer open's hart: the record whose address it kept, when it is one; `tp` points at a `PerHart` in kernel code, `percpu::bind`)
+        let outer_hart = crate::percpu::index_of(outer);
+        panic!(
+            "with_state opened at {at} on hart {} inside the one opened at line {outer_line} of the same file or another on hart {outer_hart:?}: two live `&mut UserState` (T239, T309)",
+            crate::percpu::this().index.load(Ordering::Relaxed)
+        );
     }
 }
 

@@ -94,6 +94,9 @@ struct Own<T> {
 struct Part<T> {
     /// 0 when the hart is outside a section, else `(epoch << 1) | 1`, the epoch it read when it entered the outermost one.
     local: AtomicU64,
+    /// How many items the hart's bag holds: a copy of `Own::len` that its own hart reads with one load and no section (the safe point's quick look,
+    /// [`Domain::pending_here`]). Written by the hart alone, inside its sections with interrupts off.
+    queued: AtomicU64,
     own: UnsafeCell<Own<T>>,
 }
 
@@ -103,9 +106,16 @@ struct Part<T> {
 // because an item is retired on one hart and reclaimed by the same hart only, but the domain itself is shared.
 unsafe impl<T: Send> Sync for Part<T> {}
 
+/// A value on a cache line of its own (a word that one kind of access writes often, kept off the line another kind only reads).
+#[repr(align(64))]
+struct OwnLine<V>(V);
+
 /// One epoch scheme over a set of harts.
 pub struct Domain<M: Machine, T: Copy + Send> {
     global: AtomicU64,
+    /// How many items all the bags hold together (each hart adds and takes away its own): a safe point on any hart whose look finds 0 needs nothing
+    /// more, one load ([`Domain::pending_anywhere`]). A line of its own: every retire and reclaim writes it, every pin reads `global`.
+    queued: OwnLine<AtomicU64>,
     parts: Box<[Part<T>]>,
     cfg: Config,
     _m: PhantomData<fn() -> M>,
@@ -129,6 +139,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         let parts: Vec<Part<T>> = (0..harts)
             .map(|_| Part {
                 local: AtomicU64::new(0),
+                queued: AtomicU64::new(0),
                 own: UnsafeCell::new(Own {
                     depth: 0,
                     ring: alloc::vec![None; cfg.bag_cap].into_boxed_slice(),
@@ -140,6 +151,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
             .collect();
         Domain {
             global: AtomicU64::new(0),
+            queued: OwnLine(AtomicU64::new(0)),
             parts: parts.into_boxed_slice(),
             cfg,
             _m: PhantomData,
@@ -189,6 +201,35 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         r
     }
 
+    /// `with_own`, with the hart's published record as well (its `queued` copy of the bag's length).
+    fn with_part<R>(&self, f: impl FnOnce(&Part<T>, &mut Own<T>) -> R) -> R {
+        let was = M::irq_save();
+        let (_, part) = self.mine();
+        // SAFETY: as `with_own`.
+        let r = f(part, unsafe { &mut *part.own.get() });
+        M::irq_restore(was);
+        r
+    }
+
+    /// Does any hart's bag hold an item? One load: the quick look of a safe point, before [`Domain::pending_here`].
+    pub fn pending_anywhere(&self) -> bool {
+        self.queued.0.load(Ordering::Relaxed) != 0
+    }
+
+    /// Does the calling hart's bag hold an item? Exact when the hart cannot move (interrupts off, as at the kernel's safe points, which hold the object lock);
+    /// otherwise a hint, which only decides whether a reclaim is tried now. No section is entered and no interrupt state is changed.
+    pub fn pending_here(&self) -> bool {
+        let hart = M::hart();
+        // (as loud as `mine` about a hart the domain was not sized for, in the builds that check)
+        debug_assert!(
+            hart < self.parts.len(),
+            "hart {hart} is not in the epoch domain"
+        );
+        self.parts
+            .get(hart)
+            .is_some_and(|p| p.queued.load(Ordering::Relaxed) != 0)
+    }
+
     /// Enter an epoch read section (they nest). Preemption must be disabled (asserted in every build): the pin is stored in the hart's own record.
     ///
     /// The store of the epoch is followed by a full fence (the section's loads of the table are after it): see the module comment.
@@ -198,9 +239,11 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
             M::preemption_disabled(),
             "an epoch read section is entered with preemption enabled"
         );
-        // (one section with interrupts off: a handler that pins between the depth and the store would read an epoch that is not yet published)
+        // (one section with interrupts off: a handler that pins between the depth and the store would read an epoch that is not yet published; on a
+        // machine where preemption disabled is interrupts off, the assert above already says they are)
+        let masked = M::preemption_disabled_masks_irqs();
         let (hart, epoch) = {
-            let was = M::irq_save();
+            let was = if masked { false } else { M::irq_save() };
             let (hart, part) = self.mine();
             // SAFETY: as `with_own`: the running hart's own record, interrupts off, nothing in the body calls back here.
             let o = unsafe { &mut *part.own.get() };
@@ -219,7 +262,9 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
                 // a nested pin is inside the outer one's epoch
                 part.local.load(Ordering::Relaxed) >> 1
             };
-            M::irq_restore(was);
+            if !masked {
+                M::irq_restore(was);
+            }
             (hart, epoch)
         };
         M::pinned();
@@ -248,7 +293,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         );
         let cap = self.cfg.bag_cap;
         let trigger = self.cfg.trigger;
-        let (queued, len) = self.with_own(|o| {
+        let (queued, len) = self.with_part(|part, o| {
             // the removal is before this fence and the read of the epoch after it: a reader that this retire does not wait for began after the removal
             // (the negative control `fault-epoch-retire-no-fence`: the removal may still sit in the store buffer when the epoch is read). The tag is read
             // inside the section with interrupts off, so a handler's retire cannot put a later tag ahead of it on the ring
@@ -268,6 +313,8 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
             o.stats.retired = o.stats.retired.saturating_add(1);
             o.stats.high_water = o.stats.high_water.max(o.len);
             o.stats.pending = o.len;
+            part.queued.store(o.len as u64, Ordering::Relaxed);
+            self.queued.0.fetch_add(1, Ordering::Relaxed);
             (true, o.len)
         });
         // past the trigger the epoch is pushed on at every `stride`th retire, a sixty-fourth of the room left (an advance is a look at every hart, and the
@@ -355,7 +402,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         let mut n = 0usize;
         loop {
             // one item at a time, so that a handler's retire between two of them finds the ring consistent
-            let next = self.with_own(|o| {
+            let next = self.with_part(|part, o| {
                 if o.len == 0 {
                     return None;
                 }
@@ -372,6 +419,8 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
                 o.len = o.len.saturating_sub(1);
                 o.stats.reclaimed = o.stats.reclaimed.saturating_add(1);
                 o.stats.pending = o.len;
+                part.queued.store(o.len as u64, Ordering::Relaxed);
+                self.queued.0.fetch_sub(1, Ordering::Relaxed);
                 Some(item)
             });
             match next {
@@ -408,7 +457,8 @@ impl<M: Machine, T: Copy + Send> Drop for Pin<'_, M, T> {
         let Some(part) = self.domain.parts.get(self.hart) else {
             return;
         };
-        let was = M::irq_save();
+        let masked = M::preemption_disabled_masks_irqs();
+        let was = if masked { false } else { M::irq_save() };
         // SAFETY: as `with_own`: the pinning hart's own record (the pin is not `Send` and preemption stayed disabled, so this is still that hart),
         // interrupts off.
         let o = unsafe { &mut *part.own.get() };
@@ -421,7 +471,9 @@ impl<M: Machine, T: Copy + Send> Drop for Pin<'_, M, T> {
             // the section's loads are done before the hart is seen outside it
             part.local.store(0, Ordering::Release);
         }
-        M::irq_restore(was);
+        if !masked {
+            M::irq_restore(was);
+        }
         M::unpinned();
     }
 }

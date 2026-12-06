@@ -83,6 +83,7 @@ pub fn install_hooks() {
         preemption_disabled: crate::bkl::Machine::preemption_disabled,
         pinned: crate::bkl::Machine::pinned,
         unpinned: crate::bkl::Machine::unpinned,
+        preemption_disabled_masks_irqs: true,
     };
     klock::aslock::install(&HOOKS);
 }

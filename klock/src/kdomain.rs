@@ -81,6 +81,7 @@ pub fn install(d: &'static KDomain) {
 }
 
 /// The installed domain, if any.
+#[inline]
 pub fn domain() -> Option<&'static KDomain> {
     let p = DOMAIN.load(Ordering::Acquire);
     // SAFETY: the pointer is null or was made from a `&'static KDomain` in `install`.
@@ -186,7 +187,9 @@ pub fn reclaim(mut slot: impl FnMut(u32)) -> usize {
     })
 }
 
-/// Does this hart's bag hold anything (a cheap look for the safe point)?
+/// Does this hart's bag hold anything? The safe point's quick look, on every state section: one load when no bag holds an item, and the hart's own
+/// copy of its bag's length otherwise (no section entered, no interrupt state changed: the caller holds the object lock with interrupts off).
+#[inline]
 pub fn pending() -> bool {
-    domain().is_some_and(|d| d.bag_stats().pending > 0)
+    domain().is_some_and(|d| d.pending_anywhere() && d.pending_here())
 }

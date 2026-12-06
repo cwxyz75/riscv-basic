@@ -160,7 +160,14 @@ fn two_tables_lock_the_lower_process_first_whatever_the_argument_order() {
 #[should_panic(expected = "without its HT lock")]
 fn held_mut_without_the_lock_panics_once_the_machine_has_hooks() {
     let _g = domain();
-    // (the host tests run no machine: `held` asks the lock only when hooks are installed, so this installs hooks of one hart that do nothing)
+    install_hooks();
+    let c = HtCell::standalone(1, 4);
+    let _ = c.held_mut();
+}
+
+/// The host tests run no machine: `held` and `locked_here` ask the lock only when hooks are installed, so this installs hooks of one hart that do nothing
+/// (for the rest of the binary's life: the tests that need none take the lock anyway).
+fn install_hooks() {
     static HOOKS: klock::aslock::Hooks = klock::aslock::Hooks {
         irq_save: || false,
         irq_restore: |_| {},
@@ -171,10 +178,56 @@ fn held_mut_without_the_lock_panics_once_the_machine_has_hooks() {
         cycles: || 0,
         counted: |_, _, _| {},
         preemption_disabled: || true,
+        preemption_disabled_masks_irqs: false,
         pinned: || {},
         unpinned: || {},
     };
     klock::aslock::install(&HOOKS);
-    let c = HtCell::standalone(1, 4);
-    let _ = c.held_mut();
+}
+
+#[test]
+fn a_lookup_under_the_held_lock_answers_as_the_cells_do() {
+    // (OD320: `get_locked`, the path of a call that holds its table, reads the table itself; the answer must be the cells' for a live, a closed and a
+    // stale handle, with the lock held and without it)
+    let _g = domain();
+    install_hooks();
+    let mut reg = Kobjs::new();
+    let cell = HtCell::standalone(5, 16);
+    let (live, closed, stale) = {
+        let mut t = cell.lock();
+        let live = event_create(&mut reg, &mut t).unwrap();
+        let closed = event_create(&mut reg, &mut t).unwrap();
+        t.close(&mut reg, closed).unwrap();
+        let stale = event_create(&mut reg, &mut t).unwrap();
+        t.close(&mut reg, stale).unwrap();
+        // (the slot of the stale handle is used again: its generation moved on)
+        let _again = event_create(&mut reg, &mut t).unwrap();
+        (live, closed, stale)
+    };
+    let cases = [
+        live,
+        closed,
+        stale,
+        abi::Handle(0),
+        abi::Handle(u32::MAX as u64),
+    ];
+    let unlocked: Vec<_> = cases.iter().map(|&h| Lookup::get(&cell, h)).collect();
+    assert!(!cell.locked_here());
+    assert_eq!(
+        cases
+            .iter()
+            .map(|&h| cell.get_locked(h))
+            .collect::<Vec<_>>(),
+        unlocked,
+        "without the lock: the cells' read"
+    );
+    let held = cell.lock();
+    assert!(cell.locked_here());
+    let locked: Vec<_> = cases.iter().map(|&h| cell.get_locked(h)).collect();
+    drop(held);
+    assert_eq!(locked, unlocked, "with the lock: the table's read");
+    assert!(locked[0].is_ok());
+    assert!(locked[1..]
+        .iter()
+        .all(|r| *r == Err(abi::status::Status::BadHandle)));
 }

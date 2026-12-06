@@ -532,6 +532,12 @@ pub fn hart(index: usize) -> &'static PerHart {
     HARTS.get(index)
 }
 
+/// The index of the hart whose record is at address `p` (a `tp` value kept for a report), if it is one of the records: a search of every record (a report's
+/// path, not a hot one; no pointer is dereferenced).
+pub fn index_of(p: usize) -> Option<usize> {
+    (0..count()).find(|&i| core::ptr::eq(hart(i), p as *const PerHart))
+}
+
 /// The calling hart's record, through `tp`.
 pub fn this() -> &'static PerHart {
     // `tp` holds `&PerHart` in kernel code (`bind`).

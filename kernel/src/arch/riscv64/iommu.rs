@@ -686,7 +686,8 @@ pub fn vector_closed(v: kcore::ipc::VectorRef) {
 /// The first `object_wait` on an interrupt object (IOMMU-SPEC 8.5, placement): a vector is moved to the calling hart once. No lock
 /// held; one look when no vector waits for its placement.
 pub fn first_wait(h: u64) {
-    if crate::bkl::holds() {
+    // (the quick look, with no lock: nearly every wait is on something else while no vector waits, and then takes no section at all)
+    if crate::bkl::holds() || !crate::aia::vectors_unplaced() {
         return;
     }
     ksys::iodomain::first_wait_vector(&mut Kenv, abi::Handle(h));

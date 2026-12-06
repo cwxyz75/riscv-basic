@@ -18,8 +18,11 @@ use kcore::ipc::Kobjs;
 use klock::htcell::HtCell;
 
 enum Backing<'a> {
-    /// A process's table behind its lock, which the kernel holds.
+    /// A process's table behind its lock, which this hart does not hold: lookups read the cells, in an epoch section.
     Cell(&'a HtCell),
+    /// A process's table behind its lock, which this hart holds for the whole call (the kernel took it before the call, `call_tables`): lookups read the
+    /// table itself, with no epoch section.
+    Locked(&'a HtCell),
     /// A table nothing else reaches (the host tests').
     Exclusive(&'a mut HandleTable),
 }
@@ -28,9 +31,15 @@ enum Backing<'a> {
 pub struct Handles<'a>(Backing<'a>);
 
 impl<'a> Handles<'a> {
-    /// A process's table (its lock held by this hart when the call changes it, none when it only looks handles up).
+    /// A process's table (its lock held by this hart when the call changes it, none when it only looks handles up). Whether the lock is held is asked
+    /// once, here: a lock the kernel took for the call is held until the call ends, which this outlives not.
+    #[inline]
     pub fn new(cell: &'a HtCell) -> Handles<'a> {
-        Handles(Backing::Cell(cell))
+        if cell.locked_here() {
+            Handles(Backing::Locked(cell))
+        } else {
+            Handles(Backing::Cell(cell))
+        }
     }
 
     /// A table the caller owns alone (a host test's world): changes need no lock.
@@ -39,26 +48,30 @@ impl<'a> Handles<'a> {
     }
 
     /// The table, to change (and to read what only its writer knows: the room, the slot count). `HT` must be held (see the module comment).
+    #[inline]
     #[track_caller]
     pub fn table(&mut self) -> &mut HandleTable {
         match &mut self.0 {
-            Backing::Cell(cell) => cell.held_mut(),
+            Backing::Cell(cell) | Backing::Locked(cell) => cell.held_mut(),
             Backing::Exclusive(t) => t,
         }
     }
 }
 
 impl Lookup for Handles<'_> {
+    #[inline]
     fn get(&self, h: Handle) -> Result<Entry, Status> {
         match &self.0 {
             Backing::Cell(cell) => cell.get(h),
+            Backing::Locked(cell) => cell.get_locked(h),
             Backing::Exclusive(t) => Lookup::get(&**t, h),
         }
     }
 
+    #[inline]
     fn id(&self) -> u64 {
         match &self.0 {
-            Backing::Cell(cell) => cell.id(),
+            Backing::Cell(cell) | Backing::Locked(cell) => cell.id(),
             Backing::Exclusive(t) => t.id(),
         }
     }
@@ -78,6 +91,7 @@ pub enum TableNeed {
 
 /// The calls that only look handles up and change no table: nothing is locked for them, and one that reached for a table would panic at its first run.
 /// (`handle_close`, `handle_duplicate`, `handle_replace`, every call that makes an object or reads a message with handles, and the rest all change the table, or may.)
+#[inline]
 pub fn reads_handles_only(n: usize) -> bool {
     matches!(
         n,
