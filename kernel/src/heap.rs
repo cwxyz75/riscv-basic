@@ -625,7 +625,9 @@ fn large_alloc(layout: Layout) -> *mut u8 {
             }
             let p = take_run(h, order, class, promised);
             // (the run took headroom: the float follows, under the same hold)
-            jobs.set_heap_float(h.acct.ordinary());
+            if CHARGED {
+                jobs.set_heap_float(h.acct.ordinary());
+            }
             p
         });
         drop(jobs_g);
@@ -1060,7 +1062,9 @@ pub fn at_jobs(jobs: &mut kcore::job::Jobs) {
     }
     let h = HEADROOM_HINT.load(Ordering::Relaxed);
     // (OD308: the pressure input's float is the headroom as of this take: the heap used it without `JOBS` since the last one)
-    jobs.set_heap_float(h as u64);
+    if CHARGED {
+        jobs.set_heap_float(h as u64);
+    }
     let owed = h < HEADROOM_LOW || DRAWN_HINT.load(Ordering::Relaxed) != 0;
     // (a surplus, a large run just freed, is credited here too, so a commit later in the same call is not refused for it)
     // (OD308, review: the input counts the headroom at its target, so a commit that is short of room must be able to take the surplus above the target back
@@ -1158,7 +1162,9 @@ fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
         }
     } else {
         // (nothing to move: the float is the headroom as it stands, for a safe point that took `JOBS` itself, OD308)
-        jobs.set_heap_float(have);
+        if CHARGED {
+            jobs.set_heap_float(have);
+        }
     }
     if short {
         HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
