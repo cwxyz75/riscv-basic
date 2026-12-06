@@ -20,7 +20,7 @@ use kcore::job::JobId;
 use kcore::object::ObjId;
 use kfuzz_gen::{Gen, Kind, Model, Window};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
 mod common;
@@ -79,10 +79,9 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
     };
     let iomem = IoMem::default();
     let mut io = Host::with_world(&iomem, world);
-    let mut waits = kcore::wait::WaitTable::new();
     let mut masks: BTreeMap<u64, (ObjId, u32)> = BTreeMap::new(); // what each registered thread waits for
     for t in 1..=WAITERS {
-        waits.admit(t).map_err(|_| "admit".to_string())?;
+        io.w.objs.obs_admit(t).map_err(|_| "admit".to_string())?;
     }
     // a handle to the root job, to give the job calls something to act on (the generator never closes it or sets limits on it)
     let jh = {
@@ -142,13 +141,6 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
             }
         }
         at.set(("call", i));
-        // (T176 6: what the call may have changed is in the dirty log, which the kernel's wake-up pass reads: a signal word that moved, or an object that went, with no entry would never wake its waiters)
-        let before: Vec<(ObjId, u32)> =
-            io.w.objs
-                .live_ids()
-                .into_iter()
-                .filter_map(|o| ipc::signals_of_object(&io.w.objs, o).map(|s| (o, s)))
-                .collect();
         let r = match ksys::wide_argument_error(call.nr, &call.args) {
             Some(st) => Some(Err((st, None, None))), // refused before it runs, as in the kernel
             None => io.dispatch(call.nr, call.args),
@@ -161,32 +153,12 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
         if std::env::var("KFUZZ_TRACE").is_ok() {
             eprintln!("{i}: {call:?} -> {r:?}");
         }
-        at.set(("dirty", i));
-        {
-            let mut logged: std::collections::HashSet<ObjId> =
-                io.w.objs.peek_dirty().iter().map(|&(o, _)| o).collect();
-            // (a port's READABLE follows what it binds: the wait table releases a port's waiters when something it binds is touched, L21a)
-            for (o, _) in &before {
-                if ipc::port_bound_objects(&io.w.objs, *o)
-                    .iter()
-                    .any(|b| logged.contains(b))
-                {
-                    logged.insert(*o);
-                }
-            }
-            for (o, was) in &before {
-                let now = ipc::signals_of_object(&io.w.objs, *o);
-                // (a signal that is only cleared wakes nobody: a waiter wants a bit that is set)
-                if now.is_none_or(|n| n & !*was != 0)
-                    && !logged.contains(o)
-                    && !io.w.objs.dirty_overflowed()
-                {
-                    return Err(format!(
-                        "seed {seed}, call {i} ({call:?}): {o:?} gained signals ({was:#x} to {now:?}) or died and the dirty log does not name it"
-                    ));
-                }
-            }
-        }
+        // (WOB2: what the call may have changed is in the stored words, which every mutator settles: a signal word that moved, or an object that went, with no
+        // notice would never wake its observers. The audit compares each stored word with what the object's state derives)
+        at.set(("settled", i));
+        io.w.objs
+            .obs_audit()
+            .map_err(|e| format!("seed {seed}, call {i} ({call:?}): {e}"))?;
         at.set(("observe", i));
         model.observe(&call, ok, a1, a2);
         if ok
@@ -274,25 +246,24 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
             };
         }
         at.set(("cleanup", i));
-        let dirty = cleanup_keep(&mut io.w);
+        cleanup_keep(&mut io.w);
         // (the kernel's tail: a dead domain's destruction is begun and completed)
         io.settle_domains();
         at.set(("waits", i));
-        // (T176 7: the threads of the wait table, which the kernel keeps outside `ksys`, wait on what the fuzzer makes and breaks)
-        check_waits(&mut io.w, &mut waits, &mut masks, dirty, seed, i)?;
+        // (T176 7: the threads that observe, which the kernel keeps outside `ksys`, wait on what the fuzzer makes and breaks)
+        check_waits(&mut io.w, &mut masks, seed, i)?;
         at.set(("audit", i));
         audit(&mut io.w).map_err(|e| format!("seed {seed}, call {i} ({call:?}): {e}"))?;
     }
     at.set(("baseline", calls));
     // (what is left waiting is released by the destruction of everything: one last commit, then every thread leaves)
-    let dirty = cleanup_keep(&mut io.w);
-    check_waits(&mut io.w, &mut waits, &mut masks, dirty, seed, calls)?;
+    cleanup_keep(&mut io.w);
+    check_waits(&mut io.w, &mut masks, seed, calls)?;
     for t in 1..=WAITERS {
-        waits.forget(t);
-        waits.retire(t);
+        io.w.objs.obs_retire(t);
     }
-    waits
-        .audit(|o| io.w.objs.is_alive(o))
+    io.w.objs
+        .obs_audit()
         .map_err(|e| format!("seed {seed}, after the waiters left: {e}"))?;
     io.w.job = JobId::ROOT;
     // (every handle closed and the sweep run, the dead domains are destroyed before the baseline counts the frames)
@@ -323,33 +294,16 @@ fn run_seed(seed: u64, calls: usize, at: &Cell<(&'static str, usize)>) -> Result
 /// How many threads wait on what the fuzzer makes.
 const WAITERS: u64 = 6;
 
-/// The kernel's commit to the waiters after a call, and what must hold of it (W3, W4, as `kcore/tests/wait_model.rs` checks them over the IPC layer
-/// alone): every woken thread had a cause, none that is left has a true predicate, a dead object or a removed handle, and the table's own audit. Then
-/// some idle threads start waiting, only when their predicate is false, on an object that is not a port (a port's baton is that model's).
+/// The wakes a call's sections made, and what must hold of them (W3, W4, as `kcore/tests/observer_model.rs` checks them over the IPC layer alone): every woken
+/// thread had a cause (its object's word meets its mask, or the object is dead), none that is left has a true predicate or a dead object, and the registry's own
+/// audit. Then some idle threads start waiting, only when their predicate is false, on an object that is not a port (a port's baton is that model's).
 fn check_waits(
     w: &mut World,
-    waits: &mut kcore::wait::WaitTable,
     masks: &mut BTreeMap<u64, (ObjId, u32)>,
-    dirty: kcore::object::Dirty,
     seed: u64,
     i: usize,
 ) -> Result<(), String> {
-    let forced: BTreeSet<ObjId> = dirty
-        .items
-        .iter()
-        .filter(|(_, f)| *f)
-        .map(|(o, _)| *o)
-        .collect();
-    let overflow = dirty.overflow;
-    let woken = {
-        let objs = &w.objs;
-        waits.commit(
-            |id| ipc::signals_of_object(objs, id),
-            |id, f| objs.for_each_binder(id, f),
-            |_, _| false,
-            dirty,
-        )
-    };
+    let woken = drain_answer(&mut w.objs);
     for t in &woken {
         let Some((obj, mask)) = masks.remove(t) else {
             return Err(format!(
@@ -357,27 +311,21 @@ fn check_waits(
             ));
         };
         let sig = ipc::signals_of_object(&w.objs, obj);
-        if !(overflow || sig.is_none_or(|s| s & mask != 0) || forced.contains(&obj)) {
+        if !sig.is_none_or(|s| s & mask != 0) {
             return Err(format!(
                 "seed {seed}, call {i}: thread {t} was woken without cause (signals {sig:?}, mask {mask:#x})"
             ));
         }
-        if waits.is_registered(*t) {
+        if w.objs.obs_registration(*t).is_some() {
             return Err(format!(
                 "seed {seed}, call {i}: woken thread {t} is still registered"
             ));
         }
     }
-    waits.recycle(woken);
     for (t, (obj, mask)) in masks.iter() {
-        if !waits.is_registered(*t) {
+        if w.objs.obs_registration(*t).is_none() {
             return Err(format!(
                 "seed {seed}, call {i}: thread {t} lost its registration without a wake"
-            ));
-        }
-        if forced.contains(obj) {
-            return Err(format!(
-                "seed {seed}, call {i}: thread {t} still waits on {obj:?} though a handle to it was removed"
             ));
         }
         match ipc::signals_of_object(&w.objs, *obj) {
@@ -392,9 +340,9 @@ fn check_waits(
             Some(_) => {}
         }
     }
-    waits
-        .audit(|o| w.objs.is_alive(o))
-        .map_err(|e| format!("seed {seed}, call {i}: the wait table: {e}"))?;
+    w.objs
+        .obs_audit()
+        .map_err(|e| format!("seed {seed}, call {i}: the observers: {e}"))?;
     // some idle threads start waiting
     let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
         ^ (i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9)
@@ -421,7 +369,14 @@ fn check_waits(
         let obj = ids[(next() % ids.len() as u64) as usize];
         let mask = 1u32 << (next() % 4);
         if ipc::signals_of_object(&w.objs, obj).is_some_and(|s| s & mask == 0) {
-            waits.register(t, obj, mask);
+            w.objs
+                .obs_register(
+                    t,
+                    obj,
+                    kcore::observe::ObsKind::Mask(mask),
+                    kcore::observe::Via::NONE,
+                )
+                .map_err(|_| "register".to_string())?;
             masks.insert(t, (obj, mask));
         }
     }

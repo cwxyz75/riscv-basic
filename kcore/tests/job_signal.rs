@@ -25,12 +25,27 @@ fn quiet(reg: &Kobjs, o: ObjId) -> bool {
     ipc::signals_of_object(reg, o).unwrap() & NO_PROCESSES != 0
 }
 
-/// The objects the registry logged as touched since the last call.
+thread_local! {
+    static LAST: std::cell::RefCell<std::collections::BTreeMap<ObjId, u32>> = Default::default();
+}
+
+/// The objects whose stored signal word changed since the last call (what an observer of them would be woken for).
 fn touched(reg: &mut Kobjs) -> Vec<ObjId> {
-    let d = reg.take_dirty();
-    let v = d.items.iter().map(|&(o, _)| o).collect();
-    reg.recycle_dirty(d);
-    v
+    let now: std::collections::BTreeMap<ObjId, u32> = reg
+        .live_ids()
+        .iter()
+        .map(|&o| (o, reg.stored_signals(o).unwrap()))
+        .collect();
+    LAST.with(|l| {
+        let mut l = l.borrow_mut();
+        let v = now
+            .iter()
+            .filter(|(o, w)| l.get(o) != Some(w) && l.contains_key(o))
+            .map(|(o, _)| *o)
+            .collect();
+        *l = now;
+        v
+    })
 }
 
 #[test]

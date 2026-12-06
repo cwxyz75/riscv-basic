@@ -383,7 +383,6 @@ fn timed_out(device: Option<u32>) {
 /// The fault-queue interrupt (IOMMU-SPEC 7.1, 7.2), under the object lock with interrupts off: drain at most 64 records under
 /// `IOMMU`, count them, and print the lines the rate limit admits once the lock is released. Returns whether records were left.
 fn fault_interrupt(_source: u32) -> bool {
-    let mut raised = false;
     let more = {
         let mut g = STATE.lock();
         let (Some(s), Some(mut r)) = (g.as_mut(), Mmio::new()) else {
@@ -403,8 +402,8 @@ fn fault_interrupt(_source: u32) -> bool {
             // (the object lock is this handler's: the signal and the ring change in one section, as `iodomain_fault_read` reads them)
             let out = store.fault(rec, now, second);
             if let Some(obj) = out.tag.and_then(kcore::object::ObjId::from_words) {
-                raised |=
-                    crate::user::with_objs(|objs| kcore::ipc::iodomain_set_fault(objs, obj, true));
+                // (the waiters for DEVICE_FAULT are in the answer of this section: the settle is in the call, and the wake is made as the lock is let go)
+                crate::user::with_objs(|objs| kcore::ipc::iodomain_set_fault(objs, obj, true));
             }
             LAST_DID.store(u64::from(rec.device_id), Ordering::Relaxed);
             LAST_IOVA.store(rec.iotval, Ordering::Relaxed);
@@ -433,9 +432,6 @@ fn fault_interrupt(_source: u32) -> bool {
             .and_then(|s| s.lines.iter_mut().find_map(Option::take));
         let Some(rec) = rec else { break };
         let _ = writeln!(crate::console::Console, "{}", FaultLine(&rec));
-    }
-    if raised {
-        crate::user::wake_signal_waiters(); // (a waiter for DEVICE_FAULT: the lock is this handler's, as for a wired source's object)
     }
     more
 }

@@ -1236,6 +1236,9 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
 #[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the kernel table holds (every scheduler thread has a KThread: the same insert)
 fn reschedule() {
     crate::chaos::point(crate::chaos::Point::Schedule);
+    // (WOB2: wakes the section that brought this thread here still owes are made before it goes: the threads they name run before this one sleeps, and no wake is
+    // made inside the switch below)
+    crate::bkl::flush_wakes();
     crate::percpu::this()
         .need_resched
         .store(false, Ordering::Relaxed);
@@ -1258,7 +1261,7 @@ fn reschedule() {
     // The lock does not follow the thread (SCHED-SMP-SPEC G4): this thread's depth stays on its stack, the lock is released here, and
     // the thread takes it back when it resumes. The thread it leaves is in transit (`Sched2::displaced`: any state) until the
     // incoming thread's `switch_done`, so no other hart can wake-and-run it, pull it or reap it before its context is saved.
-    let depth = crate::bkl::release_all();
+    let depth = crate::bkl::release_all_quiet();
     // (SFU2: the call this thread serves goes with it, as its lock depth does; the section of it that ended in the release just above is booked to it)
     let call = crate::latency::park_call();
     // (AC6: the window counts of this thread's call stay with the thread, on its stack, as its lock depth does; the hart starts the next thread at 0)
@@ -1738,10 +1741,23 @@ pub fn block() -> bool {
     })
 }
 
+/// No thread is woken while the object lock is held (W-SPEC amendment of 2026-12-04, item 5; K4): the ids a section collects are woken after it is let go
+/// (`bkl::unlock`), and a caller that holds the lock lets it go first (`user::wake_ids`). Debug builds check it at every wake of a thread by id (`wake`,
+/// `wake_counted`, `wake_many`, `wake_many_sync`); interrupts are off. (`wake_many_quiet` is the futex family's, made under a bucket lock and, for a PI futex's
+/// hand-off, inside the section that translated the word: not an observer's wake, and not checked.)
+#[inline(always)]
+fn debug_assert_no_object_lock() {
+    debug_assert!(
+        !crate::bkl::holds(),
+        "a thread was woken with the object lock held (K4)"
+    );
+}
+
 /// Wake a thread: a blocked one runs again; one that has prepared to wait will not block; otherwise nothing happens
 /// (a wake is never remembered).
 pub fn wake(tid: Tid) {
     irq::off(|| {
+        debug_assert_no_object_lock();
         let _ = sched().wake_on(hart(), tid);
         note_resched();
     });
@@ -1751,6 +1767,7 @@ pub fn wake(tid: Tid) {
 /// (`wake_before_block_is_not_lost`: a waker that repeats only the wakes that found nobody waiting).
 pub fn wake_counted(tid: Tid) -> bool {
     irq::off(|| {
+        debug_assert_no_object_lock();
         let counted = sched().wake_counted_on(hart(), tid) == Ok(true);
         note_resched();
         counted
@@ -2077,7 +2094,7 @@ pub fn new_queue() -> usize {
 /// other waiters that are woken by id). `ready` runs with interrupts off with the big lock held, so
 /// checking and sleeping are one step against any waker. Returns whether `ready()` held.
 pub fn wait_deadline_private(ready: impl FnMut() -> bool, deadline: u64) -> bool {
-    wait_deadline_registered(ready, || {}, deadline)
+    wait_deadline_registered(ready, || true, deadline)
 }
 
 /// `wait_deadline_private` for a wait whose waker holds no big kernel lock (L14, the futex): the thread **prepares first** and only then
@@ -2144,12 +2161,14 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
 }
 
 /// `wait_deadline_private`, calling `register` (in the same interrupts-off region, with the lock held)
-/// just before each sleep: the waiter's registration in the wait table, so that the thread that makes
-/// its condition true wakes exactly it. The caller removes the registration after the wait returns.
+/// just before each sleep, after `ready` was false and the thread prepared to block (PK1): the waiter's registration as an observer of the object, so that the
+/// mutation that makes its condition true wakes exactly it, in its own section. The caller removes the registration after the wait returns.
+/// `register` says whether it registered; a registration that could not be made for want of memory (a `channel_call`'s map entry) is not waited for: the thread
+/// sleeps for a millisecond at most and looks again, as a poll.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_registered(
     mut ready: impl FnMut() -> bool,
-    mut register: impl FnMut(),
+    mut register: impl FnMut() -> bool,
     deadline: u64,
 ) -> bool {
     let mut slept = false;
@@ -2169,10 +2188,15 @@ pub fn wait_deadline_registered(
             // (prepared before registering: the order of 3.7 — under the big lock nothing can interleave, but the
             // protocol is the one the later locks need)
             let _ = sched().prepare_block_on(hart());
-            register();
+            let registered = register();
             count_sleep(&mut slept);
+            let until = if registered {
+                deadline
+            } else {
+                deadline.min(now_ns().saturating_add(MS))
+            };
             if sched()
-                .sleep_until_on(hart(), deadline)
+                .sleep_until_on(hart(), until)
                 .expect("running thread")
             {
                 reschedule();
@@ -2192,6 +2216,7 @@ pub fn wait_deadline_registered(
 /// re-check).
 pub fn wake_many(tids: &[Tid]) {
     irq::off(|| {
+        debug_assert_no_object_lock();
         for &tid in tids {
             if sched().state(tid) == Some(State::Blocked) {
                 WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2219,6 +2244,7 @@ pub fn wake_many_quiet(tids: &[Tid]) {
 /// and runs here when the caller blocks. Interrupts off, as `wake_many`; the big lock is held.
 pub fn wake_many_sync(tids: &[Tid]) {
     irq::off(|| {
+        debug_assert_no_object_lock();
         for &tid in tids {
             if sched().state(tid) == Some(State::Blocked) {
                 WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

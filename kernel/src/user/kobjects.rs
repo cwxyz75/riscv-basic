@@ -130,12 +130,11 @@ impl KernelEnd {
     pub fn wait_readable(&self, deadline: u64) -> bool {
         let h = self.handle;
         let me = thread::current();
-        let admitted = locked_state(|s| crate::heap::nofail(|| s.waits.admit(me)).is_ok());
+        let admitted = locked_state(|s| crate::heap::nofail(|| s.objs.obs_admit(me)).is_ok());
         assert!(
             admitted,
             "a kernel thread's wait could not be admitted (class N)"
         );
-        commit_wake();
         let r = thread::wait_deadline_registered(
             || {
                 with_state(|s| {
@@ -146,20 +145,31 @@ impl KernelEnd {
             },
             || {
                 with_state(|s| {
-                    if let Ok(entry) = s.ktable.get(h) {
-                        s.waits.register(
-                            me,
-                            entry.obj,
-                            abi::signals::READABLE | abi::signals::PEER_CLOSED,
-                        );
+                    let via = kcore::observe::Via {
+                        table: s.ktable.id(),
+                        handle: h.0,
+                    };
+                    match s.ktable.get(h) {
+                        Ok(entry) => s
+                            .objs
+                            .obs_register(
+                                me,
+                                entry.obj,
+                                kcore::observe::ObsKind::Mask(
+                                    abi::signals::READABLE | abi::signals::PEER_CLOSED,
+                                ),
+                                via,
+                            )
+                            .is_ok(),
+                        Err(_) => true,
                     }
                 })
             },
             deadline,
         );
         locked_state(|s| {
-            s.waits.forget(me);
-            s.waits.retire(me);
+            s.objs.obs_forget(me);
+            s.objs.obs_retire(me);
         });
         r
     }

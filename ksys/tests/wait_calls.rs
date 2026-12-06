@@ -414,7 +414,6 @@ fn a_port_poll_writes_user_packets_by_the_record_size() {
         1 << 24,
     )
     .unwrap();
-    ipc::sync_ports(&mut w.us.objs); // (the kernel's commit at the end of the signal's critical section)
     post(&mut w, 6, 1);
     assert_eq!(poll(&mut w, 4, 16), Ok(1), "the signal before the packet");
     assert_eq!(

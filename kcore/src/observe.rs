@@ -14,8 +14,8 @@
 //!
 //! **Handle removal** (`Registry::handle_gone`) returns only the observers registered *through that handle*; a destroyed object returns all of its.
 //!
-//! **Not on yet.** The registry observes only after `Registry::obs_enable` (nothing in the kernel calls it before the epic's second item): every hook
-//! below is then one test of a flag. The dirty log and the wait table remain the kernel's wake path until then, and the reference of the model tests.
+//! **On in the kernel** (WOB2: `prealloc` turns it on). The registry observes only after `Registry::obs_enable` (the host tests' registries call it themselves): every hook
+//! below is then one test of a flag. The dirty log and the wait table are gone: this is the kernel's only wake path.
 //! (The lists are the registry's here, under its one lock; the epic's split gives each object its own lock and its own copy of this state.)
 
 use crate::chunkvec::ChunkVec;
@@ -127,14 +127,10 @@ pub struct Observers {
 
 impl<T: Object> Registry<T> {
     /// Turn observing on: the stored words of the live objects are brought up to date (without a notification), and from here every mutation settles.
-    /// Fails without memory for the room of the live ports and the answers, and with `NoMem` when a binding's list was left out of date by the
-    /// dirty log (`bound_unsynced`: the log is to be drained first, so that the lists start equal to what the words say).
+    /// Fails without memory for the room of the live ports and the answers. (The kernel's registry observes from `prealloc`; a test's calls this.)
     pub fn obs_enable(&mut self) -> Result<(), NoMem> {
         if self.obs.enabled {
             return Ok(());
-        }
-        if self.bound_unsynced() {
-            return Err(NoMem);
         }
         let mut ports = 0usize;
         for i in 0..self.slots.len() {
@@ -469,6 +465,10 @@ impl<T: Object> Registry<T> {
         if changed {
             self.port_changed(port);
         }
+        // (the negative control `fault-port-no-binder-wake`: a bound object's change does not settle the ports that bind it, so their waiters are never woken by it)
+        if cfg!(feature = "fault-port-no-binder-wake") {
+            return;
+        }
         self.settle_one(port);
     }
 
@@ -607,6 +607,8 @@ impl<T: Object> Registry<T> {
         if let Some(s) = self.slots.get_mut(id.index() as usize) {
             s.sig = 0;
         }
+        // (a port that is gone has no waiters to consider: it leaves the answer, whose room is for the live ports)
+        self.obs.out.ports.retain(|p| *p != id);
         // (the calls of the end: their replies go with it)
         let (lo, hi) = ((id, 0u32), (id, u32::MAX));
         while let Some((&k, _)) = self.obs.calls.range(lo..=hi).next() {
@@ -723,6 +725,50 @@ impl<T: Object> Registry<T> {
         }
         self.obs.registered = self.obs.registered.saturating_sub(1);
         Some(on)
+    }
+
+    /// Every thread that waits now: (thread, object, what for, through which handle), for the stall report and the audits.
+    pub fn obs_registrations(&self) -> alloc::vec::Vec<(Tid, ObjId, ObsKind, Via)> {
+        self.obs
+            .recs
+            .iter()
+            .filter_map(|r| r.on.map(|on| (r.thread, on.obj, on.kind, on.via)))
+            .collect()
+    }
+
+    /// The `wait-audit` check (W-SPEC amendment of 2026-12-04, item 5; WOB2): after a section, no observer that is still registered has a true predicate. A `Mask`
+    /// observer's mask meets no bit of its object's stored word, and a `Call` has neither its peer gone nor its reply queued. (A `Poller` may: the port wakes one
+    /// at a time and the poll passes the baton on, L21b.) An observer on a dead object is also a defect: its destruction wakes them all.
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the `wait-audit` debug feature and the tests: the report is formatted text)
+    pub fn obs_audit_waiting(&self) -> Result<(), alloc::string::String> {
+        for r in self.obs.recs.iter() {
+            let Some(on) = r.on else { continue };
+            let Some(slot) = self.slot_ref(on.obj) else {
+                return Err(alloc::format!("thread {} waits on a dead object", r.thread));
+            };
+            match on.kind {
+                ObsKind::Mask(m) if slot.sig & m != 0 => {
+                    return Err(alloc::format!(
+                        "thread {} waits for {m:#x} on {:?}, whose word is {:#x}, and was not woken",
+                        r.thread,
+                        on.obj,
+                        slot.sig
+                    ));
+                }
+                ObsKind::Call(t)
+                    if slot.sig & abi::signals::PEER_CLOSED != 0
+                        || self.obs_call_replied(on.obj, t) =>
+                {
+                    return Err(alloc::format!(
+                        "thread {} waits for the reply {t} on {:?}, which came or whose peer went, and was not woken",
+                        r.thread,
+                        on.obj
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Audit: each live object's stored word is what its state derives (a registry that observes), every list holds exactly the registered records of

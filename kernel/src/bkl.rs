@@ -237,8 +237,21 @@ pub fn try_lock() -> bool {
     }
 }
 
-/// Release one level.
+/// Release one level. The outermost release is the end of a critical section: what the section collected for the waiters (`user::collect_wakes`: the answer of
+/// the registry's observers, the ends of bindings, the pressure level) is taken **under the lock**, and the threads it names are woken **after** it is let go
+/// (W-SPEC amendment of 2026-12-04, item 5; K4): no thread is woken while the object lock is held (`thread::wake` asserts it), and the switch the wakes asked for is the
+/// caller's next preemption point.
 pub fn unlock() {
+    let outermost = percpu::this().bkl_depth.get() == 1;
+    let owed = outermost && crate::user::collect_wakes();
+    unlock_quiet();
+    if owed {
+        crate::user::deliver_wakes();
+    }
+}
+
+/// `unlock` with no wakes (a switch's release, `release_all_quiet`: what was collected stays for the next section's end, and `reschedule` made sure none was owed).
+fn unlock_quiet() {
     let me = who();
     debug_assert!(
         LOCK.held_by(me),
@@ -263,6 +276,25 @@ pub fn release_all() -> u32 {
         unlock();
     }
     depth
+}
+
+/// `release_all` for the switch itself (`thread::reschedule`, which called `flush_wakes` first): the wakes the section owed are not made here, inside a switch.
+pub fn release_all_quiet() -> u32 {
+    let depth = percpu::this().bkl_depth.get();
+    for _ in 0..depth {
+        unlock_quiet();
+    }
+    depth
+}
+
+/// Make the wakes this hart's section owes now, if the lock is held: it is let go to the end of the outermost level (the wakes are made after it) and taken
+/// again. For a thread that is about to block or switch with the lock held at the end of a section's work (a page fault's wait, `reschedule`): the thread it
+/// woke must be runnable before this one sleeps (the request in a pager's channel must be seen).
+pub fn flush_wakes() {
+    if holds() && crate::user::wakes_owed() {
+        let depth = release_all();
+        reacquire(depth);
+    }
 }
 
 /// Run `f` with the lock released however deeply this hart holds it (none at all in a call, which runs without it; one in a page fault, which holds it for the whole

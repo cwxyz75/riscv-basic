@@ -322,9 +322,6 @@ pub struct PortObj {
     packets: usize,
     /// The chain of bindings whose object is gone (`binding_signals` found it dead) and that `prune_port` has yet to remove.
     dead: u32,
-    /// The log of touches overflowed (`Registry::take_bound_touched`): the list cannot be trusted until `resync_port` has looked at every binding; the port's
-    /// signal is worked out from its bindings meanwhile.
-    rescan: bool,
     /// The display name (OF6, NM1: **for display only**).
     name: crate::name::DisplayName,
 }
@@ -341,7 +338,6 @@ impl PortObj {
             bindings: 0,
             packets: 0,
             dead: NIL,
-            rescan: false,
             name: crate::name::DisplayName::EMPTY,
         }
     }
@@ -686,12 +682,6 @@ impl Object for KObj {
 
     fn signal_word(&self, peer: Option<&KObj>, timers: &crate::timer::TimerSet) -> u32 {
         signal_word(self, peer, timers)
-    }
-
-    fn mark_rescan(&mut self) {
-        if let KObj::Port(p) = self {
-            p.rescan = true;
-        }
     }
 
     fn held_count(&self) -> usize {
@@ -1889,18 +1879,16 @@ pub fn port_audit(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String>
                         return Err(alloc::format!("{port:?}: dead binding {i} is listed"));
                     }
                 }
-                // P1: listed exactly when ready (checked against the scan unless the port has yet to look again)
-                if !p.rescan && !reg.bound_unsynced() {
-                    let ready = b.armed
-                        && !b.dead
-                        && matches!(object_signals(reg, b.obj), Some(sg) if sg & b.mask != 0);
-                    if ready != s.listed {
-                        return Err(alloc::format!(
-                            "{port:?}: binding {i} (key {}) ready {ready} but listed {}",
-                            b.key,
-                            s.listed
-                        ));
-                    }
+                // P1: listed exactly when ready
+                let ready = b.armed
+                    && !b.dead
+                    && matches!(object_signals(reg, b.obj), Some(sg) if sg & b.mask != 0);
+                if ready != s.listed {
+                    return Err(alloc::format!(
+                        "{port:?}: binding {i} (key {}) ready {ready} but listed {}",
+                        b.key,
+                        s.listed
+                    ));
                 }
             }
         }
@@ -2016,11 +2004,6 @@ pub fn port_scan_ready(reg: &Kobjs, port: ObjId) -> Vec<u64> {
     }
 }
 
-/// Is the port marked to look at all its bindings again (tests)?
-pub fn port_rescanning(reg: &Kobjs, port: ObjId) -> bool {
-    matches!(reg.get(port), Some(KObj::Port(p)) if p.rescan)
-}
-
 /// How many bindings and user packets a port holds (tests).
 pub fn port_counts(reg: &Kobjs, port: ObjId) -> (usize, usize) {
     match reg.get(port) {
@@ -2058,17 +2041,7 @@ pub fn channel_has_txid(reg: &Kobjs, obj: ObjId, txid: u32) -> bool {
 /// The signal word of a live object (None if it is gone).
 fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
     let o = reg.get(obj)?;
-    if let KObj::Port(p) = o {
-        // (OF3) READABLE: something is in the ready list. The list is up to date whenever the lock is let go (the commit brings the ports up to date
-        // before it evaluates a waiter); a read while touches are still to be noted, or while the port has to look at its bindings again, is worked out
-        // from the bindings, which is what the list is kept equal to (P1). A registry that observes keeps its lists exact at every mutation.
-        let ready = if !reg.observing() && (p.rescan || reg.bound_unsynced()) {
-            p.packets > 0 || scan_ready(reg, p).next().is_some()
-        } else {
-            p.readable()
-        };
-        return Some(if ready { signals::READABLE } else { 0 });
-    }
+    // (a port's READABLE is its ready list's being non-empty, which every mutation keeps exact: `settle`'s cascade, P1)
     let peer = o.peer().and_then(|p| reg.get(p));
     Some(signal_word(o, peer, &reg.timers))
 }
@@ -2508,65 +2481,10 @@ pub fn port_create_in(
         .expect("room was checked"))
 }
 
-/// Bring every port up to date with the bound objects touched since it last was (OF3): each touched object is told its signals as they are now (`None`: it is
-/// gone), and tells its bindings, which put themselves in their port's ready list or take themselves out (`PortObj::note`). The kernel's commit does it before
-/// it evaluates a waiter, so a port's signal read from the list is exact whenever the lock is let go; every port call does it first, so that none of them,
-/// and no test, needs a commit to see the list right. Nothing is allocated. A touch costs one unit per binding of the touched object.
-pub fn sync_ports(reg: &mut Kobjs) {
-    if !reg.bound_unsynced() {
-        return;
-    }
-    let (items, overflow) = reg.take_bound_touched();
-    if overflow {
-        // (more bound objects were touched at once than the log holds: every port looks at all its bindings again, now, so the wait table's commit that follows
-        // reads each port's list, and no port is left reading from a scan on every later commit; once per overflow, bounded by the bindings in the system)
-        reg.mark_all_rescan();
-        for i in 0..reg.slot_count() {
-            if let Some(id) = reg.live_at(i) {
-                resync_port(reg, id); // (a no-op on anything but a port that is marked)
-            }
-        }
-    } else {
-        for &obj in &items {
-            let signals = object_signals(reg, obj);
-            reg.for_each_binding_mut(obj, signals);
-        }
-    }
-    reg.recycle_bound_touched(items);
-}
-
-/// A port that has to look at all its bindings again (`PortObj::rescan`) does, now: each binding is brought into line with its object (`note`), in the
-/// order of the slots (the order of arrival was lost with the log).
-#[inline(never)]
-fn resync_port(reg: &mut Kobjs, port_obj: ObjId) {
-    let n = match reg.get(port_obj) {
-        Some(KObj::Port(p)) if p.rescan => p.slots.len(),
-        _ => return,
-    };
-    for i in 0..n {
-        let i = i as u32;
-        let obj = match reg.get(port_obj) {
-            Some(KObj::Port(p)) => p.binding(i).map(|b| b.obj),
-            _ => return,
-        };
-        let Some(obj) = obj else { continue };
-        let signals = object_signals(reg, obj);
-        reg.port_units_add(1);
-        if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
-            p.note(i, signals);
-        }
-    }
-    if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
-        p.rescan = false;
-    }
-}
-
 /// Drop the bindings whose object has been destroyed (the spec says they disappear at once, so every operation that looks at the binding set prunes first).
-/// The ports are brought up to date first (`sync_ports`), which puts each dead binding on the port's dead chain; this takes the chain: one unit of work per
+/// Each dead binding is on the port's dead chain already (`settle`'s cascade put it there when its object was destroyed); this takes the chain: one unit of work per
 /// dead binding, and none when nothing died. Allocation-free, so a pruning cannot fail for lack of memory (KT9).
 fn prune_port(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId) {
-    sync_ports(reg);
-    resync_port(reg, port_obj);
     let mut removed = 0usize;
     loop {
         let (slot, obj) = match reg.get(port_obj) {
@@ -2718,8 +2636,6 @@ fn bind_add(
     reg.meter_add(BINDING_COST);
     reg.watch_adjust(obj, 1);
     reg.bound_add(obj, port_obj, slot);
-    // (the port's waiters look again: it may have become readable)
-    reg.touch(port_obj);
     reg.settle_port(port_obj);
     Ok(())
 }
@@ -2778,7 +2694,6 @@ fn end_object_bindings(
         remove_binding(reg, port, slot, obj);
         reg.meter_sub(BINDING_COST);
         credit_bytes(reg, jobs, port, BINDING_COST);
-        reg.touch(port);
         reg.settle_port(port);
     }
 }
@@ -2829,8 +2744,6 @@ pub fn port_unbind_in(
     remove_binding(reg, port_obj, at, gone_obj);
     reg.meter_sub(BINDING_COST);
     credit_bytes(reg, jobs, port_obj, BINDING_COST);
-    // (the list lost an entry, if it had one: waiters look again)
-    reg.touch(port_obj);
     reg.settle_port(port_obj);
     Ok(())
 }
@@ -2940,8 +2853,6 @@ pub fn port_poll_one_in(
     prune_port(reg, jobs, port_obj);
     let r = take_head(reg, jobs, port_obj, user_ok);
     if matches!(r, Ok(Some(_))) {
-        // (a poll that took something touches the port: the waiters behind it look again, and the baton is passed on, L21b)
-        reg.touch(port_obj);
         reg.settle_port(port_obj);
     }
     r
@@ -3001,7 +2912,6 @@ pub fn port_poll_many_in(
         }
     }
     if !out.is_empty() {
-        reg.touch(port_obj);
         reg.settle_port(port_obj);
     }
     Ok(out)
@@ -3070,7 +2980,6 @@ pub fn port_rearm_in(
     if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
         p.note(at, signals);
     }
-    reg.touch(port_obj);
     reg.settle_port(port_obj);
     Ok(())
 }
@@ -3619,7 +3528,6 @@ pub fn timer_set_in(
         _ => return Err(Status::InvalidArgs),
     };
     if changed {
-        reg.touch(obj);
         reg.settle(obj);
     }
     Ok(())
@@ -3636,7 +3544,6 @@ pub fn timer_set_cpu_in(
 ) -> Result<(), Status> {
     let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
     if reg.timers.set_cpu(slot, spec, subject)? {
-        reg.touch(obj);
         reg.settle(obj);
     }
     Ok(())
@@ -3646,7 +3553,6 @@ pub fn timer_set_cpu_in(
 pub fn timer_cancel_in(reg: &mut Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
     let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
     if reg.timers.cancel(slot) {
-        reg.touch(obj);
         reg.settle(obj);
     }
     Ok(())
@@ -3663,7 +3569,6 @@ pub fn timer_take_in(
     let now = reg.timers.clock_time(slot, env.now);
     let (n, changed) = reg.timers.take_on(slot, env.hart, now);
     if changed {
-        reg.touch(obj);
         reg.settle(obj);
     }
     Ok(n)
@@ -3688,7 +3593,6 @@ pub fn timers_expire(reg: &mut Kobjs, hart: usize, now: u64) -> usize {
     let mut out = [None; crate::timer::BATCH];
     let n = reg.timers.expire(hart, now, &mut out);
     for o in out.iter().take(n).flatten() {
-        reg.touch(*o);
         reg.settle(*o);
     }
     n
@@ -3700,7 +3604,6 @@ pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
     let mut out = [None; crate::timer::BATCH];
     let n = reg.timers.expire_cpu(&mut out);
     for o in out.iter().take(n).flatten() {
-        reg.touch(*o);
         reg.settle(*o);
     }
     n
@@ -3712,7 +3615,6 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
         let mut out = [None; crate::timer::BATCH];
         let n = reg.timers.subject_gone(subject, &mut out);
         for o in out.iter().take(n).flatten() {
-            reg.touch(*o);
             reg.settle(*o);
         }
         if n < crate::timer::BATCH {

@@ -361,7 +361,6 @@ impl HandleTable {
     pub fn close<T: Object>(&mut self, reg: &mut Registry<T>, h: Handle) -> Result<(), Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
         let entry = self.remove(slot);
-        reg.touch_forced(entry.obj);
         reg.handle_gone(entry.obj, self.id, h.0);
         reg.release(entry.obj);
         Ok(())
@@ -376,7 +375,6 @@ impl HandleTable {
     ) -> Result<(), Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
         let entry = self.remove(slot);
-        reg.touch_forced(entry.obj);
         reg.handle_gone(entry.obj, self.id, h.0);
         reg.release_bounded(entry.obj, crate::object::RELEASE_UNITS);
         Ok(())
@@ -570,8 +568,7 @@ impl HandleTable {
         // (the room in memory first: the new handle goes into the slot the old one frees, or into a new slot if that one retires)
         self.reserve(1)?;
         let entry = self.remove(slot);
-        // the old value stops working: waiters on it must re-validate (a forced touch), and bindings made through it end (L21c)
-        reg.touch_forced(entry.obj);
+        // the old value stops working: the waiters registered through it are woken (`handle_gone`), and bindings made through it end (L21c)
         reg.handle_gone(entry.obj, self.id, h.0);
         Ok(self
             .insert(reg, entry.obj, rights)
@@ -600,7 +597,6 @@ impl HandleTable {
         // table it left may be one whose roots the sweep has not shaded yet)
         reg.shade(entry.obj);
         reg.note_transfer();
-        reg.touch_forced(entry.obj);
         reg.handle_gone(entry.obj, self.id, h.0);
         Ok(entry)
     }
@@ -615,7 +611,6 @@ impl HandleTable {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
         let entry = self.remove(slot);
         reg.shade(entry.obj);
-        reg.touch_forced(entry.obj);
         reg.handle_gone(entry.obj, self.id, h.0);
         Ok(entry)
     }
@@ -684,7 +679,6 @@ impl HandleTable {
             if self.slots[slot].entry.is_some() {
                 let gone = Self::encode(slot, self.slots[slot].gen);
                 let entry = self.remove(slot);
-                reg.touch_forced(entry.obj);
                 reg.handle_gone(entry.obj, self.id, gone.0);
                 if !reg.release_bounded(entry.obj, crate::object::RELEASE_UNITS) {
                     return false;

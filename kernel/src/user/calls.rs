@@ -1928,7 +1928,7 @@ pub(super) fn thread_interrupt(a: [u64; 6]) -> Reply {
         Ok(tid)
     })?;
     // (after the state closure has ended: a wake can switch threads)
-    thread::wake(tid);
+    super::wake::wake_id(tid);
     Ok((None, None))
 }
 
@@ -2127,7 +2127,7 @@ pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
         Some(Resolved::Retry { tid, wake }) => {
             locked_state(|s| sync_suspends(s));
             if wake {
-                thread::wake(tid);
+                super::wake::wake_id(tid);
             }
         }
         Some(Resolved::Kill { pid, code }) => request_kill(pid, code),
@@ -2176,7 +2176,7 @@ pub(super) fn thread_resume_call(a: [u64; 6]) -> Reply {
         r
     })?;
     if wake {
-        thread::wake(tid);
+        super::wake::wake_id(tid);
     }
     Ok((None, None))
 }
