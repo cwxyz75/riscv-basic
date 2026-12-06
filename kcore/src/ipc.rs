@@ -3308,10 +3308,19 @@ pub fn iodomain_of(
 
 /// Raise or clear DEVICE_FAULT on a device-domain object (the fault path and `iodomain_fault_read`); false if `obj` is not one.
 pub fn iodomain_set_fault(reg: &mut Kobjs, obj: ObjId, fault: bool) -> bool {
+    iodomain_fault(reg, obj, fault, false)
+}
+
+/// A fault record was added to the domain's ring: DEVICE_FAULT is raised and **asserted** (WOB3), whether or not it was up.
+pub fn iodomain_fault_added(reg: &mut Kobjs, obj: ObjId) -> bool {
+    iodomain_fault(reg, obj, true, true)
+}
+
+fn iodomain_fault(reg: &mut Kobjs, obj: ObjId, fault: bool, assert: bool) -> bool {
     match reg.get_mut(obj) {
         Some(KObj::IoDomain(d)) => {
             d.fault = fault;
-            reg.settle_asserting(obj, if fault { signals::DEVICE_FAULT } else { 0 });
+            reg.settle_asserting(obj, if assert { signals::DEVICE_FAULT } else { 0 });
             true
         }
         _ => false,
@@ -3576,7 +3585,7 @@ pub fn timer_set_in(
         _ => return Err(Status::InvalidArgs),
     };
     if changed {
-        reg.settle(obj);
+        reg.settle_asserting(obj, signals::SIGNALED); // (WOB3: a deadline already reached fires in this call, SIGNALED up or not)
     }
     Ok(())
 }
@@ -3592,7 +3601,7 @@ pub fn timer_set_cpu_in(
 ) -> Result<(), Status> {
     let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
     if reg.timers.set_cpu(slot, spec, subject)? {
-        reg.settle(obj);
+        reg.settle_asserting(obj, signals::SIGNALED); // (WOB3: a deadline already reached fires in this call, SIGNALED up or not)
     }
     Ok(())
 }

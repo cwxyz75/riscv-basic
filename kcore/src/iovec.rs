@@ -231,7 +231,7 @@ fn fire(objs: &mut Kobjs, obj: ObjId) -> bool {
         }
         _ => return false,
     };
-    objs.settle(obj);
+    objs.settle_asserting(obj, abi::signals::INTERRUPT); // (WOB3: each firing asserts)
     first
 }
 

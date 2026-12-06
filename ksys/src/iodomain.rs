@@ -597,7 +597,7 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer) -> Reply {
             let _ = e.obj_iommu(|objs, _, s, _, _| {
                 s.set_tag(d, obj.to_words());
                 if s.has_faults(d) {
-                    ipc::iodomain_set_fault(objs, obj, true);
+                    ipc::iodomain_fault_added(objs, obj);
                 }
             });
             Ok((Some(h.0), None))

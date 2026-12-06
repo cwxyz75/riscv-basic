@@ -254,6 +254,7 @@ struct Cov {
     other_kinds: usize,
     edge_reports: usize,
     edge_coalesced: usize,
+    edge_reasserted: usize,
 }
 
 fn run(seed: u64, cov: &mut Cov) {
@@ -882,6 +883,9 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             r.assert_bits(*id, rose);
         }
         for (id, bits) in &explicit {
+            if before.get(id).copied().unwrap_or(0) & bits != 0 {
+                cov.edge_reasserted += 1; // (a bit written to 1 that was up already: no rise)
+            }
             r.assert_bits(*id, *bits);
         }
         let note = w.reg.take_notify();
@@ -965,5 +969,8 @@ fn edge_bindings_report_the_assertions_since_the_last_report() {
     eprintln!("{cov:?}");
     // (the walk reaches what it claims to check: many reports, and reports of several bits coalesced)
     assert!(cov.edge_reports > 200, "{cov:?}");
-    assert!(cov.edge_coalesced > 5, "{cov:?}");
+    assert!(
+        cov.edge_coalesced > 5 && cov.edge_reasserted > 100,
+        "{cov:?}"
+    );
 }

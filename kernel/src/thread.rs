@@ -1116,8 +1116,8 @@ fn switch_done() {
 
 /// The thread this hart replaced, if it has exited and nobody will join it, is dead now: its context is saved, so its stack is in
 /// nobody's use (SCHED-SMP-SPEC 3.6: `Dead`, then reap by the hart; the reaper thread this replaced needed a wake and a switch for
-/// every thread that ended). Called with the object lock held (taken again after the switch, or by a new thread's start); the thread table is locked inside,
-/// and what the reap frees is dropped after it is let go.
+/// every thread that ended). Called after the switch, with the object lock held or not (the depth the thread had is taken again first, and may be 0); the thread table is
+/// locked inside, and what the reap frees is dropped after it is let go.
 #[inline(never)]
 fn reap_prev() {
     let prev = crate::percpu::this().prev.swap(0, Ordering::Relaxed);
@@ -1127,7 +1127,7 @@ fn reap_prev() {
 }
 
 /// Free `tid` if it is an exited detached thread (a joined one is freed by its joiner). The caller has completed the switch away
-/// from it and holds the object lock (`reap_prev`'s callers do); it takes the thread table's lock itself and frees the record after letting it go.
+/// from it; the object lock is held or not. It takes the thread table's lock itself and frees the record after letting it go.
 #[inline(never)]
 fn reap_if_dead(tid: Tid) {
     let mut k = kernel();
@@ -1138,10 +1138,10 @@ fn reap_if_dead(tid: Tid) {
         && !sched().is_in_transit(tid);
     if dead {
         let reaped = sched().reap(tid).is_ok();
-        // (it cannot fail under the big lock: a failure would leak the thread's stack, so it is loud in a debug build)
+        // (it cannot fail under the thread table's lock: a failure would leak the thread's stack, so it is loud in a debug build)
         debug_assert!(reaped, "reap of exited thread {tid} failed");
         if reaped {
-            // (the record, and with it the kernel stack, is dropped after the thread table is let go: freeing the stack takes the big lock's
+            // (the record, and with it the kernel stack, is dropped after the thread table is let go: freeing the stack takes the object lock's
             // class, which comes before it in the order)
             let gone = k.threads.remove(&tid);
             drop(k);
@@ -1161,8 +1161,8 @@ fn drop_reaped(tid: Tid, gone: Option<KThread>) {
 /// A wake (or a priority change, or a new thread) may have designated another thread for this hart: send the pokes it owes, and if
 /// the designation is no longer the thread that is running, remember it (`need_resched`). **A wake never switches** (SCHED-SMP-SPEC
 /// X7): the switch happens at the next defined point, `preempt_point`: the end of the outermost critical section (`irq::without`),
-/// the return to user mode, or the thread's own block, yield or exit. Interrupts are off. The object lock is **not** held: the wakes a section owes are made
-/// after it lets the lock go (`bkl::unlock`, WOB2; K4, `debug_assert_no_object_lock`), and the futex's quiet path (L14) wakes under a bucket lock only.
+/// the return to user mode, or the thread's own block, yield or exit. Interrupts are off. The wakes a section owes (an observer's) are made
+/// with the object lock **not** held (`bkl::unlock`, WOB2; K4, `debug_assert_no_object_lock` in `wake`, `wake_counted`, `wake_many`, `wake_many_sync`); the futex's quiet path (L14) wakes under a bucket lock only, and the other callers (priority changes, a PI hand-off) are not held to it.
 fn note_resched() {
     let h = hart();
     let switch = sched().resched_pending(h);

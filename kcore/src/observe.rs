@@ -381,7 +381,7 @@ impl<T: Object> Registry<T> {
     }
 
     /// `settle`, for a mutation that **asserts** the signals `bits` of `id`: it writes them to 1, whether or not they were 1 (WOB3, W-SPEC amendment of
-    /// 2026-12-04 item 3: a message that arrives at a channel end or a socket, the bits `event_signal` sets, an expiry, a suspend). The EDGE bindings of
+    /// 2026-12-04 item 3: a message that arrives at a channel end or a socket, the bits `event_signal` sets, a timer's expiry, an interrupt). The EDGE bindings of
     /// `id` that watch them are listed even when the bits did not rise; a rise alone is an assertion too (an EDGE binding is listed for it as well).
     pub fn settle_asserting(&mut self, id: ObjId, bits: u32) {
         if !self.obs.enabled {

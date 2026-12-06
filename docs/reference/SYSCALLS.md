@@ -1493,9 +1493,9 @@ holds no reference: when the object is destroyed the binding disappears.
 | channel end | a message arrives at it (`channel_write`, `channel_call`'s request, a reply written to it) | READABLE of the receiving end, for every message |
 | socket end | bytes arrive at it (`socket_write` that stores at least one byte) | READABLE of the receiving end, for every write |
 | event | `event_signal` | the bits of `set`, each time, whether or not they were up |
-| timer | an expiry (including each period of a periodic timer, and the firing of a CPU clock's timer when its subject ends) | SIGNALED, for every expiry |
-| interrupt | the source fires | INTERRUPT |
-| device domain | a fault record is added | DEVICE_FAULT |
+| timer | an expiry that sets SIGNALED, a `timer_set` whose deadline is already reached (it fires in the call, up already or not), and the firing of a CPU clock's timer when its subject ends (a periodic timer's later periods are only counted while it is pending, not asserted) | SIGNALED |
+| interrupt | the source fires (wired, or an MSI vector) | INTERRUPT |
+| device domain | a fault record is added (not a read that leaves records) | DEVICE_FAULT |
 
 Every other signal is asserted when it is raised (it goes from 0 to 1): PEER_CLOSED and WRITE_CLOSED (the peer's close or `socket_shutdown`), WRITABLE (room appears, or the end is made), TERMINATED, STOPPED, SUSPENDED, NO_PROCESSES and the pressure levels (a change of level raises the new one), and a timer's SIGNALED after `timer_take`. A read, a `timer_take`, a clearing `event_signal` and the other operations that only lower a bit assert nothing. An EDGE binding made on an object reports, once, the bits of its mask that are up when it is made (as epoll's first report of an EPOLLET descriptor).
 
