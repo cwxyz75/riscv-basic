@@ -16,7 +16,7 @@
 //!   from the hart's own safe points (the idle loop, `heap::service`) with no lock held; the callback is the caller's, and this module allocates
 //!   nothing there.
 //!
-//! **Bounded memory.** Sections are short (KW1: no wait and no switch point inside one), so the epoch advances whenever each hart leaves its section
+//! **Bounded memory.** (`reclaim` moves the epoch on itself, at most twice, until the newest item is due; a refused retire always attempts an advance.) Sections are short (KW1: no wait and no switch point inside one), so the epoch advances whenever each hart leaves its section
 //! for a moment, and a bag holds a few items **if its hart reaches a safe point and reclaims**. The contract is the caller's: a hart retires at most
 //! `bag_cap - trigger` items between two safe points that call [`Domain::reclaim`], and calls it when a retire says [`Retired::ReclaimDue`]. A hart that
 //! holds `trigger` items tries to advance on every `stride`th retire (a sixty-fourth of the room above the trigger, at least 1); one that holds `bag_cap` of them is refused: `Err(`[`Full`]`(item))`, counted in

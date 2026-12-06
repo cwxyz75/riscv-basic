@@ -346,3 +346,24 @@ fn a_contract_following_hart_never_fills_a_big_bag_with_nobody_pinned() {
         );
     }
 }
+
+#[test]
+fn a_refused_retire_always_moves_the_epoch_on() {
+    // room above the trigger (3096) is not a multiple of the stride (48), so only the "refused" rule can advance at a full bag
+    on_hart(0);
+    let d: Domain<M, u32> = Domain::new(
+        2,
+        Config {
+            bag_cap: 4096,
+            trigger: 1000,
+        },
+    );
+    for i in 0..4096u32 {
+        d.retire(i).unwrap();
+    }
+    for k in 1..=3u64 {
+        let before = d.epoch();
+        assert!(d.retire(0).is_err());
+        assert_eq!(d.epoch(), before + 1, "refusal {k} did not advance");
+    }
+}
