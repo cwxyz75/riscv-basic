@@ -18,7 +18,6 @@
 use abi::syscall as nr;
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs, Quota};
 use kcore::job::JobId;
 use kcore::pagetable::{PageTable, Translation};
@@ -160,7 +159,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
     Process {
         live_tids: Default::default(),
         aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(256))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 256))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag {
@@ -208,7 +207,7 @@ fn world(skip_remote: bool) -> (World, u64) {
     let p = w.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
         &mut w.objs,
-        &mut p.handles,
+        p.handles.held_mut(),
         2,
         false,
         &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -226,7 +225,7 @@ impl World {
         let p = self.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_in(
             &mut self.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             id,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
@@ -612,7 +611,7 @@ impl World {
         let p = self.procs.get_mut(&1).unwrap();
         let h = ipc::vmo_object_create_in(
             &mut self.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             id,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
@@ -663,7 +662,10 @@ impl World {
     /// Process 1 closes handle `h`; a VMO whose last reference that was is freed.
     fn close(&mut self, h: u64) {
         let p = self.procs.get_mut(&1).unwrap();
-        p.handles.close(&mut self.objs, abi::Handle(h)).unwrap();
+        p.handles
+            .held_mut()
+            .close(&mut self.objs, abi::Handle(h))
+            .unwrap();
         let mut dead = self.objs.drain_dead();
         for o in dead.drain_all() {
             if let ipc::KObj::Vmo(id) = o {

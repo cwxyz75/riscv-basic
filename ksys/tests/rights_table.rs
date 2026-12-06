@@ -8,7 +8,6 @@ use abi::syscall as nr;
 use abi::Handle;
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, Quota};
 use kcore::job::JobId;
 use kcore::pagetable::{PageTable, Perms};
@@ -54,7 +53,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
     Process {
         live_tids: Default::default(),
         aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -131,13 +130,17 @@ impl PW {
         let p = self.us.procs.get_mut(&1).unwrap();
         let (h, _) = ipc::process_object_create_in(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             pid,
             false,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
-        let d = p.handles.duplicate(&mut self.us.objs, h, rights).unwrap();
+        let d = p
+            .handles
+            .held_mut()
+            .duplicate(&mut self.us.objs, h, rights)
+            .unwrap();
         d.0
     }
     /// A VMO handle in process 1 with exactly `rights`.
@@ -148,7 +151,7 @@ impl PW {
         self.vmos.set_resizable(id);
         ipc::vmo_object_create_with(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             id,
             rights,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -161,7 +164,7 @@ impl PW {
         let p = self.us.procs.get_mut(&1).unwrap();
         ipc::job_object_create(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             JobId::ROOT,
             rights,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -492,7 +495,7 @@ fn vmo_rows() -> Vec<Row> {
             let p = w.us.procs.get_mut(&1).unwrap();
             let h = ipc::vmo_object_create_with(
                 &mut w.us.objs,
-                &mut p.handles,
+                p.handles.held_mut(),
                 id,
                 r,
                 &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -764,11 +767,12 @@ fn no_call_takes_manage_on_a_process() {
     // own would still not open any process call (each row above is denied without its own right and allowed by it alone).
     let mut w = pw();
     let p = w.handle_to(2, Rights::PROCESS);
-    let e = w.us.procs[&1].handles.get(Handle(p)).unwrap();
+    let e = w.us.procs[&1].handles.held_ref().get(Handle(p)).unwrap();
     assert!(!e.rights.contains(Rights::MANAGE));
     let pr = w.us.procs.get_mut(&1).unwrap();
     assert_eq!(
         pr.handles
+            .held_mut()
             .duplicate(&mut w.us.objs, Handle(p), Rights::MANAGE),
         Err(Status::AccessDenied)
     );

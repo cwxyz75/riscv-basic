@@ -4,7 +4,6 @@ use abi::status::Status;
 use abi::user::{BASE, TOP};
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, Quota};
 use kcore::job::JobId;
 use kcore::pagetable::{PageTable, Perms};
@@ -38,7 +37,7 @@ fn process(pid: u64, aspace: AddressSpace) -> Process {
     Process {
         live_tids: Default::default(),
         aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace)),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag {
@@ -100,7 +99,7 @@ impl W {
 
         ipc::event_create_in(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             &mut Self::q(&mut self.jobs),
         )
         .unwrap()
@@ -110,7 +109,7 @@ impl W {
         let p = self.us.procs.get_mut(&1).unwrap();
         let (a, b) = ipc::channel_create_in(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             &mut Self::q(&mut self.jobs),
         )
         .unwrap();
@@ -163,6 +162,7 @@ fn object_wait_checks_in_order_and_reports_by_what_was_seen() {
             .get_mut(&1)
             .unwrap()
             .handles
+            .held_mut()
             .duplicate(&mut w.us.objs, abi::Handle(e), Rights::SIGNAL)
             .unwrap();
     assert_eq!(
@@ -281,7 +281,8 @@ fn port_wait_many_takes_a_full_register_handle_and_reports() {
 fn a_port_poll_finds_a_ready_binding() {
     let mut w = world();
     let p = w.us.procs.get_mut(&1).unwrap();
-    let port = ipc::port_create_in(&mut w.us.objs, &mut p.handles, &mut W::q(&mut w.jobs)).unwrap();
+    let port =
+        ipc::port_create_in(&mut w.us.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap();
     let e = w.event();
     let p = w.us.procs.get(&1).unwrap();
     ipc::port_bind_in(
@@ -336,7 +337,8 @@ fn a_port_poll_finds_a_ready_binding() {
 fn a_port_poll_writes_user_packets_by_the_record_size() {
     let mut w = world();
     let p = w.us.procs.get_mut(&1).unwrap();
-    let port = ipc::port_create_in(&mut w.us.objs, &mut p.handles, &mut W::q(&mut w.jobs)).unwrap();
+    let port =
+        ipc::port_create_in(&mut w.us.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap();
     let e = w.event();
     let post = |w: &mut W, key: u64, tag: u8| {
         let p = w.us.procs.get(&1).unwrap();
@@ -984,6 +986,7 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
             .get(&1)
             .unwrap()
             .handles
+            .held_ref()
             .get(abi::Handle(server))
             .unwrap();
     let _ = ph;
@@ -991,7 +994,7 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     other.extend_from_slice(b"no");
     ipc::channel_write_in(
         &mut w.us.objs,
-        &mut w.us.procs.get_mut(&1).unwrap().handles,
+        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &other,
         &[],
@@ -1003,7 +1006,7 @@ fn a_call_sends_waits_for_its_transaction_id_and_takes_the_reply() {
     mine.extend_from_slice(b"yes");
     ipc::channel_write_in(
         &mut w.us.objs,
-        &mut w.us.procs.get_mut(&1).unwrap().handles,
+        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &mine,
         &[],
@@ -1056,6 +1059,7 @@ fn the_request_half_checks_in_order() {
             .get_mut(&1)
             .unwrap()
             .handles
+            .held_mut()
             .duplicate(&mut w.us.objs, abi::Handle(client), Rights::READ)
             .unwrap();
     let a = call_record(&mut w, ro.0, 8, 9);
@@ -1083,7 +1087,7 @@ fn the_reply_half_reports_by_what_is_there() {
     big.extend_from_slice(&[0u8; 100]);
     ipc::channel_write_in(
         &mut w.us.objs,
-        &mut w.us.procs.get_mut(&1).unwrap().handles,
+        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &big,
         &[],
@@ -1158,7 +1162,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     reply.extend((0..2044u32).map(|i| (i % 241) as u8));
     ipc::channel_write_in(
         &mut w.us.objs,
-        &mut w.us.procs.get_mut(&1).unwrap().handles,
+        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
         abi::Handle(server),
         &reply,
         &[],
@@ -1193,7 +1197,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         let p = w.us.procs.get(&1).unwrap();
         ipc::channel_peek(
             &w.us.objs,
-            &p.handles,
+            p.handles.held_ref(),
             abi::Handle(client),
             Some(7),
             4096,
@@ -1212,11 +1216,14 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
             d.data.len(),
         )
         .unwrap();
-        assert_eq!(still_queued(objs, &p.handles, client), Ok((2048, 0)));
+        assert_eq!(
+            still_queued(objs, p.handles.held_ref(), client),
+            Ok((2048, 0))
+        );
         let p = &mut **p;
         let done = ksys::deferred_commit(
             objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             p.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             &d,

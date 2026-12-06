@@ -226,7 +226,7 @@ impl World {
         }
         let mut c = Ctx {
             objs: &mut self.objs,
-            handles: &mut self.handles,
+            handles: ksys::Handles::exclusive(&mut self.handles),
             job: self.job,
             aspace: &mut self.aspace,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -388,7 +388,7 @@ pub fn narrow_call(
 ) -> Option<Reply> {
     let mut o = ObjCtx {
         objs,
-        handles,
+        handles: ksys::Handles::exclusive(handles),
         job,
         faults,
         timer: Default::default(),
