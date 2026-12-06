@@ -7174,11 +7174,24 @@ fn handle_close_takes_windows_in_slices() -> Outcome {
         head = (a, b);
     }
     sys::handle_close(head.0);
+    let (paid0, off0) = (sys::debug_stat(333), sys::debug_stat(334));
     let r = sys::handle_close(head.1);
-    let got = windows_of_last_call();
+    let mine = windows_of_last_call(); // (the call before it: read before any other call)
+    let (paid, off) = (sys::debug_stat(333) - paid0, sys::debug_stat(334) - off0);
     ensure_eq!(st(r), Some(S::Ok), "close the head");
+    // What a close leaves owed is the registry's, not the call's: whichever section runs next pays a slice of it, and on a second hart that is the collector
+    // (it sleeps on `owed() > 0`), which takes a preemption point of its own after each slice (`collector::main`). So the call's own windows (`mine`, the
+    // slices it paid less the last) are only the part of the chain's windows it paid for; the collector's slices (`off`: a share that varies with the timing,
+    // 5 of the 9 windows were the call's on a CI runner, red smoke 47627491990, and all 8 on a quiet host) are windows of the same chain. What the call
+    // promises is that no slice is more than 256 references (so the chain takes at least 2400 / 256 of them) and that a slice is never followed by another
+    // without a window, whoever pays it.
+    ensure!(
+        paid >= 2 * LINKS / 256,
+        "handle_close: {paid} slices paid for 2400 references: slices of more than 256"
+    );
+    println!("kw1: handle_close: {paid} slices, {off} paid by the collector, {mine} windows of the call's own");
     // (two objects a link, each a reference to release)
-    at_least_between_slices("handle_close", got, 2 * LINKS, 256)?;
+    at_least_between_slices("handle_close", mine + off, 2 * LINKS, 256)?;
     Ok(())
 }
 

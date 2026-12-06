@@ -238,6 +238,10 @@ pub fn stat(s: &UserState, which: u64) -> Option<u64> {
         329 => REFUSAL_ASKS.load(Ordering::Relaxed),
         330 => LIFTS.load(Ordering::Relaxed),
         331 => PRESSURE_ASKS.load(Ordering::Relaxed),
+        // 333 and 334: the slices of owed references paid since boot by anyone, and the part of them paid by the collector and creating calls' rounds (the rest are
+        // the loops of `handle_close`, exits and teardowns)
+        333 => s.objs.slices_paid(),
+        334 => s.off_path_slices,
         _ => return None,
     })
 }
