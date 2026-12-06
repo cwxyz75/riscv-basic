@@ -66,6 +66,7 @@ pub mod memmap;
 pub mod msiid;
 pub mod name;
 pub mod object;
+pub mod observe;
 pub mod pagemap;
 pub mod pager;
 pub mod pagetable;

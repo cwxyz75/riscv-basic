@@ -497,7 +497,7 @@ impl PortObj {
 
     /// Bring binding `i` into line with its object's signals: into the list when it is ready and is not in it, out when it is not and is; a dead one on the
     /// dead chain. The one step of the list's upkeep (every change of a binding's readiness goes through it).
-    fn note(&mut self, i: u32, signals: Option<u32>) {
+    fn note(&mut self, i: u32, signals: Option<u32>) -> bool {
         if signals.is_none() {
             let dead = self.dead;
             if let Some(b) = self.binding_mut(i) {
@@ -514,8 +514,12 @@ impl PortObj {
         let listed = self.slots.get(i as usize).is_some_and(|s| s.listed);
         if ready && !listed {
             self.list_push(i);
+            true
         } else if !ready && listed {
             self.list_remove(i);
+            true
+        } else {
+            false
         }
     }
 
@@ -668,10 +672,20 @@ impl Object for KObj {
         }
     }
 
-    fn binding_signals(&mut self, slot: u32, signals: Option<u32>) {
+    fn binding_signals(&mut self, slot: u32, signals: Option<u32>) -> bool {
         if let KObj::Port(p) = self {
-            p.note(slot, signals);
+            p.note(slot, signals)
+        } else {
+            false
         }
+    }
+
+    fn is_port(&self) -> bool {
+        matches!(self, KObj::Port(_))
+    }
+
+    fn signal_word(&self, peer: Option<&KObj>, timers: &crate::timer::TimerSet) -> u32 {
+        signal_word(self, peer, timers)
     }
 
     fn mark_rescan(&mut self) {
@@ -1192,6 +1206,7 @@ pub fn channel_create_in(
             c.peer = Some(other);
         }
     }
+    reg.settle(a);
     let ha = table
         .insert(reg, a, Rights::CHANNEL)
         .expect("room was checked");
@@ -1383,10 +1398,12 @@ fn enqueue_message(
     caller: Option<(u64, u64)>,
     cost: usize,
 ) {
+    let mut arrived = None;
     if let Some(KObj::Channel(p)) = reg.get_mut(peer) {
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
         p.queued = p.queued.saturating_add(bytes.len());
+        arrived = txid_of(&bytes).map(|t| (t, serial));
         p.queue.push_back(Message {
             data: bytes,
             handles: entries,
@@ -1395,6 +1412,11 @@ fn enqueue_message(
         });
         reg.meter_add(cost);
     }
+    // (WOB1) the peer's word, and the writer's WRITABLE, follow; the call waiting for this reply, if any, is woken
+    if let Some((txid, serial)) = arrived {
+        reg.obs_call_arrived(peer, txid, serial);
+    }
+    reg.settle(peer);
 }
 
 /// `channel_enqueue`'s charge of a message of `data_len` bytes and `nhandles` handles to `peer`'s job, and the room on its queue (undone on a
@@ -1457,6 +1479,13 @@ impl From<Status> for CommitError {
     }
 }
 
+/// The transaction id of a message: its first four bytes, little endian.
+fn txid_of(data: &[u8]) -> Option<u32> {
+    data.get(..4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+}
+
 /// The index of the message a read would take: the oldest, or the oldest with `txid` in its first four bytes.
 #[allow(clippy::indexing_slicing)] // INVARIANT: the length test precedes the slice
 fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
@@ -1466,6 +1495,18 @@ fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
             .position(|m| m.data.len() >= 4 && m.data[..4] == t.to_le_bytes()),
         None => (!q.is_empty()).then_some(0),
     }
+}
+
+/// `pick`, through the end's call map when the read is for a transaction id a call waits for (WOB1): the reply's serial is known, so the message is found
+/// by a search of the queue's serials (they rise along it), not a look at every message. A read for a number no call waits for scans, as before.
+fn pick_via(reg: &Kobjs, me: ObjId, q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
+    if let Some(serial) = txid.and_then(|t| reg.obs_call_serial(me, t)) {
+        let at = q.partition_point(|m| m.serial < serial);
+        if q.get(at).is_some_and(|m| m.serial == serial) {
+            return Some(at);
+        }
+    }
+    pick(q, txid)
 }
 
 /// What `channel_read` / `channel_read_txid` would take right now, without taking it: a claim on the message and its sizes (bytes,
@@ -1484,7 +1525,7 @@ pub fn channel_claim(
     let KObj::Channel(c) = reg.get(me).expect("resolved") else {
         unreachable!()
     };
-    let Some(i) = pick(&c.queue, txid) else {
+    let Some(i) = pick_via(reg, me, &c.queue, txid) else {
         // Nothing to deliver. If the peer is gone nothing more can ever arrive, so say so,
         // even when other, non-matching messages remain queued (a `txid` read).
         return Err(if c.peer_closed {
@@ -1654,6 +1695,11 @@ fn commit_take(reg: &mut Kobjs, jobs: &mut Jobs, me: ObjId, i: usize) -> Vec<u8>
     };
     let msg = c.queue.remove(i).expect("found");
     c.queued = c.queued.saturating_sub(msg.data.len());
+    // (WOB1) a call's reply was read: its entry is complete; the end's READABLE, and the peer's WRITABLE, may have changed
+    if let Some(txid) = txid_of(&msg.data) {
+        reg.obs_call_taken(me, txid, msg.serial);
+    }
+    reg.settle(me);
     if let Some((caller, call)) = msg.caller {
         // a call's request was read: its reader is lent the caller's priority (the kernel does it after the call, L22)
         reg.note_dequeued_call(caller, call);
@@ -1760,6 +1806,7 @@ pub fn event_signal(
     if let Some(KObj::Event(e)) = reg.get_mut(entry.obj) {
         e.signals = (e.signals & !clear) | set;
     }
+    reg.settle(entry.obj);
     Ok(())
 }
 
@@ -2010,7 +2057,26 @@ pub fn channel_has_txid(reg: &Kobjs, obj: ObjId, txid: u32) -> bool {
 
 /// The signal word of a live object (None if it is gone).
 fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
-    Some(match reg.get(obj)? {
+    let o = reg.get(obj)?;
+    if let KObj::Port(p) = o {
+        // (OF3) READABLE: something is in the ready list. The list is up to date whenever the lock is let go (the commit brings the ports up to date
+        // before it evaluates a waiter); a read while touches are still to be noted, or while the port has to look at its bindings again, is worked out
+        // from the bindings, which is what the list is kept equal to (P1). A registry that observes keeps its lists exact at every mutation.
+        let ready = if !reg.observing() && (p.rescan || reg.bound_unsynced()) {
+            p.packets > 0 || scan_ready(reg, p).next().is_some()
+        } else {
+            p.readable()
+        };
+        return Some(if ready { signals::READABLE } else { 0 });
+    }
+    let peer = o.peer().and_then(|p| reg.get(p));
+    Some(signal_word(o, peer, &reg.timers))
+}
+
+/// The signal word `o` shows from its own state, its peer's and the timers' (the derivation every signal is kept equal to: WOB1's stored word is this,
+/// and `object_signals` evaluates it). A port shows READABLE while its ready list is not empty.
+fn signal_word(o: &KObj, peer: Option<&KObj>, timers: &crate::timer::TimerSet) -> u32 {
+    match o {
         KObj::Event(e) => e.signals,
         KObj::Job(j) => {
             if j.no_processes {
@@ -2020,7 +2086,7 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
             }
         }
         KObj::Timer(t) => {
-            if reg.timers.signaled(t.slot) {
+            if timers.signaled(t.slot) {
                 signals::SIGNALED
             } else {
                 0
@@ -2076,7 +2142,7 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
             }
             if c.peer_closed {
                 s |= signals::PEER_CLOSED;
-            } else if let Some(KObj::Channel(p)) = c.peer.and_then(|p| reg.get(p)) {
+            } else if let Some(KObj::Channel(p)) = peer {
                 if p.writable() {
                     s |= signals::WRITABLE;
                 }
@@ -2090,7 +2156,7 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
             }
             if e.peer_closed {
                 s |= signals::PEER_CLOSED;
-            } else if let Some(KObj::Socket(p)) = e.peer.and_then(|p| reg.get(p)) {
+            } else if let Some(KObj::Socket(p)) = peer {
                 if p.buf.len() < SOCKET_BUFFER && !e.shut {
                     s |= signals::WRITABLE;
                 }
@@ -2101,21 +2167,13 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
             s
         }
         KObj::Port(p) => {
-            // (OF3) READABLE: something is in the ready list. The list is up to date whenever the lock is let go (the commit brings the ports up to date
-            // before it evaluates a waiter); a read while touches are still to be noted, or while the port has to look at its bindings again, is worked out
-            // from the bindings, which is what the list is kept equal to (P1)
-            let ready = if p.rescan || reg.bound_unsynced() {
-                p.packets > 0 || scan_ready(reg, p).next().is_some()
-            } else {
-                p.readable()
-            };
-            if ready {
+            if p.readable() {
                 signals::READABLE
             } else {
                 0
             }
         }
-    })
+    }
 }
 
 /// The keys of the bindings of `p` that are ready now, found by looking at every binding: the definition of "ready" that the ready list is kept equal to (P1).
@@ -2176,6 +2234,7 @@ pub fn socket_create_in(
             s.peer = Some(other);
         }
     }
+    reg.settle(a);
     let ha = table
         .insert(reg, a, Rights::SOCKET)
         .expect("room was checked");
@@ -2282,6 +2341,7 @@ fn socket_append(
             .map_err(|_| Status::NoMemory)?;
     }
     p.buf.extend(data);
+    reg.settle(peer);
     reg.meter_add(data.len());
     charge_bytes_unchecked(reg, jobs, peer, data.len());
     Ok(data.len())
@@ -2375,6 +2435,7 @@ pub fn socket_commit(
         // give the memory back: an idle socket holds nothing
         s.buf = VecDeque::new();
     }
+    reg.settle(me);
     reg.meter_sub(n);
     credit_bytes(reg, jobs, me, n);
     Ok(())
@@ -2412,6 +2473,7 @@ pub fn socket_shutdown(reg: &mut Kobjs, table: &HandleTable, h: Handle) -> Resul
     if let Some(KObj::Socket(s)) = reg.get_mut(me) {
         s.shut = true;
     }
+    reg.settle(me);
     Ok(())
 }
 
@@ -2437,6 +2499,8 @@ pub fn port_create_in(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
+    // (WOB1) the answer of a section has room to name this port
+    reg.obs_port_made().map_err(|_| Status::NoMemory)?;
     q.objects(reg, 1, abi::deny::PORT)?;
     let obj = reg.create_charged(KObj::Port(PortObj::new()), q.job());
     Ok(table
@@ -2656,6 +2720,7 @@ fn bind_add(
     reg.bound_add(obj, port_obj, slot);
     // (the port's waiters look again: it may have become readable)
     reg.touch(port_obj);
+    reg.settle_port(port_obj);
     Ok(())
 }
 
@@ -2714,6 +2779,7 @@ fn end_object_bindings(
         reg.meter_sub(BINDING_COST);
         credit_bytes(reg, jobs, port, BINDING_COST);
         reg.touch(port);
+        reg.settle_port(port);
     }
 }
 
@@ -2765,6 +2831,7 @@ pub fn port_unbind_in(
     credit_bytes(reg, jobs, port_obj, BINDING_COST);
     // (the list lost an entry, if it had one: waiters look again)
     reg.touch(port_obj);
+    reg.settle_port(port_obj);
     Ok(())
 }
 
@@ -2875,6 +2942,7 @@ pub fn port_poll_one_in(
     if matches!(r, Ok(Some(_))) {
         // (a poll that took something touches the port: the waiters behind it look again, and the baton is passed on, L21b)
         reg.touch(port_obj);
+        reg.settle_port(port_obj);
     }
     r
 }
@@ -2934,6 +3002,7 @@ pub fn port_poll_many_in(
     }
     if !out.is_empty() {
         reg.touch(port_obj);
+        reg.settle_port(port_obj);
     }
     Ok(out)
 }
@@ -2968,6 +3037,7 @@ pub fn port_queue_in(
     let slot = p.take_slot(Item::Packet(Packet { key, payload }));
     p.packets = p.packets.saturating_add(1);
     p.list_push(slot);
+    reg.settle_port(port_obj);
     reg.meter_add(PACKET_COST);
     // (the port was borrowed with `get_mut`, which logged it as touched: the commit wakes its waiters)
     Ok(())
@@ -3001,6 +3071,7 @@ pub fn port_rearm_in(
         p.note(at, signals);
     }
     reg.touch(port_obj);
+    reg.settle_port(port_obj);
     Ok(())
 }
 
@@ -3201,6 +3272,7 @@ pub fn interrupt_fire(reg: &mut Kobjs, obj: ObjId, irq: u32) -> bool {
             i.claims += 1;
             let first = !i.fired;
             i.fired = true;
+            reg.settle(obj);
             first
         }
         _ => false,
@@ -3213,7 +3285,9 @@ pub fn interrupt_ack(reg: &mut Kobjs, obj: ObjId) -> Result<(u32, u64), Status> 
     match reg.get_mut(obj) {
         Some(KObj::Interrupt(i)) if i.fired && i.vector.is_none() => {
             i.fired = false;
-            Ok((i.irq, i.claims))
+            let r = (i.irq, i.claims);
+            reg.settle(obj);
+            Ok(r)
         }
         Some(KObj::Interrupt(_)) => Err(Status::BadState),
         _ => Err(Status::BadHandle),
@@ -3280,6 +3354,7 @@ pub fn iodomain_set_fault(reg: &mut Kobjs, obj: ObjId, fault: bool) -> bool {
     match reg.get_mut(obj) {
         Some(KObj::IoDomain(d)) => {
             d.fault = fault;
+            reg.settle(obj);
             true
         }
         _ => false,
@@ -3382,6 +3457,7 @@ pub fn sync_job_signals(reg: &mut Kobjs, jobs: &Jobs, job: JobId) {
                 if let Some(KObj::Job(j)) = reg.get_mut(o) {
                     j.no_processes = want;
                 }
+                reg.settle(o);
             }
         }
         cur = jobs.parent(id);
@@ -3418,6 +3494,7 @@ pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
             if let Some(KObj::Pressure(p)) = reg.get_mut(o) {
                 p.level = level;
             }
+            reg.settle(o);
         }
     }
 }
@@ -3543,6 +3620,7 @@ pub fn timer_set_in(
     };
     if changed {
         reg.touch(obj);
+        reg.settle(obj);
     }
     Ok(())
 }
@@ -3559,6 +3637,7 @@ pub fn timer_set_cpu_in(
     let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
     if reg.timers.set_cpu(slot, spec, subject)? {
         reg.touch(obj);
+        reg.settle(obj);
     }
     Ok(())
 }
@@ -3568,6 +3647,7 @@ pub fn timer_cancel_in(reg: &mut Kobjs, table: &HandleTable, h: Handle) -> Resul
     let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
     if reg.timers.cancel(slot) {
         reg.touch(obj);
+        reg.settle(obj);
     }
     Ok(())
 }
@@ -3584,6 +3664,7 @@ pub fn timer_take_in(
     let (n, changed) = reg.timers.take_on(slot, env.hart, now);
     if changed {
         reg.touch(obj);
+        reg.settle(obj);
     }
     Ok(n)
 }
@@ -3608,6 +3689,7 @@ pub fn timers_expire(reg: &mut Kobjs, hart: usize, now: u64) -> usize {
     let n = reg.timers.expire(hart, now, &mut out);
     for o in out.iter().take(n).flatten() {
         reg.touch(*o);
+        reg.settle(*o);
     }
     n
 }
@@ -3619,6 +3701,7 @@ pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
     let n = reg.timers.expire_cpu(&mut out);
     for o in out.iter().take(n).flatten() {
         reg.touch(*o);
+        reg.settle(*o);
     }
     n
 }
@@ -3630,6 +3713,7 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
         let n = reg.timers.subject_gone(subject, &mut out);
         for o in out.iter().take(n).flatten() {
             reg.touch(*o);
+            reg.settle(*o);
         }
         if n < crate::timer::BATCH {
             break;
@@ -3852,6 +3936,7 @@ pub fn process_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
         p.terminated = true;
         p.exit_code = code;
     }
+    reg.settle(obj);
 }
 
 /// Record that the process behind `obj` was stopped or continued (raises or clears STOPPED).
@@ -3859,6 +3944,7 @@ pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool) {
     if let Some(KObj::Process(p)) = reg.get_mut(obj) {
         p.stopped = stopped;
     }
+    reg.settle(obj);
 }
 
 /// Record that the thread behind `obj` has stopped for `thread_suspend` or runs again (raises or clears SUSPENDED).
@@ -3887,6 +3973,7 @@ pub fn thread_set_suspended(reg: &mut Kobjs, obj: ObjId, suspended: bool) {
     if let Some(KObj::Thread(t)) = reg.get_mut(obj) {
         t.suspended = suspended && !t.terminated;
     }
+    reg.settle(obj);
 }
 
 /// An exception object, with a handle in `table` (the kernel's own table, from which the handle travels in the message), charged to `q`.
@@ -4102,6 +4189,7 @@ pub fn thread_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
         t.terminated = true;
         t.exit_code = code;
     }
+    reg.settle(obj);
 }
 
 // --- convenience calls for registries with no charged objects (the pure tests). They settle into a

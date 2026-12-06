@@ -37,6 +37,14 @@ pub struct ObjId {
 }
 
 impl ObjId {
+    pub(crate) fn index(self) -> u32 {
+        self.index
+    }
+
+    pub(crate) fn gen(self) -> u64 {
+        self.gen
+    }
+
     /// A word to hash the id by (the wait table's buckets).
     pub fn hash_bits(self) -> u64 {
         u64::from(self.index) ^ self.gen.rotate_left(32)
@@ -88,7 +96,19 @@ pub trait Object {
     fn for_each_watched(&self, _f: &mut dyn FnMut(ObjId, u32)) {}
     /// The signals of a bound object changed (it was touched), or it died (`None`): the binding in `slot` of this object, a port, takes note (OF3: the port's
     /// ready list follows its bindings). Called by [`Registry::bound_touched_apply`] with the object's signals as they are now.
-    fn binding_signals(&mut self, _slot: u32, _signals: Option<u32>) {}
+    /// Returns whether the port's ready list changed.
+    fn binding_signals(&mut self, _slot: u32, _signals: Option<u32>) -> bool {
+        false
+    }
+    /// The signal word this object shows, from its own state, its peer's (if it has one and it is live) and the timer table (WOB1: what the stored word of
+    /// an observing registry is kept equal to). The default shows none.
+    fn signal_word(&self, _peer: Option<&Self>, _timers: &crate::timer::TimerSet) -> u32 {
+        0
+    }
+    /// Is this object a port (a port's notice has room in the registry's answer, WOB1)?
+    fn is_port(&self) -> bool {
+        false
+    }
     /// The log of touched bound objects overflowed (OF3): a port must look at every one of its bindings again before it trusts its ready list.
     fn mark_rescan(&mut self) {}
     /// Does destroying this object require work the registry cannot do (freeing a VMO's
@@ -125,12 +145,12 @@ pub trait Object {
     }
 }
 
-struct Slot<T> {
-    gen: u64,
+pub(crate) struct Slot<T> {
+    pub(crate) gen: u64,
     /// The object's kernel id (`Registry::koid`): a counter from 1 assigned at creation, never reused (CNT1).
     koid: u64,
     refs: u32,
-    obj: Option<T>,
+    pub(crate) obj: Option<T>,
     /// The job this object is charged to (S4.5c), if it is charged at all. When the object is
     /// destroyed, one object and the bytes it still held are queued as credits for that job.
     job: Option<JobId>,
@@ -138,7 +158,12 @@ struct Slot<T> {
     mark: u64,
     /// How many port bindings name this object (L21c): a handle removed to an object that no port binds needs no look at the ports. It can run
     /// high (a port that died with its bindings does not hand them back), never low.
-    watchers: u32,
+    pub(crate) watchers: u32,
+    /// The stored signal word (WOB1: kept equal to what the object's state derives by `Registry::settle`, in a registry that observes) and the list of the
+    /// observers waiting on the object (`kcore::observe`): head and tail records, `NIL` for none.
+    pub(crate) sig: u32,
+    pub(crate) ohead: u32,
+    pub(crate) otail: u32,
 }
 
 /// Bytes of bookkeeping the registry keeps around each object (its slot: generation, koid, count, the job the object is charged to), for the
@@ -146,7 +171,9 @@ struct Slot<T> {
 pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>();
 
 pub struct Registry<T: Object> {
-    slots: ChunkVec<Slot<T>>,
+    pub(crate) slots: ChunkVec<Slot<T>>,
+    /// The observers of the objects (WOB1, `kcore::observe`).
+    pub(crate) obs: alloc::boxed::Box<crate::observe::Observers>,
     /// The koid the next object gets (a counter from 1; test builds start it high, `fast_forward_koid`).
     next_koid: u64,
     /// The generation a new slot starts at (0; test builds start it near the limit, `set_first_generation`).
@@ -377,6 +404,7 @@ impl<T: Object> Registry<T> {
             next_koid: 1,
             first_gen: 0,
             slots: ChunkVec::new(),
+            obs: Default::default(), // (boxed: the registry is made at boot, and its frame stays small, KT13)
             free: ChunkVec::new(),
             live: 0,
             threshold: SWEEP_MIN,
@@ -520,6 +548,8 @@ impl<T: Object> Registry<T> {
     /// the bindings made through that handle can end (L21c). Never fails: a note that cannot be made leaves a binding that outlives its handle
     /// (T61's old behaviour), not a failure of the close.
     pub fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
+        // (WOB1) the observers registered through this handle are woken, and only those
+        self.obs_through(obj, table, handle);
         if self.slot(obj).is_some_and(|s| s.watchers > 0) && self.gone.try_reserve(1).is_ok() {
             self.gone.push((obj, table, handle));
         }
@@ -666,7 +696,7 @@ impl<T: Object> Registry<T> {
             if let Some(s) = self.slots.get_mut(port.index as usize) {
                 if s.gen == port.gen {
                     if let Some(o) = s.obj.as_mut() {
-                        o.binding_signals(slot, signals);
+                        let _ = o.binding_signals(slot, signals);
                     }
                 }
             }
@@ -830,6 +860,13 @@ impl<T: Object> Registry<T> {
         self.next_koid = self.next_koid.saturating_add(1);
         let key = obj.track_key();
         let id = self.place(obj, job, koid, born_mark);
+        // (WOB1) a new object shows what its own state shows (a pair's ends are settled when they are linked)
+        if self.obs.enabled {
+            let word = self.derived_word(id).unwrap_or(0);
+            if let Some(s) = self.slot_mut_ref(id) {
+                s.sig = word;
+            }
+        }
         // (the room was made by `reserve_tracked`: the insert does not allocate)
         if let Some(key) = key {
             self.tracked.insert_reserved((key, id), ());
@@ -848,6 +885,9 @@ impl<T: Object> Registry<T> {
             slot.job = job;
             slot.mark = born_mark;
             slot.watchers = 0;
+            slot.sig = 0;
+            slot.ohead = crate::observe::NIL;
+            slot.otail = crate::observe::NIL;
             ObjId {
                 index,
                 gen: slot.gen,
@@ -861,12 +901,23 @@ impl<T: Object> Registry<T> {
                 job,
                 mark: born_mark,
                 watchers: 0,
+                sig: 0,
+                ohead: crate::observe::NIL,
+                otail: crate::observe::NIL,
             });
             ObjId {
                 index: self.slots.len() as u32 - 1,
                 gen: self.first_gen,
             }
         }
+    }
+
+    pub(crate) fn slot_ref(&self, id: ObjId) -> Option<&Slot<T>> {
+        self.slot(id)
+    }
+
+    pub(crate) fn slot_mut_ref(&mut self, id: ObjId) -> Option<&mut Slot<T>> {
+        self.slot_mut(id)
     }
 
     fn slot(&self, id: ObjId) -> Option<&Slot<T>> {
@@ -1029,6 +1080,10 @@ impl<T: Object> Registry<T> {
             let retire = slot.gen == u64::MAX;
             slot.gen = slot.gen.saturating_add(1);
             self.log(id, false);
+            self.obs_destroyed(id);
+            if obj.is_port() {
+                self.obs_port_gone();
+            }
             if let Some(job) = charged {
                 self.credits
                     .push((job, obj.charged_bytes(), obj.record_bytes()));
@@ -1105,6 +1160,8 @@ impl<T: Object> Registry<T> {
         };
         let watch = p.close_watch();
         p.peer_destroyed();
+        // (WOB1) the survivor's word changes (PEER_CLOSED, no WRITABLE): its observers are notified in this section
+        self.settle(peer);
         if let Some((kind, tag)) = watch {
             if let Some(w) = self.closed.get_mut(kind) {
                 w.armed = w.armed.saturating_sub(1);
@@ -1723,6 +1780,10 @@ impl<T: Object> Registry<T> {
         };
         let obj = slot.obj.take().expect("live");
         self.dirty_log_doomed(id);
+        self.obs_destroyed(id);
+        if obj.is_port() {
+            self.obs_port_gone();
+        }
         self.untrack(&obj, id);
         self.watch_ended(&obj);
         let slot = &mut self.slots[index as usize];
