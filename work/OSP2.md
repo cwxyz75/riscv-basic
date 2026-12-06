@@ -1,14 +1,14 @@
 ---
 id: OSP2
 kind: slice
-title: "obj-split 2: klock: epoch-based reclamation, and the classes OBJ0, HT, OBJ instances, PORTQ, TIMERQ, with models"
+title: "obj-split 2: klock: epoch-based reclamation, and the classes HT, OBJ instances, PORTQ, TIMERQ, the slot table's growth lock and the collector's lock, with models"
 area: sched
 horizon: long
 complexity: H
 change_risk: H
 epic: obj-split
 blocked_by: [OSP1]
-refs: [OSP0, OD276, SCHED-SMP-SPEC, C1, C5, X3, X7, docs/prompts/sync-scale.md]
+refs: [OSP0, OD276, OD312, OD316, SCHED-SMP-SPEC, C1, C5, X3, X7, docs/prompts/sync-scale.md]
 ---
 
 **What.** SCHED-SMP-SPEC amendment of 2026-12-04 (b), its table and "Lookups take no lock". Nothing in the kernel uses this yet.
@@ -43,3 +43,5 @@ ascending by process id, two `OBJ` ascending by `ObjId`, and refuses `HT` under 
   (and the test sees the bound reported).
 
 **Review.** **Fable** (lock order, memory reclamation), in this PR. **PR.** One PR into `epic/obj-split`.
+
+**2026-12-06 (OD316).** No `OBJ0` class is built. The classes are `HT`, `OBJ` per instance, `PORTQ`, `TIMERQ`, a growth lock for the object slot table (one take per chunk), and the collector's own lock (taken by the collector thread, and by a creating call only when it is short of room). Until OSP5 and OSP7, the old global `OBJ` stays as instance 0, which the order checker treats as first in the order.

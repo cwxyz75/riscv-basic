@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: obj-split
 blocked_by: [OSP5]
-refs: [OSP0, OD297, OD276, OD44, MM10, SW1, KW1, OD158, KSC6, KERNEL-V1-SPEC, SCHED-SMP-SPEC, docs/records/notes/2026-12-05-object-collection-design.md]
+refs: [OSP0, OD297, OD312, OD316, OD276, OD44, MM10, SW1, KW1, OD158, KSC6, KERNEL-V1-SPEC, SCHED-SMP-SPEC, docs/records/notes/2026-12-05-object-collection-design.md]
 ---
 
 **Read first:** `docs/records/notes/2026-12-05-object-collection-design.md`, all of it, and section 6 twice: this ticket is where other
@@ -35,7 +35,8 @@ OD entry (the background thread this ticket's passes run on), and `obj-split`'s 
    the threshold; a creation is refused only after a finished pass freed nothing) and a pass finishes (never restarts; slices bounded by its
    graph at the start plus what is added).
 4. **Locks.** Design the pass against `obj-split`'s per-object locks and epoch-protected lookups: one object's lock at a time, never two nested,
-   the barrier carrying the rest; its place in the lock order goes into SCHED-SMP-SPEC's order via INVARIANTS (no spec edit: record it, and ask
+   the barrier carrying the rest; the collector's own state under its own lock (OSP2), taken by the collector thread and by a creating call
+   only when it is short of room (OD312 rule (2), OD316), never on a hot path; its place in the lock order goes into SCHED-SMP-SPEC's order via INVARIANTS (no spec edit: record it, and ask
    if the order needs an amendment).
 5. **Keep the whole-graph sweep** as a reference model for tests (and, if affordable, a debug-kernel audit).
 

@@ -6,7 +6,7 @@ area: kernel
 horizon: long
 
 refs: [KERNEL-V1-SPEC, OD126, AC0]
-blocked_by: [OSP0, IPF0]
+blocked_by: [OSP0, LGS0, MLK0, TTB0, IPF0]
 ---
 
 **How.** KERNEL-V1-SPEC section 9. (1) Rewrite `docs/reference/INVARIANTS.md` as the invariants in force (the "planned" tables fold into the main ones; retired rules go) and check `SYSCALLS.md` against `abi-conformance`. (2) A fresh-context Fable review of the whole kernel against `KERNEL-V1-SPEC.md`, `INVARIANTS.md` and `SYSCALLS.md`, recorded in `docs/records/reviews/`; every finding is fixed or becomes a work item with a risk. (3) No open item of risk H in areas `kernel`, `sched`, `security`. (4) Ask the owner for the runs: the soak tier and tier 3 green on three consecutive owner-started runs on the commit range that ends at the freeze (a failing run restarts the count after the fix). The builder does not start them (OD142). (5) Record the benchmark and scaling numbers of that commit in `TESTING.md` as the v1 baseline. (6) Append the decision "the kernel is v1 and frozen" to `docs/records/decisions.md` with the commit, and a release note in `docs/records/notes/`. After it, the old work plan (retired 2026-11-25; git history) starts again with the follow-on work.
@@ -16,3 +16,5 @@ blocked_by: [OSP0, IPF0]
 **Review.** This item is the review. **Stop here and report to the owner** before starting the follow-on work.
 
 **2026-12-04 (the IPC and synchronisation program, OD275).** The owner answered Q-ASFREEZE with (a) and put all five kernel epics of the program before the freeze: `as-scale` (T335), `kernel-scans` (KSC0), `wake-observers` (WOB0), `obj-split` (OSP0) and `ipc-fast` (IPF0). Each epic's manager removes its umbrella from `blocked_by` when the epic lands.
+
+**2026-12-06 (OD312).** Three more kernel epics come before the freeze: `ledger-scale` (LGS0), `mem-locks` (MLK0) and `thread-tables` (TTB0), between `obj-split` and `ipc-fast`.

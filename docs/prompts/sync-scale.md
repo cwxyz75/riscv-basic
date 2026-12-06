@@ -1,7 +1,7 @@
 # The IPC and synchronisation program: an addendum for its managers and engineers
 
 Read this **in addition to** `docs/prompts/manager.md` or `docs/prompts/engineer.md`, after them. It applies to the eight epics
-of the IPC and synchronisation program and to nothing else:
+of the IPC and synchronisation program (eleven since 2026-12-06) and to nothing else:
 
 | Epic (branch `epic/<name>`) | Umbrella | Kind | Starts when |
 |---|---|---|---|
@@ -9,7 +9,10 @@ of the IPC and synchronisation program and to nothing else:
 | `kernel-scans` | `work/KSC0.md` | kernel | `as-scale` has landed on `main` |
 | `wake-observers` | `work/WOB0.md` | kernel | `kernel-scans` has landed |
 | `obj-split` | `work/OSP0.md` | kernel | `wake-observers` has landed |
-| `ipc-fast` | `work/IPF0.md` | kernel | `obj-split` has landed |
+| `ledger-scale` | `work/LGS0.md` | kernel | `obj-split` has landed |
+| `mem-locks` | `work/MLK0.md` | kernel | `ledger-scale` has landed |
+| `thread-tables` | `work/TTB0.md` | kernel | `mem-locks` has landed |
+| `ipc-fast` | `work/IPF0.md` | kernel | `thread-tables` has landed |
 | `libc-scale` | `work/LSC0.md` | userspace | now, beside the kernel epics |
 | `epoll` | `work/EPL0.md` | userspace | `libc-scale` has landed (its EPOLLET child also waits for `wake-observers`) |
 | `server-io` | `work/SIO0.md` | userspace | now (its file-path child waits for `libc-scale`) |
@@ -56,7 +59,16 @@ there are only 64" is a defect here.
   - Clients read and write a file through its pager VMO.
   - Read-write locks prefer writers.
   - The allocator is written here, with no third-party crate.
-- **Freeze (OD275).** The five kernel epics land before FZ1.
+- **No global lock on a hot path (OD312, 2026-12-06).** No lock with a single system-wide instance is taken on a syscall, fault,
+  wake, switch or timer or device interrupt in steady state. The allowed exceptions are: per-hart cache refills and drains
+  (at most one take per batch), background threads' own state, per-hardware-unit locks, and admin calls. The models:
+  - no residual `OBJ0` (OD316);
+  - the job ledger as atomic counters with per-hart stock, with exact refusals and exact reports (OD313);
+  - donation with per-thread locks and Linux's chain walk (OD314);
+  - frames, the VMO store, large allocations, stack slots, entropy and thread tables off the hot paths (OD315).
+
+  Each epic's tests count only the classes it removes; IPF4 checks the whole rule at the end.
+- **Freeze (OD275, OD312).** All eight kernel epics land before FZ1.
 - **Acceptance is structural (OD275).** Suite tests read the per-class lock-take counters (KSC1) and the T192 cost-growth
   harness. They assert that a hot call takes no global lock and that its cost does not grow with unrelated objects, waiters,
   processes or harts. Scaling ratios from QEMU's emulator are printed and recorded in `bench/scaling.tsv`, **never gated**.

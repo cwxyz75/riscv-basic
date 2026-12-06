@@ -901,3 +901,15 @@ of the reclaim and swap amendment; nothing else in either changes.
    the heap rebalances). A transfer between the heap's headroom and the free commit therefore never moves the level; only memory that enters or leaves use
    (a commit, a credit, a frame taken or given back, the heap's own consumption) does. The hysteresis and the thresholds (derived from RAM, section 2.5)
    are unchanged.
+
+## Amendment 2026-12-06: who pays without a ledger lock; per-hart caches for large allocations; no residual global lock (OD312 to OD316) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-06); an agent may not amend a spec without it.**
+
+1. **Section 4.7 (who pays).** What is charged and to whom is unchanged.
+   - **How charges are made.** A job's usage is atomic counters charged along its ancestors. Each hart keeps a small pre-charged stock per job for the resources that are charged often (IPC bytes, objects, kernel bytes, pages), so most charges touch no shared data. The address space's page reservation of this section is such a stock.
+   - **Refusals are exact.** A charge is refused only after every hart's stock for the job has been taken back and the charge is still over a limit.
+   - **Reported usage is exact.** It is the counters minus the stocks held.
+   - **The ledger lock.** "The ledger lock is taken once per batch" no longer applies: there is no ledger lock.
+2. **Section 4.2 (the kernel allocator).** Requests larger than 2 KiB and up to 64 KiB (runs of orders 0 to 4) are served from a per-hart cache of runs per order. The buddy allocator is reached only to refill or drain a cache.
+3. **Section 6 (locking after v1).** The split of the amendment of 2026-12-04 item 2 has no residual global lock: SCHED-SMP-SPEC's amendment of 2026-12-06 (e). No lock with one instance is taken on a hot path.
