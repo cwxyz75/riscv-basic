@@ -2390,12 +2390,16 @@ pub fn wake_stat(which: u64) -> u64 {
             crate::dtb::boot_arg_value("hostports=").map_or(0, |v| kcore::testlog::host_ports(&v))
         }
         // 340: which half of the 4 GiB kernel-only boot the kernel line asks for (`kpart=rest`: 1, every Kernel test but the thread-window one;
-        // `kpart=threads`: 2, that one test alone; 0 for any other boot: it runs with the rest). The 4 GiB boot outgrew its 300 s budget as one boot (TESTING.md, Budgets)
+        // `kpart=threads`: 2, that one test alone; `kpart=noswap`: 3, every Kernel test but the three heavy swap tests; `kpart=swap`: 4, those three alone; 0 for any other boot: it runs with the rest). The 4 GiB boot outgrew its 300 s budget as one boot (TESTING.md, Budgets)
         340 => {
             if crate::dtb::boot_arg_present("kpart=rest") {
                 1
             } else if crate::dtb::boot_arg_present("kpart=threads") {
                 2
+            } else if crate::dtb::boot_arg_present("kpart=noswap") {
+                3
+            } else if crate::dtb::boot_arg_present("kpart=swap") {
+                4
             } else {
                 0
             }

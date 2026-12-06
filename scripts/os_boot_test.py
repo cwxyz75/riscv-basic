@@ -916,16 +916,27 @@ def run_streaming(cmd):
     return b"".join(chunks), status, timed_out
 
 
+BEAT = 30  # seconds between the progress lines of a boot
+
+
 def wait_streaming(proc, started, last_out, chunks):
     """Wait for QEMU to exit, or kill it on the run's ceiling or a stall of its output: (status, timed out)."""
     import time
     status, timed_out = None, False
+    next_beat = started + BEAT
     while True:
         try:
             status = proc.wait(timeout=1)
             break
         except subprocess.TimeoutExpired:
             now = time.monotonic()
+            if now >= next_beat:
+                # Progress for a log read while the job still runs, or after it was cancelled (red smoke 47617627701: `kernel (ktest 4 harts)` hit its job limit with
+                # no output at all, so nothing said which test it was in): the host time, the tests done and the last one.
+                done = [c for c in list(chunks) if c.startswith(b"##TEST ")]
+                last = done[-1][7:].split(b" ")[0].decode(errors="replace") if done else "(none yet)"
+                print(f"## boot progress: {now - started:.0f} s on the host, {len(done)} tests done, last: {last}", file=sys.stderr, flush=True)
+                next_beat = now + BEAT
             if now - started > TIMEOUT:
                 TIMEOUT_REASON[0] = f"timed out after {TIMEOUT} s" + stall_diagnosis()
             elif now - last_out[0] > STALL:
@@ -954,8 +965,12 @@ EXHAUST_TEST = "user_memory_is_refused_before_the_kernel_runs_dry"
 # every Kernel test but `BIG_THREADS_TEST` (the one that makes 33,000 threads: 98 s of guest time), `OS_KPART=threads` runs that one test alone (after the kernel's own).
 KPART = os.environ.get("OS_KPART", "")
 BIG_THREADS_TEST = "more_threads_than_the_old_stack_window_held"
-if KPART not in ("", "rest", "threads"):
-    sys.exit(f"OS_KPART must be rest or threads, not {KPART!r}")
+# The four-hart debug boot (`make os-ktest-4`, `os-ktest-4-swap`) is two boots for the same reason: `OS_KPART=noswap` runs every Kernel test but `SWAP_HEAVY` (the three swap
+# tests, 134 s of guest time), `OS_KPART=swap` runs those three alone after the kernel's own.
+SWAP_PREREQ = "fetch_the_program_image"  # (the swap tests launch children from the image it fetches)
+SWAP_HEAVY = ["committed_memory_beyond_ram_survives_on_swap", "swapd_death_fails_only_the_pages_on_swap", "a_fork_child_on_swap_sees_its_snapshot"]
+if KPART not in ("", "rest", "threads", "noswap", "swap"):
+    sys.exit(f"OS_KPART must be rest, threads, noswap or swap, not {KPART!r}")
 if KPART and os.environ.get("OS_SHARD") != "k":
     sys.exit("OS_KPART needs OS_SHARD=k")
 if SHARD == "x":
@@ -1061,8 +1076,11 @@ def shard_required(required):
         return [n for n in names if is_shard_b_test(n)]
     if SHARD == "k" and KPART == "threads":
         return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [BIG_THREADS_TEST]
+    if SHARD == "k" and KPART == "swap":
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_")] + [SWAP_PREREQ] + SWAP_HEAVY
     if SHARD == "k":
-        return [n for n in names if not is_system_test(n) and not (KFAST and n in SLOW_TESTS) and not (KPART == "rest" and n == BIG_THREADS_TEST)]
+        return [n for n in names if not is_system_test(n) and not (KFAST and n in SLOW_TESTS) and not (KPART == "rest" and n == BIG_THREADS_TEST)
+                and not (KPART == "noswap" and n in SWAP_HEAVY)]
     return names
 
 
@@ -1534,6 +1552,10 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
         found.append(f"the first half of the 4 GiB boot ran {BIG_THREADS_TEST}")
     if KPART == "threads" and any(n in SUITE_TESTS and n != BIG_THREADS_TEST for n, _, _ in tests):
         found.append(f"the thread-window half of the 4 GiB boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n != BIG_THREADS_TEST]}")
+    if KPART == "noswap" and any(n in SWAP_HEAVY for n, _, _ in tests):
+        found.append(f"the first half of the four-hart boot ran a heavy swap test: {[n for n, _, _ in tests if n in SWAP_HEAVY]}")
+    if KPART == "swap" and any(n in SUITE_TESTS and n not in SWAP_HEAVY and n != SWAP_PREREQ for n, _, _ in tests):
+        found.append(f"the swap half of the four-hart boot ran other tests of the suite: {[n for n, _, _ in tests if n in SUITE_TESTS and n not in SWAP_HEAVY and n != SWAP_PREREQ]}")
     if SHARD == "k" and any(is_system_test(n) for n, _, _ in tests):
         found.append(f"a kernel-only boot ran System tests: {[n for n, _, _ in tests if is_system_test(n)]}")
     if missing:
@@ -1706,7 +1728,7 @@ def main() -> int:
             found.append(f"the kernel did not report 'harts online: {want_harts}'")
         # (the lossy mode runs only the bulk TCP tests, and the net shard only the network tests: the checks for the other tests would fail by design)
         # (and the exhaustion boot runs one test, none of those the checks below look for)
-        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "e", "x") and KPART != "threads"
+        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "e", "x") and KPART not in ("threads", "swap")
         # The kernel must have found the AIA (APLIC + IMSIC, OD75); otherwise the interrupt-object test could pass by skipping.
         want_ic = "interrupt controller: AIA"
         if strict and want_ic not in text.split("\n"):
