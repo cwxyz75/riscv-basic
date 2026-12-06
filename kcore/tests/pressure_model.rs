@@ -189,7 +189,7 @@ fn random_readings_follow_the_function() {
             } else {
                 (avail + step).min(ram)
             };
-            cell.note_room(avail);
+            cell.note_room(avail, avail);
             let want = next_level(&t, prev, avail);
             assert_eq!(
                 cell.level(),
@@ -214,18 +214,18 @@ fn the_cell_takes_the_smaller_of_the_commit_and_the_frames() {
     assert_eq!(cell.level(), Level::Normal, "no marks, no inputs: normal");
     cell.set_thresholds(t);
     assert_eq!(cell.level(), Level::Normal, "inputs unknown: plenty");
-    cell.note_room(1_000_000);
+    cell.note_room(1_000_000, 1_000_000);
     cell.note_frames(1_000_000);
     assert_eq!(cell.level(), Level::Normal);
     cell.note_frames(t.low_enter - 1);
     assert_eq!(cell.level(), Level::Low, "the frames alone are short");
     cell.note_frames(1_000_000);
-    cell.note_room(t.critical_enter - 1);
+    cell.note_room(t.critical_enter - 1, t.critical_enter - 1);
     assert_eq!(cell.level(), Level::Critical, "the commit alone is short");
     let changes = cell.changes();
-    cell.note_room(t.critical_enter - 2);
+    cell.note_room(t.critical_enter - 2, t.critical_enter - 2);
     assert_eq!(cell.changes(), changes, "no change, no count");
-    cell.note_room(1_000_000);
+    cell.note_room(1_000_000, 1_000_000);
     assert_eq!(cell.level(), Level::Normal);
 }
 
@@ -306,9 +306,11 @@ fn two_writers_leave_the_level_the_function_says() {
             std::thread::spawn(move || {
                 let mut r = Rng::new(round + 1);
                 for _ in 0..2000 {
-                    cell.note_room(if r.chance(50) { 100 } else { 60_000 });
+                    let v = if r.chance(50) { 100 } else { 60_000 };
+                    cell.note_room(v, v);
                 }
-                cell.note_room(if round % 2 == 0 { 100 } else { 60_000 });
+                let v = if round % 2 == 0 { 100 } else { 60_000 };
+                cell.note_room(v, v);
             }),
             std::thread::spawn(move || {
                 let mut r = Rng::new(round + 77);
@@ -323,4 +325,130 @@ fn two_writers_leave_the_level_the_function_says() {
         let want = next_level(&t, cell.level(), cell.available());
         assert_eq!(cell.level(), want, "round {round}: a stale level");
     }
+}
+
+// ---- T343 (OD308): the heap's own transfers do not move the input ----
+
+/// The heap as the kernel drives the ledger: `ordinary` is its charged headroom, `rebalance` is `heap::rebalance` (top up to the target, credit the
+/// surplus), `consume` is a take of headroom without `JOBS` (real use, the ledger hears of it at the next take), `refresh` is `at_jobs`.
+struct Heap {
+    ordinary: u64,
+}
+
+const TARGET: u64 = kcore::heapacct::HEADROOM_TARGET;
+
+impl Heap {
+    fn refresh(&self, jobs: &mut Jobs) {
+        jobs.set_heap_float(self.ordinary);
+    }
+    fn rebalance(&mut self, jobs: &mut Jobs) {
+        self.refresh(jobs);
+        if self.ordinary < TARGET {
+            self.ordinary += jobs.charge_heap_upto(self.ordinary, TARGET - self.ordinary);
+        } else if self.ordinary > TARGET {
+            let given = self.ordinary - TARGET;
+            jobs.credit_heap(self.ordinary, given);
+            self.ordinary = TARGET;
+        }
+    }
+}
+
+/// Random commits, credits, heap consumption (the headroom used up and, later, freed back) and rebalances up and down: `available()` is unchanged
+/// across every rebalance, and the old input (the room alone) is moved by them (so the check has teeth).
+#[test]
+fn a_rebalance_never_moves_the_available_memory() {
+    let mut old_moved = 0u64;
+    let mut checked = 0u64;
+    for seed in 0..SEEDS {
+        let mut r = Rng::new(seed);
+        let ram = 65_536u64 << r.below(4);
+        let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
+        cell.set_thresholds(Thresholds::for_ram(ram));
+        let mut jobs = Jobs::new();
+        jobs.set_pressure(cell);
+        jobs.set_commit_limit(ram);
+        let mut heap = Heap { ordinary: 0 };
+        heap.rebalance(&mut jobs);
+        let mut committed = 0u64;
+        for _ in 0..400 {
+            match r.below(6) {
+                0 => {
+                    let n = r.below(ram / 8).min(jobs.commit_room());
+                    if jobs.charge(JobId::ROOT, Resource::Pages, n).is_ok() {
+                        committed += n;
+                    }
+                }
+                1 => {
+                    let n = r.below(committed + 1);
+                    jobs.credit(JobId::ROOT, Resource::Pages, n);
+                    committed -= n;
+                }
+                2 => {
+                    // the heap uses headroom (no `JOBS`): the ledger's float is stale until the next take
+                    heap.ordinary -= r.below(heap.ordinary + 1);
+                }
+                3 => {
+                    // frames the heap gave back become headroom again (a large run freed: above the high mark)
+                    let n = r.below(2 * TARGET);
+                    if jobs.charge_own(Own::Heap, n).is_ok() {
+                        heap.ordinary += n;
+                    }
+                    // (the model charges them here; in the kernel they were charged as frames all along, and the float is stale until the next take)
+                }
+                _ => {
+                    heap.refresh(&mut jobs);
+                    let (a, room) = (cell.available(), cell.room());
+                    heap.rebalance(&mut jobs);
+                    assert_eq!(
+                        cell.available(),
+                        a,
+                        "seed {seed}: a rebalance moved the input"
+                    );
+                    checked += 1;
+                    if cell.room() != room {
+                        old_moved += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 1000);
+    assert!(
+        old_moved > 100,
+        "the room alone (today's input) must be moved by rebalances, or this test checks nothing: {old_moved}"
+    );
+}
+
+/// SFU6: at `critical_enter - 1` with the headroom at 2046, a release that triggers a rebalance (about 1000 frames to the commit) stays CRITICAL.
+#[test]
+fn a_rebalance_does_not_lift_critical() {
+    let ram = 65_536u64;
+    let t = Thresholds::for_ram(ram);
+    let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
+    cell.set_thresholds(t);
+    let mut jobs = Jobs::new();
+    jobs.set_pressure(cell);
+    jobs.set_commit_limit(ram);
+    let mut heap = Heap { ordinary: 0 };
+    heap.ordinary += jobs.charge_heap_upto(0, 2046);
+    assert_eq!(heap.ordinary, 2046);
+    // commit until the input is one under the CRITICAL mark: room + 2046 - 1024 = critical_enter - 1
+    let room = t.critical_enter - 1 + TARGET - 2046;
+    jobs.charge(JobId::ROOT, Resource::Pages, jobs.commit_room() - room)
+        .unwrap();
+    assert_eq!(cell.available(), t.critical_enter - 1);
+    assert_eq!(jobs.pressure_level(), Level::Critical);
+    let changes = cell.changes();
+    heap.rebalance(&mut jobs);
+    assert_eq!(heap.ordinary, TARGET);
+    assert_eq!(
+        jobs.commit_room(),
+        room + 2046 - TARGET,
+        "the commit took the surplus"
+    );
+    assert_eq!(jobs.pressure_level(), Level::Critical);
+    assert_eq!(cell.changes(), changes, "no level change, not even a blip");
+    // and real memory leaving use does move it: pages credited past the exit mark
+    jobs.credit(JobId::ROOT, Resource::Pages, t.critical_exit);
+    assert_ne!(jobs.pressure_level(), Level::Critical);
 }

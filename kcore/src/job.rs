@@ -436,6 +436,10 @@ pub struct Jobs {
     /// Commit charged for index leaves promised to a VMO when it was made (OD228, `charge_heap_grant`) and not yet handed to the heap: the kernel
     /// takes it into `Own::Heap` and the heap's promised headroom (`take_heap_grant`) before it lets `JOBS` go.
     heap_grant: u64,
+    /// The heap's ordinary charged headroom as the ledger last heard it (OD308, T343), the float of the pressure input: commit charged to `Own::Heap`
+    /// with no frames behind it yet, which moves in and out of the free commit as the heap rebalances. Written only under `JOBS`, by
+    /// `charge_heap_upto`, `credit_heap` and `set_heap_float`; starts at the heap's target, so a ledger with no heap is read as it is.
+    heap_float: u64,
     /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`): a count only, so a holder can say whether a stretch
     /// of its work charged anything (T311: a fault never charges, KERNEL-V1-SPEC 4.7 as amended 2026-11-30 and OD224 (2)).
     charges: u64,
@@ -539,6 +543,7 @@ impl Default for Jobs {
 
 impl Jobs {
     /// A ledger with only the root job (held by the kernel).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the one ledger is made once, at boot)
     pub fn new() -> Jobs {
         let mut recs = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
         recs.push(Some(Rec {
@@ -564,6 +569,7 @@ impl Jobs {
             own: [0; OWN_ACCOUNTS],
             stack_frames: 0,
             heap_grant: 0,
+            heap_float: crate::heapacct::HEADROOM_TARGET,
             charges: 0,
             pressure: None,
             swap: Vec::new(),
@@ -764,8 +770,51 @@ impl Jobs {
     /// beyond the one the change holds.
     fn note_pressure(&self) {
         if let Some(c) = self.pressure {
-            c.note_room(self.commit_room());
+            c.note_room(self.commit_room(), self.pressure_commit());
         }
+    }
+
+    /// The commit term of the pressure input (OD308): the free commit as it would stand with the heap's headroom at its target, `room + float -
+    /// target` (saturating). A transfer between the heap's headroom and the free commit leaves it unchanged, so only memory entering or leaving use
+    /// moves the level. No limit set (`UNLIMITED`) stays unlimited. Promised headroom (OD228) is not in the float.
+    pub fn pressure_commit(&self) -> u64 {
+        match self.commit_room() {
+            UNLIMITED => UNLIMITED,
+            room => room
+                .saturating_add(self.heap_float)
+                .saturating_sub(crate::heapacct::HEADROOM_TARGET),
+        }
+    }
+
+    /// The heap's ordinary headroom is `ordinary` now (the kernel, on each take of `JOBS`, from the heap's hint: the heap uses headroom without
+    /// `JOBS`, so between takes the float is stale and the input overstates by at most what was used, real use the frames term already sees).
+    pub fn set_heap_float(&mut self, ordinary: u64) {
+        if self.heap_float != ordinary {
+            self.heap_float = ordinary;
+            self.note_pressure();
+        }
+    }
+
+    /// The heap's ordinary headroom, `ordinary` before this call, is topped up by as much of `frames` as the commit allows (`charge_own_upto` on
+    /// `Own::Heap`); returns it. The float is set to `ordinary + paid` **before** the charge, so the charge's note carries both changes to one
+    /// settle: no transient spike or dip (a dip into CRITICAL would make memd kill).
+    pub fn charge_heap_upto(&mut self, ordinary: u64, frames: u64) -> u64 {
+        let n = frames.min(self.commit_room());
+        self.heap_float = ordinary.saturating_add(n);
+        let _ = self.charge_own(Own::Heap, n);
+        n
+    }
+
+    /// The heap's ordinary headroom, `ordinary` before this call, gives back `frames` (`credit_own` on `Own::Heap`); the float first, as for
+    /// `charge_heap_upto`.
+    pub fn credit_heap(&mut self, ordinary: u64, frames: u64) {
+        self.heap_float = ordinary.saturating_sub(frames);
+        self.credit_own(Own::Heap, frames);
+    }
+
+    /// The heap's ordinary headroom as the ledger last heard it.
+    pub fn heap_float(&self) -> u64 {
+        self.heap_float
     }
 
     /// Give the ledger the cell its free commit is noted in (the kernel, once, at the end of boot), and note it now.

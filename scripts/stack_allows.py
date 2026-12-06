@@ -28,6 +28,8 @@ BOOT = {
     ("kernel/src/main.rs", "kmain"),
     ("kernel/src/interactive.rs", "run"),
     ("kernel/src/kmem.rs", "init"),
+    # T343: the one ledger, made in `kmem::init` at boot
+    ("kcore/src/job.rs", "new"),
     ("kernel/src/vmofam.rs", "init"),
     ("kernel/src/thread.rs", "init"),
     ("kernel/src/thread.rs", "timer_report"),

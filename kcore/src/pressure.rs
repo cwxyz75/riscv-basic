@@ -6,6 +6,15 @@
 //! `Jobs::commit_room`) and the free frames the leaf allocator holds above the kernel's reserve. A commit is refused when the first runs out, a fault
 //! cannot be served when the second does, and a user service acts before either.
 //!
+//! **The invariant of the input (OD308, T343): it is unchanged by any transfer between the heap's charged headroom and the free commit; only memory
+//! entering or leaving use moves it.** The kernel heap keeps 512 to 2048 frames of ordinary headroom charged to the commit with no frames behind
+//! it, and its rebalancing moves up to about a thousand frames between that headroom and the free commit in one step, which is no change of memory.
+//! So the commit term is `room + ordinary_headroom - HEADROOM_TARGET` (saturating; `Jobs::pressure_commit`): the free commit as it would stand with
+//! the heap at its target. The ledger writes the headroom (`Jobs::charge_heap_upto`, `credit_heap`, `set_heap_float`, all under `JOBS`) before the
+//! charge or credit that moves the commit, so one note carries both and the level never sees a spike or a dip. The headroom is stale while the heap
+//! uses it without `JOBS` (refreshed on each take of `JOBS`): the term then overstates by at most what was used since, under 2048 frames, which is
+//! real use the frames term already sees. Promised headroom (OD228) is not in it.
+//!
 //! **The thresholds** are derived from the machine's RAM and nothing else (2.5: no tuned constant per machine): the level is LOW below a sixteenth
 //! of the RAM and CRITICAL below a sixty-fourth of it (NT's low-memory mark is a fixed fraction of RAM, too). **Hysteresis**: a level is left only
 //! once the input is a quarter of the threshold above it (`Thresholds::for_ram`), so a charge and a credit of one page at a threshold cannot make the
@@ -163,6 +172,9 @@ pub struct PressureCell {
     marks: [AtomicU64; 4],
     /// The free commit, as the ledger last noted it (a charge or a credit of commit).
     room: AtomicU64,
+    /// The commit term of the input (OD308): the free commit with the heap's headroom at its target. The level follows this; `room` is what a
+    /// commit can still be given.
+    commit: AtomicU64,
     /// The leaf's free frames above the kernel's reserve, as the allocator last noted it.
     frames: AtomicU64,
     /// The level, as of the last note.
@@ -188,6 +200,7 @@ impl PressureCell {
         PressureCell {
             marks: [const { AtomicU64::new(0) }; 4],
             room: AtomicU64::new(UNKNOWN),
+            commit: AtomicU64::new(UNKNOWN),
             frames: AtomicU64::new(UNKNOWN),
             level: AtomicU8::new(Level::Normal as u8),
             changes: AtomicU64::new(0),
@@ -216,10 +229,14 @@ impl PressureCell {
         }
     }
 
-    /// The ledger's free commit changed: a store of one word, then the level is settled.
-    pub fn note_room(&self, free_commit: u64) {
-        if self.room.load(Ordering::Relaxed) != free_commit {
+    /// The ledger's free commit changed: `free_commit` is the commit room, `input` the commit term of the input (`Jobs::pressure_commit`); two stores
+    /// (the room first: only `input` is read by `available`), then the level is settled once.
+    pub fn note_room(&self, free_commit: u64, input: u64) {
+        if self.room.load(Ordering::Relaxed) != free_commit
+            || self.commit.load(Ordering::Relaxed) != input
+        {
             self.room.store(free_commit, Ordering::Relaxed);
+            self.commit.store(input, Ordering::Relaxed);
             self.seq.fetch_add(1, Ordering::AcqRel);
             self.settle();
         }
@@ -262,6 +279,15 @@ impl PressureCell {
 
     /// The available memory the cell's two inputs say (`u64::MAX` while neither is known).
     pub fn available(&self) -> u64 {
+        available(
+            self.commit.load(Ordering::Relaxed),
+            self.frames.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The memory a commit can still be given as it is refused (T343): the smaller of the commit room itself and the free frames, with no allowance for
+    /// the heap's headroom; what a reclaim pass is sized from and a test reads (`available` is the level's input).
+    pub fn commit_available(&self) -> u64 {
         available(
             self.room.load(Ordering::Relaxed),
             self.frames.load(Ordering::Relaxed),
