@@ -78,7 +78,7 @@ pub const ARENA_BYTES: usize = 1024 * 1024;
 /// OD227), and above which the safe point credits the surplus back (OD225). The target is the free room the heap kept charged before T271 PR B
 /// (its `LOW_WATER`, 4 MiB): an allocation made under `JOBS` or a lock after it (a registry's table grown inside a create, a family's index)
 /// cannot charge what it lacks itself, so the headroom is all it can draw on until the next safe point or take of `JOBS`.
-pub const HEADROOM_TARGET: usize = 1024;
+pub const HEADROOM_TARGET: usize = kcore::heapacct::HEADROOM_TARGET as usize;
 pub const HEADROOM_LOW: usize = 512;
 pub const HEADROOM_HIGH: usize = 2048;
 /// Objects a magazine moves to or from the slabs at a time: 16, fewer for the classes whose slab holds fewer (a 2048-byte object is half a
@@ -609,7 +609,7 @@ fn large_alloc(layout: Layout) -> *mut u8 {
             let want = h.acct.shortfall(n + HEADROOM_TARGET as u64);
             if want > 0 {
                 let paid = if CHARGED {
-                    jobs.charge_own_upto(kcore::job::Own::Heap, want)
+                    jobs.charge_heap_upto(h.acct.ordinary(), want)
                 } else {
                     want
                 };
@@ -1056,6 +1056,8 @@ pub fn at_jobs(jobs: &mut kcore::job::Jobs) {
         return;
     }
     let h = HEADROOM_HINT.load(Ordering::Relaxed);
+    // (OD308: the pressure input's float is the headroom as of this take: the heap used it without `JOBS` since the last one)
+    jobs.set_heap_float(h as u64);
     let owed = h < HEADROOM_LOW || DRAWN_HINT.load(Ordering::Relaxed) != 0;
     // (a surplus, a large run just freed, is credited here too, so a commit later in the same call is not refused for it)
     if (owed && !headroom_backing_off()) || h > HEADROOM_HIGH {
@@ -1133,7 +1135,7 @@ fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
     if have < target {
         let want = target - have;
         let paid = if CHARGED {
-            jobs.charge_own_upto(kcore::job::Own::Heap, want)
+            jobs.charge_heap_upto(have, want)
         } else {
             want
         };
@@ -1145,8 +1147,11 @@ fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
     } else if have > target {
         let given = h.acct.surplus(target);
         if CHARGED && given > 0 {
-            jobs.credit_own(kcore::job::Own::Heap, given);
+            jobs.credit_heap(have, given);
         }
+    } else {
+        // (nothing to move: the float is the headroom as it stands, for a safe point that took `JOBS` itself, OD308)
+        jobs.set_heap_float(have);
     }
     if short {
         HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);

@@ -36,6 +36,10 @@ pub const PROMISE_POOL: u32 = 1;
 /// partly spare and for a frame the pool gave back. Three frames a class covers both with a class to spare.
 pub const PROMISE_SLACK: u64 = 3 * crate::slab::CLASSES as u64;
 
+/// Frames of charged ordinary headroom the heap keeps at rest (a safe point tops it up to this and credits what is above it back): the level of
+/// the pressure input's commit term (OD308, `Jobs::set_heap_float`). The kernel's `heap::HEADROOM_TARGET` is this.
+pub const HEADROOM_TARGET: u64 = 1024;
+
 /// How a take was paid for (to undo it when the frames are not there after all).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Paid {
