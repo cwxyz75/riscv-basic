@@ -123,27 +123,55 @@ fn kind_of(w: u64) -> ObsKind {
 
 /// The records (see the module comment).
 pub struct RecArena {
-    cells: Box<[Cell]>,
+    /// Blocks of at most a block's bytes each (`chunkvec::BLOCK_BYTES`, OD227 point 7: no table grows as one run past the stated order), made
+    /// once with the arena; they never move or grow, so a record is reached with `&self` from any hart.
+    blocks: Box<[Box<[Cell]>]>,
+    len: usize,
 }
+
+/// Records in one block of the arena.
+const PER_BLOCK: usize = {
+    let n = crate::chunkvec::BLOCK_BYTES / core::mem::size_of::<Cell>();
+    if n == 0 {
+        1
+    } else {
+        n
+    }
+};
 
 impl RecArena {
     /// A table of `cap` records.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: PER_BLOCK is at least 1; the counts are at most `cap`
     pub fn new(cap: usize) -> RecArena {
-        let mut v = alloc::vec::Vec::new();
-        v.resize_with(cap, Cell::new);
+        let nblocks = cap.div_ceil(PER_BLOCK);
+        let mut blocks = alloc::vec::Vec::with_capacity(nblocks);
+        let mut left = cap;
+        while left > 0 {
+            let n = left.min(PER_BLOCK);
+            let mut v = alloc::vec::Vec::with_capacity(n);
+            v.resize_with(n, Cell::new);
+            blocks.push(v.into_boxed_slice());
+            left -= n;
+        }
         RecArena {
-            cells: v.into_boxed_slice(),
+            blocks: blocks.into_boxed_slice(),
+            len: cap,
         }
     }
 
     /// How many records the table holds.
     pub fn capacity(&self) -> usize {
-        self.cells.len()
+        self.len
+    }
+
+    /// Record `i`'s cell.
+    fn cell(&self, i: usize) -> Option<&Cell> {
+        self.blocks.get(i / PER_BLOCK)?.get(i % PER_BLOCK)
     }
 
     /// A copy of record `i` (None past the capacity).
     pub fn get(&self, i: u32) -> Option<Rec> {
-        let c = self.cells.get(i as usize)?;
+        let c = self.cell(i as usize)?;
         let on = c.on.load(Relaxed).then(|| On {
             obj: ObjId::from_parts(c.obj_index.load(Relaxed), c.obj_gen.load(Relaxed)),
             kind: kind_of(c.kind.load(Relaxed)),
@@ -164,7 +192,7 @@ impl RecArena {
 
     /// Store `r` as record `i` (nothing past the capacity).
     pub fn set(&self, i: u32, r: Rec) {
-        let Some(c) = self.cells.get(i as usize) else {
+        let Some(c) = self.cell(i as usize) else {
             return;
         };
         c.thread.store(r.thread, Relaxed);
@@ -177,14 +205,14 @@ impl RecArena {
 
     /// Whether record `i` is on a list under the object's second lock.
     pub fn set_q(&self, i: u32, q: bool) {
-        if let Some(c) = self.cells.get(i as usize) {
+        if let Some(c) = self.cell(i as usize) {
             c.q.store(q, Relaxed);
         }
     }
 
     /// What record `i` waits on.
     pub fn set_on(&self, i: u32, on: Option<On>) {
-        let Some(c) = self.cells.get(i as usize) else {
+        let Some(c) = self.cell(i as usize) else {
             return;
         };
         if let Some(on) = on {
@@ -199,32 +227,28 @@ impl RecArena {
 
     /// The thread of record `i`.
     pub fn thread(&self, i: u32) -> Option<Tid> {
-        self.cells.get(i as usize).map(|c| c.thread.load(Relaxed))
+        self.cell(i as usize).map(|c| c.thread.load(Relaxed))
     }
 
     /// The link fields of record `i`.
     pub fn next(&self, i: u32) -> u32 {
-        self.cells
-            .get(i as usize)
-            .map_or(NIL, |c| c.next.load(Relaxed))
+        self.cell(i as usize).map_or(NIL, |c| c.next.load(Relaxed))
     }
     pub fn set_next(&self, i: u32, v: u32) {
-        if let Some(c) = self.cells.get(i as usize) {
+        if let Some(c) = self.cell(i as usize) {
             c.next.store(v, Relaxed);
         }
     }
     pub fn set_prev(&self, i: u32, v: u32) {
-        if let Some(c) = self.cells.get(i as usize) {
+        if let Some(c) = self.cell(i as usize) {
             c.prev.store(v, Relaxed);
         }
     }
     pub fn cnext(&self, i: u32) -> u32 {
-        self.cells
-            .get(i as usize)
-            .map_or(NIL, |c| c.cnext.load(Relaxed))
+        self.cell(i as usize).map_or(NIL, |c| c.cnext.load(Relaxed))
     }
     pub fn set_cnext(&self, i: u32, v: u32) {
-        if let Some(c) = self.cells.get(i as usize) {
+        if let Some(c) = self.cell(i as usize) {
             c.cnext.store(v, Relaxed);
         }
     }

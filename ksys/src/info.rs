@@ -302,14 +302,14 @@ fn thread<M: PhysMem, X: Machine>(t: &ipc::ThreadObj, c: &InfoCtx<'_, M, X>, w: 
 /// time, with the scheduler's accounts brought up to date, for a CPU clock).
 #[inline(never)]
 fn timer<M: PhysMem, X: Machine>(t: &ipc::TimerObj, c: &InfoCtx<'_, M, X>, w: &mut Words<'_>) {
-    let now = c.objs.timers.clock_time(t.slot, c.machine.now_ns());
-    let r = c.objs.timers.reading(t.slot, now);
-    w.push(r.map_or(0, |r| r.clock));
-    w.push(r.map_or(kcore::timer::NEVER, |r| r.deadline));
-    w.push(r.map_or(0, |r| r.period));
-    w.push(r.map_or(0, |r| r.slack));
-    w.push(r.map_or(0, |r| u64::from(r.armed)));
-    w.push(r.map_or(0, |r| r.expirations));
+    let now = c.objs.timers.clock_time(&t.timer, c.machine.now_ns());
+    let r = t.timer.reading(now);
+    w.push(r.clock);
+    w.push(r.deadline);
+    w.push(r.period);
+    w.push(r.slack);
+    w.push(u64::from(r.armed));
+    w.push(r.expirations);
 }
 
 /// The THREAD topic for handle 0: the calling thread, which is running.

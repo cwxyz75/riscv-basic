@@ -202,3 +202,34 @@ where
         f(&mut g);
     }
 }
+
+/// The host tests' timer queues (OSP4): one standard (or, under loom and shuttle, the checker's) mutex per hart, each the hart's `TIMERQ`.
+pub struct StdQueues(Vec<Mutex<crate::timer::HartQueue>>);
+
+impl StdQueues {
+    /// Queues for `harts` harts (at least one).
+    pub fn new(harts: usize) -> StdQueues {
+        StdQueues(
+            (0..harts.max(1))
+                .map(|_| Mutex::new(crate::timer::HartQueue::new()))
+                .collect(),
+        )
+    }
+}
+
+impl crate::timer::QueueLocks for StdQueues {
+    fn harts(&self) -> usize {
+        self.0.len()
+    }
+
+    #[allow(clippy::unwrap_used)] // INVARIANT: host tests only; a poisoned lock is a test that already failed
+    fn with(&self, hart: usize, f: &mut dyn FnMut(&mut crate::timer::HartQueue)) {
+        if let Some(m) = self.0.get(hart) {
+            #[cfg(not(any(loom, shuttle)))]
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(any(loom, shuttle))]
+            let mut g = m.lock().unwrap();
+            f(&mut g);
+        }
+    }
+}
