@@ -202,8 +202,8 @@ jobs:
       - run: make os-release
 
   # The epic gate's boots (tier 1) from here on: each job needs `smoke`.
-  # Tier 1: the suite boots twice on the default (AIA) machine at four harts, as two parallel jobs (OD121: shard `b` is the network tests and
-  # the three heaviest stress tests, `a` is the rest; the harness checks each ran only its part), and the release smoke is a third.
+  # Tier 1: the suite boots three times on the default (AIA) machine at four harts, as three parallel jobs (OD121: shard `b` is the network tests and
+  # the three heaviest stress tests, `c` the slowest of the rest (red epic gate 47630980214: `a` alone ran past its 10 minutes), `a` is what is left; the harness checks each ran only its part), and the release smoke is a fourth.
   # Budget: 10 minutes each (the docs check enforces it). The one job that held all of it took 9.6 minutes of its 10 on 2026-11-18;
   # a shard that nears the budget is split again by the same mechanism (TESTING.md, "Budgets").
   # (The fail-demo check, when the harness changed, is the separate job `harness (fail-demo)`.)
@@ -251,6 +251,27 @@ jobs:
         run: .github/actions/install-qemu/check-qemu.sh
       - run: make os-boot-test-smoke-b
 
+  kernel-c:
+    name: kernel (smoke c)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: smoke
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
+        run: .github/actions/install-qemu/check-qemu.sh
+      - run: make os-boot-test-smoke-c
+
   # The kernel-only boot (KT1), in three parallel jobs: one and two harts (without the slow tests), four harts, and the optimised kernel at four.
   kernel-only:
     name: kernel (ktest)
@@ -293,6 +314,27 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-4
+
+  kernel-only-4-swap:
+    name: kernel (ktest 4 harts, swap)
+    needs: [changes, qemu]
+    if: ${{ !cancelled() && needs.qemu.result == 'success' && (needs.changes.result != 'success' || (needs.changes.outputs.smoke == 'true' && needs.changes.outputs.os == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: The Open POSIX Test Suite sources (the suite's fork cases build from them; pinned by sha256)
+        uses: ./.github/actions/fetch-posixtest
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ktest4
+      - name: Install QEMU
+        uses: ./.github/actions/install-qemu
+      - run: make os-ktest-4-swap
 
   kernel-only-big:
     name: kernel (ktest 4 GiB, latency)

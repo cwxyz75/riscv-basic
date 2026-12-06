@@ -738,18 +738,40 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
         abi::signals::PRESSURE_NORMAL,
         "the object follows at the commit, not before"
     );
-    let _ = w.objs.take_dirty();
+    // (an observer of the object is woken by the change, once)
+    w.objs.obs_admit(77).unwrap();
+    let obj = w.procs[&1].handles.get(abi::Handle(h)).unwrap().obj;
+    assert!(w
+        .objs
+        .obs_register(
+            77,
+            obj,
+            kcore::observe::ObsKind::Mask(abi::signals::PRESSURE_LOW),
+            kcore::observe::Via::NONE
+        )
+        .unwrap());
     sync(&mut w, cell);
     assert_eq!(sig(&w, h), abi::signals::PRESSURE_LOW);
-    assert!(
-        w.objs.has_pending(),
-        "the change is logged: the wait table looks at the object"
+    let n = w.objs.take_notify();
+    assert_eq!(
+        n.threads.to_vec(),
+        vec![77],
+        "the change woke the observer of the object"
     );
-    let _ = w.objs.take_dirty();
+    w.objs.recycle_notify(n);
+    assert!(w
+        .objs
+        .obs_register(
+            77,
+            obj,
+            kcore::observe::ObsKind::Mask(abi::signals::PRESSURE_CRITICAL),
+            kcore::observe::Via::NONE
+        )
+        .unwrap());
     sync(&mut w, cell);
     assert!(
-        !w.objs.has_pending(),
-        "no change, no touch: a waiter wakes once per change"
+        !w.objs.notify_pending(),
+        "no change, no wake: a waiter wakes once per change"
     );
     // an object the caller's job cannot pay for is QUOTA, and nothing is made
     let tight = w

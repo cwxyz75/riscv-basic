@@ -1,7 +1,7 @@
 //! Ports under shuttle (OF3): two producers that queue user packets, a signaller that raises and lowers the events a port binds, a closer that closes one of
 //! the bound events, and two consumers that poll the port, against the real `kcore::ipc` port with its ready list and reverse index. Each step is one
-//! critical section under the object lock (a mutex here), with the commit the kernel runs at the end of every section (`sync_ports`, then the wake of a
-//! registered waiter), and the threads yield between sections, so the interleavings are the kernel's.
+//! critical section under the object lock (a mutex here), with the commit the kernel runs at the end of every section (the answer of the section: the wake of a
+//! registered observer), and the threads yield between sections, so the interleavings are the kernel's.
 //!
 //! Whatever the schedule: every packet is delivered exactly once with its own payload (P1's list never hands one out twice, a poll never loses one), a
 //! consumer that found nothing and registered is woken by the commit that makes the port readable (no lost wakeup: after every section, a registered waiter
@@ -19,7 +19,7 @@ use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, Kobjs, PortItem};
 use kcore::job::{JobId, Jobs, Limits, Payer, Resource};
-use kcore::wait::WaitTable;
+use kcore::observe::{ObsKind, Via};
 use shuttle::sync::{Arc, Mutex};
 use shuttle::thread;
 
@@ -33,10 +33,7 @@ struct Dom {
     jobs: Jobs,
     port: Handle,
     events: Vec<Handle>,
-    /// The kernel's wait table: a consumer that finds the port empty is registered in it (check and register in one section) and is not polling until a commit
-    /// releases it.
-    waits: WaitTable,
-    /// Which consumers (ids 1 and 2) are parked in `waits`.
+    /// Which consumers (ids 1 and 2) are parked (registered as pollers of the port).
     parked: [bool; 2],
     /// Consumers that have used their rounds (they poll no more).
     finished: [bool; 2],
@@ -50,30 +47,16 @@ struct Dom {
 }
 
 impl Dom {
-    /// The end of every critical section: the kernel's commit (`kernel::user::wake`): the ports follow the touched objects, then the wait table releases the
-    /// registrations the dirty log names.
+    /// The end of every critical section: the kernel takes the answer (the observers a mutation of the section satisfied) and wakes them.
     fn commit(&mut self) {
-        ipc::sync_ports(&mut self.reg);
-        let dirty = self.reg.take_dirty();
-        if !dirty.items.is_empty() || dirty.overflow {
-            let woken = {
-                let reg = &self.reg;
-                self.waits.commit(
-                    |id| ipc::signals_of_object(reg, id),
-                    |id, f| reg.for_each_binder(id, f),
-                    |_, _| false,
-                    &dirty,
-                )
-            };
-            for sl in woken.slices() {
-                for &t in sl {
-                    self.parked[t as usize - 1] = false;
-                    self.owes[t as usize - 1] = true;
-                }
+        let n = self.reg.take_notify();
+        for sl in n.threads.slices() {
+            for &t in sl {
+                self.parked[t as usize - 1] = false;
+                self.owes[t as usize - 1] = true;
             }
-            self.waits.recycle(woken);
         }
-        self.reg.recycle_dirty(dirty);
+        self.reg.recycle_notify(n);
         let readable =
             ipc::signals_of(&self.reg, &self.table, self.port).unwrap() & signals::READABLE != 0;
         let po = self.table.get(self.port).unwrap().obj;
@@ -127,8 +110,10 @@ fn consumer(d: Arc<Mutex<Dom>>, id: u64, polls: usize) {
                 }
                 // empty: register as a poller under the same lock as the check (the wait table's check-and-register)
                 None => {
-                    g.waits.admit(id).unwrap();
-                    g.waits.register_poller(id, po, signals::READABLE);
+                    g.reg.obs_admit(id).unwrap();
+                    g.reg
+                        .obs_register(id, po, ObsKind::Poller(signals::READABLE), Via::NONE)
+                        .unwrap();
                     g.parked[id as usize - 1] = true;
                 }
             }
@@ -151,6 +136,7 @@ fn run_once() {
         )
         .unwrap();
     let mut reg = Kobjs::new();
+    reg.obs_enable().unwrap();
     let mut table = HandleTable::new(256);
     let (port, events) = {
         let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(job));
@@ -179,7 +165,6 @@ fn run_once() {
         jobs,
         port,
         events,
-        waits: WaitTable::new(),
         parked: [false; 2],
         finished: [false; 2],
         stop: false,

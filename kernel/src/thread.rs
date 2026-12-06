@@ -1116,7 +1116,8 @@ fn switch_done() {
 
 /// The thread this hart replaced, if it has exited and nobody will join it, is dead now: its context is saved, so its stack is in
 /// nobody's use (SCHED-SMP-SPEC 3.6: `Dead`, then reap by the hart; the reaper thread this replaced needed a wake and a switch for
-/// every thread that ended). The big kernel lock is held, so the table is ours.
+/// every thread that ended). Called after the switch, with the object lock held or not (the depth the thread had is taken again first, and may be 0); the thread table is
+/// locked inside, and what the reap frees is dropped after it is let go.
 #[inline(never)]
 fn reap_prev() {
     let prev = crate::percpu::this().prev.swap(0, Ordering::Relaxed);
@@ -1126,7 +1127,7 @@ fn reap_prev() {
 }
 
 /// Free `tid` if it is an exited detached thread (a joined one is freed by its joiner). The caller has completed the switch away
-/// from it and holds the big kernel lock.
+/// from it; the object lock is held or not. It takes the thread table's lock itself and frees the record after letting it go.
 #[inline(never)]
 fn reap_if_dead(tid: Tid) {
     let mut k = kernel();
@@ -1137,10 +1138,10 @@ fn reap_if_dead(tid: Tid) {
         && !sched().is_in_transit(tid);
     if dead {
         let reaped = sched().reap(tid).is_ok();
-        // (it cannot fail under the big lock: a failure would leak the thread's stack, so it is loud in a debug build)
+        // (it cannot fail under the thread table's lock: a failure would leak the thread's stack, so it is loud in a debug build)
         debug_assert!(reaped, "reap of exited thread {tid} failed");
         if reaped {
-            // (the record, and with it the kernel stack, is dropped after the thread table is let go: freeing the stack takes the big lock's
+            // (the record, and with it the kernel stack, is dropped after the thread table is let go: freeing the stack takes the object lock's
             // class, which comes before it in the order)
             let gone = k.threads.remove(&tid);
             drop(k);
@@ -1160,7 +1161,8 @@ fn drop_reaped(tid: Tid, gone: Option<KThread>) {
 /// A wake (or a priority change, or a new thread) may have designated another thread for this hart: send the pokes it owes, and if
 /// the designation is no longer the thread that is running, remember it (`need_resched`). **A wake never switches** (SCHED-SMP-SPEC
 /// X7): the switch happens at the next defined point, `preempt_point`: the end of the outermost critical section (`irq::without`),
-/// the return to user mode, or the thread's own block, yield or exit. Interrupts are off; the big kernel lock is held except on the quiet `futex_wake` path (L14).
+/// the return to user mode, or the thread's own block, yield or exit. Interrupts are off. The wakes a section owes (an observer's) are made
+/// with the object lock **not** held (`bkl::unlock`, WOB2; K4, `debug_assert_no_object_lock` in `wake`, `wake_counted`, `wake_many`, `wake_many_sync`); the futex's quiet path (L14) wakes under a bucket lock only, and the other callers (priority changes, a PI hand-off) are not held to it.
 fn note_resched() {
     let h = hart();
     let switch = sched().resched_pending(h);
@@ -1178,8 +1180,10 @@ pub fn need_resched_pending() -> bool {
     crate::percpu::this().need_resched.load(Ordering::Relaxed)
 }
 
-/// A defined point at which a thread may be replaced (X7): switch if a wake asked for it. Cheap when nothing did. Interrupts off,
-/// big kernel lock held.
+/// A defined point at which a thread may be replaced (X7): switch if a wake asked for it. Cheap when nothing did. Interrupts off. The object lock is held or
+/// not: `irq::without` calls it after the outermost section let the lock go (and after the section's wakes were delivered, `bkl::unlock`), `irq::off` holds none,
+/// and `irq::window` and the trap exits call it with the lock they hold; the switch (`reschedule`) delivers any wakes still owed (`bkl::flush_wakes`) and
+/// lets the lock go completely for the switch itself.
 #[inline]
 pub fn preempt_point() {
     if crate::percpu::this().need_resched.load(Ordering::Relaxed) {
@@ -1236,6 +1240,9 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
 #[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the kernel table holds (every scheduler thread has a KThread: the same insert)
 fn reschedule() {
     crate::chaos::point(crate::chaos::Point::Schedule);
+    // (WOB2: wakes the section that brought this thread here still owes are made before it goes: the threads they name run before this one sleeps, and no wake is
+    // made inside the switch below)
+    crate::bkl::flush_wakes();
     crate::percpu::this()
         .need_resched
         .store(false, Ordering::Relaxed);
@@ -1258,7 +1265,7 @@ fn reschedule() {
     // The lock does not follow the thread (SCHED-SMP-SPEC G4): this thread's depth stays on its stack, the lock is released here, and
     // the thread takes it back when it resumes. The thread it leaves is in transit (`Sched2::displaced`: any state) until the
     // incoming thread's `switch_done`, so no other hart can wake-and-run it, pull it or reap it before its context is saved.
-    let depth = crate::bkl::release_all();
+    let depth = crate::bkl::release_all_quiet();
     // (SFU2: the call this thread serves goes with it, as its lock depth does; the section of it that ended in the release just above is booked to it)
     let call = crate::latency::park_call();
     // (AC6: the window counts of this thread's call stay with the thread, on its stack, as its lock depth does; the hart starts the next thread at 0)
@@ -1326,7 +1333,8 @@ fn send_pokes(me: usize) {
 }
 
 /// The reschedule IPI (or any other reason to look again): this hart makes its own designation
-/// right, then switches if needed. Called with the big kernel lock held.
+/// right, then switches if needed. Interrupts off; the object lock is held or not, as for `preempt_point` (`reschedule` owes the wakes of a held section and
+/// lets the lock go for the switch).
 pub fn reschedule_this_hart() {
     let h = hart();
     sched().reschedule_on(h);
@@ -1738,10 +1746,23 @@ pub fn block() -> bool {
     })
 }
 
+/// No thread is woken while the object lock is held (W-SPEC amendment of 2026-12-04, item 5; K4): the ids a section collects are woken after it is let go
+/// (`bkl::unlock`), and a caller that holds the lock lets it go first (`user::wake_ids`). Debug builds check it at every wake of a thread by id (`wake`,
+/// `wake_counted`, `wake_many`, `wake_many_sync`); interrupts are off. (`wake_many_quiet` is the futex family's, made under a bucket lock and, for a PI futex's
+/// hand-off, inside the section that translated the word: not an observer's wake, and not checked.)
+#[inline(always)]
+fn debug_assert_no_object_lock() {
+    debug_assert!(
+        !crate::bkl::holds(),
+        "a thread was woken with the object lock held (K4)"
+    );
+}
+
 /// Wake a thread: a blocked one runs again; one that has prepared to wait will not block; otherwise nothing happens
 /// (a wake is never remembered).
 pub fn wake(tid: Tid) {
     irq::off(|| {
+        debug_assert_no_object_lock();
         let _ = sched().wake_on(hart(), tid);
         note_resched();
     });
@@ -1751,6 +1772,7 @@ pub fn wake(tid: Tid) {
 /// (`wake_before_block_is_not_lost`: a waker that repeats only the wakes that found nobody waiting).
 pub fn wake_counted(tid: Tid) -> bool {
     irq::off(|| {
+        debug_assert_no_object_lock();
         let counted = sched().wake_counted_on(hart(), tid) == Ok(true);
         note_resched();
         counted
@@ -2077,7 +2099,7 @@ pub fn new_queue() -> usize {
 /// other waiters that are woken by id). `ready` runs with interrupts off with the big lock held, so
 /// checking and sleeping are one step against any waker. Returns whether `ready()` held.
 pub fn wait_deadline_private(ready: impl FnMut() -> bool, deadline: u64) -> bool {
-    wait_deadline_registered(ready, || {}, deadline)
+    wait_deadline_registered(ready, || true, deadline)
 }
 
 /// `wait_deadline_private` for a wait whose waker holds no big kernel lock (L14, the futex): the thread **prepares first** and only then
@@ -2144,12 +2166,14 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
 }
 
 /// `wait_deadline_private`, calling `register` (in the same interrupts-off region, with the lock held)
-/// just before each sleep: the waiter's registration in the wait table, so that the thread that makes
-/// its condition true wakes exactly it. The caller removes the registration after the wait returns.
+/// just before each sleep, after `ready` was false and the thread prepared to block (PK1): the waiter's registration as an observer of the object, so that the
+/// mutation that makes its condition true wakes exactly it, in its own section. The caller removes the registration after the wait returns.
+/// `register` says whether it registered; a registration that could not be made for want of memory (a `channel_call`'s map entry) is not waited for: the thread
+/// sleeps for a millisecond at most and looks again, as a poll.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_registered(
     mut ready: impl FnMut() -> bool,
-    mut register: impl FnMut(),
+    mut register: impl FnMut() -> bool,
     deadline: u64,
 ) -> bool {
     let mut slept = false;
@@ -2169,10 +2193,15 @@ pub fn wait_deadline_registered(
             // (prepared before registering: the order of 3.7 — under the big lock nothing can interleave, but the
             // protocol is the one the later locks need)
             let _ = sched().prepare_block_on(hart());
-            register();
+            let registered = register();
             count_sleep(&mut slept);
+            let until = if registered {
+                deadline
+            } else {
+                deadline.min(now_ns().saturating_add(MS))
+            };
             if sched()
-                .sleep_until_on(hart(), deadline)
+                .sleep_until_on(hart(), until)
                 .expect("running thread")
             {
                 reschedule();
@@ -2192,6 +2221,7 @@ pub fn wait_deadline_registered(
 /// re-check).
 pub fn wake_many(tids: &[Tid]) {
     irq::off(|| {
+        debug_assert_no_object_lock();
         for &tid in tids {
             if sched().state(tid) == Some(State::Blocked) {
                 WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2216,9 +2246,11 @@ pub fn wake_many_quiet(tids: &[Tid]) {
 }
 
 /// `wake_many` by a thread that is about to block (a `channel_call` that queued its request, L24): each woken thread is placed on this hart with no IPI
-/// and runs here when the caller blocks. Interrupts off, as `wake_many`; the big lock is held.
+/// and runs here when the caller blocks. The section that queued the request set the hart's `wake_sync` flag, and the delivery that follows the section
+/// (`user::deliver_wakes`, after the object lock is let go, WOB2) calls this instead of `wake_many`; like it, it is made with the object lock **not** held (K4).
 pub fn wake_many_sync(tids: &[Tid]) {
     irq::off(|| {
+        debug_assert_no_object_lock();
         for &tid in tids {
             if sched().state(tid) == Some(State::Blocked) {
                 WAKES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2358,23 +2390,29 @@ pub fn wake_stat(which: u64) -> u64 {
             crate::dtb::boot_arg_value("hostports=").map_or(0, |v| kcore::testlog::host_ports(&v))
         }
         // 340: which half of the 4 GiB kernel-only boot the kernel line asks for (`kpart=rest`: 1, every Kernel test but the thread-window one;
-        // `kpart=threads`: 2, that one test alone; 0 for any other boot: it runs with the rest). The 4 GiB boot outgrew its 300 s budget as one boot (TESTING.md, Budgets)
+        // `kpart=threads`: 2, that one test alone; `kpart=noswap`: 3, every Kernel test but the three heavy swap tests; `kpart=swap`: 4, those three alone; 0 for any other boot: it runs with the rest). The 4 GiB boot outgrew its 300 s budget as one boot (TESTING.md, Budgets)
         340 => {
             if crate::dtb::boot_arg_present("kpart=rest") {
                 1
             } else if crate::dtb::boot_arg_present("kpart=threads") {
                 2
+            } else if crate::dtb::boot_arg_present("kpart=noswap") {
+                3
+            } else if crate::dtb::boot_arg_present("kpart=swap") {
+                4
             } else {
                 0
             }
         }
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
-        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test); CI runs the two as parallel jobs (TESTING.md, OD121)
+        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test), 7 `shard=c` (the slowest tests of what was `a`; the list is in the suite); CI runs a, b and c as parallel jobs (TESTING.md, OD121, Budgets)
         13 => {
             if crate::dtb::boot_arg_present("shard=a") {
                 1
             } else if crate::dtb::boot_arg_present("shard=b") {
                 2
+            } else if crate::dtb::boot_arg_present("shard=c") {
+                7
             } else if crate::dtb::boot_arg_present("shard=x") {
                 5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
             } else if crate::dtb::boot_arg_present("shard=e") {

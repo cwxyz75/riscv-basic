@@ -137,7 +137,7 @@ pub fn ask_on_refusal(
 /// The negative-control kernels' switches (the `fault-*` features of `kernel`): each is off in every real kernel.
 #[derive(Clone, Copy, Default)]
 pub struct Faults {
-    /// `fault-skip-forced-touch`: a replaced handle is not reported to the wait table.
+    /// `fault-skip-forced-touch`: the waiters registered through a replaced handle are not woken.
     pub skip_forced_touch: bool,
 }
 
@@ -364,10 +364,11 @@ fn ipc_handle_replace(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
         .handles
         .replace(c.objs, h(a, 0), Rights(a[1] as u32))
         .map_err(|e| (e, None, None))?;
-    // (the negative-control kernel forgets the forced touch: a waiter on the replaced handle
-    // must then sleep on, and the test that guards the wake must fail)
+    // (the negative-control kernel loses the wake of the waiters registered through the replaced handle: they must then sleep on, and the test that
+    // guards the wake must fail)
     if c.faults.skip_forced_touch {
-        c.objs.take_dirty();
+        let n = c.objs.take_notify();
+        c.objs.recycle_notify(n);
     }
     Ok((Some(nh.0), None))
 }

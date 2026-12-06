@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: obj-split
-blocked_by: [WOB0]
+blocked_by: []
 refs: [OSP0, OD276, T70, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 ---
 

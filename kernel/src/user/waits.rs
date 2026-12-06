@@ -1,6 +1,7 @@
 //! The blocking syscalls: `object_wait`, `port_wait`, `futex_wait`, `channel_call`.
 
 use super::*;
+use kcore::observe::{ObsKind, Via};
 use kcore::pifutex::Owner;
 
 /// The signal word of `h` in the calling process (0 if it names nothing). Interrupts off.
@@ -12,79 +13,74 @@ pub(super) fn signals_now(h: Handle) -> Result<u32, Status> {
     })
 }
 
-/// Register `thread` as waiting for `mask` on the object the calling process's handle `h` names (just
-/// before it sleeps; interrupts off, lock held). A handle that names nothing has no registration (its
-/// wait ended already: the predicate was true).
-pub(super) fn register_wait(thread: Tid, h: Handle, mask: u32) {
-    register_wait_kind(thread, h, mask, false);
+/// Register `thread` as an observer of the object the calling process's handle `h` names, waiting for any of `mask` (just before it sleeps; interrupts off,
+/// lock held, after the predicate was found false and the thread prepared to block: PK1). The registration is made **through** the handle (the table's identity
+/// and the handle's value), so that the handle's removal wakes this waiter and no other's. A handle that names nothing has no registration (its wait ended
+/// already: the predicate was true). Whether the thread is registered or needs no registration (false: no room, `thread::wait_deadline_registered` polls).
+pub(super) fn register_wait(thread: Tid, h: Handle, mask: u32) -> bool {
+    register_wait_kind(thread, h, ObsKind::Mask(mask))
 }
 
-/// `register_wait` for a thread in `port_wait` or `port_wait_many`: it polls the port when it wakes, so the port wakes one such waiter at a time
-/// (L21b). Any other wait on a port (`object_wait` on its READABLE) is released with the rest and takes no baton.
-pub(super) fn register_poll_wait(thread: Tid, h: Handle) {
-    register_wait_kind(thread, h, abi::signals::READABLE, true);
+/// `register_wait` for a thread in `port_wait` or `port_wait_many`: it polls the port when it wakes, so the port wakes one such waiter at a time and relies on the
+/// poll to pass the wake on (L21b). Any other wait on a port (`object_wait` on its READABLE) is released with the rest and takes no baton.
+pub(super) fn register_poll_wait(thread: Tid, h: Handle) -> bool {
+    register_wait_kind(thread, h, ObsKind::Poller(abi::signals::READABLE))
 }
 
-/// The port the calling process's handle `h` names, touched (logged) so that the commit after a wait looks at it again: a thread woken by the baton
-/// that cannot poll (a bad buffer, a handle that went) must still pass it on (L21b).
-pub(super) fn touch_port_of(h: Handle) {
+/// The port the calling process's handle `h` names (None when it names no port).
+fn port_obj_of(h: Handle) -> Option<kcore::object::ObjId> {
     locked_state(|s| {
-        let Ok(pid) = caller_pid(s) else { return };
-        if let Some(entry) = s.procs.get(&pid).and_then(|p| p.handles.get(h).ok()) {
-            if matches!(s.objs.get(entry.obj), Some(ipc::KObj::Port(_))) {
-                s.objs.touch(entry.obj);
-            }
+        let pid = caller_pid(s).ok()?;
+        let entry = s.procs.get(&pid).and_then(|p| p.handles.get(h).ok())?;
+        matches!(s.objs.get(entry.obj), Some(ipc::KObj::Port(_))).then_some(entry.obj)
+    })
+}
+
+/// The port `obj`, settled again so that the waiters behind a woken poller are looked at: a thread woken by the baton that cannot poll (a bad buffer, a handle that
+/// went, even this thread's own) must still pass it on (L21b). By the port's identity, not through a handle: the handle may be gone by now.
+pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
+    locked_state(|s| {
+        if matches!(s.objs.get(obj), Some(ipc::KObj::Port(_))) {
+            s.objs.settle_port(obj);
         }
     });
 }
 
-/// An R point of the blocking calls (T177): make the calling thread known to the wait table, with room for everything it can register or be woken by.
+/// An R point of the blocking calls (T177): make the calling thread known to the observers, with room for everything it can register or be woken by.
 /// Idempotent; no memory is `NoMemory` and nothing has changed.
 pub(super) fn admit_caller() -> Result<(), ReplyErr> {
     locked_state(|s| {
-        s.waits
-            .admit(thread::current())
+        s.objs
+            .obs_admit(thread::current())
             .map_err(|_| Status::NoMemory)
     })
     .map_err(|e| (e, None, None))
 }
 
-fn register_wait_kind(thread: Tid, h: Handle, mask: u32, poller: bool) {
+fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> bool {
     with_state(|s| {
         let Some(pid) = s.pid_of(thread) else {
-            return;
+            return true;
         };
         let Some(p) = s.procs.get(&pid) else {
-            return;
+            return true;
         };
-        if let Ok(entry) = p.handles.get(h) {
-            if matches!(s.objs.get(entry.obj), Some(ipc::KObj::Port(_))) {
-                // (a port's READABLE follows what it binds: the table remembers which touches can release its waiters, L21a)
-                if poller {
-                    s.waits.register_poller(thread, entry.obj, mask);
-                } else {
-                    s.waits.register_port(thread, entry.obj, mask);
-                }
-            } else {
-                s.waits.register(thread, entry.obj, mask);
-            }
+        let via = Via {
+            table: p.handles.id(),
+            handle: h.0,
+        };
+        match p.handles.get(h) {
+            // (a port's READABLE follows what it binds: its own stored word does, kept by every binding's settle)
+            Ok(entry) => s.objs.obs_register(thread, entry.obj, kind, via).is_ok(),
+            Err(_) => true,
         }
     })
 }
 
-/// Register `thread` to wait for the reply with `txid` on the channel end the calling process's handle `h` names (a `channel_call`, L21d).
-pub(super) fn register_call_wait(thread: Tid, h: Handle, txid: u32) {
-    with_state(|s| {
-        let Some(pid) = s.pid_of(thread) else {
-            return;
-        };
-        let Some(p) = s.procs.get(&pid) else {
-            return;
-        };
-        if let Ok(entry) = p.handles.get(h) {
-            s.waits.register_call(thread, entry.obj, txid);
-        }
-    })
+/// Register `thread` to wait for the reply with `txid` on the channel end the calling process's handle `h` names (a `channel_call`, L21d): woken by that
+/// reply (found through the end's map, not by a look at its queue) or by the peer going. Whether it is registered (false: no room for the map's entry).
+pub(super) fn register_call_wait(thread: Tid, h: Handle, txid: u32) -> bool {
+    register_wait_kind(thread, h, ObsKind::Call(txid))
 }
 
 /// The calling process alone, for a `ksys` function that touches no memory and no ledger (T304: no address space, none of the memory locks).
@@ -125,9 +121,6 @@ pub(super) fn object_wait(a: [u64; 6]) -> Reply {
         admit_caller()?;
         // A handle that stops naming anything ends the wait (the report below then says so).
         let me = thread::current();
-        // (anything a kernel thread touched without committing goes first: a thread must not sleep
-        // while a change it should have seen is still in the log)
-        commit_wake();
         // The signal word that ended the wait, read under the lock in the same step that decided it: another thread may clear the signal
         // (an `interrupt_ack`, a read) once the lock is let go, and a wait whose condition held must not then report TIMED_OUT before
         // its deadline (SYSCALLS.md: TIMED_OUT only when the deadline arrived first).
@@ -150,7 +143,7 @@ pub(super) fn object_wait(a: [u64; 6]) -> Reply {
             || register_wait(me, h, mask),
             deadline,
         );
-        locked_state(|s| s.waits.forget(me));
+        locked_state(|s| s.objs.obs_forget(me));
         if let Some(s) = met {
             return ksys::object_wait_report(Ok(s), &w, take_interrupt);
         }
@@ -657,9 +650,9 @@ pub(super) fn wake_pager_waiters() {
         let Some(w) = batch.get(..n).filter(|w| !w.is_empty()) else {
             return;
         };
-        // (T324: with interrupts off for the whole of the section (`irq::off` makes its preemption point after it), so that a woken thread that preempts this one does so after the section, not inside it: it would
-        // run with this hart's class-N count raised, and a thread that allocates after its wait, as a call that is tried again does, would take class N's allocations)
-        irq::off(|| crate::heap::nofail(|| thread::wake_many_quiet(w)));
+        // (T324: `wake_ids` makes them with interrupts off for the whole of the section, so that a woken thread that preempts this one does so after it, not inside it, and
+        // with no object lock held: a fault holds it, and lets it go for the wakes)
+        super::wake::wake_ids(w);
     }
 }
 
@@ -697,8 +690,8 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
     if !any_state(|s| s.pagers.waiting(me)) {
         return Ok(());
     }
-    // (the request is in the pager's channel: its reader must see it)
-    commit_wake();
+    // (the request is in the pager's channel: its reader must see it, so what this fault's handling made is woken before the thread sleeps: a fault holds the lock)
+    crate::bkl::flush_wakes();
     loop {
         // a request that did not fit in a full channel is tried again every 10 ms, by the waiters of that pager
         // (T324: a swap area's requests that were built and not written count too)
@@ -748,7 +741,7 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
             ksys::pager::pager_flush(s, &mut mem, need.pager);
         });
         wake_pager_waiters();
-        commit_wake();
+        crate::bkl::flush_wakes();
     }
     // a fault ignores `thread_interrupt` (the flag stays for the next blocking call); a call that was interrupted or killed while it waited
     // reports INTERRUPTED and takes the flag
@@ -793,12 +786,10 @@ fn port_may_wait(deadline: u64) -> bool {
 #[inline(never)]
 fn port_block(h: Handle, deadline: u64) -> Result<(), ReplyErr> {
     admit_caller()?;
-    // (the poll before may have touched the port; tell the wait table before sleeping, so that no
-    // thread goes to sleep, and the lock is released, with signal changes still in the log)
-    commit_wake();
-    // Ready, killed, or the handle stopped naming a port (the poll then says so). The thread is
-    // registered on the port: the wait table re-evaluates a port's signal (which follows its
-    // bindings) when an object it binds, or the port, was touched (L21a).
+    let port = port_obj_of(h);
+    // Ready, killed, or the handle stopped naming a port (the poll then says so). The thread is registered as a poller of the port, an observer of its stored
+    // word (which follows its bindings, kept by every binding's settle: L21a); the check and the registration are one section, so a binding made ready
+    // after the poll wakes it.
     let me = thread::current();
     thread::wait_deadline_registered(
         || {
@@ -809,8 +800,10 @@ fn port_block(h: Handle, deadline: u64) -> Result<(), ReplyErr> {
         || register_poll_wait(me, h),
         deadline,
     );
-    locked_state(|s| s.waits.forget(me));
-    touch_port_of(h); // (the wake may have been the baton: it is passed on whatever the poll does)
+    locked_state(|s| s.objs.obs_forget(me));
+    if let Some(port) = port {
+        touch_port_obj(port); // (the wake may have been the baton: it is passed on whatever the poll does, and whatever became of the handle)
+    }
     Ok(())
 }
 
@@ -867,7 +860,7 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
     admit_caller()?; // (before anything is sent: the wait below registers without allocating)
                      // the request: read the record, check it, send (an interrupt already pending ends the call before anything is sent)
     let call = in_process_mem(|s, space, mem, me| {
-        ksys::channel_call_send_staged(
+        let sent = ksys::channel_call_send_staged(
             s,
             (space, mem),
             me,
@@ -875,9 +868,14 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
             a,
             staged,
             take_interrupt_in,
-        )
+        );
+        if sent.is_ok() {
+            // (the request is queued and this thread blocks next: the server it wakes, at the end of this section, runs on this hart, L24)
+            super::wake::ask_sync_wake();
+        }
+        sent
     })?;
-    notify_sync(); // (the request is queued and this thread blocks next: the server it wakes runs on this hart, L24)
+    notify_sync(); // (the cleanup the send owes)
                    // Wait for the reply with that transaction id (or the peer closing, or the deadline).
     call_reply(&call)
 }
@@ -899,13 +897,12 @@ fn call_reply(call: &ksys::Call) -> Reply {
     let mut wait = true;
     loop {
         if core::mem::take(&mut wait) {
-            commit_wake();
             thread::wait_deadline_registered(
                 &ready,
                 || register_call_wait(me, call.ch, call.txid),
                 call.deadline,
             );
-            locked_state(|s| s.waits.forget(me));
+            locked_state(|s| s.objs.obs_forget(me));
         }
         let mut deferred = None;
         let mut r = locked_state(|s| {

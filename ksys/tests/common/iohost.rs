@@ -606,7 +606,7 @@ impl<'m> Host<'m> {
             };
             let out = self.store.fault(rec, self.clock, 1000);
             if let Some(obj) = out.tag.and_then(ObjId::from_words) {
-                ipc::iodomain_set_fault(&mut self.w.objs, obj, true);
+                ipc::iodomain_fault_added(&mut self.w.objs, obj);
             }
         }
         let head = self.fq.head();

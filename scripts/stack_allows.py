@@ -87,6 +87,8 @@ BOOT = {
     ("kcore/src/aspace.rs", "audit_maps"),
     ("kcore/src/buddy.rs", "audit"),
     ("kcore/src/ipc.rs", "port_audit"),
+    ("kcore/src/observe.rs", "obs_audit"),
+    ("kcore/src/observe.rs", "obs_audit_waiting"),
     ("kcore/src/donate.rs", "audit"),
     ("kcore/src/timer.rs", "audit"),
     ("kcore/src/pifutex.rs", "audit"),

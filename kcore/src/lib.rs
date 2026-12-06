@@ -66,6 +66,7 @@ pub mod memmap;
 pub mod msiid;
 pub mod name;
 pub mod object;
+pub mod observe;
 pub mod pagemap;
 pub mod pager;
 pub mod pagetable;
@@ -93,7 +94,6 @@ pub mod unmapbatch;
 pub mod usercopy;
 pub mod usync;
 pub mod vmofam;
-pub mod wait;
 pub mod watchdog;
 
 use frame::FrameDb;

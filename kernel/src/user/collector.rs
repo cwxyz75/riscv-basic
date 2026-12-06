@@ -78,7 +78,7 @@ pub fn start() {
 pub fn kick() {
     let tid = TID.load(Ordering::Acquire);
     if tid != 0 {
-        thread::wake(tid);
+        super::wake::wake_id(tid);
     }
 }
 
@@ -130,7 +130,7 @@ pub(super) fn triggers(
     wake
 }
 
-/// The memory-pressure level moved (the wake commit brings the pressure objects to it, in the section that sees the change, T320): the same trigger, once per change.
+/// The memory-pressure level moved (the end of the section that sees the change brings the pressure objects to it, T320): the same trigger, once per change.
 /// Returns whether the caller wakes the collector (after the section).
 pub(super) fn level_moved_objs(objs: &mut ipc::Kobjs, level: kcore::pressure::Level) -> bool {
     let ask = objs.on_pressure(level);
@@ -203,8 +203,8 @@ fn main(_: usize) {
         );
         count(unit, false);
         if matches!(unit, ksys::Unit::Slice(_) | ksys::Unit::Release) {
-            // (what a unit destroyed: the pages of a VMO, a process whose last handle was in a cycle, the waiters of the peers it closed; the commit of the wakes
-            // is the section's own, `commit_if_dirty`)
+            // (what a unit destroyed: the pages of a VMO, a process whose last handle was in a cycle, the waiters of the peers it closed; the answer the observers gave
+            // is taken at the end of the section, `bkl::unlock`)
             notify();
         }
         // (KW1: a preemption point between two units)
@@ -238,6 +238,10 @@ pub fn stat(s: &UserState, which: u64) -> Option<u64> {
         329 => REFUSAL_ASKS.load(Ordering::Relaxed),
         330 => LIFTS.load(Ordering::Relaxed),
         331 => PRESSURE_ASKS.load(Ordering::Relaxed),
+        // 333 and 334: the slices of owed references paid since boot by anyone, and the part of them paid by the collector and creating calls' rounds (the rest are
+        // the loops of `handle_close`, exits and teardowns)
+        333 => s.objs.slices_paid(),
+        334 => s.off_path_slices,
         _ => return None,
     })
 }

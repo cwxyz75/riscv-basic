@@ -521,7 +521,7 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
         if crate::thread::need_resched_pending() {
             crate::bkl::lock();
             crate::thread::switch_if_designated();
-            crate::user::commit_wake();
+            crate::bkl::flush_wakes();
             crate::thread::preempt_point();
             crate::user::activate_current(frame);
             crate::bkl::unlock();
@@ -531,7 +531,7 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
         if crate::thread::yield_fast() {
             crate::bkl::lock();
             crate::thread::switch_if_designated();
-            crate::user::commit_wake();
+            crate::bkl::flush_wakes();
             crate::thread::preempt_point();
             crate::user::activate_current(frame);
             crate::heap::service();
@@ -604,7 +604,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             } else {
                 crate::bkl::lock();
                 crate::thread::switch_if_designated();
-                crate::user::commit_wake();
+                crate::bkl::flush_wakes();
                 crate::thread::preempt_point();
                 crate::user::activate_current(frame);
                 crate::heap::service();
@@ -615,7 +615,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             crate::fp::trap_entry(frame);
             let _ = crate::thread::timer_interrupt();
             crate::thread::switch_if_designated();
-            crate::user::commit_wake();
+            crate::bkl::flush_wakes();
             crate::thread::preempt_point();
             crate::user::activate_current(frame);
             crate::heap::service();
@@ -653,7 +653,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             || !crate::user::return_to_user_is_quiet(entry_epoch)
         {
             crate::bkl::lock();
-            crate::user::commit_wake();
+            crate::bkl::flush_wakes();
             crate::thread::preempt_point();
             crate::user::activate_current(frame);
             crate::heap::service();
@@ -664,8 +664,8 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         crate::fp::trap_entry(frame);
         trap_body(frame);
         if from_user {
-            // whatever this trap touched is committed before the lock is released (W1)
-            crate::user::commit_wake();
+            // whatever this trap touched is woken before the switch it asks for (the wakes themselves are made as the lock is let go)
+            crate::bkl::flush_wakes();
             // the return to user mode is a defined point for the switch a wake asked for (X7)
             crate::thread::preempt_point();
             // (a switch away and back: load this thread's address space again, as every other path through `trap_body` does)
@@ -706,9 +706,7 @@ fn window_trap(frame: &mut TrapFrame, cause: u64) {
         let mut ask = reasons & crate::percpu::IPI_RESCHED != 0 && crate::thread::reschedule_fast();
         if devices || crate::aia::has_work() {
             crate::bkl::lock();
-            if crate::aia::deliver(crate::user::irq_fired) {
-                crate::user::wake_signal_waiters();
-            }
+            crate::aia::deliver(crate::user::irq_fired);
             ask = true;
             crate::bkl::unlock();
         }
@@ -792,9 +790,7 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
         // placed on an online hart and poked like any wake; this hart does not schedule or service the heap from it (it is draining or
         // parked, and a switch made here left a runnable thread unserved). The inter-hart part then takes its usual path.
         crate::bkl::lock();
-        if crate::aia::deliver(crate::user::irq_fired) {
-            crate::user::wake_signal_waiters();
-        }
+        crate::aia::deliver(crate::user::irq_fired);
         crate::bkl::unlock();
         if ipi {
             ipi_trap(frame);
@@ -807,13 +803,10 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
     crate::fp::trap_entry(frame);
     let any = crate::aia::deliver(crate::user::irq_fired);
     if (any || reasons & crate::percpu::IPI_RESCHED != 0) && crate::thread::scheduler_ready() {
-        if any {
-            crate::user::wake_signal_waiters();
-        }
         crate::thread::reschedule_this_hart();
     }
     if from_user {
-        crate::user::commit_wake();
+        crate::bkl::flush_wakes();
         crate::thread::preempt_point();
         crate::user::activate_current(frame);
     }

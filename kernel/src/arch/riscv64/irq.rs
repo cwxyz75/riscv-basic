@@ -67,13 +67,13 @@ pub fn without<R>(f: impl FnOnce() -> R) -> R {
     let started = crate::latency::off_begin(was);
     crate::bkl::lock();
     let r = f();
-    // the outermost critical section ends here: what it touched is committed to the waiters before the lock is let go (W1', L20), and it is a defined
-    // point for a switch a wake asked for (SCHED-SMP-SPEC X7)
-    if crate::percpu::this().bkl_depth.get() == 1 {
-        crate::user::commit_if_dirty();
+    // the outermost critical section ends here: what it collected for the waiters is taken under the lock and the waiters are woken after it is let go (W-SPEC
+    // item 5, `bkl::unlock`), and the end is a defined point for a switch a wake asked for (SCHED-SMP-SPEC X7)
+    let outermost = crate::percpu::this().bkl_depth.get() == 1;
+    crate::bkl::unlock();
+    if outermost {
         crate::thread::preempt_point();
     }
-    crate::bkl::unlock();
     crate::latency::off_end(started, site);
     restore(was);
     r

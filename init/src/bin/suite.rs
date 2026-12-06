@@ -316,17 +316,18 @@ impl LockTakes {
 /// sections: the trap entry (`bkl::lock` around `fp::trap_entry`, 1) and the way back to user mode (`park_while_stopped`, `apply_pending_regs` and
 /// `activate_current`, one section each: 3); the tail's own take happens only when a switch, the heap or a kill is pending, which can only add
 /// (hence the least of several attempts). Then:
-/// * `handle_duplicate` (`object_call`): the call's section (`irq::without(dispatch)`, 1) and `commit_wake` (1; the call is not in the list that
-///   runs `notify`, and a duplicate grows no table, so `settle_handle_table` returns before the lock): 2.
+/// * `handle_duplicate` (`object_call`): the call's section (`irq::without(dispatch)`, 1; what it leaves for the waiters is taken at its end, and woken after the
+///   lock is let go, WOB2: no section of its own; the call is not in the list that runs `notify`, and a duplicate grows no table, so `settle_handle_table`
+///   returns before the lock): 1.
 /// * `handle_close` (`object_call`): the call's section (1), the release of what the close left owed (`release_step`, one `locked_state`: 1, the close of
-///   a duplicate leaves nothing owed), the reap of closed job exception channels (`locked_state`, 1, nothing owed after), `notify` (`bkl::ensure`: 1)
-///   and `commit_wake` (1): 5.
+///   a duplicate leaves nothing owed), the reap of closed job exception channels (`locked_state`, 1, nothing owed after) and `notify` (`bkl::ensure`: 1;
+///   the cleanup and the pager steps inside it are in that section): 4.
 ///
-/// So 4 + 2 + 4 + 5 = 15 in all (a first boot of this test read 6 for the duplicate alone and 9 for the close alone, which is how the fixed 4 was
+/// So 4 + 1 + 4 + 4 = 13 in all (a first boot of this test read 6 for the duplicate alone and 9 for the close alone, which is how the fixed 4 was
 /// found: a count by reading only the call's own path had said 7). Two controls: an empty bracket costs nothing (the readings' own sections are taken out), and a call over memory (`vmo_write` into a
 /// new VMO takes the caller's `AS`) moves the `AS` counter, so the zero below is not a counter that never moves.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = (4 + 2) + (4 + 5);
+    const OBJ_SECTIONS: u64 = (4 + 1) + (4 + 4);
     let e = event()?;
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
     let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
@@ -7173,11 +7174,24 @@ fn handle_close_takes_windows_in_slices() -> Outcome {
         head = (a, b);
     }
     sys::handle_close(head.0);
+    let (paid0, off0) = (sys::debug_stat(333), sys::debug_stat(334));
     let r = sys::handle_close(head.1);
-    let got = windows_of_last_call();
+    let mine = windows_of_last_call(); // (the call before it: read before any other call)
+    let (paid, off) = (sys::debug_stat(333) - paid0, sys::debug_stat(334) - off0);
     ensure_eq!(st(r), Some(S::Ok), "close the head");
+    // What a close leaves owed is the registry's, not the call's: whichever section runs next pays a slice of it, and on a second hart that is the collector
+    // (it sleeps on `owed() > 0`), which takes a preemption point of its own after each slice (`collector::main`). So the call's own windows (`mine`, the
+    // slices it paid less the last) are only the part of the chain's windows it paid for; the collector's slices (`off`: a share that varies with the timing,
+    // 5 of the 9 windows were the call's on a CI runner, red smoke 47627491990, and all 8 on a quiet host) are windows of the same chain. What the call
+    // promises is that no slice is more than 256 references (so the chain takes at least 2400 / 256 of them) and that a slice is never followed by another
+    // without a window, whoever pays it.
+    ensure!(
+        paid >= 2 * LINKS / 256,
+        "handle_close: {paid} slices paid for 2400 references: slices of more than 256"
+    );
+    println!("kw1: handle_close: {paid} slices, {off} paid by the collector, {mine} windows of the call's own");
     // (two objects a link, each a reference to release)
-    at_least_between_slices("handle_close", got, 2 * LINKS, 256)?;
+    at_least_between_slices("handle_close", mine + off, 2 * LINKS, 256)?;
     Ok(())
 }
 
@@ -14251,7 +14265,19 @@ fn a_thread_handle_closed_early_is_harmless() -> Outcome {
 
 /// Many children each trying to start seven threads: the system-wide limit must turn into
 /// NO_MEMORY for the children, never a kernel out-of-memory panic.
+///
+/// The launcher runs above the hogs (31, the children's threads are 10) and gives them a nap before it kills them. At equal priority each child made the next launch
+/// slower, as the hogs took the harts from the thread that was making them (a launch took 17 ms for the first child and 2 s for the thirty-seventh: 52 s to 59 s on a quiet
+/// host, 74 s to over 180 s on the CI runners, where the 180 s without a line of output is the harness's stall: red smoke 47622416265), so what the test cost depended on the
+/// host and not on what it checks. The children still run, and start their threads, while the launcher sleeps.
 fn a_thread_hog_cannot_exhaust_the_kernel() -> Outcome {
+    let _ = sys::thread_set_sched(0, 31, 0);
+    let r = hog_children();
+    let _ = sys::thread_set_sched(0, 10, 0);
+    r
+}
+
+fn hog_children() -> Outcome {
     let mut ps = [0u64; 40];
     let mut n = 0;
     while n < ps.len() {
@@ -14262,6 +14288,8 @@ fn a_thread_hog_cannot_exhaust_the_kernel() -> Outcome {
         }
         n += 1;
     }
+    // (the children start their seven threads now: the launcher is asleep, the harts are theirs)
+    nap(1500)?;
     for &p in &ps[..n] {
         sys::process_kill(p, 1);
     }
@@ -14421,6 +14449,293 @@ fn replacing_a_handle_ends_a_siblings_wait() -> Outcome {
         S::BadHandle.code(),
         "the wait reports BAD_HANDLE"
     );
+    Ok(())
+}
+
+/// WOB2: a handle closed is not a wake for the threads that wait on something else. Eight threads wait on eight events; 600 other handles are made and closed.
+/// The old design noted every close in a log and woke every waiter to look again (a spurious wake each, 4800 over the run); a wait is now an observer on
+/// the list of its own object, and a close reaches only the observers made through the handle it removes. The same 600 closes without the bystanders are
+/// the baseline (the scheduler's own wakes, a timer's, are in both); the bystanders add none. Then one of them is signalled, and wakes: the count counts.
+fn closing_many_handles_wakes_no_bystander() -> Outcome {
+    const N: usize = 600;
+    fn churn() -> Result<(u64, u64), Detail> {
+        let mut spare = Vec::new();
+        for _ in 0..N {
+            spare.push(event()?);
+        }
+        nap_ticks(2);
+        let before = (sys::debug_stat(1), sys::debug_stat(2));
+        for h in spare {
+            ok(sys::handle_close(h), "close")?;
+        }
+        Ok((sys::debug_stat(1) - before.0, sys::debug_stat(2) - before.1))
+    }
+    let quiet = churn()?;
+    let mut evs = Vec::new();
+    for _ in 0..8 {
+        let e = event()?;
+        new_thread(bystander, e as usize)?;
+        evs.push(e);
+    }
+    nap_ticks(5); // let them block
+    let busy = churn()?;
+    let line = alloc::format!(
+        "wob2: closing {N} handles: quiet {} spurious {} wakes; with 8 bystanders {} spurious {} wakes",
+        quiet.0, quiet.1, busy.0, busy.1
+    );
+    sys::debug_write(line.as_bytes());
+    let wakes_before = sys::debug_stat(2);
+    for e in &evs {
+        sys::event_signal(*e, 0, 1 << 24);
+    }
+    nap_ticks(3);
+    let signalled = sys::debug_stat(2) - wakes_before;
+    for e in evs {
+        sys::handle_close(e);
+    }
+    ensure!(
+        busy.0 <= quiet.0 + 8,
+        "closing {N} handles woke bystanders for nothing: {} spurious wakes against {} without them",
+        busy.0,
+        quiet.0
+    );
+    ensure!(
+        busy.1 <= quiet.1 + 8,
+        "closing {N} handles woke bystanders: {} wakes against {} without them",
+        busy.1,
+        quiet.1
+    );
+    ensure!(
+        signalled >= 8,
+        "a signal still wakes the waiters of the object ({signalled} wakes for 8 waiters)"
+    );
+    Ok(())
+}
+
+static ANOTHER_STATUS: AtomicU32 = AtomicU32::new(99);
+
+/// `arg` is an event handle: wait for user signal 0 and record how the wait ended (`ANOTHER_STATUS`).
+extern "C" fn waiter_through_one_handle(arg: usize) -> ! {
+    let r = sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + SLOW_MS);
+    ANOTHER_STATUS.store(r.status as u32, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// WOB2: closing another handle to the object a thread waits on, or replacing one, does not wake it: only the observers made through the handle that went
+/// are ended (L21c). The waiter waits through `ev`; a duplicate is made and closed, over and over, and the waiter stays asleep with no spurious wake;
+/// closing `ev` itself ends the wait with BAD_HANDLE.
+fn closing_another_handle_wakes_nobody() -> Outcome {
+    let ev = event()?;
+    ANOTHER_STATUS.store(99, Ordering::SeqCst);
+    let t = new_thread(waiter_through_one_handle, ev as usize)?;
+    nap_ticks(5); // it blocks
+    let before = (sys::debug_stat(1), sys::debug_stat(2));
+    for _ in 0..50 {
+        let d = ok(sys::handle_duplicate(ev, Rights::SAME.0), "duplicate")?.a1 as u64;
+        ok(sys::handle_close(d), "close the duplicate")?;
+    }
+    let after = (sys::debug_stat(1), sys::debug_stat(2));
+    ensure_eq!(
+        ANOTHER_STATUS.load(Ordering::SeqCst),
+        99,
+        "the waiter is still asleep after 50 closes of another handle"
+    );
+    ensure!(
+        after.0 - before.0 <= 2 && after.1 - before.1 <= 4,
+        "closing another handle woke someone: {} spurious wakes and {} wakes over 50 closes",
+        after.0 - before.0,
+        after.1 - before.1
+    );
+    // the handle it waits through ends the wait
+    ok(sys::handle_close(ev), "close the handle it waits through")?;
+    let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
+    ensure_eq!(w.status, 0, "the waiter ended");
+    ensure_eq!(
+        ANOTHER_STATUS.load(Ordering::SeqCst) as i32,
+        S::BadHandle.code(),
+        "its wait reports BAD_HANDLE"
+    );
+    sys::handle_close(t);
+    Ok(())
+}
+
+const REPLY_CALLERS: usize = 16;
+static CALL_END: AtomicU64 = AtomicU64::new(0);
+static CALL_REPLIED: [AtomicU32; REPLY_CALLERS] = [const { AtomicU32::new(0) }; REPLY_CALLERS];
+
+/// Caller `arg` of `REPLY_CALLERS` on the shared end `CALL_END`: it calls with transaction id `arg + 1` and records the byte of the reply that says whose it is.
+extern "C" fn reply_caller(arg: usize) -> ! {
+    let txid = (arg as u32) + 1;
+    let mut req = [0u8; 6];
+    req[..4].copy_from_slice(&txid.to_le_bytes());
+    req[4] = b'q';
+    req[5] = arg as u8;
+    let mut reply = [0u8; 8];
+    let r = call_on(CALL_END.load(Ordering::SeqCst), &req, &mut reply);
+    let ok = r.status == 0 && reply[4] == b'r' && reply[5] == arg as u8;
+    CALL_REPLIED[arg].store(if ok { 1 } else { 2 }, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+fn call_on(ch: u64, req: &[u8], reply: &mut [u8]) -> Ret {
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: req.len() as u32,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: reply.len() as u32,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + SLOW_MS,
+    };
+    sys::channel_call(ch, &args)
+}
+
+/// WOB2: a reply wakes its caller and nobody else. Sixteen threads call on one client end at once (sixteen transaction ids waited for on one object); a server
+/// answers them in the reverse of the order they asked, and after each reply exactly that caller has its answer, the others are still waiting, and no thread
+/// was woken for nothing: the work of a reply does not depend on how many callers are waiting behind it.
+fn a_reply_wakes_only_its_caller() -> Outcome {
+    let (client, server) = channel()?;
+    CALL_END.store(client, Ordering::SeqCst);
+    for c in &CALL_REPLIED {
+        c.store(0, Ordering::SeqCst);
+    }
+    for i in 0..REPLY_CALLERS {
+        new_thread(reply_caller, i)?;
+    }
+    // the sixteen requests, read in the order they came
+    let mut asked = Vec::new();
+    let mut buf = [0u8; 8];
+    let t0 = sys::clock_get();
+    while asked.len() < REPLY_CALLERS {
+        ensure!(
+            sys::clock_get() < t0 + SLOW_MS,
+            "the callers' requests came"
+        );
+        let r = sys::channel_read(server, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+        if r.status == 0 {
+            asked.push((u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]), buf[5]));
+        } else {
+            sys::object_wait(server, sig::READABLE, sys::clock_get() + 50);
+        }
+    }
+    nap_ticks(3); // the last caller blocks
+    let before = (sys::debug_stat(1), sys::debug_stat(2));
+    let mut spurious_total = 0;
+    let mut wakes_total = 0;
+    for (round, &(txid, who)) in asked.iter().rev().enumerate() {
+        let mut rep = [0u8; 6];
+        rep[..4].copy_from_slice(&txid.to_le_bytes());
+        rep[4] = b'r';
+        rep[5] = who;
+        let a = (sys::debug_stat(1), sys::debug_stat(2));
+        ensure_eq!(
+            st(sys::channel_write(
+                server,
+                rep.as_ptr(),
+                6,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "reply"
+        );
+        let t = sys::clock_get();
+        while CALL_REPLIED[who as usize].load(Ordering::SeqCst) == 0 {
+            ensure!(sys::clock_get() < t + 5000, "caller {who} got its reply");
+            sys::thread_yield();
+        }
+        let b = (sys::debug_stat(1), sys::debug_stat(2));
+        spurious_total += b.0 - a.0;
+        wakes_total += b.1 - a.1;
+        ensure_eq!(
+            CALL_REPLIED[who as usize].load(Ordering::SeqCst),
+            1,
+            "caller {who} got its own reply"
+        );
+        // the callers behind it (asked earlier, answered later) are still waiting
+        for &(_, other) in asked.iter().rev().skip(round + 1) {
+            ensure_eq!(
+                CALL_REPLIED[other as usize].load(Ordering::SeqCst),
+                0,
+                "caller {other} was not woken by the reply to {who}"
+            );
+        }
+    }
+    let line = alloc::format!(
+        "wob2: {REPLY_CALLERS} replies on one shared end: {spurious_total} spurious {wakes_total} wakes (over the run {} and {})",
+        sys::debug_stat(1) - before.0,
+        sys::debug_stat(2) - before.1
+    );
+    sys::debug_write(line.as_bytes());
+    ensure!(
+        spurious_total <= 4,
+        "replies woke callers for nothing: {spurious_total} spurious wakes over {REPLY_CALLERS} replies"
+    );
+    ensure!(
+        wakes_total <= REPLY_CALLERS as u64 + 8,
+        "a reply wakes its caller and no other: {wakes_total} wakes over {REPLY_CALLERS} replies"
+    );
+    sys::handle_close(client);
+    sys::handle_close(server);
+    nap_ticks(2);
+    Ok(())
+}
+
+/// KSC1 for the wake path (WOB2): an `event_signal` that wakes one waiter takes `OBJ` exactly as many times as one that wakes nobody. The wake is made after
+/// the section that decided it, with the lock let go (a debug assertion in `thread::wake` fails a kernel that wakes a thread with it held, and this test
+/// runs the path), so a wake adds no section; the answer of the section is taken at its end, in the section itself.
+fn waking_a_waiter_takes_no_object_section_of_its_own() -> Outcome {
+    let ev = event()?;
+    ANOTHER_STATUS.store(99, Ordering::SeqCst);
+    let mut least: [Option<(LockTakes, LockTakes)>; 2] = [None, None];
+    for _ in 0..8 {
+        // a signal and a clear that wake nobody
+        let none = LockTakes::bracket(&mut || {
+            ok(sys::event_signal(ev, 0, 1 << 24), "signal")?;
+            ok(sys::event_signal(ev, 1 << 24, 0), "clear")?;
+            Ok(())
+        })?;
+        // the same with a waiter asleep on it (it is woken by the signal and ends)
+        ANOTHER_STATUS.store(99, Ordering::SeqCst);
+        let t = new_thread(waiter_through_one_handle, ev as usize)?;
+        nap_ticks(3);
+        let one = LockTakes::bracket(&mut || {
+            ok(sys::event_signal(ev, 0, 1 << 24), "signal")?;
+            ok(sys::event_signal(ev, 1 << 24, 0), "clear")?;
+            Ok(())
+        })?;
+        nap_ticks(2);
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 500);
+        sys::handle_close(t);
+        for (slot, got) in least.iter_mut().zip([none, one]) {
+            let Some((own, raw)) = got else { continue };
+            *slot = Some(match *slot {
+                Some((o, r)) => (o.least(&own), r.least(&raw)),
+                None => (own, raw),
+            });
+        }
+        let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::OBJ));
+        if net(0).is_some() && net(0) == net(1) {
+            break;
+        }
+    }
+    let [Some(none), Some(one)] = least.map(|l| l.map(|(o, r)| LockTakes::net(&r, &o))) else {
+        return Err(detail("no attempt stayed on one hart"));
+    };
+    let line = alloc::format!(
+        "wob2: event_signal pair: {} OBJ takes with no waiter, {} with one",
+        none.takes(LockTakes::OBJ),
+        one.takes(LockTakes::OBJ)
+    );
+    sys::debug_write(line.as_bytes());
+    ensure_eq!(
+        one.takes(LockTakes::OBJ),
+        none.takes(LockTakes::OBJ),
+        "OBJ takes of a signal that wakes a waiter and of one that wakes nobody"
+    );
+    sys::handle_close(ev);
     Ok(())
 }
 
@@ -15916,7 +16231,7 @@ fn port_oneshot_rearm_and_many_bindings() -> Outcome {
         "a one-shot binding"
     );
     ensure_eq!(
-        st(sys::port_bind_flags(p, ev, m, 6, 2)),
+        st(sys::port_bind_flags(p, ev, m, 6, 4)),
         Some(S::InvalidArgs),
         "an unknown flag"
     );
@@ -15949,6 +16264,102 @@ fn port_oneshot_rearm_and_many_bindings() -> Outcome {
     for k in 0..600u64 {
         ensure_eq!(st(sys::port_bind(p2, ev, m, k)), Some(S::Ok), "binding {k}");
     }
+    Ok(())
+}
+
+/// WOB3 (W-SPEC amendment of 2026-12-04, item 3; OD311): an EDGE binding is listed each time a mutation asserts a bit of its mask, once, coalesced, until a poll
+/// takes it; a level binding on the same channel keeps reporting while the channel is readable; `EDGE | ONESHOT` is quiet after its one report until rearmed.
+fn an_edge_binding_reports_each_arrival() -> Outcome {
+    use rt::abi::port_flags::{EDGE, ONESHOT};
+    let (a, b) = channel()?;
+    let (pe, pl, po) = (port()?, port()?, port()?);
+    let r = sys::port_bind_flags(pe, b, sig::READABLE, 1, EDGE);
+    ensure_eq!(st(r), Some(S::Ok), "an edge binding");
+    ensure_eq!(
+        st(sys::port_bind_flags(pe, b, sig::READABLE, 9, 4)),
+        Some(S::InvalidArgs),
+        "an undefined flag"
+    );
+    ensure_eq!(
+        st(sys::port_bind(pl, b, sig::READABLE, 2)),
+        Some(S::Ok),
+        "a level binding on the same end"
+    );
+    let quiet = |p: u64, what: &str| -> Outcome {
+        let r = sys::port_wait(p, sys::clock_get() + 10);
+        ensure_eq!(st(r), Some(S::TimedOut), "{what}");
+        Ok(())
+    };
+    let write = |what: &str| -> Outcome {
+        ensure_eq!(
+            st(sys::channel_write(
+                a,
+                b"m".as_ptr(),
+                1,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "{what}"
+        );
+        Ok(())
+    };
+    quiet(pe, "nothing has arrived")?;
+    // two messages with no read in between: one report
+    write("first message")?;
+    write("second message")?;
+    let r = sys::port_wait(pe, 0);
+    ensure_eq!(
+        (r.status, r.a1, r.a2 as u32),
+        (0, 1, sig::READABLE),
+        "one report for two arrivals"
+    );
+    quiet(pe, "the edge is quiet again, the channel is still readable")?;
+    // a level binding on the same end keeps reporting while it is readable
+    for i in 0..3 {
+        let r = sys::port_wait(pl, 0);
+        ensure_eq!(
+            (r.status, r.a1),
+            (0, 2),
+            "the level binding reports again ({i})"
+        );
+    }
+    // a third message: another report, though READABLE never went to 0
+    write("third message")?;
+    let r = sys::port_wait(pe, 0);
+    ensure_eq!(
+        (r.status, r.a1, r.a2 as u32),
+        (0, 1, sig::READABLE),
+        "a third arrival is reported again"
+    );
+    quiet(pe, "quiet after the report")?;
+    // EDGE | ONESHOT: it reports (the level is high when it is made), then is disarmed until `port_rearm`, which does not report the level
+    ensure_eq!(
+        st(sys::port_bind_flags(
+            po,
+            b,
+            sig::READABLE,
+            3,
+            EDGE | ONESHOT
+        )),
+        Some(S::Ok),
+        "an edge one-shot binding"
+    );
+    let r = sys::port_wait(po, 0);
+    ensure_eq!((r.status, r.a1), (0, 3), "it reports once");
+    quiet(po, "disarmed after its report")?;
+    write("fourth message")?;
+    quiet(po, "an arrival while disarmed is not reported")?;
+    ensure_eq!(st(sys::port_rearm(po, 3)), Some(S::Ok), "rearm");
+    quiet(po, "rearm does not report the level")?;
+    write("fifth message")?;
+    let r = sys::port_wait(po, 0);
+    ensure_eq!(
+        (r.status, r.a1, r.a2 as u32),
+        (0, 3, sig::READABLE),
+        "an arrival after the rearm is reported"
+    );
+    quiet(po, "disarmed again")?;
     Ok(())
 }
 
@@ -40769,6 +41180,89 @@ fn scale_close_with_exception_channels(n: u64) -> Result<Figures, Detail> {
     r
 }
 
+/// WOB2: `n` threads wait on one event (parked), and the operations below are on another object. A wait registers on its own object's list and a close
+/// reaches only the observers made through the handle it removes, so neither costs more with a thousand waiters elsewhere than with sixteen.
+fn scale_waiters_elsewhere(n: u64, close: bool) -> Result<Figures, Detail> {
+    let parked = event()?;
+    let mut ts = Vec::new();
+    let r = (|| -> Result<Figures, Detail> {
+        scale_start_sleepers(n, scale_parked, parked, &mut ts)?;
+        let mine = event()?;
+        let _close = Closing(vec![mine]);
+        if close {
+            let dup = instr_per_op(16, || {
+                let d = ok(sys::handle_duplicate(mine, Rights::SAME.0), "dup")?.a1 as u64;
+                ok(sys::handle_close(d), "close")?;
+                Ok(())
+            })?;
+            let create = instr_per_op(16, || {
+                let e = event()?;
+                ok(sys::handle_close(e), "close")?;
+                Ok(())
+            })?;
+            Ok(vec![("dup_close", dup), ("create_close", create)])
+        } else {
+            // (a wait that blocks and times out: it registers, sleeps, and is taken off its list)
+            let timed = instr_per_op(16, || {
+                let w = sys::object_wait(mine, 1 << 24, sys::clock_get() + 1);
+                ensure_eq!(st(w), Some(S::TimedOut), "nothing signals it");
+                Ok(())
+            })?;
+            let ready = instr_per_op(16, || {
+                ok(sys::event_signal(mine, 0, 1 << 24), "signal")?;
+                ok(sys::object_wait(mine, 1 << 24, 0), "wait")?;
+                ok(sys::event_signal(mine, 1 << 24, 0), "clear")?;
+                Ok(())
+            })?;
+            Ok(vec![("timed_wait", timed), ("signal_wait", ready)])
+        }
+    })();
+    sys::event_signal(parked, 0, 1 << 24);
+    let joined = scale_join_sleepers(ts);
+    sys::handle_close(parked);
+    let figures = r?;
+    joined?;
+    Ok(figures)
+}
+
+fn scale_wait_with_waiters_elsewhere(n: u64) -> Result<Figures, Detail> {
+    scale_waiters_elsewhere(n, false)
+}
+
+fn scale_close_with_waiters_elsewhere(n: u64) -> Result<Figures, Detail> {
+    scale_waiters_elsewhere(n, true)
+}
+
+/// WOB2: `n` bindings of one port on events, none ready, and a signal of an event nobody binds, a wait and a close cost the same with 1024 as with 64: what a
+/// section leaves for the waiters is the answer of the objects it changed, not a scan of the bindings that exist.
+fn scale_commit_with_bindings_elsewhere(n: u64) -> Result<Figures, Detail> {
+    let p = port()?;
+    let mut held = Closing(vec![p]);
+    for k in 0..n {
+        let e = event()?;
+        ensure_eq!(
+            st(sys::port_bind(p, e, 1 << 24, k + 1)),
+            Some(S::Ok),
+            "bind"
+        );
+        held.0.push(e);
+    }
+    let mine = event()?;
+    held.0.push(mine);
+    let signal = instr_per_op(16, || {
+        ok(sys::event_signal(mine, 0, 1 << 24), "signal")?;
+        ok(sys::object_wait(mine, 1 << 24, 0), "wait")?;
+        ok(sys::event_signal(mine, 1 << 24, 0), "clear")?;
+        Ok(())
+    })?;
+    let dup = instr_per_op(16, || {
+        let d = ok(sys::handle_duplicate(mine, Rights::SAME.0), "dup")?.a1 as u64;
+        ok(sys::handle_close(d), "close")?;
+        Ok(())
+    })?;
+    Ok(vec![("signal_wait", signal), ("dup_close", dup)])
+}
+
 /// T192 (part 2): the cost of an operation at n = 64 and n = 1024 of what it involves must not grow by more than a few instructions for each object more (`MAX_GROWTH_PER_OBJECT`; the kill's per-thread figure may not double) (judged where the counter is exact, `counter_is_exact`;
 /// `make os-count`). The CPU timers are bounded by the kernel's 256, so their row is 16 and 128; the kill is 100 and 800.
 fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
@@ -40884,6 +41378,32 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         "close_with_exception_channels",
         (1, if exact { 128 } else { 32 }),
         scale_close_with_exception_channels,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    // (WOB2: the waits are observers on their own objects' lists, and what a section leaves for them is its answer: nothing here scans the waiters or the
+    // bindings that are not the section's)
+    scaling_row(
+        "wait_with_waiters_elsewhere",
+        (16, elsewhere_big),
+        scale_wait_with_waiters_elsewhere,
+        true,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row(
+        "close_with_waiters_elsewhere",
+        (16, elsewhere_big),
+        scale_close_with_waiters_elsewhere,
+        true,
+        exact,
+        &mut bad,
+    )?;
+    scaling_row(
+        "commit_with_bindings_elsewhere",
+        sizes,
+        scale_commit_with_bindings_elsewhere,
         false,
         exact,
         &mut bad,
@@ -41184,6 +41704,22 @@ pub fn app_main() -> i32 {
             replacing_a_handle_ends_a_siblings_wait,
         ),
         (
+            "closing_many_handles_wakes_no_bystander",
+            closing_many_handles_wakes_no_bystander,
+        ),
+        (
+            "closing_another_handle_wakes_nobody",
+            closing_another_handle_wakes_nobody,
+        ),
+        (
+            "a_reply_wakes_only_its_caller",
+            a_reply_wakes_only_its_caller,
+        ),
+        (
+            "waking_a_waiter_takes_no_object_section_of_its_own",
+            waking_a_waiter_takes_no_object_section_of_its_own,
+        ),
+        (
             "a_thread_killed_before_it_ran_runs_no_user_code",
             a_thread_killed_before_it_ran_runs_no_user_code,
         ),
@@ -41249,6 +41785,10 @@ pub fn app_main() -> i32 {
         (
             "port_oneshot_rearm_and_many_bindings",
             port_oneshot_rearm_and_many_bindings,
+        ),
+        (
+            "an_edge_binding_reports_each_arrival",
+            an_edge_binding_reports_each_arrival,
         ),
         ("benchmarks_run_and_report", benchmarks),
         ("instruction_counts_report", instruction_counts_report),
@@ -42546,7 +43086,7 @@ pub fn app_main() -> i32 {
         "net_httpd_for_the_host",
         "net_tcp_echo_for_the_host",
     ];
-    // The smoke tier runs the suite as two parallel boots (`shard=a`, `shard=b`; TESTING.md, OD121): shard b is the network tests
+    // The smoke tier runs the suite as three parallel boots (`shard=a`, `shard=b`, `shard=c`; TESTING.md, OD121, Budgets): shard b is the network tests
     // (`net_*` and the C sockets test), the three heaviest stress tests and the two swap tests (about a minute each: they fill the machine). `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
     let shard = sys::debug_stat(13);
     // The exhaustion boot (`shard=x`, 5; T255): one test, which fills the machine's commit, alone after the kernel's own; no other boot runs it.
@@ -42558,7 +43098,33 @@ pub fn app_main() -> i32 {
     // The 4 GiB kernel-only boot runs as two boots (`kpart=rest`, 1: every Kernel test but this one; `kpart=threads`, 2: this one alone): it is 98 s of guest time
     // by itself and the one boot outgrew its 300 s. Any other boot (`kpart` absent, 0) runs it with the rest.
     const BIG_THREADS: &str = "more_threads_than_the_old_stack_window_held";
+    // The four-hart debug kernel-only boot (`make os-ktest-4`) runs as two boots as well (`kpart=noswap`, 3: every Kernel test but the three heavy swap tests; `kpart=swap`, 4:
+    // those three alone, 134 s of guest time between them): the one boot ran at the edge of its 10-minute job (red smoke 47617627701). Any other boot runs them with the rest.
+    const SWAP_HEAVY: [&str; 3] = [
+        "committed_memory_beyond_ram_survives_on_swap",
+        "swapd_death_fails_only_the_pages_on_swap",
+        "a_fork_child_on_swap_sees_its_snapshot",
+    ];
     let kpart = sys::debug_stat(340);
+    // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
+    // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine. The list is in `scripts/os_boot_test.py` too.
+    const SHARD_C: [&str; 15] = [
+        "map_fixed_replace_is_atomic",
+        "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes",
+        "cost_does_not_grow_with_the_number_of_objects",
+        "queued_handles_are_charged_to_the_budget",
+        "symlinks_are_followed_by_the_client_not_the_server",
+        "basic_golden_corpus_on_the_target",
+        "launcher_gives_each_program_its_own_account_on_fsd",
+        "a_kill_storm_on_a_stream_loses_no_range",
+        "two_thousand_threads_live",
+        "a_store_through_a_shared_mapping_reaches_the_disk",
+        "benchmarks_run_and_report",
+        "memfsd_survives_memory_pressure_from_quota_legal_clients",
+        "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
+        "the_object_cap_is_reached_without_a_kernel_panic",
+        "kernel_records_are_charged_for_what_they_hold",
+    ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
     let in_b = |n: &str| {
@@ -42577,13 +43143,21 @@ pub fn app_main() -> i32 {
         if lossy && !LOSSY_TESTS.contains(name) {
             continue;
         }
-        if (shard == 1 && in_b(name)) || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B) {
+        if (shard == 1 && (in_b(name) || SHARD_C.contains(name)))
+            || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B)
+            || (shard == 7 && !SHARD_C.contains(name) && *name != PREREQ_OF_B)
+        {
             continue;
         }
         if (shard == 5) != (*name == EXHAUST) {
             continue;
         }
         if (kpart == 1 && *name == BIG_THREADS) || (kpart == 2 && *name != BIG_THREADS) {
+            continue;
+        }
+        if (kpart == 3 && SWAP_HEAVY.contains(name))
+            || (kpart == 4 && !SWAP_HEAVY.contains(name) && *name != PREREQ_OF_B)
+        {
             continue;
         }
         // the end-of-range counter boot (`shard=e`, 6; T261 A5): its one test and the image fetch it launches children from; no other boot runs it
