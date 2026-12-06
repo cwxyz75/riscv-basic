@@ -311,29 +311,6 @@ const KIND_NAMES: [&str; 18] = [
 /// [`KIND_NAMES`]'s index for a handle whose object is gone.
 const KIND_GONE: usize = 17;
 
-fn kind_index(o: &ipc::KObj) -> usize {
-    use ipc::KObj as K;
-    match o {
-        K::Channel(_) => 0,
-        K::Event(_) => 1,
-        K::Vmo(_) => 2,
-        K::Process(_) => 3,
-        K::Thread(_) => 4,
-        K::Exception(_) => 5,
-        K::Pager(_) => 6,
-        K::Socket(_) => 7,
-        K::Port(_) => 8,
-        K::Job(_) => 9,
-        K::Interrupt(_) => 10,
-        K::Resource => 11,
-        K::IoDomain(_) => 12,
-        K::Debug => 13,
-        K::Pressure(_) => 14,
-        K::Swap => 15,
-        K::Timer(_) => 16,
-    }
-}
-
 /// Print every process that exists (a leak test's failure report, T278): what it is waiting for to be torn down. The report is built
 /// under the lock and printed after it.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a leak test's report, on the boot thread after init has ended, and the harness-only stall report)
@@ -345,12 +322,14 @@ pub fn report_processes() {
         let mut live = [0usize; KIND_NAMES.len()];
         let mut process_objs = alloc::vec::Vec::new();
         for o in s.objs.live_ids() {
-            let Some(obj) = s.objs.get(o) else { continue };
-            if let Some(c) = live.get_mut(kind_index(obj)) {
+            let Some(k) = ipc::kind_index_of(&s.objs, o) else {
+                continue;
+            };
+            if let Some(c) = live.get_mut(k) {
                 *c = c.saturating_add(1);
             }
-            if let ipc::KObj::Process(po) = obj {
-                process_objs.push((o, po.pid, po.terminated));
+            if let Some((pid, ended)) = ipc::process_object_state(&s.objs, o) {
+                process_objs.push((o, pid, ended));
             }
         }
         let live: alloc::vec::Vec<(&str, usize)> = KIND_NAMES
@@ -371,7 +350,7 @@ pub fn report_processes() {
                 // (what its handles name, by kind: a fingerprint of which program it is, since a process has no name)
                 let mut kinds = [0usize; KIND_NAMES.len()];
                 for o in p.handles.objects() {
-                    let k = s.objs.get(o).map_or(KIND_GONE, kind_index);
+                    let k = ipc::kind_index_of(&s.objs, o).unwrap_or(KIND_GONE);
                     if let Some(c) = kinds.get_mut(k) {
                         *c = c.saturating_add(1);
                     }
@@ -434,9 +413,8 @@ pub fn report_stall() {
 #[inline(never)]
 fn stall_waits(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
     for (t, o, k, via) in s.objs.obs_registrations() {
-        let kind = s.objs.get(o).map_or("gone", |obj| {
-            KIND_NAMES.get(kind_index(obj)).copied().unwrap_or("?")
-        });
+        let kind = ipc::kind_index_of(&s.objs, o)
+            .map_or("gone", |k| KIND_NAMES.get(k).copied().unwrap_or("?"));
         let sig = ipc::signals_of_object(&s.objs, o);
         v.push(alloc::format!(
             "waiter thread {t} on {kind} {o:?}: {k:?} through {via:?} (the object's signals now {sig:?})"
@@ -449,9 +427,7 @@ fn process_name(s: &UserState, pid: u64) -> kcore::name::DisplayName {
     s.procs
         .get(&pid)
         .and_then(|p| p.obj)
-        .and_then(|o| s.objs.get(o))
-        .and_then(ipc::KObj::display_name)
-        .copied()
+        .and_then(|o| ipc::display_name_of(&s.objs, o))
         .unwrap_or_default()
 }
 

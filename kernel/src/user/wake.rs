@@ -250,7 +250,7 @@ fn bury(obj: ipc::KObj) {
         ipc::KObj::Interrupt(i) => any_state(|s| {
             // mask the source and end its route (its identity is retired by its hart) unless a newer object already owns it
             let owned = matches!(s.irq_objs.get(i.irq as usize), Some(Some(o))
-                if matches!(s.objs.get(*o), Some(ipc::KObj::Interrupt(n)) if n.irq == i.irq));
+                if ipc::interrupt_owns(&s.objs, *o, i.irq));
             if !owned {
                 if let Some(slot) = s.irq_objs.get_mut(i.irq as usize) {
                     *slot = None;

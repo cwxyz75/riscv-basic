@@ -718,12 +718,17 @@ fn dma_vmo<M: PhysMem>(
     h: u64,
     writes: bool,
 ) -> Result<u64, Status> {
-    let entry = handles.get(Handle(h))?;
-    let id = match objs.get(entry.obj) {
-        Some(KObj::Vmo(id)) => *id,
-        Some(_) => return Err(Status::WrongType),
-        None => return Err(Status::BadHandle),
+    let r = ipc::resolve(
+        objs,
+        handles,
+        Handle(h),
+        Some(abi::info::kind::VMO),
+        Rights::NONE,
+    )?;
+    let KObj::Vmo(id) = r.obj else {
+        return Err(Status::WrongType);
     };
+    let id = *id;
     if mem.fam(id).vmos.kind(id) != Some(VmoKind::Dma) {
         return Err(Status::WrongType);
     }
@@ -732,7 +737,7 @@ fn dma_vmo<M: PhysMem>(
         need = need | Rights::WRITE;
     }
     // (the handle was checked to be a VMO's above)
-    if !entry.rights.contains(need.rights()) {
+    if !r.rights.contains(need.rights()) {
         return Err(Status::AccessDenied);
     }
     Ok(id)

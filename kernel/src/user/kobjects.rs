@@ -149,12 +149,14 @@ impl KernelEnd {
                         table: s.ktable.id(),
                         handle: h.0,
                     };
-                    match s.ktable.get(h) {
-                        Ok(entry) => s
+                    match ipc::resolve(&s.objs, &s.ktable, h, None, abi::rights::Rights::NONE)
+                        .map(|r| r.id)
+                    {
+                        Ok(obj) => s
                             .objs
                             .obs_register(
                                 me,
-                                entry.obj,
+                                obj,
                                 kcore::observe::ObsKind::Mask(
                                     abi::signals::READABLE | abi::signals::PEER_CLOSED,
                                 ),

@@ -105,10 +105,16 @@ pub fn thread_target(
     }
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let handle = Handle(h);
-    ipc::thread_of(objs, &caller.handles, handle, need)?;
-    let obj = caller.handles.get(handle)?.obj;
-    let (pid, tid) = match objs.get(obj) {
-        Some(ipc::KObj::Thread(t)) => (t.pid, t.tid),
+    let (pid, tid) = match ipc::resolve(
+        objs,
+        &caller.handles,
+        handle,
+        Some(abi::info::kind::THREAD),
+        need,
+    )?
+    .obj
+    {
+        ipc::KObj::Thread(t) => (t.pid, t.tid),
         _ => return Err(Status::WrongType),
     };
     // (live: registered by its spawner and not yet ended)

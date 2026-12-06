@@ -4,7 +4,7 @@
 
 use crate::handle::{Entry, HandleTable};
 use crate::job::{JobId, Jobs, Payer, Resource};
-use crate::object::{ObjId, Object, Registry};
+use crate::object::{ObjId, Object, PairTo, Registry};
 use abi::limits::{
     MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_BYTES, MAX_QUEUED_MSGS, SOCKET_BUFFER,
 };
@@ -578,6 +578,29 @@ pub enum KObj {
 }
 
 impl KObj {
+    /// The object's index in the kernel's diagnostic tables of kinds (its dumps count live objects by kind): every variant is named.
+    pub fn kind_index(&self) -> usize {
+        match self {
+            KObj::Channel(_) => 0,
+            KObj::Event(_) => 1,
+            KObj::Vmo(_) => 2,
+            KObj::Process(_) => 3,
+            KObj::Thread(_) => 4,
+            KObj::Exception(_) => 5,
+            KObj::Pager(_) => 6,
+            KObj::Socket(_) => 7,
+            KObj::Port(_) => 8,
+            KObj::Job(_) => 9,
+            KObj::Interrupt(_) => 10,
+            KObj::Resource => 11,
+            KObj::IoDomain(_) => 12,
+            KObj::Debug => 13,
+            KObj::Pressure(_) => 14,
+            KObj::Swap => 15,
+            KObj::Timer(_) => 16,
+        }
+    }
+
     /// The object's kind as the ABI numbers it (`abi::info::kind`, `object_get_info`'s HANDLE_BASIC, AC5). Every variant is named: a new kind is given
     /// its number here, deliberately.
     pub fn kind_code(&self) -> u64 {
@@ -800,6 +823,101 @@ impl Object for KObj {
 }
 
 pub type Kobjs = Registry<KObj>;
+
+/// What a handle resolved to (OSP1, T70 section 3): the object it names, the handle's rights, and the object's body. It borrows the registry, so what
+/// it holds is valid for the one section that resolved it and no longer. **The one way from a handle to an object**: every lookup in the kernel
+/// (`kcore::ipc`'s own `*_of` family included) goes through [`resolve`], so that the day an object has a lock of its own, and a table has a lock of
+/// its own, there is one place that takes them (the order is the table's, then the object's: `HT` then `OBJ`, OD276).
+#[derive(Clone, Copy)]
+pub struct ObjRef<'a> {
+    /// The object's id.
+    pub id: ObjId,
+    /// The object.
+    pub obj: &'a KObj,
+    /// The rights of the handle that named it.
+    pub rights: Rights,
+}
+
+/// Resolve `h` in `table` to the object it names, of kind `kind` (`abi::info::kind`; `None` for any), through a handle that carries `need`. The errors come in
+/// this order, which every call's documentation relies on: BAD_HANDLE (not a handle of the table, or the object is gone), WRONG_TYPE (the object is of
+/// another kind), ACCESS_DENIED (the handle lacks `need`).
+pub fn resolve<'a>(
+    reg: &'a Kobjs,
+    table: &HandleTable,
+    h: Handle,
+    kind: Option<u64>,
+    need: Rights,
+) -> Result<ObjRef<'a>, Status> {
+    let entry = table.get(h)?;
+    let obj = reg.get(entry.obj).ok_or(Status::BadHandle)?;
+    if kind.is_some_and(|k| obj.kind_code() != k) {
+        return Err(Status::WrongType);
+    }
+    if !entry.rights.contains(need) {
+        return Err(Status::AccessDenied);
+    }
+    Ok(ObjRef {
+        id: entry.obj,
+        obj,
+        rights: entry.rights,
+    })
+}
+
+/// The handle's own entry (its object and its rights) in `table`, through a handle that carries `need`: [`resolve`] without the object, for a caller that
+/// holds a table and no registry. BAD_HANDLE, ACCESS_DENIED. [`resolve`] is this and then the object.
+pub fn resolve_entry(table: &HandleTable, h: Handle, need: Rights) -> Result<Entry, Status> {
+    let entry = table.get(h)?;
+    if !entry.rights.contains(need) {
+        return Err(Status::AccessDenied);
+    }
+    Ok(entry)
+}
+
+/// The kind of the object `id` is, if it is live (`abi::info::kind`): what a caller that holds an id (not a handle) asks instead of indexing the registry.
+pub fn kind_of(reg: &Kobjs, id: ObjId) -> Option<u64> {
+    reg.get(id).map(KObj::kind_code)
+}
+
+/// Is `id` a live object of kind `kind` (`abi::info::kind`)?
+pub fn is_kind(reg: &Kobjs, id: ObjId, kind: u64) -> bool {
+    kind_of(reg, id) == Some(kind)
+}
+
+/// The index of the object `id`'s kind in the kernel's diagnostic tables (`KObj::kind_index`), if it is live.
+pub fn kind_index_of(reg: &Kobjs, id: ObjId) -> Option<usize> {
+    reg.get(id).map(KObj::kind_index)
+}
+
+/// The display name of the object `id` (OF6; display only, NM1), if it is live and its kind keeps one in its own record.
+pub fn display_name_of(reg: &Kobjs, id: ObjId) -> Option<crate::name::DisplayName> {
+    reg.get(id)?.display_name().copied()
+}
+
+/// The pid and whether it ended, of the process object `id` (None for anything else).
+pub fn process_object_state(reg: &Kobjs, id: ObjId) -> Option<(u64, bool)> {
+    match reg.get(id) {
+        Some(KObj::Process(p)) => Some((p.pid, p.terminated)),
+        _ => None,
+    }
+}
+
+/// Does the process object `id` die with its last handle (`kill_on_close`: the creator's view of a child)?
+pub fn process_kill_on_close(reg: &Kobjs, id: ObjId) -> bool {
+    matches!(reg.get(id), Some(KObj::Process(p)) if p.kill_on_close)
+}
+
+/// The kernel thread the thread object `id` stands for, if it has one (`None` for anything else).
+pub fn thread_object_tid(reg: &Kobjs, id: ObjId) -> Option<u64> {
+    match reg.get(id) {
+        Some(KObj::Thread(t)) => t.tid,
+        _ => None,
+    }
+}
+
+/// Is `id` the live interrupt object of source `irq`?
+pub fn interrupt_owns(reg: &Kobjs, id: ObjId, irq: u32) -> bool {
+    matches!(reg.get(id), Some(KObj::Interrupt(i)) if i.irq == irq)
+}
 
 /// The kernel memory one object body holds, in bytes (MM5): the size of the object (`KObj`) and the registry slot around it, at the allocator's
 /// size for it (`job::charged_bytes`, T254: its size class, a power of two; the doubling of the registry's vector is not counted), charged to the
@@ -1176,16 +1294,7 @@ impl From<Status> for ReadError {
 
 /// Resolve `h` to a channel object, checking the type and a right.
 fn channel_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<ObjId, Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Channel(_)) => {}
-        Some(_) => return Err(Status::WrongType),
-        None => return Err(Status::BadHandle),
-    }
-    if !entry.rights.contains(need) {
-        return Err(Status::AccessDenied);
-    }
-    Ok(entry.obj)
+    resolve(reg, table, h, Some(abi::info::kind::CHANNEL), need).map(|r| r.id)
 }
 
 /// One end of a new channel, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13).
@@ -1264,12 +1373,12 @@ pub fn channel_write_from(
     jobs: &mut Jobs,
     caller: Option<(u64, u64)>,
 ) -> Result<(), Status> {
-    let peer = channel_write_checks(reg, table, ch, data, handles)?;
-    channel_enqueue(reg, table, peer, data, handles, jobs, caller)
+    let route = channel_write_checks(reg, table, ch, data, handles)?;
+    channel_enqueue(reg, table, &route, data, handles, jobs, caller)
 }
 
 /// `channel_write_from`'s checks, before anything changes: the sizes, the handles, the channel and its right, the transfers, and the peer's room.
-/// The peer (a frame of its own: KT13).
+/// The two ends in `ObjId` order and the one the message goes to (the peer's) (a frame of its own: KT13).
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
@@ -1282,7 +1391,7 @@ fn channel_write_checks(
     ch: Handle,
     data: &[u8],
     handles: &[Handle],
-) -> Result<ObjId, Status> {
+) -> Result<PairTo, Status> {
     if data.len() > MAX_MSG_BYTES || handles.len() > MAX_MSG_HANDLES {
         return Err(Status::TooBig);
     }
@@ -1300,7 +1409,8 @@ fn channel_write_checks(
         return Err(Status::AccessDenied);
     }
     handles_transferable(table, handles)?;
-    write_peer(reg, table, ch_entry.obj, handles, data.len())
+    let peer = write_peer(reg, table, ch_entry.obj, handles, data.len())?;
+    Ok(PairTo::new(ch_entry.obj, peer))
 }
 
 /// Every handle of a message names something (`channel_write_checks`; each step a frame of its own: KT13).
@@ -1371,12 +1481,13 @@ fn write_peer(
 fn channel_enqueue(
     reg: &mut Kobjs,
     table: &mut HandleTable,
-    peer: ObjId,
+    route: &PairTo,
     data: &[u8],
     handles: &[Handle],
     jobs: &mut Jobs,
     caller: Option<(u64, u64)>,
 ) -> Result<(), Status> {
+    let peer = route.to();
     let cost = enqueue_charge(reg, jobs, peer, data.len(), handles.len())?;
     let undo = |reg: &Kobjs, jobs: &mut Jobs, e: Status| {
         credit_bytes(reg, jobs, peer, cost);
@@ -1805,32 +1916,22 @@ pub fn event_signal(
     clear: u32,
     set: u32,
 ) -> Result<(), Status> {
-    let entry = table.get(ev)?;
-    if !matches!(reg.get(entry.obj), Some(KObj::Event(_))) {
-        return Err(if reg.is_alive(entry.obj) {
-            Status::WrongType
-        } else {
-            Status::BadHandle
-        });
-    }
-    if !entry.rights.contains(Rights::SIGNAL) {
-        return Err(Status::AccessDenied);
-    }
+    let ev_id = resolve(reg, table, ev, Some(abi::info::kind::EVENT), Rights::SIGNAL)?.id;
     if (clear | set) & !signals::USER_MASK != 0 {
         return Err(Status::InvalidArgs);
     }
-    if let Some(KObj::Event(e)) = reg.get_mut(entry.obj) {
+    if let Some(KObj::Event(e)) = reg.get_mut(ev_id) {
         e.signals = (e.signals & !clear) | set;
     }
     // (WOB3: the bits it sets are asserted, whether or not they were up)
-    reg.settle_asserting(entry.obj, set);
+    reg.settle_asserting(ev_id, set);
     Ok(())
 }
 
 /// The signal word of the object a handle names.
 pub fn signals_of(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<u32, Status> {
-    let entry = table.get(h)?;
-    object_signals(reg, entry.obj).ok_or(Status::BadHandle)
+    let r = resolve(reg, table, h, None, Rights::NONE)?;
+    object_signals(reg, r.id).ok_or(Status::BadHandle)
 }
 
 /// The signal word of the object `obj` (None if it is gone): what a waiter on it evaluates. Public for the
@@ -2192,16 +2293,7 @@ fn scan_ready<'a>(reg: &'a Kobjs, p: &'a PortObj) -> impl Iterator<Item = u64> +
 // --- sockets ---
 
 fn socket_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<ObjId, Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Socket(_)) => {}
-        Some(_) => return Err(Status::WrongType),
-        None => return Err(Status::BadHandle),
-    }
-    if !entry.rights.contains(need) {
-        return Err(Status::AccessDenied);
-    }
-    Ok(entry.obj)
+    resolve(reg, table, h, Some(abi::info::kind::SOCKET), need).map(|r| r.id)
 }
 
 /// One end of a new socket, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13).
@@ -2290,7 +2382,12 @@ pub fn socket_write_in(
     let n = socket_room(reg, jobs, peer, meter)?
         .min(end_room)
         .min(data.len());
-    socket_append(reg, jobs, peer, data.get(..n).unwrap_or(&[]))
+    socket_append(
+        reg,
+        jobs,
+        &PairTo::new(me, peer),
+        data.get(..n).unwrap_or(&[]),
+    )
 }
 
 /// The peer a write on socket `me` goes to: BAD_STATE for a socket shut for writing, PEER_CLOSED without one.
@@ -2324,9 +2421,10 @@ fn socket_room(reg: &Kobjs, jobs: &Jobs, peer: ObjId, meter: usize) -> Result<us
 fn socket_append(
     reg: &mut Kobjs,
     jobs: &mut Jobs,
-    peer: ObjId,
+    route: &PairTo,
     data: &[u8],
 ) -> Result<usize, Status> {
+    let peer = route.to();
     let Some(KObj::Socket(p)) = reg.get_mut(peer) else {
         return Err(Status::PeerClosed);
     };
@@ -2481,16 +2579,7 @@ pub fn socket_shutdown(reg: &mut Kobjs, table: &HandleTable, h: Handle) -> Resul
 // --- ports ---
 
 fn port_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<ObjId, Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Port(_)) => {}
-        Some(_) => return Err(Status::WrongType),
-        None => return Err(Status::BadHandle),
-    }
-    if !entry.rights.contains(need) {
-        return Err(Status::AccessDenied);
-    }
-    Ok(entry.obj)
+    resolve(reg, table, h, Some(abi::info::kind::PORT), need).map(|r| r.id)
 }
 
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
@@ -2566,21 +2655,12 @@ pub fn port_bind_flags_in(
     jobs: &mut Jobs,
 ) -> Result<(), Status> {
     settle(reg, jobs);
-    let (port_obj, obj) = bind_checks(reg, table, port, object, mask, flags)?;
-    bind_add(
-        reg,
-        jobs,
-        port_obj,
-        obj,
-        (table.id(), object.0),
-        mask,
-        key,
-        flags,
-    )
+    let route = bind_checks(reg, table, port, object, mask, flags)?;
+    bind_add(reg, jobs, &route, (table.id(), object.0), mask, key, flags)
 }
 
-/// `port_bind_flags_in`'s checks: the port with MANAGE, the object with WAIT (not a port), the mask and the flags. The port and the object (each half
-/// of the call a frame of its own: KT13).
+/// `port_bind_flags_in`'s checks: the port with MANAGE, the object with WAIT (not a port), the mask and the flags. The object and the port as a pair in
+/// `ObjId` order, the port the one that changes (each half of the call a frame of its own: KT13).
 fn bind_checks(
     reg: &Kobjs,
     table: &HandleTable,
@@ -2588,7 +2668,7 @@ fn bind_checks(
     object: Handle,
     mask: u64,
     flags: u64,
-) -> Result<(ObjId, ObjId), Status> {
+) -> Result<PairTo, Status> {
     let pe = table.get(port)?;
     let oe = table.get(object)?;
     let port_obj = port_of(reg, table, port, Rights::MANAGE)?;
@@ -2610,7 +2690,7 @@ fn bind_checks(
     if flags & !abi::port_flags::ALL != 0 {
         return Err(Status::InvalidArgs);
     }
-    Ok((port_obj, oe.obj))
+    Ok(PairTo::new(oe.obj, port_obj))
 }
 
 /// `port_bind_flags_in`'s binding of `obj` (named through `via`) to `port_obj`, once checked: the room, the charge and the binding.
@@ -2618,14 +2698,15 @@ fn bind_checks(
 fn bind_add(
     reg: &mut Kobjs,
     jobs: &mut Jobs,
-    port_obj: ObjId,
-    obj: ObjId,
+    route: &PairTo,
     via: (u64, u64),
     mask: u64,
     key: u64,
     flags: u64,
 ) -> Result<(), Status> {
     let mask = mask as u32;
+    let port_obj = route.to();
+    let obj = route.from();
     prune_port(reg, jobs, port_obj);
     let Some(KObj::Port(p)) = reg.get_mut(port_obj) else {
         return Err(Status::BadHandle);
@@ -3036,14 +3117,14 @@ pub fn port_rearm_in(
 /// gone): `(koid, peer_koid)`. A process can use it to see that two handles it holds are the two
 /// ends of one channel.
 pub fn object_info(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<(u64, u64), Status> {
-    let entry = table.get(h)?;
-    let obj = reg.get(entry.obj).ok_or(Status::BadHandle)?;
-    let peer = obj
+    let r = resolve(reg, table, h, None, Rights::NONE)?;
+    let peer = r
+        .obj
         .peer()
         .filter(|&p| reg.is_alive(p))
         .and_then(|p| reg.koid(p))
         .unwrap_or(0);
-    Ok((reg.koid(entry.obj).ok_or(Status::BadHandle)?, peer))
+    Ok((reg.koid(r.id).ok_or(Status::BadHandle)?, peer))
 }
 
 /// A VMO object for VMO store id `id`, with a handle in `table` (default VMO rights).
@@ -3081,18 +3162,7 @@ pub fn swap_object_create_in(
 /// Check that `h` is a swap resource handle with MANAGE (the right to set a job's NONPAGED flag). A root resource is not one: BAD_HANDLE for a handle that
 /// is not there, WRONG_TYPE for any other object (the root resource included: the swap resource is its own, narrower, grant), ACCESS_DENIED without MANAGE.
 pub fn swap_of(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Swap) => {
-            if entry.rights.contains(Rights::MANAGE) {
-                Ok(())
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
-    }
+    resolve(reg, table, h, Some(abi::info::kind::SWAP), Rights::MANAGE).map(|_| ())
 }
 
 /// The debug resource object, with a handle carrying `Rights::DEBUG` (HD4).
@@ -3112,18 +3182,7 @@ pub fn debug_object_create_in(
 
 /// Check that `h` is a debug resource handle with the right `need` (WRITE to write, INSPECT to read a counter).
 pub fn debug_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<(), Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Debug) => {
-            if entry.rights.contains(need) {
-                Ok(())
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
-    }
+    resolve(reg, table, h, Some(abi::info::kind::DEBUG), need).map(|_| ())
 }
 
 /// A new interrupt object for PLIC source `irq` (the caller has checked the resource, the range
@@ -3185,17 +3244,10 @@ pub fn interrupt_kind_of(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, Option<VectorRef>), Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Interrupt(i)) => {
-            if entry.rights.contains(need) {
-                Ok((entry.obj, i.vector))
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    let r = resolve(reg, table, h, Some(abi::info::kind::INTERRUPT), need)?;
+    match r.obj {
+        KObj::Interrupt(i) => Ok((r.id, i.vector)),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -3206,17 +3258,10 @@ pub fn interrupt_of(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, u32), Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Interrupt(i)) => {
-            if entry.rights.contains(need) {
-                Ok((entry.obj, i.irq))
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    let r = resolve(reg, table, h, Some(abi::info::kind::INTERRUPT), need)?;
+    match r.obj {
+        KObj::Interrupt(i) => Ok((r.id, i.irq)),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -3249,6 +3294,55 @@ pub fn interrupt_ack(reg: &mut Kobjs, obj: ObjId) -> Result<(u32, u64), Status> 
         Some(KObj::Interrupt(_)) => Err(Status::BadState),
         _ => Err(Status::BadHandle),
     }
+}
+
+/// A message arrived for the vector object `obj` (a vector-routed interrupt, IOMMU-SPEC 8): count the claim and assert INTERRUPT (WOB3: each firing asserts).
+/// True if it was not already waiting for its ack; false for an object that is not a live vector interrupt (`kcore::iovec`).
+pub fn interrupt_vector_fire(reg: &mut Kobjs, obj: ObjId) -> bool {
+    let first = match reg.get_mut(obj) {
+        Some(KObj::Interrupt(i)) if i.vector.is_some() => {
+            i.claims = i.claims.saturating_add(1);
+            let first = !i.fired;
+            i.fired = true;
+            first
+        }
+        _ => return false,
+    };
+    reg.settle_asserting(obj, signals::INTERRUPT);
+    first
+}
+
+/// Has the interrupt object `obj` fired and not been acknowledged yet (false for anything else)?
+pub fn interrupt_fired(reg: &Kobjs, obj: ObjId) -> bool {
+    matches!(reg.get(obj), Some(KObj::Interrupt(i)) if i.fired)
+}
+
+/// The claims counted so far on the interrupt object `obj` (0 for anything else).
+pub fn interrupt_claims(reg: &Kobjs, obj: ObjId) -> u64 {
+    match reg.get(obj) {
+        Some(KObj::Interrupt(i)) => i.claims,
+        _ => 0,
+    }
+}
+
+/// The vector route of the interrupt object `obj` (`None` for a wired source or anything else).
+pub fn interrupt_vector(reg: &Kobjs, obj: ObjId) -> Option<VectorRef> {
+    match reg.get(obj) {
+        Some(KObj::Interrupt(i)) => i.vector,
+        _ => None,
+    }
+}
+
+/// Acknowledge the vector interrupt object `obj`: clear `fired` and the INTERRUPT signal. BAD_STATE if it had not fired, BAD_HANDLE if it is not an
+/// interrupt object (`kcore::iovec`'s `ack`).
+pub fn interrupt_vector_clear(reg: &mut Kobjs, obj: ObjId) -> Result<(), Status> {
+    match reg.get_mut(obj) {
+        Some(KObj::Interrupt(i)) if i.fired => i.fired = false,
+        Some(KObj::Interrupt(_)) => return Err(Status::BadState),
+        _ => return Err(Status::BadHandle),
+    }
+    reg.settle(obj);
+    Ok(())
 }
 
 /// A new device-domain object for store domain `domain`, paid for by `job` (whose use it takes: released by the object's cleanup), with a
@@ -3286,23 +3380,21 @@ pub fn iodomain_of(
     h: Handle,
     need: impl Into<Need<kind::Domain>>,
 ) -> Result<IoDomainRef, Status> {
-    let need = need.into().rights();
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::IoDomain(d)) => {
-            if entry.rights.contains(need) {
-                Ok(IoDomainRef {
-                    obj: entry.obj,
-                    domain: d.domain,
-                    job: d.job,
-                    destroyed: d.destroyed,
-                })
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    let r = resolve(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::DEVICE_DOMAIN),
+        need.into().rights(),
+    )?;
+    match r.obj {
+        KObj::IoDomain(d) => Ok(IoDomainRef {
+            obj: r.id,
+            domain: d.domain,
+            job: d.job,
+            destroyed: d.destroyed,
+        }),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -3340,18 +3432,14 @@ pub fn iodomain_mark_destroyed(reg: &mut Kobjs, obj: ObjId) -> bool {
 
 /// Check that `h` is a root resource handle with MANAGE (the right to mint).
 pub fn resource_of(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Resource) => {
-            if entry.rights.contains(Rights::MANAGE) {
-                Ok(())
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
-    }
+    resolve(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::RESOURCE),
+        Rights::MANAGE,
+    )
+    .map(|_| ())
 }
 
 pub fn vmo_object_create_in(
@@ -3501,18 +3589,16 @@ fn timer_of(
     h: Handle,
     need: impl Into<Need<kind::Timer>>,
 ) -> Result<(ObjId, u32), Status> {
-    let need = need.into().rights();
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Timer(t)) => {
-            if entry.rights.contains(need) {
-                Ok((entry.obj, t.slot))
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    let r = resolve(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::TIMER),
+        need.into().rights(),
+    )?;
+    match r.obj {
+        KObj::Timer(t) => Ok((r.id, t.slot)),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -3531,10 +3617,10 @@ fn cpu_subject_of(
     h: Handle,
 ) -> Result<crate::timer::CpuSubject, Status> {
     use crate::timer::CpuSubject;
-    let entry = table.get(h)?;
-    let allowed = entry.rights.contains(Rights::INSPECT);
-    match (clock, reg.get(entry.obj)) {
-        (abi::timer::CLOCK_THREAD_CPU, Some(KObj::Thread(t))) => {
+    let r = resolve(reg, table, h, None, Rights::NONE)?;
+    let allowed = r.rights.contains(Rights::INSPECT);
+    match (clock, r.obj) {
+        (abi::timer::CLOCK_THREAD_CPU, KObj::Thread(t)) => {
             if !allowed {
                 return Err(Status::AccessDenied);
             }
@@ -3543,7 +3629,7 @@ fn cpu_subject_of(
                 _ => CpuSubject::Gone,
             })
         }
-        (abi::timer::CLOCK_PROCESS_CPU, Some(KObj::Process(p))) => {
+        (abi::timer::CLOCK_PROCESS_CPU, KObj::Process(p)) => {
             if !allowed {
                 return Err(Status::AccessDenied);
             }
@@ -3555,8 +3641,7 @@ fn cpu_subject_of(
                 Ok(CpuSubject::Process(p.clock))
             }
         }
-        (_, Some(_)) => Err(Status::WrongType),
-        (_, None) => Err(Status::BadHandle),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -3687,18 +3772,17 @@ pub fn job_of(
     h: Handle,
     need: impl Into<Need<kind::Job>>,
 ) -> Result<JobId, Status> {
-    let need = need.into().rights();
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Job(j)) => {
-            if entry.rights.contains(need) {
-                Ok(j.id)
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    match resolve(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::JOB),
+        need.into().rights(),
+    )?
+    .obj
+    {
+        KObj::Job(j) => Ok(j.id),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -3732,17 +3816,9 @@ pub fn pager_object_create_in(
 
 /// The pager id behind a pager handle that carries `need`.
 pub fn pager_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<u64, Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Pager(id)) => {
-            if entry.rights.contains(need) {
-                Ok(*id)
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    match resolve(reg, table, h, Some(abi::info::kind::PAGER), need)?.obj {
+        KObj::Pager(id) => Ok(*id),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -3753,18 +3829,17 @@ pub fn vmo_of(
     h: Handle,
     need: impl Into<Need<kind::Vmo>>,
 ) -> Result<u64, Status> {
-    let need = need.into().rights();
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Vmo(id)) => {
-            if entry.rights.contains(need) {
-                Ok(*id)
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    match resolve(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::VMO),
+        need.into().rights(),
+    )?
+    .obj
+    {
+        KObj::Vmo(id) => Ok(*id),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -3874,18 +3949,16 @@ pub fn process_of(
     h: Handle,
     need: impl Into<Need<kind::Process>>,
 ) -> Result<(ObjId, u64, bool, i32), Status> {
-    let need = need.into().rights();
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Process(p)) => {
-            if entry.rights.contains(need) {
-                Ok((entry.obj, p.pid, p.terminated, p.exit_code))
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    let r = resolve(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::PROCESS),
+        need.into().rights(),
+    )?;
+    match r.obj {
+        KObj::Process(p) => Ok((r.id, p.pid, p.terminated, p.exit_code)),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -3961,38 +4034,34 @@ pub fn exception_of(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, ExceptionObj), Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Exception(e)) => {
-            if entry.rights.contains(need) {
-                Ok((
-                    entry.obj,
-                    ExceptionObj {
-                        pid: e.pid,
-                        tid: e.tid,
-                        kind: e.kind,
-                        pc: e.pc,
-                        address: e.address,
-                        cause: e.cause,
-                        level: e.level,
-                        serial: e.serial,
-                        resolved: e.resolved,
-                    },
-                ))
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    let r = resolve(reg, table, h, Some(abi::info::kind::EXCEPTION), need)?;
+    match r.obj {
+        KObj::Exception(e) => Ok((
+            r.id,
+            ExceptionObj {
+                pid: e.pid,
+                tid: e.tid,
+                kind: e.kind,
+                pc: e.pc,
+                address: e.address,
+                cause: e.cause,
+                level: e.level,
+                serial: e.serial,
+                resolved: e.resolved,
+            },
+        )),
+        _ => Err(Status::WrongType),
     }
 }
 
 /// Mark the exception object resolved (it is acted on once).
 /// Has the peer of channel end `h` (a handle in `table`) closed its end?
 pub fn channel_peer_closed(reg: &Kobjs, table: &HandleTable, h: Handle) -> bool {
-    match table.get(h).ok().and_then(|e| reg.get(e.obj)) {
-        Some(KObj::Channel(c)) => c.peer_closed,
+    match resolve(reg, table, h, Some(abi::info::kind::CHANNEL), Rights::NONE) {
+        Ok(ObjRef {
+            obj: KObj::Channel(c),
+            ..
+        }) => c.peer_closed,
         _ => true,
     }
 }
@@ -4070,17 +4139,9 @@ pub fn thread_of(
     h: Handle,
     need: Rights,
 ) -> Result<(bool, i32), Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Thread(t)) => {
-            if entry.rights.contains(need) {
-                Ok((t.terminated, t.exit_code))
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    match resolve(reg, table, h, Some(abi::info::kind::THREAD), need)?.obj {
+        KObj::Thread(t) => Ok((t.terminated, t.exit_code)),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -4091,17 +4152,10 @@ pub fn thread_cpu_info(
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, u64, bool, u64), Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Thread(t)) => {
-            if entry.rights.contains(need) {
-                Ok((entry.obj, t.pid, t.terminated, t.cpu_ns))
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    let r = resolve(reg, table, h, Some(abi::info::kind::THREAD), need)?;
+    match r.obj {
+        KObj::Thread(t) => Ok((r.id, t.pid, t.terminated, t.cpu_ns)),
+        _ => Err(Status::WrongType),
     }
 }
 
@@ -4112,17 +4166,9 @@ pub fn process_cpu_info(
     h: Handle,
     need: Rights,
 ) -> Result<(u64, bool, u64), Status> {
-    let entry = table.get(h)?;
-    match reg.get(entry.obj) {
-        Some(KObj::Process(p)) => {
-            if entry.rights.contains(need) {
-                Ok((p.pid, p.terminated, p.cpu_ns))
-            } else {
-                Err(Status::AccessDenied)
-            }
-        }
-        Some(_) => Err(Status::WrongType),
-        None => Err(Status::BadHandle),
+    match resolve(reg, table, h, Some(abi::info::kind::PROCESS), need)?.obj {
+        KObj::Process(p) => Ok((p.pid, p.terminated, p.cpu_ns)),
+        _ => Err(Status::WrongType),
     }
 }
 

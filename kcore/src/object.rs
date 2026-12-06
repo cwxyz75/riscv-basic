@@ -36,6 +36,81 @@ pub struct ObjId {
     gen: u64,
 }
 
+/// Two distinct objects one operation touches, **in `ObjId` order** (OSP1, SCHED-SMP-SPEC 3.13): `lo` below `hi`. It is the order their locks are taken in once
+/// each object has one (OD276, two instances ascending), so an operation that works on two objects names them as a pair, whichever of them is the one it writes
+/// to, and never as a first and a second by role. Made once, by [`ObjPair::new`], and read by `lo`, `hi` and `other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjPair {
+    lo: ObjId,
+    hi: ObjId,
+}
+
+impl ObjPair {
+    /// The pair of `a` and `b`, ascending. They are two objects: the same object twice is a caller's bug (a channel end is never its own peer; a port is never
+    /// bound to itself).
+    pub fn new(a: ObjId, b: ObjId) -> ObjPair {
+        debug_assert!(a != b, "a pair of two objects");
+        if a <= b {
+            ObjPair { lo: a, hi: b }
+        } else {
+            ObjPair { lo: b, hi: a }
+        }
+    }
+
+    /// The lower id: the object whose lock is taken first.
+    pub fn lo(self) -> ObjId {
+        self.lo
+    }
+
+    /// The higher id: the object whose lock is taken second.
+    pub fn hi(self) -> ObjId {
+        self.hi
+    }
+
+    /// The one of the pair that is not `x`.
+    pub fn other(self, x: ObjId) -> ObjId {
+        debug_assert!(x == self.lo || x == self.hi, "x is of the pair");
+        if x == self.lo {
+            self.hi
+        } else {
+            self.lo
+        }
+    }
+}
+
+/// An operation from one object to another (a message written to the peer's queue, a binding of an object to a port): the pair in `ObjId` order, and which of
+/// the two the operation writes to. `from` is the object the caller's handle named; `to` is the one that changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairTo {
+    pair: ObjPair,
+    to: ObjId,
+}
+
+impl PairTo {
+    /// The operation from `from` to `to` (two objects).
+    pub fn new(from: ObjId, to: ObjId) -> PairTo {
+        PairTo {
+            pair: ObjPair::new(from, to),
+            to,
+        }
+    }
+
+    /// The two objects, in `ObjId` order.
+    pub fn pair(&self) -> ObjPair {
+        self.pair
+    }
+
+    /// The object the operation writes to.
+    pub fn to(&self) -> ObjId {
+        self.to
+    }
+
+    /// The object the operation came from.
+    pub fn from(&self) -> ObjId {
+        self.pair.other(self.to)
+    }
+}
+
 impl ObjId {
     pub(crate) fn index(self) -> u32 {
         self.index
@@ -723,6 +798,12 @@ impl<T: Object> Registry<T> {
 
     pub fn is_alive(&self, id: ObjId) -> bool {
         self.slot(id).is_some()
+    }
+
+    /// The per-kind rights bits object `id` accepts (`Object::kind_rights_mask`); 0 for an object that is gone (the handle table's duplicate and replace ask it,
+    /// so that they do not index the registry themselves, OSP1).
+    pub fn kind_rights_mask_of(&self, id: ObjId) -> u32 {
+        self.get(id).map_or(0, |o| o.kind_rights_mask())
     }
 
     /// The job a live object is charged to (`None`: it is not charged).

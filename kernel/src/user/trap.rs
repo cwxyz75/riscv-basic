@@ -2612,7 +2612,7 @@ fn interrupt_create_check(
         return Err(Status::InvalidArgs);
     };
     let owned = matches!(current, Some(o)
-        if matches!(objs.get(o), Some(ipc::KObj::Interrupt(i)) if i.irq == irq as u32));
+        if ipc::interrupt_owns(objs, o, irq as u32));
     if owned {
         return Err(Status::BadState);
     }

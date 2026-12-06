@@ -132,8 +132,7 @@ pub fn new_start(
     arg: u64,
     obj: Option<ObjId>,
 ) -> usize {
-    let token = us.next_token;
-    us.next_token += 1;
+    let token = us.take_token();
     us.starts.insert_reserved(
         token,
         crate::ThreadStart {
@@ -1013,13 +1012,13 @@ fn start_target(us: &UserState, me: u64, a: &[u64; 6], tpid: u64) -> Result<(), 
     let no_bootstrap = features & abi::start_features::NO_BOOTSTRAP != 0;
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     if !no_bootstrap {
-        let be = caller.handles.get(Handle(a[3]))?;
-        if !matches!(us.objs.get(be.obj), Some(ipc::KObj::Channel(_))) {
-            return Err(Status::WrongType);
-        }
-        if !be.rights.contains(Rights::TRANSFER) {
-            return Err(Status::AccessDenied);
-        }
+        ipc::resolve(
+            &us.objs,
+            &caller.handles,
+            Handle(a[3]),
+            Some(abi::info::kind::CHANNEL),
+            Rights::TRANSFER,
+        )?;
     }
     if features & !abi::start_features::KNOWN != 0 {
         return Err(Status::InvalidArgs);

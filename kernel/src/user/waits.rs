@@ -31,8 +31,16 @@ pub(super) fn register_poll_wait(thread: Tid, h: Handle) -> bool {
 fn port_obj_of(h: Handle) -> Option<kcore::object::ObjId> {
     locked_state(|s| {
         let pid = caller_pid(s).ok()?;
-        let entry = s.procs.get(&pid).and_then(|p| p.handles.get(h).ok())?;
-        matches!(s.objs.get(entry.obj), Some(ipc::KObj::Port(_))).then_some(entry.obj)
+        let p = s.procs.get(&pid)?;
+        ipc::resolve(
+            &s.objs,
+            &p.handles,
+            h,
+            Some(abi::info::kind::PORT),
+            abi::rights::Rights::NONE,
+        )
+        .ok()
+        .map(|r| r.id)
     })
 }
 
@@ -40,7 +48,7 @@ fn port_obj_of(h: Handle) -> Option<kcore::object::ObjId> {
 /// went, even this thread's own) must still pass it on (L21b). By the port's identity, not through a handle: the handle may be gone by now.
 pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
     locked_state(|s| {
-        if matches!(s.objs.get(obj), Some(ipc::KObj::Port(_))) {
+        if ipc::is_kind(&s.objs, obj, abi::info::kind::PORT) {
             s.objs.settle_port(obj);
         }
     });
@@ -69,9 +77,9 @@ fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> bool {
             table: p.handles.id(),
             handle: h.0,
         };
-        match p.handles.get(h) {
+        match ipc::resolve(&s.objs, &p.handles, h, None, abi::rights::Rights::NONE).map(|r| r.id) {
             // (a port's READABLE follows what it binds: its own stored word does, kept by every binding's settle)
-            Ok(entry) => s.objs.obs_register(thread, entry.obj, kind, via).is_ok(),
+            Ok(obj) => s.objs.obs_register(thread, obj, kind, via).is_ok(),
             Err(_) => true,
         }
     })

@@ -667,7 +667,7 @@ fn channel_write_checks(a: &[u64; 6], handles: &HandleTable) -> Result<(usize, u
     if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES {
         return Err(Status::TooBig);
     }
-    handles.get(h(a, 0))?;
+    ipc::resolve_entry(handles, h(a, 0), Rights::NONE)?;
     Ok((nbytes, nhandles))
 }
 

@@ -1745,14 +1745,15 @@ fn resolve_map_args(
     vh: Handle,
     flags: u64,
 ) -> Result<(u64, u64, Perms), Status> {
-    let pe = caller.handles.get(ph)?;
-    let ve = caller.handles.get(vh)?;
-    let tpid = match objs.get(pe.obj) {
-        Some(ipc::KObj::Process(p)) => p.pid,
+    // (both handles are looked at first, so that BAD_HANDLE for either comes before WRONG_TYPE for either)
+    let pe = ipc::resolve(objs, &caller.handles, ph, None, Rights::NONE)?;
+    let ve = ipc::resolve(objs, &caller.handles, vh, None, Rights::NONE)?;
+    let tpid = match pe.obj {
+        ipc::KObj::Process(p) => p.pid,
         _ => return Err(Status::WrongType),
     };
-    let vid = match objs.get(ve.obj) {
-        Some(ipc::KObj::Vmo(id)) => *id,
+    let vid = match ve.obj {
+        ipc::KObj::Vmo(id) => *id,
         _ => return Err(Status::WrongType),
     };
     let mut need = VmoRights::MAP | Rights::READ;
@@ -1906,8 +1907,8 @@ fn map_handles(
 fn map_koid(objs: &Kobjs, procs: &ProcTable, me: u64, a: &[u64; 6]) -> u64 {
     procs
         .get(&me)
-        .and_then(|p| p.handles.get(Handle(a[1])).ok())
-        .and_then(|e| objs.koid(e.obj))
+        .and_then(|p| ipc::resolve(objs, &p.handles, Handle(a[1]), None, Rights::NONE).ok())
+        .and_then(|r| objs.koid(r.id))
         .unwrap_or(0)
 }
 
@@ -2197,9 +2198,7 @@ fn child_publish<M: PhysMem, X: Machine>(
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     let f = mem.fam(id);
     let rights = child_rights(
-        caller
-            .handles
-            .get(Handle(source))
+        ipc::resolve_entry(&caller.handles, Handle(source), Rights::NONE)
             .map_or(Rights::NONE, |e| e.rights),
         writable,
     );
@@ -2241,10 +2240,7 @@ fn child_source<M: PhysMem>(
 ) -> Result<(u64, kcore::job::Payer, bool), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let id = ipc::vmo_of(objs, &caller.handles, Handle(vh), Rights::READ)?;
-    let writable = caller
-        .handles
-        .get(Handle(vh))
-        .is_ok_and(|e| e.rights.contains(Rights::WRITE));
+    let writable = ipc::resolve_entry(&caller.handles, Handle(vh), Rights::WRITE).is_ok();
     let job = ipc::payer_of(objs, &caller.handles, caller.job, job_handle)?;
     if mode == kcore::aspace::ChildMode::Snapshot {
         let vmos = &mut *mem.fam(id).vmos;
@@ -2995,8 +2991,7 @@ fn process_self<M: PhysMem, X: Machine>(
     // another reference to *that* object, or the parent closing its handle would never destroy it and the child would not
     // be killed (review 2026-11-14). Such a child gets a separate view object; the view is only ever held by the child.
     let own = p.obj.filter(|&o| objs.is_alive(o));
-    let kill_on_close =
-        matches!(own.and_then(|o| objs.get(o)), Some(ipc::KObj::Process(po)) if po.kill_on_close);
+    let kill_on_close = own.is_some_and(|o| ipc::process_kill_on_close(objs, o));
     match own.filter(|_| !kill_on_close) {
         Some(obj) => {
             // another view of the same process object
