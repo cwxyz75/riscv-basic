@@ -222,15 +222,17 @@ pub fn file_strays<M: PhysMem64>(mem: &M, file: u64) -> u64 {
 }
 
 fn fire(objs: &mut Kobjs, obj: ObjId) -> bool {
-    match objs.get_mut(obj) {
+    let first = match objs.get_mut(obj) {
         Some(KObj::Interrupt(i)) if i.vector.is_some() => {
             i.claims = i.claims.saturating_add(1);
             let first = !i.fired;
             i.fired = true;
             first
         }
-        _ => false,
-    }
+        _ => return false,
+    };
+    objs.settle(obj);
+    first
 }
 
 impl Vectors {
@@ -602,6 +604,7 @@ impl Vectors {
             Some(KObj::Interrupt(_)) => return Err(Status::BadState),
             _ => return Err(Status::BadHandle),
         }
+        objs.settle(obj);
         self.strays = self.strays.saturating_add(file_strays(mem, file));
         if ack_arm(mem, file) {
             fire(objs, obj);
