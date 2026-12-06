@@ -107,6 +107,8 @@ fn take<X, M: Machine>(lock: &Spin<X, M>) -> Guard<'_, X, M> {
     if hooks_installed() {
         return lock.lock();
     }
+    // (the host's order oracle: no slot under a class after it, `kcore::order`)
+    kcore::order::check_slot();
     match lock.try_lock() {
         Some(g) => g,
         #[allow(clippy::panic)]

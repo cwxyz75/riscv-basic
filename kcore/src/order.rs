@@ -1,0 +1,122 @@
+//! The host tests' lock-order oracle for the object locks (OSP4 part 2, SCHED-SMP-SPEC 3.3): `OBJ` and `PORTQ` come before the address space (`AS`), the
+//! VMO families (`VMO`), the job ledger (`JOBS`) and the frame database (`FRAME`), so no slot lock may be taken while one of those is held.
+//!
+//! The kernel's order checker sees every take (`klock`'s `Machine::acquired`), but only in a boot. On the host the code that stands for those locks
+//! marks them here (`hold`, `section_hold`): the ledger's closures (`JobsAt::with`), a memory section's family, ledger and frame database
+//! (`kcore::vmofam::Single`, `Families`) and a call's address space (`ksys`). The host stores of slots (`kcore::stdcells`, and `klock`'s store with no
+//! machine hooks) ask [`check_slot`] at every take, which panics if this thread holds any of them: the host suites find a slot taken under a lock
+//! that comes after it, as the boot's checker would.
+//!
+//! Without the feature `std-cells`, or under loom and shuttle (whose threads are not OS threads), every function here does nothing.
+
+/// The classes after `OBJ` and `PORTQ` that the host marks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    As = 0,
+    Vmo = 1,
+    Jobs = 2,
+    Frame = 3,
+}
+
+#[allow(dead_code)] // (the host build's tables only)
+const KINDS: usize = 4;
+
+#[cfg(all(feature = "std-cells", not(any(loom, shuttle))))]
+mod imp {
+    extern crate std;
+    use super::{After, KINDS};
+    use core::cell::Cell;
+
+    std::thread_local! {
+        /// How many holds of each class this thread has: those of a closure or a guard (`hold`) and the one of the open section (`section_hold`).
+        static HELD: [Cell<u32>; KINDS] = const { [const { Cell::new(0) }; KINDS] };
+        static SECTION: [Cell<bool>; KINDS] = const { [const { Cell::new(false) }; KINDS] };
+    }
+
+    pub(super) fn add(c: After, up: bool) {
+        HELD.with(|h| {
+            if let Some(x) = h.get(c as usize) {
+                x.set(if up {
+                    x.get().saturating_add(1)
+                } else {
+                    x.get().saturating_sub(1)
+                });
+            }
+        });
+    }
+
+    pub(super) fn section(c: After, on: bool) {
+        SECTION.with(|s| {
+            if let Some(x) = s.get(c as usize) {
+                x.set(on);
+            }
+        });
+    }
+
+    pub(super) fn held() -> Option<After> {
+        let all = [After::As, After::Vmo, After::Jobs, After::Frame];
+        all.into_iter().find(|&c| {
+            HELD.with(|h| h.get(c as usize).is_some_and(|x| x.get() > 0))
+                || SECTION.with(|s| s.get(c as usize).is_some_and(Cell::get))
+        })
+    }
+}
+
+#[cfg(not(all(feature = "std-cells", not(any(loom, shuttle)))))]
+mod imp {
+    use super::After;
+    pub(super) fn add(_c: After, _up: bool) {}
+    pub(super) fn section(_c: After, _on: bool) {}
+    pub(super) fn held() -> Option<After> {
+        None
+    }
+}
+
+/// A hold of class `c` for as long as the guard lives.
+#[must_use]
+pub struct Hold(After);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        imp::add(self.0, false);
+    }
+}
+
+/// This thread holds `c` until the guard goes.
+pub fn hold(c: After) -> Hold {
+    imp::add(c, true);
+    Hold(c)
+}
+
+/// Run `f` holding `c`.
+pub fn holding<R>(c: After, f: impl FnOnce() -> R) -> R {
+    let _h = hold(c);
+    f()
+}
+
+/// The open memory section holds `c` (the kernel's session keeps a family, the ledger and the frame database to its end): until `section_end`.
+pub fn section_hold(c: After) {
+    imp::section(c, true);
+}
+
+/// The open section ends: what it held is let go.
+pub fn section_end() {
+    for c in [After::As, After::Vmo, After::Jobs, After::Frame] {
+        imp::section(c, false);
+    }
+}
+
+/// The class after `OBJ` this thread holds, if any.
+pub fn held() -> Option<After> {
+    imp::held()
+}
+
+/// A slot lock (`OBJ`, or a port's `PORTQ`) is about to be taken: panics when this thread holds a lock that comes after it (host builds with
+/// `std-cells` only; nothing otherwise).
+#[track_caller]
+#[allow(clippy::panic)] // INVARIANT: host tests only: a slot taken under a later class is the order violation the panic reports
+pub fn check_slot() {
+    if let Some(c) = imp::held() {
+        panic!("a slot lock (OBJ) taken while this thread holds {c:?}, which comes after it (OSP4 part 2: OBJ before AS, VMO, JOBS and FRAME)");
+    }
+}
