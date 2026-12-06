@@ -705,7 +705,7 @@ pub fn settle_moves() {
 /// target, `None` for anything else (`debug_stat` 148). Under the object lock.
 pub fn vector_route(
     objs: &kcore::ipc::Kobjs,
-    handles: &kcore::handle::HandleTable,
+    handles: &dyn kcore::hview::Lookup,
     h: u64,
 ) -> Option<u64> {
     let (_, v) =

@@ -258,6 +258,12 @@ pub struct Registry<T: Object> {
     /// The generation a new slot starts at (0; test builds start it near the limit, `set_first_generation`).
     first_gen: u64,
     free: ChunkVec<u32>,
+    /// Slots whose object is gone and whose generation has moved on, that **may not be handed out yet**: a lock-free reader that began before the removal
+    /// may still be looking at the slot (OSP3, OD319). The kernel takes them out ([`Registry::limbo_take`]), retires them through its epoch domain
+    /// and gives them back to `free` when the epoch says no such reader is left ([`Registry::reuse_slot`]). Empty unless `defer_reuse` is set.
+    limbo: ChunkVec<u32>,
+    /// Freed slots go to `limbo` and not to `free` (set by the kernel once it has an epoch domain; the host tests reuse a slot at once).
+    defer_reuse: bool,
     live: usize,
     /// `needs_sweep` once `live` passes this.
     threshold: usize,
@@ -455,6 +461,8 @@ impl<T: Object> Registry<T> {
             slots: ChunkVec::new(),
             obs: Default::default(), // (boxed: the registry is made at boot, and its frame stays small, KT13)
             free: ChunkVec::new(),
+            limbo: ChunkVec::new(),
+            defer_reuse: false,
             live: 0,
             threshold: SWEEP_MIN,
             graveyard: ChunkVec::new(),
@@ -509,6 +517,7 @@ impl<T: Object> Registry<T> {
     fn prealloc(&mut self) {
         let ok = reserve_to(&mut self.slots, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.free, PREALLOC_SLOTS).is_ok()
+            && reserve_to(&mut self.limbo, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.credits, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.work, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.mark_work, PREALLOC_SLOTS).is_ok()
@@ -731,6 +740,46 @@ impl<T: Object> Registry<T> {
             self.tracked.insert_reserved((key, id), ());
         }
         id
+    }
+
+    /// A slot that has just been emptied (its generation moved on): to the free list, or to limbo when its reuse is deferred (OSP3).
+    // (both lists were reserved for every slot, `reserve_tables`: the push does not allocate)
+    fn give_slot(&mut self, index: u32) {
+        if self.defer_reuse {
+            self.limbo.push(index);
+        } else {
+            self.free.push(index);
+        }
+    }
+
+    /// From now on a freed slot waits in limbo until [`Registry::reuse_slot`] (the kernel's epoch domain is installed). Idempotent.
+    pub fn set_deferred_reuse(&mut self, on: bool) {
+        self.defer_reuse = on;
+    }
+
+    /// How many freed slots wait for the kernel to retire them.
+    pub fn limbo_len(&self) -> usize {
+        self.limbo.len()
+    }
+
+    /// Take a slot out of limbo, to retire it through the epoch.
+    pub fn limbo_take(&mut self) -> Option<u32> {
+        self.limbo.pop()
+    }
+
+    /// Put back a slot [`Registry::limbo_take`] gave (the epoch's bag had no room for it: it waits for the next safe point).
+    pub fn limbo_untake(&mut self, index: u32) {
+        self.limbo.push(index);
+    }
+
+    /// The epoch has said no reader that began before this slot was freed is left: it may be handed out again. A slot that is not empty (a kernel bug) is not.
+    #[allow(clippy::indexing_slicing)] // INVARIANT: `index` came out of this registry's limbo, so it is a slot
+    pub fn reuse_slot(&mut self, index: u32) {
+        debug_assert!(
+            self.slots[index as usize].obj.is_none(),
+            "a slot in limbo holds no object"
+        );
+        self.free.push(index);
     }
 
     /// `create_charged`'s slot: a free one reused, or a new one.
@@ -958,7 +1007,7 @@ impl<T: Object> Registry<T> {
                     .push((job, obj.charged_bytes(), obj.record_bytes()));
             }
             if !retire {
-                self.free.push(id.index);
+                self.give_slot(id.index);
             }
             self.live -= 1;
             self.meter = self.meter.saturating_sub(obj.meter());
@@ -1113,7 +1162,12 @@ impl<T: Object> Registry<T> {
     pub fn reserve_for(&mut self, n: usize) -> Result<(), abi::status::Status> {
         // (a slot in the graveyard and in its twin for every live object, so that however many cleanup-needing objects die at once, and
         // whichever of the two vectors is in place, burying them does not allocate; and for every promised object, T257)
-        let want = self.live.saturating_add(self.promised).saturating_add(n);
+        let want = self
+            .live
+            .saturating_add(self.promised)
+            .saturating_add(n)
+            // (a slot in limbo is not live and not free, and a new slot is made while it waits: its room is counted, OSP3)
+            .saturating_add(self.limbo.len());
         // (the tables every creation and destruction pushes to are grown here, before the object exists, by doubling, and not reserved for the
         // most objects there can be: with the cap derived from RAM that would be 100 MB at 4 GiB, PL8)
         self.reserve_tables(want)
@@ -1123,6 +1177,7 @@ impl<T: Object> Registry<T> {
     fn reserve_tables(&mut self, want: usize) -> Result<(), abi::status::Status> {
         reserve_to(&mut self.slots, want)?;
         reserve_to(&mut self.free, want)?;
+        reserve_to(&mut self.limbo, want)?;
         reserve_to(&mut self.credits, want)?;
         reserve_to(&mut self.work, want)?;
         reserve_to(&mut self.mark_work, want)?;
@@ -1663,7 +1718,7 @@ impl<T: Object> Registry<T> {
         let retire = slot.gen == u64::MAX;
         slot.gen = slot.gen.saturating_add(1);
         if !retire {
-            self.free.push(index);
+            self.give_slot(index);
         }
         self.live -= 1;
         self.meter = self.meter.saturating_sub(obj.meter());

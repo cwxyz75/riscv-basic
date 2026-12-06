@@ -173,7 +173,7 @@ impl KernelMachine {
 
     /// `read_cpu` for a thread handle: its CPU time and scheduling state, if it lives. A frame of its own (KT13).
     #[inline(never)]
-    fn read_thread(&mut self, s: &UserState, handles: &kcore::handle::HandleTable, h: Handle) {
+    fn read_thread(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
             return;
         };
@@ -193,7 +193,7 @@ impl KernelMachine {
     fn read_thread_label(
         &mut self,
         s: &UserState,
-        handles: &kcore::handle::HandleTable,
+        handles: &dyn kcore::hview::Lookup,
         h: Handle,
     ) {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
@@ -210,7 +210,7 @@ impl KernelMachine {
 
     /// `read_cpu` for a process handle: the CPU time of each of its live threads. A frame of its own (KT13).
     #[inline(never)]
-    fn read_process(&mut self, s: &UserState, handles: &kcore::handle::HandleTable, h: Handle) {
+    fn read_process(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
         let Ok((pid, ..)) = ipc::process_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
             return;
         };
@@ -859,6 +859,7 @@ fn large_section_asking<R>(
         } else {
             caller_pid(s).unwrap_or(0)
         };
+        let _ht = super::htlocks::TableLocks::one(s, me); // (the finish makes the handle in the caller's table: `HT` before the memory locks)
         let mut machine = KernelMachine::default();
         let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::call();
@@ -1377,6 +1378,7 @@ fn process_table_locked(
     walk: &mut Option<(u64, u64)>,
 ) -> Reply {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
+    let _ht = super::htlocks::TableLocks::of_call(s, me, n, &a); // (`HT` before `AS` and the memory locks; a clone's source and target)
     let mut machine = KernelMachine::default();
     if n == nr::OBJECT_SET_NAME {
         machine.current_tid = thread::current(); // (handle 0 names the calling thread, OF6)
@@ -1648,6 +1650,7 @@ pub(super) fn process_create(a: [u64; 6]) -> Reply {
 fn process_create_in(s: &mut UserState, a: [u64; 6]) -> Reply {
     {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        let _ht = super::htlocks::TableLocks::one(s, me); // (the creator's table takes the process's first handle; `HT` before `AS` and the memory locks)
         let kernel_half_ok = kmem::kernel_half_unchanged(); // (before the memory locks: it takes them itself)
         let mut mem = crate::vmofam::Session::call();
         let (jobs, mm) = mem.jobs_mm();
@@ -1699,6 +1702,7 @@ fn process_start_steps(
 ) -> Result<(), Status> {
     // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the handle and the record, copied in from
     // the caller's memory holding the caller's space alone; then the target's alone: T335)
+    let _ht = super::htlocks::TableLocks::of_call(s, me, nr::PROCESS_START, &a); // (the caller's and the target's: the bootstrap handle moves between them)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
     let rec = start_record_in(s, me, a)?;
     let mut held = AsLocks::one(s, rec.target());
@@ -1860,6 +1864,7 @@ fn thread_spawn_steps(
     pin: Option<usize>,
 ) -> Result<(u64, Tid), Status> {
     let creator = creator_prio(s);
+    let _ht = super::htlocks::TableLocks::one(s, me); // (the thread's handle goes into the caller's table; `HT` before `AS`)
     // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the record, copied in from the caller's memory
     // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
@@ -1937,6 +1942,7 @@ fn job_of(s: &UserState, tid: kcore::sched::Tid) -> Option<kcore::job::JobId> {
 pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        let _ht = super::htlocks::TableLocks::one(s, me); // (before `JOBS`)
         let (p, c) = ksys::pager::pager_create(s, kmem::jobs().jobs(), me, a)
             .map_err(|e| (e, None, None))?;
         Ok((Some(p), Some(c)))
@@ -2103,6 +2109,7 @@ pub(super) fn swap_done_call(a: [u64; 6]) -> Reply {
 pub(super) fn exception_channel_call(a: [u64; 6], job: bool) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        let _ht = super::htlocks::TableLocks::one(s, me); // (before `JOBS`)
         let target = if job {
             ksys::exception::Target::Job(a[0])
         } else {

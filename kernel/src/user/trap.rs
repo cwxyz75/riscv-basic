@@ -424,6 +424,7 @@ fn commit_deferred(s: &mut UserState, d: &ksys::Deferred) -> ksys::Committed {
     let Ok(pid) = caller_pid(s) else {
         return ksys::Committed::Done(fail(Status::BadState));
     };
+    let _ht = super::htlocks::TableLocks::one(s, pid); // (the reader's table takes the handles: `HT` before `AS`)
     let UserState { objs, procs, .. } = s;
     let Some(p) = procs.get_mut(&pid) else {
         return ksys::Committed::Done(fail(Status::BadState));
@@ -434,7 +435,7 @@ fn commit_deferred(s: &mut UserState, d: &ksys::Deferred) -> ksys::Committed {
     let as_cell = p.aspace.clone();
     let _as = klock::aslock::AsCell::hold(&as_cell);
     let mut mem = crate::vmofam::Session::call();
-    ksys::deferred_commit(objs, &mut p.handles, as_cell.held_mut(), &mut mem, d)
+    ksys::deferred_commit(objs, p.handles.held_mut(), as_cell.held_mut(), &mut mem, d)
 }
 
 /// `vmo_read` and `vmo_write` (T215): the handle under the object lock, the copy under the caller's address-space lock and the memory locks only, so the
@@ -892,7 +893,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // 148 (IOMMU7): where the vector of the caller's interrupt handle `a2` sends its notices (the fenced entry's target), as
     // (interrupt file << 16) | identity, or all ones for anything else
     if a[1] == 148 {
-        let at = crate::iommu::vector_route(&s.objs, &p.handles, a[2]);
+        let at = crate::iommu::vector_route(&s.objs, &*p.handles, a[2]);
         return at.unwrap_or(u64::MAX);
     }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
@@ -2274,6 +2275,8 @@ fn dispatch_in(
     if let Some(status) = ksys::wide_argument_error(n, &a) {
         return fail(status);
     }
+    // (the tables the call changes, before anything that comes after `HT` in the order: `AS`, `JOBS`, the memory locks; a lookup takes none)
+    let _ht = super::htlocks::TableLocks::of_call(s, pid, n, &a);
     let UserState {
         objs,
         procs,
@@ -2352,7 +2355,7 @@ fn obj_section(
         a,
         &mut ksys::ObjCtx {
             objs,
-            handles: &mut p.handles,
+            handles: ksys::Handles::new(&p.handles),
             job: p.job,
             faults: ksys_faults(),
             timer: crate::thread::timer_env(n),
@@ -2374,7 +2377,7 @@ fn ledger_section(
     let mut ctx = ksys::JobCtx {
         o: ksys::ObjCtx {
             objs,
-            handles: &mut p.handles,
+            handles: ksys::Handles::new(&p.handles),
             job: p.job,
             faults: ksys_faults(),
             timer: crate::thread::timer_env(n),
@@ -2400,7 +2403,7 @@ fn ksys_section(
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
         objs,
-        handles: &mut p.handles,
+        handles: ksys::Handles::new(&p.handles),
         job: p.job,
         aspace: as_cell.held_mut(),
         mem: &mut mem,
@@ -2463,7 +2466,7 @@ fn timer_set_record(
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
         objs,
-        handles: &mut p.handles,
+        handles: ksys::Handles::new(&p.handles),
         job: p.job,
         aspace: as_cell.held_mut(),
         mem: &mut mem,
@@ -2523,7 +2526,7 @@ fn dtb_object(
     payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
     let mut mem = crate::vmofam::Session::call();
-    ksys::vmo_view_object(objs, &mut p.handles, &mut mem, id, payer)
+    ksys::vmo_view_object(objs, p.handles.held_mut(), &mut mem, id, payer)
 }
 
 /// Make the kernel's one retained copy of the device tree (T342, OD305), at boot after the user state: the tree's bytes with the firmware's seeds zeroed
@@ -2575,7 +2578,7 @@ fn interrupt_create_call(
         return fail(e);
     }
     match with_quota(payer, |q| {
-        ipc::interrupt_object_create_in(objs, &mut p.handles, irq as u32, q)
+        ipc::interrupt_object_create_in(objs, p.handles.held_mut(), irq as u32, q)
     }) {
         Ok((hd, obj)) => {
             if let Some(s) = irq_objs.get_mut(slot) {

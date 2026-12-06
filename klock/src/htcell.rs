@@ -119,6 +119,17 @@ impl HtCell {
         }
     }
 
+    /// Change the table with its lock: the one this hart already holds, or one taken for the stretch (the end of a call's settling of the table's growth, which
+    /// the call may or may not have locked). The closure must not take a lock that comes before `HT` in the order (`OBJ0` is the only one).
+    #[track_caller]
+    pub fn with_table_mut<R>(&self, f: impl FnOnce(&mut HandleTable) -> R) -> R {
+        if self.held() {
+            f(self.held_mut())
+        } else {
+            f(&mut self.lock())
+        }
+    }
+
     /// The table, through `&mut self`: no lock, because no one else has a reference (see the module comment).
     pub fn get_mut(&mut self) -> &mut HandleTable {
         self.lock.get_mut()

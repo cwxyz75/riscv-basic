@@ -126,6 +126,15 @@ pub fn retire_slot(index: u32) -> bool {
     true
 }
 
+/// `retire_slot` for a caller that can wait: `false` (nothing retired) when the bag has no room, which the next safe point's reclaim makes.
+#[track_caller]
+pub fn try_retire_slot(index: u32) -> bool {
+    let Some(d) = domain() else {
+        return false;
+    };
+    d.retire(Item::Slot(index)).is_ok()
+}
+
 #[allow(clippy::panic)]
 // INVARIANT: a refused retire after a reclaim is the epoch contract broken (a section held past its rules); the item cannot be dropped, so this names it
 #[track_caller]
