@@ -51,6 +51,8 @@ pub struct Dir {
     top: [AtomicUsize; TOP],
     /// The blocks made so far, as chunks in order: the 8 small ones, then the leaves (the writer's count).
     made: AtomicUsize,
+    /// How many slots the blocks made so far cover (`Dir::slots_of(made)`): an `extend` that asks for no more is one load (every insert asks).
+    covered: AtomicUsize,
     /// Bytes of the blocks held (read by the charge of the table's growth).
     bytes: AtomicU64,
 }
@@ -68,6 +70,7 @@ impl Dir {
             small: core::array::from_fn(|_| AtomicUsize::new(0)),
             top: core::array::from_fn(|_| AtomicUsize::new(0)),
             made: AtomicUsize::new(0),
+            covered: AtomicUsize::new(0),
             bytes: AtomicU64::new(0),
         }
     }
@@ -112,6 +115,19 @@ impl Dir {
         }
     }
 
+    /// How many slots the first `chunks` chunks cover (the inverse of `chunks_for`).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunks is at most SMALL_CHUNKS + TOP * MID: the products are small
+    fn slots_of(chunks: usize) -> usize {
+        if chunks == 0 {
+            0
+        } else if chunks <= SMALL_CHUNKS {
+            // (chunk k ends at slot 16 << k: 16, 32, 64, ..., 2048)
+            FIRST << (chunks - 1)
+        } else {
+            SMALL_SLOTS + (chunks - SMALL_CHUNKS) * LEAF
+        }
+    }
+
     /// Make chunk number `n` (in the order of `made`).
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: n < SMALL_CHUNKS for the small chunks; for a leaf, c = n - 8 is below TOP * MID (the cap of the encoding), so `mid` is below TOP and `within` below MID
     fn make_chunk(&self, n: usize) -> Result<(), abi::status::Status> {
@@ -149,6 +165,7 @@ impl Dir {
     /// would make its later publishes find no cell).
     pub unsafe fn reset(&self) {
         self.made.store(0, Ordering::Relaxed);
+        self.covered.store(0, Ordering::Relaxed);
         for (k, w) in self.small.iter().enumerate() {
             let p = w.swap(0, Ordering::AcqRel);
             if p != 0 {
@@ -215,17 +232,41 @@ impl CellDir for Dir {
     }
 
     fn extend(&self, slots: usize) -> Result<(), abi::status::Status> {
+        if slots <= self.covered.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let want = Self::chunks_for(slots);
         let mut n = self.made.load(Ordering::Relaxed);
         while n < want {
             self.make_chunk(n)?;
             n = n.saturating_add(1);
             self.made.store(n, Ordering::Relaxed);
+            self.covered.store(Self::slots_of(n), Ordering::Relaxed);
         }
         Ok(())
     }
 
     fn bytes(&self) -> u64 {
         self.bytes.load(StdOrdering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `slots_of` is the inverse of `chunks_for` at every chunk boundary, and covers what `chunks_for` asked for in between (the quick look of
+    /// `extend` must never skip a block a table needs).
+    #[test]
+    fn covered_slots_match_the_chunks() {
+        for c in 0..(SMALL_CHUNKS + 40) {
+            assert_eq!(Dir::chunks_for(Dir::slots_of(c)), c, "chunks {c}");
+        }
+        for slots in 0..(SMALL_SLOTS + 5 * LEAF) {
+            assert!(
+                Dir::slots_of(Dir::chunks_for(slots)) >= slots,
+                "slots {slots}"
+            );
+        }
     }
 }

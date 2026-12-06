@@ -467,6 +467,10 @@ impl klock::Machine for Machine {
     fn unpinned() {
         percpu::this().held.with(|h| h.unpin());
     }
+    /// (preemption disabled is interrupts off here: `preemption_disabled` above)
+    fn preemption_disabled_masks_irqs() -> bool {
+        true
+    }
 }
 
 /// A switch point is reached: `irq::window`, `schedule` (`thread::reschedule`) and `release_all`. The hart must not be inside an epoch read section

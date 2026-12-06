@@ -87,6 +87,29 @@ fn an_item_is_given_back_two_epochs_after_its_retire_and_not_before() {
 }
 
 #[test]
+fn the_quick_look_follows_the_bags_on_each_hart() {
+    // (the safe point's look, no section: any bag at all, then this hart's own; both follow every retire and reclaim)
+    let d = domain(2);
+    on_hart(0);
+    assert!(!d.pending_anywhere() && !d.pending_here());
+    d.retire(1).unwrap();
+    on_hart(1);
+    assert!(d.pending_anywhere(), "hart 0's bag holds an item");
+    assert!(!d.pending_here(), "hart 1's does not");
+    d.retire(2).unwrap();
+    assert!(d.pending_here());
+    for h in [0, 1] {
+        on_hart(h);
+        let mut got = vec![];
+        while d.pending_here() {
+            d.reclaim(|x| got.push(x));
+        }
+        assert_eq!(d.bag_stats().pending, 0, "the look is the bag's length");
+    }
+    assert!(!d.pending_anywhere());
+}
+
+#[test]
 fn items_come_back_in_the_order_they_were_retired() {
     on_hart(0);
     let d = domain(1);

@@ -33,6 +33,8 @@ pub struct Hooks {
     /// The hart entered or left an epoch read section (`Machine::pinned`, `Machine::unpinned`): the kernel tells its held-lock checker.
     pub pinned: fn(),
     pub unpinned: fn(),
+    /// `Machine::preemption_disabled_masks_irqs`: a plain answer, fixed for the machine.
+    pub preemption_disabled_masks_irqs: bool,
 }
 
 fn no_irq() -> bool {
@@ -65,6 +67,7 @@ static DEFAULT: Hooks = Hooks {
     preemption_disabled: yes,
     pinned: nothing,
     unpinned: nothing,
+    preemption_disabled_masks_irqs: false,
 };
 
 static HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
@@ -121,6 +124,9 @@ impl Machine for HookMachine {
     }
     fn unpinned() {
         (hooks().unpinned)()
+    }
+    fn preemption_disabled_masks_irqs() -> bool {
+        hooks().preemption_disabled_masks_irqs
     }
 }
 

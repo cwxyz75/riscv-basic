@@ -51,6 +51,18 @@ impl TableLocks {
         }
     }
 
+    /// The table of a process whose record the caller has in hand (`cell` is its `handles`): `one` without a second look in the process table. The object
+    /// lock is held, and no `AS` or `JOBS`. Allocates nothing.
+    #[track_caller]
+    pub(super) fn of_cell(cell: &klock::htcell::HtCell) -> TableLocks {
+        TableLocks {
+            // SAFETY: as `hold`: the cell is a process's, inside its record in the process table, which stays there while the object lock is held by
+            // this call (the caller's), and the call holds the lock for as long as it holds this.
+            first: Some(unsafe { cell.hold() }),
+            second: None,
+        }
+    }
+
     /// The tables `need` names (`ksys::call_tables`), the lower process id first; equal ids take one. Allocates nothing.
     #[track_caller]
     pub(super) fn need(s: &UserState, need: ksys::TableNeed) -> TableLocks {
@@ -73,4 +85,24 @@ impl TableLocks {
     pub(super) fn of_call(s: &UserState, me: u64, n: usize, a: &[u64; 6]) -> TableLocks {
         TableLocks::need(s, ksys::call_tables(&s.objs, &s.procs, me, n, a))
     }
+
+    /// `of_call` for the dispatcher, which looks the caller's record up next: when the call needs the caller's table alone (nearly every call that
+    /// changes one), nothing is taken here and the answer is `Mine`, for the dispatcher to take through that record ([`TableLocks::of_cell`]) without
+    /// a second look in the process table. A frame of its own (KT13: the dispatcher's is near its limit).
+    #[track_caller]
+    #[inline(never)]
+    pub(super) fn of_call_or_mine(s: &UserState, me: u64, n: usize, a: &[u64; 6]) -> CallTables {
+        match ksys::call_tables(&s.objs, &s.procs, me, n, a) {
+            ksys::TableNeed::One(q) if q == me => CallTables::Mine,
+            ksys::TableNeed::Pair(x, y) if x == me && y == me => CallTables::Mine,
+            need => CallTables::Held(TableLocks::need(s, need)),
+        }
+    }
+}
+
+/// What [`TableLocks::of_call_or_mine`] decided: the tables it took, or the caller's alone, still to take (`Mine` holds nothing).
+pub(super) enum CallTables {
+    /// Held to the end of the call (only its drop is used).
+    Held(#[allow(dead_code)] TableLocks),
+    Mine,
 }

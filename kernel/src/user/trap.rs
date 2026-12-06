@@ -2275,8 +2275,9 @@ fn dispatch_in(
     if let Some(status) = ksys::wide_argument_error(n, &a) {
         return fail(status);
     }
-    // (the tables the call changes, before anything that comes after `HT` in the order: `AS`, `JOBS`, the memory locks; a lookup takes none)
-    let _ht = super::htlocks::TableLocks::of_call(s, pid, n, &a);
+    // (the tables the call changes, before anything that comes after `HT` in the order: `AS`, `JOBS`, the memory locks; a lookup takes none. Nearly every
+    // call changes the caller's table alone, which is taken through the record found below, not looked up again)
+    let mut _ht = super::htlocks::TableLocks::of_call_or_mine(s, pid, n, &a);
     let UserState {
         objs,
         procs,
@@ -2286,6 +2287,9 @@ fn dispatch_in(
     } = s;
     let dtb = *dtb_vmo;
     let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
+    if let super::htlocks::CallTables::Mine = _ht {
+        _ht = super::htlocks::CallTables::Held(super::htlocks::TableLocks::of_cell(&p.handles));
+    }
     // (T304, T204) the calls that touch no memory take none of the memory locks and not the caller's address space
     if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;

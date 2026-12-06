@@ -262,16 +262,16 @@ impl Held {
             // classes are the same class (the console re-taken by itself)
             return if top <= class { Ok(()) } else { Err(bad) };
         }
-        // ("two" means two: a third lock of the class is refused)
-        let same = self.stack[..self.len]
-            .iter()
-            .filter(|&&(c, _)| c == class)
-            .count();
+        // ("two" means two: a third lock of the class is refused; the stack is counted only for a second take of a class, every take pays the comparison)
         if class > top
             || (class == top
                 && class.allows_two()
                 && instance > top_instance
-                && same < class.most_at_once())
+                && self.stack[..self.len]
+                    .iter()
+                    .filter(|&&(c, _)| c == class)
+                    .count()
+                    < class.most_at_once())
         {
             Ok(())
         } else {
@@ -391,6 +391,11 @@ pub trait Machine {
     /// record). The kernel answers "interrupts are off" (a thread that is interrupted with them on may resume on another hart, `irq::window`).
     fn preemption_disabled() -> bool {
         true
+    }
+    /// Does "preemption disabled" mean "interrupts off" on this machine? Then a section that has asserted [`Machine::preemption_disabled`] needs no
+    /// [`Machine::irq_save`] of its own to keep a handler on the hart out (the kernel's answer: yes; the default, for a machine that preempts otherwise: no).
+    fn preemption_disabled_masks_irqs() -> bool {
+        false
     }
     /// The hart entered an epoch read section (every nesting level): the kernel tells its held-lock checker ([`Held::pin`]).
     fn pinned() {}

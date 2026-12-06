@@ -116,10 +116,25 @@ fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> Option<R> {
     );
     // SAFETY: the object lock is held (debug-checked), so no other hart has the table; the closure does not re-enter (debug-checked
     // just above) and the reference does not outlive it. The table is written only by `discover`, at boot, before any other hart runs.
-    let r = unsafe { (*core::ptr::addr_of_mut!(TABLE)).as_mut().map(f) };
+    let r = unsafe { (*core::ptr::addr_of_mut!(TABLE)).as_mut() }.map(|t| {
+        let r = f(t);
+        // (the waits' quick look: published at the end of every section that could have changed it, before the object lock is let go)
+        UNPLACED.store(t.vecs.unplaced(), Ordering::Release);
+        r
+    });
     #[cfg(debug_assertions)]
     TABLE_OPEN.store(false, Ordering::Relaxed);
     r
+}
+
+/// How many vectors wait for their placement by a first wait (`Vectors::unplaced`), as the last section over the route table left it: what `object_wait`
+/// looks at, with no lock, before it asks the table (IOMMU-SPEC 8.5). A vector is made unplaced in a section over the table that ends before its handle
+/// is in any table (its grant), so a wait through that handle sees the count that includes it.
+static UNPLACED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Does a vector wait for its placement? (One load: the quick look of every `object_wait`, see `UNPLACED`.)
+pub fn vectors_unplaced() -> bool {
+    UNPLACED.load(Ordering::Acquire) != 0
 }
 
 fn work_flag(file: usize) -> Option<&'static AtomicBool> {

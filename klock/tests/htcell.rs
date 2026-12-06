@@ -171,6 +171,7 @@ fn held_mut_without_the_lock_panics_once_the_machine_has_hooks() {
         cycles: || 0,
         counted: |_, _, _| {},
         preemption_disabled: || true,
+        preemption_disabled_masks_irqs: false,
         pinned: || {},
         unpinned: || {},
     };

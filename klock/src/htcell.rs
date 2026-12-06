@@ -141,6 +141,26 @@ impl HtCell {
         !crate::aslock::hooks_installed() || self.lock.held_by_this_hart()
     }
 
+    /// Does this hart hold the table's lock, on a machine that has installed its hooks? (`held` without its host-test answer: the host tests, which take no
+    /// lock for real, are told no, and so look handles up through the cells as a reader without the lock does.)
+    #[inline]
+    pub fn locked_here(&self) -> bool {
+        crate::aslock::hooks_installed() && self.lock.held_by_this_hart()
+    }
+
+    /// The entry of a live handle, for a caller that holds the table's lock: read from the table itself, with no epoch section (no writer can change the
+    /// table meanwhile). A caller that does not hold it after all gets the lock-free lookup ([`Lookup::get`]): the same answer, at its cost.
+    #[inline]
+    pub fn get_locked(&self, h: abi::Handle) -> Result<Entry, abi::status::Status> {
+        if self.lock.held_by_this_hart() {
+            // SAFETY: this hart holds the lock (checked just above), so no other hart writes the table; the reference lives for this one read, and the
+            // caller, which reaches the table's `&mut` only through `held_mut` in calls of its own, holds none across this one (it has `&self` here).
+            unsafe { &*self.lock.value_ptr() }.get(h)
+        } else {
+            Lookup::get(self, h)
+        }
+    }
+
     /// Name the table's process (the lock's instance): before anything else can see the table, which is why it takes `&mut self`.
     pub fn set_pid(&mut self, pid: u64) {
         self.lock.set_instance(pid as u32);
