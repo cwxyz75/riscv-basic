@@ -3,7 +3,7 @@
 //! **What this is.** Each registry object holds a *stored* signal word and a list of **observers**: a thread waiting for a mask of signals (`Mask`; or
 //! `Poller`, the `port_wait` kind that takes the baton), a `channel_call` waiting for the reply with a transaction id or its peer going (`Call`, found
 //! through a map from `(channel end, transaction id)` so a reply wakes its caller without a look at the queue or at the other callers), and a port
-//! binding (the registry's reverse index `bound_by`, one entry per binding, which is the object's list of bindings). A mutation stores the new word
+//! binding (the object's own list of its bindings, `Slot::binds`, one entry per binding). A mutation stores the new word
 //! (`Registry::settle`) and notifies, in the same section: thread observers whose mask the word now meets are removed and their ids collected; each
 //! binding tells its port, which lists it (PQ1: first come, first listed) and is itself settled. The wakes are **returned as a value**
 //! (`Registry::take_notify`): the thread ids to wake and the ports whose ready lists changed, to be acted on after the section's locks are let go.
@@ -517,11 +517,11 @@ impl<T: Object> Registry<T> {
     /// The bindings of `obj` are told its signals (`None`: it is gone), each port's list is brought up to date, and each port that lost or gained an
     /// entry is named in the answer and settled (once, after all its bindings of `obj`).
     fn cascade(&mut self, obj: ObjId, signals: Option<u32>, asserted: u32) {
-        let mut after = None;
+        // (the object's bindings in one take of its lock, OSP4; a destroyed object's too)
+        let binds = self.binds_to_scratch(obj);
         let mut last: Option<ObjId> = None;
         let mut changed = false;
-        while let Some((port, slot)) = self.bound_next(obj, after) {
-            after = Some((port, slot));
+        for &(port, slot) in binds.iter() {
             self.port_units_add(1);
             if last != Some(port) {
                 if let Some(lp) = last {
@@ -537,6 +537,7 @@ impl<T: Object> Registry<T> {
         if let Some(lp) = last {
             self.finish_port(lp, changed);
         }
+        self.binds_scratch_back(binds);
     }
 
     fn finish_port(&mut self, port: ObjId, changed: bool) {

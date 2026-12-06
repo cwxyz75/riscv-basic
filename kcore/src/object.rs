@@ -242,6 +242,10 @@ pub struct Slot<T> {
     /// How many port bindings name this object (L21c): a handle removed to an object that no port binds needs no look at the ports. It can run
     /// high (a port that died with its bindings does not hand them back), never low.
     pub(crate) watchers: u32,
+    /// The port bindings that name this object, as (port, the binding's slot in the port), in that order (KT9, T177, OF3; OSP4 phase 2: the object's own
+    /// list, under its lock, where the registry-wide index `bound_by` was): a touch of the object tells exactly these. Room is made at the bind
+    /// (`Registry::bound_reserve`), so adding allocates nothing; an entry of a port that died is removed by the port's destruction.
+    pub(crate) binds: Vec<(ObjId, u32)>,
     /// The stored signal word (WOB1: kept equal to what the object's state derives by `Registry::settle`, in a registry that observes) and the list of the
     /// observers waiting on the object (`kcore::observe`): head and tail records, `NIL` for none.
     pub(crate) sig: u32,
@@ -259,6 +263,7 @@ impl<T> Slot<T> {
             obj: None,
             job: None,
             watchers: 0,
+            binds: Vec::new(),
             sig: 0,
             ohead: crate::observe::NIL,
             otail: crate::observe::NIL,
@@ -333,10 +338,11 @@ pub struct Registry<T: Object> {
     /// Credits for charged objects that were destroyed since the last `take_credits`:
     /// (job, bytes the object still held). One object per entry.
     credits: ChunkVec<(JobId, usize, u64)>,
-    /// Which bindings name which objects, kept from the bind to the unbind (KT9, T177, OF3): the wait table asks it which ports a touch of an object can
-    /// release, so a wait registers nothing about the ports it waits on, and a port's ready list is brought up to date through it, one binding at a time.
-    /// The key is (object, port, the binding's slot in the port); one entry per binding.
-    bound_by: crate::fmap::FMap<(ObjId, ObjId, u32), ()>,
+    /// The bindings of the object a cascade is telling (`Slot::binds`, copied in its one take of the object's lock): room for the most any object has,
+    /// made at each bind, so a cascade allocates nothing.
+    pub(crate) casc: Vec<(ObjId, u32)>,
+    /// Adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first).
+    short_binds: u32,
     /// Handles removed since the last `take_gone` (L21c): the object, the identity of the table and the handle's value. Bindings of a port made through
     /// one of them end.
     gone: ChunkVec<(ObjId, u64, u64)>, // (a teardown can close thousands in one section: blocks of at most the stated order, OD227 point 7)
@@ -740,7 +746,8 @@ impl<T: Object> Registry<T> {
             graveyard: ChunkVec::new(),
             cap: abi::limits::MAX_OBJECTS,
             credits: ChunkVec::new(),
-            bound_by: crate::fmap::FMap::new(),
+            casc: Vec::new(),
+            short_binds: 0,
             gone: ChunkVec::new(),
             work: ChunkVec::new(),
             slices_paid: 0,
@@ -815,59 +822,118 @@ impl<T: Object> Registry<T> {
         core::mem::take(&mut self.gone)
     }
 
-    /// Room for one more `bound_add` (an R point: `port_bind`).
-    pub fn bound_reserve(&mut self) -> Result<(), crate::fmap::NoMem> {
-        self.bound_by.reserve(1)
+    /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list and in the cascade's scratch.
+    pub fn bound_reserve(&mut self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
+        let have = self
+            .with_slot(obj, |s| {
+                s.binds
+                    .try_reserve(1)
+                    .map(|_| s.binds.len().saturating_add(1))
+            })
+            .unwrap_or(Ok(0))
+            .map_err(|_| crate::fmap::NoMem)?;
+        self.casc
+            .try_reserve(have.saturating_sub(self.casc.len()))
+            .map_err(|_| crate::fmap::NoMem)
     }
 
-    /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made).
+    /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made): one take of `obj`'s lock, its list and its count.
     pub fn bound_add(&mut self, obj: ObjId, port: ObjId, slot: u32) {
-        self.bound_by.insert_reserved((obj, port, slot), ());
+        let short = self.with_slot(obj, |s| {
+            s.watchers = s.watchers.saturating_add(1);
+            let at = s.binds.partition_point(|&e| e < (port, slot));
+            let short = s.binds.len() == s.binds.capacity();
+            s.binds.insert(at, (port, slot));
+            short
+        });
+        if short == Some(true) {
+            debug_assert!(false, "a binding was added with no room made");
+            self.short_binds = self.short_binds.saturating_add(1);
+        }
     }
 
-    /// The binding in `slot` of `port` no longer names `obj` (removal never allocates).
+    /// The binding in `slot` of `port` no longer names `obj` (removal never allocates): one take of `obj`'s lock. A dead `obj` has nothing to remove.
     pub fn bound_remove(&mut self, obj: ObjId, port: ObjId, slot: u32) {
-        self.bound_by.remove(&(obj, port, slot));
+        self.with_binds(obj, |s| {
+            if let Ok(at) = s.binds.binary_search(&(port, slot)) {
+                s.binds.remove(at);
+                s.watchers = s.watchers.saturating_sub(1);
+            }
+        });
     }
 
-    /// The index keys of every binding of `obj`.
-    fn bound_span(obj: ObjId) -> core::ops::RangeInclusive<(ObjId, ObjId, u32)> {
-        let lo = ObjId { index: 0, gen: 0 };
-        let hi = ObjId {
-            index: u32::MAX,
-            gen: u64::MAX,
-        };
-        (obj, lo, 0)..=(obj, hi, u32::MAX)
-    }
-
-    /// The binding of `obj`, as (port, slot), after `after` in the index's order (the first one when `after` is `None`): a walk that survives the removal of
-    /// the bindings it has passed.
+    /// The binding of `obj`, as (port, slot), after `after` in the list's order (the first one when `after` is `None`): a walk that survives the removal of
+    /// the bindings it has passed. One take of `obj`'s lock per step (cold paths: a cascade copies the list in one take).
     pub fn bound_next(&self, obj: ObjId, after: Option<(ObjId, u32)>) -> Option<(ObjId, u32)> {
-        let (lo, hi) = (*Self::bound_span(obj).start(), *Self::bound_span(obj).end());
-        let from = match after {
-            Some((p, s)) => (obj, p, s),
-            None => lo,
+        self.with_binds(obj, |s| match after {
+            None => s.binds.first().copied(),
+            Some(a) => s.binds.get(s.binds.partition_point(|&e| e <= a)).copied(),
+        })
+        .flatten()
+    }
+
+    /// `obj`'s bindings into the cascade's scratch, in one take (a destroyed `obj`'s too: its list stays for the ports to end).
+    pub(crate) fn binds_to_scratch(&mut self, obj: ObjId) -> Vec<(ObjId, u32)> {
+        let mut out = core::mem::take(&mut self.casc);
+        out.clear();
+        let f = |s: &mut Slot<T>| {
+            if s.watchers == 0 && s.binds.is_empty() {
+                return;
+            }
+            if out.capacity() >= s.binds.len() {
+                out.extend_from_slice(&s.binds);
+            } else {
+                debug_assert!(
+                    false,
+                    "the cascade's scratch has room for every object's bindings"
+                );
+            }
         };
-        // (from the key itself, skipping it: a range with an included start is the smaller frame, KT13)
-        self.bound_by
-            .range(from..=hi)
-            .map(|(&(_, p, s), _)| (p, s))
-            .find(|&ps| Some(ps) != after)
+        self.with_binds(obj, f);
+        out
     }
 
-    /// Does the index have the binding in `slot` of `port` naming `obj` (audits)?
+    /// `f` on the slot of `obj` for its list of bindings: while it lives, and after it died until its slot is used again (its bindings outlive it until the
+    /// ports end them: `end_bindings_made_through`, the prune; a new object in the slot starts with none).
+    fn with_binds<R>(&self, obj: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
+        let mut f = Some(f);
+        self.at(obj.index, |s| {
+            let mine = if s.obj.is_some() {
+                s.gen == obj.gen
+            } else {
+                s.gen == obj.gen.saturating_add(1)
+            };
+            if mine {
+                f.take().map(|f| f(s))
+            } else {
+                None
+            }
+        })
+        .flatten()
+    }
+
+    /// Give the scratch back.
+    pub(crate) fn binds_scratch_back(&mut self, v: Vec<(ObjId, u32)>) {
+        self.casc = v;
+    }
+
+    /// Does `obj`'s list have the binding in `slot` of `port` (audits)?
     pub fn bound_has(&self, obj: ObjId, port: ObjId, slot: u32) -> bool {
-        self.bound_by.contains_key(&(obj, port, slot))
+        self.with_slot(obj, |s| s.binds.binary_search(&(port, slot)).is_ok())
+            .unwrap_or(false)
     }
 
-    /// Did an insert into the index find no reserved room (it must never: `bound_reserve` comes first)?
+    /// Did an add find no reserved room (it must never: `bound_reserve` comes first)?
     pub fn bound_short_inserts(&self) -> u32 {
-        self.bound_by.short_inserts()
+        self.short_binds
     }
 
-    /// How many bindings the index records (audits).
+    /// How many bindings the objects' lists record, over every live object (audits; O(slots)).
     pub fn bound_pairs(&self) -> usize {
-        self.bound_by.len()
+        (0..self.cells.len())
+            .filter_map(|i| self.live_at(i))
+            .map(|id| self.with_slot(id, |s| s.binds.len()).unwrap_or(0))
+            .sum()
     }
 
     /// How many slots the registry has (live or not): `live_at` walks them without allocating.
@@ -890,17 +956,6 @@ impl<T: Object> Registry<T> {
     /// Count `n` more units of port work (a poll's look at what it takes).
     pub fn port_units_add(&self, n: u64) {
         self.shared.port_units_add(n);
-    }
-
-    /// One more (`delta` 1) or one fewer (`-1`) port binding names `obj`.
-    pub fn watch_adjust(&mut self, obj: ObjId, delta: i32) {
-        self.with_slot(obj, |s| {
-            s.watchers = if delta >= 0 {
-                s.watchers.saturating_add(1)
-            } else {
-                s.watchers.saturating_sub(1)
-            };
-        });
     }
 
     /// How many port bindings name `obj` (at least: see `Slot::watchers`).
@@ -1050,6 +1105,7 @@ impl<T: Object> Registry<T> {
                     slot.obj = obj.take();
                     slot.job = job;
                     slot.watchers = 0;
+                    slot.binds.clear();
                     slot.sig = 0;
                     slot.ohead = crate::observe::NIL;
                     slot.otail = crate::observe::NIL;
@@ -1068,6 +1124,7 @@ impl<T: Object> Registry<T> {
                 obj: Some(obj),
                 job,
                 watchers: 0,
+                binds: Vec::new(),
                 sig: 0,
                 ohead: crate::observe::NIL,
                 otail: crate::observe::NIL,
@@ -1316,7 +1373,6 @@ impl<T: Object> Registry<T> {
             self.live -= 1;
             self.shared.meter_sub(obj.meter());
             obj.for_each_watched(&mut |o, slot| {
-                self.watch_adjust(o, -1);
                 self.bound_remove(o, id, slot);
             });
             // (room for the references the object held, before they are queued: if there is none they are leaked, which `sweep` reclaims later,
@@ -2109,7 +2165,6 @@ impl<T: Object> Registry<T> {
         self.live -= 1;
         self.shared.meter_sub(obj.meter());
         obj.for_each_watched(&mut |o, slot| {
-            self.watch_adjust(o, -1);
             self.bound_remove(o, id, slot);
         });
         // The references a doomed object holds go away with it. Those to other doomed

@@ -2013,18 +2013,17 @@ pub fn signals_of_object(reg: &Kobjs, obj: ObjId) -> Option<u32> {
     object_signals(reg, obj)
 }
 
-/// Audit (KT9, T177, OF3): for every live port, its slab, its ready list and its dead chain are consistent and the list equals the scan (P1), the reverse
-/// index of bindings (`Registry::bound_by`) holds exactly the bindings of the live ports (an entry of a dead bound object lingers until the port prunes it,
-/// with its binding), and no insert into it ever found no reserved room.
+/// Audit (KT9, T177, OF3): for every live port, its slab, its ready list and its dead chain are consistent and the list equals the scan (P1), the bound
+/// objects' own lists of bindings (`Slot::binds`, OSP4) hold exactly the bindings of the live ports to live objects (a dead object's list goes with it;
+/// the port prunes its binding later), and no add to one ever found no reserved room.
 pub fn audit_bound_index(reg: &Kobjs) -> Result<(), alloc::string::String> {
     if reg.bound_short_inserts() != 0 {
         return Err("the bound index took an insert with no room reserved".into());
     }
     let mut bindings = 0usize;
     for port in reg.live_ids().iter().copied() {
-        if let Some(n) = with_port(reg, port, |p| p.bindings) {
-            bindings = bindings.saturating_add(n);
-        }
+        let objs = port_bound_objects(reg, port);
+        bindings = bindings.saturating_add(objs.iter().filter(|&&o| reg.is_alive(o)).count());
         port_audit(reg, port)?;
     }
     if reg.bound_pairs() != bindings {
@@ -2042,6 +2041,24 @@ pub fn audit_bound_index(reg: &Kobjs) -> Result<(), alloc::string::String> {
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
 pub fn port_audit(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String> {
     let sigs = bound_signals(reg, port);
+    // (each live object's own list names its bindings, OSP4: read first, a lock at a time; a dead object's list went with it)
+    let named: alloc::collections::BTreeSet<(ObjId, u32)> = reg
+        .with_obj(port, |o| match o {
+            KObj::Port(p) => p
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match &s.item {
+                    Item::Binding(b) => Some((b.obj, i as u32)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            _ => Vec::new(),
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|&(obj, i)| reg.bound_has(obj, port, i) || !reg.is_alive(obj))
+        .collect();
     reg.with_obj(port, |o| {
         let KObj::Port(p) = o else {
             return Ok(());
@@ -2070,7 +2087,7 @@ pub fn port_audit(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String>
                             b.key
                         ));
                     }
-                    if !reg.bound_has(b.obj, port, i) {
+                    if !named.contains(&(b.obj, i)) {
                         return Err(alloc::format!(
                             "{port:?}: binding {i} of {:?} is not in the index",
                             b.obj
@@ -2716,7 +2733,6 @@ fn prune_port(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId) {
             Some(Some(found)) => found,
         };
         reg.bound_remove(obj, port_obj, slot);
-        reg.watch_adjust(obj, -1);
         removed = removed.saturating_add(1);
     }
     reg.port_units_add(removed as u64);
@@ -2812,7 +2828,7 @@ fn bind_add(
         p.room(true).map_err(|_| Status::NoMemory)
     })
     .ok_or(Status::BadHandle)??;
-    reg.bound_reserve().map_err(|_| Status::NoMemory)?;
+    reg.bound_reserve(obj).map_err(|_| Status::NoMemory)?;
     // a binding costs queued-data budget of the port's job, like a queued message would
     charge_bytes(reg, jobs, port_obj, BINDING_COST)?;
     // (OF3) ready already? then it joins the list now, behind what is waiting: it became ready when it was bound
@@ -2840,7 +2856,6 @@ fn bind_add(
     })
     .ok_or(Status::BadHandle)?;
     reg.meter_add(BINDING_COST);
-    reg.watch_adjust(obj, 1);
     reg.bound_add(obj, port_obj, slot);
     reg.settle_port(port_obj);
     Ok(())
@@ -2927,7 +2942,6 @@ fn remove_binding(reg: &mut Kobjs, port: ObjId, slot: u32, obj: ObjId) {
         p.bindings = p.bindings.saturating_sub(1);
     });
     reg.bound_remove(obj, port, slot);
-    reg.watch_adjust(obj, -1);
 }
 
 pub fn port_unbind_in(
