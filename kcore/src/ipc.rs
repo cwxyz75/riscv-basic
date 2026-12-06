@@ -221,10 +221,11 @@ pub struct PressureObj {
 /// no job's.
 pub const PRESSURE_KEY: u64 = u64::MAX;
 
-/// A timer object (OF1, KERNEL-V1-SPEC 3.6): its slot in the timer table (`Registry::timers`), which holds the deadline, the period, the slack, the count and the
-/// signal. The registry destroys the slot with the object (`Object::timer_slot`).
+/// A timer object (OF1, KERNEL-V1-SPEC 3.6): its own state (the deadline, the period, the slack, the count, the signal, its home hart and its arming's
+/// generation), under the object's lock (OSP4); its entry waits in its hart's queue (`Registry::timers`, under the hart's `TIMERQ`). The registry takes the
+/// entry out with the object (`Object::timer`).
 pub struct TimerObj {
-    pub slot: u32,
+    pub timer: crate::timer::Timer,
     /// The display name (OF6, NM1: **for display only**, never compared, keyed or decided by).
     pub name: crate::name::DisplayName,
 }
@@ -708,9 +709,9 @@ impl Object for KObj {
         }
     }
 
-    fn timer_slot(&self) -> Option<u32> {
+    fn timer(&self) -> Option<&crate::timer::Timer> {
         match self {
-            KObj::Timer(t) => Some(t.slot),
+            KObj::Timer(t) => Some(&t.timer),
             _ => None,
         }
     }
@@ -782,8 +783,8 @@ impl Object for KObj {
         matches!(self, KObj::Port(_))
     }
 
-    fn signal_word(&self, peer: Option<&KObj>, timers: &crate::timer::TimerSet) -> u32 {
-        signal_word(self, peer, timers)
+    fn signal_word(&self, peer: Option<&KObj>) -> u32 {
+        signal_word(self, peer)
     }
 
     fn held_count(&self) -> usize {
@@ -2325,9 +2326,9 @@ fn object_signals(reg: &Kobjs, obj: ObjId) -> Option<u32> {
     reg.derived_word(obj)
 }
 
-/// The signal word `o` shows from its own state, its peer's and the timers' (the derivation every signal is kept equal to: WOB1's stored word is this,
-/// and `object_signals` evaluates it). A port shows READABLE while its ready list is not empty.
-fn signal_word(o: &KObj, peer: Option<&KObj>, timers: &crate::timer::TimerSet) -> u32 {
+/// The signal word `o` shows from its own state and its peer's (the derivation every signal is kept equal to: WOB1's stored word is this, and
+/// `object_signals` evaluates it; a timer's is in its own body, OSP4). A port shows READABLE while its ready list is not empty.
+fn signal_word(o: &KObj, peer: Option<&KObj>) -> u32 {
     match o {
         KObj::Event(e) => e.signals,
         KObj::Job(j) => {
@@ -2338,7 +2339,7 @@ fn signal_word(o: &KObj, peer: Option<&KObj>, timers: &crate::timer::TimerSet) -
             }
         }
         KObj::Timer(t) => {
-            if timers.signaled(t.slot) {
+            if t.timer.signaled() {
                 signals::SIGNALED
             } else {
                 0
@@ -3729,9 +3730,10 @@ pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
     }
 }
 
-/// A new timer, homed on the calling hart, with a handle carrying `Rights::TIMER` (OF1): charged to `q`'s job as an object (and for its record in the timer table,
-/// `timer::record_bytes`), under the creation policy's TIMER bit. The slot and its entry in every hart's queue are made here, the one place a timer can say
-/// NO_MEMORY; everything after allocates nothing. The slack starts at the creating thread's (`env.slack`, SCHED-SMP-SPEC 4.11, amendment 2026-12-03).
+/// A new timer, homed on the calling hart, with a handle carrying `Rights::TIMER` (OF1): charged to `q`'s job as an object (and for its entry's room in every
+/// hart's queue, `timer::record_bytes`), under the creation policy's TIMER bit. The room in every hart's queue is made here (`Queues::reserve_one`), the one
+/// place a timer can say NO_MEMORY; everything after allocates nothing. The slack starts at the creating thread's (`env.slack`, SCHED-SMP-SPEC 4.11, amendment
+/// 2026-12-03). The timer's state is its object's body; its entry is made on its home hart under the object's `OBJ`, then that hart's `TIMERQ`.
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn timer_create_in(
     reg: &mut Kobjs,
@@ -3740,43 +3742,59 @@ pub fn timer_create_in(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    let slot = reg.timers.alloc(env.hart, env.slack)?;
+    reg.timers.reserve()?;
     if let Err(e) = q.objects_with(reg, 1, crate::timer::record_bytes(), abi::deny::TIMER) {
-        reg.timers.destroy(slot);
+        reg.timers.unreserve();
         return Err(e);
     }
     let obj = reg.create_charged(
         KObj::Timer(TimerObj {
-            slot,
+            timer: crate::timer::Timer::new(env.hart, env.slack),
             name: crate::name::DisplayName::EMPTY,
         }),
         q.job(),
     );
-    reg.timers.bind(slot, obj);
+    if let Some(qs) = reg.timers.queues() {
+        with_timer(reg, obj, |t| t.timer.enter(qs, obj));
+    }
     Ok(table
         .insert(reg, obj, Rights::TIMER)
         .expect("room was checked"))
 }
 
-/// The timer behind a handle that carries `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED): its object and its slot.
-fn timer_of(
+/// Run `f` on the timer behind a handle that carries `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), under the timer's `OBJ`, with the queues (`f` takes a
+/// hart's `TIMERQ` under it, one at a time): its object and what `f` returned. One take of the object's lock (OSP4: one take per logical operation).
+fn timer_with<R>(
     reg: &Kobjs,
     table: &dyn Lookup,
     h: Handle,
     need: impl Into<Need<kind::Timer>>,
-) -> Result<(ObjId, u32), Status> {
-    let (r, slot) = resolve_with(
+    f: impl FnOnce(&mut crate::timer::Timer, &crate::timer::Queues, ObjId) -> R,
+) -> Result<(ObjId, R), Status> {
+    let id = table.get(h)?.obj;
+    let qs = reg.timers.queues();
+    let (r, out) = resolve_with(
         reg,
         table,
         h,
         Some(abi::info::kind::TIMER),
         need.into().rights(),
-        |o| match o {
-            KObj::Timer(t) => Ok(t.slot),
+        |o| match (o, qs) {
+            (KObj::Timer(t), Some(qs)) => Ok(f(&mut t.timer, qs, id)),
             _ => Err(Status::WrongType),
         },
     )?;
-    Ok((r.id, slot?))
+    Ok((r.id, out?))
+}
+
+/// The timer behind a handle that carries `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED): its object.
+fn timer_of(
+    reg: &Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    need: impl Into<Need<kind::Timer>>,
+) -> Result<ObjId, Status> {
+    timer_with(reg, table, h, need, |_, _, _| ()).map(|(o, ())| o)
 }
 
 /// The handle checks of `timer_set` alone (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), before the record is read: the record's errors come after them.
@@ -3820,7 +3838,8 @@ fn cpu_subject_of(
 
 /// `timer_set` (OF1, OF2): the record's fields were read by the caller (`timer_set_check` first). INVALID_ARGS for a clock the kernel does not have, or a `subject`
 /// on the monotonic clock; on a CPU clock the subject handle is resolved (`cpu_subject_of`) and the deadline is absolute CPU time of the subject; QUOTA at
-/// [`crate::timer::MAX_CPU_TIMERS`]. Nothing changes on an error. The signal changing is touched, so waiters and ports see it in the same commit.
+/// [`crate::timer::MAX_CPU_TIMERS`]. Nothing changes on an error. The signal changing is touched, so waiters and ports see it in the same commit. On the
+/// monotonic clock: one take of the timer's `OBJ`, and under it its old hart's `TIMERQ`, then (if it moves) the calling hart's.
 pub fn timer_set_in(
     reg: &mut Kobjs,
     table: &dyn Lookup,
@@ -3828,24 +3847,58 @@ pub fn timer_set_in(
     env: &crate::timer::Env,
     (spec, subject): (crate::timer::Spec, u64),
 ) -> Result<(), Status> {
-    let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
-    let changed = match spec.clock {
-        abi::timer::CLOCK_MONOTONIC => {
-            if subject != 0 {
-                return Err(Status::InvalidArgs);
-            }
-            reg.timers.set(slot, env.hart, env.now, spec)
-        }
+    let (obj, changed) = match spec.clock {
+        abi::timer::CLOCK_MONOTONIC if subject == 0 => timer_set_mono(reg, table, h, env, spec)?,
         abi::timer::CLOCK_THREAD_CPU | abi::timer::CLOCK_PROCESS_CPU => {
+            let obj = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
             let sub = cpu_subject_of(reg, table, spec.clock, Handle(subject))?;
-            reg.timers.set_cpu(slot, spec, sub)?
+            (obj, timer_set_cpu(reg, obj, spec, sub)?)
         }
-        _ => return Err(Status::InvalidArgs),
+        _ => {
+            timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
+            return Err(Status::InvalidArgs);
+        }
     };
     if changed {
         reg.settle_asserting(obj, signals::SIGNALED); // (WOB3: a deadline already reached fires in this call, SIGNALED up or not)
     }
     Ok(())
+}
+
+/// `timer_set` on the monotonic clock: one take of the timer's `OBJ` (a frame of its own: KT13). Its object and whether the signal changed.
+#[inline(never)]
+fn timer_set_mono(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    env: &crate::timer::Env,
+    spec: crate::timer::Spec,
+) -> Result<(ObjId, bool), Status> {
+    let (obj, changed) = timer_with(reg, table, h, abi::rights::TimerRights::SET, |t, qs, id| {
+        t.set(qs, id, env.hart, env.now, spec)
+    })?;
+    // (a monotonic timer is in no CPU list)
+    reg.timers.cpu_leave(obj);
+    Ok((obj, changed))
+}
+
+/// `timer_set` of timer `obj` on a CPU clock whose subject is resolved: the plan (the bound, the subject's clock read) before the timer changes, the change
+/// under its `OBJ`, and the CPU list after it. Whether the signal changed.
+fn timer_set_cpu(
+    reg: &mut Kobjs,
+    obj: ObjId,
+    spec: crate::timer::Spec,
+    sub: crate::timer::CpuSubject,
+) -> Result<bool, Status> {
+    let plan = reg.timers.cpu_plan(obj, spec, sub)?;
+    let qs = reg.timers.queues().ok_or(Status::BadHandle)?;
+    let (changed, w) = with_timer(reg, obj, |t| {
+        let c = t.timer.set_cpu(qs, obj, spec, plan);
+        (c, t.timer.cpu_wait())
+    })
+    .ok_or(Status::BadHandle)?;
+    reg.timers.cpu_sync(obj, w);
+    Ok(changed)
 }
 
 /// `timer_set` on a CPU clock whose subject the caller already has (the kernel's own self-tests, which hold no handle to a thread): the same call after the
@@ -3857,32 +3910,42 @@ pub fn timer_set_cpu_in(
     spec: crate::timer::Spec,
     subject: crate::timer::CpuSubject,
 ) -> Result<(), Status> {
-    let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
-    if reg.timers.set_cpu(slot, spec, subject)? {
+    let obj = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
+    if timer_set_cpu(reg, obj, spec, subject)? {
         reg.settle_asserting(obj, signals::SIGNALED); // (WOB3: a deadline already reached fires in this call, SIGNALED up or not)
     }
     Ok(())
 }
 
-/// `timer_cancel` (OF1): disarm, clear the signal and the count.
+/// `timer_cancel` (OF1): disarm, clear the signal and the count. The timer's `OBJ`, then its hart's `TIMERQ` (a new generation: a pop of the old arming
+/// raises nothing, TM1).
 pub fn timer_cancel_in(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
-    let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
-    if reg.timers.cancel(slot) {
+    let (obj, (changed, w)) =
+        timer_with(reg, table, h, abi::rights::TimerRights::SET, |t, qs, id| {
+            (t.cancel(qs, id), t.cpu_wait())
+        })?;
+    reg.timers.cpu_sync(obj, w);
+    if changed {
         reg.settle(obj);
     }
     Ok(())
 }
 
-/// `timer_take` (OF1): the expirations since the last set or take, and clear them (the signal goes down).
+/// `timer_take` (OF1): the expirations since the last set or take, and clear them (the signal goes down). The timer's `OBJ`, then its hart's `TIMERQ` (and,
+/// for a periodic timer re-homed on the calling hart, that hart's after it).
 pub fn timer_take_in(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
     env: &crate::timer::Env,
 ) -> Result<u64, Status> {
-    let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
-    let now = reg.timers.clock_time(slot, env.now);
-    let (n, changed) = reg.timers.take_on(slot, env.hart, now);
+    let timers = &reg.timers;
+    let (obj, ((n, changed), w)) =
+        timer_with(reg, table, h, abi::rights::TimerRights::SET, |t, qs, id| {
+            let now = timers.clock_time(t, env.now);
+            (t.take_on(qs, id, env.hart, now), t.cpu_wait())
+        })?;
+    reg.timers.cpu_sync(obj, w);
     if changed {
         reg.settle(obj);
     }
@@ -3896,32 +3959,117 @@ pub fn timer_reading(
     h: Handle,
     now: u64,
 ) -> Result<crate::timer::Reading, Status> {
-    let (_, slot) = timer_of(reg, table, h, Rights::INSPECT)?;
-    let now = reg.timers.clock_time(slot, now);
-    reg.timers.reading(slot, now).ok_or(Status::BadHandle)
+    let timers = &reg.timers;
+    timer_with(reg, table, h, Rights::INSPECT, |t, _, _| {
+        t.reading(timers.clock_time(t, now))
+    })
+    .map(|(_, r)| r)
 }
 
-/// The timer interrupt of hart `hart` at `now` (OF1): the timers at the top of its queue whose deadline has passed fire (their signal goes up), at most one batch.
-/// Every one is touched, so the wake commit that follows (the caller's) ends the waits on it and makes the ports' bindings ready in the same critical section
-/// (W1'). Returns how many fired; a full batch means more may be due (the hart's hint still says so, and the next interrupt takes them). Allocates nothing.
-pub fn timers_expire(reg: &mut Kobjs, hart: usize, now: u64) -> usize {
-    let mut out = [None; crate::timer::BATCH];
-    let n = reg.timers.expire(hart, now, &mut out);
-    for o in out.iter().take(n).flatten() {
-        reg.settle_asserting(*o, signals::SIGNALED); // (WOB3: each expiry asserts SIGNALED)
+/// The hart timer `id` is homed on (where it fires; `None`: not a live timer).
+pub fn timer_hart(reg: &Kobjs, id: ObjId) -> Option<usize> {
+    with_timer(reg, id, |t| t.timer.hart())
+}
+
+/// An expiry's second step for each timer `popped` names (the first was `Queues::pop`, under its hart's `TIMERQ`, which is let go): under the timer's `OBJ`,
+/// its signal goes up if the arming popped is still its arming (`Timer::raise`: a timer set again, cancelled or taken since raises nothing, and a destroyed
+/// one is not found; TM1). The ones raised are named in `fired`; how many. Takes no `TIMERQ` and allocates nothing.
+pub fn timers_raise(
+    reg: &Kobjs,
+    popped: &[Option<crate::timer::Popped>],
+    now: u64,
+    fired: &mut [Option<ObjId>],
+) -> usize {
+    let Some(qs) = reg.timers.queues() else {
+        return 0;
+    };
+    let mut n = 0;
+    for p in popped.iter().flatten() {
+        if with_timer(reg, p.obj, |t| t.timer.raise(qs, p.obj, p.gen, now)) == Some(true) {
+            if let Some(f) = fired.get_mut(n) {
+                *f = Some(p.obj);
+                n = n.saturating_add(1);
+            }
+        }
     }
     n
+}
+
+/// Both steps of an expiry on hart `hart` at `now`, with no `&mut` registry (the concurrency tests run it beside the calls): the hart's `TIMERQ` to pop what is
+/// due, let go, then each timer's `OBJ` to raise it (`timers_raise`). The ones raised are named in `fired` (at most a batch); how many. Under the negative
+/// control `fault-timer-raise-under-timerq` the raise runs with the `TIMERQ` still held, the order a set's `OBJ` then `TIMERQ` deadlocks against.
+pub fn timers_expire_locked(
+    reg: &Kobjs,
+    hart: usize,
+    now: u64,
+    fired: &mut [Option<ObjId>; crate::timer::BATCH],
+) -> usize {
+    let Some(qs) = reg.timers.queues() else {
+        return 0;
+    };
+    let mut popped = [None; crate::timer::BATCH];
+    #[cfg(feature = "fault-timer-raise-under-timerq")]
+    {
+        let mut n = 0;
+        qs.pop_raising(hart, now, &mut popped, &mut |p| {
+            if with_timer(reg, p.obj, |t| t.timer.raise(qs, p.obj, p.gen, now)) == Some(true) {
+                if let Some(f) = fired.get_mut(n) {
+                    *f = Some(p.obj);
+                    n = n.saturating_add(1);
+                }
+            }
+        });
+        n
+    }
+    #[cfg(not(feature = "fault-timer-raise-under-timerq"))]
+    {
+        let k = qs.pop(hart, now, &mut popped);
+        timers_raise(reg, popped.get(..k).unwrap_or(&[]), now, fired)
+    }
+}
+
+/// The timer interrupt of hart `hart` at `now` (OF1): the timers at the top of its queue whose deadline has passed fire (their signal goes up), at most one
+/// batch, in two steps (`timers_expire_locked`). Every one raised is touched, so the wake commit that follows (the caller's) ends the waits on it and makes the
+/// ports' bindings ready in the same critical section (W1'). Returns how many fired; a full batch means more may be due (the hart's hint still says so, and
+/// the next interrupt takes them). Allocates nothing.
+pub fn timers_expire(reg: &mut Kobjs, hart: usize, now: u64) -> usize {
+    let mut fired = [None; crate::timer::BATCH];
+    let n = timers_expire_locked(reg, hart, now, &mut fired);
+    settle_fired(reg, fired.get(..n).unwrap_or(&[]));
+    n
+}
+
+/// The timers an expiry raised are settled (WOB3: each expiry asserts SIGNALED), after every lock of the expiry was let go.
+pub fn settle_fired(reg: &mut Kobjs, fired: &[Option<ObjId>]) {
+    for o in fired.iter().flatten() {
+        reg.settle_asserting(*o, signals::SIGNALED);
+    }
 }
 
 /// A hart's charge found a CPU clock at its alarm (OF2): the timers on CPU clocks whose deadline has been reached fire (their signal goes up), at most one batch;
-/// every one is touched, as `timers_expire`'s are. Returns how many fired: a full batch means more may be due (the caller raises the hart's hit again).
+/// every one is touched, as `timers_expire`'s are. Two steps: the CPU list (under `OBJ0`, with the registry) names what is due, then each timer's `OBJ` raises
+/// it and the list follows it. Returns how many were due: a full batch means more may be (the caller raises the hart's hit again).
 pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
     let mut out = [None; crate::timer::BATCH];
     let n = reg.timers.expire_cpu(&mut out);
-    for o in out.iter().take(n).flatten() {
-        reg.settle_asserting(*o, signals::SIGNALED);
+    for p in out.iter().take(n).flatten() {
+        cpu_timer_raise(reg, *p);
     }
     n
+}
+
+/// A CPU expiry's second step for one timer (a frame of its own: KT13): under its `OBJ`, raised if its arming is the one popped; the CPU list follows it.
+#[inline(never)]
+fn cpu_timer_raise(reg: &mut Kobjs, p: crate::timer::Popped) {
+    let r = with_timer(reg, p.obj, |t| {
+        (t.timer.raise_cpu(p.gen, p.gone), t.timer.cpu_wait())
+    });
+    if let Some((up, w)) = r {
+        reg.timers.cpu_sync(p.obj, w);
+        if up {
+            reg.settle_asserting(p.obj, signals::SIGNALED);
+        }
+    }
 }
 
 /// A thread or a process has ended (OF2): every timer set on its CPU clock fires once now and is disarmed, and is touched (`timer::TimerSet::subject_gone`).
@@ -3929,13 +4077,69 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
     loop {
         let mut out = [None; crate::timer::BATCH];
         let n = reg.timers.subject_gone(subject, &mut out);
-        for o in out.iter().take(n).flatten() {
-            reg.settle_asserting(*o, signals::SIGNALED);
+        for p in out.iter().take(n).flatten() {
+            if with_timer(reg, p.obj, |t| t.timer.raise_gone(p.gen)) == Some(true) {
+                reg.settle_asserting(p.obj, signals::SIGNALED);
+            }
         }
         if n < crate::timer::BATCH {
             break;
         }
     }
+}
+
+/// Move up to `budget` timers from hart `from`'s queue to `to`'s (a hart going offline, PM1): each under its own `OBJ`, out of `from`'s `TIMERQ`, then into
+/// `to`'s, one at a time. Returns how many are left on `from`. Allocates nothing.
+pub fn timers_migrate(reg: &Kobjs, from: usize, to: usize, budget: usize) -> usize {
+    let Some(qs) = reg.timers.queues() else {
+        return 0;
+    };
+    if from >= qs.harts() || qs.ix(to) == from {
+        return qs.homed(from);
+    }
+    for _ in 0..budget {
+        let Some(obj) = qs.last_on(from) else { break };
+        // (a timer whose object is being destroyed leaves with it: the next call goes on)
+        if with_timer(reg, obj, |t| t.timer.carry(qs, obj, from, to)) != Some(true) {
+            break;
+        }
+    }
+    qs.homed(from)
+}
+
+/// The timers' invariants across their objects (the tests' audit; walks the live objects, so it allocates): the table's own (`TimerSet::audit`), every timer's
+/// entry agrees with its body (the generation, the keys, the hart), its CPU-list record does, and the queues hold exactly the timers that exist.
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the tests' oracle)
+pub fn timers_audit(reg: &Kobjs) -> Result<(), alloc::string::String> {
+    reg.timers.audit()?;
+    let Some(qs) = reg.timers.queues() else {
+        return Ok(());
+    };
+    let mut n = 0usize;
+    for &id in reg.live_ids().iter() {
+        let r = with_timer(reg, id, |t| {
+            t.timer.check(qs, id, false)?;
+            let (got, want) = (reg.timers.cpu_entry(id), t.timer.cpu_wait());
+            if got != want {
+                return Err(alloc::format!(
+                    "timer {id:?}: CPU list {got:?}, the body wants {want:?}"
+                ));
+            }
+            Ok(())
+        });
+        if let Some(r) = r {
+            r?;
+            n = n.saturating_add(1);
+        }
+    }
+    let homed: usize = (0..qs.harts()).map(|h| qs.homed(h)).sum();
+    if n != qs.live() || homed != n {
+        return Err(alloc::format!(
+            "{n} timers, {} counted, {homed} in the queues",
+            qs.live()
+        ));
+    }
+    Ok(())
 }
 
 /// The job behind a job handle that carries `need`.
