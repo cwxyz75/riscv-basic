@@ -300,7 +300,8 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
     }
     let (scanned, read) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let reader = {
-        let (objs, tables, scanned, read) = (objs.clone(), tables.clone(), scanned.clone(), read.clone());
+        let (objs, tables, scanned, read) =
+            (objs.clone(), tables.clone(), scanned.clone(), read.clone());
         std::thread::spawn(move || {
             scanned.wait(); // (table 0's roots are shaded)
             let mut reg = objs.lock().unwrap();
@@ -337,6 +338,9 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
         let t0 = tables[0].lock().unwrap();
         assert_reachable_is_alive(&reg, &[&t0], "after the sweep");
         let e = lookup_in(&*dirs[0], moved).expect("the inserted handle is published");
-        assert!(reg.get(e.obj).is_some(), "the event the inserted handle names was freed");
+        assert!(
+            reg.get(e.obj).is_some(),
+            "the event the inserted handle names was freed"
+        );
     }
 }

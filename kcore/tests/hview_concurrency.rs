@@ -141,18 +141,28 @@ fn table_close_racing_lookup() {
                 let rd = lookup_in(&*dir, d);
                 let ra = lookup_in(&*dir, a);
                 if let Ok(e) = rb {
-                    assert_eq!(e, eb, "reader {k}: the reused slot read as another occupancy");
-                    assert!(ra.is_err(), "reader {k}: a closed handle came back after its slot's next");
+                    assert_eq!(
+                        e, eb,
+                        "reader {k}: the reused slot read as another occupancy"
+                    );
+                    assert!(
+                        ra.is_err(),
+                        "reader {k}: a closed handle came back after its slot's next"
+                    );
                 }
                 if let Ok(e) = rd {
                     assert_eq!(e, ed, "reader {k}: the duplicate read with other rights");
                     assert!(
-                        !e.rights.contains(Rights::DUPLICATE) || ed.rights.contains(Rights::DUPLICATE),
+                        !e.rights.contains(Rights::DUPLICATE)
+                            || ed.rights.contains(Rights::DUPLICATE),
                         "reader {k}: more rights than the handle had"
                     );
                 }
                 if let Ok(e) = ra {
-                    assert_eq!(e, ea, "reader {k}: the closed handle read as another occupancy");
+                    assert_eq!(
+                        e, ea,
+                        "reader {k}: the closed handle read as another occupancy"
+                    );
                 }
             })
         })

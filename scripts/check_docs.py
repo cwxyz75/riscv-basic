@@ -937,6 +937,44 @@ def check_obj_access():
     return obj_access_problems(files)
 
 
+# OSP3 (OD276, OD319): the ways around a handle table's lock are the host tests' (`Handles::exclusive`, a table nothing else reaches; `HtCell::standalone`, a table
+# with a directory of its own). The kernel's calls and `ksys` itself never use them: a table is reached through the lock the kernel took (`ksys::Handles::new`,
+# `HtCell::held_mut`), or looked up lock-free (`kcore::hview::Lookup`).
+HT_AROUND_RE = re.compile(r"\bHandles\s*::\s*exclusive\b|\bHtCell\s*::\s*standalone\b|\.get_mut\(\)\s*\.\s*(?:insert|close|replace)\b")
+
+
+def ht_around_problems(files):
+    out = []
+    for path, text in files:
+        if path == "ksys/src/handles.rs":
+            continue  # (the definition of `exclusive`)
+        code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+        for m in HT_AROUND_RE.finditer(code):
+            n = code.count("\n", 0, m.start()) + 1
+            out.append(f"{path}:{n}: `{' '.join(m.group(0).split())}` outside the host tests: a handle table is reached through the lock the kernel took (`ksys::Handles::new`) or looked up lock-free (OSP3, OD319)")
+    return out
+
+
+def check_ht_around():
+    files = []
+    for crate in ("ksys", "kernel"):
+        for dp, _, fs in os.walk(os.path.join(ROOT, crate, "src")):
+            for f in fs:
+                if f.endswith(".rs"):
+                    path = os.path.join(dp, f)
+                    files.append((os.path.relpath(path, ROOT), open(path).read()))
+    bad = [("ksys/src/x.rs", "    let h = Handles::exclusive(&mut t);\n"), ("kernel/src/user/x.rs", "    HtCell::standalone(0, 8)\n")]
+    good = [("ksys/src/x.rs", "    // Handles::exclusive in a comment\n"), ("kernel/src/x.rs", "    let h = ksys::Handles::new(&p.handles);\n")]
+    for f in bad:
+        if not ht_around_problems([f]):
+            raise SystemExit(f"self-test: the handle-table rule accepts {f[1].strip()}")
+    for f in good:
+        left = ht_around_problems([f])
+        if left:
+            raise SystemExit(f"self-test: the handle-table rule refuses {f[1].strip()}: {left}")
+    return ht_around_problems(files)
+
+
 def obj_access_self_test():
     """Plant each direct access: refused; the same text in the two homes, in a comment, or through `resolve`, accepted. Then the tree itself."""
     bad = [("ksys/src/x.rs", "    let e = caller.handles.get(h)?;\n"),
@@ -1297,7 +1335,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around()
     if problems:
         print("docs check FAILED:")
         for p in problems:

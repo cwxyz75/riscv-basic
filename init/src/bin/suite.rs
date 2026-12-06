@@ -199,6 +199,7 @@ impl LockTakes {
     const CLASSES: usize = 23;
     /// The class numbers the tests name.
     const OBJ: usize = 0;
+    const HT: usize = 2;
     const AS: usize = 6;
 
     fn read(which: u64, class: usize) -> u64 {
@@ -389,6 +390,189 @@ fn lock_takes_are_counted_per_class() -> Outcome {
         memory.takes(LockTakes::AS) >= 1,
         "a vmo_write took no AS: the counter does not move"
     );
+    Ok(())
+}
+
+/// OSP3 (OD276, OD319): a handle is looked up with no lock, and a table's `HT` lock is taken once by a call that changes the table. On one hart (the
+/// counters are the calling hart's): a pure lookup (`object_signals`) takes `HT` **never**; `handle_duplicate` takes it **once** (its insert), and a
+/// `handle_close` once; and none of them takes `AS`. The positive control is the same bracket around the pair, which moves the counter. (The ticket's
+/// words "and no OBJ0" for the duplicate are for OSP5: the registry's reference count of the object is still behind the object lock, which the
+/// duplicate takes as many times as `lock_takes_are_counted_per_class` counts; OD319.)
+fn handle_lookups_take_no_lock() -> Outcome {
+    let e = event()?;
+    // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
+    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ok(sys::handle_close(d), "close")?;
+    let mut least: [Option<(LockTakes, LockTakes)>; 4] = [None, None, None, None];
+    for _ in 0..8 {
+        let empty = LockTakes::bracket(&mut || Ok(()))?;
+        let look = LockTakes::bracket(&mut || {
+            ok(sys::object_signals(e), "object_signals")?;
+            Ok(())
+        })?;
+        let mut kept = Vec::new();
+        let dup = LockTakes::bracket(&mut || {
+            kept.push(ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64);
+            Ok(())
+        })?;
+        let close = LockTakes::bracket(&mut || {
+            for d in kept.drain(..) {
+                ok(sys::handle_close(d), "close")?;
+            }
+            Ok(())
+        })?;
+        for (slot, got) in least.iter_mut().zip([empty, look, dup, close]) {
+            let Some((own, raw)) = got else { continue };
+            *slot = Some(match *slot {
+                Some((o, r)) => (o.least(&own), r.least(&raw)),
+                None => (own, raw),
+            });
+        }
+        let net = |k: usize| least[k].map(|(o, r)| LockTakes::net(&r, &o).takes(LockTakes::HT));
+        if net(0) == Some(0) && net(1) == Some(0) && net(2) == Some(1) && net(3) == Some(1) {
+            break;
+        }
+    }
+    let [Some(empty), Some(look), Some(dup), Some(close)] =
+        least.map(|l| l.map(|(o, r)| LockTakes::net(&r, &o)))
+    else {
+        return Err(detail("no attempt stayed on one hart"));
+    };
+    ensure_eq!(
+        empty.takes(LockTakes::HT),
+        0,
+        "HT takes of an empty bracket"
+    );
+    ensure_eq!(
+        look.takes(LockTakes::HT),
+        0,
+        "HT takes by a lookup (object_signals)"
+    );
+    ensure_eq!(dup.takes(LockTakes::HT), 1, "HT takes by handle_duplicate");
+    ensure_eq!(close.takes(LockTakes::HT), 1, "HT takes by handle_close");
+    for (what, t) in [("a lookup", look), ("a duplicate", dup), ("a close", close)] {
+        ensure_eq!(t.takes(LockTakes::AS), 0, "AS takes by {what}");
+    }
+    sys::handle_close(e);
+    Ok(())
+}
+
+static CLOSER_GO: AtomicU32 = AtomicU32::new(0);
+static CLOSER_STATUS: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// `arg` is a handle: wait for the go, give the main thread time to be inside its call, then close the handle (from a sibling thread of the same process).
+extern "C" fn closer_after_go(arg: usize) -> ! {
+    while CLOSER_GO.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    spin_ms(15);
+    CLOSER_STATUS.store(
+        sys::handle_close(arg as u64).status as u32,
+        Ordering::SeqCst,
+    );
+    sys::thread_exit(0)
+}
+
+/// `arg` is a handle: close it as soon as the go is given, with no delay (the race against the main thread's calls on it).
+extern "C" fn closer_at_once(arg: usize) -> ! {
+    while CLOSER_GO.load(Ordering::SeqCst) == 0 {
+        core::hint::spin_loop();
+    }
+    CLOSER_STATUS.store(
+        sys::handle_close(arg as u64).status as u32,
+        Ordering::SeqCst,
+    );
+    sys::thread_exit(0)
+}
+
+/// OSP3 (INVARIANTS H2, H3, SW1): a handle that a sibling thread closes while a call on it runs is BAD_HANDLE, whatever the call and the interleaving,
+/// and what the call made before the close is a valid handle with no more rights. Two parts, on as many harts as the boot has (the lookup takes no lock,
+/// so the close is on another hart in the middle of it):
+/// * a blocked `object_wait` on an event whose only handle a sibling closes ends with BAD_HANDLE (it is not left asleep, and it does not report a
+///   timeout);
+/// * forty rounds in which a sibling closes the handle at once while this thread duplicates it as fast as it can: every call answers OK or BAD_HANDLE (never
+///   another status), once one has answered BAD_HANDLE every later one does too (a handle seen closed never comes back), every duplicate that was made is
+///   a live handle of the same event whose signals read, and all of them close.
+fn a_handle_closed_by_a_sibling_mid_call_is_bad_handle() -> Outcome {
+    // (a) a wait that a close ends
+    for round in 0..3 {
+        let e = event()?;
+        CLOSER_GO.store(0, Ordering::SeqCst);
+        CLOSER_STATUS.store(u32::MAX, Ordering::SeqCst);
+        let t = new_thread(closer_after_go, e as usize)?;
+        CLOSER_GO.store(1, Ordering::SeqCst);
+        let r = sys::object_wait(e, 1 << 24, sys::clock_get() + 5_000);
+        ensure_eq!(
+            st(r),
+            Some(S::BadHandle),
+            "the wait on a handle a sibling closed, round {round}"
+        );
+        wait_signal(t, sig::TERMINATED, 5_000, "the closing thread ended")?;
+        sys::handle_close(t);
+        ensure_eq!(
+            CLOSER_STATUS.load(Ordering::SeqCst),
+            0,
+            "the sibling's close"
+        );
+        ensure_eq!(
+            st(sys::object_signals(e)),
+            Some(S::BadHandle),
+            "a lookup of the closed handle"
+        );
+    }
+    // (b) a close against a stream of duplicates
+    for round in 0..40 {
+        let e = event()?;
+        CLOSER_GO.store(0, Ordering::SeqCst);
+        CLOSER_STATUS.store(u32::MAX, Ordering::SeqCst);
+        let t = new_thread(closer_at_once, e as usize)?;
+        let mut made = Vec::new();
+        let mut closed_seen = false;
+        CLOSER_GO.store(1, Ordering::SeqCst);
+        for _ in 0..200 {
+            let r = sys::handle_duplicate(e, Rights::SIGNAL.0);
+            match st(r) {
+                Some(S::Ok) => {
+                    ensure!(
+                        !closed_seen,
+                        "a duplicate was made after a call saw the handle closed, round {round}"
+                    );
+                    made.push(r.a1 as u64);
+                }
+                Some(S::BadHandle) => closed_seen = true,
+                other => {
+                    return Err(detail(&format!(
+                    "round {round}: handle_duplicate on a handle being closed answered {other:?}"
+                )))
+                }
+            }
+            if closed_seen {
+                break;
+            }
+        }
+        wait_signal(t, sig::TERMINATED, 5_000, "the closing thread ended")?;
+        sys::handle_close(t);
+        ensure_eq!(
+            CLOSER_STATUS.load(Ordering::SeqCst),
+            0,
+            "the sibling's close"
+        );
+        ensure_eq!(
+            st(sys::handle_duplicate(e, Rights::SAME.0)),
+            Some(S::BadHandle),
+            "a duplicate of the closed handle"
+        );
+        for d in made {
+            // (a duplicate made before the close is its own live handle of the event, with the one right it was given: it names an object, and a
+            // duplicate of it is refused for want of DUPLICATE, not as a handle that names nothing)
+            ensure_eq!(
+                st(sys::handle_duplicate(d, Rights::ALL.0)),
+                Some(S::AccessDenied),
+                "a duplicate made before the close is live and has no more rights than it was given"
+            );
+            ensure_eq!(st(sys::handle_close(d)), Some(S::Ok), "close a duplicate");
+        }
+    }
     Ok(())
 }
 
@@ -41473,6 +41657,11 @@ pub fn app_main() -> i32 {
         (
             "lock_takes_are_counted_per_class",
             lock_takes_are_counted_per_class,
+        ),
+        ("handle_lookups_take_no_lock", handle_lookups_take_no_lock),
+        (
+            "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
+            a_handle_closed_by_a_sibling_mid_call_is_bad_handle,
         ),
         (
             "channel_create_takes_only_the_job_ledger",

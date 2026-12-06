@@ -190,12 +190,7 @@ impl KernelMachine {
 
     /// `read_cpu` for the NAME topic on a handle: the display name of the thread it names, if it names a live one. A frame of its own (KT13).
     #[inline(never)]
-    fn read_thread_label(
-        &mut self,
-        s: &UserState,
-        handles: &dyn kcore::hview::Lookup,
-        h: Handle,
-    ) {
+    fn read_thread_label(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
             return;
         };
@@ -1379,6 +1374,18 @@ fn process_table_locked(
 ) -> Reply {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
     let _ht = super::htlocks::TableLocks::of_call(s, me, n, &a); // (`HT` before `AS` and the memory locks; a clone's source and target)
+    table_call_machine(s, me, n, a, walk)
+}
+
+/// The call with its machine (a frame of its own, KT13: the table locks of the caller are held by the frame above).
+#[inline(never)]
+fn table_call_machine(
+    s: &mut UserState,
+    me: u64,
+    n: usize,
+    a: [u64; 6],
+    walk: &mut Option<(u64, u64)>,
+) -> Reply {
     let mut machine = KernelMachine::default();
     if n == nr::OBJECT_SET_NAME {
         machine.current_tid = thread::current(); // (handle 0 names the calling thread, OF6)
@@ -1865,8 +1872,8 @@ fn thread_spawn_steps(
 ) -> Result<(u64, Tid), Status> {
     let creator = creator_prio(s);
     let _ht = super::htlocks::TableLocks::one(s, me); // (the thread's handle goes into the caller's table; `HT` before `AS`)
-    // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the record, copied in from the caller's memory
-    // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
+                                                      // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the record, copied in from the caller's memory
+                                                      // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
     let rec = spawn_record_in(s, me, a)?;
     let mut held = match ksys::spawn_target(&s.objs, &s.procs, me, a[0]) {
