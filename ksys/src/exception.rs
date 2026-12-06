@@ -67,20 +67,26 @@ pub fn deliver(
     false
 }
 
+/// The channel a level's handler reads, if there is one and its reader is still there (a frame of its own: KT13).
+#[inline(never)]
+fn level_channel(us: &UserState, pid: u64, l: ExcLevel) -> Option<abi::Handle> {
+    let chan = match l {
+        ExcLevel::Process => us.procs.get(&pid).and_then(|p| p.exc_channel),
+        ExcLevel::Job(j) => us.job_exc.get(&j).copied(),
+    }?;
+    if ipc::channel_peer_closed(&us.objs, &us.ktable, chan) {
+        return None; // (nobody reads it any more)
+    }
+    Some(chan)
+}
+
 /// Offer it at one level. Nothing is left behind when the level does not take it. With the thread's room ready (made when the thread was covered,
 /// `room_make`, a level deep for each level that covers it), this allocates nothing and charges nothing but the message's queued bytes to the receiving end's job (T257, OD155 (4)); a thread
 /// with no room ready gets one first, which may allocate and may be refused (the level does not take it then).
 fn offer(us: &mut UserState, jobs: &mut Jobs, pid: u64, tid: Tid, f: &Fault, l: ExcLevel) -> bool {
-    let chan = match l {
-        ExcLevel::Process => us.procs.get(&pid).and_then(|p| p.exc_channel),
-        ExcLevel::Job(j) => us.job_exc.get(&j).copied(),
-    };
-    let Some(chan) = chan else {
+    let Some(chan) = level_channel(us, pid, l) else {
         return false;
     };
-    if ipc::channel_peer_closed(&us.objs, &us.ktable, chan) {
-        return false; // (nobody reads it any more)
-    }
     if !room_ready(us, tid) && !(room_ensure(us, jobs, tid) && room_refill(us, jobs, tid)) {
         return false;
     }
@@ -414,6 +420,7 @@ pub fn room_release(
 }
 
 /// Is thread `tid`'s room there and ready for a delivery (an object paid for, a slot, the handle to its thread)?
+#[inline(never)]
 fn room_ready(us: &UserState, tid: Tid) -> bool {
     us.threads
         .get(&tid)
@@ -422,6 +429,7 @@ fn room_ready(us: &UserState, tid: Tid) -> bool {
 }
 
 /// Thread `tid` has a room, made now if it had none (best effort: false when it could not be made).
+#[inline(never)]
 fn room_ensure(us: &mut UserState, jobs: &mut Jobs, tid: Tid) -> bool {
     let Some(t) = us.threads.get(&tid) else {
         return false;
@@ -825,7 +833,7 @@ fn exc_target(
 > {
     let (existing, job, pid_or_job) = exc_of(us, me, target)?;
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    if caller.handles.room() < 1 {
+    if caller.handles.held_ref().room() < 1 {
         return Err(Status::Quota);
     }
     if let Some(old) = existing {
@@ -838,6 +846,7 @@ fn exc_target(
         .get_mut(&me)
         .ok_or(Status::BadState)?
         .handles
+        .held_mut()
         .reserve(1)
         .map_err(|_| Status::NoMemory)?;
     if pid_or_job.is_err() {
@@ -908,11 +917,13 @@ fn exc_make(
     let entry = ktable
         .remove_for_transfer(objs, user_end)
         .map_err(|_| Status::BadState)?;
-    let handle = match procs.get_mut(&me).ok_or(Status::BadState)?.handles.insert(
-        objs,
-        entry.obj,
-        entry.rights,
-    ) {
+    let handle = match procs
+        .get_mut(&me)
+        .ok_or(Status::BadState)?
+        .handles
+        .held_mut()
+        .insert(objs, entry.obj, entry.rights)
+    {
         Ok(h) => h,
         Err(e) => {
             let _ = ktable.close(objs, kernel_end);

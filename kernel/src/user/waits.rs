@@ -74,7 +74,7 @@ fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> bool {
             return true;
         };
         let via = Via {
-            table: p.handles.id(),
+            table: kcore::hview::Lookup::id(&*p.handles),
             handle: h.0,
         };
         match ipc::resolve(&s.objs, &p.handles, h, None, abi::rights::Rights::NONE).map(|r| r.id) {
@@ -112,6 +112,7 @@ fn in_process_mem<R>(
 ) -> Result<R, ReplyErr> {
     locked_state(|s| {
         let me = caller_pid(s)?;
+        let _ht = super::htlocks::TableLocks::one(s, me); // (the caller's table, for the calls that move handles: `HT` before `AS`)
         let mut own = AsLocks::one(s, me); // (the caller's address space, before the memory locks)
         if !own.holds(me) {
             return Err(Status::BadState);
@@ -899,6 +900,8 @@ fn call_reply(call: &ksys::Call) -> Reply {
                 return true;
             };
             let interrupted = s.interrupt_pending(thread::current());
+            // (the peek reads the table's room, which only its writer knows: its lock, taken for the look)
+            let _ht = super::htlocks::TableLocks::one(s, pid);
             ksys::channel_call_ready(s, pid, call, interrupted)
         })
     };
@@ -915,6 +918,7 @@ fn call_reply(call: &ksys::Call) -> Reply {
         let mut deferred = None;
         let mut r = locked_state(|s| {
             let pid = caller_pid(s).map_err(|e| (e, None, None))?;
+            let _ht = super::htlocks::TableLocks::one(s, pid); // (the reply's handles go into the caller's table: `HT` before `AS`)
             let mut own = AsLocks::one(s, pid);
             if !own.holds(pid) {
                 return Err((Status::BadState, None, None));

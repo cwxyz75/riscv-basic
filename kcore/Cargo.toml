@@ -10,6 +10,12 @@ abi = { path = "../abi" }
 iommucore = { path = "../iommucore" }
 
 [features]
+# OSP3's negative controls: the published copy of a handle table (`kcore::hview`: `handle_concurrency`, loom and shuttle, must fail with each of the three) and the
+# shade of a new handle (`sweep_slices` must fail with it).
+fault-hview-no-recheck = []
+fault-hview-no-fence = []
+fault-hview-publish-first = []
+fault-insert-no-shade = []
 # Negative control (L11d): a hart never pulls work from another hart's queue. Off in every real build; the kernel's
 # `fault-skip-pull` turns it on and the test that needs the pull must then fail.
 fault-skip-pull = []

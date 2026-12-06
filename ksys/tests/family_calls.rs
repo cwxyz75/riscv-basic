@@ -77,7 +77,7 @@ impl FW {
         }
         let mut c = Ctx {
             objs: &mut self.objs,
-            handles: &mut self.handles,
+            handles: ksys::Handles::exclusive(&mut self.handles),
             job: JobId::ROOT,
             aspace: &mut self.aspace,
             mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),

@@ -240,12 +240,18 @@ impl UserState {
                     } else {
                         0
                     };
-                    let len = self.procs.get(&pid).map_or(0, |q| q.handles.slot_count());
+                    let len = self
+                        .procs
+                        .get(&pid)
+                        .map_or(0, |q| q.handles.with_table(|t| t.slot_count()));
                     let to = len.min(from.saturating_add(budget));
                     if let Some(q) = self.procs.get(&pid) {
-                        for o in q.handles.objects_in(from, to) {
-                            self.objs.shade(o);
-                        }
+                        // (under the table's lock: a handle inserted meanwhile shades its object itself, SW1)
+                        q.handles.with_table(|t| {
+                            for o in t.objects_in(from, to) {
+                                self.objs.shade(o);
+                            }
+                        });
                     }
                     if to >= len {
                         self.root_scan_next = pid.saturating_add(1);
@@ -343,11 +349,12 @@ impl UserState {
     /// **and the kernel's own** (the creator ends of bootstrap channels). Any sweep must use
     /// all of these (a root left out is destroyed, whatever still points at it).
     pub fn roots(&self) -> Vec<kcore::object::ObjId> {
-        self.procs
-            .values()
-            .flat_map(|q| q.handles.objects())
-            .chain(self.ktable.objects())
-            .collect()
+        let mut all: Vec<kcore::object::ObjId> = Vec::new();
+        for q in self.procs.values() {
+            q.handles.with_table(|t| all.extend(t.objects()));
+        }
+        all.extend(self.ktable.objects());
+        all
     }
 }
 
@@ -450,13 +457,13 @@ impl UserState {
         &mut self.ktable
     }
 
-    /// The handle table of process `pid` (future lock: that process's `HT`).
-    pub fn handles_of(&self, pid: u64) -> Option<&HandleTable> {
+    /// The handle table of process `pid`, behind its `HT` lock: a lookup through it takes none, a change takes it (`HtCell`).
+    pub fn handles_of(&self, pid: u64) -> Option<&klock::htcell::HtCell> {
         self.procs.get(&pid).map(|p| &*p.handles)
     }
 
-    /// The handle table of process `pid`, to change (future lock: that process's `HT`, held for the change).
-    pub fn handles_of_mut(&mut self, pid: u64) -> Option<&mut HandleTable> {
+    /// The handle table of process `pid`, to own: no lock (the host tests' worlds, before anything runs).
+    pub fn handles_of_mut(&mut self, pid: u64) -> Option<&mut klock::htcell::HtCell> {
         self.procs.get_mut(&pid).map(|p| &mut *p.handles)
     }
 

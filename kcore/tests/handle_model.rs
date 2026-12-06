@@ -468,3 +468,130 @@ fn a_slice_of_a_mostly_empty_table_is_bounded_by_the_slots_it_looks_at() {
         "a second drain closes what the table gained"
     );
 }
+
+/// OSP3: the readers' copy of the table (`kcore::hview`, found with no lock) is the table: after every operation, for every handle value the run ever
+/// made (live, closed, replaced, moved out), the lock-free lookup gives what the table's own lookup gives, rights included (INVARIANTS H2, H3). The
+/// races between a writer and readers are `hview_concurrency`'s; this is the sequential half.
+#[test]
+fn the_published_cells_agree_with_the_table_after_every_operation() {
+    use kcore::hview::{lookup_in, FixedDir};
+    for seed in 0..SEEDS {
+        let mut rng = Rng::new(seed);
+        let mut reg = Kobjs::new();
+        let dir = std::sync::Arc::new(FixedDir::new(64));
+        let mut table = HandleTable::with_dir(
+            24,
+            std::sync::Arc::new(kcore::handle::Growth::new()),
+            dir.clone(),
+        );
+        let mut ever: Vec<Handle> = Vec::new();
+        for step in 0..STEPS {
+            let ctx = format!("seed {seed} step {step}");
+            let mut live: Vec<Handle> = table.handle_values().collect();
+            live.sort_by_key(|h| h.0);
+            match rng.below(7) {
+                0 | 1 => {
+                    if let Ok(h) = event_create(&mut reg, &mut table) {
+                        ever.push(h);
+                    }
+                }
+                2 if !live.is_empty() => {
+                    let h = live[rng.below(live.len() as u64) as usize];
+                    table.close(&mut reg, h).unwrap();
+                }
+                3 | 4 if !live.is_empty() => {
+                    let h = live[rng.below(live.len() as u64) as usize];
+                    if let Ok(n) = table.duplicate(&mut reg, h, random_rights(&mut rng)) {
+                        ever.push(n);
+                    }
+                }
+                5 if !live.is_empty() => {
+                    let h = live[rng.below(live.len() as u64) as usize];
+                    if let Ok(n) = table.replace(&mut reg, h, random_rights(&mut rng)) {
+                        ever.push(n);
+                    }
+                }
+                6 if !live.is_empty() => {
+                    // out of the table (a message carries it) and back in
+                    let h = live[rng.below(live.len() as u64) as usize];
+                    if let Ok(e) = table.remove_for_transfer(&mut reg, h) {
+                        assert!(
+                            lookup_in(&*dir, h).is_err(),
+                            "{ctx}: a handle moved out is still published"
+                        );
+                        if let Ok(n) = table.insert(&mut reg, e.obj, e.rights) {
+                            ever.push(n);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for &h in &ever {
+                assert_eq!(lookup_in(&*dir, h), table.get(h), "{ctx}: {h:?}");
+            }
+        }
+        // (forged values: no slot, a slot never made, the zero handle, a generation that was never reached)
+        for v in [0u64, 1 << 40, u64::MAX, 63 + 1, (5 << 24) | 1] {
+            assert_eq!(
+                lookup_in(&*dir, Handle(v)),
+                table.get(Handle(v)),
+                "seed {seed}: forged {v:#x}"
+            );
+        }
+    }
+}
+
+/// OSP3, CNT1: the readers' copy follows a slot to the end of its generations (the slot retires, its cell reads as free at the last generation for good), and a
+/// drain (a process's end, in slices) frees every cell: no stale or forged value of a retired or drained slot is found.
+#[test]
+fn the_published_cells_follow_a_retired_slot_and_a_drain() {
+    use kcore::hview::{lookup_in, FixedDir};
+    let mut reg = Kobjs::new();
+    let dir = std::sync::Arc::new(FixedDir::new(8));
+    let mut t = HandleTable::with_dir(
+        4,
+        std::sync::Arc::new(kcore::handle::Growth::new()),
+        dir.clone(),
+    );
+    t.set_first_generation((1 << 40) - 2);
+    let mut seen = Vec::new();
+    let mut slot0 = 0;
+    loop {
+        let h = event_create(&mut reg, &mut t).unwrap();
+        if h.0 & 0xff_ffff != 1 {
+            seen.push(h);
+            break;
+        }
+        slot0 += 1;
+        assert_eq!(lookup_in(&*dir, h), t.get(h));
+        seen.push(h);
+        t.close(&mut reg, h).unwrap();
+        assert!(slot0 <= 4, "the slot was never retired");
+    }
+    assert_eq!(slot0, 2);
+    for &h in &seen[..2] {
+        assert_eq!(lookup_in(&*dir, h), Err(Status::BadHandle));
+    }
+    // (a value at the last generation of the retired slot is not a handle either)
+    assert_eq!(
+        lookup_in(&*dir, Handle((((1u64 << 40) - 1) << 24) | 1)),
+        Err(Status::BadHandle)
+    );
+    // fill the table, drain it in slices: every cell is free after
+    let mut made = vec![*seen.last().unwrap()];
+    while let Ok(h) = event_create(&mut reg, &mut t) {
+        made.push(h);
+    }
+    for &h in &made {
+        assert_eq!(lookup_in(&*dir, h), t.get(h));
+        assert!(lookup_in(&*dir, h).is_ok());
+    }
+    while !t.drain_some(&mut reg, 1) {}
+    for &h in made.iter().chain(&seen) {
+        assert_eq!(
+            lookup_in(&*dir, h),
+            Err(Status::BadHandle),
+            "{h:?} after the drain"
+        );
+    }
+}

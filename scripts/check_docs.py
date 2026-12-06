@@ -638,6 +638,9 @@ PROGRESS = re.compile(r"(?i)\b(nothing (here )?is built|nothing in it is built|n
 # with a reason a reviewer can judge.
 ATOMICS = {
     "kernel/src/vmofam.rs": (49, "T324: the family cell's `queued_swap` flag and the swap list's hint (`kcore::swap::SWAP_PENDING`, written here under VMOSTORE and read by the idle loop as a hint: a family with a page the swap sweep may take), as `queued_reclaim`; T321: the family cell's `queued_reclaim` flag, as `queued_notice` (changed under VMOSTORE: the family is on the list of those a reclaim sweep may find a clean page of a pager's VMO in), and the flag the sweep's list sets and clears, `kcore::reclaim::RECLAIM_PENDING`, written here under VMOSTORE and read by the idle loop as a hint; T317: the family cell's `queued_notice` flag, as `queued_copy` and `queued_drain` (changed under VMOSTORE: the family is on the list of those owed a dirty notice to a pager); T305 B: the count of family cells on the heap (debug_stat 250); each VMO family cell's counts published for the ledger audit at a section's end with FRAME held (frames, charged, DMA, live; OD228: the index bytes promised and not built, published with JOBS held, and their total over families, read by the heap at the section's end and by debug_stat 259), its pins, queued flags and dead flag (changed under VMOSTORE), its count of lock waits (debug_stat 248); the totals over families: the DMA pages, the DMA backstop, the frames in transit of a two-phase supply (changed with FRAME held) and the waits (247); T311: a family's frames are also published by each frame operation of its section, with FRAME held (`frames_moved`), and the takes of JOBS by faults' sections and the charges they made (debug_stat 264, 265), counters only; T261 A1: the first slot generation of every family made from now on (`ff=vmogen`, test builds), set once at boot and read where a family is made"),
+    "kcore/src/hview.rs": (7, "OSP3, OD319: `Cell`, the published copy of one handle-table slot (the version word `generation << 1 | occupied`, the entry's object and rights word and its object generation): written by the table's writer under its `HT` lock (the words `Relaxed`, then the version with `Release` after a `Release` fence) and read by any hart with no lock inside an epoch read section (the version with `Acquire`, the words, an `Acquire` fence, the version again: a sequence lock whose value never comes back); modelled under loom and shuttle in `kcore/tests/hview_concurrency.rs` with a negative control for each of the three orders"),
+    "klock/src/htdir.rs": (16, "OSP3, OD319: the directory of a handle table's cells: the address of each block (a `usize` word per small chunk and per top entry and per middle entry, published with `Release` by the table's writer under `HT` and read with `Acquire` by any hart in an epoch read section; a block is freed only through the epoch), the count of blocks made (the writer's) and the bytes held (a statistic the table's charge reads); exercised by `klock/tests/htcell.rs` (single-threaded: the publish and acquire pairing is the cell protocol's, modelled in `kcore/tests/hview_concurrency.rs`)"),
+    "klock/src/kdomain.rs": (4, "OSP3, OD319: the pointer to the kernel's one epoch domain, stored once at boot with `Release` and read with `Acquire`, and the `Ordering` import's use in the same file; the domain itself is `klock::epoch`"),
     "kcore/src/object.rs": (2, "KSC6, OD301: `Registry::short`, the flag a refused admission sets (`note_short`) and `take_short` clears, in the section that refused the call, where `trap::room_decide` takes it and asks `room_step` at once (the registry is behind the object lock; the atomic is only so that the admission, which holds the registry by shared reference, can note it)"),
     "kcore/src/pagemap.rs": (4, "OD228: `PROMISED_BUILDS`, the count of promised index-leaf builds in progress (`promised_build`), set and cleared by the hart that holds `JOBS` around its insert of a leaf; the heap reads it with its own check that this hart holds `JOBS`, so another hart's read means nothing; and `PROMISED_BYTES_BUILT` (OD229), a statistic of the bytes promised to the leaves built, added to under `JOBS` and read by `debug_stat` 260"),
     "kcore/src/donate.rs": (3, "KSC3: `Donations::work`, a count of the edges and donors the graph's operations have visited, read by the tests to bound the work of one operation (a statistic, written `Relaxed` under the donation graph's lock, which the kernel's `PI` lock is, and read by tests that own the graph); it orders nothing"),
@@ -748,6 +751,7 @@ TRANSIENT = {
     "kernel/src/user/loader.rs": (1, "a static-PIE segment's copy for its relocations, as long as the segment"),
     "kernel/src/user/trap.rs": (2, "a user buffer copied in in pieces (as long as the call asked), and the device tree's scrubbed copy"),
     "kernel/src/selftest.rs": (1, "the 8 MiB run of the large-allocation self-test"),
+    "kernel/src/user/mod.rs": (1, "the epoch domain's per-hart bags (OSP3), made once at boot and never grown: one fixed ring of 4096 items per hart"),
     "kernel/src/user_tests.rs": (2, "the corrupt-program test's copy of the suite's image, and the ABI-note test's copies of the crash image"),
 }
 
@@ -932,6 +936,44 @@ def check_obj_access():
                     path = os.path.join(dp, f)
                     files.append((os.path.relpath(path, ROOT), open(path).read()))
     return obj_access_problems(files)
+
+
+# OSP3 (OD276, OD319): the ways around a handle table's lock are the host tests' (`Handles::exclusive`, a table nothing else reaches; `HtCell::standalone`, a table
+# with a directory of its own). The kernel's calls and `ksys` itself never use them: a table is reached through the lock the kernel took (`ksys::Handles::new`,
+# `HtCell::held_mut`), or looked up lock-free (`kcore::hview::Lookup`).
+HT_AROUND_RE = re.compile(r"\bHandles\s*::\s*exclusive\b|\bHtCell\s*::\s*standalone\b|\.get_mut\(\)\s*\.\s*(?:insert|close|replace)\b")
+
+
+def ht_around_problems(files):
+    out = []
+    for path, text in files:
+        if path == "ksys/src/handles.rs":
+            continue  # (the definition of `exclusive`)
+        code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+        for m in HT_AROUND_RE.finditer(code):
+            n = code.count("\n", 0, m.start()) + 1
+            out.append(f"{path}:{n}: `{' '.join(m.group(0).split())}` outside the host tests: a handle table is reached through the lock the kernel took (`ksys::Handles::new`) or looked up lock-free (OSP3, OD319)")
+    return out
+
+
+def check_ht_around():
+    files = []
+    for crate in ("ksys", "kernel"):
+        for dp, _, fs in os.walk(os.path.join(ROOT, crate, "src")):
+            for f in fs:
+                if f.endswith(".rs"):
+                    path = os.path.join(dp, f)
+                    files.append((os.path.relpath(path, ROOT), open(path).read()))
+    bad = [("ksys/src/x.rs", "    let h = Handles::exclusive(&mut t);\n"), ("kernel/src/user/x.rs", "    HtCell::standalone(0, 8)\n")]
+    good = [("ksys/src/x.rs", "    // Handles::exclusive in a comment\n"), ("kernel/src/x.rs", "    let h = ksys::Handles::new(&p.handles);\n")]
+    for f in bad:
+        if not ht_around_problems([f]):
+            raise SystemExit(f"self-test: the handle-table rule accepts {f[1].strip()}")
+    for f in good:
+        left = ht_around_problems([f])
+        if left:
+            raise SystemExit(f"self-test: the handle-table rule refuses {f[1].strip()}: {left}")
+    return ht_around_problems(files)
 
 
 def obj_access_self_test():
@@ -1294,7 +1336,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access() + check_ht_around()
     if problems:
         print("docs check FAILED:")
         for p in problems:

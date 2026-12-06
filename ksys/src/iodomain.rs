@@ -17,6 +17,7 @@ use iommucore::{PhysMem64, Regs, TableFrames};
 use kcore::aspace::{IoHoldError, VmoError, VmoKind, Vmos};
 use kcore::frame::{FrameDb, Pfn};
 use kcore::handle::HandleTable;
+use kcore::hview::Lookup;
 use kcore::iodomain::{
     self as iod, Destroying, DomainId, Fence, IoDomains, IoError, IoFrames, MapFailed, MapStep,
     Mapped, Pending, Record, Released, Ticket, UnmapStep, RANGE_STEP,
@@ -693,7 +694,7 @@ fn map_hold(
 #[inline(never)]
 fn map_targets<M: PhysMem>(
     objs: &Kobjs,
-    handles: &HandleTable,
+    handles: &dyn Lookup,
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
     writes: bool,
@@ -713,7 +714,7 @@ fn map_targets<M: PhysMem>(
 #[inline(never)]
 fn dma_vmo<M: PhysMem>(
     objs: &Kobjs,
-    handles: &HandleTable,
+    handles: &dyn Lookup,
     mem: &mut dyn MemAccess<M>,
     h: u64,
     writes: bool,
@@ -1094,7 +1095,7 @@ fn dma_admit(jobs: &mut kcore::job::Jobs, job: JobId) -> Result<Payer, Status> {
 #[inline(never)]
 fn dma_job(
     objs: &Kobjs,
-    handles: &HandleTable,
+    handles: &dyn Lookup,
     caller: JobId,
     a: &[u64; 6],
 ) -> Result<JobId, Status> {

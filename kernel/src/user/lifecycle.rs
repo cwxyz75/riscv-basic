@@ -362,7 +362,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
     // it never starts, up to its job's limit, had each one of them end only after its own sweep, some nine milliseconds apiece, and the job's charge for
     // the program, which is credited last, came back that much later)
     let leaves_nothing = process.state == ProcState::Created
-        && process.handles.is_empty()
+        && process.handles.with_table(|t| t.is_empty())
         && process.kernel_end.is_none()
         && process.exc_channel.is_none()
         && process.live_tids.is_empty();
@@ -370,7 +370,11 @@ pub(super) fn teardown_objects(process: &mut Process) {
     // The last slice reads the sweep number (T265): any sweep that begins after it no longer has these handles among its roots.
     let mark = loop {
         let done = locked_state(|s| {
-            let done = process.handles.drain_some(&mut s.objs, TEARDOWN_HANDLES);
+            // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
+            let done = process
+                .handles
+                .lock()
+                .drain_some(&mut s.objs, TEARDOWN_HANDLES);
             if done {
                 if let Some(end) = process.kernel_end.take() {
                     let _ = s.ktable.close_bounded(&mut s.objs, end);
@@ -489,6 +493,9 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // stack, KT13; once the box is gone the pool's cell has this one holder again)
     let cell = alloc::sync::Arc::clone(&process.aspace);
     drop(process);
+    // (OSP3: the cells the process's table published are taken out of the pooled cell and retired through the epoch, so that the next process to use the
+    // cell starts with none: a reader that began before this has finished with them before they are freed)
+    cell.reset_handle_dir();
     any_state(|s| s.return_as_cell(cell));
 }
 
@@ -642,6 +649,8 @@ fn teardown_vmo_release(id: u64) {
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
 fn teardown_credits(pid: u64, process: &Process) {
+    // (the table's charge is read before `JOBS` is taken: `HT` comes first)
+    let table_charge = process.handles.with_table(|t| t.charged());
     let mut j_g = kmem::jobs();
     let k = j_g.parts();
     // (the root and the tables of its regions, as `teardown_take` counted them)
@@ -653,11 +662,8 @@ fn teardown_credits(pid: u64, process: &Process) {
         Resource::KernelBytes,
         regions.saturating_mul(kcore::job::REGION_RECORD_BYTES),
     );
-    k.jobs.credit(
-        process.job,
-        Resource::KernelBytes,
-        process.handles.charged(),
-    );
+    k.jobs
+        .credit(process.job, Resource::KernelBytes, table_charge);
     k.jobs.credit(
         process.job,
         Resource::KernelBytes,
@@ -857,12 +863,15 @@ pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
             return;
         };
         let job = p.job;
-        let mut j_g = kmem::jobs();
-        let j = j_g.parts();
-        p.handles.settle_growth(|n| {
-            j.jobs
-                .charge(job, kcore::job::Resource::KernelBytes, n)
-                .is_ok()
+        // (the table's lock before `JOBS`: the call that ran may hold it still, which `with_table_mut` goes by)
+        p.handles.with_table_mut(|t| {
+            let mut j_g = kmem::jobs();
+            let j = j_g.parts();
+            t.settle_growth(|n| {
+                j.jobs
+                    .charge(job, kcore::job::Resource::KernelBytes, n)
+                    .is_ok()
+            });
         });
     });
 }

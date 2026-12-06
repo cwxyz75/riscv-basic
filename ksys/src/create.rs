@@ -6,7 +6,7 @@ use abi::status::Status;
 use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::fbox::FBox;
-use kcore::handle::HandleTable;
+
 use kcore::handle::MAX_SLOTS as MAX_HANDLES;
 use kcore::ipc::{self, Quota};
 use kcore::job::{Jobs, Resource, PROCESS_RECORD_BYTES};
@@ -145,7 +145,7 @@ fn publish<M: PhysMem>(
     };
     let (handle, obj, pid) = match ipc::process_object_create_own_in(
         objs,
-        &mut creator.handles,
+        creator.handles.held_mut(),
         true,
         &mut Quota::new(jobs, payer),
     ) {
@@ -161,6 +161,7 @@ fn publish<M: PhysMem>(
         "a process id is a koid, issued once"
     );
     arm_space(&mut record, table, (pid, job));
+    record.handles.set_pid(pid);
     record.obj = Some(obj);
     ipc::process_set_clock(objs, obj, record.clock);
     procs.insert_reserved(pid, record);
@@ -189,9 +190,12 @@ fn make_record(
 ) -> Result<FBox<Process>, Status> {
     us.procs.reserve(1).map_err(|_| Status::NoMemory)?;
     let cell = us.as_pool.pop().ok_or(Status::NoMemory)?;
-    let Ok(handles) = FBox::try_new(HandleTable::with_growth(
+    // (its lock's instance is the process id, which the process object gives when it is made: `set_pid`, in `publish`)
+    let Ok(handles) = FBox::try_new(klock::htcell::HtCell::new(
+        0,
         MAX_HANDLES,
         cell.handle_growth().clone(),
+        cell.handle_dir().clone(),
     )) else {
         us.as_pool.push(cell);
         return Err(Status::NoMemory);

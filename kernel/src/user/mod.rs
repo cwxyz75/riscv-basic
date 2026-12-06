@@ -75,13 +75,42 @@ pub(crate) fn with_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
     // (T239, debug builds: the object lock makes this one flag, and a closure that opens `with_state` again would alias the `&mut`)
     #[cfg(debug_assertions)]
     let _one = StateOpen::enter();
-    f(state())
+    let s = state();
+    let r = f(s);
+    epoch_safe_point(s);
+    r
+}
+
+/// A safe point of the epoch domain (OSP3, OD319): this hart holds the object lock and is inside no read section (a section is one lookup, and ends in
+/// it). The slots and the blocks that are two epochs old are given back, and the slots the registry freed since are retired in their place: one slot
+/// is not handed out again while a reader that began before it was freed could still hold it. Two loads when nothing waits.
+#[inline]
+fn epoch_safe_point(s: &mut UserState) {
+    if s.objs.limbo_len() == 0 && !klock::kdomain::pending() {
+        return;
+    }
+    epoch_work(s);
+}
+
+#[cold]
+#[inline(never)]
+fn epoch_work(s: &mut UserState) {
+    klock::kdomain::reclaim(|i| s.objs.reuse_slot(i));
+    while let Some(i) = s.objs.limbo_take() {
+        // (a bag with no room keeps the slot in limbo for the next safe point)
+        if !klock::kdomain::try_retire_slot(i) {
+            s.objs.limbo_untake(i);
+            break;
+        }
+    }
 }
 
 /// Debug builds: a `with_state` closure is open (the flag is the object lock's, so one for the machine).
 #[cfg(debug_assertions)]
 static STATE_OPEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static STATE_SITE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+/// The line and the hart of the open section (T309: a second open names both, so that the trace can tell a nested open on one hart from a lock let go
+/// with a section open): `hart << 32 | line`.
+static STATE_SITE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 #[cfg(debug_assertions)]
 struct StateOpen;
@@ -95,11 +124,18 @@ impl StateOpen {
         if STATE_OPEN.swap(true, Ordering::Relaxed) {
             let at = core::panic::Location::caller();
             let outer = STATE_SITE.load(Ordering::Relaxed);
+            let (outer_hart, outer_line) = (outer >> 32, outer & 0xffff_ffff);
             panic!(
-                "with_state opened at {at} inside the one opened at line {outer} of the same file or another: two live `&mut UserState` (T239)"
+                "with_state opened at {at} on hart {} inside the one opened at line {outer_line} of the same file or another on hart {outer_hart}: two live `&mut UserState` (T239, T309)",
+                crate::percpu::this().index.load(Ordering::Relaxed)
             );
         }
-        STATE_SITE.store(core::panic::Location::caller().line(), Ordering::Relaxed);
+        let at = core::panic::Location::caller();
+        STATE_SITE.store(
+            (u64::from(crate::percpu::this().index.load(Ordering::Relaxed) as u32) << 32)
+                | u64::from(at.line()),
+            Ordering::Relaxed,
+        );
         StateOpen
     }
 }
@@ -131,7 +167,8 @@ pub(crate) fn with_caller<R>(
         let UserState { objs, procs, .. } = s;
         let p = procs.get_mut(&pid)?;
         let job = p.job;
-        Some(f(objs, &mut p.handles, job))
+        // (the caller's table, locked for the section unless the call that is running holds it: `HT` after the object lock)
+        Some(p.handles.with_table_mut(|t| f(objs, t, job)))
     })
 }
 
@@ -143,11 +180,13 @@ pub(crate) fn with_caller_opt<R>(
     locked_state(|s| {
         let pid = s.pid_of(thread::current());
         let UserState { objs, procs, .. } = s;
-        let caller = pid.and_then(|pid| procs.get_mut(&pid)).map(|p| {
-            let job = p.job;
-            (&mut *p.handles, job)
-        });
-        f(objs, caller)
+        match pid.and_then(|pid| procs.get_mut(&pid)) {
+            Some(p) => {
+                let job = p.job;
+                p.handles.with_table_mut(|t| f(objs, Some((t, job))))
+            }
+            None => f(objs, None),
+        }
     })
 }
 
@@ -163,7 +202,10 @@ pub(crate) fn locked_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
         // (KT14: the debug guard of `with_state` covers this entry too, so a closure of either kind that opens the other is caught)
         #[cfg(debug_assertions)]
         let _one = StateOpen::enter();
-        f(state())
+        let s = state();
+        let r = f(s);
+        epoch_safe_point(s);
+        r
     })
 }
 
@@ -212,6 +254,14 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // (KT9, T177: the address-space cells `process_create` arms, one per process the backstop allows)
     s.fill_as_pool(b.processes);
     s.objs.set_caps(b.objects, b.ipc_bytes);
+    // (OSP3, OD319: the epoch domain the handle tables' readers pin in, one participant per hart the tables are sized for, made once and kept for good; from here
+    // an object slot is handed out again only after the epoch says no reader that began before it was freed is left)
+    // (the bags are fixed rings made here once, each above the stated order of a run: `transient`, as a one-off buffer, not a table that grows)
+    let domain = crate::heap::transient(|| {
+        klock::epoch::Domain::new(crate::percpu::count(), klock::epoch::Config::KERNEL)
+    });
+    klock::kdomain::install(alloc::boxed::Box::leak(alloc::boxed::Box::new(domain)));
+    s.objs.set_deferred_reuse(true);
     // (the kernel's own table holds one end per process and job: bounded by the object backstop, like the rest)
     s.ktable = kcore::handle::HandleTable::new(b.objects);
     // the ASID field the harts implement (L18): the allocator hands out ASIDs from it and turns the generation when they are used up
@@ -349,7 +399,7 @@ pub fn report_processes() {
             .map(|(pid, p)| {
                 // (what its handles name, by kind: a fingerprint of which program it is, since a process has no name)
                 let mut kinds = [0usize; KIND_NAMES.len()];
-                for o in p.handles.objects() {
+                for o in p.handles.with_table(|t| t.objects().collect::<alloc::vec::Vec<_>>()) {
                     let k = ipc::kind_index_of(&s.objs, o).unwrap_or(KIND_GONE);
                     if let Some(c) = kinds.get_mut(k) {
                         *c = c.saturating_add(1);
@@ -373,7 +423,7 @@ pub fn report_processes() {
                     p.stopped,
                     p.threads_alive(),
                     p.live_tids.iter().collect::<alloc::vec::Vec<_>>(),
-                    p.handles.len(),
+                    p.handles.with_table(|t| t.len()),
                     p.vmos.len(),
                     p.job,
                     p.obj,
@@ -505,6 +555,7 @@ mod calls;
 pub(crate) mod collector;
 pub(crate) mod dying;
 mod fence;
+mod htlocks;
 mod kobjects;
 mod lifecycle;
 mod loader;

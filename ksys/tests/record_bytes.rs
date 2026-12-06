@@ -13,7 +13,6 @@
 //! Each constant is mutation-checked: one size class lower fails here.
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, Quota};
 use kcore::job::{
     charged_bytes, JobId, Jobs, Resource, KERNEL_THREAD_BYTES, PROCESS_RECORD_BYTES,
@@ -94,7 +93,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
             1,
             AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
         )),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(4096))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 4096))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -160,7 +159,7 @@ fn a_threads_record_pays_for_what_it_holds() {
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
         &mut us.objs,
-        &mut p.handles,
+        p.handles.held_mut(),
         2,
         false,
         &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -220,6 +219,7 @@ fn a_threads_record_pays_for_what_it_holds() {
             .get_mut(&1)
             .unwrap()
             .handles
+            .held_mut()
             .settle_growth(|b| jobs.charge(JobId::ROOT, Resource::KernelBytes, b).is_ok());
         let heap = held() - h0 + (n * KERNEL_THREAD_BYTES) as i64;
         let paid = heap_charged(&jobs) - c0;
@@ -284,6 +284,7 @@ fn a_processs_record_pays_for_what_it_holds() {
             .get_mut(&1)
             .unwrap()
             .handles
+            .held_mut()
             .settle_growth(|b| jobs.charge(JobId::ROOT, Resource::KernelBytes, b).is_ok());
         let heap = held() - h0;
         let paid = heap_charged(&jobs) - c0;

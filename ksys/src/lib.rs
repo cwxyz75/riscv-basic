@@ -22,6 +22,8 @@
 extern crate alloc;
 
 mod create;
+mod handles;
+pub use handles::{call_tables, reads_handles_only, Handles, TableNeed};
 mod info;
 pub use info::{info_record, object_get_info_in, InfoCtx, SchedReading};
 pub mod iodomain;
@@ -31,7 +33,7 @@ pub mod pager;
 mod proc;
 pub mod reclaim;
 mod spaces;
-pub use spaces::{call_spaces, spawn_target, start_target, Held, SpaceNeed, Spaces};
+pub use spaces::{call_spaces, clone_source, spawn_target, start_target, Held, SpaceNeed, Spaces};
 pub mod fence;
 mod state;
 pub mod swap;
@@ -92,6 +94,7 @@ use abi::Handle;
 use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::handle::HandleTable;
+use kcore::hview::Lookup;
 use kcore::ipc::{self, Kobjs, ReadError};
 use kcore::job::{JobId, Jobs, Payer};
 use kcore::pagetable::PhysMem;
@@ -146,7 +149,8 @@ pub struct Faults {
 /// (`obj_call`). The type is the proof: the host tests build it with no `Mm` at all.
 pub struct ObjCtx<'a> {
     pub objs: &'a mut Kobjs,
-    pub handles: &'a mut HandleTable,
+    /// The calling process's table: lookups take no lock, the first change takes its `HT` (`Handles`).
+    pub handles: Handles<'a>,
     /// The job the process's new objects are charged to (read only: a call here charges nothing).
     pub job: JobId,
     pub faults: Faults,
@@ -166,7 +170,8 @@ pub struct JobCtx<'a> {
 /// host), so pointer rules are the kernel's own rules in both.
 pub struct Ctx<'a, M: PhysMem> {
     pub objs: &'a mut Kobjs,
-    pub handles: &'a mut HandleTable,
+    /// The calling process's table (see `ObjCtx::handles`; the kernel's section for these calls takes its `HT` before the locks after it).
+    pub handles: Handles<'a>,
     /// The job the process's new objects are charged to (the ledger is `jobs`).
     pub job: JobId,
     pub aspace: &'a mut AddressSpace,
@@ -261,10 +266,10 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
         nr::HANDLE_REPLACE => ipc_handle_replace(a, c),
         nr::SOCKET_SHUTDOWN | nr::EVENT_SIGNAL | nr::OBJECT_SIGNALS => ipc_simple(n, a, c),
         nr::TIMER_CANCEL => {
-            status_reply(ipc::timer_cancel_in(c.objs, c.handles, h(a, 0)).map(|()| (None, None)))
+            status_reply(ipc::timer_cancel_in(c.objs, &c.handles, h(a, 0)).map(|()| (None, None)))
         }
         nr::TIMER_TAKE => status_reply(
-            ipc::timer_take_in(c.objs, c.handles, h(a, 0), &c.timer).map(|n| (Some(n), None)),
+            ipc::timer_take_in(c.objs, &c.handles, h(a, 0), &c.timer).map(|n| (Some(n), None)),
         ),
         _ => return None,
     })
@@ -344,6 +349,7 @@ fn h(a: &[u64; 6], i: usize) -> Handle {
 #[inline(never)]
 fn ipc_handle_close(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     c.handles
+        .table()
         .close_bounded(c.objs, h(a, 0))
         .map(|_| (None, None))
         .map_err(|e| (e, None, None))
@@ -353,6 +359,7 @@ fn ipc_handle_close(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
 fn ipc_handle_duplicate(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     let nh = c
         .handles
+        .table()
         .duplicate(c.objs, h(a, 0), Rights(a[1] as u32))
         .map_err(|e| (e, None, None))?;
     Ok((Some(nh.0), None))
@@ -362,6 +369,7 @@ fn ipc_handle_duplicate(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
 fn ipc_handle_replace(a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
     let nh = c
         .handles
+        .table()
         .replace(c.objs, h(a, 0), Rights(a[1] as u32))
         .map_err(|e| (e, None, None))?;
     // (the negative-control kernel loses the wake of the waiters registered through the replaced handle: they must then sleep on, and the test that
@@ -386,12 +394,12 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
         // (not reached: `ledger_call_of` decodes only these as `Create`)
         _ => return fail(Status::BadSyscall),
     };
-    let payer = match payer_admit(c.o.objs, c.o.handles, c.o.job, c.jobs, (a[0], kind)) {
+    let payer = match payer_admit(c.o.objs, &c.o.handles, c.o.job, c.jobs, (a[0], kind)) {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
     let mut quota = ipc::Quota::new(c.jobs, payer);
-    let (objs, handles) = (&mut *c.o.objs, &mut *c.o.handles);
+    let (objs, handles) = (&mut *c.o.objs, c.o.handles.table());
     let r =
         match n {
             nr::TIMER_CREATE => ipc::timer_create_in(objs, handles, &c.o.timer, &mut quota)
@@ -416,7 +424,7 @@ fn ipc_create(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
 #[inline(never)]
 fn ipc_timer_set<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let r = timer_set_read(a, c)
-        .and_then(|rec| timer_set_apply(c.objs, c.handles, h(a, 0), &c.timer, rec));
+        .and_then(|rec| timer_set_apply(c.objs, &c.handles, h(a, 0), &c.timer, rec));
     status_reply(r.map(|()| (None, None)))
 }
 
@@ -434,7 +442,7 @@ pub fn timer_set_read<M: PhysMem>(
 ) -> Result<(kcore::timer::Spec, u64), Status> {
     use abi::timer as tm;
     const _: () = assert!(tm::V2_WORDS == 6);
-    ipc::timer_set_check(c.objs, c.handles, h(a, 0))?;
+    ipc::timer_set_check(c.objs, &c.handles, h(a, 0))?;
     let raw = read_versioned_in(c.aspace, &mut *c.mem, a[1], a[2], tm::MIN_BYTES, tm::BYTES)?;
     let w = |i: usize| u64::from_le_bytes(raw[i * 8..i * 8 + 8].try_into().expect("8 bytes"));
     if w(4) & !tm::FLAGS_KNOWN != 0 {
@@ -454,7 +462,7 @@ pub fn timer_set_read<M: PhysMem>(
 #[inline(never)]
 pub fn timer_set_apply(
     objs: &mut Kobjs,
-    handles: &HandleTable,
+    handles: &dyn Lookup,
     timer: Handle,
     env: &kcore::timer::Env,
     rec: (kcore::timer::Spec, u64),
@@ -468,7 +476,7 @@ pub fn timer_set_apply(
 /// T329), so a creating call cannot charge without it.
 pub fn payer_admit(
     objs: &Kobjs,
-    handles: &HandleTable,
+    handles: &dyn Lookup,
     own: JobId,
     jobs: &Jobs,
     (value, kind): (u64, u64),
@@ -489,16 +497,16 @@ fn ipc_socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 
 fn socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<usize, Status> {
     let len = a[2] as usize;
-    ipc::socket_write_check(c.objs, c.handles, h(a, 0), len)?;
+    ipc::socket_write_check(c.objs, &c.handles, h(a, 0), len)?;
     let data = copy_from_user_in(c.aspace, &mut *c.mem, a[1], len)?;
-    ipc::socket_write_in(c.objs, c.handles, h(a, 0), &data, c.mem.jobs())
+    ipc::socket_write_in(c.objs, &c.handles, h(a, 0), &data, c.mem.jobs())
 }
 
 /// `socket_write` with its bytes staged (T215, T304): the same checks and write as [`socket_write`], over the ledger alone.
 #[inline(never)]
 fn socket_write_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<usize, Status> {
-    ipc::socket_write_check(c.o.objs, c.o.handles, h(a, 0), a[2] as usize)?;
-    ipc::socket_write_in(c.o.objs, c.o.handles, h(a, 0), &st.data, c.jobs)
+    ipc::socket_write_check(c.o.objs, &c.o.handles, h(a, 0), a[2] as usize)?;
+    ipc::socket_write_in(c.o.objs, &c.o.handles, h(a, 0), &st.data, c.jobs)
 }
 
 #[inline(never)]
@@ -508,7 +516,7 @@ fn ipc_socket_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok((claim, n, true)) => return defer_socket_read(c.objs, &mut c.deferred, a, claim, n),
         Err(e) => return fail(e),
     };
-    match commit_socket(c.objs, c.handles, c.mem.jobs(), h(a, 0), &claim, n) {
+    match commit_socket(c.objs, &c.handles, c.mem.jobs(), h(a, 0), &claim, n) {
         Committed::Done(r) => r,
         // (not reached: the object lock was held from the claim to here)
         Committed::Moved => fail(Status::BadState),
@@ -526,7 +534,7 @@ fn socket_read_copy<M: PhysMem>(
     c: &mut Ctx<'_, M>,
 ) -> Result<(ipc::ReadClaim, usize, bool), Status> {
     let max = a[2] as usize;
-    let (claim, n) = ipc::socket_claim(c.objs, c.handles, h(a, 0), max)?;
+    let (claim, n) = ipc::socket_claim(c.objs, &c.handles, h(a, 0), max)?;
     verify_writable_in(c.aspace, &mut *c.mem, a[1], n)?;
     if c.defer_out && n >= OUTSIDE_COPY_MIN {
         return Ok((claim, n, true));
@@ -584,7 +592,8 @@ fn defer_socket_read(
 /// The calls of one step on a handle that touch no ledger: a socket's shutdown, an event's signal, and an object's signals.
 #[inline(never)]
 fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
-    let (objs, handles) = (&mut *c.objs, &mut *c.handles);
+    // (these calls only look handles up: `reads_handles_only`, no `HT` is held)
+    let (objs, handles) = (&mut *c.objs, &c.handles);
     match n {
         nr::SOCKET_SHUTDOWN => ipc::socket_shutdown(objs, handles, h(a, 0))
             .map(|()| (None, None))
@@ -623,7 +632,7 @@ fn ipc_port_queue(
 /// A port's bind, re-arm, unbind and queue: each charges or credits a binding or a packet, and prunes (and credits) the bindings whose object has gone.
 #[inline(never)]
 fn ipc_port(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
-    let (objs, handles, jobs) = (&mut *c.o.objs, &mut *c.o.handles, &mut *c.jobs);
+    let (objs, handles, jobs) = (&mut *c.o.objs, c.o.handles.table(), &mut *c.jobs);
     let r = match n {
         nr::PORT_BIND => {
             ipc::port_bind_flags_in(objs, handles, h(a, 0), h(a, 1), a[2], a[3], a[4], jobs)
@@ -662,7 +671,7 @@ fn message_in<M: PhysMem>(
 /// `channel_write`'s checks before anything is copied: the sizes first, as they bound everything that follows (SYSCALLS.md), then the channel
 /// handle (BAD_HANDLE is the first error after the sizes, so a probe with a bad handle and a bad buffer reads BAD_HANDLE, T171). The type and
 /// the rights are checked with the rest, after the copies. `(bytes, handles)`.
-fn channel_write_checks(a: &[u64; 6], handles: &HandleTable) -> Result<(usize, usize), Status> {
+fn channel_write_checks(a: &[u64; 6], handles: &dyn Lookup) -> Result<(usize, usize), Status> {
     let (nbytes, nhandles) = (a[2] as usize, a[4] as usize);
     if nbytes > MAX_MSG_BYTES || nhandles > MAX_MSG_HANDLES {
         return Err(Status::TooBig);
@@ -674,10 +683,10 @@ fn channel_write_checks(a: &[u64; 6], handles: &HandleTable) -> Result<(usize, u
 /// `channel_write` with its message staged (T215, T304): the same checks and write as [`channel_write`], over the ledger alone.
 #[inline(never)]
 fn channel_write_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<(), Status> {
-    channel_write_checks(a, c.o.handles)?;
+    channel_write_checks(a, &c.o.handles)?;
     ipc::channel_write_in(
         c.o.objs,
-        c.o.handles,
+        c.o.handles.table(),
         h(a, 0),
         &st.data,
         &handle_list(&st.handles)?,
@@ -687,11 +696,11 @@ fn channel_write_staged(a: &[u64; 6], c: &mut JobCtx<'_>, st: Staged) -> Result<
 }
 
 fn channel_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
-    let (nbytes, nhandles) = channel_write_checks(a, c.handles)?;
+    let (nbytes, nhandles) = channel_write_checks(a, &c.handles)?;
     let (data, raw) = message_in(a, c, nbytes, nhandles)?;
     ipc::channel_write_in(
         c.objs,
-        c.handles,
+        c.handles.table(),
         h(a, 0),
         &data,
         &handle_list(&raw)?,
@@ -714,7 +723,7 @@ fn ipc_channel_read<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> R
     );
     read_message(
         c.objs,
-        c.handles,
+        c.handles.table(),
         c.aspace,
         &mut *c.mem,
         h(a, 0),
@@ -915,7 +924,7 @@ fn commit_channel<M: PhysMem>(
 
 fn commit_socket(
     objs: &mut Kobjs,
-    handles: &HandleTable,
+    handles: &dyn Lookup,
     jobs: &mut Jobs,
     h: Handle,
     claim: &ipc::ReadClaim,

@@ -1158,7 +1158,7 @@ fn call_record<M: PhysMem>(
 #[inline(never)]
 fn call_rights(
     objs: &ipc::Kobjs,
-    handles: &kcore::handle::HandleTable,
+    handles: &dyn kcore::hview::Lookup,
     ch: Handle,
 ) -> Result<(), Status> {
     let r = ipc::resolve(objs, handles, ch, None, Rights::NONE)?;
@@ -1236,7 +1236,7 @@ fn send_call(
 ) -> Result<(), Status> {
     ipc::channel_write_from(
         objs,
-        &mut p.handles,
+        p.handles.held_mut(),
         ch,
         data,
         &crate::handle_list(raw)?,
@@ -1258,7 +1258,7 @@ pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) 
     !matches!(
         ipc::channel_peek(
             &us.objs,
-            &p.handles,
+            p.handles.held_ref(),
             c.ch,
             Some(c.txid),
             c.rd_max_bytes,
@@ -1325,7 +1325,7 @@ fn call_reply_read<M: PhysMem>(
     deferred: &mut Option<crate::Deferred>,
     defer_out: bool,
 ) -> Reply {
-    let ph = &mut p.handles;
+    let ph = p.handles.held_mut();
     match ipc::channel_peek(
         objs,
         ph,

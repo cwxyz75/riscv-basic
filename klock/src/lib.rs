@@ -27,6 +27,9 @@ extern crate alloc;
 
 pub mod aslock;
 pub mod epoch;
+pub mod htcell;
+pub mod htdir;
+pub mod kdomain;
 pub mod owner;
 pub mod stats;
 use core::cell::UnsafeCell;
@@ -444,6 +447,11 @@ impl<T, M: Machine> Spin<T, M> {
         }
     }
 
+    /// Change the lock's instance (the owner's: `&mut self`, no one else can hold it).
+    pub fn set_instance(&mut self, instance: u32) {
+        self.instance = instance;
+    }
+
     #[track_caller]
     /// Take the lock: save and disable interrupts, run the order check, spin for the ticket.
     pub fn lock(&self) -> Guard<'_, T, M> {
@@ -500,6 +508,11 @@ impl<T, M: Machine> Spin<T, M> {
     /// Does the calling hart hold the lock?
     pub fn held_by_this_hart(&self) -> bool {
         self.ticket.held_by(owner_id::<M>())
+    }
+
+    /// The lock's instance (the process id of a handle table's, OSP3).
+    pub fn instance(&self) -> u32 {
+        self.instance
     }
 
     /// The value's address, for a holder that proved it holds the lock (`aslock`).

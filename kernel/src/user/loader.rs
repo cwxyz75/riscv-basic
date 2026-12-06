@@ -187,9 +187,11 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     let process = Process {
         live_tids: Default::default(),
         // (boot: running out of memory here is a failure to start)
-        handles: kcore::fbox::FBox::try_new(HandleTable::with_growth(
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::new(
+            pid,
             MAX_HANDLES,
             cell.handle_growth().clone(),
+            cell.handle_dir().clone(),
         ))
         .ok()
         .expect("memory for the first process's handle table"),
@@ -233,8 +235,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             .ktable
             .remove_for_transfer(&mut s.objs, process_end)
             .expect("a fresh handle can be transferred");
-        let first = process
-            .handles
+        // (the table is the process's own, a local no one else can reach yet: no lock, which this stretch could not take anyway, holding the memory session's `JOBS`; HT comes first)
+        process.kernel_end = Some(kernel_end);
+        let table = process.handles.owned_table();
+        let first = table
             .insert(&mut s.objs, entry.obj, entry.rights)
             .expect("an empty table has room");
         assert_eq!(
@@ -242,9 +246,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             abi::BOOTSTRAP_HANDLE,
             "the bootstrap channel must be handle 1"
         );
-        process.kernel_end = Some(kernel_end);
         // (AB3, test builds: the generations the later handles start at; the bootstrap handle above is value 1 by the ABI)
-        process.handles.set_first_generation(first_gen);
+        table.set_first_generation(first_gen);
         true
     });
     if !made {

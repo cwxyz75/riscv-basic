@@ -5,7 +5,6 @@ use abi::status::Status;
 use abi::Handle;
 use kcore::aspace::{AddressSpace, PagerNeed, Vmos};
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Jobs};
 use kcore::pagetable::PageTable;
@@ -51,7 +50,7 @@ fn new_process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
     Process {
         live_tids: Default::default(),
         aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -103,7 +102,7 @@ impl W {
         let p = self.us.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_with(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             id,
             rights,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -157,7 +156,7 @@ impl W {
         let mut out = vec![];
         while let Ok(r) = ipc::channel_read_in(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             Handle(self.chan),
             64,
             0,
@@ -319,7 +318,10 @@ fn a_closed_channel_fails_the_waiters_and_a_full_one_keeps_the_request_pending()
     assert!(w.woken().is_empty());
     // the pager closes its end of the channel: the next flush fails everything
     let p = w.us.procs.get_mut(&1).unwrap();
-    p.handles.close(&mut w.us.objs, Handle(w.chan)).unwrap();
+    p.handles
+        .held_mut()
+        .close(&mut w.us.objs, Handle(w.chan))
+        .unwrap();
     assert_eq!(w.begin(1, vmo, 1000), Err(Status::PeerClosed));
     assert!(!w.us.pagers.exists(1));
     assert!(!w.woken().is_empty(), "the old waiters end with the pager");
@@ -333,7 +335,10 @@ fn a_channel_closed_after_the_request_was_sent_kills_the_pager_for_waiters_and_n
     w.requests();
     assert!(!w.us.pagers.any_unsent(), "the request was written");
     let p = w.us.procs.get_mut(&1).unwrap();
-    p.handles.close(&mut w.us.objs, Handle(w.chan)).unwrap();
+    p.handles
+        .held_mut()
+        .close(&mut w.us.objs, Handle(w.chan))
+        .unwrap();
     reap_closed_channels(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -400,6 +405,7 @@ fn supply_checks_its_arguments_in_order() {
     let ro = {
         let p = w.us.procs.get_mut(&1).unwrap();
         p.handles
+            .held_mut()
             .duplicate(&mut w.us.objs, Handle(sh), Rights::READ)
             .unwrap()
             .0
@@ -883,7 +889,10 @@ fn the_index_of_dead_pager_channels_equals_the_scan_after_random_operations() {
                 let i = pick % made.len();
                 if open[i] {
                     let p = w.us.procs.get_mut(&1).unwrap();
-                    p.handles.close(&mut w.us.objs, Handle(made[i].1)).unwrap();
+                    p.handles
+                        .held_mut()
+                        .close(&mut w.us.objs, Handle(made[i].1))
+                        .unwrap();
                     open[i] = false;
                 }
             }
