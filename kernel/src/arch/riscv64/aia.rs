@@ -118,8 +118,12 @@ fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> Option<R> {
     // just above) and the reference does not outlive it. The table is written only by `discover`, at boot, before any other hart runs.
     let r = unsafe { (*core::ptr::addr_of_mut!(TABLE)).as_mut() }.map(|t| {
         let r = f(t);
-        // (the waits' quick look: published at the end of every section that could have changed it, before the object lock is let go)
-        UNPLACED.store(t.vecs.unplaced(), Ordering::Release);
+        // (the waits' quick look: published at the end of every section that changed it, before the object lock is let go; stored only on a change, so
+        // that the sections of the interrupt notices write no shared line)
+        let n = t.vecs.unplaced();
+        if UNPLACED.load(Ordering::Relaxed) != n {
+            UNPLACED.store(n, Ordering::Release);
+        }
         r
     });
     #[cfg(debug_assertions)]
@@ -128,8 +132,10 @@ fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> Option<R> {
 }
 
 /// How many vectors wait for their placement by a first wait (`Vectors::unplaced`), as the last section over the route table left it: what `object_wait`
-/// looks at, with no lock, before it asks the table (IOMMU-SPEC 8.5). A vector is made unplaced in a section over the table that ends before its handle
-/// is in any table (its grant), so a wait through that handle sees the count that includes it.
+/// looks at, with no lock, before it asks the table (IOMMU-SPEC 8.5). A vector is made unplaced by its grant's last section, which publishes the count
+/// as it ends, before the grant call returns: a wait that begins after the grant returned sees the count that includes it. A wait racing the grant
+/// itself (another thread waiting on the handle while it is being made) may miss it and leave the placement to the next wait, as the locked look
+/// did, whose section could come before the grant's and find no handle.
 static UNPLACED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Does a vector wait for its placement? (One load: the quick look of every `object_wait`, see `UNPLACED`.)

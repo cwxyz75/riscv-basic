@@ -106,12 +106,16 @@ struct Part<T> {
 // because an item is retired on one hart and reclaimed by the same hart only, but the domain itself is shared.
 unsafe impl<T: Send> Sync for Part<T> {}
 
+/// A value on a cache line of its own (a word that one kind of access writes often, kept off the line another kind only reads).
+#[repr(align(64))]
+struct OwnLine<V>(V);
+
 /// One epoch scheme over a set of harts.
 pub struct Domain<M: Machine, T: Copy + Send> {
     global: AtomicU64,
     /// How many items all the bags hold together (each hart adds and takes away its own): a safe point on any hart whose look finds 0 needs nothing
-    /// more, one load ([`Domain::pending_anywhere`]).
-    queued: AtomicU64,
+    /// more, one load ([`Domain::pending_anywhere`]). A line of its own: every retire and reclaim writes it, every pin reads `global`.
+    queued: OwnLine<AtomicU64>,
     parts: Box<[Part<T>]>,
     cfg: Config,
     _m: PhantomData<fn() -> M>,
@@ -147,7 +151,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
             .collect();
         Domain {
             global: AtomicU64::new(0),
-            queued: AtomicU64::new(0),
+            queued: OwnLine(AtomicU64::new(0)),
             parts: parts.into_boxed_slice(),
             cfg,
             _m: PhantomData,
@@ -209,14 +213,20 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
 
     /// Does any hart's bag hold an item? One load: the quick look of a safe point, before [`Domain::pending_here`].
     pub fn pending_anywhere(&self) -> bool {
-        self.queued.load(Ordering::Relaxed) != 0
+        self.queued.0.load(Ordering::Relaxed) != 0
     }
 
     /// Does the calling hart's bag hold an item? Exact when the hart cannot move (interrupts off, as at the kernel's safe points, which hold the object lock);
     /// otherwise a hint, which only decides whether a reclaim is tried now. No section is entered and no interrupt state is changed.
     pub fn pending_here(&self) -> bool {
+        let hart = M::hart();
+        // (as loud as `mine` about a hart the domain was not sized for, in the builds that check)
+        debug_assert!(
+            hart < self.parts.len(),
+            "hart {hart} is not in the epoch domain"
+        );
         self.parts
-            .get(M::hart())
+            .get(hart)
             .is_some_and(|p| p.queued.load(Ordering::Relaxed) != 0)
     }
 
@@ -304,7 +314,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
             o.stats.high_water = o.stats.high_water.max(o.len);
             o.stats.pending = o.len;
             part.queued.store(o.len as u64, Ordering::Relaxed);
-            self.queued.fetch_add(1, Ordering::Relaxed);
+            self.queued.0.fetch_add(1, Ordering::Relaxed);
             (true, o.len)
         });
         // past the trigger the epoch is pushed on at every `stride`th retire, a sixty-fourth of the room left (an advance is a look at every hart, and the
@@ -410,7 +420,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
                 o.stats.reclaimed = o.stats.reclaimed.saturating_add(1);
                 o.stats.pending = o.len;
                 part.queued.store(o.len as u64, Ordering::Relaxed);
-                self.queued.fetch_sub(1, Ordering::Relaxed);
+                self.queued.0.fetch_sub(1, Ordering::Relaxed);
                 Some(item)
             });
             match next {
