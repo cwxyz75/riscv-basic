@@ -905,7 +905,7 @@ def boot_kthread_self_test():
 # `kcore::object` only. Everything else asks `kcore::ipc` for what it wants of an object, so the day each object has its own lock the places that take it are
 # the ones this check allows. (`self.get(` inside the registry's own `impl` in `observe.rs` and the handle table's own `impl` in `handle.rs` is the type's
 # own method, not a receiver the check can name; those two files are part of the type.)
-OBJ_ACCESS_RE = re.compile(r"\b(?:handles|ktable|objs|kobjs|reg|registry)\s*\.\s*(?:get|get_mut)\s*\(|\bRegistry\s*::\s*(?:get|get_mut)\b")
+OBJ_ACCESS_RE = re.compile(r"(?<!irq_)(?:handles|ktable|objs|kobjs|reg|registry)\s*\.\s*(?:get|get_mut)\s*\(|\b(?:objects|objects_mut|kernel_handles|kernel_handles_mut|handles_of|handles_of_mut)\s*\([^)]*\)\s*\??\s*\.\s*(?:get|get_mut)\s*\(|\b(?:Registry(?:::<[^>]*>)?|Kobjs|HandleTable)\s*::\s*(?:get|get_mut)\b")
 OBJ_ACCESS_HOMES = ("kcore/src/ipc.rs", "kcore/src/object.rs")
 
 
@@ -940,12 +940,17 @@ def obj_access_self_test():
            ("kernel/src/user/x.rs", "    match s.objs.get(id) {\n"),
            ("kernel/src/user/x.rs", "    let e = s.ktable.get(t).ok()?;\n"),
            ("kcore/src/y.rs", "    if let Some(o) = reg.get_mut(obj) {\n"),
-           ("kcore/src/y.rs", "    let f = Registry::get;\n")]
+           ("kcore/src/y.rs", "    let f = Registry::get;\n"),
+           ("ksys/src/x.rs", "    let e = us.objects().get(id);\n"),
+           ("ksys/src/x.rs", "    let e = us.handles_of(pid)?.get(h);\n"),
+           ("ksys/src/x.rs", "    let e = child_handles.get(h);\n"),
+           ("ksys/src/x.rs", "    let e = Registry::<KObj>::get(&r, id);\n")]
     good = [("kcore/src/ipc.rs", "    let e = table.get(h)?; reg.get(e.obj);\n"),
             ("kcore/src/object.rs", "    objs.get_mut(id);\n"),
             ("ksys/src/x.rs", "    // handles.get(h) in a comment\n"),
             ("ksys/src/x.rs", "    let r = ipc::resolve(&us.objs, &p.handles, h, None, Rights::empty())?;\n"),
-            ("kcore/src/handle.rs", "    let s = self.slots.get(slot)?;\n")]
+            ("kcore/src/handle.rs", "    let s = self.slots.get(slot)?;\n"),
+            ("kernel/src/x.rs", "    let o = s.irq_objs.get(i);\n")]
     for f in bad:
         if not obj_access_problems([f]):
             raise SystemExit(f"self-test: the object-access rule accepts {f[1].strip()}")
