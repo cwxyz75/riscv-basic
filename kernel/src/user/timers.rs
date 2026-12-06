@@ -5,9 +5,9 @@
 
 use super::*;
 
-/// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart). Over the order checker's [`klock::objcells::Unordered`], like the object
-/// store: a timer is still made from under `JOBS` (`with_quota`), whose room the queues reserve, all inside `OBJ0`.
-type KQueue = klock::Spin<kcore::timer::HartQueue, klock::objcells::Unordered<crate::bkl::Machine>>;
+/// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart), seen by the order checker (`crate::bkl::Machine`): after a timer's `OBJ`,
+/// before `JOBS` (a timer's room in the queues is reserved before its charge, and its object taken after it: OSP4 part 2).
+type KQueue = klock::Spin<kcore::timer::HartQueue, crate::bkl::Machine>;
 
 /// The machine's timer queues, one per started hart.
 struct KQueues(alloc::boxed::Box<[KQueue]>);

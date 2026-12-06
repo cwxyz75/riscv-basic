@@ -65,10 +65,9 @@ fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -
 
 static mut USER: Option<UserState> = None;
 
-/// The kernel's store of object slots (OSP4): each slot in a cell of its own behind its own lock (`klock::objcells`). Over the order checker's
-/// [`klock::objcells::Unordered`] for now: calls still reach the registry from under `JOBS` (`with_quota`) and other locks after `OBJ`, all inside `OBJ0`.
-pub(crate) type ObjCells =
-    klock::objcells::SpinCells<kcore::ipc::KObj, klock::objcells::Unordered<crate::bkl::Machine>>;
+/// The kernel's store of object slots (OSP4): each slot in a cell of its own behind its own lock (`klock::objcells`), seen by the order checker
+/// (`crate::bkl::Machine`): a slot is taken before `AS`, the memory locks, `JOBS` and `IOMMU`, never under them (OSP4 part 2).
+pub(crate) type ObjCells = klock::objcells::SpinCells<kcore::ipc::KObj, crate::bkl::Machine>;
 
 /// The store `fresh_state` made, kept for good (the registry holds the other share): where a call that does not take `OBJ0` will reach an object.
 static OBJ_CELLS: core::sync::atomic::AtomicPtr<ObjCells> =
