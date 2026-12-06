@@ -7,7 +7,7 @@ horizon: long
 complexity: L
 change_risk: L
 epic: epoll
-blocked_by: [EPL2, WOB0]
+blocked_by: [EPL2]
 refs: [EPL0, OD277, OD280, WOB3, docs/prompts/sync-scale.md]
 ---
 
