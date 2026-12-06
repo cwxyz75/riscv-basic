@@ -2405,12 +2405,14 @@ pub fn wake_stat(which: u64) -> u64 {
             }
         }
         // 13: which part of the suite the kernel line asks for: 0 all of it, 1 `shard=a` (the larger part), 2
-        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test); CI runs the two as parallel jobs (TESTING.md, OD121)
+        // `shard=b` (the network tests and the heaviest stress tests; the list is in the suite), 3 `shard=k` (the kernel-only boot: the Kernel tests, `init/ktests.txt`), 5 `shard=x` (the exhaustion boot, T255: one test), 6 `shard=e` (the end-of-range counter boot, T261 A5: one test), 7 `shard=c` (the slowest tests of what was `a`; the list is in the suite); CI runs a, b and c as parallel jobs (TESTING.md, OD121, Budgets)
         13 => {
             if crate::dtb::boot_arg_present("shard=a") {
                 1
             } else if crate::dtb::boot_arg_present("shard=b") {
                 2
+            } else if crate::dtb::boot_arg_present("shard=c") {
+                7
             } else if crate::dtb::boot_arg_present("shard=x") {
                 5 // (the exhaustion boot, T255: the suite runs its one test that fills the machine's commit)
             } else if crate::dtb::boot_arg_present("shard=e") {

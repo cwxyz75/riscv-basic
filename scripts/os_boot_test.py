@@ -183,8 +183,8 @@ PCI_NET_EXTRA = ",netdev=n0,mac=52:54:00:12:34:56,romfile="
 
 
 def net_on():
-    """Whether this boot has the network (S8): not with OS_NET=0, and not in the shards without network tests (`a`, `k`)."""
-    return os.environ.get("OS_NET") != "0" and SHARD not in ("a", "k", "x")
+    """Whether this boot has the network (S8): not with OS_NET=0, and not in the shards without network tests (`a`, `c`, `k`)."""
+    return os.environ.get("OS_NET") != "0" and SHARD not in ("a", "c", "k", "x")
 
 
 def pci_devices():
@@ -951,12 +951,12 @@ def wait_streaming(proc, started, last_out, chunks):
     return status, timed_out
 
 
-# The smoke tier runs the suite as two boots that CI starts as parallel jobs (OS_SHARD=a | b; TESTING.md, OD121): the guest
+# The smoke tier runs the suite as three boots that CI starts as parallel jobs (OS_SHARD=a | b | c; TESTING.md, OD121, Budgets): the guest
 # runs only its part when the kernel line says `shard=a` or `shard=b`. Shard b is the network tests (`net_*` and the C sockets test) and the three heaviest stress tests and the two swap tests
 # (the same rule is in init/src/bin/suite.rs). Without OS_SHARD the whole suite runs, as the soak tier does.
 SHARD = os.environ.get("OS_SHARD", "")
-if SHARD not in ("", "a", "b", "e", "k", "x"):
-    sys.exit(f"OS_SHARD must be a, b, e, k or x, not {SHARD!r}")
+if SHARD not in ("", "a", "b", "c", "e", "k", "x"):
+    sys.exit(f"OS_SHARD must be a, b, c, e, k or x, not {SHARD!r}")
 # The exhaustion boot (T255, `make os-ktest-exhaust`; not in smoke or soak: the owner decides where it runs): the kernel's own tests and one test of
 # the suite, `EXHAUST_TEST`, which fills the machine's commit, on a small machine, with no network and no disks (it needs neither, and the checks of
 # the System tests that use them do not apply).
@@ -994,7 +994,7 @@ if SHARD == "k":
 if os.environ.get("OS_NET") == "0" and SHARD in ("", "b"):
     # IOMMU11: the network function is always on the bus (the suite's PCI tests list and claim it), so a boot without the network
     # has no way to make the network tests skip: they would run against a function with no backend and fail. Run shard a or k.
-    sys.exit("OS_NET=0 needs OS_SHARD=a or k (the network tests run in shard b and the whole suite)")
+    sys.exit("OS_NET=0 needs OS_SHARD=a, c or k (the network tests run in shard b and the whole suite)")
 if (any(o.strip() in ("sleep=off", "sleep=no", "sleep=false") for o in os.environ.get("OS_ICOUNT", "").split(","))
         and not (os.environ.get("OS_RECORD") or os.environ.get("OS_REPLAY"))  # (record and replay use their own -icount)
         and os.environ.get("OS_DISK") != "0" and os.environ.get("OS_PCI_TEST") != "0"):
@@ -1056,6 +1056,21 @@ def is_shard_b_test(name):
     return name.startswith("net_") or name == "c_sockets_over_the_stack" or name in SHARD_B_STRESS
 
 
+# Shard c (red smoke 47630980214 on the wake-observers epic: smoke a was cancelled at its 10 minutes with 577 of 607 tests done): the slowest tests of what was shard a,
+# 126 of its 265 s on a developer's machine (the same list is in `init/src/bin/suite.rs`). The tests carry `fetch_the_program_image` with them like shard b does.
+SHARD_C_TESTS = [
+    "map_fixed_replace_is_atomic", "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes", "cost_does_not_grow_with_the_number_of_objects",
+    "queued_handles_are_charged_to_the_budget", "symlinks_are_followed_by_the_client_not_the_server", "basic_golden_corpus_on_the_target",
+    "launcher_gives_each_program_its_own_account_on_fsd", "a_kill_storm_on_a_stream_loses_no_range", "two_thousand_threads_live",
+    "a_store_through_a_shared_mapping_reaches_the_disk", "benchmarks_run_and_report", "memfsd_survives_memory_pressure_from_quota_legal_clients",
+    "fsd_a_full_volume_is_no_space_and_the_space_comes_back", "the_object_cap_is_reached_without_a_kernel_panic", "kernel_records_are_charged_for_what_they_hold"]
+SHARD_C_PREREQ = "fetch_the_program_image"
+
+
+def is_shard_c_test(name):
+    return name in SHARD_C_TESTS
+
+
 def is_net_test(name):
     return name.startswith("net_") or name == "c_sockets_over_the_stack"
 
@@ -1071,7 +1086,9 @@ def shard_required(required):
         return list(END_OF_RANGE_REQUIRED)
     names = [n for n in names if n not in (EXHAUST_TEST, "counters_refuse_at_their_end", "counters_stop_at_the_end")]
     if SHARD == "a":
-        return [n for n in names if not is_shard_b_test(n)]
+        return [n for n in names if not is_shard_b_test(n) and not is_shard_c_test(n)]
+    if SHARD == "c":
+        return [n for n in names if n not in SUITE_TESTS and not n.startswith("lua_upstream_") or is_shard_c_test(n) or n == SHARD_C_PREREQ]
     if SHARD == "b":
         return [n for n in names if is_shard_b_test(n)]
     if SHARD == "k" and KPART == "threads":
@@ -1087,7 +1104,7 @@ def shard_required(required):
 def net_problems(text):
     """The host's view of the network tests (NET-SPEC Q4, Q5): the echo client's verdict and the capture's checksums."""
     found = []
-    if SHARD in ("a", "e", "k", "x"):
+    if SHARD in ("a", "c", "e", "k", "x"):
         return found  # (no network device, and no network tests: shard b has them)
     lossy = bool(os.environ.get("OS_NET_LOSSY"))
     if os.environ.get("OS_NET") != "0" and not lossy and "s8: udpecho ready" not in text and "net tests skipped" not in text:
@@ -1536,6 +1553,10 @@ def problems(lines, status, timed_out, expect_fail: bool, required=None):
     missing = [n for n in shard_required(required) if n not in {n for n, _, _ in tests}]
     if SHARD == "a" and any(is_shard_b_test(n) for n, _, _ in tests):
         found.append("shard a ran tests that belong to shard b")
+    if SHARD == "a" and any(is_shard_c_test(n) for n, _, _ in tests):
+        found.append("shard a ran tests that belong to shard c")
+    if SHARD == "c" and any(n in SUITE_TESTS and not is_shard_c_test(n) and n != SHARD_C_PREREQ for n, _, _ in tests):
+        found.append("shard c ran tests of the suite that do not belong to it")
     if SHARD == "k" and KFAST and any(n in SLOW_TESTS for n, _, _ in tests):
         found.append("a kfast boot ran tests marked slow")
     if SHARD == "x" and any(n in SUITE_TESTS and n != EXHAUST_TEST for n, _, _ in tests):
@@ -1728,7 +1749,7 @@ def main() -> int:
             found.append(f"the kernel did not report 'harts online: {want_harts}'")
         # (the lossy mode runs only the bulk TCP tests, and the net shard only the network tests: the checks for the other tests would fail by design)
         # (and the exhaustion boot runs one test, none of those the checks below look for)
-        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "e", "x") and KPART not in ("threads", "swap")
+        strict = not expect_fail and not os.environ.get("OS_NET_LOSSY") and SHARD not in ("b", "c", "e", "x") and KPART not in ("threads", "swap")
         # The kernel must have found the AIA (APLIC + IMSIC, OD75); otherwise the interrupt-object test could pass by skipping.
         want_ic = "interrupt controller: AIA"
         if strict and want_ic not in text.split("\n"):
@@ -1816,13 +1837,16 @@ def main() -> int:
             # the volume manager (FS-SPEC 5d, 5e): the junk disk was ignored and the table named the volume
             if os.environ.get("OS_DISK") != "0":
                 for want in (r"fs: volmgr served the volume by the table and after a restart",
-                             r"volmgr: t=\d+ device 0: not a doofs volume \(probe \d+ took \d+ ms, \d+ ms in all[^)]*\), ignored",
-                             r"fs: volmgr retried a device that was busy and published only mounted volumes"):
+                             r"volmgr: t=\d+ device 0: not a doofs volume \(probe \d+ took \d+ ms, \d+ ms in all[^)]*\), ignored"):
                     if not re.search(want, text):
                         found.append(f"the volume manager tests did not report {want!r}")
             # the wall-clock service (FS-SPEC step C1) must have seen both the RTC and the no-RTC case
             if "clock: the clock service reported the RTC and the Unset case" not in text:
                 found.append("the clock service test did not run to its end")
+        # (shard c has no other check of its disk work: the volume manager's retry test, which moved to it from shard a, must not have skipped)
+        if (SHARD == "c" and not expect_fail and os.environ.get("OS_DISK") != "0"
+                and "fs: volmgr retried a device that was busy and published only mounted volumes" not in text):
+            found.append("the volume manager's retry test did not report 'fs: volmgr retried a device that was busy and published only mounted volumes'")
         # The C library (S7c): the guest's transcript must equal the same C program run on the host.
         if not expect_fail:
             found += net_problems(text)
