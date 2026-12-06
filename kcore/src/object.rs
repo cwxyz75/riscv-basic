@@ -207,6 +207,8 @@ pub struct Registry<T: Object> {
     gone: ChunkVec<(ObjId, u64, u64)>, // (a teardown can close thousands in one section: blocks of at most the stated order, OD227 point 7)
     /// The work list of `release` (objects whose last reference just went), kept between calls so a release never allocates.
     work: ChunkVec<ObjId>,
+    /// The slices `release_step` has paid (one for each call that took a reference off `work`), by anyone: a close's own loop, the collector, a creating call's round.
+    slices_paid: u64,
     /// References the last `release_step` looked at (T206: the unit counter the host tests hold to the budget; a unit is one reference released).
     last_units: usize,
     /// The graveyard's twin: `drain_dead` hands out one and keeps the other, so its capacity survives (`recycle` returns it).
@@ -385,6 +387,7 @@ impl<T: Object> Registry<T> {
             gone: ChunkVec::new(),
             dequeued_calls: Vec::new(),
             work: ChunkVec::new(),
+            slices_paid: 0,
             last_units: 0,
             spare: ChunkVec::new(),
             phase: Phase::Idle,
@@ -825,6 +828,11 @@ impl<T: Object> Registry<T> {
         self.release_step(budget)
     }
 
+    /// The slices of owed references paid since boot (a slice is at most `RELEASE_UNITS` references), by whoever paid them.
+    pub fn slices_paid(&self) -> u64 {
+        self.slices_paid
+    }
+
     /// References owed by earlier bounded releases.
     pub fn owed(&self) -> usize {
         self.work.len()
@@ -835,6 +843,9 @@ impl<T: Object> Registry<T> {
     pub fn release_step(&mut self, budget: usize) -> bool {
         let mut work = core::mem::take(&mut self.work);
         let mut units = 0usize;
+        if !work.is_empty() {
+            self.slices_paid = self.slices_paid.wrapping_add(1);
+        }
         while units < budget {
             let Some(id) = work.pop() else { break };
             units += 1;

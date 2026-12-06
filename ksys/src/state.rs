@@ -147,6 +147,9 @@ pub struct UserState {
     pub root_scan_next: u64,
     /// The slot of the table (of the process the cursor is at, or the kernel's own) a root scan has reached (T206).
     pub root_cursor: usize,
+    /// The slices of owed references the collector's units and creating calls' rounds paid (not the loops of `handle_close`, exits and teardowns, which pay their
+    /// own): with the registry's `slices_paid`, what tells a test whose slice was whose (`debug_stat` 333, 334).
+    pub off_path_slices: u64,
     /// The interrupt object that owns each interrupt source (S6a-2).
     /// The interrupt object that owns each source, by source number: sized once at boot to the controller's source count (`with_irq_slots`;
     /// empty without a controller) and never grown, so no syscall allocates here.
@@ -264,6 +267,15 @@ impl UserState {
     /// One bounded unit of the collector's work (KSC6, OD297 layer 4): begin a pass if none runs and one is asked for, or else one slice of the running pass.
     /// A unit is one critical section: the caller passes a preemption point (KW1) before the next.
     pub fn collect_unit(&mut self, budget: usize) -> Unit {
+        let before = self.objs.slices_paid();
+        let unit = self.collect_unit_inner(budget);
+        self.off_path_slices = self
+            .off_path_slices
+            .wrapping_add(self.objs.slices_paid().wrapping_sub(before));
+        unit
+    }
+
+    fn collect_unit_inner(&mut self, budget: usize) -> Unit {
         if self.objs.sweep_active() {
             return Unit::Slice(self.sweep_slice(budget));
         }
@@ -282,6 +294,15 @@ impl UserState {
     /// collector, which has the priority it has, may not have begun it): **at most one slice** of a running pass, never the rest of it (the call is made
     /// again after a preemption point, and the pass is the collector's: it asks nothing of this call but that bounded help).
     pub fn help_unit(&mut self, budget: usize) -> Unit {
+        let before = self.objs.slices_paid();
+        let unit = self.help_unit_inner(budget);
+        self.off_path_slices = self
+            .off_path_slices
+            .wrapping_add(self.objs.slices_paid().wrapping_sub(before));
+        unit
+    }
+
+    fn help_unit_inner(&mut self, budget: usize) -> Unit {
         if self.objs.sweep_active() {
             #[cfg(feature = "fault-collect-help-whole")]
             {
@@ -334,6 +355,7 @@ impl UserState {
             first_handle_gen: 0,
             root_scan_next: 0,
             root_cursor: 0,
+            off_path_slices: 0,
             job_exc: kcore::fmap::FMap::new(),
             room_waits: kcore::fmap::FMap::new(),
             pagers: kcore::pager::Pagers::new(),
