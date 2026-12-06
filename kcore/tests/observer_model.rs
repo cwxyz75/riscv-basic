@@ -481,7 +481,8 @@ fn run(seed: u64, cov: &mut Cov) {
                 ))
             );
             let p = predicate(&nw.reg, w);
-            let behind_baton = matches!(w.kind, Kind::Poller(_));
+            // (a poller may sleep with a true predicate only behind the baton: a poller of its port was woken in this step and has yet to poll)
+            let behind_baton = matches!(w.kind, Kind::Poller(_)) && polls.contains(&w.obj);
             assert!(
                 !p || behind_baton,
                 "{}",

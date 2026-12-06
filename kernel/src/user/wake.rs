@@ -31,7 +31,8 @@ pub(crate) fn collect_wakes() -> bool {
     with_state(|s| {
         let UserState { objs, .. } = s;
         if let Some(spent) = me.wakes.with(|c| c.take()) {
-            objs.recycle_notify(spent);
+            // (class N: the answer a hart held while threads were admitted elsewhere is short of their room, and its top-up cannot be refused)
+            crate::heap::nofail(|| objs.recycle_notify(spent));
         }
         // (T320) the pressure objects follow the level the ledger and the leaf noted: settled, so their observers are in the answer once per change. No lock of
         // the ledger or the frames is taken: the level is one atomic word.
@@ -123,7 +124,13 @@ pub(super) fn ask_sync_wake() {
 /// (`bkl::released`; its sections' ends made their own wakes already). One batch, then the reschedule the wakes asked for, made after the class-N scope of the wakes
 /// (T324: a woken thread that preempts this one does so after the wakes, not inside them).
 pub(super) fn wake_ids(tids: &[Tid]) {
-    let wake = || irq::off(|| crate::heap::nofail(|| thread::wake_many_quiet(tids)));
+    let wake = || {
+        debug_assert!(
+            !crate::bkl::holds(),
+            "a thread was woken with the object lock held (K4)"
+        );
+        irq::off(|| crate::heap::nofail(|| thread::wake_many_quiet(tids)))
+    };
     if crate::bkl::holds() {
         crate::bkl::released(wake);
     } else {

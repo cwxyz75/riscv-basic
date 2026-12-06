@@ -103,7 +103,7 @@ pub(super) fn ended(vmos: &[u64]) {
         let Some(w) = batch.get(..n).filter(|w| !w.is_empty()) else {
             break;
         };
-        irq::off(|| crate::heap::nofail(|| thread::wake_many_quiet(w)));
+        super::wake::wake_ids(w);
         irq::off(|| {
             thread::pi_op(|d, sink| {
                 for &t in w {

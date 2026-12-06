@@ -27,15 +27,21 @@ pub(super) fn register_poll_wait(thread: Tid, h: Handle) -> bool {
     register_wait_kind(thread, h, ObsKind::Poller(abi::signals::READABLE))
 }
 
-/// The port the calling process's handle `h` names, settled again so that the waiters behind a woken poller are looked at: a thread woken by the baton that cannot
-/// poll (a bad buffer, a handle that went) must still pass it on (L21b).
-pub(super) fn touch_port_of(h: Handle) {
+/// The port the calling process's handle `h` names (None when it names no port).
+fn port_obj_of(h: Handle) -> Option<kcore::object::ObjId> {
     locked_state(|s| {
-        let Ok(pid) = caller_pid(s) else { return };
-        if let Some(entry) = s.procs.get(&pid).and_then(|p| p.handles.get(h).ok()) {
-            if matches!(s.objs.get(entry.obj), Some(ipc::KObj::Port(_))) {
-                s.objs.settle_port(entry.obj);
-            }
+        let pid = caller_pid(s).ok()?;
+        let entry = s.procs.get(&pid).and_then(|p| p.handles.get(h).ok())?;
+        matches!(s.objs.get(entry.obj), Some(ipc::KObj::Port(_))).then_some(entry.obj)
+    })
+}
+
+/// The port `obj`, settled again so that the waiters behind a woken poller are looked at: a thread woken by the baton that cannot poll (a bad buffer, a handle that
+/// went, even this thread's own) must still pass it on (L21b). By the port's identity, not through a handle: the handle may be gone by now.
+pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
+    locked_state(|s| {
+        if matches!(s.objs.get(obj), Some(ipc::KObj::Port(_))) {
+            s.objs.settle_port(obj);
         }
     });
 }
@@ -780,6 +786,7 @@ fn port_may_wait(deadline: u64) -> bool {
 #[inline(never)]
 fn port_block(h: Handle, deadline: u64) -> Result<(), ReplyErr> {
     admit_caller()?;
+    let port = port_obj_of(h);
     // Ready, killed, or the handle stopped naming a port (the poll then says so). The thread is registered as a poller of the port, an observer of its stored
     // word (which follows its bindings, kept by every binding's settle: L21a); the check and the registration are one section, so a binding made ready
     // after the poll wakes it.
@@ -794,7 +801,9 @@ fn port_block(h: Handle, deadline: u64) -> Result<(), ReplyErr> {
         deadline,
     );
     locked_state(|s| s.objs.obs_forget(me));
-    touch_port_of(h); // (the wake may have been the baton: it is passed on whatever the poll does)
+    if let Some(port) = port {
+        touch_port_obj(port); // (the wake may have been the baton: it is passed on whatever the poll does, and whatever became of the handle)
+    }
     Ok(())
 }
 
