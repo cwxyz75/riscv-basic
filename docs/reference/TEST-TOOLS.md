@@ -38,8 +38,9 @@ the harness checks that each shard reported exactly its own tests.
 
 | Shard | Holds | Machine |
 |---|---|---|
-| `a` | everything not in `b` | no network device |
+| `a` | everything not in `b` or `c` | no network device |
 | `b` | the `net_*` tests, the C sockets test, the three heaviest stress tests, the two swap tests (`committed_memory_beyond_ram_survives_on_swap`, `a_fork_child_on_swap_sees_its_snapshot`: about a minute each, they fill the machine; moved from `a` on 2026-12-03 when smoke a took 8:50 and b 5 minutes) and their prerequisite | network |
+| `c` | the fifteen slowest tests of what was `a` (`SHARD_C_TESTS` in `scripts/os_boot_test.py`, the same list in the suite: `map_fixed_replace_is_atomic`, the volume manager's retry test, `cost_does_not_grow_with_the_number_of_objects` and twelve more, 126 of `a`'s 265 s on a developer's machine; moved from `a` on 2026-12-06 when smoke a was cancelled at its 10 minutes), their prerequisite and the kernel's own self-tests | no network device; no strict checks except that the volume manager's retry test did not skip |
 | `k` | the Kernel tests only (`init/ktests.txt`: a test that needs no network or console service; the IOMMU tests among them start `devmgr`, and the block rig `blkd` on the PCI disks) and the kernel's own self-tests | the two PCI disks, no network |
 
 A test that starts children carries its prerequisite along into its shard. `os_boot_test.py --selftest-k` proves the
@@ -47,7 +48,7 @@ harness fails a `k` boot that lacks a Kernel test or ran a System test.
 
 | Target | What |
 |---|---|
-| `make os-boot-test-smoke-a`, `-b` | one shard of the whole suite at four harts (`os-boot-test-smoke`: both, one after the other) |
+| `make os-boot-test-smoke-a`, `-b`, `-c` | one shard of the whole suite at four harts (`os-boot-test-smoke`: all three, one after the other) |
 | `make os-ktest-small` | the kernel-only boot at one and two harts, without the tests marked `slow` |
 | `make os-ktest-4` | the kernel-only boot at four harts, every Kernel test |
 | `make os-ktest-release` | the kernel-only boot of the optimised build at four harts (CI: the job `kernel (ktest release)`; `os-ktest-release-content` is its own job, `kernel (ktest release content)`, since the two in one job took over 10 minutes, 2026-12-03) |
@@ -477,7 +478,7 @@ links against. The apt packages are cached by the same action, keyed by the dist
 `check-qemu.sh` is the version assertion: the `qemu-system-riscv64` on the `PATH` must be `~/qemu/bin/qemu-system-riscv64` and must
 print `QEMU emulator version 11.1.3` (the version is read from the build script, so the two cannot drift); it also requires each of the
 `aia` and `iommu-sys` machine options, the `rva23s64` CPU and the `user` network backend. The action runs it after every restore, and
-the smoke jobs `kernel (smoke a)` and `kernel (smoke b)` run it again as a step of their own.
+the smoke jobs `kernel (smoke a)`, `kernel (smoke b)` and `kernel (smoke c)` run it again as a step of their own.
 
 **Who fills it.** GitHub scopes a cache to the ref that saved it: a run can restore entries of its own ref and of `main`, and a
 pull request also those of its base branch. Two places build into the cache:

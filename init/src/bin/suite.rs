@@ -43086,7 +43086,7 @@ pub fn app_main() -> i32 {
         "net_httpd_for_the_host",
         "net_tcp_echo_for_the_host",
     ];
-    // The smoke tier runs the suite as two parallel boots (`shard=a`, `shard=b`; TESTING.md, OD121): shard b is the network tests
+    // The smoke tier runs the suite as three parallel boots (`shard=a`, `shard=b`, `shard=c`; TESTING.md, OD121, Budgets): shard b is the network tests
     // (`net_*` and the C sockets test), the three heaviest stress tests and the two swap tests (about a minute each: they fill the machine). `scripts/os_boot_test.py` has the same rule and checks each shard ran only its own.
     let shard = sys::debug_stat(13);
     // The exhaustion boot (`shard=x`, 5; T255): one test, which fills the machine's commit, alone after the kernel's own; no other boot runs it.
@@ -43106,6 +43106,25 @@ pub fn app_main() -> i32 {
         "a_fork_child_on_swap_sees_its_snapshot",
     ];
     let kpart = sys::debug_stat(340);
+    // Shard `c` (7) is the slowest tests of what was shard `a` (the one job outgrew its 10 minutes on a slow runner with the wake-observers epic's smoke:
+    // 577 of 607 tests in 450 s of host time; TESTING.md, Budgets). Together about 126 s of the 265 s a took on a developer's machine. The list is in `scripts/os_boot_test.py` too.
+    const SHARD_C: [&str; 15] = [
+        "map_fixed_replace_is_atomic",
+        "volmgr_retries_a_busy_device_and_publishes_only_mounted_volumes",
+        "cost_does_not_grow_with_the_number_of_objects",
+        "queued_handles_are_charged_to_the_budget",
+        "symlinks_are_followed_by_the_client_not_the_server",
+        "basic_golden_corpus_on_the_target",
+        "launcher_gives_each_program_its_own_account_on_fsd",
+        "a_kill_storm_on_a_stream_loses_no_range",
+        "two_thousand_threads_live",
+        "a_store_through_a_shared_mapping_reaches_the_disk",
+        "benchmarks_run_and_report",
+        "memfsd_survives_memory_pressure_from_quota_legal_clients",
+        "fsd_a_full_volume_is_no_space_and_the_space_comes_back",
+        "the_object_cap_is_reached_without_a_kernel_panic",
+        "kernel_records_are_charged_for_what_they_hold",
+    ];
     /// The names of the Kernel tests, one per line (comments start with `#`); the harness reads the same file.
     const KERNEL_TESTS: &str = include_str!("../../ktests.txt");
     let in_b = |n: &str| {
@@ -43124,7 +43143,10 @@ pub fn app_main() -> i32 {
         if lossy && !LOSSY_TESTS.contains(name) {
             continue;
         }
-        if (shard == 1 && in_b(name)) || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B) {
+        if (shard == 1 && (in_b(name) || SHARD_C.contains(name)))
+            || (shard == 2 && !in_b(name) && *name != PREREQ_OF_B)
+            || (shard == 7 && !SHARD_C.contains(name) && *name != PREREQ_OF_B)
+        {
             continue;
         }
         if (shard == 5) != (*name == EXHAUST) {

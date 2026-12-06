@@ -36,8 +36,8 @@ JOB_BUDGET_MINUTES = {"shell-test": 20}  # TESTING.md, "Budgets": the shell test
 # Soak targets that CI runs split into smaller jobs: the soak workflow may name the parts instead.
 SOAK_SPLIT = {"os-boot-test": ["os-boot-test-main", "os-boot-test-rr", "os-boot-test-release"]}
 # Targets besides the smoke ones that ci.yml may run: parts of a smoke target that CI runs as their own jobs.
-# (the smoke boot is two parallel jobs, one per shard of the suite, and the release smoke is a third: OD121)
-GATE_EXTRA = {"os-boot-test-main", "os-boot-test-smoke-a", "os-boot-test-smoke-b", "os-ktest-small", "os-ktest-4", "os-ktest-4-swap", "os-ktest-big", "os-ktest-big-threads", "lint-target",
+# (the smoke boot is three parallel jobs, one per shard of the suite, and the release smoke is a fourth: OD121)
+GATE_EXTRA = {"os-boot-test-main", "os-boot-test-smoke-a", "os-boot-test-smoke-b", "os-boot-test-smoke-c", "os-ktest-small", "os-ktest-4", "os-ktest-4-swap", "os-ktest-big", "os-ktest-big-threads", "lint-target",
               "os-boot-test-fail-demo"}  # the harness check, when the harness itself changed
 # What in a recipe means "this starts the emulator" (or a script that does).
 BOOTS_RE = re.compile(r"qemu-system|\$\(QEMU\)|os_boot_test\.py|os_repeat\.py|chaos\.py|_test\.py")
