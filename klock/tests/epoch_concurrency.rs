@@ -6,8 +6,10 @@
 //!   --features fault-epoch-reclaim-early        an item is given back one epoch after its retire, not two
 //!   --features fault-epoch-no-fence             a pin without the fence after its store of the epoch (loom only: shuttle's memory is sequentially consistent)
 //!   --features fault-epoch-ignore-participant   `advance` never looks at the last hart
+//!   --features fault-epoch-retire-no-fence      a retire reads the epoch with no fence after the removal
+//!   --features fault-epoch-advance-no-fence     an advance looks at the participants with no fence after its read of the epoch
 //!
-//! The model: a one-cell "table" holding an item, a flag set when the item's memory is given back, three participants (the writer, a hart that
+//! The model: a one-cell "table" holding an item, a flag set when the item's memory is given back, four participants (the writer, the helper that makes the two advances, a hart that
 //! never pins, and the reader, which is the last one so that the third control has something to ignore). The table's loads and stores are
 //! `Relaxed`, so the order comes from the scheme's own fences, not from the model's accesses.
 #![cfg(any(loom, shuttle))]
@@ -45,7 +47,9 @@ const CFG: Config = Config {
     trigger: 4, // (no advance inside a retire: the writer's advances are the model's own steps)
 };
 const WRITER: usize = 0;
-const READER: usize = 2;
+/// The hart that moves the epoch on (the writer only removes, retires and reclaims: its own fences must not stand in for the advance's).
+const HELPER: usize = 1;
+const READER: usize = 3; // (the last participant, which the third control ignores)
 
 struct World {
     domain: Domain<M, u32>,
@@ -58,9 +62,9 @@ struct World {
 /// The writer removes the item, retires it and does what a hart does at its safe points: advance twice and reclaim. The reader pins, looks the item up
 /// and, if it found it, looks again at its memory (after a yield, so the writer can run) before it unpins.
 fn model(readers: &'static [usize]) {
-    ME.with(|m| m.set(3)); // (the model's main thread owns no record)
+    ME.with(|m| m.set(4)); // (the model's main thread owns no record)
     let w = Arc::new(World {
-        domain: Domain::new(3, CFG),
+        domain: Domain::new(4, CFG),
         table: AtomicU64::new(1),
         freed: AtomicBool::new(false),
     });
@@ -70,10 +74,16 @@ fn model(readers: &'static [usize]) {
             ME.with(|m| m.set(WRITER));
             w.table.store(0, Ordering::Relaxed); // removed from the table first
             w.domain.retire(1).expect("the bag has room");
+            w.domain.reclaim(|_| w.freed.store(true, Ordering::Relaxed));
+        })
+    };
+    let helper = {
+        let w = w.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(HELPER));
             for _ in 0..2 {
                 w.domain.advance();
             }
-            w.domain.reclaim(|_| w.freed.store(true, Ordering::Relaxed));
         })
     };
     let hs: Vec<_> = readers
@@ -100,6 +110,7 @@ fn model(readers: &'static [usize]) {
         })
         .collect();
     writer.join().unwrap();
+    helper.join().unwrap();
     for h in hs {
         h.join().unwrap();
     }
@@ -136,5 +147,38 @@ fn a_reader_in_a_section_never_sees_the_item_given_back() {
 #[test]
 fn two_readers_on_two_harts_are_both_held_for() {
     // (shuttle only: loom's state space for a second reader is large)
-    explore(&[1, READER]);
+    explore(&[2, READER]);
+}
+
+/// The epoch only moves forward: two harts that advance at once, one of them twice, end with the epoch at least at the second one's count. An
+/// advance that stored `g + 1` instead of comparing and swapping would let a slow hart write an old epoch over a newer one.
+#[test]
+fn the_epoch_never_goes_back() {
+    #[cfg(loom)]
+    loom::model(|| epoch_monotonic());
+    #[cfg(shuttle)]
+    shuttle::check_pct(|| epoch_monotonic(), 5000, 3);
+}
+
+fn epoch_monotonic() {
+    ME.with(|m| m.set(4));
+    let d = Arc::new(Domain::<M, u32>::new(4, CFG));
+    let slow = {
+        let d = d.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(0));
+            d.advance();
+        })
+    };
+    let fast = {
+        let d = d.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(1));
+            d.advance();
+            d.advance();
+        })
+    };
+    slow.join().unwrap();
+    fast.join().unwrap();
+    assert!(d.epoch() >= 2, "the epoch went back: {}", d.epoch());
 }

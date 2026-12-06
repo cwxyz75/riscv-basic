@@ -16,11 +16,13 @@
 //!   from the hart's own safe points (the idle loop, `heap::service`) with no lock held; the callback is the caller's, and this module allocates
 //!   nothing there.
 //!
-//! **Bounded memory.** Sections are short (KW1: a section ends before any switch point, with no wait inside it), so the epoch advances whenever a
-//! hart runs outside a section for a moment. A bag therefore holds a few items. A hart that holds `trigger` of them tries to advance on every retire
-//! (and says, in the return value, when something is due), and one that holds `bag_cap` of them is refused: that happens only when some hart has
-//! been inside one section for as long as the bag takes to fill, which is a bug in the section, and the caller treats it as one (the bound is reported
-//! by [`BagStats::refused`] and [`Full`]).
+//! **Bounded memory.** Sections are short (KW1: no wait and no switch point inside one), so the epoch advances whenever each hart leaves its section
+//! for a moment, and a bag holds a few items **if its hart reaches a safe point and reclaims**. The contract is the caller's: a hart retires at most
+//! `bag_cap - trigger` items between two safe points that call [`Domain::reclaim`], and calls it when a retire says [`Retired::ReclaimDue`]. A hart that
+//! holds `trigger` items tries to advance on every `stride`th retire (a sixty-fourth of the room above the trigger, at least 1); one that holds `bag_cap` of them is refused: `Err(`[`Full`]`(item))`, counted in
+//! [`BagStats::refused`]. A refusal means either a section held past its rules (some hart has been pinned for as long as the bag takes to fill) or a
+//! caller that did not reach a safe point; either is a kernel bug, and the item, which is already out of its table, must not be dropped (its slot would
+//! leak): the caller reclaims, which it can do only from a point with no lock held, and retries, or panics with the counters.
 //!
 //! The model checks of this protocol are `klock/tests/epoch_concurrency.rs` (loom and shuttle, with the negative controls `fault-epoch-*`).
 
@@ -95,10 +97,10 @@ struct Part<T> {
     own: UnsafeCell<Own<T>>,
 }
 
-// SAFETY: `own` is touched only by the hart whose record it is (`M::hart()` indexes it), with the hart not moved off it (a pin and a retire assert
-// that preemption is disabled; a reclaim is called from the hart's own safe point) and, for the parts that an interrupt handler on the same hart
-// can also reach (the ring), with interrupts off for the length of each touch; `local` is atomic. `T: Send` because an item is retired on one hart
-// and may be reclaimed by the same hart only, but the domain itself is shared.
+// SAFETY: `own` is touched only through `with_own`, which turns interrupts off and only then asks which hart this is (`M::hart()`, which the
+// `Machine` contract says is the running hart's index, unique among the running contexts: the soundness of this impl rests on it), so the record
+// is the running hart's own, no other hart touches it and no handler on this hart can interleave with a touch; `local` is atomic. `T: Send`
+// because an item is retired on one hart and reclaimed by the same hart only, but the domain itself is shared.
 unsafe impl<T: Send> Sync for Part<T> {}
 
 /// One epoch scheme over a set of harts.
@@ -159,7 +161,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         self.global.load(Ordering::Acquire)
     }
 
-    /// The calling hart's record.
+    /// The calling hart's record. Only a hart that cannot move (preemption disabled, or interrupts off) gets an answer that stays true.
     fn mine(&self) -> (usize, &Part<T>) {
         let hart = M::hart();
         match self.parts.get(hart) {
@@ -174,9 +176,14 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
     }
 
     /// Run `f` on the calling hart's own state, with interrupts off for its length (a handler on the hart may pin or retire too).
-    fn with_own<R>(part: &Part<T>, f: impl FnOnce(&mut Own<T>) -> R) -> R {
+    ///
+    /// The hart is resolved **after** interrupts are off: a thread that runs with them on may be moved to another hart between asking which it is and
+    /// touching that hart's record, and would then alias another hart's `&mut`.
+    fn with_own<R>(&self, f: impl FnOnce(&mut Own<T>) -> R) -> R {
         let was = M::irq_save();
-        // SAFETY: see the `Sync` impl: the owning hart, interrupts off, and `f` is one of this module's closures, which call nothing that comes back here.
+        let (_, part) = self.mine();
+        // SAFETY: see the `Sync` impl: the owning hart (resolved with interrupts off, so it cannot change under us), interrupts off, and `f` is one of
+        // this module's closures, which call nothing that comes back here.
         let r = f(unsafe { &mut *part.own.get() });
         M::irq_restore(was);
         r
@@ -191,12 +198,17 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
             M::preemption_disabled(),
             "an epoch read section is entered with preemption enabled"
         );
-        let (hart, part) = self.mine();
         // (one section with interrupts off: a handler that pins between the depth and the store would read an epoch that is not yet published)
-        let epoch = Self::with_own(part, |o| {
+        let (hart, epoch) = {
+            let was = M::irq_save();
+            let (hart, part) = self.mine();
+            // SAFETY: as `with_own`: the running hart's own record, interrupts off, nothing in the body calls back here.
+            let o = unsafe { &mut *part.own.get() };
             o.depth = o.depth.saturating_add(1);
-            if o.depth == 1 {
-                let e = self.global.load(Ordering::Relaxed);
+            let epoch = if o.depth == 1 {
+                // (`Acquire`: it pairs with the `Release` of the advance that made this epoch, so a retire's later read of the epoch cannot return an
+                // older one than a reader that has already fenced)
+                let e = self.global.load(Ordering::Acquire);
                 part.local.store((e << 1) | 1, Ordering::Relaxed);
                 // (the negative control `fault-epoch-no-fence`: a pin whose store the advancing hart need not see before the reader's loads)
                 if !cfg!(feature = "fault-epoch-no-fence") {
@@ -206,8 +218,10 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
             } else {
                 // a nested pin is inside the outer one's epoch
                 part.local.load(Ordering::Relaxed) >> 1
-            }
-        });
+            };
+            M::irq_restore(was);
+            (hart, epoch)
+        };
         M::pinned();
         Pin {
             domain: self,
@@ -219,8 +233,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
 
     /// Is the calling hart inside a section?
     pub fn pinned(&self) -> bool {
-        let (_, part) = self.mine();
-        part.local.load(Ordering::Relaxed) & 1 == 1
+        self.with_own(|o| o.depth > 0)
     }
 
     /// Retire `item`, which the caller has already removed from the shared table (every later reader's loads see the removal).
@@ -233,13 +246,16 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
             M::preemption_disabled(),
             "an item is retired with preemption enabled"
         );
-        let (_, part) = self.mine();
-        // the removal is before this fence and the read of the epoch after it: a reader that this retire does not wait for began after the removal
-        fence(Ordering::SeqCst);
-        let tag = self.global.load(Ordering::Relaxed);
         let cap = self.cfg.bag_cap;
         let trigger = self.cfg.trigger;
-        let (queued, len) = Self::with_own(part, |o| {
+        let (queued, len) = self.with_own(|o| {
+            // the removal is before this fence and the read of the epoch after it: a reader that this retire does not wait for began after the removal
+            // (the negative control `fault-epoch-retire-no-fence`: the removal may still sit in the store buffer when the epoch is read). The tag is read
+            // inside the section with interrupts off, so a handler's retire cannot put a later tag ahead of it on the ring
+            if !cfg!(feature = "fault-epoch-retire-no-fence") {
+                fence(Ordering::SeqCst);
+            }
+            let tag = self.global.load(Ordering::Relaxed);
             if o.len >= cap {
                 o.stats.refused = o.stats.refused.saturating_add(1);
                 return (false, o.len);
@@ -254,13 +270,16 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
             o.stats.pending = o.len;
             (true, o.len)
         });
-        if len >= trigger {
+        // past the trigger the epoch is pushed on at every `stride`th retire, a sixty-fourth of the room left (an advance is a look at every hart, and the
+        // retire may hold locks): 48 for the kernel's bag, every retire for a small one
+        let stride = (cap.saturating_sub(trigger) / 64).max(1);
+        if len >= trigger && len.wrapping_sub(trigger).checked_rem(stride) == Some(0) {
             self.advance();
         }
         if !queued {
             return Err(Full(item));
         }
-        Ok(if Self::with_own(part, |o| self.due(o)) {
+        Ok(if self.with_own(|o| self.due(o)) {
             Retired::ReclaimDue
         } else {
             Retired::Queued
@@ -293,7 +312,10 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
     pub fn advance(&self) -> bool {
         let g = self.global.load(Ordering::Relaxed);
         // the participants' pins are read after this fence: a pin that began before it is seen, or the pinned hart's loads see what was removed before it
-        fence(Ordering::SeqCst);
+        // (the negative control `fault-epoch-advance-no-fence`)
+        if !cfg!(feature = "fault-epoch-advance-no-fence") {
+            fence(Ordering::SeqCst);
+        }
         for (i, part) in self.parts.iter().enumerate() {
             // (the negative control `fault-epoch-ignore-participant`: the last hart is never looked at)
             if cfg!(feature = "fault-epoch-ignore-participant")
@@ -315,13 +337,12 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
     /// Give back, through `f`, this hart's retired items that are two epochs old; returns how many. Called from the hart's own safe points with no
     /// lock held (`f` is the caller's: it returns a slot to the registry's free list, a chunk to the allocator). Nothing here allocates.
     pub fn reclaim(&self, mut f: impl FnMut(T)) -> usize {
-        let (_, part) = self.mine();
         let cap = self.cfg.bag_cap;
         let g = self.global.load(Ordering::Acquire);
         let mut n = 0usize;
         loop {
             // one item at a time, so that a handler's retire between two of them finds the ring consistent
-            let next = Self::with_own(part, |o| {
+            let next = self.with_own(|o| {
                 if o.len == 0 {
                     return None;
                 }
@@ -352,8 +373,7 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
 
     /// The calling hart's bag, as it stands.
     pub fn bag_stats(&self) -> BagStats {
-        let (_, part) = self.mine();
-        Self::with_own(part, |o| o.stats)
+        self.with_own(|o| o.stats)
     }
 }
 
@@ -366,20 +386,29 @@ impl<M: Machine, T: Copy + Send> Pin<'_, M, T> {
 
 impl<M: Machine, T: Copy + Send> Drop for Pin<'_, M, T> {
     fn drop(&mut self) {
+        // (a pin ends with preemption still disabled: a lock guard dropped inside the section, or a wait, would have turned interrupts back on, and the
+        // hart may have moved. Asserted in every build)
+        assert!(
+            M::preemption_disabled(),
+            "an epoch read section ends with preemption enabled"
+        );
         let Some(part) = self.domain.parts.get(self.hart) else {
             return;
         };
-        Domain::<M, T>::with_own(part, |o| {
-            assert!(
-                o.depth > 0,
-                "an epoch read section left that was not entered"
-            );
-            o.depth = o.depth.saturating_sub(1);
-            if o.depth == 0 {
-                // the section's loads are done before the hart is seen outside it
-                part.local.store(0, Ordering::Release);
-            }
-        });
+        let was = M::irq_save();
+        // SAFETY: as `with_own`: the pinning hart's own record (the pin is not `Send` and preemption stayed disabled, so this is still that hart),
+        // interrupts off.
+        let o = unsafe { &mut *part.own.get() };
+        assert!(
+            o.depth > 0,
+            "an epoch read section left that was not entered"
+        );
+        o.depth = o.depth.saturating_sub(1);
+        if o.depth == 0 {
+            // the section's loads are done before the hart is seen outside it
+            part.local.store(0, Ordering::Release);
+        }
+        M::irq_restore(was);
         M::unpinned();
     }
 }

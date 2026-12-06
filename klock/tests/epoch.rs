@@ -273,3 +273,28 @@ fn a_hart_past_the_domain_panics() {
     .is_err());
     on_hart(0);
 }
+
+#[test]
+fn a_hart_that_never_reaches_a_safe_point_is_refused_at_the_bound_with_nobody_pinned() {
+    // the other cause of a full bag: no section is held, but the caller retired `bag_cap` items without reclaiming. The refusal gives the item back, and a
+    // reclaim at a safe point makes room again
+    on_hart(0);
+    let d = domain(2);
+    let mut refused = None;
+    for i in 0..(CFG.bag_cap as u32 + 1) {
+        if let Err(Full(x)) = d.retire(i) {
+            refused = Some(x);
+        }
+    }
+    assert_eq!(refused, Some(CFG.bag_cap as u32));
+    assert_eq!(d.bag_stats().refused, 1);
+    assert!(
+        d.epoch() >= 2,
+        "nobody is pinned, so the retires moved the epoch on"
+    );
+    assert!(d.reclaim(|_| {}) >= 1, "the older items are two epochs old");
+    assert!(
+        d.retire(refused.unwrap()).is_ok(),
+        "the refused item is retired again"
+    );
+}
