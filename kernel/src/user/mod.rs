@@ -256,9 +256,11 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     s.objs.set_caps(b.objects, b.ipc_bytes);
     // (OSP3, OD319: the epoch domain the handle tables' readers pin in, one participant per hart the tables are sized for, made once and kept for good; from here
     // an object slot is handed out again only after the epoch says no reader that began before it was freed is left)
-    klock::kdomain::install(alloc::boxed::Box::leak(alloc::boxed::Box::new(
-        klock::epoch::Domain::new(crate::percpu::count(), klock::epoch::Config::KERNEL),
-    )));
+    // (the bags are fixed rings made here once, each above the stated order of a run: `transient`, as a one-off buffer, not a table that grows)
+    let domain = crate::heap::transient(|| {
+        klock::epoch::Domain::new(crate::percpu::count(), klock::epoch::Config::KERNEL)
+    });
+    klock::kdomain::install(alloc::boxed::Box::leak(alloc::boxed::Box::new(domain)));
     s.objs.set_deferred_reuse(true);
     // (the kernel's own table holds one end per process and job: bounded by the object backstop, like the rest)
     s.ktable = kcore::handle::HandleTable::new(b.objects);

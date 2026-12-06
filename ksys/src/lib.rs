@@ -592,7 +592,8 @@ fn defer_socket_read(
 /// The calls of one step on a handle that touch no ledger: a socket's shutdown, an event's signal, and an object's signals.
 #[inline(never)]
 fn ipc_simple(n: usize, a: &[u64; 6], c: &mut ObjCtx<'_>) -> Reply {
-    let (objs, handles) = (&mut *c.objs, c.handles.table());
+    // (these calls only look handles up: `reads_handles_only`, no `HT` is held)
+    let (objs, handles) = (&mut *c.objs, &c.handles);
     match n {
         nr::SOCKET_SHUTDOWN => ipc::socket_shutdown(objs, handles, h(a, 0))
             .map(|()| (None, None))

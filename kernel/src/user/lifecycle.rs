@@ -649,6 +649,8 @@ fn teardown_vmo_release(id: u64) {
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
 fn teardown_credits(pid: u64, process: &Process) {
+    // (the table's charge is read before `JOBS` is taken: `HT` comes first)
+    let table_charge = process.handles.with_table(|t| t.charged());
     let mut j_g = kmem::jobs();
     let k = j_g.parts();
     // (the root and the tables of its regions, as `teardown_take` counted them)
@@ -660,11 +662,8 @@ fn teardown_credits(pid: u64, process: &Process) {
         Resource::KernelBytes,
         regions.saturating_mul(kcore::job::REGION_RECORD_BYTES),
     );
-    k.jobs.credit(
-        process.job,
-        Resource::KernelBytes,
-        process.handles.with_table(|t| t.charged()),
-    );
+    k.jobs
+        .credit(process.job, Resource::KernelBytes, table_charge);
     k.jobs.credit(
         process.job,
         Resource::KernelBytes,

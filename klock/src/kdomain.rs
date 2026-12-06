@@ -132,13 +132,25 @@ pub fn try_retire_slot(index: u32) -> bool {
     let Some(d) = domain() else {
         return false;
     };
-    d.retire(Item::Slot(index)).is_ok()
+    let was = <HookMachine as crate::Machine>::irq_save();
+    let ok = d.retire(Item::Slot(index)).is_ok();
+    <HookMachine as crate::Machine>::irq_restore(was);
+    ok
+}
+
+#[track_caller]
+fn retire(d: &KDomain, item: Item) {
+    // (a retire is made with this hart's preemption off: the bag is the hart's own, and a caller that holds no lock, a table's directory reset at a
+    // teardown, is still on its thread)
+    let was = <HookMachine as crate::Machine>::irq_save();
+    retire_off(d, item);
+    <HookMachine as crate::Machine>::irq_restore(was);
 }
 
 #[allow(clippy::panic)]
 // INVARIANT: a refused retire after a reclaim is the epoch contract broken (a section held past its rules); the item cannot be dropped, so this names it
 #[track_caller]
-fn retire(d: &KDomain, item: Item) {
+fn retire_off(d: &KDomain, item: Item) {
     match d.retire(item) {
         Ok(Retired::Queued | Retired::ReclaimDue) => {}
         Err(Full(item)) => {

@@ -5,7 +5,7 @@
 //!   clone's install. Every change the table makes to a slot it also writes to the slot's cell (`kcore::hview`).
 //! * **Readers** call [`Lookup::get`] on the cell, which takes no lock: it enters an epoch read section ([`crate::kdomain::pin`]; they nest, so a call
 //!   that is already inside one pays a count) and reads the cell the handle names. A reader on one hart and a writer on another are in no order.
-//! * [`HtCell::get_mut`] is the owner's way in (`&mut self`: no other reference exists): building a process before anything can see it, the host tests'
+//! * [`HtCell::owned_table`] is the owner's way in (`&mut self`: no other reference exists): building a process before anything can see it, the host tests'
 //!   worlds. A call path in the kernel never uses it; `scripts/check_docs.py` keeps it out of `ksys/src` and `kernel/src`.
 
 use crate::aslock::HookMachine;
@@ -131,7 +131,7 @@ impl HtCell {
     }
 
     /// The table, through `&mut self`: no lock, because no one else has a reference (see the module comment).
-    pub fn get_mut(&mut self) -> &mut HandleTable {
+    pub fn owned_table(&mut self) -> &mut HandleTable {
         self.lock.get_mut()
     }
 
