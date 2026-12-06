@@ -901,6 +901,63 @@ def boot_kthread_self_test():
     return len(bad) + len(good)
 
 
+# OSP1 (OD276, T70 section 3): a handle is resolved to its object in one place (`kcore::ipc::resolve`), and the registry is indexed in `kcore::ipc` and
+# `kcore::object` only. Everything else asks `kcore::ipc` for what it wants of an object, so the day each object has its own lock the places that take it are
+# the ones this check allows. (`self.get(` inside the registry's own `impl` in `observe.rs` and the handle table's own `impl` in `handle.rs` is the type's
+# own method, not a receiver the check can name; those two files are part of the type.)
+OBJ_ACCESS_RE = re.compile(r"\b(?:handles|ktable|objs|kobjs|reg|registry)\s*\.\s*(?:get|get_mut)\s*\(|\bRegistry\s*::\s*(?:get|get_mut)\b")
+OBJ_ACCESS_HOMES = ("kcore/src/ipc.rs", "kcore/src/object.rs")
+
+
+def obj_access_problems(files):
+    """`files`: (path relative to the root, text). A direct lookup by handle or by object id, outside the two homes, is refused (comments do not count)."""
+    out = []
+    for path, text in files:
+        if path in OBJ_ACCESS_HOMES:
+            continue
+        code = "\n".join(line.split("//", 1)[0] for line in text.splitlines())
+        for m in OBJ_ACCESS_RE.finditer(code):
+            n = code.count("\n", 0, m.start()) + 1
+            out.append(f"{path}:{n}: `{' '.join(m.group(0).split())}` outside kcore::ipc and kcore::object: resolve the handle with `kcore::ipc::resolve`, or ask kcore::ipc for the object's state (OSP1, OD276)")
+    return out
+
+
+def check_obj_access():
+    files = []
+    for crate in ("kcore", "ksys", "kernel"):
+        for dp, _, fs in os.walk(os.path.join(ROOT, crate, "src")):
+            for f in fs:
+                if f.endswith(".rs"):
+                    path = os.path.join(dp, f)
+                    files.append((os.path.relpath(path, ROOT), open(path).read()))
+    return obj_access_problems(files)
+
+
+def obj_access_self_test():
+    """Plant each direct access: refused; the same text in the two homes, in a comment, or through `resolve`, accepted. Then the tree itself."""
+    bad = [("ksys/src/x.rs", "    let e = caller.handles.get(h)?;\n"),
+           ("ksys/src/x.rs", "    let e = p\n        .handles\n        .get(Handle(1))?;\n"),
+           ("kernel/src/user/x.rs", "    match s.objs.get(id) {\n"),
+           ("kernel/src/user/x.rs", "    let e = s.ktable.get(t).ok()?;\n"),
+           ("kcore/src/y.rs", "    if let Some(o) = reg.get_mut(obj) {\n"),
+           ("kcore/src/y.rs", "    let f = Registry::get;\n")]
+    good = [("kcore/src/ipc.rs", "    let e = table.get(h)?; reg.get(e.obj);\n"),
+            ("kcore/src/object.rs", "    objs.get_mut(id);\n"),
+            ("ksys/src/x.rs", "    // handles.get(h) in a comment\n"),
+            ("ksys/src/x.rs", "    let r = ipc::resolve(&us.objs, &p.handles, h, None, Rights::empty())?;\n"),
+            ("kcore/src/handle.rs", "    let s = self.slots.get(slot)?;\n")]
+    for f in bad:
+        if not obj_access_problems([f]):
+            raise SystemExit(f"self-test: the object-access rule accepts {f[1].strip()}")
+    for f in good:
+        if obj_access_problems([f]):
+            raise SystemExit(f"self-test: the object-access rule refuses {f[1].strip()}")
+    left = check_obj_access()
+    if left:
+        raise SystemExit("the tree fails the object-access rule: " + "; ".join(left))
+    return len(bad) + len(good)
+
+
 def negative_control_problems(makefile):
     """SFU2 (KSC2 review): a negative control (`cargo test ... --features fault-X`, which must FAIL) goes through scripts/neg_control.sh, which builds it first with
     the compiler's output shown. Written as `if cargo test ... >/dev/null 2>&1; then echo 'not caught'`, a feature that no longer compiles reads as a test that failed."""
@@ -1231,7 +1288,7 @@ def main():
     problems += check_layout() + check_links() + check_specs() + check_records_append_only()
 
     problems += ci_changes_problems(read(".github/workflows/ci.yml")) + ci_changes_allowlist_problems()
-    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads()
+    problems += check_tiers() + check_atomics() + check_nofail() + check_syscall_tests() + check_work_classes() + check_display_names() + check_request_ids() + check_file_status() + check_unsafe_inventory() + check_kernel_allows() + check_stack_allows() + check_arch() + check_workflows() + check_ram_literals() + negative_control_problems(read("Makefile")) + check_boot_kthreads() + check_obj_access()
     if problems:
         print("docs check FAILED:")
         for p in problems:
@@ -1252,5 +1309,6 @@ if __name__ == "__main__":
         print(f"ci_changes guards self-test passed ({ci_changes_self_test()} planted faults refused)")
         print(f"negative-control rule self-test passed ({negative_control_self_test()} planted faults refused)")
         print(f"boot-thread rule self-test passed ({boot_kthread_self_test()} planted cases)")
+        print(f"object-access rule self-test passed ({obj_access_self_test()} planted cases)")
         sys.exit(dispatch_self_test())
     sys.exit(main())

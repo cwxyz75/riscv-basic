@@ -403,7 +403,7 @@ impl HandleTable {
         if !entry.rights.contains(Rights::DUPLICATE) {
             return Err(Status::AccessDenied);
         }
-        let mask = reg.get(entry.obj).map_or(0, |o| o.kind_rights_mask());
+        let mask = reg.kind_rights_mask_of(entry.obj);
         let rights = Self::resolve_rights(entry.rights, rights, mask)?;
         if self.room() == 0 {
             return Err(Status::Quota);
@@ -558,7 +558,7 @@ impl HandleTable {
     ) -> Result<Handle, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
         let old = self.slots[slot].entry.expect("occupied");
-        let mask = reg.get(old.obj).map_or(0, |o| o.kind_rights_mask());
+        let mask = reg.kind_rights_mask_of(old.obj);
         let rights = Self::resolve_rights(old.rights, rights, mask)?;
         // Removing may retire this slot (its last generation); then the new handle needs another
         // one, and if there is none the replace must fail with the old handle untouched.

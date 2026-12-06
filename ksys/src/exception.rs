@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use kcore::chunkvec::ChunkVec;
 use kcore::fbox::FBox;
 use kcore::handle::Entry;
-use kcore::ipc::{self, ExcLevel, ExceptionObj, KObj, Quota};
+use kcore::ipc::{self, ExcLevel, ExceptionObj, Quota};
 use kcore::job::{JobId, Jobs, Payer, Resource};
 use kcore::object::ObjId;
 use kcore::sched::Tid;
@@ -980,7 +980,7 @@ fn exc_pair(
 
 /// Is `obj` an exception object? (the kernel's cleanup of dead objects)
 pub fn is_exception(us: &UserState, obj: ObjId) -> bool {
-    matches!(us.objs.get(obj), Some(KObj::Exception(_)))
+    ipc::is_kind(&us.objs, obj, abi::info::kind::EXCEPTION)
 }
 
 /// The job exception channels whose kernel end has lost its reader, as the scan finds them: every entry of `job_exc` whose channel's user end is gone (KSC4: the

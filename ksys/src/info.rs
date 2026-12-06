@@ -145,8 +145,8 @@ fn checked<M: PhysMem, X: Machine>(
     c: &InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<Target, Status> {
-    let entry = c.handles.get(h)?;
-    let obj = c.objs.get(entry.obj).ok_or(Status::BadHandle)?;
+    let entry = ipc::resolve(c.objs, c.handles, h, None, Rights::NONE)?;
+    let obj = entry.obj;
     if topic >= info::TOPICS {
         return Err(Status::InvalidArgs);
     }
@@ -435,8 +435,8 @@ fn name_target<X: Machine>(
     if h.0 == 0 {
         return Ok(Named::Thread(Some(machine.current_tid())));
     }
-    let entry = handles.get(h)?;
-    let obj = objs.get(entry.obj).ok_or(Status::BadHandle)?;
+    let entry = ipc::resolve(objs, handles, h, None, Rights::NONE)?;
+    let obj = entry.obj;
     if !obj.is_nameable() {
         return Err(Status::WrongType);
     }
@@ -452,10 +452,10 @@ fn name_target<X: Machine>(
             procs
                 .get(&p.pid)
                 .and_then(|r| r.obj)
-                .filter(|&o| matches!(objs.get(o), Some(KObj::Process(_))))
-                .unwrap_or(entry.obj),
+                .filter(|&o| ipc::is_kind(objs, o, abi::info::kind::PROCESS))
+                .unwrap_or(entry.id),
         ),
-        _ => Named::Obj(entry.obj),
+        _ => Named::Obj(entry.id),
     })
 }
 
@@ -468,7 +468,7 @@ fn name_topic<M: PhysMem, X: Machine>(
 ) -> Result<(), Status> {
     let target = name_target(c.handles, c.objs, c.procs, c.machine, h, Rights::INSPECT)?;
     let name = match target {
-        Named::Obj(o) => c.objs.get(o).and_then(|o| o.display_name().copied()),
+        Named::Obj(o) => ipc::display_name_of(c.objs, o),
         Named::Vmo(id) => c.mem.fam(id).vmos.name(id),
         Named::Thread(t) => t.and_then(|t| c.machine.thread_name(t)),
     }

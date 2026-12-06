@@ -83,28 +83,46 @@ pub struct PendingRegs {
 
 /// Everything the syscall layer keeps about user mode: the kernel objects, the processes and threads, the wait tables, and the kernel's own handles.
 pub struct UserState {
-    /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object and IPC ones live in the registry.
-    pub backstops: kcore::limits::Backstops,
-    pub objs: Kobjs,
-    pub procs: crate::ProcTable,
+    // ======== domain SLOTS ========
+    // The slot allocator and koids: what hands out numbers and cells. Its future lock: per-hart caches refilled in batches, and an atomic for what is global
+    // (OSP5, OD316); until then the one `OBJ`. Accessors: `take_call_id`, `take_token`, `asid_allocator`, `as_cells`.
     /// Vacant address-space cells, made at boot (KT9, T177: an `Arc` cannot be made fallibly, so `process_create` arms one of these and teardown gives it
     /// back). Its capacity never changes after `fill_as_pool`.
     pub as_pool: kcore::chunkvec::ChunkVec<alloc::sync::Arc<klock::aslock::AsCell>>,
-    /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
-    /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
-    pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
-    /// The next call number.
-    pub next_call: u64,
     /// The address-space identifier allocator (L18): every process holds a tag from it.
     pub asids: kcore::asid::Asids,
+    /// The next call number.
+    pub next_call: u64,
+    pub next_token: usize,
+    /// The next pager id.
+    pub next_pager: u64,
+    /// The next exception serial.
+    pub next_exc: u64,
     /// The generation new handle tables start their slots at (0; `ff=handlegen:` in test builds).
     pub first_handle_gen: u64,
+    // ======== domain HT ========
+    // The handle tables: one per process (in `procs`, behind `Process::handles`) and the kernel's own. Their future lock: `HT`, one per table, after `OBJ`
+    // is replaced by per-object locks and before `AS` (OD276, SCHED-SMP-SPEC amendment (b)). Accessors: `kernel_handles`, `handles_of`.
+    /// Handles the kernel itself holds (the creator's ends of bootstrap channels).
+    pub ktable: HandleTable,
+    /// Where a running sweep's walk of the processes' handle tables stands (T206, T335 F): the processes with an id at or above this are yet to be shaded, in id
+    /// order, the kernel's own table last. A cursor by process id (ids are never reused) instead of a list of them, so it costs nothing in memory, whatever
+    /// the number of processes; a process made meanwhile is shaded too (its handles are shaded as made anyway), one that has gone is skipped.
+    pub root_scan_next: u64,
+    /// The slot of the table (of the process the cursor is at, or the kernel's own) a root scan has reached (T206).
+    pub root_cursor: usize,
+    // ======== domain OBJ ========
+    // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers, swap areas,
+    // interrupt owners, job exception channels, the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending
+    // `ObjId`, `ObjPair`), `PORTQ` per port for its ready list, `TIMERQ` for the timers; what has no owner stays under the residual lock of the epic that
+    // removes it (OSP2 to OSP6). Accessors: `objects`, `objects_mut`, `timers`, `timers_mut`.
+    pub objs: Kobjs,
+    /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object and IPC ones live in the registry.
+    pub backstops: kcore::limits::Backstops,
     /// Pagers and the threads waiting for their pages (MM9).
     pub pagers: kcore::pager::Pagers,
     /// The kernel's end (a handle in `ktable`) of each pager's request channel, by pager id.
     pub pager_ends: kcore::fmap::FMap<u64, abi::Handle>,
-    /// The next pager id.
-    pub next_pager: u64,
     /// The swap areas and the I/O in flight on them (T324): an area is a pager that was registered with `swap_attach`.
     pub swap: kcore::swap::Swap,
     /// The kernel's end of each job's exception channel (EX2; handles in `ktable`).
@@ -112,17 +130,34 @@ pub struct UserState {
     /// The creating calls that are short of room (KSC6): what each has waited through (`Registry::room_step`), by thread, kept across the attempts of one call and
     /// gone when it is answered, succeeds or the thread ends (`unregister_thread`). Filled only by a refusal (an allocation that fails answers the call at once).
     pub room_waits: kcore::fmap::FMap<Tid, kcore::object::RoomWait>,
-    /// The next exception serial.
-    pub next_exc: u64,
-    /// Thread starts waiting for their thread to run, by token.
-    pub starts: kcore::fmap::FMap<usize, ThreadStart>,
-    /// One record per user thread, from the moment its spawner registers it until it ends (KT9, T177: everything a thread's later life
-    /// writes is a field here, so nothing after the spawn can fail for want of memory).
-    pub threads: kcore::fmap::FMap<Tid, UThread>,
     /// The VMOs a walk over their mappings fences (T335 C, OD284), by id: the walker and its sleepers (`crate::fence`). Room is made before the call
     /// that puts the fence up (NO_MEMORY, nothing changed), the record made in the section that puts it up, and taken away once the walk's sleepers are
     /// woken.
     pub walkers: crate::fence::Walkers,
+    /// The interrupt object that owns each interrupt source (S6a-2).
+    /// The interrupt object that owns each source, by source number: sized once at boot to the controller's source count (`with_irq_slots`;
+    /// empty without a controller) and never grown, so no syscall allocates here.
+    pub irq_objs: alloc::vec::Vec<Option<kcore::object::ObjId>>,
+    /// The kernel's one retained copy of the device tree (T342, OD305): the VMO store id of a read-only VMO made once at boot (the firmware's seeds zeroed, its
+    /// pages charged to the root job, the kernel's own reference held for good), and the tree's length in bytes. `resource_dtb` makes an object over this
+    /// VMO with a reference of its own and copies nothing. `None`: the machine gave the kernel no tree, or there was no memory for the copy at boot.
+    pub dtb_vmo: Option<(u64, u64)>,
+    /// The slices of owed references the collector's units and creating calls' rounds paid (not the loops of `handle_close`, exits and teardowns, which pay their
+    /// own): with the registry's `slices_paid`, what tells a test whose slice was whose (`debug_stat` 333, 334).
+    pub off_path_slices: u64,
+    // ======== domain PROCS ========
+    // The process table and the per-thread records: processes (their handle tables, address-space cells, jobs), the user threads' records, thread starts and
+    // teardown queues. Their future lock: the process table's own (`PROCS`, planned order row 3) with `HT` below it for a process's table; thread records
+    // move to the thread tables of TTB. Accessors: `process_table`, `process_table_mut`, `process`, `process_mut`, `thread`, `thread_mut`.
+    pub procs: crate::ProcTable,
+    /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
+    /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
+    pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
+    /// One record per user thread, from the moment its spawner registers it until it ends (KT9, T177: everything a thread's later life
+    /// writes is a field here, so nothing after the spawn can fail for want of memory).
+    pub threads: kcore::fmap::FMap<Tid, UThread>,
+    /// Thread starts waiting for their thread to run, by token.
+    pub starts: kcore::fmap::FMap<usize, ThreadStart>,
     /// The kernel threads (no record in `threads`) that are inside `cleanup_dead`.
     pub kernel_cleaning: kcore::fmap::FSet<Tid>,
     /// Processes that a kill made from inside `cleanup_dead` is to tear down (T308): the cleaner does it when its own loop is over, so the
@@ -138,26 +173,8 @@ pub struct UserState {
     pub n_suspended: usize,
     pub n_interrupts: usize,
     pub n_pending_regs: usize,
-    pub next_token: usize,
-    /// Handles the kernel itself holds (the creator's ends of bootstrap channels).
-    pub ktable: HandleTable,
-    /// Where a running sweep's walk of the processes' handle tables stands (T206, T335 F): the processes with an id at or above this are yet to be shaded, in id
-    /// order, the kernel's own table last. A cursor by process id (ids are never reused) instead of a list of them, so it costs nothing in memory, whatever
-    /// the number of processes; a process made meanwhile is shaded too (its handles are shaded as made anyway), one that has gone is skipped.
-    pub root_scan_next: u64,
-    /// The slot of the table (of the process the cursor is at, or the kernel's own) a root scan has reached (T206).
-    pub root_cursor: usize,
-    /// The slices of owed references the collector's units and creating calls' rounds paid (not the loops of `handle_close`, exits and teardowns, which pay their
-    /// own): with the registry's `slices_paid`, what tells a test whose slice was whose (`debug_stat` 333, 334).
-    pub off_path_slices: u64,
-    /// The interrupt object that owns each interrupt source (S6a-2).
-    /// The interrupt object that owns each source, by source number: sized once at boot to the controller's source count (`with_irq_slots`;
-    /// empty without a controller) and never grown, so no syscall allocates here.
-    pub irq_objs: alloc::vec::Vec<Option<kcore::object::ObjId>>,
-    /// The kernel's one retained copy of the device tree (T342, OD305): the VMO store id of a read-only VMO made once at boot (the firmware's seeds zeroed, its
-    /// pages charged to the root job, the kernel's own reference held for good), and the tree's length in bytes. `resource_dtb` makes an object over this
-    /// VMO with a reference of its own and copies nothing. `None`: the machine gave the kernel no tree, or there was no memory for the copy at boot.
-    pub dtb_vmo: Option<(u64, u64)>,
+    // ======== domain OUTPUT ========
+    // The boot self-test's output and tally (no lock of its own: boot and tests).
     /// Output of user programs, assembled into lines.
     pub line: String,
     pub pass: u32,
@@ -386,6 +403,106 @@ impl UserState {
         // (the host tests' worlds and the kernel until it knows its RAM: a few vacant cells; the kernel refills to its process backstop)
         s.fill_as_pool(16);
         s
+    }
+}
+
+/// The domains of the state (OSP1, T70 section 3, SCHED-SMP-SPEC amendment (b)): each accessor below names the lock its domain has once `OBJ` is split, so the
+/// day a lock is added the sites that will take it are the sites that call its accessors. The fields stay `pub` (the host tests build and read worlds by field,
+/// and a borrow of two domains at once, `&mut objs` with `&procs`, is how most of the syscall layer works); **new code asks for a domain by its accessor**.
+impl UserState {
+    // ---- the slot allocator and koids (future: per-hart caches, refilled a batch at a time, and an atomic for the global counter: OSP5, OD316) ----
+
+    /// The next call number of a `channel_call` (a counter; future lock: an atomic, with per-hart blocks).
+    pub fn take_call_id(&mut self) -> u64 {
+        let id = self.next_call;
+        self.next_call = id.wrapping_add(1);
+        id
+    }
+
+    /// The next thread-start token (future lock: an atomic).
+    pub fn take_token(&mut self) -> usize {
+        let t = self.next_token;
+        self.next_token = t.saturating_add(1);
+        t
+    }
+
+    /// The address-space identifier allocator (future lock: its own leaf lock, with a per-hart cache of identifiers: OSP5).
+    pub fn asid_allocator(&mut self) -> &mut kcore::asid::Asids {
+        &mut self.asids
+    }
+
+    /// The pool of vacant address-space cells (future lock: the same leaf lock as the identifiers, or a per-hart stock).
+    pub fn as_cells(
+        &mut self,
+    ) -> &mut kcore::chunkvec::ChunkVec<alloc::sync::Arc<klock::aslock::AsCell>> {
+        &mut self.as_pool
+    }
+
+    // ---- the handle tables (future lock: `HT`, one per table; after the object locks are per object, before `AS`) ----
+
+    /// The kernel's own handle table (future lock: its own `HT` instance, the lowest, as the kernel's table is the last the sweep's cursor reaches).
+    pub fn kernel_handles(&self) -> &HandleTable {
+        &self.ktable
+    }
+
+    /// The kernel's own handle table, to change (future lock: `HT` held for the change).
+    pub fn kernel_handles_mut(&mut self) -> &mut HandleTable {
+        &mut self.ktable
+    }
+
+    /// The handle table of process `pid` (future lock: that process's `HT`).
+    pub fn handles_of(&self, pid: u64) -> Option<&HandleTable> {
+        self.procs.get(&pid).map(|p| &*p.handles)
+    }
+
+    /// The handle table of process `pid`, to change (future lock: that process's `HT`, held for the change).
+    pub fn handles_of_mut(&mut self, pid: u64) -> Option<&mut HandleTable> {
+        self.procs.get_mut(&pid).map(|p| &mut *p.handles)
+    }
+
+    // ---- the objects (future: `OBJ` per object, two in ascending `ObjId` (`ObjPair`); `PORTQ` per port for its ready list; `TIMERQ` for the timers) ----
+
+    /// The object registry, to read (future lock: the object's own `OBJ`, taken through `kcore::ipc::resolve`; the registry's slot map under the lock of the
+    /// epic that gives it one).
+    pub fn objects(&self) -> &Kobjs {
+        &self.objs
+    }
+
+    /// The object registry, to change (future lock: the `OBJ` of each object touched, two in `ObjId` order).
+    pub fn objects_mut(&mut self) -> &mut Kobjs {
+        &mut self.objs
+    }
+
+    /// The registry's timers, to read (future lock: `TIMERQ`, one per hart's queue).
+    pub fn timers(&self) -> &kcore::timer::TimerSet {
+        &self.objs.timers
+    }
+
+    /// The registry's timers, to change (future lock: `TIMERQ` of the queue changed).
+    pub fn timers_mut(&mut self) -> &mut kcore::timer::TimerSet {
+        &mut self.objs.timers
+    }
+
+    // ---- the process table (future lock: `PROCS`, with `HT` below it for a process's handle table) ----
+
+    /// The process table, to read (future lock: `PROCS`, shared).
+    pub fn process_table(&self) -> &crate::ProcTable {
+        &self.procs
+    }
+
+    /// The process table, to change (future lock: `PROCS`, exclusive).
+    pub fn process_table_mut(&mut self) -> &mut crate::ProcTable {
+        &mut self.procs
+    }
+
+    /// The process `pid` (future lock: `PROCS` shared, or the process's own record lock once the table is split).
+    pub fn process(&self, pid: u64) -> Option<&crate::Process> {
+        self.procs.get(&pid).map(|p| &**p)
+    }
+
+    /// The process `pid`, to change (future lock: `PROCS`, or the process's own record lock).
+    pub fn process_mut(&mut self, pid: u64) -> Option<&mut crate::Process> {
+        self.procs.get_mut(&pid).map(|p| &mut **p)
     }
 }
 

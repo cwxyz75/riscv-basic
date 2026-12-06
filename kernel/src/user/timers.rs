@@ -175,8 +175,16 @@ pub mod probe {
     /// The hart `t` is homed on (where it will fire).
     pub fn homed_on(t: Handle) -> Option<usize> {
         locked_state(|s| {
-            let id = s.ktable.get(t).ok()?.obj;
-            match s.objs.get(id)? {
+            match ipc::resolve(
+                &s.objs,
+                &s.ktable,
+                t,
+                Some(abi::info::kind::TIMER),
+                abi::rights::Rights::NONE,
+            )
+            .ok()?
+            .obj
+            {
                 ipc::KObj::Timer(tm) => s.objs.timers.hart_of(tm.slot),
                 _ => None,
             }

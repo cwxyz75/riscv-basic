@@ -177,11 +177,8 @@ impl KernelMachine {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = match s.objs.get(obj) {
-            Some(ipc::KObj::Thread(t)) => t.tid,
-            _ => None,
-        }
-        .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        let tid = ipc::thread_object_tid(&s.objs, obj)
+            .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
         if let Some(t) = tid {
             if !self.room(1) {
                 return;
@@ -202,11 +199,8 @@ impl KernelMachine {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = match s.objs.get(obj) {
-            Some(ipc::KObj::Thread(t)) => t.tid,
-            _ => None,
-        }
-        .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        let tid = ipc::thread_object_tid(&s.objs, obj)
+            .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
         if let Some(t) = tid {
             if let Some(n) = thread::user_name(t) {
                 self.after = After::Label(t, n);

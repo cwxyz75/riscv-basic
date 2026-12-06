@@ -36,9 +36,7 @@ pub struct ObjectWait {
 pub fn object_wait_check(us: &UserState, me: u64, a: [u64; 6]) -> Result<ObjectWait, Status> {
     let (handle, deadline) = (Handle(a[0]), a[2]);
     let p = us.procs.get(&me).ok_or(Status::BadState)?;
-    if !p.handles.get(handle)?.rights.contains(Rights::WAIT) {
-        return Err(Status::AccessDenied);
-    }
+    ipc::resolve_entry(&p.handles, handle, Rights::WAIT)?;
     if a[1] > u64::from(u32::MAX) || a[1] == 0 || (a[1] as u32) & !abi::signals::WAITABLE != 0 {
         return Err(Status::InvalidArgs);
     }
@@ -1163,9 +1161,9 @@ fn call_rights(
     handles: &kcore::handle::HandleTable,
     ch: Handle,
 ) -> Result<(), Status> {
-    let entry = handles.get(ch)?;
-    if !(entry.rights.contains(Rights::READ) && entry.rights.contains(Rights::WRITE)) {
-        if !matches!(objs.get(entry.obj), Some(ipc::KObj::Channel(_))) {
+    let r = ipc::resolve(objs, handles, ch, None, Rights::NONE)?;
+    if !(r.rights.contains(Rights::READ) && r.rights.contains(Rights::WRITE)) {
+        if r.obj.kind_code() != abi::info::kind::CHANNEL {
             return Err(Status::WrongType);
         }
         return Err(Status::AccessDenied);
