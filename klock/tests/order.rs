@@ -26,12 +26,25 @@ fn every_pair_of_classes_follows_the_hierarchy() {
 
 /// The classes of SCHED-SMP-SPEC 3.3 that may be held twice (ascending instance), and the two that are reentrant, written out here
 /// rather than read from `Class`: the table below is the oracle the checker is held to.
-const TWO: [Class; 5] = [Class::As, Class::Tt, Class::Rq, Class::Kstack, Class::Futex];
-const REENTRANT: [Class; 2] = [Class::Obj, Class::Uart];
+const TWO: [Class; 7] = [
+    Class::Ht,
+    Class::Obj,
+    Class::As,
+    Class::Tt,
+    Class::Rq,
+    Class::Kstack,
+    Class::Futex,
+];
+const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 17] = [
+const ORDER: [Class; 23] = [
+    Class::Obj0,
+    Class::Collector,
+    Class::Ht,
     Class::Obj,
+    Class::Portq,
+    Class::Timerq,
     Class::As,
     Class::Procs,
     Class::Futex,
@@ -43,6 +56,7 @@ const ORDER: [Class; 17] = [
     Class::Rq,
     Class::Kstack,
     Class::Iommu,
+    Class::SlotGrow,
     Class::Frame,
     Class::Heap,
     Class::Palloc,
@@ -102,7 +116,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 17 * 17 * 9);
+    assert_eq!(pairs, 23 * 23 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -187,7 +201,7 @@ fn a_release_of_an_unheld_lock_panics_for_every_class_but_the_console() {
         }
     }
     // the lenient one leaves the stack as it was
-    let mut h = held_with(&[(Class::Obj, 0), (Class::Heap, 0)]);
+    let mut h = held_with(&[(Class::Obj0, 0), (Class::Heap, 0)]);
     h.pop(Class::Uart, 0);
     assert_eq!(h.len(), 2);
 }
@@ -200,13 +214,7 @@ fn the_run_queue_class_may_be_taken_twice_in_ascending_instance_order() {
     assert!(h.check(Class::Rq, 0).is_err(), "descending");
     // no other class allows two
     for &c in &Class::ALL {
-        if c != Class::Rq
-            && c != Class::As
-            && c != Class::Tt
-            && c != Class::Kstack
-            && c != Class::Futex
-            && !c.reentrant()
-        {
+        if !TWO.contains(&c) && !c.reentrant() {
             let h = held_with(&[(c, 1)]);
             assert!(h.check(c, 2).is_err(), "{c:?} never two");
         }
@@ -230,7 +238,7 @@ fn two_run_queues_means_two() {
 #[should_panic(expected = "does not hold")]
 fn releasing_a_lock_that_is_not_held_is_a_bug() {
     let mut h = Held::new();
-    h.pop(Class::Obj, 0);
+    h.pop(Class::Obj0, 0);
 }
 
 #[test]
@@ -238,7 +246,7 @@ fn a_chain_is_checked_against_everything_held() {
     // the nestings of 3.3: LEGACY, OBJ, JOBS, RQ, HEAP, UART
     let mut h = Held::new();
     for &c in &[
-        Class::Obj,
+        Class::Obj0,
         Class::Procs,
         Class::Jobs,
         Class::Rq,
@@ -259,18 +267,18 @@ fn a_chain_is_checked_against_everything_held() {
         "the console line is reentrant (a panic prints under it)"
     );
     // a recursive take of the legacy lock under a later one is the wrong order (HEAP then BKL)
-    assert!(h.check(Class::Obj, 0).is_err());
+    assert!(h.check(Class::Obj0, 0).is_err());
 }
 
 #[test]
 fn releases_make_room_again() {
-    let mut h = held_with(&[(Class::Obj, 0), (Class::Futex, 3)]);
+    let mut h = held_with(&[(Class::Obj0, 0), (Class::Futex, 3)]);
     assert!(h.check(Class::Procs, 0).is_err(), "PROCS after FUTEX");
     h.pop(Class::Futex, 3);
     assert!(h.check(Class::Procs, 0).is_ok(), "PROCS after only OBJ");
-    h.pop(Class::Obj, 0);
+    h.pop(Class::Obj0, 0);
     assert!(h.is_empty());
-    assert!(h.check(Class::Obj, 0).is_ok());
+    assert!(h.check(Class::Obj0, 0).is_ok());
 }
 
 #[test]
@@ -283,7 +291,7 @@ fn a_lock_can_be_released_out_of_order() {
     assert!(
         h.holds_either(Class::Futex, Class::Heap) && h.holds_either(Class::Procs, Class::Futex)
     );
-    assert!(!h.holds_either(Class::Futex, Class::Obj));
+    assert!(!h.holds_either(Class::Futex, Class::Obj0));
     assert!(
         h.check(Class::Futex, 0).is_err(),
         "FUTEX under HEAP is still wrong"
@@ -302,7 +310,7 @@ fn more_than_eight_locks_is_a_bug() {
 
 #[test]
 fn the_class_numbers_are_the_documented_ones() {
-    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 17, since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before JOBS: T305 B) and its allocator-leaf amendment (PALLOC after HEAP, before ENTROPY: T271); the kernel's masks and the INVARIANTS table rely on it
+    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 23 (OSP2, 2026-12-06: the old global `OBJ` is `Obj0`, class 1; `Collector`, `Ht`, the per-object `Obj`, `Portq`, `Timerq` and `SlotGrow` are new), since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before JOBS: T305 B) and its allocator-leaf amendment (PALLOC after HEAP, before ENTROPY: T271); the kernel's masks and the INVARIANTS table rely on it
     for (i, &c) in Class::ALL.iter().enumerate() {
         assert_eq!(c as usize, i + 1, "{c:?}");
     }
@@ -347,7 +355,7 @@ fn address_spaces_may_be_taken_ascending_two_at_a_time() {
 fn the_iommu_lock_sits_between_the_kernel_stacks_and_the_frames() {
     // IOMMU-SPEC 11.1: the fault interrupt holds OBJ and takes IOMMU; a map takes table frames (FRAME, HEAP) under it; nothing
     // under it takes VMO, JOBS, an AS lock or OBJ; never two
-    let h = held_with(&[(Class::Obj, 0), (Class::Iommu, 0)]);
+    let h = held_with(&[(Class::Obj0, 0), (Class::Iommu, 0)]);
     for c in [Class::Frame, Class::Heap, Class::Entropy, Class::Uart] {
         assert!(h.check(c, 0).is_ok(), "{c:?} under IOMMU");
     }
@@ -448,4 +456,208 @@ fn a_third_address_space_is_refused() {
         Class::ALL.iter().map(|c| c.most_at_once()).sum::<usize>(),
         "the held stack is the sum of the classes' limits"
     );
+}
+
+// ---- OSP2: the classes of SCHED-SMP-SPEC's amendment of 2026-12-04 (b), as OD316 revised them (no `OBJ0` class is built: the old global
+// `OBJ` stays as instance 0, first in the order, `Class::Obj0`, until OSP5 and OSP7 remove it) ----
+
+#[test]
+fn the_old_global_object_lock_is_first_and_the_new_classes_follow_it() {
+    // OD316: `Obj0` is first in the order (it is held when a creating call needs a slot, and the new classes are taken under it), reentrant
+    // as before, never two
+    assert!(Class::Obj0 < Class::Collector && Class::Collector < Class::Ht);
+    assert!(Class::Obj0.reentrant() && !Class::Obj0.allows_two());
+    for c in [
+        Class::Collector,
+        Class::Ht,
+        Class::Obj,
+        Class::Portq,
+        Class::Timerq,
+        Class::SlotGrow,
+    ] {
+        assert!(!c.reentrant(), "{c:?} is not reentrant");
+        assert!(
+            held_with(&[(Class::Obj0, 0)]).check(c, 1).is_ok(),
+            "{c:?} under OBJ0"
+        );
+        assert!(
+            held_with(&[(c, 1)]).check(Class::Obj0, 0).is_err(),
+            "OBJ0 under {c:?}"
+        );
+    }
+}
+
+#[test]
+fn two_handle_tables_are_held_ascending_by_process_id() {
+    // a call that moves handles between two tables (a process_start's, a channel's transfer into another process): the lower process id first
+    assert!(Class::Ht.allows_two() && Class::Ht.most_at_once() == 2);
+    let h = held_with(&[(Class::Ht, 3)]);
+    assert!(h.check(Class::Ht, 4).is_ok(), "ascending process id");
+    assert!(h.check(Class::Ht, 3).is_err(), "the same table again");
+    assert!(h.check(Class::Ht, 2).is_err(), "descending");
+    let h = held_with(&[(Class::Ht, 3), (Class::Ht, 9)]);
+    assert!(h.check(Class::Ht, 10).is_err(), "a third table");
+}
+
+#[test]
+fn two_objects_are_held_ascending_by_object_id() {
+    // the two ends of a pair, an operation on two objects (OSP1's `ObjPair`): the lower `ObjId` first
+    assert!(Class::Obj.allows_two() && Class::Obj.most_at_once() == 2);
+    let h = held_with(&[(Class::Obj, 17)]);
+    assert!(h.check(Class::Obj, 18).is_ok(), "ascending ObjId");
+    assert!(h.check(Class::Obj, 17).is_err(), "the same object again");
+    assert!(h.check(Class::Obj, 16).is_err(), "descending");
+    let h = held_with(&[(Class::Obj, 17), (Class::Obj, 40)]);
+    assert!(h.check(Class::Obj, 41).is_err(), "a third object");
+}
+
+#[test]
+fn a_handle_table_is_never_taken_under_an_object() {
+    // "HT is never taken under OBJ": a handle moved out of a message is taken out of the channel under its OBJ, which is let go before the
+    // reader's HT is taken
+    for ht in [0u32, 1, 99] {
+        for obj in [0u32, 1, 99] {
+            assert!(
+                held_with(&[(Class::Obj, obj)])
+                    .check(Class::Ht, ht)
+                    .is_err(),
+                "HT {ht} under OBJ {obj}"
+            );
+        }
+    }
+    // the other way is the lookup's: an insert or a removal in a table, then the object's lock
+    assert!(held_with(&[(Class::Ht, 5)]).check(Class::Obj, 1).is_ok());
+    assert!(held_with(&[(Class::Ht, 5), (Class::Ht, 6)])
+        .check(Class::Obj, 1)
+        .is_ok());
+}
+
+#[test]
+fn a_port_queue_and_a_timer_queue_sit_under_an_object_and_before_the_address_spaces() {
+    // "an object's lock may take its ports' PORTQ"; "TIMERQ is taken under a timer object's OBJ to re-key it"; neither takes the other, an
+    // object or a table (the timer's expiry lets TIMERQ go before it raises a signal under the timer's OBJ)
+    let h = held_with(&[(Class::Ht, 2), (Class::Obj, 8), (Class::Obj, 9)]);
+    assert!(h.check(Class::Portq, 4).is_ok(), "PORTQ under two objects");
+    assert!(
+        h.check(Class::Timerq, 1).is_ok(),
+        "TIMERQ under two objects"
+    );
+    for c in [Class::Portq, Class::Timerq] {
+        assert!(!c.allows_two(), "{c:?} never two");
+        let h = held_with(&[(c, 1)]);
+        assert!(h.check(c, 2).is_err(), "{c:?} twice");
+        assert!(h.check(Class::Obj, 1).is_err(), "OBJ under {c:?}");
+        assert!(h.check(Class::Ht, 1).is_err(), "HT under {c:?}");
+        assert!(h.check(Class::As, 1).is_ok(), "AS under {c:?}");
+        assert!(h.check(Class::Heap, 0).is_ok(), "HEAP under {c:?}");
+    }
+    assert!(held_with(&[(Class::Portq, 1)])
+        .check(Class::Timerq, 0)
+        .is_ok());
+    assert!(held_with(&[(Class::Timerq, 1)])
+        .check(Class::Portq, 0)
+        .is_err());
+    // and AS, the memory locks and the rest stay after them: an address-space lock is never held when an object's is taken
+    assert!(held_with(&[(Class::As, 1)]).check(Class::Obj, 1).is_err());
+    assert!(held_with(&[(Class::As, 1)]).check(Class::Ht, 1).is_err());
+}
+
+#[test]
+fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
+    // the collector's lock is taken by the collector thread and by a creating call short of room, from outside every lock but the old
+    // global one; the collector's pass takes the tables and the objects under it. The slot table's growth lock is taken by a refill of
+    // a per-hart cache from anywhere a creating call may stand (under any object or table lock), and under it only the memory leaves
+    let h = held_with(&[(Class::Collector, 0)]);
+    for c in [Class::Ht, Class::Obj, Class::Portq, Class::As, Class::Jobs] {
+        assert!(h.check(c, 1).is_ok(), "{c:?} under the collector's lock");
+    }
+    assert!(h.check(Class::Collector, 0).is_err(), "never two");
+    for c in [Class::Ht, Class::Obj, Class::Portq] {
+        assert!(
+            held_with(&[(c, 1)]).check(Class::Collector, 0).is_err(),
+            "the collector's lock under {c:?}"
+        );
+    }
+    let h = held_with(&[
+        (Class::Obj0, 0),
+        (Class::Ht, 2),
+        (Class::Obj, 3),
+        (Class::Portq, 1),
+        (Class::Jobs, 0),
+    ]);
+    assert!(h.check(Class::SlotGrow, 0).is_ok());
+    let g = held_with(&[(Class::SlotGrow, 0)]);
+    assert!(g.check(Class::SlotGrow, 1).is_err(), "never two");
+    for c in [Class::Frame, Class::Heap, Class::Palloc] {
+        assert!(g.check(c, 0).is_ok(), "{c:?} under SLOTGROW");
+    }
+    for c in [
+        Class::Obj,
+        Class::Ht,
+        Class::Jobs,
+        Class::Iommu,
+        Class::Kstack,
+    ] {
+        assert!(g.check(c, 1).is_err(), "{c:?} under SLOTGROW");
+    }
+}
+
+// ---- OSP2: a pin (an epoch read section) is held like a lock for one rule: no switch point inside it ----
+
+#[test]
+fn a_pin_is_in_no_order_and_nests() {
+    // it is not a lock: it is taken under any lock and any lock is taken under it
+    let mut h = held_with(&[(Class::Heap, 0), (Class::Uart, 0)]);
+    h.pin();
+    assert_eq!(h.pins(), 1);
+    h.pin();
+    assert_eq!(h.pins(), 2, "it nests");
+    for &c in &Class::ALL {
+        assert_eq!(
+            h.check(c, 1).is_ok(),
+            held_with(&[(Class::Heap, 0), (Class::Uart, 0)])
+                .check(c, 1)
+                .is_ok(),
+            "{c:?}: a pin changes no answer of the order"
+        );
+    }
+    h.unpin();
+    h.unpin();
+    assert_eq!(h.pins(), 0);
+    assert_eq!(h.len(), 2, "a pin takes no place on the stack");
+}
+
+#[test]
+fn a_switch_point_inside_a_pin_is_refused() {
+    let mut h = held_with(&[(Class::Ht, 1)]);
+    assert!(h.check_switch_point().is_ok(), "no pin");
+    h.pin();
+    assert!(h.check_switch_point().is_err(), "a pin");
+    h.pin();
+    h.unpin();
+    assert!(h.check_switch_point().is_err(), "one pin of two is left");
+    h.unpin();
+    assert!(h.check_switch_point().is_ok(), "unpinned");
+}
+
+#[test]
+#[should_panic(expected = "epoch read section")]
+fn a_switch_point_inside_a_pin_panics_in_every_build() {
+    // `irq::window()`, `schedule()` and `bkl::release_all` call this; it is not a `debug_assert`
+    let mut h = Held::new();
+    h.pin();
+    h.switch_point("irq::window");
+}
+
+#[test]
+fn a_switch_point_outside_a_pin_is_quiet() {
+    let h = held_with(&[(Class::Obj0, 0), (Class::Heap, 0)]);
+    h.switch_point("schedule");
+}
+
+#[test]
+#[should_panic(expected = "not pinned")]
+fn an_unpin_without_a_pin_is_a_bug() {
+    let mut h = Held::new();
+    h.unpin();
 }

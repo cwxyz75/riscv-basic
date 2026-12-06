@@ -15,3 +15,11 @@ shuttle = "0.8"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)", "cfg(kani)"] }
+
+[features]
+# Negative controls (the model check in `tests/epoch_concurrency.rs` must FAIL with each; `make os-models-loom`, `make os-models-shuttle`).
+fault-epoch-reclaim-early = []
+fault-epoch-no-fence = []
+fault-epoch-ignore-participant = []
+fault-epoch-retire-no-fence = []
+fault-epoch-advance-no-fence = []

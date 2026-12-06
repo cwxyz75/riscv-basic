@@ -1239,6 +1239,7 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
 /// Interrupts must be off.
 #[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the kernel table holds (every scheduler thread has a KThread: the same insert)
 fn reschedule() {
+    crate::bkl::switch_point("schedule");
     crate::chaos::point(crate::chaos::Point::Schedule);
     // (WOB2: wakes the section that brought this thread here still owes are made before it goes: the threads they name run before this one sleeps, and no wake is
     // made inside the switch below)

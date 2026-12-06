@@ -118,7 +118,7 @@ pub fn order_check(held: Class, probe: Class, instance: u32) -> bool {
     me.order_probe_hits.store(0, Ordering::Relaxed);
     me.order_probing.store(true, Ordering::Relaxed);
     match probe {
-        Class::Obj => {
+        Class::Obj0 => {
             lock();
             unlock();
         }
@@ -166,7 +166,7 @@ pub fn lock() {
         "the object lock taken by a hart that holds it (L20)"
     );
     // the order check: a path that holds a later lock (HEAP, UART, ...) and then takes this one is taking it in the wrong order
-    note_acquire(Class::Obj, 0);
+    note_acquire(Class::Obj0, 0);
     #[cfg(feature = "latency-trace")]
     let asked = crate::timer::now();
     let spins = core::cell::Cell::new(0u64);
@@ -182,8 +182,8 @@ pub fn lock() {
         spins.set(n);
     });
     match first_wait.get() {
-        0 => count_take(Class::Obj, false, 0),
-        t0 => count_take(Class::Obj, true, crate::timer::now().saturating_sub(t0)),
+        0 => count_take(Class::Obj0, false, 0),
+        t0 => count_take(Class::Obj0, true, crate::timer::now().saturating_sub(t0)),
     }
     OWNER.store(me as usize + 1, Ordering::Relaxed);
     percpu::this().bkl_takes.fetch_add(1, Ordering::Relaxed);
@@ -224,12 +224,12 @@ pub fn try_lock() -> bool {
     let reentrant = LOCK.held_by(me);
     if LOCK.try_lock(me, &percpu::this().bkl_depth) {
         if !reentrant {
-            note_acquire(Class::Obj, 0);
+            note_acquire(Class::Obj0, 0);
         }
         OWNER.store(me as usize + 1, Ordering::Relaxed);
         if !reentrant {
             percpu::this().bkl_takes.fetch_add(1, Ordering::Relaxed); // (an outermost take, as `lock` counts it: the spin report reads it)
-            count_take(Class::Obj, false, 0);
+            count_take(Class::Obj0, false, 0);
         }
         true
     } else {
@@ -261,7 +261,7 @@ pub(crate) fn unlock_quiet() {
     // clear the mirror before the release: another hart may take the lock the moment it is out
     let outermost = percpu::this().bkl_depth.get() == 1;
     if outermost {
-        note_release(Class::Obj, 0);
+        note_release(Class::Obj0, 0);
         OWNER.store(0, Ordering::Relaxed);
         crate::latency::bkl_released();
     }
@@ -272,6 +272,7 @@ pub(crate) fn unlock_quiet() {
 /// follow a thread across a context switch; the switching thread keeps its depth and takes it back with `reacquire` when it
 /// resumes). Interrupts stay off throughout.
 pub fn release_all() -> u32 {
+    switch_point("bkl::release_all");
     let depth = percpu::this().bkl_depth.get();
     for _ in 0..depth {
         unlock();
@@ -454,5 +455,27 @@ impl klock::Machine for Machine {
     fn released(class: Class, instance: u32) {
         note_release(class, instance);
         crate::chaos::point(crate::chaos::Point::Released);
+    }
+    /// A thread that is interrupted with interrupts on may resume on another hart (`irq::window`): a hart's own records are safe to touch only with
+    /// them off (OSP2: the epoch read section's precondition).
+    fn preemption_disabled() -> bool {
+        !crate::irq::enabled()
+    }
+    fn pinned() {
+        percpu::this().held.with(|h| h.pin());
+    }
+    fn unpinned() {
+        percpu::this().held.with(|h| h.unpin());
+    }
+}
+
+/// A switch point is reached: `irq::window`, `schedule` (`thread::reschedule`) and `release_all`. The hart must not be inside an epoch read section
+/// (OSP2, SCHED-SMP-SPEC 3.3 as amended 2026-12-04 (b)): it panics, in every build, as the order checker does. Interrupts are off when it can matter (see below).
+#[track_caller]
+pub fn switch_point(what: &'static str) {
+    // (a pin is entered only with preemption disabled, which here is interrupts off: a hart that reaches a switch point with them on, as a call that
+    // runs without the big lock does when it asks `released`, is not inside one, and its record may not be read from a thread that can move)
+    if !crate::irq::enabled() {
+        percpu::this().held.with(|h| h.switch_point(what));
     }
 }
