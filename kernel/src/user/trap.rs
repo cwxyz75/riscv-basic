@@ -793,7 +793,7 @@ fn kstack_stat(which: u64) -> Option<u64> {
     Some(0)
 }
 
-/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 17: `OBJ` 1, `AS` 2, ...; all ones
+/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 23: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `OBJ` 4, `PORTQ` 5, `TIMERQ` 6, `AS` 7, ...; all ones
 /// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
