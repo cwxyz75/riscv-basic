@@ -609,9 +609,24 @@ def run_profiled(cmd, kernel):
     tcp_client = []
     http_client = []
 
+    # Progress for a log read while the job still runs, or after it was cancelled (red smoke 47617627701: `kernel (ktest 4 harts)` hit its
+    # job limit with no output at all, so nothing said which test it was in): every 30 s, the host time, the tests done and the last one.
+    seen = {"n": 0, "last": "(none yet)"}
+
+    def heartbeat():
+        while proc.poll() is None:
+            time.sleep(30)
+            print(f"## boot progress: {time.monotonic() - start:.0f} s on the host, {seen['n']} tests done, last: {seen['last']}",
+                  file=sys.stderr, flush=True)
+
+    threading.Thread(target=heartbeat, daemon=True).start()
+
     def pump():
         for raw in proc.stdout:
             stamped.append((time.monotonic(), raw))
+            if raw.startswith(b"##TEST "):
+                seen["n"] += 1
+                seen["last"] = raw[7:].split(b" ")[0].decode("utf-8", errors="replace")
             stop_at_verdict(proc, raw)
             if b"httpd: listening on" in raw and not http_client:
                 tp = forwarded_port("tcp", 7778)
