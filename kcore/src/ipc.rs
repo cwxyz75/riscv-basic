@@ -252,10 +252,30 @@ struct Binding {
     key: u64,
     /// Disarm on delivery (`port_flags::ONESHOT`).
     oneshot: bool,
+    /// Edge-triggered (`port_flags::EDGE`, WOB3): ready while `pending` is not 0, whatever the object's level.
+    edge: bool,
+    /// An EDGE binding's bits asserted (and in the mask) since its last report.
+    pending: u32,
     /// A disarmed binding is never ready until `port_rearm`.
     armed: bool,
     /// The bound object is gone (a touch of it found no signals): the binding is on the port's dead chain, waiting to be pruned and credited.
     dead: bool,
+}
+
+impl Binding {
+    /// Is this binding ready, given its object's `signals` now (`None`: gone)? A level binding: a watched bit is up. An EDGE binding (P1, WOB3): a bit of its
+    /// mask was asserted since its last report.
+    fn is_ready(&self, signals: Option<u32>) -> bool {
+        self.armed
+            && !self.dead
+            && signals.is_some_and(|s| {
+                if self.edge {
+                    self.pending != 0
+                } else {
+                    s & self.mask != 0
+                }
+            })
+    }
 }
 
 /// A user packet a thread posted with `port_queue` (OF3): the caller's key and 32 bytes.
@@ -487,8 +507,7 @@ impl PortObj {
 
     /// The binding in `i` is ready now, given its object's `signals` (`None`: gone).
     fn ready_with(&self, i: u32, signals: Option<u32>) -> bool {
-        self.binding(i)
-            .is_some_and(|b| b.armed && !b.dead && signals.is_some_and(|s| s & b.mask != 0))
+        self.binding(i).is_some_and(|b| b.is_ready(signals))
     }
 
     /// Bring binding `i` into line with its object's signals: into the list when it is ready and is not in it, out when it is not and is; a dead one on the
@@ -668,8 +687,14 @@ impl Object for KObj {
         }
     }
 
-    fn binding_signals(&mut self, slot: u32, signals: Option<u32>) -> bool {
+    fn binding_signals(&mut self, slot: u32, signals: Option<u32>, asserted: u32) -> bool {
         if let KObj::Port(p) = self {
+            // (WOB3: an armed EDGE binding accumulates what the mutation asserted of its mask; a disarmed one ignores it)
+            if let Some(b) = p.binding_mut(slot) {
+                if b.edge && b.armed && !b.dead && signals.is_some() {
+                    b.pending |= asserted & b.mask;
+                }
+            }
             p.note(slot, signals)
         } else {
             false
@@ -1406,7 +1431,8 @@ fn enqueue_message(
     if let Some((txid, serial)) = arrived {
         reg.obs_call_arrived(peer, txid, serial);
     }
-    reg.settle(peer);
+    // (WOB3: a message that arrives asserts READABLE of the peer's end, whether or not it was up)
+    reg.settle_asserting(peer, signals::READABLE);
 }
 
 /// `channel_enqueue`'s charge of a message of `data_len` bytes and `nhandles` handles to `peer`'s job, and the room on its queue (undone on a
@@ -1796,7 +1822,8 @@ pub fn event_signal(
     if let Some(KObj::Event(e)) = reg.get_mut(entry.obj) {
         e.signals = (e.signals & !clear) | set;
     }
-    reg.settle(entry.obj);
+    // (WOB3: the bits it sets are asserted, whether or not they were up)
+    reg.settle_asserting(entry.obj, set);
     Ok(())
 }
 
@@ -1880,9 +1907,13 @@ pub fn port_audit(reg: &Kobjs, port: ObjId) -> Result<(), alloc::string::String>
                     }
                 }
                 // P1: listed exactly when ready
-                let ready = b.armed
-                    && !b.dead
-                    && matches!(object_signals(reg, b.obj), Some(sg) if sg & b.mask != 0);
+                let ready = b.is_ready(object_signals(reg, b.obj));
+                if !b.edge && b.pending != 0 {
+                    return Err(alloc::format!(
+                        "{port:?}: level binding {i} (key {}) has pending bits",
+                        b.key
+                    ));
+                }
                 if ready != s.listed {
                     return Err(alloc::format!(
                         "{port:?}: binding {i} (key {}) ready {ready} but listed {}",
@@ -2153,11 +2184,7 @@ fn signal_word(o: &KObj, peer: Option<&KObj>, timers: &crate::timer::TimerSet) -
 /// The test oracle, and the fallback for a port that has to look again.
 fn scan_ready<'a>(reg: &'a Kobjs, p: &'a PortObj) -> impl Iterator<Item = u64> + 'a {
     p.slots.iter().filter_map(move |s| match &s.item {
-        Item::Binding(b)
-            if b.armed && matches!(object_signals(reg, b.obj), Some(sg) if sg & b.mask != 0) =>
-        {
-            Some(b.key)
-        }
+        Item::Binding(b) if b.is_ready(object_signals(reg, b.obj)) => Some(b.key),
         _ => None,
     })
 }
@@ -2314,7 +2341,8 @@ fn socket_append(
             .map_err(|_| Status::NoMemory)?;
     }
     p.buf.extend(data);
-    reg.settle(peer);
+    // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
+    reg.settle_asserting(peer, signals::READABLE);
     reg.meter_add(data.len());
     charge_bytes_unchecked(reg, jobs, peer, data.len());
     Ok(data.len())
@@ -2579,7 +2607,7 @@ fn bind_checks(
     {
         return Err(Status::InvalidArgs);
     }
-    if flags & !abi::port_flags::ONESHOT != 0 {
+    if flags & !abi::port_flags::ALL != 0 {
         return Err(Status::InvalidArgs);
     }
     Ok((port_obj, oe.obj))
@@ -2628,6 +2656,13 @@ fn bind_add(
         mask,
         key,
         oneshot: flags & abi::port_flags::ONESHOT != 0,
+        edge: flags & abi::port_flags::EDGE != 0,
+        // (an EDGE binding reports, once, the bits of its mask that are set when it is made: Linux's first report of EPOLLET)
+        pending: if flags & abi::port_flags::EDGE != 0 {
+            signals.unwrap_or(0) & mask
+        } else {
+            0
+        },
         armed: true,
         dead: false,
     }));
@@ -2814,8 +2849,10 @@ fn take_packet(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId, head: u32) -> 
 /// The head of the list is a binding: report it with the signals its object shows now; a level binding goes to the tail, a one-shot leaves the list.
 #[inline(never)] // (KT13)
 fn report_binding(reg: &mut Kobjs, port_obj: ObjId, head: u32) -> PortItem {
-    let Some((obj, mask, key, oneshot)) = (match reg.get(port_obj) {
-        Some(KObj::Port(p)) => p.binding(head).map(|b| (b.obj, b.mask, b.key, b.oneshot)),
+    let Some((obj, mask, key, oneshot, edge, pending)) = (match reg.get(port_obj) {
+        Some(KObj::Port(p)) => p
+            .binding(head)
+            .map(|b| (b.obj, b.mask, b.key, b.oneshot, b.edge, b.pending)),
         _ => None,
     }) else {
         return PortItem::Signal {
@@ -2823,12 +2860,23 @@ fn report_binding(reg: &mut Kobjs, port_obj: ObjId, head: u32) -> PortItem {
             observed: 0,
         }; // (`take_head` found a binding there a moment ago)
     };
-    let observed = object_signals(reg, obj).map_or(0, |s| s & mask);
+    // (an EDGE binding reports the bits asserted since its last report, and is quiet from now on until the next assertion: it leaves the list)
+    let observed = if edge {
+        pending
+    } else {
+        object_signals(reg, obj).map_or(0, |s| s & mask)
+    };
     if let Some(KObj::Port(p)) = reg.get_mut(port_obj) {
         if oneshot {
             p.list_remove(head);
             if let Some(b) = p.binding_mut(head) {
                 b.armed = false; // delivered: stays quiet until `port_rearm`
+                b.pending = 0;
+            }
+        } else if edge {
+            p.list_remove(head);
+            if let Some(b) = p.binding_mut(head) {
+                b.pending = 0;
             }
         } else if !cfg!(feature = "fault-port-binding-starves") {
             // a level binding stays ready: behind everything that was waiting
@@ -3181,7 +3229,7 @@ pub fn interrupt_fire(reg: &mut Kobjs, obj: ObjId, irq: u32) -> bool {
             i.claims += 1;
             let first = !i.fired;
             i.fired = true;
-            reg.settle(obj);
+            reg.settle_asserting(obj, signals::INTERRUPT);
             first
         }
         _ => false,
@@ -3263,7 +3311,7 @@ pub fn iodomain_set_fault(reg: &mut Kobjs, obj: ObjId, fault: bool) -> bool {
     match reg.get_mut(obj) {
         Some(KObj::IoDomain(d)) => {
             d.fault = fault;
-            reg.settle(obj);
+            reg.settle_asserting(obj, if fault { signals::DEVICE_FAULT } else { 0 });
             true
         }
         _ => false,
@@ -3593,7 +3641,7 @@ pub fn timers_expire(reg: &mut Kobjs, hart: usize, now: u64) -> usize {
     let mut out = [None; crate::timer::BATCH];
     let n = reg.timers.expire(hart, now, &mut out);
     for o in out.iter().take(n).flatten() {
-        reg.settle(*o);
+        reg.settle_asserting(*o, signals::SIGNALED); // (WOB3: each expiry asserts SIGNALED)
     }
     n
 }
@@ -3604,7 +3652,7 @@ pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
     let mut out = [None; crate::timer::BATCH];
     let n = reg.timers.expire_cpu(&mut out);
     for o in out.iter().take(n).flatten() {
-        reg.settle(*o);
+        reg.settle_asserting(*o, signals::SIGNALED);
     }
     n
 }
@@ -3615,7 +3663,7 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
         let mut out = [None; crate::timer::BATCH];
         let n = reg.timers.subject_gone(subject, &mut out);
         for o in out.iter().take(n).flatten() {
-            reg.settle(*o);
+            reg.settle_asserting(*o, signals::SIGNALED);
         }
         if n < crate::timer::BATCH {
             break;

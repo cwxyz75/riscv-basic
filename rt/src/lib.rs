@@ -1405,7 +1405,7 @@ pub mod sys {
             ],
         )
     }
-    /// `port_bind` with flags (`abi::port_flags::ONESHOT`).
+    /// `port_bind` with flags (`abi::port_flags::ONESHOT`, `abi::port_flags::EDGE`).
     pub fn port_bind_flags(port: u64, object: u64, mask: u32, key: u64, flags: u64) -> Ret {
         syscall(
             PORT_BIND,

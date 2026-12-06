@@ -1116,7 +1116,8 @@ fn switch_done() {
 
 /// The thread this hart replaced, if it has exited and nobody will join it, is dead now: its context is saved, so its stack is in
 /// nobody's use (SCHED-SMP-SPEC 3.6: `Dead`, then reap by the hart; the reaper thread this replaced needed a wake and a switch for
-/// every thread that ended). The big kernel lock is held, so the table is ours.
+/// every thread that ended). Called with the object lock held (taken again after the switch, or by a new thread's start); the thread table is locked inside,
+/// and what the reap frees is dropped after it is let go.
 #[inline(never)]
 fn reap_prev() {
     let prev = crate::percpu::this().prev.swap(0, Ordering::Relaxed);
@@ -1126,7 +1127,7 @@ fn reap_prev() {
 }
 
 /// Free `tid` if it is an exited detached thread (a joined one is freed by its joiner). The caller has completed the switch away
-/// from it and holds the big kernel lock.
+/// from it and holds the object lock (`reap_prev`'s callers do); it takes the thread table's lock itself and frees the record after letting it go.
 #[inline(never)]
 fn reap_if_dead(tid: Tid) {
     let mut k = kernel();
@@ -1160,7 +1161,8 @@ fn drop_reaped(tid: Tid, gone: Option<KThread>) {
 /// A wake (or a priority change, or a new thread) may have designated another thread for this hart: send the pokes it owes, and if
 /// the designation is no longer the thread that is running, remember it (`need_resched`). **A wake never switches** (SCHED-SMP-SPEC
 /// X7): the switch happens at the next defined point, `preempt_point`: the end of the outermost critical section (`irq::without`),
-/// the return to user mode, or the thread's own block, yield or exit. Interrupts are off; the big kernel lock is held except on the quiet `futex_wake` path (L14).
+/// the return to user mode, or the thread's own block, yield or exit. Interrupts are off. The object lock is **not** held: the wakes a section owes are made
+/// after it lets the lock go (`bkl::unlock`, WOB2; K4, `debug_assert_no_object_lock`), and the futex's quiet path (L14) wakes under a bucket lock only.
 fn note_resched() {
     let h = hart();
     let switch = sched().resched_pending(h);
@@ -1178,8 +1180,10 @@ pub fn need_resched_pending() -> bool {
     crate::percpu::this().need_resched.load(Ordering::Relaxed)
 }
 
-/// A defined point at which a thread may be replaced (X7): switch if a wake asked for it. Cheap when nothing did. Interrupts off,
-/// big kernel lock held.
+/// A defined point at which a thread may be replaced (X7): switch if a wake asked for it. Cheap when nothing did. Interrupts off. The object lock is held or
+/// not: `irq::without` calls it after the outermost section let the lock go (and after the section's wakes were delivered, `bkl::unlock`), `irq::off` holds none,
+/// and `irq::window` and the trap exits call it with the lock they hold; the switch (`reschedule`) delivers any wakes still owed (`bkl::flush_wakes`) and
+/// lets the lock go completely for the switch itself.
 #[inline]
 pub fn preempt_point() {
     if crate::percpu::this().need_resched.load(Ordering::Relaxed) {
@@ -1329,7 +1333,8 @@ fn send_pokes(me: usize) {
 }
 
 /// The reschedule IPI (or any other reason to look again): this hart makes its own designation
-/// right, then switches if needed. Called with the big kernel lock held.
+/// right, then switches if needed. Interrupts off; the object lock is held or not, as for `preempt_point` (`reschedule` owes the wakes of a held section and
+/// lets the lock go for the switch).
 pub fn reschedule_this_hart() {
     let h = hart();
     sched().reschedule_on(h);
@@ -2241,7 +2246,8 @@ pub fn wake_many_quiet(tids: &[Tid]) {
 }
 
 /// `wake_many` by a thread that is about to block (a `channel_call` that queued its request, L24): each woken thread is placed on this hart with no IPI
-/// and runs here when the caller blocks. Interrupts off, as `wake_many`; the big lock is held.
+/// and runs here when the caller blocks. The section that queued the request set the hart's `wake_sync` flag, and the delivery that follows the section
+/// (`user::deliver_wakes`, after the object lock is let go, WOB2) calls this instead of `wake_many`; like it, it is made with the object lock **not** held (K4).
 pub fn wake_many_sync(tids: &[Tid]) {
     irq::off(|| {
         debug_assert_no_object_lock();

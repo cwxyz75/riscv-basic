@@ -252,6 +252,8 @@ struct Cov {
     none_wakes: usize,
     dup_calls: usize,
     other_kinds: usize,
+    edge_reports: usize,
+    edge_coalesced: usize,
 }
 
 fn run(seed: u64, cov: &mut Cov) {
@@ -617,4 +619,351 @@ fn observers_wake_exactly_what_the_predicates_say_and_keep_the_ports_in_order() 
         cov.none_wakes > 3 && cov.dup_calls > 20 && cov.other_kinds > 3,
         "{cov:?}"
     );
+}
+
+// --- WOB3: EDGE bindings against a counter of assertions ---
+
+/// A binding of the reference: what the oracle knows of one EDGE binding, never looking at the port's own state.
+#[derive(Clone, Debug)]
+struct RefEdge {
+    obj: ObjId,
+    via: Handle,
+    mask: u32,
+    oneshot: bool,
+    armed: bool,
+    /// The bits asserted (and masked) since the last report.
+    pending: u32,
+}
+
+/// The reference of W-SPEC's amendment of 2026-12-04, item 3: an EDGE binding is listed, once, in first-come order, from the first assertion of a bit of its mask
+/// until a poll takes it, and the poll reports every bit asserted since the last report. An assertion is a mutation that writes the bit to 1 whether or not it was
+/// 1: a rise seen by comparing every object's word before and after the operation, and the writes that add to what is queued (a message to a channel end, a
+/// write that a socket accepts, the bits an event signal sets), which the oracle names from the operation itself.
+struct RefPort {
+    by_key: BTreeMap<u64, RefEdge>,
+    order: Vec<u64>,
+    /// The step at which each listed key was listed: bindings listed by one mutation are in an order the contract does not fix (the object's index).
+    stamp: BTreeMap<u64, u64>,
+    step: u64,
+}
+
+impl RefPort {
+    fn assert_bits(&mut self, obj: ObjId, bits: u32) {
+        if bits == 0 {
+            return;
+        }
+        for (k, b) in self.by_key.iter_mut() {
+            if b.obj == obj && b.armed && b.mask & bits != 0 {
+                b.pending |= b.mask & bits;
+                if !self.order.contains(k) {
+                    self.order.push(*k);
+                    self.stamp.insert(*k, self.step);
+                }
+            }
+        }
+    }
+}
+
+fn snapshot(reg: &Kobjs) -> BTreeMap<ObjId, u32> {
+    reg.live_ids()
+        .iter()
+        .filter_map(|id| signals_of_object(reg, *id).map(|s| (*id, s)))
+        .collect()
+}
+
+fn all_handles(w: &World, lists: &[Vec<Handle>]) -> Vec<Handle> {
+    lists
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|h| w.tables[0].get(*h).is_ok())
+        .collect()
+}
+
+fn run_edge(seed: u64, cov: &mut Cov) {
+    let mut rng = Rng::new(seed ^ 0xed9e);
+    let mut w = World::new(true);
+    let mut jobs = Jobs::new();
+    let t = 0usize;
+    let port = port_create(&mut w.reg, &mut w.tables[t]).unwrap();
+    let pobj = w.tables[t].get(port).unwrap().obj;
+    let mut chans: Vec<(Handle, Handle)> = Vec::new();
+    let mut socks: Vec<(Handle, Handle)> = Vec::new();
+    let mut events: Vec<Handle> = Vec::new();
+    let mut r = RefPort {
+        by_key: BTreeMap::new(),
+        order: Vec::new(),
+        stamp: BTreeMap::new(),
+        step: 0,
+    };
+    let mut next_key = 1u64;
+    let masks = [
+        signals::READABLE,
+        signals::WRITABLE,
+        signals::PEER_CLOSED,
+        signals::READABLE | signals::PEER_CLOSED,
+        signals::WRITE_CLOSED,
+        1 << 24,
+        (1 << 24) | (1 << 25),
+    ];
+    for step in 0..STEPS {
+        let ctx = |what: &str| format!("seed {seed} step {step} {what}");
+        r.step = step;
+        let before = snapshot(&w.reg);
+        let mut explicit: Vec<(ObjId, u32)> = Vec::new();
+        let mut polled = false;
+        let mut closed: Option<Handle> = None;
+        let pick_pair = |rng: &mut Rng, v: &[(Handle, Handle)]| {
+            let (a, b) = v[rng.below(v.len() as u64) as usize];
+            if rng.chance(50) {
+                a
+            } else {
+                b
+            }
+        };
+        match rng.below(18) {
+            0 => {
+                if let Ok(p) = channel_create(&mut w.reg, &mut w.tables[t]) {
+                    chans.push(p);
+                }
+            }
+            1 => {
+                if let Ok(p) = socket_create(&mut w.reg, &mut w.tables[t]) {
+                    socks.push(p);
+                }
+            }
+            2 => {
+                if let Ok(e) = event_create(&mut w.reg, &mut w.tables[t]) {
+                    events.push(e);
+                }
+            }
+            3..=5 if !chans.is_empty() => {
+                let h = pick_pair(&mut rng, &chans);
+                let peer = w.tables[t]
+                    .get(h)
+                    .ok()
+                    .and_then(|e| kcore::object::Object::peer(w.reg.get(e.obj)?));
+                if channel_write(&mut w.reg, &mut w.tables[t], h, b"m", &[]).is_ok() {
+                    // (a message arrived at the peer's end: READABLE is asserted, whether or not it was already 1)
+                    explicit.push((peer.unwrap(), signals::READABLE));
+                }
+            }
+            6 if !chans.is_empty() => {
+                let h = pick_pair(&mut rng, &chans);
+                let _ = channel_read(&mut w.reg, &mut w.tables[t], h, 64, 4);
+            }
+            7 | 8 if !socks.is_empty() => {
+                let h = pick_pair(&mut rng, &socks);
+                let peer = w.tables[t]
+                    .get(h)
+                    .ok()
+                    .and_then(|e| kcore::object::Object::peer(w.reg.get(e.obj)?));
+                if let Ok(n) = socket_write(&mut w.reg, &w.tables[t], h, &[1u8; 50]) {
+                    if n > 0 {
+                        explicit.push((peer.unwrap(), signals::READABLE));
+                    }
+                }
+            }
+            9 if !socks.is_empty() => {
+                let h = pick_pair(&mut rng, &socks);
+                if rng.chance(15) {
+                    let _ = socket_shutdown(&mut w.reg, &w.tables[t], h);
+                } else {
+                    let _ = socket_read(&mut w.reg, &w.tables[t], h, 100);
+                }
+            }
+            10 if !events.is_empty() => {
+                let h = events[rng.below(events.len() as u64) as usize];
+                let bit = 1u32 << (24 + rng.below(2));
+                let (clear, set) = if rng.chance(40) { (bit, 0) } else { (0, bit) };
+                if event_signal(&mut w.reg, &w.tables[t], h, clear, set).is_ok() && set != 0 {
+                    // (the bit is written to 1 whether or not it was)
+                    explicit.push((w.tables[t].get(h).unwrap().obj, set));
+                }
+            }
+            11 | 12 => {
+                let c: Vec<Vec<Handle>> = vec![
+                    chans.iter().flat_map(|p| [p.0, p.1]).collect(),
+                    socks.iter().flat_map(|p| [p.0, p.1]).collect(),
+                    events.clone(),
+                ];
+                let all = all_handles(&w, &c);
+                if !all.is_empty() {
+                    let h = all[rng.below(all.len() as u64) as usize];
+                    let key = next_key;
+                    next_key += 1;
+                    let mask = masks[rng.below(masks.len() as u64) as usize];
+                    let oneshot = rng.chance(35);
+                    let flags =
+                        abi::port_flags::EDGE | if oneshot { abi::port_flags::ONESHOT } else { 0 };
+                    let obj = w.tables[t].get(h).unwrap().obj;
+                    let now = signals_of_object(&w.reg, obj).unwrap();
+                    let ok = port_bind_flags_in(
+                        &mut w.reg,
+                        &w.tables[t],
+                        port,
+                        h,
+                        u64::from(mask),
+                        key,
+                        flags,
+                        &mut jobs,
+                    );
+                    if ok.is_ok() {
+                        // (an EDGE binding reports what is asserted when it is made, once: the first report of epoll's EPOLLET)
+                        r.by_key.insert(
+                            key,
+                            RefEdge {
+                                obj,
+                                via: h,
+                                mask,
+                                oneshot,
+                                armed: true,
+                                pending: now & mask,
+                            },
+                        );
+                        if now & mask != 0 {
+                            r.order.push(key);
+                            r.stamp.insert(key, step);
+                        }
+                    }
+                }
+            }
+            13 => {
+                let keys: Vec<u64> = r.by_key.keys().copied().collect();
+                if !keys.is_empty() {
+                    let k = keys[rng.below(keys.len() as u64) as usize];
+                    if rng.chance(60) {
+                        // (rearm: armed again; the current level is not reported)
+                        port_rearm_in(&mut w.reg, &w.tables[t], port, k, &mut jobs).unwrap();
+                        r.by_key.get_mut(&k).unwrap().armed = true;
+                    } else if port_unbind(&mut w.reg, &w.tables[t], port, k).is_ok() {
+                        r.by_key.remove(&k);
+                        r.order.retain(|x| *x != k);
+                    }
+                }
+            }
+            14..=16 => polled = true,
+            _ if rng.chance(40) => {
+                // close one handle (not the port's)
+                let c: Vec<Vec<Handle>> = vec![
+                    chans.iter().flat_map(|p| [p.0, p.1]).collect(),
+                    socks.iter().flat_map(|p| [p.0, p.1]).collect(),
+                    events.clone(),
+                ];
+                let all = all_handles(&w, &c);
+                if !all.is_empty() {
+                    let h = all[rng.below(all.len() as u64) as usize];
+                    if w.tables[t].close(&mut w.reg, h).is_ok() {
+                        closed = Some(h);
+                    }
+                }
+            }
+            _ => {}
+        }
+        let gone = w.reg.take_gone();
+        end_bindings_made_through(&mut w.reg, &mut jobs, &gone);
+        // the reference: the bindings made through a closed handle end
+        if let Some(h) = closed {
+            let dead: Vec<u64> = r
+                .by_key
+                .iter()
+                .filter(|(_, b)| b.via == h)
+                .map(|(k, _)| *k)
+                .collect();
+            for k in dead {
+                r.by_key.remove(&k);
+                r.order.retain(|x| *x != k);
+            }
+        }
+        // the reference: every rise, and every explicit assertion
+        let after = snapshot(&w.reg);
+        for (id, now) in &after {
+            let rose = now & !before.get(id).copied().unwrap_or(0);
+            r.assert_bits(*id, rose);
+        }
+        for (id, bits) in &explicit {
+            r.assert_bits(*id, *bits);
+        }
+        let note = w.reg.take_notify();
+        w.reg.recycle_notify(note);
+        // (a binding whose object is gone is pruned by the port's next call: it is not in the reference either)
+        let dead_keys: Vec<u64> = r
+            .by_key
+            .iter()
+            .filter(|(_, b)| !w.reg.is_alive(b.obj))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in dead_keys {
+            r.by_key.remove(&k);
+            r.order.retain(|x| *x != k);
+        }
+        if polled {
+            let got = port_poll_in(&mut w.reg, &w.tables[t], port, &mut jobs).unwrap();
+            let want = if r.order.is_empty() {
+                None
+            } else {
+                // (the oldest: any of those listed at the earliest step)
+                let first = r.order.iter().map(|k| r.stamp[k]).min().unwrap();
+                let k = match got {
+                    Some((gk, _)) if r.order.contains(&gk) && r.stamp[&gk] == first => gk,
+                    _ => r.order[0],
+                };
+                r.order.retain(|x| *x != k);
+                let b = r.by_key.get_mut(&k).unwrap();
+                let rep = b.pending;
+                b.pending = 0;
+                if b.oneshot {
+                    b.armed = false;
+                }
+                cov.edge_reports += 1;
+                if rep.count_ones() > 1 {
+                    cov.edge_coalesced += 1;
+                }
+                Some((k, rep))
+            };
+            assert_eq!(got, want, "{}", ctx("the poll"));
+            let note = w.reg.take_notify();
+            w.reg.recycle_notify(note);
+        }
+        // the list: an EDGE binding is listed exactly while the reference has a bit pending for it, in the reference's order
+        let listed: Vec<u64> = port_ready_list(&w.reg, pobj)
+            .into_iter()
+            .map(|(_, k)| k)
+            .collect();
+        assert!(
+            listed.windows(2).all(|p| r.stamp[&p[0]] <= r.stamp[&p[1]]),
+            "{}",
+            ctx(&format!(
+                "the ready list {listed:?} is not first come first"
+            ))
+        );
+        assert_eq!(
+            listed.iter().copied().collect::<BTreeSet<_>>(),
+            r.order.iter().copied().collect::<BTreeSet<_>>(),
+            "{}",
+            ctx("the ready list is the reference's pending EDGE bindings")
+        );
+        let scan: BTreeSet<u64> = port_scan_ready(&w.reg, pobj).into_iter().collect();
+        assert_eq!(
+            scan,
+            r.order.iter().copied().collect::<BTreeSet<_>>(),
+            "{}",
+            ctx("the scan of the bindings")
+        );
+        w.reg
+            .obs_audit()
+            .unwrap_or_else(|e| panic!("{}", ctx(&format!("audit: {e}"))));
+    }
+}
+
+#[test]
+fn edge_bindings_report_the_assertions_since_the_last_report() {
+    let mut cov = Cov::default();
+    for seed in 1..=SEEDS {
+        run_edge(seed, &mut cov);
+    }
+    eprintln!("{cov:?}");
+    // (the walk reaches what it claims to check: many reports, and reports of several bits coalesced)
+    assert!(cov.edge_reports > 200, "{cov:?}");
+    assert!(cov.edge_coalesced > 5, "{cov:?}");
 }

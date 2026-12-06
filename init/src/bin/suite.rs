@@ -16204,7 +16204,7 @@ fn port_oneshot_rearm_and_many_bindings() -> Outcome {
         "a one-shot binding"
     );
     ensure_eq!(
-        st(sys::port_bind_flags(p, ev, m, 6, 2)),
+        st(sys::port_bind_flags(p, ev, m, 6, 4)),
         Some(S::InvalidArgs),
         "an unknown flag"
     );
@@ -16237,6 +16237,102 @@ fn port_oneshot_rearm_and_many_bindings() -> Outcome {
     for k in 0..600u64 {
         ensure_eq!(st(sys::port_bind(p2, ev, m, k)), Some(S::Ok), "binding {k}");
     }
+    Ok(())
+}
+
+/// WOB3 (W-SPEC amendment of 2026-12-04, item 3; OD311): an EDGE binding is listed each time a mutation asserts a bit of its mask, once, coalesced, until a poll
+/// takes it; a level binding on the same channel keeps reporting while the channel is readable; `EDGE | ONESHOT` is quiet after its one report until rearmed.
+fn an_edge_binding_reports_each_arrival() -> Outcome {
+    use rt::abi::port_flags::{EDGE, ONESHOT};
+    let (a, b) = channel()?;
+    let (pe, pl, po) = (port()?, port()?, port()?);
+    let r = sys::port_bind_flags(pe, b, sig::READABLE, 1, EDGE);
+    ensure_eq!(st(r), Some(S::Ok), "an edge binding");
+    ensure_eq!(
+        st(sys::port_bind_flags(pe, b, sig::READABLE, 9, 4)),
+        Some(S::InvalidArgs),
+        "an undefined flag"
+    );
+    ensure_eq!(
+        st(sys::port_bind(pl, b, sig::READABLE, 2)),
+        Some(S::Ok),
+        "a level binding on the same end"
+    );
+    let quiet = |p: u64, what: &str| -> Outcome {
+        let r = sys::port_wait(p, sys::clock_get() + 10);
+        ensure_eq!(st(r), Some(S::TimedOut), "{what}");
+        Ok(())
+    };
+    let write = |what: &str| -> Outcome {
+        ensure_eq!(
+            st(sys::channel_write(
+                a,
+                b"m".as_ptr(),
+                1,
+                core::ptr::null(),
+                0
+            )),
+            Some(S::Ok),
+            "{what}"
+        );
+        Ok(())
+    };
+    quiet(pe, "nothing has arrived")?;
+    // two messages with no read in between: one report
+    write("first message")?;
+    write("second message")?;
+    let r = sys::port_wait(pe, 0);
+    ensure_eq!(
+        (r.status, r.a1, r.a2 as u32),
+        (0, 1, sig::READABLE),
+        "one report for two arrivals"
+    );
+    quiet(pe, "the edge is quiet again, the channel is still readable")?;
+    // a level binding on the same end keeps reporting while it is readable
+    for i in 0..3 {
+        let r = sys::port_wait(pl, 0);
+        ensure_eq!(
+            (r.status, r.a1),
+            (0, 2),
+            "the level binding reports again ({i})"
+        );
+    }
+    // a third message: another report, though READABLE never went to 0
+    write("third message")?;
+    let r = sys::port_wait(pe, 0);
+    ensure_eq!(
+        (r.status, r.a1, r.a2 as u32),
+        (0, 1, sig::READABLE),
+        "a third arrival is reported again"
+    );
+    quiet(pe, "quiet after the report")?;
+    // EDGE | ONESHOT: it reports (the level is high when it is made), then is disarmed until `port_rearm`, which does not report the level
+    ensure_eq!(
+        st(sys::port_bind_flags(
+            po,
+            b,
+            sig::READABLE,
+            3,
+            EDGE | ONESHOT
+        )),
+        Some(S::Ok),
+        "an edge one-shot binding"
+    );
+    let r = sys::port_wait(po, 0);
+    ensure_eq!((r.status, r.a1), (0, 3), "it reports once");
+    quiet(po, "disarmed after its report")?;
+    write("fourth message")?;
+    quiet(po, "an arrival while disarmed is not reported")?;
+    ensure_eq!(st(sys::port_rearm(po, 3)), Some(S::Ok), "rearm");
+    quiet(po, "rearm does not report the level")?;
+    write("fifth message")?;
+    let r = sys::port_wait(po, 0);
+    ensure_eq!(
+        (r.status, r.a1, r.a2 as u32),
+        (0, 3, sig::READABLE),
+        "an arrival after the rearm is reported"
+    );
+    quiet(po, "disarmed again")?;
     Ok(())
 }
 
@@ -41662,6 +41758,10 @@ pub fn app_main() -> i32 {
         (
             "port_oneshot_rearm_and_many_bindings",
             port_oneshot_rearm_and_many_bindings,
+        ),
+        (
+            "an_edge_binding_reports_each_arrival",
+            an_edge_binding_reports_each_arrival,
         ),
         ("benchmarks_run_and_report", benchmarks),
         ("instruction_counts_report", instruction_counts_report),

@@ -602,6 +602,13 @@ pub mod futex_flags {
 pub mod port_flags {
     /// The binding disarms itself when `port_wait` reports it, until `port_rearm`.
     pub const ONESHOT: u64 = 1;
+    /// The binding is **edge-triggered** (WOB3, OD311; W-SPEC amendment of 2026-12-04 item 3; Linux's EPOLLET): it is listed ready each time a mutation of its object
+    /// asserts a bit of its mask (writes it to 1, whether or not it was already 1), once, coalesced, until a poll takes it; the poll reports the bits asserted since
+    /// the last report and the binding is then quiet until the next such mutation, whatever the level. With `ONESHOT` it is reported once and disarmed until
+    /// `port_rearm`, which does not report the level. A binding made EDGE reports the bits of its mask that are set when it is made, once.
+    pub const EDGE: u64 = 2;
+    /// Every flag defined.
+    pub const ALL: u64 = ONESHOT | EDGE;
 }
 
 /// Device domains (IOMMU-SPEC 4, 7.4): the `access` word of `iodomain_map` and the words `iodomain_fault_read` returns.
