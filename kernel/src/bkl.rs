@@ -250,8 +250,9 @@ pub fn unlock() {
     }
 }
 
-/// `unlock` with no wakes (a switch's release, `release_all_quiet`: what was collected stays for the next section's end, and `reschedule` made sure none was owed).
-fn unlock_quiet() {
+/// `unlock` with no wakes (a switch's release, `release_all_quiet`: what was collected stays for the next section's end, and `reschedule` made sure none was owed;
+/// and the lock probe of `smp::WORK_BKL_PROBE`, whose sections touch no object, so nothing is owed and the cost of a release that looks for it is not what the probe measures).
+pub(crate) fn unlock_quiet() {
     let me = who();
     debug_assert!(
         LOCK.held_by(me),

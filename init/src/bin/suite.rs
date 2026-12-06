@@ -14252,7 +14252,19 @@ fn a_thread_handle_closed_early_is_harmless() -> Outcome {
 
 /// Many children each trying to start seven threads: the system-wide limit must turn into
 /// NO_MEMORY for the children, never a kernel out-of-memory panic.
+///
+/// The launcher runs above the hogs (31, the children's threads are 10) and gives them a nap before it kills them. At equal priority each child made the next launch
+/// slower, as the hogs took the harts from the thread that was making them (a launch took 17 ms for the first child and 2 s for the thirty-seventh: 52 s to 59 s on a quiet
+/// host, 74 s to over 180 s on the CI runners, where the 180 s without a line of output is the harness's stall: red smoke 47622416265), so what the test cost depended on the
+/// host and not on what it checks. The children still run, and start their threads, while the launcher sleeps.
 fn a_thread_hog_cannot_exhaust_the_kernel() -> Outcome {
+    let _ = sys::thread_set_sched(0, 31, 0);
+    let r = hog_children();
+    let _ = sys::thread_set_sched(0, 10, 0);
+    r
+}
+
+fn hog_children() -> Outcome {
     let mut ps = [0u64; 40];
     let mut n = 0;
     while n < ps.len() {
@@ -14263,6 +14275,8 @@ fn a_thread_hog_cannot_exhaust_the_kernel() -> Outcome {
         }
         n += 1;
     }
+    // (the children start their seven threads now: the launcher is asleep, the harts are theirs)
+    nap(1500)?;
     for &p in &ps[..n] {
         sys::process_kill(p, 1);
     }

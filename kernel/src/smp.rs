@@ -359,7 +359,9 @@ fn do_work(me: &percpu::PerHart) {
             while timer::now() < end {
                 if crate::bkl::try_lock() {
                     ok += 1;
-                    crate::bkl::unlock();
+                    // (the release of a section that touched no object: the end of a section looks for the wakes it owes, which costs the probe more than a failed
+                    // try, and `ok` against `fail` is the test's measure of how often the lock is free, so the probe's own cost must not weigh on it)
+                    crate::bkl::unlock_quiet();
                 } else {
                     fail += 1;
                 }
