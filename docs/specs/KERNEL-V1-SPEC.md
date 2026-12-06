@@ -881,3 +881,23 @@ it.** It clarifies item 4 of the amendment of 2026-12-05 above ("Collection runs
    each call's error list.
 4. **The memory-pressure signal** (the levels `memd` reads) is also a trigger of the collector (the same request and the same lift), so that a
    shortage of pages reaches the collector although no object count has moved.
+
+## Amendment 2026-12-05 (third): a refusal asks only when a pass could free something; the pressure level ignores the heap's own transfers (OD306, OD308, T343) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-05, after the scans-followup epic: "I think we're OK
+with (a) here" on the collector's asks, and, of the pressure input, "I'll accept the recommendation ... accept the spec change", the wording left to the
+manager); an agent may not amend a spec without it.** It refines item 3 of the amendment of 2026-12-05 (second) and the memory-pressure sentence of item 10
+of the reclaim and swap amendment; nothing else in either changes.
+
+1. **A refusal asks only when a pass could free something.** Item 3 of the amendment of 2026-12-05 (second) says every refusal for want of room asks the
+   collector for a pass and lifts its priority. It is read as: a refusal asks for a pass when some event that can make garbage (a reference dropped while
+   its object lives on, a handle moved into a message) came after the latest pass began, because otherwise a pass would free nothing; and the lift of the
+   collector's priority is withheld while the last pass freed nothing or ended unfinished, so that a program that refuses itself in a loop cannot hold the
+   collector above the ordinary threads (its asks still run a pass at the collector's own priority). A refusal still waits for nothing and holds no lock
+   across anything; the retry rule of item 3 is unchanged.
+2. **The pressure level ignores the kernel heap's own transfers.** The level of a memory-pressure object (item 10 of the reclaim and swap amendment) is
+   computed from the free commit and the free frames. The free commit that enters it is the free commit **as it would stand with the kernel heap's
+   charged headroom at its target** (the heap's headroom is commit it holds without frames behind it, and moves between the heap and the free commit as
+   the heap rebalances). A transfer between the heap's headroom and the free commit therefore never moves the level; only memory that enters or leaves use
+   (a commit, a credit, a frame taken or given back, the heap's own consumption) does. The hysteresis and the thresholds (derived from RAM, section 2.5)
+   are unchanged.
