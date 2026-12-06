@@ -262,6 +262,8 @@ pub struct Registry<T: Object> {
     /// may still be looking at the slot (OSP3, OD319). The kernel takes them out ([`Registry::limbo_take`]), retires them through its epoch domain
     /// and gives them back to `free` when the epoch says no such reader is left ([`Registry::reuse_slot`]). Empty unless `defer_reuse` is set.
     limbo: ChunkVec<u32>,
+    /// Slots taken out of `limbo` and not yet back on `free` (in the kernel's epoch bag): not live, not free, not in limbo, and still room to count.
+    out: usize,
     /// Freed slots go to `limbo` and not to `free` (set by the kernel once it has an epoch domain; the host tests reuse a slot at once).
     defer_reuse: bool,
     live: usize,
@@ -462,6 +464,7 @@ impl<T: Object> Registry<T> {
             obs: Default::default(), // (boxed: the registry is made at boot, and its frame stays small, KT13)
             free: ChunkVec::new(),
             limbo: ChunkVec::new(),
+            out: 0,
             defer_reuse: false,
             live: 0,
             threshold: SWEEP_MIN,
@@ -764,11 +767,14 @@ impl<T: Object> Registry<T> {
 
     /// Take a slot out of limbo, to retire it through the epoch.
     pub fn limbo_take(&mut self) -> Option<u32> {
-        self.limbo.pop()
+        let i = self.limbo.pop()?;
+        self.out = self.out.saturating_add(1);
+        Some(i)
     }
 
     /// Put back a slot [`Registry::limbo_take`] gave (the epoch's bag had no room for it: it waits for the next safe point).
     pub fn limbo_untake(&mut self, index: u32) {
+        self.out = self.out.saturating_sub(1);
         self.limbo.push(index);
     }
 
@@ -779,6 +785,7 @@ impl<T: Object> Registry<T> {
             self.slots[index as usize].obj.is_none(),
             "a slot in limbo holds no object"
         );
+        self.out = self.out.saturating_sub(1);
         self.free.push(index);
     }
 
@@ -1167,7 +1174,9 @@ impl<T: Object> Registry<T> {
             .saturating_add(self.promised)
             .saturating_add(n)
             // (a slot in limbo is not live and not free, and a new slot is made while it waits: its room is counted, OSP3)
-            .saturating_add(self.limbo.len());
+            .saturating_add(self.limbo.len())
+            // (and a slot out in the epoch's bag, which comes back to `free`)
+            .saturating_add(self.out);
         // (the tables every creation and destruction pushes to are grown here, before the object exists, by doubling, and not reserved for the
         // most objects there can be: with the cap derived from RAM that would be 100 MB at 4 GiB, PL8)
         self.reserve_tables(want)

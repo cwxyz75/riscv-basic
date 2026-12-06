@@ -171,7 +171,7 @@ pub struct Process {
     /// The address space behind its `AS` lock (L17): shared by `Arc` so a syscall can hold the locks of the spaces it touches ([`klock::aslock::AsCell::hold`])
     /// while the process table is borrowed as the pure code likes.
     pub aspace: alloc::sync::Arc<klock::aslock::AsCell>,
-    /// The process's handle table behind its `HT` lock (OSP3): changed through `lock`, read through `Lookup` with no lock. `HtCell::get_mut` is for what builds a
+    /// The process's handle table behind its `HT` lock (OSP3): changed through `lock`, read through `Lookup` with no lock. `HtCell::owned_table` is for what builds a
     /// process before anything can see it and for the host tests (`scripts/check_docs.py` keeps it out of the kernel's call paths).
     pub handles: kcore::fbox::FBox<klock::htcell::HtCell>,
     /// The address-space identifier and the generation it was allocated in (L18); the allocator is `UserState::asids`.

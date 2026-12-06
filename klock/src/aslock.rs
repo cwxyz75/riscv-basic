@@ -277,7 +277,13 @@ impl AsCell {
     /// The process is over and its table is gone: take the directory's blocks out (retired through the epoch), so that the cell starts its next process
     /// with an empty one. Nothing else holds the directory then.
     pub fn reset_handle_dir(&self) {
-        self.handle_dir.reset();
+        debug_assert_eq!(
+            alloc::sync::Arc::strong_count(&self.handle_dir),
+            1,
+            "a process's table is gone before its directory is reset"
+        );
+        // SAFETY: the process is over and its table dropped (asserted above): no writer, and readers hold cells only inside epoch sections, which the retire respects.
+        unsafe { self.handle_dir.reset() };
     }
 
     /// The process's attention word (see the field).

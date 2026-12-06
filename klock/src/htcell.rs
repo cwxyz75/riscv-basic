@@ -6,7 +6,7 @@
 //! * **Readers** call [`Lookup::get`] on the cell, which takes no lock: it enters an epoch read section ([`crate::kdomain::pin`]; they nest, so a call
 //!   that is already inside one pays a count) and reads the cell the handle names. A reader on one hart and a writer on another are in no order.
 //! * [`HtCell::owned_table`] is the owner's way in (`&mut self`: no other reference exists): building a process before anything can see it, the host tests'
-//!   worlds. A call path in the kernel never uses it; `scripts/check_docs.py` keeps it out of `ksys/src` and `kernel/src`.
+//!   worlds. A call path in the kernel never uses it: its one user is the loader, which builds a process's first handle before the process can be seen (the lock cannot be taken there: the memory session holds `JOBS`).
 
 use crate::aslock::HookMachine;
 use crate::{Class, Guard, Spin};
@@ -149,11 +149,6 @@ impl HtCell {
     /// The process id (the lock's instance).
     pub fn pid(&self) -> u32 {
         self.lock.instance()
-    }
-
-    /// The directory (the cells), for a reader that holds its own epoch read section across more than one lookup.
-    pub fn dir(&self) -> &dyn CellDir {
-        &*self.dir
     }
 }
 

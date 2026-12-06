@@ -13,7 +13,7 @@
 //! * **Advance** ([`Domain::advance`]): moves the global epoch by one when every pinned participant has seen the current one.
 //! * **Reclaim** ([`Domain::reclaim`]): gives back a bag's items whose tag is two epochs old: by then the epoch has advanced twice since the retire,
 //!   and each advance needed every pinned hart to have seen the epoch it left, so no section that began before the removal is still open. It runs
-//!   from the hart's own safe points (the idle loop, `heap::service`) with no lock held; the callback is the caller's, and this module allocates
+//!   from the hart's own safe points (the kernel's: the end of each state section, `user::epoch_safe_point`; a hart that goes idle keeps its bag until its next section) with no lock held; the callback is the caller's, and this module allocates
 //!   nothing there.
 //!
 //! **Bounded memory.** (`reclaim` moves the epoch on itself, at most twice, until the newest item is due; a refused retire always attempts an advance.) Sections are short (KW1: no wait and no switch point inside one), so the epoch advances whenever each hart leaves its section

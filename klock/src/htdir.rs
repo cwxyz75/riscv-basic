@@ -143,7 +143,11 @@ impl Dir {
 
     /// Take every block out and retire it (the directory is empty again, as new). The caller has no reader that is not pinned and that could find the
     /// directory through a path it kept: the process behind it is over.
-    pub fn reset(&self) {
+    ///
+    /// # Safety
+    /// No reference to a cell of this directory is held outside an epoch read section, and the table that writes the cells is gone (a reset on a live table
+    /// would make its later publishes find no cell).
+    pub unsafe fn reset(&self) {
         self.made.store(0, Ordering::Relaxed);
         for (k, w) in self.small.iter().enumerate() {
             let p = w.swap(0, Ordering::AcqRel);
@@ -173,7 +177,8 @@ impl Dir {
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        self.reset();
+        // SAFETY: the last reference to the directory is gone, so no table writes it and no reader can reach it.
+        unsafe { self.reset() };
     }
 }
 

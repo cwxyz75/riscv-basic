@@ -62,3 +62,28 @@ fn a_sweep_that_frees_an_object_sends_its_slot_to_limbo_too() {
     assert!(!reg.is_alive(a));
     assert_eq!(reg.limbo_len(), 1);
 }
+
+#[test]
+fn slots_out_in_the_epoch_bag_keep_their_room_reserved() {
+    // (OSP3 review: a slot taken out of limbo is not live, free or in limbo, yet it comes back to `free` and new slots are made meanwhile)
+    let mut reg = Kobjs::new();
+    reg.set_deferred_reuse(true);
+    let mut out = alloc_vec();
+    for round in 0..300u64 {
+        reg.reserve_for(1).unwrap();
+        let id = reg.create(KObj::Vmo(round));
+        reg.release(id);
+        out.push(reg.limbo_take().expect("the freed slot"));
+    }
+    reg.reserve_for(1).unwrap();
+    for s in out {
+        reg.reuse_slot(s);
+    }
+    reg.reserve_for(1).unwrap();
+    let id = reg.create(KObj::Vmo(1));
+    assert!(reg.is_alive(id));
+}
+
+fn alloc_vec() -> Vec<u32> {
+    Vec::new()
+}

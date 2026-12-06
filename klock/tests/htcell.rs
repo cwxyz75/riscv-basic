@@ -60,7 +60,8 @@ fn the_directory_covers_the_slots_it_was_extended_to_and_no_cell_moves() {
     ptrs.sort_unstable();
     ptrs.dedup();
     assert_eq!(ptrs.len(), 9000);
-    d.reset();
+    // SAFETY: the test's own directory: no table writes it, no reader holds a cell.
+    unsafe { d.reset() };
 }
 
 #[test]
@@ -73,7 +74,8 @@ fn a_reset_retires_its_blocks_through_the_epoch_and_empties_the_directory() {
     assert!(kept.read(0).is_ok());
     // (a reader inside a section when the blocks are taken out keeps its cell: they are freed only two epochs after the removal)
     let section = klock::kdomain::pin();
-    d.reset();
+    // SAFETY: the test's own directory: no table writes it, no reader holds a cell.
+    unsafe { d.reset() };
     assert!(d.cell(10).is_none(), "the directory is empty again");
     assert_eq!(d.bytes(), 0);
     assert!(klock::kdomain::pending(), "the blocks wait for the epoch");
