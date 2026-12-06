@@ -99,7 +99,9 @@ use kcore::aspace::AddressSpace;
 use kcore::handle::HandleTable;
 use kcore::hview::Lookup;
 use kcore::ipc::{self, Kobjs, ReadError};
-use kcore::job::{JobId, Jobs, Payer};
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
+use kcore::job::{JobId, Payer};
 use kcore::pagetable::PhysMem;
 use kcore::usercopy::{copy_from_user_in, copy_to_user_in, read_versioned_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
@@ -165,7 +167,7 @@ pub struct ObjCtx<'a> {
 /// holding `JOBS` alone (`ledger_call`), not `VMO` or `FRAME`, and without the caller's address space: nothing here can copy user memory.
 pub struct JobCtx<'a> {
     pub o: ObjCtx<'a>,
-    pub jobs: &'a mut Jobs,
+    pub jobs: &'a mut dyn JobsAt,
 }
 
 /// One calling process, as these calls see it: its handles and address space, and the kernel state the calls act on. User memory
@@ -484,11 +486,11 @@ pub fn payer_admit(
     objs: &Kobjs,
     handles: &dyn Lookup,
     own: JobId,
-    jobs: &Jobs,
+    jobs: &mut dyn JobsAt,
     (value, kind): (u64, u64),
 ) -> Result<Payer, Status> {
     let job = ipc::payer_of(objs, handles, own, value)?;
-    jobs.admit(job, kind).map_err(job_status)
+    jobs.at(|j| j.admit(job, kind)).map_err(job_status)
 }
 
 /// A reply whose failure carries only its status (the frames of the calls stay small with a 4-byte error inside: KT13).
@@ -505,7 +507,7 @@ fn socket_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<usize, S
     let len = a[2] as usize;
     ipc::socket_write_check(c.objs, &c.handles, h(a, 0), len)?;
     let data = copy_from_user_in(c.aspace, &mut *c.mem, a[1], len)?;
-    ipc::socket_write_in(c.objs, &c.handles, h(a, 0), &data, c.mem.jobs())
+    ipc::socket_write_in(c.objs, &c.handles, h(a, 0), &data, c.mem.ledger())
 }
 
 /// `socket_write` with its bytes staged (T215, T304): the same checks and write as [`socket_write`], over the ledger alone.
@@ -522,7 +524,7 @@ fn ipc_socket_read<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok((claim, n, true)) => return defer_socket_read(c.objs, &mut c.deferred, a, claim, n),
         Err(e) => return fail(e),
     };
-    match commit_socket(c.objs, &c.handles, c.mem.jobs(), h(a, 0), &claim, n) {
+    match commit_socket(c.objs, &c.handles, c.mem.ledger(), h(a, 0), &claim, n) {
         Committed::Done(r) => r,
         // (not reached: the object lock was held from the claim to here)
         Committed::Moved => fail(Status::BadState),
@@ -622,7 +624,7 @@ fn ipc_port_queue(
     a: &[u64; 6],
     objs: &mut ipc::Kobjs,
     handles: &mut kcore::handle::HandleTable,
-    jobs: &mut kcore::job::Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let mut payload = [0u8; abi::port_packet::PAYLOAD_BYTES];
     for (d, w) in payload
@@ -711,7 +713,7 @@ fn channel_write<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Sta
         h(a, 0),
         &data,
         &handle_list(&raw)?,
-        c.mem.jobs(),
+        c.mem.ledger(),
     )
     .map(|_| ())
 }
@@ -924,7 +926,7 @@ fn commit_channel<M: PhysMem>(
         claim,
         mem,
         |hs, mem| put_handle_words(aspace, mem, handles_at, hs),
-        |mem| mem.jobs(),
+        |mem| mem.ledger(),
     ) {
         Ok(r) => Committed::Done(Ok((
             {
@@ -941,7 +943,7 @@ fn commit_channel<M: PhysMem>(
 fn commit_socket(
     objs: &mut Kobjs,
     handles: &dyn Lookup,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     h: Handle,
     claim: &ipc::ReadClaim,
     n: usize,
@@ -988,7 +990,7 @@ pub fn deferred_commit<M: PhysMem>(
             commit_channel(objs, handles, aspace, mem, ch, &claim, d.handles_at, lent)
         }
         DeferredRead::Socket { h, claim, n } => {
-            commit_socket(objs, handles, mem.jobs(), h, &claim, n)
+            commit_socket(objs, handles, mem.ledger(), h, &claim, n)
         }
     }
 }

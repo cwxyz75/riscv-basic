@@ -13,7 +13,8 @@ use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::futex::{Buckets, FutexTable, Key, Mapped};
 use kcore::ipc::{self, ReadError};
-use kcore::job::Jobs;
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
 use kcore::pagetable::PhysMem;
 use kcore::usercopy::{copy_from_user_in, copy_to_user_verified, verify_writable_in};
 use kcore::vmofam::MemAccess;
@@ -143,7 +144,7 @@ fn port_poll_records<M: PhysMem>(
         objs,
         &p.handles,
         h,
-        mem.jobs(),
+        mem.ledger(),
         cap,
         rec >= abi::limits::PORT_PACKET_BYTES,
     )?;
@@ -169,7 +170,7 @@ fn port_poll_one<M: PhysMem>(
         objs,
         &p.handles,
         h,
-        mem.jobs(),
+        mem.ledger(),
         rec >= abi::limits::PORT_PACKET_BYTES,
     )?
     else {
@@ -1095,7 +1096,7 @@ fn call_write<M: PhysMem>(
     next_call: &mut u64,
 ) -> Result<(u64, u32), Status> {
     let (data, raw, call) = call_message(space, mem, r, staged, next_call)?;
-    send_call(objs, p, mem.jobs(), ch, (&data, &raw), (caller, call))?;
+    send_call(objs, p, mem.ledger(), ch, (&data, &raw), (caller, call))?;
     Ok((call, le32(&data, 0)))
 }
 
@@ -1229,7 +1230,7 @@ fn call_handle_words<M: PhysMem>(
 fn send_call(
     objs: &mut ipc::Kobjs,
     p: &mut crate::Process,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     ch: Handle,
     (data, raw): (&[u8], &[u8]),
     (caller, call): (kcore::sched::Tid, u64),

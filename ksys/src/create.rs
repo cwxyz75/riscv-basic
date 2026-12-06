@@ -6,10 +6,12 @@ use abi::status::Status;
 use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::fbox::FBox;
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
 
 use kcore::handle::MAX_SLOTS as MAX_HANDLES;
 use kcore::ipc::{self, Quota};
-use kcore::job::{Jobs, Resource, PROCESS_RECORD_BYTES};
+use kcore::job::{Resource, PROCESS_RECORD_BYTES};
 use kcore::pagetable::{PageTable, PhysMem};
 use kcore::Mm;
 use klock::aslock::AsCell;
@@ -22,7 +24,7 @@ use klock::aslock::AsCell;
 pub fn process_create<M: PhysMem>(
     us: &mut UserState,
     mm: &mut Mm<M>,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     kernel: &PageTable,
     kernel_half_ok: bool,
     me: u64,
@@ -39,7 +41,7 @@ pub fn process_create<M: PhysMem>(
         return Err(Status::NoMemory);
     };
     // (room in the index of the job's processes, for the job and every job above it: the insert in `publish` allocates nothing, T335 F)
-    if jobs.reserve_member(job).is_err() {
+    if jobs.at(|jl| jl.reserve_member(job)).is_err() {
         PageTable::destroy_user(table, mm);
         give_back(jobs, job);
         return Err(Status::NoMemory);
@@ -66,7 +68,7 @@ pub fn process_create<M: PhysMem>(
 #[inline(never)]
 fn charge_create(
     us: &UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     me: u64,
     a0: u64,
 ) -> Result<kcore::job::Payer, Status> {
@@ -80,29 +82,29 @@ fn charge_create(
         (a0, abi::deny::PROCESS),
     )?;
     let job = payer.job();
-    jobs.charge(job, Resource::Processes, 1)
+    jobs.at(|jl| jl.charge(job, Resource::Processes, 1))
         .map_err(crate::job_status)?;
     // the kernel's record of the process (T294)
-    if let Err(e) = jobs.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES) {
-        jobs.credit(job, Resource::Processes, 1);
+    if let Err(e) = jobs.at(|jl| jl.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES)) {
+        jobs.at(|jl| jl.credit(job, Resource::Processes, 1));
         return Err(crate::job_status(e));
     }
     // and its root page table, a frame of kernel memory (OD152: kernel bytes that take the machine's commit)
-    if let Err(e) = jobs.charge_frames(job, 1) {
-        jobs.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
-        jobs.credit(job, Resource::Processes, 1);
+    if let Err(e) = jobs.at(|jl| jl.charge_frames(job, 1)) {
+        jobs.at(|jl| jl.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES));
+        jobs.at(|jl| jl.credit(job, Resource::Processes, 1));
         return Err(crate::job_status(e));
     }
-    jobs.retain(job);
+    jobs.at(|jl| jl.retain(job));
     Ok(payer)
 }
 
 /// What `charge_create` charged, given back.
-fn give_back(jobs: &mut Jobs, job: kcore::job::JobId) {
-    jobs.credit_frames(job, 1);
-    jobs.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
-    jobs.credit(job, Resource::Processes, 1);
-    jobs.release(job);
+fn give_back(jobs: &mut dyn JobsAt, job: kcore::job::JobId) {
+    jobs.at(|jl| jl.credit_frames(job, 1));
+    jobs.at(|jl| jl.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES));
+    jobs.at(|jl| jl.credit(job, Resource::Processes, 1));
+    jobs.at(|jl| jl.release(job));
 }
 
 /// Everything `process_create` took goes back: the clock, the address space's cell (it is the record's alone: it goes back to the pool, and the rest of the
@@ -111,7 +113,7 @@ fn give_back(jobs: &mut Jobs, job: kcore::job::JobId) {
 fn undo_publish<M: PhysMem>(
     us: &mut UserState,
     mm: &mut Mm<M>,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     job: kcore::job::JobId,
     table: PageTable,
     record: FBox<Process>,
@@ -131,7 +133,7 @@ fn undo_publish<M: PhysMem>(
 fn publish<M: PhysMem>(
     us: &mut UserState,
     mm: &mut Mm<M>,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (me, payer): (u64, kcore::job::Payer),
     table: PageTable,
     mut record: FBox<Process>,
@@ -165,7 +167,7 @@ fn publish<M: PhysMem>(
     record.obj = Some(obj);
     ipc::process_set_clock(objs, obj, record.clock);
     procs.insert_reserved(pid, record);
-    jobs.add_member(job, pid);
+    jobs.at(|jl| jl.add_member(job, pid));
     Ok(handle.0)
 }
 

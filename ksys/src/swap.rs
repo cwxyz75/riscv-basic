@@ -78,7 +78,7 @@ fn attach_area<M: PhysMem>(
             ks::AttachError::Exists => Status::BadState,
         });
     }
-    match mem.jobs().swap_attach(pager, slots, scope) {
+    match mem.ledger().at(|j| j.swap_attach(pager, slots, scope)) {
         SwapAttach::Ok => Ok(()),
         other => {
             let frames = us.swap.detach(pager);
@@ -353,12 +353,13 @@ pub fn swap_out_stage<M: PhysMem>(
 ) -> Stage {
     let job = mem.fam(vmo).vmos.job_of(vmo);
     let area = {
-        let jobs = mem.jobs();
-        job.and_then(|j| {
-            us.swap.area_ids().find(|a| {
-                jobs.swap_covers(*a, j)
-                    && us.swap.free_index(*a).is_some()
-                    && jobs.swap_has_room(*a)
+        mem.ledger().at(|jobs| {
+            job.and_then(|j| {
+                us.swap.area_ids().find(|a| {
+                    jobs.swap_covers(*a, j)
+                        && us.swap.free_index(*a).is_some()
+                        && jobs.swap_has_room(*a)
+                })
             })
         })
     };

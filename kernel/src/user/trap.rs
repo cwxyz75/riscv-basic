@@ -1719,7 +1719,7 @@ fn raise_fault(f: ksys::exception::Fault) {
         let Some(pid) = s.pid_of(tid) else {
             return false;
         };
-        if !ksys::exception::deliver(s, kmem::jobs().jobs(), pid, tid, &f, None) {
+        if !ksys::exception::deliver(s, &mut kmem::lazy_jobs(), pid, tid, &f, None) {
             return false;
         }
         // (the thread is stopped before anyone can read the message: the big lock is held throughout)
@@ -2390,7 +2390,8 @@ fn ledger_section(
     n: usize,
     a: [u64; 6],
 ) -> Reply {
-    let mut jobs = kmem::jobs();
+    // (the ledger lazily, OSP4 part 2: the call resolves its handles first, and OBJ comes before JOBS)
+    let mut jobs = kmem::lazy_jobs();
     let mut ctx = ksys::JobCtx {
         o: ksys::ObjCtx {
             objs,
@@ -2399,7 +2400,7 @@ fn ledger_section(
             faults: ksys_faults(),
             timer: crate::thread::timer_env(n),
         },
-        jobs: jobs.jobs(),
+        jobs: &mut jobs,
     };
     ksys::ledger_call(call, a, &mut ctx)
 }

@@ -293,7 +293,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         let (entry, arg) = (process.entry, process.arg);
         ksys::put_process(&mut s.procs, pid, process);
         // (the root job has a process now: its job objects' NO_PROCESSES falls, T308)
-        kcore::ipc::sync_job_signals(&mut s.objs, kmem::jobs().jobs(), JobId::ROOT);
+        kcore::ipc::sync_job_signals(&mut s.objs, &mut kmem::lazy_jobs(), JobId::ROOT);
         s.reserve_thread(pid)
             .expect("memory for the first thread's record");
         let token = new_start(s, pid, entry, stack_top, arg, None);

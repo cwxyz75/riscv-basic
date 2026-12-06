@@ -1950,7 +1950,7 @@ pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let _ht = super::htlocks::TableLocks::one(s, me); // (before `JOBS`)
-        let (p, c) = ksys::pager::pager_create(s, kmem::jobs().jobs(), me, a)
+        let (p, c) = ksys::pager::pager_create(s, &mut kmem::lazy_jobs(), me, a)
             .map_err(|e| (e, None, None))?;
         Ok((Some(p), Some(c)))
     })
@@ -2122,7 +2122,7 @@ pub(super) fn exception_channel_call(a: [u64; 6], job: bool) -> Reply {
         } else {
             ksys::exception::Target::Process(a[0])
         };
-        let h = ksys::exception::exception_channel(s, kmem::jobs().jobs(), me, target)
+        let h = ksys::exception::exception_channel(s, &mut kmem::lazy_jobs(), me, target)
             .map_err(|e| (e, None, None))?;
         Ok((Some(h), None))
     })
@@ -2148,7 +2148,7 @@ pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
 pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
     let r = locked_state(|s| -> Result<ksys::exception::Resolved, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::exception::exception_resume(s, kmem::jobs().jobs(), me, a[0], a[1])
+        ksys::exception::exception_resume(s, &mut kmem::lazy_jobs(), me, a[0], a[1])
             .map_err(|e| (e, None, None))
     })?;
     act_on_resolution(Some(r));
@@ -2480,7 +2480,7 @@ pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
         let (tid, prio, flags) = ksys::thread_set_sched_target(
             &s.objs,
             &s.procs,
-            kmem::jobs().jobs(),
+            &mut kmem::lazy_jobs(),
             me,
             thread::current(),
             a,
@@ -2514,10 +2514,10 @@ pub(super) fn job_set_sched(a: [u64; 6]) -> Reply {
 /// `thread::priority_of` takes the big kernel lock, which comes before it.)
 #[inline(never)]
 fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::JobId, Status> {
+    // (the handle before the ledger: OBJ comes before JOBS, so the call takes `JOBS` for its change alone)
+    let job = ksys::job_set_sched(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, a)?;
     let mut jobs_g = kmem::jobs();
-    let jobs = jobs_g.parts();
-    let job = ksys::job_set_sched(&s.objs, &s.procs, jobs.jobs, me, a)?;
-    thread::job_sched().sync_budgets(jobs.jobs);
+    thread::job_sched().sync_budgets(jobs_g.parts().jobs);
     Ok(job)
 }
 
@@ -2554,7 +2554,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
     let (job, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let (job, me_inside) =
-            ksys::job_kill_begin(&s.objs, &s.procs, kmem::jobs().jobs(), me, Handle(a[0]))
+            ksys::job_kill_begin(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, Handle(a[0]))
                 .map_err(|e| (e, None, None))?;
         Ok((job, me_inside, me))
     })?;
@@ -2566,7 +2566,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
         ksys::job_kill_next(
             &s.objs,
             &s.procs,
-            kmem::jobs().jobs(),
+            &mut kmem::lazy_jobs(),
             me,
             Handle(a[0]),
             job,

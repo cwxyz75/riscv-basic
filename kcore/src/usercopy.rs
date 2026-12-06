@@ -102,7 +102,7 @@ pub fn read_user_u32<M: PhysMem>(
 
 /// `read_user_u32`, each page faulted in under the family of its region's VMO (T305 B).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: (pa & 4) * 8 is 0 or 32, below the shift width of a u64
-pub fn read_user_u32_in<M: PhysMem>(
+fn read_user_u32_in_sec<M: PhysMem>(
     aspace: &mut AddressSpace,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
@@ -114,6 +114,18 @@ pub fn read_user_u32_in<M: PhysMem>(
     let pa = resolve(aspace, mem, va, Access::Read)?;
     let word = mem.mm().mem.read_u64(pa & !7);
     Ok((word >> ((pa & 4) * 8)) as u32)
+}
+
+/// `read_user_u32_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
+/// lock, which comes before the memory locks in the order, finds none of them held.
+pub fn read_user_u32_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+) -> Result<u32, Status> {
+    let r = read_user_u32_in_sec(aspace, mem, va);
+    mem.end();
+    r
 }
 
 /// The physical address of the 32-bit word at user address `va` (4-aligned, readable), with its page made resident (a lazily backed page is
@@ -130,7 +142,7 @@ pub fn resolve_user_word<M: PhysMem>(
 }
 
 /// `resolve_user_word`, each page faulted in under the family of its region's VMO (T305 B).
-pub fn resolve_user_word_in<M: PhysMem>(
+fn resolve_user_word_in_sec<M: PhysMem>(
     aspace: &mut AddressSpace,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
@@ -140,6 +152,18 @@ pub fn resolve_user_word_in<M: PhysMem>(
     }
     check_range(va, 4)?;
     resolve(aspace, mem, va, Access::Read)
+}
+
+/// `resolve_user_word_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
+/// lock, which comes before the memory locks in the order, finds none of them held.
+pub fn resolve_user_word_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+) -> Result<u64, Status> {
+    let r = resolve_user_word_in_sec(aspace, mem, va);
+    mem.end();
+    r
 }
 
 /// `resolve_user_word` for a word the kernel will write (a PI futex's lock word, L23: 64 bits, 8-byte aligned, OD289; any other address is INVALID_ARGS): the page must be writable by the user, and a copy-on-write
@@ -155,7 +179,7 @@ pub fn resolve_user_word_for_write<M: PhysMem>(
 }
 
 /// `resolve_user_word_for_write`, each page faulted in under the family of its region's VMO (T305 B).
-pub fn resolve_user_word_for_write_in<M: PhysMem>(
+fn resolve_user_word_for_write_in_sec<M: PhysMem>(
     aspace: &mut AddressSpace,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
@@ -165,6 +189,18 @@ pub fn resolve_user_word_for_write_in<M: PhysMem>(
     }
     check_range(va, 8)?;
     resolve(aspace, mem, va, Access::Write)
+}
+
+/// `resolve_user_word_for_write_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
+/// lock, which comes before the memory locks in the order, finds none of them held.
+pub fn resolve_user_word_for_write_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+) -> Result<u64, Status> {
+    let r = resolve_user_word_for_write_in_sec(aspace, mem, va);
+    mem.end();
+    r
 }
 
 /// `resolve_user_word_for_write` without the fault: the physical address of the 64-bit word at `va` when its page is mapped now, user-writable and
@@ -203,7 +239,7 @@ pub fn copy_from_user<M: PhysMem>(
 
 /// `copy_from_user`, each page faulted in under the family of its region's VMO (T305 B).
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow and stays below the user limit; done < len bounds every slice and sum
-pub fn copy_from_user_in<M: PhysMem>(
+fn copy_from_user_in_sec<M: PhysMem>(
     aspace: &mut AddressSpace,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
@@ -225,6 +261,19 @@ pub fn copy_from_user_in<M: PhysMem>(
         done += n;
     }
     Ok(out)
+}
+
+/// `copy_from_user_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
+/// lock, which comes before the memory locks in the order, finds none of them held.
+pub fn copy_from_user_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    len: usize,
+) -> Result<Vec<u8>, Status> {
+    let r = copy_from_user_in_sec(aspace, mem, va, len);
+    mem.end();
+    r
 }
 
 /// The largest versioned record a call may pass (SYSCALLS.md, "Versioned records", AC3, P6): a `size` above it is INVALID_ARGS.
@@ -317,7 +366,7 @@ pub fn copy_to_user<M: PhysMem>(
 
 /// `copy_to_user`, each page faulted in under the family of its region's VMO (T305 B).
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: check_range proved va + len does not overflow; done < data.len() bounds every slice and sum; the page list was reserved for len / PAGE_SIZE + 2 entries
-pub fn copy_to_user_in<M: PhysMem>(
+fn copy_to_user_in_sec<M: PhysMem>(
     aspace: &mut AddressSpace,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
@@ -346,6 +395,19 @@ pub fn copy_to_user_in<M: PhysMem>(
     Ok(())
 }
 
+/// `copy_to_user_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
+/// lock, which comes before the memory locks in the order, finds none of them held.
+pub fn copy_to_user_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    data: &[u8],
+) -> Result<(), Status> {
+    let r = copy_to_user_in_sec(aspace, mem, va, data);
+    mem.end();
+    r
+}
+
 /// Check that `len` bytes at `va` could be written (every page mapped or committable, user
 /// accessible and writable) without writing anything. A zero length succeeds without
 /// looking at `va`. Used before a call that consumes something (a channel read) so a bad
@@ -369,7 +431,7 @@ pub fn verify_writable<M: PhysMem>(
 
 /// `verify_writable`, each page faulted in under the family of its region's VMO (T305 B).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: check_range proved va + len does not overflow; done < len bounds the sums
-pub fn verify_writable_in<M: PhysMem>(
+fn verify_writable_in_sec<M: PhysMem>(
     aspace: &mut AddressSpace,
     mem: &mut dyn crate::vmofam::MemAccess<M>,
     va: u64,
@@ -386,6 +448,19 @@ pub fn verify_writable_in<M: PhysMem>(
         done += ((PAGE_SIZE - (at & (PAGE_SIZE - 1))) as usize).min(len - done);
     }
     Ok(())
+}
+
+/// `verify_writable_in_sec`, then the memory section it used ended (OSP4 part 2): a user copy is a section of its own, so the caller's next take of an object's
+/// lock, which comes before the memory locks in the order, finds none of them held.
+pub fn verify_writable_in<M: PhysMem>(
+    aspace: &mut AddressSpace,
+    mem: &mut dyn crate::vmofam::MemAccess<M>,
+    va: u64,
+    len: usize,
+) -> Result<(), Status> {
+    let r = verify_writable_in_sec(aspace, mem, va, len);
+    mem.end();
+    r
 }
 
 /// Write `data` at `va` after `verify_writable` has accepted the same range. It allocates nothing

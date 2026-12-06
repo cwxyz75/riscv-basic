@@ -1,6 +1,7 @@
 //! A user thread's life: its first code, ending a process, the kernel's own probes of kill, stop and interrupt.
 
 use super::*;
+use kcore::job::JobsAt;
 use kcore::sched2::MS;
 
 pub(super) fn user_thread_main(token: usize) {
@@ -238,11 +239,12 @@ pub(super) fn teardown(pid: u64) -> i32 {
 #[inline(never)]
 fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
     any_state(|s| {
-        let mut jobs_g = kmem::jobs();
-        let jobs = jobs_g.parts();
-        jobs.jobs.credit(job, Resource::Processes, 1);
-        ipc::sync_job_signals(&mut s.objs, jobs.jobs, job);
-        jobs.jobs.release(job);
+        // (`JOBS` for each step alone, OSP4 part 2: the job's signals take its object, and OBJ comes before JOBS; the big lock holds the three
+        // steps together for every reader of the ledger's counts)
+        let mut jobs = kmem::lazy_jobs();
+        jobs.with(&mut |j| j.credit(job, Resource::Processes, 1));
+        ipc::sync_job_signals(&mut s.objs, &mut jobs, job);
+        jobs.with(&mut |j| j.release(job));
         if let Some(obj) = obj {
             ipc::process_mark_terminated(&mut s.objs, obj, code);
         }
@@ -294,7 +296,7 @@ fn end_threads(s: &mut UserState, p: &Process) {
     for tid in p.live_tids.iter() {
         // (its exception room goes back to its job: T257)
         let tobj = s
-            .unregister_thread(*tid, kmem::jobs().jobs())
+            .unregister_thread(*tid, &mut kmem::lazy_jobs())
             .and_then(|t| t.obj);
         ipc::thread_cpu_final(&mut s.objs, tobj, p.obj, thread::cpu_ns(*tid));
         // (OF2: a timer on the thread's CPU clock fires once, whether or not its deadline was reached, and is disarmed)
@@ -771,7 +773,7 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     if let Some(o) = tobj {
         ipc::thread_mark_terminated(objs, o, code);
     }
-    credit_thread(kmem::jobs().jobs(), p.job);
+    credit_thread(&mut kmem::lazy_jobs(), p.job);
     if !whole {
         // (a whole-process exit leaves the stacks to the teardown)
         free_spawn_stack(p, tid);
@@ -812,7 +814,7 @@ fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
 fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::object::ObjId>)> {
     crate::fp::thread_gone(tid);
     s.objs.obs_retire(tid);
-    let rec = s.unregister_thread(tid, kmem::jobs().jobs()); // (its exception room goes back to its job: T257)
+    let rec = s.unregister_thread(tid, &mut kmem::lazy_jobs()); // (its exception room goes back to its job: T257)
     sync_interrupts(s);
     sync_suspends(s);
     rec.map(|r| (r.pid, r.obj))

@@ -58,8 +58,9 @@ pub static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.el
 /// kernel's own objects), over the ledger with `JOBS` held for the call (T304: the quota borrows the guard, so nothing keeps the ledger past the lock).
 #[track_caller]
 fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -> R) -> R {
-    let mut held = kmem::jobs();
-    f(&mut ipc::Quota::new(held.jobs(), payer))
+    // (the ledger lazily, OSP4 part 2: `f` takes objects, and OBJ comes before JOBS, so `JOBS` is taken for each charge or credit alone)
+    let mut jobs = kmem::lazy_jobs();
+    f(&mut ipc::Quota::new(&mut jobs, payer))
 }
 
 static mut USER: Option<UserState> = None;
@@ -364,7 +365,7 @@ pub fn reported() -> (u32, u32) {
 pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
     // (`any_state`: as `process_count`)
     any_state(|s| {
-        ipc::settle(&mut s.objs, kmem::jobs().jobs());
+        ipc::settle(&mut s.objs, &mut kmem::lazy_jobs());
         // (the memory locks before the job ledger's: the lock order)
         let mut index = 0u64;
         crate::vmofam::each_family(|v| {

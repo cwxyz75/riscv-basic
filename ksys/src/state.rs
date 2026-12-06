@@ -6,6 +6,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use kcore::handle::HandleTable;
 use kcore::ipc::Kobjs;
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
 use kcore::sched::Tid;
 
 /// What a new user thread needs to start (looked up by the thread itself: a thread's start argument is one word).
@@ -673,11 +675,17 @@ impl UserState {
     /// Drop a thread's record (it ended), keeping the counts. The thread leaves its process's set (`live_tids`) in the same step, so the set and the
     /// records cannot disagree (T191); a process already out of the table (a teardown walks its own set) has no set to keep.
     #[inline(never)]
-    pub fn unregister_thread(&mut self, tid: Tid, jobs: &mut kcore::job::Jobs) -> Option<UThread> {
+    pub fn unregister_thread(
+        &mut self,
+        tid: Tid,
+        jobs: &mut dyn kcore::job::JobsAt,
+    ) -> Option<UThread> {
         self.drop_room_wait(tid);
-        let mut t = self.threads.remove(&tid)?;
-        self.unregister_rest(tid, &mut t, jobs);
-        Some(t)
+        let mut t = self.threads.remove(&tid);
+        if let Some(rec) = t.as_mut() {
+            self.unregister_rest(tid, rec, jobs);
+        }
+        t
     }
 
     /// A thread's wait for room goes with it (a frame of its own: KT13).
@@ -688,7 +696,7 @@ impl UserState {
 
     /// `unregister_thread`'s accounts of the record taken out (a frame of its own: KT13, the record is large).
     #[inline(never)]
-    fn unregister_rest(&mut self, tid: Tid, t: &mut UThread, jobs: &mut kcore::job::Jobs) {
+    fn unregister_rest(&mut self, tid: Tid, t: &mut UThread, jobs: &mut dyn kcore::job::JobsAt) {
         // (a thread that ends asleep on a walk leaves its list of sleepers whole, OD284)
         crate::fence::forget((&mut self.threads, &mut self.walkers), t);
         if let Some(p) = self.procs.get_mut(&t.pid) {

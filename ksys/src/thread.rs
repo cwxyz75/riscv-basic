@@ -6,6 +6,8 @@ use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use kcore::ipc::{self, Quota};
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
 use kcore::job::{JobError, JobId, Jobs, Payer, Resource, THREAD_RECORD_BYTES};
 use kcore::object::ObjId;
 use kcore::pagetable::{Perms, PhysMem};
@@ -90,36 +92,42 @@ pub fn total_threads(us: &UserState) -> usize {
 /// as long as it lives. All or nothing (J1): `Exceeded` (QUOTA) for a limit of the job or an ancestor, `NoCommit` (NO_MEMORY) for the machine's. The
 /// charge takes the [`Payer`] the THREAD policy admitted (T329) and asks the policy again first (`Denied`, ACCESS_DENIED, nothing charged), so a thread is
 /// never charged to a job that denies threads.
-pub fn charge_thread(jobs: &mut Jobs, payer: Payer) -> Result<(), JobError> {
-    let job = payer.job();
-    jobs.policy(job, payer.kinds())?;
-    jobs.charge(job, Resource::Threads, 1)?;
-    if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
-        jobs.credit(job, Resource::Threads, 1);
-        return Err(e);
-    }
-    if let Err(e) = jobs.charge_frames(job, KSTACK_PAGES) {
-        jobs.credit(job, Resource::Threads, 1);
-        jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
-        return Err(e);
-    }
-    Ok(())
+pub fn charge_thread(jobs: &mut dyn JobsAt, payer: Payer) -> Result<(), JobError> {
+    jobs.at(|jobs| {
+        let job = payer.job();
+        jobs.policy(job, payer.kinds())?;
+        jobs.charge(job, Resource::Threads, 1)?;
+        if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
+            jobs.credit(job, Resource::Threads, 1);
+            return Err(e);
+        }
+        if let Err(e) = jobs.charge_frames(job, KSTACK_PAGES) {
+            jobs.credit(job, Resource::Threads, 1);
+            jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
+            return Err(e);
+        }
+        Ok(())
+    })
 }
 
 /// Give back what `charge_thread` took (J2: once, when the thread ends).
-pub fn credit_thread(jobs: &mut Jobs, job: JobId) {
-    jobs.credit(job, Resource::Threads, 1);
-    jobs.credit_frames(job, KSTACK_PAGES);
-    jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
+pub fn credit_thread(jobs: &mut dyn JobsAt, job: JobId) {
+    jobs.at(|jobs| {
+        jobs.credit(job, Resource::Threads, 1);
+        jobs.credit_frames(job, KSTACK_PAGES);
+        jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
+    })
 }
 
 /// The base priority a new thread starts at (SCHED-SMP-SPEC 4.9): `want`, clamped to the job's `max_prio`. Every job's maximum is 1 to 63 (OD185:
 /// `job_set_sched` refuses 0), so no clamp reaches 0, the idle thread's priority.
-pub fn clamp_prio(jobs: &Jobs, job: JobId, want: u8) -> u8 {
-    let max = jobs.sched(job).map_or(10, |s| s.max_prio);
-    let p = want.min(max);
-    debug_assert!(p != 0, "a user thread's priority is never 0");
-    p
+pub fn clamp_prio(jobs: &mut dyn JobsAt, job: JobId, want: u8) -> u8 {
+    jobs.at(|jobs| {
+        let max = jobs.sched(job).map_or(10, |s| s.max_prio);
+        let p = want.min(max);
+        debug_assert!(p != 0, "a user thread's priority is never 0");
+        p
+    })
 }
 
 /// Register a thread start and return its token.
@@ -247,15 +255,15 @@ fn spawn_rest<M: PhysMem>(
     // (AC4: the process's job may forbid threads, to itself and below it: ACCESS_DENIED before anything is reserved, charged or made; the payer it gives is
     // what the thread's charges take, T329)
     let payer = mem
-        .jobs()
-        .admit(args.tjob, abi::deny::THREAD)
+        .ledger()
+        .at(|j| j.admit(args.tjob, abi::deny::THREAD))
         .map_err(crate::job_status)?;
     // (KT9: every allocation the registration needs is made here, before anything is charged or changed: the thread's record, its start, its
     // place in the process, and its register image)
     let image = new_image()?;
     us.reserve_thread(args.tpid)?;
-    charge_thread(mem.jobs(), payer).map_err(crate::job_status)?;
-    let made = spawn_object(us, mem.jobs(), (me, payer), args)?;
+    charge_thread(mem.ledger(), payer).map_err(crate::job_status)?;
+    let made = spawn_object(us, mem.ledger(), (me, payer), args)?;
     spawn_tail(us, spaces, mem, (me, args), made, image)
 }
 
@@ -271,25 +279,46 @@ fn spawn_tail<M: PhysMem>(
     made: Option<(Handle, ObjId)>,
     image: kcore::fbox::FBox<[u64; 32]>,
 ) -> Result<Spawn, Status> {
-    let room = spawn_room_or_undo(us, mem.jobs(), (me, args), made)?;
-    let stack = match args.place {
-        Some(region) => match spawn_stack(us, spaces, mem, (me, args), region, made) {
-            Ok(st) => Some(st),
-            Err(e) => {
-                room_back(us, mem.jobs(), room);
-                return Err(e);
-            }
-        },
-        None => None,
-    };
+    let (stack, room) = spawn_stack_or_back(us, spaces, mem, (me, args), made)?;
+    mem.end(); // (the stack's section ends before the registration takes the thread's object: OBJ comes first)
     Ok(spawn_register(us, args, (made, stack), image, room))
+}
+
+/// `spawn_tail`'s room for the thread's exceptions, then its stack if the call places one; on a refusal the room goes back. A frame of its own
+/// (KT13).
+#[allow(clippy::type_complexity)]
+#[inline(never)]
+fn spawn_stack_or_back<M: PhysMem>(
+    us: &mut UserState,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (me, args): (u64, &SpawnArgs),
+    made: Option<(Handle, ObjId)>,
+) -> Result<
+    (
+        Option<crate::SpawnStack>,
+        Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
+    ),
+    Status,
+> {
+    let room = spawn_room_or_undo(us, mem.ledger(), (me, args), made)?;
+    let Some(region) = args.place else {
+        return Ok((None, room));
+    };
+    match spawn_stack(us, spaces, mem, (me, args), region, made) {
+        Ok(st) => Ok((Some(st), room)),
+        Err(e) => {
+            room_back(us, mem.ledger(), room);
+            Err(e)
+        }
+    }
 }
 
 /// `spawn_room` for `thread_spawn`, the object `made` for the thread undone on a refusal. A frame of its own (KT13).
 #[inline(never)]
 fn spawn_room_or_undo(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (me, args): (u64, &SpawnArgs),
     made: Option<(Handle, ObjId)>,
 ) -> Result<Option<kcore::fbox::FBox<crate::exception::ExcRoom>>, Status> {
@@ -304,7 +333,7 @@ fn spawn_room_or_undo(
 #[inline(never)]
 fn spawn_room(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     pid: u64,
     with_object: bool,
 ) -> Result<Option<kcore::fbox::FBox<crate::exception::ExcRoom>>, Status> {
@@ -317,7 +346,7 @@ fn spawn_room(
 /// Give back a room `spawn_room` made (the call failed after it).
 fn room_back(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
 ) {
     if let Some(r) = room {
@@ -414,9 +443,9 @@ fn spawn_args<M: PhysMem>(
     let prio_req = (w[5] & 0xffff_ffff) as u32;
     let flags = (w[5] >> 32) as u32;
     let tpid = spawn_target(us, me, a[0])?;
-    let (tjob, (stack_len, guard_len), place) = spawn_checks(us, spaces, mem.jobs(), tpid, &w)?;
+    let (tjob, (stack_len, guard_len), place) = spawn_checks(us, spaces, mem.ledger(), tpid, &w)?;
     let prio = if prio_req == 0 {
-        clamp_prio(mem.jobs(), tjob, creator_prio)
+        clamp_prio(mem.ledger(), tjob, creator_prio)
     } else {
         prio_req as u8
     };
@@ -441,13 +470,13 @@ fn spawn_args<M: PhysMem>(
 fn spawn_checks(
     us: &UserState,
     spaces: &crate::Spaces,
-    jobs: &Jobs,
+    jobs: &mut dyn JobsAt,
     tpid: u64,
     w: &[u64; 7],
 ) -> Result<(JobId, StackLens, Option<u64>), Status> {
     let target = us.procs.get(&tpid).ok_or(Status::BadState)?;
     let space = spaces.get(tpid);
-    spawn_valid((target, space), jobs, w)?;
+    jobs.at(|j| spawn_valid((target, space), j, w))?;
     if total_threads(us) >= us.backstops.user_threads {
         return Err(Status::NoMemory);
     }
@@ -597,7 +626,7 @@ fn guarded_end_over(target: &crate::Process, start: u64, end: u64) -> Option<u64
 #[inline(never)]
 fn spawn_object(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (me, payer): (u64, Payer),
     args: &SpawnArgs,
 ) -> Result<Option<(Handle, ObjId)>, Status> {
@@ -645,7 +674,8 @@ fn spawn_stack<M: PhysMem>(
             vmo,
         }),
         Err(e) => {
-            undo_spawn(made, procs, objs, mem.jobs(), (me, tjob));
+            mem.end(); // (the stack's section ends before the handle to the thread's object goes: OBJ comes first)
+            undo_spawn(made, procs, objs, mem.ledger(), (me, tjob));
             Err(e)
         }
     }
@@ -657,7 +687,7 @@ fn undo_spawn(
     made: Option<(Handle, ObjId)>,
     procs: &mut crate::ProcTable,
     objs: &mut kcore::ipc::Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (me, tjob): (u64, JobId),
 ) {
     if let Some((h, _)) = made {
@@ -885,17 +915,17 @@ fn start_checked<M: PhysMem>(
     let tjob = start_entry(us, spaces, tpid, a)?;
     // (AC4: the process's job may forbid threads, and the first thread is one: ACCESS_DENIED, with the process still Created and the caller's handle with the caller)
     let payer = mem
-        .jobs()
-        .admit(tjob, abi::deny::THREAD)
+        .ledger()
+        .at(|j| j.admit(tjob, abi::deny::THREAD))
         .map_err(crate::job_status)?;
     // The thread's charge comes before anything changes: a refusal must leave the caller's handle with the caller and the process exactly as it
     // was (SYSCALLS.md: on any error nothing changes), or a retry would find handle 1 taken.
-    charge_thread(mem.jobs(), payer).map_err(crate::job_status)?;
+    charge_thread(mem.ledger(), payer).map_err(crate::job_status)?;
     // (the room for the first thread's exceptions, when a channel covers the process already: T257)
-    let room = match spawn_room(us, mem.jobs(), tpid, true) {
+    let room = match spawn_room(us, mem.ledger(), tpid, true) {
         Ok(r) => r,
         Err(e) => {
-            credit_thread(mem.jobs(), tjob);
+            credit_thread(mem.ledger(), tjob);
             return Err(e);
         }
     };
@@ -921,7 +951,7 @@ fn start_rest<M: PhysMem>(
     let lib = match start_lib_and_commit(us, spaces, mem, map, (me, tpid, tjob), a) {
         Ok(lib) => lib,
         Err(e) => {
-            room_back(us, mem.jobs(), room);
+            room_back(us, mem.ledger(), room);
             return Err(e);
         }
     };
@@ -931,7 +961,7 @@ fn start_rest<M: PhysMem>(
     }
     Ok(start_register(
         us,
-        mem.jobs(),
+        mem.ledger(),
         (tpid, tjob),
         a,
         (lib, image),
@@ -957,6 +987,7 @@ fn start_lib_and_commit<M: PhysMem>(
         (tpid, tjob),
         a[5] & abi::start_features::NO_BOOTSTRAP != 0,
     )?;
+    mem.end(); // (the library's section ends before the commit moves the bootstrap handle: OBJ comes first)
     start_commit(us, spaces, mem, map, (me, tpid, tjob), a, (lib, span))?;
     Ok(lib)
 }
@@ -1089,14 +1120,14 @@ fn start_lib<M: PhysMem>(
     // (no room for the bootstrap handle when there is none: OD238)
     if !no_bootstrap {
         if let Err(e) = t.handles.held_mut().reserve(1) {
-            credit_thread(mem.jobs(), tjob);
+            credit_thread(mem.ledger(), tjob);
             return Err(e);
         }
     }
     match map.map(spaces.get_mut(tpid), mem, tjob) {
         Ok(x) => Ok(x),
         Err(e) => {
-            credit_thread(mem.jobs(), tjob);
+            credit_thread(mem.ledger(), tjob);
             Err(e)
         }
     }
@@ -1160,7 +1191,7 @@ fn undo_lib<M: PhysMem>(
     (lib, span): (crate::LibRange, u64),
 ) {
     map.unmap(space, mem, tjob, lib, span);
-    credit_thread(mem.jobs(), tjob);
+    credit_thread(mem.ledger(), tjob);
 }
 
 /// The channel end `moved` arrives in the new process `target` as its handle 1 (a Created process's table is empty and its room was reserved).
@@ -1191,7 +1222,7 @@ fn insert_bootstrap(
 #[inline(never)]
 fn start_register(
     us: &mut UserState,
-    jobs: &Jobs,
+    jobs: &mut dyn JobsAt,
     (tpid, tjob): (u64, JobId),
     a: &[u64; 6],
     (lib, mut image): (crate::LibRange, kcore::fbox::FBox<[u64; 32]>),
@@ -1358,7 +1389,7 @@ pub fn thread_state_target(
 
 /// A thread that ends takes its record, and with it its suspend state, its register images and its flags.
 #[inline(never)]
-pub fn thread_suspend_forget(us: &mut UserState, jobs: &mut Jobs, tid: kcore::sched::Tid) {
+pub fn thread_suspend_forget(us: &mut UserState, jobs: &mut dyn JobsAt, tid: kcore::sched::Tid) {
     us.unregister_thread(tid, jobs);
 }
 

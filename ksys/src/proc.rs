@@ -10,6 +10,8 @@ use abi::Handle;
 use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::aspace::Vmos;
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
 
 use kcore::ipc::{self, Kobjs};
 use kcore::job::{JobId, Jobs, Payer};
@@ -260,7 +262,7 @@ pub fn lib_map<M: PhysMem>(
     (base, span, segs): (u64, u64, &[LibSeg]),
 ) -> Result<(), Status> {
     aspace
-        .reserve_regions(mem.jobs(), segs.len())
+        .reserve_regions(mem.ledger(), segs.len())
         .map_err(region_status)?;
     for (i, s) in segs.iter().enumerate() {
         let at = base.saturating_add(s.first.saturating_mul(4096));
@@ -281,7 +283,7 @@ pub fn lib_map<M: PhysMem>(
                 aspace,
                 (base, span, segs.get(..i).unwrap_or_default()),
             );
-            aspace.settle_regions(mem.jobs());
+            aspace.settle_regions(mem.ledger());
             return Err(region_status(e));
         }
     }
@@ -411,6 +413,8 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
     n: usize,
     a: [u64; 6],
 ) -> Result<Option<RangeCall>, Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
     // (T326, OD241: WRITE says the contents may change, RESIZE that the size and the committed pages may: a file server's writable handle has the first
     // and never the second)
@@ -754,13 +758,13 @@ fn target_with(
 fn ready_target(
     procs: &ProcTable,
     spaces: &mut crate::Spaces,
-    jobs: &Jobs,
+    jobs: &mut dyn JobsAt,
     tpid: u64,
 ) -> Result<(), Status> {
     let target = procs.get(&tpid).ok_or(Status::BadState)?;
     spaces
         .get_mut(tpid)
-        .set_region_limit(jobs.region_limit(target.job));
+        .set_region_limit(jobs.at(|j| j.region_limit(target.job)));
     if target.exit_code.is_some() || target.killed.is_some() {
         return Err(Status::BadState);
     }
@@ -778,10 +782,10 @@ fn unmap_range_begin<M: PhysMem>(
 ) -> Result<(), Status> {
     let splits = aspace.splits_for(start, len);
     aspace
-        .reserve_regions(mem.jobs(), splits)
+        .reserve_regions(mem.ledger(), splits)
         .map_err(region_status)?;
     if let Err(x) = aspace.unmap_begin_in(mem, start, len) {
-        aspace.settle_regions(mem.jobs());
+        aspace.settle_regions(mem.ledger());
         return Err(match x {
             kcore::aspace::RegionError::TooMany => Status::NoMemory,
             kcore::aspace::RegionError::Quota => Status::Quota,
@@ -798,8 +802,10 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: [u64; 6],
 ) -> Result<UnmapCall, Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
-    ready_target(c.procs, c.spaces, c.mem.jobs(), tpid)?;
+    ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let PCtx { mem, spaces, .. } = c;
     let space = spaces.get_mut(tpid);
     // length 0: the region that starts at `vaddr`, whole (the original call). Otherwise (MM7) every page of `[vaddr, vaddr + length)`:
@@ -836,6 +842,8 @@ pub fn process_unmap_step<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     call: UnmapCall,
 ) -> Result<bool, Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let PCtx {
         procs,
         mem,
@@ -967,6 +975,8 @@ pub fn tables_prepare<M: PhysMem, X: Machine>(
     n: usize,
     a: &mut [u64; 6],
 ) -> Result<Option<TablePlan>, Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     if n == nr::PROCESS_CLONE_REGION {
         let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
         if (a[3] != abi::clone_mode::SHARE && !snapshot) || !a[2].is_multiple_of(4096) {
@@ -1034,8 +1044,8 @@ fn map_plan_check<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: &[u64; 6],
 ) -> Option<(u64, bool, bool)> {
-    let (tpid, vid, _, _) = map_handles(c.objs, c.procs, c.me, a).ok()?;
-    ready_target(c.procs, c.spaces, c.mem.jobs(), tpid).ok()?;
+    let (tpid, vid, _, _, _) = map_handles(c.objs, c.procs, c.me, a).ok()?;
+    ready_target(c.procs, c.spaces, c.mem.ledger(), tpid).ok()?;
     let vmos = c.mem.fam(vid).vmos;
     let (anywhere, _) = map_flags(vmos, vid, a).ok()?;
     Some((tpid, anywhere, vmos.is_large(vid)))
@@ -1048,6 +1058,8 @@ pub fn tables_step<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     plan: &mut TablePlan,
 ) -> Result<bool, Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let PCtx {
         procs, mem, spaces, ..
     } = c;
@@ -1123,6 +1135,8 @@ pub fn tables_undo_step<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     plan: &mut TablePlan,
 ) -> bool {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     if plan.done == 0 {
         return true;
     }
@@ -1246,13 +1260,13 @@ fn replace_status(x: kcore::aspace::RegionError) -> Status {
 fn replace_check<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: &[u64; 6],
-) -> Result<(u64, u64, Perms, Perms), Status> {
-    let (tpid, vid, max_perms, caller_job) = map_handles(c.objs, c.procs, c.me, a)?;
-    ready_target(c.procs, c.spaces, c.mem.jobs(), tpid)?;
+) -> Result<(u64, u64, Perms, Perms, u64), Status> {
+    let (tpid, vid, max_perms, caller_job, koid) = map_handles(c.objs, c.procs, c.me, a)?;
+    ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let (_, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
     let target_job = c.procs.get(&tpid).ok_or(Status::BadState)?.job;
     map_admit(&mut *c.mem, caller_job, target_job, (vid, a[3], a[4]))?;
-    Ok((tpid, vid, perms, max_perms))
+    Ok((tpid, vid, perms, max_perms, koid))
 }
 
 /// `process_map` with REPLACE (T306), first part, in one section: every check of the mapping, then the regions in the range split at its edges and marked
@@ -1263,7 +1277,9 @@ pub fn process_replace_begin<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: [u64; 6],
 ) -> Result<ReplaceCall, Status> {
-    let (tpid, _, _, _) = replace_check(c, &a)?;
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
+    let (tpid, _, _, _, _) = replace_check(c, &a)?;
     let PCtx { mem, spaces, .. } = c;
     let space = spaces.get_mut(tpid);
     let token = space
@@ -1288,6 +1304,8 @@ pub fn process_replace_step<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     call: &mut ReplaceCall,
 ) -> Result<bool, Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let PCtx {
         procs,
         mem,
@@ -1332,14 +1350,15 @@ pub fn process_replace_end<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     call: &ReplaceCall,
 ) -> Option<Result<(), Status>> {
-    let (tpid, vid, perms, max_perms) = match replace_check(c, a) {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
+    let (tpid, vid, perms, max_perms, koid) = match replace_check(c, a) {
         Ok(x) => x,
         Err(s) => return Some(Err(s)),
     };
     if tpid != call.tpid {
         return Some(Err(Status::BadState));
     }
-    let koid = map_koid(c.objs, c.procs, c.me, a);
     replace_swap(c, call, (vid, koid, a[3] / 4096), (perms, max_perms))
 }
 
@@ -1421,6 +1440,8 @@ fn fam_large_geo<M: PhysMem>(
 
 /// A replacement refused or given up: the old regions as they were (`AddressSpace::replace_abort_in`). A target that is gone has nothing to put back.
 pub fn process_replace_abort<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, call: &ReplaceCall) {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let PCtx {
         procs, mem, spaces, ..
     } = c;
@@ -1501,6 +1522,8 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: [u64; 6],
 ) -> Result<ProtectCall, Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let (vaddr, length, flags) = (a[1], a[2], a[3]);
     let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
     if flags & !(PF_R | PF_W | PF_X) != 0
@@ -1509,7 +1532,7 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
     {
         return Err(Status::InvalidArgs);
     }
-    ready_target(c.procs, c.spaces, c.mem.jobs(), tpid)?;
+    ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let PCtx { mem, spaces, .. } = c;
     let perms = flag_perms(flags);
     spaces
@@ -1537,6 +1560,8 @@ pub fn process_protect_step<M: PhysMem, X: Machine>(
     n: usize,
     call: &mut ProtectCall,
 ) -> Result<bool, Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let PCtx {
         procs,
         machine,
@@ -1830,6 +1855,8 @@ fn proc_call_in<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     prebuilt: bool,
 ) -> Option<Reply> {
+    // (a section of its own: what an earlier section of the call left open is let go, as the kernel's new session has nothing open; OSP4 part 2)
+    c.mem.end();
     let r = match n {
         nr::PROCESS_MAP => process_map(a, c, prebuilt),
         nr::VMO_CREATE_CHILD => vmo_create_child(a, c),
@@ -1860,11 +1887,10 @@ fn process_map<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     prebuilt: bool,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
-    let (tpid, vid, max_perms, caller_job) = map_handles(c.objs, c.procs, c.me, a)?;
-    ready_target(c.procs, c.spaces, c.mem.jobs(), tpid)?;
+    let (tpid, vid, max_perms, caller_job, koid) = map_handles(c.objs, c.procs, c.me, a)?;
+    ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let (anywhere, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
     let vaddr = map_vaddr(c, tpid, (anywhere, vid), a)?;
-    let koid = map_koid(c.objs, c.procs, c.me, a);
     map_commit_target(
         c,
         (tpid, caller_job),
@@ -1892,17 +1918,24 @@ fn map_commit_target<M: PhysMem, X: Machine>(
     )
 }
 
-/// `process_map`'s handles: the target process, the VMO and the most the mapping may be raised to, and the caller's job.
+/// `process_map`'s handles: the target process, the VMO and the most the mapping may be raised to, the caller's job, and the VMO object's koid
+/// (`map_koid`): every object read before the call's memory section (OSP4 part 2: `OBJ` before `VMO` and `JOBS`).
 #[inline(never)]
 fn map_handles(
     objs: &Kobjs,
     procs: &ProcTable,
     me: u64,
     a: &[u64; 6],
-) -> Result<(u64, u64, Perms, JobId), Status> {
+) -> Result<(u64, u64, Perms, JobId, u64), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let (tpid, vid, max_perms) = resolve_map_args(objs, caller, Handle(a[0]), Handle(a[1]), a[5])?;
-    Ok((tpid, vid, max_perms, caller.job))
+    Ok((
+        tpid,
+        vid,
+        max_perms,
+        caller.job,
+        map_koid(objs, procs, me, a),
+    ))
 }
 
 /// The koid of the VMO object the caller's handle `a[1]` names (`Region::koid`, T208): what `process_map_info` reports of the mapping `process_map` makes. The
@@ -2200,33 +2233,59 @@ fn child_publish<M: PhysMem, X: Machine>(
         ..
     } = c;
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
-    let f = mem.fam(id);
     let rights = child_rights(
         ipc::resolve_entry(&caller.handles, Handle(source), Rights::NONE)
             .map_or(Rights::NONE, |e| e.rights),
         writable,
     );
-    let handle = match ipc::vmo_object_create_with(
+    // (the object is made with the family's section ended (OSP4 part 2: `OBJ` before `VMO` and `JOBS`), and its handle published only once the
+    // child is attached: nothing reaches the child before)
+    let obj = child_object(
         objs,
         caller.handles.held_mut(),
-        child,
-        rights,
-        &mut ipc::Quota::new(f.jobs.ledger(), payer),
-    ) {
-        Ok(h) => h,
-        Err(x) => {
-            let _ = f.vmos.release(f.mm, f.jobs, child);
-            return Err(x);
-        }
-    };
+        &mut **mem,
+        payer,
+        (id, child),
+    )?;
+    let f = mem.fam(id);
     f.vmos.child_attach(f.jobs, child, id, first, pages, mode);
     if mode == kcore::aspace::ChildMode::Snapshot {
         // (the fence goes up in the hold that attached the child: no write anywhere copies a page of either until the walk has taken the write
         // permission off every mapping of the source, T335 C)
         f.vmos.snapshot_fence(id, child);
+    }
+    mem.end();
+    let handle = ipc::object_publish(objs, caller.handles.held_mut(), obj, rights);
+    if mode == kcore::aspace::ChildMode::Snapshot {
         crate::walks::snapshot_walk(c, id, child);
     }
     Ok(handle.0)
+}
+
+/// `child_publish`'s object for the child, charged to `payer` and not yet published, made with the family's section ended; on a refusal the
+/// child goes again. A frame of its own (KT13).
+#[inline(never)]
+fn child_object<M: PhysMem>(
+    objs: &mut Kobjs,
+    table: &mut kcore::handle::HandleTable,
+    mem: &mut dyn MemAccess<M>,
+    payer: kcore::job::Payer,
+    (id, child): (u64, u64),
+) -> Result<kcore::object::ObjId, Status> {
+    mem.end();
+    match ipc::vmo_object_make(
+        objs,
+        table,
+        child,
+        &mut ipc::Quota::new(mem.ledger(), payer),
+    ) {
+        Ok(o) => Ok(o),
+        Err(x) => {
+            let f = mem.fam(id);
+            let _ = f.vmos.release(f.mm, f.jobs, child);
+            Err(x)
+        }
+    }
 }
 
 /// `vmo_create_child`'s source VMO (READ) and the job the child is charged to (MANAGE; the caller's own for handle 0), with the caller's job and
@@ -2256,8 +2315,8 @@ fn child_source<M: PhysMem>(
     }
     // (AC4: the job's creation policy, at the charge: the child's memory and its object are charged to the job the call names, the object through the payer, T329)
     let payer = mem
-        .jobs()
-        .admit(job, abi::deny::VMO)
+        .ledger()
+        .at(|j| j.admit(job, abi::deny::VMO))
         .map_err(crate::job_status)?;
     Ok((id, payer, writable))
 }
@@ -2313,12 +2372,12 @@ fn process_clone_handles<M: PhysMem, X: Machine>(
         .held_ref()
         .clone_plan(own)?;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
-    let jobs = mem.jobs();
+    let jobs = mem.ledger();
     target
         .handles
         .held_mut()
         .install_clone(objs, plan, |n| {
-            jobs.charge(job, kcore::job::Resource::KernelBytes, n)
+            jobs.at(|j| j.charge(job, kcore::job::Resource::KernelBytes, n))
                 .map_err(crate::job_status)
         })
         .map(|_| (None, None))
@@ -2457,15 +2516,37 @@ fn clone_check<M: PhysMem>(
     let vaddr = a[2];
     let (spid, tpid, caller_job) = clone_procs(objs, procs, me, a)?;
     let region = clone_region_of(procs, spaces, (spid, tpid), vaddr)?;
-    let target_job = clone_room(procs, spaces, mem.jobs(), tpid, (vaddr, region.pages))?;
+    let (target_job, vmo_job) = clone_jobs(
+        procs,
+        spaces,
+        mem,
+        (tpid, vaddr),
+        &region,
+        (caller_job, snapshot),
+    )?;
     Ok(CloneCall {
         tpid,
         vaddr,
-        vmo_job: clone_v1(procs, mem, &region, (caller_job, target_job), snapshot)?,
+        vmo_job,
         region,
         target_job,
         snapshot,
     })
+}
+
+/// `clone_check`'s jobs: the target's (with room for the region) and the VMO's (V1). A frame of its own (KT13).
+#[inline(never)]
+fn clone_jobs<M: PhysMem>(
+    procs: &ProcTable,
+    spaces: &crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    (tpid, vaddr): (u64, u64),
+    region: &kcore::aspace::RegionInfo,
+    (caller_job, snapshot): (JobId, bool),
+) -> Result<(JobId, JobId), Status> {
+    let target_job = clone_room(procs, spaces, mem.ledger(), tpid, (vaddr, region.pages))?;
+    let vmo_job = clone_v1(procs, mem, region, (caller_job, target_job), snapshot)?;
+    Ok((target_job, vmo_job))
 }
 
 /// The source's region that starts at `vaddr` (both processes running).
@@ -2496,12 +2577,12 @@ fn clone_region_of(
 fn clone_room(
     procs: &ProcTable,
     spaces: &crate::Spaces,
-    jobs: &Jobs,
+    jobs: &mut dyn JobsAt,
     tpid: u64,
     (vaddr, pages): (u64, u64),
 ) -> Result<JobId, Status> {
     let target = procs.get(&tpid).ok_or(Status::BadState)?;
-    target_room((target.job, spaces.get(tpid)), jobs, vaddr, pages)?;
+    jobs.at(|j| target_room((target.job, spaces.get(tpid)), j, vaddr, pages))?;
     Ok(target.job)
 }
 
@@ -2626,10 +2707,11 @@ fn clone_source(
 #[inline(never)]
 fn clone_tables(
     space: &mut AddressSpace,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     _: (u64, u64, JobId, bool),
 ) -> Result<(), Status> {
-    space.reserve_regions(jobs, 1).map_err(region_status)
+    jobs.at(|j| space.reserve_regions(j, 1))
+        .map_err(region_status)
 }
 
 /// The status a refused charge of a region or its tables is: QUOTA for the job's limit, NO_MEMORY for the machine's.
@@ -2695,7 +2777,7 @@ fn clone_map<M: PhysMem, X: Machine>(
     } = c;
     let tjob = procs.get(&tpid).ok_or(Status::BadState)?.job;
     let target = spaces.get_mut(tpid);
-    target.set_region_limit(mem.jobs().region_limit(tjob));
+    target.set_region_limit(mem.ledger().at(|j| j.region_limit(tjob)));
     let undo = |mem: &mut dyn MemAccess<M>| {
         if let Some(c) = child {
             let f = mem.fam(c);
@@ -2705,7 +2787,7 @@ fn clone_map<M: PhysMem, X: Machine>(
     // (the region's record and its page tables, charged to the target's job now: T297)
     if let Err(x) = clone_tables(
         &mut *target,
-        mem.jobs(),
+        mem.ledger(),
         (vaddr, region.pages, target_job, prebuilt),
     ) {
         undo(&mut **mem);
@@ -2762,6 +2844,8 @@ pub fn map_info_begin<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     call: &mut MapInfoCall,
 ) -> Result<(), Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let PCtx {
         objs,
         procs,
@@ -2821,6 +2905,8 @@ pub fn map_info_count<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     call: &mut MapInfoCall,
 ) -> bool {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     if call.at >= call.end {
         return true;
     }
@@ -2845,6 +2931,8 @@ pub fn map_info_finish<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     call: &MapInfoCall,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
+    // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
+    c.mem.end();
     let PCtx {
         procs,
         mem,
@@ -2919,7 +3007,7 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
         mem,
         ..
     } = c;
-    let jobs = mem.jobs();
+    let jobs = mem.ledger();
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
     // (AC4: the job `a[1]` names pays for the object, and its policy may forbid pressure objects)
@@ -2930,7 +3018,7 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
         jobs,
         (a[1], abi::deny::PRESSURE),
     )?;
-    let level = jobs.pressure_shown();
+    let level = jobs.at(|j| j.pressure_shown());
     ipc::pressure_object_create_in(
         objs,
         caller.handles.held_mut(),
@@ -2955,7 +3043,7 @@ fn resource_swap<M: PhysMem, X: Machine>(
         mem,
         ..
     } = c;
-    let jobs = mem.jobs();
+    let jobs = mem.ledger();
     let caller = procs.get_mut(me).ok_or(Status::BadState)?;
     ipc::resource_of(objs, &caller.handles, Handle(a[0]))?;
     // (AC4: the job `a[1]` names pays for the object; the swap resource is made only from the root resource, so it has no bit in the creation policy: an
@@ -2983,7 +3071,7 @@ fn process_self<M: PhysMem, X: Machine>(
         mem,
         ..
     } = c;
-    let jobs = mem.jobs();
+    let jobs = mem.ledger();
     let me = *me;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     let rights = Rights::PROCESS_SELF;
@@ -3019,7 +3107,7 @@ fn process_self<M: PhysMem, X: Machine>(
 fn self_view(
     objs: &mut Kobjs,
     p: &mut Process,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (me, rights): (u64, Rights),
     first: bool,
 ) -> Result<u64, Status> {

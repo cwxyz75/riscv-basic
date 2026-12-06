@@ -338,15 +338,26 @@ fn job<M: PhysMem, X: Machine>(
     c: &mut InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
-    let jobs = c.mem.jobs();
+    let jobs = c.mem.ledger();
     ipc::settle(c.objs, jobs);
+    let machine = c.machine;
+    jobs.at(|jobs| job_words(jobs, id, machine, w))
+}
+
+/// `job`'s words, read under the ledger (and nothing else: OSP4 part 2).
+fn job_words<X: Machine>(
+    jobs: &Jobs,
+    id: JobId,
+    machine: &X,
+    w: &mut Words<'_>,
+) -> Result<(), Status> {
     if !jobs.exists(id) {
         return Err(Status::BadState);
     }
     for r in RESOURCES {
         resource(jobs, id, r, w);
     }
-    scheduling(jobs, id, c.machine, w);
+    scheduling(jobs, id, machine, w);
     w.push(jobs.region_limit(id).min(abi::limits::MAX_REGIONS as u64));
     w.push(jobs.io_usage(id, IoResource::MappedPages).unwrap_or(0));
     w.push(jobs.io_limit(id, IoResource::MappedPages));

@@ -949,7 +949,7 @@ fn kill_and_stop_name_their_target_and_refuse_the_ended() {
 fn job_kill_victims(w: &mut W, me: u64, jh: abi::Handle) -> Result<(Vec<u64>, bool), Status> {
     let (job, inside) = ksys::job_kill_begin(&w.objs, &w.procs, &mut w.jobs, me, jh)?;
     let (mut v, mut after) = (Vec::new(), 0);
-    while let Some(p) = ksys::job_kill_next(&w.objs, &w.procs, &w.jobs, me, jh, job, after) {
+    while let Some(p) = ksys::job_kill_next(&w.objs, &w.procs, &mut w.jobs, me, jh, job, after) {
         v.push(p);
         after = p;
     }
@@ -1035,7 +1035,7 @@ fn thread_target_and_set_sched_rows() {
     );
     // set_sched: range of the priority and flags, then the job's maximum
     let a = |prio, flags| [th.0, prio, flags, 0, 0, 0];
-    let jobs = &w.jobs;
+    let jobs = &mut w.jobs;
     assert_eq!(
         ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(0, 0)),
         Err(Status::InvalidArgs)
@@ -1063,7 +1063,7 @@ fn thread_target_and_set_sched_rows() {
         )
         .unwrap();
     w.procs.get_mut(&2).unwrap().job = low;
-    let jobs = &w.jobs;
+    let jobs = &mut w.jobs;
     assert_eq!(
         ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(6, 0)),
         Err(Status::AccessDenied),
@@ -1719,12 +1719,14 @@ fn the_count_of_committed_pages_runs_in_slices_of_bounded_leaves_and_skips_holes
     let buf = info_buffer(&mut w);
     // (the sections the kernel runs apart: begin, the slices, finish; the record comes back through the caller's buffer)
     let run_sized = |w: &mut W, ph: u64, at: u64, size: u64| -> (u64, u32) {
+        let mut spaces = ksys::Spaces::every(&w.procs).unwrap();
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
         let mut c = PCtx {
-            spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+            spaces: &mut spaces,
             objs: &mut w.objs,
             procs: &mut w.procs,
             me: 1,
-            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            mem: &mut mem,
             machine: &mut w.tlb,
         };
         let mut call = ksys::MapInfoCall::default();
@@ -1735,6 +1737,8 @@ fn the_count_of_committed_pages_runs_in_slices_of_bounded_leaves_and_skips_holes
             assert!(slices < 1000, "the count makes progress");
         }
         ksys::map_info_finish(&mut c, &call).unwrap();
+        drop(mem);
+        drop(spaces);
         let rec = read_buf(w, buf, 64);
         (
             u64::from_le_bytes(rec[56..64].try_into().unwrap()),
@@ -3275,12 +3279,13 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
     put(&mut w, 2, VA + 4096, 9);
     let a = [ph, n, VA + 4096, 0, 2 * 4096, R | REPLACE];
     let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     let mut c = PCtx {
         spaces: &mut held,
         objs: &mut w.objs,
         procs: &mut w.procs,
         me: 1,
-        mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        mem: &mut mem,
         machine: &mut w.tlb,
     };
     let call = ksys::process_replace_begin(&mut c, a).expect("begins");
@@ -3301,6 +3306,7 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
         .expect("handled")
         .expect("beside the range");
     ksys::process_replace_abort(&mut c, &call);
+    drop(mem);
     drop(held);
     // given up: the old mapping as it was, and the calls go through
     assert_eq!(byte(&mut w, 2, VA + 4096), 9);
