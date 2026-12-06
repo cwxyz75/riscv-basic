@@ -3,6 +3,7 @@
 //! [`Registry`] and a [`HandleTable`]; the syscall layer only copies bytes in and out.
 
 use crate::handle::{Entry, HandleTable};
+use crate::hview::Lookup;
 use crate::job::{JobId, Jobs, Payer, Resource};
 use crate::object::{ObjId, Object, PairTo, Registry};
 use abi::limits::{
@@ -843,7 +844,7 @@ pub struct ObjRef<'a> {
 /// another kind), ACCESS_DENIED (the handle lacks `need`).
 pub fn resolve<'a>(
     reg: &'a Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     kind: Option<u64>,
     need: Rights,
@@ -865,7 +866,7 @@ pub fn resolve<'a>(
 
 /// The handle's own entry (its object and its rights) in `table`, through a handle that carries `need`: [`resolve`] without the object, for a caller that
 /// holds a table and no registry. BAD_HANDLE, ACCESS_DENIED. [`resolve`] is this and then the object.
-pub fn resolve_entry(table: &HandleTable, h: Handle, need: Rights) -> Result<Entry, Status> {
+pub fn resolve_entry(table: &dyn Lookup, h: Handle, need: Rights) -> Result<Entry, Status> {
     let entry = table.get(h)?;
     if !entry.rights.contains(need) {
         return Err(Status::AccessDenied);
@@ -1132,7 +1133,7 @@ pub const fn queue_room_bytes(n: usize) -> u64 {
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: `channel_of` resolved a channel
 pub fn channel_reserve_queue(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     jobs: &mut Jobs,
 ) -> Result<(), Status> {
@@ -1183,7 +1184,7 @@ pub struct ExceptionMessage<'a> {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the sizes are fixed and small (40 bytes, two entries)
 pub fn exception_send(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     ch: Handle,
     m: &ExceptionMessage<'_>,
     (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
@@ -1252,7 +1253,7 @@ fn exception_object(reg: &mut Kobjs, e: &ExceptionObj, job: Option<JobId>) -> Ob
 #[inline(never)]
 fn exception_peer(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     ch: Handle,
     len: usize,
 ) -> Result<ObjId, Status> {
@@ -1293,7 +1294,7 @@ impl From<Status> for ReadError {
 }
 
 /// Resolve `h` to a channel object, checking the type and a right.
-fn channel_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<ObjId, Status> {
+fn channel_of(reg: &Kobjs, table: &dyn Lookup, h: Handle, need: Rights) -> Result<ObjId, Status> {
     resolve(reg, table, h, Some(abi::info::kind::CHANNEL), need).map(|r| r.id)
 }
 
@@ -1387,7 +1388,7 @@ pub fn channel_write_from(
 )] // INVARIANT: as `channel_write_from`
 fn channel_write_checks(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     ch: Handle,
     data: &[u8],
     handles: &[Handle],
@@ -1414,7 +1415,7 @@ fn channel_write_checks(
 }
 
 /// Every handle of a message names something (`channel_write_checks`; each step a frame of its own: KT13).
-fn handles_resolve(table: &HandleTable, handles: &[Handle]) -> Result<(), Status> {
+fn handles_resolve(table: &dyn Lookup, handles: &[Handle]) -> Result<(), Status> {
     for &h in handles {
         table.get(h)?;
     }
@@ -1423,7 +1424,7 @@ fn handles_resolve(table: &HandleTable, handles: &[Handle]) -> Result<(), Status
 
 /// Every handle of a message may be transferred, and none appears twice.
 #[allow(clippy::indexing_slicing)] // INVARIANT: i < handles.len()
-fn handles_transferable(table: &HandleTable, handles: &[Handle]) -> Result<(), Status> {
+fn handles_transferable(table: &dyn Lookup, handles: &[Handle]) -> Result<(), Status> {
     for &h in handles {
         table.check_transferable(h)?;
     }
@@ -1445,7 +1446,7 @@ fn handles_transferable(table: &HandleTable, handles: &[Handle]) -> Result<(), S
 )] // INVARIANT: `me` was resolved as a channel and the handles were validated; the sizes are bounded
 fn write_peer(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     me: ObjId,
     handles: &[Handle],
     data_len: usize,
@@ -1797,7 +1798,7 @@ fn commit_entries(reg: &Kobjs, me: ObjId, i: usize, n: usize) -> Result<Vec<Entr
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: `channel_of` resolved a channel
 fn commit_find(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     ch: Handle,
     claim: &ReadClaim,
 ) -> Result<(ObjId, usize, usize), CommitError> {
@@ -1911,7 +1912,7 @@ pub fn event_create_in(
 /// Clear then set user signals on an event.
 pub fn event_signal(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     ev: Handle,
     clear: u32,
     set: u32,
@@ -1929,7 +1930,7 @@ pub fn event_signal(
 }
 
 /// The signal word of the object a handle names.
-pub fn signals_of(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<u32, Status> {
+pub fn signals_of(reg: &Kobjs, table: &dyn Lookup, h: Handle) -> Result<u32, Status> {
     let r = resolve(reg, table, h, None, Rights::NONE)?;
     object_signals(reg, r.id).ok_or(Status::BadHandle)
 }
@@ -2292,7 +2293,7 @@ fn scan_ready<'a>(reg: &'a Kobjs, p: &'a PortObj) -> impl Iterator<Item = u64> +
 
 // --- sockets ---
 
-fn socket_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<ObjId, Status> {
+fn socket_of(reg: &Kobjs, table: &dyn Lookup, h: Handle, need: Rights) -> Result<ObjId, Status> {
     resolve(reg, table, h, Some(abi::info::kind::SOCKET), need).map(|r| r.id)
 }
 
@@ -2340,7 +2341,7 @@ pub fn socket_create_in(
 /// rights, size.
 pub fn socket_write_check(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     len: usize,
 ) -> Result<(), Status> {
@@ -2355,7 +2356,7 @@ pub fn socket_write_check(
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: buf.len() <= SOCKET_BUFFER is the buffer's own bound
 pub fn socket_write_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     data: &[u8],
     jobs: &mut Jobs,
@@ -2450,7 +2451,7 @@ fn socket_append(
 /// destination before anything is removed), or the error a read would give.
 pub fn socket_peek(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     max: usize,
 ) -> Result<usize, Status> {
@@ -2461,7 +2462,7 @@ pub fn socket_peek(
 /// gives. The syscall layer copies them out (`claimed_stream`) and then takes them (`socket_commit`).
 pub fn socket_claim(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     max: usize,
 ) -> Result<(ReadClaim, usize), Status> {
@@ -2512,7 +2513,7 @@ pub fn claimed_stream<'a>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `taken` counts bytes, and no stream carries 2^64 of them
 pub fn socket_commit(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     claim: &ReadClaim,
     n: usize,
@@ -2543,7 +2544,7 @@ pub fn socket_commit(
 /// Remove and return up to `max` bytes (see [`socket_peek`]).
 pub fn socket_read_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     max: usize,
     jobs: &mut Jobs,
@@ -2567,7 +2568,7 @@ pub fn socket_read_in(
 /// Close this end's write side (half-close): the peer drains what is queued and then reads
 /// end-of-stream; this end can still read; its own writes now fail with BAD_STATE. Idempotent.
 /// Rights: WRITE.
-pub fn socket_shutdown(reg: &mut Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
+pub fn socket_shutdown(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
     let me = socket_of(reg, table, h, Rights::WRITE)?;
     if let Some(KObj::Socket(s)) = reg.get_mut(me) {
         s.shut = true;
@@ -2578,7 +2579,7 @@ pub fn socket_shutdown(reg: &mut Kobjs, table: &HandleTable, h: Handle) -> Resul
 
 // --- ports ---
 
-fn port_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<ObjId, Status> {
+fn port_of(reg: &Kobjs, table: &dyn Lookup, h: Handle, need: Rights) -> Result<ObjId, Status> {
     resolve(reg, table, h, Some(abi::info::kind::PORT), need).map(|r| r.id)
 }
 
@@ -2631,7 +2632,7 @@ fn prune_port(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId) {
 
 pub fn port_bind_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     object: Handle,
     mask: u64,
@@ -2646,7 +2647,7 @@ pub fn port_bind_in(
 #[allow(clippy::too_many_arguments)]
 pub fn port_bind_flags_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     object: Handle,
     mask: u64,
@@ -2663,7 +2664,7 @@ pub fn port_bind_flags_in(
 /// `ObjId` order, the port the one that changes (each half of the call a frame of its own: KT13).
 fn bind_checks(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     object: Handle,
     mask: u64,
@@ -2845,7 +2846,7 @@ fn remove_binding(reg: &mut Kobjs, port: ObjId, slot: u32, obj: ObjId) {
 
 pub fn port_unbind_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     key: u64,
     jobs: &mut Jobs,
@@ -2973,7 +2974,7 @@ fn report_binding(reg: &mut Kobjs, port_obj: ObjId, head: u32) -> PortItem {
 /// for `user_ok`.
 pub fn port_poll_one_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     jobs: &mut Jobs,
     user_ok: bool,
@@ -2991,7 +2992,7 @@ pub fn port_poll_one_in(
 /// record of 16 bytes); `None` if nothing is ready. The tests of bindings use it.
 pub fn port_poll_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     jobs: &mut Jobs,
 ) -> Result<Option<(u64, u32)>, Status> {
@@ -3003,7 +3004,7 @@ pub fn port_poll_in(
 
 /// How many items the port lists now: an upper bound on what a poll gives (pruning only removes), so a caller can reserve its buffer before the poll takes
 /// anything. Needs WAIT on the port.
-pub fn port_listed_in(reg: &Kobjs, table: &HandleTable, port: Handle) -> Result<usize, Status> {
+pub fn port_listed_in(reg: &Kobjs, table: &dyn Lookup, port: Handle) -> Result<usize, Status> {
     let port_obj = port_of(reg, table, port, Rights::WAIT)?;
     match reg.get(port_obj) {
         Some(KObj::Port(p)) => Ok(p.listed),
@@ -3016,7 +3017,7 @@ pub fn port_listed_in(reg: &Kobjs, table: &HandleTable, port: Handle) -> Result<
 /// is the first item the call is BUFFER_TOO_SMALL. Empty if nothing is ready. Needs WAIT on the port.
 pub fn port_poll_many_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     jobs: &mut Jobs,
     max: usize,
@@ -3052,7 +3053,7 @@ pub fn port_poll_many_in(
 /// the slot); QUOTA (the port's job is at its queued-data limit). Nothing changes on an error. The port is touched, so its waiters look again.
 pub fn port_queue_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     key: u64,
     payload: [u8; abi::port_packet::PAYLOAD_BYTES],
@@ -3086,7 +3087,7 @@ pub fn port_queue_in(
 /// is ready at once if its object's signals match now. Rights: MANAGE on the port.
 pub fn port_rearm_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     key: u64,
     jobs: &mut Jobs,
@@ -3116,7 +3117,7 @@ pub fn port_rearm_in(
 /// The identity of the object a handle names, and of its peer (0 if it has none or the peer is
 /// gone): `(koid, peer_koid)`. A process can use it to see that two handles it holds are the two
 /// ends of one channel.
-pub fn object_info(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<(u64, u64), Status> {
+pub fn object_info(reg: &Kobjs, table: &dyn Lookup, h: Handle) -> Result<(u64, u64), Status> {
     let r = resolve(reg, table, h, None, Rights::NONE)?;
     let peer = r
         .obj
@@ -3161,7 +3162,7 @@ pub fn swap_object_create_in(
 
 /// Check that `h` is a swap resource handle with MANAGE (the right to set a job's NONPAGED flag). A root resource is not one: BAD_HANDLE for a handle that
 /// is not there, WRONG_TYPE for any other object (the root resource included: the swap resource is its own, narrower, grant), ACCESS_DENIED without MANAGE.
-pub fn swap_of(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
+pub fn swap_of(reg: &Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
     resolve(reg, table, h, Some(abi::info::kind::SWAP), Rights::MANAGE).map(|_| ())
 }
 
@@ -3181,7 +3182,7 @@ pub fn debug_object_create_in(
 }
 
 /// Check that `h` is a debug resource handle with the right `need` (WRITE to write, INSPECT to read a counter).
-pub fn debug_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<(), Status> {
+pub fn debug_of(reg: &Kobjs, table: &dyn Lookup, h: Handle, need: Rights) -> Result<(), Status> {
     resolve(reg, table, h, Some(abi::info::kind::DEBUG), need).map(|_| ())
 }
 
@@ -3240,7 +3241,7 @@ pub fn vector_object_create_in(
 /// An interrupt object handle that carries `need`: the object and its vector route (`None` for a wired source).
 pub fn interrupt_kind_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, Option<VectorRef>), Status> {
@@ -3254,7 +3255,7 @@ pub fn interrupt_kind_of(
 /// The source of an interrupt object handle that carries `need`.
 pub fn interrupt_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, u32), Status> {
@@ -3376,7 +3377,7 @@ pub fn iodomain_object_create_in(
 /// The domain of a device-domain handle that carries `need`: (object, store domain, job).
 pub fn iodomain_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: impl Into<Need<kind::Domain>>,
 ) -> Result<IoDomainRef, Status> {
@@ -3431,7 +3432,7 @@ pub fn iodomain_mark_destroyed(reg: &mut Kobjs, obj: ObjId) -> bool {
 }
 
 /// Check that `h` is a root resource handle with MANAGE (the right to mint).
-pub fn resource_of(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
+pub fn resource_of(reg: &Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
     resolve(
         reg,
         table,
@@ -3585,7 +3586,7 @@ pub fn timer_create_in(
 /// The timer behind a handle that carries `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED): its object and its slot.
 fn timer_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: impl Into<Need<kind::Timer>>,
 ) -> Result<(ObjId, u32), Status> {
@@ -3603,7 +3604,7 @@ fn timer_of(
 }
 
 /// The handle checks of `timer_set` alone (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED), before the record is read: the record's errors come after them.
-pub fn timer_set_check(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
+pub fn timer_set_check(reg: &Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
     timer_of(reg, table, h, abi::rights::TimerRights::SET).map(|_| ())
 }
 
@@ -3612,7 +3613,7 @@ pub fn timer_set_check(reg: &Kobjs, table: &HandleTable, h: Handle) -> Result<()
 /// the table of clocks was full when it was made). A subject that has ended is [`crate::timer::CpuSubject::Gone`].
 fn cpu_subject_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     clock: u64,
     h: Handle,
 ) -> Result<crate::timer::CpuSubject, Status> {
@@ -3650,7 +3651,7 @@ fn cpu_subject_of(
 /// [`crate::timer::MAX_CPU_TIMERS`]. Nothing changes on an error. The signal changing is touched, so waiters and ports see it in the same commit.
 pub fn timer_set_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     env: &crate::timer::Env,
     (spec, subject): (crate::timer::Spec, u64),
@@ -3679,7 +3680,7 @@ pub fn timer_set_in(
 /// handle is resolved.
 pub fn timer_set_cpu_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     spec: crate::timer::Spec,
     subject: crate::timer::CpuSubject,
@@ -3692,7 +3693,7 @@ pub fn timer_set_cpu_in(
 }
 
 /// `timer_cancel` (OF1): disarm, clear the signal and the count.
-pub fn timer_cancel_in(reg: &mut Kobjs, table: &HandleTable, h: Handle) -> Result<(), Status> {
+pub fn timer_cancel_in(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
     let (obj, slot) = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
     if reg.timers.cancel(slot) {
         reg.settle(obj);
@@ -3703,7 +3704,7 @@ pub fn timer_cancel_in(reg: &mut Kobjs, table: &HandleTable, h: Handle) -> Resul
 /// `timer_take` (OF1): the expirations since the last set or take, and clear them (the signal goes down).
 pub fn timer_take_in(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     env: &crate::timer::Env,
 ) -> Result<u64, Status> {
@@ -3719,7 +3720,7 @@ pub fn timer_take_in(
 /// What `object_get_info`'s TIMER topic shows of the timer behind `h` (needs INSPECT).
 pub fn timer_reading(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     now: u64,
 ) -> Result<crate::timer::Reading, Status> {
@@ -3768,7 +3769,7 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
 /// The job behind a job handle that carries `need`.
 pub fn job_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: impl Into<Need<kind::Job>>,
 ) -> Result<JobId, Status> {
@@ -3788,7 +3789,7 @@ pub fn job_of(
 
 /// The job a creating call charges (AC4, SYSCALLS.md P5): 0 is the caller's own job `own`; any other value must be a job handle with MANAGE (BAD_HANDLE, WRONG_TYPE,
 /// ACCESS_DENIED, in that order, as `job_of` gives them). A job handle is how a program names a job (J3): 0 names only the caller's own.
-pub fn payer_of(reg: &Kobjs, table: &HandleTable, own: JobId, value: u64) -> Result<JobId, Status> {
+pub fn payer_of(reg: &Kobjs, table: &dyn Lookup, own: JobId, value: u64) -> Result<JobId, Status> {
     if value == 0 {
         Ok(own)
     } else {
@@ -3815,7 +3816,7 @@ pub fn pager_object_create_in(
 }
 
 /// The pager id behind a pager handle that carries `need`.
-pub fn pager_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Result<u64, Status> {
+pub fn pager_of(reg: &Kobjs, table: &dyn Lookup, h: Handle, need: Rights) -> Result<u64, Status> {
     match resolve(reg, table, h, Some(abi::info::kind::PAGER), need)?.obj {
         KObj::Pager(id) => Ok(*id),
         _ => Err(Status::WrongType),
@@ -3825,7 +3826,7 @@ pub fn pager_of(reg: &Kobjs, table: &HandleTable, h: Handle, need: Rights) -> Re
 /// The VMO store id behind a VMO handle that carries `need`.
 pub fn vmo_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: impl Into<Need<kind::Vmo>>,
 ) -> Result<u64, Status> {
@@ -3945,7 +3946,7 @@ pub fn process_take_kernel_hold(reg: &mut Kobjs, obj: ObjId) -> Option<Handle> {
 /// The process object behind a process handle that carries `need`: its id and state.
 pub fn process_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: impl Into<Need<kind::Process>>,
 ) -> Result<(ObjId, u64, bool, i32), Status> {
@@ -4030,7 +4031,7 @@ pub fn exception_object_create_in(
 /// The exception behind a handle that carries `need`: a copy of what it says and whether it is resolved.
 pub fn exception_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, ExceptionObj), Status> {
@@ -4056,7 +4057,7 @@ pub fn exception_of(
 
 /// Mark the exception object resolved (it is acted on once).
 /// Has the peer of channel end `h` (a handle in `table`) closed its end?
-pub fn channel_peer_closed(reg: &Kobjs, table: &HandleTable, h: Handle) -> bool {
+pub fn channel_peer_closed(reg: &Kobjs, table: &dyn Lookup, h: Handle) -> bool {
     match resolve(reg, table, h, Some(abi::info::kind::CHANNEL), Rights::NONE) {
         Ok(ObjRef {
             obj: KObj::Channel(c),
@@ -4135,7 +4136,7 @@ pub fn thread_object_promised(
 /// The thread object behind a thread handle that carries `need`: (terminated, exit code).
 pub fn thread_of(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: Rights,
 ) -> Result<(bool, i32), Status> {
@@ -4148,7 +4149,7 @@ pub fn thread_of(
 /// What the THREAD topic's CPU time needs (AB6): the thread object, its process, whether it has ended, and its final CPU nanoseconds (meaningful once ended).
 pub fn thread_cpu_info(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: Rights,
 ) -> Result<(ObjId, u64, bool, u64), Status> {
@@ -4162,7 +4163,7 @@ pub fn thread_cpu_info(
 /// What the PROCESS topic's CPU time needs (AB6): its pid, whether it has ended, and the CPU nanoseconds of its ended threads (all of them once it has ended).
 pub fn process_cpu_info(
     reg: &Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     need: Rights,
 ) -> Result<(u64, bool, u64), Status> {
@@ -4281,7 +4282,7 @@ pub fn channel_read_txid(
 }
 pub fn socket_write(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     data: &[u8],
 ) -> Result<usize, Status> {
@@ -4289,7 +4290,7 @@ pub fn socket_write(
 }
 pub fn socket_read(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     max: usize,
 ) -> Result<Vec<u8>, Status> {
@@ -4297,7 +4298,7 @@ pub fn socket_read(
 }
 pub fn port_bind(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     object: Handle,
     mask: u64,
@@ -4307,7 +4308,7 @@ pub fn port_bind(
 }
 pub fn port_unbind(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     key: u64,
 ) -> Result<(), Status> {
@@ -4317,7 +4318,7 @@ pub fn port_unbind(
 /// 16 bytes).
 pub fn port_poll_many(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     max: usize,
 ) -> Result<Vec<(u64, u32)>, Status> {
@@ -4334,7 +4335,7 @@ pub fn port_poll_many(
 /// A poll for one signal packet (see `port_poll_many`).
 pub fn port_poll(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
 ) -> Result<Option<(u64, u32)>, Status> {
     Ok(
@@ -4347,7 +4348,7 @@ pub fn port_poll(
 /// `port_queue` with no ledger (the tests).
 pub fn port_queue(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     port: Handle,
     key: u64,
     payload: [u8; abi::port_packet::PAYLOAD_BYTES],
@@ -4360,7 +4361,7 @@ pub fn port_queue(
 /// (`NoMemory`), and nothing is changed on an error. `BadHandle` for a handle that is not a live channel end, `BadState` for an end whose peer has gone already.
 pub fn channel_watch_peer_close(
     reg: &mut Kobjs,
-    table: &HandleTable,
+    table: &dyn Lookup,
     h: Handle,
     kind: usize,
     tag: u64,

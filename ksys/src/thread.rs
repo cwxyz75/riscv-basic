@@ -609,7 +609,7 @@ fn spawn_object(
     // (AC4: the thread's object is charged to the job the thread is, the target process's, not the caller's)
     match ipc::thread_object_create_in(
         objs,
-        &mut caller.handles,
+        caller.handles.held_mut(),
         args.tpid,
         &mut Quota::new(jobs, payer),
     ) {
@@ -662,7 +662,7 @@ fn undo_spawn(
 ) {
     if let Some((h, _)) = made {
         if let Some(c) = procs.get_mut(&me) {
-            let _ = c.handles.close(objs, h);
+            let _ = c.handles.held_mut().close(objs, h);
         }
     }
     credit_thread(jobs, tjob);
@@ -1041,7 +1041,7 @@ fn start_ready(us: &UserState, tpid: u64, no_bootstrap: bool) -> Result<(), Stat
     if target.state != crate::ProcState::Created
         || target.exit_code.is_some()
         || target.killed.is_some()
-        || (!no_bootstrap && target.handles.slot_count() != 0)
+        || (!no_bootstrap && target.handles.held_ref().slot_count() != 0)
     {
         return Err(Status::BadState);
     }
@@ -1088,7 +1088,7 @@ fn start_lib<M: PhysMem>(
     let t = us.procs.get_mut(&tpid).expect("target exists");
     // (no room for the bootstrap handle when there is none: OD238)
     if !no_bootstrap {
-        if let Err(e) = t.handles.reserve(1) {
+        if let Err(e) = t.handles.held_mut().reserve(1) {
             credit_thread(mem.jobs(), tjob);
             return Err(e);
         }
@@ -1127,7 +1127,7 @@ fn start_commit<M: PhysMem>(
     let bh = Handle(a[3]);
     let first_gen = us.first_handle_gen;
     let caller = procs.get_mut(&me).expect("caller exists");
-    let moved = match caller.handles.remove_for_transfer(objs, bh) {
+    let moved = match caller.handles.held_mut().remove_for_transfer(objs, bh) {
         Ok(m) => m,
         Err(e) => {
             undo_lib(spaces.get_mut(tpid), mem, map, tjob, (lib, span));
@@ -1174,6 +1174,7 @@ fn insert_bootstrap(
 ) {
     let first = target
         .handles
+        .held_mut()
         .insert(objs, moved.obj, moved.rights)
         .expect("an empty table has room, and its memory was reserved");
     assert_eq!(
@@ -1182,7 +1183,7 @@ fn insert_bootstrap(
         "the bootstrap channel must be handle 1"
     );
     // (AB3, test builds: the generations the later handles start at; the bootstrap handle above is value 1 by the ABI)
-    target.handles.set_first_generation(first_gen);
+    target.handles.held_mut().set_first_generation(first_gen);
 }
 
 /// The end of `process_start`: the first thread's start (at the default priority, clamped to its job's maximum; the system library's base in

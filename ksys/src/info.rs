@@ -13,7 +13,8 @@ use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
 use kcore::aspace::AddressSpace;
-use kcore::handle::HandleTable;
+
+use kcore::hview::Lookup;
 use kcore::ipc::{self, KObj, Kobjs};
 use kcore::job::{IoResource, JobId, Jobs, Resource};
 use kcore::name::DisplayName;
@@ -34,7 +35,7 @@ pub struct SchedReading {
 /// ([`object_get_info`]); a host test that has no process table gives an empty one.
 pub struct InfoCtx<'a, M: PhysMem, X: Machine> {
     pub objs: &'a mut Kobjs,
-    pub handles: &'a HandleTable,
+    pub handles: &'a dyn Lookup,
     pub procs: &'a crate::ProcTable,
     pub mem: &'a mut dyn MemAccess<M>,
     pub machine: &'a X,
@@ -425,7 +426,7 @@ enum Named {
 /// WRONG_TYPE (a kind that has no name), ACCESS_DENIED (without `need`: INSPECT to read, SET_NAME to set); then where the name is kept.
 #[inline(never)]
 fn name_target<X: Machine>(
-    handles: &HandleTable,
+    handles: &dyn Lookup,
     objs: &Kobjs,
     procs: &crate::ProcTable,
     machine: &X,

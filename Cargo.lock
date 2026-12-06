@@ -349,6 +349,7 @@ dependencies = [
 name = "klock"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "kcore",
  "loom",
  "shuttle",

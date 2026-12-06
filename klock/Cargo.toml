@@ -5,6 +5,7 @@ edition = "2021"
 description = "OS track: the kernel spinlock type and the lock-order checker (SCHED-SMP-SPEC 3.4). The one pure-side crate allowed `unsafe`."
 
 [dependencies]
+abi = { path = "../abi" }
 kcore = { path = "../kcore" }
 
 [target.'cfg(loom)'.dev-dependencies]

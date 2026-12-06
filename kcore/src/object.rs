@@ -112,6 +112,11 @@ impl PairTo {
 }
 
 impl ObjId {
+    /// The id from its two parts (the published copy of a handle table's slot keeps them in atomic words, OSP3).
+    pub(crate) fn from_parts(index: u32, gen: u64) -> ObjId {
+        ObjId { index, gen }
+    }
+
     pub(crate) fn index(self) -> u32 {
         self.index
     }

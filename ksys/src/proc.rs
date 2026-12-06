@@ -10,7 +10,7 @@ use abi::Handle;
 use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::aspace::Vmos;
-use kcore::handle::HandleTable;
+
 use kcore::ipc::{self, Kobjs};
 use kcore::job::{JobId, Jobs, Payer};
 use kcore::mapwalk::{MapperWalk, Visit, WalkStep};
@@ -171,7 +171,9 @@ pub struct Process {
     /// The address space behind its `AS` lock (L17): shared by `Arc` so a syscall can hold the locks of the spaces it touches ([`klock::aslock::AsCell::hold`])
     /// while the process table is borrowed as the pure code likes.
     pub aspace: alloc::sync::Arc<klock::aslock::AsCell>,
-    pub handles: kcore::fbox::FBox<HandleTable>,
+    /// The process's handle table behind its `HT` lock (OSP3): changed through `lock`, read through `Lookup` with no lock. `HtCell::get_mut` is for what builds a
+    /// process before anything can see it and for the host tests (`scripts/check_docs.py` keeps it out of the kernel's call paths).
+    pub handles: kcore::fbox::FBox<klock::htcell::HtCell>,
     /// The address-space identifier and the generation it was allocated in (L18); the allocator is `UserState::asids`.
     pub tag: kcore::asid::AsTag,
     pub vmos: Vec<u64>,
@@ -2204,7 +2206,7 @@ fn child_publish<M: PhysMem, X: Machine>(
     );
     let handle = match ipc::vmo_object_create_with(
         objs,
-        &mut caller.handles,
+        caller.handles.held_mut(),
         child,
         rights,
         &mut ipc::Quota::new(f.jobs.ledger(), payer),
@@ -2306,11 +2308,13 @@ fn process_clone_handles<M: PhysMem, X: Machine>(
         .get(&spid)
         .ok_or(Status::BadState)?
         .handles
+        .held_ref()
         .clone_plan(own)?;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     let jobs = mem.jobs();
     target
         .handles
+        .held_mut()
         .install_clone(objs, plan, |n| {
             jobs.charge(job, kcore::job::Resource::KernelBytes, n)
                 .map_err(crate::job_status)
@@ -2358,11 +2362,11 @@ fn clone_handles_check(
     }
     let job = target.job;
     // (never held a handle: a table that was used and emptied is refused as well, as `start_ready` refuses it)
-    if target.handles.slot_count() != 0 {
+    if target.handles.held_ref().slot_count() != 0 {
         return Err(Status::BadState);
     }
     // (KW1, AC7: the copy walks every slot of the source, and of the plan, in one section: a table of more slots is TOO_BIG, before any effect)
-    if source.handles.slot_count() > abi::limits::CLONE_HANDLE_SLOTS {
+    if source.handles.held_ref().slot_count() > abi::limits::CLONE_HANDLE_SLOTS {
         return Err(Status::TooBig);
     }
     Ok((spid, tpid, job))
@@ -2927,7 +2931,7 @@ fn memory_pressure_create<M: PhysMem, X: Machine>(
     let level = jobs.pressure_shown();
     ipc::pressure_object_create_in(
         objs,
-        &mut caller.handles,
+        caller.handles.held_mut(),
         level,
         &mut ipc::Quota::new(jobs, payer),
     )
@@ -2957,7 +2961,7 @@ fn resource_swap<M: PhysMem, X: Machine>(
     let job = ipc::payer_of(objs, &caller.handles, caller.job, a[1])?;
     ipc::swap_object_create_in(
         objs,
-        &mut caller.handles,
+        caller.handles.held_mut(),
         &mut ipc::Quota::new(jobs, Payer::unpoliced(job)),
     )
     .map(|h| (Some(h.0), None))
@@ -2981,10 +2985,10 @@ fn process_self<M: PhysMem, X: Machine>(
     let me = *me;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     let rights = Rights::PROCESS_SELF;
-    if p.handles.room() < 1 {
+    if p.handles.held_ref().room() < 1 {
         return Err(Status::Quota);
     }
-    if p.handles.reserve(1).is_err() {
+    if p.handles.held_mut().reserve(1).is_err() {
         return Err(Status::NoMemory);
     }
     // A process its parent created has a kill-on-close object (the parent's handle to it); the child's own view must not be
@@ -2998,6 +3002,7 @@ fn process_self<M: PhysMem, X: Machine>(
             objs.retain(obj);
             let h = p
                 .handles
+                .held_mut()
                 .insert(objs, obj, rights)
                 .expect("room was checked");
             Ok((Some(h.0), None))
@@ -3020,17 +3025,17 @@ fn self_view(
     // (a view of the caller's own process, which no creating call makes: an unpoliced charge, T329)
     let (h, obj) = ipc::process_object_create_in(
         objs,
-        &mut p.handles,
+        p.handles.held_mut(),
         me,
         false,
         &mut ipc::Quota::new(jobs, Payer::unpoliced(job)),
     )?;
     // narrow the default rights: a self handle cannot be sent away (a table whose last free slot is on its last
     // generation refuses the replace: give the new object back)
-    let h = match p.handles.replace(objs, h, rights) {
+    let h = match p.handles.held_mut().replace(objs, h, rights) {
         Ok(h) => h,
         Err(e) => {
-            let _ = p.handles.close(objs, h);
+            let _ = p.handles.held_mut().close(objs, h);
             return Err(e);
         }
     };

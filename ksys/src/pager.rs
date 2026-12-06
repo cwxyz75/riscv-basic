@@ -56,13 +56,14 @@ fn pager_room(
         jobs,
         (value, abi::deny::PAGER | abi::deny::CHANNEL),
     )?;
-    if caller.handles.room() < 2 {
+    if caller.handles.held_ref().room() < 2 {
         return Err(Status::Quota);
     }
     us.procs
         .get_mut(&me)
         .ok_or(Status::BadState)?
         .handles
+        .held_mut()
         .reserve(2)
         .map_err(|_| Status::NoMemory)?;
     us.pager_ends.reserve(1).map_err(|_| Status::NoMemory)?;
@@ -92,7 +93,11 @@ fn pager_make(
     let entry = ktable
         .remove_for_transfer(objs, user_end)
         .map_err(|_| Status::BadState)?;
-    let handles = &mut procs.get_mut(&me).ok_or(Status::BadState)?.handles;
+    let handles = procs
+        .get_mut(&me)
+        .ok_or(Status::BadState)?
+        .handles
+        .held_mut();
     let ch = match handles.insert(objs, entry.obj, entry.rights) {
         Ok(h) => h,
         Err(e) => {

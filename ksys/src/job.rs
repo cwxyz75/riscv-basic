@@ -88,7 +88,7 @@ fn job_create<M: PhysMem>(
     // credits of objects destroyed since the last charge come first: a job that has just closed its children must be able
     // to make another at once
     ipc::settle(c.objs, c.mem.jobs());
-    let parent = ipc::job_of(c.objs, c.handles, Handle(a[0]), Rights::MANAGE)?;
+    let parent = ipc::job_of(c.objs, &c.handles, Handle(a[0]), Rights::MANAGE)?;
     let limits = read_limits(c, a[1], a[2])?;
     // (AC4: the new job and its object are charged to the parent, the job the call names; the parent's policy says whether it may have a child: ACCESS_DENIED
     // with nothing charged or made)
@@ -116,7 +116,7 @@ fn job_make<M: PhysMem>(
     c.job_sched.sync_budgets(c.mem.jobs());
     match ipc::job_object_create(
         c.objs,
-        c.handles,
+        c.handles.table(),
         id,
         Rights::JOB,
         &mut ipc::Quota::new(c.mem.jobs(), payer),
@@ -134,8 +134,8 @@ fn job_make<M: PhysMem>(
 /// while it or any ancestor has it set. The handles are checked in that order, and nothing changes on an error; setting it again changes nothing.
 #[inline(never)]
 fn job_set_nonpaged(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
-    ipc::swap_of(c.o.objs, c.o.handles, Handle(a[0]))?;
-    let job = ipc::job_of(c.o.objs, c.o.handles, Handle(a[1]), JobRights::SET_LIMITS)?;
+    ipc::swap_of(c.o.objs, &c.o.handles, Handle(a[0]))?;
+    let job = ipc::job_of(c.o.objs, &c.o.handles, Handle(a[1]), JobRights::SET_LIMITS)?;
     c.jobs.set_nonpaged(job).map_err(job_status)
 }
 
@@ -144,7 +144,7 @@ fn job_set_nonpaged(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
 /// is not undone (later charges fail until it is back under).
 #[inline(never)]
 fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
-    let job = ipc::job_of(c.objs, c.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
+    let job = ipc::job_of(c.objs, &c.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
     let limits = read_limits(c, a[1], a[2])?;
     c.mem.jobs().set_limits(job, limits).map_err(job_status)
 }

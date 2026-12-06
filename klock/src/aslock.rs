@@ -28,6 +28,11 @@ pub struct Hooks {
     pub cycles: fn() -> u64,
     /// A take was made: contended or not, and the clock units it waited (KSC1).
     pub counted: fn(Class, bool, u64),
+    /// May the hart be moved or switched away right now? (`Machine::preemption_disabled`: an epoch read section is entered only when not, OSP3.)
+    pub preemption_disabled: fn() -> bool,
+    /// The hart entered or left an epoch read section (`Machine::pinned`, `Machine::unpinned`): the kernel tells its held-lock checker.
+    pub pinned: fn(),
+    pub unpinned: fn(),
 }
 
 fn no_irq() -> bool {
@@ -43,6 +48,9 @@ fn no_cycles() -> u64 {
     0
 }
 fn no_count(_: Class, _: bool, _: u64) {}
+fn yes() -> bool {
+    true
+}
 
 /// The hooks before the kernel installs its own: one hart, nothing to disable, no checker (the host tests).
 static DEFAULT: Hooks = Hooks {
@@ -54,6 +62,9 @@ static DEFAULT: Hooks = Hooks {
     released: no_note,
     cycles: no_cycles,
     counted: no_count,
+    preemption_disabled: yes,
+    pinned: nothing,
+    unpinned: nothing,
 };
 
 static HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
@@ -61,6 +72,11 @@ static HOOKS: AtomicPtr<Hooks> = AtomicPtr::new(core::ptr::null_mut());
 /// Install the machine's hooks (once, at boot, before any address-space lock is taken).
 pub fn install(h: &'static Hooks) {
     HOOKS.store(h as *const Hooks as *mut Hooks, Ordering::Release);
+}
+
+/// Has the machine installed its hooks (false in the host tests, which run one thread of control and take no lock for real)?
+pub(crate) fn hooks_installed() -> bool {
+    !HOOKS.load(Ordering::Acquire).is_null()
 }
 
 fn hooks() -> &'static Hooks {
@@ -97,6 +113,15 @@ impl Machine for HookMachine {
     fn counted(class: Class, contended: bool, waited: u64) {
         (hooks().counted)(class, contended, waited)
     }
+    fn preemption_disabled() -> bool {
+        (hooks().preemption_disabled)()
+    }
+    fn pinned() {
+        (hooks().pinned)()
+    }
+    fn unpinned() {
+        (hooks().unpinned)()
+    }
 }
 
 /// One process's address space behind its `AS` lock (the instance is the process id).
@@ -124,6 +149,9 @@ pub struct AsCell {
     /// reads it with no lock through the hart's `cur_as`, to know whether this process's table grew (its job is charged then). It belongs to the cell, like the
     /// attention word, so a pooled cell starts every process with the record of its last, which the new table settles at its first growth.
     handle_growth: Arc<kcore::handle::Growth>,
+    /// The cells of the process's handle table (OSP3, `htdir`): the table writes them and `HtCell` reads them with no lock. It belongs to the cell like the
+    /// growth record, so that making a process allocates nothing; `reset_handle_dir` empties it when the cell goes back to the pool.
+    handle_dir: Arc<crate::htdir::Dir>,
 }
 
 impl AsCell {
@@ -142,6 +170,7 @@ impl AsCell {
             pid,
             aspace,
             growth,
+            Arc::new(crate::htdir::Dir::new()),
             kcore::ranon::RanOn::new(kcore::harts::boot_harts()),
         )
     }
@@ -151,6 +180,7 @@ impl AsCell {
         pid: u64,
         aspace: AddressSpace,
         growth: Arc<kcore::handle::Growth>,
+        handle_dir: Arc<crate::htdir::Dir>,
         ran_on: kcore::ranon::RanOn,
     ) -> AsCell {
         AsCell {
@@ -160,6 +190,7 @@ impl AsCell {
             asids: kcore::asid::AsidSet::new(),
             attention: kcore::attention::Word::new(),
             handle_growth: growth,
+            handle_dir,
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }
@@ -189,7 +220,13 @@ impl AsCell {
                 // (the old cell's `ran_on` goes into the new one, emptied: nothing is allocated)
                 let mut ran_on = core::mem::take(&mut cell.ran_on);
                 ran_on.reset();
-                *cell = AsCell::with_parts(pid, aspace, cell.handle_growth.clone(), ran_on);
+                *cell = AsCell::with_parts(
+                    pid,
+                    aspace,
+                    cell.handle_growth.clone(),
+                    cell.handle_dir.clone(),
+                    ran_on,
+                );
                 Ok(())
             }
             None => Err(aspace),
@@ -208,6 +245,7 @@ impl AsCell {
                     0,
                     AddressSpace::vacant_in(cell.tables.clone()),
                     cell.handle_growth.clone(),
+                    cell.handle_dir.clone(),
                     ran_on,
                 );
                 core::mem::replace(cell, vacant).lock.into_inner()
@@ -229,6 +267,17 @@ impl AsCell {
     /// The growth record of the process's handle table (see the field).
     pub fn handle_growth(&self) -> &Arc<kcore::handle::Growth> {
         &self.handle_growth
+    }
+
+    /// The cells of the process's handle table (see the field).
+    pub fn handle_dir(&self) -> &Arc<crate::htdir::Dir> {
+        &self.handle_dir
+    }
+
+    /// The process is over and its table is gone: take the directory's blocks out (retired through the epoch), so that the cell starts its next process
+    /// with an empty one. Nothing else holds the directory then.
+    pub fn reset_handle_dir(&self) {
+        self.handle_dir.reset();
     }
 
     /// The process's attention word (see the field).

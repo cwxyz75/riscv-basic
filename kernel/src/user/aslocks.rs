@@ -80,6 +80,9 @@ pub fn install_hooks() {
         released: crate::bkl::Machine::released,
         cycles: crate::bkl::Machine::cycles,
         counted: crate::bkl::Machine::counted,
+        preemption_disabled: crate::bkl::Machine::preemption_disabled,
+        pinned: crate::bkl::Machine::pinned,
+        unpinned: crate::bkl::Machine::unpinned,
     };
     klock::aslock::install(&HOOKS);
 }

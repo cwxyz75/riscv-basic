@@ -85,6 +85,11 @@ pub fn start_target(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Option<
     resolve(objs, procs, me, h, ProcessRights::START).ok()
 }
 
+/// The process `process_clone_handles`'s source handle `h` names (CLONE_FROM), or `None`.
+pub fn clone_source(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Option<u64> {
+    resolve(objs, procs, me, h, ProcessRights::CLONE_FROM).ok()
+}
+
 /// The process `thread_spawn`'s handle `h` names (THREADS), or `None` (the call refuses it with the same lookup).
 pub fn spawn_target(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Option<u64> {
     resolve(objs, procs, me, h, ProcessRights::THREADS).ok()
