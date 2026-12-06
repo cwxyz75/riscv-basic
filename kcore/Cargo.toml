@@ -61,6 +61,9 @@ fault-hartset-low-word = []
 fault-collect-restart = []
 # PM1's negative control: a hart going offline leaves its blocked threads (and their timers) homed there, and the HT1 and HT2 tests must fail.
 fault-offline-skip-blocked = []
+# OSP4's timer negative control (`timer_concurrency`, shuttle, must fail with it): an expiry raises each popped timer while its hart's TIMERQ is still held (TIMERQ
+# then OBJ, against a set's OBJ then TIMERQ: the deadlock the two-step expiry exists to avoid).
+fault-timer-raise-under-timerq = []
 # IOMMU4's negative control: an interrupt identity is freed when its route moves, not when its old hart retired it; `msiid_model` must fail.
 fault-msiid-free-at-move = []
 # IOMMU6's negative control: an unmap clears its leaves and its record is released without the invalidation and the fence;

@@ -167,10 +167,10 @@ impl<T: Object> Registry<T> {
             return self.with_q(id, |q| T::q_word(q)).flatten();
         }
         match peer {
-            Some(p) if p != id => self.with_pair(id, p, |o, peer| {
-                o.map(|o| o.signal_word(peer.map(|p| &*p), &self.timers))
-            }),
-            _ => self.with_obj(id, |o| o.signal_word(None, &self.timers)),
+            Some(p) if p != id => {
+                self.with_pair(id, p, |o, peer| o.map(|o| o.signal_word(peer.map(|p| &*p))))
+            }
+            _ => self.with_obj(id, |o| o.signal_word(None)),
         }
     }
 
@@ -489,11 +489,7 @@ impl<T: Object> Registry<T> {
         bits: u32,
     ) -> (Option<(bool, u32, u32)>, Option<(bool, u32, u32)>) {
         let Registry {
-            cells,
-            obs,
-            shared,
-            timers,
-            ..
+            cells, obs, shared, ..
         } = self;
         let recs = &shared.recs;
         // (the words, stored and evaluated under the pair's locks: `(watched, word, asserted)` of each)
@@ -503,10 +499,7 @@ impl<T: Object> Registry<T> {
             let (wa, wb) = {
                 let oa = a.as_ref().and_then(|s| s.obj.as_ref());
                 let ob = b.as_ref().and_then(|s| s.obj.as_ref());
-                (
-                    oa.map(|o| o.signal_word(ob, timers)),
-                    ob.map(|o| o.signal_word(oa, timers)),
-                )
+                (oa.map(|o| o.signal_word(ob)), ob.map(|o| o.signal_word(oa)))
             };
             // (the lower object's list first, as two settles in order did)
             let mut rb = None;

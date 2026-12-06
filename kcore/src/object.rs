@@ -187,9 +187,9 @@ pub trait Object: Send + 'static {
     fn binding_signals(&mut self, _slot: u32, _signals: Option<u32>, _asserted: u32) -> bool {
         false
     }
-    /// The signal word this object shows, from its own state, its peer's (if it has one and it is live) and the timer table (WOB1: what the stored word of
-    /// an observing registry is kept equal to). The default shows none.
-    fn signal_word(&self, _peer: Option<&Self>, _timers: &crate::timer::TimerSet) -> u32 {
+    /// The signal word this object shows, from its own state and its peer's (if it has one and it is live) (WOB1: what the stored word of an observing
+    /// registry is kept equal to; a timer's signal is in its own body, OSP4). The default shows none.
+    fn signal_word(&self, _peer: Option<&Self>) -> u32 {
         0
     }
     /// The calls waiting on this object (a channel end's, `kcore::observe::CallMap`, OSP4 phase 2: kept in the end's body, under its lock). None for
@@ -259,9 +259,9 @@ pub trait Object: Send + 'static {
     fn track_key(&self) -> Option<u64> {
         None
     }
-    /// The slot this object holds in the timer table (`Registry::timers`), if it is a timer (OF1): the registry destroys the slot with the object, in the
-    /// section that destroys the object, so a destroyed timer is in no queue.
-    fn timer_slot(&self) -> Option<u32> {
+    /// The timer state this object holds, if it is a timer (OF1, OSP4): the registry takes its entry out of its hart's queue (and the CPU list) with the
+    /// object, in the section that destroys the object, so a destroyed timer is in no queue.
+    fn timer(&self) -> Option<&crate::timer::Timer> {
         None
     }
 }
@@ -407,7 +407,8 @@ pub struct Registry<T: Object> {
     /// Objects whose room was promised (`promise`, T257: a thread's exception, OD155 (4)) and that are not made yet: every `reserve_for` keeps room
     /// for them too, and they count against `cap`, so a promised object is made later with nothing allocated (`create_promised`).
     promised: usize,
-    /// The timers' deadlines (OF1), one queue per hart: reached only under the object lock, like the registry itself.
+    /// The timers' queues (OF1; OSP4: one per hart, each under its `TIMERQ`, shared with the kernel's tick) and the CPU list (OF2, under `OBJ0` with the
+    /// registry). A timer's own state is in its object.
     pub timers: crate::timer::TimerSet,
     /// The logs of peer-close watches (KSC4).
     closed: [CloseLog; CLOSE_KINDS],
@@ -1521,8 +1522,8 @@ impl<T: Object> Registry<T> {
             self.tracked.remove(&(key, id));
         }
         // (OF1: a timer leaves its hart's queue in the section that destroys it, so no expiry can name a destroyed object; nothing allocates)
-        if let Some(slot) = obj.timer_slot() {
-            self.timers.destroy(slot);
+        if let Some(t) = obj.timer() {
+            self.timers.destroy(id, t);
         }
     }
 
