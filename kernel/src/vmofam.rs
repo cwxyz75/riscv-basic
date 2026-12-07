@@ -655,6 +655,11 @@ impl Session {
             let noted = crate::percpu::owed(|_, o| o.note(id, owed));
             debug_assert!(noted, "room was made for the family as its section opened");
         }
+        // (a VMO this section left dying is the thread's to wait for, as its copies are: the thread's own return drains, `calls::cow_sync`, and a hot
+        // call's quiet return looks at this and not at the global `DRAIN_PENDING`, so a thread that left nothing dying never pays for another's drain)
+        if vmos.take_left_dying() {
+            crate::percpu::owed(|_, o| o.owe_drain());
+        }
         let dying = vmos.has_dying() && !cell.queued_drain.load(Ordering::Acquire);
         let notice = vmos.has_notices() && !cell.queued_notice.load(Ordering::Acquire);
         let reclaim = vmos.has_reclaim() && !cell.queued_reclaim.load(Ordering::Acquire);

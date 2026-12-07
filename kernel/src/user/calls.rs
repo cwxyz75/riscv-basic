@@ -1522,7 +1522,9 @@ fn proc_call_in(
 /// After a call or a fault, and before a thread blocks or ends: what the thread owes before it runs on. The copies it logged are synced by it (COW1,
 /// T335 slice E, OD285: `copy_sync`); one look at its own record when it owes nothing.
 pub(crate) fn cow_sync() {
-    if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+    if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire)
+        || crate::percpu::owed(|_, o| o.drain_owed())
+    {
         drain_dying();
     }
     // (IOMMU6) a device domain whose last handle went in this call or fault is destroyed before the thread is back in user mode (6.3)
@@ -1548,13 +1550,22 @@ fn send_notices() {
 
 /// Give back the pages of the VMOs whose last reference went (T207 PR 3c), a batch at a time under the memory locks, with the switch point between
 /// batches; nothing is held at it. Run at the tail of every call and fault, so no thread is back in user mode with its VMO still draining.
+///
+/// The calling thread's wait for the drain (`cowsync::Owed::owe_drain`, set by a section of its that left a VMO dying) is taken here: it is met when
+/// this returns with nothing dying anywhere, and put back when a caller holding the BKL leaves the rest.
 pub(crate) fn drain_dying() {
+    crate::percpu::owed(|_, o| o.take_drain());
     loop {
         let was = irq::save_and_disable();
         let more = crate::vmofam::drain_step(kcore::aspace::RANGE_STEP);
         irq::restore(was);
-        // (the switch point takes the BKL: a caller that already holds it leaves the rest for the next call, which finds DRAIN_PENDING still set)
-        if !more || crate::bkl::holds() {
+        if !more {
+            return;
+        }
+        // (the switch point takes the BKL: a caller that already holds it leaves the rest for the next call, which finds DRAIN_PENDING still set
+        // and the thread's own wait put back)
+        if crate::bkl::holds() {
+            crate::percpu::owed(|_, o| o.owe_drain());
             return;
         }
         irq::window();

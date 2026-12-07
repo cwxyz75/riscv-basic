@@ -32,6 +32,10 @@ pub struct Owed {
     n: usize,
     more: Vec<u64>,
     own: bool,
+    /// A section of the thread's call or fault left a VMO dying (`Vmos::take_left_dying`): the thread waits for the drain (`drain_dying`, which
+    /// gives back every dying VMO's pages, its own among them) before it is back in user mode. Not part of [`Owed::is_pending`], which is the copy
+    /// sync's: the return's tail asks [`Owed::drain_owed`] as well.
+    drain: bool,
 }
 
 impl Owed {
@@ -42,7 +46,23 @@ impl Owed {
             n: 0,
             more: Vec::new(),
             own: false,
+            drain: false,
         }
+    }
+
+    /// A section of the thread's left a VMO dying: the thread owes a wait for the drain (`drain`).
+    pub fn owe_drain(&mut self) {
+        self.drain = true;
+    }
+
+    /// Does the thread owe a wait for the drain?
+    pub fn drain_owed(&self) -> bool {
+        self.drain
+    }
+
+    /// Take the wait for the drain, if one is owed (the drain then runs until nothing is dying anywhere, or puts it back with `owe_drain`).
+    pub fn take_drain(&mut self) -> bool {
+        core::mem::take(&mut self.drain)
     }
 
     /// Does the thread owe anything (a family to sync, or a flush of its own space)? The one test on every return to user mode.
