@@ -402,7 +402,7 @@ impl UserState {
     fn over(cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>) -> UserState {
         let mut s = UserState {
             objs: Kobjs::with_cells(cells),
-            procs: kcore::fmap::FMap::new(),
+            procs: crate::ProcTable::new(),
             as_pool: kcore::chunkvec::ChunkVec::new(),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             next_call: 1,

@@ -193,7 +193,7 @@ fn world(skip_remote: bool) -> (World, u64) {
         mem: FakeMem::default(),
     };
     let kernel = PageTable::new(&mut mm).unwrap();
-    let mut procs = kcore::fmap::FMap::new();
+    let mut procs = ksys::ProcTable::new();
     ksys::put_process(&mut procs, 1, process(&mut mm, &kernel, 1));
     ksys::put_process(&mut procs, 2, process(&mut mm, &kernel, 2));
     let mut w = World {

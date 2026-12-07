@@ -648,7 +648,7 @@ fn pworld() -> PW {
         mem: FakeMem::default(),
     };
     let kernel = kcore::pagetable::PageTable::new(&mut mm).unwrap();
-    let mut procs = kcore::fmap::FMap::new();
+    let mut procs = ksys::ProcTable::new();
     ksys::put_process(&mut procs, 1, pprocess(&mut mm, &kernel, 1));
     ksys::put_process(&mut procs, 2, pprocess(&mut mm, &kernel, 2));
     PW {

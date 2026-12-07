@@ -197,6 +197,10 @@ os-models-loom:
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test slot_pool_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-reuse-no-epoch was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-reuse-no-epoch --test slot_pool_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-list-unlocked was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-list-unlocked --test slot_pool_concurrency --target-dir target/neg-loom
+	# OSP5 item 3: the process table's lookup with no lock against an exit (the record retired, the epoch moved on, reclaimed) and an insert; and its negative controls (a removed record freed at once, a record published with a relaxed store)
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test ptab_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ptab-publish-relaxed was not caught by ptab_concurrency' cargo test -p klock --release --features fault-ptab-publish-relaxed --test ptab_concurrency --target-dir target/neg-loom
 	# OSP3: the published copy of a handle table's slot (a sequence lock), and its three negative controls (a reader that does not look at the version again, a version stored before the words, a version stored without the fence that orders the removal before the new words)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test hview_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-loom
@@ -243,6 +247,8 @@ os-models-shuttle:
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test slot_pool_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-reuse-no-epoch was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-reuse-no-epoch --test slot_pool_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-list-unlocked was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-list-unlocked --test slot_pool_concurrency --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ptab_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-shuttle
 	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hview_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-shuttle
@@ -274,7 +280,7 @@ os-models-shuttle:
 # refuses a file in none or in two).
 MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls pager_calls place_anywhere narrow_calls rights_table fence_lend
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
-MIRI_KSYS_3 := collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls
+MIRI_KSYS_3 := collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model
 MIRI_IOMMU_5 := iova_props sim_conformance

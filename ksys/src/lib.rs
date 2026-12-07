@@ -59,9 +59,9 @@ pub use proc::{
     process_unmap_begin, process_unmap_end, process_unmap_end_step, process_unmap_step,
     put_process, tables_current, tables_prepare, tables_step, tables_undo_step, visit_owner,
     vmo_range_begin, vmo_range_finish, vmo_range_next_owner, vmo_range_take, vmo_range_unmap_owner,
-    LibRange, LibSeg, Machine, MapInfoCall, NoMap, PCtx, ProcState, ProcTable, Process,
+    LibRange, LibSeg, Machine, MapInfoCall, NoMap, PCtx, ProcShared, ProcState, ProcTable, Process,
     ProtectCall, RangeBatch, RangeCall, ReplaceCall, Shoot, SpawnStack, StartMap, TablePlan,
-    UnmapCall, MAP_INFO_SLICE_LEAVES, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
+    UnmapCall, MAP_INFO_SLICE_LEAVES, PROC_SHARDS_PER_HART, REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
 pub use state::{
     host_cells, host_kobjs, set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, Unit,
