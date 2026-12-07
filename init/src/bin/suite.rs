@@ -457,6 +457,134 @@ fn handle_lookups_take_no_lock() -> Outcome {
     Ok(())
 }
 
+/// OSP5 (OD316, SCHED-SMP-SPEC amendment of 2026-12-06 (e)): object creation and the last close take no global object lock. For each kind the ticket
+/// names (a channel's two ends, a port, an event, a timer, a one-page VMO), this thread makes and closes 1,000 in rounds of [`CREATE_ROUND`], each round
+/// bracketed by KSC1's counters, while a second thread does the same on another hart (on one hart: this thread alone). Per kind: (1) `OBJ0` (class 1)
+/// is not taken by the calls: a take by one create or one close would show in every round, so at least half the rounds must read zero (the hart's other
+/// work, a tick or another thread, only adds, so a round may read more); (2) the slot table's growth lock (`SLOT_GROW`) is taken at most once per chunk
+/// the table grew by over the kind's rounds (`debug_stat` 342, the chunks made, machine-wide: both threads' growth). Fails before OSP5: every create and
+/// close is an object call, four sections of `OBJ0` and its own.
+fn object_create_and_close_take_no_global_lock() -> Outcome {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static ROUNDS_DONE: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn churn(_arg: usize) -> ! {
+        while STOP.load(Ordering::SeqCst) == 0 {
+            for kind in 0..CREATE_KINDS {
+                if create_close_round(kind).is_err() {
+                    break;
+                }
+            }
+            ROUNDS_DONE.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::thread_exit(0)
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    // (a first round of each kind outside the count: the handle table and the caches grow once)
+    for kind in 0..CREATE_KINDS {
+        create_close_round(kind)?;
+    }
+    STOP.store(0, Ordering::SeqCst);
+    ROUNDS_DONE.store(0, Ordering::SeqCst);
+    let helper = if harts >= 2 {
+        let t = new_thread(churn, 0)?;
+        let until = sys::clock_get() + 5_000;
+        while ROUNDS_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+            sys::thread_yield();
+        }
+        Some(t)
+    } else {
+        None
+    };
+    let r = create_close_counted();
+    STOP.store(1, Ordering::SeqCst);
+    if let Some(t) = helper {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        sys::handle_close(t);
+    }
+    r
+}
+
+/// The kinds `object_create_and_close_take_no_global_lock` makes: channel, port, event, timer, VMO.
+const CREATE_KINDS: usize = 5;
+/// Creates and closes of one kind per bracketed round.
+const CREATE_ROUND: u32 = 25;
+/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 18).
+const SLOT_GROW: usize = 17;
+
+/// One round: [`CREATE_ROUND`] objects of `kind` made and closed.
+fn create_close_round(kind: usize) -> Outcome {
+    for _ in 0..CREATE_ROUND {
+        match kind {
+            0 => {
+                let (a, b) = channel()?;
+                ok(sys::handle_close(a), "close a channel end")?;
+                ok(sys::handle_close(b), "close the other end")?;
+            }
+            1 => {
+                let p = ok(sys::port_create(), "port_create")?.a1 as u64;
+                ok(sys::handle_close(p), "close a port")?;
+            }
+            2 => {
+                ok(sys::handle_close(event()?), "close an event")?;
+            }
+            3 => {
+                let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+                ok(sys::handle_close(t), "close a timer")?;
+            }
+            _ => {
+                ok(sys::handle_close(vmo(1)?), "close a VMO")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The counted rounds of `object_create_and_close_take_no_global_lock`, kind by kind.
+fn create_close_counted() -> Outcome {
+    const ROUNDS: u32 = 1000 / CREATE_ROUND;
+    let names = ["channel", "port", "event", "timer", "vmo"];
+    for (kind, name) in names.iter().enumerate() {
+        let chunks_before = sys::debug_stat(342);
+        let (mut zero, mut counted, mut obj0_sum, mut grow_sum) = (0u32, 0u32, 0u64, 0u64);
+        for _ in 0..ROUNDS {
+            let Some((own, raw)) = LockTakes::bracket(&mut || create_close_round(kind))? else {
+                continue;
+            };
+            let net = LockTakes::net(&raw, &own);
+            counted += 1;
+            if net.takes(LockTakes::OBJ) == 0 {
+                zero += 1;
+            }
+            obj0_sum += net.takes(LockTakes::OBJ);
+            grow_sum += net.takes(SLOT_GROW);
+        }
+        let chunks = sys::debug_stat(342).wrapping_sub(chunks_before);
+        println!(
+            "object_create_and_close_take_no_global_lock: {name}: {zero} of {counted} rounds with no OBJ0 ({obj0_sum} takes in all), {grow_sum} growth takes, {chunks} chunks made"
+        );
+        ensure!(
+            chunks_before != u64::MAX,
+            "debug_stat 342 (the slot table's chunks) is not counted"
+        );
+        ensure!(
+            counted * 2 >= ROUNDS,
+            "{name}: only {counted} of {ROUNDS} rounds stayed on one hart"
+        );
+        ensure!(
+            zero * 2 >= counted,
+            "{name}: OBJ0 was taken in {} of {counted} rounds of {CREATE_ROUND} creates and closes ({obj0_sum} takes in all)",
+            counted - zero
+        );
+        ensure!(
+            grow_sum <= chunks,
+            "{name}: the slot table's growth lock was taken {grow_sum} times for {chunks} chunks"
+        );
+    }
+    Ok(())
+}
+
 /// The lock classes a `channel_call` pair may still contend on with no `OBJ0` (OSP4 part 3): its own objects' `OBJ` locks, and the classes later epics
 /// take off the path (OD312): `VMOSTORE`, `JOBS`, `PI`, `TT`, `FRAME`, `HEAP` and `PALLOC` (`klock::Class` numbers less one).
 const PAIR_MAY_CONTEND: [usize; 8] = [3, 10, 11, 12, 13, 18, 19, 20];
@@ -42001,6 +42129,10 @@ pub fn app_main() -> i32 {
             lock_takes_are_counted_per_class,
         ),
         ("handle_lookups_take_no_lock", handle_lookups_take_no_lock),
+        (
+            "object_create_and_close_take_no_global_lock",
+            object_create_and_close_take_no_global_lock,
+        ),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
             a_handle_closed_by_a_sibling_mid_call_is_bad_handle,
