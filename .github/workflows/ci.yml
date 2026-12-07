@@ -112,7 +112,8 @@ jobs:
         run: python3 home/scripts/verify_demo_images.py
 
   # The loom and shuttle model checkers, apart from the host tests so the jobs run side by side: the loom runs here (about 5 minutes), the
-  # model checkers' negative controls and the shuttle runs in `models (shuttle)` (together they took over this job's 10 minutes).
+  # model checkers' negative controls and the shuttle runs in `models (shuttle, controls)` and `models (shuttle, runs)` (together they took over
+  # this job's 10 minutes; one shuttle job ran 7.5 to 8.5 minutes and met its 10 on slow runners, so it is two since 2026-12-07).
   models:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
@@ -126,8 +127,8 @@ jobs:
       - name: OS crates under the loom model checker
         run: make os-models-loom
 
-  models-shuttle:
-    name: models (shuttle)
+  models-shuttle-controls:
+    name: models (shuttle, controls)
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
@@ -137,8 +138,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: OS crates under the shuttle model checker, and the negative controls
-        run: make os-models-shuttle
+      - name: The timer, sweep, scheduler, hart set, CPU clock and port negative controls
+        run: make os-models-shuttle-controls
+
+  models-shuttle-runs:
+    name: models (shuttle, runs)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: OS crates under the shuttle model checker, and their negative controls
+        run: make os-models-shuttle-runs
 
   # The object split's model checks: OSP5's slot pool and process table (loom), OSP6's in-flight collector (loom, shuttle) and their negative
   # controls (the other model jobs were at their 10 minutes), in three jobs since the OSP7 follow-up (one job met its 10 minutes).
