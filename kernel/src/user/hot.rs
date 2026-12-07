@@ -1334,13 +1334,18 @@ fn call_cold(call: &ksys::Call) -> Reply {
     r
 }
 
-/// `handle_close(h)` with no `OBJ0` (OSP5): the close under the caller's `HT` in one pin (`hot::close`: the handle out, its reference dropped, the
+/// `handle_close(h)` with no `OBJ0` (OSP5). A memory-pressure level other than NORMAL falls back first (SFU7: the full path's close runs the
+/// collector's pressure trigger, `hot::pressure_allows`). Then the close under the caller's `HT` in one pin (`hot::close`: the handle out, its reference dropped, the
 /// object destroyed here when nothing of the full path is needed); then, with no lock, the destroyed object's credit applied to its job (`JOBS`), a
 /// destroyed VMO's store reference released (`vmofam::release_vmo`, as the graveyard's cleanup does), its body dropped, and the wakes made; a close the
 /// hot path handed over (`Answer::release`: queued handles, a close watch, a kind whose going is the owner's) is finished on the full path in this
 /// call (`deliver`, `finish_full`). BAD_HANDLE is answered here. Then this hart's epoch work (the slots a destruction retired, two epochs on).
 #[inline(never)]
 fn close_hot(cx: &mut Ctx, ans: &mut Answer, h: Handle) -> Out {
+    // (SFU7: at a pressure level other than NORMAL the full path's close runs the collector's pressure trigger, as a creation's does)
+    if !hot::pressure_allows(crate::ledger::PRESSURE.level()) {
+        return Out::Fallback;
+    }
     let r = close_and_free(cx, ans, h);
     deliver(cx, ans, false);
     klock::kdomain::reclaim_slots();
@@ -1395,7 +1400,7 @@ struct Made {
 /// hart's epoch work.
 #[inline(never)]
 fn create_hot(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
-    if crate::ledger::PRESSURE.level() != kcore::pressure::Level::Normal {
+    if !hot::pressure_allows(crate::ledger::PRESSURE.level()) {
         return Out::Fallback;
     }
     let (value, kind) = match n {

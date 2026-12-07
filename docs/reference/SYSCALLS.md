@@ -398,7 +398,8 @@ handle numbers under the caller's table alone); on the full path a big read's by
 process marked, or a thread interrupted, during a hot read's copy sends the read to the full path with the message put back. Since OSP5 item 5,
 `channel_create`, `event_create`, `port_create`, `timer_create`, `vmo_create` (not LARGE, not physical) and `handle_close` are hot too: a creation the
 quiet path cannot make exactly as the full path would (memory pressure, the table, the job's policy or quota, the registry's room, the collector's
-trigger) changes nothing and is made by the full path, so its errors and their order are the full path's; a close removes the handle and destroys a
+trigger) changes nothing and is made by the full path, so its errors and their order are the full path's; a close under memory pressure (a level
+other than NORMAL) is the full path's too, whose section runs the collector's pressure trigger for it as for any call; otherwise a close removes the handle and destroys a
 simple object (the last reference, no handles queued in it, no close watch, no observer registration, not a CPU-clock timer) itself, and hands any
 other last release to the full path in the same call.
 
