@@ -1684,7 +1684,7 @@ impl<T: Object> Registry<T> {
     pub fn bound_add(&mut self, obj: ObjId, port: ObjId, slot: u32) {
         let short = self
             .view()
-            .tell_bound((obj, port, slot), true, true, |_| true)
+            .tell_bound((obj, port, slot), true, true, (|_| true, |_| {}))
             .short;
         if short {
             debug_assert!(false, "a binding was added with no room made");

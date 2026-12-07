@@ -892,9 +892,117 @@ fn waking_from_the_lists_after_the_section_is_caught() {
     ));
 }
 
+/// A poll that took a delivered one-shot binding (the report disarmed it) fails its copy-out after it drained the end, and puts the binding back, while
+/// a writer writes to the other end on the hot path. Whatever the order, a message is queued at the end and the binding is armed again, so it must end
+/// listed: the put-back restores and tells it in one take of the object's lock with `PORTQ` under it, so the write is in the word it tells, or comes
+/// after the restore and finds it armed. (The re-review of #899: the put-back looked at the word first; the end drained, the look said not ready,
+/// the write's cascade found the binding disarmed and did not list it, and the restore noted the old word.) Negative control:
+/// `fault-putback-told-apart`, the put-back of before.
+fn put_back_model() {
+    let Bw {
+        reg,
+        shared,
+        mut btable,
+        r,
+        port,
+        mut wtable,
+        w,
+        ..
+    } = bind_world();
+    // (the reader end in a table of the poller's own beside the one that holds the port, which the poll reads while the copy writes this one)
+    let mut rtable = HandleTable::new(8);
+    let r = {
+        let mut g = reg.lock().unwrap();
+        port_bind_flags_in(
+            &mut g,
+            &btable,
+            port,
+            r,
+            u64::from(signals::READABLE),
+            BIND_KEY,
+            port_flags::ONESHOT,
+            &mut Jobs::new(),
+        )
+        .unwrap();
+        channel_write(&mut g, &mut wtable, w, b"y", &[]).unwrap();
+        // (a binding is made through a handle and ends with it: a handle of its own for the move, the binding's stays)
+        let d = btable.duplicate(&mut g, r, Rights::SAME).unwrap();
+        let e = btable.remove_for_transfer(&mut *g, d).unwrap();
+        let r2 = rtable.insert(&mut *g, e.obj, e.rights).unwrap();
+        let n = g.take_notify();
+        g.recycle_notify(n);
+        r2
+    };
+    let shared2 = shared.clone();
+    let (btable, _) = both(
+        move || {
+            struct Cx<'a> {
+                shared: &'a Shared<KObj>,
+                table: &'a mut HandleTable,
+                r: Handle,
+                jobs: Jobs,
+            }
+            let timers = TimerSet::new();
+            let mut ans = Answer::new();
+            ans.fit(&shared2).unwrap();
+            let mut out = Vec::new();
+            let mut cx = Cx {
+                shared: &shared2,
+                table: &mut rtable,
+                r,
+                jobs: Jobs::new(),
+            };
+            let mut v = View::new(&shared2, &timers, &mut ans);
+            let got = hot::port_poll(
+                &mut v,
+                &btable,
+                port,
+                (4, true),
+                &mut out,
+                &mut cx,
+                |items, cx: &mut Cx<'_>| {
+                    assert_eq!(items.len(), 1, "the one-shot binding is reported");
+                    // (the end drained: its oldest message read on the hot path, then the copy fails)
+                    let timers = TimerSet::new();
+                    let mut ans = Answer::new();
+                    ans.fit(cx.shared).unwrap();
+                    let mut rv = View::new(cx.shared, &timers, &mut ans);
+                    hot::channel_read(
+                        &mut rv,
+                        cx.table,
+                        cx.r,
+                        None,
+                        (64, 4),
+                        &mut cx.jobs,
+                        (|_: &[u8]| Ok(()), |_: &[Handle]| Ok(())),
+                        &mut |_| {},
+                    )
+                    .unwrap();
+                    Err(abi::status::Status::InvalidArgs)
+                },
+                |cx| &mut cx.jobs,
+            );
+            assert!(
+                matches!(
+                    got,
+                    Err(kcore::ipc::HotError::Status(
+                        abi::status::Status::InvalidArgs
+                    ))
+                ),
+                "the copy failed: {got:?}"
+            );
+            btable
+        },
+        move || hot_write(&shared, &mut wtable, w),
+    );
+    port_holds(&reg, &btable, port, "a lost put-back");
+}
+
 // --- the binding models' tests and their negative controls ---
 
-/// A model under the checker, the schedules in `seeds` first (shuttle; T346, OD160: a planted fault's control is caught on every run, not on most).
+/// A model under the checker, the schedules in `seeds` first (shuttle; T346, OD160: a planted fault's control is caught on every run, not on most),
+/// then the PCT scheduler's search from a fixed seed (`PCT_ITERATIONS` schedules: a window between two takes of one thread that another thread's
+/// whole call must fall in, which the random walk reaches too rarely to have a seed of its own: the put-back's), then the random and PCT searches.
 fn explore_seeded(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
     #[cfg(shuttle)]
     {
@@ -902,6 +1010,18 @@ fn explore_seeded(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
         for &seed in seeds {
             let f = f.clone();
             shuttle::check_random_with_seed(move || f(), seed, 1);
+        }
+        {
+            let f = f.clone();
+            shuttle::Runner::new(
+                shuttle::scheduler::PctScheduler::new_from_seed(0, 3, PCT_ITERATIONS),
+                Default::default(),
+            )
+            .run(move || f());
+        }
+        {
+            let f = f.clone();
+            shuttle::check_pct(move || f(), 2000, 3);
         }
         let f = f.clone();
         shuttle::check_random(move || f(), 3000);
@@ -956,6 +1076,9 @@ const REARM_DISARMED_SEEDS: &[u64] = &[
     9145950444421502412,
     15828774149917046587,
 ];
+const PUTBACK_SEEDS: &[u64] = &[];
+/// The fixed PCT search's schedules (a few times what seed 0 needed to show `fault-putback-told-apart` when it was chosen).
+const PCT_ITERATIONS: usize = 200;
 const UNBIND_SEEDS: &[u64] = &[
     13650129468185897891,
     17554564333056786512,
@@ -1058,4 +1181,15 @@ fn control_unbind_frees_first() {
         UNBIND_SEEDS,
         "a lost packet: ObjId { index: 2, gen: 0 }: packet slot",
     );
+}
+
+#[test]
+fn a_write_races_the_put_back_of_a_failed_poll() {
+    explore_seeded(put_back_model, PUTBACK_SEEDS);
+}
+
+#[cfg(feature = "fault-putback-told-apart")]
+#[test]
+fn control_putback_told_apart() {
+    control(put_back_model, PUTBACK_SEEDS, "ready true but listed false");
 }

@@ -3550,7 +3550,7 @@ fn prune_port(reg: &mut Kobjs, jobs: &mut dyn JobsAt, port_obj: ObjId) {
         .flatten();
         let (slot, obj) = match step {
             None => break,
-            Some(None) => return, // (the audit names this)
+            Some(None) => break, // (the audit names this; what was removed is still credited below)
             Some(Some(found)) => found,
         };
         reg.bound_remove(obj, port_obj, slot);
@@ -3566,7 +3566,13 @@ fn prune_port(reg: &mut Kobjs, jobs: &mut dyn JobsAt, port_obj: ObjId) {
         })
         .unwrap_or(false);
         if !unlinked {
-            return;
+            // (not reached: the dead chain changes only at its head and by this full path, which holds `OBJ0`, so the binding looked at is still there; the
+            // loop ends with what it removed credited)
+            debug_assert!(
+                false,
+                "prune_port: the dead binding it looked at left the chain"
+            );
+            break;
         }
         removed = removed.saturating_add(1);
     }
@@ -3794,7 +3800,10 @@ fn end_object_bindings(
 fn remove_binding(reg: &mut Kobjs, port: ObjId, slot: u32, obj: ObjId) {
     // (off the object's list first, then the slot freed: a hot cascade of `obj` tells the slots its list names, and a slot freed while the list still
     // named it could be a queued packet by the time a cascade told it)
-    // (the negative control `fault-unbind-frees-first`: the slot freed first, as before, with `note`'s guard off)
+    // (the negative control `fault-unbind-frees-first`: the slot freed first, as before, with `note`'s guard off. The order flipped with the guard left
+    // on is not caught by `unbind_model` under the random, seeded or PCT searches: `note` refuses a slot with no binding, and only a binding could take
+    // the freed slot, which needs OBJ0, held here until the list lets go. The order is kept all the same: it is what makes the list never name a free
+    // slot, and the guard is the second line, not the argument)
     let frees_first = cfg!(feature = "fault-unbind-frees-first");
     if !frees_first {
         reg.bound_remove(obj, port, slot);
@@ -4031,16 +4040,28 @@ pub fn port_rearm_in(
     }
     // (armed, and ready at once if its object's signals match now, behind what is waiting: in one take of the object's lock, the port's under it, so a
     // hot mutation of the object is before the look, or after the arming and finds the binding armed)
-    reg.view()
-        .tell_bound((obj, port_obj, at), false, false, |q| {
-            match q.port.as_mut().and_then(|p| p.binding_mut(at)) {
+    let told = reg.view().tell_bound(
+        (obj, port_obj, at),
+        false,
+        false,
+        (
+            |q| match q.port.as_mut().and_then(|p| p.binding_mut(at)) {
                 Some(b) if b.key == key && b.obj == obj => {
                     b.armed = true;
                     true
                 }
                 _ => false,
-            }
-        });
+            },
+            |_| {},
+        ),
+    );
+    // (the binding found above is still in its slot: bindings are made and ended only on the full path, under `OBJ0`, which this call holds. What can
+    // happen meanwhile is the port's destruction on the hot path (another thread closed its last handle): then nothing is armed and the rearm answers
+    // as one that came just before the close would have, OK, with nothing left to see it)
+    debug_assert!(
+        told.ran || !reg.is_alive(port_obj),
+        "port_rearm: the binding it found under OBJ0 left its slot"
+    );
     Ok(())
 }
 

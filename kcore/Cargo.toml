@@ -45,6 +45,9 @@ fault-bind-told-apart = []
 # `note`'s guard off (a hot cascade tells a slot a packet took meanwhile, and unlists the packet).
 fault-rearm-told-apart = []
 fault-unbind-frees-first = []
+# The re-review's: a poll's put-back looks at the bound objects' words before the take of `PORTQ` that restores and notes the bindings (a hot write between
+# them is lost).
+fault-putback-told-apart = []
 # KSC2's negative controls (`attention_concurrency`, loom, must fail with each): the process's word bumped before the mark; a quiet return that compares before it
 # publishes the process (the marker's scan then misses the hart)
 fault-attention-bump-first = []

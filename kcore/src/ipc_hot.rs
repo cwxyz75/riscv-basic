@@ -1102,11 +1102,79 @@ fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dy
 /// nothing now: OSP4 part 3, review M2 and re-review B4), and it is listed by
 /// its object's signals as they are now (`note`), so a level or one-shot binding whose signals dropped meanwhile is not reported for them. A frame of its
 /// own (KT13).
+///
+/// Each binding is restored and told its object's word in one take of the object's lock with `PORTQ` under it (`View::tell_bound`), as a bind is:
+/// a word looked at before the port's take, and the restore and the note in that take, lost a hot write between them (a one-shot binding disarmed by
+/// the report, its end drained: the look said not ready, the write's cascade found it disarmed and did not list it, and the restore armed it and
+/// noted the old word, so it stayed unlisted with a message queued; the review of #899). Packets go back in a take of `PORTQ` each, in reverse, so
+/// the order is kept.
 #[inline(never)]
 fn poll_put_back(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
     if undo.is_empty() {
         return;
     }
+    if cfg!(feature = "fault-putback-told-apart") {
+        poll_put_back_apart(v, port, undo);
+        return;
+    }
+    for u in undo.iter().rev() {
+        match *u {
+            Undo::Packet(slot) => {
+                v.with_port_settled(port, |q| {
+                    if let Some(p) = q.port.as_mut() {
+                        p.list_push_front(slot);
+                    }
+                });
+            }
+            Undo::Binding {
+                slot,
+                gen,
+                obj,
+                key,
+                armed,
+                pending,
+                ..
+            } => {
+                v.tell_bound(
+                    (obj, port, slot),
+                    false,
+                    false,
+                    (
+                        |q| {
+                            let Some(p) = q.port.as_mut() else {
+                                return false;
+                            };
+                            if p.slots.get(slot as usize).is_none_or(|s| s.gen != gen) {
+                                return false;
+                            }
+                            let Some(b) = p
+                                .binding_mut(slot)
+                                .filter(|b| b.obj == obj && b.key == key && !b.dead)
+                            else {
+                                return false;
+                            };
+                            b.armed = armed;
+                            b.pending |= pending;
+                            true
+                        },
+                        |q| {
+                            if let Some(p) = q.port.as_mut() {
+                                if p.slots.get(slot as usize).is_some_and(|s| s.listed) {
+                                    p.list_remove(slot);
+                                    p.list_push_front(slot);
+                                }
+                            }
+                        },
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// The put-back of before, the negative control `fault-putback-told-apart`: the words looked at first, each under its object's lock, then the
+/// restores and the notes in one take of `PORTQ`.
+fn poll_put_back_apart(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
     // (the bindings' objects' signals, each under its own lock, before `PORTQ`: an object's lock is never taken under a port's)
     for u in undo.iter_mut() {
         if let Undo::Binding { obj, now, .. } = u {

@@ -758,13 +758,14 @@ impl<'a, T: Object> View<'a, T> {
     /// finds the binding in the list and tells it. (A look at the word and the tell, or the join, in separate takes lost a hot `channel_write` that
     /// came between them on another hart: the binding stayed not ready with a message queued, or a rearm unlisted a binding the write had just listed,
     /// and the port never woke. Red epic gate 47913109180.) With `assert`, the bits set now are asserted: a new EDGE binding reports them once. A dead
-    /// `obj` is told `None`. Whether `f` ran and said go on, and whether the list's room was short (a bug: `bound_reserve` was not called).
+    /// `obj` is told `None`. `then` runs after the tell, in the same take, when `f` said go on (a poll's put-back moves the binding to the front there).
+    /// Whether `f` ran and said go on, and whether the list's room was short (a bug: `bound_reserve` was not called).
     pub fn tell_bound(
         &mut self,
         (obj, port, slot): (ObjId, ObjId, u32),
         join: bool,
         assert: bool,
-        f: impl FnOnce(&mut T::Q) -> bool,
+        (f, then): (impl FnOnce(&mut T::Q) -> bool, impl FnOnce(&mut T::Q)),
     ) -> Told {
         let enabled = self.observing();
         let cells = self.cells();
@@ -776,6 +777,7 @@ impl<'a, T: Object> View<'a, T> {
         let mut obs = self.obs();
         let mut told = Told::default();
         let mut f = Some(f);
+        let mut then = Some(then);
         crate::object::slot_pair(cells, obj, other.unwrap_or(obj), |a, b| {
             let b = if other.is_some() { b } else { None };
             let word = a.as_ref().and_then(|a| {
@@ -794,8 +796,13 @@ impl<'a, T: Object> View<'a, T> {
                 }
                 told.ran = true;
                 if tell {
+                    // (one unit of port work for the one binding told, as a cascade counts one per binding it tells (OF3, `cascade_in`); the units count
+                    // work done, and this tell is work no cascade did: a later cascade counts its own)
                     obs.port_units(1);
                     T::q_binding_signals(q, slot, word, if assert { word.unwrap_or(0) } else { 0 });
+                }
+                if let Some(then) = then.take() {
+                    then(q);
                 }
                 if enabled {
                     settle_q_in::<T>(&mut obs, q, port);
