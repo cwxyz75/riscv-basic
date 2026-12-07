@@ -904,11 +904,13 @@ pub fn process_unmap_end_step<M: PhysMem, X: Machine>(
         spaces,
         ..
     } = c;
-    let (jobs, mm) = mem.jobs_mm();
     let Some(target) = procs.get(&call.tpid) else {
         return true;
     };
     let job = target.job;
+    // (the target's space before the ledger and the frames: `AS` comes first, OSP4 part 2)
+    spaces.hold_before(&mut **mem);
+    let (jobs, mm) = mem.jobs_mm();
     let (cell, space) = spaces.parts(call.tpid);
     if *cursor <= call.start {
         space.settle_regions(jobs);

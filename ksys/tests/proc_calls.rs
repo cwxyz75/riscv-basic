@@ -4870,3 +4870,42 @@ fn a_snapshot_clone_holds_its_pair_then_walks_the_mappers_one_at_a_time() {
     assert_eq!(byte(&mut w, 3, VA), 40, "the source's mappers agree");
     assert_eq!(byte(&mut w, 2, VA), 4, "the clone does not see it");
 }
+
+/// OSP4 part 2: `process_unmap` the kernel's way, each step a section of its own with a fresh lazy hold of the target's space (`Spaces::one`) and a
+/// fresh memory session: the step that frees the tables takes the target's space before the ledger and the frames (`AS` before `JOBS` and `FRAME`;
+/// the boot's checker caught it the other way round). The host's order oracle panics at a space taken under a memory section.
+#[test]
+fn process_unmap_steps_take_the_space_before_the_memory_locks() {
+    let (mut w, ph) = world();
+    let v = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R]);
+    let call = {
+        let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+            objs: &mut w.objs,
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        let call = ksys::process_unmap_begin(&mut c, [ph, VA, 0, 0, 0, 0]).unwrap();
+        while !ksys::process_unmap_step(&mut c, call).unwrap() {}
+        call
+    };
+    let mut cursor = call.start;
+    loop {
+        let mut spaces = ksys::Spaces::one(&w.procs, call.tpid);
+        let mut c = PCtx {
+            spaces: &mut spaces,
+            objs: &mut w.objs,
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        if ksys::process_unmap_end_step(&mut c, call, &mut cursor) {
+            break;
+        }
+    }
+    assert_eq!(w.procs[&2].aspace.held_ref().table_pages(), 0);
+}
