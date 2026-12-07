@@ -7,7 +7,10 @@ The guest reaches the host at 10.0.2.2 through slirp, which turns that address i
 fixtures used fixed ports (47802 TCP, 47803 DNS, 47804 HTTP), so two boots on one host collided: the second could not bind, or its
 guest talked to the first boot's servers (the first full soak, 2026-11-21: `##HOSTNET tcp_server NOTRUN cannot bind 47802`). Each
 fixture now binds port 0, where the host has room, and `boot_arg()` is the kernel-line word that tells the guest where they are
-(`hostports=<tcp>,<dns>,<http>`; the suite reads it as `debug_stat` 15). A fixture that cannot bind stops the run: there is no
+(`hostports=<tcp>,<dns>,<http>,<refused>`; the suite reads it as `debug_stat` 15). `refused` is a port the set holds bound but not
+listening, so a connection to it is refused: the fetch test's refused connection used a fixed port (47899), which was once the boot's own
+TCP server's port, so the fetch got the server's greeting (exit 8, not 4) and the host-server test found the server used up (red epic gate
+47906332086). A fixture that cannot bind stops the run: there is no
 silent skip. `scripts/os_boot_test.py` starts one set per boot; the self-test starts no emulator (the feature gate runs it).
 """
 
@@ -163,21 +166,49 @@ class HostTcpServer:
         self.srv.close()
 
 
+class RefusedPort:
+    """A TCP port the host chose where a connection is refused (the host answers the SYN with a reset, and slirp refuses the guest's
+    connection), held for the boot so that nothing on the host can listen there. It is the local port of one end of a loopback
+    connection whose listener is closed again: a port only bound, never listening, is refused on Linux but silently dropped on macOS
+    (a BSD socket that is bound and closed swallows the SYN), while a port whose only socket is a connected one is refused on both."""
+
+    def __init__(self):
+        lsn = socket.socket()
+        try:
+            lsn.bind(("127.0.0.1", 0))
+            lsn.listen(1)
+            self.near = socket.create_connection(lsn.getsockname(), timeout=5)
+            self.far, _ = lsn.accept()
+        finally:
+            lsn.close()
+        self.port = self.near.getsockname()[1]
+
+    def close(self):
+        self.near.close()
+        self.far.close()
+
+
 class Fixtures:
-    """One boot's host fixtures: the TCP server, the DNS server and the HTTP server, each on a port the host chose."""
+    """One boot's host fixtures: the TCP server, the DNS server, the HTTP server and the refused port, each on a port the host chose."""
 
     def __init__(self, emit):
-        self.tcp = HostTcpServer(emit)
+        self.refused = RefusedPort()
+        try:
+            self.tcp = HostTcpServer(emit)
+        except BaseException:
+            self.refused.close()
+            raise
         try:
             self.web = HostWeb()
         except BaseException:
             self.tcp.close()
+            self.refused.close()
             raise
 
     @property
     def ports(self):
-        """(tcp, dns, http)"""
-        return self.tcp.port, self.web.dns_port, self.web.http_port
+        """(tcp, dns, http, refused)"""
+        return self.tcp.port, self.web.dns_port, self.web.http_port, self.refused.port
 
     def boot_arg(self):
         """The kernel-line word that tells the guest where the fixtures are (`debug_stat` 15, `kcore::testlog::host_ports`)."""
@@ -186,6 +217,7 @@ class Fixtures:
     def close(self):
         self.tcp.close()
         self.web.close()
+        self.refused.close()
 
 
 def self_test():
@@ -194,9 +226,16 @@ def self_test():
     try:
         pa, pb = a.ports, b.ports
         assert all(0 < p < 65536 for p in pa + pb), (pa, pb)
-        assert len(set(pa[0::2])) == 2 and len(set(pb[0::2])) == 2, "a set's two TCP servers have ports of their own"
-        assert pa[0] != pb[0] and pa[2] != pb[2] and pa[1] != pb[1], f"two boots at once get different ports: {pa} {pb}"
-        assert a.boot_arg() == "hostports=%d,%d,%d" % pa, a.boot_arg()
+        assert len({pa[0], pa[2], pa[3]}) == 3 and len({pb[0], pb[2], pb[3]}) == 3, "a set's TCP ports are its own"
+        assert all(x != y for x, y in zip(pa, pb)), f"two boots at once get different ports: {pa} {pb}"
+        assert a.boot_arg() == "hostports=%d,%d,%d,%d" % pa, a.boot_arg()
+        # a connection to the refused port is refused (what the guest's `fetch` must report as exit 4)
+        for p in (pa[3], pb[3]):
+            try:
+                socket.create_connection(("127.0.0.1", p), timeout=5).close()
+                raise AssertionError(f"the refused port {p} accepted a connection")
+            except ConnectionRefusedError:
+                pass
         # each set answers on its own ports: the second set's TCP server greets a client, and the first set's HTTP server serves the file
         with socket.create_connection(("127.0.0.1", pb[0]), timeout=5) as s:
             assert s.recv(16) == b"HELLO-FROM-HOST\n"

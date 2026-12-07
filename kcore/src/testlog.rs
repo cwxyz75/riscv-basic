@@ -84,14 +84,17 @@ impl<W: Write> Write for OneLine<'_, W> {
     }
 }
 
-/// The host ports of the test harness's fixtures for one boot (T195), from the value of `hostports=<tcp>,<dns>,<http>` on the kernel
-/// line: the host TCP server, the scripted DNS server (UDP) and the HTTP server, which the guest reaches at 10.0.2.2 through slirp.
-/// The harness binds each where the host has room (port 0), so two boots on one host get different ports. Packed for `debug_stat` 15 as
-/// `tcp | dns << 16 | http << 32`; 0 (no fixtures: the tests that need them skip) unless the value is exactly three ports from 1 to 65535.
+/// The host ports of the test harness's fixtures for one boot (T195), from the value of `hostports=<tcp>,<dns>,<http>,<refused>` on the
+/// kernel line: the host TCP server, the scripted DNS server (UDP), the HTTP server, which the guest reaches at 10.0.2.2 through slirp,
+/// and a port the harness holds bound but not listening, where a connection is refused. The harness binds each where the host has room
+/// (port 0), so two boots on one host get different ports, and the refused port is one no other fixture (or anything else on the host) can
+/// be listening on: a fixed "nothing listens here" port was once the boot's own TCP server's port (red epic gate 47906332086). Packed
+/// for `debug_stat` 15 as `tcp | dns << 16 | http << 32 | refused << 48`; 0 (no fixtures: the tests that need them skip) unless the
+/// value is exactly four ports from 1 to 65535.
 pub fn host_ports(value: &str) -> u64 {
     let mut parts = value.split(',');
     let mut packed = 0u64;
-    for shift in [0u32, 16, 32] {
+    for shift in [0u32, 16, 32, 48] {
         // (digits only: `u16::from_str` would also take a leading `+`)
         let port = parts
             .next()
@@ -108,13 +111,14 @@ pub fn host_ports(value: &str) -> u64 {
     packed
 }
 
-/// One port out of [`host_ports`]'s packing: `which` 0 the TCP server, 1 the DNS server, 2 the HTTP server; `None` when there is none
-/// (or `which` names no fixture).
+/// One port out of [`host_ports`]'s packing: `which` 0 the TCP server, 1 the DNS server, 2 the HTTP server, 3 the refused port; `None`
+/// when there is none (or `which` names no fixture).
 pub fn host_port(packed: u64, which: u32) -> Option<u16> {
     let shift = match which {
         0 => 0,
         1 => 16,
         2 => 32,
+        3 => 48,
         _ => return None,
     };
     let port = (packed >> shift) as u16;
