@@ -905,7 +905,7 @@ fn poll_take(
 ) -> Result<bool, Status> {
     loop {
         // (matches, not `?`, and the item pushed where it is made: the frame keeps no copy of an item, KT13)
-        let (slot, obj) = match poll_head_in(v, port, user_ok) {
+        let (slot, gen, obj) = match poll_head_in(v, port, user_ok) {
             Ok(Head::Empty) => return Ok(false),
             Ok(Head::Packet(item, slot)) => {
                 v.shared().port_units_add(1);
@@ -913,10 +913,10 @@ fn poll_take(
                 undo.push(Undo::Packet(slot));
                 return Ok(true);
             }
-            Ok(Head::Binding(slot, obj)) => (slot, obj),
+            Ok(Head::Binding(slot, gen, obj)) => (slot, gen, obj),
             Err(e) => return Err(e),
         };
-        match poll_report_in(v, port, slot, obj, (out, undo)) {
+        match poll_report_in(v, port, (slot, gen, obj), (out, undo)) {
             Ok(true) => {
                 v.shared().port_units_add(1);
                 return Ok(true);
@@ -944,14 +944,15 @@ fn poll_head_in(v: &View<'_, KObj>, port: ObjId, user_ok: bool) -> Result<Head, 
 fn poll_report_in(
     v: &View<'_, KObj>,
     port: ObjId,
-    slot: u32,
-    obj: ObjId,
+    (slot, gen, obj): (u32, u32, ObjId),
     (out, undo): (&mut Vec<PortItem>, &mut Vec<Undo>),
 ) -> Result<bool, Status> {
     let signals = crate::observe::derived_word_in(v.cells(), obj);
     let r = v
         .with_q(port, |q| {
-            q.port.as_mut().map(|p| poll_report(p, slot, signals))
+            q.port
+                .as_mut()
+                .map(|p| poll_report(p, (slot, gen, obj), signals))
         })
         .flatten()
         .ok_or(Status::BadHandle)?;
@@ -978,7 +979,8 @@ fn push_taken(
 enum Head {
     Empty,
     Packet(PortItem, u32),
-    Binding(u32, ObjId),
+    /// The slot, its generation and the object the binding names.
+    Binding(u32, u32, ObjId),
 }
 
 /// The head looked at under `PORTQ`: a packet is unlinked and returned (its slot kept); a binding is named. A frame of its own (KT13).
@@ -1003,7 +1005,11 @@ fn poll_head(p: &mut PortObj, user_ok: bool) -> Result<Head, Status> {
             }
             Ok(Head::Packet(item, head))
         }
-        Some(Item::Binding(b)) => Ok(Head::Binding(head, b.obj)),
+        Some(Item::Binding(b)) => Ok(Head::Binding(
+            head,
+            p.slots.get(head as usize).map_or(0, |s| s.gen),
+            b.obj,
+        )),
         _ => Err(Status::BadState), // (a free slot in the list: the audit names this)
     }
 }
@@ -1011,12 +1017,20 @@ fn poll_head(p: &mut PortObj, user_ok: bool) -> Result<Head, Status> {
 /// The binding in `slot` reported under `PORTQ` (as `report_binding`), if it is still the head; `None` if another poll took it meanwhile. A frame of
 /// its own (KT13).
 #[inline(never)]
-fn poll_report(p: &mut PortObj, slot: u32, signals: Option<u32>) -> Option<(PortItem, Undo)> {
-    if p.head != slot {
+fn poll_report(
+    p: &mut PortObj,
+    (slot, gen, obj): (u32, u32, ObjId),
+    signals: Option<u32>,
+) -> Option<(PortItem, Undo)> {
+    // (the head, and the same binding the look named: an unbind and a bind of another object landing in the slot meanwhile, with the port's lock let
+    // go, would be reported with the signals of the object looked at)
+    if p.head != slot || p.slots.get(slot as usize)?.gen != gen {
         return None;
     }
-    let gen = p.slots.get(slot as usize)?.gen;
     let b = p.binding_mut(slot)?;
+    if b.obj != obj {
+        return None;
+    }
     let undo = Undo::Binding {
         slot,
         gen,

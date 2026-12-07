@@ -17,11 +17,15 @@
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hot_concurrency
 #![cfg(any(loom, shuttle))]
 
+use abi::rights::Rights;
 use abi::signals;
 use abi::Handle;
+use abi::{port_flags, port_packet};
 use kcore::handle::HandleTable;
 use kcore::ipc::{
-    channel_create, hot, port_audit, port_bind, port_create, signals_of, KObj, Kobjs, PortQ,
+    audit_bound_index, channel_create, channel_read, channel_write, hot, port_audit,
+    port_bind_flags_in, port_bind_in, port_create, port_poll_many, port_poll_many_in, port_queue,
+    port_rearm_in, port_unbind, signals_of, KObj, Kobjs, PortQ,
 };
 use kcore::job::Jobs;
 use kcore::object::{Aux, ObjId, QCell, Shared, Slot, SlotCells};
@@ -520,72 +524,308 @@ fn race_model(v: Race) {
     assert_eq!(reg.obs_len(), 0, "the wait ended and left its list");
 }
 
-// --- a write races a bind ---
+// --- bindings told under the object's lock (red epic gate 47913109180 and its review) ---
 
 /// The binder's key for its binding of the reader end.
 const BIND_KEY: u64 = 7;
+/// The key of the user packet `unbind_model` queues.
+const PACKET_KEY: u64 = 99;
 
-/// A binder binds the reader end of a channel to a port on the full path (`OBJ0`: `port_bind`), while a writer writes to the other end through
-/// `hot::channel_write` (its table's lock and no registry lock). Whatever the order, the binding ends ready and the port readable: a write before the
-/// bind's take shows in the word the binding is told, one after it finds the binding in the end's list. (Red epic gate 47913109180: the bind looked
-/// at the word and joined the list in two takes, a write between them was lost, and `netd` never saw a request.) Negative control: the feature
-/// `fault-bind-told-apart`, the two takes of before.
-fn bind_model() {
+/// The world of the binding models: the registry (`OBJ0`, the full path), and three tables of their own, so that no table lock orders the threads (in
+/// the kernel each is a thread's `HT` of a process of its own): the binder's (the reader end `r` and the port), the writer's (the other end `w`) and
+/// the queuer's (a second handle to the port).
+struct Bw {
+    reg: Arc<Mutex<Kobjs>>,
+    shared: Arc<Shared<KObj>>,
+    btable: HandleTable,
+    r: Handle,
+    port: Handle,
+    wtable: HandleTable,
+    w: Handle,
+    qtable: HandleTable,
+    qport: Handle,
+}
+
+fn bind_world() -> Bw {
     let mut reg = Kobjs::new();
     reg.obs_enable().unwrap();
     let mut wtable = HandleTable::new(8);
-    let (hw, hr) = channel_create(&mut reg, &mut wtable).unwrap();
+    let (w, hr) = channel_create(&mut reg, &mut wtable).unwrap();
     let mut btable = HandleTable::new(8);
     let e = wtable.remove_for_transfer(&mut reg, hr).unwrap();
     let r = btable.insert(&mut reg, e.obj, e.rights).unwrap();
     let port = port_create(&mut reg, &mut btable).unwrap();
+    let d = btable.duplicate(&mut reg, port, Rights::SAME).unwrap();
+    let mut qtable = HandleTable::new(8);
+    let e = btable.remove_for_transfer(&mut reg, d).unwrap();
+    let qport = qtable.insert(&mut reg, e.obj, e.rights).unwrap();
     let shared = reg.shared().clone();
-    let reg = Arc::new(Mutex::new(reg));
-    let binder = {
-        let reg = reg.clone();
-        thread::spawn(move || {
-            let mut g = reg.lock().unwrap();
-            port_bind(
-                &mut g,
-                &btable,
-                port,
-                r,
-                u64::from(signals::READABLE),
-                BIND_KEY,
-            )
-            .unwrap();
-            let n = g.take_notify();
-            g.recycle_notify(n);
+    Bw {
+        reg: Arc::new(Mutex::new(reg)),
+        shared,
+        btable,
+        r,
+        port,
+        wtable,
+        w,
+        qtable,
+        qport,
+    }
+}
+
+/// `f` over a view of the caller's own (a hot call: no registry lock).
+fn hot_run<R>(shared: &Shared<KObj>, f: impl FnOnce(&mut View<'_, KObj>, &mut Jobs) -> R) -> R {
+    let timers = TimerSet::new();
+    let mut jobs = Jobs::new();
+    let mut ans = Answer::new();
+    ans.fit(shared).unwrap();
+    let mut view = View::new(shared, &timers, &mut ans);
+    f(&mut view, &mut jobs)
+}
+
+/// `f` on the full path (`OBJ0`), its answer taken as the kernel takes it at the end of the section.
+fn full_run<R>(reg: &Mutex<Kobjs>, f: impl FnOnce(&mut Kobjs) -> R) -> R {
+    let mut g = reg.lock().unwrap();
+    let out = f(&mut g);
+    let n = g.take_notify();
+    g.recycle_notify(n);
+    out
+}
+
+/// A hot write of one byte on `w`.
+fn hot_write(shared: &Shared<KObj>, wtable: &mut HandleTable, w: Handle) {
+    hot_run(shared, |v, jobs| {
+        hot::channel_write(v, wtable, w, b"x".to_vec(), &[], jobs, None).unwrap()
+    });
+}
+
+/// The end of every binding model: the port's audit (P1: a binding is listed exactly when it is ready, a packet is listed) and the port readable.
+fn port_holds(reg: &Mutex<Kobjs>, table: &HandleTable, port: Handle, what: &str) {
+    let g = reg.lock().unwrap();
+    let po = table.get(port).unwrap().obj;
+    port_audit(&g, po).unwrap_or_else(|e| panic!("{what}: {e}"));
+    audit_bound_index(&g).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(
+        signals_of(&g, table, port).unwrap() & signals::READABLE != 0,
+        "{what}: the port is not readable"
+    );
+}
+
+/// The two threads of a model, joined.
+fn both<A: Send + 'static, B: Send + 'static>(
+    a: impl FnOnce() -> A + Send + 'static,
+    b: impl FnOnce() -> B + Send + 'static,
+) -> (A, B) {
+    let ta = thread::spawn(a);
+    let tb = thread::spawn(b);
+    (ta.join().unwrap(), tb.join().unwrap())
+}
+
+/// A binder binds the reader end to the port on the full path (`port_bind`, with `flags`: level, ONESHOT or EDGE) while a writer writes to the other
+/// end through `hot::channel_write` (no registry lock). Whatever the order, the binding ends ready and the port readable: a write before the bind's take
+/// shows in the word the binding is told (asserted: an EDGE binding reports it), one after it finds the binding in the end's list. (Red epic gate
+/// 47913109180: the bind looked at the word and joined the list in two takes, a write between them was lost, and `netd` never saw a request.) Negative
+/// control: `fault-bind-told-apart`, the two takes of before.
+fn bind_model(flags: u64) {
+    let Bw {
+        reg,
+        shared,
+        btable,
+        r,
+        port,
+        mut wtable,
+        w,
+        ..
+    } = bind_world();
+    let reg2 = reg.clone();
+    let (btable, _) = both(
+        move || {
+            full_run(&reg2, |g| {
+                port_bind_flags_in(
+                    g,
+                    &btable,
+                    port,
+                    r,
+                    u64::from(signals::READABLE),
+                    BIND_KEY,
+                    flags,
+                    &mut Jobs::new(),
+                )
+                .unwrap()
+            });
             btable
-        })
-    };
-    let writer = thread::spawn(move || {
-        let timers = TimerSet::new();
-        let mut jobs = Jobs::new();
-        let mut ans = Answer::new();
-        ans.fit(&shared).unwrap();
-        let mut view = View::new(&shared, &timers, &mut ans);
-        hot::channel_write(
-            &mut view,
-            &mut wtable,
-            hw,
-            b"x".to_vec(),
-            &[],
-            &mut jobs,
-            None,
+        },
+        move || hot_write(&shared, &mut wtable, w),
+    );
+    port_holds(&reg, &btable, port, "a lost bind");
+}
+
+/// A binder binds the reader end for PEER_CLOSED while the writer's end is closed on the hot path (`hot::close`: the end destroyed with no `OBJ0`, its
+/// peer settled). The binding ends ready: the close is in the word told, or finds the binding in the list.
+fn peer_close_model() {
+    let Bw {
+        reg,
+        shared,
+        btable,
+        r,
+        port,
+        mut wtable,
+        w,
+        ..
+    } = bind_world();
+    let reg2 = reg.clone();
+    let (btable, destroyed) = both(
+        move || {
+            full_run(&reg2, |g| {
+                port_bind_in(
+                    g,
+                    &btable,
+                    port,
+                    r,
+                    u64::from(signals::PEER_CLOSED),
+                    BIND_KEY,
+                    &mut Jobs::new(),
+                )
+                .unwrap()
+            });
+            btable
+        },
+        move || {
+            hot_run(&shared, |v, _| {
+                let mut c = hot::Closed::default();
+                hot::close(v, &mut wtable, w, &mut c).unwrap();
+                c.destroyed()
+            })
+        },
+    );
+    assert!(destroyed, "the model's close is the hot one");
+    port_holds(&reg, &btable, port, "a lost bind");
+}
+
+/// Which binding a rearm model starts from.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Rearm {
+    /// A one-shot binding that was delivered (disarmed), its end empty again: the server's loop.
+    Disarmed,
+    /// A level binding that is armed and not ready: a rearm is harmless on it, and must stay so.
+    Armed,
+}
+
+/// `port_rearm` on the full path races a hot write to the bound end. Whatever the order, the binding ends armed, ready and listed: the write is in the
+/// word the rearm tells, or comes after the arming and lists the binding. (The review of the fix: a rearm armed in one take, looked at the word with no
+/// lock and told the binding in a third, so a write between them listed the binding and the rearm unlisted it again.) Negative control:
+/// `fault-rearm-told-apart`, the three takes of before.
+fn rearm_model(from: Rearm) {
+    let Bw {
+        reg,
+        shared,
+        btable,
+        r,
+        port,
+        mut wtable,
+        w,
+        ..
+    } = bind_world();
+    let mut btable = btable;
+    {
+        let mut g = reg.lock().unwrap();
+        let flags = if from == Rearm::Disarmed {
+            port_flags::ONESHOT
+        } else {
+            0
+        };
+        port_bind_flags_in(
+            &mut g,
+            &btable,
+            port,
+            r,
+            u64::from(signals::READABLE),
+            BIND_KEY,
+            flags,
+            &mut Jobs::new(),
         )
         .unwrap();
-        wtable
-    });
-    let btable = binder.join().unwrap();
-    let _wtable = writer.join().unwrap();
-    let g = reg.lock().unwrap();
-    let po = btable.get(port).unwrap().obj;
-    port_audit(&g, po).unwrap_or_else(|e| panic!("a lost bind: {e}"));
-    assert!(
-        signals_of(&g, &btable, port).unwrap() & signals::READABLE != 0,
-        "a lost bind: a message is queued at the bound end and its port is not readable"
+        if from == Rearm::Disarmed {
+            // (delivered: written, reported (which disarms it) and read, so its end is empty and it is not armed)
+            channel_write(&mut g, &mut wtable, w, b"y", &[]).unwrap();
+            assert_eq!(port_poll_many(&mut g, &btable, port, 4).unwrap().len(), 1);
+            channel_read(&mut g, &mut btable, r, 64, 0).unwrap();
+        }
+        let n = g.take_notify();
+        g.recycle_notify(n);
+    }
+    let reg2 = reg.clone();
+    let (btable, _) = both(
+        move || {
+            full_run(&reg2, |g| {
+                port_rearm_in(g, &btable, port, BIND_KEY, &mut Jobs::new()).unwrap()
+            });
+            btable
+        },
+        move || hot_write(&shared, &mut wtable, w),
     );
+    port_holds(&reg, &btable, port, "a lost rearm");
+}
+
+/// `port_unbind` on the full path races a hot `port_queue` on the same port followed by a hot write to the end that was bound (whose cascade tells the
+/// slots its list names). The queued packet is never lost: the unbind leaves the end's list before it frees the slot, so no cascade tells a slot that
+/// the packet took, and `note` leaves alone a slot that holds no binding. (The review of the fix: the slot freed first, the packet queued in it, and the
+/// write's cascade unlisted the packet: dropped, and still charged.) Negative control: `fault-unbind-frees-first` (and `note`'s guard off).
+fn unbind_model() {
+    let Bw {
+        reg,
+        shared,
+        btable,
+        r,
+        port,
+        mut wtable,
+        w,
+        qtable,
+        qport,
+    } = bind_world();
+    {
+        let mut g = reg.lock().unwrap();
+        // (room in the port's slab for a hot packet whichever the order: two slots made and freed again, behind the binding's)
+        for k in 0..2 {
+            port_queue(&mut g, &qtable, qport, k, [0; port_packet::PAYLOAD_BYTES]).unwrap();
+        }
+        port_bind_in(
+            &mut g,
+            &btable,
+            port,
+            r,
+            u64::from(signals::READABLE),
+            BIND_KEY,
+            &mut Jobs::new(),
+        )
+        .unwrap();
+        let got = port_poll_many_in(&mut g, &qtable, qport, &mut Jobs::new(), 4, true).unwrap();
+        assert_eq!(got.len(), 2, "the two packets taken");
+        let n = g.take_notify();
+        g.recycle_notify(n);
+    }
+    let reg2 = reg.clone();
+    let (btable, _) = both(
+        move || {
+            full_run(&reg2, |g| port_unbind(g, &btable, port, BIND_KEY).unwrap());
+            btable
+        },
+        move || {
+            hot_run(&shared, |v, jobs| {
+                hot::port_queue(
+                    v,
+                    &qtable,
+                    qport,
+                    PACKET_KEY,
+                    [1; port_packet::PAYLOAD_BYTES],
+                    jobs,
+                )
+                .unwrap()
+            });
+            hot_write(&shared, &mut wtable, w);
+        },
+    );
+    port_holds(&reg, &btable, port, "a lost packet");
 }
 
 // --- the checkers ---
@@ -652,7 +892,170 @@ fn waking_from_the_lists_after_the_section_is_caught() {
     ));
 }
 
+// --- the binding models' tests and their negative controls ---
+
+/// A model under the checker, the schedules in `seeds` first (shuttle; T346, OD160: a planted fault's control is caught on every run, not on most).
+fn explore_seeded(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    #[cfg(shuttle)]
+    {
+        let f = Arc::new(f);
+        for &seed in seeds {
+            let f = f.clone();
+            shuttle::check_random_with_seed(move || f(), seed, 1);
+        }
+        let f = f.clone();
+        shuttle::check_random(move || f(), 3000);
+    }
+    #[cfg(loom)]
+    {
+        let _ = seeds;
+        explore(f);
+    }
+}
+
+/// A negative control: with its fault the model must be caught, by its seeds or the search, for the reason claimed (`why` in the panic's message). The
+/// test **fails** when it is (the panic below), so that `scripts/neg_control.sh`, which wants the control's command to fail, passes only when the fault is
+/// caught for that reason; a model that passes, or fails for another reason, makes this pass and the control is reported as not caught.
+#[allow(dead_code)]
+fn control(f: impl Fn() + Send + Sync + 'static, seeds: &'static [u64], why: &str) {
+    let caught = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        explore_seeded(f, seeds)
+    })) {
+        Ok(()) => false,
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+            .unwrap_or_default()
+            .contains(why),
+    };
+    if caught {
+        panic!("the negative control is caught: {why}");
+    }
+}
+
+// (T346: one-schedule seeds of shuttle's random scheduler that show each fault, found with the fault on; the same three show the bind's in its three
+// flags. When a change moves the schedules and a control is no longer caught, run the control's command with the fault and take the new "failing seed")
+const BIND_SEEDS: &[u64] = &[
+    5443404323598398538,
+    18375362599727250081,
+    914707017982205535,
+];
+const PEER_SEEDS: &[u64] = &[
+    7731065616014094681,
+    16166398537722618485,
+    1541247758159677372,
+];
+const REARM_ARMED_SEEDS: &[u64] = &[
+    9686009033554733331,
+    16347086486748143650,
+    7968857192692118993,
+];
+const REARM_DISARMED_SEEDS: &[u64] = &[
+    7302947494115098354,
+    9145950444421502412,
+    15828774149917046587,
+];
+const UNBIND_SEEDS: &[u64] = &[
+    13650129468185897891,
+    17554564333056786512,
+    5427382933495152962,
+];
+
 #[test]
-fn a_write_races_a_bind_with_no_lost_readiness() {
-    explore(bind_model);
+fn a_write_races_a_level_bind_with_no_lost_readiness() {
+    explore_seeded(|| bind_model(0), BIND_SEEDS);
+}
+
+#[test]
+fn a_write_races_a_oneshot_bind_with_no_lost_readiness() {
+    explore_seeded(|| bind_model(port_flags::ONESHOT), BIND_SEEDS);
+}
+
+#[test]
+fn a_write_races_an_edge_bind_and_the_edge_is_reported() {
+    explore_seeded(|| bind_model(port_flags::EDGE), BIND_SEEDS);
+}
+
+#[test]
+fn a_peer_close_races_a_bind_with_no_lost_readiness() {
+    explore_seeded(peer_close_model, PEER_SEEDS);
+}
+
+#[test]
+fn a_write_races_the_rearm_of_a_delivered_oneshot() {
+    explore_seeded(|| rearm_model(Rearm::Disarmed), REARM_DISARMED_SEEDS);
+}
+
+#[test]
+fn a_write_races_the_rearm_of_an_armed_binding() {
+    explore_seeded(|| rearm_model(Rearm::Armed), REARM_ARMED_SEEDS);
+}
+
+#[test]
+fn an_unbind_races_a_hot_packet_and_a_cascade_with_no_lost_packet() {
+    explore_seeded(unbind_model, UNBIND_SEEDS);
+}
+
+#[cfg(feature = "fault-bind-told-apart")]
+#[test]
+fn control_bind_told_apart_level() {
+    control(|| bind_model(0), BIND_SEEDS, "ready true but listed false");
+}
+
+#[cfg(feature = "fault-bind-told-apart")]
+#[test]
+fn control_bind_told_apart_oneshot() {
+    control(
+        || bind_model(port_flags::ONESHOT),
+        BIND_SEEDS,
+        "ready true but listed false",
+    );
+}
+
+#[cfg(feature = "fault-bind-told-apart")]
+#[test]
+fn control_bind_told_apart_edge() {
+    // (an EDGE binding that missed the write has nothing pending: consistent, and not ready, so the port is not readable)
+    control(
+        || bind_model(port_flags::EDGE),
+        BIND_SEEDS,
+        "a lost bind: the port is not readable",
+    );
+}
+
+#[cfg(feature = "fault-bind-told-apart")]
+#[test]
+fn control_bind_told_apart_peer_close() {
+    control(peer_close_model, PEER_SEEDS, "ready true but listed false");
+}
+
+#[cfg(feature = "fault-rearm-told-apart")]
+#[test]
+fn control_rearm_told_apart_armed() {
+    control(
+        || rearm_model(Rearm::Armed),
+        REARM_ARMED_SEEDS,
+        "ready true but listed false",
+    );
+}
+
+#[cfg(feature = "fault-rearm-told-apart")]
+#[test]
+fn control_rearm_told_apart_disarmed() {
+    control(
+        || rearm_model(Rearm::Disarmed),
+        REARM_DISARMED_SEEDS,
+        "ready true but listed false",
+    );
+}
+
+#[cfg(feature = "fault-unbind-frees-first")]
+#[test]
+fn control_unbind_frees_first() {
+    control(
+        unbind_model,
+        UNBIND_SEEDS,
+        "a lost packet: ObjId { index: 2, gen: 0 }: packet slot",
+    );
 }

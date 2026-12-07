@@ -426,6 +426,13 @@ pub(crate) struct SettleCx<'a, T: Object> {
 /// is counted (OSP4 part 3, review M5). No message's serial reaches it.
 pub(crate) const REWAKE: u64 = u64::MAX;
 
+/// What [`View::tell_bound`] did: whether its `f` ran and said go on (the binding was told), and whether the object's list took an insert with no room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Told {
+    pub ran: bool,
+    pub short: bool,
+}
+
 pub(crate) struct Settled<R> {
     pub out: R,
     pub changed: bool,
@@ -742,53 +749,76 @@ impl<'a, T: Object> View<'a, T> {
         })
     }
 
-    /// `port_bind`'s last step: the binding in `slot` of `port` (made there, not yet told anything) joins `obj`'s list (the room made by
-    /// `Registry::bound_reserve`) and is told `obj`'s signals, **in one take** of `obj`'s lock (and its peer's, for the word), the port's `PORTQ` taken
-    /// under it as a cascade takes it, the port's word stored and its waiters notified in that take. A mutation of `obj` settles under the same lock: one
-    /// before this take shows in the word told, one after it finds the binding in the list and tells it. (A look at the word and a list joined in two
-    /// takes lost a hot `channel_write` that came between them on another hart: the binding stayed not ready with a message queued, and its port never
-    /// woke. Red epic gate 47913109180.) The bits set when it is made are asserted: an EDGE binding reports them once (Linux's first report of EPOLLET).
-    /// A dead `obj` is told `None`. Whether the room was short (a bug: `bound_reserve` was not called).
-    pub fn bind_told(&mut self, obj: ObjId, port: ObjId, slot: u32) -> bool {
+    /// The binding in `slot` of `port`, which names `obj`, is told `obj`'s signals **in one take** of `obj`'s lock (and its peer's, for the word), the
+    /// port's `PORTQ` taken under it as a cascade takes it: `f` runs on the port's state first (it says whether to go on: `port_rearm` arms the
+    /// binding there, after checking that the slot still holds it), the binding is noted with the word, and the port's word is stored and its waiters
+    /// notified in that take. With `join` (`port_bind`: the binding was made in the port, not yet told anything), it also joins `obj`'s list of
+    /// bindings (the room made by `Registry::bound_reserve`), only if the port is still live in that take (a port destroyed meanwhile, on the hot
+    /// path, is named by no object's list). A mutation of `obj` settles under the same lock: one before this take shows in the word told, one after it
+    /// finds the binding in the list and tells it. (A look at the word and the tell, or the join, in separate takes lost a hot `channel_write` that
+    /// came between them on another hart: the binding stayed not ready with a message queued, or a rearm unlisted a binding the write had just listed,
+    /// and the port never woke. Red epic gate 47913109180.) With `assert`, the bits set now are asserted: a new EDGE binding reports them once. A dead
+    /// `obj` is told `None`. Whether `f` ran and said go on, and whether the list's room was short (a bug: `bound_reserve` was not called).
+    pub fn tell_bound(
+        &mut self,
+        (obj, port, slot): (ObjId, ObjId, u32),
+        join: bool,
+        assert: bool,
+        f: impl FnOnce(&mut T::Q) -> bool,
+    ) -> Told {
         let enabled = self.observing();
         let cells = self.cells();
+        if cells.published(port.index()) != Some(port.gen()) {
+            return Told::default();
+        }
         let peer = self.with_obj(obj, |o| o.peer()).flatten();
         let other = peer.filter(|&p| p != obj);
         let mut obs = self.obs();
-        let mut short = false;
-        let ran = crate::object::slot_pair(cells, obj, other.unwrap_or(obj), |a, b| {
+        let mut told = Told::default();
+        let mut f = Some(f);
+        crate::object::slot_pair(cells, obj, other.unwrap_or(obj), |a, b| {
             let b = if other.is_some() { b } else { None };
-            let mut word = None;
-            if let Some(a) = a {
-                word = a
-                    .obj
+            let word = a.as_ref().and_then(|a| {
+                a.obj
                     .as_ref()
-                    .map(|o| o.signal_word(b.as_ref().and_then(|s| s.obj.as_ref())));
-                a.watchers = a.watchers.saturating_add(1);
-                short = match a.binds.as_mut() {
-                    Some(m) => {
-                        let before = m.short_inserts();
-                        m.insert_reserved((port, slot), ());
-                        m.short_inserts() != before
-                    }
-                    None => true,
-                };
-            }
-            if cfg!(feature = "fault-bind-told-apart") {
-                // (the negative control: `port_bind` told the binding a word it looked at in a take of its own, before this one)
-                return false;
-            }
+                    .map(|o| o.signal_word(b.as_ref().and_then(|s| s.obj.as_ref())))
+            });
+            // (the negative control `fault-bind-told-apart`: `port_bind` told the binding a word it looked at in a take of its own, before this one)
+            let tell = !(join && cfg!(feature = "fault-bind-told-apart"));
+            let mut live = false;
             cells.with_q_of(port, &mut |q| {
-                T::q_binding_signals(q, slot, word, word.unwrap_or(0));
+                live = true;
+                let Some(f) = f.take() else { return };
+                if !f(q) {
+                    return;
+                }
+                told.ran = true;
+                if tell {
+                    obs.port_units(1);
+                    T::q_binding_signals(q, slot, word, if assert { word.unwrap_or(0) } else { 0 });
+                }
                 if enabled {
                     settle_q_in::<T>(&mut obs, q, port);
                 }
-            })
+            });
+            if join && live && told.ran {
+                if let Some(a) = a {
+                    a.watchers = a.watchers.saturating_add(1);
+                    told.short = match a.binds.as_mut() {
+                        Some(m) => {
+                            let before = m.short_inserts();
+                            m.insert_reserved((port, slot), ());
+                            m.short_inserts() != before
+                        }
+                        None => true,
+                    };
+                }
+            }
         });
-        if enabled && ran {
+        if enabled && told.ran {
             obs.port_changed(port);
         }
-        short
+        told
     }
 
     /// `settle` of a port whose ready list changed: it is also named in the answer (once), for its waiters to be considered.
