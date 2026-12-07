@@ -776,6 +776,20 @@ impl Object for KObj {
         }
     }
 
+    /// OSP5: the kinds a close destroys with no `OBJ0` (`object::release_hot`): a channel's and a socket's ends, an event, a port, a VMO (whose store
+    /// reference the caller drops after its locks, `vmofam::release_vmo`, as the graveyard's cleanup does), and a timer on the monotonic clock. Not:
+    /// a timer on a CPU clock (the CPU list is the registry's, `TimerSet::cpu`), and every kind whose going is the owner's work (a process, a job, an
+    /// interrupt, a domain, an exception, a pager, a thread: the graveyard, a kill, a tracked list) or that the kernel holds for itself.
+    fn hot_destroyable(&self) -> bool {
+        match self {
+            KObj::Channel(_) | KObj::Socket(_) | KObj::Event(_) | KObj::Port(_) | KObj::Vmo(_) => {
+                true
+            }
+            KObj::Timer(t) => !t.timer.on_cpu_clock(),
+            _ => false,
+        }
+    }
+
     fn track_key(&self) -> Option<u64> {
         match self {
             KObj::Job(j) => Some(u64::from(j.id.index())),
@@ -1278,14 +1292,7 @@ impl<'a> Quota<'a> {
         kind: u64,
     ) -> Result<(), Status> {
         if let Some(p) = self.payer {
-            if p.kinds() != 0 && kind != NO_KIND && p.kinds() & kind == 0 {
-                debug_assert!(
-                    false,
-                    "a payer admitted for {:#x} charged for a {kind:#x}",
-                    p.kinds()
-                );
-                return Err(Status::AccessDenied);
-            }
+            payer_covers(p, kind)?;
         }
         // (the policy and the credits owed, in one take of the ledger: OSP4 part 2, nothing of the registry's slots under it)
         let payer = self.payer;
@@ -1302,27 +1309,7 @@ impl<'a> Quota<'a> {
         let Some(job) = self.job() else {
             return Ok(());
         };
-        let r = self.jobs.at(|j| {
-            j.charge(job, Resource::Objects, n)
-                .map_err(|e| e.status())?;
-            // (the bodies' memory: all or nothing with the count)
-            if j.charge(
-                job,
-                Resource::KernelBytes,
-                n.saturating_mul(OBJECT_BYTES.saturating_add(extra)),
-            )
-            .is_err()
-            {
-                j.credit(job, Resource::Objects, n);
-                return Err(Status::Quota);
-            }
-            // each charged object holds a use of its job until its credit is applied
-            // (`settle`), so the record cannot be freed while it still has usage
-            for _ in 0..n {
-                j.retain(job);
-            }
-            Ok(())
-        });
+        let r = self.jobs.at(|j| charge_objects(j, job, n, extra));
         if r.is_err() {
             reg.note_short();
         }
@@ -1359,6 +1346,75 @@ impl<'a> Quota<'a> {
     }
 }
 
+/// Is `payer` admitted for an object of `kind` (`Quota::objects_with`'s first check)? A policed payer for another kind is a kernel bug: ACCESS_DENIED,
+/// nothing made; an unpoliced payer and an object of no kind pass.
+pub(crate) fn payer_covers(p: Payer, kind: u64) -> Result<(), Status> {
+    if p.kinds() != 0 && kind != NO_KIND && p.kinds() & kind == 0 {
+        debug_assert!(
+            false,
+            "a payer admitted for {:#x} charged for a {kind:#x}",
+            p.kinds()
+        );
+        return Err(Status::AccessDenied);
+    }
+    Ok(())
+}
+
+/// The ledger part of an object charge (`Quota::objects_with`, and a hot creation's, OSP5), the ledger held: `n` objects to `job` and their bodies'
+/// kernel bytes (each `OBJECT_BYTES` and `extra` of its kind's record), all or nothing (QUOTA for the bytes), and a use of the job for each (each
+/// charged object holds one until its credit is applied, so the record cannot be freed while it still has usage).
+pub(crate) fn charge_objects(j: &mut Jobs, job: JobId, n: u64, extra: u64) -> Result<(), Status> {
+    j.charge(job, Resource::Objects, n)
+        .map_err(|e| e.status())?;
+    // (the bodies' memory: all or nothing with the count)
+    if j.charge(
+        job,
+        Resource::KernelBytes,
+        n.saturating_mul(OBJECT_BYTES.saturating_add(extra)),
+    )
+    .is_err()
+    {
+        j.credit(job, Resource::Objects, n);
+        return Err(Status::Quota);
+    }
+    for _ in 0..n {
+        j.retain(job);
+    }
+    Ok(())
+}
+
+/// [`charge_objects`] given back (a hot creation that failed after its charge, OSP5), the ledger held.
+pub(crate) fn uncharge_objects(j: &mut Jobs, job: JobId, n: u64, extra: u64) {
+    j.credit(job, Resource::Objects, n);
+    j.credit(
+        job,
+        Resource::KernelBytes,
+        n.saturating_mul(OBJECT_BYTES.saturating_add(extra)),
+    );
+    for _ in 0..n {
+        j.release(job);
+    }
+}
+
+/// One destroyed object's credit (`(job, queued bytes, record bytes)`, as `Registry::credits` and `object::Destroyed::credit` hold it), the ledger
+/// held: its count, its body's kernel bytes, its queued bytes, and the use of the job it held.
+pub(crate) fn credit_one(j: &mut Jobs, (job, bytes, record): (JobId, usize, u64)) {
+    j.credit(job, Resource::Objects, 1);
+    j.credit(
+        job,
+        Resource::KernelBytes,
+        OBJECT_BYTES.saturating_add(record),
+    );
+    j.credit(job, Resource::IpcBytes, bytes as u64);
+    j.release(job); // the use the object held (see `Quota::objects`)
+}
+
+/// A credit a hot destruction returned (`object::Destroyed::credit`, OSP5) applied to the ledger at once, after the caller's locks (it is never owed:
+/// the registry's list of credits is the full path's).
+pub fn apply_credit(jobs: &mut dyn JobsAt, credit: (JobId, usize, u64)) {
+    jobs.at(|j| credit_one(j, credit));
+}
+
 /// Give back what [`Quota::pay_promised`] took for `job`.
 pub fn unpay_promised(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
     reg.unpromise();
@@ -1386,15 +1442,8 @@ pub fn settle(reg: &mut Kobjs, jobs: &mut dyn JobsAt) {
 pub fn settle_then<R>(reg: &mut Kobjs, jobs: &mut dyn JobsAt, f: impl FnOnce(&mut Jobs) -> R) -> R {
     let credits = reg.drain_credits();
     jobs.at(|j| {
-        for (job, bytes, record) in credits {
-            j.credit(job, Resource::Objects, 1);
-            j.credit(
-                job,
-                Resource::KernelBytes,
-                OBJECT_BYTES.saturating_add(record),
-            );
-            j.credit(job, Resource::IpcBytes, bytes as u64);
-            j.release(job); // the use the object held (see `Quota::objects`)
+        for c in credits {
+            credit_one(j, c);
         }
         f(j)
     })
@@ -1689,6 +1738,12 @@ pub enum Full {
     Prune,
     /// A job refused a charge while credits are owed for destroyed objects (the full path applies them first, `settle`).
     CreditsOwed,
+    /// A creation the full path answers (OSP5): a full handle table, the cap or the lists' room (KT9, `Shared::list_room`) reached, the koids' end
+    /// near, the job's quota or policy refusing, a port the answers have no room to name. The full path settles and decides, in its order, and a
+    /// refusal for room waits for a pass (`room_restart`).
+    Refused,
+    /// A creation that would fire a collector trigger (the threshold, the overdue mark: `Shared::trigger_due`): the full path asks for the pass.
+    Collect,
 }
 
 /// What a hot call answers when it does not finish: the call's own error (as its `&mut Kobjs` entry point gives it), a read's buffers too small, or
@@ -1753,23 +1808,25 @@ fn first_queue() -> Result<VecDeque<Message>, Status> {
 
 /// One end of a new channel, with no peer yet, charged to `job` (the room was made: a frame of its own, KT13).
 fn new_channel_end(reg: &mut Kobjs, job: Option<JobId>, queue: VecDeque<Message>) -> ObjId {
-    reg.create_charged(
-        KObj::Channel(Channel {
-            peer: None,
-            queue,
-            queued: 0,
-            peer_closed: false,
-            close_tag: None,
-            next_serial: 0,
-            reserved: 0,
-            held: 0,
-            held_bytes: 0,
-            held_cost: 0,
-            name: crate::name::DisplayName::EMPTY,
-            calls: crate::fmap::FMap::new(),
-        }),
-        job,
-    )
+    reg.create_charged(channel_body(queue), job)
+}
+
+/// A new channel end's body, with no peer yet, over `queue` (made before any lock).
+fn channel_body(queue: VecDeque<Message>) -> KObj {
+    KObj::Channel(Channel {
+        peer: None,
+        queue,
+        queued: 0,
+        peer_closed: false,
+        close_tag: None,
+        next_serial: 0,
+        reserved: 0,
+        held: 0,
+        held_bytes: 0,
+        held_cost: 0,
+        name: crate::name::DisplayName::EMPTY,
+        calls: crate::fmap::FMap::new(),
+    })
 }
 
 /// A connected pair of channel endpoints, both with the default channel rights.

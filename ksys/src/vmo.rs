@@ -139,6 +139,46 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     }
 }
 
+/// Does `vmo_create(bytes, job, flags)` take the hot path (OSP5)? Not LARGE (its blocks are made in sections of their own), and arguments `vmo_create`
+/// accepts (an INVALID_ARGS is the full path's to answer, before the job's handle is looked at).
+pub fn vmo_create_hot_args(a: &[u64; 6]) -> bool {
+    a[2] & abi::vmo_flags::LARGE == 0
+        && a[0] != 0
+        && a[0] <= abi::user::TOP
+        && a[2] & !(abi::vmo_flags::RESIZABLE | abi::vmo_flags::RESERVE) == 0
+}
+
+/// The store half of a `vmo_create` whose arguments [`vmo_create_hot_args`] accepted, for the kernel's hot path (OSP5): the VMO made in a section of
+/// `mem`, charged to `payer`'s job (QUOTA, NO_MEMORY: nothing made), the section ended (before the object's lock, OSP4 part 2, `OBJ` before `VMO` and
+/// `JOBS`), and the id and the rights its handle carries (`vmo_create`'s). The object is the caller's to make (`ipc::hot::vmo_object_create`); if it is
+/// not, [`vmo_create_unmake`] gives the VMO back.
+pub fn vmo_create_store<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    a: &[u64; 6],
+    payer: Payer,
+) -> Result<(u64, Rights), Status> {
+    let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
+    let id = vmo_create_made(
+        mem,
+        (a[0].div_ceil(4096), payer.job()),
+        (reserve, a[2] & abi::vmo_flags::RESIZABLE != 0),
+    )?;
+    mem.end();
+    let rights = if reserve {
+        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
+    } else {
+        Rights::VMO
+    };
+    Ok((id, rights))
+}
+
+/// A VMO [`vmo_create_store`] made whose object was not: it goes again (`vmo_create`'s failure path).
+pub fn vmo_create_unmake<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: u64) {
+    let f = mem.fam(id);
+    let _ = f.vmos.release(f.mm, f.jobs, id);
+    mem.end();
+}
+
 /// The pages of a LARGE `vmo_create` (T318): `bytes` is a whole number of blocks, nothing is user-visible beyond the user limit, and LARGE comes alone.
 fn large_pages_of(a: &[u64; 6]) -> Result<u64, Status> {
     if a[0] == 0

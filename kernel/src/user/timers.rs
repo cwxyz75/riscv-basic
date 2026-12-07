@@ -51,6 +51,8 @@ pub(super) fn init(objs: &mut ipc::Kobjs) {
     let qs = alloc::sync::Arc::new(kcore::timer::Queues::new(alloc::boxed::Box::new(KQueues(
         locks,
     ))));
+    // (OSP5: the hot calls' set shares the queues: a hot `timer_create` enters its timer, a hot close takes it out)
+    super::hot::set_timer_queues(alloc::sync::Arc::clone(&qs));
     let kept = alloc::sync::Arc::clone(&qs);
     TIMER_QUEUES.store(
         alloc::sync::Arc::into_raw(kept).cast_mut(),

@@ -134,6 +134,9 @@ pub struct ObsCounters {
     ports: AtomicUsize,
     /// Records flagged owed (a wake that found no room in a caller's answer, `Shared::take_owed`).
     owed: AtomicUsize,
+    /// The live ports the registry's own answer and every spare have room to name (OSP5): a port made with no `OBJ0` counts itself only below it
+    /// ([`ObsCounters::port_made`]); the full path makes more room (`Registry::obs_port_made`).
+    port_room: AtomicUsize,
 }
 
 impl ObsCounters {
@@ -146,6 +149,7 @@ impl ObsCounters {
             threads: AtomicUsize::new(self.threads.load(Relaxed)),
             ports: AtomicUsize::new(self.ports.load(Relaxed)),
             owed: AtomicUsize::new(self.owed.load(Relaxed)),
+            port_room: AtomicUsize::new(self.port_room.load(Relaxed)),
         }
     }
 
@@ -171,6 +175,33 @@ impl ObsCounters {
 
     pub(crate) fn take_owed_one(&self) {
         sat_dec(&self.owed);
+    }
+
+    /// A port made with no `&mut Registry` (OSP5): the live ports go up by one if the registry's answers already have room to name one more
+    /// (`port_room`), in one compare-and-swap. False, and nothing changed, when they have not (or the registry does not observe: then nothing is
+    /// counted and true): the full path makes the room (`Registry::obs_port_made`).
+    pub(crate) fn port_made(&self) -> bool {
+        if !self.on() {
+            return true;
+        }
+        let room = self.port_room.load(Relaxed);
+        let mut n = self.ports.load(Relaxed);
+        loop {
+            let Some(t) = n.checked_add(1).filter(|&t| t <= room) else {
+                return false;
+            };
+            match self.ports.compare_exchange_weak(n, t, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(m) => n = m,
+            }
+        }
+    }
+
+    /// A port was destroyed (the room of the answers follows the live ports).
+    pub(crate) fn port_gone(&self) {
+        if self.on() {
+            sat_dec(&self.ports);
+        }
     }
 }
 
@@ -1196,7 +1227,13 @@ impl<T: Object> Registry<T> {
         oc.ports.store(ports, Relaxed);
         let spares = SPARES.max(crate::harts::boot_harts().saturating_add(1));
         self.obs.spares.try_reserve(spares)?;
-        self.obs.fill_spares(spares, self.obs.idx.len(), ports)?;
+        // (OSP5: room for `PORT_ROOM_AHEAD` ports more, so the first ports made with no `OBJ0` find it, `ObsCounters::port_made`)
+        self.obs.fill_spares(
+            spares,
+            self.obs.idx.len(),
+            ports.saturating_add(PORT_ROOM_AHEAD),
+        )?;
+        self.note_port_room();
         self.shared.obs_counters().on.store(true, Relaxed);
         for i in 0..self.cells.len() {
             let Some(id) = self.live_at(i) else { continue };
@@ -1363,13 +1400,27 @@ impl<T: Object> Registry<T> {
             return Ok(());
         }
         let oc = self.shared.obs_counters();
-        let (t, want) = (self.obs.idx.len(), oc.ports.load(Relaxed).saturating_add(1));
-        fit(&mut self.obs.ans.notify, t, want)?;
+        let want = oc.ports.load(Relaxed).saturating_add(1);
+        // (OSP5: room for `PORT_ROOM_AHEAD` ports more than this one, so the ports made next with no `OBJ0` find it, `ObsCounters::port_made`)
+        let (t, room) = (self.obs.idx.len(), want.saturating_add(PORT_ROOM_AHEAD));
+        fit(&mut self.obs.ans.notify, t, room)?;
         for n in self.obs.spares.iter_mut() {
-            fit(n, t, want)?;
+            fit(n, t, room)?;
         }
-        self.shared.obs_counters().ports.store(want, Relaxed);
+        self.note_port_room();
+        // (lock-free creations count their ports with a compare-and-swap: this one's is an add, so none is lost)
+        oc.ports.fetch_add(1, Relaxed);
         Ok(())
+    }
+
+    /// Store the ports the registry's own answer and every spare it holds have room to name (`ObsCounters::port_room`, OSP5). A spare handed out
+    /// (`take_notify`) is fitted again when it comes back (`recycle_notify`).
+    fn note_port_room(&self) {
+        let mut room = self.obs.ans.notify.ports.capacity();
+        for n in self.obs.spares.iter() {
+            room = room.min(n.ports.capacity());
+        }
+        self.shared.obs_counters().port_room.store(room, Relaxed);
     }
 
     /// The answer so far (the threads to wake, the ports that changed), emptied here: what comes next collects in an emptied answer of its own (a spare),
@@ -1399,14 +1450,20 @@ impl<T: Object> Registry<T> {
         if self.obs.spares.len() >= self.obs.spares.capacity() {
             return;
         }
+        let oc = self.shared.obs_counters();
+        // (OSP5: fitted for the room lock-free port creations may count up to, `port_room`, not only for the ports live now)
         let (t, p) = (
             self.obs.idx.len(),
-            self.shared.obs_counters().ports.load(Relaxed),
+            oc.ports.load(Relaxed).max(oc.port_room.load(Relaxed)),
         );
         // (kept even when its room could not be topped up: a spare short of room is counted as lost wakes by the audit, a spare dropped is every later
         // section's)
         let _ = fit(&mut n, t, p);
+        let short = n.ports.capacity() < oc.port_room.load(Relaxed);
         self.obs.spares.push(n);
+        if short {
+            self.note_port_room();
+        }
     }
 
     /// Is anything waiting to be taken?
@@ -1509,7 +1566,7 @@ impl<T: Object> Registry<T> {
 
     /// A port was destroyed (the room of the answer follows the live ports).
     pub(crate) fn obs_port_gone(&mut self) {
-        sat_dec(&self.shared.obs_counters().ports);
+        self.shared.obs_counters().port_gone();
     }
 
     /// Every thread that waits now: (thread, object, what for, through which handle), for the stall report and the audits.
@@ -1869,6 +1926,10 @@ fn sat_dec(a: &AtomicUsize) {
         }
     }
 }
+
+/// The ports the registry's answers make room for beyond the live ones when the full path makes a port (OSP5): the next ports can be made with no
+/// `OBJ0` ([`ObsCounters::port_made`]).
+const PORT_ROOM_AHEAD: usize = 32;
 
 /// Make `n` roomy enough for `threads` admitted threads and `ports` live ports (it allocates only to grow).
 #[inline(never)]

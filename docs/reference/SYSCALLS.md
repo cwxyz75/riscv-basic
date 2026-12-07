@@ -395,7 +395,12 @@ changes nothing and the full path makes the call from the start, so the results,
 `channel_call` whose request was queued is finished by the full path's reply half (it is never sent twice). The quiet path's own return switches threads
 with no lock when a wake asked for it. On the quiet path a read's bytes and a `port_wait_many`'s records are copied out with no lock held (a read's
 handle numbers under the caller's table alone); on the full path a big read's bytes are, and a poll's records are written holding no handle table. A
-process marked, or a thread interrupted, during a hot read's copy sends the read to the full path with the message put back.
+process marked, or a thread interrupted, during a hot read's copy sends the read to the full path with the message put back. Since OSP5 item 5,
+`channel_create`, `event_create`, `port_create`, `timer_create`, `vmo_create` (not LARGE, not physical) and `handle_close` are hot too: a creation the
+quiet path cannot make exactly as the full path would (memory pressure, the table, the job's policy or quota, the registry's room, the collector's
+trigger) changes nothing and is made by the full path, so its errors and their order are the full path's; a close removes the handle and destroys a
+simple object (the last reference, no handles queued in it, no close watch, no observer registration, not a CPU-clock timer) itself, and hands any
+other last release to the full path in the same call.
 
 **KW1 (INVARIANTS, AC6, OD261): every call does a bounded amount of work between two preemption points, bounded by a kernel constant, not by an
 argument.** A kernel constant is a fixed limit (an `abi::limits` constant or a kernel one, such as `MAX_MSG_BYTES`, `RANGE_STEP` or `TABLE_CHUNK_PAGES`)
