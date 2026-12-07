@@ -381,6 +381,10 @@ pub(crate) struct SettleCx<'a, T: Object> {
 
 /// What a mutation under [`View::with_pair_settled`] says of itself: its answer, whether it changed the object (a refusal settles nothing), the
 /// signals of the object it asserted (WOB3) and the reply it queued on it (`(txid, serial)`: the calls waiting for it are woken in the same take).
+/// `Settled::arrived`'s serial for a reply that was queued and counted already and is readable again (a held read's abort): its calls are woken, nothing
+/// is counted (OSP4 part 3, review M5). No message's serial reaches it.
+pub(crate) const REWAKE: u64 = u64::MAX;
+
 pub(crate) struct Settled<R> {
     pub out: R,
     pub changed: bool,
@@ -558,7 +562,7 @@ impl<'a, T: Object> View<'a, T> {
             state = 0;
             cells.with_q_of(obj, &mut |q| {
                 if let Some((ol, sig)) = T::q_list(q) {
-                    if met(kind, *sig, None) {
+                    if met(kind, *sig, None, None) {
                         state = 3;
                         return;
                     }
@@ -624,6 +628,13 @@ impl<'a, T: Object> View<'a, T> {
     /// looks at, the word its registration is checked against (PK1).
     pub fn stored_signals(&self, id: ObjId) -> Option<u32> {
         stored_signals_in(self.cells(), id)
+    }
+
+    /// The word `id`'s state derives (`None`: not live), its locks (and its peer's) taken for the look: what the full path's `object_wait` decides and
+    /// reports by (OSP4 part 3, review n7: the stored word may lag it between a full-path mutation and its settle, two takes under `OBJ0`, which a hot call
+    /// does not hold; a wait registered in that gap is woken by the settle, PK1).
+    pub fn derived_signals(&self, id: ObjId) -> Option<u32> {
+        derived_word_in(self.cells(), id)
     }
 
     // --- the mutation side ---
@@ -867,8 +878,12 @@ fn register_in_slot<T: Object>(
     let Slot {
         ol, obj: o, sig, ..
     } = s;
+    let ready = match kind {
+        ObsKind::Call(txid) => o.as_ref().and_then(|o| o.reply_ready(txid)),
+        _ => None,
+    };
     let mut map = o.as_mut().and_then(|o| o.call_map());
-    if met(kind, *sig, map.as_deref()) {
+    if met(kind, *sig, map.as_deref(), ready) {
         return 3;
     }
     // (a call's room in the end's own map, made in the take that inserts into it on the registry's own path: OSP4 review finding 5; a caller's view
@@ -948,7 +963,11 @@ fn settled_in<T: Object>(
     (asserted, arrived, call): (u32, Option<(u32, u64)>, Option<(u32, u32, Via)>),
 ) {
     if let Some((txid, serial)) = arrived {
-        obs.call_arrived_in(a, txid, serial);
+        if serial == REWAKE {
+            obs.call_wake_in(a, txid, None);
+        } else {
+            obs.call_arrived_in(a, txid, serial);
+        }
     }
     settle_words_in(cells, obs, (id, peer), a, b.as_deref_mut(), asserted);
     // (a call's wait for the reply, on its own end (the peer of the end its request went to), in the take that queued the request: the reply cannot
@@ -1697,12 +1716,15 @@ pub(crate) fn stored_signals_in<T: Object>(cells: &dyn SlotCells<T>, id: ObjId) 
 /// Does the predicate of `kind` hold of an object whose stored word is `word` (and, for a `Call`, whose end's map is `map`)? What a waiter would be woken
 /// for (`Obs::eval_in`, `call_arrived_in`): a registration asks it under the list's lock, so a record is never appended to wait for what is already
 /// true.
-pub(crate) fn met(kind: ObsKind, word: u32, map: Option<&CallMap>) -> bool {
+pub(crate) fn met(kind: ObsKind, word: u32, map: Option<&CallMap>, ready: Option<bool>) -> bool {
     match kind {
         ObsKind::Mask(m) | ObsKind::Poller(m) => word & m != 0,
+        // (`ready`: the end's own look at its queue (`Object::reply_ready`): a reply another read holds is not one, so a call registers and is woken when
+        // that read aborts, rather than looking again at once for ever (OSP4 part 3, review M1); the entry's count only for an object that cannot say)
         ObsKind::Call(txid) => {
             word & abi::signals::PEER_CLOSED != 0
-                || map.and_then(|m| m.get(&txid)).is_some_and(|e| e.queued > 0)
+                || ready
+                    .unwrap_or_else(|| map.and_then(|m| m.get(&txid)).is_some_and(|e| e.queued > 0))
         }
     }
 }
@@ -1912,6 +1934,12 @@ impl Obs<'_> {
         txid: u32,
         serial: u64,
     ) {
+        self.call_wake_in(slot, txid, Some(serial));
+    }
+
+    /// The calls waiting for `txid` on the end in hand woken (its lock held); `arrived`: a reply with that serial was queued (counted, and the serial kept
+    /// if the entry has none), `None`: a reply already counted became readable again (a held read's abort, OSP4 part 3, review M5).
+    fn call_wake_in<T: Object>(&mut self, slot: &mut Slot<T>, txid: u32, arrived: Option<u64>) {
         if !self.oc.on() {
             return;
         }
@@ -1922,9 +1950,11 @@ impl Obs<'_> {
         let Some(ent) = map.get_mut(&txid) else {
             return;
         };
-        ent.queued = ent.queued.saturating_add(1);
-        if ent.serial.is_none() {
-            ent.serial = Some(serial); // (a second reply with the same number: the first stays the one a read by number finds)
+        if let Some(serial) = arrived {
+            ent.queued = ent.queued.saturating_add(1);
+            if ent.serial.is_none() {
+                ent.serial = Some(serial); // (a second reply with the same number: the first stays the one a read by number finds)
+            }
         }
         let mut cur = core::mem::replace(&mut ent.head, NIL);
         while cur != NIL {

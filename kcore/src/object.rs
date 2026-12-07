@@ -201,6 +201,11 @@ pub trait Object: Send + 'static {
     fn call_map_ref(&self) -> Option<&crate::observe::CallMap> {
         None
     }
+    /// Would a read of a reply numbered `txid` find one now (a channel end's: a queued message with that number that no read holds; OSP4 part 3, review
+    /// M1)? `None` for any other kind: a call's wait then goes by its entry's count.
+    fn reply_ready(&self, _txid: u32) -> Option<bool> {
+        None
+    }
     /// What the object keeps under its second lock (a port's ready list, OSP4): its waiters and their stored word, when it keeps them there (`None`:
     /// they are in the slot). A registry asks only of an object that `is_port`.
     fn q_list(_q: &mut Self::Q) -> Option<(&mut crate::obsrec::ObsList, &mut u32)> {

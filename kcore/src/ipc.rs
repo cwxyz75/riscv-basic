@@ -57,7 +57,7 @@ impl Message {
     }
 
     /// Does a read in progress hold it (its handles or its bytes out)? Every other read skips it.
-    fn is_held(&self) -> bool {
+    pub(crate) fn is_held(&self) -> bool {
         self.out > 0 || self.held
     }
 
@@ -494,7 +494,7 @@ impl PortObj {
     fn list_push(&mut self, i: u32) {
         let tail = self.tail;
         match self.slots.get_mut(i as usize) {
-            Some(s) if !s.listed => {
+            Some(s) if !s.listed && !matches!(s.item, Item::Free) => {
                 s.listed = true;
                 s.prev = tail;
                 s.next = NIL;
@@ -514,7 +514,8 @@ impl PortObj {
     fn list_push_front(&mut self, i: u32) {
         let head = self.head;
         match self.slots.get_mut(i as usize) {
-            Some(s) if !s.listed => {
+            // (a free slot is never listed: a put-back that names one is refused, OSP4 part 3 review M2)
+            Some(s) if !s.listed && !matches!(s.item, Item::Free) => {
                 s.listed = true;
                 s.prev = NIL;
                 s.next = head;
@@ -828,6 +829,21 @@ impl Object for KObj {
     fn call_map_ref(&self) -> Option<&crate::observe::CallMap> {
         match self {
             KObj::Channel(c) => Some(&c.calls),
+            _ => None,
+        }
+    }
+
+    fn reply_ready(&self, txid: u32) -> Option<bool> {
+        match self {
+            // (a held message is another read's until it commits or aborts: not deliverable, so a call waits for it rather than looking again at once)
+            KObj::Channel(c) => Some(
+                pick_at(
+                    crate::observe::call_serial_in(Some(&c.calls), txid),
+                    &c.queue,
+                    Some(txid),
+                )
+                .is_some(),
+            ),
             _ => None,
         }
     }
@@ -2301,7 +2317,7 @@ pub fn channel_take(
 
 /// A held read ended with nothing taken (`hot::HeldRead::abort` over the registry's own view).
 pub fn channel_abort(reg: &mut Kobjs, held: hot::HeldRead) {
-    held.abort(&reg.view());
+    held.abort(&mut reg.view());
 }
 
 /// A held read's end on the full path (`hot::HeldRead::move_handles`, then `commit`, over the registry's own view): the handles into `table` and `put`

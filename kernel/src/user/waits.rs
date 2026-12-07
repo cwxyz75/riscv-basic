@@ -903,6 +903,10 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
     admit_caller()?; // (before anything is sent: the wait below registers without allocating)
                      // the request: read the record, check it, send (an interrupt already pending ends the call before anything is sent)
     let call = in_process_mem(|s, space, mem, me| {
+        // (DC1, OSP4 part 3 review m3: the call is this thread's in the donation graph **before** its request is queued: a hot read takes no `OBJ0`, so it
+        // could take and commit the request between the enqueue and a begin made after it, and lend nothing. The number is the one the send gives the
+        // call (`next_call`, under this section). A refused send ends it: `channel_call`'s `pi_call_end`, whichever way the call ends)
+        thread::pi_call_begin(thread::current(), s.next_call);
         let sent = ksys::channel_call_send_staged(
             s,
             (space, mem),
@@ -912,13 +916,18 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
             staged,
             take_interrupt_in,
         );
-        if sent.is_ok() {
-            // (the request is queued and this thread blocks next: the server it wakes, at the end of this section, runs on this hart, L24)
-            super::wake::ask_sync_wake();
-            // (DC1: the call is this thread's in the donation graph from here, in the section that queued its request, before a reader can take it)
-            if let Some(call) = s.thread(thread::current()).and_then(|t| t.call) {
-                thread::pi_call_begin(thread::current(), call);
+        match &sent {
+            Ok(_) => {
+                // (the request is queued and this thread blocks next: the server it wakes, at the end of this section, runs on this hart, L24)
+                super::wake::ask_sync_wake();
+                debug_assert!(
+                    s.thread(thread::current())
+                        .and_then(|t| t.call)
+                        .is_some_and(|c| c.wrapping_add(1) == s.next_call),
+                    "the call began under the number its send gave it"
+                );
             }
+            Err(_) => thread::pi_call_end(thread::current()),
         }
         sent
     })?;
@@ -984,6 +993,12 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
             // read, so the commit always answers)
             crate::chaos::point(crate::chaos::Point::CopyOut);
             r = finish_reply(d);
+        }
+        // (OSP4 part 3, review m4: nothing to take before the deadline: the reply the wait saw was taken or is held by another read of the end (a hot read,
+        // with no `OBJ0`, between the wait's look and this take): wait again, as the call's TIMED_OUT is for the deadline only)
+        if matches!(&r, Err((Status::TimedOut, _, _))) && thread::now_ns() < call.deadline {
+            wait = true;
+            continue;
         }
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time

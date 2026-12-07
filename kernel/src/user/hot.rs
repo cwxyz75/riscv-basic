@@ -403,7 +403,8 @@ fn stage_handles(cx: &mut Ctx, ptr: u64, n: usize) -> Option<Vec<Handle>> {
     Some(v)
 }
 
-/// `bytes` copied out to `ptr` under the caller's space and the memory locks, in one piece (no window).
+/// `bytes` copied out to `ptr` under the caller's space and the memory locks, in one piece (no window). A frame of its own (KT13).
+#[inline(never)]
 fn copy_out(cx: &Ctx, ptr: u64, bytes: &[u8]) -> Result<(), Status> {
     if bytes.is_empty() {
         return Ok(());
@@ -417,20 +418,21 @@ fn copy_out(cx: &Ctx, ptr: u64, bytes: &[u8]) -> Result<(), Status> {
 
 /// A message's handle numbers copied out, eight bytes each (a frame of its own, KT13).
 #[inline(never)]
+#[allow(clippy::indexing_slicing, clippy::arithmetic_side_effects)] // INVARIANT: a piece is at most 16 handles, so i * 8 + 8 <= 128; at + n <= handles.len()
 fn copy_handles_out(cx: &Ctx, handles_at: u64, handles: &[Handle]) -> Result<(), Status> {
-    if handles.is_empty() {
-        return Ok(());
+    // (on the stack, 16 numbers a piece: this runs under the caller's `HT`, where nothing is allocated, OSP4 part 3 review n9)
+    let mut words = [0u8; 128];
+    let mut at = 0usize;
+    while at < handles.len() {
+        let n = (handles.len() - at).min(16);
+        for (i, h) in handles[at..at + n].iter().enumerate() {
+            words[i * 8..i * 8 + 8].copy_from_slice(&h.0.to_le_bytes());
+        }
+        copy_out(cx, handles_at.wrapping_add(at as u64 * 8), &words[..n * 8])?;
+        at += n;
     }
-    let mut words: Vec<u8> = Vec::new();
-    words
-        .try_reserve_exact(handles.len().saturating_mul(8))
-        .map_err(|_| Status::NoMemory)?;
-    for h in handles {
-        words.extend_from_slice(&h.0.to_le_bytes());
-    }
-    copy_out(cx, handles_at, &words)
+    Ok(())
 }
-
 /// `channel_write(ch, bytes, nbytes, handles, nhandles)`: the bytes and handle numbers staged, then the write under the caller's `HT` in one pin.
 #[inline(never)]
 fn channel_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
@@ -444,15 +446,20 @@ fn channel_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     let Some(handles) = stage_handles(cx, a[3], nhandles) else {
         return Out::Fallback;
     };
+    // (the room for the handles' entries before `HT`: nothing is allocated under it, review n9)
+    let Ok(room) = hot::WriteRoom::new(nhandles) else {
+        return Out::Fallback;
+    };
     let r = {
         let mut g = cx.ht.lock();
         let _pin = klock::kdomain::pin();
         let mut v = View::new(cx.shared, cx.timers, ans);
-        hot::channel_write(
+        hot::channel_write_with(
             &mut v,
             &mut g,
             Handle(a[0]),
             data,
+            room,
             &handles,
             &mut kmem::lazy_jobs(),
             None,
@@ -541,6 +548,12 @@ fn read_held(
     fallback: &mut bool,
     donate: &mut dyn FnMut((u64, u64)),
 ) -> Result<(Option<u64>, Option<u64>), HotError> {
+    // (QUOTA before any byte reaches the caller's buffer, as the full path orders it (its take looks at the table's room): the take had no `HT`, so a
+    // message with handles looks at the room here, under `HT`, before the copy; the move looks again: OSP4 part 3, review n8)
+    if held.handles() > 0 && cx.ht.with_table(|t| t.room()) < held.handles() {
+        read_abort(cx, ans, held);
+        return Err(Status::Quota.into());
+    }
     if copy_out_chunked(cx, bytes_at, held.data()).is_err() || cx.disturbed() {
         *fallback = true;
         read_abort(cx, ans, held);
@@ -572,7 +585,7 @@ fn read_finish(
 #[inline(never)]
 fn read_abort(cx: &Ctx, ans: &mut Answer, held: hot::HeldRead) {
     let _pin = klock::kdomain::pin();
-    held.abort(&View::new(cx.shared, cx.timers, ans));
+    held.abort(&mut View::new(cx.shared, cx.timers, ans));
 }
 
 /// A hot read's commit, in a pin of its own: the counts the call answers. A frame of its own (KT13).
@@ -597,10 +610,16 @@ fn read_commit(
 fn move_handles(
     cx: &Ctx,
     ans: &mut Answer,
-    held: hot::HeldRead,
+    mut held: hot::HeldRead,
     handles_at: u64,
     fallback: &mut bool,
 ) -> Result<hot::HeldRead, HotError> {
+    // (the list of their numbers made before `HT`, review n9; no memory: the message goes back and the full path reads it)
+    if held.reserve_handles().is_err() {
+        *fallback = true;
+        read_abort(cx, ans, held);
+        return Err(Status::NoMemory.into());
+    }
     let mut g = cx.ht.lock();
     let mut pin = Some(klock::kdomain::pin());
     let mut v = View::new(cx.shared, cx.timers, ans);
@@ -744,14 +763,15 @@ fn sleep_registered(cx: &mut Ctx, ans: &mut Answer, rec: u32, deadline: u64) -> 
     cx.disturbed()
 }
 
-/// The stored signals of the object `h` names, in one pin (`None`: `h` names nothing live).
+/// The signals the state of the object `h` names derives, in one pin (`None`: `h` names nothing live).
 #[inline(never)]
 fn signals_of(cx: &Ctx, ans: &mut Answer, h: Handle) -> Option<u32> {
     let _pin = klock::kdomain::pin();
     let e = cx.ht.get(h).ok()?;
-    View::new(cx.shared, cx.timers, ans).stored_signals(e.obj)
+    // (the word the object's state derives, as the full path decides and reports by (`ksys::object_wait_report`), not the stored word, which may lag it
+    // between a full-path mutation and its settle; the registration then looks at the stored word under the lock, PK1: OSP4 part 3, review n7)
+    View::new(cx.shared, cx.timers, ans).derived_signals(e.obj)
 }
-
 /// Record `rec`'s wait on what `h` names, under the object's lock in one pin (PK1): true, registered; false, the predicate already holds.
 #[inline(never)]
 fn register(
@@ -817,6 +837,9 @@ fn object_wait_loop(
     (h, mask, deadline): (Handle, u32, u64),
     rec: Option<u32>,
 ) -> Out {
+    // (registrations that found the predicate true while the derived word said it was not: the stored word ahead of the state, a full-path mutation
+    // between its change and its settle on another hart. A few: look again; more: the full path, which backs off, rather than a spin here)
+    let mut met_runs = 0u32;
     loop {
         // (the handle stopped naming anything live while the call ran: the full path reports what `signals_of` says)
         let Some(seen) = signals_of(cx, ans, h) else {
@@ -840,7 +863,12 @@ fn object_wait_loop(
                     return Out::Fallback;
                 }
             }
-            Ok(false) => {}
+            Ok(false) => {
+                met_runs = met_runs.saturating_add(1);
+                if met_runs > 2 {
+                    return Out::Fallback;
+                }
+            }
             Err(_) => return Out::Fallback,
         }
     }
@@ -973,19 +1001,25 @@ fn port_wait_loop(
 /// no room or the handle gone, or the sleep ended for a mark or an interrupt; nothing is left registered).
 #[inline(never)]
 fn poller_sleep(cx: &mut Ctx, ans: &mut Answer, h: Handle, rec: u32, deadline: u64) -> bool {
-    let port = {
+    // (the baton is passed on the port the registration was made on: one look at the handle, OSP4 part 3 review n6)
+    let reg = {
         let _pin = klock::kdomain::pin();
-        cx.ht.get(h).map(|e| e.obj).ok()
+        let mut v = View::new(cx.shared, cx.timers, ans);
+        hot::wait_register_at(
+            &mut v,
+            cx.ht,
+            h,
+            rec,
+            ObsKind::Poller(abi::signals::READABLE),
+        )
     };
-    match register(cx, ans, h, rec, ObsKind::Poller(abi::signals::READABLE)) {
-        Ok(true) => {
+    match reg {
+        Ok((true, port)) => {
             let disturbed = sleep_registered(cx, ans, rec, deadline);
-            if let Some(p) = port {
-                pass_baton(cx, ans, p);
-            }
+            pass_baton(cx, ans, port);
             !disturbed
         }
-        Ok(false) => true,
+        Ok((false, _)) => true,
         Err(_) => false,
     }
 }
@@ -1121,6 +1155,9 @@ fn send_call(
     caller: (u64, u64),
     wait: (u32, u32),
 ) -> Result<bool, HotError> {
+    // (the room for the handles' entries before `HT`, review n9; none: the full path, with nothing sent)
+    let room = hot::WriteRoom::new(handles.len())
+        .map_err(|_| HotError::Full(kcore::ipc::Full::NotObserving))?;
     let mut g = cx.ht.lock();
     let _pin = klock::kdomain::pin();
     let mut v = View::new(cx.shared, cx.timers, ans);
@@ -1128,7 +1165,7 @@ fn send_call(
         &mut v,
         &mut g,
         ch,
-        data,
+        (data, room),
         handles,
         &mut kmem::lazy_jobs(),
         caller,
@@ -1182,6 +1219,10 @@ fn call_wait_reply(
         match r {
             Ok(x) => return Out::Done(Ok(x)),
             Err(_) if fallback => return cold(),
+            // (the registration said the reply was there (or the peer gone) and the read found nothing to take: another read holds the only reply while
+            // the peer is closed. Looking again at once would spin here with no window to the deadline (OSP4 part 3, review M1): the full path's reply
+            // half waits with its back-off)
+            Err(HotError::Status(Status::ShouldWait)) if !registered => return cold(),
             Err(HotError::Status(Status::ShouldWait)) => {}
             Err(HotError::Full(_)) => return cold(),
             Err(e) => return reply_of(Err(e)),

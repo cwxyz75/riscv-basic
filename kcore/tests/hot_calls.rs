@@ -290,3 +290,302 @@ fn socket_bytes_move_in_and_a_failed_copy_takes_nothing() {
         "{r:?}"
     );
 }
+
+/// The caller of `channel_call` (its thread) in the observer tests.
+const CALLER: u64 = 7;
+
+/// A `channel_call`'s reply wait (`ObsKind::Call`) on `end`, through the registry's own view (which may make the call's entry): registered or not.
+fn call_register(reg: &mut Kobjs, t: &HandleTable, end: Handle, txid: u32) -> bool {
+    let rec = reg.obs_rec_of(CALLER).unwrap();
+    let mut v = reg.view();
+    hot::wait_register(&mut v, t, end, rec, kcore::observe::ObsKind::Call(txid)).unwrap()
+}
+
+/// The reply numbered `txid`, as the server writes it.
+fn reply_of(txid: u32) -> Vec<u8> {
+    let mut m = txid.to_le_bytes().to_vec();
+    m.extend_from_slice(b"reply");
+    m
+}
+
+/// OSP4 part 3, review M1: a call whose reply another read of the same end holds (its copy under way) registers its wait (the reply is not there to
+/// take: a read by its number answers SHOULD_WAIT), rather than being told the reply is there and looking again at once for ever; and M5: when that
+/// read's copy fails, its abort puts the reply back **and wakes the call**. Mutations: `met` by the entry's count alone (`reply_ready` ignored) fails the
+/// first assert; `HeldRead::abort` without its settle (the old put-back under the end's lock alone) fails the second.
+#[test]
+fn a_call_whose_reply_another_read_holds_waits_and_the_holders_abort_wakes_it() {
+    let (mut reg, mut t, mut jobs) = world();
+    reg.obs_enable().unwrap();
+    reg.obs_admit(CALLER).unwrap();
+    let (a, b) = channel_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let txid = 0x8000_0001u32;
+    // the call waits for its reply on its end `a`; the server's reply arrives and wakes it (the entry counts it)
+    assert!(call_register(&mut reg, &t, a, txid), "nothing to read yet");
+    let mut ans = Answer::new();
+    {
+        let mut v = view(&reg, &mut ans);
+        hot::channel_write(&mut v, &mut t, b, reply_of(txid), &[], &mut jobs, None).unwrap();
+    }
+    assert!(
+        ans.threads().iter().any(|&x| x == CALLER),
+        "the reply woke the call"
+    );
+    // before the call reads it, a sibling thread's plain read of the same end takes the reply and holds it (its copy under way)
+    let held = {
+        let v = view(&reg, &mut ans);
+        hot::read_begin(&v, &t, a, None, (64, 0), usize::MAX).unwrap()
+    };
+    {
+        let v = view(&reg, &mut ans);
+        assert_eq!(
+            hot::read_begin(&v, &t, a, Some(txid), (64, 0), usize::MAX).err(),
+            Some(HotError::Status(Status::ShouldWait)),
+            "the call's read finds nothing to take"
+        );
+    }
+    assert!(
+        call_register(&mut reg, &t, a, txid),
+        "M1: the call's wait is not registered while another read holds its reply (the call would look again at once, for ever)"
+    );
+    // the sibling's copy fails: the reply goes back, and the call is woken to read it
+    let mut ans2 = Answer::new();
+    {
+        let mut v = view(&reg, &mut ans2);
+        held.abort(&mut v);
+    }
+    assert!(
+        ans2.threads().iter().any(|&x| x == CALLER),
+        "M5: the abort put the reply back and did not wake the call waiting for it"
+    );
+    let got = {
+        let v = view(&reg, &mut ans);
+        hot::read_begin(&v, &t, a, Some(txid), (64, 0), usize::MAX).unwrap()
+    };
+    assert_eq!(got.data(), &reply_of(txid)[..]);
+    {
+        let mut v = view(&reg, &mut ans);
+        let _ = got.commit(&mut v, &mut jobs, &mut |_| {});
+    }
+    reg.obs_audit().unwrap();
+}
+
+/// OSP4 part 3, review M5: while another read holds the only message of an end whose peer is closed, a read is told SHOULD_WAIT, not PEER_CLOSED (the
+/// message may come back: a reader told PEER_CLOSED would close its end and destroy it); the holder's abort makes the end READABLE again (its waiters and
+/// EDGE bindings are told) and the message is read. Mutation: `read_pick` answering PEER_CLOSED with a held message queued fails the first assert.
+#[test]
+fn a_read_of_a_closed_peers_end_while_another_holds_its_message_should_wait() {
+    let (mut reg, mut t, mut jobs) = world();
+    reg.obs_enable().unwrap();
+    let (a, b) = channel_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let mut ans = Answer::new();
+    {
+        let mut v = view(&reg, &mut ans);
+        hot::channel_write(&mut v, &mut t, a, b"last".to_vec(), &[], &mut jobs, None).unwrap();
+    }
+    t.close(&mut reg, a).unwrap();
+    let held = {
+        let v = view(&reg, &mut ans);
+        hot::read_begin(&v, &t, b, None, (64, 0), usize::MAX).unwrap()
+    };
+    {
+        let v = view(&reg, &mut ans);
+        assert_eq!(
+            hot::read_begin(&v, &t, b, None, (64, 0), usize::MAX).err(),
+            Some(HotError::Status(Status::ShouldWait)),
+            "a read was told PEER_CLOSED while the end's last message may still come back"
+        );
+    }
+    {
+        let mut v = view(&reg, &mut ans);
+        held.abort(&mut v);
+    }
+    let end = t.get(b).unwrap().obj;
+    assert_ne!(
+        reg.stored_signals(end).unwrap_or(0) & abi::signals::READABLE,
+        0,
+        "the end is READABLE again"
+    );
+    let got = channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).unwrap();
+    assert_eq!(got.data, b"last");
+    assert_eq!(
+        channel_read_in(&mut reg, &mut t, b, 64, 0, &mut jobs).err(),
+        Some(ReadError::Status(Status::PeerClosed))
+    );
+    reg.obs_audit().unwrap();
+}
+
+/// A poll (`hot::port_poll`) of `port` whose copy runs `during` on the registry (another thread's calls while the poll copies with no lock held) and
+/// then fails.
+fn poll_failing_after(
+    reg: &mut Kobjs,
+    t: &HandleTable,
+    jobs: &mut Jobs,
+    port: Handle,
+    during: impl FnOnce(&mut Kobjs, &HandleTable, &mut Jobs),
+) -> Vec<PortItem> {
+    let shared = reg.shared().clone();
+    let timers = kcore::timer::TimerSet::new();
+    let mut ans = Answer::new();
+    ans.fit(&shared).unwrap();
+    let mut v = View::new(&shared, &timers, &mut ans);
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    let mut cx = (reg, jobs);
+    let r = hot::port_poll(
+        &mut v,
+        t,
+        port,
+        (4, true),
+        &mut out,
+        &mut cx,
+        |items, (reg, jobs)| {
+            seen = items.to_vec();
+            during(reg, t, jobs);
+            Err(Status::InvalidArgs)
+        },
+        |(_, jobs)| *jobs as &mut dyn kcore::job::JobsAt,
+    );
+    assert_eq!(r, Err(HotError::Status(Status::InvalidArgs)));
+    seen
+}
+
+/// OSP4 part 3, review M2: a binding the poll reported is unbound by another thread while the poll copies (no lock held) and its slot is handed to a new
+/// binding; the copy fails. The put-back must not relink the freed slot (a free slot in the ready list: `poll_head` answers BAD_STATE for ever) nor
+/// restore the old binding's state onto the new one (reported though its object never signalled). Mutation: the put-back by slot alone (no check of the
+/// binding's object and key) fails the audit or the report.
+#[test]
+fn a_poll_put_back_skips_a_binding_unbound_during_its_copy() {
+    let (mut reg, mut t, mut jobs) = world();
+    let port = port_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let port_obj = t.get(port).unwrap().obj;
+    let ev = event_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let quiet = event_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    const BIT: u32 = 1 << 24;
+    port_bind_in(&mut reg, &t, port, ev, u64::from(BIT), 5, &mut jobs).unwrap();
+    event_signal(&mut reg, &t, ev, 0, BIT).unwrap();
+    let seen = poll_failing_after(&mut reg, &t, &mut jobs, port, |reg, t, jobs| {
+        // (another thread: the binding goes, and a new one on an object that never signals takes its slot)
+        port_unbind_in(reg, t, port, 5, jobs).unwrap();
+        port_bind_in(reg, t, port, quiet, u64::from(BIT), 6, jobs).unwrap();
+    });
+    assert_eq!(seen.len(), 1, "the poll's copy saw the binding");
+    port_audit(&reg, port_obj).unwrap();
+    let rest = port_poll_many_in(&mut reg, &t, port, &mut jobs, 8, true).unwrap();
+    assert!(
+        rest.is_empty(),
+        "the new binding (its object never signalled) or the old one was reported after the put-back: {} items",
+        rest.len()
+    );
+    // (and with the slot left free: the put-back of a freed binding lists nothing)
+    port_unbind_in(&mut reg, &t, port, 6, &mut jobs).unwrap();
+    port_bind_in(&mut reg, &t, port, ev, u64::from(BIT), 7, &mut jobs).unwrap();
+    let seen = poll_failing_after(&mut reg, &t, &mut jobs, port, |reg, t, jobs| {
+        port_unbind_in(reg, t, port, 7, jobs).unwrap();
+    });
+    assert_eq!(seen.len(), 1);
+    port_audit(&reg, port_obj).unwrap();
+    assert!(port_poll_many_in(&mut reg, &t, port, &mut jobs, 8, true)
+        .unwrap()
+        .is_empty());
+    reg.obs_audit().unwrap();
+}
+
+/// OSP4 part 3, review M2: a level binding whose object's signals dropped while the poll copied is not put back on the ready list for them.
+#[test]
+fn a_poll_put_back_lists_a_binding_by_its_signals_now() {
+    let (mut reg, mut t, mut jobs) = world();
+    let port = port_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let ev = event_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    const BIT: u32 = 1 << 24;
+    port_bind_in(&mut reg, &t, port, ev, u64::from(BIT), 5, &mut jobs).unwrap();
+    event_signal(&mut reg, &t, ev, 0, BIT).unwrap();
+    let seen = poll_failing_after(&mut reg, &t, &mut jobs, port, |reg, t, _| {
+        event_signal(reg, t, ev, BIT, 0).unwrap();
+    });
+    assert_eq!(seen.len(), 1);
+    assert!(
+        port_poll_many_in(&mut reg, &t, port, &mut jobs, 8, true)
+            .unwrap()
+            .is_empty(),
+        "a level binding whose signal dropped was put back ready"
+    );
+    // (it is reported again when the signal comes back)
+    event_signal(&mut reg, &t, ev, 0, BIT).unwrap();
+    assert_eq!(
+        port_poll_many_in(&mut reg, &t, port, &mut jobs, 8, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    reg.obs_audit().unwrap();
+}
+
+/// OSP4 part 3 (review test gap): `hot::channel_call` queues the request and registers the call's wait on the caller's own end **in one take** of the
+/// pair's locks (`Answer::call`, `register_call_in`): it answers "registered", the request is on the server's end with the caller's call number, and the
+/// server's reply (which can only follow the request) wakes the caller, whose read by number finds it. Mutation: the registration left out of the take
+/// (`Answer::call` not handed to it) answers "not registered" and the reply wakes nobody.
+#[test]
+fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
+    let (mut reg, mut t, mut jobs) = world();
+    reg.obs_enable().unwrap();
+    reg.obs_admit(CALLER).unwrap();
+    let rec = reg.obs_rec_of(CALLER).unwrap();
+    let (a, b) = channel_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let txid = 0x8000_0002u32;
+    let mut ans = Answer::new();
+    // (the call's entry in its end's map needs room, made by the full path's first call on the end: the registry's own view)
+    assert!(call_register(&mut reg, &t, a, txid));
+    {
+        let mut v = reg.view();
+        v.forget(rec);
+    }
+    let registered = {
+        let mut v = view(&reg, &mut ans);
+        hot::channel_call(
+            &mut v,
+            &mut t,
+            a,
+            (reply_of(txid), hot::WriteRoom::new(0).unwrap()),
+            &[],
+            &mut jobs,
+            (CALLER, 41),
+            (rec, txid),
+        )
+        .unwrap()
+    };
+    assert!(
+        registered,
+        "the call's wait was registered in the take that queued its request"
+    );
+    // the server reads the request: the caller's call number came with it
+    let mut lent = None;
+    let req = {
+        let mut v = view(&reg, &mut ans);
+        let r = hot::read_begin(&v, &t, b, None, (64, 0), usize::MAX).unwrap();
+        r.commit(&mut v, &mut jobs, &mut |c| lent = Some(c))
+    };
+    assert_eq!(req.data, reply_of(txid));
+    assert_eq!(
+        lent,
+        Some((CALLER, 41)),
+        "the request carries its caller and call number (DC1)"
+    );
+    let mut ans2 = Answer::new();
+    {
+        let mut v = view(&reg, &mut ans2);
+        hot::channel_write(&mut v, &mut t, b, reply_of(txid), &[], &mut jobs, None).unwrap();
+    }
+    assert!(
+        ans2.threads().iter().any(|&x| x == CALLER),
+        "the reply woke the call registered with its request"
+    );
+    let got = {
+        let v = view(&reg, &mut ans);
+        hot::read_begin(&v, &t, a, Some(txid), (64, 0), usize::MAX).unwrap()
+    };
+    {
+        let mut v = view(&reg, &mut ans);
+        let _ = got.commit(&mut v, &mut jobs, &mut |_| {});
+    }
+    reg.obs_audit().unwrap();
+}

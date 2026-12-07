@@ -504,14 +504,15 @@ fn echo_call(ch: u64, n: u32) -> Outcome {
 /// calls without pause, this thread makes calls of its own, and KSC1's counters say: (1) the calls of pair A take **no `OBJ0`** on this hart (the
 /// bracket's net, the least over attempts, as `lock_takes_are_counted_per_class` reads it); (2) over the same window, no class is contended anywhere
 /// but those `PAIR_MAY_CONTEND` names (the least over attempts: other work only adds). A pair's client and server stay on one hart (the server is woken
-/// onto its caller's, L24), so two pairs are on two harts when the machine has them. On one hart there is nothing beside the pair to share with: skipped.
+/// onto its caller's, L24), so two pairs are on two harts when the machine has them. On one hart there is nothing beside the pair to share with: the
+/// first pair's calls are checked for `OBJ0` alone (`one_pair_takes_no_obj0`).
 fn pairs_on_different_harts_share_no_lock() -> Outcome {
     let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
     let harts = hart_count(res);
     sys::handle_close(res);
     if harts < 2 {
-        println!("pairs_on_different_harts_share_no_lock: skipped (one hart: no second pair runs beside the first)");
-        return Ok(());
+        // (one hart: no second pair runs beside the first, but the first pair's calls still take no `OBJ0`: OSP4 part 3, review test gap)
+        return one_pair_takes_no_obj0();
     }
     let (sa, ma) = launch(153)?;
     let (sb, mb) = launch(153)?;
@@ -615,6 +616,56 @@ fn pairs_on_different_harts_share_no_lock() -> Outcome {
     Ok(())
 }
 
+/// `pairs_on_different_harts_share_no_lock` on one hart: one pair (this thread and a server child, `crash` mode 153), and its calls' `OBJ0` takes on
+/// this hart, the least over attempts, must be 0 (the client and its server take turns on the hart: each return to user mode loads the other's FP and
+/// vector state with no lock, `kcore::fp::claim_quiet`).
+fn one_pair_takes_no_obj0() -> Outcome {
+    let (sa, ma) = launch(153)?;
+    for i in 0..8 {
+        echo_call(ma, i)?;
+    }
+    const CALLS: u32 = 8;
+    let diag_before = hot_diag();
+    let mut least: Option<u64> = None;
+    for _ in 0..8 {
+        let b = LockTakes::bracket(&mut || {
+            for i in 0..CALLS {
+                echo_call(ma, i)?;
+            }
+            Ok(())
+        })?;
+        if let Some((own, raw)) = b {
+            let n = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
+            least = Some(least.map_or(n, |l| l.min(n)));
+        }
+        if least == Some(0) {
+            break;
+        }
+    }
+    let diag: [u64; 4] = match (diag_before, hot_diag()) {
+        (Some(b), Some(a)) => core::array::from_fn(|i| a[i].wrapping_sub(b[i])),
+        _ => [0; 4],
+    };
+    sys::handle_close(ma);
+    let _ = wait_ended(sa, 3000);
+    sys::handle_close(sa);
+    let Some(obj0) = least else {
+        return Err(detail("no bracket stayed on one hart"));
+    };
+    ensure_eq!(
+        obj0,
+        0,
+        "OBJ0 takes by {CALLS} channel_calls of one pair on one hart (the least over the attempts; {} lock-free FP/vector loads, {} returns that took \
+         the big lock for that state, {} hot fallbacks, {} hot calls ended on the full return)",
+        diag[0],
+        diag[1],
+        diag[2],
+        diag[3]
+    );
+    println!("pairs_on_different_harts_share_no_lock: one hart, one pair: no OBJ0");
+    Ok(())
+}
+
 /// The longest hold of an object lock on this hart since the last reading (`debug_stat` 318), and the hart: `(hart, ticks)`.
 fn obj_hold() -> (u64, u64) {
     let v = sys::debug_stat(318);
@@ -629,40 +680,72 @@ fn a_big_message_is_copied_outside_the_lock() -> Outcome {
     let (a, b) = channel()?;
     let big: Vec<u8> = (0..MAX_MSG_BYTES).map(|i| (i % 253) as u8).collect();
     let mut back = vec![0u8; MAX_MSG_BYTES];
-    let mut hold = |n: usize| -> Result<Option<u64>, Detail> {
+    // (the write's hold, the read's hold (each `None` when the call moved harts), and the hot calls that fell back during the write, `debug_stat` 339)
+    let mut hold = |n: usize| -> Result<(Option<u64>, Option<u64>, u64), Detail> {
+        let f0 = sys::debug_stat(339);
         let (h0, _) = obj_hold();
         let r = sys::channel_write(a, big.as_ptr(), n, core::ptr::null(), 0);
-        let (h1, t) = obj_hold();
+        let (h1, tw) = obj_hold();
+        let f1 = sys::debug_stat(339);
         ensure_eq!(st(r), Some(S::Ok), "write {n} bytes");
         let r = sys::channel_read(b, back.as_mut_ptr(), n, core::ptr::null_mut(), 0);
+        let (h2, tr) = obj_hold();
         ensure_eq!((r.status, r.a1), (0, n), "read {n} bytes back");
         ensure!(back[..n] == big[..n], "the {n} bytes arrive whole");
-        Ok((h0 == h1).then_some(t))
+        Ok((
+            (h0 == h1).then_some(tw),
+            (h1 == h2).then_some(tr),
+            f1.wrapping_sub(f0),
+        ))
     };
     // (a first round of each outside the count: the queue's first growth)
     hold(8)?;
     hold(MAX_MSG_BYTES)?;
     let (mut small, mut large) = (u64::MAX, u64::MAX);
+    let (mut small_read, mut large_read) = (u64::MAX, u64::MAX);
+    let mut fell_back = u64::MAX;
     for _ in 0..8 {
-        if let Some(t) = hold(8)? {
+        let (w, r, _) = hold(8)?;
+        if let Some(t) = w {
             small = small.min(t);
         }
-        if let Some(t) = hold(MAX_MSG_BYTES)? {
+        if let Some(t) = r {
+            small_read = small_read.min(t);
+        }
+        let (w, r, f) = hold(MAX_MSG_BYTES)?;
+        if let Some(t) = w {
             large = large.min(t);
         }
+        if let Some(t) = r {
+            large_read = large_read.min(t);
+        }
+        fell_back = fell_back.min(f);
     }
-    println!("a_big_message_is_copied_outside_the_lock: OBJ hold {small} ticks for 8 bytes, {large} for {MAX_MSG_BYTES}");
+    println!(
+        "a_big_message_is_copied_outside_the_lock: OBJ hold {small} ticks for an 8-byte write, {large} for {MAX_MSG_BYTES}; reads {small_read} and \
+         {large_read}; hot fallbacks during a big write (least) {fell_back}"
+    );
     ensure!(
-        small != u64::MAX && large != u64::MAX,
+        small != u64::MAX && large != u64::MAX && small_read != u64::MAX && large_read != u64::MAX,
         "no attempt stayed on one hart"
     );
     ensure!(
-        small > 0,
-        "an 8-byte write held no object lock: the counter does not move"
+        small > 0 && small_read > 0,
+        "an 8-byte write or read held no object lock: the counter does not move"
+    );
+    // (OSP4 part 3, review test gap: the big write is the hot path's, not a fallback to the full path's copy)
+    ensure_eq!(
+        fell_back,
+        0,
+        "hot calls that fell back during a {MAX_MSG_BYTES}-byte write (the least over the attempts): the write did not take the hot path"
     );
     ensure!(
         large <= small * 2 + 20,
         "the channel's lock was held {large} ticks for a {MAX_MSG_BYTES}-byte write against {small} for 8 bytes: the bytes were copied under it"
+    );
+    ensure!(
+        large_read <= small_read * 2 + 20,
+        "the channel's lock was held {large_read} ticks for a {MAX_MSG_BYTES}-byte read against {small_read} for 8 bytes: the bytes were copied under it"
     );
     sys::handle_close(a);
     sys::handle_close(b);

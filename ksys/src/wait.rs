@@ -1245,8 +1245,10 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
     }
 }
 
-/// `channel_call_reply_deferred`'s peek and read of the reply (peek, copy, commit, OD161: a copy that fails leaves the reply queued, and the call
-/// reports the copy's status; nothing there yet is TIMED_OUT). A frame of its own (KT13).
+/// `channel_call_reply_deferred`'s read of the reply (take, copy, commit, OD161: a copy that fails leaves the reply queued, and the call reports the copy's
+/// status; nothing there to take is TIMED_OUT, which the kernel's reply half waits again for while the deadline is ahead). One take: a look first and
+/// a read after would be two, and a hot read of the same end (OSP4 part 3, with no `OBJ0`) could hold the reply between them, so the read would answer
+/// SHOULD_WAIT, which `channel_call` never reports (review m4). A frame of its own (KT13).
 #[inline(never)]
 fn call_reply_read<M: PhysMem>(
     objs: &mut ipc::Kobjs,
@@ -1257,36 +1259,22 @@ fn call_reply_read<M: PhysMem>(
     defer_out: bool,
 ) -> Reply {
     let ph = p.handles.held_mut();
-    match ipc::channel_peek(
+    match crate::read_message(
         objs,
         ph,
+        pa,
+        mem,
         c.ch,
         Some(c.txid),
+        c.rd_bytes,
         c.rd_max_bytes,
+        c.rd_handles,
         c.rd_max_handles,
+        defer_out,
+        // (a reply is read here, not a request: it lends nothing, L22)
+        (deferred, &mut None),
     ) {
-        // (peek, copy, commit, OD161: a copy that fails leaves the reply queued, and the call reports the copy's status)
-        Ok(_) => crate::read_message(
-            objs,
-            ph,
-            pa,
-            mem,
-            c.ch,
-            Some(c.txid),
-            c.rd_bytes,
-            c.rd_max_bytes,
-            c.rd_handles,
-            c.rd_max_handles,
-            defer_out,
-            // (a reply is read here, not a request: it lends nothing, L22)
-            (deferred, &mut None),
-        ),
-        Err(ReadError::TooSmall { bytes, handles }) => Err((
-            Status::BufferTooSmall,
-            Some(bytes as u64),
-            Some(handles as u64),
-        )),
-        Err(ReadError::Status(Status::ShouldWait)) => Err((Status::TimedOut, None, None)),
-        Err(ReadError::Status(st)) => Err((st, None, None)),
+        Err((Status::ShouldWait, ..)) => Err((Status::TimedOut, None, None)),
+        other => other,
     }
 }
