@@ -723,6 +723,25 @@ pub fn vmo_range_unmap_owner<M: PhysMem, X: Machine>(
     batch.cleared = batch.cleared.saturating_add(cleared);
 }
 
+/// `vmo_range_unmap_owner` over the parts of a visit with no `PCtx` (the kernel's, which takes no object lock: OSP5 item 3).
+pub fn vmo_range_unmap_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
+    (owners, spaces): (&O, &mut crate::Spaces),
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut X,
+    (n, batch): (usize, &mut RangeBatch),
+    visit: Visit,
+) {
+    let (first, count) = visit.span();
+    let cleared = visit_in(
+        (owners, spaces),
+        mem,
+        machine,
+        (&visit, Shoot::Call(n)),
+        |a, mm| a.unmap_vmo_pages(mm, visit.node, first, count),
+    );
+    batch.cleared = batch.cleared.saturating_add(cleared);
+}
+
 /// B whole: every space the batch's walk visits, one after another (the host tests, where nothing runs between the visits). A frame of its own (KT13).
 #[inline(never)]
 pub fn vmo_range_unmap_all<M: PhysMem, X: Machine>(
@@ -767,19 +786,25 @@ pub fn visit_owner<M: PhysMem, X: Machine>(
     )
 }
 
-/// `visit_owner` over the parts of a context (the pager calls' walks have no `PCtx`: `crate::walks::walk_visit`).
-pub(crate) fn visit_in<M: PhysMem, X: Machine>(
-    (procs, spaces): (&ProcTable, &mut crate::Spaces),
+/// `visit_owner` over the parts of a context (the pager calls' walks and the kernel's visits, which take no object lock, have no `PCtx`:
+/// `crate::walks::walk_visit`, `vmo_range_unmap_in`). `owners` says whether the owner is still in the table, asked once its `AS` lock is held
+/// (INVARIANTS PT2: a teardown takes the space after the remove, so a process found then has its space untouched by the teardown until the lock
+/// goes); `spaces` names the owner's space when the caller found it (a share of its cell).
+pub fn visit_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
+    (owners, spaces): (&O, &mut crate::Spaces),
     mem: &mut dyn MemAccess<M>,
     machine: &mut X,
     (visit, shoot): (&Visit, Shoot),
     apply: impl FnOnce(&mut AddressSpace, &mut Mm<M>) -> u64,
 ) -> u64 {
-    if !procs.contains_key(&visit.owner) {
+    if !spaces.holds(visit.owner) {
         return 0;
     }
     // (the owner's space before the family: `AS` comes before the memory locks, OSP4 part 2)
     spaces.hold_before(mem);
+    if !owners.present(visit.owner) {
+        return 0;
+    }
     let (cell, space) = spaces.parts(visit.owner);
     let mm = mem.fam(visit.node).mm;
     let changed = apply(space, mm);

@@ -378,10 +378,48 @@ fn map_info_call(a: [u64; 6]) -> Reply {
     }
 }
 
-/// One part of `vmo_range_call` under the locks the part needs: `own` is the address space to hold (none for A and C); `f` gets the call's context.
+/// The kind of memory session a walk's visit runs in: a call's (a pager need goes to the store's slot) or a local one (the sweeps', the copy sync's).
+#[derive(Clone, Copy)]
+enum VisitKind {
+    Call,
+    Local,
+}
+
+/// One visit of a walk over a VMO's mappings (T335 A, C, E; the reclaim and swap sweeps' aging and unmapping), with **no object lock** (OSP5 item 3,
+/// INVARIANTS PT2): the owner's cell found in the process table's index with no lock (`AsLocks::of`: a walker's share, which the owner's teardown waits
+/// for before it vacates the cell), its `AS` lock, then the family's (`f`'s memory session), asked once the `AS` lock is held whether the owner is still
+/// in the table (`super::Index`: a process removed before is skipped, as the object lock's look skipped it), the change and the shootdown of the harts
+/// that ran the space before the locks go (TLB2). Interrupts are off for the section, as they were under the object lock. Nothing else of the object
+/// lock's is read: the visit is the owner's space and the family's pages. A frame of its own (KT13).
+#[inline(never)]
+fn visit_section<R>(
+    owner: u64,
+    kind: VisitKind,
+    f: impl FnOnce(
+        (&super::Index, &mut ksys::Spaces),
+        &mut dyn MemAccess<kmem::DirectMap>,
+        &mut KernelMachine,
+    ) -> R,
+) -> R {
+    let was = irq::save_and_disable();
+    let mut machine = KernelMachine::default();
+    let mut held = AsLocks::of(owner);
+    let mut mem = match kind {
+        VisitKind::Call => crate::vmofam::Session::call(),
+        VisitKind::Local => crate::vmofam::Session::local(),
+    };
+    let r = f((&super::Index, &mut *held), &mut mem, &mut machine);
+    // (the memory locks before the space's: the order they were taken in, reversed)
+    drop(mem);
+    drop(held);
+    irq::restore(was);
+    r
+}
+
+/// One part of `vmo_range_call` (and of a walk) under the object lock and the memory locks, no address space (B's visits are `visit_section`s); `f` gets
+/// the call's context.
 fn range_section<R>(
     must: bool, // (false for C: the frames taken must go back whatever became of the caller)
-    own: Option<u64>,
     f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
 ) -> Result<R, Status> {
     locked_state(|s| -> Result<R, Status> {
@@ -391,10 +429,8 @@ fn range_section<R>(
             caller_pid(s).unwrap_or(0)
         };
         let mut machine = KernelMachine::default();
-        let mut held = match own {
-            Some(pid) => AsLocks::one(s, pid),
-            None => AsLocks::none(),
-        };
+        // (no space: a walk's visits are sections of their own with no object lock, `visit_section`)
+        let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
@@ -415,7 +451,7 @@ fn range_section<R>(
 /// leaves the batches before it done.
 #[inline(never)] // (KT13: its batch of frames must not sit in the frame of a caller on every call's path)
 fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
-    let call = match range_section(true, None, |ctx| ksys::vmo_range_begin(ctx, n, a)) {
+    let call = match range_section(true, |ctx| ksys::vmo_range_begin(ctx, n, a)) {
         Ok(Ok(Some(c))) => c,
         Ok(Ok(None)) => return Ok((None, None)),
         Ok(Err(e)) | Err(e) => return bad(e),
@@ -452,13 +488,11 @@ fn range_batch(
     batch: &mut ksys::RangeBatch,
 ) -> Result<bool, Status> {
     // A
-    range_section(true, None, |ctx| ksys::vmo_range_take(ctx, call, batch))??;
+    range_section(true, |ctx| ksys::vmo_range_take(ctx, call, batch))??;
     // B (a failure here stops the walk, not the batch: C still runs, or the frames taken would never go back)
     let walked = range_walk(n, call, batch);
     // C
-    let done = range_section(false, None, |ctx| {
-        ksys::vmo_range_finish(ctx, n, call, batch)
-    })??;
+    let done = range_section(false, |ctx| ksys::vmo_range_finish(ctx, n, call, batch))??;
     walked?;
     Ok(done)
 }
@@ -469,9 +503,7 @@ fn range_batch(
 #[inline(never)]
 fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) -> Result<(), Status> {
     loop {
-        let visit = match range_section(true, None, |ctx| {
-            ksys::vmo_range_next_owner(ctx, call, batch)
-        })? {
+        let visit = match range_section(true, |ctx| ksys::vmo_range_next_owner(ctx, call, batch))? {
             WalkStep::Visit(v) => v,
             // (the step's budget is spent, KW1: nothing is held; a preemption point, then the walk goes on from its cursor)
             WalkStep::NotYet => {
@@ -480,9 +512,11 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) -> 
             }
             WalkStep::Done => return Ok(()),
         };
-        range_section(true, Some(visit.owner), |ctx| {
-            ksys::vmo_range_unmap_owner(ctx, n, batch, visit)
-        })?;
+        // (a section of the owner's `AS` and the family's lock alone, no object lock: OSP5 item 3)
+        super::own_pid().ok_or(Status::BadState)?;
+        visit_section(visit.owner, VisitKind::Call, |owners, mem, machine| {
+            ksys::vmo_range_unmap_in(owners, mem, machine, (n, batch), visit)
+        });
     }
 }
 
@@ -510,7 +544,7 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
 #[inline(never)]
 pub(super) fn walk_run(mut w: ksys::VmoWalk) {
     loop {
-        let v = match range_section(false, None, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
+        let v = match range_section(false, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
             Ok(WalkStep::Visit(v)) => v,
             // (the step's budget is spent, KW1: a preemption point with nothing held, then on from the cursor)
             Ok(WalkStep::NotYet) => {
@@ -519,8 +553,8 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
             }
             Ok(WalkStep::Done) | Err(_) => break,
         };
-        let _ = range_section(false, Some(v.owner), |ctx| {
-            ksys::walks::walk_visit_in(ctx, &w, v)
+        visit_section(v.owner, VisitKind::Call, |owners, mem, machine| {
+            ksys::walks::walk_visit(owners, mem, machine, &w, v)
         });
         // (the switch point between two spaces: nothing is held)
         irq::window();
@@ -529,7 +563,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
         w.end,
         ksys::WalkEnd::Snapshot { .. } | ksys::WalkEnd::Writeback
     ) {
-        let _ = range_section(false, None, |ctx| ksys::walks::walk_end_in(ctx, &w));
+        let _ = range_section(false, |ctx| ksys::walks::walk_end_in(ctx, &w));
         // (the threads the walk held off are woken, and their lends to this thread go)
         if let ksys::WalkEnd::Snapshot { source, child } = w.end {
             super::fence::ended(&[source, child]);
@@ -544,7 +578,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
 #[inline(never)]
 fn snapshot_run(sc: (u64, u64)) {
     let mut w = ksys::VmoWalk::EMPTY;
-    let _ = range_section(false, None, |ctx| {
+    let _ = range_section(false, |ctx| {
         ksys::walks::snapshot_walk_begin(ctx, sc, &mut w)
     });
     walk_run(w);
@@ -597,8 +631,8 @@ fn reclaim_step(between: Between) -> Option<u64> {
     loop {
         match reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
             WalkStep::Visit(v) => {
-                reclaim_section(Some(v.owner), |c| {
-                    ksys::reclaim::reclaim_age_owner(c, &mut step, v)
+                visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
+                    ksys::reclaim::reclaim_age_in(owners, mem, machine, &mut step, v)
                 });
             }
             // (the step's budget is spent, KW1: this pass's own point, nothing held)
@@ -710,8 +744,8 @@ fn swap_step(between: Between) -> Option<u64> {
     loop {
         match reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
             WalkStep::Visit(v) => {
-                reclaim_section(Some(v.owner), |c| {
-                    ksys::reclaim::reclaim_age_owner(c, &mut step, v)
+                visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
+                    ksys::reclaim::reclaim_age_in(owners, mem, machine, &mut step, v)
                 });
             }
             // (the step's budget is spent, KW1: this pass's own point, nothing held)
@@ -753,7 +787,9 @@ fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
     loop {
         match reclaim_section(None, |c| ksys::swap::swap_unmap_next(c, vmo, &mut walk)) {
             WalkStep::Visit(v) => {
-                reclaim_section(Some(v.owner), |c| ksys::swap::swap_unmap_owner(c, v))
+                visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
+                    ksys::swap::swap_unmap_in(owners, mem, machine, v)
+                })
             }
             // (the step's budget is spent, KW1: this pass's own point, nothing held; the page stays in transit, its frame pinned)
             WalkStep::NotYet => between.point(),
@@ -1536,11 +1572,10 @@ pub(crate) fn drain_dying() {
 fn copy_sync() {
     let me = thread::current();
     if crate::percpu::owed(|_, o| o.take_own()) {
-        any_state(|s| {
-            let Ok(pid) = caller_pid(s) else {
-                return;
-            };
-            let mut own = AsLocks::one(s, pid);
+        // (the caller's own space with no object lock, OSP5 item 3: its process and cell found with no lock, its `AS` alone, interrupts off as before)
+        if let Some(pid) = super::own_pid() {
+            let was = irq::save_and_disable();
+            let mut own = AsLocks::of(pid);
             // (the harts and ASIDs that ran the space, read now that the entries are gone, and the pages that went: OD158 (1), T312)
             if own.holds(pid) {
                 let (cell, space) = own.parts(pid);
@@ -1549,7 +1584,9 @@ fn copy_sync() {
                     crate::smp::flush_space(cell, &batch, true);
                 }
             }
-        });
+            drop(own);
+            irq::restore(was);
+        }
     }
     while let Some(fam) = crate::percpu::owed(|_, o| o.next_family()) {
         // (where the look at the family's copy log has got to: kept across the thread's entries, so the family's log is looked at once, `COPY_SCAN_BUDGET`
@@ -1557,9 +1594,8 @@ fn copy_sync() {
         let mut cursor = usize::MAX;
         loop {
             let mut w = ksys::VmoWalk::EMPTY;
-            match copy_section(None, |ctx| {
-                ksys::walks::copy_next_in(ctx, (fam, me), &mut cursor, &mut w)
-            }) {
+            match copy_section(|ctx| ksys::walks::copy_next_in(ctx, (fam, me), &mut cursor, &mut w))
+            {
                 ksys::walks::CopyNext::Begun => {}
                 // (the look's budget is spent, KW1: the same point as between two sections of a walk)
                 ksys::walks::CopyNext::More => {
@@ -1569,9 +1605,11 @@ fn copy_sync() {
                 ksys::walks::CopyNext::None => break,
             }
             loop {
-                match copy_section(None, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
+                match copy_section(|ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
                     WalkStep::Visit(v) => {
-                        copy_section(Some(v.owner), |ctx| ksys::walks::walk_visit_in(ctx, &w, v));
+                        visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
+                            ksys::walks::walk_visit(owners, mem, machine, &w, v)
+                        });
                     }
                     // (the step's budget is spent, KW1: the same point as between two spaces)
                     WalkStep::NotYet => {}
@@ -1581,7 +1619,7 @@ fn copy_sync() {
                 copy_sync_point();
             }
             // (the walk's end: its family no longer holds takeovers off for it, OD285 (10))
-            copy_section(None, |ctx| ksys::walks::walk_end_in(ctx, &w));
+            copy_section(|ctx| ksys::walks::walk_end_in(ctx, &w));
         }
     }
 }
@@ -1617,19 +1655,15 @@ fn copy_sync_point() {
     }
 }
 
-/// One section of the copy sync: the object lock (taken, or the caller's), the memory locks, and process `own`'s address space if there is one.
+/// One section of the copy sync that holds no address space (a walk's begin, next and end): the object lock (taken, or the caller's) and the memory locks.
+/// Its visits are `visit_section`s.
 #[inline(never)]
-fn copy_section<R>(
-    own: Option<u64>,
-    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
-) -> R {
+fn copy_section<R>(f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R) -> R {
     any_state(|s| {
         let me = caller_pid(s).unwrap_or(0);
         let mut machine = KernelMachine::default();
-        let mut held = match own {
-            Some(pid) => AsLocks::one(s, pid),
-            None => AsLocks::none(),
-        };
+        // (no space: the visits are sections of their own with no object lock, `visit_section`)
+        let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::local();
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
@@ -1643,12 +1677,10 @@ fn copy_section<R>(
     })
 }
 
-/// The calling thread's process: the hart's publication when it answers (no lock, `current_pid`: the thread has not switched since its trap), the
-/// thread table otherwise (OSP5 item 3).
-pub(super) fn caller_pid(s: &UserState) -> Result<u64, Status> {
-    super::current_pid()
-        .or_else(|| s.pid_of(thread::current()))
-        .ok_or(Status::BadState)
+/// The calling thread's process, with no lock (OSP5 item 3, `super::own_pid`): the hart's publication when it answers, the thread's own record
+/// otherwise; never the thread table. The state the caller holds is not read.
+pub(super) fn caller_pid(_s: &UserState) -> Result<u64, Status> {
+    super::own_pid().ok_or(Status::BadState)
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)

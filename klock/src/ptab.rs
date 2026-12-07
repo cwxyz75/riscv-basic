@@ -72,6 +72,87 @@ pub trait Retire {
     }
 }
 
+/// How a teardown waits for the walkers of a record it removed ([`wait_walkers`], INVARIANTS PT2): the grace period of the epoch domain the table's
+/// records are retired through, and a pause between two looks.
+pub trait Quiesce {
+    /// Begin a grace period (`None`: no domain, one thread of control, nothing to wait for).
+    fn grace_begin(&mut self) -> Option<u64>;
+    /// Has the grace period `tag` ended: has every epoch read section that began before [`Quiesce::grace_begin`] ended?
+    fn grace_over(&mut self, tag: Option<u64>) -> bool;
+    /// The pause between two looks, the `round`th (from 1): a yield, then a sleep; never with a lock held.
+    fn pause(&mut self, round: u64);
+}
+
+/// The kernel's: [`crate::kdomain`]'s grace period, and the caller's pause.
+pub struct KernelQuiesce<P: FnMut(u64)>(pub P);
+
+impl<P: FnMut(u64)> Quiesce for KernelQuiesce<P> {
+    fn grace_begin(&mut self) -> Option<u64> {
+        crate::kdomain::grace_begin()
+    }
+    fn grace_over(&mut self, tag: Option<u64>) -> bool {
+        crate::kdomain::grace_over(tag)
+    }
+    fn pause(&mut self, round: u64) {
+        (self.0)(round)
+    }
+}
+
+/// A wait for walkers that passed its bound: where it got to (the kernel prints it and waits again, then gives up loudly).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stuck {
+    /// Had the grace period ended?
+    pub grace_over: bool,
+    /// The shares still out at the last look.
+    pub shares: usize,
+    /// The looks made.
+    pub rounds: u64,
+}
+
+/// **The teardown's wait for walkers** (OSP5 item 3, INVARIANTS PT2). A walker finds a process's header with no lock ([`Shared::head`], in an epoch
+/// read section) and takes a share of what the header points at (an address-space cell: [`ProcHead::aspace_arc`]) **inside that section**. The
+/// teardown, after it removed the record from the index (no lookup that begins later can find it), calls this before it takes what the header points
+/// at back (`AsCell::vacate`, which re-arms nothing but needs the cell unshared; a pooled cell is armed for another process only after it):
+///
+/// 1. a grace period: every section that began before this call has ended, so every walker that read the header has taken its share (or never
+///    will), and no new share can be taken (the header is unreachable);
+/// 2. then `shares()` (the shares other than the owner's) falls to 0: each walker drops its share at the end of its visit, which is one section of
+///    the `AS` and memory locks (the shares only go down now).
+///
+/// Between two looks it pauses (`Quiesce::pause`: the caller holds no lock, so a walker it waits for can take what it needs: the walker holds no lock
+/// the teardown holds). Gives up after `bound` looks with [`Stuck`] (a diagnostic; the caller may wait again). Allocates nothing (KT9). The model is
+/// `klock/tests/ptab_concurrency.rs` (`a_walk_concurrent_with_exit_never_sees_a_vacated_cell`; the negative control `fault-ptab-vacate-no-wait` skips
+/// the wait).
+pub fn wait_walkers<Q: Quiesce>(
+    q: &mut Q,
+    shares: impl Fn() -> usize,
+    bound: u64,
+) -> Result<u64, Stuck> {
+    // (the negative control: the cell is taken back while a walker may hold a share of it; the model check must catch it)
+    if cfg!(feature = "fault-ptab-vacate-no-wait") {
+        return Ok(0);
+    }
+    let tag = q.grace_begin();
+    let mut rounds = 0u64;
+    let mut over = false;
+    loop {
+        over = over || q.grace_over(tag);
+        let out = if over { shares() } else { usize::MAX };
+        if over && out == 0 {
+            return Ok(rounds);
+        }
+        rounds = rounds.saturating_add(1);
+        if rounds > bound {
+            return Err(Stuck {
+                grace_over: over,
+                shares: if over { out } else { shares() },
+                rounds,
+            });
+        }
+        q.pause(rounds);
+    }
+}
+
 /// The kernel's: the epoch domain it installed ([`crate::kdomain`]; at once when none is, on the host, with one thread of control).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KernelRetire;
@@ -452,11 +533,14 @@ impl ProcHead {
         unsafe { &*self.aspace }
     }
 
-    /// A share of the process's address-space cell (its `Arc`), to hold past the section.
+    /// A share of the process's address-space cell (its `Arc`), to hold past the section: a walker's (INVARIANTS PT2).
     ///
     /// # Safety
-    /// As [`ProcHead::aspace`]; and the share is dropped before the process's teardown takes its cell back (`AsCell::vacate`, which wants it unshared):
-    /// a thread of the process, which holds it while it runs, does.
+    /// `self` was found in the table's index ([`Shared::head`]) by the epoch read section the caller is still in, and the share is taken before that
+    /// section ends: the process's teardown removes the header first and then, before it takes the cell back (`AsCell::vacate`), waits for a grace
+    /// period and for every share to be dropped ([`wait_walkers`]), so the cell is the process's, armed, and its `Arc` alive here. The share is
+    /// dropped at the end of the walker's use of it, which waits for nothing the teardown holds (the teardown waits holding no lock). Or, as
+    /// [`ProcHead::aspace`]: the caller is one of the process's threads.
     pub unsafe fn aspace_arc(&self) -> Arc<crate::aslock::AsCell> {
         // SAFETY: the caller's contract: the address is of a live `Arc`'s value (`Arc::as_ptr` in `new`), so a count can be added and one share made.
         unsafe {
