@@ -417,10 +417,11 @@ fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
     // (a dying VMO's pages are given back before the thread is back in user mode, as after a full call (`calls::cow_sync`): a hot close that
     // destroyed a VMO of more than `RANGE_STEP` pages leaves them to `drain_dying`, and a quiet return left a DMA VMO's pages counted in the
     // backstop until some later call's tail, so the caller's next `vmo_create_dma_in` was NO_MEMORY: `dma_runs_are_allocated_and_freed_repeatedly`,
-    // red epic gate 47849355044, from OSP5)
+    // red epic gate 47849355044, from OSP5. The thread's own wait (`Owed::drain_owed`, left by its section that made the VMO dying), not the
+    // global `DRAIN_PENDING`: a hot call of a thread that left nothing dying stays quiet while another's VMO drains, red epic gate 47867517144,
+    // where a `handle_close` of an event took the full return and the caller's `AS`)
     if !quiet
-        || crate::percpu::owed(|_, o| o.is_pending())
-        || kcore::aspace::DRAIN_PENDING.load(Ordering::Acquire)
+        || crate::percpu::owed(|_, o| o.is_pending() || o.drain_owed())
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
         || thread::need_resched_pending()
         || crate::heap::needs_service()

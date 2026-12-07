@@ -1391,6 +1391,8 @@ fn reschedule() {
         me.last_call_windows.store(windows.1, Ordering::Relaxed);
         crate::percpu::owed(|_, o| {
             debug_assert!(!o.is_pending(), "a hart starts a thread owing nothing");
+            // (the wait for a drain is carried with the record too: the hart's was taken by the switch that left it, so none is left here)
+            debug_assert!(!o.drain_owed(), "a hart starts a thread owing no drain");
             *o = owed;
         });
     }
@@ -2118,6 +2120,8 @@ pub fn exit() -> ! {
     // (and its record goes here, with any room it kept: the stack `reschedule` would carry it on is never resumed, OD285 (11))
     let owed = crate::percpu::owed(|_, o| core::mem::take(o));
     debug_assert!(!owed.is_pending(), "a thread ends owing a copy sync");
+    // (a wait for a drain may still be owed here, by a thread that left a VMO dying and could not finish the drain, a caller holding the big lock: it
+    // goes with the record, and the VMO is not lost: it stays on the drains list under `DRAIN_PENDING`, which the next full-path `cow_sync` drains)
     drop(owed);
     irq::off(|| {
         let h = hart();

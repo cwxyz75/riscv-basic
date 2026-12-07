@@ -1474,7 +1474,9 @@ const FAMILY_GEN_MAX: u32 = 0xffff;
 const OWE_LOGGED: u32 = 1;
 const OWE_REPLACED: u32 = 2;
 const OWE_REFUSED: u32 = 4;
-const SYNCING_SHIFT: u32 = 6;
+/// This section left a VMO dying (`stash_dying`): the thread it runs for gives the pages back before it is in user mode again (`take_left_dying`).
+const OWE_DRAIN: u32 = 64;
+const SYNCING_SHIFT: u32 = 7;
 /// Flags kept in `Vmos::copy_state` below the count of walks (so that three bools do not make the record a word longer: the family's cell has a byte
 /// budget, `vmofam::FAMILY_CELL_BYTES`).
 const F_ZERO_PINNED: u32 = 8;
@@ -5064,6 +5066,15 @@ impl Vmos {
         owed
     }
 
+    /// Did this section leave a VMO dying (a release of more than `RANGE_STEP` pages, whose pages go back in batches: `drain_dying`), since the
+    /// last call? The holder of the families reads it as the section ends and keeps it with the thread (`cowsync::Owed::owe_drain`): that thread,
+    /// and no other, waits for the drain before it is back in user mode, so a thread that left nothing dying does not pay for another's.
+    pub fn take_left_dying(&mut self) -> bool {
+        let left = self.copy_state & OWE_DRAIN != 0;
+        self.copy_state &= !OWE_DRAIN;
+        left
+    }
+
     /// A fault of this section took translations away from its space (`take_owed`).
     fn note_replaced(&mut self) {
         self.copy_state |= OWE_REPLACED;
@@ -5454,12 +5465,15 @@ impl Vmos {
         });
         slot.dying_next = head;
         self.dying_head = slot_i as u32 + 1;
+        self.copy_state |= OWE_DRAIN;
         self.flag(&DRAIN_PENDING, true);
     }
 
     /// Give back up to `budget` pages of the VMOs that are dying (T207 PR 3c): the frames' references go, the job is credited as they do, and a VMO
-    /// that has nothing left releases its job and frees its slot. Returns whether work is left. Every caller of `release` reaches a call to this before
-    /// the thread it runs for goes back to user mode (the kernel's call and fault tails, and teardown).
+    /// that has nothing left releases its job and frees its slot. Returns whether work is left. Every caller of `release` that leaves a VMO dying
+    /// marks its section (`take_left_dying`), which the kernel keeps as the thread's own wait for the drain: that thread reaches a call to this before it
+    /// goes back to user mode (the full call and fault tails, a hot call's tail when it owes the wait, and teardown). A caller holding the big lock
+    /// takes one step and leaves the rest to the next full call (the kernel's `DRAIN_PENDING`), and keeps the wait only if it was its own.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: dying_head - 1 is a slot with a dying VMO; the leaf count only falls
     pub fn drain_dying<M: PhysMem>(
         &mut self,
