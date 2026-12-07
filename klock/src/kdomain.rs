@@ -2,9 +2,13 @@
 //!
 //! [`crate::epoch::Domain`] is the scheme (OSP2); this is the one instance the kernel installs at boot ([`install`]) and the way the rest of the
 //! system reaches it without naming the machine: [`pin`] (an epoch read section), [`retire_block`] (a block of a table's directory) and
-//! [`retire_slot`] (an object slot, which the registry gives back to its free list only when the epoch says no reader can hold it), and
-//! [`reclaim`] at a safe point. With no domain installed (the host tests, which run one thread of control) a pin is nothing and a retired block is
-//! freed at once.
+//! [`retire_slot`] (an object slot, given back to the store's pool of free slots only when the epoch says no reader can hold it), and
+//! [`reclaim_slots`] (or [`reclaim`]) at a safe point. With no domain installed (the host tests, which run one thread of control) a pin is nothing
+//! and a retired block is freed at once.
+//!
+//! **The slot sink** (OSP5). A reclaimed slot goes to the function the kernel installs at boot ([`set_slot_sink`]: its store's `give_free`, which
+//! puts it in the reclaiming hart's cache), with no registry and no lock but the store's own list's. Until a sink is installed no slot is retired
+//! ([`retire_slot`] says `false` and the store gives the slot back at once), so a slot is never reclaimed into nowhere.
 
 use crate::aslock::HookMachine;
 use crate::epoch::{Domain, Full, Pin, Retired};
@@ -75,6 +79,26 @@ pub type KDomain = Domain<HookMachine, Item>;
 
 static DOMAIN: AtomicPtr<KDomain> = AtomicPtr::new(core::ptr::null_mut());
 
+/// Where a reclaimed object slot goes (null: no sink yet). A `fn(u32)` stored as its address.
+static SLOT_SINK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Install the slot sink (once, at boot, after the store of object slots is made and before any slot is retired): `sink(i)` gives the vacant slot
+/// `i` back to the store's pool on the calling hart (the kernel's: `SlotCells::give_free` of its one store). A host world that installs a domain and
+/// no sink keeps the old one-thread rule: freed slots are free at once.
+pub fn set_slot_sink(sink: fn(u32)) {
+    SLOT_SINK.store(sink as *mut (), Ordering::Release);
+}
+
+/// The installed slot sink, if any.
+fn slot_sink() -> Option<fn(u32)> {
+    let p = SLOT_SINK.load(Ordering::Acquire);
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: a non-null value was stored by `set_slot_sink` from a `fn(u32)`, which has the size and representation of a pointer; it is never freed.
+    Some(unsafe { core::mem::transmute::<*mut (), fn(u32)>(p) })
+}
+
 /// Install the kernel's domain (once, at boot, before any table is read from two harts). The domain lives for good.
 pub fn install(d: &'static KDomain) {
     DOMAIN.store(d as *const KDomain as *mut KDomain, Ordering::Release);
@@ -129,27 +153,18 @@ pub(crate) fn retire_block(b: RawBlock) {
     retire(d, Item::Block(b));
 }
 
-/// Retire an object slot that the registry freed (its object is gone from it and its generation moved on): the registry takes it back to its
-/// free list from [`reclaim`], two epochs later.
+/// Retire an object slot whose object was destroyed (it is published not live and its generation moved on): it reaches the slot sink on the hart that
+/// reclaims it, two epochs later. `false` (nothing retired: the caller gives the slot back at once) when no domain or no sink is installed.
 #[track_caller]
 pub fn retire_slot(index: u32) -> bool {
     let Some(d) = domain() else {
         return false;
     };
+    if slot_sink().is_none() {
+        return false;
+    }
     retire(d, Item::Slot(index));
     true
-}
-
-/// `retire_slot` for a caller that can wait: `false` (nothing retired) when the bag has no room, which the next safe point's reclaim makes.
-#[track_caller]
-pub fn try_retire_slot(index: u32) -> bool {
-    let Some(d) = domain() else {
-        return false;
-    };
-    let was = <HookMachine as crate::Machine>::irq_save();
-    let ok = d.retire(Item::Slot(index)).is_ok();
-    <HookMachine as crate::Machine>::irq_restore(was);
-    ok
 }
 
 #[track_caller]
@@ -168,16 +183,8 @@ fn retire_off(d: &KDomain, item: Item) {
     match d.retire(item) {
         Ok(Retired::Queued | Retired::ReclaimDue) => {}
         Err(Full(item)) => {
-            // (the blocks need no registry: free the due ones, then try again)
-            d.reclaim(|it| {
-                if let Item::Block(b) = it {
-                    // SAFETY: the domain gives an item back only when it is two epochs old: no section that began before it was retired is open.
-                    unsafe { b.free() }
-                } else {
-                    // (a slot is for the registry; put it back, there is room: it was just taken from this hart's bag)
-                    let _ = d.retire(it);
-                }
-            });
+            // (nothing due needs a registry: free the due blocks, give the due slots to the sink, then try again)
+            d.reclaim(give_back);
             if d.retire(item).is_err() {
                 panic!("the epoch bag is full: {:?}", d.bag_stats());
             }
@@ -185,8 +192,34 @@ fn retire_off(d: &KDomain, item: Item) {
     }
 }
 
-/// Give back what is due on this hart's bag: blocks are freed, and a slot goes to `slot` (the registry's `reuse_slot`). Called from a safe point,
-/// holding nothing of the epoch, with the object lock held where the registry is reached through it.
+/// What is due goes back: a block is freed, a slot goes to the sink (a slot can be in a bag only if a sink was installed when it was retired).
+fn give_back(it: Item) {
+    match it {
+        Item::Block(b) => {
+            // SAFETY: the domain gives an item back only when it is two epochs old: no section that began before it was retired is open.
+            unsafe { b.free() }
+        }
+        Item::Slot(i) => {
+            if let Some(sink) = slot_sink() {
+                sink(i);
+            }
+        }
+    }
+}
+
+/// The safe point's reclaim (OSP5): what is due on this hart's bag goes back (blocks freed, slots to the sink). For a caller inside no read section
+/// (the end of a state section, or of a call that took no `OBJ0` and holds no lock); two loads (the domain, the items in all bags) when nothing waits.
+pub fn reclaim_slots() -> usize {
+    let Some(d) = domain() else {
+        return 0;
+    };
+    if !d.pending_anywhere() || !d.pending_here() {
+        return 0;
+    }
+    d.reclaim(give_back)
+}
+
+/// Give back what is due on this hart's bag: blocks are freed, and a slot goes to `slot` (the tests' own; the kernel uses [`reclaim_slots`]).
 pub fn reclaim(mut slot: impl FnMut(u32)) -> usize {
     let Some(d) = domain() else {
         return 0;
