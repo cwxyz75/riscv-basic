@@ -2144,7 +2144,21 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             | nr::TIMER_CANCEL
             | nr::TIMER_TAKE
     ) {
-        if n == nr::HANDLE_CLOSE {
+        // (OD322: a close that left nothing owed, the usual one, settles the job channels and notifies in one section of the object lock, not three)
+        let settled = n == nr::HANDLE_CLOSE
+            && irq::without(|| {
+                let paid = any_state(|s| {
+                    s.objs.owed() == 0 && {
+                        ksys::exception::reap_closed_job_channels(s);
+                        s.objs.owed() == 0
+                    }
+                });
+                if paid {
+                    notify();
+                }
+                paid
+            });
+        if !settled && n == nr::HANDLE_CLOSE {
             // (T206) what the close left owed (a chain it freed) is paid before the call returns, a slice per critical section
             while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
                 crate::irq::window();
@@ -2160,7 +2174,9 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
                 }
             }
         }
-        notify();
+        if !settled {
+            notify();
+        }
     }
     // (the threads whose wait this syscall ended were woken at the end of the section that ended it)
     reply(frame, result);
