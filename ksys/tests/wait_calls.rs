@@ -1116,6 +1116,131 @@ fn the_reply_half_reports_by_what_is_there() {
     );
 }
 
+/// OSP4 part 3, review m3 (DC1): the kernel enters the call in the donation graph **before** the send queues its request, under the number `next_call`
+/// holds then (`waits::channel_call_inner`: `pi_call_begin(me, s.next_call)`, then the send), so a read that commits the request with no `OBJ0` at
+/// once finds the call begun. That needs the send to give the call exactly the number `next_call` held before it, and the request to carry it. The
+/// kernel's order itself (begin, then send) is straight-line code in one section and is not reachable from the host; its debug assertion checks the
+/// numbers match. Mutation: `call_message` numbering the call after its increment (`next_call + 1`) fails the first assert.
+#[test]
+fn a_call_is_numbered_by_next_call_as_it_was_before_the_send() {
+    let mut w = world();
+    let (client, server) = w.channel();
+    let before = w.us.next_call;
+    let a = call_record(&mut w, client, 8, 9);
+    send(&mut w, a, false).unwrap();
+    assert_eq!(
+        w.us.next_call,
+        before.wrapping_add(1),
+        "one number per call"
+    );
+    let mut lent = None;
+    {
+        let p = w.us.procs.get(&1).unwrap();
+        let mut v = w.us.objs.view();
+        let r = kcore::ipc::hot::read_begin(
+            &v,
+            p.handles.held_ref(),
+            abi::Handle(server),
+            None,
+            (64, 0),
+            usize::MAX,
+        )
+        .unwrap();
+        let _ = r.commit(&mut v, &mut w.jobs, &mut |x| lent = Some(x));
+    }
+    assert_eq!(
+        lent,
+        Some((7, before)),
+        "m3: the request's reader lends to the call numbered as `next_call` was before the send (the number the kernel began the call under)"
+    );
+}
+
+/// OSP4 part 3, review m4 and re-review A1: the full path's reply half meeting a reply another read holds (a hot read of the same end, its copy under way)
+/// reports TIMED_OUT from its one take, never SHOULD_WAIT, and the kernel's reply half waits again for that only before the deadline and only for a
+/// caller that is not killed (a killed caller's wait ends at once: waiting again would loop for ever). Mutations: `call_reply_read` without its
+/// SHOULD_WAIT-to-TIMED_OUT mapping fails the first assert; `channel_call_waits_again` without its `killed` check fails the kill assert.
+#[test]
+fn the_reply_half_meeting_a_held_reply_times_out_and_a_killed_caller_does_not_wait_again() {
+    let mut w = world();
+    let (client, server) = w.channel();
+    let a = call_record(&mut w, client, 8, 1_000);
+    let call = send(&mut w, a, false).unwrap();
+    let mut mine = vec![7u8, 0, 0, 0];
+    mine.extend_from_slice(b"yes");
+    ipc::channel_write_in(
+        &mut w.us.objs,
+        w.us.procs.get_mut(&1).unwrap().handles.held_mut(),
+        abi::Handle(server),
+        &mine,
+        &[],
+        &mut w.jobs,
+    )
+    .unwrap();
+    assert!(
+        ksys::channel_call_ready(&w.us, 1, &call, false),
+        "the reply came"
+    );
+    // a sibling thread's hot read of the client's end holds the reply (between the wait's look and the reply half's take)
+    let held = {
+        let p = w.us.procs.get(&1).unwrap();
+        let v = w.us.objs.view();
+        kcore::ipc::hot::read_begin(
+            &v,
+            p.handles.held_ref(),
+            abi::Handle(client),
+            None,
+            (64, 0),
+            usize::MAX,
+        )
+        .unwrap()
+    };
+    let r = call_reply(&mut w, &call, false);
+    assert_eq!(
+        r,
+        Err((Status::TimedOut, None, None)),
+        "m4: the take finds nothing it may take: TIMED_OUT (the reply half waits again), not SHOULD_WAIT"
+    );
+    assert!(
+        ksys::channel_call_waits_again(&w.us, 1, &call, &r, 10),
+        "before the deadline the reply half waits again"
+    );
+    assert!(
+        !ksys::channel_call_waits_again(&w.us, 1, &call, &r, 1_000),
+        "not at the deadline"
+    );
+    assert!(
+        !ksys::channel_call_waits_again(&w.us, 9, &call, &r, 10),
+        "nor for a process that is gone"
+    );
+    assert!(
+        !ksys::channel_call_waits_again(
+            &w.us,
+            1,
+            &call,
+            &Err((Status::BufferTooSmall, Some(7), Some(0))),
+            10
+        ),
+        "nor for any other answer"
+    );
+    w.us.procs.get_mut(&1).unwrap().killed = Some(9);
+    assert!(
+        ksys::channel_call_ready(&w.us, 1, &call, false),
+        "a kill ends the wait at once"
+    );
+    assert!(
+        !ksys::channel_call_waits_again(&w.us, 1, &call, &r, 10),
+        "A1: so a killed caller leaves with the TIMED_OUT instead of waiting again for ever"
+    );
+    w.us.procs.get_mut(&1).unwrap().killed = None;
+    // the holder's copy fails: the reply goes back and the reply half takes it
+    {
+        let mut v = w.us.objs.view();
+        held.abort(&mut v);
+    }
+    assert_eq!(call_reply(&mut w, &call, false), Ok((Some(7), Some(0))));
+    assert_eq!(w.peek(MEM + 0x400, 7), mine);
+}
+
 // ---- T215: the copies of a big channel_call are outside the object lock ----
 
 #[test]

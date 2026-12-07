@@ -996,9 +996,17 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
         }
         // (OSP4 part 3, review m4: nothing to take before the deadline: the reply the wait saw was taken or is held by another read of the end (a hot read,
         // with no `OBJ0`, between the wait's look and this take): wait again, as the call's TIMED_OUT is for the deadline only)
-        if matches!(&r, Err((Status::TimedOut, _, _))) && thread::now_ns() < call.deadline {
-            wait = true;
-            continue;
+        // (never for a killed caller, whose wait ends at once: it would loop here for ever, re-review A1; `ksys::channel_call_waits_again`)
+        if matches!(&r, Err((Status::TimedOut, _, _))) {
+            let now = thread::now_ns();
+            let again = with_state(|s| {
+                s.pid_of(me)
+                    .is_some_and(|pid| ksys::channel_call_waits_again(s, pid, call, &r, now))
+            });
+            if again {
+                wait = true;
+                continue;
+            }
         }
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time

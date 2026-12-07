@@ -325,6 +325,10 @@ pub struct PerHart {
     pub transient_depth: AtomicU32,
     /// The thread this hart is running (its context's id). Written only by this hart; read by it without the big lock.
     pub running: AtomicU64,
+    /// Where the running thread's saved FP and vector copies are (`thread::set_fp_bufs`, 0: none; OSP4 part 3, re-review B3): the lock-free return to
+    /// user mode (`fp::return_to_user_with`) reads them here with no lock. Written with `running` (`thread::pick_next`, under `TT`) and by
+    /// `set_fp_bufs` (under `TT`) for a thread running here; a thread's boxes are freed only while it runs nowhere, after `set_fp_bufs` cleared them.
+    pub run_fp_bufs: [AtomicUsize; 2],
     /// The thread this hart is switching away from (set just before the switch, taken by the `finish_switch` that completes it; 0:
     /// none): the thread that resumes here finds out whether the one it replaced has exited and must be reaped (SCHED-SMP-SPEC 3.6).
     pub prev: AtomicU64,
@@ -518,6 +522,7 @@ impl PerHart {
             promise_draw: AtomicBool::new(false),
             transient_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),
+            run_fp_bufs: [AtomicUsize::new(0), AtomicUsize::new(0)],
             prev: AtomicU64::new(0),
             need_resched: AtomicBool::new(false),
             syscall_window: AtomicBool::new(false),

@@ -291,8 +291,17 @@ pub(crate) fn read_pick(
         // (nothing to deliver; if the peer is gone nothing more can ever arrive, so say so, even when other, non-matching messages remain queued. A
         // message another read holds may come back (its copy fails: `HeldRead::abort`), so while one is queued the answer is SHOULD_WAIT: a reader told
         // PEER_CLOSED might close its end and destroy a message it could still have read; OSP4 part 3, review M5)
-        let held = c.queue.iter().any(|m| m.is_held());
-        return Err(if c.peer_closed && !held {
+        // (looked for only on a closed peer's end, and for a read by number whose reply's number the call's entry kept, only that message: re-review C1)
+        let held = || match serial {
+            Some(s) => {
+                let at = c.queue.partition_point(|m| m.serial < s);
+                c.queue
+                    .get(at)
+                    .is_some_and(|m| m.serial == s && m.is_held())
+            }
+            None => c.queue.iter().any(|m| m.is_held()),
+        };
+        return Err(if c.peer_closed && !held() {
             Status::PeerClosed
         } else {
             Status::ShouldWait
@@ -773,11 +782,12 @@ fn port_hot(
 enum Undo {
     /// A packet unlinked from the ready list (its slot kept, not freed or credited until the commit).
     Packet(u32),
-    /// A binding reported: which binding it was (its object and key: the slot may be freed and handed to another binding while the poll copies, with no
-    /// lock held; OSP4 part 3, review M2), what it was before (armed, pending), and its object's signals as the put-back looked at them (`now`, read
-    /// before `PORTQ`, as a report reads them).
+    /// A binding reported: which binding it was (its slot's generation, and its object and key: the slot may be freed and handed to another binding,
+    /// even one of the same object and key, while the poll copies with no lock held; OSP4 part 3, review M2 and re-review B4), what it was before
+    /// (armed, pending), and its object's signals as the put-back looked at them (`now`, read before `PORTQ`, as a report reads them).
     Binding {
         slot: u32,
+        gen: u32,
         obj: ObjId,
         key: u64,
         armed: bool,
@@ -988,9 +998,11 @@ fn poll_report(p: &mut PortObj, slot: u32, signals: Option<u32>) -> Option<(Port
     if p.head != slot {
         return None;
     }
+    let gen = p.slots.get(slot as usize)?.gen;
     let b = p.binding_mut(slot)?;
     let undo = Undo::Binding {
         slot,
+        gen,
         obj: b.obj,
         key: b.key,
         armed: b.armed,
@@ -1054,8 +1066,9 @@ fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dy
 }
 
 /// The poll's put-back: what it took relinked at the head of the ready list in its order, the bindings' state restored, and the port settled. A
-/// binding is put back only if its slot still holds **that** binding (its object and key; another thread may have unbound it, its handle closed or its
-/// object died while the poll copied with no lock, and the slot may hold another binding or nothing now: OSP4 part 3, review M2), and it is listed by
+/// binding is put back only if its slot still holds **that** binding (the slot's generation, its object and key; another thread may have unbound it,
+/// its handle closed or its object died while the poll copied with no lock, and the slot may hold another binding, even of the same object and key, or
+/// nothing now: OSP4 part 3, review M2 and re-review B4), and it is listed by
 /// its object's signals as they are now (`note`), so a level or one-shot binding whose signals dropped meanwhile is not reported for them. A frame of its
 /// own (KT13).
 #[inline(never)]
@@ -1076,12 +1089,16 @@ fn poll_put_back(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
                 Undo::Packet(slot) => p.list_push_front(slot),
                 Undo::Binding {
                     slot,
+                    gen,
                     obj,
                     key,
                     armed,
                     pending,
                     now,
                 } => {
+                    if p.slots.get(slot as usize).is_none_or(|s| s.gen != gen) {
+                        continue;
+                    }
                     let Some(b) = p
                         .binding_mut(slot)
                         .filter(|b| b.obj == obj && b.key == key && !b.dead)
@@ -1099,6 +1116,31 @@ fn poll_put_back(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
             }
         }
     });
+}
+
+/// What the hot reply wait of `channel_call` (the kernel's `user::hot::call_wait_reply`) does after a read of its reply took nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReplyStep {
+    /// End on the full path's reply half (`waits::call_reply`, which waits with its back-off and reports as the full call does).
+    Cold,
+    /// Nothing there yet and the wait is registered: look at the deadline, register again and sleep.
+    Again,
+    /// The read's error is the call's answer.
+    Report,
+}
+
+/// [`ReplyStep`] for read error `e` (`fallback`: the read asked for the full path), `registered`: whether the read followed a sleep on a registration
+/// (false: the registration said the reply was there, or the peer gone). A read that finds nothing after a registration that said "met" means another
+/// read holds the only reply while the peer is closed: looking again at once would spin with no window to the deadline (OSP4 part 3, review M1), so
+/// it goes cold.
+pub fn reply_step(e: &HotError, fallback: bool, registered: bool) -> ReplyStep {
+    match e {
+        _ if fallback => ReplyStep::Cold,
+        HotError::Status(Status::ShouldWait) if !registered => ReplyStep::Cold,
+        HotError::Status(Status::ShouldWait) => ReplyStep::Again,
+        HotError::Full(_) => ReplyStep::Cold,
+        _ => ReplyStep::Report,
+    }
 }
 
 /// A wait's registration (`object_wait`, `port_wait`'s `Poller`, a call's `Call`): record `rec` (`Registry::obs_rec_of`) waits for `kind` on the

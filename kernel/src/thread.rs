@@ -216,16 +216,38 @@ pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
     }
 }
 
-/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the big lock; a `TT` lock).
+/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the big lock; a `TT` lock): in its record, and on the hart that runs it if
+/// one does (`PerHart::run_fp_bufs`; `pick_next` writes `running` under the same lock, so the hart found here runs the thread until this returns).
 pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
-    if let Some(t) = kernel().threads.get_mut(&tid) {
+    let mut k = kernel();
+    if let Some(t) = k.threads.get_mut(&tid) {
         t.fp_bufs = bufs;
+    }
+    for y in 0..crate::smp::started() {
+        let h = crate::percpu::hart(y);
+        if h.running.load(Ordering::Relaxed) == tid {
+            publish_run_fp_bufs(h, bufs);
+        }
+    }
+    drop(k);
+}
+
+/// Hart `h`'s copy of where its running thread's saved FP and vector copies are (`PerHart::run_fp_bufs`; under `TT`). A frame of its own (KT13).
+#[inline(never)]
+fn publish_run_fp_bufs(h: &crate::percpu::PerHart, bufs: [usize; 2]) {
+    for (cell, &b) in h.run_fp_bufs.iter().zip(bufs.iter()) {
+        cell.store(b, Ordering::Relaxed);
     }
 }
 
-/// Where thread `tid`'s saved FP and vector copies are, as `set_fp_bufs` published them (a `TT` lock, no big lock).
-pub fn fp_bufs(tid: Tid) -> [usize; 2] {
-    kernel().threads.get(&tid).map_or([0, 0], |t| t.fp_bufs)
+/// Where the thread running on this hart keeps its saved FP and vector copies, as `set_fp_bufs` published them: this hart's own copy, no lock (OSP4
+/// part 3, re-review B3). Interrupts off (the caller's thread cannot move between the read and the use).
+pub fn running_fp_bufs() -> [usize; 2] {
+    let h = crate::percpu::this();
+    [
+        h.run_fp_bufs[0].load(Ordering::Relaxed),
+        h.run_fp_bufs[1].load(Ordering::Relaxed),
+    ]
 }
 
 /// Thread `tid`'s cached observer record (`None`: not admitted; a `TT` lock, no big lock).
@@ -1268,6 +1290,8 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
     set_running(next);
     crate::percpu::this().prev.store(running, Ordering::Relaxed);
     let incoming = k.threads.get(&next).expect("next thread exists");
+    // (the lock-free FP return's copy of where the incoming thread's saved state is, B3)
+    publish_run_fp_bufs(crate::percpu::this(), incoming.fp_bufs);
     if let Some(stack) = &incoming.stack {
         assert!(
             guard_intact(stack),

@@ -1200,6 +1200,16 @@ pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) 
     )
 }
 
+/// Whether `channel_call`'s reply half waits again after reply `r` (OSP4 part 3, review m4 and re-review A1): only for nothing to take (TIMED_OUT from
+/// the take, which a held reply or a reply taken between the wait's look and the take also gives) before the deadline, and only while the caller's
+/// process lives and is not killed. A killed or ending process (`killed`, which also ends the wait at once: `channel_call_ready`) gets the TIMED_OUT
+/// and leaves the call, as before the review: waiting again would loop for ever with no reply coming.
+pub fn channel_call_waits_again(us: &UserState, me: u64, c: &Call, r: &Reply, now_ns: u64) -> bool {
+    matches!(r, Err((Status::TimedOut, ..)))
+        && now_ns < c.deadline
+        && us.procs.get(&me).is_some_and(|p| p.killed.is_none())
+}
+
 /// `channel_call`, the reply half: copy out the reply with the call's transaction id and then take it (peek, copy, commit, OD161: the destinations
 /// are checked first and a failed copy takes nothing, so the reply stays queued), or report TIMED_OUT, BUFFER_TOO_SMALL... An interrupt that ended
 /// the wait reports INTERRUPTED (the request stays queued).

@@ -490,6 +490,45 @@ fn a_poll_put_back_skips_a_binding_unbound_during_its_copy() {
     reg.obs_audit().unwrap();
 }
 
+/// OSP4 part 3, re-review B4: an EDGE binding the poll reported (its pending edge taken) is unbound while the poll copies and bound again **with the same
+/// object and key**, landing in the same slot, after the signal dropped (so the new binding has no edge pending); the copy fails. The put-back must not
+/// give the new binding the old one's pending edge (it would be reported for an edge that came before it was made). Mutation: the put-back without the
+/// slot generation check (object and key alone) reports the new binding.
+#[test]
+fn a_poll_put_back_skips_a_binding_bound_again_with_the_same_key_during_its_copy() {
+    let (mut reg, mut t, mut jobs) = world();
+    let port = port_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let port_obj = t.get(port).unwrap().obj;
+    let ev = event_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    const BIT: u32 = 1 << 24;
+    let edge = abi::port_flags::EDGE;
+    port_bind_flags_in(&mut reg, &t, port, ev, u64::from(BIT), 5, edge, &mut jobs).unwrap();
+    event_signal(&mut reg, &t, ev, 0, BIT).unwrap();
+    let seen = poll_failing_after(&mut reg, &t, &mut jobs, port, |reg, t, jobs| {
+        // (another thread: the signal drops, the binding goes and the same object and key are bound again, into the slot just freed)
+        event_signal(reg, t, ev, BIT, 0).unwrap();
+        port_unbind_in(reg, t, port, 5, jobs).unwrap();
+        port_bind_flags_in(reg, t, port, ev, u64::from(BIT), 5, edge, jobs).unwrap();
+    });
+    assert_eq!(seen.len(), 1, "the poll's copy saw the binding");
+    port_audit(&reg, port_obj).unwrap();
+    assert!(
+        port_poll_many_in(&mut reg, &t, port, &mut jobs, 8, true)
+            .unwrap()
+            .is_empty(),
+        "B4: the new binding was given the old one's edge by the put-back"
+    );
+    // (an edge after the new binding was made is reported)
+    event_signal(&mut reg, &t, ev, 0, BIT).unwrap();
+    assert_eq!(
+        port_poll_many_in(&mut reg, &t, port, &mut jobs, 8, true)
+            .unwrap()
+            .len(),
+        1
+    );
+    reg.obs_audit().unwrap();
+}
+
 /// OSP4 part 3, review M2: a level binding whose object's signals dropped while the poll copied is not put back on the ready list for them.
 #[test]
 fn a_poll_put_back_lists_a_binding_by_its_signals_now() {
@@ -588,4 +627,47 @@ fn a_hot_call_queues_its_request_and_registers_its_wait_in_one_take() {
         let _ = got.commit(&mut v, &mut jobs, &mut |_| {});
     }
     reg.obs_audit().unwrap();
+}
+
+/// OSP4 part 3, review M1 (re-review B2: the kernel's branch, `user::hot::call_wait_reply`, decides by `hot::reply_step`): a read that finds nothing
+/// after a registration that said "met" goes to the full path (it would otherwise look again at once, for ever, while another read holds the reply);
+/// after a sleep on a registration it registers again. Mutation: dropping the `!registered` arm (SHOULD_WAIT always `Again`) fails the first assert.
+#[test]
+fn a_reply_wait_that_was_met_and_finds_nothing_goes_to_the_full_path() {
+    use kcore::ipc::hot::{reply_step, ReplyStep};
+    let sw = HotError::Status(Status::ShouldWait);
+    assert_eq!(
+        reply_step(&sw, false, false),
+        ReplyStep::Cold,
+        "M1: met, then nothing to take: the full path"
+    );
+    assert_eq!(
+        reply_step(&sw, false, true),
+        ReplyStep::Again,
+        "after a sleep: register again"
+    );
+    assert_eq!(
+        reply_step(&sw, true, true),
+        ReplyStep::Cold,
+        "a read that asked for the full path"
+    );
+    assert_eq!(
+        reply_step(&HotError::Full(Full::NotObserving), false, true),
+        ReplyStep::Cold
+    );
+    assert_eq!(
+        reply_step(&HotError::Status(Status::PeerClosed), false, true),
+        ReplyStep::Report
+    );
+    assert_eq!(
+        reply_step(
+            &HotError::TooSmall {
+                bytes: 9,
+                handles: 0
+            },
+            false,
+            false
+        ),
+        ReplyStep::Report
+    );
 }

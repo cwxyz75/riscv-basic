@@ -339,6 +339,10 @@ struct PortSlot {
     listed: bool,
     /// A free slot's successor on the free list; a dead binding's successor on the dead chain.
     link: u32,
+    /// How many times the slot was taken again after it was freed (wrapping): a poll that took a binding with no lock held after it names the binding
+    /// by its slot and this, so an unbind and a new bind landing in the same slot meanwhile, even of the same object and key, is told apart (OSP4 part
+    /// 3, re-review B4).
+    pub(crate) gen: u32,
 }
 
 /// What a poll takes from a port's ready list.
@@ -462,6 +466,7 @@ impl PortObj {
                     next: NIL,
                     listed: false,
                     link: NIL,
+                    gen: s.gen.wrapping_add(1),
                 };
             }
             return i;
@@ -472,6 +477,7 @@ impl PortObj {
             next: NIL,
             listed: false,
             link: NIL,
+            gen: 0,
         });
         u32::try_from(self.slots.len().saturating_sub(1)).unwrap_or(NIL)
     }

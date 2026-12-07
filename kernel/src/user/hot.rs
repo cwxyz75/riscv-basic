@@ -1216,16 +1216,16 @@ fn call_wait_reply(
             &mut |_| {},
         );
         deliver(cx, ans, false);
+        // (the registration said the reply was there (or the peer gone) and the read found nothing to take: another read holds the only reply while the
+        // peer is closed. Looking again at once would spin here with no window to the deadline (OSP4 part 3, review M1): `hot::reply_step` sends it to
+        // the full path's reply half, which waits with its back-off)
         match r {
             Ok(x) => return Out::Done(Ok(x)),
-            Err(_) if fallback => return cold(),
-            // (the registration said the reply was there (or the peer gone) and the read found nothing to take: another read holds the only reply while
-            // the peer is closed. Looking again at once would spin here with no window to the deadline (OSP4 part 3, review M1): the full path's reply
-            // half waits with its back-off)
-            Err(HotError::Status(Status::ShouldWait)) if !registered => return cold(),
-            Err(HotError::Status(Status::ShouldWait)) => {}
-            Err(HotError::Full(_)) => return cold(),
-            Err(e) => return reply_of(Err(e)),
+            Err(e) => match hot::reply_step(&e, fallback, registered) {
+                hot::ReplyStep::Cold => return cold(),
+                hot::ReplyStep::Again => {}
+                hot::ReplyStep::Report => return reply_of(Err(e)),
+            },
         }
         if thread::now_ns() >= call.deadline {
             if INTERRUPT_FLAGS.load(Ordering::Acquire) != 0 {

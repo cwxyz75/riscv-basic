@@ -625,10 +625,11 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
     // (OSP4 part 3: a thread whose saved copy is current (its frame says Clean) and whose hart's claim names another thread, two threads taking turns on
     // one hart, loads its copy here with no lock: `kcore::fp::claim_quiet`. The first entry, which holds the lock, goes the locked way)
     if !held && !(fs_ok && vs_ok) {
-        let bufs = crate::thread::fp_bufs(tid);
+        let bufs = crate::thread::running_fp_bufs();
         if !fs_ok && lazy_of(fsb, FS_CLEAN, FS_DIRTY) == kcore::fp::Lazy::Clean && bufs[0] != 0 {
             // SAFETY: `bufs[0]` is the address of this thread's boxed FP copy, published by the locked paths that make or replace the box (`publish_bufs`)
-            // and cleared before it is freed; it is freed or replaced only for a thread that is not running (`thread_gone`, a debugger's write to a
+            // and cleared before it is freed, read from this hart's copy (`PerHart::run_fp_bufs`, written with `running` when the thread was switched in
+            // and by `set_fp_bufs` while it runs here, so it is the running thread's); it is freed or replaced only for a thread that is not running (`thread_gone`, a debugger's write to a
             // parked thread), and this thread is running here with interrupts off, so the box is alive and nothing else writes it (every trap from user
             // mode saved what the thread dirtied into it). Read only.
             let regs = unsafe { &*(bufs[0] as *const FpRegs) };
