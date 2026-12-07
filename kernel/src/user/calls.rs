@@ -1549,12 +1549,16 @@ fn send_notices() {
 }
 
 /// Give back the pages of the VMOs whose last reference went (T207 PR 3c), a batch at a time under the memory locks, with the switch point between
-/// batches; nothing is held at it. Run at the tail of every call and fault, so no thread is back in user mode with its VMO still draining.
+/// batches; nothing is held at it. Run by `cow_sync` at the tail of a full call or fault while `DRAIN_PENDING` is up or the thread owes a drain, by a
+/// hot call's tail only when the thread owes one (`cowsync::Owed::owe_drain`, set by a section of its that left a VMO dying: HOT1), and by teardown;
+/// so no thread is back in user mode with a VMO it left dying still draining.
 ///
-/// The calling thread's wait for the drain (`cowsync::Owed::owe_drain`, set by a section of its that left a VMO dying) is taken here: it is met when
-/// this returns with nothing dying anywhere, and put back when a caller holding the BKL leaves the rest.
+/// The calling thread's wait is taken here: it is met when this returns with nothing dying anywhere. A caller holding the BKL takes one step and
+/// leaves the rest; the wait goes back to it only if it was its own (a bystander that drains for others there, a stopped thread's park or the
+/// collector, is given no duty, so its next hot call stays quiet), and the rest is drained by the next full-path `cow_sync`, which `DRAIN_PENDING`
+/// still sends there.
 pub(crate) fn drain_dying() {
-    crate::percpu::owed(|_, o| o.take_drain());
+    let mine = crate::percpu::owed(|_, o| o.take_drain());
     loop {
         let was = irq::save_and_disable();
         let more = crate::vmofam::drain_step(kcore::aspace::RANGE_STEP);
@@ -1562,10 +1566,10 @@ pub(crate) fn drain_dying() {
         if !more {
             return;
         }
-        // (the switch point takes the BKL: a caller that already holds it leaves the rest for the next call, which finds DRAIN_PENDING still set
-        // and the thread's own wait put back)
+        // (the switch point takes the BKL: a caller that already holds it leaves the rest for the next full call, which finds DRAIN_PENDING still
+        // set, and gets its wait back only if it had one)
         if crate::bkl::holds() {
-            crate::percpu::owed(|_, o| o.owe_drain());
+            crate::percpu::owed(|_, o| o.put_back_drain(mine));
             return;
         }
         irq::window();

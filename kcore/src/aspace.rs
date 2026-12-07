@@ -5470,8 +5470,10 @@ impl Vmos {
     }
 
     /// Give back up to `budget` pages of the VMOs that are dying (T207 PR 3c): the frames' references go, the job is credited as they do, and a VMO
-    /// that has nothing left releases its job and frees its slot. Returns whether work is left. Every caller of `release` reaches a call to this before
-    /// the thread it runs for goes back to user mode (the kernel's call and fault tails, and teardown).
+    /// that has nothing left releases its job and frees its slot. Returns whether work is left. Every caller of `release` that leaves a VMO dying
+    /// marks its section (`take_left_dying`), which the kernel keeps as the thread's own wait for the drain: that thread reaches a call to this before it
+    /// goes back to user mode (the full call and fault tails, a hot call's tail when it owes the wait, and teardown). A caller holding the big lock
+    /// takes one step and leaves the rest to the next full call (the kernel's `DRAIN_PENDING`), and keeps the wait only if it was its own.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: dying_head - 1 is a slot with a dying VMO; the leaf count only falls
     pub fn drain_dying<M: PhysMem>(
         &mut self,
