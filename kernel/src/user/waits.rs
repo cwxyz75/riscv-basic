@@ -58,9 +58,14 @@ pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
 /// Idempotent; no memory is `NoMemory` and nothing has changed.
 pub(super) fn admit_caller() -> Result<(), ReplyErr> {
     locked_state(|s| {
-        s.objs
-            .obs_admit(thread::current())
-            .map_err(|_| Status::NoMemory)
+        let me = thread::current();
+        if s.objs.obs_rec_of(me).is_some() {
+            return Ok(());
+        }
+        s.objs.obs_admit(me).map_err(|_| Status::NoMemory)?;
+        // (OSP4 part 3: the record cached in the thread's own, for the hot calls' registrations, `user::hot`; the section that admits writes it)
+        thread::set_obs_rec(me, s.objs.obs_rec_of(me));
+        Ok(())
     })
     .map_err(|e| (e, None, None))
 }
@@ -866,7 +871,7 @@ pub(super) fn channel_call(a: [u64; 6]) -> Reply {
         if let Some(t) = s.thread_mut(me) {
             t.call = None;
         }
-        thread::pi_revoke(me);
+        thread::pi_call_end(me);
     });
     r
 }
@@ -887,6 +892,10 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
         if sent.is_ok() {
             // (the request is queued and this thread blocks next: the server it wakes, at the end of this section, runs on this hart, L24)
             super::wake::ask_sync_wake();
+            // (DC1: the call is this thread's in the donation graph from here, in the section that queued its request, before a reader can take it)
+            if let Some(call) = s.thread(thread::current()).and_then(|t| t.call) {
+                thread::pi_call_begin(thread::current(), call);
+            }
         }
         sent
     })?;
@@ -898,7 +907,7 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
 /// The wait for `channel_call`'s reply and its taking: a reply that came wins; an interrupt that ended the wait reports INTERRUPTED, and the request
 /// stays queued.
 #[inline(never)]
-fn call_reply(call: &ksys::Call) -> Reply {
+pub(super) fn call_reply(call: &ksys::Call) -> Reply {
     let me = thread::current();
     let ready = || {
         with_state(|s| {
@@ -964,7 +973,7 @@ fn call_reply(call: &ksys::Call) -> Reply {
                     if let Some(t) = s.thread_mut(me) {
                         t.call = None;
                     }
-                    thread::pi_revoke(me);
+                    thread::pi_call_end(me);
                 });
                 match pager_wait(need, true) {
                     Ok(()) => continue,

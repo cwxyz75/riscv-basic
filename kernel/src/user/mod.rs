@@ -152,12 +152,27 @@ impl StateOpen {
     #[track_caller]
     #[inline]
     fn enter() -> StateOpen {
+        // (T239 for the domains of OSP4 part 3: an epoch read section is a hot call's, over the shared part and a handle table under its own lock;
+        // `&mut UserState` opened inside one would be the registry's whole state reached around the domain the section reads, and its safe point
+        // (`epoch_safe_point`) would reclaim under a reader's own pin)
+        if klock::kdomain::pinned() {
+            Self::in_pin(core::panic::Location::caller());
+        }
         if STATE_OPEN.swap(true, Ordering::Relaxed) {
             Self::nested(core::panic::Location::caller());
         }
         STATE_SITE.store(core::panic::Location::caller().line(), Ordering::Relaxed);
         STATE_HART.store(crate::arch::thread_pointer(), Ordering::Relaxed);
         StateOpen
+    }
+
+    /// The report of an open inside an epoch read section (T239, OSP4 part 3).
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::panic)]
+    // INVARIANT: only a kernel bug reaches it: the hot calls (`hot.rs`) take `with_state` only after their sections end, and the check exists only in debug builds
+    fn in_pin(at: &'static core::panic::Location<'static>) -> ! {
+        panic!("with_state opened at {at} inside an epoch read section (T239, OSP4 part 3)");
     }
 
     /// The report of a second open (a frame of its own, off the path of every open).
@@ -320,6 +335,8 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         klock::epoch::Domain::new(crate::percpu::count(), klock::epoch::Config::KERNEL)
     });
     klock::kdomain::install(alloc::boxed::Box::leak(alloc::boxed::Box::new(domain)));
+    // (OSP4 part 3) the hot calls' empty timer set
+    hot::init();
     s.objs.set_deferred_reuse(true);
     // (the kernel's own table holds one end per process and job: bounded by the object backstop, like the rest)
     s.ktable = kcore::handle::HandleTable::new(b.objects);
@@ -614,6 +631,7 @@ mod calls;
 pub(crate) mod collector;
 pub(crate) mod dying;
 mod fence;
+mod hot;
 mod htlocks;
 mod kobjects;
 mod lifecycle;
@@ -628,13 +646,14 @@ pub use aslocks::*;
 #[allow(unused_imports)]
 pub use calls::*;
 #[allow(unused_imports)]
+pub use hot::{hot_syscall, is_hot};
+#[allow(unused_imports)]
 pub use kobjects::*;
 #[allow(unused_imports)]
 pub use lifecycle::*;
 #[allow(unused_imports)]
 pub use loader::*;
 pub use syslib::publish_harts_online;
-#[allow(unused_imports)]
 pub use trap::*;
 
 #[allow(unused_imports)]

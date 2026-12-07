@@ -352,6 +352,30 @@ impl<M: Machine, T: Copy + Send> Domain<M, T> {
         tag.saturating_add(lag) <= g
     }
 
+    /// Begin a grace period (SW1, OSP4 part 3): what the caller wrote before this call (a sweep's phase) is seen by every section that begins after it,
+    /// and [`Domain::grace_over`] with the returned tag says when every section that began before it has ended. The same argument as a retire's: a full
+    /// fence, then the global epoch read (the negative control `fault-epoch-grace-early` ends the period at once: `tests/sweep_grace.rs`).
+    pub fn grace_begin(&self) -> u64 {
+        fence(Ordering::SeqCst);
+        self.global.load(Ordering::Acquire)
+    }
+
+    /// Has the grace period begun at `tag` ended: has every section that began before its [`Domain::grace_begin`] ended? Two epochs on, as a retired
+    /// item's (a section pinned at `tag` or before blocks the advance from `tag + 1`). Moves the epoch on itself (one look at each participant, at
+    /// most twice). Takes no lock; any hart, in no section of its own (a caller's own pin would hold the epoch where it is).
+    pub fn grace_over(&self, tag: u64) -> bool {
+        if cfg!(feature = "fault-epoch-grace-early") {
+            return true;
+        }
+        for _ in 0..2 {
+            if Self::old_enough(tag, self.global.load(Ordering::Acquire)) {
+                return true;
+            }
+            self.advance();
+        }
+        Self::old_enough(tag, self.global.load(Ordering::Acquire))
+    }
+
     /// Move the global epoch on by one if every pinned participant has seen the current one. True when it moved (by this call).
     ///
     /// Any hart may call it, in or out of a section, with any lock held: it takes no lock and allocates nothing. Its cost is one look at each

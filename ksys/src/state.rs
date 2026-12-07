@@ -113,6 +113,9 @@ pub struct UserState {
     pub root_scan_next: u64,
     /// The slot of the table (of the process the cursor is at, or the kernel's own) a root scan has reached (T206).
     pub root_cursor: usize,
+    /// SW1 (OSP4 part 3): the grace period the running pass's start began (`klock::kdomain::grace_begin`), until it has ended; the roots are read only
+    /// after it.
+    pub sweep_grace: Option<Option<u64>>,
     // ======== domain OBJ ========
     // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers, swap areas,
     // interrupt owners, job exception channels, the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending
@@ -215,6 +218,9 @@ impl UserState {
         }
         self.root_scan_next = 0;
         self.root_cursor = 0;
+        // (SW1 with no `OBJ0`: a hot read moves a handle from a message to its table inside one epoch read section; a section that began before the
+        // phase was published may have taken a handle out unshaded, so the roots are read only once every such section has ended: the grace period)
+        self.sweep_grace = Some(klock::kdomain::grace_begin());
         true
     }
 
@@ -227,6 +233,12 @@ impl UserState {
             return kcore::object::SweepStep::More;
         }
         if self.objs.sweep_active() && self.objs.roots_are_pending() {
+            if let Some(tag) = self.sweep_grace {
+                if !klock::kdomain::grace_over(tag) {
+                    return kcore::object::SweepStep::More;
+                }
+                self.sweep_grace = None;
+            }
             // (T206: at most `budget` slots of one table per slice, the cursor kept between slices; a table with thousands of slots is not one section)
             match self
                 .procs
@@ -398,6 +410,7 @@ impl UserState {
             first_handle_gen: 0,
             root_scan_next: 0,
             root_cursor: 0,
+            sweep_grace: None,
             off_path_slices: 0,
             job_exc: kcore::fmap::FMap::new(),
             room_waits: kcore::fmap::FMap::new(),

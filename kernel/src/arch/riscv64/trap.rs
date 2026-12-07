@@ -499,7 +499,8 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
         _ => 0,
     } & abi::futex_flags::SHARED
         != 0;
-    if (n != nr::THREAD_YIELD && n != nr::FUTEX_WAKE && n != nr::FUTEX_WAIT)
+    let hot = crate::user::is_hot(n);
+    if (n != nr::THREAD_YIELD && n != nr::FUTEX_WAKE && n != nr::FUTEX_WAIT && !hot)
         || shared
         || !crate::fp::light_save(frame)
         || !crate::user::user_return_is_quiet_uncounted()
@@ -508,7 +509,13 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
         return false;
     }
     frame.sepc += 4; // past the ecall
-    if n == nr::FUTEX_WAIT {
+    if hot {
+        // (OSP4 part 3: the hot ipc calls with no OBJ0; false: nothing was done, and the call starts again on the full path)
+        if !crate::user::hot_syscall(frame) {
+            frame.sepc -= 4;
+            return false;
+        }
+    } else if n == nr::FUTEX_WAIT {
         // L19, T213: the whole call with no big lock, from the translation of the word to the wake; false: nothing was done (or the wait ended
         // for a reason the full path reports), and the call starts again there
         if !crate::user::futex_wait_quiet(frame) {

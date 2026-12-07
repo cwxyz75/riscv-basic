@@ -718,7 +718,10 @@ fn poll_head(p: &mut PortObj, user_ok: bool) -> Result<Head, Status> {
                 key: k.key,
                 payload: k.payload,
             };
-            p.list_remove(head);
+            // (the negative control `fault-port-packet-twice`: the packet is reported and stays queued, so it is reported again)
+            if !cfg!(feature = "fault-port-packet-twice") {
+                p.list_remove(head);
+            }
             Ok(Head::Packet(item, head))
         }
         Some(Item::Binding(b)) => Ok(Head::Binding(head, b.obj)),
@@ -750,10 +753,12 @@ fn poll_report(p: &mut PortObj, slot: u32, signals: Option<u32>) -> Option<(Port
     } else if edge {
         b.pending = 0;
         p.list_remove(slot);
-    } else {
+    } else if !cfg!(feature = "fault-port-binding-starves") {
+        // a level binding stays ready: behind everything that was waiting
         p.list_remove(slot);
         p.list_push(slot);
     }
+    // (the negative control `fault-port-binding-starves`: a level binding stays at the head, so the bindings behind it are never reported)
     Some((PortItem::Signal { key, observed }, undo))
 }
 
@@ -761,6 +766,10 @@ fn poll_report(p: &mut PortObj, slot: u32, signals: Option<u32>) -> Option<(Port
 /// was credited by its destruction. A frame of its own (KT13).
 #[inline(never)]
 fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dyn JobsAt) {
+    // (the negative control `fault-port-packet-twice`: the reported packets stay queued, charged)
+    if cfg!(feature = "fault-port-packet-twice") {
+        return;
+    }
     let job = v.with_slot(port, |s| s.job()).flatten();
     let freed = v
         .with_q(port, |q| {
@@ -780,7 +789,8 @@ fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dy
     if freed > 0 {
         let bytes = freed.saturating_mul(PACKET_COST);
         v.shared().meter_sub(bytes);
-        if let Some(j) = job {
+        // (the negative control `fault-port-no-credit`: the charge is not given back)
+        if let Some(j) = job.filter(|_| !cfg!(feature = "fault-port-no-credit")) {
             jobs.at(|jl| jl.credit(j, Resource::IpcBytes, bytes as u64));
         }
     }

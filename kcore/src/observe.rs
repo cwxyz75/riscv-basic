@@ -596,6 +596,36 @@ impl<'a, T: Object> View<'a, T> {
         out.is_some()
     }
 
+    /// Is record `rec` still registered (on an object's list)? Read under the lock of the list it is on, so a mutation that woke it (and unlinked it
+    /// under that lock) before this look is seen: what a hot wait asks after it prepared to block and before it sleeps (PK1, OSP4 part 3), since a wake
+    /// that came before the preparation is not remembered.
+    pub fn still_registered(&self, rec: u32) -> bool {
+        let Some(r) = self.shared.recs.get(rec) else {
+            return false;
+        };
+        let Some(on) = r.on else {
+            return false;
+        };
+        let recs = &self.shared.recs;
+        let mut still = false;
+        if r.q {
+            self.cells().with_q_of(on.obj, &mut |_| {
+                still = recs.get(rec).is_some_and(|x| x.on.is_some());
+            });
+        } else {
+            self.cells().with(on.obj.index(), &mut |_| {
+                still = recs.get(rec).is_some_and(|x| x.on.is_some());
+            });
+        }
+        still
+    }
+
+    /// The stored signal word of live object `id` (a port's is with its ready list), read under its lock (`None`: not live). What a hot wait's predicate
+    /// looks at, the word its registration is checked against (PK1).
+    pub fn stored_signals(&self, id: ObjId) -> Option<u32> {
+        stored_signals_in(self.cells(), id)
+    }
+
     // --- the mutation side ---
 
     /// `id`'s mutation is complete: its stored word, and its peer's (whose word follows it), are brought up to date and their observers notified. A

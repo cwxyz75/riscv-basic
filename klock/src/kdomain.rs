@@ -97,6 +97,19 @@ pub fn pin() -> Section {
     Section(domain().map(|d| d.pin()))
 }
 
+/// Begin a grace period (SW1): the tag [`grace_over`] is asked with, `None` with no domain (one thread of control: no section is open elsewhere).
+pub fn grace_begin() -> Option<u64> {
+    domain().map(|d| d.grace_begin())
+}
+
+/// Has the grace period `tag` (from [`grace_begin`]) ended: every epoch read section that began before it has ended? True for `None`.
+pub fn grace_over(tag: Option<u64>) -> bool {
+    match (domain(), tag) {
+        (Some(d), Some(t)) => d.grace_over(t),
+        _ => true,
+    }
+}
+
 /// Is this hart inside a read section? (`false` with no domain.)
 pub fn pinned() -> bool {
     domain().is_some_and(|d| d.pinned())

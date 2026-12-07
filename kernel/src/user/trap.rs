@@ -60,16 +60,28 @@ fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
 /// process). Publish the process (`cur_pid`) and its cell (`cur_as`, which the quiet paths read the attention word through), read the process's attention
 /// word and keep it as `attention_seen`, **before** the caller reads the process's marks (`kcore::attention::enter` has the protocol and its rules). Under
 /// the object lock, on the hart the thread will return on: a thread that slept after this (a parked one) publishes again where it wakes.
-pub(super) fn publish_running(pid: u64, cell: Option<&alloc::sync::Arc<klock::aslock::AsCell>>) {
+pub(super) fn publish_running(
+    pid: u64,
+    cell: Option<(
+        &alloc::sync::Arc<klock::aslock::AsCell>,
+        &klock::htcell::HtCell,
+    )>,
+) {
     let me = crate::percpu::this();
     match cell {
-        Some(c) => {
+        Some((c, ht)) => {
             me.cur_as
                 .store(alloc::sync::Arc::as_ptr(c).cast_mut(), Ordering::Release);
+            // (OSP4 part 3: the process's handle table beside its space, for the hot calls; the same lifetime, `user::hot`)
+            me.cur_ht.store(
+                (ht as *const klock::htcell::HtCell).cast_mut(),
+                Ordering::Release,
+            );
             kcore::attention::enter(&me.cur_pid, &me.attention_seen, pid, c.attention());
         }
         None => {
             me.cur_as.store(core::ptr::null_mut(), Ordering::Release);
+            me.cur_ht.store(core::ptr::null_mut(), Ordering::Release);
             me.cur_pid.store(0, Ordering::SeqCst);
             me.attention_seen.store(0, Ordering::SeqCst);
         }
@@ -91,7 +103,7 @@ fn running_word() -> Option<(&'static kcore::attention::Word, u64)> {
 
 /// The running process's handle-table growth record through the hart's `cur_as` (KSC4); `None` when the hart has no process. Read at the start of a call, before anything
 /// in it can sleep: the record is the process's own, not the hart's, so it stays valid for the call wherever the thread runs after.
-fn running_growth() -> Option<&'static kcore::handle::Growth> {
+pub(super) fn running_growth() -> Option<&'static kcore::handle::Growth> {
     let cell = crate::percpu::this().cur_as.load(Ordering::Acquire);
     if cell.is_null() {
         return None;
@@ -151,6 +163,7 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
                         tag: p.tag,
                         token,
                         aspace: alloc::sync::Arc::as_ptr(&p.aspace) as usize,
+                        handles: &*p.handles as *const klock::htcell::HtCell as usize,
                         lib: (p.libsys.text_start, p.libsys.text_end),
                     },
                 );
@@ -214,6 +227,8 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     me.cur_lib_end.store(b.lib.1, Ordering::Relaxed);
     me.cur_as
         .store(b.aspace as *mut klock::aslock::AsCell, Ordering::Release);
+    me.cur_ht
+        .store(b.handles as *mut klock::htcell::HtCell, Ordering::Release);
     if me.active_aspace.swap(b.token, Ordering::SeqCst) != b.token
         || crate::arch::aspace_current() != b.token
     {
@@ -285,14 +300,18 @@ fn current_space() -> Option<&'static klock::aslock::AsCell> {
 }
 
 /// The bytes one chunk of a big copy moves under one hold of the address-space and memory locks (T206 L4; 3.10: 16 KiB).
-const COPY_CHUNK: usize = 16 * 1024;
+pub(super) const COPY_CHUNK: usize = 16 * 1024;
 
 /// `copy_from_user` of `len` bytes in `COPY_CHUNK` pieces: the address-space lock and the memory locks are taken and let go per piece, with an interrupts
 /// window between (T206), so no hold is proportional to the length. The destination is reserved first; any failure (a bad pointer, no memory, a page a
 /// pager owes, a sibling that unmapped the buffer between pieces) returns `None`, and the caller's own copy under the lock reports the error as always.
 #[inline(never)]
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: done < len, so len - done and done + n (n <= len - done) cannot overflow
-fn copy_in_chunked(cell: &klock::aslock::AsCell, ptr: u64, len: usize) -> Option<Vec<u8>> {
+pub(super) fn copy_in_chunked(
+    cell: &klock::aslock::AsCell,
+    ptr: u64,
+    len: usize,
+) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     // (a buffer for this call alone, as long as the user asked: OD227 point 7)
     crate::heap::transient(|| out.try_reserve_exact(len)).ok()?;
@@ -558,8 +577,8 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     }
     // 310 to 315 (KSC1): the lock-take counters. Read before the handle is checked, so the reading does not count its own check's take of the object
     // lock (the suite's `LockTakes` says how many sections its own readings make).
-    // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way)
-    if (310..=317).contains(&a[1]) {
+    // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way; 318, OSP4 part 3: the longest object-lock hold of this hart)
+    if (310..=318).contains(&a[1]) {
         return lock_stat_call(a);
     }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
@@ -803,7 +822,9 @@ fn kstack_stat(which: u64) -> Option<u64> {
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
 fn lock_stat_call(a: [u64; 6]) -> Reply {
-    let v = if a[1] >= 316 {
+    let v = if a[1] == 318 {
+        obj_hold_stat()
+    } else if a[1] >= 316 {
         attention_stat(a[1], a[2])
     } else {
         lock_stat(a[1], a[2])
@@ -836,6 +857,21 @@ fn lock_stat(which: u64, class: u64) -> u64 {
             .map(|h| field(crate::percpu::hart(h).lock_stats.get(class)))
             .fold(0u64, u64::wrapping_add)
     }
+}
+
+/// `debug_stat` 318 (OSP4 part 3, in every build): the longest hold of an object lock (`OBJ`, the outermost of a nested pair) on the calling hart since the
+/// last reading, in the `time` counter's units, as `(hart << 48) | ticks`; the reading starts the next stretch from 0. What the suite's
+/// `a_big_message_is_copied_outside_the_lock` compares for a big and a small message. A frame of its own (KT13).
+#[inline(never)]
+fn obj_hold_stat() -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    // (interrupts off, so the thread is not moved between the hart's index and its record)
+    let was = crate::irq::save_and_disable();
+    let me = crate::percpu::this();
+    let low = (1u64 << 48) - 1;
+    let v = ((me.index.load(Relaxed) as u64) << 48) | (me.obj_hold_max.swap(0, Relaxed) & low);
+    crate::irq::restore(was);
+    v
 }
 
 /// `debug_stat` 316 and 317 (KSC2, K6), answered through `lock_stat_call`: of the hart whose index is `a[2]` (`u64::MAX` for a hart that was not started), since boot, in every build: 316 the attention kicks
@@ -2122,13 +2158,9 @@ fn lend_to_reader(lent: Option<(u64, u64)>) {
         return;
     };
     let me = thread::current();
-    // (the donation is made in the section that checked the call is still live: the caller's own end of the call, `pi_revoke` and the removal of its record,
-    // is one section too, so a donation cannot outlive the call it was made for: `PI` is after the object lock in the order)
-    locked_state(|s| {
-        if s.thread(caller as Tid).and_then(|t| t.call) == Some(call) {
-            thread::pi_donate(caller as Tid, me);
-        }
-    });
+    // (DC1: the check that the call is still the caller's and the edge are one take of the graph's lock; the caller's end of the call clears its call
+    // and revokes in one take too (`pi_call_end`), so a donation cannot outlive the call it was made for)
+    thread::pi_donate_for_call(caller as Tid, call, me);
 }
 
 pub(super) fn reply(frame: &mut crate::trap::TrapFrame, r: Reply) {

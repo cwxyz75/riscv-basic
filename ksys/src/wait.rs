@@ -226,9 +226,9 @@ fn zero_tail<M: PhysMem>(
     Ok(())
 }
 
-/// One item as the 48-byte record the kernel knows (`abi::port_packet`).
+/// One item as the 48-byte record the kernel knows (`abi::port_packet`). Public for the kernel's hot `port_wait` (OSP4 part 3), which writes the same records.
 #[allow(clippy::indexing_slicing)] // INVARIANT: the fields are constant ranges of the 48 bytes
-fn encode_record(out: &mut [u8; abi::limits::PORT_PACKET_BYTES], item: &ipc::PortItem) {
+pub fn encode_record(out: &mut [u8; abi::limits::PORT_PACKET_BYTES], item: &ipc::PortItem) {
     use abi::port_packet as pp;
     match item {
         ipc::PortItem::Signal { key, observed } => {
