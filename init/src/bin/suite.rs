@@ -199,7 +199,6 @@ impl LockTakes {
     const CLASSES: usize = 25;
     /// The class numbers the tests name (less one).
     const OBJ: usize = 0;
-    const COLLECTOR: usize = 1;
     const HT: usize = 2;
     const AS: usize = 7;
 
@@ -396,75 +395,115 @@ fn lock_takes_are_counted_per_class() -> Outcome {
 }
 
 /// OSP7 (OD316, the obj-split epic's structural acceptance): the object calls, the paths around them and the interrupts that wake them take no
-/// object-domain lock with one instance: `OBJ0` (class 1) and `COLLECTOR` (class 2) are never taken on this hart by
-/// * a `channel_call` and its reply (a server thread echoes it), and a `channel_write` and a `channel_read`;
+/// object-domain lock with one instance: `OBJ0` (class 1) and `COLLECTOR` (class 2) are never taken by this thread, the call's server thread or the
+/// helper thread during
+/// * a `channel_call` and its reply (the server echoes it), and a `channel_write` and a `channel_read`;
 /// * an `event_signal`;
-/// * a `timer_set` on the monotonic clock and a `port_wait_many` that blocks until that timer's expiry (the tick on this hart, the timer homed here)
-///   wakes it: the arming, the expiry in the interrupt and the port's wake;
-/// * an `object_wait` on an event that blocks until a helper thread signals it (the helper waits for this thread's `event_signal` of a gate);
-/// * a device interrupt: the RTC's alarm raised and the `object_wait` on its interrupt object, which the external interrupt wakes (the
-///   acknowledgement, a full-path call, is outside the bracket; a machine with no RTC window or no controller skips this part, said);
+/// * a `timer_set` on the monotonic clock and its expiry, which the tick raises while this thread polls the port it is bound to (`port_wait_many`
+///   with a deadline already past, until the record is there): the arming, the expiry in the interrupt and the port's record;
+/// * an `object_wait` on an event that blocks until the helper signals it (the helper waits for this thread's `event_signal` of a gate);
+/// * a device interrupt: the RTC's alarm raised, taken while this thread polls its interrupt object (`object_wait` with a deadline already past)
+///   (the acknowledgement, a full-path call, is outside the bracket; a machine with no RTC window or no controller skips this part, said);
 /// * a full-path return: `handle_duplicate` takes `OBJ0` exactly once, for its own section (`irq::without(dispatch)`), and the entry's FP save and the
 ///   way back to user mode none (they took four before OSP7); the hot `handle_close` of the duplicate takes none.
 ///
-/// Each is bracketed as `lock_takes_are_counted_per_class` brackets (the readings' own sections taken out), the least of up to eight attempts kept: other
-/// work on the hart only adds. Fails before OSP7: every return to user mode took `OBJ0` three times and the trap entry once, a tick that fired a timer
-/// once, and a device interrupt once.
+/// The count is exact, not the least of several attempts (the OSP7 follow-up, the Fable review's finding 6): the kernel charges each take of the two
+/// classes to the thread its hart runs as it is made (`debug_stat` 347 to 349), and the three threads are the ones watched, so the takes of other
+/// threads and other harts are out of the count by construction, as is the work of no thread (a kernel-owned device's handler, an MSI vector's
+/// notice, the CPU-clock alarm). Every bracket is made four times and each must match; the readings' own sections are counted exactly (two:
+/// each reading's handle check, after it reads) and an empty bracket is checked to cost nothing beyond them. Fails before OSP7: every return to user
+/// mode took `OBJ0` three times and the trap entry once, a tick that fired a timer once, and a device interrupt once.
 fn object_calls_take_no_global_lock() -> Outcome {
-    const COLLECTOR: usize = LockTakes::COLLECTOR;
-    /// The least net takes of `f` over up to eight brackets (`after` runs between attempts, outside them), stopping at the first that meets `want` OBJ0
-    /// takes and no `COLLECTOR`. `None` when no attempt stayed on one hart.
-    fn least(
+    const ROUNDS: usize = 4;
+    static WATCHERS: AtomicU32 = AtomicU32::new(0);
+    /// Put the calling thread in the watched set.
+    fn watch_me() -> bool {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 347, 1, 0, 0, 0],
+        );
+        r.status == 0 && r.a1 == 1
+    }
+    /// The takes of `OBJ0` and `COLLECTOR` charged to the watched threads so far. Each reading is made before its call's handle check, which takes one
+    /// section of `OBJ0` in this thread: two between this and the next reading.
+    fn charged() -> Result<(u64, u64), Detail> {
+        let mut v = [0u64; 2];
+        for (v, which) in v.iter_mut().zip([348usize, 349]) {
+            let r = rt::syscall(
+                rt::abi::syscall::DEBUG_STAT,
+                [rt::debug::handle() as usize, which, 0, 0, 0, 0],
+            );
+            ensure_eq!(r.status, 0, "debug_stat {which}");
+            *v = r.a1 as u64;
+        }
+        Ok((v[0], v[1]))
+    }
+    /// `f`'s own takes of `OBJ0` and `COLLECTOR`, exactly: the readings' two sections taken out.
+    fn measure(f: &mut dyn FnMut() -> Outcome) -> Result<(u64, u64), Detail> {
+        let a = charged()?;
+        f()?;
+        let b = charged()?;
+        let obj0 = b.0.checked_sub(a.0).and_then(|d| d.checked_sub(2));
+        let Some(obj0) = obj0 else {
+            return Err(detail(
+                "the readings' own two sections of OBJ0 were not counted: the watch does not count",
+            ));
+        };
+        Ok((obj0, b.1.wrapping_sub(a.1)))
+    }
+    /// A counter of `debug_stat` over every hart (all ones when it cannot be read).
+    fn since_boot(which: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, which, 0, 0, 0, 0],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    /// `ROUNDS` brackets of `f` (`after` runs between them, outside), each of which must take `want` of `OBJ0` and none of `COLLECTOR`.
+    fn check(
+        name: &str,
         f: &mut dyn FnMut() -> Outcome,
         after: &mut dyn FnMut() -> Outcome,
         want: u64,
-    ) -> Result<Option<LockTakes>, Detail> {
-        // (the empty bracket's least and the call's: the first is checked to be nothing by `lock_takes_are_counted_per_class`)
-        let mut kept: [Option<(LockTakes, LockTakes)>; 2] = [None, None];
-        for _ in 0..8 {
-            let empty = LockTakes::bracket(&mut || Ok(()))?;
-            let got = LockTakes::bracket(f);
+    ) -> Outcome {
+        for round in 0..ROUNDS {
+            let (obj0, collector) = measure(f)?;
             after()?;
-            for (slot, got) in kept.iter_mut().zip([empty, got?]) {
-                let Some((own, raw)) = got else { continue };
-                *slot = Some(match *slot {
-                    Some((o, r)) => (o.least(&own), r.least(&raw)),
-                    None => (own, raw),
-                });
+            if obj0 != want || collector != 0 || round == 0 {
+                println!(
+                    "object_calls_take_no_global_lock: {name}: round {round}: OBJ0 {obj0}, COLLECTOR {collector} (since boot: slow saves {}, slow returns {})",
+                    since_boot(343),
+                    since_boot(344)
+                );
             }
-            if let Some((own, raw)) = kept[1] {
-                let net = LockTakes::net(&raw, &own);
-                if net.takes(LockTakes::OBJ) == want && net.takes(COLLECTOR) == 0 {
-                    break;
-                }
-            }
+            ensure_eq!(obj0, want, "{name}: OBJ0 takes (round {round})");
+            ensure_eq!(collector, 0, "{name}: COLLECTOR takes (round {round})");
         }
-        Ok(kept[1].map(|(o, r)| LockTakes::net(&r, &o)))
-    }
-    let check = |name: &str, got: Option<LockTakes>, want: u64| -> Outcome {
-        let Some(n) = got else {
-            return Err(detail(&alloc::format!(
-                "{name}: no attempt stayed on one hart"
-            )));
-        };
-        println!(
-            "object_calls_take_no_global_lock: {name}: OBJ0 {}, COLLECTOR {}, HT {}, OBJ {}, PORTQ {}, TIMERQ {}",
-            n.takes(LockTakes::OBJ),
-            n.takes(COLLECTOR),
-            n.takes(LockTakes::HT),
-            n.takes(4),
-            n.takes(5),
-            n.takes(6)
-        );
-        ensure_eq!(n.takes(LockTakes::OBJ), want, "{name}: OBJ0 takes");
-        ensure_eq!(n.takes(COLLECTOR), 0, "{name}: COLLECTOR takes");
         Ok(())
-    };
+    }
     let mut nothing = || Ok(());
     // (calls and wakes): a channel pair, a call's server, an event, a timer bound to a port
     let (a, b) = channel()?;
     let (mine, theirs) = channel()?;
-    let server = new_thread(bench_call_server, theirs as usize)?;
+    extern "C" fn watched_call_server(arg: usize) -> ! {
+        if watch_me() {
+            WATCHERS.fetch_add(1, Ordering::SeqCst);
+        }
+        bench_call_server(arg)
+    }
+    // (the set starts empty, its counts at 0; this thread first)
+    let r = rt::syscall(
+        rt::abi::syscall::DEBUG_STAT,
+        [rt::debug::handle() as usize, 347, 0, 0, 0, 0],
+    );
+    ensure_eq!(r.status, 0, "debug_stat 347 (the watch emptied)");
+    ensure!(watch_me(), "the calling thread is watched");
+    WATCHERS.store(0, Ordering::SeqCst);
+    let server = new_thread(watched_call_server, theirs as usize)?;
     let ev = event()?;
     let port = ok(sys::port_create(), "port_create")?.a1 as u64;
     let timer = ok(sys::timer_create(), "timer_create")?.a1 as u64;
@@ -473,8 +512,11 @@ fn object_calls_take_no_global_lock() -> Outcome {
     let target = event()?;
     static GATES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
     static END: AtomicU32 = AtomicU32::new(0);
-    // (the helper makes hot calls only: its calls run on this hart, inside the bracket, and a full-path one, `object_signals`, takes `OBJ0`)
+    // (the helper makes hot calls only, so that what it takes is the paths' own: a full-path one, `object_signals`, takes `OBJ0`)
     extern "C" fn signaller(_arg: usize) -> ! {
+        if watch_me() {
+            WATCHERS.fetch_add(1, Ordering::SeqCst);
+        }
         let (gate, target) = (
             GATES[0].load(Ordering::SeqCst),
             GATES[1].load(Ordering::SeqCst),
@@ -495,9 +537,18 @@ fn object_calls_take_no_global_lock() -> Outcome {
     GATES[0].store(gate, Ordering::SeqCst);
     GATES[1].store(target, Ordering::SeqCst);
     let helper = new_thread(signaller, 0)?;
-    // (a wake sends its thread to an idle hart, SCHED-SMP-SPEC 4.4 rule 4, and a bracket that moved counts nothing: the other harts run a spinner each
-    // while the brackets are made, as `pairs_on_different_harts_share_no_lock` does, so this thread and those it wakes stay on this hart)
+    let until = sys::clock_get() + 5_000;
+    while WATCHERS.load(Ordering::SeqCst) < 2 && sys::clock_get() < until {
+        sys::thread_yield();
+    }
+    // (the other harts run a spinner each while the brackets are made, as `pairs_on_different_harts_share_no_lock` does: the threads stay on this hart,
+    // and this process's space has run on every hart, so a thread that does move finds its space known there)
     let r = with_spinners(&mut || -> Outcome {
+        ensure_eq!(
+            WATCHERS.load(Ordering::SeqCst),
+            2,
+            "the server and the helper are watched"
+        );
         // (a first round of each outside the count: tables and caches grow once)
         echo_call(mine, 1)?;
         let byte = [5u8; 8];
@@ -510,10 +561,27 @@ fn object_calls_take_no_global_lock() -> Outcome {
             sys::channel_read(b, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0),
             "channel_read",
         )?;
+        // (and the helper's: a thread's first blocking call is the full path's, which admits it to the observers, T177, and its wake ends that call
+        // in that path, four takes; every later wait is the hot one)
+        ok(
+            sys::event_signal(gate, 0, 1 << 24),
+            "event_signal of the gate",
+        )?;
+        ok(
+            sys::object_wait(target, 1 << 24, sys::clock_get() + 2_000),
+            "object_wait woken by the helper",
+        )?;
+        ok(sys::event_signal(target, 1 << 24, 0), "reset")?;
         let mut pk = [rt::PortPacket::default(); 4];
-        let call = least(&mut || echo_call(mine, 3), &mut nothing, 0)?;
-        check("channel_call and its reply", call, 0)?;
-        let rw = least(
+        check("an empty bracket", &mut || Ok(()), &mut nothing, 0)?;
+        check(
+            "channel_call and its reply",
+            &mut || echo_call(mine, 3),
+            &mut nothing,
+            0,
+        )?;
+        check(
+            "channel_write and channel_read",
             &mut || {
                 ok(
                     sys::channel_write(a, byte.as_ptr(), 8, core::ptr::null(), 0),
@@ -528,8 +596,8 @@ fn object_calls_take_no_global_lock() -> Outcome {
             &mut nothing,
             0,
         )?;
-        check("channel_write and channel_read", rw, 0)?;
-        let signal = least(
+        check(
+            "event_signal",
             &mut || {
                 ok(sys::event_signal(ev, 1 << 24, 1 << 25), "event_signal")?;
                 ok(sys::event_signal(ev, 1 << 25, 1 << 24), "event_signal")?;
@@ -538,30 +606,33 @@ fn object_calls_take_no_global_lock() -> Outcome {
             &mut nothing,
             0,
         )?;
-        check("event_signal", signal, 0)?;
-        let expiry = least(
+        check(
+            "timer_set, its expiry and the port_wait_many that finds it",
             &mut || {
                 ok(
                     sys::timer_set(timer, sys::clock_ns() + 2_000_000, 0, 0),
                     "timer_set",
                 )?;
-                let w = ok(
-                    sys::port_wait_many(port, &mut pk, sys::clock_get() + 2_000),
-                    "port_wait_many",
-                )?;
-                ensure_eq!(w.a1, 1, "one record: the timer's");
-                ensure_eq!(pk[0].key, 7, "the timer's binding");
-                Ok(())
+                // (polled, so that the tick that raises the timer comes while a watched thread runs)
+                let until = sys::clock_get() + 2_000;
+                loop {
+                    let w = sys::port_wait_many(port, &mut pk, 0);
+                    if w.status == 0 {
+                        ensure_eq!(w.a1, 1, "one record: the timer's");
+                        ensure_eq!(pk[0].key, 7, "the timer's binding");
+                        return Ok(());
+                    }
+                    ensure!(
+                        sys::clock_get() < until,
+                        "the timer's record did not come within 2 s"
+                    );
+                }
             },
             &mut nothing,
             0,
         )?;
         check(
-            "timer_set, its expiry and the port_wait_many it wakes",
-            expiry,
-            0,
-        )?;
-        let wait = least(
+            "object_wait on an event, woken",
             &mut || {
                 ok(
                     sys::event_signal(gate, 0, 1 << 24),
@@ -576,8 +647,8 @@ fn object_calls_take_no_global_lock() -> Outcome {
             &mut || ok(sys::event_signal(target, 1 << 24, 0), "reset").map(|_| ()),
             0,
         )?;
-        check("object_wait on an event, woken", wait, 0)?;
-        let full = least(
+        check(
+            "a full-path call (handle_duplicate) and its return",
             &mut || {
                 let d = ok(sys::handle_duplicate(ev, Rights::SAME.0), "duplicate")?.a1 as u64;
                 ok(sys::handle_close(d), "close")?;
@@ -586,45 +657,51 @@ fn object_calls_take_no_global_lock() -> Outcome {
             &mut nothing,
             1,
         )?;
-        check(
-            "a full-path call (handle_duplicate) and its return",
-            full,
-            1,
-        )?;
         with_rtc(|res| {
             let Some(irq) = rtc_object(res)? else {
                 println!("object_calls_take_no_global_lock: no RTC interrupt on this machine: the device interrupt is not counted");
                 return Ok(());
             };
-            let r = (|| -> Outcome {
+            let body = || -> Outcome {
                 rtc_quiet();
                 // (a spurious pending one from an earlier test, taken first)
                 if sys::object_signals(irq).a1 as u32 & sig::INTERRUPT != 0 {
                     sys::interrupt_ack(irq);
                 }
-                let got = least(
+                check(
+                    "a device interrupt and the object_wait that finds it",
                     &mut || {
                         rtc_raise();
-                        ok(
-                            sys::object_wait(irq, sig::INTERRUPT, sys::clock_get() + 1_000),
-                            "the RTC's interrupt",
-                        )?;
-                        Ok(())
+                        // (polled, so that the interrupt comes while a watched thread runs)
+                        let until = sys::clock_get() + 1_000;
+                        loop {
+                            if sys::object_wait(irq, sig::INTERRUPT, 0).status == 0 {
+                                return Ok(());
+                            }
+                            ensure!(
+                                sys::clock_get() < until,
+                                "the RTC's interrupt did not come within 1 s"
+                            );
+                        }
                     },
                     &mut || {
                         rtc_quiet();
-                        // (the acknowledgement routes the source to this hart again: the next attempt's interrupt is taken here)
+                        // (the acknowledgement routes the source to this hart again: the next round's interrupt is taken here)
                         ok(sys::interrupt_ack(irq), "interrupt_ack").map(|_| ())
                     },
                     0,
-                )?;
-                check("a device interrupt and the object_wait it wakes", got, 0)
-            })();
+                )
+            };
+            let r = body();
             rtc_quiet();
             sys::handle_close(irq);
             r
         })
     });
+    let _ = rt::syscall(
+        rt::abi::syscall::DEBUG_STAT,
+        [rt::debug::handle() as usize, 347, 0, 0, 0, 0],
+    );
     END.store(1, Ordering::SeqCst);
     sys::event_signal(gate, 0, 1 << 24);
     sys::object_wait(helper, sig::TERMINATED, sys::clock_get() + 5_000);

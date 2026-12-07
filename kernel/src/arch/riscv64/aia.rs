@@ -941,7 +941,7 @@ fn deliver_one(p: Place, fired: &mut impl FnMut(u32) -> bool) -> bool {
             let more = kernel_sources()
                 .iter()
                 .find(|k| k.source == s)
-                .is_some_and(|k| crate::bkl::in_trap(|| (k.handler)(s)));
+                .is_some_and(|k| crate::bkl::in_trap_uncharged(|| (k.handler)(s)));
             if more {
                 repend(s);
             }
@@ -956,7 +956,7 @@ fn deliver_one(p: Place, fired: &mut impl FnMut(u32) -> bool) -> bool {
             }
             NOTICES.fetch_add(1, Ordering::Relaxed);
             // (a vector's notice reaches its object through the registry, under the object lock and then the table's: taken for it alone, OSP7)
-            let f = crate::bkl::in_trap(|| crate::iommu::vector_notice(p));
+            let f = crate::bkl::in_trap_uncharged(|| crate::iommu::vector_notice(p));
             if f {
                 NOTICES_FIRED.fetch_add(1, Ordering::Relaxed);
             }

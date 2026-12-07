@@ -309,6 +309,9 @@ pub struct PerHart {
     /// The lock-take counters of this hart, per class (KSC1: takes, contended takes and the time they waited; `debug_stat` 310 to 315). Written
     /// by this hart only, in every build.
     pub lock_stats: klock::stats::HartStats,
+    /// How deep this hart is in work of no thread that takes the object lock (`bkl::in_trap_uncharged`): its takes are not charged to the watched threads
+    /// (`debug_stat` 348, the OSP7 follow-up). Written by this hart only, interrupts off.
+    pub uncharged: AtomicU32,
     /// The family whose section this hart has open in a memory session (`vmofam::Session`, T311): the address of its cell, 0 for none. A frame
     /// operation a section's view of the frame database makes for itself (`kmem::SectionLeaf`) publishes what it moved to this family's frames,
     /// with `FRAME` held. Written and read by this hart only.
@@ -521,6 +524,7 @@ impl PerHart {
             bkl_takes: AtomicU64::new(0),
             mem_takes: [const { AtomicU64::new(0) }; 3],
             lock_stats: klock::stats::HartStats::new(),
+            uncharged: AtomicU32::new(0),
             mem_open: AtomicUsize::new(0),
             mem_fault: AtomicBool::new(false),
             promise_build: AtomicU32::new(0),

@@ -414,7 +414,84 @@ pub struct Machine;
 /// (the `klock` spin locks by `Machine::counted`, the object lock and the console's by their own take).
 #[inline(always)]
 fn count_take(class: Class, contended: bool, waited: u64) {
-    percpu::this().lock_stats.record(class, contended, waited);
+    let me = percpu::this();
+    me.lock_stats.record(class, contended, waited);
+    if WATCHING.load(Ordering::Relaxed) && matches!(class, Class::Obj0 | Class::Collector) {
+        charge_watched(me, class);
+    }
+}
+
+/// The threads whose own takes of `OBJ0` and `COLLECTOR` are counted (`debug_stat` 347 to 349, the OSP7 follow-up): up to four kernel thread ids, 0 for
+/// a free place. A take is charged to the thread the hart runs as it is made, wherever that is, so the takes of other threads and other harts are not
+/// in the count by construction; the work of no thread is left out too (`uncharged`: a kernel-owned device's handler, an MSI vector's notice, the
+/// CPU-clock alarm), and nothing else.
+static WATCHED: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+/// Some thread is watched (the one load every take pays when none is).
+static WATCHING: AtomicBool = AtomicBool::new(false);
+/// The takes charged to the watched threads since the watch was set: `OBJ0`, `COLLECTOR`.
+static WATCHED_TAKES: [core::sync::atomic::AtomicU64; 2] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[inline(never)]
+fn charge_watched(me: &percpu::PerHart, class: Class) {
+    if me.uncharged.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let tid = me.running.load(Ordering::Relaxed);
+    if tid != 0 && WATCHED.iter().any(|w| w.load(Ordering::Relaxed) == tid) {
+        let i = usize::from(class == Class::Collector);
+        if let Some(c) = WATCHED_TAKES.get(i) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `debug_stat` 347: `add` puts thread `tid` in the watched set (false: the set is full), else the set is emptied and the counts start from 0.
+pub fn watch(add: bool, tid: u64) -> bool {
+    if !add {
+        WATCHING.store(false, Ordering::SeqCst);
+        for w in &WATCHED {
+            w.store(0, Ordering::SeqCst);
+        }
+        for c in &WATCHED_TAKES {
+            c.store(0, Ordering::SeqCst);
+        }
+        return true;
+    }
+    let placed = WATCHED.iter().any(|w| {
+        w.load(Ordering::SeqCst) == tid
+            || w.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    });
+    if placed {
+        WATCHING.store(true, Ordering::SeqCst);
+    }
+    placed
+}
+
+/// `debug_stat` 348 and 349: the takes of `OBJ0` (348) and `COLLECTOR` (349) charged to the watched threads since the watch was set.
+pub fn watched_takes(collector: bool) -> u64 {
+    WATCHED_TAKES
+        .get(usize::from(collector))
+        .map_or(0, |c| c.load(Ordering::SeqCst))
+}
+
+/// Run `f`, the work of no thread (a kernel-owned device's handler, an MSI vector's notice, the CPU-clock alarm), taking the object lock by hand as
+/// `in_trap` does: what it takes is not charged to the thread the hart happens to run (`debug_stat` 348).
+pub fn in_trap_uncharged<R>(f: impl FnOnce() -> R) -> R {
+    let me = percpu::this();
+    me.uncharged.store(
+        me.uncharged.load(Ordering::Relaxed).saturating_add(1),
+        Ordering::Relaxed,
+    );
+    let r = in_trap(f);
+    let me = percpu::this();
+    me.uncharged.store(
+        me.uncharged.load(Ordering::Relaxed).saturating_sub(1),
+        Ordering::Relaxed,
+    );
+    r
 }
 
 /// An object lock (`OBJ`) was taken on this hart: the outermost of a nested pair starts the hold's clock (OSP4 part 3, `debug_stat` 318). Interrupts are
