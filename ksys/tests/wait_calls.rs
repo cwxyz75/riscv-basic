@@ -1186,25 +1186,19 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
     drop(own);
     assert_eq!(r, Ok((Some(2048), Some(0))));
     let d = deferred.expect("a big reply is left for the caller");
-    assert_eq!((d.bytes_at, &d.data), (MEM + 0x1000, &reply));
+    assert_eq!((d.bytes_at, d.data()), (MEM + 0x1000, &reply[..]));
     assert_eq!(
         w.peek(MEM + 0x1000, 4),
         vec![0; 4],
         "nothing was copied in the call"
     );
-    // (OD161) nothing was taken either: the reply is queued until the caller has copied it out and committed
+    // (OD161) nothing was taken either: the reply is queued (held by the read, which every other read skips) until the caller has copied it out and
+    // committed
     let still = |w: &W| {
         let p = w.us.procs.get(&1).unwrap();
-        ipc::channel_peek(
-            &w.us.objs,
-            p.handles.held_ref(),
-            abi::Handle(client),
-            Some(7),
-            4096,
-            4,
-        )
+        still_queued(&w.us.objs, p.handles.held_ref(), client)
     };
-    assert_eq!(still(&w), Ok((2048, 0)));
+    assert_eq!(still(&w), Some(2048));
     {
         let ksys::UserState { objs, procs, .. } = &mut w.us;
         let p = procs.get_mut(&1).unwrap();
@@ -1213,20 +1207,17 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             &d,
             0,
-            d.data.len(),
+            d.data().len(),
         )
         .unwrap();
-        assert_eq!(
-            still_queued(objs, p.handles.held_ref(), client),
-            Ok((2048, 0))
-        );
+        assert_eq!(still_queued(objs, p.handles.held_ref(), client), Some(2048));
         let p = &mut **p;
         let done = ksys::deferred_commit(
             objs,
             p.handles.held_mut(),
             p.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-            &d,
+            d,
             &mut None,
         );
         assert!(matches!(
@@ -1235,19 +1226,16 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         ));
     }
     assert_eq!(w.peek(MEM + 0x1000, 2048), reply);
-    assert_eq!(
-        still(&w),
-        Err(ipc::ReadError::Status(Status::ShouldWait)),
-        "the commit took it"
-    );
+    assert_eq!(still(&w), Some(0), "the commit took it");
 }
 
 fn still_queued(
     objs: &ipc::Kobjs,
     handles: &kcore::handle::HandleTable,
     client: u64,
-) -> Result<(usize, usize), ipc::ReadError> {
-    ipc::channel_peek(objs, handles, abi::Handle(client), Some(7), 4096, 4)
+) -> Option<usize> {
+    let obj = handles.get(abi::Handle(client)).ok()?.obj;
+    ipc::channel_queued_check(objs, obj).map(|(bytes, _)| bytes)
 }
 
 /// T335 slice D: the loop of a shared `futex_lock_pi`. Each try holds the owner the last recheck named (the first, the one read before the locks); a try

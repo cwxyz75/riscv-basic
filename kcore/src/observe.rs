@@ -1124,6 +1124,17 @@ impl<T: Object> Registry<T> {
         }
     }
 
+    /// The references a call over this registry's own view left for release (`Answer::release`: a read's put-back whose end went meanwhile), released.
+    pub fn release_noted(&mut self) {
+        if self.obs.ans.release.is_empty() {
+            return;
+        }
+        let list = core::mem::take(&mut self.obs.ans.release);
+        for &o in list.iter() {
+            self.release(o);
+        }
+    }
+
     /// Turn observing on: the stored words of the live objects are brought up to date (without a notification), and from here every mutation settles.
     /// Fails without memory for the room of the live ports and the answers. (The kernel's registry observes from `prealloc`; a test's calls this.)
     pub fn obs_enable(&mut self) -> Result<(), NoMem> {

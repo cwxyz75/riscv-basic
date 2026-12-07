@@ -393,7 +393,9 @@ after those locks, the wakes made after them, a wait registered under its object
 call as the full path would (the return is not quiet, the thread is not yet an observer, a copy fails, an allocation would be needed under a lock), it
 changes nothing and the full path makes the call from the start, so the results, the order of errors and the blocking points are the same either way; a
 `channel_call` whose request was queued is finished by the full path's reply half (it is never sent twice). The quiet path's own return switches threads
-with no lock when a wake asked for it.
+with no lock when a wake asked for it. On the quiet path a read's bytes and a `port_wait_many`'s records are copied out with no lock held (a read's
+handle numbers under the caller's table alone); on the full path a big read's bytes are, and a poll's records are written holding no handle table. A
+process marked, or a thread interrupted, during a hot read's copy sends the read to the full path with the message put back.
 
 **KW1 (INVARIANTS, AC6, OD261): every call does a bounded amount of work between two preemption points, bounded by a kernel constant, not by an
 argument.** A kernel constant is a fixed limit (an `abi::limits` constant or a kernel one, such as `MAX_MSG_BYTES`, `RANGE_STEP` or `TABLE_CHUNK_PAGES`)
@@ -476,8 +478,8 @@ real exhaustion of the machine, QUOTA only a job at its limit (OD188); RETRY onl
 
 **Reads take nothing until the copy has succeeded** (OD161: peek, copy, commit). `channel_read`, `channel_read_txid`, `socket_read` and the
 reply of `channel_call` find what they would deliver, check the destinations against it, copy it out, and only then remove it from the
-queue (a message's handles are put in the caller's table and their numbers written as part of that last step, and taken out of the table
-again if the write fails). A copy that fails for any reason (a bad pointer, a sibling thread that unmapped or decommitted the buffer during
+queue (a channel read holds the message from the moment it finds it, so no other read takes it meanwhile; a message's handles are put in the
+caller's table and their numbers written as part of that last step, and taken out of the table again if the write fails). A copy that fails for any reason (a bad pointer, a sibling thread that unmapped or decommitted the buffer during
 the call, no memory, a page a pager owes) reports its status and leaves the message, or the bytes, queued, in place, for the next read. The
 destination's contents after a failed read are unspecified (the copy may have written part of it).
 `debug_write` is limited to 4096 bytes per call (TOO_BIG beyond). It is a debugging aid for
@@ -1645,7 +1647,7 @@ open); PEER_CLOSED (queue empty and the peer is gone: messages queued before the
 closed are still delivered first); BUFFER_TOO_SMALL (the front message does not fit
 `max_bytes` or `max_handles`; **the message stays queued** and the actual sizes are
 returned); QUOTA (the caller's table lacks room for the message's handles); NO_MEMORY (the kernel has no memory for its copy of a
-message of 1 KiB or more, or to commit a page of the destination; the message stays queued).
+message of 1 KiB or more it holds while it copies, or to commit a page of the destination; the message stays queued).
 Invariants: H4. Tests: `channel_basics`, `channel_errors`, `channel_model`.
 
 The user's destination pointers are checked against the **message actually delivered**, not
@@ -1658,18 +1660,21 @@ unmaps or decommits the destination during the call: INVALID_ARGS; no memory to 
 with its handles.
 
 A message of 1 KiB or more is copied in (`channel_write`, `socket_write`) before the object lock is taken and out (`channel_read`, `socket_read`) after it is let go (T215). The
-errors and their order are those of a small message. The read claims the message under the object lock, copies it out with the lock let go,
-and takes the lock again to commit: it removes exactly the message (or the bytes) it copied. If another reader of the same endpoint took it
-in between, the read starts again inside the kernel and delivers the next message (or the status an empty queue gives), so every message and
-every byte is delivered once, in order. A process killed during the copy takes nothing; the message stays for another holder of the
-endpoint. Tests: `ksys/tests/read_commit.rs`, the `*_big_deferred` scenarios of `ksys/tests/allocfail.rs`.
+errors and their order are those of a small message. A channel read holds the message under the object lock (every other read skips it),
+copies its bytes out with no lock held (not the object lock, not the caller's handle table: OSP4 part 3), and takes the lock again to commit:
+it moves the message's handles into the caller's table, writes their numbers, and removes exactly the message it copied. A socket read claims
+the bytes, copies them out with the lock let go and takes the lock again to commit; if another reader of the same socket took them in between,
+the read starts again inside the kernel and delivers the next bytes (or the status an empty buffer gives), so every byte is delivered once, in
+order. A process killed during the copy takes nothing; the message goes back, first, for another holder of the endpoint. A read whose handle
+is closed by another thread during the copy finishes, as it would have had the close come after it; one whose endpoint is destroyed meanwhile
+(its last handle closed) answers BAD_HANDLE. Tests: `ksys/tests/read_commit.rs`, the `*_big_deferred` scenarios of `ksys/tests/allocfail.rs`.
 
-**Two readers of one end** (OSP4). A read that commits a message with handles takes the handles out of the message when it looks at it, and
-the message is that read's until it is taken: another read of the same end skips it (it delivers the message behind it, or answers SHOULD_WAIT
-if there is none, while READABLE stays up), so a handle is held by one table at a time. A read whose copy then fails puts the handles back and
-the message stays first in the queue; a read that skipped it may meanwhile have delivered a later message. With one reader per end the order is
-the order of the queue. A second reader that waits on READABLE while the only queued message is held may be answered SHOULD_WAIT
-again and again for the length of the first read's copy (a short window: the first read copies the handle numbers with nothing to wait for).
+**Two readers of one end** (OSP4). A read holds the message it found from that moment until it is taken (OSP4 part 3): another read of the same
+end skips it (it delivers the message behind it, or answers SHOULD_WAIT if there is none, while READABLE stays up), and the message's handles move
+from the message to the reader's table in one step, so a handle is held by one holder at a time. A read whose copy then fails puts the message back
+and it stays first in the queue; a read that skipped it may meanwhile have delivered a later message. With one reader per end the order is the
+order of the queue. A second reader that waits on READABLE while the only queued message is held may be answered SHOULD_WAIT again and again for
+the length of the first read's copy (the bytes, up to `MAX_MSG_BYTES` in pieces of 16 KiB, then the handle numbers).
 
 ### channel_read_txid(channel, txid, max_bytes, max_handles) -> status, bytes, handles
 

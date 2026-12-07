@@ -5,19 +5,23 @@
 //! (`JobsAt`, taken a charge at a time, `JOBS` after `OBJ`).
 //!
 //! **One implementation.** The `&mut Kobjs` entry points of `kcore::ipc` run the same code over the registry's own view (`Registry::view`): a write
-//! (`channel_write_from` → `enqueue_staged`), `event_signal`, `socket_write_in`, `socket_shutdown`, `socket_commit`, `port_queue_in` and `channel_read_in` / `channel_read_txid_in` (`read_now`). The kernel's deferred read (`channel_claim` /
-//! `channel_commit_with`) and `port_poll_many_in` still run their own code, under `OBJ0`. The registry's
-//! view may allocate under a lock (it is the full path, under `OBJ0`) and applies the credits first (`settle`), so it never needs the full path.
+//! (`channel_write_from` → `enqueue_staged`), `event_signal`, `socket_write_in`, `socket_shutdown`, `socket_commit`, `port_queue_in`, the reads
+//! (`channel_read_in` / `channel_read_txid_in`, and the full path's held read: `channel_take`, `channel_abort`, `channel_finish_with` over
+//! [`HeldRead`]) and the polls (`port_poll_with`, `port_poll_many_in`, over [`port_poll`]). The registry's view may allocate under a lock (it is the
+//! full path, under `OBJ0`) and applies the credits first (`settle`, and a port's dead bindings are pruned before its poll), so it never needs the
+//! full path.
 //!
-//! **No allocation and no user copy under an object lock (K6).** Bytes come in staged (a `Vec` the caller allocated and filled before any lock) and are
-//! moved into the message or the socket's buffer; a read moves the message's bytes and handle entries out under the end's lock and the caller copies
-//! them after; a port poll unlinks what it takes under `PORTQ`, the caller copies, and the poll commits or puts everything back. What would need an
+//! **No allocation and no user copy under an object lock (K6), and none of the bytes under the reader's table.** Bytes come in staged (a `Vec` the
+//! caller allocated and filled before any lock) and are moved into the message or the socket's buffer; a read moves the message's bytes out under the
+//! end's lock and holds the message ([`HeldRead`]), the caller copies them with no lock held, then takes its table's `HT` and moves the handles
+//! (out of the message under the end's lock, into the table, their numbers written by the caller: at most `MAX_MSG_HANDLES` words, the only copy
+//! under `HT`); a port poll unlinks what it takes under `PORTQ`, the caller copies, and the poll commits or puts everything back. What would need an
 //! allocation under a lock (a queue, a call map, a socket buffer or a port's slab full to its capacity) answers [`HotError::Full`] before anything
 //! changed, and the kernel runs the call on the full path, which makes the room.
 //!
 //! **No hot call destroys an object.** References only move: a write moves the sender's handles into the message (detach, queue, finish: the slot is
 //! freed, the reference goes with the message), a read moves them from the message into the reader's table, a refused write restores them, a failed
-//! read's copy puts them back. The one place a reference could be left over (a failed copy whose channel end was destroyed meanwhile, so the message
+//! write of a read's handle numbers puts them back. The one place a reference could be left over (a failed copy whose channel end was destroyed meanwhile, so the message
 //! is gone) does not release it here: it is put in the answer (`Answer::release`) for the full path to release, as the removed handles whose bindings
 //! must end are (`Answer::gone`). The credits of destroyed objects (`Registry::credits`) are only applied by the full path: a hot call that a job's
 //! quota refuses while credits are owed answers `Full(CreditsOwed)`.
@@ -113,165 +117,111 @@ fn call_enqueue(
     r.map(|()| v.answer().call_registered)
 }
 
-/// What a hot read took out of a message, under the end's lock.
-struct Took {
-    serial: u64,
+/// A channel read between its take ([`read_begin`]) and its end ([`HeldRead::commit`] or [`HeldRead::abort`]): the message is held (every other
+/// read skips it) and its **bytes** are out, here, for the caller to copy with no lock held; its handle entries stay in the message (the sweep traces
+/// them there, SW1) until [`HeldRead::move_handles`] moves them into the reader's table, in one epoch section, after the copy. One implementation for
+/// the hot read and the full path's (`ipc::channel_take`, which the kernel's deferred read finishes after it let `OBJ0` go).
+#[must_use]
+pub struct HeldRead {
+    me: ObjId,
     peer: Option<ObjId>,
+    serial: u64,
+    txid: Option<u32>,
     data: Vec<u8>,
-    list: Vec<Entry>,
-    txid: Option<u32>,
-    lent: Option<(u64, u64)>,
+    nhandles: usize,
+    /// The handles `move_handles` put in the reader's table, in the message's order.
+    handles: Vec<Handle>,
+    /// Set by the read's end: a held read dropped without one would leave its message skipped by every read until its end goes, so the drop asserts it in
+    /// the builds that check.
+    done: bool,
 }
 
-/// `channel_read` / `channel_read_txid` (`txid`): the oldest message (or the oldest whose first four bytes are `txid`) is taken out of the queue's
-/// reach under the end's lock (its bytes and handle entries moved out, the message marked held: every other read skips it), its handles inserted into
-/// `table` **after** the lock is let go (`HT` is never taken under `OBJ`), then `copy` (the caller's copy of the bytes and the handle numbers to user
-/// memory, with no lock of the registry held) runs. A copy that succeeds commits: the message leaves the queue in one take of the pair's locks, its
-/// charge is credited, the pair settled, and, if it was a `channel_call` request, `donate` runs **under the channel's lock** with the caller's thread
-/// and call number (DC1: the kernel makes the donation edge there, `PI` after `OBJ`). A copy that fails puts everything back (the handles out of the
-/// table, the bytes and entries into the message) and answers its error; if the end was destroyed meanwhile the references go to the answer
-/// (`Answer::release`) for the full path. The errors before the copy are `ipc::channel_read_in`'s (with `TooSmall` for BUFFER_TOO_SMALL and its sizes).
-#[allow(clippy::too_many_arguments)]
-pub fn channel_read(
-    v: &mut View<'_, KObj>,
-    table: &mut HandleTable,
+impl Drop for HeldRead {
+    fn drop(&mut self) {
+        debug_assert!(self.done, "a HeldRead ends with commit or abort");
+    }
+}
+
+impl core::fmt::Debug for HeldRead {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("HeldRead")
+            .field("me", &self.me)
+            .field("serial", &self.serial)
+            .field("bytes", &self.data.len())
+            .field("handles", &self.nhandles)
+            .finish()
+    }
+}
+
+/// `channel_read` / `channel_read_txid` (`txid`), the take: the oldest message (or the oldest whose first four bytes are `txid`) is picked under the
+/// end's lock, its sizes checked against `max_bytes`, `max_handles` and `room` (the reader's table's room, as its caller knows it: the move checks it
+/// again under `HT`), its bytes moved out and the message held. The errors and their order are `ipc::channel_read_in`'s (BAD_HANDLE, WRONG_TYPE,
+/// ACCESS_DENIED, SHOULD_WAIT or PEER_CLOSED, `TooSmall` for BUFFER_TOO_SMALL with the sizes, QUOTA). Nothing is allocated and nothing is copied to the
+/// user under the lock. A frame of its own (KT13).
+#[inline(never)]
+pub fn read_begin(
+    v: &View<'_, KObj>,
+    table: &dyn Lookup,
     ch: Handle,
     txid: Option<u32>,
-    (max_bytes, max_handles): (usize, usize),
-    jobs: &mut dyn JobsAt,
-    copy: impl FnOnce(&[u8], &[Handle]) -> Result<(), Status>,
-    donate: &mut dyn FnMut((u64, u64)),
-) -> Result<Received, HotError> {
+    max: (usize, usize),
+    room: usize,
+) -> Result<HeldRead, HotError> {
     // (matches, not `?`: the frame keeps one copy of what each step hands on, KT13)
-    match read_prepare(v.cells(), table, ch, max_handles) {
-        Ok((me, room, handles)) => read_rest(
-            v,
-            table,
-            (me, room, handles),
-            (txid, max_bytes, max_handles),
-            jobs,
-            copy,
-            donate,
-        ),
+    match read_end(v, table, ch) {
+        Ok(me) => read_take(v, me, txid, max, room),
         Err(e) => Err(e),
     }
 }
 
-/// `channel_read` from the take on: the take under the end's lock, the handles into the table after it, then the copy and the commit or the
-/// put-back. A frame of its own (KT13).
+/// The channel end `ch` names, with READ. A frame of its own (KT13).
 #[inline(never)]
-fn read_rest(
-    v: &mut View<'_, KObj>,
-    table: &mut HandleTable,
-    (me, room, mut handles): (ObjId, usize, Vec<Handle>),
-    (txid, max_bytes, max_handles): (Option<u32>, usize, usize),
-    jobs: &mut dyn JobsAt,
-    copy: impl FnOnce(&[u8], &[Handle]) -> Result<(), Status>,
-    donate: &mut dyn FnMut((u64, u64)),
-) -> Result<Received, HotError> {
-    match read_take(v, me, txid, (max_bytes, max_handles), room) {
-        Ok(t) => {
-            read_insert(v, table, &t.list, &mut handles);
-            read_finish(v, table, me, t, handles, jobs, copy, donate)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// `channel_read`'s look-up and the room for the handles, in the table and in the list of their numbers, before any object lock: the end, the room,
-/// the list. A frame of its own (KT13).
-#[inline(never)]
-fn read_prepare(
-    cells: &dyn SlotCells<KObj>,
-    table: &mut HandleTable,
-    ch: Handle,
-    max_handles: usize,
-) -> Result<(ObjId, usize, Vec<Handle>), HotError> {
-    let me = resolve_in(
-        cells,
-        &*table,
+fn read_end(v: &View<'_, KObj>, table: &dyn Lookup, ch: Handle) -> Result<ObjId, HotError> {
+    Ok(resolve_in(
+        v.cells(),
+        table,
         ch,
         Some(abi::info::kind::CHANNEL),
         Rights::READ,
         |_, _| (),
     )?
     .0
-    .id;
-    let room = max_handles.min(MAX_MSG_HANDLES).min(table.room());
-    if room > 0 {
-        table.reserve(room)?;
-    }
-    let mut handles: Vec<Handle> = Vec::new();
-    handles
-        .try_reserve_exact(room)
-        .map_err(|_| Status::NoMemory)?;
-    Ok((me, room, handles))
+    .id)
 }
 
-/// `channel_read` after the take: the caller's copy, then the commit or the put-back. A frame of its own (KT13).
-#[inline(never)]
-#[allow(clippy::too_many_arguments)] // (the read's state, and the caller's hooks)
-fn read_finish(
-    v: &mut View<'_, KObj>,
-    table: &mut HandleTable,
-    me: ObjId,
-    t: Took,
-    handles: Vec<Handle>,
-    jobs: &mut dyn JobsAt,
-    copy: impl FnOnce(&[u8], &[Handle]) -> Result<(), Status>,
-    donate: &mut dyn FnMut((u64, u64)),
-) -> Result<Received, HotError> {
-    match copy(&t.data, &handles) {
-        Ok(()) => {
-            read_commit(v, (me, t.peer), (t.serial, t.txid), jobs, donate);
-            Ok(Received {
-                data: t.data,
-                handles,
-                lent: t.lent,
-            })
-        }
-        Err(st) => {
-            read_abort(v, table, me, t, &handles);
-            Err(st.into())
-        }
-    }
-}
-
-/// `channel_read`'s take under the end's lock: the message picked (as `channel_claim` picks it), the sizes checked (TOO_SMALL, then QUOTA for the
-/// table's room), its objects shaded (SW1: in flight from here to the reader's table), its bytes and entries moved out and the message marked held. A
-/// frame of its own (KT13).
+/// The take under the end's lock: the message picked, its sizes checked, the message held. A frame of its own (KT13).
 #[inline(never)]
 fn read_take(
     v: &View<'_, KObj>,
     me: ObjId,
     txid: Option<u32>,
-    (max_bytes, max_handles): (usize, usize),
+    max: (usize, usize),
     room: usize,
-) -> Result<Took, HotError> {
-    let shared = v.shared();
+) -> Result<HeldRead, HotError> {
     v.with_obj(me, |o| {
         let KObj::Channel(c) = o else {
             return Err(Status::WrongType.into());
         };
-        let i = read_pick(c, txid, (max_bytes, max_handles), room)?;
+        let i = read_pick(c, txid, max, room)?;
         let peer = c.peer;
         let m = c.queue.get_mut(i).ok_or(Status::BadState)?;
-        Ok(read_out(shared, m, peer))
+        Ok(hold(me, peer, m))
     })
     .ok_or(Status::BadHandle)?
 }
 
-/// The message a read takes, under the end's lock (as `channel_claim` picks it), and its sizes checked: TOO_SMALL, then QUOTA for the table's room. A
-/// frame of its own (KT13).
+/// The message a read takes, under the end's lock, and its sizes checked: TOO_SMALL, then QUOTA for the table's room. A frame of its own (KT13).
 #[inline(never)]
-fn read_pick(
+pub(crate) fn read_pick(
     c: &Channel,
     txid: Option<u32>,
     (max_bytes, max_handles): (usize, usize),
     room: usize,
 ) -> Result<usize, HotError> {
+    // (the serial a call's entry kept, read under the same lock: OSP4)
     let serial = txid.and_then(|t| crate::observe::call_serial_in(Some(&c.calls), t));
     let Some(i) = pick_at(serial, &c.queue, txid) else {
+        // (nothing to deliver; if the peer is gone nothing more can ever arrive, so say so, even when other, non-matching messages remain queued)
         return Err(if c.peer_closed {
             Status::PeerClosed
         } else {
@@ -292,32 +242,162 @@ fn read_pick(
     Ok(i)
 }
 
-/// The picked message's bytes and entries moved out under the end's lock, its objects shaded (SW1: in flight from here to the reader's table), the
-/// message marked held. A frame of its own (KT13).
+/// The picked message held under the end's lock: its bytes moved out (nothing is freed or allocated), its entries left in it. A frame of its own (KT13).
 #[inline(never)]
-fn read_out(shared: &crate::object::Shared<KObj>, m: &mut Message, peer: Option<ObjId>) -> Took {
-    for e in &m.handles {
-        shared.shade(e.obj);
-    }
+fn hold(me: ObjId, peer: Option<ObjId>, m: &mut Message) -> HeldRead {
     let data = core::mem::take(&mut m.data);
-    let list = core::mem::take(&mut m.handles);
     m.taken = data.len();
-    m.out = list.len();
     m.held = true;
-    Took {
-        serial: m.serial,
+    HeldRead {
+        me,
         peer,
+        serial: m.serial,
         txid: txid_of(&data),
+        nhandles: m.handles.len(),
         data,
-        list,
-        lent: m.caller,
+        handles: Vec::new(),
+        done: false,
     }
 }
 
-/// The taken entries into the reader's table (the room was made before the take), their numbers into `handles`. A frame of its own (KT13).
+impl HeldRead {
+    /// The message's bytes, for the caller's copy (with no lock held).
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// How many handles the message carries.
+    pub fn handles(&self) -> usize {
+        self.nhandles
+    }
+
+    /// The read ends with nothing taken (a copy that failed, a destination that is not writable, a killed caller): the bytes go back into the message,
+    /// which every read may take again, first in the queue as it was. An end destroyed meanwhile freed the message (and released its entries).
+    pub fn abort(mut self, v: &View<'_, KObj>) {
+        self.done = true;
+        let mut data = Some(core::mem::take(&mut self.data));
+        let serial = self.serial;
+        v.with_obj(self.me, |o| {
+            let KObj::Channel(c) = o else { return };
+            let Some(m) = c.queue.iter_mut().find(|m| m.serial == serial && m.held) else {
+                return;
+            };
+            m.data = data.take().unwrap_or_default();
+            m.taken = 0;
+            m.held = false;
+        });
+        drop(data);
+    }
+
+    /// The message's handles into the reader's table `table` (its `HT` held by the caller; no object lock): the room checked again and made (QUOTA,
+    /// NO_MEMORY), the entries taken out of the message under the end's lock (shaded as they leave it: SW1) and inserted, then `put` (the caller's write of
+    /// their numbers to user memory, at most `MAX_MSG_HANDLES` words). The take-out and the insert are meant to be one epoch section of the caller's
+    /// (SW1: a handle in flight); `put` runs with no object lock. A failure ends the read (`abort`): what was inserted is taken back out of the table and
+    /// put back in the message (or, if the end went meanwhile, left to the full path to release, `Answer::release`). BAD_HANDLE: the end was destroyed
+    /// since the take (the reader's handle was closed by another thread), which freed the message. A message with no handles needs none of this.
+    pub fn move_handles(
+        mut self,
+        v: &mut View<'_, KObj>,
+        table: &mut HandleTable,
+        put: impl FnOnce(&[Handle]) -> Result<(), Status>,
+    ) -> Result<HeldRead, HotError> {
+        if self.nhandles == 0 {
+            return Ok(self);
+        }
+        match self.move_in(v, table, put) {
+            Ok(()) => Ok(self),
+            Err(st) => {
+                // (a message gone with its end: the abort finds nothing to give back)
+                self.abort(v);
+                Err(st.into())
+            }
+        }
+    }
+
+    /// `move_handles`'s steps: the room, the entries out of the message, their insert, `put` (a failed one puts them back). A frame of its own (KT13).
+    #[inline(never)]
+    fn move_in(
+        &mut self,
+        v: &mut View<'_, KObj>,
+        table: &mut HandleTable,
+        put: impl FnOnce(&[Handle]) -> Result<(), Status>,
+    ) -> Result<(), Status> {
+        let mut handles: Vec<Handle> = Vec::new();
+        handle_room(table, self.nhandles, &mut handles)?;
+        // (`None`: the end went with the message, nothing to put back, nothing to take)
+        let list = entries_out(v, self.me, self.serial).ok_or(Status::BadHandle)?;
+        insert_entries(v, table, &list, &mut handles);
+        match put(&handles) {
+            Ok(()) => {
+                self.handles = handles;
+                Ok(())
+            }
+            Err(st) => {
+                entries_back(v, table, (self.me, self.serial), &handles, list);
+                Err(st)
+            }
+        }
+    }
+
+    /// The read's commit, in one take of the end's and its peer's locks: the held message leaves the queue (its vectors are empty: nothing is freed
+    /// under the lock), its bytes off the end's count, the meter and its job's charge, a call's entry for it complete, the pair settled, and a call
+    /// request's donation made (`donate`, DC1: the kernel makes the edge there, `PI` after `OBJ`). An end destroyed since the take has nothing to
+    /// remove (its destruction credited the message). What was read.
+    pub fn commit(
+        mut self,
+        v: &mut View<'_, KObj>,
+        jobs: &mut dyn JobsAt,
+        donate: &mut dyn FnMut((u64, u64)),
+    ) -> Received {
+        self.done = true;
+        let lent = read_commit(
+            v,
+            (self.me, self.peer),
+            (self.serial, self.txid),
+            jobs,
+            donate,
+        );
+        Received {
+            data: core::mem::take(&mut self.data),
+            handles: core::mem::take(&mut self.handles),
+            lent,
+        }
+    }
+}
+
+/// Room for `n` handles in the reader's table (QUOTA when it has none: it shrank since the take), made, and in the list of their numbers. A frame of its
+/// own (KT13).
 #[inline(never)]
-#[allow(clippy::expect_used)] // INVARIANT: the table's room for them was made, and looked at under the end's lock (`read_take`)
-fn read_insert(
+fn handle_room(table: &mut HandleTable, n: usize, handles: &mut Vec<Handle>) -> Result<(), Status> {
+    if table.room() < n {
+        return Err(Status::Quota);
+    }
+    table.reserve(n)?;
+    handles.try_reserve_exact(n).map_err(|_| Status::NoMemory)
+}
+
+/// The held message's entries taken out of it under the end's lock, each object shaded as it leaves (SW1: in flight from here to the reader's table).
+/// `None`: the message went with its end. A frame of its own (KT13).
+#[inline(never)]
+fn entries_out(v: &View<'_, KObj>, me: ObjId, serial: u64) -> Option<Vec<Entry>> {
+    let shared = v.shared();
+    v.with_obj(me, |o| {
+        let KObj::Channel(c) = o else { return None };
+        let m = c.queue.iter_mut().find(|m| m.serial == serial && m.held)?;
+        for e in &m.handles {
+            shared.shade(e.obj);
+        }
+        let list = core::mem::take(&mut m.handles);
+        m.out = list.len();
+        Some(list)
+    })
+    .flatten()
+}
+
+/// The taken entries into the reader's table (the room was made), their numbers into `handles`. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: the table's room for them was made under its `HT`, which the caller holds (`handle_room`)
+fn insert_entries(
     v: &mut View<'_, KObj>,
     table: &mut HandleTable,
     list: &[Entry],
@@ -328,10 +408,42 @@ fn read_insert(
     }
 }
 
-/// `channel_read`'s commit, in one take of the end's and its peer's locks: the held message leaves the queue (its vectors are empty: nothing is freed
-/// under the lock), its bytes off the end's count, the meter and its job's charge, a call's entry for it complete, the pair settled, and a call
-/// request's donation made (`donate`, DC1). An end destroyed since the take has nothing to remove (its destruction credited the message). A frame of
-/// its own (KT13).
+/// A failed write of the handle numbers: the handles out of the reader's table, then the entries back into the held message (shaded as they go back,
+/// SW1). A message gone with its end leaves its references to the full path (`Answer::release`). A frame of its own (KT13).
+#[inline(never)]
+fn entries_back(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    (me, serial): (ObjId, u64),
+    handles: &[Handle],
+    list: Vec<Entry>,
+) {
+    for &h in handles {
+        let _ = table.take_back(v, h);
+    }
+    let shared = v.shared();
+    let mut back = Some(list);
+    v.with_obj(me, |o| {
+        let KObj::Channel(c) = o else { return };
+        let Some(m) = c.queue.iter_mut().find(|m| m.serial == serial && m.held) else {
+            return;
+        };
+        if let Some(list) = back.take() {
+            for e in &list {
+                shared.shade(e.obj);
+            }
+            m.handles = list;
+            m.out = 0;
+        }
+    });
+    if let Some(list) = back {
+        for e in list {
+            v.answer().push_release(e.obj);
+        }
+    }
+}
+
+/// `channel_read`'s commit (see [`HeldRead::commit`]): the caller of a `channel_call` request, if the message was one (L22). A frame of its own (KT13).
 #[inline(never)]
 fn read_commit(
     v: &mut View<'_, KObj>,
@@ -339,17 +451,17 @@ fn read_commit(
     (serial, txid): (u64, Option<u32>),
     jobs: &mut dyn JobsAt,
     donate: &mut dyn FnMut((u64, u64)),
-) {
+) -> Option<(u64, u64)> {
     v.with_pair_settled(me, peer, |cx, ms, _| {
         let job = ms.job();
         let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
-            return refused(());
+            return refused(None);
         };
         let Some(i) = c.queue.iter().position(|m| m.serial == serial && m.held) else {
-            return refused(());
+            return refused(None);
         };
         let Some(m) = c.queue.remove(i) else {
-            return refused(());
+            return refused(None);
         };
         c.queued = c.queued.saturating_sub(m.len());
         if let Some(t) = txid {
@@ -364,49 +476,71 @@ fn read_commit(
             donate(lent);
         }
         Settled {
-            out: (),
+            out: m.caller,
             changed: true,
             asserted: 0,
             arrived: None,
         }
-    });
+    })
+    .flatten()
 }
 
-/// A failed copy: the handles out of the reader's table, then the bytes and entries back into the held message (shaded as they go back, SW1), which
-/// other reads may take again. A message gone with its end leaves its references to the full path (`Answer::release`). A frame of its own (KT13).
-#[inline(never)]
-fn read_abort(
+/// `channel_read` / `channel_read_txid` in one go, for a caller that holds the reader's table (`HT`) across it: the take, `copy` (the caller's copy of
+/// the bytes), the handles moved and `put` (their numbers), the commit. A failure at any step ends the read with nothing taken (see [`HeldRead`]).
+#[allow(clippy::too_many_arguments)] // (a read's arguments, and the caller's three hooks)
+pub fn channel_read(
     v: &mut View<'_, KObj>,
     table: &mut HandleTable,
-    me: ObjId,
-    t: Took,
-    handles: &[Handle],
-) {
-    for &h in handles {
-        let _ = table.take_back(v, h);
+    ch: Handle,
+    txid: Option<u32>,
+    max: (usize, usize),
+    jobs: &mut dyn JobsAt,
+    (copy, put): (
+        impl FnOnce(&[u8]) -> Result<(), Status>,
+        impl FnOnce(&[Handle]) -> Result<(), Status>,
+    ),
+    donate: &mut dyn FnMut((u64, u64)),
+) -> Result<Received, HotError> {
+    let room = table.room();
+    match read_begin(v, &*table, ch, txid, max, room) {
+        Ok(held) => read_rest(v, table, held, jobs, (copy, put), donate),
+        Err(e) => Err(e),
     }
-    let shared = v.shared();
-    let mut back = Some((t.data, t.list));
-    v.with_obj(me, |o| {
-        let KObj::Channel(c) = o else { return };
-        let Some(m) = c.queue.iter_mut().find(|m| m.serial == t.serial && m.held) else {
-            return;
-        };
-        if let Some((data, list)) = back.take() {
-            for e in &list {
-                shared.shade(e.obj);
-            }
-            m.data = data;
-            m.handles = list;
-            m.taken = 0;
-            m.out = 0;
-            m.held = false;
-        }
-    });
-    if let Some((_data, list)) = back {
-        for e in list {
-            v.answer().push_release(e.obj);
-        }
+}
+
+/// `channel_read` after the take: the copy, the handles, the commit. A frame of its own (KT13).
+#[inline(never)]
+fn read_rest(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    held: HeldRead,
+    jobs: &mut dyn JobsAt,
+    (copy, put): (
+        impl FnOnce(&[u8]) -> Result<(), Status>,
+        impl FnOnce(&[Handle]) -> Result<(), Status>,
+    ),
+    donate: &mut dyn FnMut((u64, u64)),
+) -> Result<Received, HotError> {
+    if let Err(st) = copy(held.data()) {
+        held.abort(v);
+        return Err(st.into());
+    }
+    read_move_commit(v, table, held, jobs, put, donate)
+}
+
+/// `channel_read`'s handles moved, then its commit. A frame of its own (KT13).
+#[inline(never)]
+fn read_move_commit(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    held: HeldRead,
+    jobs: &mut dyn JobsAt,
+    put: impl FnOnce(&[Handle]) -> Result<(), Status>,
+    donate: &mut dyn FnMut((u64, u64)),
+) -> Result<Received, HotError> {
+    match held.move_handles(v, table, put) {
+        Ok(held) => Ok(held.commit(v, jobs, donate)),
+        Err(e) => Err(e),
     }
 }
 
@@ -543,20 +677,22 @@ enum Undo {
     },
 }
 
-/// `port_wait`'s poll (`port_wait_many`, AB4): up to `max` items, the oldest first, as `ipc::port_poll_many_in` takes them, **taken out under
-/// `PORTQ`** (a packet unlinked, its slot kept; a binding reported as the poll reports it), into `out` (made roomy here, before any lock); then `copy`
-/// (the caller's copy of the records to user memory, no lock held); then the commit (the packets' slots freed and credited) or, on a failed copy, the
-/// put-back (everything relinked at the head in its order, the bindings' state restored; a level binding put back is reported with its signals as
-/// they are at the next poll). How many items. A user packet the record has no room for (`user_ok`) stops the poll (BUFFER_TOO_SMALL if it is the
-/// first). `Full(Prune)` when the port has dead bindings.
-pub fn port_poll(
+/// `port_wait`'s poll (`port_wait_many`, AB4): up to `max` items, the oldest first (as many successive polls of one would give them), **taken out
+/// under `PORTQ`** (a packet unlinked, its slot kept; a binding reported), into `out` (made roomy here, before any lock); then `copy` (the caller's copy
+/// of the records to user memory, no lock held, over the caller's context `cx`); then the commit (the packets' slots freed and credited, the ledger
+/// reached through `cx` only after `copy`: T305 B) or, on a failed copy, the put-back (everything relinked at the head in its order, the bindings'
+/// state restored; a level binding put back is reported with its signals as they are at the next poll). How many items. A user packet the record has
+/// no room for (`user_ok`) stops the poll (BUFFER_TOO_SMALL if it is the first). `Full(Prune)` when the port has dead bindings.
+#[allow(clippy::too_many_arguments)] // (a poll's arguments, and the caller's context with its two hooks)
+pub fn port_poll<C: ?Sized>(
     v: &mut View<'_, KObj>,
     table: &dyn Lookup,
     port: Handle,
-    jobs: &mut dyn JobsAt,
     (max, user_ok): (usize, bool),
     out: &mut Vec<PortItem>,
-    copy: impl FnOnce(&[PortItem]) -> Result<(), Status>,
+    cx: &mut C,
+    copy: impl FnOnce(&[PortItem], &mut C) -> Result<(), Status>,
+    ledger: impl FnOnce(&mut C) -> &mut dyn JobsAt,
 ) -> Result<usize, HotError> {
     let (port_obj, n, mut undo) = poll_prepare(v, table, port, max, out)?;
     poll_all(v, port_obj, (n, user_ok), out, &mut undo)?;
@@ -564,7 +700,17 @@ pub fn port_poll(
         return Ok(0);
     }
     v.settle_port(port_obj);
-    poll_finish(v, port_obj, &undo, jobs, out, copy)
+    match copy(out, cx) {
+        Ok(()) => {
+            poll_commit(v, port_obj, &undo, ledger(cx));
+            Ok(out.len())
+        }
+        Err(st) => {
+            poll_put_back(v, port_obj, &undo);
+            out.clear();
+            Err(st.into())
+        }
+    }
 }
 
 /// The poll's look-up and its room (in `out` and for the undo list), before any lock: the port, how many items at most, the undo list. A frame of its
@@ -613,29 +759,6 @@ fn poll_all(
         }
     }
     Ok(())
-}
-
-/// The poll after its take: the caller's copy, then the commit or the put-back. A frame of its own (KT13).
-#[inline(never)]
-fn poll_finish(
-    v: &mut View<'_, KObj>,
-    port_obj: ObjId,
-    undo: &[Undo],
-    jobs: &mut dyn JobsAt,
-    out: &mut Vec<PortItem>,
-    copy: impl FnOnce(&[PortItem]) -> Result<(), Status>,
-) -> Result<usize, HotError> {
-    match copy(out) {
-        Ok(()) => {
-            poll_commit(v, port_obj, undo, jobs);
-            Ok(out.len())
-        }
-        Err(st) => {
-            poll_put_back(v, port_obj, undo);
-            out.clear();
-            Err(st.into())
-        }
-    }
 }
 
 /// One item of the poll: the head of the ready list taken out (a packet in one take of `PORTQ`; a binding read, its object's signals looked at with

@@ -2,6 +2,7 @@
 //! caller copies after the lock is what the commit removes, and a call that would need to allocate under a lock answers `Full` before it changed
 //! anything (the kernel then runs the full path). The concurrency of the same calls is `hot_concurrency` (loom and shuttle).
 use abi::status::Status;
+use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::hot;
 use kcore::ipc::*;
@@ -14,6 +15,11 @@ fn world() -> (Kobjs, HandleTable, Jobs) {
         HandleTable::new(kcore::handle::MAX_SLOTS),
         Jobs::new(),
     )
+}
+
+/// The ledger of a poll's context (the test's own `Jobs`).
+fn ledger(j: &mut Jobs) -> &mut dyn kcore::job::JobsAt {
+    j
 }
 
 /// A view of the caller's own (it may not grow anything under a lock), over `reg`'s shared part, with `ans`.
@@ -39,6 +45,7 @@ fn a_read_whose_copy_fails_puts_the_message_and_its_handles_back() {
         "the handle moved with the message"
     );
     let before = t.len();
+    // a copy of the bytes that fails: the read held the message and gives it back, its handles never left it
     let mut seen = Vec::new();
     let r = {
         let mut v = view(&reg, &mut ans);
@@ -49,19 +56,42 @@ fn a_read_whose_copy_fails_puts_the_message_and_its_handles_back() {
             None,
             (64, 4),
             &mut jobs,
-            |d, h| {
-                seen.push((d.to_vec(), h.len()));
-                Err(Status::InvalidArgs)
-            },
+            (
+                |d: &[u8]| {
+                    seen.push(d.to_vec());
+                    Err(Status::InvalidArgs)
+                },
+                |_: &[Handle]| panic!("no handles move after a failed copy"),
+            ),
             &mut |_| panic!("not a call"),
         )
     };
     assert_eq!(r.err(), Some(HotError::Status(Status::InvalidArgs)));
-    assert_eq!(
-        seen,
-        [(b"hello".to_vec(), 1)],
-        "the copy saw the bytes and a handle"
-    );
+    assert_eq!(seen, [b"hello".to_vec()], "the copy saw the bytes");
+    assert_eq!(t.len(), before);
+    // a write of the handle numbers that fails: the handle was in the reader's table while it ran, and goes back into the message
+    let mut put = Vec::new();
+    let r = {
+        let mut v = view(&reg, &mut ans);
+        hot::channel_read(
+            &mut v,
+            &mut t,
+            b,
+            None,
+            (64, 4),
+            &mut jobs,
+            (
+                |_: &[u8]| Ok(()),
+                |h: &[Handle]| {
+                    put.push(h.len());
+                    Err(Status::InvalidArgs)
+                },
+            ),
+            &mut |_| panic!("not a call"),
+        )
+    };
+    assert_eq!(r.err(), Some(HotError::Status(Status::InvalidArgs)));
+    assert_eq!(put, [1], "the handle numbers were written from the table");
     assert_eq!(t.len(), before, "the handle left the reader's table again");
     // (the message is whole again: the full path reads it, with its handle)
     let got = channel_read_in(&mut reg, &mut t, b, 64, 4, &mut jobs).unwrap();
@@ -82,7 +112,16 @@ fn a_hot_read_takes_the_oldest_and_commits_once() {
         hot::channel_write(&mut v, &mut t, a, m.to_vec(), &[], &mut jobs, None).unwrap();
     }
     let read = |v: &mut View<'_, KObj>, t: &mut HandleTable, jobs: &mut Jobs| {
-        hot::channel_read(v, t, b, None, (64, 0), jobs, |_, _| Ok(()), &mut |_| {})
+        hot::channel_read(
+            v,
+            t,
+            b,
+            None,
+            (64, 0),
+            jobs,
+            (|_: &[u8]| Ok(()), |_: &[Handle]| Ok(())),
+            &mut |_| {},
+        )
     };
     assert_eq!(read(&mut v, &mut t, &mut jobs).unwrap().data, b"one");
     assert_eq!(read(&mut v, &mut t, &mut jobs).unwrap().data, b"two");
@@ -100,7 +139,7 @@ fn a_hot_read_takes_the_oldest_and_commits_once() {
             None,
             (8, 0),
             &mut jobs,
-            |_, _| Ok(()),
+            (|_: &[u8]| Ok(()), |_: &[Handle]| Ok(())),
             &mut |_| {}
         )
         .err(),
@@ -177,18 +216,36 @@ fn a_poll_whose_copy_fails_puts_every_packet_back_in_order() {
     let mut seen = Vec::new();
     {
         let mut v = view(&reg, &mut ans);
-        let r = hot::port_poll(&mut v, &t, port, &mut jobs, (2, true), &mut out, |items| {
-            seen = keys(items);
-            Err(Status::InvalidArgs)
-        });
+        let r = hot::port_poll(
+            &mut v,
+            &t,
+            port,
+            (2, true),
+            &mut out,
+            &mut jobs,
+            |items, _| {
+                seen = keys(items);
+                Err(Status::InvalidArgs)
+            },
+            ledger,
+        );
         assert_eq!(r, Err(HotError::Status(Status::InvalidArgs)));
     }
     assert_eq!(seen, [1, 2], "the copy saw the two oldest");
     let meter = reg.meter();
     {
         let mut v = view(&reg, &mut ans);
-        let n =
-            hot::port_poll(&mut v, &t, port, &mut jobs, (2, true), &mut out, |_| Ok(())).unwrap();
+        let n = hot::port_poll(
+            &mut v,
+            &t,
+            port,
+            (2, true),
+            &mut out,
+            &mut jobs,
+            |_, _| Ok(()),
+            ledger,
+        )
+        .unwrap();
         assert_eq!(n, 2);
     }
     assert_eq!(keys(&out), [1, 2], "put back at the head, in order");

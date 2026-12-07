@@ -69,24 +69,12 @@ static mut USER: Option<UserState> = None;
 /// (`crate::bkl::Machine`): a slot is taken before `AS`, the memory locks, `JOBS` and `IOMMU`, never under them (OSP4 part 2).
 pub(crate) type ObjCells = klock::objcells::SpinCells<kcore::ipc::KObj, crate::bkl::Machine>;
 
-/// The store `fresh_state` made, kept for good (the registry holds the other share): where a call that does not take `OBJ0` will reach an object.
-static OBJ_CELLS: core::sync::atomic::AtomicPtr<ObjCells> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-
-/// The kernel's store of object slots, once the user state is made.
-#[allow(dead_code)] // (OSP4: the calls that reach objects with no `OBJ0` come in its later phases)
-pub(crate) fn obj_cells() -> Option<&'static ObjCells> {
-    let p = OBJ_CELLS.load(core::sync::atomic::Ordering::Acquire);
-    // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the store is never freed.
-    unsafe { p.as_ref() }
-}
-
 /// The registry's shared part (OSP4 phase 2: the meter, the sweep's barrier, the observer records), kept for good once `fresh_state` sized it.
 static OBJ_SHARED: core::sync::atomic::AtomicPtr<kcore::object::Shared<kcore::ipc::KObj>> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
-/// The registry's shared part, once the user state is made: what a call that does not take `OBJ0` reaches (the meter, `Shared::shade`, the observer records).
-#[allow(dead_code)] // (OSP4: the calls that reach objects with no `OBJ0` come in its later phases)
+/// The registry's shared part, once the user state is made: what a call that does not take `OBJ0` reaches (the slot cells, the meter, `Shared::shade`,
+/// the observer records: the hot calls, `hot.rs`).
 pub(crate) fn obj_shared() -> Option<&'static kcore::object::Shared<kcore::ipc::KObj>> {
     let p = OBJ_SHARED.load(core::sync::atomic::Ordering::Acquire);
     // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the shared part is never freed.
@@ -296,13 +284,9 @@ pub fn init_state() {
 fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // (KSC3, OD298: the futex buckets, sized by the harts started, before any thread can wait)
     waits::init_futex_buckets(crate::smp::started());
-    // (OSP4) the registry's slots in the kernel's store; one share is leaked, so the store lives for good and `obj_cells` can hand out `&'static`
+    // (OSP4) the registry's slots in the kernel's store (the registry's shared part holds them; its share kept for good below, `obj_shared`, keeps
+    // them for good)
     let cells = alloc::sync::Arc::new(ObjCells::new());
-    let kept = alloc::sync::Arc::clone(&cells);
-    OBJ_CELLS.store(
-        alloc::sync::Arc::into_raw(kept).cast_mut(),
-        core::sync::atomic::Ordering::Release,
-    );
     let mut s = UserState::with_cells(cells, crate::aia::slots());
     // the backstops (PL8): derived from the RAM the machine has, the kernel-stack window's slots bounding the threads
     let b = kcore::limits::Backstops::for_ram(

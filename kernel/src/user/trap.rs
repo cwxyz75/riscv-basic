@@ -386,15 +386,17 @@ pub(super) fn stage_call_in(a: [u64; 6]) -> Option<ksys::Staged> {
     Some(ksys::Staged { data, handles })
 }
 
-/// The rest of a big `channel_read`, `socket_read` or `channel_call` reply, after the object lock was let go (T215, OD161: peek, copy,
-/// commit). The call claimed the message (or the bytes) and checked the destinations against it, and nothing has been taken: the copy runs
-/// here under the caller's address-space lock and the memory locks only, a piece at a time, and then the object lock is taken again to take
-/// exactly what was copied. A copy that fails (a sibling that unmapped or decommitted the buffer in between, no memory for a commit or a
-/// copy-on-write, a page a pager owes) takes nothing and reports its status: the message stays queued. `None`: another read took what was
-/// claimed between the claim and the commit, and the caller makes the read again from the start.
+/// The rest of a big `channel_read`, `socket_read` or `channel_call` reply, after the object lock was let go (T215, OD161: take, copy, commit). The
+/// call took the message (held: its bytes out, every other read skips it) or claimed the bytes, and checked the destinations against them, and nothing
+/// has been taken: the copy runs here under the caller's address-space lock and the memory locks only, a piece at a time, with no other lock (not the
+/// object lock, not the caller's `HT`), and then the object lock is taken again to take exactly what was copied (a message's handles are moved into
+/// the table, their numbers written, at the commit). A copy that fails (a sibling that unmapped or decommitted the buffer in between, no memory for a
+/// commit or a copy-on-write, a page a pager owes) takes nothing and reports its status: the message goes back first in the queue. `None`: another
+/// read took the socket bytes that were claimed between the claim and the commit, and the caller makes the read again from the start.
 #[inline(never)]
-pub(super) fn finish_read(d: &ksys::Deferred, lent: &mut Option<(u64, u64)>) -> Option<Reply> {
-    if let Err(e) = copy_deferred(d) {
+pub(super) fn finish_read(d: ksys::Deferred, lent: &mut Option<(u64, u64)>) -> Option<Reply> {
+    if let Err(e) = copy_deferred(&d) {
+        locked_state(|s| ksys::deferred_abort(&mut s.objs, d));
         return Some(Err((e, None, None)));
     }
     match locked_state(|s| commit_deferred(s, d, lent)) {
@@ -406,14 +408,15 @@ pub(super) fn finish_read(d: &ksys::Deferred, lent: &mut Option<(u64, u64)>) -> 
 /// The copy of `finish_read`, in `COPY_CHUNK` pieces with an interrupts window between them (T206). The pager-need slot is put back as it was,
 /// except after a copy that stopped for a page a pager owes: then the need stays for `pager_after_call` (or `channel_call`) to wait on.
 #[inline(never)]
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at < d.data.len() in the loop, n <= len - at, so at + n <= len
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at < len in the loop, n <= len - at, so at + n <= len
 fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
     let Some(cell) = current_space() else {
         return Err(Status::BadState);
     };
     let mut at = 0usize;
-    while at < d.data.len() {
-        let n = COPY_CHUNK.min(d.data.len() - at);
+    let len = d.data().len();
+    while at < len {
+        let n = COPY_CHUNK.min(len - at);
         {
             let _as = cell.lock();
             let mut mem = crate::vmofam::Session::local();
@@ -428,33 +431,45 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
             done?;
         }
         at += n;
-        if at < d.data.len() {
+        if at < len {
             crate::irq::window();
         }
     }
     Ok(())
 }
 
-/// The commit of `finish_read`, under the object lock with the caller's address space and the memory locks (the order of `dispatch`). A
-/// process that was killed while its thread copied takes nothing: the message stays for another reader of the endpoint (the thread never
+/// The commit of `finish_read`, under the object lock with the caller's table and address space and the memory locks (the order of `dispatch`). A
+/// process that was killed while its thread copied takes nothing: the message goes back for another reader of the endpoint (the thread never
 /// returns to see it).
 #[inline(never)]
 fn commit_deferred(
     s: &mut UserState,
-    d: &ksys::Deferred,
+    d: ksys::Deferred,
     lent: &mut Option<(u64, u64)>,
 ) -> ksys::Committed {
     let Ok(pid) = caller_pid(s) else {
+        ksys::deferred_abort(&mut s.objs, d);
         return ksys::Committed::Done(fail(Status::BadState));
     };
     let _ht = super::htlocks::TableLocks::one(s, pid); // (the reader's table takes the handles: `HT` before `AS`)
     let UserState { objs, procs, .. } = s;
-    let Some(p) = procs.get_mut(&pid) else {
-        return ksys::Committed::Done(fail(Status::BadState));
-    };
-    if p.killed.is_some() {
-        return ksys::Committed::Done(fail(Status::BadState));
+    match procs.get_mut(&pid).filter(|p| p.killed.is_none()) {
+        Some(p) => commit_deferred_in(objs, p, d, lent),
+        None => {
+            ksys::deferred_abort(objs, d);
+            ksys::Committed::Done(fail(Status::BadState))
+        }
     }
+}
+
+/// `commit_deferred` over the caller's process (a frame of its own: the memory session is the largest part, KT13).
+#[inline(never)]
+fn commit_deferred_in(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    d: ksys::Deferred,
+    lent: &mut Option<(u64, u64)>,
+) -> ksys::Committed {
     // (the caller's space taken at the copy, after the objects: OSP4 part 2)
     let mut space = ksys::Spaces::of_cell(&p.aspace);
     let mut mem = crate::vmofam::Session::call();
@@ -2086,10 +2101,10 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
         // (KT7, T266: under `chaos`, a delay and a yield here switch the reader out between its claim and its copy; nothing without the
         // feature)
         crate::chaos::point(crate::chaos::Point::CopyOut);
-        // (OD161) the copy, then the commit; `None`: another read took what this one claimed, so it reads again (the next message, or
-        // the status an empty queue gives), after a preemption point (KW1: the readers that keep taking the claim do not keep this call in the kernel
+        // (OD161) the copy, then the commit; `None`: another read took the socket bytes this one claimed, so it reads again (the next bytes, or
+        // the status an empty buffer gives), after a preemption point (KW1: the readers that keep taking the claim do not keep this call in the kernel
         // without one)
-        if let Some(r) = finish_read(&d, &mut lent) {
+        if let Some(r) = finish_read(d, &mut lent) {
             break r;
         }
         crate::irq::window();

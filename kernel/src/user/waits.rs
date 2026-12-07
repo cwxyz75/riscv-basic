@@ -134,6 +134,28 @@ fn in_process_mem<R>(
     .map_err(|e| (e, None, None))
 }
 
+/// `in_process_mem` for a call that only looks its caller's handles up (the table's `HT` is not taken: no copy is made under it).
+fn in_process_mem_no_table<R>(
+    f: impl FnOnce(
+        &mut UserState,
+        &mut dyn kcore::usercopy::SpaceAt,
+        &mut dyn MemAccess<kmem::DirectMap>,
+        u64,
+    ) -> Result<R, Status>,
+) -> Result<R, ReplyErr> {
+    locked_state(|s| {
+        let me = caller_pid(s)?;
+        // (the caller's address space, taken at each reach of its memory: after the object locks, before the memory locks, OSP4 part 2)
+        let mut own = AsLocks::one(s, me);
+        if !own.holds(me) {
+            return Err(Status::BadState);
+        }
+        let mut mem = crate::vmofam::Session::call();
+        f(s, &mut *own, &mut mem, me)
+    })
+    .map_err(|e| (e, None, None))
+}
+
 pub(super) fn object_wait(a: [u64; 6]) -> Reply {
     let w = in_process(|s, me| ksys::object_wait_check(s, me, a))?;
     let (h, mask, deadline) = (w.handle, w.mask, w.deadline);
@@ -846,8 +868,9 @@ fn port_wait_many_until(
     rec: usize,
     deadline: u64,
 ) -> Result<usize, ReplyErr> {
+    // (the poll only looks the caller's handle up: no `HT`, so the records are written holding none, OSP4 part 3)
     let poll = || {
-        in_process_mem(|s, space, mem, me| {
+        in_process_mem_no_table(|s, space, mem, me| {
             ksys::port_poll_many(s, space, mem, me, h, buf, cap, rec)
         })
     };
@@ -904,6 +927,13 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
     call_reply(&call)
 }
 
+/// A big reply's copy and commit (`trap::finish_read`; a frame of its own, KT13). A held message is never taken by another read: the commit always
+/// answers.
+#[inline(never)]
+fn finish_reply(d: ksys::Deferred) -> Reply {
+    super::trap::finish_read(d, &mut None).unwrap_or(Err((Status::BadState, None, None)))
+}
+
 /// The wait for `channel_call`'s reply and its taking: a reply that came wins; an interrupt that ended the wait reports INTERRUPTED, and the request
 /// stays queued.
 #[inline(never)]
@@ -950,18 +980,10 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
             )
         });
         if let Some(d) = deferred {
-            // (OD161, as in `trap.rs`: the reply is claimed, not taken; the copy and the commit follow, and another read that took the reply in
-            // between makes this one look for it again)
+            // (OD161, as in `trap.rs`: the reply is held by this read, not taken; the copy and the commit follow. A held message is never taken by another
+            // read, so the commit always answers)
             crate::chaos::point(crate::chaos::Point::CopyOut);
-            match super::trap::finish_read(&d, &mut None) {
-                Some(done) => r = done,
-                None => {
-                    // (another thread of the caller read the reply off the channel in between: the call waits again, to its deadline, rather than
-                    // report TIMED_OUT before the deadline has passed)
-                    wait = true;
-                    continue;
-                }
-            }
+            r = finish_reply(d);
         }
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time

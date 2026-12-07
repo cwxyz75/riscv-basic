@@ -229,7 +229,7 @@ fn pair_worker(
             None,
             (64, 4),
             jobs,
-            |_, _| Ok(()),
+            (|_: &[u8]| Ok(()), |_: &[Handle]| Ok(())),
             &mut |_| {},
         )
         .unwrap();

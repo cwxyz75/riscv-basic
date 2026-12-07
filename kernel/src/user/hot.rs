@@ -14,20 +14,24 @@
 //! **Fallbacks** (the call returns `false` with **nothing changed** and the trap takes the full path, which makes the call from the start): a return that
 //! is not quiet at entry (the attention word moved, a suspend or interrupt pending anywhere, a copy-on-write sync owed, a pager notice pending); a
 //! 32-bit argument too wide; a size over its limit; a thread not yet admitted to the observers (for a wait: the full path admits it once); a staging
-//! failure (a bad pointer, a page a pager owes, no memory: the full path reports the error in the order SYSCALLS.md gives); a copy out that failed (the
-//! hot read put everything back); `HotError::Full` (an allocation under a lock, a credit owed, a port to prune); a wait that ended for an interrupt or
+//! failure (a bad pointer, a page a pager owes, no memory: the full path reports the error in the order SYSCALLS.md gives); a copy out that failed, or
+//! a read whose process was marked or whose thread was interrupted during its copy (the hot read put everything back); `HotError::Full` (an allocation under a lock, a credit owed, a port to prune); a wait that ended for an interrupt or
 //! a move of the attention word (the registration is forgotten first). Each is cold. A `channel_call` whose request was queued cannot be made again:
 //! its fallbacks after the send (an interrupt, a kill, a stop, a reply whose copy failed, a re-registration with no room) end on the full path's reply
 //! half (`waits::call_reply`, under `OBJ0`), which reports as the full call always has.
 //!
-//! **Staging (K6).** A write's bytes and handle words are copied in before any lock; a read's bytes and handle numbers are copied out after the
-//! end's lock is let go (the caller's `HT` is still held: the read inserts its handles before the copy and takes them back on a failed one); a
-//! `port_wait` copies its records after `PORTQ`, and its poll puts them back on a failed copy. No user copy and no allocation under an object lock.
+//! **Staging (K6).** A write's bytes and handle words are copied in before any lock. A read holds its message (`hot::HeldRead`: its bytes moved out
+//! under the end's lock, every other read skips it), copies the bytes with **no lock held** (in `COPY_CHUNK` pieces with a window between), and only
+//! then takes the caller's `HT` to move the message's handles into the table and write their numbers (at most `MAX_MSG_HANDLES` words, the one copy
+//! made under `HT`, which must be able to take them back); a failed copy or a full table puts the message back, first. A `port_wait` copies its
+//! records with no lock held (its poll looks the handle up with no `HT`), and its poll puts them back on a failed copy. No user copy and no allocation
+//! under an object lock.
 //!
 //! **Epoch sections (OD319 item 8 (a), SW1).** Each operation runs in one `kdomain::pin()`, from the handle's lookup through the slot's generation
-//! check to the use; a read's pin ends at the copy (no copy and no sleep in a pin). A handle in flight (a write: out of the table, into the message; a
-//! read: out of the message, into the table) is moved inside one pin, which a sweep's start waits out before it reads the roots (`kdomain::grace_*`,
-//! `ksys::UserState::sweep_slice`).
+//! check to the use; no copy and no sleep is in a pin (a commit or a put-back after a copy is in a new one). A handle in flight (a write: out of the
+//! table, into the message; a read: out of the message, into the table) is moved inside one pin, which a sweep's start waits out before it reads the
+//! roots (`kdomain::grace_*`, `ksys::UserState::sweep_slice`): a read's handles stay in its held message, where the sweep traces them, until that
+//! pin, after the copy of the bytes.
 
 use super::*;
 use kcore::hview::Lookup;
@@ -370,7 +374,7 @@ fn stage_handles(cx: &mut Ctx, ptr: u64, n: usize) -> Option<Vec<Handle>> {
     Some(v)
 }
 
-/// `bytes` copied out to `ptr` under the caller's space and the memory locks (one piece: the caller may hold its `HT`, under which no window is made).
+/// `bytes` copied out to `ptr` under the caller's space and the memory locks, in one piece (no window).
 fn copy_out(cx: &Ctx, ptr: u64, bytes: &[u8]) -> Result<(), Status> {
     if bytes.is_empty() {
         return Ok(());
@@ -380,18 +384,6 @@ fn copy_out(cx: &Ctx, ptr: u64, bytes: &[u8]) -> Result<(), Status> {
     let r = kcore::usercopy::copy_to_user_in(cx.aspace.held_mut(), &mut mem, ptr, bytes);
     drop(mem);
     r
-}
-
-/// A message's bytes and handle numbers copied out (a frame of its own: the numbers are written from the stack, KT13).
-#[inline(never)]
-fn copy_message_out(
-    cx: &Ctx,
-    (bytes_at, handles_at): (u64, u64),
-    data: &[u8],
-    handles: &[Handle],
-) -> Result<(), Status> {
-    copy_out(cx, bytes_at, data)?;
-    copy_handles_out(cx, handles_at, handles)
 }
 
 /// A message's handle numbers copied out, eight bytes each (a frame of its own, KT13).
@@ -441,9 +433,9 @@ fn channel_write_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     reply_of(r.map(|()| (None, None)))
 }
 
-/// `channel_read(ch, bytes, max_bytes, handles, max_handles)` and `channel_read_txid(ch, txid, ...)`: the hot read under the caller's `HT`, its pin
-/// ending at the copy; a call request read lends its caller's priority to this thread under the channel's lock (DC1). A failed copy put everything back:
-/// the full path makes the read again and reports the error.
+/// `channel_read(ch, bytes, max_bytes, handles, max_handles)` and `channel_read_txid(ch, txid, ...)`: the hot read (the message held, its bytes copied
+/// with no lock, its handles moved under the caller's `HT`); a call request read lends its caller's priority to this thread under the channel's lock
+/// (DC1). A copy that failed put everything back: the full path makes the read again and reports the error.
 #[inline(never)]
 fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], txid: Option<u32>) -> Out {
     let (bytes_at, max_bytes, handles_at, max_handles) = if txid.is_none() {
@@ -452,62 +444,174 @@ fn channel_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6], txid: Option<u3
         (a[2], a[3] as usize, a[4], a[5] as usize)
     };
     let me = thread::current();
-    let mut copy_failed = false;
+    let mut fallback = false;
     let r = read_message(
         cx,
         ans,
         (Handle(a[0]), txid),
         (bytes_at, handles_at),
         (max_bytes, max_handles),
-        &mut copy_failed,
+        &mut fallback,
         &mut |(caller, call)| thread::pi_donate_for_call(caller as Tid, call, me),
     );
     deliver(cx, ans, false);
-    if copy_failed {
+    if fallback {
         return Out::Fallback;
     }
     reply_of(r)
 }
 
-/// A hot channel read (of a request, a message, or a call's reply): `copy_failed` says the copy out failed (everything was put back).
+/// A hot channel read (of a request, a message, or a call's reply), in three steps (OSP4 part 3, OD321): the take, in one pin with no `HT` (the
+/// message held, its bytes out: `hot::read_begin`); the copy of the bytes with **no lock held** (in pieces, with a window between: the thread may
+/// move); then, for a message with handles, the caller's `HT` and one pin from their take-out of the message to their insert (SW1), their numbers
+/// written with `HT` alone held (at most `MAX_MSG_HANDLES` words); then the commit in a pin of its own. `fallback` says the call must go to the full
+/// path with nothing taken (a copy failed, or the caller was marked during it: the message was put back, first).
 #[allow(clippy::too_many_arguments)]
 fn read_message(
-    cx: &Ctx,
+    cx: &mut Ctx,
     ans: &mut Answer,
     (ch, txid): (Handle, Option<u32>),
     (bytes_at, handles_at): (u64, u64),
     (max_bytes, max_handles): (usize, usize),
-    copy_failed: &mut bool,
+    fallback: &mut bool,
     donate: &mut dyn FnMut((u64, u64)),
 ) -> Result<(Option<u64>, Option<u64>), HotError> {
-    let (mb, mh) = (
+    let max = (
         max_bytes.min(MAX_MSG_BYTES),
         max_handles.min(MAX_MSG_HANDLES),
     );
+    // (a match, not `?`: the frame keeps one copy of the held read, KT13)
+    match read_take(cx, ans, (ch, txid), max) {
+        Ok(held) => read_held(cx, ans, held, (bytes_at, handles_at), fallback, donate),
+        Err(e) => Err(e),
+    }
+}
+
+/// The take of a hot read, in one pin with no `HT` (the table's room is looked at under its `HT` when the handles move: a full table then puts the
+/// message back, QUOTA). A frame of its own (KT13).
+#[inline(never)]
+fn read_take(
+    cx: &Ctx,
+    ans: &mut Answer,
+    (ch, txid): (Handle, Option<u32>),
+    max: (usize, usize),
+) -> Result<hot::HeldRead, HotError> {
+    let _pin = klock::kdomain::pin();
+    let v = View::new(cx.shared, cx.timers, ans);
+    hot::read_begin(&v, cx.ht, ch, txid, max, usize::MAX)
+}
+
+/// A hot read after its take: the bytes copied with no lock held, the handles moved, the commit. A copy that fails, or a mark of the process or an
+/// interrupt during it, puts the message back and sends the call to the full path (`fallback`). A frame of its own (KT13).
+#[inline(never)]
+fn read_held(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    held: hot::HeldRead,
+    (bytes_at, handles_at): (u64, u64),
+    fallback: &mut bool,
+    donate: &mut dyn FnMut((u64, u64)),
+) -> Result<(Option<u64>, Option<u64>), HotError> {
+    if copy_out_chunked(cx, bytes_at, held.data()).is_err() || cx.disturbed() {
+        *fallback = true;
+        read_abort(cx, ans, held);
+        return Err(Status::BadState.into());
+    }
+    read_finish(cx, ans, held, handles_at, fallback, donate)
+}
+
+/// A hot read whose bytes were copied: its handles moved (if it has any), then its commit. A frame of its own (KT13).
+#[inline(never)]
+fn read_finish(
+    cx: &Ctx,
+    ans: &mut Answer,
+    held: hot::HeldRead,
+    handles_at: u64,
+    fallback: &mut bool,
+    donate: &mut dyn FnMut((u64, u64)),
+) -> Result<(Option<u64>, Option<u64>), HotError> {
+    if held.handles() == 0 {
+        return read_commit(cx, ans, held, donate);
+    }
+    match move_handles(cx, ans, held, handles_at, fallback) {
+        Ok(held) => read_commit(cx, ans, held, donate),
+        Err(e) => Err(e),
+    }
+}
+
+/// A hot read ended with nothing taken, in a pin of its own. A frame of its own (KT13).
+#[inline(never)]
+fn read_abort(cx: &Ctx, ans: &mut Answer, held: hot::HeldRead) {
+    let _pin = klock::kdomain::pin();
+    held.abort(&View::new(cx.shared, cx.timers, ans));
+}
+
+/// A hot read's commit, in a pin of its own: the counts the call answers. A frame of its own (KT13).
+#[inline(never)]
+fn read_commit(
+    cx: &Ctx,
+    ans: &mut Answer,
+    held: hot::HeldRead,
+    donate: &mut dyn FnMut((u64, u64)),
+) -> Result<(Option<u64>, Option<u64>), HotError> {
+    let rx = {
+        let _pin = klock::kdomain::pin();
+        let mut v = View::new(cx.shared, cx.timers, ans);
+        held.commit(&mut v, &mut kmem::lazy_jobs(), donate)
+    };
+    Ok((Some(rx.data.len() as u64), Some(rx.handles.len() as u64)))
+}
+
+/// A held read's handles into the caller's table, under its `HT` (taken here, before any object lock): their take-out of the message and their insert
+/// in one pin (SW1), their numbers written after the pin ends (the put-back of a failed write in a new one). A frame of its own (KT13).
+#[inline(never)]
+fn move_handles(
+    cx: &Ctx,
+    ans: &mut Answer,
+    held: hot::HeldRead,
+    handles_at: u64,
+    fallback: &mut bool,
+) -> Result<hot::HeldRead, HotError> {
     let mut g = cx.ht.lock();
-    // (SW1: the take-out of the message's handles and their insert into this table are in this one pin; it ends where the copy begins)
     let mut pin = Some(klock::kdomain::pin());
     let mut v = View::new(cx.shared, cx.timers, ans);
-    let r = hot::channel_read(
-        &mut v,
-        &mut g,
-        ch,
-        txid,
-        (mb, mh),
-        &mut kmem::lazy_jobs(),
-        |d, h| {
-            drop(pin.take());
-            let r = copy_message_out(cx, (bytes_at, handles_at), d, h);
-            *copy_failed = r.is_err();
-            // (a new section for the commit or the put-back: the put-back moves the handles back into the message, in this one pin, SW1)
-            pin = Some(klock::kdomain::pin());
-            r
-        },
-        donate,
-    );
+    let r = held.move_handles(&mut v, &mut g, |hs| {
+        drop(pin.take());
+        let r = copy_handles_out(cx, handles_at, hs);
+        *fallback = r.is_err();
+        // (a new section for a put-back, which moves the handles back into the message in one pin, SW1)
+        pin = Some(klock::kdomain::pin());
+        r
+    });
     drop(pin);
     drop(g);
-    r.map(|rx| (Some(rx.data.len() as u64), Some(rx.handles.len() as u64)))
+    r
+}
+
+/// `bytes` copied out to `ptr` with no lock but the caller's space and the memory locks, in `COPY_CHUNK` pieces with an interrupts window between them
+/// (T206: a long one may switch the thread, `cx.moved`).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at < len in the loop, n <= len - at, so at + n <= len
+#[inline(never)]
+fn copy_out_chunked(cx: &mut Ctx, ptr: u64, bytes: &[u8]) -> Result<(), Status> {
+    let len = bytes.len();
+    if len > super::trap::COPY_CHUNK {
+        cx.moved = true;
+    }
+    let mut at = 0usize;
+    while at < len {
+        let n = super::trap::COPY_CHUNK.min(len - at);
+        let part = bytes.get(at..at + n).ok_or(Status::InvalidArgs)?;
+        copy_out(
+            cx,
+            ptr.checked_add(at as u64).ok_or(Status::InvalidArgs)?,
+            part,
+        )?;
+        at += n;
+        if at < len {
+            crate::irq::window();
+        }
+    }
+    Ok(())
 }
 
 /// `socket_write(h, bytes, n)`: the bytes staged, the write in one pin (the caller's table is only read).
@@ -726,14 +830,15 @@ fn poll_once(
     // (the section ends where the copy begins: no copy in a pin)
     let mut pin = Some(klock::kdomain::pin());
     let mut v = View::new(cx.shared, cx.timers, ans);
+    let mut jobs = kmem::lazy_jobs();
     let got = hot::port_poll(
         &mut v,
         cx.ht,
         h,
-        &mut kmem::lazy_jobs(),
         (cap, user_ok),
         out,
-        |items| {
+        &mut jobs as &mut dyn kcore::job::JobsAt,
+        |items, _| {
             drop(pin.take());
             let r = write_records(cx, buf, items, rec_size);
             copy_failed = r.is_err();
@@ -741,6 +846,7 @@ fn poll_once(
             pin = Some(klock::kdomain::pin());
             r
         },
+        ipc::as_ledger,
     );
     (got, copy_failed)
 }
@@ -1005,21 +1111,21 @@ fn call_wait_reply(
         if registered && sleep_registered(cx, ans, rec, call.deadline) {
             return cold();
         }
-        let mut copy_failed = false;
+        let mut fallback = false;
         let r = read_message(
             cx,
             ans,
             (call.ch, Some(call.txid)),
             (call.rd_bytes, call.rd_handles),
             (call.rd_max_bytes, call.rd_max_handles),
-            &mut copy_failed,
+            &mut fallback,
             // (a reply is read here, not a request: it lends nothing, L22)
             &mut |_| {},
         );
         deliver(cx, ans, false);
         match r {
             Ok(x) => return Out::Done(Ok(x)),
-            Err(_) if copy_failed => return cold(),
+            Err(_) if fallback => return cold(),
             Err(HotError::Status(Status::ShouldWait)) => {}
             Err(HotError::Full(_)) => return cold(),
             Err(e) => return reply_of(Err(e)),

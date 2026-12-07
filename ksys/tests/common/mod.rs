@@ -130,21 +130,22 @@ impl World {
         if !self.defer_reads {
             return self.call_split(n, a, None, false).0;
         }
-        // (the kernel's loop, `trap.rs`: a claim another read took in between is made again)
+        // (the kernel's loop, `trap.rs`: socket bytes another read took in between are claimed again)
         loop {
             let (r, d) = self.call_split(n, a, None, true);
             let Some(d) = d else {
                 return r;
             };
-            if let Some(r) = self.finish(&d) {
+            if let Some(r) = self.finish(d) {
                 return Some(r);
             }
         }
     }
-    /// The rest of a deferred read, as the kernel's `finish_read` does it: the copy out (in pieces of 16 KiB), then the commit. `None`: the
-    /// claim was taken by another read in between.
-    pub fn finish(&mut self, d: &ksys::Deferred) -> Option<Reply> {
-        if let Err(e) = self.copy_out(d) {
+    /// The rest of a deferred read, as the kernel's `finish_read` does it: the copy out (in pieces of 16 KiB), then the commit; a failed copy ends the
+    /// read with nothing taken. `None`: socket bytes claimed were taken by another read in between.
+    pub fn finish(&mut self, d: ksys::Deferred) -> Option<Reply> {
+        if let Err(e) = self.copy_out(&d) {
+            self.abort(d);
             return Some(Err((e, None, None)));
         }
         self.commit(d)
@@ -152,8 +153,9 @@ impl World {
     /// The copy of a deferred read, alone (a test puts something between it and the commit).
     pub fn copy_out(&mut self, d: &ksys::Deferred) -> Result<(), Status> {
         let mut at = 0;
-        while at < d.data.len() {
-            let n = (16 * 1024).min(d.data.len() - at);
+        let len = d.data().len();
+        while at < len {
+            let n = (16 * 1024).min(len - at);
             ksys::deferred_copy(
                 &mut self.aspace,
                 &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -165,8 +167,8 @@ impl World {
         }
         Ok(())
     }
-    /// The commit of a deferred read, alone. `None`: moved.
-    pub fn commit(&mut self, d: &ksys::Deferred) -> Option<Reply> {
+    /// The commit of a deferred read, alone. `None`: moved (socket bytes).
+    pub fn commit(&mut self, d: ksys::Deferred) -> Option<Reply> {
         match ksys::deferred_commit(
             &mut self.objs,
             &mut self.handles,
@@ -178,6 +180,10 @@ impl World {
             ksys::Committed::Done(r) => Some(r),
             ksys::Committed::Moved => None,
         }
+    }
+    /// A deferred read ended with nothing taken (its copy failed, or its caller was killed).
+    pub fn abort(&mut self, d: ksys::Deferred) {
+        ksys::deferred_abort(&mut self.objs, d);
     }
     /// The call as the kernel runs a big message call: its bytes copied in beforehand (`staged`), its copy-out left to the caller (`defer_out`).
     pub fn call_split(
