@@ -88,6 +88,8 @@ struct World {
     /// Pops whose raise has not run: what was popped, the time of the pop, the pop's number.
     flight: Vec<(Popped, u64, u64)>,
     pops: u64,
+    /// The negative control (a test-only variant): the raise decided under `TIMERQ` alone, without the timer's lock (`raise_blind`).
+    blind: bool,
 }
 
 impl World {
@@ -101,6 +103,7 @@ impl World {
             now: 1000,
             flight: Vec::new(),
             pops: 0,
+            blind: false,
         }
     }
 
@@ -230,7 +233,11 @@ impl World {
     fn raise(&mut self) {
         for (p, now, no) in std::mem::take(&mut self.flight) {
             let s = p.obj.to_words()[0] as u32;
-            let got = self.t.raise(p, now);
+            let got = if self.blind {
+                raise_blind(&mut self.t, p, now)
+            } else {
+                self.t.raise(p, now)
+            };
             let i = self.slots.iter().position(|&x| x == s).unwrap();
             let want = self.m[i].as_ref().is_some_and(|m| m.flying == Some(no));
             assert_eq!(
@@ -317,6 +324,17 @@ impl World {
     fn reused(&self, s: u32, i: usize) -> bool {
         self.slots[i + 1..].contains(&s)
     }
+}
+
+/// The negative control for TM1: the signal raised under the hart's `TIMERQ` from what the pop saw, **without the timer's lock**, so with no look at the
+/// timer's arming since (its generation, whether it was cancelled, or whether it is still there). Every popped entry fires; a live timer's signal goes up
+/// with the arming it has now. The two-step scenarios below must catch it.
+fn raise_blind(t: &mut Tab, p: Popped, _now: u64) -> bool {
+    if let Some(Some(b)) = t.bodies.get_mut(p.obj.to_words()[0] as usize) {
+        let g = b.generation();
+        b.raise_gone(g);
+    }
+    true
 }
 
 fn spec(rng: &mut Rng, now: u64) -> Spec {
@@ -863,4 +881,93 @@ fn a_take_by_another_hart_rehomes_a_periodic_timer_there() {
     assert!(h.hard(1) == Some(30) && h.hard(0).is_none());
     assert_eq!(t.expire(1, 30, &mut out), 1);
     t.audit().unwrap();
+}
+
+// ---- the two-step expiry against set, cancel and destroy (OSP4, TM1) ----
+
+/// What runs between an expiry's pop (under `TIMERQ`) and its raise (under the timer's `OBJ`).
+#[derive(Clone, Copy, Debug)]
+enum Between {
+    Nothing,
+    SetLater,
+    SetPast,
+    Cancel,
+    Take,
+    Destroy,
+}
+
+/// One timer on hart 0 due at 1010: pop it at 1010, run `between`, then raise; the model's raise asserts the timer fires iff nothing touched it since
+/// its pop (TM1), and `check` compares the signal, count, queue and hints with the reference after every step. Then time runs on, so a re-armed timer
+/// must fire at its new deadline and a cancelled or destroyed one never.
+fn two_step(between: Between, blind: bool) {
+    let mut w = World::new();
+    w.blind = blind;
+    w.create(0, 0);
+    w.create(0, 0); // (a bystander, due later, that must fire on its own deadline whatever happens to the first)
+    let one = |deadline| Spec {
+        clock: 0,
+        deadline,
+        period: 0,
+        slack: Some(0),
+    };
+    w.set(0, 0, one(1_010));
+    w.set(1, 0, one(1_500));
+    w.now = 1_010;
+    w.pop(0);
+    assert_eq!(w.flight.len(), 1, "the first timer was popped");
+    w.check();
+    match between {
+        Between::Nothing => {}
+        Between::SetLater => w.set(0, 0, one(1_200)),
+        Between::SetPast => w.set(0, 0, one(900)),
+        Between::Cancel => w.cancel(0),
+        Between::Take => w.take(0),
+        Between::Destroy => w.close(0),
+    }
+    w.check();
+    w.raise();
+    w.check();
+    for t in [1_100, 1_200, 1_500, 2_000, u64::MAX / 2] {
+        w.now = t;
+        w.expire(0);
+        w.check();
+    }
+    let fired_first = w.m[0].as_ref().map(|m| m.signaled);
+    let want = match between {
+        Between::Nothing | Between::SetLater | Between::SetPast => Some(true),
+        Between::Cancel | Between::Take => Some(false),
+        Between::Destroy => None,
+    };
+    assert_eq!(fired_first, want, "{between:?}");
+    assert_eq!(w.m[1].as_ref().map(|m| m.signaled), Some(true));
+    w.t.audit().unwrap();
+}
+
+#[test]
+fn an_expiry_in_two_steps_fires_only_the_arming_it_popped() {
+    for b in [
+        Between::Nothing,
+        Between::SetLater,
+        Between::SetPast,
+        Between::Cancel,
+        Between::Take,
+        Between::Destroy,
+    ] {
+        two_step(b, false);
+    }
+}
+
+#[test]
+fn a_raise_without_the_timers_lock_is_caught() {
+    // (the negative control: each case where the timer changed between the pop and the raise must fail the model under the blind raise)
+    for b in [
+        Between::SetLater,
+        Between::SetPast,
+        Between::Cancel,
+        Between::Take,
+        Between::Destroy,
+    ] {
+        let r = std::panic::catch_unwind(|| two_step(b, true));
+        assert!(r.is_err(), "the blind raise was not caught after {b:?}");
+    }
 }
