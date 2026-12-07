@@ -239,7 +239,8 @@ impl<K: Ord + Copy, V> FMap<K, V> {
         self.find(k).is_some()
     }
 
-    /// Remove `k`. Never allocates.
+    /// Remove `k`. Never allocates. Not O(log n) overall: the search is O(log n), the shift inside the chunk at most `CHUNK` entries, and a removal that
+    /// frees or merges a chunk shifts the list of chunks too, O(n / CHUNK) (the commit message of 36212b4e said "O(log n) removal": this is the cost).
     pub fn remove(&mut self, k: &K) -> Option<V> {
         let (ci, i) = self.find(k)?;
         let (_, v) = self.chunks[ci].remove(i);

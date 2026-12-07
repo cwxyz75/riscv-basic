@@ -29,6 +29,10 @@ pub struct Message {
     /// This message's number among those its endpoint has queued (OD161): a read that copies it out with no lock held names it by this, so
     /// its commit takes exactly the message it copied, or finds it gone.
     serial: u64,
+    /// The handle entries a read in progress has taken out of this message (OSP4 re-review finding 1: from its look to its take, the reader alone holds
+    /// them, in its table, so no two holders ever share a reference): 0 when no read holds it. A message with handles out is skipped by every other read,
+    /// and its cost still counts them.
+    out: usize,
 }
 
 /// Kernel memory a queued message costs beyond its bytes (the queue node and the `Message`).
@@ -44,7 +48,9 @@ impl Message {
     /// handle entries (they are kernel memory too: found by the trust-boundary audit).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: message sizes are bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES
     fn cost(&self) -> usize {
-        self.data.len() + MSG_OVERHEAD + self.handles.len() * core::mem::size_of::<Entry>()
+        self.data.len()
+            + MSG_OVERHEAD
+            + (self.handles.len() + self.out) * core::mem::size_of::<Entry>()
     }
 }
 
@@ -101,6 +107,9 @@ pub struct Channel {
     /// between the take that holds the place and the take that fills it). They count as queued for the room of every write.
     held: usize,
     held_bytes: usize,
+    /// The cost of the held places (`Message::cost` of the kernel's messages to come): counted in this end's `meter` and `charged_bytes`, so a
+    /// destruction between the hold and the put gives the charge and the bytes back as it does a queued message's (OSP4 re-review finding 2).
+    held_cost: usize,
     /// The calls waiting on this end, by transaction id (WOB1; OSP4 phase 2: here, under the end's lock, not in the registry).
     calls: crate::observe::CallMap,
     /// The display name (OF6, NM1: **for display only**).
@@ -834,7 +843,7 @@ impl Object for KObj {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding and packet counts are bounded by the system-wide queued-data budget
     fn meter(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum(),
+            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum::<usize>() + c.held_cost,
             KObj::Socket(s) => s.buf.len(),
             _ => 0,
         }
@@ -843,7 +852,7 @@ impl Object for KObj {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `meter`
     fn charged_bytes(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum(),
+            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum::<usize>() + c.held_cost,
             KObj::Socket(s) => s.buf.len(),
             _ => 0,
         }
@@ -1426,11 +1435,10 @@ fn exception_hold_queue(
     (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
 ) -> Result<ObjId, Status> {
     let route = PairTo::new(me, peer);
-    let job = exception_hold(reg, jobs, &route, m.words.len(), cost)?;
+    exception_hold(reg, jobs, &route, m.words.len(), cost)?;
     Ok(exception_queue(
         reg,
-        jobs,
-        (&route, tobj, cost, job),
+        (&route, tobj, cost),
         m,
         (data, entries),
     ))
@@ -1439,7 +1447,7 @@ fn exception_hold_queue(
 /// `exception_send`'s place on the peer's queue, held for it in **one take** of the pair's locks (the room is looked at where it is taken: OSP4 review
 /// finding 5): a free place in the room kept and room for `len` bytes (SHOULD_WAIT), the system's queued bytes (SHOULD_WAIT: the kernel's message
 /// waits), the receiving end's job charged `cost` (QUOTA), and the meter. The message is made after (its exception object needs the registry) and put in
-/// the held place (`exception_queue`). The job charged.
+/// the held place (`exception_queue`); the held place's cost is the end's (`Channel::held_cost`) until then.
 #[inline(never)]
 fn exception_hold(
     reg: &mut Kobjs,
@@ -1447,7 +1455,7 @@ fn exception_hold(
     route: &PairTo,
     len: usize,
     cost: usize,
-) -> Result<Option<JobId>, Status> {
+) -> Result<(), Status> {
     reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
         let job = ps.job();
         let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
@@ -1456,20 +1464,22 @@ fn exception_hold(
         if p.queue.len().saturating_add(p.held) >= p.queue.capacity() || !p.has_room_for(len) {
             return refused(Err(Status::ShouldWait));
         }
-        if cx.shared.meter().saturating_add(cost) > cx.shared.ipc_cap() {
+        // (the system's budget: taken atomically, so two writers under different locks cannot both find room for one: OSP4 re-review finding 3)
+        if !cx.shared.meter_try_add(cost) {
             return refused(Err(Status::ShouldWait));
         }
         if let Some(j) = job {
             if let Err(e) = jobs.charge(j, Resource::IpcBytes, cost as u64) {
+                cx.shared.meter_sub(cost);
                 return refused(Err(e.status()));
             }
         }
         p.held = p.held.saturating_add(1);
         p.held_bytes = p.held_bytes.saturating_add(len);
-        cx.shared.meter_add(cost);
+        p.held_cost = p.held_cost.saturating_add(cost);
         // (the place held counts against the writer's WRITABLE: the pair is settled)
         Settled {
-            out: Ok(job),
+            out: Ok(()),
             changed: true,
             asserted: 0,
             arrived: None,
@@ -1480,12 +1490,11 @@ fn exception_hold(
 
 /// `exception_send` once its place is held and its charge made: nothing can fail from here (the references, the object, the message, all in room made
 /// before). The message goes into the held place in one take of the pair's locks, settled there; a peer that died since dropped the place, and the
-/// message is dropped as its queue would have dropped it (its references released, its charge and its bytes given back). A frame of its own (KT13).
+/// message's references are released (its charge and its bytes went back with the end's destruction, which counted the held place). A frame of its own (KT13).
 #[inline(never)]
 fn exception_queue(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
-    (route, tobj, cost, job): (&PairTo, ObjId, usize, Option<JobId>),
+    (route, tobj, cost): (&PairTo, ObjId, usize),
     m: &ExceptionMessage<'_>,
     (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
 ) -> ObjId {
@@ -1508,6 +1517,7 @@ fn exception_queue(
         handles: core::mem::take(entries),
         caller: None,
         serial: 0,
+        out: 0,
     });
     let put = reg.with_pair_settled(route.to(), Some(route.from()), |_, ps, _| {
         let (Some(KObj::Channel(p)), Some(mut mm)) = (ps.obj.as_mut(), msg.take()) else {
@@ -1515,6 +1525,8 @@ fn exception_queue(
         };
         p.held = p.held.saturating_sub(1);
         p.held_bytes = p.held_bytes.saturating_sub(mm.data.len());
+        // (the held cost becomes the queued message's: the meter and the job's charge stay as they are)
+        p.held_cost = p.held_cost.saturating_sub(cost);
         let serial = p.next_serial;
         p.next_serial = serial.wrapping_add(1);
         p.queued = p.queued.saturating_add(mm.data.len());
@@ -1528,13 +1540,10 @@ fn exception_queue(
         }
     });
     if put != Some(true) {
-        // (the peer went between the hold and the put: the message is dropped as its queue would have dropped it)
+        // (the peer went between the hold and the put: its destruction gave back the held place's bytes and charge with its `meter` and `charged_bytes`,
+        // so the dropped message only releases its references)
         reg.release(tobj);
         reg.release(eobj);
-        reg.meter_sub(cost);
-        if let Some(j) = job {
-            jobs.credit(j, Resource::IpcBytes, cost as u64);
-        }
     }
     eobj
 }
@@ -1604,6 +1613,7 @@ fn new_channel_end(reg: &mut Kobjs, job: Option<JobId>) -> ObjId {
             reserved: 0,
             held: 0,
             held_bytes: 0,
+            held_cost: 0,
             name: crate::name::DisplayName::EMPTY,
             calls: crate::fmap::FMap::new(),
         }),
@@ -1766,9 +1776,12 @@ fn write_peer(
     peer.ok_or(Status::PeerClosed)
 }
 
-/// `channel_write_from` once every check has passed: the message is made (its bytes and a copy of its handles' entries, in room made first), queued on
-/// `peer` in one take of the pair's locks that looks at the room, charges and settles (`enqueue_message`), and only then do the handles leave the table
-/// (a frame of its own: KT13).
+/// `channel_write_from` once every check has passed: the message is made (its bytes and its handles' entries, in room made first), the handles are
+/// taken out of the sender's table (`detach_for_transfer`: from here no other thread of the sender can use them, and the message alone holds their
+/// references), the message is queued on `peer` in one take of the pair's locks that looks at the room, charges and settles (`enqueue_message`), and
+/// then the handles' slots are freed (`finish_transfer`). A refused enqueue puts every handle back as it was (`restore_transfer`): the transfer is
+/// exclusive at every step (OSP4 re-review finding 1: a reader that takes the message at once never shares a handle with the sender). The sender's
+/// table is held (`HT`) throughout. A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: as `channel_write_from`
 fn channel_enqueue(
     reg: &mut Kobjs,
@@ -1779,47 +1792,113 @@ fn channel_enqueue(
     jobs: &mut Jobs,
     caller: Option<(u64, u64)>,
 ) -> Result<(), Status> {
-    // Allocate before anything is charged or moved, so running out of memory changes nothing.
+    let (bytes, mut entries, mut gone) = stage_message(data, handles.len())?;
+    settle(reg, jobs);
+    detach_all(reg, table, handles, &mut entries, &mut gone);
+    let msg = Message {
+        data: bytes,
+        handles: entries,
+        caller,
+        serial: 0,
+        out: 0,
+    };
+    queue_or_restore(reg, (table, handles), jobs, route, msg)?;
+    // Commit: the slots are freed, and the waiters and bindings made through these handles end (`handle_gone`). The objects were shaded as they left
+    // (SW1's deletion barrier).
+    finish_all(reg, table, handles, &gone);
+    Ok(())
+}
+
+/// `channel_enqueue`'s commit: each held slot freed, and `handle_gone` for its object. A frame of its own (KT13).
+#[inline(never)]
+fn finish_all(reg: &mut Kobjs, table: &mut HandleTable, handles: &[Handle], gone: &[ObjId]) {
+    for (&h, &obj) in handles.iter().zip(gone.iter()) {
+        table.finish_transfer(reg, h, obj);
+    }
+}
+
+/// What `stage_message` makes: the message's bytes, room for its entries, room for their objects.
+type StagedMsg = (Vec<u8>, Vec<Entry>, Vec<ObjId>);
+
+/// What `commit_begin` gives: the end, its peer, the entries taken out of the message, and their handles in the reader's table.
+type Begun = (ObjId, Option<ObjId>, Vec<Entry>, Vec<Handle>);
+
+/// Allocate before anything is charged or moved, so running out of memory changes nothing: the message's bytes, room for its `n` entries, and room for
+/// their objects (for the commit's `handle_gone` once the entries have gone with the message). A frame of its own (KT13).
+#[inline(never)]
+fn stage_message(data: &[u8], n: usize) -> Result<StagedMsg, Status> {
     let mut bytes: Vec<u8> = Vec::new();
     bytes
         .try_reserve_exact(data.len())
         .map_err(|_| Status::NoMemory)?;
     bytes.extend_from_slice(data);
     let mut entries: Vec<Entry> = Vec::new();
-    entries
-        .try_reserve_exact(handles.len())
-        .map_err(|_| Status::NoMemory)?;
-    entries.extend(handles.iter().map(|&h| table.get(h).expect("validated")));
-    settle(reg, jobs);
-    let msg = Message {
-        data: bytes,
-        handles: entries,
-        caller,
-        serial: 0,
-    };
-    enqueue_message(reg, jobs, route, msg)?;
-    // Commit: the handles leave the table; their references went with the message (which another reader may have taken already: its handles took the
-    // references over, and these removals give none back). Each is shaded as it leaves (SW1's deletion barrier).
+    entries.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
+    let mut gone: Vec<ObjId> = Vec::new();
+    gone.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
+    Ok((bytes, entries, gone))
+}
+
+/// `channel_enqueue`'s first step: each handle out of the sender's table, its entry into `entries` and its object into `gone` (room made for both). The
+/// checks found each handle live and transferable, and the table has been held since, so none can fail. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: validated by `channel_write_checks` under the same `HT`
+fn detach_all(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    handles: &[Handle],
+    entries: &mut Vec<Entry>,
+    gone: &mut Vec<ObjId>,
+) {
     for &h in handles {
-        let e = table.remove_for_transfer(reg, h).expect("validated");
+        let e = table.detach_for_transfer(reg, h).expect("validated");
         reg.debug_assert_not_white(e.obj);
+        gone.push(e.obj);
+        entries.push(e);
     }
-    Ok(())
+}
+
+/// `msg` queued (`enqueue_message`), or, refused, its entries back in the sender's table where they came from, the same values, with their references.
+/// A frame of its own (KT13).
+#[inline(never)]
+fn queue_or_restore(
+    reg: &mut Kobjs,
+    (table, handles): (&mut HandleTable, &[Handle]),
+    jobs: &mut Jobs,
+    route: &PairTo,
+    msg: Message,
+) -> Result<(), Status> {
+    let mut msg = Some(msg);
+    let r = enqueue_message(reg, jobs, route, &mut msg);
+    if r.is_err() {
+        restore_all(table, handles, msg);
+    }
+    r
+}
+
+/// A refused enqueue: the message's entries go back to the slots they came from, the same values, with their references. A frame of its own (KT13).
+#[inline(never)]
+fn restore_all(table: &mut HandleTable, handles: &[Handle], msg: Option<Message>) {
+    let back = msg.map(|m| m.handles).unwrap_or_default();
+    for (&h, &e) in handles.iter().zip(back.iter()) {
+        table.restore_transfer(h, e);
+    }
 }
 
 /// `msg` on `route`'s peer's queue, in **one take** of the two ends' locks (ascending), with nothing one take found acted on in another (OSP4 review
 /// findings 4 and 5): the queue's room (SHOULD_WAIT), the system's queued bytes (NO_MEMORY), the receiving end's job (QUOTA), the queue's place for it
 /// (NO_MEMORY), then the message with its serial, the meter, the calls waiting for this reply woken, and the pair's words settled (WOB3: a message that
 /// arrives asserts READABLE of the peer's end, whether or not it was up). Nothing changes on `Err`.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the sizes were bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES; the counts by the queue's limits
+#[allow(clippy::arithmetic_side_effects)]
+// INVARIANT: the sizes were bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES; the counts by the queue's limits
+#[inline(never)]
 fn enqueue_message(
     reg: &mut Kobjs,
     jobs: &mut Jobs,
     route: &PairTo,
-    msg: Message,
+    msg: &mut Option<Message>,
 ) -> Result<(), Status> {
-    let cost = msg.cost();
-    let mut msg = Some(msg);
+    let cost = msg.as_ref().map_or(0, Message::cost);
     let r = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
         let job = ps.job();
         let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
@@ -1829,13 +1908,14 @@ fn enqueue_message(
         if !p.has_room_for(len) {
             return refused(Err(Status::ShouldWait));
         }
-        // (the system-wide budget for queued data: a user must not be able to exhaust kernel memory)
-        if cx.shared.meter() + cost > cx.shared.ipc_cap() {
+        // (the system-wide budget for queued data: a user must not be able to exhaust kernel memory; taken atomically, OSP4 re-review finding 3)
+        if !cx.shared.meter_try_add(cost) {
             return refused(Err(Status::NoMemory));
         }
         // (the job of the endpoint that receives the message pays for it, until it is read or the endpoint goes)
         if let Some(j) = job {
             if let Err(e) = jobs.charge(j, Resource::IpcBytes, cost as u64) {
+                cx.shared.meter_sub(cost);
                 return refused(Err(e.status()));
             }
         }
@@ -1843,6 +1923,7 @@ fn enqueue_message(
             if let Some(j) = job {
                 jobs.credit(j, Resource::IpcBytes, cost as u64);
             }
+            cx.shared.meter_sub(cost);
             return refused(Err(Status::NoMemory));
         }
         let Some(mut m) = msg.take() else {
@@ -1854,7 +1935,6 @@ fn enqueue_message(
         let arrived = txid_of(&m.data).map(|t| (t, serial));
         m.serial = serial;
         p.queue.push_back(m);
-        cx.shared.meter_add(cost);
         Settled {
             out: Ok(()),
             changed: true,
@@ -1902,11 +1982,12 @@ fn txid_of(data: &[u8]) -> Option<u32> {
 /// The index of the message a read would take: the oldest, or the oldest with `txid` in its first four bytes.
 #[allow(clippy::indexing_slicing)] // INVARIANT: the length test precedes the slice
 fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
+    // (a message whose handles a read in progress holds is that read's: skipped, OSP4 re-review finding 1)
     match txid {
         Some(t) => q
             .iter()
-            .position(|m| m.data.len() >= 4 && m.data[..4] == t.to_le_bytes()),
-        None => (!q.is_empty()).then_some(0),
+            .position(|m| m.out == 0 && m.data.len() >= 4 && m.data[..4] == t.to_le_bytes()),
+        None => q.iter().position(|m| m.out == 0),
     }
 }
 
@@ -1916,7 +1997,7 @@ fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
 fn pick_at(serial: Option<u64>, q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
     if let Some(serial) = serial {
         let at = q.partition_point(|m| m.serial < serial);
-        if q.get(at).is_some_and(|m| m.serial == serial) {
+        if q.get(at).is_some_and(|m| m.serial == serial && m.out == 0) {
             return Some(at);
         }
     }
@@ -1986,8 +2067,12 @@ pub fn claimed_bytes<R>(reg: &Kobjs, claim: &ReadClaim, f: impl FnOnce(&[u8]) ->
 
 /// Take the message `claim` names (OD161: the commit of peek, copy, commit): its handles go into the caller's table, `put` writes their
 /// numbers to the caller's buffer, and only when that succeeded does the message leave the queue. A `put` that fails takes the handles out of
-/// the table again and leaves the message as it was, so a failed copy loses nothing. `Moved`: the message is gone (another read took it after
+/// the table again and puts them back in the message, so a failed copy loses nothing. `Moved`: the message is gone (another read took it after
 /// the claim); the read starts again. Everything that can fail for lack of memory is done before anything moves.
+///
+/// The handles are **moved**, never shared (OSP4 re-review finding 1): the look takes the message's entries out of it (the message is marked as this
+/// read's, and every other read skips it), so from the look to the take the reader's table alone holds their references; a failed copy gives them back
+/// to the message, and a message that went with its channel meanwhile leaves them to the reader to release.
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: `me` was resolved to a live channel just above; `i` was found in the queue just above and nothing removes from it in between; room was reserved for every handle
 pub fn channel_commit(
     reg: &mut Kobjs,
@@ -2012,21 +2097,31 @@ pub fn channel_commit_with<C: ?Sized>(
     put: impl FnOnce(&[Handle], &mut C) -> Result<(), Status>,
     ledger: impl FnOnce(&mut C) -> &mut Jobs,
 ) -> Result<Received, CommitError> {
-    let n = claim.handles;
-    let mut handles = commit_room(table, n)?;
-    let mut list: Vec<Entry> = Vec::new();
-    list.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-    let (me, peer) = commit_find(reg, table, ch, claim, &mut list)?;
-    commit_handles(reg, table, &list, &mut handles);
+    let (me, peer, list, handles) = commit_begin(reg, table, ch, claim)?;
     if let Err(st) = put(&handles, cx) {
-        commit_undo(reg, table, &handles);
+        commit_undo(reg, table, me, claim, &handles, list);
         return Err(st.into());
     }
     commit_finish(reg, table, ledger(cx), (me, peer), claim, handles)
 }
 
-/// `channel_commit`'s take (`commit_take`) and its answer: the message, or `Moved` with the reader's handles given back (another read took the message
-/// between the look and the take; the read starts again). A frame of its own (KT13).
+/// `channel_commit`'s first steps: room for the claim's handles in the reader's table, the look that takes the message's entries out of it (`commit_find`),
+/// and their handles into the table. A frame of its own (KT13).
+#[inline(never)]
+fn commit_begin(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    ch: Handle,
+    claim: &ReadClaim,
+) -> Result<Begun, CommitError> {
+    let mut handles = commit_room(table, claim.handles)?;
+    let (me, peer, list) = commit_find(reg, table, ch, claim)?;
+    commit_handles(reg, table, &list, &mut handles);
+    Ok((me, peer, list, handles))
+}
+
+/// `channel_commit`'s take (`commit_take`) and its answer: the message, or `Moved` with the reader's handles given back (the message went since the
+/// look: another read took a message with no handles, or the end was destroyed; the read starts again). A frame of its own (KT13).
 #[inline(never)]
 fn commit_finish(
     reg: &mut Kobjs,
@@ -2043,7 +2138,13 @@ fn commit_finish(
             lent,
         }),
         None => {
-            commit_undo(reg, table, &handles);
+            // (only a message with no handles can be taken by another read, and then there are none here; a message this read held went with its
+            // destroyed end, which left its handles to this read: they go, as the queue would have released them)
+            for &h in &handles {
+                if let Ok(e) = table.take_back(reg, h) {
+                    reg.release(e.obj);
+                }
+            }
             Err(CommitError::Moved)
         }
     }
@@ -2052,15 +2153,45 @@ fn commit_finish(
 /// What `commit_take` takes: the message's data, and the caller of a `channel_call` request (L22).
 type Taken = (Vec<u8>, Option<(u64, u64)>);
 
-/// The reader's copy of the handles goes again (the caller could not take the message).
-fn commit_undo(reg: &mut Kobjs, table: &mut HandleTable, handles: &[Handle]) {
+/// A read that could not take the message gives its handles back: out of the reader's table and into the message again (`list`, the entries the look
+/// took out, with their references), which other reads may then take. A message that went with its end meanwhile cannot have them back: they are
+/// released, as its queue would have released them. A frame of its own (KT13).
+#[inline(never)]
+fn commit_undo(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    me: ObjId,
+    claim: &ReadClaim,
+    handles: &[Handle],
+    list: Vec<Entry>,
+) {
     for &h in handles {
         let _ = table.take_back(reg, h);
     }
+    if list.is_empty() {
+        return;
+    }
+    let mut list = Some(list);
+    let _ = reg.with_obj(me, |o| {
+        let KObj::Channel(c) = o else { return };
+        if let Some(m) = c
+            .queue
+            .iter_mut()
+            .find(|m| m.serial == claim.mark && m.out > 0)
+        {
+            m.handles = list.take().unwrap_or_default();
+            m.out = 0;
+        }
+    });
+    for e in list.unwrap_or_default() {
+        reg.release(e.obj);
+    }
 }
 
-/// The entries of a message into the reader's table (the room was reserved), their handles into `handles`.
+/// The entries of a message into the reader's table (the room was reserved), their handles into `handles`: each takes over the reference the message
+/// held (the look took the entries out of the message).
 #[allow(clippy::expect_used)] // INVARIANT: the room was reserved by the caller
+#[inline(never)]
 fn commit_handles(
     reg: &mut Kobjs,
     table: &mut HandleTable,
@@ -2087,41 +2218,51 @@ fn commit_room(table: &mut HandleTable, n: usize) -> Result<Vec<Handle>, Status>
     Ok(handles)
 }
 
-/// `channel_commit`'s look at the claimed message, in one take of the end's lock (the resolve's): the channel, its peer, and a copy of the message's handle
-/// entries into `list` (room made for the claim's count). The message is found by its serial, never by a place in the queue kept from another take (OSP4
-/// review finding 5). `Moved` when it is gone, or another message has the serial's place.
+/// `channel_commit`'s look at the claimed message, in one take of the end's lock (the resolve's): the channel, its peer, and the message's handle
+/// entries, **taken out of it** (the message is this read's from here: `Message::out`, skipped by every other read, OSP4 re-review finding 1). The
+/// message is found by its serial, never by a place in the queue kept from another take (OSP4 review finding 5). `Moved` when it is gone, another read
+/// holds it, or another message has the serial's place. A frame of its own (KT13).
+#[inline(never)]
 fn commit_find(
     reg: &Kobjs,
     table: &dyn Lookup,
     ch: Handle,
     claim: &ReadClaim,
-    list: &mut Vec<Entry>,
-) -> Result<(ObjId, Option<ObjId>), CommitError> {
-    let (r, found) = resolve_with(
+) -> Result<(ObjId, Option<ObjId>, Vec<Entry>), CommitError> {
+    let (r, found) = resolve_with_id(
         reg,
         table,
         ch,
         Some(abi::info::kind::CHANNEL),
         Rights::READ,
-        |o| {
-            let KObj::Channel(c) = o else { return None };
-            let m = c.queue.iter().find(|m| m.serial == claim.mark)?;
-            if m.handles.len() != claim.handles || list.capacity() < m.handles.len() {
+        |o, id| {
+            // (the handle may name another end now: its serials are its own)
+            if id != claim.obj {
                 return None;
             }
-            list.extend_from_slice(&m.handles);
-            Some(c.peer)
+            let KObj::Channel(c) = o else { return None };
+            let m = c.queue.iter_mut().find(|m| m.serial == claim.mark)?;
+            if m.out > 0 || m.handles.len() != claim.handles {
+                return None;
+            }
+            let list = core::mem::take(&mut m.handles);
+            m.out = list.len();
+            Some((c.peer, list))
         },
     )?;
-    if r.id != claim.obj {
+    let Some((peer, list)) = found else {
         return Err(CommitError::Moved);
+    };
+    // (SW1: the objects in flight are shaded as they leave the message, before any table holds them)
+    for e in &list {
+        reg.shared().shade(e.obj);
     }
-    found.map(|peer| (r.id, peer)).ok_or(CommitError::Moved)
+    Ok((r.id, peer, list))
 }
 
 /// `channel_commit`'s removal of the message `claim` names (its handles were moved), found by its serial, in one take of the end's and its peer's locks:
 /// its bytes come off the meter and the end's job, a call's entry for it is complete, and the pair is settled there (OSP4 review findings 4 and 5). Its
-/// data, and the caller of a `channel_call` request (L22). `None` when the message is gone (another read took it since the look).
+/// data, and the caller of a `channel_call` request (L22). `None` when the message is gone (another read took it since the look, or the end went).
 #[allow(clippy::unreachable)] // INVARIANT: the message was found by its serial under the same lock
 fn commit_take(
     reg: &mut Kobjs,
@@ -2135,17 +2276,9 @@ fn commit_take(
         let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
             return refused(None);
         };
-        let Some(i) = c.queue.iter().position(|m| m.serial == claim.mark) else {
+        let Some(msg) = take_serial(c, claim.mark) else {
             return refused(None);
         };
-        let Some(msg) = c.queue.remove(i) else {
-            return refused(None);
-        };
-        c.queued = c.queued.saturating_sub(msg.data.len());
-        // (WOB1) a call's reply was read: its entry is complete
-        if let Some(txid) = txid_of(&msg.data) {
-            crate::observe::call_taken_in(&mut c.calls, txid, msg.serial);
-        }
         let cost = msg.cost();
         cx.shared.meter_sub(cost);
         if let Some(j) = job {
@@ -2161,6 +2294,20 @@ fn commit_take(
         }
     })
     .flatten()
+}
+
+/// The message with serial `mark` out of end `c`'s queue, its bytes off the end's count and a call's entry for it complete (WOB1). A frame of its own
+/// (KT13).
+#[inline(never)]
+fn take_serial(c: &mut Channel, mark: u64) -> Option<Message> {
+    let i = c.queue.iter().position(|m| m.serial == mark)?;
+    let msg = c.queue.remove(i)?;
+    c.queued = c.queued.saturating_sub(msg.data.len());
+    // (WOB1) a call's reply was read: its entry is complete
+    if let Some(txid) = txid_of(&msg.data) {
+        crate::observe::call_taken_in(&mut c.calls, txid, msg.serial);
+    }
+    Some(msg)
 }
 
 /// Claim and commit in one step, for a caller that holds every lock across both (the kernel's own reads, the tests).
@@ -2772,31 +2919,24 @@ fn socket_append(
         if end_room == 0 {
             return refused(Err(Status::ShouldWait));
         }
-        let global_room = cx.shared.ipc_cap().saturating_sub(cx.shared.meter());
-        if global_room == 0 {
+        if cx.shared.ipc_cap() <= cx.shared.meter() {
             return refused(Err(Status::NoMemory));
         }
         let job_room = job.map_or(usize::MAX, |j| jobs.room(j, Resource::IpcBytes) as usize);
         if job_room == 0 {
             return refused(Err(Status::Quota));
         }
-        let n = global_room.min(job_room).min(end_room).min(data.len());
-        let data = data.get(..n).unwrap_or(&[]);
-        // Grow by doubling, but never past the buffer's bound, so the buffer is one block of at most 64 KiB (OD227 point 7).
-        let want = p.buf.len().saturating_add(data.len());
-        if want > p.buf.capacity() {
-            let to = want
-                .max(p.buf.capacity().saturating_mul(2))
-                .min(SOCKET_BUFFER.max(want));
-            if p.buf
-                .try_reserve_exact(to.saturating_sub(p.buf.len()))
-                .is_err()
-            {
-                return refused(Err(Status::NoMemory));
-            }
+        // (the system's budget is taken atomically, as much of the rest as fits: OSP4 re-review finding 3)
+        let n = cx
+            .shared
+            .meter_take_up_to(job_room.min(end_room).min(data.len()));
+        if n == 0 {
+            return refused(Err(Status::NoMemory));
         }
-        p.buf.extend(data);
-        cx.shared.meter_add(n);
+        if !socket_put(&mut p.buf, data.get(..n).unwrap_or(&[])) {
+            cx.shared.meter_sub(n);
+            return refused(Err(Status::NoMemory));
+        }
         if let Some(j) = job {
             let _ = jobs.charge(j, Resource::IpcBytes, n as u64);
         }
@@ -2809,6 +2949,23 @@ fn socket_append(
         }
     })
     .unwrap_or(Err(Status::PeerClosed))
+}
+
+/// `data` onto a socket's buffer, which grows by doubling, but never past its bound, so the buffer is one block of at most 64 KiB (OD227 point 7). False,
+/// and nothing changed, when the room cannot be had. A frame of its own (KT13).
+#[inline(never)]
+fn socket_put(buf: &mut VecDeque<u8>, data: &[u8]) -> bool {
+    let want = buf.len().saturating_add(data.len());
+    if want > buf.capacity() {
+        let to = want
+            .max(buf.capacity().saturating_mul(2))
+            .min(SOCKET_BUFFER.max(want));
+        if buf.try_reserve_exact(to.saturating_sub(buf.len())).is_err() {
+            return false;
+        }
+    }
+    buf.extend(data);
+    true
 }
 
 /// How many bytes `socket_read` would return for `max` (so the caller can check the
@@ -3131,7 +3288,26 @@ fn bind_add(
     let port_obj = route.to();
     let obj = route.from();
     prune_port(reg, jobs, port_obj);
-    let over = reg.meter().saturating_add(BINDING_COST) > reg.ipc_cap();
+    // (the system's budget is taken atomically first and given back on every refusal after: OSP4 re-review finding 3)
+    let over = !reg.meter_try_add(BINDING_COST);
+    let r = port_bind_made(reg, jobs, (port_obj, obj, via), mask, key, flags, over);
+    if r.is_err() && !over {
+        reg.meter_sub(BINDING_COST);
+    }
+    r
+}
+
+/// `bind_add` once the system's budget is taken (`over`: it was not): the binding made, or the refusal (a frame of its own: KT13).
+#[allow(clippy::too_many_arguments)] // (the binding's fields, as the call gave them)
+fn port_bind_made(
+    reg: &mut Kobjs,
+    jobs: &mut Jobs,
+    (port_obj, obj, via): (ObjId, ObjId, (u64, u64)),
+    mask: u32,
+    key: u64,
+    flags: u64,
+    over: bool,
+) -> Result<(), Status> {
     with_port(reg, port_obj, |p| {
         if p.find_key(key).is_some() {
             return Err(Status::InvalidArgs);
@@ -3175,7 +3351,6 @@ fn bind_add(
         })
         .flatten()
         .ok_or(Status::BadHandle)?;
-    reg.meter_add(BINDING_COST);
     reg.bound_add(obj, port_obj, slot);
     Ok(())
 }
@@ -3480,9 +3655,25 @@ pub fn port_queue_in(
     let port_obj = port_of(reg, table, port, Rights::WRITE)?;
     // (the bindings of dead objects are credited first, as every call that charges the port does: a post is not refused for room that is owed back)
     prune_port(reg, jobs, port_obj);
-    if reg.meter().saturating_add(PACKET_COST) > reg.ipc_cap() {
+    // (the system's budget is taken atomically first and given back on every refusal after: OSP4 re-review finding 3)
+    if !reg.meter_try_add(PACKET_COST) {
         return Err(Status::NoMemory);
     }
+    let r = port_queue_made(reg, jobs, port_obj, key, payload);
+    if r.is_err() {
+        reg.meter_sub(PACKET_COST);
+    }
+    r
+}
+
+/// `port_queue`'s packet once the system's budget is taken (a frame of its own: KT13).
+fn port_queue_made(
+    reg: &mut Kobjs,
+    jobs: &mut Jobs,
+    port_obj: ObjId,
+    key: u64,
+    payload: [u8; abi::port_packet::PAYLOAD_BYTES],
+) -> Result<(), Status> {
     with_port(reg, port_obj, |p| {
         p.room(false).map_err(|_| Status::NoMemory)
     })
@@ -3498,7 +3689,6 @@ pub fn port_queue_in(
     })
     .flatten()
     .ok_or(Status::BadHandle)?;
-    reg.meter_add(PACKET_COST);
     Ok(())
 }
 

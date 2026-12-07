@@ -285,7 +285,8 @@ pub struct Slot<T> {
     /// list, under its lock, where the registry-wide index `bound_by` was): a touch of the object tells exactly these. Room is made at the bind
     /// (`Registry::bound_reserve`), so adding allocates nothing; an entry of a port that died is removed by the port's destruction. An ordered map in
     /// chunks, made at the first bind (most objects are bound by nothing): no block of it grows past `BLOCK_BYTES` however many ports bind the
-    /// object (OD227 point 7), and an add or a removal is O(log n).
+    /// object (OD227 point 7). An add or a removal finds its place in O(log n) and moves at most `fmap::CHUNK` entries; one that splits, frees or
+    /// merges a chunk also shifts the list of chunks, O(n / CHUNK) (in blocks: no allocation on removal).
     pub(crate) binds: Option<Binds>,
     /// The stored signal word (WOB1: kept equal to what the object's state derives by `Registry::settle`, in a registry that observes) and the list of the
     /// observers waiting on the object (`kcore::observe`): head and tail records, `NIL` for none.
@@ -649,9 +650,24 @@ impl<T: Object> Shared<T> {
         }
     }
 
-    /// Add `n` bytes to the meter (no cap check: the caller checked).
-    pub fn meter_add(&self, n: usize) {
-        self.meter.fetch_add(n, Relaxed);
+    /// Add as many of `want` bytes to the meter as fit under the cap, in one atomic step (a socket write takes what room there is, PL8): the bytes
+    /// added, 0 when the meter is at the cap.
+    pub fn meter_take_up_to(&self, want: usize) -> usize {
+        let cap = self.ipc_cap();
+        let mut m = self.meter.load(Relaxed);
+        loop {
+            let n = want.min(cap.saturating_sub(m));
+            if n == 0 {
+                return 0;
+            }
+            match self
+                .meter
+                .compare_exchange_weak(m, m.saturating_add(n), Relaxed, Relaxed)
+            {
+                Ok(_) => return n,
+                Err(now) => m = now,
+            }
+        }
     }
 
     /// Take `n` bytes off the meter (never below zero).
@@ -973,8 +989,8 @@ impl<T: Object> Registry<T> {
         }
     }
 
-    /// The binding in `slot` of `port` no longer names `obj` (removal never allocates; O(log n)): one take of `obj`'s lock. A dead `obj` has nothing
-    /// to remove.
+    /// The binding in `slot` of `port` no longer names `obj` (removal never allocates; O(log n) to find, O(n / CHUNK) when a chunk is freed or
+    /// merged: `binds`): one take of `obj`'s lock. A dead `obj` has nothing to remove.
     pub fn bound_remove(&mut self, obj: ObjId, port: ObjId, slot: u32) {
         self.with_binds(obj, |s| {
             if s.binds
@@ -1443,13 +1459,13 @@ impl<T: Object> Registry<T> {
         self.shared.meter()
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the meter is bounded by the global IPC budget
-    pub fn meter_add(&self, n: usize) {
-        self.shared.meter_add(n);
-    }
-
     pub fn meter_sub(&self, n: usize) {
         self.shared.meter_sub(n);
+    }
+
+    /// `Shared::meter_try_add`: `n` bytes on the meter if they fit under the cap, in one atomic step (OSP4 re-review finding 3).
+    pub fn meter_try_add(&self, n: usize) -> bool {
+        self.shared.meter_try_add(n)
     }
 
     /// The number of live objects: the leak counter of the tests.
