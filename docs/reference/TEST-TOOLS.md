@@ -402,9 +402,11 @@ to the end or the stall, as before, so that a vacuous guard or a later hang is s
 
 ## Running several boots at once
 
-**Host ports.** The host side of the network tests the guest connects to (a TCP server, a scripted DNS server and an HTTP server:
-`scripts/host_fixtures.py`) binds ports the host chooses, one set per boot, and the kernel line tells the guest where they are
-(`hostports=<tcp>,<dns>,<http>`, read as `debug_stat` 15). The ports the host forwards into the guest were already chosen per boot. So two
+**Host ports.** The host side of the network tests the guest connects to (a TCP server, a scripted DNS server, an HTTP server, and a
+port held bound but not listening, where the fetch test's connection is refused: `scripts/host_fixtures.py`) binds ports the host chooses,
+one set per boot, and the kernel line tells the guest where they are (`hostports=<tcp>,<dns>,<http>,<refused>`, read as `debug_stat` 15).
+The refused port is the harness's too: a fixed one (47899) was once the boot's own TCP server's port, and the fetch test and the host-server
+test both failed (red epic gate 47906332086). The ports the host forwards into the guest were already chosen per boot. So two
 network boots at once on one machine no longer collide (they did, at fixed ports 47802 to 47804, until T195); `host_fixtures.py
 --self-test` (in the docs check) starts two sets at once and checks that their ports differ and that each answers on its own. A boot whose
 guest ran the network tests must also have reached the fixtures: the harness fails it if the fetch or the host-server test skipped.

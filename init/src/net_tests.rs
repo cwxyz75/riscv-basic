@@ -2427,7 +2427,7 @@ fn drain_ms(clean: u64) -> u64 {
 }
 
 /// The host port of one of the harness's fixtures for this boot (`debug_stat` 15, T195: `which` 0 the TCP server, 1 the DNS server, 2 the
-/// HTTP server). The harness binds them where the host has room and says where on the kernel line, so two boots on one host do not
+/// HTTP server, 3 a port the harness holds bound but not listening, where a connection is refused). The harness binds them where the host has room and says where on the kernel line, so two boots on one host do not
 /// collide. `None`: this boot has no harness fixtures, and the tests that need them skip, saying so.
 fn host_fixture(which: u32) -> Option<u16> {
     kcore::testlog::host_port(sys::debug_stat(15), which)
@@ -3087,8 +3087,10 @@ pub fn net_fetch_from_a_host_server() -> Outcome {
         configure_static(&mut cfg)?;
         let _warm = f.connect(b"net")?;
         // is there a host server? (a harness without one skips this test, saying so)
-        let (Some(http), Some(dns)) = (host_fixture(2), host_fixture(1)) else {
-            sys::debug_write(b"s9: no host HTTP or DNS server (the kernel line names none): fetch tests skipped\n");
+        let (Some(http), Some(dns), Some(refused)) =
+            (host_fixture(2), host_fixture(1), host_fixture(3))
+        else {
+            sys::debug_write(b"s9: no host HTTP, DNS or refused port (the kernel line names none): fetch tests skipped\n");
             return Ok(());
         };
         let by_addr = alloc::format!("http://10.0.2.2:{http}/file.bin");
@@ -3162,7 +3164,11 @@ pub fn net_fetch_from_a_host_server() -> Outcome {
         let (code, _) = run_with_svc(
             &mut f,
             b"bin/fetch",
-            &[b"fetch", b"http://10.0.2.2:47899/"],
+            // (the harness's own refused port: a fixed one was once this boot's host TCP server's, red epic gate 47906332086)
+            &[
+                b"fetch",
+                alloc::format!("http://10.0.2.2:{refused}/").as_bytes(),
+            ],
             vec![],
             20_000,
         )?;
