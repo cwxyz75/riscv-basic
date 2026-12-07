@@ -7,6 +7,10 @@
 
 pub mod aia {
     pub const PAGE_COUNT: usize = 0;
+    /// (OSP4 part 3) no interrupt vector waits to be placed on this port.
+    pub fn vectors_unplaced() -> bool {
+        false
+    }
     /// A wired source the kernel itself handles (IOMMU5: the IOMMU's own interrupts).
     pub struct KernelSource {
         pub source: u32,
@@ -158,6 +162,10 @@ pub mod finisher {
 
 pub mod fp {
     use super::trap::TrapFrame;
+    /// (OSP4 part 3, debug_stat 337 and 338) the lock-free loads and the locked returns: none on this port.
+    pub static QUIET_LOADS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static LOCKED_RETURNS: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
     pub fn trap_entry(frame: &mut TrapFrame) {
         unimplemented!()
     }
