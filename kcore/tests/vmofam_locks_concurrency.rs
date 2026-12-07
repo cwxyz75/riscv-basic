@@ -386,6 +386,12 @@ impl MemAccess<SharedMem> for Acc {
     fn jobs(&mut self) -> &mut Jobs {
         self.ledger.ledger()
     }
+    fn ledger(&mut self) -> &mut dyn JobsAt {
+        &mut self.ledger
+    }
+    fn end(&mut self) {
+        self.close();
+    }
     fn mm(&mut self) -> &mut Mm<SharedMem> {
         self.tail();
         &mut self.mm
