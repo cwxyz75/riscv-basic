@@ -416,13 +416,16 @@ pub struct Machine;
 fn count_take(class: Class, contended: bool, waited: u64) {
     let me = percpu::this();
     me.lock_stats.record(class, contended, waited);
-    // (the class first: at a call site with a constant class the test folds away, and only `OBJ0` and `COLLECTOR` pay the load)
-    if matches!(class, Class::Obj0 | Class::Collector) && WATCHING.load(Ordering::Relaxed) {
+    // (the class first: at a call site with a constant class the test folds away, and only `OBJ0`, `COLLECTOR` and `AS` pay the load)
+    if matches!(class, Class::Obj0 | Class::Collector | Class::As)
+        && WATCHING.load(Ordering::Relaxed)
+    {
         charge_watched(me, class);
     }
 }
 
-/// The threads whose own takes of `OBJ0` and `COLLECTOR` are counted (`debug_stat` 347 to 349, the OSP7 follow-up): up to four kernel thread ids, 0 for
+/// The threads whose own takes of `OBJ0`, `COLLECTOR` and `AS` are counted (`debug_stat` 347 to 350, the OSP7 follow-up; `AS` since the red epic
+/// gate 47895947248, where `lock_takes_are_counted_per_class` read the hart's counter and so counted another thread's take): up to four kernel thread ids, 0 for
 /// a free place. A take is charged to the thread the hart runs as it is made, wherever that is, so the takes of other threads and other harts are not
 /// in the count by construction; the work of no thread is left out too (`uncharged`: a kernel-owned device's handler, an MSI vector's notice, the
 /// CPU-clock alarm), and nothing else.
@@ -430,9 +433,17 @@ static WATCHED: [core::sync::atomic::AtomicU64; 4] =
     [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 /// Some thread is watched (the one load every take pays when none is).
 static WATCHING: AtomicBool = AtomicBool::new(false);
-/// The takes charged to the watched threads since the watch was set: `OBJ0`, `COLLECTOR`.
-static WATCHED_TAKES: [core::sync::atomic::AtomicU64; 2] =
-    [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+/// The takes charged to the watched threads since the watch was set: `OBJ0`, `COLLECTOR`, `AS` (in `Watched`'s order).
+static WATCHED_TAKES: [core::sync::atomic::AtomicU64; 3] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The classes whose takes are charged to the watched threads (`debug_stat` 348, 349 and 350).
+#[derive(Clone, Copy)]
+pub enum Watched {
+    Obj0 = 0,
+    Collector = 1,
+    As = 2,
+}
 
 #[inline(never)]
 fn charge_watched(me: &percpu::PerHart, class: Class) {
@@ -441,7 +452,11 @@ fn charge_watched(me: &percpu::PerHart, class: Class) {
     }
     let tid = me.running.load(Ordering::Relaxed);
     if tid != 0 && WATCHED.iter().any(|w| w.load(Ordering::Relaxed) == tid) {
-        let i = usize::from(class == Class::Collector);
+        let i = match class {
+            Class::Collector => Watched::Collector,
+            Class::As => Watched::As,
+            _ => Watched::Obj0,
+        } as usize;
         if let Some(c) = WATCHED_TAKES.get(i) {
             c.fetch_add(1, Ordering::Relaxed);
         }
@@ -471,10 +486,10 @@ pub fn watch(add: bool, tid: u64) -> bool {
     placed
 }
 
-/// `debug_stat` 348 and 349: the takes of `OBJ0` (348) and `COLLECTOR` (349) charged to the watched threads since the watch was set.
-pub fn watched_takes(collector: bool) -> u64 {
+/// `debug_stat` 348, 349 and 350: the takes of `OBJ0` (348), `COLLECTOR` (349) and `AS` (350) charged to the watched threads since the watch was set.
+pub fn watched_takes(class: Watched) -> u64 {
     WATCHED_TAKES
-        .get(usize::from(collector))
+        .get(class as usize)
         .map_or(0, |c| c.load(Ordering::SeqCst))
 }
 
