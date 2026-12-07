@@ -306,6 +306,11 @@ pub struct Slot<T> {
 }
 
 impl<T> Slot<T> {
+    /// The object's counted references (OSP6: the in-flight collector compares them with its in-flight count).
+    pub(crate) fn refs(&self) -> u32 {
+        self.refs
+    }
+
     /// The job the object is charged to, if any (a mutation under the slot's lock charges or credits it in the same take).
     pub(crate) fn job(&self) -> Option<JobId> {
         self.job
@@ -363,6 +368,12 @@ pub trait SlotCells<T: Object>: Send + Sync {
     fn mark(&self, i: u32) -> u64;
     /// Set slot `i`'s mark to `m`; the mark it had.
     fn swap_mark(&self, i: u32, m: u64) -> u64;
+    /// Set slot `i`'s mark to `new` if it is `cur` (one compare-and-swap, `SeqCst`): whether it was (OSP6: the in-flight collector's candidate mark
+    /// and its barrier, [`CAND`]). False for an index past `len`.
+    fn cas_mark(&self, i: u32, cur: u64, new: u64) -> bool;
+    /// Run `f` on slot `i`'s collector words ([`Aux`], OSP6: read and written with no lock), if the slot is made. Takes no lock (a store whose cells sit
+    /// behind a list's lock takes it to find the cell, as `mark` does).
+    fn aux(&self, i: u32, f: &mut dyn FnMut(&Aux));
     /// Run `f` on slot `i` under its lock (`f` is not run for an index past `len`).
     fn with(&self, i: u32, f: &mut dyn FnMut(&mut Slot<T>));
     /// Run `f` on slots `lo` and `hi`, both locked, the lower first. `lo < hi` or a panic, in every build.
@@ -411,6 +422,82 @@ impl<Q: Default> QCell<Q> {
     pub fn owner(&self) -> Option<u64> {
         self.owner
     }
+}
+
+/// A cell's words for the in-flight collector (OSP6, OD324, INVARIANTS SW1 and IF1), each an atomic read and written with no lock:
+/// * `infl`: how many of the object's counted references sit in queued messages (the low 31 bits), and [`LISTED`]: the cell is on a list of the
+///   collector's (the shared one, `Shared::ihead`, or the collector's own, `collect::Pass`), so a count that rises from zero pushes it at most once;
+/// * `ilink`: the next cell on that list (the list's owner alone writes it: a writer that set `LISTED`, or the collector);
+/// * `glink`: the next cell on the stack of objects the barrier or the collector made live during a pass (`Shared::ghead`);
+/// * `gc`: the pass's count of a candidate's references not yet seen to come from another candidate (trial deletion's).
+pub struct Aux {
+    pub(crate) infl: crate::sync::AtomicU32,
+    pub(crate) ilink: crate::sync::AtomicU32,
+    pub(crate) glink: crate::sync::AtomicU32,
+    pub(crate) gc: crate::sync::AtomicU32,
+}
+
+impl Aux {
+    /// The words of a cell that was never used: no references in flight, on no list.
+    pub fn new() -> Aux {
+        Aux {
+            infl: crate::sync::AtomicU32::new(0),
+            ilink: crate::sync::AtomicU32::new(NIL),
+            glink: crate::sync::AtomicU32::new(NIL),
+            gc: crate::sync::AtomicU32::new(0),
+        }
+    }
+}
+
+impl Default for Aux {
+    fn default() -> Self {
+        Aux::new()
+    }
+}
+
+/// Which of a cell's links ([`Aux`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// `ilink`: the lists of cells with references in flight.
+    Infl,
+    /// `glink`: the stack of candidates made live.
+    Grey,
+}
+
+impl Link {
+    fn of(self, a: &Aux) -> &crate::sync::AtomicU32 {
+        match self {
+            Link::Infl => &a.ilink,
+            Link::Grey => &a.glink,
+        }
+    }
+}
+
+/// KSC6's trigger kept (the negative control `fault-collect-live-trigger`): the live objects against a threshold of twice the live count, not the
+/// objects in flight (OSP6).
+pub const LIVE_TRIGGER: bool = cfg!(feature = "fault-collect-live-trigger");
+
+/// The end of a list through the cells' links ([`Aux`]).
+pub const NIL: u32 = u32::MAX;
+/// The bit of [`Aux`]'s `infl` that says the cell is on a list of the collector's.
+pub const LISTED: u32 = 1 << 31;
+/// The count part of `infl`.
+pub const INFL_COUNT: u32 = LISTED - 1;
+
+/// `f` on slot `i`'s collector words ([`SlotCells::aux`]); `None` when the slot is not made.
+pub(crate) fn aux_do<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    i: u32,
+    f: impl FnOnce(&Aux) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    cells.aux(i, &mut |a| {
+        if let Some(f) = f.take() {
+            out = Some(f(a));
+        }
+    });
+    out
 }
 
 /// The last generation a slot may hold an object at (CNT1: a slot that reaches it is retired when that object dies, never wrapped). Half the `u64`
@@ -538,6 +625,14 @@ pub struct Registry<T: Object> {
     wanted: bool,
     /// `events` when the running or last pass began.
     began_at: u64,
+    /// OSP6 (KT9): references leaked for want of room on the release list (a destruction or a doom that could not queue what it held), which only a
+    /// whole-graph sweep reclaims (a leaked reference keeps its object's count above its in-flight count, so no in-flight pass takes it), and the count
+    /// the last whole sweep began at: the collector runs one when they differ (`leaks_unswept`).
+    leaks: u64,
+    leaks_swept: u64,
+    /// The leak count a running whole sweep began at: covered when it ends finished (`pass_ended`), not when it ends unfinished for want of memory (T177),
+    /// which is when leaks happen.
+    leaks_sweeping: Option<u64>,
     /// SFU7: a refusal or CRITICAL memory asked for the collector to be lifted, and no pass that began after the request has ended (cleared by `pass_ended` and the
     /// unfinished ends when no new request stands): the lift lasts until the pass the request asked for is done, not for one unit of it.
     lift_for: bool,
@@ -583,6 +678,8 @@ enum Phase {
     Idle = 0,
     Marking = 1,
     Freeing = 2,
+    /// The in-flight collector's pass (OSP6, `collect::Pass`): the barrier makes a candidate live ([`CAND`]), the whole-graph sweep's marks are not used.
+    Inflight = 3,
 }
 
 /// The observer records a registry's table starts with (the host tests' registries; the kernel sizes its own at boot, `Registry::set_obs_capacity`).
@@ -593,6 +690,12 @@ const OBS_RECS_FIRST: usize = 16;
 /// it), or anything else (white). The marking phase does not end while any slot is grey ([`Shared::greys`]): the marker scans the cells for them a slice
 /// at a time, blackens each with a swap and follows its references. The freeing phase frees only white slots, so a grey or black object is never freed.
 pub const GREY: u64 = 1 << 63;
+
+/// The mark bit of an in-flight collector's **candidate** (OSP6, OD324): during the pass of epoch `e`, a slot's mark is `e | CAND` while the pass may
+/// free it (every counted reference it had at the gather was in a queued message), `e` once it is live for this pass (the barrier, [`Shared::shade`],
+/// or the pass's own flood made it so, or it was made during the pass), anything else when the pass has not looked at it. A candidate becomes live
+/// only by a compare-and-swap, so exactly one party (the barrier or the pass) pushes it on the stack of objects whose references are followed.
+pub const CAND: u64 = 1 << 62;
 
 /// The part of a registry a call reaches with a shared reference (OSP4 phase 2, SCHED-SMP-SPEC amendment of 2026-12-04 (b)): the cells (each slot under
 /// its own lock), and the counters a hot call moves, as atomics: the IPC meter and its cap (PL8), the garbage-making events (KSC6), the port units (OF3)
@@ -652,6 +755,16 @@ pub struct Shared<T: Object> {
     hint_wanted: AtomicBool,
     /// The generation a slot never used before starts at (0; test builds start it near the limit, `Registry::set_first_generation`).
     first_gen: AtomicU64,
+    /// OSP6: the objects with a reference in a queued message (each cell's `infl` count above zero: moved on the count's rises from and falls to zero,
+    /// and by a destruction that finds one), what the collector's trigger compares with its threshold.
+    inflight: crate::sync::AtomicUsize,
+    /// OSP6: the head of the list of cells whose in-flight count rose from zero while on no list (pushed by any writer, a lock-free stack through
+    /// `Aux::ilink`; the collector takes the whole list at a pass's start).
+    ihead: crate::sync::AtomicU32,
+    /// OSP6: the head of the stack of candidates made live during a pass (through `Aux::glink`): pushed by the barrier and by the pass, taken whole by the pass.
+    ghead: crate::sync::AtomicU32,
+    /// OSP6: barriers between their look at a candidate's mark and the push of what they made live (the pass decides nothing while one is under way).
+    pending: crate::sync::AtomicUsize,
     /// Negative control (`fault-collect-restart`): the graph changed since the pass began (a note made with no `&mut Registry`), so the pass starts over.
     #[cfg(feature = "fault-collect-restart")]
     restart_due: core::sync::atomic::AtomicBool,
@@ -717,6 +830,10 @@ impl<T: Object> Shared<T> {
             hint_threshold: AtomicUsize::new(SWEEP_MIN),
             hint_wanted: AtomicBool::new(false),
             first_gen: AtomicU64::new(0),
+            inflight: crate::sync::AtomicUsize::new(0),
+            ihead: crate::sync::AtomicU32::new(NIL),
+            ghead: crate::sync::AtomicU32::new(NIL),
+            pending: crate::sync::AtomicUsize::new(0),
             #[cfg(feature = "fault-collect-restart")]
             restart_due: core::sync::atomic::AtomicBool::new(false),
         }
@@ -744,6 +861,10 @@ impl<T: Object> Shared<T> {
             hint_threshold: AtomicUsize::new(self.hint_threshold.load(SeqCst)),
             hint_wanted: AtomicBool::new(self.hint_wanted.load(SeqCst)),
             first_gen: AtomicU64::new(self.first_gen.load(SeqCst)),
+            inflight: crate::sync::AtomicUsize::new(self.inflight.load(SeqCst)),
+            ihead: crate::sync::AtomicU32::new(self.ihead.load(SeqCst)),
+            ghead: crate::sync::AtomicU32::new(self.ghead.load(SeqCst)),
+            pending: crate::sync::AtomicUsize::new(self.pending.load(SeqCst)),
             #[cfg(feature = "fault-collect-restart")]
             restart_due: core::sync::atomic::AtomicBool::new(self.restart_due.load(SeqCst)),
         }
@@ -841,11 +962,184 @@ impl<T: Object> Shared<T> {
     /// overdue mark, half as much again, which lifts the collector)? A lock-free creation then goes to the full path, which asks (OSP5). Read from
     /// the full path's last values (`hint_threshold`, `hint_wanted`), with no lock: a creation that races a change of them is one that either path
     /// could have made first.
+    ///
+    /// OSP6: the trigger counts the objects in flight (`inflight_due`), which a creation does not move, so this is false; the negative control
+    /// `fault-collect-live-trigger` keeps KSC6's count of the live objects.
     pub fn trigger_due(&self, n: usize) -> bool {
-        let live = self.live().saturating_add(n);
+        if !LIVE_TRIGGER {
+            return false;
+        }
+        self.due(self.live().saturating_add(n))
+    }
+
+    /// Would `n` more objects in flight fire the collector's trigger (OSP6: the threshold, with no pass running and none asked for, or the overdue
+    /// mark)? A hot write that queues handles then goes to the full path, which asks (`ipc::enqueue_staged`). False under KSC6's live trigger.
+    pub fn inflight_due(&self, n: usize) -> bool {
+        if LIVE_TRIGGER {
+            return false;
+        }
+        self.due(self.inflight().saturating_add(n))
+    }
+
+    fn due(&self, count: usize) -> bool {
         let th = self.hint_threshold.load(SeqCst);
-        (self.phase() == Phase::Idle && !self.hint_wanted.load(SeqCst) && live > th)
-            || live > th.saturating_add(th / 2)
+        (self.phase() == Phase::Idle && !self.hint_wanted.load(SeqCst) && count > th)
+            || count > th.saturating_add(th / 2)
+    }
+
+    /// The objects with a reference in a queued message (OSP6).
+    pub fn inflight(&self) -> usize {
+        self.inflight.load(SeqCst)
+    }
+
+    /// Object `id`'s references in queued messages (OSP6; 0 for a slot not made).
+    pub fn infl(&self, id: ObjId) -> u32 {
+        aux_do(&*self.cells, id.index, |a| a.infl.load(SeqCst) & INFL_COUNT).unwrap_or(0)
+    }
+
+    /// One more reference of live object `id` is in a queued message (OSP6, IF1): made in the step that puts the entry in the queue, under the
+    /// queue's lock (`ipc::put_message`, the exception's put, a failed read's entries put back), and before the entry is shaded. A count that rises
+    /// from zero counts the object in flight and, if the cell is on no list of the collector's, pushes it on the shared one.
+    pub fn infl_in(&self, id: ObjId) {
+        let Some((first, list)) = aux_do(&*self.cells, id.index, |a| {
+            let old = a.infl.fetch_add(1, SeqCst);
+            let list = old & LISTED == 0 && a.infl.fetch_or(LISTED, SeqCst) & LISTED == 0;
+            (old & INFL_COUNT == 0, list)
+        }) else {
+            return;
+        };
+        if first {
+            self.inflight.fetch_add(1, SeqCst);
+        }
+        if list {
+            self.push_link(&self.ihead, id.index, Link::Infl);
+        }
+    }
+
+    /// One reference of live object `id` left a queued message (OSP6, IF1): in the step that takes the entry out (a read's take-out, under the
+    /// channel's lock, **before** its shade: count first, then barrier), or that destroys the message's channel (the reference is then the release
+    /// list's). Never below zero. A reference to an object no longer there changes nothing: an MM10 sweep that dooms one member of a cycle first
+    /// pays the references it held, and the member they free is destroyed holding a reference to the doomed one, whose count went with it.
+    /// (Checked by generation: an object `id` names that is there is held by the reference that leaves, so it cannot go meanwhile.)
+    pub fn infl_out(&self, id: ObjId) {
+        if self.cells.published(id.index) != Some(id.gen) {
+            return;
+        }
+        let last = aux_do(&*self.cells, id.index, |a| {
+            let mut v = a.infl.load(SeqCst);
+            loop {
+                if v & INFL_COUNT == 0 {
+                    debug_assert!(false, "an in-flight count went below zero");
+                    return false;
+                }
+                // (the count's bits are not zero, so this takes one from them and leaves `LISTED` as it was)
+                match a
+                    .infl
+                    .compare_exchange(v, v.wrapping_sub(1), SeqCst, SeqCst)
+                {
+                    Ok(_) => return v & INFL_COUNT == 1,
+                    Err(now) => v = now,
+                }
+            }
+        });
+        if last == Some(true) {
+            self.inflight.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Slot `i`'s object is destroyed: its in-flight count goes to zero (the cell stays on whatever list it is on).
+    pub(crate) fn infl_reset(&self, i: u32) {
+        if aux_do(&*self.cells, i, |a| {
+            a.infl.fetch_and(LISTED, SeqCst) & INFL_COUNT != 0
+        }) == Some(true)
+        {
+            self.inflight.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Push cell `i` on the lock-free stack `head` through its link `which` (the caller alone may push it: it set `LISTED`, or won the mark's
+    /// compare-and-swap).
+    pub(crate) fn push_link(&self, head: &crate::sync::AtomicU32, i: u32, which: Link) {
+        let mut h = head.load(SeqCst);
+        loop {
+            aux_do(&*self.cells, i, |a| which.of(a).store(h, SeqCst));
+            match head.compare_exchange(h, i, SeqCst, SeqCst) {
+                Ok(_) => return,
+                Err(now) => h = now,
+            }
+        }
+    }
+
+    /// The shared list of cells to look at (OSP6), taken whole: its head (`NIL` for none).
+    pub(crate) fn take_listed(&self) -> u32 {
+        self.ihead.swap(NIL, SeqCst)
+    }
+
+    /// The stack of candidates made live, taken whole: its head.
+    pub(crate) fn take_greys(&self) -> u32 {
+        self.ghead.swap(NIL, SeqCst)
+    }
+
+    /// Is a barrier between its look at a candidate and its push, or something on the stack? (The pass's decision waits until neither.)
+    pub(crate) fn barriers_quiet(&self) -> bool {
+        self.pending.load(SeqCst) == 0 && self.ghead.load(SeqCst) == NIL
+    }
+
+    /// The next cell after `i` through `which` (`NIL` for none).
+    pub(crate) fn link(&self, i: u32, which: Link) -> u32 {
+        aux_do(&*self.cells, i, |a| which.of(a).load(SeqCst)).unwrap_or(NIL)
+    }
+
+    /// Set cell `i`'s link `which` (the list's owner only).
+    pub(crate) fn set_link(&self, i: u32, which: Link, to: u32) {
+        aux_do(&*self.cells, i, |a| which.of(a).store(to, SeqCst));
+    }
+
+    /// The in-flight barrier (OSP6, OD324): `id` gets a reference outside the queues while a pass may hold it a candidate. A candidate is made live
+    /// (one compare-and-swap) and pushed on the stack the pass follows; any other object not yet looked at is made live for this pass (it is not made a
+    /// candidate after). Counted in `pending` from before the swap to after the push, so the pass cannot decide between the two.
+    fn shade_inflight(&self, id: ObjId) {
+        loop {
+            if self.phase() != Phase::Inflight {
+                return;
+            }
+            let epoch = self.epoch();
+            if self.cells.published(id.index) != Some(id.gen) {
+                return;
+            }
+            let m = self.cells.mark(id.index);
+            if m == epoch {
+                return;
+            }
+            if m == epoch | CAND {
+                self.pending.fetch_add(1, SeqCst);
+                if self.cells.cas_mark(id.index, m, epoch) {
+                    // (a pass that ended since this look is not pushed for: the next one's `inflight_begin` waited for barriers counted before its
+                    // look at `pending` and drops the stack; this one, counted after it, sees the new epoch here and looks again)
+                    if self.epoch() != epoch {
+                        self.pending.fetch_sub(1, SeqCst);
+                        continue;
+                    }
+                    self.push_link(&self.ghead, id.index, Link::Grey);
+                    self.pending.fetch_sub(1, SeqCst);
+                    return;
+                }
+                self.pending.fetch_sub(1, SeqCst);
+                continue;
+            }
+            // (a mark of a later pass than the epoch read: this look is stale, made before that pass began; look again)
+            // (a whole sweep's grey bit, left by a barrier that raced its end, is no pass's: the mark is one not looked at)
+            if m & !(CAND | GREY) > epoch {
+                continue;
+            }
+            if self.cells.cas_mark(id.index, m, epoch) {
+                self.mark_replaced(m);
+                if self.epoch() != epoch {
+                    continue;
+                }
+                return;
+            }
+        }
     }
 
     /// The koid of live object `id` (`Registry::koid` with only `&Shared`: the concurrency models read it as the creator sees it).
@@ -892,10 +1186,15 @@ impl<T: Object> Shared<T> {
         };
         let first_gen = self.first_gen.load(SeqCst);
         let mut obj = Some(obj);
-        let gen = at_in(&*self.cells, index, |slot| {
+        let cells = &*self.cells;
+        let mut old_mark = 0;
+        let gen = at_in(cells, index, |slot| {
             if slot.koid == 0 {
                 slot.gen = first_gen;
             }
+            // (the born mark under the slot's lock, before the object is there: a pass that doomed this slot's last object by its mark, under this
+            // lock, finds either no object or this mark, never a stale candidate's mark on a new object. OSP6)
+            old_mark = cells.swap_mark(index, born_mark);
             slot.refs = 1;
             slot.koid = koid;
             slot.obj = obj.take();
@@ -911,7 +1210,9 @@ impl<T: Object> Shared<T> {
         })
         .unwrap_or(0);
         debug_assert!(obj.is_none(), "slot {index} was never made");
-        self.set_mark(index, born_mark);
+        if old_mark & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
         self.cells.publish(index, gen, true);
         let id = ObjId { index, gen };
         // (WOB1) a new object shows what its own state shows (a pair's ends are settled when they are linked)
@@ -942,7 +1243,7 @@ impl<T: Object> Shared<T> {
     /// A debug check of a message's handles as they go into a queue during a sweep: none is white (`Registry::debug_assert_not_white`).
     pub fn debug_assert_not_white(&self, id: ObjId) {
         debug_assert!(
-            self.phase() == Phase::Idle
+            matches!(self.phase(), Phase::Idle | Phase::Inflight)
                 || self.cells.published(id.index) != Some(id.gen)
                 || self.reached(id.index, self.epoch()),
             "a white object is going into a queued message during a sweep"
@@ -1071,8 +1372,14 @@ impl<T: Object> Shared<T> {
         match self.phase.load(SeqCst) {
             0 => Phase::Idle,
             1 => Phase::Marking,
-            _ => Phase::Freeing,
+            2 => Phase::Freeing,
+            _ => Phase::Inflight,
         }
+    }
+
+    /// Is an in-flight collector's pass running (OSP6)?
+    pub fn inflight_active(&self) -> bool {
+        self.phase() == Phase::Inflight
     }
 
     fn set_phase(&self, p: Phase) {
@@ -1097,9 +1404,13 @@ impl<T: Object> Shared<T> {
     /// The write barrier with no `&mut Registry` (OSP4 phase 2): if a sweep runs and `id` is a live object not reached yet, make it grey; the marker finds
     /// it ([`GREY`]). Takes no lock; a no-op when no sweep runs or `id` is not live. Called under the lock of the object `id` was taken from (a message's
     /// channel, a table's `HT`), before that lock is let go.
+    ///
+    /// During an in-flight collector's pass (OSP6) it is that pass's barrier instead (`shade_inflight`).
     pub fn shade(&self, id: ObjId) {
-        if self.phase() == Phase::Idle {
-            return;
+        match self.phase() {
+            Phase::Idle => return,
+            Phase::Inflight => return self.shade_inflight(id),
+            Phase::Marking | Phase::Freeing => {}
         }
         let epoch = self.epoch();
         if self.cells.published(id.index) != Some(id.gen) {
@@ -1118,6 +1429,14 @@ impl<T: Object> Shared<T> {
     }
 
     /// Set slot `i`'s mark to `m` (not grey), keeping the count of grey slots: what a slot's reuse and the marker do.
+    /// A mark `old` was replaced by a compare-and-swap of the in-flight collector (OSP6): if it was grey (a whole sweep's, left by a barrier that raced its
+    /// end), the count of grey slots loses it, or the next whole sweep's marking would wait for a grey that is nowhere.
+    pub(crate) fn mark_replaced(&self, old: u64) {
+        if old & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
+    }
+
     fn set_mark(&self, i: u32, m: u64) -> u64 {
         let old = self.cells.swap_mark(i, m);
         if old & GREY != 0 {
@@ -1253,6 +1572,9 @@ impl<T: Object> Registry<T> {
             closed: Default::default(),
             wanted: false,
             began_at: 0,
+            leaks: 0,
+            leaks_swept: 0,
+            leaks_sweeping: None,
             ended_at: 0,
             last_freed: 0,
             unfinished: 0,
@@ -1746,6 +2068,8 @@ impl<T: Object> Registry<T> {
         // `sweep` to reclaim, as a failed push of a held reference is)
         if self.work.try_reserve(1).is_ok() {
             self.work.push(id);
+        } else {
+            self.leaks = self.leaks.wrapping_add(1);
         }
         self.release_step(budget)
     }
@@ -1818,9 +2142,10 @@ impl<T: Object> Registry<T> {
                 self.bound_remove(o, id, slot);
             });
             // (room for the references the object held, before they are queued: if there is none they are leaked, which `sweep` reclaims later,
-            // rather than failing a destruction: KT9)
-            if work.try_reserve(obj.held_count()).is_ok() {
-                obj.held(&mut |r| work.push(r));
+            // rather than failing a destruction: KT9. OSP6: each leaves the queues here, so its in-flight count goes down in this step, and the
+            // reference is the release list's until it is paid)
+            if !leave_queues(&self.shared, &obj, &mut work) {
+                self.leaks = self.leaks.wrapping_add(1);
             }
             self.watch_ended(&obj);
             if let Some(peer) = obj.peer() {
@@ -2099,7 +2424,32 @@ impl<T: Object> Registry<T> {
     /// process that makes them in a loop must not be allowed to grow memory without
     /// bound until it dies (decision OD37).
     pub fn needs_sweep(&self) -> bool {
-        self.live() > self.threshold
+        // (OSP6: or a reference leaked (KT9) that no whole sweep has covered: the next full-path call asks, and the collector sweeps the whole graph)
+        self.trigger_count() > self.threshold || self.leaks_unswept()
+    }
+
+    /// What the collector's trigger counts (OSP6, OD324): the objects with a reference in a queued message (garbage that counting cannot free is
+    /// always among them: a cycle is closed only through queues), or, under the negative control `fault-collect-live-trigger`, KSC6's live objects.
+    pub fn trigger_count(&self) -> usize {
+        if LIVE_TRIGGER {
+            self.live()
+        } else {
+            self.shared.inflight()
+        }
+    }
+
+    /// The trigger's mark after a pass (OD37 as OSP6 has it): twice what the trigger counts, at least `SWEEP_MIN`, never so close to the cap that every
+    /// creation asks while the objects are all reachable (the promised objects take their room from the cap too: T257).
+    pub(crate) fn reset_threshold(&mut self) {
+        let t = SWEEP_MIN
+            .max(self.trigger_count().saturating_mul(2))
+            .min(self.cap().saturating_sub(4).saturating_sub(self.promised()));
+        self.set_threshold(t);
+    }
+
+    /// The trigger's mark (OSP6: of the objects in flight).
+    pub fn threshold(&self) -> usize {
+        self.threshold
     }
 
     /// Ask for a pass (KSC6: a trigger only asks; the collector thread, or a creation short of room, begins it). True when the asking is new, so the caller
@@ -2117,7 +2467,7 @@ impl<T: Object> Registry<T> {
 
     /// Has garbage outrun the passes? (the count has passed half as much again as the threshold the last pass left: the collector is lifted above the ordinary threads until a pass ends, KSC6, OD301.)
     pub fn overdue(&self) -> bool {
-        self.live() > self.threshold.saturating_add(self.threshold / 2)
+        self.trigger_count() > self.threshold.saturating_add(self.threshold / 2)
     }
 
     /// Can a pass that begins now free anything it could not before? Garbage is made only by an event (a reference dropped while its object lives on, a handle
@@ -2273,8 +2623,9 @@ impl<T: Object> Registry<T> {
     /// caller passes the objects of *all* handle tables. Runs the whole sweep at once (the
     /// slices of `sweep_begin` and `sweep_step`, back to back).
     pub fn sweep(&mut self, roots: &[ObjId]) -> usize {
-        // (a sweep already running was started with an older set of roots: finish it, then sweep again with these)
-        while self.sweep_active() {
+        // (a sweep already running was started with an older set of roots: finish it, then sweep again with these; an in-flight collector's pass, OSP6,
+        // is its owner's to finish: no sweep runs beside it)
+        while matches!(self.shared.phase(), Phase::Marking | Phase::Freeing) {
             self.sweep_step(usize::MAX);
         }
         if !self.sweep_begin(roots) {
@@ -2344,8 +2695,11 @@ impl<T: Object> Registry<T> {
     /// Mark `id` reachable if a sweep is running and it is not marked yet (the write barrier of the incremental sweep; a no-op when no sweep
     /// runs or `id` is not a live object). Its references are followed in a later slice.
     pub fn shade(&mut self, id: ObjId) {
-        if self.shared.phase() == Phase::Idle {
-            return;
+        match self.shared.phase() {
+            Phase::Idle => return,
+            // (OSP6: an in-flight collector's pass has the one barrier, `Shared::shade`'s, whoever calls it)
+            Phase::Inflight => return self.shared.shade_inflight(id),
+            Phase::Marking | Phase::Freeing => {}
         }
         let epoch = self.shared.epoch();
         // (the mark is a word of the cell, outside the slot's lock: a shade takes no lock, OSP4)
@@ -2415,7 +2769,7 @@ impl<T: Object> Registry<T> {
     /// by `remove_for_transfer` or born during the sweep), or a black channel could hold the only path to an object the sweep then frees.
     pub fn debug_assert_not_white(&self, id: ObjId) {
         debug_assert!(
-            self.shared.phase() == Phase::Idle
+            matches!(self.shared.phase(), Phase::Idle | Phase::Inflight)
                 || self.cells.published(id.index) != Some(id.gen)
                 || self.shared.reached(id.index, self.shared.epoch()),
             "a white object is going into a queued message during a sweep"
@@ -2431,7 +2785,8 @@ impl<T: Object> Registry<T> {
         clippy::indexing_slicing
     )] // INVARIANT: ids come from the registry's own slot table and index it; the cursor is below the slot count when used
     pub fn sweep_step(&mut self, budget: usize) -> SweepStep {
-        if self.shared.phase() == Phase::Idle {
+        // (OSP6: an in-flight collector's pass is not this sweep's to step)
+        if matches!(self.shared.phase(), Phase::Idle | Phase::Inflight) {
             return SweepStep::Done(0);
         }
         self.slices = self.slices.wrapping_add(1);
@@ -2474,21 +2829,146 @@ impl<T: Object> Registry<T> {
         if self.cursor < self.cells.len() {
             return SweepStep::More;
         }
-        // Never past the cap (garbage cycles must not be able to fill it), and never so close
-        // to it that every creation sweeps while the objects are all genuinely reachable.
-        // (the promised objects take their room from the cap too: T257)
-        let t = SWEEP_MIN
-            .max(self.live().saturating_mul(2))
-            .min(self.cap().saturating_sub(4).saturating_sub(self.promised()));
-        self.set_threshold(t);
+        self.reset_threshold();
         self.shared.set_phase(Phase::Idle);
         self.pass_ended(self.swept);
         SweepStep::Done(self.swept)
     }
 
+    /// An in-flight collector's pass begins (OSP6, `collect::Pass::begin`): a new epoch, the phase that turns the barrier to the pass's, and the
+    /// bookkeeping of `sweep_begin` (what asked before this moment is covered by it). False when a pass of either kind runs.
+    pub(crate) fn inflight_begin(&mut self) -> bool {
+        if self.shared.phase() != Phase::Idle {
+            return false;
+        }
+        // (the epoch first, then the phase: a barrier that sees the phase compares marks with this epoch)
+        self.shared.epoch.fetch_add(1, SeqCst);
+        self.set_wanted(false);
+        self.began_at = self.shared.events();
+        self.shared.set_phase(Phase::Inflight);
+        // (a barrier of the last pass that saw its epoch is finished before the stale stack is dropped: one that counted itself in `pending` before this
+        // look is waited for, and one that did after finds the new epoch after its swap and does not push. Barriers are a few instructions with
+        // preemption off; none of this pass can push yet, its gather not having marked a candidate)
+        let mut spins = 0u64;
+        while self.shared.pending.load(SeqCst) != 0 {
+            core::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            debug_assert!(spins < 1 << 32, "a barrier never finished");
+        }
+        let _ = self.shared.take_greys();
+        true
+    }
+
+    /// An in-flight collector's pass ended, having freed `freed` objects: the threshold reset from what is in flight now, the phase back to idle, the
+    /// pass's coverage noted (`pass_ended`).
+    pub(crate) fn inflight_end(&mut self, freed: usize) {
+        self.reset_threshold();
+        self.shared.set_phase(Phase::Idle);
+        self.pass_ended(freed);
+    }
+
+    /// Are there leaked references (KT9) no whole-graph sweep has begun after? The collector then runs one (`UserState::collect_unit`).
+    pub fn leaks_unswept(&self) -> bool {
+        self.leaks != self.leaks_swept
+    }
+
+    /// A whole-graph sweep begins for the leaks: it covers those so far if it ends finished.
+    pub fn note_leaks_swept(&mut self) {
+        self.leaks_sweeping = Some(self.leaks);
+    }
+
+    /// Count a leaked reference (the tests' way to make one: KT9's leaks need an allocation failure).
+    pub fn note_leak(&mut self) {
+        self.leaks = self.leaks.wrapping_add(1);
+    }
+
+    /// Count a slice of a pass (`slice_count`).
+    pub(crate) fn note_slice(&mut self) {
+        self.slices = self.slices.wrapping_add(1);
+    }
+
+    /// Doom the in-flight collector's candidate in slot `index` (OSP6, the pass of `epoch`): under its lock, the mark taken from `epoch | CAND` (one
+    /// compare-and-swap: a barrier that made it live first keeps it), the object taken out and the slot's generation moved on; then as `doom_slot`:
+    /// credit, slot, meter, bindings, the observers and a port's queue. The references its queue held to objects that are not candidates of this pass
+    /// leave the queues and are owed to the release list (T206); those to candidates go with them. Its peer is told. `None` when the slot held no
+    /// candidate.
+    pub(crate) fn doom_candidate(&mut self, index: u32, epoch: u64) -> Option<()> {
+        let cand = epoch | CAND;
+        let cells = &self.cells;
+        let (id, obj, job, retire) = self
+            .at(index, |slot| {
+                slot.obj.as_ref()?;
+                // (the mark decides, under this lock: a reference made outside the queues since the gather made it live through the barrier, and an
+                // object placed in the slot since its candidate went was given its born mark under this lock before it was there, `place`)
+                if !cells.cas_mark(index, cand, 0) {
+                    return None;
+                }
+                let id = ObjId {
+                    index,
+                    gen: slot.gen,
+                };
+                let obj = slot.obj.take()?;
+                let job = slot.job.take();
+                slot.refs = 0;
+                let retire = slot.gen >= GEN_LAST;
+                slot.gen = slot.gen.saturating_add(1);
+                Some((id, obj, job, retire))
+            })
+            .flatten()?;
+        self.cells.publish(index, id.gen.saturating_add(1), false);
+        self.shared.infl_reset(index);
+        let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
+        if obj.is_port() {
+            self.obs_port_gone();
+        }
+        self.untrack(&obj, id);
+        self.watch_ended(&obj);
+        if let Some(job) = job {
+            self.push_credit(
+                job,
+                obj.charged_bytes().saturating_add(q_charged),
+                obj.record_bytes(),
+            );
+        }
+        self.shared.release_slot(index, retire);
+        self.shared.meter_sub(obj.meter().saturating_add(q_meter));
+        obj.for_each_watched(&mut |o, slot| {
+            self.bound_remove(o, id, slot);
+        });
+        // (every reference it held leaves the queues and is owed, a fellow candidate's too: a candidate that is not doomed after all (a weak link made
+        // strong between two slices of the freeing, which the barrier made live) keeps exact counts, and one that is doomed later finds the owed
+        // release stale. A survivor is held by this reference until it is paid, so it cannot die and its slot be used again meanwhile; a candidate
+        // destroyed already is told by its generation)
+        let mut leaked = false;
+        obj.held(&mut |r| {
+            if self.cells.published(r.index) == Some(r.gen) {
+                self.shared.infl_out(r);
+                // (no room (never: `reserve_for` made it) leaks the reference, as a failed push of a held reference does)
+                if self.work.try_reserve(1).is_ok() {
+                    self.work.push(r);
+                } else {
+                    leaked = true;
+                }
+            }
+        });
+        if leaked {
+            self.leaks = self.leaks.wrapping_add(1);
+        }
+        if let Some(peer) = obj.peer() {
+            self.peer_gone(peer);
+        }
+        if obj.needs_cleanup() {
+            self.bury(obj);
+        }
+        Some(())
+    }
+
     /// A pass finished, having freed `freed` objects: the events it covered are covered, and a creation that waited for it may answer if the retry fails again. (A pass
     /// that ended unfinished for want of memory, T177, covers nothing: it only counts, in `unfinished`.)
     fn pass_ended(&mut self, freed: usize) {
+        if let Some(l) = self.leaks_sweeping.take() {
+            self.leaks_swept = l;
+        }
         self.ended_at = self.began_at;
         self.last_freed = freed;
         self.unproductive = freed == 0;
@@ -2497,6 +2977,7 @@ impl<T: Object> Registry<T> {
 
     /// A pass ended unfinished (T177): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays true), and it earns no lift.
     fn pass_unfinished(&mut self) {
+        self.leaks_sweeping = None;
         self.began_at = self.ended_at;
         self.unproductive = true;
         self.lift_for &= self.wanted;
@@ -2620,13 +3101,22 @@ impl<T: Object> Registry<T> {
         for peer in peers {
             self.peer_gone(peer);
         }
-        // (T206: the references the doomed objects held are owed, and a bounded number are paid now; `owed` says what is left)
+        // (T206: the references the doomed objects held are owed, and a bounded number are paid now; `owed` says what is left. OSP6: a survivor's
+        // reference leaves the queues here; a doomed one's count went with it)
+        self.pay_dropped(dropped_refs);
+        abandoned
+    }
+
+    /// The references the objects a sweep doomed held: a survivor's leaves the queues here (OSP6), and a bounded number are paid now. A frame of its own
+    /// (KT13: `free_some`'s is near the limit).
+    #[inline(never)]
+    fn pay_dropped(&mut self, dropped_refs: ChunkVec<ObjId>) {
         for id in dropped_refs {
             if self.is_alive(id) {
+                self.shared.infl_out(id);
                 self.release_bounded(id, 0);
             }
         }
-        abandoned
     }
 
     /// Destroy the object in slot `index` as the sweep does: give its job the credit, free the slot, and collect the references it held
@@ -2658,6 +3148,7 @@ impl<T: Object> Registry<T> {
             return;
         };
         self.cells.publish(index, id.gen.saturating_add(1), false);
+        self.shared.infl_reset(index);
         let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
         if obj.is_port() {
             self.obs_port_gone();
@@ -3039,4 +3530,19 @@ fn destroy_taken<T: Object>(
         q,
         credit,
     });
+}
+
+/// The references a destroyed object's queue held leave the queues (OSP6, IF1: the in-flight count goes down in this step) and are queued on `work`, the
+/// release list (KT9: with no room for them they are leaked, which a whole sweep reclaims, rather than failing the destruction). False when it leaked.
+/// A frame of its own (KT13: `release_step`'s is near the limit).
+#[inline(never)]
+fn leave_queues<T: Object>(shared: &Shared<T>, obj: &T, work: &mut ChunkVec<ObjId>) -> bool {
+    let room = work.try_reserve(obj.held_count()).is_ok();
+    obj.held(&mut |r| {
+        shared.infl_out(r);
+        if room {
+            work.push(r);
+        }
+    });
+    room || obj.held_count() == 0
 }

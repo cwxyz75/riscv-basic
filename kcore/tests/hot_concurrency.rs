@@ -22,7 +22,7 @@ use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::{channel_create, hot, KObj, Kobjs, PortQ};
 use kcore::job::Jobs;
-use kcore::object::{ObjId, QCell, Shared, Slot, SlotCells};
+use kcore::object::{Aux, ObjId, QCell, Shared, Slot, SlotCells};
 use kcore::observe::{Answer, ObsKind, View};
 use kcore::park::Park;
 use kcore::sync::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -60,6 +60,7 @@ fn me() -> u32 {
 struct Cell {
     word: AtomicU64,
     mark: AtomicU64,
+    aux: Aux,
     slot: Mutex<Slot<KObj>>,
     q: Mutex<QCell<PortQ>>,
 }
@@ -82,6 +83,7 @@ impl RecCells {
                 .map(|_| Cell {
                     word: AtomicU64::new(kcore::object::pub_word(0, false)),
                     mark: AtomicU64::new(0),
+                    aux: Aux::new(),
                     slot: Mutex::new(Slot::vacant()),
                     q: Mutex::new(QCell::default()),
                 })
@@ -160,6 +162,18 @@ impl SlotCells<KObj> for RecCells {
         self.cells
             .get(i as usize)
             .map_or(0, |c| c.mark.swap(m, Ordering::AcqRel))
+    }
+    fn cas_mark(&self, i: u32, cur: u64, new: u64) -> bool {
+        self.cells.get(i as usize).is_some_and(|c| {
+            c.mark
+                .compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        })
+    }
+    fn aux(&self, i: u32, f: &mut dyn FnMut(&Aux)) {
+        if let Some(c) = self.cells.get(i as usize) {
+            f(&c.aux);
+        }
     }
     fn with(&self, i: u32, f: &mut dyn FnMut(&mut Slot<KObj>)) {
         let Some(c) = self.cells.get(i as usize) else {

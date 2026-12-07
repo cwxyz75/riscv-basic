@@ -1059,20 +1059,9 @@ fn fault_alloc_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
         202 => return Some(crate::heap::faultalloc::count()),
         // 205: run a whole reachability sweep now (a destruction that found no memory leaks its objects until one runs: KT9)
         205 => {
-            // (a sweep already running began before what the caller just dropped: it is finished first, then a fresh one runs, T265)
-            while s.objs.sweep_active()
-                && !matches!(
-                    s.sweep_slice(SWEEP_SLICE_BUDGET),
-                    kcore::object::SweepStep::Done(_)
-                )
-            {}
-            s.sweep_start();
-            while s.objs.sweep_active()
-                && !matches!(
-                    s.sweep_slice(SWEEP_SLICE_BUDGET),
-                    kcore::object::SweepStep::Done(_)
-                )
-            {}
+            // (a pass already running began before what the caller just dropped: it is finished first, then a whole-graph sweep runs from every root, T265;
+            // OSP6: the in-flight collector does not reclaim a leaked reference, which only a sweep from the roots sees)
+            super::collector::with_pass(|p| s.sweep_whole(p, SWEEP_SLICE_BUDGET));
             return Some(0);
         }
         // 206: the registry's live objects

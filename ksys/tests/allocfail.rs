@@ -1624,7 +1624,8 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     let mark = w.us.objs.sweep_epoch();
     let _kick = w.us.objs.request_pass_after(mark);
     let mut steps = 0;
-    while w.us.collect_unit(256) != ksys::Unit::Idle {
+    let mut pass = kcore::collect::Pass::new();
+    while w.us.collect_unit(&mut pass, 256) != ksys::Unit::Idle {
         steps += 1;
         assert!(steps < 10_000, "the pass does not end");
     }

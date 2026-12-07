@@ -337,7 +337,11 @@ impl HandleTable {
         // control leaves it out: a handle moved out of a queued message mid-sweep then loses its object)
         // (the registry is in hand: `Registry::shade` marks the object black and puts it on the marker's work list, so it costs the marker no scan for greys.
         // `Shared::shade` (grey) is only for a barrier that has no registry)
-        if !cfg!(feature = "fault-insert-no-shade") {
+        // (OSP6's negative control `fault-copy-no-barrier` leaves it out too: with the take-out's, the whole barrier of a handle moved out of a queue)
+        if !cfg!(any(
+            feature = "fault-insert-no-shade",
+            feature = "fault-copy-no-barrier"
+        )) {
             reg.shade(obj);
         }
         let entry = Some(Entry { obj, rights });

@@ -32,6 +32,7 @@ pub mod attention;
 pub mod buddy;
 pub mod chaos;
 pub mod chunkvec;
+pub mod collect;
 pub mod cowsync;
 pub mod cpuclock;
 pub mod devwin;

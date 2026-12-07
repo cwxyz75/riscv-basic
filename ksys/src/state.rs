@@ -298,22 +298,33 @@ impl UserState {
         self.objs.sweep_step(budget)
     }
 
-    /// One bounded unit of the collector's work (KSC6, OD297 layer 4): begin a pass if none runs and one is asked for, or else one slice of the running pass.
+    /// One bounded unit of the collector's work (KSC6, OD297 layer 4; OSP6: the in-flight collector's pass, `kcore::collect::Pass`, whose state is the
+    /// caller's, under the kernel's `Collector` lock): begin a pass if none runs and one is asked for, or else one slice of the running pass.
     /// A unit is one critical section: the caller passes a preemption point (KW1) before the next.
-    pub fn collect_unit(&mut self, budget: usize) -> Unit {
+    pub fn collect_unit(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
         let before = self.objs.slices_paid();
-        let unit = self.collect_unit_inner(budget);
+        let unit = self.collect_unit_inner(pass, budget);
         self.off_path_slices = self
             .off_path_slices
             .wrapping_add(self.objs.slices_paid().wrapping_sub(before));
         unit
     }
 
-    fn collect_unit_inner(&mut self, budget: usize) -> Unit {
+    fn collect_unit_inner(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
+        if pass.active() {
+            return Unit::Slice(pass.step(&mut self.objs, budget));
+        }
+        // (OSP6: a whole-graph sweep (MM10) that runs: one begun for leaked references)
         if self.objs.sweep_active() {
             return Unit::Slice(self.sweep_slice(budget));
         }
-        if self.objs.pass_wanted() && self.sweep_start() {
+        // (a reference leaked for want of room on the release list (KT9) keeps its object's count above its in-flight count for ever: no in-flight
+        // pass takes it, and only a sweep from the roots reclaims it. Rare: the list's room is reserved for every live object)
+        if self.objs.leaks_unswept() && self.sweep_start() {
+            self.objs.note_leaks_swept();
+            return Unit::Began;
+        }
+        if self.objs.pass_wanted() && pass.begin(&mut self.objs) {
             return Unit::Began;
         }
         // (what a pass's freeing left owed and its slices did not pay: a bounded part, so that no handle_close or exit has to pay for a pass)
@@ -327,33 +338,54 @@ impl UserState {
     /// One round of a creating call that is short of room (KSC6): the collector's unit with a pass begun if none runs (the call has asked for one, and the
     /// collector, which has the priority it has, may not have begun it): **at most one slice** of a running pass, never the rest of it (the call is made
     /// again after a preemption point, and the pass is the collector's: it asks nothing of this call but that bounded help).
-    pub fn help_unit(&mut self, budget: usize) -> Unit {
+    pub fn help_unit(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
         let before = self.objs.slices_paid();
-        let unit = self.help_unit_inner(budget);
+        let unit = self.help_unit_inner(pass, budget);
         self.off_path_slices = self
             .off_path_slices
             .wrapping_add(self.objs.slices_paid().wrapping_sub(before));
         unit
     }
 
-    fn help_unit_inner(&mut self, budget: usize) -> Unit {
-        if self.objs.sweep_active() {
+    fn help_unit_inner(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
+        if pass.active() {
             #[cfg(feature = "fault-collect-help-whole")]
             {
                 // (the negative control: the call finishes the pass itself, so its work between two preemption points is a pass)
                 loop {
-                    if let kcore::object::SweepStep::Done(n) = self.sweep_slice(budget) {
+                    if let kcore::object::SweepStep::Done(n) = pass.step(&mut self.objs, budget) {
                         return Unit::Slice(kcore::object::SweepStep::Done(n));
                     }
                 }
             }
             #[cfg(not(feature = "fault-collect-help-whole"))]
+            return Unit::Slice(pass.step(&mut self.objs, budget));
+        }
+        if self.objs.sweep_active() {
             return Unit::Slice(self.sweep_slice(budget));
         }
-        if self.sweep_start() {
+        if pass.begin(&mut self.objs) {
             return Unit::Began;
         }
         Unit::Idle
+    }
+
+    /// Finish a running in-flight pass (`pass`), then run a whole-graph sweep (MM10, the reference model OSP6 keeps) from every root, to its end: the
+    /// test kernels' audit (`debug_stat` 205: a destruction that found no memory leaks its references, which only a sweep from the roots reclaims).
+    pub fn sweep_whole(&mut self, pass: &mut kcore::collect::Pass, budget: usize) {
+        while pass.active()
+            && !matches!(
+                pass.step(&mut self.objs, budget),
+                kcore::object::SweepStep::Done(_)
+            )
+        {}
+        while self.objs.sweep_active()
+            && !matches!(self.sweep_slice(budget), kcore::object::SweepStep::Done(_))
+        {}
+        self.sweep_start();
+        while self.objs.sweep_active()
+            && !matches!(self.sweep_slice(budget), kcore::object::SweepStep::Done(_))
+        {}
     }
 
     /// Every object something outside the registry can still reach: all processes' handles

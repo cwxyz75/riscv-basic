@@ -503,8 +503,17 @@ fn entries_out(v: &View<'_, KObj>, me: ObjId, serial: u64) -> Option<Vec<Entry>>
     v.with_obj(me, |o| {
         let KObj::Channel(c) = o else { return None };
         let m = c.queue.iter_mut().find(|m| m.serial == serial && m.held)?;
+        // (OSP6, IF1 and the in-flight barrier: each reference leaves flight in this step, the count lowered **before** the shade, so a pass's
+        // gather either sees the lower count or its candidate is made live here. The negative controls `fault-copy-no-barrier` and `fault-takeout-no-shade`
+        // (this shade alone: the insert's stays, which comes too late, after the pass may have decided) leave the shade out)
         for e in &m.handles {
-            shared.shade(e.obj);
+            shared.infl_out(e.obj);
+            if !cfg!(any(
+                feature = "fault-copy-no-barrier",
+                feature = "fault-takeout-no-shade"
+            )) {
+                shared.shade(e.obj);
+            }
         }
         let list = core::mem::take(&mut m.handles);
         m.out = list.len();
@@ -548,7 +557,9 @@ fn entries_back(
             return;
         };
         if let Some(list) = back.take() {
+            // (OSP6, IF1: in flight again from this step, counted before the shade)
             for e in &list {
+                shared.infl_in(e.obj);
                 shared.shade(e.obj);
             }
             m.handles = list;

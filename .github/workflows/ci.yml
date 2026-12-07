@@ -140,6 +140,22 @@ jobs:
       - name: OS crates under the shuttle model checker, and the negative controls
         run: make os-models-shuttle
 
+  # The object split's model checks: OSP5's slot pool and process table (loom), OSP6's in-flight collector (loom, shuttle) and their negative
+  # controls (the other model jobs were at their 10 minutes).
+  models-objects:
+    name: models (objects)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The object split's model checks and negative controls
+        run: make os-models-objects
+
   # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them).
   models-futex:
     name: models (futex)

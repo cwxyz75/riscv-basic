@@ -41549,6 +41549,58 @@ fn scale_create_near_the_cap(n: u64) -> Result<Figures, Detail> {
     Ok(vec![("create_close", one?)])
 }
 
+/// OSP6 (OD297 layer 3): a pass costs what is in flight, not what is live. `n` events are live (in this process, none in flight); a ring of 16 channel ends,
+/// each in the next one's queue with every handle closed, is garbage only a pass frees; a child is killed, and its teardown asks for a pass. What the collector
+/// thread retired from before the ring to the pass's end is counted (the ring's pass and the child's teardown, both the same at every `n`). The whole-graph
+/// pass marked all `n`.
+fn scale_collect_with_live_objects(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(event()?);
+    }
+    const RING: usize = 16;
+    let mut instr = Vec::new();
+    for _ in 0..3 {
+        settle_collector()?;
+        let c0 = collector_instret();
+        let mut ends = Closing(Vec::new());
+        let mut pairs = Vec::new();
+        for _ in 0..RING {
+            let (a, b) = channel()?;
+            ends.0.push(a);
+            pairs.push((a, b));
+        }
+        // (b_{i+1} goes into b_i's queue: each b is held only by the ring)
+        for i in 0..RING {
+            let (a, _) = pairs[i];
+            let next = pairs[(i + 1) % RING].1;
+            ensure_eq!(
+                st(sys::channel_write(a, b"r".as_ptr(), 1, &next, 1)),
+                Some(S::Ok),
+                "a ring end into its queue"
+            );
+        }
+        drop(ends);
+        let (p, m) = launch(16)?;
+        let r = (|| -> Result<(), Detail> {
+            nap(2)?;
+            ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
+            wait_ended(p, 60_000)?;
+            settle_collector()
+        })();
+        if r.is_err() {
+            sys::process_kill(p, 9);
+            sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
+        }
+        sys::handle_close(p);
+        sys::handle_close(m);
+        r?;
+        instr.push(collector_instret() - c0);
+    }
+    instr.sort();
+    Ok(vec![("pass", instr[1])])
+}
+
 /// T335 check 4 (ASC5): many processes, and the calls that took every process's address space until the lift (a limit of 64 processes). N = min(3000,
 /// backstop - 64) processes (192 at 256 MiB, 3000 at the 4 GiB of `os-ktest-big`), each with no thread, one page of a shared VMO mapped and a PRIVATE child
 /// of a second VMO mapped. Then the calls, each checked for its answer and its effect: the mapping calls on the first and the last process, a clone of the
@@ -42200,6 +42252,15 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         "create_near_the_cap",
         (1_000, big),
         scale_create_near_the_cap,
+        false,
+        exact,
+        &mut bad,
+    )?;
+    // (OSP6: a pass looks only at what is in flight)
+    scaling_row(
+        "collect_with_live_objects",
+        (1_000, big),
+        scale_collect_with_live_objects,
         false,
         exact,
         &mut bad,
