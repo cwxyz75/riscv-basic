@@ -771,7 +771,11 @@ fn a_leaked_reference_is_reclaimed_by_a_whole_sweep() {
     }
     let settle = |m: &mut Model| {
         let mut n = 0;
-        while m.us.objs.sweep_active() || m.us.objs.pass_wanted() || m.us.objs.owed() > 0 {
+        while m.us.objs.sweep_active()
+            || m.us.objs.pass_wanted()
+            || m.us.objs.owed() > 0
+            || m.us.objs.leaks_unswept()
+        {
             let _ = m.unit(false);
             n += 1;
             assert!(n < 10_000, "the collector never settles");

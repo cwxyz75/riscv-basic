@@ -281,6 +281,7 @@ impl Pass {
                 if !cells.cas_mark(i, m, epoch | CAND) {
                     return None;
                 }
+                reg.shared().mark_replaced(m);
                 crate::object::aux_do(cells.as_ref(), i, |a| a.gc.store(refs, SeqCst));
                 Some(())
             })

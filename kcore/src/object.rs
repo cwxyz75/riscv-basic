@@ -630,6 +630,9 @@ pub struct Registry<T: Object> {
     /// the last whole sweep began at: the collector runs one when they differ (`leaks_unswept`).
     leaks: u64,
     leaks_swept: u64,
+    /// The leak count a running whole sweep began at: covered when it ends finished (`pass_ended`), not when it ends unfinished for want of memory (T177),
+    /// which is when leaks happen.
+    leaks_sweeping: Option<u64>,
     /// SFU7: a refusal or CRITICAL memory asked for the collector to be lifted, and no pass that began after the request has ended (cleared by `pass_ended` and the
     /// unfinished ends when no new request stands): the lift lasts until the pass the request asked for is done, not for one unit of it.
     lift_for: bool,
@@ -1125,10 +1128,12 @@ impl<T: Object> Shared<T> {
                 continue;
             }
             // (a mark of a later pass than the epoch read: this look is stale, made before that pass began; look again)
-            if m & !CAND > epoch {
+            // (a whole sweep's grey bit, left by a barrier that raced its end, is no pass's: the mark is one not looked at)
+            if m & !(CAND | GREY) > epoch {
                 continue;
             }
             if self.cells.cas_mark(id.index, m, epoch) {
+                self.mark_replaced(m);
                 if self.epoch() != epoch {
                     continue;
                 }
@@ -1424,6 +1429,14 @@ impl<T: Object> Shared<T> {
     }
 
     /// Set slot `i`'s mark to `m` (not grey), keeping the count of grey slots: what a slot's reuse and the marker do.
+    /// A mark `old` was replaced by a compare-and-swap of the in-flight collector (OSP6): if it was grey (a whole sweep's, left by a barrier that raced its
+    /// end), the count of grey slots loses it, or the next whole sweep's marking would wait for a grey that is nowhere.
+    pub(crate) fn mark_replaced(&self, old: u64) {
+        if old & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
+    }
+
     fn set_mark(&self, i: u32, m: u64) -> u64 {
         let old = self.cells.swap_mark(i, m);
         if old & GREY != 0 {
@@ -1561,6 +1574,7 @@ impl<T: Object> Registry<T> {
             began_at: 0,
             leaks: 0,
             leaks_swept: 0,
+            leaks_sweeping: None,
             ended_at: 0,
             last_freed: 0,
             unfinished: 0,
@@ -2858,9 +2872,9 @@ impl<T: Object> Registry<T> {
         self.leaks != self.leaks_swept
     }
 
-    /// A whole-graph sweep begins: it covers the leaks so far.
+    /// A whole-graph sweep begins for the leaks: it covers those so far if it ends finished.
     pub fn note_leaks_swept(&mut self) {
-        self.leaks_swept = self.leaks;
+        self.leaks_sweeping = Some(self.leaks);
     }
 
     /// Count a leaked reference (the tests' way to make one: KT9's leaks need an allocation failure).
@@ -2952,6 +2966,9 @@ impl<T: Object> Registry<T> {
     /// A pass finished, having freed `freed` objects: the events it covered are covered, and a creation that waited for it may answer if the retry fails again. (A pass
     /// that ended unfinished for want of memory, T177, covers nothing: it only counts, in `unfinished`.)
     fn pass_ended(&mut self, freed: usize) {
+        if let Some(l) = self.leaks_sweeping.take() {
+            self.leaks_swept = l;
+        }
         self.ended_at = self.began_at;
         self.last_freed = freed;
         self.unproductive = freed == 0;
@@ -2960,6 +2977,7 @@ impl<T: Object> Registry<T> {
 
     /// A pass ended unfinished (T177): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays true), and it earns no lift.
     fn pass_unfinished(&mut self) {
+        self.leaks_sweeping = None;
         self.began_at = self.ended_at;
         self.unproductive = true;
         self.lift_for &= self.wanted;

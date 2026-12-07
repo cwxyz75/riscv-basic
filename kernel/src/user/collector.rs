@@ -171,7 +171,9 @@ pub(super) fn refused_in_section(
 
 /// Is a pass running or asked for? (The end-of-suite checks and the suite's waits.)
 pub fn busy() -> bool {
-    locked_state(|s| s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0)
+    locked_state(|s| {
+        s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0 || s.objs.leaks_unswept()
+    })
 }
 
 /// Count one unit of work done by the collector (`by_caller` false) or by a creating call's round.
