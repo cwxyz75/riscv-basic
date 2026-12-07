@@ -1433,8 +1433,11 @@ fn replace_swap<M: PhysMem, X: Machine>(
 
 /// `replace_swap`'s second pass (OD322): the end lets the target's lock go for the handles' objects, which come before it (OSP4 part 2), and a sibling
 /// reading the range faults a page back in while it is let go, every time, so a clearing pass in a section of its own never ends clean. What came back
-/// is cleared here, under the lock that is then held to the swap, within one step's budget, with every hart's cached translations before the swap gives
-/// the old frames back. `false`: a range whose second pass is longer than that goes back to the steps. A frame of its own (KT13).
+/// is cleared here, under the lock that is then held to the swap, with every hart's cached translations before the swap gives the old frames back: the
+/// windows those faults mapped in (`AddressSpace::refaulted_window`: at most `REFAULT_RING`, each a fault-around window or a block's slot, whatever the
+/// range's size), or, when more came, the range from its start within one step's budget. `false`: what came back was not all cleared (more than the
+/// ring, over a range longer than a step), and the call goes back to the steps. A frame of its own (KT13).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: each window is clipped to the range, lo < hi
 #[inline(never)]
 fn replace_reclear<M: PhysMem, X: Machine>(
     spaces: &mut crate::Spaces,
@@ -1446,18 +1449,37 @@ fn replace_reclear<M: PhysMem, X: Machine>(
     if space.refaults() == call.seen {
         return true;
     }
-    let mut cursor = call.start;
-    let cleared = space.replace_clear_step(
-        mem.mm(),
-        &mut cursor,
-        call.end,
-        UNMAP_STEP_PTES,
-        UNMAP_STEP_PTES.saturating_mul(kcore::aspace::SCAN_PER_PTE),
-    );
+    // (the windows the faults since the pass began mapped in, when the space remembers them all, `REFAULT_RING`, whatever the range's size; else
+    // the range from its start, one step's budget)
+    let n = space.refaulted_since(call.seen);
+    let mut clean = true;
+    let mut cleared = 0;
+    for i in 0..n.unwrap_or(1) {
+        let (lo, hi) = match n {
+            Some(_) => {
+                let (lo, hi) = space.refaulted_window(call.seen, i);
+                (lo.max(call.start), hi.min(call.end))
+            }
+            None => (call.start, call.end),
+        };
+        if lo >= hi {
+            continue;
+        }
+        let mut cursor = lo;
+        let budget = ((hi - lo) / 4096).min(UNMAP_STEP_PTES);
+        cleared += space.replace_clear_step(
+            mem.mm(),
+            &mut cursor,
+            hi,
+            budget,
+            budget.saturating_mul(kcore::aspace::SCAN_PER_PTE),
+        );
+        clean &= cursor >= hi;
+    }
     if cleared > 0 {
         machine.shootdown_of_call((cell, space), nr::PROCESS_MAP);
     }
-    cursor >= call.end
+    clean
 }
 
 /// The tables of the replacing mapping, charged exactly. A frame of its own (KT13).
