@@ -1798,6 +1798,9 @@ fn start_in(
 ) -> Result<ksys::Spawn, Status> {
     let mut mem = crate::vmofam::Session::call();
     super::syslib::ensure(&mut mem);
+    // (a library built just now leaves its family's section open: it ends before the start takes objects and the target's space, which come before
+    // the memory locks, OSP4 part 2)
+    mem.end();
     ksys::process_start(s, held, &mut mem, &mut super::syslib::KernelLib, me, rec)
 }
 
