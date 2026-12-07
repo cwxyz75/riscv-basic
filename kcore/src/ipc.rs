@@ -5,8 +5,9 @@
 use crate::handle::{Entry, HandleTable};
 use crate::hview::Lookup;
 use crate::job::{JobId, Jobs, JobsAt, Payer, Resource};
-use crate::object::{ObjId, Object, PairTo, Registry};
+use crate::object::{ObjId, Object, PairTo, Registry, SlotCells};
 use crate::observe::Settled;
+use crate::observe::View;
 use abi::limits::{
     MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_BYTES, MAX_QUEUED_MSGS, SOCKET_BUFFER,
 };
@@ -33,6 +34,9 @@ pub struct Message {
     /// them, in its table, so no two holders ever share a reference): 0 when no read holds it. A message with handles out is skipped by every other read,
     /// and its cost still counts them.
     out: usize,
+    /// The data bytes a hot read has taken out of this message (`hot::channel_read`, OSP4 part 3: moved out under the end's lock, copied to the reader
+    /// after it, then the message removed or its bytes put back): 0 when no hot read holds it. Counted as queued and in the cost while out.
+    taken: usize,
 }
 
 /// Kernel memory a queued message costs beyond its bytes (the queue node and the `Message`).
@@ -44,13 +48,22 @@ const BINDING_COST: usize = 32;
 pub const PACKET_COST: usize = 64;
 
 impl Message {
+    /// Its data bytes, those a hot read holds out included.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: at most MAX_MSG_BYTES
+    fn len(&self) -> usize {
+        self.data.len() + self.taken
+    }
+
+    /// Does a read in progress hold it (its handles or its bytes out)? Every other read skips it.
+    fn is_held(&self) -> bool {
+        self.out > 0 || self.taken > 0
+    }
+
     /// What this message counts against the IPC budget: bytes, a fixed overhead, and its
     /// handle entries (they are kernel memory too: found by the trust-boundary audit).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: message sizes are bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES
     fn cost(&self) -> usize {
-        self.data.len()
-            + MSG_OVERHEAD
-            + (self.handles.len() + self.out) * core::mem::size_of::<Entry>()
+        self.len() + MSG_OVERHEAD + (self.handles.len() + self.out) * core::mem::size_of::<Entry>()
     }
 }
 
@@ -63,7 +76,7 @@ impl Channel {
 
     /// The sum of the queue's data bytes, walked (the oracle of `queued`).
     fn queue_scan(&self) -> usize {
-        self.queue.iter().map(|m| m.data.len()).sum()
+        self.queue.iter().map(|m| m.len()).sum()
     }
 
     /// Does this end's queue have room for one more message of `len` bytes (a free message slot, and `len` bytes under the queue's limit)? The test of every
@@ -977,18 +990,29 @@ fn resolve_with_id<R>(
     need: Rights,
     f: impl FnOnce(&mut KObj, ObjId) -> R,
 ) -> Result<(ObjRef, R), Status> {
+    resolve_in(&**reg.cells(), table, h, kind, need, f)
+}
+
+/// [`resolve_with_id`] over the slot cells alone (a hot call's: OSP4 part 3).
+pub(crate) fn resolve_in<R>(
+    cells: &dyn SlotCells<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    kind: Option<u64>,
+    need: Rights,
+    f: impl FnOnce(&mut KObj, ObjId) -> R,
+) -> Result<(ObjRef, R), Status> {
     let entry = table.get(h)?;
-    let r = reg
-        .with_obj(entry.obj, |obj| {
-            if kind.is_some_and(|k| obj.kind_code() != k) {
-                return Err(Status::WrongType);
-            }
-            if !entry.rights.contains(need) {
-                return Err(Status::AccessDenied);
-            }
-            Ok(f(obj, entry.obj))
-        })
-        .ok_or(Status::BadHandle)??;
+    let r = crate::object::with_obj_in(cells, entry.obj, |obj| {
+        if kind.is_some_and(|k| obj.kind_code() != k) {
+            return Err(Status::WrongType);
+        }
+        if !entry.rights.contains(need) {
+            return Err(Status::AccessDenied);
+        }
+        Ok(f(obj, entry.obj))
+    })
+    .ok_or(Status::BadHandle)??;
     Ok((
         ObjRef {
             id: entry.obj,
@@ -1529,6 +1553,7 @@ fn exception_queue(
         caller: None,
         serial: 0,
         out: 0,
+        taken: 0,
     });
     let put = reg.with_pair_settled(route.to(), Some(route.from()), |_, ps, _| {
         let (Some(KObj::Channel(p)), Some(mut mm)) = (ps.obj.as_mut(), msg.take()) else {
@@ -1591,6 +1616,57 @@ pub struct Received {
     /// The message was a `channel_call` request (L22): the calling thread and its call number, for the reader's caller to lend that thread's priority
     /// to the reader (DC1: the kernel checks the call is still live in the section that donates). Returned to the reader, kept nowhere else.
     pub lent: Option<(u64, u64)>,
+}
+
+/// Why a hot call (`ipc::hot`, OSP4 part 3) needs the full path: each is found before the call changed anything (but `ReleaseLeft`, a clean-up the
+/// call hands over after it finished), and each is rare: the full path (under `OBJ0`, which may allocate under a lock and destroy) makes the room or
+/// does the work, and the next hot call goes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Full {
+    /// The registry does not observe (a registration needs it; the kernel's observes from `prealloc`).
+    NotObserving,
+    /// A channel end's queue is full to its capacity: growing it is an allocation under the end's lock.
+    QueueRoom,
+    /// A channel end's call map has no room made for a `channel_call`'s entry.
+    CallRoom,
+    /// A socket end's buffer holds bytes and has no capacity left for the write's.
+    SocketRoom,
+    /// A port has no free slot and its slab is full to its capacity (`port_queue`).
+    PortRoom,
+    /// A port has bindings of destroyed objects to prune (freeing slots and index entries, and crediting their charge).
+    Prune,
+    /// A job refused a charge while credits are owed for destroyed objects (the full path applies them first, `settle`).
+    CreditsOwed,
+}
+
+/// What a hot call answers when it does not finish: the call's own error (as its `&mut Kobjs` entry point gives it), a read's buffers too small, or
+/// [`Full`]: run the call on the full path (nothing changed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotError {
+    Status(Status),
+    TooSmall { bytes: usize, handles: usize },
+    Full(Full),
+}
+
+impl From<Status> for HotError {
+    fn from(s: Status) -> Self {
+        HotError::Status(s)
+    }
+}
+
+impl HotError {
+    /// The error of a call made over the registry's own view (its `&mut Kobjs` entry point): it may allocate under a lock and has applied the credits,
+    /// so it never needs the full path; `TooSmall` is a read's, said by its own entry point.
+    pub(crate) fn own(self) -> Status {
+        match self {
+            HotError::Status(s) => s,
+            HotError::TooSmall { .. } => Status::BufferTooSmall,
+            HotError::Full(_) => {
+                debug_assert!(false, "the registry's own path needed the full path");
+                Status::NoMemory
+            }
+        }
+    }
 }
 
 /// Why a read could not deliver, with the sizes needed when the buffers were too small.
@@ -1700,7 +1776,7 @@ pub fn channel_write_from(
     jobs: &mut dyn JobsAt,
     caller: Option<(u64, u64)>,
 ) -> Result<(), Status> {
-    let route = channel_write_checks(reg, table, ch, data, handles)?;
+    let route = channel_write_checks(&**reg.cells(), table, ch, data, handles)?;
     channel_enqueue(reg, table, &route, data, handles, jobs, caller)
 }
 
@@ -1713,8 +1789,8 @@ pub fn channel_write_from(
     clippy::indexing_slicing,
     clippy::unreachable
 )] // INVARIANT: as `channel_write_from`
-fn channel_write_checks(
-    reg: &Kobjs,
+pub(crate) fn channel_write_checks(
+    cells: &dyn SlotCells<KObj>,
     table: &dyn Lookup,
     ch: Handle,
     data: &[u8],
@@ -1727,7 +1803,7 @@ fn channel_write_checks(
     let ch_entry = table.get(ch)?;
     handles_resolve(table, handles)?;
     // WRONG_TYPE (and the peer, in the same take).
-    let peer = match reg.with_obj(ch_entry.obj, |o| match o {
+    let peer = match crate::object::with_obj_in(cells, ch_entry.obj, |o| match o {
         KObj::Channel(c) => Some(c.peer),
         _ => None,
     }) {
@@ -1803,26 +1879,57 @@ fn channel_enqueue(
     jobs: &mut dyn JobsAt,
     caller: Option<(u64, u64)>,
 ) -> Result<(), Status> {
-    let (bytes, mut entries, mut gone) = stage_message(data, handles.len())?;
+    let (bytes, entries, gone) = stage_message(data, handles.len())?;
     settle(reg, jobs);
-    detach_all(reg, table, handles, &mut entries, &mut gone);
-    queue_or_restore(reg, (table, handles), jobs, route, (bytes, entries, caller))?;
+    let mut v = reg.view();
+    enqueue_staged(
+        &mut v,
+        table,
+        route,
+        (bytes, entries, gone),
+        handles,
+        jobs,
+        caller,
+    )
+    .map_err(HotError::own)
+}
+
+/// `channel_enqueue` over a view (the one implementation of the registry's write and the hot write, OSP4 part 3), the bytes staged and the room for
+/// the entries made (`stage_message`, before any lock): the handles detached from the sender's table (`HT`, held by the caller), the message queued in
+/// one take of the pair's locks (or the handles restored), then the handles' slots freed. The `Full` refusals come before anything changed.
+#[inline(never)]
+pub(crate) fn enqueue_staged(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    route: &PairTo,
+    (bytes, mut entries, mut gone): StagedMsg,
+    handles: &[Handle],
+    jobs: &mut dyn JobsAt,
+    caller: Option<(u64, u64)>,
+) -> Result<(), HotError> {
+    detach_all(v, table, handles, &mut entries, &mut gone);
+    queue_or_restore(v, (table, handles), jobs, route, (bytes, entries, caller))?;
     // Commit: the slots are freed, and the waiters and bindings made through these handles end (`handle_gone`). The objects were shaded as they left
     // (SW1's deletion barrier).
-    finish_all(reg, table, handles, &gone);
+    finish_all(v, table, handles, &gone);
     Ok(())
 }
 
 /// `channel_enqueue`'s commit: each held slot freed, and `handle_gone` for its object. A frame of its own (KT13).
 #[inline(never)]
-fn finish_all(reg: &mut Kobjs, table: &mut HandleTable, handles: &[Handle], gone: &[ObjId]) {
+fn finish_all(
+    reg: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    handles: &[Handle],
+    gone: &[ObjId],
+) {
     for (&h, &obj) in handles.iter().zip(gone.iter()) {
         table.finish_transfer(reg, h, obj);
     }
 }
 
 /// What `stage_message` makes: the message's bytes, room for its entries, room for their objects.
-type StagedMsg = (Vec<u8>, Vec<Entry>, Vec<ObjId>);
+pub(crate) type StagedMsg = (Vec<u8>, Vec<Entry>, Vec<ObjId>);
 
 /// What `commit_begin` gives: the end, its peer, the entries taken out of the message, and their handles in the reader's table.
 type Begun = (ObjId, Option<ObjId>, Vec<Entry>, Vec<Handle>);
@@ -1830,7 +1937,7 @@ type Begun = (ObjId, Option<ObjId>, Vec<Entry>, Vec<Handle>);
 /// Allocate before anything is charged or moved, so running out of memory changes nothing: the message's bytes, room for its `n` entries, and room for
 /// their objects (for the commit's `handle_gone` once the entries have gone with the message). A frame of its own (KT13).
 #[inline(never)]
-fn stage_message(data: &[u8], n: usize) -> Result<StagedMsg, Status> {
+pub(crate) fn stage_message(data: &[u8], n: usize) -> Result<StagedMsg, Status> {
     let mut bytes: Vec<u8> = Vec::new();
     bytes
         .try_reserve_exact(data.len())
@@ -1848,7 +1955,7 @@ fn stage_message(data: &[u8], n: usize) -> Result<StagedMsg, Status> {
 #[inline(never)]
 #[allow(clippy::expect_used)] // INVARIANT: validated by `channel_write_checks` under the same `HT`
 fn detach_all(
-    reg: &mut Kobjs,
+    reg: &mut View<'_, KObj>,
     table: &mut HandleTable,
     handles: &[Handle],
     entries: &mut Vec<Entry>,
@@ -1856,7 +1963,7 @@ fn detach_all(
 ) {
     for &h in handles {
         let e = table.detach_for_transfer(reg, h).expect("validated");
-        reg.debug_assert_not_white(e.obj);
+        reg.shared().debug_assert_not_white(e.obj);
         gone.push(e.obj);
         entries.push(e);
     }
@@ -1866,18 +1973,19 @@ fn detach_all(
 /// A frame of its own (KT13).
 #[inline(never)]
 fn queue_or_restore(
-    reg: &mut Kobjs,
+    reg: &mut View<'_, KObj>,
     (table, handles): (&mut HandleTable, &[Handle]),
     jobs: &mut dyn JobsAt,
     route: &PairTo,
     (data, entries, caller): (Vec<u8>, Vec<Entry>, Option<(u64, u64)>),
-) -> Result<(), Status> {
+) -> Result<(), HotError> {
     let mut msg = Some(Message {
         data,
         handles: entries,
         caller,
         serial: 0,
         out: 0,
+        taken: 0,
     });
     let r = enqueue_message(reg, jobs, route, &mut msg);
     if r.is_err() {
@@ -1903,32 +2011,83 @@ fn restore_all(table: &mut HandleTable, handles: &[Handle], msg: Option<Message>
 // INVARIANT: the sizes were bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES; the counts by the queue's limits
 #[inline(never)]
 fn enqueue_message(
-    reg: &mut Kobjs,
+    reg: &mut View<'_, KObj>,
     jobs: &mut dyn JobsAt,
     route: &PairTo,
     msg: &mut Option<Message>,
-) -> Result<(), Status> {
+) -> Result<(), HotError> {
     let cost = msg.as_ref().map_or(0, Message::cost);
-    let r = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
-        let job = ps.job();
-        let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
-            return refused(Err(Status::PeerClosed));
-        };
-        // (no message is not reached: looked at before anything is charged)
-        let Some(len) = msg.as_ref().map(|m| m.data.len()) else {
-            return refused(Err(Status::BadState));
-        };
-        if let Err(st) = admit_message(cx.shared, p, (job, jobs), len, cost) {
-            return refused(Err(st));
-        }
-        let Some(m) = msg.take() else {
-            // (not reached: looked at above; what was charged goes back)
-            unadmit_message(cx.shared, (job, jobs), cost);
-            return refused(Err(Status::BadState));
-        };
-        put_message(cx.shared, p, m)
+    // (a `channel_call`'s wait for the reply is registered on the sender's end in this take: room in its map first, before anything changes)
+    let call = reg.answer().call.is_some();
+    let r = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, me| {
+        enqueue_take(cx, (ps, me), msg, (jobs, call, cost))
     });
-    r.unwrap_or(Err(Status::PeerClosed))
+    r.unwrap_or(Err(Status::PeerClosed.into()))
+}
+
+/// `enqueue_message`'s take, both ends locked (a frame of its own: KT13).
+#[inline(never)]
+fn enqueue_take(
+    cx: &crate::observe::SettleCx<'_, KObj>,
+    (ps, me): (
+        &mut crate::object::Slot<KObj>,
+        Option<&mut crate::object::Slot<KObj>>,
+    ),
+    msg: &mut Option<Message>,
+    (jobs, call, cost): (&mut dyn JobsAt, bool, usize),
+) -> Settled<Result<(), HotError>> {
+    let job = ps.job();
+    let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
+        return refused(Err(Status::PeerClosed.into()));
+    };
+    // (no message is not reached: looked at before anything is charged)
+    let Some(len) = msg.as_ref().map(|m| m.data.len()) else {
+        return refused(Err(Status::BadState.into()));
+    };
+    if call {
+        if let Err(e) = call_room(cx.may_grow, me) {
+            return refused(Err(e));
+        }
+    }
+    admit_put(cx, p, msg, (job, jobs), (len, cost))
+}
+
+/// `enqueue_take`'s admission and put (a frame of its own: KT13).
+#[inline(never)]
+fn admit_put(
+    cx: &crate::observe::SettleCx<'_, KObj>,
+    p: &mut Channel,
+    msg: &mut Option<Message>,
+    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
+    (len, cost): (usize, usize),
+) -> Settled<Result<(), HotError>> {
+    if let Err(e) = admit_message(cx, p, (job, jobs), len, cost) {
+        return refused(Err(e));
+    }
+    let Some(m) = msg.take() else {
+        // (not reached: looked at above; what was charged goes back)
+        unadmit_message(cx.shared, (job, jobs), cost);
+        return refused(Err(Status::BadState.into()));
+    };
+    put_message(cx.shared, p, m)
+}
+
+/// Room in the sender's end's call map for a `channel_call`'s entry (made on the registry's own path, under `OBJ0`; looked at on a hot one: no room is
+/// the full path's). The sender's end gone: its peer's write finds that itself.
+fn call_room(may_grow: bool, me: Option<&mut crate::object::Slot<KObj>>) -> Result<(), HotError> {
+    let Some(map) = me.and_then(|s| s.obj.as_mut()).and_then(|o| o.call_map()) else {
+        return Ok(());
+    };
+    let room = if may_grow {
+        map.reserve(1).is_ok()
+    } else {
+        map.has_room(1)
+    };
+    match (room, may_grow) {
+        (true, _) => Ok(()),
+        (false, true) => Err(Status::NoMemory.into()),
+        (false, false) => Err(HotError::Full(Full::CallRoom)),
+    }
 }
 
 /// `enqueue_message`'s put, under the pair's locks, the message admitted: shaded, numbered and queued, and the pair's settle (a frame of its own: KT13).
@@ -1937,7 +2096,7 @@ fn put_message(
     shared: &crate::object::Shared<KObj>,
     p: &mut Channel,
     mut m: Message,
-) -> Settled<Result<(), Status>> {
+) -> Settled<Result<(), HotError>> {
     // (SW1: the objects the message carries are shaded as they go in, under the receiving end's lock: a pass that has traced this end already
     // still reaches them; the sender's table, which a pass may scan later, no longer holds them, OSP4 re-review)
     for e in &m.handles {
@@ -1948,7 +2107,7 @@ fn put_message(
     p.queued = p.queued.saturating_add(m.data.len());
     let arrived = txid_of(&m.data).map(|t| (t, serial));
     m.serial = serial;
-    p.queue.push_back(m);
+    p.queue.push_back(m); // (room made by `admit_message`)
     Settled {
         out: Ok(()),
         changed: true,
@@ -1961,31 +2120,47 @@ fn put_message(
 /// the receiving end's job charged `cost` (QUOTA), the queue's place for it (NO_MEMORY). Nothing taken on `Err`. A frame of its own (KT13).
 #[inline(never)]
 fn admit_message(
-    shared: &crate::object::Shared<KObj>,
+    cx: &crate::observe::SettleCx<'_, KObj>,
     p: &mut Channel,
     (job, jobs): (Option<JobId>, &mut dyn JobsAt),
     len: usize,
     cost: usize,
-) -> Result<(), Status> {
+) -> Result<(), HotError> {
+    let shared = cx.shared;
     if !p.has_room_for(len) {
-        return Err(Status::ShouldWait);
+        return Err(Status::ShouldWait.into());
+    }
+    // (the queue's place: grown under the lock only on the registry's own path; a hot write whose queue is full to its capacity goes to the full path,
+    // before anything is taken. K6)
+    if !cx.may_grow && p.queue.len() >= p.queue.capacity() {
+        return Err(HotError::Full(Full::QueueRoom));
     }
     // (the system-wide budget for queued data: a user must not be able to exhaust kernel memory; taken atomically, OSP4 re-review finding 3)
     if !shared.meter_try_add(cost) {
-        return Err(Status::NoMemory);
+        return Err(Status::NoMemory.into());
     }
     // (the job of the endpoint that receives the message pays for it, until it is read or the endpoint goes)
     if let Some(j) = job {
         if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost as u64)) {
             shared.meter_sub(cost);
-            return Err(e.status());
+            return Err(quota_or_full(cx, e.status()));
         }
     }
-    if p.queue.try_reserve(1).is_err() {
+    if cx.may_grow && p.queue.try_reserve(1).is_err() {
         unadmit_message(shared, (job, jobs), cost);
-        return Err(Status::NoMemory);
+        return Err(Status::NoMemory.into());
     }
     Ok(())
+}
+
+/// A job's refusal of a charge on a hot path while credits are owed (destroyed objects' charges not yet given back): the full path applies them first
+/// and asks again (`settle`), so the refusal is its to make.
+fn quota_or_full(cx: &crate::observe::SettleCx<'_, KObj>, st: Status) -> HotError {
+    if !cx.may_grow && st == Status::Quota && cx.shared.credits_owed() {
+        HotError::Full(Full::CreditsOwed)
+    } else {
+        HotError::Status(st)
+    }
 }
 
 /// What `admit_message` took, given back.
@@ -2041,8 +2216,8 @@ fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
     match txid {
         Some(t) => q
             .iter()
-            .position(|m| m.out == 0 && m.data.len() >= 4 && m.data[..4] == t.to_le_bytes()),
-        None => q.iter().position(|m| m.out == 0),
+            .position(|m| !m.is_held() && m.data.len() >= 4 && m.data[..4] == t.to_le_bytes()),
+        None => q.iter().position(|m| !m.is_held()),
     }
 }
 
@@ -2052,7 +2227,9 @@ fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
 fn pick_at(serial: Option<u64>, q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
     if let Some(serial) = serial {
         let at = q.partition_point(|m| m.serial < serial);
-        if q.get(at).is_some_and(|m| m.serial == serial && m.out == 0) {
+        if q.get(at)
+            .is_some_and(|m| m.serial == serial && !m.is_held())
+        {
             return Some(at);
         }
     }
@@ -2371,7 +2548,7 @@ fn commit_find(
             }
             let KObj::Channel(c) = o else { return None };
             let m = c.queue.iter_mut().find(|m| m.serial == claim.mark)?;
-            if m.out > 0 || m.handles.len() != claim.handles {
+            if m.is_held() || m.handles.len() != claim.handles {
                 return None;
             }
             // (SW1: the objects in flight are shaded as they leave the message, under the end's lock: a pass that traced this end before the take and
@@ -2432,7 +2609,7 @@ fn commit_take(
 fn take_serial(c: &mut Channel, mark: u64) -> Option<Message> {
     let i = c.queue.iter().position(|m| m.serial == mark)?;
     let msg = c.queue.remove(i)?;
-    c.queued = c.queued.saturating_sub(msg.data.len());
+    c.queued = c.queued.saturating_sub(msg.len());
     // (WOB1) a call's reply was read: its entry is complete
     if let Some(txid) = txid_of(&msg.data) {
         crate::observe::call_taken_in(&mut c.calls, txid, msg.serial);

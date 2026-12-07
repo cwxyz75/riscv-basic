@@ -140,6 +140,12 @@ impl<K: Ord + Copy, V> FMap<K, V> {
         Ok(())
     }
 
+    /// Is room made for the next `n` inserts (what `reserve(n)` makes), so that they allocate nothing? Allocates nothing itself (a caller under a lock
+    /// asks it and leaves the reserve to a path that may allocate).
+    pub fn has_room(&self, n: usize) -> bool {
+        self.spare.len() >= n && self.chunks.capacity().saturating_sub(self.chunks.len()) >= n
+    }
+
     /// `reserve(1)` and then the insert. Returns the value the key had.
     pub fn try_insert(&mut self, k: K, v: V) -> Result<Option<V>, NoMem> {
         self.reserve(1)?;

@@ -423,6 +423,44 @@ pub const fn pub_gen(word: u64) -> Option<u64> {
 /// kernel-byte charge of an object (MM5).
 pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>() + core::mem::size_of::<u64>(); // (the mark, kept in the cell since OSP4)
 
+/// What a handle table's moves need of the registry (the sweep's barrier, SW1, and the note of a removed handle, L21c): the registry itself (its `&mut`
+/// paths, under `OBJ0`: the object marked black and put on the marker's list) or a view over a caller's answer (`kcore::observe::View`: the object
+/// shaded grey, and the removal's wakes and binding notes collected in the answer). `HandleTable::insert`, `detach_for_transfer`, `finish_transfer`,
+/// `take_back` and `remove_for_transfer` take either.
+pub trait Barrier {
+    /// SW1: the object of a handle made or moved is reached by a running sweep.
+    fn shade(&mut self, id: ObjId);
+    /// KSC6: a handle went into a queue (an event that can make garbage).
+    fn note_transfer(&mut self);
+    /// A handle to `obj` was removed from table `table` (its value `handle`): the observers registered through it are woken and, when some port binds
+    /// the object, the bindings made through it are noted for ending.
+    fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64);
+}
+
+impl<B: Barrier + ?Sized> Barrier for &mut B {
+    fn shade(&mut self, id: ObjId) {
+        (**self).shade(id);
+    }
+    fn note_transfer(&mut self) {
+        (**self).note_transfer();
+    }
+    fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
+        (**self).handle_gone(obj, table, handle);
+    }
+}
+
+impl<T: Object> Barrier for Registry<T> {
+    fn shade(&mut self, id: ObjId) {
+        Registry::shade(self, id);
+    }
+    fn note_transfer(&mut self) {
+        Registry::note_transfer(self);
+    }
+    fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
+        Registry::handle_gone(self, obj, table, handle);
+    }
+}
+
 pub struct Registry<T: Object> {
     pub(crate) cells: alloc::sync::Arc<dyn SlotCells<T>>,
     /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the meter, the garbage events, the sweep's phase and epoch.
@@ -452,14 +490,11 @@ pub struct Registry<T: Object> {
     /// Credits for charged objects that were destroyed since the last `take_credits`:
     /// (job, bytes the object still held). One object per entry.
     credits: ChunkVec<(JobId, usize, u64)>,
-    /// The bindings of the object a cascade is telling (`Slot::binds`, copied in its one take of the object's lock): room for the most any object has,
-    /// made at each bind, so a cascade allocates nothing.
-    pub(crate) casc: ChunkVec<(ObjId, u32)>,
     /// Adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first).
     short_binds: u32,
     /// Handles removed since the last `take_gone` (L21c): the object, the identity of the table and the handle's value. Bindings of a port made through
     /// one of them end.
-    gone: ChunkVec<(ObjId, u64, u64)>, // (a teardown can close thousands in one section: blocks of at most the stated order, OD227 point 7)
+    pub(crate) gone: ChunkVec<(ObjId, u64, u64)>, // (a teardown can close thousands in one section: blocks of at most the stated order, OD227 point 7)
     /// The work list of `release` (objects whose last reference just went), kept between calls so a release never allocates.
     work: ChunkVec<ObjId>,
     /// The slices `release_step` has paid (one for each call that took a reference off `work`), by anyone: a close's own loop, the collector, a creating call's round.
@@ -583,6 +618,14 @@ pub struct Shared<T: Object> {
     greys: AtomicUsize,
     /// The observer records, one per admitted thread (`kcore::obsrec`): reached under the lock of the object whose list a record is on.
     pub(crate) recs: crate::obsrec::RecArena,
+    /// The observers' counts (`kcore::observe::ObsCounters`, OSP4 part 3).
+    obs: crate::observe::ObsCounters,
+    /// Credits owed for destroyed charged objects not yet applied to their jobs (the registry's `credits`, mirrored: a hot call that a job's quota
+    /// refuses while some are owed goes to the full path, which applies them first).
+    credits_owed: AtomicUsize,
+    /// Negative control (`fault-collect-restart`): the graph changed since the pass began (a note made with no `&mut Registry`), so the pass starts over.
+    #[cfg(feature = "fault-collect-restart")]
+    restart_due: core::sync::atomic::AtomicBool,
 }
 
 impl<T: Object> Shared<T> {
@@ -597,6 +640,10 @@ impl<T: Object> Shared<T> {
             epoch: AtomicU64::new(0),
             greys: AtomicUsize::new(0),
             recs: crate::obsrec::RecArena::new(OBS_RECS_FIRST),
+            obs: crate::observe::ObsCounters::default(),
+            credits_owed: AtomicUsize::new(0),
+            #[cfg(feature = "fault-collect-restart")]
+            restart_due: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -612,6 +659,54 @@ impl<T: Object> Shared<T> {
             epoch: AtomicU64::new(self.epoch()),
             greys: AtomicUsize::new(self.greys()),
             recs: self.recs.grown(cap),
+            obs: self.obs.copy(),
+            credits_owed: AtomicUsize::new(self.credits_owed.load(SeqCst)),
+            #[cfg(feature = "fault-collect-restart")]
+            restart_due: core::sync::atomic::AtomicBool::new(self.restart_due.load(SeqCst)),
+        }
+    }
+
+    /// KSC6 with no `&mut Registry`: a handle went into a queue (`Barrier::note_transfer` of a view).
+    pub fn note_transfer(&self) {
+        self.note_event();
+        #[cfg(feature = "fault-collect-restart")]
+        self.restart_due.store(true, SeqCst);
+    }
+
+    /// A debug check of a message's handles as they go into a queue during a sweep: none is white (`Registry::debug_assert_not_white`).
+    pub fn debug_assert_not_white(&self, id: ObjId) {
+        debug_assert!(
+            self.phase() == Phase::Idle
+                || self.cells.published(id.index) != Some(id.gen)
+                || self.reached(id.index, self.epoch()),
+            "a white object is going into a queued message during a sweep"
+        );
+    }
+
+    /// The observers' counts.
+    pub fn obs_counters(&self) -> &crate::observe::ObsCounters {
+        &self.obs
+    }
+
+    /// Are credits owed (destroyed charged objects not yet applied to their jobs)?
+    pub fn credits_owed(&self) -> bool {
+        self.credits_owed.load(SeqCst) != 0
+    }
+
+    /// The threads whose wakes found no room in a caller's answer (`kcore::observe::Answer::owed`): each flagged record's flag is taken and its
+    /// thread given to `f`, after the caller's locks. O(records); only for a call whose answer overflowed.
+    pub fn take_owed(&self, f: &mut dyn FnMut(crate::observe::Tid)) {
+        if self.obs.owed() == 0 {
+            return;
+        }
+        for i in 0..self.recs.capacity() {
+            let i = i as u32;
+            if self.recs.take_owed(i) {
+                self.obs.take_owed_one();
+                if let Some(t) = self.recs.thread(i) {
+                    f(t);
+                }
+            }
         }
     }
 
@@ -699,6 +794,11 @@ impl<T: Object> Shared<T> {
     /// Count `n` port units (OF3).
     pub fn port_units_add(&self, n: u64) {
         self.port_units.fetch_add(n, Relaxed);
+    }
+
+    /// The port units' counter (the observers' cascade adds to it with no `T`).
+    pub(crate) fn port_units_cell(&self) -> &AtomicU64 {
+        &self.port_units
     }
 
     fn phase(&self) -> Phase {
@@ -876,7 +976,6 @@ impl<T: Object> Registry<T> {
             graveyard: ChunkVec::new(),
             cap: abi::limits::MAX_OBJECTS,
             credits: ChunkVec::new(),
-            casc: ChunkVec::new(),
             short_binds: 0,
             gone: ChunkVec::new(),
             work: ChunkVec::new(),
@@ -944,30 +1043,34 @@ impl<T: Object> Registry<T> {
 
     /// Has a handle been removed whose bindings have not ended yet (`take_gone`)? The section's end (`user::wake`) ends them before the lock is let go.
     pub fn gone_pending(&self) -> bool {
-        !self.gone.is_empty()
+        !self.gone.is_empty() || !self.obs.ans.gone().is_empty()
     }
 
-    /// The handles removed since the last call (oldest first), for ending the bindings made through them.
+    /// The handles removed since the last call (oldest first), for ending the bindings made through them: the registry's own, and those its view
+    /// noted in its answer (`View::handle_gone` on the `&mut Kobjs` paths that run over a view).
     pub fn take_gone(&mut self) -> ChunkVec<(ObjId, u64, u64)> {
+        if !self.obs.ans.gone().is_empty() {
+            let mut a = core::mem::take(&mut self.obs.ans);
+            self.absorb_gone(&mut a);
+            self.obs.ans = a;
+        }
         core::mem::take(&mut self.gone)
     }
 
-    /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list (made at its first bind) and in the cascade's scratch.
+    /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list (made at its first bind). A cascade walks the list under the
+    /// object's lock and needs no room of its own (OSP4 part 3).
     pub fn bound_reserve(&mut self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
-        let have = self
-            .with_slot(obj, |s| {
-                if s.binds.is_none() {
-                    s.binds = Some(
-                        crate::fbox::FBox::try_new(crate::fmap::FMap::new())
-                            .map_err(|_| crate::fmap::NoMem)?,
-                    );
-                }
-                let b = s.binds.as_mut().ok_or(crate::fmap::NoMem)?;
-                b.reserve(1)?;
-                Ok(b.len().saturating_add(1))
-            })
-            .unwrap_or(Ok(0))?;
-        self.casc.try_reserve(have.saturating_sub(self.casc.len()))
+        self.with_slot(obj, |s| {
+            if s.binds.is_none() {
+                s.binds = Some(
+                    crate::fbox::FBox::try_new(crate::fmap::FMap::new())
+                        .map_err(|_| crate::fmap::NoMem)?,
+                );
+            }
+            let b = s.binds.as_mut().ok_or(crate::fmap::NoMem)?;
+            b.reserve(1)
+        })
+        .unwrap_or(Ok(()))
     }
 
     /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made): one take of `obj`'s lock, its list and its count.
@@ -1020,30 +1123,6 @@ impl<T: Object> Registry<T> {
         .flatten()
     }
 
-    /// `obj`'s bindings into the cascade's scratch, in one take (a destroyed `obj`'s too: its list stays for the ports to end). The scratch is in
-    /// blocks too (`ChunkVec`), with room made at each bind for the most any object has.
-    pub(crate) fn binds_to_scratch(&mut self, obj: ObjId) -> ChunkVec<(ObjId, u32)> {
-        let mut out = core::mem::take(&mut self.casc);
-        out.clear();
-        let f = |s: &mut Slot<T>| {
-            let Some(b) = s.binds.as_ref() else {
-                return;
-            };
-            if out.capacity() >= b.len() {
-                for (k, _) in b.iter() {
-                    out.push(*k); // (room: checked above)
-                }
-            } else {
-                debug_assert!(
-                    false,
-                    "the cascade's scratch has room for every object's bindings"
-                );
-            }
-        };
-        self.with_binds(obj, f);
-        out
-    }
-
     /// `f` on the slot of `obj` for its list of bindings: while it lives, and after it died until its slot is used again (its bindings outlive it until the
     /// ports end them: `end_bindings_made_through`, the prune; a new object in the slot starts with none).
     fn with_binds<R>(&self, obj: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
@@ -1063,11 +1142,6 @@ impl<T: Object> Registry<T> {
         .flatten()
     }
 
-    /// Give the scratch back.
-    pub(crate) fn binds_scratch_back(&mut self, v: ChunkVec<(ObjId, u32)>) {
-        self.casc = v;
-    }
-
     /// Does `obj`'s list have the binding in `slot` of `port` (audits)?
     pub fn bound_has(&self, obj: ObjId, port: ObjId, slot: u32) -> bool {
         self.with_slot(obj, |s| {
@@ -1082,11 +1156,6 @@ impl<T: Object> Registry<T> {
     pub fn bound_largest_block(&self, obj: ObjId) -> usize {
         self.with_slot(obj, |s| s.binds.as_ref().map_or(0, |b| b.largest_block()))
             .unwrap_or(0)
-    }
-
-    /// The largest block of the cascade's scratch, in bytes (as `bound_largest_block`).
-    pub fn casc_largest_block(&self) -> usize {
-        self.casc.largest_block()
     }
 
     /// Did an add find no reserved room (it must never: `bound_reserve` comes first)?
@@ -1198,7 +1267,7 @@ impl<T: Object> Registry<T> {
         let key = obj.track_key();
         let id = self.place(obj, job, koid, born_mark);
         // (WOB1) a new object shows what its own state shows (a pair's ends are settled when they are linked)
-        if self.obs.enabled {
+        if self.observing() {
             let word = self.derived_word(id).unwrap_or(0);
             self.with_slot(id, |s| s.sig = word);
         }
@@ -1435,6 +1504,7 @@ impl<T: Object> Registry<T> {
 
     /// The same credits, drained in place: the vector keeps its capacity, so the next destruction of a charged object does not allocate.
     pub fn drain_credits(&mut self) -> crate::chunkvec::Drain<'_, (JobId, usize, u64)> {
+        self.shared.credits_owed.store(0, SeqCst);
         self.credits.drain_all()
     }
 
@@ -1519,6 +1589,13 @@ impl<T: Object> Registry<T> {
         self.slices_paid
     }
 
+    /// A destroyed charged object's credit, owed until the next `settle` (and counted in `Shared::credits_owed`). A frame of its own (KT13).
+    #[inline(never)]
+    fn push_credit(&mut self, job: JobId, bytes: usize, record: u64) {
+        self.shared.credits_owed.fetch_add(1, SeqCst);
+        self.credits.push((job, bytes, record));
+    }
+
     /// References owed by earlier bounded releases.
     pub fn owed(&self) -> usize {
         self.work.len()
@@ -1563,11 +1640,11 @@ impl<T: Object> Registry<T> {
                 self.obs_port_gone();
             }
             if let Some(job) = charged {
-                self.credits.push((
+                self.push_credit(
                     job,
                     obj.charged_bytes().saturating_add(q_charged),
                     obj.record_bytes(),
-                ));
+                );
             }
             if !retire {
                 self.give_slot(id.index);
@@ -2177,7 +2254,7 @@ impl<T: Object> Registry<T> {
         self.slices = self.slices.wrapping_add(1);
         // (KSC6's negative control: a pass that starts over whenever the graph changed. Under churn that never stops, it never ends: condition 2 of the design note)
         #[cfg(feature = "fault-collect-restart")]
-        if self.restart_due {
+        if self.restart_due || self.shared.restart_due.swap(false, SeqCst) {
             self.restart_due = false;
             self.shared.epoch.fetch_add(1, SeqCst);
             self.mark_work.clear();
@@ -2404,11 +2481,11 @@ impl<T: Object> Registry<T> {
         self.untrack(&obj, id);
         self.watch_ended(&obj);
         if let Some(job) = job {
-            self.credits.push((
+            self.push_credit(
                 job,
                 obj.charged_bytes().saturating_add(q_charged),
                 obj.record_bytes(),
-            ));
+            );
         }
         if !retire {
             self.give_slot(index);
@@ -2433,6 +2510,65 @@ impl<T: Object> Registry<T> {
 
 /// `Registry::with_slot_pair` over a store of cells alone (so a caller can hold other parts of the registry while it runs): `f` gets `a`'s and `b`'s
 /// slots (`None` for one that is not live), both locked, the lower index first; `a == b`'s index takes one lock.
+/// `Registry::at` over the cells alone: `f` on slot `i` under its lock, whatever it holds.
+pub(crate) fn at_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    i: u32,
+    f: impl FnOnce(&mut Slot<T>) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    cells.with(i, &mut |s| {
+        if let Some(f) = f.take() {
+            out = Some(f(s));
+        }
+    });
+    out
+}
+
+/// `Registry::with_slot` over the cells alone.
+pub(crate) fn with_slot_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    id: ObjId,
+    f: impl FnOnce(&mut Slot<T>) -> R,
+) -> Option<R> {
+    at_in(cells, id.index, |s| {
+        (s.gen == id.gen && s.obj.is_some()).then(|| f(s))
+    })
+    .flatten()
+}
+
+/// `Registry::with_obj` over the cells alone.
+pub(crate) fn with_obj_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    id: ObjId,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    at_in(cells, id.index, |s| {
+        if s.gen != id.gen {
+            return None;
+        }
+        s.obj.as_mut().map(f)
+    })
+    .flatten()
+}
+
+/// `Registry::with_q` over the cells alone.
+pub(crate) fn with_q_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    id: ObjId,
+    f: impl FnOnce(&mut T::Q) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    cells.with_q_of(id, &mut |q| {
+        if let Some(f) = f.take() {
+            out = Some(f(q));
+        }
+    });
+    out
+}
+
 pub(crate) fn slot_pair<T: Object, R>(
     cells: &dyn SlotCells<T>,
     a: ObjId,

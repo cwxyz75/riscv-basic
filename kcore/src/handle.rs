@@ -13,7 +13,7 @@
 
 use crate::chunkvec::ChunkVec;
 use crate::hview::{CellDir, Lookup};
-use crate::object::{ObjId, Object, Registry};
+use crate::object::{Barrier, ObjId, Object, Registry};
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
@@ -324,9 +324,9 @@ impl HandleTable {
     /// forgotten (MM10): while a sweep runs, a new handle shades its object, or a handle moved out of a queued message could hide the
     /// object from the marker.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: s is a free slot index or the new last slot; live is at most the table's limit
-    pub fn insert<T: Object>(
+    pub fn insert<B: Barrier + ?Sized>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut B,
         obj: ObjId,
         rights: Rights,
     ) -> Result<Handle, Status> {
@@ -647,9 +647,9 @@ impl HandleTable {
     /// Take a handle out of the table to send it somewhere (needs TRANSFER). The
     /// reference goes with the returned entry.
     #[allow(clippy::expect_used, clippy::indexing_slicing)] // INVARIANT: the slot was resolved by `decode` just above (in range and occupied)
-    pub fn remove_for_transfer<T: Object>(
+    pub fn remove_for_transfer<B: Barrier + ?Sized>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut B,
         h: Handle,
     ) -> Result<Entry, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
@@ -676,9 +676,9 @@ impl HandleTable {
     /// `finish_transfer` ends it. The caller holds this table's lock (`HT`) from here to the end, which is what keeps every other path off the held slot.
     /// The object is shaded as it leaves (SW1's deletion barrier, as `remove_for_transfer`).
     #[allow(clippy::expect_used, clippy::indexing_slicing)] // INVARIANT: the slot was resolved by `decode` just above (in range and occupied)
-    pub fn detach_for_transfer<T: Object>(
+    pub fn detach_for_transfer<B: Barrier + ?Sized>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut B,
         h: Handle,
     ) -> Result<Entry, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
@@ -710,7 +710,7 @@ impl HandleTable {
     /// A transfer made: the slot `detach_for_transfer` held is freed (its generation moves on, so the value stops working), and the waiters and bindings
     /// made through the handle end (`handle_gone`, as for `remove_for_transfer`). The reference went with the message.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: `h` was detached from this table, so its slot is in range and counted live; gen is below GENERATIONS while the slot is in use
-    pub fn finish_transfer<T: Object>(&mut self, reg: &mut Registry<T>, h: Handle, obj: ObjId) {
+    pub fn finish_transfer<B: Barrier + ?Sized>(&mut self, reg: &mut B, h: Handle, obj: ObjId) {
         let slot = ((h.0 & SLOT_MASK) as usize).saturating_sub(1);
         let s = &mut self.slots[slot];
         debug_assert!(
@@ -730,9 +730,9 @@ impl HandleTable {
 
     /// Undo an `insert` whose handle the caller never saw (OD161: a read whose copy of the handle numbers failed puts the message's handles back):
     /// the slot is freed and its reference moves back to the caller, whatever the rights. The barriers are those of `remove_for_transfer`.
-    pub fn take_back<T: Object>(
+    pub fn take_back<B: Barrier + ?Sized>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut B,
         h: Handle,
     ) -> Result<Entry, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;

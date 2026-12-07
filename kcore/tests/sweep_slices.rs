@@ -326,9 +326,9 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
         let (near, far) = channel_create(&mut reg, &mut t1).unwrap();
         let ev = event_create(&mut reg, &mut t1).unwrap();
         channel_write(&mut reg, &mut t1, near, b"", &[ev]).unwrap();
-        let e = t1.remove_for_transfer(&mut reg, far).unwrap();
+        let e = t1.remove_for_transfer(&mut *reg, far).unwrap();
         let mut t0 = tables[0].lock().unwrap();
-        t0.insert(&mut reg, e.obj, e.rights).unwrap()
+        t0.insert(&mut *reg, e.obj, e.rights).unwrap()
     };
     // a sweep that begins now: its roots are shaded a table at a time
     {

@@ -84,6 +84,8 @@ struct Cell {
     next: AtomicU32,
     prev: AtomicU32,
     cnext: AtomicU32,
+    /// A wake of this record found no room in a caller's answer (`Shared::take_owed`).
+    owed: AtomicBool,
 }
 
 impl Cell {
@@ -100,6 +102,7 @@ impl Cell {
             next: AtomicU32::new(NIL),
             prev: AtomicU32::new(NIL),
             cnext: AtomicU32::new(NIL),
+            owed: AtomicBool::new(false),
         }
     }
 }
@@ -253,6 +256,23 @@ impl RecArena {
         }
     }
 
+    /// Flag record `i` owed (a wake that found no room in a caller's answer). Whether it already was.
+    pub fn set_owed(&self, i: u32) -> bool {
+        self.cell(i as usize)
+            .is_some_and(|c| c.owed.swap(true, Relaxed))
+    }
+
+    /// Take record `i`'s owed flag: whether it was set.
+    pub fn take_owed(&self, i: u32) -> bool {
+        self.cell(i as usize)
+            .is_some_and(|c| c.owed.swap(false, Relaxed))
+    }
+
+    /// Is record `i` flagged owed?
+    pub fn is_owed(&self, i: u32) -> bool {
+        self.cell(i as usize).is_some_and(|c| c.owed.load(Relaxed))
+    }
+
     /// A table of `cap` records holding this one's first records (growth, while the registry is the table's only owner).
     pub fn grown(&self, cap: usize) -> RecArena {
         let a = RecArena::new(cap.max(self.capacity()));
@@ -260,6 +280,9 @@ impl RecArena {
             let i = i as u32;
             if let Some(r) = self.get(i) {
                 a.set(i, r);
+            }
+            if self.is_owed(i) {
+                a.set_owed(i);
             }
         }
         a

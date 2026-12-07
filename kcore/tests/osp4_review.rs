@@ -49,13 +49,8 @@ fn bindings_of_one_object_stay_in_blocks_of_the_stated_order() {
         "the object's bindings hold a block of {} bytes",
         reg.bound_largest_block(obj)
     );
-    // a touch tells every binding through the cascade's scratch: it too is in blocks
+    // a touch tells every binding, walking the object's own list under its lock (no scratch since OSP4 part 3)
     event_signal(&mut reg, &t, event, 0, 1 << 24).unwrap();
-    assert!(
-        reg.casc_largest_block() <= BLOCK_BYTES,
-        "the cascade's scratch holds a block of {} bytes",
-        reg.casc_largest_block()
-    );
     assert_eq!(reg.bound_short_inserts(), 0);
     audit_bound_index(&reg).unwrap();
     // removals (one port's bindings, from the middle of the order) leave the others whole and in order
