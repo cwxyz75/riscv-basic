@@ -173,15 +173,12 @@ impl KernelMachine {
 
     /// `read_cpu` for a thread handle: its CPU time and scheduling state, if it lives. A frame of its own (KT13).
     #[inline(never)]
-    fn read_thread(&mut self, s: &UserState, handles: &kcore::handle::HandleTable, h: Handle) {
+    fn read_thread(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = match s.objs.get(obj) {
-            Some(ipc::KObj::Thread(t)) => t.tid,
-            _ => None,
-        }
-        .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        let tid = ipc::thread_object_tid(&s.objs, obj)
+            .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
         if let Some(t) = tid {
             if !self.room(1) {
                 return;
@@ -193,20 +190,12 @@ impl KernelMachine {
 
     /// `read_cpu` for the NAME topic on a handle: the display name of the thread it names, if it names a live one. A frame of its own (KT13).
     #[inline(never)]
-    fn read_thread_label(
-        &mut self,
-        s: &UserState,
-        handles: &kcore::handle::HandleTable,
-        h: Handle,
-    ) {
+    fn read_thread_label(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
         let Ok((obj, pid, ..)) = ipc::thread_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
             return;
         };
-        let tid = match s.objs.get(obj) {
-            Some(ipc::KObj::Thread(t)) => t.tid,
-            _ => None,
-        }
-        .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+        let tid = ipc::thread_object_tid(&s.objs, obj)
+            .filter(|t| s.procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
         if let Some(t) = tid {
             if let Some(n) = thread::user_name(t) {
                 self.after = After::Label(t, n);
@@ -216,7 +205,7 @@ impl KernelMachine {
 
     /// `read_cpu` for a process handle: the CPU time of each of its live threads. A frame of its own (KT13).
     #[inline(never)]
-    fn read_process(&mut self, s: &UserState, handles: &kcore::handle::HandleTable, h: Handle) {
+    fn read_process(&mut self, s: &UserState, handles: &dyn kcore::hview::Lookup, h: Handle) {
         let Ok((pid, ..)) = ipc::process_cpu_info(&s.objs, handles, h, Rights::INSPECT) else {
             return;
         };
@@ -337,19 +326,29 @@ fn map_info_call(a: [u64; 6]) -> Reply {
     ) -> Result<R, Status> {
         locked_state(|s| -> Result<R, Status> {
             let me = caller_pid(s)?;
-            let mut machine = KernelMachine::default();
             let mut held = own(s, me)?;
-            let mut mem = crate::vmofam::Session::call();
-            let mut ctx = ksys::PCtx {
-                objs: &mut s.objs,
-                procs: &mut s.procs,
-                spaces: &mut held,
-                me,
-                mem: &mut mem,
-                machine: &mut machine,
-            };
-            Ok(f(&mut ctx))
+            Ok(run(s, me, &mut held, f))
         })
+    }
+    // (the context in a frame of its own: the spaces' record is the section's)
+    #[inline(never)]
+    fn run<R>(
+        s: &mut UserState,
+        me: u64,
+        held: &mut AsLocks,
+        f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+    ) -> R {
+        let mut machine = KernelMachine::default();
+        let mut mem = crate::vmofam::Session::call();
+        let mut ctx = ksys::PCtx {
+            objs: &mut s.objs,
+            procs: &mut s.procs,
+            spaces: held,
+            me,
+            mem: &mut mem,
+            machine: &mut machine,
+        };
+        f(&mut ctx)
     }
     let mut call = ksys::MapInfoCall::default();
     // (the first section: the handle resolved first, then the target's space alone, T335; the copy-on-write sync is the call's tail's, which every call runs)
@@ -379,10 +378,48 @@ fn map_info_call(a: [u64; 6]) -> Reply {
     }
 }
 
-/// One part of `vmo_range_call` under the locks the part needs: `own` is the address space to hold (none for A and C); `f` gets the call's context.
+/// The kind of memory session a walk's visit runs in: a call's (a pager need goes to the store's slot) or a local one (the sweeps', the copy sync's).
+#[derive(Clone, Copy)]
+enum VisitKind {
+    Call,
+    Local,
+}
+
+/// One visit of a walk over a VMO's mappings (T335 A, C, E; the reclaim and swap sweeps' aging and unmapping), with **no object lock** (OSP5 item 3,
+/// INVARIANTS PT2): the owner's cell found in the process table's index with no lock (`AsLocks::of`: a walker's share, which the owner's teardown waits
+/// for before it vacates the cell), its `AS` lock, then the family's (`f`'s memory session), asked once the `AS` lock is held whether the owner is still
+/// in the table (`super::Index`: a process removed before is skipped, as the object lock's look skipped it), the change and the shootdown of the harts
+/// that ran the space before the locks go (TLB2). Interrupts are off for the section, as they were under the object lock. Nothing else of the object
+/// lock's is read: the visit is the owner's space and the family's pages. A frame of its own (KT13).
+#[inline(never)]
+fn visit_section<R>(
+    owner: u64,
+    kind: VisitKind,
+    f: impl FnOnce(
+        (&super::Index, &mut ksys::Spaces),
+        &mut dyn MemAccess<kmem::DirectMap>,
+        &mut KernelMachine,
+    ) -> R,
+) -> R {
+    let was = irq::save_and_disable();
+    let mut machine = KernelMachine::default();
+    let mut held = AsLocks::of(owner);
+    let mut mem = match kind {
+        VisitKind::Call => crate::vmofam::Session::call(),
+        VisitKind::Local => crate::vmofam::Session::local(),
+    };
+    let r = f((&super::Index, &mut *held), &mut mem, &mut machine);
+    // (the memory locks before the space's: the order they were taken in, reversed)
+    drop(mem);
+    drop(held);
+    irq::restore(was);
+    r
+}
+
+/// One part of `vmo_range_call` (and of a walk) under the object lock and the memory locks, no address space (B's visits are `visit_section`s); `f` gets
+/// the call's context.
 fn range_section<R>(
     must: bool, // (false for C: the frames taken must go back whatever became of the caller)
-    own: Option<u64>,
     f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
 ) -> Result<R, Status> {
     locked_state(|s| -> Result<R, Status> {
@@ -392,10 +429,8 @@ fn range_section<R>(
             caller_pid(s).unwrap_or(0)
         };
         let mut machine = KernelMachine::default();
-        let mut held = match own {
-            Some(pid) => AsLocks::one(s, pid),
-            None => AsLocks::none(),
-        };
+        // (no space: a walk's visits are sections of their own with no object lock, `visit_section`)
+        let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::call();
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
@@ -416,7 +451,7 @@ fn range_section<R>(
 /// leaves the batches before it done.
 #[inline(never)] // (KT13: its batch of frames must not sit in the frame of a caller on every call's path)
 fn vmo_range_call(n: usize, a: [u64; 6]) -> Reply {
-    let call = match range_section(true, None, |ctx| ksys::vmo_range_begin(ctx, n, a)) {
+    let call = match range_section(true, |ctx| ksys::vmo_range_begin(ctx, n, a)) {
         Ok(Ok(Some(c))) => c,
         Ok(Ok(None)) => return Ok((None, None)),
         Ok(Err(e)) | Err(e) => return bad(e),
@@ -453,13 +488,11 @@ fn range_batch(
     batch: &mut ksys::RangeBatch,
 ) -> Result<bool, Status> {
     // A
-    range_section(true, None, |ctx| ksys::vmo_range_take(ctx, call, batch))??;
+    range_section(true, |ctx| ksys::vmo_range_take(ctx, call, batch))??;
     // B (a failure here stops the walk, not the batch: C still runs, or the frames taken would never go back)
     let walked = range_walk(n, call, batch);
     // C
-    let done = range_section(false, None, |ctx| {
-        ksys::vmo_range_finish(ctx, n, call, batch)
-    })??;
+    let done = range_section(false, |ctx| ksys::vmo_range_finish(ctx, n, call, batch))??;
     walked?;
     Ok(done)
 }
@@ -470,9 +503,7 @@ fn range_batch(
 #[inline(never)]
 fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) -> Result<(), Status> {
     loop {
-        let visit = match range_section(true, None, |ctx| {
-            ksys::vmo_range_next_owner(ctx, call, batch)
-        })? {
+        let visit = match range_section(true, |ctx| ksys::vmo_range_next_owner(ctx, call, batch))? {
             WalkStep::Visit(v) => v,
             // (the step's budget is spent, KW1: nothing is held; a preemption point, then the walk goes on from its cursor)
             WalkStep::NotYet => {
@@ -481,9 +512,10 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) -> 
             }
             WalkStep::Done => return Ok(()),
         };
-        range_section(true, Some(visit.owner), |ctx| {
-            ksys::vmo_range_unmap_owner(ctx, n, batch, visit)
-        })?;
+        // (a section of the owner's `AS` and the family's lock alone, no object lock: OSP5 item 3)
+        visit_section(visit.owner, VisitKind::Call, |owners, mem, machine| {
+            ksys::vmo_range_unmap_in(owners, mem, machine, (n, batch), visit)
+        });
     }
 }
 
@@ -511,7 +543,7 @@ fn range_finish_call(call: ksys::RangeCall, ok: bool) -> bool {
 #[inline(never)]
 pub(super) fn walk_run(mut w: ksys::VmoWalk) {
     loop {
-        let v = match range_section(false, None, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
+        let v = match range_section(false, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
             Ok(WalkStep::Visit(v)) => v,
             // (the step's budget is spent, KW1: a preemption point with nothing held, then on from the cursor)
             Ok(WalkStep::NotYet) => {
@@ -520,8 +552,8 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
             }
             Ok(WalkStep::Done) | Err(_) => break,
         };
-        let _ = range_section(false, Some(v.owner), |ctx| {
-            ksys::walks::walk_visit_in(ctx, &w, v)
+        visit_section(v.owner, VisitKind::Call, |owners, mem, machine| {
+            ksys::walks::walk_visit(owners, mem, machine, &w, v)
         });
         // (the switch point between two spaces: nothing is held)
         irq::window();
@@ -530,7 +562,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
         w.end,
         ksys::WalkEnd::Snapshot { .. } | ksys::WalkEnd::Writeback
     ) {
-        let _ = range_section(false, None, |ctx| ksys::walks::walk_end_in(ctx, &w));
+        let _ = range_section(false, |ctx| ksys::walks::walk_end_in(ctx, &w));
         // (the threads the walk held off are woken, and their lends to this thread go)
         if let ksys::WalkEnd::Snapshot { source, child } = w.end {
             super::fence::ended(&[source, child]);
@@ -545,7 +577,7 @@ pub(super) fn walk_run(mut w: ksys::VmoWalk) {
 #[inline(never)]
 fn snapshot_run(sc: (u64, u64)) {
     let mut w = ksys::VmoWalk::EMPTY;
-    let _ = range_section(false, None, |ctx| {
+    let _ = range_section(false, |ctx| {
         ksys::walks::snapshot_walk_begin(ctx, sc, &mut w)
     });
     walk_run(w);
@@ -598,8 +630,8 @@ fn reclaim_step(between: Between) -> Option<u64> {
     loop {
         match reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
             WalkStep::Visit(v) => {
-                reclaim_section(Some(v.owner), |c| {
-                    ksys::reclaim::reclaim_age_owner(c, &mut step, v)
+                visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
+                    ksys::reclaim::reclaim_age_in(owners, mem, machine, &mut step, v)
                 });
             }
             // (the step's budget is spent, KW1: this pass's own point, nothing held)
@@ -711,8 +743,8 @@ fn swap_step(between: Between) -> Option<u64> {
     loop {
         match reclaim_section(None, |c| ksys::reclaim::reclaim_age_next(c, &mut step)) {
             WalkStep::Visit(v) => {
-                reclaim_section(Some(v.owner), |c| {
-                    ksys::reclaim::reclaim_age_owner(c, &mut step, v)
+                visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
+                    ksys::reclaim::reclaim_age_in(owners, mem, machine, &mut step, v)
                 });
             }
             // (the step's budget is spent, KW1: this pass's own point, nothing held)
@@ -754,7 +786,9 @@ fn swap_out_page(vmo: u64, page: u64, between: Between) -> kcore::swap::Stage {
     loop {
         match reclaim_section(None, |c| ksys::swap::swap_unmap_next(c, vmo, &mut walk)) {
             WalkStep::Visit(v) => {
-                reclaim_section(Some(v.owner), |c| ksys::swap::swap_unmap_owner(c, v))
+                visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
+                    ksys::swap::swap_unmap_in(owners, mem, machine, v)
+                })
             }
             // (the step's budget is spent, KW1: this pass's own point, nothing held; the page stays in transit, its frame pinned)
             WalkStep::NotYet => between.point(),
@@ -865,6 +899,7 @@ fn large_section_asking<R>(
         } else {
             caller_pid(s).unwrap_or(0)
         };
+        let _ht = super::htlocks::TableLocks::one(s, me); // (the finish makes the handle in the caller's table: `HT` before the memory locks)
         let mut machine = KernelMachine::default();
         let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::call();
@@ -1383,6 +1418,19 @@ fn process_table_locked(
     walk: &mut Option<(u64, u64)>,
 ) -> Reply {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
+    let _ht = super::htlocks::TableLocks::of_call(s, me, n, &a); // (`HT` before `AS` and the memory locks; a clone's source and target)
+    table_call_machine(s, me, n, a, walk)
+}
+
+/// The call with its machine (a frame of its own, KT13: the table locks of the caller are held by the frame above).
+#[inline(never)]
+fn table_call_machine(
+    s: &mut UserState,
+    me: u64,
+    n: usize,
+    a: [u64; 6],
+    walk: &mut Option<(u64, u64)>,
+) -> Reply {
     let mut machine = KernelMachine::default();
     if n == nr::OBJECT_SET_NAME {
         machine.current_tid = thread::current(); // (handle 0 names the calling thread, OF6)
@@ -1474,7 +1522,9 @@ fn proc_call_in(
 /// After a call or a fault, and before a thread blocks or ends: what the thread owes before it runs on. The copies it logged are synced by it (COW1,
 /// T335 slice E, OD285: `copy_sync`); one look at its own record when it owes nothing.
 pub(crate) fn cow_sync() {
-    if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+    if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire)
+        || crate::percpu::owed(|_, o| o.drain_owed())
+    {
         drain_dying();
     }
     // (IOMMU6) a device domain whose last handle went in this call or fault is destroyed before the thread is back in user mode (6.3)
@@ -1499,14 +1549,27 @@ fn send_notices() {
 }
 
 /// Give back the pages of the VMOs whose last reference went (T207 PR 3c), a batch at a time under the memory locks, with the switch point between
-/// batches; nothing is held at it. Run at the tail of every call and fault, so no thread is back in user mode with its VMO still draining.
+/// batches; nothing is held at it. Run by `cow_sync` at the tail of a full call or fault while `DRAIN_PENDING` is up or the thread owes a drain, by a
+/// hot call's tail only when the thread owes one (`cowsync::Owed::owe_drain`, set by a section of its that left a VMO dying: HOT1), and by teardown;
+/// so no thread is back in user mode with a VMO it left dying still draining.
+///
+/// The calling thread's wait is taken here: it is met when this returns with nothing dying anywhere. A caller holding the BKL takes one step and
+/// leaves the rest; the wait goes back to it only if it was its own (a bystander that drains for others there, a stopped thread's park or the
+/// collector, is given no duty, so its next hot call stays quiet), and the rest is drained by the next full-path `cow_sync`, which `DRAIN_PENDING`
+/// still sends there.
 pub(crate) fn drain_dying() {
+    let mine = crate::percpu::owed(|_, o| o.take_drain());
     loop {
         let was = irq::save_and_disable();
         let more = crate::vmofam::drain_step(kcore::aspace::RANGE_STEP);
         irq::restore(was);
-        // (the switch point takes the BKL: a caller that already holds it leaves the rest for the next call, which finds DRAIN_PENDING still set)
-        if !more || crate::bkl::holds() {
+        if !more {
+            return;
+        }
+        // (the switch point takes the BKL: a caller that already holds it leaves the rest for the next full call, which finds DRAIN_PENDING still
+        // set, and gets its wait back only if it had one)
+        if crate::bkl::holds() {
+            crate::percpu::owed(|_, o| o.put_back_drain(mine));
             return;
         }
         irq::window();
@@ -1523,11 +1586,10 @@ pub(crate) fn drain_dying() {
 fn copy_sync() {
     let me = thread::current();
     if crate::percpu::owed(|_, o| o.take_own()) {
-        any_state(|s| {
-            let Ok(pid) = caller_pid(s) else {
-                return;
-            };
-            let mut own = AsLocks::one(s, pid);
+        // (the caller's own space with no object lock, OSP5 item 3: its process and cell found with no lock, its `AS` alone, interrupts off as before)
+        if let Some(pid) = super::own_pid() {
+            let was = irq::save_and_disable();
+            let mut own = AsLocks::of(pid);
             // (the harts and ASIDs that ran the space, read now that the entries are gone, and the pages that went: OD158 (1), T312)
             if own.holds(pid) {
                 let (cell, space) = own.parts(pid);
@@ -1536,7 +1598,9 @@ fn copy_sync() {
                     crate::smp::flush_space(cell, &batch, true);
                 }
             }
-        });
+            drop(own);
+            irq::restore(was);
+        }
     }
     while let Some(fam) = crate::percpu::owed(|_, o| o.next_family()) {
         // (where the look at the family's copy log has got to: kept across the thread's entries, so the family's log is looked at once, `COPY_SCAN_BUDGET`
@@ -1544,9 +1608,8 @@ fn copy_sync() {
         let mut cursor = usize::MAX;
         loop {
             let mut w = ksys::VmoWalk::EMPTY;
-            match copy_section(None, |ctx| {
-                ksys::walks::copy_next_in(ctx, (fam, me), &mut cursor, &mut w)
-            }) {
+            match copy_section(|ctx| ksys::walks::copy_next_in(ctx, (fam, me), &mut cursor, &mut w))
+            {
                 ksys::walks::CopyNext::Begun => {}
                 // (the look's budget is spent, KW1: the same point as between two sections of a walk)
                 ksys::walks::CopyNext::More => {
@@ -1556,9 +1619,11 @@ fn copy_sync() {
                 ksys::walks::CopyNext::None => break,
             }
             loop {
-                match copy_section(None, |ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
+                match copy_section(|ctx| ksys::walks::walk_next_in(ctx, &mut w)) {
                     WalkStep::Visit(v) => {
-                        copy_section(Some(v.owner), |ctx| ksys::walks::walk_visit_in(ctx, &w, v));
+                        visit_section(v.owner, VisitKind::Local, |owners, mem, machine| {
+                            ksys::walks::walk_visit(owners, mem, machine, &w, v)
+                        });
                     }
                     // (the step's budget is spent, KW1: the same point as between two spaces)
                     WalkStep::NotYet => {}
@@ -1568,7 +1633,7 @@ fn copy_sync() {
                 copy_sync_point();
             }
             // (the walk's end: its family no longer holds takeovers off for it, OD285 (10))
-            copy_section(None, |ctx| ksys::walks::walk_end_in(ctx, &w));
+            copy_section(|ctx| ksys::walks::walk_end_in(ctx, &w));
         }
     }
 }
@@ -1604,19 +1669,15 @@ fn copy_sync_point() {
     }
 }
 
-/// One section of the copy sync: the object lock (taken, or the caller's), the memory locks, and process `own`'s address space if there is one.
+/// One section of the copy sync that holds no address space (a walk's begin, next and end): the object lock (taken, or the caller's) and the memory locks.
+/// Its visits are `visit_section`s.
 #[inline(never)]
-fn copy_section<R>(
-    own: Option<u64>,
-    f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
-) -> R {
+fn copy_section<R>(f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R) -> R {
     any_state(|s| {
         let me = caller_pid(s).unwrap_or(0);
         let mut machine = KernelMachine::default();
-        let mut held = match own {
-            Some(pid) => AsLocks::one(s, pid),
-            None => AsLocks::none(),
-        };
+        // (no space: the visits are sections of their own with no object lock, `visit_section`)
+        let mut held = AsLocks::none();
         let mut mem = crate::vmofam::Session::local();
         let mut ctx = ksys::PCtx {
             objs: &mut s.objs,
@@ -1630,8 +1691,13 @@ fn copy_section<R>(
     })
 }
 
+/// The calling thread's process, with no lock (OSP5 item 3, `super::own_pid`): the hart's publication when it answers, the thread's own record
+/// otherwise; never the thread table. The state the caller holds is not read.
 pub(super) fn caller_pid(s: &UserState) -> Result<u64, Status> {
-    s.pid_of(thread::current()).ok_or(Status::BadState)
+    // (the hart's `cur_pid` with no lock; after a sleep the state already held answers, so the scheduler's thread table is not taken under `OBJ0`)
+    super::current_pid()
+        .or_else(|| s.pid_of(thread::current()))
+        .ok_or(Status::BadState)
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
@@ -1654,22 +1720,63 @@ pub(super) fn process_create(a: [u64; 6]) -> Reply {
 fn process_create_in(s: &mut UserState, a: [u64; 6]) -> Reply {
     {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let kernel_half_ok = kmem::kernel_half_unchanged(); // (before the memory locks: it takes them itself)
-        let mut mem = crate::vmofam::Session::call();
-        let (jobs, mm) = mem.jobs_mm();
-        let handle = ksys::process_create(
-            s,
-            mm,
-            jobs,
-            &kmem::kernel_table(),
-            kernel_half_ok,
-            me,
-            random_stack_hint(),
-            a,
-        )
-        .map_err(|e| (e, None, None))?;
+        let _ht = super::htlocks::TableLocks::one(s, me); // (the creator's table takes the process's first handle; `HT` before `AS` and the memory locks)
+        let handle = create_steps(s, me, a).map_err(|e| (e, None, None))?;
         Ok((Some(handle), None))
     }
+}
+
+/// `process_create`'s three steps, under the creator's table lock (a frame of its own: KT13). Charge-then-publish (OSP4 part 2): the payer's
+/// handle and the new process's object are taken holding no memory lock, an object lock coming before `JOBS` and `FRAME`; the ledger is taken
+/// around each charge alone, and the memory locks for the page table and the record alone.
+#[inline(never)]
+fn create_steps(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<u64, Status> {
+    let kernel_half_ok = kmem::kernel_half_unchanged(); // (before the memory locks: it takes them itself)
+    let payer = create_charge(s, kernel_half_ok, me, a)?;
+    let built = create_build(s, payer)?;
+    create_publish(s, me, built)
+}
+
+/// `process_create`'s charge: the payer's handle looked up holding no memory lock, `JOBS` around each charge alone (a frame of its own: KT13).
+#[inline(never)]
+fn create_charge(
+    s: &mut UserState,
+    kernel_half_ok: bool,
+    me: u64,
+    a: [u64; 6],
+) -> Result<kcore::job::Payer, Status> {
+    ksys::process_create_charge(s, &mut kmem::lazy_jobs(), kernel_half_ok, me, a)
+}
+
+/// `process_create`'s publish: the objects taken holding no memory lock; a refusal drops the page table in a section of its own, after them
+/// (a frame of its own: KT13).
+#[inline(never)]
+fn create_publish(s: &mut UserState, me: u64, built: ksys::CreateBuilt) -> Result<u64, Status> {
+    ksys::process_create_publish(
+        s,
+        &mut kmem::lazy_jobs(),
+        &mut |t| {
+            let mut mem = crate::vmofam::Session::call();
+            kcore::pagetable::PageTable::destroy_user(t, kcore::vmofam::MemAccess::mm(&mut mem));
+        },
+        me,
+        built,
+    )
+}
+
+/// `process_create`'s build under the memory locks (held in this frame alone: KT13), taking no object.
+#[inline(never)]
+fn create_build(s: &mut UserState, payer: kcore::job::Payer) -> Result<ksys::CreateBuilt, Status> {
+    let mut mem = crate::vmofam::Session::call();
+    let (jobs, mm) = mem.jobs_mm();
+    ksys::process_create_build(
+        s,
+        mm,
+        jobs,
+        &kmem::kernel_table(),
+        payer,
+        random_stack_hint(),
+    )
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
@@ -1705,6 +1812,7 @@ fn process_start_steps(
 ) -> Result<(), Status> {
     // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the handle and the record, copied in from
     // the caller's memory holding the caller's space alone; then the target's alone: T335)
+    let _ht = super::htlocks::TableLocks::of_call(s, me, nr::PROCESS_START, &a); // (the caller's and the target's: the bootstrap handle moves between them)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
     let rec = start_record_in(s, me, a)?;
     let mut held = AsLocks::one(s, rec.target());
@@ -1743,6 +1851,9 @@ fn start_in(
 ) -> Result<ksys::Spawn, Status> {
     let mut mem = crate::vmofam::Session::call();
     super::syslib::ensure(&mut mem);
+    // (a library built just now leaves its family's section open: it ends before the start takes objects and the target's space, which come before
+    // the memory locks, OSP4 part 2)
+    mem.end();
     ksys::process_start(s, held, &mut mem, &mut super::syslib::KernelLib, me, rec)
 }
 
@@ -1866,8 +1977,9 @@ fn thread_spawn_steps(
     pin: Option<usize>,
 ) -> Result<(u64, Tid), Status> {
     let creator = creator_prio(s);
-    // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the record, copied in from the caller's memory
-    // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
+    let _ht = super::htlocks::TableLocks::one(s, me); // (the thread's handle goes into the caller's table; `HT` before `AS`)
+                                                      // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the record, copied in from the caller's memory
+                                                      // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
     let rec = spawn_record_in(s, me, a)?;
     let mut held = match ksys::spawn_target(&s.objs, &s.procs, me, a[0]) {
@@ -1943,7 +2055,8 @@ fn job_of(s: &UserState, tid: kcore::sched::Tid) -> Option<kcore::job::JobId> {
 pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (p, c) = ksys::pager::pager_create(s, kmem::jobs().jobs(), me, a)
+        let _ht = super::htlocks::TableLocks::one(s, me); // (before `JOBS`)
+        let (p, c) = ksys::pager::pager_create(s, &mut kmem::lazy_jobs(), me, a)
             .map_err(|e| (e, None, None))?;
         Ok((Some(p), Some(c)))
     })
@@ -2001,8 +2114,7 @@ pub(super) fn pager_query_dirty_call(a: [u64; 6]) -> Reply {
         if !own.holds(me) {
             return Err((Status::BadState, None, None));
         }
-        let (actual, avail) =
-            query_dirty_in(s, (me, own.get_mut(me)), a).map_err(|e| (e, None, None))?;
+        let (actual, avail) = query_dirty_in(s, (me, &mut *own), a).map_err(|e| (e, None, None))?;
         Ok((Some(actual), Some(avail)))
     })
 }
@@ -2011,7 +2123,7 @@ pub(super) fn pager_query_dirty_call(a: [u64; 6]) -> Reply {
 #[inline(never)]
 fn query_dirty_in(
     s: &mut UserState,
-    (me, space): (u64, &mut kcore::aspace::AddressSpace),
+    (me, space): (u64, &mut dyn kcore::usercopy::SpaceAt),
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
     ksys::pager::pager_query_dirty(s, space, &mut crate::vmofam::Session::call(), me, a)
@@ -2109,12 +2221,13 @@ pub(super) fn swap_done_call(a: [u64; 6]) -> Reply {
 pub(super) fn exception_channel_call(a: [u64; 6], job: bool) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
+        let _ht = super::htlocks::TableLocks::one(s, me); // (before `JOBS`)
         let target = if job {
             ksys::exception::Target::Job(a[0])
         } else {
             ksys::exception::Target::Process(a[0])
         };
-        let h = ksys::exception::exception_channel(s, kmem::jobs().jobs(), me, target)
+        let h = ksys::exception::exception_channel(s, &mut kmem::lazy_jobs(), me, target)
             .map_err(|e| (e, None, None))?;
         Ok((Some(h), None))
     })
@@ -2140,7 +2253,7 @@ pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
 pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
     let r = locked_state(|s| -> Result<ksys::exception::Resolved, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::exception::exception_resume(s, kmem::jobs().jobs(), me, a[0], a[1])
+        ksys::exception::exception_resume(s, &mut kmem::lazy_jobs(), me, a[0], a[1])
             .map_err(|e| (e, None, None))
     })?;
     act_on_resolution(Some(r));
@@ -2241,7 +2354,10 @@ pub(super) fn thread_state_call(a: [u64; 6], write: bool) -> Reply {
         // (before the memory locks: the frame lookup takes the big lock, which must not be taken under a later lock)
         let frame_ptr = thread::user_frame_ptr(tid);
         if write {
-            state_write(s, me, tid, kind, buf, len as usize, frame_ptr)
+            let r = state_write(s, me, tid, kind, buf, len as usize, frame_ptr);
+            // (OSP7: the count of threads with pending writes, which the lock-free return reads)
+            super::lifecycle::sync_suspends(s);
+            r
         } else {
             state_read(s, me, tid, kind, buf, frame_ptr)
         }
@@ -2321,7 +2437,7 @@ fn copy_state_in(
         return Err(Status::BadState);
     }
     let mut mem = crate::vmofam::Session::call();
-    kcore::usercopy::copy_from_user_in(own.get_mut(me), &mut mem, buf, len)
+    kcore::usercopy::copy_from_user_in(&mut *own, &mut mem, buf, len)
 }
 
 /// A GENERAL write: into the starting image of a thread that has not run, else left for the thread to apply (`pending_regs`).
@@ -2433,7 +2549,7 @@ fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
         return Err((Status::BadState, None, None));
     }
     let mut mem = crate::vmofam::Session::call();
-    kcore::usercopy::copy_to_user_in(own.get_mut(me), &mut mem, buf, bytes)
+    kcore::usercopy::copy_to_user_in(&mut *own, &mut mem, buf, bytes)
         .map_err(|e| (e, None, None))?;
     Ok((None, None))
 }
@@ -2472,7 +2588,7 @@ pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
         let (tid, prio, flags) = ksys::thread_set_sched_target(
             &s.objs,
             &s.procs,
-            kmem::jobs().jobs(),
+            &mut kmem::lazy_jobs(),
             me,
             thread::current(),
             a,
@@ -2506,10 +2622,10 @@ pub(super) fn job_set_sched(a: [u64; 6]) -> Reply {
 /// `thread::priority_of` takes the big kernel lock, which comes before it.)
 #[inline(never)]
 fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::JobId, Status> {
+    // (the handle before the ledger: OBJ comes before JOBS, so the call takes `JOBS` for its change alone)
+    let job = ksys::job_set_sched(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, a)?;
     let mut jobs_g = kmem::jobs();
-    let jobs = jobs_g.parts();
-    let job = ksys::job_set_sched(&s.objs, &s.procs, jobs.jobs, me, a)?;
-    thread::job_sched().sync_budgets(jobs.jobs);
+    thread::job_sched().sync_budgets(jobs_g.parts().jobs);
     Ok(job)
 }
 
@@ -2546,7 +2662,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
     let (job, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let (job, me_inside) =
-            ksys::job_kill_begin(&s.objs, &s.procs, kmem::jobs().jobs(), me, Handle(a[0]))
+            ksys::job_kill_begin(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, Handle(a[0]))
                 .map_err(|e| (e, None, None))?;
         Ok((job, me_inside, me))
     })?;
@@ -2558,7 +2674,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
         ksys::job_kill_next(
             &s.objs,
             &s.procs,
-            kmem::jobs().jobs(),
+            &mut kmem::lazy_jobs(),
             me,
             Handle(a[0]),
             job,

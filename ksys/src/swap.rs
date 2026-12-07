@@ -78,7 +78,7 @@ fn attach_area<M: PhysMem>(
             ks::AttachError::Exists => Status::BadState,
         });
     }
-    match mem.jobs().swap_attach(pager, slots, scope) {
+    match mem.ledger().at(|j| j.swap_attach(pager, slots, scope)) {
         SwapAttach::Ok => Ok(()),
         other => {
             let frames = us.swap.detach(pager);
@@ -219,6 +219,8 @@ pub fn swap_done<M: PhysMem>(
         .filter(|io| io.sent)
         .ok_or(Status::InvalidArgs)?;
     answer(us, mem, pager, idx, io.kind, status);
+    // (the answer's section ends before the flush takes the area's channel: OBJ comes first, OSP4 part 2)
+    mem.end();
     // (a window page was freed: the reads that waited for one go now, and the requests that did not fit the channel are written)
     pager_flush(us, mem, pager);
     Ok(())
@@ -267,6 +269,9 @@ fn wake_room(us: &mut UserState) {
 pub fn swap_died<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pager: u64) {
     if us.swap.is_area(pager) {
         let _ = ks::die(mem, &mut us.swap, pager);
+        // (the section `die` opened ends here: every caller goes on to take objects (the pager's channel, the next pager's), and OBJ comes before
+        // the family, `JOBS` and `FRAME`, OSP4 part 2)
+        mem.end();
         // (the writes it had in flight will never be answered: the threads that waited for one look again, and fail if there is none left)
         wake_room(us);
     }
@@ -342,6 +347,23 @@ pub fn swap_unmap_owner<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, visit: V
     });
 }
 
+/// `swap_unmap_owner` over the parts of a visit with no `PCtx` (the kernel's, which takes no object lock: OSP5 item 3).
+pub fn swap_unmap_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
+    (owners, spaces): (&O, &mut crate::Spaces),
+    mem: &mut dyn kcore::vmofam::MemAccess<M>,
+    machine: &mut X,
+    visit: Visit,
+) {
+    let (first, count) = visit.span();
+    crate::proc::visit_in(
+        (owners, spaces),
+        mem,
+        machine,
+        (&visit, Shoot::Sweep),
+        |a, mm| a.unmap_vmo_pages(mm, visit.node, first, count),
+    );
+}
+
 /// Stage the write of page `page` of VMO `vmo` (frame `pfn`, begun, its mappings gone) on an area that takes the VMO's job and has a window page free
 /// (`kcore::swap::out_stage`). `Full` when there is none (the page is as it was).
 pub fn swap_out_stage<M: PhysMem>(
@@ -353,12 +375,13 @@ pub fn swap_out_stage<M: PhysMem>(
 ) -> Stage {
     let job = mem.fam(vmo).vmos.job_of(vmo);
     let area = {
-        let jobs = mem.jobs();
-        job.and_then(|j| {
-            us.swap.area_ids().find(|a| {
-                jobs.swap_covers(*a, j)
-                    && us.swap.free_index(*a).is_some()
-                    && jobs.swap_has_room(*a)
+        mem.ledger().at(|jobs| {
+            job.and_then(|j| {
+                us.swap.area_ids().find(|a| {
+                    jobs.swap_covers(*a, j)
+                        && us.swap.free_index(*a).is_some()
+                        && jobs.swap_has_room(*a)
+                })
             })
         })
     };

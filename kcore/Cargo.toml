@@ -10,6 +10,15 @@ abi = { path = "../abi" }
 iommucore = { path = "../iommucore" }
 
 [features]
+# OSP4: `kcore::stdcells`, a store of registry slots over the standard library's mutexes, for the host tests (`Registry::new()`, `Kobjs::new()`).
+# The crate's own tests turn it on through the dev-dependency on itself below; the kernel never does.
+std-cells = []
+# OSP3's negative controls: the published copy of a handle table (`kcore::hview`: `handle_concurrency`, loom and shuttle, must fail with each of the three) and the
+# shade of a new handle (`sweep_slices` must fail with it).
+fault-hview-no-recheck = []
+fault-hview-no-fence = []
+fault-hview-publish-first = []
+fault-insert-no-shade = []
 # Negative control (L11d): a hart never pulls work from another hart's queue. Off in every real build; the kernel's
 # `fault-skip-pull` turns it on and the test that needs the pull must then fail.
 fault-skip-pull = []
@@ -28,6 +37,18 @@ fault-port-no-credit = []
 fault-port-binding-starves = []
 fault-port-no-binder-wake = []
 fault-writable-some-room = []
+# The red epic gate 47913109180's negative control (`hot_concurrency` must fail with it): `port_bind` looks at the object's word in a take of its own, before the
+# take that joins the binding to the object's list, so a hot write between the two is lost (the binding stays not ready with a message queued).
+fault-bind-told-apart = []
+# The review of the fix's negative controls (`hot_concurrency` must fail with each): `port_rearm` arms in one take, looks at the word with no lock and tells
+# the binding in a third (a hot write that listed it between them is unlisted), and an unbind frees the port's slot before the object's list lets go of it, with
+# `note`'s guard off (a hot cascade tells a slot a packet took meanwhile, and unlists the packet).
+fault-rearm-told-apart = []
+fault-unbind-frees-first = []
+# The re-review's: a poll's put-back looks at the bound objects' words before the take of `PORTQ` that restores and notes the bindings (a hot write between
+# them is lost); and a put-back that relinks each item in a take of its own, in reverse (another poll takes the items out of their order).
+fault-putback-told-apart = []
+fault-putback-per-entry = []
 # KSC2's negative controls (`attention_concurrency`, loom, must fail with each): the process's word bumped before the mark; a quiet return that compares before it
 # publishes the process (the marker's scan then misses the hart)
 fault-attention-bump-first = []
@@ -39,6 +60,8 @@ fault-futex-requeue-loses = []
 fault-futex-bitset-ignored = []
 fault-futex-leave-no-search = []
 fault-futex-destroy-one-pass = []
+# The counts row `futex_sleepers_elsewhere`'s negative control (`make os-count-neg`): a futex sleeper that leaves walks every sleeper of every bucket.
+fault-futex-leave-walks-all = []
 fault-futex-search-no-recheck = []
 fault-futex-pass-on-any-requeue = []
 fault-futex-requeue-two-phase = []
@@ -50,8 +73,22 @@ fault-skip-overloaded = []
 fault-hartset-low-word = []
 # KSC6's negative control (`ksys`'s `collector_model` must fail with it): a pass that starts over whenever the graph changed, which churn keeps from ever ending.
 fault-collect-restart = []
+# OSP6's negative controls (OD324): the collector's trigger counts the live objects against twice their count, KSC6's, instead of the objects in flight
+# (`ksys`'s `collector_model` liveness test must fail with it: in-flight garbage beside many live objects is never asked for); a read's take-out (and a
+# handle table's insert) does not shade what it moves during an in-flight pass (`inflight_oracle` and `inflight_concurrency` must fail with it: the pass
+# frees an object the reader holds); and the oracle model's mapping holder that keeps an object without counting a reference (`inflight_oracle` must
+# fail with it: an uncounted holder makes a held object look all in flight)
+fault-collect-live-trigger = []
+fault-copy-no-barrier = []
+# OSP6's control of the take-out's shade alone (the table's insert still shades, after the take-out: too late, the pass may decide between them);
+# `tests/inflight_concurrency.rs` must fail with it under shuttle
+fault-takeout-no-shade = []
+fault-uncounted-holder = []
 # PM1's negative control: a hart going offline leaves its blocked threads (and their timers) homed there, and the HT1 and HT2 tests must fail.
 fault-offline-skip-blocked = []
+# OSP4's timer negative control (`timer_concurrency`, shuttle, must fail with it): an expiry raises each popped timer while its hart's TIMERQ is still held (TIMERQ
+# then OBJ, against a set's OBJ then TIMERQ: the deadlock the two-step expiry exists to avoid).
+fault-timer-raise-under-timerq = []
 # IOMMU4's negative control: an interrupt identity is freed when its route moves, not when its old hart retired it; `msiid_model` must fail.
 fault-msiid-free-at-move = []
 # IOMMU6's negative control: an unmap clears its leaves and its record is released without the invalidation and the fence;
@@ -65,6 +102,12 @@ fault-iommu-msi-basic = ["iommucore/fault-msi-basic"]
 # `pci_virtio_blk_interrupts_through_msix` must fail under each.
 fault-vector-no-unmask = []
 fault-vector-no-repend = []
+# OSP5's negative controls (`hot_create_concurrency`, shuttle, must fail with each): the lock-free creations keep no room for the full path's
+# admissions (`CREATE_SLACK` 0: a hot creation between a full-path admission and its creation carries `live + promised` past the cap), and a hot
+# creation's payer resolved with no use of the job kept (a close of the job's last handle and a `job_create` between the resolution and the
+# charge let the charge reach the job that reused the record's slot).
+fault-hot-admit-no-slack = []
+fault-hot-payer-unheld = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")
@@ -78,6 +121,7 @@ shuttle = "0.8"
 # The model, concurrency and allocation tests of `kcore::iodomain` drive the simulated IOMMU as the hardware (IOMMU3).
 [dev-dependencies]
 iommucore = { path = "../iommucore", features = ["sim"] }
+kcore = { path = ".", features = ["std-cells"] }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)", "cfg(kani)"] }

@@ -21,9 +21,10 @@
 //! level-triggered line cannot storm. There is no claim to hold open: the message was consumed when `stopei` was read. After
 //! unmasking, a source whose line is still high is re-pended with `setipnum`, so a level that outlived the handler fires again.
 //!
-//! The route table is under the object lock (`OBJ`, the big kernel lock: IOMMU-SPEC 11.1), like the interrupt objects: the claim path
-//! takes it after reading `stopei`, and `interrupt_create`, `interrupt_ack`, an object's destruction and a hart going offline write it.
-//! Nothing here allocates after boot.
+//! The route table is under its own lock since OSP7 (`TABLE_LOCK`, class `AIA`: a lock per hardware unit, OD325; IOMMU-SPEC 11.1 had it under the object
+//! lock): the claim path takes it after reading `stopei`, to look an identity up, and lets it go before the interrupt object's lock is taken (`irq_fired`,
+//! the object's `OBJ` alone); `interrupt_create`, `interrupt_ack`, an object's destruction and a hart going offline write it. Nothing here allocates
+//! after boot.
 
 use core::arch::asm;
 use core::fmt::Write as _;
@@ -72,7 +73,7 @@ fn kernel_edge(s: u32) -> bool {
     kernel_sources().iter().any(|k| k.source == s && k.edge)
 }
 
-/// The route table and what it needs, under the object lock.
+/// The route table and what it needs, under its own lock (`TABLE_LOCK`, OSP7).
 struct Table {
     ids: MsiIds,
     /// Per source (wired or kernel-owned): the identity the APLIC aims it at (its Live identity), if it has a route.
@@ -98,28 +99,40 @@ pub fn size_for(harts: usize) {
     FILE_OF_HART.init(harts);
 }
 
-/// Debug builds: the table is open in a `with_table` closure (the object lock makes this one flag for the machine).
-#[cfg(debug_assertions)]
-static TABLE_OPEN: AtomicBool = AtomicBool::new(false);
+/// The route table's lock (OSP7, OD325; class `AIA`): a lock per hardware unit, the interrupt controller's (SCHED-SMP-SPEC amendment of 2026-12-06 (e),
+/// exception 3). Before OSP7 the object lock covered the table.
+static TABLE_LOCK: klock::Spin<(), crate::bkl::Machine> =
+    klock::Spin::new(klock::Class::Aia, 0, ());
 
-/// Run `f` on the route table, which the object lock protects. `None` without a controller.
+/// Run `f` on the route table under its lock (`TABLE_LOCK`, taken here with interrupts off). `None` without a controller. Never nested: a second take
+/// on the hart is a violation the order checker panics on (the class is "never two"), so no two `&mut` of the table are live.
 #[track_caller]
 fn with_table<R>(f: impl FnOnce(&mut Table) -> R) -> Option<R> {
-    debug_assert!(
-        !crate::irq::enabled() && crate::bkl::holds(),
-        "the interrupt route table touched without the object lock"
-    );
-    #[cfg(debug_assertions)]
-    assert!(
-        !TABLE_OPEN.swap(true, Ordering::Relaxed),
-        "with_table opened inside itself: two live `&mut` of the route table"
-    );
-    // SAFETY: the object lock is held (debug-checked), so no other hart has the table; the closure does not re-enter (debug-checked
-    // just above) and the reference does not outlive it. The table is written only by `discover`, at boot, before any other hart runs.
-    let r = unsafe { (*core::ptr::addr_of_mut!(TABLE)).as_mut().map(f) };
-    #[cfg(debug_assertions)]
-    TABLE_OPEN.store(false, Ordering::Relaxed);
-    r
+    let _g = TABLE_LOCK.lock();
+    // SAFETY: `TABLE_LOCK` is held, so no other hart has the table; a nested take on this hart panics in the order checker before it could alias, and the
+    // reference does not outlive the closure. The table is written only by `discover`, at boot, before any other hart runs.
+    unsafe { (*core::ptr::addr_of_mut!(TABLE)).as_mut() }.map(|t| {
+        let r = f(t);
+        // (the waits' quick look: published at the end of every section that changed it, before the lock is let go; stored only on a change, so
+        // that the sections of the interrupt notices write no shared line)
+        let n = t.vecs.unplaced();
+        if UNPLACED.load(Ordering::Relaxed) != n {
+            UNPLACED.store(n, Ordering::Release);
+        }
+        r
+    })
+}
+
+/// How many vectors wait for their placement by a first wait (`Vectors::unplaced`), as the last section over the route table left it: what `object_wait`
+/// looks at, with no lock, before it asks the table (IOMMU-SPEC 8.5). A vector is made unplaced by its grant's last section, which publishes the count
+/// as it ends, before the grant call returns: a wait that begins after the grant returned sees the count that includes it. A wait racing the grant
+/// itself (another thread waiting on the handle while it is being made) may miss it and leave the placement to the next wait, as the locked look
+/// did, whose section could come before the grant's and find no handle.
+static UNPLACED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Does a vector wait for its placement? (One load: the quick look of every `object_wait`, see `UNPLACED`.)
+pub fn vectors_unplaced() -> bool {
+    UNPLACED.load(Ordering::Acquire) != 0
 }
 
 fn work_flag(file: usize) -> Option<&'static AtomicBool> {
@@ -270,7 +283,7 @@ static NOTICES_FIRED: AtomicU64 = AtomicU64::new(0);
 pub static VECTORS_DUE: AtomicBool = AtomicBool::new(false);
 
 /// The delivery counters: `which` 3 taken, 4 taken off the boot hart, 5 misrouted; 140 messages with no route, 141 the free identities of
-/// every file together (the object lock is held: `debug_stat` reads under it), 142 the highest identity a device message was taken on,
+/// every file together (read under the table's lock), 142 the highest identity a device message was taken on,
 /// 143 identities retired after a move, 144 the identities of a file (`riscv,num-ids`).
 pub fn stat(which: u64) -> u64 {
     match which {
@@ -278,21 +291,19 @@ pub fn stat(which: u64) -> u64 {
         4 => TAKEN_OFF_BOOT.load(Ordering::Relaxed) as u64,
         5 => MISROUTED.load(Ordering::Relaxed) as u64,
         140 => NO_ROUTE.load(Ordering::Relaxed),
-        141 => crate::bkl::ensure(|| with_table(|t| t.ids.free_total())).unwrap_or(0),
+        141 => with_table(|t| t.ids.free_total()).unwrap_or(0),
         142 => TOP_ID.load(Ordering::Relaxed),
         143 => MOVES.load(Ordering::Relaxed),
         144 => info().map_or(0, |i| u64::from(i.num_ids)),
         // (IOMMU7) 146 live vectors (granted, being revoked, or with identities still retiring), 147 stray bits taken at
         // acknowledgement (the store's, at revoke and release, are added by `iommu::stat`), 149 vectors leaked by fence timeouts
-        146 | 147 | 149 => crate::bkl::ensure(|| {
-            with_table(|t| {
-                let c = t.vecs.counts();
-                match which {
-                    146 => c.live,
-                    147 => c.strays,
-                    _ => c.leaked,
-                }
-            })
+        146 | 147 | 149 => with_table(|t| {
+            let c = t.vecs.counts();
+            match which {
+                146 => c.live,
+                147 => c.strays,
+                _ => c.leaked,
+            }
         })
         .unwrap_or(0),
         162 => NOTICES.load(Ordering::Relaxed),
@@ -301,7 +312,7 @@ pub fn stat(which: u64) -> u64 {
     }
 }
 
-/// Where source `s` is delivered: its Live identity as (interrupt file << 16) | identity (`debug_stat` 145). Under the object lock.
+/// Where source `s` is delivered: its Live identity as (interrupt file << 16) | identity (`debug_stat` 145). Under the table's lock.
 pub fn route_of(s: u32) -> Option<u64> {
     with_table(|t| {
         t.at.get(s as usize)
@@ -528,7 +539,7 @@ fn ask(file: usize) {
     }
 }
 
-/// Has this hart's file work to do (identities to open or retire)? The trap path takes the lock for it.
+/// Has this hart's file work to do (identities to open or retire)? The trap path then calls `deliver`, which does it under the route table's lock.
 pub fn has_work() -> bool {
     this_file()
         .and_then(work_flag)
@@ -561,7 +572,7 @@ fn end_route(t: &mut Table, s: u32) {
     }
 }
 
-/// The harts' files as `kcore::iovec` sees them (IOMMU7), under the object lock with interrupts off.
+/// The harts' files as `kcore::iovec` sees them (IOMMU7), under the table's lock with interrupts off.
 pub struct KHarts;
 
 impl Harts for KHarts {
@@ -585,7 +596,7 @@ impl Harts for KHarts {
     }
 }
 
-/// Run `f` on the identities and the vector routes (IOMMU7), with this hart's files: under the object lock, interrupts off. `None`
+/// Run `f` on the identities and the vector routes (IOMMU7), with this hart's files: under the table's lock (OSP7), interrupts off. `None`
 /// without a controller.
 #[track_caller]
 pub fn with_irq<R>(f: impl FnOnce(&mut MsiIds, &mut Vectors, &mut dyn Harts) -> R) -> Option<R> {
@@ -593,7 +604,7 @@ pub fn with_irq<R>(f: impl FnOnce(&mut MsiIds, &mut Vectors, &mut dyn Harts) -> 
 }
 
 /// Where vector route `v`'s entry sends its notices: (interrupt file << 16) | identity, or `None` while it is not fenced
-/// (`debug_stat` 148). Under the object lock.
+/// (`debug_stat` 148). Under the table's lock.
 pub fn vector_route_of(v: kcore::ipc::VectorRef) -> Option<u64> {
     with_table(|t| {
         t.vecs
@@ -739,31 +750,36 @@ fn move_locked(t: &mut Table, irq: u32, at: Place, hart: u16) {
 /// Aim source `irq` at its identity and unmask it.
 fn aim_and_unmask(irq: u32) {
     // (no route, or one whose identity its hart has not opened yet, which aims and unmasks it when it does: the source stays masked)
-    let Some(Some(p)) = with_table(|t| {
-        t.at.get(irq as usize)
-            .copied()
-            .flatten()
-            .filter(|&p| matches!(t.ids.slot(p), Some(Slot::Live { .. })))
-    }) else {
-        return;
-    };
-    aim(irq, p);
+    // (the look, the aim and the unmask in one section of the table's lock: a delivery calls this with no other lock since OSP7, and an `opened`, a
+    // move or a `release` (whose mask and end are one section too) on another hart in between would otherwise be overwritten with the identity it
+    // retires, or the source unmasked after its route ended, OSP7 review finding 4 and its re-review. The writes are MMIO and take no lock)
     // (an edge-triggered kernel source is not re-pended: `setipnum` latches an edge source whatever its line, so it would fire once
     // more for every time it was unmasked; an edge that came while it was masked is already pending)
     let repend = !kernel_edge(irq);
-    // SAFETY: the controller exists (the caller found it in the tree) and `irq` is one of its sources (checked by the caller against the
-    // allow list in user/trap.rs, or a kernel source), so the two registers are inside its mapped window. The set-pending and enable-set
-    // number registers of the supervisor APLIC. Pending goes first: set while masked it is forwarded exactly once when the enable
-    // follows (the reverse order could forward twice). Setting pending on a level source whose line is low is ignored by the hardware.
-    unsafe {
-        #[cfg(not(feature = "fault-aia-no-repend"))]
-        if repend {
-            write_volatile(reg(SETIPNUM), irq);
+    with_table(|t| {
+        let Some(p) =
+            t.at.get(irq as usize)
+                .copied()
+                .flatten()
+                .filter(|&p| matches!(t.ids.slot(p), Some(Slot::Live { .. })))
+        else {
+            return;
+        };
+        aim(irq, p);
+        // SAFETY: the controller exists (the caller found it in the tree) and `irq` is one of its sources (checked by the caller against the
+        // allow list in user/trap.rs, or a kernel source), so the two registers are inside its mapped window. The set-pending and enable-set
+        // number registers of the supervisor APLIC. Pending goes first: set while masked it is forwarded exactly once when the enable
+        // follows (the reverse order could forward twice). Setting pending on a level source whose line is low is ignored by the hardware.
+        unsafe {
+            #[cfg(not(feature = "fault-aia-no-repend"))]
+            if repend {
+                write_volatile(reg(SETIPNUM), irq);
+            }
+            #[cfg(feature = "fault-aia-no-repend")]
+            let _ = repend;
+            write_volatile(reg(SETIENUM), irq);
         }
-        #[cfg(feature = "fault-aia-no-repend")]
-        let _ = repend;
-        write_volatile(reg(SETIENUM), irq);
-    }
+    });
 }
 
 /// A kernel source's handler left work behind: set it pending, so it is taken again once it is unmasked (an edge source's line
@@ -776,11 +792,14 @@ fn repend(irq: u32) {
 
 /// The source `irq`'s object is gone (and no newer one owns it): mask it and end its route; the identity is retired by its hart.
 pub fn release(irq: u32) {
-    disable(irq);
-    // (the mask reaches the APLIC before the identity's hart is told to retire it, as `aim` makes sure of a new target)
-    // SAFETY: a fence orders this hart's device writes; it touches no memory.
-    unsafe { asm!("fence iorw, iorw") };
-    with_table(|t| end_route(t, irq));
+    // (the mask and the end in one section of the table's lock, so that a delivery's `aim_and_unmask` comes wholly before or wholly after them)
+    with_table(|t| {
+        disable(irq);
+        // (the mask reaches the APLIC before the identity's hart is told to retire it, as `aim` makes sure of a new target)
+        // SAFETY: a fence orders this hart's device writes; it touches no memory.
+        unsafe { asm!("fence iorw, iorw") };
+        end_route(t, irq);
+    });
 }
 
 /// Hart `v` (`percpu` index) goes offline (IOMMU-SPEC 8.5): move every route on its file to the online hart with the fewest routes.
@@ -917,10 +936,12 @@ fn deliver_one(p: Place, fired: &mut impl FnMut(u32) -> bool) -> bool {
         }
         Act::Kernel(s) => {
             disable(s);
+            // (a kernel source's handler reaches the user state: the IOMMU's fault queue raises DEVICE_FAULT through the registry. Under the object lock,
+            // taken here for it alone, after the table's lock is let go: OSP7)
             let more = kernel_sources()
                 .iter()
                 .find(|k| k.source == s)
-                .is_some_and(|k| (k.handler)(s));
+                .is_some_and(|k| crate::bkl::in_trap_uncharged(|| (k.handler)(s)));
             if more {
                 repend(s);
             }
@@ -934,7 +955,8 @@ fn deliver_one(p: Place, fired: &mut impl FnMut(u32) -> bool) -> bool {
                 TAKEN_OFF_BOOT.fetch_add(1, Ordering::Relaxed);
             }
             NOTICES.fetch_add(1, Ordering::Relaxed);
-            let f = crate::iommu::vector_notice(p);
+            // (a vector's notice reaches its object through the registry, under the object lock and then the table's: taken for it alone, OSP7)
+            let f = crate::bkl::in_trap_uncharged(|| crate::iommu::vector_notice(p));
             if f {
                 NOTICES_FIRED.fetch_add(1, Ordering::Relaxed);
             }
@@ -950,7 +972,9 @@ fn deliver_one(p: Place, fired: &mut impl FnMut(u32) -> bool) -> bool {
 
 /// Deliver the device messages a `claim` took on this hart (its `claimed` set, emptied here), then do this hart's work in its file (open the identities it was asked to
 /// open and aim their sources; close, drain and free the ones it was asked to retire). Each device source is masked at the APLIC and
-/// handed to `fired` (whether an interrupt object took it). Under the lock. Returns whether any object was signalled.
+/// handed to `fired` (whether an interrupt object took it). Called with **no lock** (OSP7): each look at the table is a section of its own lock, let go
+/// before a wired source's `fired` (which takes its interrupt object's `OBJ` alone, `user::irq_fired`); a kernel-owned source's handler and a vector's
+/// notice take the object lock for themselves. Returns whether any object was signalled.
 pub fn deliver(mut fired: impl FnMut(u32) -> bool) -> bool {
     let claimed = &crate::percpu::this().claimed;
     let Some((file, hart)) = this_file().and_then(|f| Some((f, u16::try_from(f).ok()?))) else {

@@ -12,6 +12,10 @@
 use crate::chunkvec::ChunkVec;
 use crate::job::JobId;
 use alloc::vec::Vec;
+use core::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicU8, AtomicUsize,
+    Ordering::{Relaxed, SeqCst},
+};
 
 /// Slots reserved when a registry is created (`abi::limits::MAX_OBJECTS`).
 const PREALLOC_SLOTS: usize = 16384;
@@ -36,7 +40,87 @@ pub struct ObjId {
     gen: u64,
 }
 
+/// Two distinct objects one operation touches, **in `ObjId` order** (OSP1, SCHED-SMP-SPEC 3.13): `lo` below `hi`. It is the order their locks are taken in once
+/// each object has one (OD276, two instances ascending), so an operation that works on two objects names them as a pair, whichever of them is the one it writes
+/// to, and never as a first and a second by role. Made once, by [`ObjPair::new`], and read by `lo`, `hi` and `other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjPair {
+    lo: ObjId,
+    hi: ObjId,
+}
+
+impl ObjPair {
+    /// The pair of `a` and `b`, ascending. They are two objects: the same object twice is a caller's bug (a channel end is never its own peer; a port is never
+    /// bound to itself).
+    pub fn new(a: ObjId, b: ObjId) -> ObjPair {
+        debug_assert!(a != b, "a pair of two objects");
+        if a <= b {
+            ObjPair { lo: a, hi: b }
+        } else {
+            ObjPair { lo: b, hi: a }
+        }
+    }
+
+    /// The lower id: the object whose lock is taken first.
+    pub fn lo(self) -> ObjId {
+        self.lo
+    }
+
+    /// The higher id: the object whose lock is taken second.
+    pub fn hi(self) -> ObjId {
+        self.hi
+    }
+
+    /// The one of the pair that is not `x`.
+    pub fn other(self, x: ObjId) -> ObjId {
+        debug_assert!(x == self.lo || x == self.hi, "x is of the pair");
+        if x == self.lo {
+            self.hi
+        } else {
+            self.lo
+        }
+    }
+}
+
+/// An operation from one object to another (a message written to the peer's queue, a binding of an object to a port): the pair in `ObjId` order, and which of
+/// the two the operation writes to. `from` is the object the caller's handle named; `to` is the one that changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PairTo {
+    pair: ObjPair,
+    to: ObjId,
+}
+
+impl PairTo {
+    /// The operation from `from` to `to` (two objects).
+    pub fn new(from: ObjId, to: ObjId) -> PairTo {
+        PairTo {
+            pair: ObjPair::new(from, to),
+            to,
+        }
+    }
+
+    /// The two objects, in `ObjId` order.
+    pub fn pair(&self) -> ObjPair {
+        self.pair
+    }
+
+    /// The object the operation writes to.
+    pub fn to(&self) -> ObjId {
+        self.to
+    }
+
+    /// The object the operation came from.
+    pub fn from(&self) -> ObjId {
+        self.pair.other(self.to)
+    }
+}
+
 impl ObjId {
+    /// The id from its two parts (the published copy of a handle table's slot keeps them in atomic words, OSP3).
+    pub(crate) fn from_parts(index: u32, gen: u64) -> ObjId {
+        ObjId { index, gen }
+    }
+
     pub(crate) fn index(self) -> u32 {
         self.index
     }
@@ -66,7 +150,9 @@ impl ObjId {
 }
 
 /// What the registry needs from the objects it stores.
-pub trait Object {
+pub trait Object: Send + 'static {
+    /// What a slot keeps under its second lock (class `Portq`, OSP4): a port's queue, `()` for every other kind of registry.
+    type Q: Default + Send + 'static;
     /// The per-kind rights an object of this kind may be given (the bits of `abi::rights::KIND_MASK` it uses); the generic range is open to every
     /// kind. The default is every per-kind bit (a test object with no kind). `handle_duplicate` and `handle_replace` refuse a word with a bit outside
     /// it (AC2, INVARIANTS H3).
@@ -101,9 +187,50 @@ pub trait Object {
     fn binding_signals(&mut self, _slot: u32, _signals: Option<u32>, _asserted: u32) -> bool {
         false
     }
-    /// The signal word this object shows, from its own state, its peer's (if it has one and it is live) and the timer table (WOB1: what the stored word of
-    /// an observing registry is kept equal to). The default shows none.
-    fn signal_word(&self, _peer: Option<&Self>, _timers: &crate::timer::TimerSet) -> u32 {
+    /// The signal word this object shows, from its own state and its peer's (if it has one and it is live) (WOB1: what the stored word of an observing
+    /// registry is kept equal to; a timer's signal is in its own body, OSP4). The default shows none.
+    fn signal_word(&self, _peer: Option<&Self>) -> u32 {
+        0
+    }
+    /// The calls waiting on this object (a channel end's, `kcore::observe::CallMap`, OSP4 phase 2: kept in the end's body, under its lock). None for
+    /// any other kind.
+    fn call_map(&mut self) -> Option<&mut crate::observe::CallMap> {
+        None
+    }
+    /// `call_map`, to read.
+    fn call_map_ref(&self) -> Option<&crate::observe::CallMap> {
+        None
+    }
+    /// Would a read of a reply numbered `txid` find one now (a channel end's: a queued message with that number that no read holds; OSP4 part 3, review
+    /// M1)? `None` for any other kind: a call's wait then goes by its entry's count.
+    fn reply_ready(&self, _txid: u32) -> Option<bool> {
+        None
+    }
+    /// What the object keeps under its second lock (a port's ready list, OSP4): its waiters and their stored word, when it keeps them there (`None`:
+    /// they are in the slot). A registry asks only of an object that `is_port`.
+    fn q_list(_q: &mut Self::Q) -> Option<(&mut crate::obsrec::ObsList, &mut u32)> {
+        None
+    }
+    /// The signal word what `Q` keeps shows (a port's READABLE), when it is the object's (`None`: the word is `signal_word`'s).
+    fn q_word(_q: &Self::Q) -> Option<u32> {
+        None
+    }
+    /// `binding_signals` of what `Q` keeps (a port's bindings, OF3).
+    fn q_binding_signals(
+        _q: &mut Self::Q,
+        _slot: u32,
+        _signals: Option<u32>,
+        _asserted: u32,
+    ) -> bool {
+        false
+    }
+    /// `for_each_watched` of what `Q` keeps.
+    fn q_for_each_watched(_q: &Self::Q, _f: &mut dyn FnMut(ObjId, u32)) {}
+    /// `meter` and `charged_bytes` of what `Q` keeps.
+    fn q_meter(_q: &Self::Q) -> usize {
+        0
+    }
+    fn q_charged(_q: &Self::Q) -> usize {
         0
     }
     /// Is this object a port (a port's notice has room in the registry's answer, WOB1)?
@@ -137,14 +264,23 @@ pub trait Object {
     fn track_key(&self) -> Option<u64> {
         None
     }
-    /// The slot this object holds in the timer table (`Registry::timers`), if it is a timer (OF1): the registry destroys the slot with the object, in the
-    /// section that destroys the object, so a destroyed timer is in no queue.
-    fn timer_slot(&self) -> Option<u32> {
+    /// The timer state this object holds, if it is a timer (OF1, OSP4): the registry takes its entry out of its hart's queue (and the CPU list) with the
+    /// object, in the section that destroys the object, so a destroyed timer is in no queue.
+    fn timer(&self) -> Option<&crate::timer::Timer> {
         None
+    }
+    /// May the object's destruction run with no `&mut Registry` (OSP5, [`release_hot`]): its kind has nothing for the full path to do when it goes (no
+    /// teardown of the owner's, no CPU-clock list, no tracking). The default is no. Whether it holds references (queued handles) or is watched
+    /// (KSC4) is asked apart, on every kind.
+    fn hot_destroyable(&self) -> bool {
+        false
     }
 }
 
-pub(crate) struct Slot<T> {
+/// An object's list of the port bindings that name it (`Slot::binds`): (port, the binding's slot in the port), ordered.
+pub(crate) type Binds = crate::fbox::FBox<crate::fmap::FMap<(ObjId, u32), ()>>;
+
+pub struct Slot<T> {
     pub(crate) gen: u64,
     /// The object's kernel id (`Registry::koid`): a counter from 1 assigned at creation, never reused (CNT1).
     koid: u64,
@@ -153,58 +289,308 @@ pub(crate) struct Slot<T> {
     /// The job this object is charged to (S4.5c), if it is charged at all. When the object is
     /// destroyed, one object and the bytes it still held are queued as credits for that job.
     job: Option<JobId>,
-    /// The epoch of the sweep that last marked this object reachable (MM10); an object created during a sweep gets the sweep's epoch.
-    mark: u64,
     /// How many port bindings name this object (L21c): a handle removed to an object that no port binds needs no look at the ports. It can run
     /// high (a port that died with its bindings does not hand them back), never low.
     pub(crate) watchers: u32,
+    /// The port bindings that name this object, as (port, the binding's slot in the port), in that order (KT9, T177, OF3; OSP4 phase 2: the object's own
+    /// list, under its lock, where the registry-wide index `bound_by` was): a touch of the object tells exactly these. Room is made at the bind
+    /// (`Registry::bound_reserve`), so adding allocates nothing; an entry of a port that died is removed by the port's destruction. An ordered map in
+    /// chunks, made at the first bind (most objects are bound by nothing): no block of it grows past `BLOCK_BYTES` however many ports bind the
+    /// object (OD227 point 7). An add or a removal finds its place in O(log n) and moves at most `fmap::CHUNK` entries; one that splits, frees or
+    /// merges a chunk also shifts the list of chunks, O(n / CHUNK) (in blocks: no allocation on removal).
+    pub(crate) binds: Option<Binds>,
     /// The stored signal word (WOB1: kept equal to what the object's state derives by `Registry::settle`, in a registry that observes) and the list of the
     /// observers waiting on the object (`kcore::observe`): head and tail records, `NIL` for none.
     pub(crate) sig: u32,
-    pub(crate) ohead: u32,
-    pub(crate) otail: u32,
+    pub(crate) ol: crate::obsrec::ObsList,
+}
+
+impl<T> Slot<T> {
+    /// The object's counted references (OSP6: the in-flight collector compares them with its in-flight count).
+    pub(crate) fn refs(&self) -> u32 {
+        self.refs
+    }
+
+    /// The job the object is charged to, if any (a mutation under the slot's lock charges or credits it in the same take).
+    pub(crate) fn job(&self) -> Option<JobId> {
+        self.job
+    }
+
+    /// A slot that holds nothing (generation 0): what a store of cells fills a new block with before the registry places objects in it.
+    pub fn vacant() -> Slot<T> {
+        Slot {
+            gen: 0,
+            koid: 0,
+            refs: 0,
+            obj: None,
+            job: None,
+            watchers: 0,
+            binds: None,
+            sig: 0,
+            ol: crate::obsrec::ObsList::EMPTY,
+        }
+    }
+}
+
+/// The store of a registry's slots (OSP4, OD276, SCHED-SMP-SPEC amendment of 2026-12-04 (b)): each slot in a cell of its own, at an address that never
+/// changes once made, behind **its own lock** (class `Obj`, the instance is the slot's index, two at once only in ascending index), with a second lock
+/// for what [`Object::Q`] keeps (class `Portq`), and two words any hart may read with no lock: the published generation of a live slot and the sweep's
+/// mark. The kernel's store is `klock::objcells::SpinCells`; the host tests' is `StdCells` (feature `std-cells`).
+///
+/// The trait is object safe (`Registry` holds `Arc<dyn SlotCells<T>>`): a slot is reached only inside a closure, which runs with its lock held.
+/// A closure must not reach the same slot again (a second take of a lock: a panic or a deadlock), nor take a second slot of a lower index.
+pub trait SlotCells<T: Object>: Send + Sync {
+    /// Slots made so far (every chunk made: [`SlotCells::chunks`] times the store's chunk size): every index below it names a cell. A cell made and
+    /// never handed out holds nothing (koid 0, generation 0).
+    fn len(&self) -> usize;
+    /// No slot made yet.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// A vacant slot's index, the caller's alone until it gives it back or places an object in it (OSP5): from this hart's cache of free slots,
+    /// refilled a batch at a time from the store's shared list, or a chunk of the table grown now (under the growth lock, once per chunk) when the
+    /// list is empty. `None` only when the growth failed for memory. A slot that was never handed out before holds koid 0 ([`Slot::vacant`]).
+    fn take_free(&self) -> Option<u32>;
+    /// Give back a vacant slot no reader can hold (one taken and never published, or one the epoch reclaimed): to this hart's cache, which drains a
+    /// batch to the shared list when full.
+    fn give_free(&self, i: u32);
+    /// A slot whose object was just destroyed (its generation moved on, published not live): it is handed out again only when no reader that may have
+    /// seen the old object is left. The kernel's store retires it through the epoch domain, which gives it to [`SlotCells::give_free`] on the hart
+    /// that reclaims it two epochs later; a store with no epoch (the host's, one thread of control) gives it back at once.
+    fn retire_free(&self, i: u32);
+    /// Chunks of the table made so far (machine-wide: `debug_stat` 342; a growth takes the growth lock once per chunk).
+    fn chunks(&self) -> usize;
+    /// The generation of slot `i` if it holds an object (published by [`SlotCells::publish`]; read with no lock).
+    fn published(&self, i: u32) -> Option<u64>;
+    /// Publish slot `i`'s state: it holds an object of generation `gen` (`live`), or it holds none.
+    fn publish(&self, i: u32, gen: u64, live: bool);
+    /// The sweep's mark of slot `i` (read with no lock).
+    fn mark(&self, i: u32) -> u64;
+    /// Set slot `i`'s mark to `m`; the mark it had.
+    fn swap_mark(&self, i: u32, m: u64) -> u64;
+    /// Set slot `i`'s mark to `new` if it is `cur` (one compare-and-swap, `SeqCst`): whether it was (OSP6: the in-flight collector's candidate mark
+    /// and its barrier, [`CAND`]). False for an index past `len`.
+    fn cas_mark(&self, i: u32, cur: u64, new: u64) -> bool;
+    /// Run `f` on slot `i`'s collector words ([`Aux`], OSP6: read and written with no lock), if the slot is made. Takes no lock (a store whose cells sit
+    /// behind a list's lock takes it to find the cell, as `mark` does).
+    fn aux(&self, i: u32, f: &mut dyn FnMut(&Aux));
+    /// Run `f` on slot `i` under its lock (`f` is not run for an index past `len`).
+    fn with(&self, i: u32, f: &mut dyn FnMut(&mut Slot<T>));
+    /// Run `f` on slots `lo` and `hi`, both locked, the lower first. `lo < hi` or a panic, in every build.
+    fn with2(&self, lo: u32, hi: u32, f: &mut dyn FnMut(&mut Slot<T>, &mut Slot<T>));
+    /// Run `f` on what slot `i`'s second lock keeps (class `Portq`), with the stamp of the object that owns it ([`QCell`]): only the registry's own
+    /// open, close and checked reach ([`SlotCells::with_q_of`]) use it.
+    fn with_qcell(&self, i: u32, f: &mut dyn FnMut(&mut QCell<T::Q>));
+    /// Run `f` on what live object `id`'s second lock keeps, if it is still `id`'s: the check is made under the lock (the stamp is set and cleared
+    /// under it, [`QCell`]), so a port that died, or a slot used again since `id` was read, is never reached. Whether `f` ran.
+    fn with_q_of(&self, id: ObjId, f: &mut dyn FnMut(&mut T::Q)) -> bool {
+        let mut ran = false;
+        self.with_qcell(id.index, &mut |c| {
+            if c.owner == Some(id.gen) {
+                f(&mut c.q);
+                ran = true;
+            }
+        });
+        ran
+    }
+}
+
+/// What a slot keeps under its second lock (class `Portq`): [`Object::Q`], stamped with the generation of the live object that owns it (OSP4 review,
+/// finding 3). The stamp is set when the object's state is put there (`Registry::q_open`, the port's creation) and cleared when the object's
+/// destruction takes it out, both under the lock, so a user of the second lock checks liveness under the lock it works under: after `OBJ0` goes, a
+/// port destroyed (or its slot used again) between a caller's look at the published generation and its take of `PORTQ` is not touched.
+#[derive(Default)]
+pub struct QCell<Q> {
+    owner: Option<u64>,
+    q: Q,
+}
+
+impl<Q: Default> QCell<Q> {
+    /// `q` is the state of the object of generation `gen` now (what was there is dropped).
+    pub fn open(&mut self, gen: u64, q: Q) {
+        self.q = q;
+        self.owner = Some(gen);
+    }
+
+    /// The state taken out (left empty) and the stamp cleared: no object owns it.
+    pub fn close(&mut self) -> Q {
+        self.owner = None;
+        core::mem::take(&mut self.q)
+    }
+
+    /// The generation of the object that owns it, if any.
+    pub fn owner(&self) -> Option<u64> {
+        self.owner
+    }
+}
+
+/// A cell's words for the in-flight collector (OSP6, OD324, INVARIANTS SW1 and IF1), each an atomic read and written with no lock:
+/// * `infl`: how many of the object's counted references sit in queued messages (the low 31 bits), and [`LISTED`]: the cell is on a list of the
+///   collector's (the shared one, `Shared::ihead`, or the collector's own, `collect::Pass`), so a count that rises from zero pushes it at most once;
+/// * `ilink`: the next cell on that list (the list's owner alone writes it: a writer that set `LISTED`, or the collector);
+/// * `glink`: the next cell on the stack of objects the barrier or the collector made live during a pass (`Shared::ghead`);
+/// * `gc`: the pass's count of a candidate's references not yet seen to come from another candidate (trial deletion's).
+pub struct Aux {
+    pub(crate) infl: crate::sync::AtomicU32,
+    pub(crate) ilink: crate::sync::AtomicU32,
+    pub(crate) glink: crate::sync::AtomicU32,
+    pub(crate) gc: crate::sync::AtomicU32,
+}
+
+impl Aux {
+    /// The words of a cell that was never used: no references in flight, on no list.
+    pub fn new() -> Aux {
+        Aux {
+            infl: crate::sync::AtomicU32::new(0),
+            ilink: crate::sync::AtomicU32::new(NIL),
+            glink: crate::sync::AtomicU32::new(NIL),
+            gc: crate::sync::AtomicU32::new(0),
+        }
+    }
+}
+
+impl Default for Aux {
+    fn default() -> Self {
+        Aux::new()
+    }
+}
+
+/// Which of a cell's links ([`Aux`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Link {
+    /// `ilink`: the lists of cells with references in flight.
+    Infl,
+    /// `glink`: the stack of candidates made live.
+    Grey,
+}
+
+impl Link {
+    fn of(self, a: &Aux) -> &crate::sync::AtomicU32 {
+        match self {
+            Link::Infl => &a.ilink,
+            Link::Grey => &a.glink,
+        }
+    }
+}
+
+/// KSC6's trigger kept (the negative control `fault-collect-live-trigger`): the live objects against a threshold of twice the live count, not the
+/// objects in flight (OSP6).
+pub const LIVE_TRIGGER: bool = cfg!(feature = "fault-collect-live-trigger");
+
+/// The end of a list through the cells' links ([`Aux`]).
+pub const NIL: u32 = u32::MAX;
+/// The bit of [`Aux`]'s `infl` that says the cell is on a list of the collector's.
+pub const LISTED: u32 = 1 << 31;
+/// The count part of `infl`.
+pub const INFL_COUNT: u32 = LISTED - 1;
+
+/// `f` on slot `i`'s collector words ([`SlotCells::aux`]); `None` when the slot is not made.
+pub(crate) fn aux_do<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    i: u32,
+    f: impl FnOnce(&Aux) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    cells.aux(i, &mut |a| {
+        if let Some(f) = f.take() {
+            out = Some(f(a));
+        }
+    });
+    out
+}
+
+/// The last generation a slot may hold an object at (CNT1: a slot that reaches it is retired when that object dies, never wrapped). Half the `u64`
+/// range, so the published word ([`pub_word`]) holds a generation and the live bit in one atomic word.
+pub const GEN_LAST: u64 = u64::MAX >> 1;
+
+/// The live bit of a published word.
+const PUB_LIVE: u64 = 1 << 63;
+
+/// The word a store of cells publishes for slot state (`gen`, `live`): one atomic word, so a reader with no lock never pairs one state's liveness
+/// with another's generation (OSP4 review).
+pub const fn pub_word(gen: u64, live: bool) -> u64 {
+    let g = if gen > GEN_LAST { GEN_LAST } else { gen };
+    if live {
+        g | PUB_LIVE
+    } else {
+        g
+    }
+}
+
+/// The generation of a live slot from its published word ([`pub_word`]), `None` when it holds no object.
+pub const fn pub_gen(word: u64) -> Option<u64> {
+    if word & PUB_LIVE != 0 {
+        Some(word & !PUB_LIVE)
+    } else {
+        None
+    }
 }
 
 /// Bytes of bookkeeping the registry keeps around each object (its slot: generation, koid, count, the job the object is charged to), for the
 /// kernel-byte charge of an object (MM5).
-pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>();
+pub const SLOT_OVERHEAD: usize = core::mem::size_of::<Slot<()>>() + core::mem::size_of::<u64>(); // (the mark, kept in the cell since OSP4)
+
+/// What a handle table's moves need of the registry (the sweep's barrier, SW1, and the note of a removed handle, L21c): the registry itself (its `&mut`
+/// paths, under `OBJ0`: the object marked black and put on the marker's list) or a view over a caller's answer (`kcore::observe::View`: the object
+/// shaded grey, and the removal's wakes and binding notes collected in the answer). `HandleTable::insert`, `detach_for_transfer`, `finish_transfer`,
+/// `take_back` and `remove_for_transfer` take either.
+pub trait Barrier {
+    /// SW1: the object of a handle made or moved is reached by a running sweep.
+    fn shade(&mut self, id: ObjId);
+    /// KSC6: a handle went into a queue (an event that can make garbage).
+    fn note_transfer(&mut self);
+    /// A handle to `obj` was removed from table `table` (its value `handle`): the observers registered through it are woken and, when some port binds
+    /// the object, the bindings made through it are noted for ending.
+    fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64);
+}
+
+impl<B: Barrier + ?Sized> Barrier for &mut B {
+    fn shade(&mut self, id: ObjId) {
+        (**self).shade(id);
+    }
+    fn note_transfer(&mut self) {
+        (**self).note_transfer();
+    }
+    fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
+        (**self).handle_gone(obj, table, handle);
+    }
+}
+
+impl<T: Object> Barrier for Registry<T> {
+    fn shade(&mut self, id: ObjId) {
+        Registry::shade(self, id);
+    }
+    fn note_transfer(&mut self) {
+        Registry::note_transfer(self);
+    }
+    fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
+        Registry::handle_gone(self, obj, table, handle);
+    }
+}
 
 pub struct Registry<T: Object> {
-    pub(crate) slots: ChunkVec<Slot<T>>,
+    pub(crate) cells: alloc::sync::Arc<dyn SlotCells<T>>,
+    /// What a call reaches with no `&mut Registry` (OSP4 phase 2): the cells again, the meter, the garbage events, the sweep's phase and epoch.
+    pub(crate) shared: alloc::sync::Arc<Shared<T>>,
     /// The observers of the objects (WOB1, `kcore::observe`).
     pub(crate) obs: alloc::boxed::Box<crate::observe::Observers>,
-    /// The koid the next object gets (a counter from 1; test builds start it high, `fast_forward_koid`).
-    next_koid: u64,
-    /// The generation a new slot starts at (0; test builds start it near the limit, `set_first_generation`).
-    first_gen: u64,
-    free: ChunkVec<u32>,
-    live: usize,
+    /// Vacant slots the full path took ahead of its creations (OSP5): `reserve_for` keeps at least one for every promised object and for the objects
+    /// the call is about to make, so `create_charged` takes no slot from the store's pool, which may have to grow (an allocation). Free slots of the
+    /// store's are its own ([`SlotCells::take_free`]); these are the registry's until it places objects in them.
+    stash: ChunkVec<u32>,
     /// `needs_sweep` once `live` passes this.
     threshold: usize,
     /// Destroyed objects that `needs_cleanup`, waiting for the owner.
     graveyard: ChunkVec<T>,
-    /// Sum of `meter()` over live objects (kept by the owner through `meter_add` /
-    /// `meter_sub` as data is queued and dequeued, and by destruction).
-    meter: usize,
-    /// The most objects that may be live (the backstop, PL8: the default is `abi::limits::MAX_OBJECTS`; the kernel sets it from RAM at boot).
-    cap: usize,
-    /// The most bytes that may be queued in all channels and sockets (PL8).
-    ipc_cap: usize,
     /// Credits for charged objects that were destroyed since the last `take_credits`:
     /// (job, bytes the object still held). One object per entry.
     credits: ChunkVec<(JobId, usize, u64)>,
-    /// Requests of `channel_call`s that were read since the last `take_dequeued_calls` (L22): the calling thread and the transaction id.
-    dequeued_calls: Vec<(u64, u64)>,
-    /// Which bindings name which objects, kept from the bind to the unbind (KT9, T177, OF3): the wait table asks it which ports a touch of an object can
-    /// release, so a wait registers nothing about the ports it waits on, and a port's ready list is brought up to date through it, one binding at a time.
-    /// The key is (object, port, the binding's slot in the port); one entry per binding.
-    bound_by: crate::fmap::FMap<(ObjId, ObjId, u32), ()>,
-    /// Entries the port notes and the polls looked at, since the registry was made (OF3: the cost of keeping the ready lists, as units the host tests hold to a
-    /// bound: a touch costs one unit per binding of the touched object, a poll one per packet taken).
-    port_units: u64,
+    /// Adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first).
+    short_binds: u32,
     /// Handles removed since the last `take_gone` (L21c): the object, the identity of the table and the handle's value. Bindings of a port made through
     /// one of them end.
-    gone: ChunkVec<(ObjId, u64, u64)>, // (a teardown can close thousands in one section: blocks of at most the stated order, OD227 point 7)
+    pub(crate) gone: ChunkVec<(ObjId, u64, u64)>, // (a teardown can close thousands in one section: blocks of at most the stated order, OD227 point 7)
     /// The work list of `release` (objects whose last reference just went), kept between calls so a release never allocates.
     work: ChunkVec<ObjId>,
     /// The slices `release_step` has paid (one for each call that took a reference off `work`), by anyone: a close's own loop, the collector, a creating call's round.
@@ -213,14 +599,12 @@ pub struct Registry<T: Object> {
     last_units: usize,
     /// The graveyard's twin: `drain_dead` hands out one and keeps the other, so its capacity survives (`recycle` returns it).
     spare: ChunkVec<T>,
-    /// Where a sweep is (MM10): `Idle`, marking reachable objects in slices, or freeing the unmarked ones in slices.
-    phase: Phase,
-    /// The number of the current (or last) sweep: an object whose `mark` equals it is reachable.
-    epoch: u64,
     /// Marked objects whose references have not been followed yet (the worklist of the marking phase).
     mark_work: ChunkVec<ObjId>,
     /// Where the freeing phase is up to in the slot table.
     cursor: usize,
+    /// Where the marker's search for grey slots is up to (`next_grey`).
+    grey_cursor: usize,
     /// The live objects that have a `track_key` (T308), ordered by key: added when made (room made by `reserve_tracked`), removed when destroyed.
     tracked: crate::fmap::FMap<(u64, ObjId), ()>,
     /// Scratch for the references of the object being scanned (kept between calls: a slice allocates only when an object holds more than before).
@@ -231,22 +615,24 @@ pub struct Registry<T: Object> {
     roots_pending: bool,
     /// A reference of a live object could not be followed for lack of memory (T177): the running sweep must free nothing.
     mark_incomplete: bool,
-    /// Objects whose room was promised (`promise`, T257: a thread's exception, OD155 (4)) and that are not made yet: every `reserve_for` keeps room
-    /// for them too, and they count against `cap`, so a promised object is made later with nothing allocated (`create_promised`).
-    promised: usize,
-    /// The timers' deadlines (OF1), one queue per hart: reached only under the object lock, like the registry itself.
+    /// The timers' queues (OF1; OSP4: one per hart, each under its `TIMERQ`, shared with the kernel's tick) and the CPU list (OF2, under `OBJ0` with the
+    /// registry). A timer's own state is in its object.
     pub timers: crate::timer::TimerSet,
     /// The logs of peer-close watches (KSC4).
     closed: [CloseLog; CLOSE_KINDS],
     /// KSC6: a pass is asked for (by a threshold, a teardown or a creation short of room) and none has begun since; cleared when a pass begins, in the section that
     /// began it, so a request made before a pass begins is covered by it and one made after is not.
     wanted: bool,
-    /// KSC6: the events that can make garbage, since boot: a reference dropped while its object lives on (a holder going), and a handle moved into a message
-    /// (`note_transfer`). Garbage is made only by one of them (the last outside reference to a cycle going or going into a queue), so a pass that began after
-    /// the n-th has seen all the garbage the first n made.
-    events: u64,
     /// `events` when the running or last pass began.
     began_at: u64,
+    /// OSP6 (KT9): references leaked for want of room on the release list (a destruction or a doom that could not queue what it held), which only a
+    /// whole-graph sweep reclaims (a leaked reference keeps its object's count above its in-flight count, so no in-flight pass takes it), and the count
+    /// the last whole sweep began at: the collector runs one when they differ (`leaks_unswept`).
+    leaks: u64,
+    leaks_swept: u64,
+    /// The leak count a running whole sweep began at: covered when it ends finished (`pass_ended`), not when it ends unfinished for want of memory (T177),
+    /// which is when leaks happen.
+    leaks_sweeping: Option<u64>,
     /// SFU7: a refusal or CRITICAL memory asked for the collector to be lifted, and no pass that began after the request has ended (cleared by `pass_ended` and the
     /// unfinished ends when no new request stands): the lift lasts until the pass the request asked for is done, not for one unit of it.
     lift_for: bool,
@@ -289,9 +675,792 @@ struct CloseLog {
 /// The phases of an incremental sweep (MM10, KERNEL-V1-SPEC 4.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    Idle,
-    Marking,
-    Freeing,
+    Idle = 0,
+    Marking = 1,
+    Freeing = 2,
+    /// The in-flight collector's pass (OSP6, `collect::Pass`): the barrier makes a candidate live ([`CAND`]), the whole-graph sweep's marks are not used.
+    Inflight = 3,
+}
+
+/// The observer records a registry's table starts with (the host tests' registries; the kernel sizes its own at boot, `Registry::set_obs_capacity`).
+const OBS_RECS_FIRST: usize = 16;
+
+/// The mark bit of a **grey** object (OSP4 phase 2): shaded through [`Shared::shade`] with no `&mut Registry`, its references not followed yet. A slot's
+/// mark is `epoch` (black: reached, and followed or about to be from the marker's own list), `epoch | GREY` (grey: reached, waiting for the marker to find
+/// it), or anything else (white). The marking phase does not end while any slot is grey ([`Shared::greys`]): the marker scans the cells for them a slice
+/// at a time, blackens each with a swap and follows its references. The freeing phase frees only white slots, so a grey or black object is never freed.
+pub const GREY: u64 = 1 << 63;
+
+/// The mark bit of an in-flight collector's **candidate** (OSP6, OD324): during the pass of epoch `e`, a slot's mark is `e | CAND` while the pass may
+/// free it (every counted reference it had at the gather was in a queued message), `e` once it is live for this pass (the barrier, [`Shared::shade`],
+/// or the pass's own flood made it so, or it was made during the pass), anything else when the pass has not looked at it. A candidate becomes live
+/// only by a compare-and-swap, so exactly one party (the barrier or the pass) pushes it on the stack of objects whose references are followed.
+pub const CAND: u64 = 1 << 62;
+
+/// The part of a registry a call reaches with a shared reference (OSP4 phase 2, SCHED-SMP-SPEC amendment of 2026-12-04 (b)): the cells (each slot under
+/// its own lock), and the counters a hot call moves, as atomics: the IPC meter and its cap (PL8), the garbage-making events (KSC6), the port units (OF3)
+/// and the sweep's phase and epoch, with the count of grey slots, so the write barrier ([`Shared::shade`]) needs no `&mut Registry`.
+///
+/// **In-flight handles (SW1).** A handle moved out of a queued message into a table is taken out under the channel's lock and inserted under the reader's
+/// `HT` after it; between the two it is in neither place. The take-out shades it (grey) before the channel's lock is let go, so while a sweep runs the
+/// marker cannot miss it: a grey object is never freed, and a pass does not leave marking while a grey slot remains. A take-out made before the pass
+/// began needs no shade: the pass's roots are shaded from the tables after it began, and the kernel runs the take-out and the insert in one
+/// section with respect to the start of a pass (today: under `OBJ0`; with no `OBJ0`, inside an epoch pin that the pass's start waits out).
+pub struct Shared<T: Object> {
+    cells: alloc::sync::Arc<dyn SlotCells<T>>,
+    /// Sum of `meter()` over live objects (kept as data is queued and dequeued, and by destruction).
+    meter: AtomicUsize,
+    /// The most bytes that may be queued in all channels and sockets (PL8).
+    ipc_cap: AtomicUsize,
+    /// KSC6: the events that can make garbage, since boot: a reference dropped while its object lives on (a holder going), and a handle moved into a message
+    /// (`note_transfer`). Garbage is made only by one of them (the last outside reference to a cycle going or going into a queue), so a pass that began after
+    /// the n-th has seen all the garbage the first n made.
+    events: AtomicU64,
+    /// Entries the port notes and the polls looked at, since the registry was made (OF3: the cost of keeping the ready lists, as units the host tests hold to a
+    /// bound: a touch costs one unit per binding of the touched object, a poll one per packet taken).
+    port_units: AtomicU64,
+    /// Where a sweep is (MM10): `Idle`, marking reachable objects in slices, or freeing the unmarked ones in slices (a `Phase` as `u8`).
+    phase: AtomicU8,
+    /// The number of the current (or last) sweep: an object whose mark is it (or it with [`GREY`]) is reachable.
+    epoch: AtomicU64,
+    /// Slots whose mark is grey (each swap to grey adds one, each swap from grey takes one).
+    greys: AtomicUsize,
+    /// The observer records, one per admitted thread (`kcore::obsrec`): reached under the lock of the object whose list a record is on.
+    pub(crate) recs: crate::obsrec::RecArena,
+    /// The observers' counts (`kcore::observe::ObsCounters`, OSP4 part 3).
+    obs: crate::observe::ObsCounters,
+    /// Credits owed for destroyed charged objects not yet applied to their jobs (the registry's `credits`, mirrored: a hot call that a job's quota
+    /// refuses while some are owed goes to the full path, which applies them first).
+    credits_owed: AtomicUsize,
+    /// The live objects (OSP5: an atomic, moved by the full path under `OBJ0` and by lock-free creations, [`Shared::create`], and destructions,
+    /// [`Shared::release_slot`]).
+    live: AtomicUsize,
+    /// Objects whose room was promised (`Registry::promise`, T257: a thread's exception, OD155 (4)) and that are not made yet: every `reserve_for`
+    /// keeps room for them too, and they count against `cap`, so a promised object is made later with nothing allocated (`create_promised`).
+    /// Changed only by the full path.
+    promised: AtomicUsize,
+    /// The most objects that may be live (the backstop, PL8: the default is `abi::limits::MAX_OBJECTS`; the kernel sets it from RAM at boot).
+    cap: AtomicUsize,
+    /// The koid the next object gets (a counter from 1, CNT1; test builds start it high, `Registry::fast_forward_koid`).
+    next_koid: AtomicU64,
+    /// KT9 for the lock-free creations (OSP5): the objects every list a destruction or a pass pushes to has room for (the least capacity of the
+    /// registry's `credits`, `work`, `mark_work`, `graveyard` and `spare`), stored by the full path where it grows them (`Registry::reserve_tables`,
+    /// `prealloc`). [`Shared::create`] admits only below it less the promised objects and [`CREATE_SLACK`], as below the cap, so the full path's
+    /// destruction of an object made with no `OBJ0` still allocates nothing.
+    list_room: AtomicUsize,
+    /// The collector's threshold trigger as the full path last left it (`Registry::threshold`, mirrored, OSP5): a lock-free creation that would carry
+    /// the live count past it, or past the overdue mark, goes to the full path, which asks for the pass ([`Shared::trigger_due`]).
+    hint_threshold: AtomicUsize,
+    /// `Registry::wanted`, mirrored (a pass is asked for and not begun: the threshold trigger would ask nothing more).
+    hint_wanted: AtomicBool,
+    /// The generation a slot never used before starts at (0; test builds start it near the limit, `Registry::set_first_generation`).
+    first_gen: AtomicU64,
+    /// OSP6: the objects with a reference in a queued message (each cell's `infl` count above zero: moved on the count's rises from and falls to zero,
+    /// and by a destruction that finds one), what the collector's trigger compares with its threshold.
+    inflight: crate::sync::AtomicUsize,
+    /// OSP6: the head of the list of cells whose in-flight count rose from zero while on no list (pushed by any writer, a lock-free stack through
+    /// `Aux::ilink`; the collector takes the whole list at a pass's start).
+    ihead: crate::sync::AtomicU32,
+    /// OSP6: the head of the stack of candidates made live during a pass (through `Aux::glink`): pushed by the barrier and by the pass, taken whole by the pass.
+    ghead: crate::sync::AtomicU32,
+    /// OSP6: barriers between their look at a candidate's mark and the push of what they made live (the pass decides nothing while one is under way).
+    pending: crate::sync::AtomicUsize,
+    /// Negative control (`fault-collect-restart`): the graph changed since the pass began (a note made with no `&mut Registry`), so the pass starts over.
+    #[cfg(feature = "fault-collect-restart")]
+    restart_due: core::sync::atomic::AtomicBool,
+}
+
+/// How far short of the object cap and of the koids' end a lock-free creation ([`Shared::create`]) stops (OSP5): at least the most objects one
+/// call of the full path admits at once (`Registry::admit(n)` and `reserve_for(n)`: one or two, a channel's or a socket's pair), so an admission of
+/// the full path, made under `OBJ0` while lock-free creations run, still holds when its objects are made.
+#[cfg(not(feature = "fault-hot-admit-no-slack"))]
+pub const CREATE_SLACK: usize = 64;
+/// Negative control (`fault-hot-admit-no-slack`, `hot_create_concurrency`'s full-path model must fail with it): no room kept for the full path's
+/// admissions, so a lock-free creation between a full-path admission (or promise) and its creation carries `live + promised` past the cap.
+#[cfg(feature = "fault-hot-admit-no-slack")]
+pub const CREATE_SLACK: usize = 0;
+
+/// The room the full path keeps in the destruction lists over the objects it admits (`Registry::reserve_tables`, OSP5): twice [`CREATE_SLACK`], so
+/// `list_room - promised - CREATE_SLACK` leaves the lock-free creations at least `CREATE_SLACK` objects of room after each growth.
+const LIST_SLACK: usize = CREATE_SLACK * 2;
+
+/// `a` moved to `f(old)` in one atomic step (a compare-and-swap loop, `SeqCst`): `Ok(old)`, or `Err(old)` and nothing changed when `f` refuses.
+fn update_usize(a: &AtomicUsize, f: impl Fn(usize) -> Option<usize>) -> Result<usize, usize> {
+    let mut old = a.load(SeqCst);
+    loop {
+        let new = f(old).ok_or(old)?;
+        match a.compare_exchange_weak(old, new, SeqCst, SeqCst) {
+            Ok(_) => return Ok(old),
+            Err(now) => old = now,
+        }
+    }
+}
+
+/// [`update_usize`] for a `u64`.
+fn update_u64(a: &AtomicU64, f: impl Fn(u64) -> Option<u64>) -> Result<u64, u64> {
+    let mut old = a.load(SeqCst);
+    loop {
+        let new = f(old).ok_or(old)?;
+        match a.compare_exchange_weak(old, new, SeqCst, SeqCst) {
+            Ok(_) => return Ok(old),
+            Err(now) => old = now,
+        }
+    }
+}
+
+impl<T: Object> Shared<T> {
+    fn new(cells: alloc::sync::Arc<dyn SlotCells<T>>) -> Shared<T> {
+        Shared {
+            cells,
+            meter: AtomicUsize::new(0),
+            ipc_cap: AtomicUsize::new(abi::limits::MAX_IPC_BYTES),
+            events: AtomicU64::new(0),
+            port_units: AtomicU64::new(0),
+            phase: AtomicU8::new(Phase::Idle as u8),
+            epoch: AtomicU64::new(0),
+            greys: AtomicUsize::new(0),
+            recs: crate::obsrec::RecArena::new(OBS_RECS_FIRST),
+            obs: crate::observe::ObsCounters::default(),
+            credits_owed: AtomicUsize::new(0),
+            live: AtomicUsize::new(0),
+            promised: AtomicUsize::new(0),
+            cap: AtomicUsize::new(abi::limits::MAX_OBJECTS),
+            next_koid: AtomicU64::new(1),
+            list_room: AtomicUsize::new(0),
+            hint_threshold: AtomicUsize::new(SWEEP_MIN),
+            hint_wanted: AtomicBool::new(false),
+            first_gen: AtomicU64::new(0),
+            inflight: crate::sync::AtomicUsize::new(0),
+            ihead: crate::sync::AtomicU32::new(NIL),
+            ghead: crate::sync::AtomicU32::new(NIL),
+            pending: crate::sync::AtomicUsize::new(0),
+            #[cfg(feature = "fault-collect-restart")]
+            restart_due: core::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// The same, with a table of `cap` observer records holding this one's (growth of the table, while the registry is its only owner).
+    fn with_recs(&self, cap: usize) -> Shared<T> {
+        Shared {
+            cells: self.cells.clone(),
+            meter: AtomicUsize::new(self.meter()),
+            ipc_cap: AtomicUsize::new(self.ipc_cap()),
+            events: AtomicU64::new(self.events()),
+            port_units: AtomicU64::new(self.port_units()),
+            phase: AtomicU8::new(self.phase.load(SeqCst)),
+            epoch: AtomicU64::new(self.epoch()),
+            greys: AtomicUsize::new(self.greys()),
+            recs: self.recs.grown(cap),
+            obs: self.obs.copy(),
+            credits_owed: AtomicUsize::new(self.credits_owed.load(SeqCst)),
+            live: AtomicUsize::new(self.live()),
+            promised: AtomicUsize::new(self.promised.load(SeqCst)),
+            cap: AtomicUsize::new(self.cap.load(SeqCst)),
+            next_koid: AtomicU64::new(self.next_koid.load(SeqCst)),
+            list_room: AtomicUsize::new(self.list_room.load(SeqCst)),
+            hint_threshold: AtomicUsize::new(self.hint_threshold.load(SeqCst)),
+            hint_wanted: AtomicBool::new(self.hint_wanted.load(SeqCst)),
+            first_gen: AtomicU64::new(self.first_gen.load(SeqCst)),
+            inflight: crate::sync::AtomicUsize::new(self.inflight.load(SeqCst)),
+            ihead: crate::sync::AtomicU32::new(self.ihead.load(SeqCst)),
+            ghead: crate::sync::AtomicU32::new(self.ghead.load(SeqCst)),
+            pending: crate::sync::AtomicUsize::new(self.pending.load(SeqCst)),
+            #[cfg(feature = "fault-collect-restart")]
+            restart_due: core::sync::atomic::AtomicBool::new(self.restart_due.load(SeqCst)),
+        }
+    }
+
+    /// The live objects.
+    pub fn live(&self) -> usize {
+        self.live.load(SeqCst)
+    }
+
+    /// A promise given back or used (the full path's, under `OBJ0`).
+    fn unpromise(&self) {
+        let _ = update_usize(&self.promised, |p| Some(p.saturating_sub(1)));
+    }
+
+    /// Make `obj` with one reference (the caller's), charged to `job` by the caller, with only `&Shared`, from any hart, beside other creations and
+    /// the full path (OSP5). `Err` and nothing changed when the full path must decide (it is exact under `OBJ0`): the live objects within
+    /// [`CREATE_SLACK`] of the cap (or of the lists' room, KT9: `list_room`) less the promised ones, or the koids within it of their end less the
+    /// promised ones (both NO_MEMORY), or no slot (the store could not grow: NO_MEMORY).
+    ///
+    /// Why the full path stays exact: this admits only while `live + 1 <= min(cap, list_room) - promised - CREATE_SLACK` (a compare-and-swap of
+    /// `live`, so two creations cannot both pass on one look), and takes a koid only while `koid + 1 + promised + CREATE_SLACK <= u64::MAX`. So these
+    /// creations never carry `live` past `cap - promised - CREATE_SLACK`, nor the koid counter past `u64::MAX - promised - CREATE_SLACK`. The full
+    /// path admits `n` (at most the slack) under `OBJ0` against the counts it reads, and lock-free creations made after its look and before its
+    /// creation end at or below those marks, so its `n` objects still fit under the cap and the koids' end; a promise it adds (one at a time, under
+    /// `OBJ0`) only lowers the marks, and its own admission counted the promise. The lists' room is the same argument: the full path reserves them for
+    /// `live + promised + n` plus twice the slack (`Registry::reserve_tables`), so its `n` objects and the lock-free ones made meanwhile fit.
+    ///
+    /// Not for an object with a `track_key` (the registry lists those under `OBJ0`): debug-asserted.
+    pub fn create(&self, obj: T, job: Option<JobId>) -> Result<ObjId, abi::status::Status> {
+        if !self.admit_live(1) {
+            return Err(abi::status::Status::NoMemory);
+        }
+        let Some(index) = self.cells.take_free() else {
+            self.unadmit(1);
+            return Err(abi::status::Status::NoMemory);
+        };
+        let Some(koid) = self.take_koids(1) else {
+            // (the slot was never published: no reader can hold it, so it goes straight back)
+            self.cells.give_free(index);
+            self.unadmit(1);
+            return Err(abi::status::Status::NoMemory);
+        };
+        Ok(self.place_new(index, obj, job, koid))
+    }
+
+    /// The admission of `n` lock-free creations (OSP5, [`Shared::create`]): `live` moved up by `n` in one compare-and-swap if it stays at or below
+    /// `min(cap, list_room) - promised - CREATE_SLACK`. False, and nothing changed, otherwise.
+    ///
+    /// The limit is read again at every attempt of the compare-and-swap (inside its closure), so a promise, a cap or a growth of the lists made
+    /// before an attempt is seen by it. One made between an attempt's reads and its swap is not (the swap covers `live` alone): that is one
+    /// promise at most (the full path promises one at a time, under `OBJ0`) or a cap or room that moved by the full path's own admission, both
+    /// within [`CREATE_SLACK`], which is the room kept for exactly this window.
+    pub(crate) fn admit_live(&self, n: usize) -> bool {
+        update_usize(&self.live, |l| {
+            let limit = self
+                .cap
+                .load(SeqCst)
+                .min(self.list_room.load(SeqCst))
+                .saturating_sub(self.promised.load(SeqCst))
+                .saturating_sub(CREATE_SLACK);
+            l.checked_add(n).filter(|&t| t <= limit)
+        })
+        .is_ok()
+    }
+
+    /// An admission ([`Shared::admit_live`]) given back: no object was made.
+    pub(crate) fn unadmit(&self, n: usize) {
+        let _ = update_usize(&self.live, |l| Some(l.saturating_sub(n)));
+    }
+
+    /// `n` koids for lock-free creations, the first of them (OSP5, CNT1): `None`, and nothing taken, within [`CREATE_SLACK`] and the promised objects of
+    /// the koids' end.
+    pub(crate) fn take_koids(&self, n: usize) -> Option<u64> {
+        // (the limit read again at every attempt, as `admit_live` does)
+        update_u64(&self.next_koid, |k| {
+            let koid_limit = u64::MAX
+                .saturating_sub(self.promised.load(SeqCst) as u64)
+                .saturating_sub(CREATE_SLACK as u64);
+            k.checked_add(n as u64).filter(|&t| t <= koid_limit)
+        })
+        .ok()
+    }
+
+    /// An admitted lock-free creation placed (the caller passed [`Shared::admit_live`] and took the koid): `obj` in the vacant slot `index`, live.
+    pub(crate) fn place_new(&self, index: u32, obj: T, job: Option<JobId>, koid: u64) -> ObjId {
+        debug_assert!(
+            obj.track_key().is_none(),
+            "an object with a track key is made on the full path"
+        );
+        self.place(index, obj, job, koid)
+    }
+
+    /// Would `n` more objects fire one of the collector's creating triggers (KSC6: the threshold, with no pass running and none asked for; or the
+    /// overdue mark, half as much again, which lifts the collector)? A lock-free creation then goes to the full path, which asks (OSP5). Read from
+    /// the full path's last values (`hint_threshold`, `hint_wanted`), with no lock: a creation that races a change of them is one that either path
+    /// could have made first.
+    ///
+    /// OSP6: the trigger counts the objects in flight (`inflight_due`), which a creation does not move, so this is false; the negative control
+    /// `fault-collect-live-trigger` keeps KSC6's count of the live objects.
+    pub fn trigger_due(&self, n: usize) -> bool {
+        if !LIVE_TRIGGER {
+            return false;
+        }
+        self.due(self.live().saturating_add(n))
+    }
+
+    /// Would `n` more objects in flight fire the collector's trigger (OSP6: the threshold, with no pass running and none asked for, or the overdue
+    /// mark)? A hot write that queues handles then goes to the full path, which asks (`ipc::enqueue_staged`). False under KSC6's live trigger.
+    pub fn inflight_due(&self, n: usize) -> bool {
+        if LIVE_TRIGGER {
+            return false;
+        }
+        self.due(self.inflight().saturating_add(n))
+    }
+
+    fn due(&self, count: usize) -> bool {
+        let th = self.hint_threshold.load(SeqCst);
+        (self.phase() == Phase::Idle && !self.hint_wanted.load(SeqCst) && count > th)
+            || count > th.saturating_add(th / 2)
+    }
+
+    /// The objects with a reference in a queued message (OSP6).
+    pub fn inflight(&self) -> usize {
+        self.inflight.load(SeqCst)
+    }
+
+    /// Object `id`'s references in queued messages (OSP6; 0 for a slot not made).
+    pub fn infl(&self, id: ObjId) -> u32 {
+        aux_do(&*self.cells, id.index, |a| a.infl.load(SeqCst) & INFL_COUNT).unwrap_or(0)
+    }
+
+    /// One more reference of live object `id` is in a queued message (OSP6, IF1): made in the step that puts the entry in the queue, under the
+    /// queue's lock (`ipc::put_message`, the exception's put, a failed read's entries put back), and before the entry is shaded. A count that rises
+    /// from zero counts the object in flight and, if the cell is on no list of the collector's, pushes it on the shared one.
+    pub fn infl_in(&self, id: ObjId) {
+        let Some((first, list)) = aux_do(&*self.cells, id.index, |a| {
+            let old = a.infl.fetch_add(1, SeqCst);
+            let list = old & LISTED == 0 && a.infl.fetch_or(LISTED, SeqCst) & LISTED == 0;
+            (old & INFL_COUNT == 0, list)
+        }) else {
+            return;
+        };
+        if first {
+            self.inflight.fetch_add(1, SeqCst);
+        }
+        if list {
+            self.push_link(&self.ihead, id.index, Link::Infl);
+        }
+    }
+
+    /// One reference of live object `id` left a queued message (OSP6, IF1): in the step that takes the entry out (a read's take-out, under the
+    /// channel's lock, **before** its shade: count first, then barrier), or that destroys the message's channel (the reference is then the release
+    /// list's). Never below zero. A reference to an object no longer there changes nothing: an MM10 sweep that dooms one member of a cycle first
+    /// pays the references it held, and the member they free is destroyed holding a reference to the doomed one, whose count went with it.
+    /// (Checked by generation: an object `id` names that is there is held by the reference that leaves, so it cannot go meanwhile.)
+    pub fn infl_out(&self, id: ObjId) {
+        if self.cells.published(id.index) != Some(id.gen) {
+            return;
+        }
+        let last = aux_do(&*self.cells, id.index, |a| {
+            let mut v = a.infl.load(SeqCst);
+            loop {
+                if v & INFL_COUNT == 0 {
+                    debug_assert!(false, "an in-flight count went below zero");
+                    return false;
+                }
+                // (the count's bits are not zero, so this takes one from them and leaves `LISTED` as it was)
+                match a
+                    .infl
+                    .compare_exchange(v, v.wrapping_sub(1), SeqCst, SeqCst)
+                {
+                    Ok(_) => return v & INFL_COUNT == 1,
+                    Err(now) => v = now,
+                }
+            }
+        });
+        if last == Some(true) {
+            self.inflight.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Slot `i`'s object is destroyed: its in-flight count goes to zero (the cell stays on whatever list it is on).
+    pub(crate) fn infl_reset(&self, i: u32) {
+        if aux_do(&*self.cells, i, |a| {
+            a.infl.fetch_and(LISTED, SeqCst) & INFL_COUNT != 0
+        }) == Some(true)
+        {
+            self.inflight.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Push cell `i` on the lock-free stack `head` through its link `which` (the caller alone may push it: it set `LISTED`, or won the mark's
+    /// compare-and-swap).
+    pub(crate) fn push_link(&self, head: &crate::sync::AtomicU32, i: u32, which: Link) {
+        let mut h = head.load(SeqCst);
+        loop {
+            aux_do(&*self.cells, i, |a| which.of(a).store(h, SeqCst));
+            match head.compare_exchange(h, i, SeqCst, SeqCst) {
+                Ok(_) => return,
+                Err(now) => h = now,
+            }
+        }
+    }
+
+    /// The shared list of cells to look at (OSP6), taken whole: its head (`NIL` for none).
+    pub(crate) fn take_listed(&self) -> u32 {
+        self.ihead.swap(NIL, SeqCst)
+    }
+
+    /// The stack of candidates made live, taken whole: its head.
+    pub(crate) fn take_greys(&self) -> u32 {
+        self.ghead.swap(NIL, SeqCst)
+    }
+
+    /// Is a barrier between its look at a candidate and its push, or something on the stack? (The pass's decision waits until neither.)
+    pub(crate) fn barriers_quiet(&self) -> bool {
+        self.pending.load(SeqCst) == 0 && self.ghead.load(SeqCst) == NIL
+    }
+
+    /// The next cell after `i` through `which` (`NIL` for none).
+    pub(crate) fn link(&self, i: u32, which: Link) -> u32 {
+        aux_do(&*self.cells, i, |a| which.of(a).load(SeqCst)).unwrap_or(NIL)
+    }
+
+    /// Set cell `i`'s link `which` (the list's owner only).
+    pub(crate) fn set_link(&self, i: u32, which: Link, to: u32) {
+        aux_do(&*self.cells, i, |a| which.of(a).store(to, SeqCst));
+    }
+
+    /// The in-flight barrier (OSP6, OD324): `id` gets a reference outside the queues while a pass may hold it a candidate. A candidate is made live
+    /// (one compare-and-swap) and pushed on the stack the pass follows; any other object not yet looked at is made live for this pass (it is not made a
+    /// candidate after). Counted in `pending` from before the swap to after the push, so the pass cannot decide between the two.
+    fn shade_inflight(&self, id: ObjId) {
+        loop {
+            if self.phase() != Phase::Inflight {
+                return;
+            }
+            let epoch = self.epoch();
+            if self.cells.published(id.index) != Some(id.gen) {
+                return;
+            }
+            let m = self.cells.mark(id.index);
+            if m == epoch {
+                return;
+            }
+            if m == epoch | CAND {
+                self.pending.fetch_add(1, SeqCst);
+                if self.cells.cas_mark(id.index, m, epoch) {
+                    // (a pass that ended since this look is not pushed for: the next one's `inflight_begin` waited for barriers counted before its
+                    // look at `pending` and drops the stack; this one, counted after it, sees the new epoch here and looks again)
+                    if self.epoch() != epoch {
+                        self.pending.fetch_sub(1, SeqCst);
+                        continue;
+                    }
+                    self.push_link(&self.ghead, id.index, Link::Grey);
+                    self.pending.fetch_sub(1, SeqCst);
+                    return;
+                }
+                self.pending.fetch_sub(1, SeqCst);
+                continue;
+            }
+            // (a mark of a later pass than the epoch read: this look is stale, made before that pass began; look again)
+            // (a whole sweep's grey bit, left by a barrier that raced its end, is no pass's: the mark is one not looked at)
+            if m & !(CAND | GREY) > epoch {
+                continue;
+            }
+            if self.cells.cas_mark(id.index, m, epoch) {
+                self.mark_replaced(m);
+                if self.epoch() != epoch {
+                    continue;
+                }
+                return;
+            }
+        }
+    }
+
+    /// The koid of live object `id` (`Registry::koid` with only `&Shared`: the concurrency models read it as the creator sees it).
+    pub fn koid_of(&self, id: ObjId) -> Option<u64> {
+        with_slot_in(&*self.cells, id, |s| s.koid)
+    }
+
+    /// The lists' room for objects (`list_room`, KT9).
+    pub fn list_room(&self) -> usize {
+        self.list_room.load(SeqCst)
+    }
+
+    /// KSC6 with no `&mut Registry`: a reference went and its object lives on (a hot close of one handle of several).
+    pub fn note_drop(&self) {
+        self.note_event();
+        #[cfg(feature = "fault-collect-restart")]
+        self.restart_due.store(true, SeqCst);
+    }
+
+    /// Open the state a new port keeps under its second lock, stamped as `id`'s (`Registry::q_open` with only `&Shared`, OSP5): false when `id` is not
+    /// live.
+    pub fn q_open(&self, id: ObjId, q: T::Q) -> bool {
+        if self.cells.published(id.index) != Some(id.gen) {
+            return false;
+        }
+        let mut q = Some(q);
+        self.cells.with_qcell(id.index, &mut |c| {
+            if let Some(q) = q.take() {
+                c.open(id.gen, q);
+            }
+        });
+        q.is_none()
+    }
+
+    /// Put `obj` in the vacant slot `index` (taken from the store, the caller's alone) with one reference, koid `koid` and charged to `job`, and
+    /// publish it live: what every creation does, the full path's (`Registry::create_charged`) and the lock-free one's. A slot never used before
+    /// (koid 0) starts at the registry's first generation; a reused one keeps the generation its last destruction moved it to.
+    fn place(&self, index: u32, obj: T, job: Option<JobId>, koid: u64) -> ObjId {
+        // (an object made while a sweep runs is reachable by definition: the sweep must not free it)
+        let born_mark = if self.phase() == Phase::Idle {
+            0
+        } else {
+            self.epoch()
+        };
+        let first_gen = self.first_gen.load(SeqCst);
+        let mut obj = Some(obj);
+        let cells = &*self.cells;
+        let mut old_mark = 0;
+        let gen = at_in(cells, index, |slot| {
+            if slot.koid == 0 {
+                slot.gen = first_gen;
+            }
+            // (the born mark under the slot's lock, before the object is there: a pass that doomed this slot's last object by its mark, under this
+            // lock, finds either no object or this mark, never a stale candidate's mark on a new object. OSP6)
+            old_mark = cells.swap_mark(index, born_mark);
+            slot.refs = 1;
+            slot.koid = koid;
+            slot.obj = obj.take();
+            slot.job = job;
+            slot.watchers = 0;
+            // (a new object in the slot starts with no bindings; the map's chunks stay for the next bind)
+            if let Some(b) = slot.binds.as_mut() {
+                b.clear();
+            }
+            slot.sig = 0;
+            slot.ol = crate::obsrec::ObsList::EMPTY;
+            slot.gen
+        })
+        .unwrap_or(0);
+        debug_assert!(obj.is_none(), "slot {index} was never made");
+        if old_mark & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
+        self.cells.publish(index, gen, true);
+        let id = ObjId { index, gen };
+        // (WOB1) a new object shows what its own state shows (a pair's ends are settled when they are linked)
+        if self.obs.on() {
+            let word = crate::observe::derived_word_in(&*self.cells, id).unwrap_or(0);
+            with_slot_in(&*self.cells, id, |s| s.sig = word);
+        }
+        id
+    }
+
+    /// What a destruction does with the slot and the count once the object is out of the slot (its generation moved on and published not live), with
+    /// only `&Shared` (OSP5): one object fewer live, and the slot retired through the store's epoch ([`SlotCells::retire_free`]), unless `retire` says
+    /// its generation is exhausted (CNT1: a slot at `GEN_LAST` is never used again).
+    pub fn release_slot(&self, index: u32, retire: bool) {
+        let _ = update_usize(&self.live, |l| Some(l.saturating_sub(1)));
+        if !retire {
+            self.cells.retire_free(index);
+        }
+    }
+
+    /// KSC6 with no `&mut Registry`: a handle went into a queue (`Barrier::note_transfer` of a view).
+    pub fn note_transfer(&self) {
+        self.note_event();
+        #[cfg(feature = "fault-collect-restart")]
+        self.restart_due.store(true, SeqCst);
+    }
+
+    /// A debug check of a message's handles as they go into a queue during a sweep: none is white (`Registry::debug_assert_not_white`).
+    pub fn debug_assert_not_white(&self, id: ObjId) {
+        debug_assert!(
+            matches!(self.phase(), Phase::Idle | Phase::Inflight)
+                || self.cells.published(id.index) != Some(id.gen)
+                || self.reached(id.index, self.epoch()),
+            "a white object is going into a queued message during a sweep"
+        );
+    }
+
+    /// The observers' counts.
+    pub fn obs_counters(&self) -> &crate::observe::ObsCounters {
+        &self.obs
+    }
+
+    /// Are credits owed (destroyed charged objects not yet applied to their jobs)?
+    pub fn credits_owed(&self) -> bool {
+        self.credits_owed.load(SeqCst) != 0
+    }
+
+    /// The threads whose wakes found no room in a caller's answer (`kcore::observe::Answer::owed`): each flagged record's flag is taken and its
+    /// thread given to `f`, after the caller's locks. O(records); only for a call whose answer overflowed.
+    pub fn take_owed(&self, f: &mut dyn FnMut(crate::observe::Tid)) {
+        if self.obs.owed() == 0 {
+            return;
+        }
+        for i in 0..self.recs.capacity() {
+            let i = i as u32;
+            if self.recs.take_owed(i) {
+                self.obs.take_owed_one();
+                if let Some(t) = self.recs.thread(i) {
+                    f(t);
+                }
+            }
+        }
+    }
+
+    /// The observer records.
+    pub fn recs(&self) -> &crate::obsrec::RecArena {
+        &self.recs
+    }
+
+    /// The slots.
+    pub fn cells(&self) -> &dyn SlotCells<T> {
+        &*self.cells
+    }
+
+    /// Bytes currently counted by the meter.
+    pub fn meter(&self) -> usize {
+        self.meter.load(Relaxed)
+    }
+
+    /// The most bytes that may be queued in all channels and sockets together.
+    pub fn ipc_cap(&self) -> usize {
+        self.ipc_cap.load(Relaxed)
+    }
+
+    /// Add `n` bytes to the meter if they fit under the cap (the charge of a write, PL8): false, and nothing changed, when they do not.
+    pub fn meter_try_add(&self, n: usize) -> bool {
+        let cap = self.ipc_cap();
+        let mut m = self.meter.load(Relaxed);
+        loop {
+            let Some(t) = m.checked_add(n).filter(|&t| t <= cap) else {
+                return false;
+            };
+            match self.meter.compare_exchange_weak(m, t, Relaxed, Relaxed) {
+                Ok(_) => return true,
+                Err(now) => m = now,
+            }
+        }
+    }
+
+    /// Add as many of `want` bytes to the meter as fit under the cap, in one atomic step (a socket write takes what room there is, PL8): the bytes
+    /// added, 0 when the meter is at the cap.
+    pub fn meter_take_up_to(&self, want: usize) -> usize {
+        let cap = self.ipc_cap();
+        let mut m = self.meter.load(Relaxed);
+        loop {
+            let n = want.min(cap.saturating_sub(m));
+            if n == 0 {
+                return 0;
+            }
+            match self
+                .meter
+                .compare_exchange_weak(m, m.saturating_add(n), Relaxed, Relaxed)
+            {
+                Ok(_) => return n,
+                Err(now) => m = now,
+            }
+        }
+    }
+
+    /// Take `n` bytes off the meter (never below zero).
+    pub fn meter_sub(&self, n: usize) {
+        let mut m = self.meter.load(Relaxed);
+        while let Err(now) =
+            self.meter
+                .compare_exchange_weak(m, m.saturating_sub(n), Relaxed, Relaxed)
+        {
+            m = now;
+        }
+    }
+
+    /// The garbage-making events so far (KSC6).
+    pub fn events(&self) -> u64 {
+        self.events.load(SeqCst)
+    }
+
+    /// Count a garbage-making event (KSC6): a reference dropped while its object lives on, a handle moved into a message.
+    pub fn note_event(&self) {
+        self.events.fetch_add(1, SeqCst);
+    }
+
+    /// The port units so far (OF3).
+    pub fn port_units(&self) -> u64 {
+        self.port_units.load(Relaxed)
+    }
+
+    /// Count `n` port units (OF3).
+    pub fn port_units_add(&self, n: u64) {
+        self.port_units.fetch_add(n, Relaxed);
+    }
+
+    /// The port units' counter (the observers' cascade adds to it with no `T`).
+    pub(crate) fn port_units_cell(&self) -> &AtomicU64 {
+        &self.port_units
+    }
+
+    fn phase(&self) -> Phase {
+        match self.phase.load(SeqCst) {
+            0 => Phase::Idle,
+            1 => Phase::Marking,
+            2 => Phase::Freeing,
+            _ => Phase::Inflight,
+        }
+    }
+
+    /// Is an in-flight collector's pass running (OSP6)?
+    pub fn inflight_active(&self) -> bool {
+        self.phase() == Phase::Inflight
+    }
+
+    fn set_phase(&self, p: Phase) {
+        self.phase.store(p as u8, SeqCst);
+    }
+
+    /// The number of the current (or last) sweep.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(SeqCst)
+    }
+
+    /// Is a sweep running?
+    pub fn sweep_active(&self) -> bool {
+        self.phase() != Phase::Idle
+    }
+
+    /// The slots that are grey now (a sweep's marking is not over while there are any).
+    pub fn greys(&self) -> usize {
+        self.greys.load(SeqCst)
+    }
+
+    /// The write barrier with no `&mut Registry` (OSP4 phase 2): if a sweep runs and `id` is a live object not reached yet, make it grey; the marker finds
+    /// it ([`GREY`]). Takes no lock; a no-op when no sweep runs or `id` is not live. Called under the lock of the object `id` was taken from (a message's
+    /// channel, a table's `HT`), before that lock is let go.
+    ///
+    /// During an in-flight collector's pass (OSP6) it is that pass's barrier instead (`shade_inflight`).
+    pub fn shade(&self, id: ObjId) {
+        match self.phase() {
+            Phase::Idle => return,
+            Phase::Inflight => return self.shade_inflight(id),
+            Phase::Marking | Phase::Freeing => {}
+        }
+        let epoch = self.epoch();
+        if self.cells.published(id.index) != Some(id.gen) {
+            return;
+        }
+        let m = self.cells.mark(id.index);
+        if m == epoch || m == epoch | GREY {
+            return;
+        }
+        // (the count first, then the mark: the count is never below the grey slots, so the marker never ends with one left)
+        self.greys.fetch_add(1, SeqCst);
+        let old = self.cells.swap_mark(id.index, epoch | GREY);
+        if old & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// Set slot `i`'s mark to `m` (not grey), keeping the count of grey slots: what a slot's reuse and the marker do.
+    /// A mark `old` was replaced by a compare-and-swap of the in-flight collector (OSP6): if it was grey (a whole sweep's, left by a barrier that raced its
+    /// end), the count of grey slots loses it, or the next whole sweep's marking would wait for a grey that is nowhere.
+    pub(crate) fn mark_replaced(&self, old: u64) {
+        if old & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
+    }
+
+    fn set_mark(&self, i: u32, m: u64) -> u64 {
+        let old = self.cells.swap_mark(i, m);
+        if old & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
+        old
+    }
+
+    /// Is slot `i` reached by the running (or last) sweep (black or grey)? (Not inlined: `free_some`'s frame stays small, KT13.)
+    #[inline(never)]
+    fn reached(&self, i: u32, epoch: u64) -> bool {
+        self.cells.mark(i) & !GREY == epoch
+    }
+
+    /// Make slot `i` black if it is grey: true when it was (its references are the caller's to follow).
+    /// (A grey mark of an earlier pass, which a pass that ended leaves nowhere, would be made white for this one.)
+    fn blacken(&self, i: u32, epoch: u64) -> bool {
+        let m = self.cells.mark(i);
+        if m & GREY == 0 {
+            return false;
+        }
+        let to = if m == epoch | GREY { epoch } else { m & !GREY };
+        self.set_mark(i, to) == epoch | GREY
+    }
 }
 
 /// What a creating call that was refused for want of room waits for (KSC6): the drops (`Registry::room_step`) a pass must have covered before the refusal may stand.
@@ -357,6 +1526,7 @@ pub enum SweepStep {
     Done(usize),
 }
 
+#[cfg(feature = "std-cells")]
 impl<T: Object> Default for Registry<T> {
     fn default() -> Self {
         Registry::new()
@@ -367,44 +1537,44 @@ impl<T: Object> Default for Registry<T> {
 pub const RELEASE_UNITS: usize = 256;
 
 impl<T: Object> Registry<T> {
-    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the registry is made once, by `UserState::new`)
+    /// A registry over the host tests' store of cells (`StdCells`, feature `std-cells`).
+    #[cfg(feature = "std-cells")]
     pub fn new() -> Registry<T> {
+        Registry::with_cells(alloc::sync::Arc::new(crate::stdcells::StdCells::new()))
+    }
+
+    /// A registry whose slots live in `cells` (an empty store: the kernel's `klock::objcells::SpinCells`, OSP4).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the registry is made once, by `UserState::new`)
+    pub fn with_cells(cells: alloc::sync::Arc<dyn SlotCells<T>>) -> Registry<T> {
         let mut r = Registry {
-            next_koid: 1,
-            first_gen: 0,
-            slots: ChunkVec::new(),
+            shared: alloc::sync::Arc::new(Shared::new(cells.clone())),
+            cells,
             obs: Default::default(), // (boxed: the registry is made at boot, and its frame stays small, KT13)
-            free: ChunkVec::new(),
-            live: 0,
+            stash: ChunkVec::new(),
             threshold: SWEEP_MIN,
             graveyard: ChunkVec::new(),
-            meter: 0,
-            cap: abi::limits::MAX_OBJECTS,
-            ipc_cap: abi::limits::MAX_IPC_BYTES,
             credits: ChunkVec::new(),
-            bound_by: crate::fmap::FMap::new(),
-            port_units: 0,
+            short_binds: 0,
             gone: ChunkVec::new(),
-            dequeued_calls: Vec::new(),
             work: ChunkVec::new(),
             slices_paid: 0,
             last_units: 0,
             spare: ChunkVec::new(),
-            phase: Phase::Idle,
-            epoch: 0,
             mark_work: ChunkVec::new(),
             cursor: 0,
+            grey_cursor: 0,
             tracked: crate::fmap::FMap::new(),
             scan: ChunkVec::with_capacity(64),
             swept: 0,
             roots_pending: false,
             mark_incomplete: false,
-            promised: 0,
             timers: crate::timer::TimerSet::new(),
             closed: Default::default(),
             wanted: false,
-            events: 0,
             began_at: 0,
+            leaks: 0,
+            leaks_swept: 0,
+            leaks_sweeping: None,
             ended_at: 0,
             last_freed: 0,
             unfinished: 0,
@@ -419,24 +1589,51 @@ impl<T: Object> Registry<T> {
         r
     }
 
-    /// The tables' first room (a frame of its own: KT13): the slots, the free list, the credits and the two work lists sized for
-    /// `PREALLOC_SLOTS` objects, as before the tables were chunked; the graveyard and its twin start empty (each element is an object, so
-    /// their room at boot would be megabytes nothing uses) and `reserve_for` grows every table, those two included, to the live count before
+    /// The tables' first room (a frame of its own: KT13): the credits and the two work lists sized for `PREALLOC_SLOTS` objects, as before the
+    /// tables were chunked (the slots themselves are made a chunk at a time as creations need them, OSP5); the graveyard and its twin start with `LIST_SLACK` places (each element is an object,
+    /// so room for `PREALLOC_SLOTS` at boot would be megabytes nothing uses; the slack is what lets the first lock-free creations in, OSP5) and `reserve_for` grows every table, those two included, to the live count before
     /// an object is made, a block of the stated order at a time (OD227 point 7), so destroying an object never allocates (KT9). A failure
     /// here is a failure to start (boot, the tests).
     #[inline(never)]
     #[allow(clippy::panic)] // INVARIANT: boot and the tests make the registry; out of memory there nothing can run
     fn prealloc(&mut self) {
-        let ok = reserve_to(&mut self.slots, PREALLOC_SLOTS).is_ok()
-            && reserve_to(&mut self.free, PREALLOC_SLOTS).is_ok()
-            && reserve_to(&mut self.credits, PREALLOC_SLOTS).is_ok()
+        let ok = reserve_to(&mut self.credits, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.work, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.mark_work, PREALLOC_SLOTS).is_ok()
+            // (OSP5: the graveyard and its twin start with the room a full path's `reserve_tables` adds over the live count, so the first lock-free
+            // creations have list room before any full-path creation grew the lists)
+            && reserve_to(&mut self.graveyard, LIST_SLACK).is_ok()
+            && reserve_to(&mut self.spare, LIST_SLACK).is_ok()
             // (WOB2: every registry observes; the answers' room is the registry's first, too)
             && self.obs_enable().is_ok();
         if !ok {
             panic!("the object registry's first room");
         }
+        self.note_list_room();
+    }
+
+    /// Store the lists' room for objects (`Shared::list_room`, KT9, OSP5): the least capacity of the five lists a destruction or a pass pushes to.
+    fn note_list_room(&mut self) {
+        let room = self
+            .credits
+            .capacity()
+            .min(self.work.capacity())
+            .min(self.mark_work.capacity())
+            .min(self.graveyard.capacity())
+            .min(self.spare.capacity());
+        self.shared.list_room.store(room, SeqCst);
+    }
+
+    /// The threshold trigger's mark, kept with its mirror (`Shared::hint_threshold`, OSP5).
+    fn set_threshold(&mut self, t: usize) {
+        self.threshold = t;
+        self.shared.hint_threshold.store(t, SeqCst);
+    }
+
+    /// A pass asked for (or not), kept with its mirror (`Shared::hint_wanted`, OSP5).
+    fn set_wanted(&mut self, w: bool) {
+        self.wanted = w;
+        self.shared.hint_wanted.store(w, SeqCst);
     }
 
     /// A handle to `obj` was removed (`table` is the table's identity, `handle` the value it had): remembered if some port binds the object, so that
@@ -444,148 +1641,161 @@ impl<T: Object> Registry<T> {
     /// (T61's old behaviour), not a failure of the close.
     pub fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
         // (WOB1) the observers registered through this handle are woken, and only those
-        self.obs_through(obj, table, handle);
-        if self.slot(obj).is_some_and(|s| s.watchers > 0) && self.gone.try_reserve(1).is_ok() {
+        if self.obs_through(obj, table, handle) > 0 && self.gone.try_reserve(1).is_ok() {
             self.gone.push((obj, table, handle));
         }
     }
 
-    /// A `channel_call` request from thread `caller`, call number `call`, was just read (L22). The notes are bounded: a read that nobody drains
-    /// (the reply of a call, a kernel end's read) leaves at most this many.
-    pub fn note_dequeued_call(&mut self, caller: u64, call: u64) {
-        if self.dequeued_calls.len() < 64 && self.dequeued_calls.try_reserve(1).is_ok() {
-            self.dequeued_calls.push((caller, call));
-        }
-    }
-
-    /// The requests read since the last call, for lending their callers' priority to the readers.
-    pub fn take_dequeued_calls(&mut self) -> Vec<(u64, u64)> {
-        core::mem::take(&mut self.dequeued_calls)
-    }
-
-    /// Forget the notes (a read whose request is not a call's to be lent from: a reply, a kernel end's read).
-    pub fn clear_dequeued_calls(&mut self) {
-        self.dequeued_calls.clear();
-    }
-
     /// Has a handle been removed whose bindings have not ended yet (`take_gone`)? The section's end (`user::wake`) ends them before the lock is let go.
     pub fn gone_pending(&self) -> bool {
-        !self.gone.is_empty()
+        !self.gone.is_empty() || !self.obs.ans.gone().is_empty()
     }
 
-    /// The handles removed since the last call (oldest first), for ending the bindings made through them.
+    /// The handles removed since the last call (oldest first), for ending the bindings made through them: the registry's own, and those its view
+    /// noted in its answer (`View::handle_gone` on the `&mut Kobjs` paths that run over a view).
     pub fn take_gone(&mut self) -> ChunkVec<(ObjId, u64, u64)> {
+        if !self.obs.ans.gone().is_empty() {
+            let mut a = core::mem::take(&mut self.obs.ans);
+            self.absorb_gone(&mut a);
+            self.obs.ans = a;
+        }
         core::mem::take(&mut self.gone)
     }
 
-    /// Room for one more `bound_add` (an R point: `port_bind`).
-    pub fn bound_reserve(&mut self) -> Result<(), crate::fmap::NoMem> {
-        self.bound_by.reserve(1)
+    /// Room for one more binding of `obj` (an R point: `port_bind`): in its own list (made at its first bind). A cascade walks the list under the
+    /// object's lock and needs no room of its own (OSP4 part 3).
+    pub fn bound_reserve(&mut self, obj: ObjId) -> Result<(), crate::fmap::NoMem> {
+        self.with_slot(obj, |s| {
+            if s.binds.is_none() {
+                s.binds = Some(
+                    crate::fbox::FBox::try_new(crate::fmap::FMap::new())
+                        .map_err(|_| crate::fmap::NoMem)?,
+                );
+            }
+            let b = s.binds.as_mut().ok_or(crate::fmap::NoMem)?;
+            b.reserve(1)
+        })
+        .unwrap_or(Ok(()))
     }
 
-    /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made).
+    /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made) and is told `obj`'s signals, the bits set now asserted: one take
+    /// of `obj`'s lock (and its peer's), its list, its count and the port's `PORTQ` under it (`View::tell_bound`: a hot mutation of `obj` on another
+    /// hart is never between the look at its word and the list's join). A port destroyed meanwhile is joined to nothing.
     pub fn bound_add(&mut self, obj: ObjId, port: ObjId, slot: u32) {
-        self.bound_by.insert_reserved((obj, port, slot), ());
+        let short = self
+            .view()
+            .tell_bound((obj, port, slot), true, true, (|_| true, |_| {}))
+            .short;
+        if short {
+            debug_assert!(false, "a binding was added with no room made");
+            self.short_binds = self.short_binds.saturating_add(1);
+        }
     }
 
-    /// The binding in `slot` of `port` no longer names `obj` (removal never allocates).
+    /// The binding in `slot` of `port` no longer names `obj` (removal never allocates; O(log n) to find, O(n / CHUNK) when a chunk is freed or
+    /// merged: `binds`): one take of `obj`'s lock. A dead `obj` has nothing to remove.
     pub fn bound_remove(&mut self, obj: ObjId, port: ObjId, slot: u32) {
-        self.bound_by.remove(&(obj, port, slot));
+        bound_remove_in(&*self.cells, obj, port, slot);
     }
 
-    /// The index keys of every binding of `obj`.
-    fn bound_span(obj: ObjId) -> core::ops::RangeInclusive<(ObjId, ObjId, u32)> {
-        let lo = ObjId { index: 0, gen: 0 };
-        let hi = ObjId {
-            index: u32::MAX,
-            gen: u64::MAX,
-        };
-        (obj, lo, 0)..=(obj, hi, u32::MAX)
-    }
-
-    /// The binding of `obj`, as (port, slot), after `after` in the index's order (the first one when `after` is `None`): a walk that survives the removal of
-    /// the bindings it has passed.
+    /// The binding of `obj`, as (port, slot), after `after` in the list's order (the first one when `after` is `None`): a walk that survives the removal of
+    /// the bindings it has passed. One take of `obj`'s lock per step (cold paths: a cascade copies the list in one take).
     pub fn bound_next(&self, obj: ObjId, after: Option<(ObjId, u32)>) -> Option<(ObjId, u32)> {
-        let (lo, hi) = (*Self::bound_span(obj).start(), *Self::bound_span(obj).end());
-        let from = match after {
-            Some((p, s)) => (obj, p, s),
-            None => lo,
-        };
-        // (from the key itself, skipping it: a range with an included start is the smaller frame, KT13)
-        self.bound_by
-            .range(from..=hi)
-            .map(|(&(_, p, s), _)| (p, s))
-            .find(|&ps| Some(ps) != after)
+        use core::ops::Bound;
+        self.with_binds(obj, |s| {
+            let b = s.binds.as_ref()?;
+            match after {
+                None => b.first_key_value().map(|(k, _)| *k),
+                Some(a) => b
+                    .range((Bound::Excluded(a), Bound::Unbounded))
+                    .next()
+                    .map(|(k, _)| *k),
+            }
+        })
+        .flatten()
     }
 
-    /// Does the index have the binding in `slot` of `port` naming `obj` (audits)?
+    /// `f` on the slot of `obj` for its list of bindings: while it lives, and after it died until its slot is used again (its bindings outlive it until the
+    /// ports end them: `end_bindings_made_through`, the prune; a new object in the slot starts with none).
+    fn with_binds<R>(&self, obj: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
+        with_binds_in(&*self.cells, obj, f)
+    }
+
+    /// Does `obj`'s list have the binding in `slot` of `port` (audits)?
     pub fn bound_has(&self, obj: ObjId, port: ObjId, slot: u32) -> bool {
-        self.bound_by.contains_key(&(obj, port, slot))
+        self.with_slot(obj, |s| {
+            s.binds
+                .as_ref()
+                .is_some_and(|b| b.contains_key(&(port, slot)))
+        })
+        .unwrap_or(false)
     }
 
-    /// Did an insert into the index find no reserved room (it must never: `bound_reserve` comes first)?
+    /// The largest block `obj`'s list of bindings holds, in bytes (the tests of the block rule, OD227 point 7): 0 for an object bound by nothing.
+    pub fn bound_largest_block(&self, obj: ObjId) -> usize {
+        self.with_slot(obj, |s| s.binds.as_ref().map_or(0, |b| b.largest_block()))
+            .unwrap_or(0)
+    }
+
+    /// Did an add find no reserved room (it must never: `bound_reserve` comes first)?
     pub fn bound_short_inserts(&self) -> u32 {
-        self.bound_by.short_inserts()
+        self.short_binds
     }
 
-    /// How many bindings the index records (audits).
+    /// How many bindings the objects' lists record, over every live object (audits; O(slots)).
     pub fn bound_pairs(&self) -> usize {
-        self.bound_by.len()
+        (0..self.cells.len())
+            .filter_map(|i| self.live_at(i))
+            .map(|id| {
+                self.with_slot(id, |s| s.binds.as_ref().map_or(0, |b| b.len()))
+                    .unwrap_or(0)
+            })
+            .sum()
     }
 
     /// How many slots the registry has (live or not): `live_at` walks them without allocating.
     pub fn slot_count(&self) -> usize {
-        self.slots.len()
+        self.cells.len()
     }
 
     /// The id of the live object in slot `i`, if there is one.
     pub fn live_at(&self, i: usize) -> Option<ObjId> {
-        let s = self.slots.get(i)?;
-        s.obj.as_ref()?;
-        Some(ObjId {
-            index: i as u32,
-            gen: s.gen,
-        })
+        let index = u32::try_from(i).ok()?;
+        let gen = self.cells.published(index)?;
+        Some(ObjId { index, gen })
     }
 
     /// Work the ports' ready lists have cost (see the field).
     pub fn port_units(&self) -> u64 {
-        self.port_units
+        self.shared.port_units()
     }
 
     /// Count `n` more units of port work (a poll's look at what it takes).
-    pub fn port_units_add(&mut self, n: u64) {
-        self.port_units = self.port_units.saturating_add(n);
-    }
-
-    /// One more (`delta` 1) or one fewer (`-1`) port binding names `obj`.
-    pub fn watch_adjust(&mut self, obj: ObjId, delta: i32) {
-        if let Some(s) = self.slot_mut(obj) {
-            s.watchers = if delta >= 0 {
-                s.watchers.saturating_add(1)
-            } else {
-                s.watchers.saturating_sub(1)
-            };
-        }
+    pub fn port_units_add(&self, n: u64) {
+        self.shared.port_units_add(n);
     }
 
     /// How many port bindings name `obj` (at least: see `Slot::watchers`).
     pub fn watch_count(&self, obj: ObjId) -> u32 {
-        self.slot(obj).map_or(0, |s| s.watchers)
+        self.with_slot(obj, |s| s.watchers).unwrap_or(0)
     }
 
     /// The kernel id of a live object: a counter value from 1, assigned at creation, never reused (what `object_get_info`'s HANDLE_BASIC reports).
     pub fn koid(&self, id: ObjId) -> Option<u64> {
-        self.slot(id).map(|s| s.koid)
+        self.with_slot(id, |s| s.koid)
     }
 
     /// Room for `n` more objects (the admission every creating call makes first, PL8 and CNT1): NO_MEMORY when the live and promised objects
     /// and these would pass the cap, or when the koids left would not cover the promised objects and these (the last value, `u64::MAX`, is
     /// never issued: the counter refuses at its end, it does not wrap or repeat). Changes nothing.
+    ///
+    /// The full path (this, then `create_charged`, under `OBJ0`, one call at a time) stays exact while lock-free creations ([`Shared::create`]) run
+    /// beside it: those stop [`CREATE_SLACK`] short of the cap and of the koids' end, and `n` is never more than the slack (a creating call makes
+    /// one or two objects), so whatever they make between this admission and the creation it admits leaves room for the `n` admitted here.
     pub fn admit(&self, n: usize) -> Result<(), abi::status::Status> {
-        let want = self.promised.saturating_add(n);
-        let koids_left = u64::MAX.saturating_sub(self.next_koid);
-        if self.live.saturating_add(want) > self.cap || want as u64 > koids_left {
+        let want = self.promised().saturating_add(n);
+        let koids_left = u64::MAX.saturating_sub(self.next_koid());
+        if self.live().saturating_add(want) > self.cap() || want as u64 > koids_left {
             return Err(abi::status::Status::NoMemory);
         }
         Ok(())
@@ -593,18 +1803,18 @@ impl<T: Object> Registry<T> {
 
     /// The koid the next object gets (audits and the end-of-range boot).
     pub fn next_koid(&self) -> u64 {
-        self.next_koid
+        self.shared.next_koid.load(SeqCst)
     }
 
-    /// For test builds (`ff=koid:<n>`): the next object gets koid `n`.
+    /// For test builds (`ff=koid:<n>`): the next object gets koid `n` (at boot, before any lock-free creation).
     pub fn fast_forward_koid(&mut self, n: u64) {
-        self.next_koid = n.max(1);
+        self.shared.next_koid.store(n.max(1), SeqCst);
     }
 
-    /// For test builds (`ff=objgen:<n>`): slots made from now on start at generation `n`, so the retirement of an exhausted slot is reached in a few
+    /// For test builds (`ff=objgen:<n>`): slots never used before start at generation `n`, so the retirement of an exhausted slot is reached in a few
     /// reuses.
     pub fn set_first_generation(&mut self, n: u64) {
-        self.first_gen = n;
+        self.shared.first_gen.store(n.min(GEN_LAST), SeqCst);
     }
 
     /// Store an object with one reference (the caller's, to be moved into a handle). It is not
@@ -620,114 +1830,148 @@ impl<T: Object> Registry<T> {
     }
 
     /// `create` / `create_in` with the job as an option.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: live is bounded by MAX_OBJECTS (checked by every caller's quota test)
+    #[allow(clippy::expect_used)] // INVARIANT: `reserve_for`, which every kernel creating call passes first, stashed a slot for it; a host test that skips it takes one from the store, which grows (an allocation; out of memory there nothing runs)
     pub fn create_charged(&mut self, obj: T, job: Option<JobId>) -> ObjId {
-        self.live += 1;
-        // (an object made while a sweep runs is reachable by definition: the sweep must not free it)
-        let born_mark = if self.phase == Phase::Idle {
-            0
-        } else {
-            self.epoch
-        };
+        self.shared.live.fetch_add(1, SeqCst);
         // (a u64 counter from 1 that never repeats, CNT1: `admit`, which every creating call passes first, refuses the creation that would need
-        // the last value, u64::MAX, so it is never issued and the counter never stops on a value it has handed out)
+        // the last value, u64::MAX, so it is never issued and the counter never stops on a value it has handed out; an atomic, because lock-free
+        // creations take koids beside this, `Shared::create`)
+        let koid =
+            update_u64(&self.shared.next_koid, |k| Some(k.saturating_add(1))).unwrap_or_else(|k| k);
         debug_assert!(
-            self.next_koid < u64::MAX,
+            koid < u64::MAX,
             "an object made past the koid admission (CNT1)"
         );
-        let koid = self.next_koid;
-        self.next_koid = self.next_koid.saturating_add(1);
         let key = obj.track_key();
-        let id = self.place(obj, job, koid, born_mark);
-        // (WOB1) a new object shows what its own state shows (a pair's ends are settled when they are linked)
-        if self.obs.enabled {
-            let word = self.derived_word(id).unwrap_or(0);
-            if let Some(s) = self.slot_mut_ref(id) {
-                s.sig = word;
-            }
-        }
+        let index = self
+            .stash
+            .pop()
+            .or_else(|| self.cells.take_free())
+            .expect("a slot for the object");
+        let id = self.shared.place(index, obj, job, koid);
         // (the room was made by `reserve_tracked`: the insert does not allocate)
         if let Some(key) = key {
             self.tracked.insert_reserved((key, id), ());
         }
         id
     }
+}
 
-    /// `create_charged`'s slot: a free one reused, or a new one.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `create_charged`
-    fn place(&mut self, obj: T, job: Option<JobId>, koid: u64, born_mark: u64) -> ObjId {
-        if let Some(index) = self.free.pop() {
-            let slot = &mut self.slots[index as usize];
-            slot.refs = 1;
-            slot.koid = koid;
-            slot.obj = Some(obj);
-            slot.job = job;
-            slot.mark = born_mark;
-            slot.watchers = 0;
-            slot.sig = 0;
-            slot.ohead = crate::observe::NIL;
-            slot.otail = crate::observe::NIL;
-            ObjId {
-                index,
-                gen: slot.gen,
+/// (`with_slot_pair`'s unreachable arm, a frame of its own: the closure that takes `f` always sets the result.)
+#[cold]
+#[allow(clippy::panic)] // INVARIANT: not reached: the store runs a closure it is given at most once, and the one that takes `f` sets the result
+fn f_taken_without_result() -> ! {
+    panic!("a slot closure ran without a result")
+}
+
+impl<T: Object> Registry<T> {
+    /// Run `f` on slot `i` under its lock, whatever it holds (`None`: no such slot).
+    pub(crate) fn at<R>(&self, i: u32, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.cells.with(i, &mut |s| {
+            if let Some(f) = f.take() {
+                out = Some(f(s));
             }
+        });
+        out
+    }
+
+    /// Run `f` on the slot of live object `id` under its lock (`None`: `id` names no live object, and `f` did not run).
+    pub(crate) fn with_slot<R>(&self, id: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
+        self.at(id.index, |s| {
+            (s.gen == id.gen && s.obj.is_some()).then(|| f(s))
+        })
+        .flatten()
+    }
+
+    /// Run `f` on live object `id` under its lock (`OBJ`, OSP4): the one way to read or change an object. `None` when `id` names no live object (and `f`
+    /// did not run). `f` must not reach `id` again, nor an object of a lower index (the order), nor take what comes before `OBJ` (`HT`).
+    pub fn with_obj<R>(&self, id: ObjId, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        self.at(id.index, |s| {
+            if s.gen != id.gen {
+                return None;
+            }
+            s.obj.as_mut().map(f)
+        })
+        .flatten()
+    }
+
+    /// Run `f` on the slots of `a` and `b` (two ids: an object and its peer, a binding's object and its port), both locked, the lower index first (the
+    /// order two `OBJ` locks are taken in); `f` gets them in the order of the arguments, `None` for one that is not live. Two ids of one slot are one
+    /// object at most: the slot is locked once and given for the id it is live under.
+    pub(crate) fn with_slot_pair<R>(
+        &self,
+        a: ObjId,
+        b: ObjId,
+        f: impl FnOnce(Option<&mut Slot<T>>, Option<&mut Slot<T>>) -> R,
+    ) -> R {
+        slot_pair(&*self.cells, a, b, f)
+    }
+
+    /// `with_slot_pair` for the objects: `f` gets `a`'s and `b`'s objects (`None` for one that is not live), both locked, the lower index first.
+    pub fn with_pair<R>(
+        &self,
+        a: ObjId,
+        b: ObjId,
+        f: impl FnOnce(Option<&mut T>, Option<&mut T>) -> R,
+    ) -> R {
+        self.with_slot_pair(a, b, |x, y| {
+            f(
+                x.and_then(|s| s.obj.as_mut()),
+                y.and_then(|s| s.obj.as_mut()),
+            )
+        })
+    }
+
+    /// Run `f` on what live object `id`'s second lock keeps (class `Portq`). `None` when `id` names no live object.
+    pub fn with_q<R>(&self, id: ObjId, f: impl FnOnce(&mut T::Q) -> R) -> Option<R> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.cells.with_q_of(id, &mut |q| {
+            if let Some(f) = f.take() {
+                out = Some(f(q));
+            }
+        });
+        out
+    }
+
+    /// Put `q` under live object `id`'s second lock as its own (a port's creation): what the slot's last object left there is dropped and the stamp
+    /// names `id` ([`QCell`]), in one take. False if `id` is not live.
+    pub fn q_open(&self, id: ObjId, q: T::Q) -> bool {
+        self.shared.q_open(id, q)
+    }
+
+    /// The bytes live object `id` holds of its job's queued-data budget: its body's and, for a port, what its second lock keeps (an audit's sum).
+    pub fn charged_bytes(&self, id: ObjId) -> Option<usize> {
+        let (bytes, port) = self.with_obj(id, |o| (o.charged_bytes(), o.is_port()))?;
+        let q = if port {
+            self.with_q(id, |q| T::q_charged(q)).unwrap_or(0)
         } else {
-            self.slots.push(Slot {
-                gen: self.first_gen,
-                koid,
-                refs: 1,
-                obj: Some(obj),
-                job,
-                mark: born_mark,
-                watchers: 0,
-                sig: 0,
-                ohead: crate::observe::NIL,
-                otail: crate::observe::NIL,
-            });
-            ObjId {
-                index: self.slots.len() as u32 - 1,
-                gen: self.first_gen,
-            }
-        }
+            0
+        };
+        Some(bytes.saturating_add(q))
     }
 
-    pub(crate) fn slot_ref(&self, id: ObjId) -> Option<&Slot<T>> {
-        self.slot(id)
+    /// The store of cells (the kernel keeps its concrete store besides, for the calls that run without the registry's owner, OSP4).
+    pub fn cells(&self) -> &alloc::sync::Arc<dyn SlotCells<T>> {
+        &self.cells
     }
 
-    pub(crate) fn slot_mut_ref(&mut self, id: ObjId) -> Option<&mut Slot<T>> {
-        self.slot_mut(id)
-    }
-
-    fn slot(&self, id: ObjId) -> Option<&Slot<T>> {
-        self.slots
-            .get(id.index as usize)
-            .filter(|s| s.gen == id.gen && s.obj.is_some())
-    }
-
-    fn slot_mut(&mut self, id: ObjId) -> Option<&mut Slot<T>> {
-        self.slots
-            .get_mut(id.index as usize)
-            .filter(|s| s.gen == id.gen && s.obj.is_some())
-    }
-
-    pub fn get(&self, id: ObjId) -> Option<&T> {
-        self.slot(id)?.obj.as_ref()
-    }
-
-    /// Mutable access. It notes nothing: a mutation that can change a signal ends in `settle` (or `settle_port`), which stores the word and notifies the observers
-    /// in the same section (WOB2: there is no log to be committed).
-    pub fn get_mut(&mut self, id: ObjId) -> Option<&mut T> {
-        self.slot_mut(id)?.obj.as_mut()
-    }
-
+    /// Is `id` a live object (its slot's published generation, read with no lock)?
     pub fn is_alive(&self, id: ObjId) -> bool {
-        self.slot(id).is_some()
+        self.cells.published(id.index) == Some(id.gen)
+    }
+
+    /// The per-kind rights bits object `id` accepts (`Object::kind_rights_mask`); 0 for an object that is gone (the handle table's duplicate and replace ask it,
+    /// so that they do not index the registry themselves, OSP1).
+    pub fn kind_rights_mask_of(&self, id: ObjId) -> u32 {
+        self.with_obj(id, |o| o.kind_rights_mask()).unwrap_or(0)
     }
 
     /// The job a live object is charged to (`None`: it is not charged).
     pub fn job_of(&self, id: ObjId) -> Option<JobId> {
-        self.slot(id)?.job
+        self.with_slot(id, |s| s.job).flatten()
     }
 
     /// The credits still owed, without applying them (an audit reads them: a job's usage minus these is what live objects hold).
@@ -735,78 +1979,73 @@ impl<T: Object> Registry<T> {
         self.credits.iter()
     }
 
+    /// How many credits are owed (none: a charging call need not take the ledger to apply them).
+    pub fn owed_credits(&self) -> usize {
+        self.credits.len()
+    }
+
     /// The same credits, drained in place: the vector keeps its capacity, so the next destruction of a charged object does not allocate.
     pub fn drain_credits(&mut self) -> crate::chunkvec::Drain<'_, (JobId, usize, u64)> {
+        self.shared.credits_owed.store(0, SeqCst);
         self.credits.drain_all()
     }
 
     /// The most objects that may be live.
     pub fn cap(&self) -> usize {
-        self.cap
+        self.shared.cap.load(SeqCst)
     }
 
     /// The most bytes that may be queued in all channels and sockets together.
     pub fn ipc_cap(&self) -> usize {
-        self.ipc_cap
+        self.shared.ipc_cap()
     }
 
     /// Set the backstops (PL8, at boot, before objects exist in numbers): the tables grow as objects are made (`reserve_one`), so a large cap
     /// reserves nothing.
     pub fn set_caps(&mut self, objects: usize, ipc_bytes: usize) {
-        self.cap = objects;
-        self.ipc_cap = ipc_bytes;
+        self.shared.cap.store(objects, SeqCst);
+        self.shared.ipc_cap.store(ipc_bytes, Relaxed);
         // (the threshold stays below the cap it was made for: a lowered cap, as a test kernel's row sets, is not one that garbage may fill before the next pass)
-        self.threshold = self
+        let t = self
             .threshold
-            .min(self.cap.saturating_sub(4).saturating_sub(self.promised));
+            .min(self.cap().saturating_sub(4).saturating_sub(self.promised()));
+        self.set_threshold(t);
     }
 
     /// Bytes currently counted by the meter.
     pub fn meter(&self) -> usize {
-        self.meter
+        self.shared.meter()
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the meter is bounded by the global IPC budget
-    pub fn meter_add(&mut self, n: usize) {
-        self.meter += n;
+    pub fn meter_sub(&self, n: usize) {
+        self.shared.meter_sub(n);
     }
 
-    pub fn meter_sub(&mut self, n: usize) {
-        self.meter = self.meter.saturating_sub(n);
+    /// `Shared::meter_try_add`: `n` bytes on the meter if they fit under the cap, in one atomic step (OSP4 re-review finding 3).
+    pub fn meter_try_add(&self, n: usize) -> bool {
+        self.shared.meter_try_add(n)
     }
 
     /// The number of live objects: the leak counter of the tests.
     /// Every live object's id (for tests and audits; O(slots); in blocks of the stated order, OD227 point 7).
     pub fn live_ids(&self) -> ChunkVec<ObjId> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.obj.is_some())
-            .map(|(i, s)| ObjId {
-                index: i as u32,
-                gen: s.gen,
-            })
+        (0..self.cells.len())
+            .filter_map(|i| self.live_at(i))
             .collect()
     }
 
     pub fn live(&self) -> usize {
-        self.live
+        self.shared.live()
     }
 
     pub fn refs(&self, id: ObjId) -> Option<u32> {
-        self.slot(id).map(|s| s.refs)
+        self.with_slot(id, |s| s.refs)
     }
 
     /// Take another reference. `false` if the id is not live.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: refs is bounded by the handle quota
     pub fn retain(&mut self, id: ObjId) -> bool {
-        match self.slot_mut(id) {
-            Some(slot) => {
-                slot.refs += 1;
-                true
-            }
-            None => false,
-        }
+        self.with_slot(id, |slot| slot.refs += 1).is_some()
     }
 
     /// Drop a reference; destroy the object, and whatever that frees in turn, when
@@ -824,6 +2063,8 @@ impl<T: Object> Registry<T> {
         // `sweep` to reclaim, as a failed push of a held reference is)
         if self.work.try_reserve(1).is_ok() {
             self.work.push(id);
+        } else {
+            self.leaks = self.leaks.wrapping_add(1);
         }
         self.release_step(budget)
     }
@@ -831,6 +2072,13 @@ impl<T: Object> Registry<T> {
     /// The slices of owed references paid since boot (a slice is at most `RELEASE_UNITS` references), by whoever paid them.
     pub fn slices_paid(&self) -> u64 {
         self.slices_paid
+    }
+
+    /// A destroyed charged object's credit, owed until the next `settle` (and counted in `Shared::credits_owed`). A frame of its own (KT13).
+    #[inline(never)]
+    fn push_credit(&mut self, job: JobId, bytes: usize, record: u64) {
+        self.shared.credits_owed.fetch_add(1, SeqCst);
+        self.credits.push((job, bytes, record));
     }
 
     /// References owed by earlier bounded releases.
@@ -849,41 +2097,50 @@ impl<T: Object> Registry<T> {
         while units < budget {
             let Some(id) = work.pop() else { break };
             units += 1;
-            let Some(slot) = self.slot_mut(id) else {
+            // (the reference goes, and the object with it when it was the last: one take of the slot's lock)
+            let taken = self.with_slot(id, |slot| {
+                slot.refs -= 1;
+                if slot.refs > 0 {
+                    return None;
+                }
+                let obj = slot.obj.take();
+                let charged = slot.job.take();
+                // (CNT1: a slot whose generation is exhausted is retired, not wrapped)
+                let retire = slot.gen >= GEN_LAST;
+                slot.gen = slot.gen.saturating_add(1);
+                Some((obj, charged, retire, slot.gen))
+            });
+            let Some(taken) = taken else {
                 continue;
             };
-            slot.refs -= 1;
-            if slot.refs > 0 {
+            let Some((Some(obj), charged, retire, gen)) = taken else {
                 // (KSC6: a reference went and the object lives on: what a cycle's last outside holder does; the other event that can make garbage is a handle going into a queue, `note_transfer`)
                 self.note_event();
                 continue;
-            }
-            let obj = slot.obj.take().expect("slot was live");
-            let charged = slot.job.take();
-            // (CNT1: a slot whose generation is exhausted is retired, not wrapped)
-            let retire = slot.gen == u64::MAX;
-            slot.gen = slot.gen.saturating_add(1);
-            self.obs_destroyed(id);
+            };
+            self.cells.publish(id.index, gen, false);
+            // (what the object kept under its second lock goes with it: a port's ready list, its bindings and its waiters)
+            let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
             if obj.is_port() {
                 self.obs_port_gone();
             }
             if let Some(job) = charged {
-                self.credits
-                    .push((job, obj.charged_bytes(), obj.record_bytes()));
+                self.push_credit(
+                    job,
+                    obj.charged_bytes().saturating_add(q_charged),
+                    obj.record_bytes(),
+                );
             }
-            if !retire {
-                self.free.push(id.index);
-            }
-            self.live -= 1;
-            self.meter = self.meter.saturating_sub(obj.meter());
+            self.shared.release_slot(id.index, retire);
+            self.shared.meter_sub(obj.meter().saturating_add(q_meter));
             obj.for_each_watched(&mut |o, slot| {
-                self.watch_adjust(o, -1);
                 self.bound_remove(o, id, slot);
             });
             // (room for the references the object held, before they are queued: if there is none they are leaked, which `sweep` reclaims later,
-            // rather than failing a destruction: KT9)
-            if work.try_reserve(obj.held_count()).is_ok() {
-                obj.held(&mut |r| work.push(r));
+            // rather than failing a destruction: KT9. OSP6: each leaves the queues here, so its in-flight count goes down in this step, and the
+            // reference is the release list's until it is paid)
+            if !leave_queues(&self.shared, &obj, &mut work) {
+                self.leaks = self.leaks.wrapping_add(1);
             }
             self.watch_ended(&obj);
             if let Some(peer) = obj.peer() {
@@ -914,6 +2171,13 @@ impl<T: Object> Registry<T> {
         Ok(())
     }
 
+    /// Give back a watch `close_watch_reserve` counted that was not armed after all (its room in the log stays: only room).
+    pub fn close_watch_unreserve(&mut self, kind: usize) {
+        if let Some(w) = self.closed.get_mut(kind) {
+            w.armed = w.armed.saturating_sub(1);
+        }
+    }
+
     /// The next watched object of `kind` whose peer has been destroyed, with its tag (it may itself have been destroyed since: the owner checks).
     pub fn closed_take(&mut self, kind: usize) -> Option<(ObjId, u64)> {
         self.closed.get_mut(kind)?.log.pop()
@@ -922,6 +2186,11 @@ impl<T: Object> Registry<T> {
     /// The entries `closed_take` would return for `kind` (the tests compare them with a scan).
     pub fn closed_pending(&self, kind: usize) -> &[(ObjId, u64)] {
         self.closed.get(kind).map_or(&[], |w| w.log.as_slice())
+    }
+
+    /// Did logging for `kind` fail since the last `closed_overflow_take` (a look that clears nothing)?
+    pub fn closed_overflow(&self, kind: usize) -> bool {
+        self.closed.get(kind).is_some_and(|w| w.overflow)
     }
 
     /// Did logging for `kind` fail since the last call (a defect: the room made at each watch is meant to be enough)? The owner then looks at every object it keeps.
@@ -938,13 +2207,31 @@ impl<T: Object> Registry<T> {
 
     /// The peer of `peer` was destroyed: tell it, and log it for its owner if it was watched. Allocates nothing (the log has room for every armed watch).
     fn peer_gone(&mut self, peer: ObjId) {
-        let Some(p) = self.get_mut(peer) else {
+        // (WOB1) the survivor's word changes (PEER_CLOSED, no WRITABLE): stored and its observers told in the take that changes it (OSP4 review
+        // finding 4; it has no peer now)
+        let Some(watch) = self
+            .with_pair_settled(peer, None, |_, s, _| match s.obj.as_mut() {
+                Some(p) => {
+                    let watch = p.close_watch();
+                    p.peer_destroyed();
+                    crate::observe::Settled {
+                        out: Some(watch),
+                        changed: true,
+                        asserted: 0,
+                        arrived: None,
+                    }
+                }
+                None => crate::observe::Settled {
+                    out: None,
+                    changed: false,
+                    asserted: 0,
+                    arrived: None,
+                },
+            })
+            .flatten()
+        else {
             return;
         };
-        let watch = p.close_watch();
-        p.peer_destroyed();
-        // (WOB1) the survivor's word changes (PEER_CLOSED, no WRITABLE): its observers are notified in this section
-        self.settle(peer);
         if let Some((kind, tag)) = watch {
             if let Some(w) = self.closed.get_mut(kind) {
                 w.armed = w.armed.saturating_sub(1);
@@ -977,8 +2264,8 @@ impl<T: Object> Registry<T> {
             self.tracked.remove(&(key, id));
         }
         // (OF1: a timer leaves its hart's queue in the section that destroys it, so no expiry can name a destroyed object; nothing allocates)
-        if let Some(slot) = obj.timer_slot() {
-            self.timers.destroy(slot);
+        if let Some(t) = obj.timer() {
+            self.timers.destroy(id, t);
         }
     }
 
@@ -1027,21 +2314,46 @@ impl<T: Object> Registry<T> {
     pub fn reserve_for(&mut self, n: usize) -> Result<(), abi::status::Status> {
         // (a slot in the graveyard and in its twin for every live object, so that however many cleanup-needing objects die at once, and
         // whichever of the two vectors is in place, burying them does not allocate; and for every promised object, T257)
-        let want = self.live.saturating_add(self.promised).saturating_add(n);
+        let want = self
+            .live()
+            .saturating_add(self.promised())
+            .saturating_add(n);
         // (the tables every creation and destruction pushes to are grown here, before the object exists, by doubling, and not reserved for the
         // most objects there can be: with the cap derived from RAM that would be 100 MB at 4 GiB, PL8)
-        self.reserve_tables(want)
+        self.reserve_tables(want)?;
+        // (and a vacant slot for each object to be made, promised ones included, taken now: the creation itself takes nothing from the store's pool,
+        // whose growth allocates, OSP5)
+        self.stash_slots(self.promised().saturating_add(n))
+    }
+
+    /// At least `want` vacant slots in the stash (OSP5): NO_MEMORY when the store cannot grow; the slots taken before a refusal stay stashed.
+    fn stash_slots(&mut self, want: usize) -> Result<(), abi::status::Status> {
+        reserve_to(&mut self.stash, want)?;
+        while self.stash.len() < want {
+            let Some(i) = self.cells.take_free() else {
+                return Err(abi::status::Status::NoMemory);
+            };
+            self.stash.push(i);
+        }
+        Ok(())
+    }
+
+    /// The vacant slots the registry holds for its next creations (`reserve_for`).
+    pub fn stashed(&self) -> usize {
+        self.stash.len()
     }
 
     /// Room in every table for `want` objects.
     fn reserve_tables(&mut self, want: usize) -> Result<(), abi::status::Status> {
-        reserve_to(&mut self.slots, want)?;
-        reserve_to(&mut self.free, want)?;
+        // (OSP5: twice the slack over what this creation needs, so the lock-free creations that `Shared::create` admits below `list_room` less the
+        // slack have room too, and a creation of the full path buys at least `CREATE_SLACK` lock-free ones before the next one must grow the lists)
+        let want = want.saturating_add(LIST_SLACK);
         reserve_to(&mut self.credits, want)?;
         reserve_to(&mut self.work, want)?;
         reserve_to(&mut self.mark_work, want)?;
         reserve_to(&mut self.graveyard, want)?;
         reserve_to(&mut self.spare, want)?;
+        self.note_list_room();
         Ok(())
     }
 
@@ -1050,28 +2362,31 @@ impl<T: Object> Registry<T> {
     pub fn promise(&mut self) -> Result<(), abi::status::Status> {
         self.admit(1)?;
         self.reserve_for(1)?;
-        self.promised = self.promised.saturating_add(1);
+        self.shared.promised.fetch_add(1, SeqCst);
         Ok(())
     }
 
     /// Give back a promise that will not be used.
     pub fn unpromise(&mut self) {
-        debug_assert!(self.promised > 0, "a promise given back that was not made");
-        self.promised = self.promised.saturating_sub(1);
+        debug_assert!(
+            self.promised() > 0,
+            "a promise given back that was not made"
+        );
+        self.shared.unpromise();
     }
 
     /// The objects promised and not made yet.
     pub fn promised(&self) -> usize {
-        self.promised
+        self.shared.promised.load(SeqCst)
     }
 
     /// Make an object in room `promise` made (charged to `job` by the caller, as `create_charged`): allocates nothing.
     pub fn create_promised(&mut self, obj: T, job: Option<JobId>) -> ObjId {
         debug_assert!(
-            self.promised > 0,
+            self.promised() > 0,
             "an object made on a promise that was not made"
         );
-        self.promised = self.promised.saturating_sub(1);
+        self.shared.unpromise();
         self.create_charged(obj, job)
     }
 
@@ -1109,13 +2424,40 @@ impl<T: Object> Registry<T> {
     /// process that makes them in a loop must not be allowed to grow memory without
     /// bound until it dies (decision OD37).
     pub fn needs_sweep(&self) -> bool {
-        self.live > self.threshold
+        // (OSP6: or a reference leaked (KT9) that no whole sweep has covered: the next full-path call asks, and the collector sweeps the whole graph)
+        self.trigger_count() > self.threshold || self.leaks_unswept()
+    }
+
+    /// What the collector's trigger counts (OSP6, OD324): the objects with a reference in a queued message (garbage that counting cannot free is
+    /// always among them: a cycle is closed only through queues), or, under the negative control `fault-collect-live-trigger`, KSC6's live objects.
+    pub fn trigger_count(&self) -> usize {
+        if LIVE_TRIGGER {
+            self.live()
+        } else {
+            self.shared.inflight()
+        }
+    }
+
+    /// The trigger's mark after a pass (OD37 as OSP6 has it): twice what the trigger counts, at least `SWEEP_MIN`, never so close to the cap that every
+    /// creation asks while the objects are all reachable (the promised objects take their room from the cap too: T257).
+    pub(crate) fn reset_threshold(&mut self) {
+        let t = SWEEP_MIN
+            .max(self.trigger_count().saturating_mul(2))
+            .min(self.cap().saturating_sub(4).saturating_sub(self.promised()));
+        self.set_threshold(t);
+    }
+
+    /// The trigger's mark (OSP6: of the objects in flight).
+    pub fn threshold(&self) -> usize {
+        self.threshold
     }
 
     /// Ask for a pass (KSC6: a trigger only asks; the collector thread, or a creation short of room, begins it). True when the asking is new, so the caller
     /// wakes the collector (a request already made has woken it, and a pass that has not begun yet will cover this one too).
     pub fn want_pass(&mut self) -> bool {
-        !core::mem::replace(&mut self.wanted, true)
+        let was = self.wanted;
+        self.set_wanted(true);
+        !was
     }
 
     /// Is a pass asked for and not begun?
@@ -1125,7 +2467,7 @@ impl<T: Object> Registry<T> {
 
     /// Has garbage outrun the passes? (the count has passed half as much again as the threshold the last pass left: the collector is lifted above the ordinary threads until a pass ends, KSC6, OD301.)
     pub fn overdue(&self) -> bool {
-        self.live > self.threshold.saturating_add(self.threshold / 2)
+        self.trigger_count() > self.threshold.saturating_add(self.threshold / 2)
     }
 
     /// Can a pass that begins now free anything it could not before? Garbage is made only by an event (a reference dropped while its object lives on, a handle
@@ -1133,7 +2475,7 @@ impl<T: Object> Registry<T> {
     /// came after the latest pass began (SFU7: the triggers that ask for want of memory ask only then, so a caller that is refused over and over, or a machine
     /// that stays short of memory with nothing to collect, does not keep the collector running).
     pub fn garbage_possible(&self) -> bool {
-        self.events != self.began_at
+        self.shared.events() != self.began_at
     }
 
     /// The memory-pressure trigger (SFU7, OD306), called in a section of a creating call and where the pressure level is brought to the objects: at LOW or CRITICAL
@@ -1177,14 +2519,14 @@ impl<T: Object> Registry<T> {
     /// last pass (`max(live * 2, SWEEP_MIN)` of its end, kept below the cap, OD37), and no pass runs (a running one resets the threshold when it ends). Asks for a
     /// pass; true when the caller must wake the collector. **Does no sweep work.**
     pub fn collect_due(&mut self) -> bool {
-        self.phase == Phase::Idle && self.needs_sweep() && self.want_pass()
+        self.shared.phase() == Phase::Idle && self.needs_sweep() && self.want_pass()
     }
 
     /// The trigger of a teardown (KSC6): `mark` is [`Registry::sweep_epoch`] read in the section that finished the drain of the dying process's handles. A pass that
     /// began after it has the handles no longer among its roots and covers the teardown; otherwise one is asked for (an older pass, running or not, does not
     /// cover it). True when the caller must wake the collector. **Does no sweep work and waits for nothing** (the process ends; the pass is the collector's).
     pub fn request_pass_after(&mut self, mark: u64) -> bool {
-        self.epoch <= mark && self.want_pass()
+        self.shared.epoch() <= mark && self.want_pass()
     }
 
     /// A handle was taken out of a table to go into a message (`HandleTable::remove_for_transfer`): the object may now be held only by queues, so a cycle
@@ -1194,7 +2536,7 @@ impl<T: Object> Registry<T> {
     }
 
     fn note_event(&mut self) {
-        self.events = self.events.wrapping_add(1);
+        self.shared.note_event();
         #[cfg(feature = "fault-collect-restart")]
         {
             self.restart_due = true;
@@ -1238,7 +2580,7 @@ impl<T: Object> Registry<T> {
         if !short {
             return RoomStep::Answer;
         }
-        let seen = self.events;
+        let seen = self.shared.events();
         // (a pass that ended unfinished, for want of memory, is not a pass that looked at everything: the call is answered, NO_MEMORY being true)
         if !w.started {
             w.started = true;
@@ -1281,8 +2623,9 @@ impl<T: Object> Registry<T> {
     /// caller passes the objects of *all* handle tables. Runs the whole sweep at once (the
     /// slices of `sweep_begin` and `sweep_step`, back to back).
     pub fn sweep(&mut self, roots: &[ObjId]) -> usize {
-        // (a sweep already running was started with an older set of roots: finish it, then sweep again with these)
-        while self.sweep_active() {
+        // (a sweep already running was started with an older set of roots: finish it, then sweep again with these; an in-flight collector's pass, OSP6,
+        // is its owner's to finish: no sweep runs beside it)
+        while matches!(self.shared.phase(), Phase::Marking | Phase::Freeing) {
             self.sweep_step(usize::MAX);
         }
         if !self.sweep_begin(roots) {
@@ -1297,12 +2640,12 @@ impl<T: Object> Registry<T> {
 
     /// Is a sweep in progress (between `sweep_begin` and its last `sweep_step`)?
     pub fn sweep_active(&self) -> bool {
-        self.phase != Phase::Idle
+        self.shared.phase() != Phase::Idle
     }
 
     /// The number of the last sweep begun (0 before the first): with [`Registry::request_pass_after`], what lets several teardowns share the passes that begin after their drains.
     pub fn sweep_epoch(&self) -> u64 {
-        self.epoch
+        self.shared.epoch()
     }
 
     /// Start a sweep in slices (MM10, KERNEL-V1-SPEC 4.6): mark `roots` (the objects of every handle table, as for `sweep`) and return
@@ -1310,14 +2653,14 @@ impl<T: Object> Registry<T> {
     /// to an object must be shaded** (`HandleTable::insert` does it, which is why it takes the registry): a handle moved out of a queued
     /// message into a table would otherwise hide its object from the marker, which may already have passed the message's channel.
     pub fn sweep_begin(&mut self, roots: &[ObjId]) -> bool {
-        if self.phase != Phase::Idle {
+        if self.shared.phase() != Phase::Idle {
             return false;
         }
-        self.epoch = self.epoch.saturating_add(1); // (a u64 counter: it does not wrap in any lifetime)
-                                                   // (KSC6: whatever asked for a pass before this moment is covered by it: the garbage it wanted gone was made by drops this pass has seen)
-        self.wanted = false;
-        self.began_at = self.events;
-        self.phase = Phase::Marking;
+        self.shared.epoch.fetch_add(1, SeqCst); // (a u64 counter: it does not wrap in any lifetime)
+                                                // (KSC6: whatever asked for a pass before this moment is covered by it: the garbage it wanted gone was made by drops this pass has seen)
+        self.set_wanted(false);
+        self.began_at = self.shared.events();
+        self.shared.set_phase(Phase::Marking);
         self.mark_work.clear();
         self.mark_incomplete = false;
         self.cursor = 0;
@@ -1352,29 +2695,83 @@ impl<T: Object> Registry<T> {
     /// Mark `id` reachable if a sweep is running and it is not marked yet (the write barrier of the incremental sweep; a no-op when no sweep
     /// runs or `id` is not a live object). Its references are followed in a later slice.
     pub fn shade(&mut self, id: ObjId) {
-        if self.phase == Phase::Idle {
+        match self.shared.phase() {
+            Phase::Idle => return,
+            // (OSP6: an in-flight collector's pass has the one barrier, `Shared::shade`'s, whoever calls it)
+            Phase::Inflight => return self.shared.shade_inflight(id),
+            Phase::Marking | Phase::Freeing => {}
+        }
+        let epoch = self.shared.epoch();
+        // (the mark is a word of the cell, outside the slot's lock: a shade takes no lock, OSP4)
+        if self.cells.published(id.index) != Some(id.gen) {
             return;
         }
-        let epoch = self.epoch;
-        let Some(slot) = self.slots.get_mut(id.index as usize) else {
-            return;
-        };
-        if slot.gen != id.gen || slot.obj.is_none() || slot.mark == epoch {
+        let m = self.cells.mark(id.index);
+        if m == epoch {
             return;
         }
-        slot.mark = epoch;
+        if m == epoch | GREY {
+            // (grey through `Shared::shade`: blackened here and followed from the list, rather than found by the marker's scan)
+            if self.shared.blacken(id.index, epoch) {
+                self.mark_work.push(id);
+            }
+            return;
+        }
+        self.shared.set_mark(id.index, epoch);
         self.mark_work.push(id);
+    }
+
+    /// What slot `index` keeps under its second lock, taken out (left empty) when `take` (a destroyed port's), else an empty one. By index: the slot's
+    /// generation has already moved on.
+    /// What a destroyed object `id` kept under its second lock goes with it (a port's ready list, bindings and waiters): its waiters are woken, the
+    /// objects it watched forget it, and `(charged, meter)` of what it held is returned (a frame of its own, KT13: a port's state is large).
+    #[inline(never)]
+    fn q_gone(&mut self, id: ObjId, port: bool) -> (usize, usize) {
+        let mut q = self.take_q(id.index, port);
+        self.obs_destroyed(id, Some(&mut q));
+        T::q_for_each_watched(&q, &mut |o, slot| {
+            self.bound_remove(o, id, slot);
+        });
+        (T::q_charged(&q), T::q_meter(&q))
+    }
+
+    fn take_q(&self, index: u32, take: bool) -> T::Q {
+        let mut out = T::Q::default();
+        if take {
+            // (the stamp is cleared in the take that empties it: no later user of the second lock reaches a destroyed object's state)
+            self.cells.with_qcell(index, &mut |c| out = c.close());
+        }
+        out
+    }
+
+    /// What calls reach with no `&mut Registry` (OSP4 phase 2): the kernel keeps a clone.
+    pub fn shared(&self) -> &alloc::sync::Arc<Shared<T>> {
+        &self.shared
+    }
+
+    /// Room for `cap` observer records (one per admitted thread). Only while the registry is the only owner of its shared part (boot, before the kernel
+    /// takes its clone; the tests): `NoMem` otherwise, or for a smaller `cap`, which changes nothing.
+    pub fn set_obs_capacity(&mut self, cap: usize) -> Result<(), crate::fmap::NoMem> {
+        if cap <= self.shared.recs.capacity() {
+            return Ok(());
+        }
+        let grown = self.shared.with_recs(cap);
+        match alloc::sync::Arc::get_mut(&mut self.shared) {
+            Some(s) => {
+                *s = grown;
+                Ok(())
+            }
+            None => Err(crate::fmap::NoMem),
+        }
     }
 
     /// Debug check of the sweep's invariant (a) (T206): while a sweep runs, an object that goes into a queued message is not white (it was shaded
     /// by `remove_for_transfer` or born during the sweep), or a black channel could hold the only path to an object the sweep then frees.
     pub fn debug_assert_not_white(&self, id: ObjId) {
         debug_assert!(
-            self.phase == Phase::Idle
-                || self
-                    .slots
-                    .get(id.index as usize)
-                    .is_none_or(|s| s.gen != id.gen || s.obj.is_none() || s.mark == self.epoch),
+            matches!(self.shared.phase(), Phase::Idle | Phase::Inflight)
+                || self.cells.published(id.index) != Some(id.gen)
+                || self.shared.reached(id.index, self.shared.epoch()),
             "a white object is going into a queued message during a sweep"
         );
     }
@@ -1388,63 +2785,190 @@ impl<T: Object> Registry<T> {
         clippy::indexing_slicing
     )] // INVARIANT: ids come from the registry's own slot table and index it; the cursor is below the slot count when used
     pub fn sweep_step(&mut self, budget: usize) -> SweepStep {
-        if self.phase == Phase::Idle {
+        // (OSP6: an in-flight collector's pass is not this sweep's to step)
+        if matches!(self.shared.phase(), Phase::Idle | Phase::Inflight) {
             return SweepStep::Done(0);
         }
         self.slices = self.slices.wrapping_add(1);
         // (KSC6's negative control: a pass that starts over whenever the graph changed. Under churn that never stops, it never ends: condition 2 of the design note)
         #[cfg(feature = "fault-collect-restart")]
-        if self.restart_due {
+        if self.restart_due || self.shared.restart_due.swap(false, SeqCst) {
             self.restart_due = false;
-            self.epoch = self.epoch.saturating_add(1);
+            self.shared.epoch.fetch_add(1, SeqCst);
             self.mark_work.clear();
             self.cursor = 0;
             self.swept = 0;
-            self.phase = Phase::Marking;
+            self.shared.set_phase(Phase::Marking);
             self.roots_pending = true;
             return SweepStep::More;
         }
         // marking (also after a shade that reached a white object while freeing: its references must be followed before anything is freed)
         let left = self.mark_some(budget);
-        if !self.mark_work.is_empty() || self.roots_pending {
+        if !self.mark_work.is_empty() || self.roots_pending || self.shared.greys() > 0 {
             return SweepStep::More;
         }
         if self.mark_incomplete {
             // (T177: a reference could not be followed, so an unmarked object may be reachable: free nothing, and sweep again later)
             self.mark_incomplete = false;
-            self.phase = Phase::Idle;
+            self.shared.set_phase(Phase::Idle);
             self.swept = 0;
             self.unfinished = self.unfinished.wrapping_add(1);
             self.pass_unfinished();
             return SweepStep::Done(0);
         }
-        self.phase = Phase::Freeing;
+        self.shared.set_phase(Phase::Freeing);
         // freeing
         let abandoned = self.free_some(left);
         self.release_step(RELEASE_UNITS);
         if abandoned {
-            self.phase = Phase::Idle;
+            self.shared.set_phase(Phase::Idle);
             self.unfinished = self.unfinished.wrapping_add(1);
             self.pass_unfinished();
             return SweepStep::Done(self.swept);
         }
-        if self.cursor < self.slots.len() {
+        if self.cursor < self.cells.len() {
             return SweepStep::More;
         }
-        // Never past the cap (garbage cycles must not be able to fill it), and never so close
-        // to it that every creation sweeps while the objects are all genuinely reachable.
-        // (the promised objects take their room from the cap too: T257)
-        self.threshold = SWEEP_MIN
-            .max(self.live * 2)
-            .min(self.cap.saturating_sub(4).saturating_sub(self.promised));
-        self.phase = Phase::Idle;
+        self.reset_threshold();
+        self.shared.set_phase(Phase::Idle);
         self.pass_ended(self.swept);
         SweepStep::Done(self.swept)
+    }
+
+    /// An in-flight collector's pass begins (OSP6, `collect::Pass::begin`): a new epoch, the phase that turns the barrier to the pass's, and the
+    /// bookkeeping of `sweep_begin` (what asked before this moment is covered by it). False when a pass of either kind runs.
+    pub(crate) fn inflight_begin(&mut self) -> bool {
+        if self.shared.phase() != Phase::Idle {
+            return false;
+        }
+        // (the epoch first, then the phase: a barrier that sees the phase compares marks with this epoch)
+        self.shared.epoch.fetch_add(1, SeqCst);
+        self.set_wanted(false);
+        self.began_at = self.shared.events();
+        self.shared.set_phase(Phase::Inflight);
+        // (a barrier of the last pass that saw its epoch is finished before the stale stack is dropped: one that counted itself in `pending` before this
+        // look is waited for, and one that did after finds the new epoch after its swap and does not push. Barriers are a few instructions with
+        // preemption off; none of this pass can push yet, its gather not having marked a candidate)
+        let mut spins = 0u64;
+        while self.shared.pending.load(SeqCst) != 0 {
+            core::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            debug_assert!(spins < 1 << 32, "a barrier never finished");
+        }
+        let _ = self.shared.take_greys();
+        true
+    }
+
+    /// An in-flight collector's pass ended, having freed `freed` objects: the threshold reset from what is in flight now, the phase back to idle, the
+    /// pass's coverage noted (`pass_ended`).
+    pub(crate) fn inflight_end(&mut self, freed: usize) {
+        self.reset_threshold();
+        self.shared.set_phase(Phase::Idle);
+        self.pass_ended(freed);
+    }
+
+    /// Are there leaked references (KT9) no whole-graph sweep has begun after? The collector then runs one (`UserState::collect_unit`).
+    pub fn leaks_unswept(&self) -> bool {
+        self.leaks != self.leaks_swept
+    }
+
+    /// A whole-graph sweep begins for the leaks: it covers those so far if it ends finished.
+    pub fn note_leaks_swept(&mut self) {
+        self.leaks_sweeping = Some(self.leaks);
+    }
+
+    /// Count a leaked reference (the tests' way to make one: KT9's leaks need an allocation failure).
+    pub fn note_leak(&mut self) {
+        self.leaks = self.leaks.wrapping_add(1);
+    }
+
+    /// Count a slice of a pass (`slice_count`).
+    pub(crate) fn note_slice(&mut self) {
+        self.slices = self.slices.wrapping_add(1);
+    }
+
+    /// Doom the in-flight collector's candidate in slot `index` (OSP6, the pass of `epoch`): under its lock, the mark taken from `epoch | CAND` (one
+    /// compare-and-swap: a barrier that made it live first keeps it), the object taken out and the slot's generation moved on; then as `doom_slot`:
+    /// credit, slot, meter, bindings, the observers and a port's queue. The references its queue held to objects that are not candidates of this pass
+    /// leave the queues and are owed to the release list (T206); those to candidates go with them. Its peer is told. `None` when the slot held no
+    /// candidate.
+    pub(crate) fn doom_candidate(&mut self, index: u32, epoch: u64) -> Option<()> {
+        let cand = epoch | CAND;
+        let cells = &self.cells;
+        let (id, obj, job, retire) = self
+            .at(index, |slot| {
+                slot.obj.as_ref()?;
+                // (the mark decides, under this lock: a reference made outside the queues since the gather made it live through the barrier, and an
+                // object placed in the slot since its candidate went was given its born mark under this lock before it was there, `place`)
+                if !cells.cas_mark(index, cand, 0) {
+                    return None;
+                }
+                let id = ObjId {
+                    index,
+                    gen: slot.gen,
+                };
+                let obj = slot.obj.take()?;
+                let job = slot.job.take();
+                slot.refs = 0;
+                let retire = slot.gen >= GEN_LAST;
+                slot.gen = slot.gen.saturating_add(1);
+                Some((id, obj, job, retire))
+            })
+            .flatten()?;
+        self.cells.publish(index, id.gen.saturating_add(1), false);
+        self.shared.infl_reset(index);
+        let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
+        if obj.is_port() {
+            self.obs_port_gone();
+        }
+        self.untrack(&obj, id);
+        self.watch_ended(&obj);
+        if let Some(job) = job {
+            self.push_credit(
+                job,
+                obj.charged_bytes().saturating_add(q_charged),
+                obj.record_bytes(),
+            );
+        }
+        self.shared.release_slot(index, retire);
+        self.shared.meter_sub(obj.meter().saturating_add(q_meter));
+        obj.for_each_watched(&mut |o, slot| {
+            self.bound_remove(o, id, slot);
+        });
+        // (every reference it held leaves the queues and is owed, a fellow candidate's too: a candidate that is not doomed after all (a weak link made
+        // strong between two slices of the freeing, which the barrier made live) keeps exact counts, and one that is doomed later finds the owed
+        // release stale. A survivor is held by this reference until it is paid, so it cannot die and its slot be used again meanwhile; a candidate
+        // destroyed already is told by its generation)
+        let mut leaked = false;
+        obj.held(&mut |r| {
+            if self.cells.published(r.index) == Some(r.gen) {
+                self.shared.infl_out(r);
+                // (no room (never: `reserve_for` made it) leaks the reference, as a failed push of a held reference does)
+                if self.work.try_reserve(1).is_ok() {
+                    self.work.push(r);
+                } else {
+                    leaked = true;
+                }
+            }
+        });
+        if leaked {
+            self.leaks = self.leaks.wrapping_add(1);
+        }
+        if let Some(peer) = obj.peer() {
+            self.peer_gone(peer);
+        }
+        if obj.needs_cleanup() {
+            self.bury(obj);
+        }
+        Some(())
     }
 
     /// A pass finished, having freed `freed` objects: the events it covered are covered, and a creation that waited for it may answer if the retry fails again. (A pass
     /// that ended unfinished for want of memory, T177, covers nothing: it only counts, in `unfinished`.)
     fn pass_ended(&mut self, freed: usize) {
+        if let Some(l) = self.leaks_sweeping.take() {
+            self.leaks_swept = l;
+        }
         self.ended_at = self.began_at;
         self.last_freed = freed;
         self.unproductive = freed == 0;
@@ -1453,6 +2977,7 @@ impl<T: Object> Registry<T> {
 
     /// A pass ended unfinished (T177): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays true), and it earns no lift.
     fn pass_unfinished(&mut self) {
+        self.leaks_sweeping = None;
         self.began_at = self.ended_at;
         self.unproductive = true;
         self.lift_for &= self.wanted;
@@ -1468,7 +2993,7 @@ impl<T: Object> Registry<T> {
     fn mark_some(&mut self, budget: usize) -> usize {
         let mut left = budget;
         while left > 0 {
-            let Some(id) = self.mark_work.pop() else {
+            let Some(id) = self.mark_work.pop().or_else(|| self.next_grey(&mut left)) else {
                 break;
             };
             left -= 1;
@@ -1477,15 +3002,22 @@ impl<T: Object> Registry<T> {
             }
             let mut refs = core::mem::take(&mut self.scan);
             refs.clear();
-            let obj = self.slots[id.index as usize].obj.as_ref().expect("live");
             // (the room first: an object that holds more references than the buffer has room for cannot be followed under memory pressure, and
-            // an incomplete mark frees nothing)
-            if refs.try_reserve(obj.held_count()).is_err() {
+            // an incomplete mark frees nothing; the references are read under the object's lock)
+            let followed = self
+                .with_obj(id, |obj| {
+                    if refs.try_reserve(obj.held_count()).is_err() {
+                        return false;
+                    }
+                    obj.held(&mut |r| refs.push(r));
+                    true
+                })
+                .unwrap_or(true);
+            if !followed {
                 self.mark_incomplete = true;
                 self.scan = refs;
                 continue;
             }
-            obj.held(&mut |r| refs.push(r));
             for &r in &refs {
                 self.shade(r);
             }
@@ -1494,31 +3026,66 @@ impl<T: Object> Registry<T> {
         left
     }
 
+    /// The next grey slot (shaded through [`Shared::shade`]), blackened, found from where the last search ended; each slot looked at costs a unit of
+    /// `left`. None when there are no greys or the budget ran out first.
+    fn next_grey(&mut self, left: &mut usize) -> Option<ObjId> {
+        let epoch = self.shared.epoch();
+        let len = self.cells.len();
+        let mut lap = 0usize;
+        // (at most one lap of the cells per call: a grey being shaded on another hart is counted before it is marked, and found by a later call)
+        while *left > 0 && self.shared.greys() > 0 && lap < len {
+            lap = lap.saturating_add(1);
+            if self.grey_cursor >= len {
+                self.grey_cursor = 0;
+            }
+            let i = self.grey_cursor as u32;
+            self.grey_cursor = self.grey_cursor.saturating_add(1);
+            *left = left.saturating_sub(1);
+            if self.shared.blacken(i, epoch) {
+                if let Some(gen) = self.cells.published(i) {
+                    *left = left.saturating_add(1); // (the unit is paid by the object's own follow)
+                    return Some(ObjId { index: i, gen });
+                }
+            }
+        }
+        None
+    }
+
+    /// The first slot from `from` (below `end`) that holds an object the sweep of `epoch` has not reached (a frame of its own: KT13).
+    #[inline(never)]
+    fn next_white(&self, from: usize, end: usize, epoch: u64) -> Option<usize> {
+        (from..end).find(|&i| {
+            let i = i as u32;
+            self.cells.published(i).is_some() && !self.shared.reached(i, epoch)
+        })
+    }
+
     /// The freeing half of `sweep_step`: doom the unmarked objects from the cursor on, up to `left` slots, then tell their peers and drop what they
     /// held. True when it ran out of memory for its lists and abandoned the sweep.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: as `sweep_step`
     fn free_some(&mut self, left: usize) -> bool {
-        let end = self.slots.len().min(self.cursor.saturating_add(left));
+        let end = self.cells.len().min(self.cursor.saturating_add(left));
         // (a doomed channel can hold thousands: blocks of the stated order, not one, OD227 point 7)
         let mut dropped_refs: ChunkVec<ObjId> = ChunkVec::new();
         let mut peers: Vec<ObjId> = Vec::new();
         let mut abandoned = false;
-        let epoch = self.epoch;
+        let epoch = self.shared.epoch();
         let mut index = self.cursor;
         while index < end {
             // (the next unmarked object, found a block at a time from where the last one was: a sweep passes every slot, and an index's
             // arithmetic per slot made the pass of a large registry several times a slice's, KT5)
-            let Some(next) = self
-                .slots
-                .position_in(index, end, |s| s.mark != epoch && s.obj.is_some())
-            else {
+            // (the published words, read with no lock: a slot is looked at under its lock only when it is to be doomed)
+            let Some(next) = self.next_white(index, end, epoch) else {
                 break;
             };
             index = next;
-            let slot = &self.slots[index];
             // (T177: the room for what dooming this object collects, before it is doomed; without it the sweep stops between objects: what was
             // doomed is fully processed below, the rest waits for the next sweep)
-            let need = slot.obj.as_ref().map_or(0, |o| o.held_count());
+            let need = self
+                .at(index as u32, |s| {
+                    s.obj.as_ref().map_or(0, |o| o.held_count())
+                })
+                .unwrap_or(0);
             if dropped_refs.try_reserve(need).is_err() || peers.try_reserve(1).is_err() {
                 abandoned = true;
                 self.cursor = index;
@@ -1534,13 +3101,22 @@ impl<T: Object> Registry<T> {
         for peer in peers {
             self.peer_gone(peer);
         }
-        // (T206: the references the doomed objects held are owed, and a bounded number are paid now; `owed` says what is left)
+        // (T206: the references the doomed objects held are owed, and a bounded number are paid now; `owed` says what is left. OSP6: a survivor's
+        // reference leaves the queues here; a doomed one's count went with it)
+        self.pay_dropped(dropped_refs);
+        abandoned
+    }
+
+    /// The references the objects a sweep doomed held: a survivor's leaves the queues here (OSP6), and a bounded number are paid now. A frame of its own
+    /// (KT13: `free_some`'s is near the limit).
+    #[inline(never)]
+    fn pay_dropped(&mut self, dropped_refs: ChunkVec<ObjId>) {
         for id in dropped_refs {
             if self.is_alive(id) {
+                self.shared.infl_out(id);
                 self.release_bounded(id, 0);
             }
         }
-        abandoned
     }
 
     /// Destroy the object in slot `index` as the sweep does: give its job the credit, free the slot, and collect the references it held
@@ -1556,33 +3132,39 @@ impl<T: Object> Registry<T> {
         dropped_refs: &mut ChunkVec<ObjId>,
         peers: &mut Vec<ObjId>,
     ) {
-        let slot = &mut self.slots[index as usize];
-        let id = ObjId {
-            index,
-            gen: slot.gen,
+        // (the slot is emptied in one take of its lock: its object, its charge, its references and its generation)
+        let Some((id, Some(obj), job, retire)) = self.at(index, |slot| {
+            let id = ObjId {
+                index,
+                gen: slot.gen,
+            };
+            let obj = slot.obj.take();
+            let job = slot.job.take();
+            slot.refs = 0;
+            let retire = slot.gen >= GEN_LAST;
+            slot.gen = slot.gen.saturating_add(1);
+            (id, obj, job, retire)
+        }) else {
+            return;
         };
-        let obj = slot.obj.take().expect("live");
-        self.obs_destroyed(id);
+        self.cells.publish(index, id.gen.saturating_add(1), false);
+        self.shared.infl_reset(index);
+        let (q_charged, q_meter) = self.q_gone(id, obj.is_port());
         if obj.is_port() {
             self.obs_port_gone();
         }
         self.untrack(&obj, id);
         self.watch_ended(&obj);
-        let slot = &mut self.slots[index as usize];
-        if let Some(job) = slot.job.take() {
-            self.credits
-                .push((job, obj.charged_bytes(), obj.record_bytes()));
+        if let Some(job) = job {
+            self.push_credit(
+                job,
+                obj.charged_bytes().saturating_add(q_charged),
+                obj.record_bytes(),
+            );
         }
-        slot.refs = 0;
-        let retire = slot.gen == u64::MAX;
-        slot.gen = slot.gen.saturating_add(1);
-        if !retire {
-            self.free.push(index);
-        }
-        self.live -= 1;
-        self.meter = self.meter.saturating_sub(obj.meter());
+        self.shared.release_slot(index, retire);
+        self.shared.meter_sub(obj.meter().saturating_add(q_meter));
         obj.for_each_watched(&mut |o, slot| {
-            self.watch_adjust(o, -1);
             self.bound_remove(o, id, slot);
         });
         // The references a doomed object holds go away with it. Those to other doomed
@@ -1596,4 +3178,371 @@ impl<T: Object> Registry<T> {
             self.bury(obj);
         }
     }
+}
+
+/// `Registry::with_slot_pair` over a store of cells alone (so a caller can hold other parts of the registry while it runs): `f` gets `a`'s and `b`'s
+/// slots (`None` for one that is not live), both locked, the lower index first; `a == b`'s index takes one lock.
+/// `Registry::at` over the cells alone: `f` on slot `i` under its lock, whatever it holds.
+pub(crate) fn at_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    i: u32,
+    f: impl FnOnce(&mut Slot<T>) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    cells.with(i, &mut |s| {
+        if let Some(f) = f.take() {
+            out = Some(f(s));
+        }
+    });
+    out
+}
+
+/// `Registry::with_slot` over the cells alone.
+pub(crate) fn with_slot_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    id: ObjId,
+    f: impl FnOnce(&mut Slot<T>) -> R,
+) -> Option<R> {
+    at_in(cells, id.index, |s| {
+        (s.gen == id.gen && s.obj.is_some()).then(|| f(s))
+    })
+    .flatten()
+}
+
+/// `Registry::with_binds` over the cells alone: `f` on the slot of `obj` for its list of bindings, while it lives and after it died until its slot is
+/// used again.
+fn with_binds_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    obj: ObjId,
+    f: impl FnOnce(&mut Slot<T>) -> R,
+) -> Option<R> {
+    at_in(cells, obj.index, |s| {
+        let mine = if s.obj.is_some() {
+            s.gen == obj.gen
+        } else {
+            s.gen == obj.gen.saturating_add(1)
+        };
+        mine.then(|| f(s))
+    })
+    .flatten()
+}
+
+/// `Registry::bound_remove` over the cells alone (OSP5: a hot destruction's): the binding in `slot` of `port` no longer names `obj`. One take of
+/// `obj`'s lock; allocates nothing.
+pub(crate) fn bound_remove_in<T: Object>(
+    cells: &dyn SlotCells<T>,
+    obj: ObjId,
+    port: ObjId,
+    slot: u32,
+) {
+    with_binds_in(cells, obj, |s| {
+        if s.binds
+            .as_mut()
+            .and_then(|b| b.remove(&(port, slot)))
+            .is_some()
+        {
+            s.watchers = s.watchers.saturating_sub(1);
+        }
+    });
+}
+
+/// `Registry::with_obj` over the cells alone.
+pub(crate) fn with_obj_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    id: ObjId,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    at_in(cells, id.index, |s| {
+        if s.gen != id.gen {
+            return None;
+        }
+        s.obj.as_mut().map(f)
+    })
+    .flatten()
+}
+
+/// `Registry::with_q` over the cells alone.
+pub(crate) fn with_q_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    id: ObjId,
+    f: impl FnOnce(&mut T::Q) -> R,
+) -> Option<R> {
+    let mut f = Some(f);
+    let mut out = None;
+    cells.with_q_of(id, &mut |q| {
+        if let Some(f) = f.take() {
+            out = Some(f(q));
+        }
+    });
+    out
+}
+
+pub(crate) fn slot_pair<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    a: ObjId,
+    b: ObjId,
+    f: impl FnOnce(Option<&mut Slot<T>>, Option<&mut Slot<T>>) -> R,
+) -> R {
+    fn live<T>(s: &mut Slot<T>, id: ObjId) -> Option<&mut Slot<T>> {
+        (s.gen == id.gen && s.obj.is_some()).then_some(s)
+    }
+    let mut f = Some(f);
+    let mut out = None;
+    let n = cells.len();
+    let (in_a, in_b) = ((a.index as usize) < n, (b.index as usize) < n);
+    if in_a && in_b && a.index == b.index {
+        cells.with(a.index, &mut |s| {
+            if let Some(f) = f.take() {
+                out = Some(if s.gen == a.gen && s.obj.is_some() {
+                    f(Some(s), None)
+                } else if s.gen == b.gen && s.obj.is_some() {
+                    f(None, Some(s))
+                } else {
+                    f(None, None)
+                });
+            }
+        });
+    } else if in_a && in_b {
+        let (lo, hi) = if a.index < b.index {
+            (a.index, b.index)
+        } else {
+            (b.index, a.index)
+        };
+        cells.with2(lo, hi, &mut |x, y| {
+            if let Some(f) = f.take() {
+                let (sa, sb) = if a.index < b.index { (x, y) } else { (y, x) };
+                out = Some(f(live(sa, a), live(sb, b)));
+            }
+        });
+    } else if in_a || in_b {
+        // (one id names a slot never made: it is not live)
+        let one = if in_a { a } else { b };
+        cells.with(one.index, &mut |s| {
+            if let Some(f) = f.take() {
+                let l = live(s, one);
+                out = Some(if in_a { f(l, None) } else { f(None, l) });
+            }
+        });
+    }
+    match (out, f.take()) {
+        (Some(r), _) => r,
+        (None, Some(f)) => f(None, None),
+        // (not reached: `out` is set by the closure that took `f`)
+        (None, None) => f_taken_without_result(),
+    }
+}
+
+/// What [`release_hot`] did with a reference.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HotRelease {
+    /// The reference went and its object lives on (KSC6: noted as an event that can make garbage).
+    Dropped,
+    /// The last reference went and the object was destroyed, here (what went is in the caller's `out`).
+    Destroyed,
+    /// The full path's: nothing changed, and the reference is still the caller's (to hand to the full path, `Answer::push_release`).
+    Cold,
+}
+
+/// An object [`release_hot`] destroyed: its body and what it kept under its second lock, to be dropped by the caller **after its locks** (a body's
+/// queue, a port's slab: freeing is not done under a lock, K6), and the credit its job is owed (`(job, bytes, record)`, as `Registry::credits` holds
+/// one), which the caller applies to the ledger after its locks (`ipc::apply_credit`), not left owed.
+pub struct Destroyed<T: Object> {
+    pub id: ObjId,
+    pub body: T,
+    pub q: T::Q,
+    pub credit: Option<(JobId, usize, u64)>,
+}
+
+/// What the first take of [`release_hot`] found.
+enum FirstTake<T> {
+    Dropped,
+    Cold,
+    Peer(ObjId),
+    Taken(Taken<T>),
+}
+
+/// An object taken out of its slot by a destruction: the body, its job, whether the slot is retired (CNT1) and the slot's new generation.
+type Taken<T> = (T, Option<JobId>, bool, u64);
+
+/// The object of slot `s` taken out (its last reference gone): the generation moves on; a slot at `GEN_LAST` is retired (CNT1). Under the slot's lock.
+#[allow(clippy::expect_used)] // INVARIANT: the callers checked the slot holds an object
+fn take_out<T: Object>(s: &mut Slot<T>) -> Taken<T> {
+    s.refs = 0;
+    let obj = s.obj.take().expect("a live slot");
+    let job = s.job.take();
+    let retire = s.gen >= GEN_LAST;
+    s.gen = s.gen.saturating_add(1);
+    (obj, job, retire, s.gen)
+}
+
+/// May `o` be destroyed with no `&mut Registry` (OSP5)? Its kind says so (`Object::hot_destroyable`), it holds no references (a channel's queued handles:
+/// releasing them is a cascade, the full path's bounded release), it is not watched for its peer's close (KSC4: the watch's log is the registry's), it is
+/// not tracked, and a timer has the queues to leave (`View::timers`).
+fn hot_ok<T: Object>(o: &T, queues: bool) -> bool {
+    o.hot_destroyable()
+        && o.held_count() == 0
+        && o.close_watch().is_none()
+        && o.track_key().is_none()
+        && (o.timer().is_none() || queues)
+}
+
+/// Drop the reference to `id` the caller holds (a closed handle's) with no `&mut Registry` (OSP5: `handle_close` with no `OBJ0`), as `Registry::release_step`
+/// does for one reference, over the view `v`:
+/// * more references: the count goes down, one take of the slot's lock, and the drop is noted (KSC6);
+/// * the last reference of an object [`hot_ok`] admits: it is destroyed here. An object with no peer is taken out in the first take. One with a peer
+///   (a channel's or a socket's end) is taken out **in one take of the pair's locks**, in which the survivor is told (`Object::peer_destroyed`) and its
+///   word and observers settled (PEER_CLOSED reaches its waiters in that take, as `Registry::peer_gone` does); the survivor watched for this close
+///   (KSC4) makes it the full path's, so the watch's log entry is made where the log is. Then, as `release_step`: the slot published not live, a port's
+///   queue taken out, the observers drained and the bindings told (`View::destroyed`), the bindings the object made forgotten by the objects they name,
+///   the port count, the slot retired and the live count lowered (`Shared::release_slot`), the meter lowered, and a timer out of its queue;
+/// * anything else (another kind, queued handles, a close watch): [`HotRelease::Cold`], nothing changed.
+///
+/// No lock is taken under another but the pair's (ascending) and, under a slot's lock, what the observers' cascade takes (a port's `PORTQ`). Nothing is
+/// allocated; what goes is returned to be dropped after the caller's locks.
+///
+/// What a destruction leaves is written to `out` (passed in so that no frame on the way holds a body: KT13).
+pub fn release_hot<T: Object>(
+    v: &mut crate::observe::View<'_, T>,
+    id: ObjId,
+    out: &mut Option<Destroyed<T>>,
+) -> HotRelease {
+    let cells = v.cells();
+    let queues = v.timers().queues().is_some();
+    let first = with_slot_in(cells, id, |s| {
+        if s.refs > 1 {
+            s.refs = s.refs.saturating_sub(1);
+            return FirstTake::Dropped;
+        }
+        let Some(o) = s.obj.as_ref() else {
+            return FirstTake::Cold;
+        };
+        if !hot_ok(o, queues) {
+            return FirstTake::Cold;
+        }
+        match o.peer() {
+            Some(p) if p != id => FirstTake::Peer(p),
+            _ => FirstTake::Taken(take_out(s)),
+        }
+    })
+    .unwrap_or(FirstTake::Cold);
+    let taken = match first {
+        FirstTake::Dropped => {
+            v.shared().note_drop();
+            return HotRelease::Dropped;
+        }
+        FirstTake::Cold => return HotRelease::Cold,
+        FirstTake::Taken(t) => t,
+        FirstTake::Peer(p) => match take_with_peer(v, id, p, queues) {
+            Some(FirstTake::Taken(t)) => t,
+            Some(FirstTake::Dropped) => {
+                v.shared().note_drop();
+                return HotRelease::Dropped;
+            }
+            _ => return HotRelease::Cold,
+        },
+    };
+    destroy_taken(v, id, taken, out);
+    HotRelease::Destroyed
+}
+
+/// The second take of [`release_hot`] for an end with a peer: the pair's locks, the count and the conditions looked at again (another reference may
+/// have come meanwhile, a duplicate; a watch armed), the end taken out and the survivor told, settled in the same take. A frame of its own (KT13).
+#[inline(never)]
+fn take_with_peer<T: Object>(
+    v: &mut crate::observe::View<'_, T>,
+    id: ObjId,
+    peer: ObjId,
+    queues: bool,
+) -> Option<FirstTake<T>> {
+    use crate::observe::Settled;
+    let no = |out| Settled {
+        out,
+        changed: false,
+        asserted: 0,
+        arrived: None,
+    };
+    v.with_pair_settled(id, Some(peer), |_, a, b| {
+        if a.refs > 1 {
+            a.refs = a.refs.saturating_sub(1);
+            return no(FirstTake::Dropped);
+        }
+        if !a.obj.as_ref().is_some_and(|o| hot_ok(o, queues)) {
+            return no(FirstTake::Cold);
+        }
+        // (the survivor watched for this close (KSC4): its log entry is the registry's, so the full path destroys the end)
+        let survivor = b.and_then(|b| b.obj.as_mut());
+        if survivor.as_ref().is_some_and(|o| o.close_watch().is_some()) {
+            return no(FirstTake::Cold);
+        }
+        let taken = take_out(a);
+        if let Some(o) = survivor {
+            o.peer_destroyed();
+        }
+        Settled {
+            out: FirstTake::Taken(taken),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
+    })
+}
+
+/// The rest of a hot destruction once the object is out of its slot (`release_step`'s order). A frame of its own (KT13: a body is large).
+#[inline(never)]
+fn destroy_taken<T: Object>(
+    v: &mut crate::observe::View<'_, T>,
+    id: ObjId,
+    (obj, job, retire, gen): Taken<T>,
+    out: &mut Option<Destroyed<T>>,
+) {
+    let shared = v.shared();
+    let cells = v.cells();
+    cells.publish(id.index, gen, false);
+    let port = obj.is_port();
+    let mut q = T::Q::default();
+    if port {
+        // (the stamp is cleared in the take that empties it: no later user of the second lock reaches a destroyed port's state)
+        cells.with_qcell(id.index, &mut |c| q = c.close());
+    }
+    v.destroyed(id, Some(&mut q));
+    T::q_for_each_watched(&q, &mut |o, slot| bound_remove_in(cells, o, id, slot));
+    if port {
+        shared.obs_counters().port_gone();
+    }
+    let credit = job.map(|j| {
+        (
+            j,
+            obj.charged_bytes().saturating_add(T::q_charged(&q)),
+            obj.record_bytes(),
+        )
+    });
+    shared.release_slot(id.index, retire);
+    shared.meter_sub(obj.meter().saturating_add(T::q_meter(&q)));
+    obj.for_each_watched(&mut |o, slot| bound_remove_in(cells, o, id, slot));
+    // (OF1: a timer leaves its hart's queue with its object, so no expiry names a destroyed object; it is on the monotonic clock, `hot_destroyable`)
+    if let (Some(t), Some(qs)) = (obj.timer(), v.timers().queues()) {
+        t.destroy(qs, id);
+    }
+    *out = Some(Destroyed {
+        id,
+        body: obj,
+        q,
+        credit,
+    });
+}
+
+/// The references a destroyed object's queue held leave the queues (OSP6, IF1: the in-flight count goes down in this step) and are queued on `work`, the
+/// release list (KT9: with no room for them they are leaked, which a whole sweep reclaims, rather than failing the destruction). False when it leaked.
+/// A frame of its own (KT13: `release_step`'s is near the limit).
+#[inline(never)]
+fn leave_queues<T: Object>(shared: &Shared<T>, obj: &T, work: &mut ChunkVec<ObjId>) -> bool {
+    let room = work.try_reserve(obj.held_count()).is_ok();
+    obj.held(&mut |r| {
+        shared.infl_out(r);
+        if room {
+            work.push(r);
+        }
+    });
+    room || obj.held_count() == 0
 }

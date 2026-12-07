@@ -32,6 +32,10 @@ pub struct Owed {
     n: usize,
     more: Vec<u64>,
     own: bool,
+    /// A section of the thread's call or fault left a VMO dying (`Vmos::take_left_dying`): the thread waits for the drain (`drain_dying`, which
+    /// gives back every dying VMO's pages, its own among them) before it is back in user mode. Not part of [`Owed::is_pending`], which is the copy
+    /// sync's: the return's tail asks [`Owed::drain_owed`] as well.
+    drain: bool,
 }
 
 impl Owed {
@@ -42,7 +46,30 @@ impl Owed {
             n: 0,
             more: Vec::new(),
             own: false,
+            drain: false,
         }
+    }
+
+    /// A section of the thread's left a VMO dying: the thread owes a wait for the drain (`drain`).
+    pub fn owe_drain(&mut self) {
+        self.drain = true;
+    }
+
+    /// Does the thread owe a wait for the drain?
+    pub fn drain_owed(&self) -> bool {
+        self.drain
+    }
+
+    /// Take the wait for the drain, if one is owed (the drain then runs until nothing is dying anywhere, or gives it back with `put_back_drain`).
+    pub fn take_drain(&mut self) -> bool {
+        core::mem::take(&mut self.drain)
+    }
+
+    /// A drain stopped with work left (its caller holds the big lock, `calls::drain_dying`): the wait goes back only if it was this thread's
+    /// (`mine`, what `take_drain` answered). A bystander that drained for others under the big lock (a stopped thread's park, the collector) is
+    /// not given a duty it never had, which would send its next hot call down the full return.
+    pub fn put_back_drain(&mut self, mine: bool) {
+        self.drain |= mine;
     }
 
     /// Does the thread owe anything (a family to sync, or a flush of its own space)? The one test on every return to user mode.
@@ -115,5 +142,40 @@ impl Owed {
         let i = self.n.checked_sub(1)?;
         self.n = i;
         self.inline.get(i).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Owed;
+
+    /// The wait for a drain is the thread's that left the VMO dying: taken by the drain, put back only to its owner when the drain stops short; a
+    /// bystander's drain under the big lock leaves it owing nothing (the Fable review of PR #893).
+    #[test]
+    fn the_wait_for_a_drain_goes_back_only_to_its_owner() {
+        let mut owner = Owed::new();
+        owner.owe_drain();
+        assert!(owner.drain_owed());
+        assert!(
+            !owner.is_pending(),
+            "the copy sync's test does not count it"
+        );
+        let mine = owner.take_drain();
+        assert!(mine && !owner.drain_owed());
+        owner.put_back_drain(mine);
+        assert!(
+            owner.drain_owed(),
+            "an owner's drain that stops short owes it still"
+        );
+
+        let mut bystander = Owed::new();
+        let mine = bystander.take_drain();
+        assert!(!mine);
+        bystander.put_back_drain(mine);
+        assert!(
+            !bystander.drain_owed(),
+            "a bystander's drain leaves it owing nothing"
+        );
+        assert_eq!(bystander, Owed::new());
     }
 }

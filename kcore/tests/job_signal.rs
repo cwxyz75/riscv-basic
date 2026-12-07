@@ -68,7 +68,7 @@ fn no_processes_follows_the_count_of_the_job_and_everything_below_it() {
     let _ = touched(&mut reg);
     // a process below: the child and its ancestors fall, the sibling does not, and only what changed is touched
     jobs.charge(child, Resource::Processes, 1).unwrap();
-    ipc::sync_job_signals(&mut reg, &jobs, child);
+    ipc::sync_job_signals(&mut reg, &mut jobs, child);
     assert!(!quiet(&reg, p) && !quiet(&reg, p2) && !quiet(&reg, c));
     assert!(quiet(&reg, s), "a job beside it is not affected");
     let mut t = touched(&mut reg);
@@ -80,20 +80,20 @@ fn no_processes_follows_the_count_of_the_job_and_everything_below_it() {
         "exactly the objects whose signal changed are touched"
     );
     // nothing changed: nothing is touched
-    ipc::sync_job_signals(&mut reg, &jobs, child);
+    ipc::sync_job_signals(&mut reg, &mut jobs, child);
     assert!(touched(&mut reg).is_empty());
     // a second process, in the parent: the last credit below does not raise the parent's
     jobs.charge(parent, Resource::Processes, 1).unwrap();
     jobs.credit(child, Resource::Processes, 1);
-    ipc::sync_job_signals(&mut reg, &jobs, parent);
-    ipc::sync_job_signals(&mut reg, &jobs, child);
+    ipc::sync_job_signals(&mut reg, &mut jobs, parent);
+    ipc::sync_job_signals(&mut reg, &mut jobs, child);
     assert!(quiet(&reg, c), "the child job is empty again");
     assert!(
         !quiet(&reg, p) && !quiet(&reg, p2),
         "the parent still has a process"
     );
     jobs.credit(parent, Resource::Processes, 1);
-    ipc::sync_job_signals(&mut reg, &jobs, parent);
+    ipc::sync_job_signals(&mut reg, &mut jobs, parent);
     assert!(quiet(&reg, p) && quiet(&reg, p2));
 }
 
@@ -132,7 +132,7 @@ fn the_list_of_job_objects_follows_their_lives() {
     }
     // the signal of the ones left is still kept
     jobs.charge(j, Resource::Processes, 1).unwrap();
-    ipc::sync_job_signals(&mut reg, &jobs, j);
+    ipc::sync_job_signals(&mut reg, &mut jobs, j);
     let listed: Vec<_> = reg.tracked().collect();
     for o in listed {
         assert!(!quiet(&reg, o));
@@ -152,11 +152,11 @@ fn a_sync_looks_only_at_the_line_of_the_job_named() {
     let _ = touched(&mut reg);
     // a process in `b`, but only `a`'s line synced: `b`'s object is stale, the root's (on both lines) is right
     jobs.charge(b, Resource::Processes, 1).unwrap();
-    ipc::sync_job_signals(&mut reg, &jobs, a);
+    ipc::sync_job_signals(&mut reg, &mut jobs, a);
     assert!(quiet(&reg, ob), "b's line was not synced");
     assert!(!quiet(&reg, root), "the root is on every line");
     assert!(quiet(&reg, oa));
     assert_eq!(touched(&mut reg), vec![root]);
-    ipc::sync_job_signals(&mut reg, &jobs, b);
+    ipc::sync_job_signals(&mut reg, &mut jobs, b);
     assert!(!quiet(&reg, ob));
 }

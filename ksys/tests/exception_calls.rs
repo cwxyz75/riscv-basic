@@ -5,7 +5,6 @@ use abi::status::Status;
 use abi::Handle;
 use kcore::aspace::AddressSpace;
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, ExcLevel, Quota};
 use kcore::job::{JobId, Limits};
 use kcore::pagetable::PageTable;
@@ -23,7 +22,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
             1,
             AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
         )),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -77,12 +76,17 @@ fn world() -> W {
         Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
     }
     let p1 = us.procs.get_mut(&1).unwrap();
-    let (ph, _) =
-        ipc::process_object_create_in(&mut us.objs, &mut p1.handles, 2, false, &mut q(&mut jobs))
-            .unwrap();
+    let (ph, _) = ipc::process_object_create_in(
+        &mut us.objs,
+        p1.handles.held_mut(),
+        2,
+        false,
+        &mut q(&mut jobs),
+    )
+    .unwrap();
     let root = ipc::job_object_create(
         &mut us.objs,
-        &mut p1.handles,
+        p1.handles.held_mut(),
         JobId::ROOT,
         Rights::JOB,
         &mut q(&mut jobs),
@@ -91,7 +95,7 @@ fn world() -> W {
     .0;
     let jh = ipc::job_object_create(
         &mut us.objs,
-        &mut p1.handles,
+        p1.handles.held_mut(),
         child,
         Rights::JOB,
         &mut q(&mut jobs),
@@ -120,7 +124,7 @@ impl W {
         let p1 = self.us.procs.get_mut(&1).unwrap();
         let r = ipc::channel_read_in(
             &mut self.us.objs,
-            &mut p1.handles,
+            p1.handles.held_mut(),
             Handle(ch),
             64,
             4,
@@ -275,7 +279,10 @@ fn a_level_that_cannot_take_it_is_skipped_and_with_no_channel_anywhere_nothing_i
     let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
     {
         let p1 = w.us.procs.get_mut(&1).unwrap();
-        p1.handles.close(&mut w.us.objs, Handle(pch)).unwrap();
+        p1.handles
+            .held_mut()
+            .close(&mut w.us.objs, Handle(pch))
+            .unwrap();
     }
     assert!(exception::deliver(
         &mut w.us,
@@ -313,6 +320,7 @@ fn a_second_channel_is_refused_while_the_first_is_open_and_replaces_it_once_it_i
         .get_mut(&1)
         .unwrap()
         .handles
+        .held_mut()
         .close(&mut w.us.objs, Handle(ch))
         .unwrap();
     assert!(exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Process(w.ph)).is_ok());
@@ -320,6 +328,7 @@ fn a_second_channel_is_refused_while_the_first_is_open_and_replaces_it_once_it_i
     let weak = {
         let p1 = w.us.procs.get_mut(&1).unwrap();
         p1.handles
+            .held_mut()
             .duplicate(&mut w.us.objs, Handle(w.ph), Rights::WAIT)
             .unwrap()
     };
@@ -370,23 +379,85 @@ fn closing_the_last_exception_handle_is_next_and_a_dead_process_discards_its_exc
     );
 }
 
+/// OSP5 item 4 (OD316): a job's exception channel is the job's own state, in its record under the job's lock, not an index of the object domain: the
+/// kernel's end is found through the job (and only that job), a second job of the same tree has none, a second job object of the same job names the
+/// same channel, and the reap takes it out of the record and closes it.
+#[test]
+fn a_job_s_exception_channel_end_is_the_job_s_own_state() {
+    let mut w = world();
+    assert_eq!(w.jobs.exc_channel(w.child), None);
+    let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    let end = w.jobs.exc_channel(w.child).expect("the job keeps its end");
+    assert!(
+        w.us.ktable.get(end).is_ok(),
+        "a handle in the kernel's table"
+    );
+    assert_eq!(
+        w.jobs.exc_channel(JobId::ROOT),
+        None,
+        "another job has none"
+    );
+    assert_eq!(
+        w.jobs.exc_channels().collect::<Vec<_>>(),
+        vec![(w.child, end)]
+    );
+    // (a second object of the same job: the channel is the job's, so it is there, and a second channel is refused while the first is read)
+    let p1 = w.us.procs.get_mut(&1).unwrap();
+    let jh2 = ipc::job_object_create(
+        &mut w.us.objs,
+        p1.handles.held_mut(),
+        w.child,
+        Rights::JOB,
+        &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
+    )
+    .unwrap()
+    .0;
+    assert_eq!(
+        exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(jh2)),
+        Err(Status::BadState)
+    );
+    // (the job objects go: the channel stays the job's, as SYSCALLS.md says: it goes when its user end is closed)
+    for h in [w.jh, jh2] {
+        w.us.procs
+            .get_mut(&1)
+            .unwrap()
+            .handles
+            .held_mut()
+            .close(&mut w.us.objs, Handle(h))
+            .unwrap();
+    }
+    assert_eq!(w.jobs.exc_channel(w.child), Some(end));
+    w.us.procs
+        .get_mut(&1)
+        .unwrap()
+        .handles
+        .held_mut()
+        .close(&mut w.us.objs, Handle(jch))
+        .unwrap();
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert_eq!(w.jobs.exc_channel(w.child), None, "the job's end went");
+    assert!(w.us.ktable.get(end).is_err(), "and it is closed");
+}
+
 #[test]
 fn a_job_channel_whose_user_end_closed_is_reaped_so_nothing_is_left() {
     let mut w = world();
     let before = w.us.ktable.objects().count();
     let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
-    assert_eq!(w.us.job_exc.len(), 1);
+    // (OSP5 item 4: the kernel's end is the job's own state, in its record)
+    assert_eq!(w.jobs.exc_channels().count(), 1);
     // the user end is open: nothing to reap
-    exception::reap_closed_job_channels(&mut w.us);
-    assert_eq!(w.us.job_exc.len(), 1);
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert_eq!(w.jobs.exc_channels().count(), 1);
     w.us.procs
         .get_mut(&1)
         .unwrap()
         .handles
+        .held_mut()
         .close(&mut w.us.objs, Handle(jch))
         .unwrap();
-    exception::reap_closed_job_channels(&mut w.us);
-    assert!(w.us.job_exc.is_empty(), "the entry goes");
+    exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+    assert!(!w.jobs.any_exc_channel(), "the job's end goes");
     // (thread 5 of the job's process holds the room for its exceptions, with the kernel's handle to its object, until it ends: T257)
     assert_eq!(
         w.us.ktable.objects().count(),
@@ -410,7 +481,7 @@ fn the_thread_handle_in_a_message_takes_its_own_reference_and_closing_it_leaves_
     let (own, tobj) = {
         let p2 = w.us.procs.get_mut(&2).unwrap();
         let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
-        ipc::thread_object_create_in(&mut w.us.objs, &mut p2.handles, 2, &mut q).unwrap()
+        ipc::thread_object_create_in(&mut w.us.objs, p2.handles.held_mut(), 2, &mut q).unwrap()
     };
     w.us.add_thread(5, 2, Some(tobj)).unwrap();
     assert!(exception::deliver(
@@ -427,6 +498,7 @@ fn the_thread_handle_in_a_message_takes_its_own_reference_and_closing_it_leaves_
         .get_mut(&1)
         .unwrap()
         .handles
+        .held_mut()
         .close(&mut w.us.objs, h[0])
         .unwrap();
     assert!(
@@ -551,7 +623,7 @@ impl W {
             let p1 = self.us.procs.get_mut(&1).unwrap();
             match ipc::channel_read_in(
                 &mut self.us.objs,
-                &mut p1.handles,
+                p1.handles.held_mut(),
                 Handle(ch),
                 64,
                 4,
@@ -561,7 +633,7 @@ impl W {
                     n += 1;
                     for h in r.handles {
                         let p1 = self.us.procs.get_mut(&1).unwrap();
-                        let _ = p1.handles.close(&mut self.us.objs, h);
+                        let _ = p1.handles.held_mut().close(&mut self.us.objs, h);
                     }
                 }
                 Err(_) => return n,
@@ -582,7 +654,7 @@ fn a_job_that_denies_channels_refuses_an_exception_channel_and_charges_nothing()
         w.jobs.usage(w.child).unwrap(),
         w.jobs.usage(JobId::ROOT).unwrap(),
         w.us.objs.live(),
-        w.us.procs[&1].handles.len(),
+        w.us.procs[&1].handles.held_mut().len(),
     );
     for target in [Target::Process(w.ph), Target::Job(w.jh)] {
         assert_eq!(
@@ -595,7 +667,7 @@ fn a_job_that_denies_channels_refuses_an_exception_channel_and_charges_nothing()
             w.jobs.usage(w.child).unwrap(),
             w.jobs.usage(JobId::ROOT).unwrap(),
             w.us.objs.live(),
-            w.us.procs[&1].handles.len(),
+            w.us.procs[&1].handles.held_mut().len(),
         ),
         before,
         "nothing was charged or made"
@@ -646,15 +718,15 @@ fn a_part_scanned_process_that_goes_does_not_move_the_next_ones_start() {
         let p2 = us.procs.get_mut(&2).unwrap();
         ipc::process_object_create_in(
             &mut us.objs,
-            &mut p2.handles,
+            p2.handles.held_mut(),
             2,
             false,
             &mut Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
     }
-    let n1 = us.procs[&1].handles.slot_count();
-    let n2 = us.procs[&2].handles.slot_count();
+    let n1 = us.procs[&1].handles.held_ref().slot_count();
+    let n2 = us.procs[&2].handles.held_ref().slot_count();
     assert!(
         n1 >= 2 && n2 >= 3,
         "the tables are big enough to span slices ({n1}, {n2})"
@@ -696,7 +768,7 @@ fn the_index_of_dead_job_channels_equals_the_scan_after_random_operations() {
                 let p1 = w.us.procs.get_mut(&1).unwrap();
                 let h = ipc::job_object_create(
                     &mut w.us.objs,
-                    &mut p1.handles,
+                    p1.handles.held_mut(),
                     j,
                     Rights::JOB,
                     &mut q(&mut w.jobs),
@@ -722,23 +794,24 @@ fn the_index_of_dead_job_channels_equals_the_scan_after_random_operations() {
                         .get_mut(&1)
                         .unwrap()
                         .handles
+                        .held_mut()
                         .close(&mut w.us.objs, Handle(c))
                         .unwrap();
                 }
             }
             _ => {
-                let want = exception::closed_job_channels_scan(&w.us);
+                let want = exception::closed_job_channels_scan(&w.us, &mut w.jobs);
                 reaped += want.len();
-                exception::reap_closed_job_channels(&mut w.us);
+                exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
                 assert!(
-                    exception::closed_job_channels_scan(&w.us).is_empty(),
+                    exception::closed_job_channels_scan(&w.us, &mut w.jobs).is_empty(),
                     "step {step}: every dead channel was reaped"
                 );
             }
         }
         assert_eq!(
-            exception::closed_job_channels_indexed(&w.us),
-            exception::closed_job_channels_scan(&w.us),
+            exception::closed_job_channels_indexed(&w.us, &mut w.jobs),
+            exception::closed_job_channels_scan(&w.us, &mut w.jobs),
             "step {step}: the index is the scan"
         );
     }

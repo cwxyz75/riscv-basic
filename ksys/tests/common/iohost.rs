@@ -137,15 +137,15 @@ impl<'m> IoEnv for Host<'m> {
     }
     fn obj_iommu<T>(
         &mut self,
-        f: impl FnOnce(&mut Kobjs, &HandleTable, &mut IoDomains, &IoMem, &mut Self::R) -> T,
+        f: impl FnOnce(&mut Kobjs, &HandleTable, &IoMem, &mut dyn kio::IommuAt<Self::R>) -> T,
     ) -> Option<T> {
-        Some(f(
-            &mut self.w.objs,
-            &self.w.handles,
-            &mut self.store,
-            self.io,
-            &mut self.sim,
-        ))
+        let mut io = HostIommu {
+            store: &mut self.store,
+            sim: &mut self.sim,
+            db: &mut self.w.mm.db,
+            mark: None,
+        };
+        Some(f(&mut self.w.objs, &self.w.handles, self.io, &mut io))
     }
     fn mem<T>(
         &mut self,
@@ -163,6 +163,8 @@ impl<'m> IoEnv for Host<'m> {
         &mut self,
         f: impl FnOnce(&mut IoDomains, &IoMem, &mut Self::R, &mut FrameDb) -> T,
     ) -> T {
+        kcore::order::check_take(kcore::order::After::Iommu);
+        let _h = kcore::order::hold(kcore::order::After::Iommu);
         f(&mut self.store, self.io, &mut self.sim, &mut self.w.mm.db)
     }
     fn device_ok(&self, device_id: u64) -> bool {
@@ -208,9 +210,15 @@ impl<'m> IoEnv for Host<'m> {
     }
     fn irq_iommu<T>(
         &mut self,
-        f: impl FnOnce(IrqCtx<'_>, &mut IoDomains, &IoMem, &mut Self::R, &mut FrameDb) -> T,
+        f: impl FnOnce(IrqCtx<'_>, &IoMem, &mut dyn kio::IommuAt<Self::R>) -> T,
     ) -> Option<T> {
         let w = &mut self.w;
+        let mut io = HostIommu {
+            store: &mut self.store,
+            sim: &mut self.sim,
+            db: &mut w.mm.db,
+            mark: None,
+        };
         Some(f(
             IrqCtx {
                 objs: &mut w.objs,
@@ -220,11 +228,31 @@ impl<'m> IoEnv for Host<'m> {
                 vecs: &mut self.vecs,
                 harts: &mut self.harts,
             },
-            &mut self.store,
             self.io,
-            &mut self.sim,
-            &mut w.mm.db,
+            &mut io,
         ))
+    }
+}
+
+/// The host's IOMMU state for a section: no lock, but the order oracle's mark of `IOMMU` (and the check that nothing after it is held) from the first
+/// reach to the let-go, as the kernel's lock would be.
+struct HostIommu<'a, 'm> {
+    store: &'a mut IoDomains,
+    sim: &'a mut Sim<'m, IoMem>,
+    db: &'a mut FrameDb,
+    mark: Option<kcore::order::Hold>,
+}
+
+impl<'m> kio::IommuAt<Sim<'m, IoMem>> for HostIommu<'_, 'm> {
+    fn get(&mut self) -> (&mut IoDomains, &mut Sim<'m, IoMem>, &mut FrameDb) {
+        if self.mark.is_none() {
+            kcore::order::check_take(kcore::order::After::Iommu);
+            self.mark = Some(kcore::order::hold(kcore::order::After::Iommu));
+        }
+        (&mut *self.store, &mut *self.sim, &mut *self.db)
+    }
+    fn let_go(&mut self) {
+        self.mark = None;
     }
 }
 
@@ -495,7 +523,10 @@ impl<'m> Host<'m> {
     }
     /// Is interrupt object `h` signalled (INTERRUPT)?
     pub fn interrupt_pending(&self, h: u64) -> bool {
-        matches!(self.w.objs.get(self.obj_of(h)), Some(KObj::Interrupt(i)) if i.fired)
+        self.w.objs.with_obj(
+            self.obj_of(h),
+            |o| matches!(o, KObj::Interrupt(i) if i.fired),
+        ) == Some(true)
     }
 
     pub fn resource(&mut self) -> u64 {
@@ -549,8 +580,11 @@ impl<'m> Host<'m> {
     }
     pub fn job_of(&self, h: u64) -> JobId {
         let e = self.w.handles.get(Handle(h)).unwrap();
-        match self.w.objs.get(e.obj) {
-            Some(KObj::Job(j)) => j.id,
+        match self.w.objs.with_obj(e.obj, |o| match o {
+            KObj::Job(j) => Some(j.id),
+            _ => None,
+        }) {
+            Some(Some(id)) => id,
             _ => panic!("not a job"),
         }
     }
@@ -558,8 +592,11 @@ impl<'m> Host<'m> {
         self.w.handles.get(Handle(h)).unwrap().obj
     }
     pub fn vmo_id(&self, h: u64) -> u64 {
-        match self.w.objs.get(self.obj_of(h)) {
-            Some(KObj::Vmo(id)) => *id,
+        match self.w.objs.with_obj(self.obj_of(h), |o| match o {
+            KObj::Vmo(id) => Some(*id),
+            _ => None,
+        }) {
+            Some(Some(id)) => id,
             _ => panic!("not a VMO"),
         }
     }
@@ -604,7 +641,10 @@ impl<'m> Host<'m> {
             let Some(rec) = self.fq.pop(self.io, tail) else {
                 break;
             };
-            let out = self.store.fault(rec, self.clock, 1000);
+            // (as the kernel's handler: the record under `IOMMU`, the signal once it is let go)
+            let out = kcore::order::holding(kcore::order::After::Iommu, || {
+                self.store.fault(rec, self.clock, 1000)
+            });
             if let Some(obj) = out.tag.and_then(ObjId::from_words) {
                 ipc::iodomain_fault_added(&mut self.w.objs, obj);
             }

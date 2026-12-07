@@ -866,6 +866,12 @@ pub fn app_main() -> i32 {
         }
         // OF4: a clone of a parent's region (`process_clone_region` SHARE, a forked child's MAP_SHARED mapping) sleeps on a shared futex in it
         150 => return cloned_futex_waiter(),
+        // OSP4 part 3: a `channel_call` server (the suite's `pairs_on_different_harts_share_no_lock`): echo every request on the bootstrap channel until
+        // the parent's end closes
+        153 => return call_server(),
+        // OSP4 part 3: a `channel_call` client of that test: the first message on the bootstrap channel carries the server's channel; call it until a
+        // second message (the stop) arrives, then report the calls made
+        154 => return call_client(),
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
         // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
         147 => return cloned_signaller(),
@@ -3330,5 +3336,82 @@ mod alloc_free {
                 None
             }
         }
+    }
+}
+
+/// Mode 153: echo each request read on the bootstrap channel (a `channel_call` reply carries the request's transaction id, its first four bytes), until
+/// the peer closes. Exit 0.
+fn call_server() -> i32 {
+    use rt::abi::signals as sig;
+    let mut buf = [0u8; 64];
+    loop {
+        rt::sys::object_wait(rt::BOOTSTRAP, sig::READABLE | sig::PEER_CLOSED, u64::MAX);
+        let r = rt::sys::channel_read(
+            rt::BOOTSTRAP,
+            buf.as_mut_ptr(),
+            buf.len(),
+            core::ptr::null_mut(),
+            0,
+        );
+        match r.status {
+            0 => {
+                rt::sys::channel_write(rt::BOOTSTRAP, buf.as_ptr(), r.a1, core::ptr::null(), 0);
+            }
+            s if s as i64 == i64::from(rt::abi::status::Status::ShouldWait.code()) => {}
+            _ => return 0,
+        }
+    }
+}
+
+/// Mode 154: read the server's channel from the bootstrap channel, then `channel_call` it in a loop, looking (a read that does not wait) for the stop
+/// on the bootstrap channel between calls; answer the stop with the number of calls made (eight bytes) and exit 0. Exit 1: no server channel; 2: a
+/// call failed.
+fn call_client() -> i32 {
+    use rt::abi::signals as sig;
+    let mut buf = [0u8; 16];
+    let mut got = [0u64; 1];
+    rt::sys::object_wait(rt::BOOTSTRAP, sig::READABLE, u64::MAX);
+    let r = rt::sys::channel_read(rt::BOOTSTRAP, buf.as_mut_ptr(), 16, got.as_mut_ptr(), 1);
+    if r.status != 0 || r.a2 != 1 {
+        return 1;
+    }
+    let server = got[0];
+    let mut calls = 0u64;
+    loop {
+        let stop = rt::sys::channel_read(
+            rt::BOOTSTRAP,
+            buf.as_mut_ptr(),
+            16,
+            core::ptr::null_mut(),
+            0,
+        );
+        if stop.status == 0 {
+            rt::sys::channel_write(
+                rt::BOOTSTRAP,
+                calls.to_le_bytes().as_ptr(),
+                8,
+                core::ptr::null(),
+                0,
+            );
+            return 0;
+        }
+        let mut req = [0u8; 8];
+        req[..4].copy_from_slice(&((calls as u32) | 1).to_le_bytes());
+        let mut reply = [0u8; 8];
+        let args = rt::CallArgs {
+            req_bytes: req.as_ptr() as u64,
+            req_handles: 0,
+            req_nbytes: 8,
+            req_nhandles: 0,
+            rep_bytes: reply.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: 8,
+            rep_max_handles: 0,
+            deadline: u64::MAX,
+        };
+        if rt::sys::channel_call(server, &args).status != 0 || reply != req {
+            return 2;
+        }
+        calls += 1;
     }
 }

@@ -102,7 +102,7 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
         .map_region(&mut vmos, RO, 1, ro, 0, Perms::R.user())
         .unwrap();
     World {
-        objs: Kobjs::new(),
+        objs: ksys::host_kobjs(),
         handles: HandleTable::new(handles),
         mm,
         vmos,
@@ -130,21 +130,22 @@ impl World {
         if !self.defer_reads {
             return self.call_split(n, a, None, false).0;
         }
-        // (the kernel's loop, `trap.rs`: a claim another read took in between is made again)
+        // (the kernel's loop, `trap.rs`: socket bytes another read took in between are claimed again)
         loop {
             let (r, d) = self.call_split(n, a, None, true);
             let Some(d) = d else {
                 return r;
             };
-            if let Some(r) = self.finish(&d) {
+            if let Some(r) = self.finish(d) {
                 return Some(r);
             }
         }
     }
-    /// The rest of a deferred read, as the kernel's `finish_read` does it: the copy out (in pieces of 16 KiB), then the commit. `None`: the
-    /// claim was taken by another read in between.
-    pub fn finish(&mut self, d: &ksys::Deferred) -> Option<Reply> {
-        if let Err(e) = self.copy_out(d) {
+    /// The rest of a deferred read, as the kernel's `finish_read` does it: the copy out (in pieces of 16 KiB), then the commit; a failed copy ends the
+    /// read with nothing taken. `None`: socket bytes claimed were taken by another read in between.
+    pub fn finish(&mut self, d: ksys::Deferred) -> Option<Reply> {
+        if let Err(e) = self.copy_out(&d) {
+            self.abort(d);
             return Some(Err((e, None, None)));
         }
         self.commit(d)
@@ -152,8 +153,9 @@ impl World {
     /// The copy of a deferred read, alone (a test puts something between it and the commit).
     pub fn copy_out(&mut self, d: &ksys::Deferred) -> Result<(), Status> {
         let mut at = 0;
-        while at < d.data.len() {
-            let n = (16 * 1024).min(d.data.len() - at);
+        let len = d.data().len();
+        while at < len {
+            let n = (16 * 1024).min(len - at);
             ksys::deferred_copy(
                 &mut self.aspace,
                 &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -165,18 +167,23 @@ impl World {
         }
         Ok(())
     }
-    /// The commit of a deferred read, alone. `None`: moved.
-    pub fn commit(&mut self, d: &ksys::Deferred) -> Option<Reply> {
+    /// The commit of a deferred read, alone. `None`: moved (socket bytes).
+    pub fn commit(&mut self, d: ksys::Deferred) -> Option<Reply> {
         match ksys::deferred_commit(
             &mut self.objs,
             &mut self.handles,
             &mut self.aspace,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             d,
+            &mut None,
         ) {
             ksys::Committed::Done(r) => Some(r),
             ksys::Committed::Moved => None,
         }
+    }
+    /// A deferred read ended with nothing taken (its copy failed, or its caller was killed).
+    pub fn abort(&mut self, d: ksys::Deferred) {
+        ksys::deferred_abort(&mut self.objs, d);
     }
     /// The call as the kernel runs a big message call: its bytes copied in beforehand (`staged`), its copy-out left to the caller (`defer_out`).
     pub fn call_split(
@@ -226,7 +233,7 @@ impl World {
         }
         let mut c = Ctx {
             objs: &mut self.objs,
-            handles: &mut self.handles,
+            handles: ksys::Handles::exclusive(&mut self.handles),
             job: self.job,
             aspace: &mut self.aspace,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -236,6 +243,7 @@ impl World {
             windows: &WINDOWS,
             defer_out,
             deferred: None,
+            lent: None,
         };
         let r = ipc_call(n, a, &mut c)
             .or_else(|| vmo_call(n, a, &mut c))
@@ -388,7 +396,7 @@ pub fn narrow_call(
 ) -> Option<Reply> {
     let mut o = ObjCtx {
         objs,
-        handles,
+        handles: ksys::Handles::exclusive(handles),
         job,
         faults,
         timer: Default::default(),
@@ -475,18 +483,22 @@ pub fn audit(w: &mut World) -> Result<(), String> {
     }
     for &id in &ids {
         let mut held = Vec::new();
-        if let Some(obj) = w.objs.get(id) {
-            obj.held(&mut |r| held.push(r));
-            if let Some(p) = obj.peer() {
-                if !w.objs.is_alive(p) {
-                    // (a peer end that has been destroyed is forgotten by the survivor: it must not still be named)
-                    return Err(format!("{id:?} names a dead peer {p:?}"));
-                }
-                if w.objs.get(p).and_then(|x| x.peer()) != Some(id) {
-                    return Err(format!(
-                        "{id:?} names the peer {p:?}, which does not name it back"
-                    ));
-                }
+        let peer = w
+            .objs
+            .with_obj(id, |obj| {
+                obj.held(&mut |r| held.push(r));
+                obj.peer()
+            })
+            .flatten();
+        if let Some(p) = peer {
+            if !w.objs.is_alive(p) {
+                // (a peer end that has been destroyed is forgotten by the survivor: it must not still be named)
+                return Err(format!("{id:?} names a dead peer {p:?}"));
+            }
+            if w.objs.with_obj(p, |x| x.peer()).flatten() != Some(id) {
+                return Err(format!(
+                    "{id:?} names the peer {p:?}, which does not name it back"
+                ));
             }
         }
         for h in held {
@@ -507,11 +519,14 @@ pub fn audit(w: &mut World) -> Result<(), String> {
     let mut charged: Vec<(JobId, usize)> = Vec::new();
     let mut jobs = vec![JobId::ROOT, w.job];
     for &id in &ids {
-        if let Some(KObj::Job(j)) = w.objs.get(id) {
-            jobs.push(j.id);
+        if let Some(Some(j)) = w.objs.with_obj(id, |o| match o {
+            KObj::Job(j) => Some(j.id),
+            _ => None,
+        }) {
+            jobs.push(j);
         }
         if let Some(j) = w.objs.job_of(id) {
-            let bytes = w.objs.get(id).map_or(0, |o| o.charged_bytes());
+            let bytes = w.objs.charged_bytes(id).unwrap_or(0);
             charged.push((j, bytes));
             jobs.push(j);
         }

@@ -12,8 +12,8 @@ use abi::info;
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
-use kcore::aspace::AddressSpace;
-use kcore::handle::HandleTable;
+
+use kcore::hview::Lookup;
 use kcore::ipc::{self, KObj, Kobjs};
 use kcore::job::{IoResource, JobId, Jobs, Resource};
 use kcore::name::DisplayName;
@@ -34,7 +34,7 @@ pub struct SchedReading {
 /// ([`object_get_info`]); a host test that has no process table gives an empty one.
 pub struct InfoCtx<'a, M: PhysMem, X: Machine> {
     pub objs: &'a mut Kobjs,
-    pub handles: &'a HandleTable,
+    pub handles: &'a dyn Lookup,
     pub procs: &'a crate::ProcTable,
     pub mem: &'a mut dyn MemAccess<M>,
     pub machine: &'a X,
@@ -56,7 +56,7 @@ pub(crate) fn object_get_info<M: PhysMem, X: Machine>(
             mem: &mut *c.mem,
             machine: &*c.machine,
         },
-        c.spaces.get_mut(c.me),
+        &mut c.spaces.of(c.me),
     )
 }
 
@@ -66,7 +66,7 @@ pub(crate) fn object_get_info<M: PhysMem, X: Machine>(
 pub fn object_get_info_in<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     c: &mut InfoCtx<'_, M, X>,
-    aspace: &mut AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let (topic, buf, size) = (a[1], a[2], a[3]);
     let mut record = [0u8; info::MAX_BYTES];
@@ -145,53 +145,58 @@ fn checked<M: PhysMem, X: Machine>(
     c: &InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<Target, Status> {
-    let entry = c.handles.get(h)?;
-    let obj = c.objs.get(entry.obj).ok_or(Status::BadHandle)?;
+    let (entry, (kind_fits, code)) =
+        ipc::resolve_with(c.objs, c.handles, h, None, Rights::NONE, |obj| {
+            let fits = matches!(
+                (topic, &*obj),
+                (info::HANDLE_BASIC, _)
+                    | (info::VMO, KObj::Vmo(_))
+                    | (info::PROCESS, KObj::Process(_))
+                    | (info::THREAD, KObj::Thread(_))
+                    | (info::JOB, KObj::Job(_))
+                    | (info::TIMER, KObj::Timer(_))
+            );
+            (fits, obj.kind_code())
+        })?;
     if topic >= info::TOPICS {
         return Err(Status::InvalidArgs);
     }
-    let kind_fits = matches!(
-        (topic, obj),
-        (info::HANDLE_BASIC, _)
-            | (info::VMO, KObj::Vmo(_))
-            | (info::PROCESS, KObj::Process(_))
-            | (info::THREAD, KObj::Thread(_))
-            | (info::JOB, KObj::Job(_))
-            | (info::TIMER, KObj::Timer(_))
-    );
     if !kind_fits {
         return Err(Status::WrongType);
     }
     if topic != info::HANDLE_BASIC && !entry.rights.contains(Rights::INSPECT) {
         return Err(Status::AccessDenied);
     }
-    Ok(match obj {
-        _ if topic == info::HANDLE_BASIC => {
-            // `abi::info::HandleBasic`
-            let (koid, peer_koid) = ipc::object_info(c.objs, c.handles, h)?;
-            w.push(koid);
-            w.push(peer_koid);
-            w.push(obj.kind_code());
-            w.push(u64::from(entry.rights.0));
-            Target::Done
-        }
-        KObj::Process(p) => {
-            process(p, c, w);
-            Target::Done
-        }
-        KObj::Thread(t) => {
-            thread(t, c, w);
-            Target::Done
-        }
-        KObj::Timer(t) => {
-            timer(t, c, w);
-            Target::Done
-        }
-        KObj::Vmo(id) => Target::Vmo(*id),
-        KObj::Job(j) => Target::Job(j.id),
-        // (not reached: `kind_fits` above)
-        _ => return Err(Status::WrongType),
-    })
+    if topic == info::HANDLE_BASIC {
+        // `abi::info::HandleBasic` (the identities are read with the object's lock let go: the peer's is another object's)
+        let (koid, peer_koid) = ipc::object_info(c.objs, c.handles, h)?;
+        w.push(koid);
+        w.push(peer_koid);
+        w.push(code);
+        w.push(u64::from(entry.rights.0));
+        return Ok(Target::Done);
+    }
+    // (the record of the topic, written under the object's lock: it reads the process table, the scheduler and the timers, no other object)
+    c.objs
+        .with_obj(entry.id, |obj| match obj {
+            KObj::Process(p) => {
+                process(p, c, w);
+                Ok(Target::Done)
+            }
+            KObj::Thread(t) => {
+                thread(t, c, w);
+                Ok(Target::Done)
+            }
+            KObj::Timer(t) => {
+                timer(t, c, w);
+                Ok(Target::Done)
+            }
+            KObj::Vmo(id) => Ok(Target::Vmo(*id)),
+            KObj::Job(j) => Ok(Target::Job(j.id)),
+            // (not reached: `kind_fits` above)
+            _ => Err(Status::WrongType),
+        })
+        .ok_or(Status::BadHandle)?
 }
 
 /// What `build` found the handle names: a record already written, or the object whose record needs the memory locks' state.
@@ -296,14 +301,14 @@ fn thread<M: PhysMem, X: Machine>(t: &ipc::ThreadObj, c: &InfoCtx<'_, M, X>, w: 
 /// time, with the scheduler's accounts brought up to date, for a CPU clock).
 #[inline(never)]
 fn timer<M: PhysMem, X: Machine>(t: &ipc::TimerObj, c: &InfoCtx<'_, M, X>, w: &mut Words<'_>) {
-    let now = c.objs.timers.clock_time(t.slot, c.machine.now_ns());
-    let r = c.objs.timers.reading(t.slot, now);
-    w.push(r.map_or(0, |r| r.clock));
-    w.push(r.map_or(kcore::timer::NEVER, |r| r.deadline));
-    w.push(r.map_or(0, |r| r.period));
-    w.push(r.map_or(0, |r| r.slack));
-    w.push(r.map_or(0, |r| u64::from(r.armed)));
-    w.push(r.map_or(0, |r| r.expirations));
+    let now = c.objs.timers.clock_time(&t.timer, c.machine.now_ns());
+    let r = t.timer.reading(now);
+    w.push(r.clock);
+    w.push(r.deadline);
+    w.push(r.period);
+    w.push(r.slack);
+    w.push(u64::from(r.armed));
+    w.push(r.expirations);
 }
 
 /// The THREAD topic for handle 0: the calling thread, which is running.
@@ -332,15 +337,26 @@ fn job<M: PhysMem, X: Machine>(
     c: &mut InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
-    let jobs = c.mem.jobs();
+    let jobs = c.mem.ledger();
     ipc::settle(c.objs, jobs);
+    let machine = c.machine;
+    jobs.at(|jobs| job_words(jobs, id, machine, w))
+}
+
+/// `job`'s words, read under the ledger (and nothing else: OSP4 part 2).
+fn job_words<X: Machine>(
+    jobs: &Jobs,
+    id: JobId,
+    machine: &X,
+    w: &mut Words<'_>,
+) -> Result<(), Status> {
     if !jobs.exists(id) {
         return Err(Status::BadState);
     }
     for r in RESOURCES {
         resource(jobs, id, r, w);
     }
-    scheduling(jobs, id, c.machine, w);
+    scheduling(jobs, id, machine, w);
     w.push(jobs.region_limit(id).min(abi::limits::MAX_REGIONS as u64));
     w.push(jobs.io_usage(id, IoResource::MappedPages).unwrap_or(0));
     w.push(jobs.io_limit(id, IoResource::MappedPages));
@@ -425,7 +441,7 @@ enum Named {
 /// WRONG_TYPE (a kind that has no name), ACCESS_DENIED (without `need`: INSPECT to read, SET_NAME to set); then where the name is kept.
 #[inline(never)]
 fn name_target<X: Machine>(
-    handles: &HandleTable,
+    handles: &dyn Lookup,
     objs: &Kobjs,
     procs: &crate::ProcTable,
     machine: &X,
@@ -435,27 +451,42 @@ fn name_target<X: Machine>(
     if h.0 == 0 {
         return Ok(Named::Thread(Some(machine.current_tid())));
     }
-    let entry = handles.get(h)?;
-    let obj = objs.get(entry.obj).ok_or(Status::BadHandle)?;
-    if !obj.is_nameable() {
+    /// What the object says, read under its lock.
+    enum Seen {
+        Vmo(u64),
+        Thread(Option<u64>),
+        Process(u64),
+        Other,
+    }
+    let (entry, (nameable, seen)) =
+        ipc::resolve_with(objs, handles, h, None, Rights::NONE, |obj| {
+            let seen = match obj {
+                KObj::Vmo(id) => Seen::Vmo(*id),
+                KObj::Thread(t) => Seen::Thread(t.tid.filter(|_| !t.terminated && !t.gone)),
+                KObj::Process(p) => Seen::Process(p.pid),
+                _ => Seen::Other,
+            };
+            (obj.is_nameable(), seen)
+        })?;
+    if !nameable {
         return Err(Status::WrongType);
     }
     if !entry.rights.contains(need) {
         return Err(Status::AccessDenied);
     }
-    Ok(match obj {
-        KObj::Vmo(id) => Named::Vmo(*id),
-        KObj::Thread(t) => Named::Thread(t.tid.filter(|_| !t.terminated && !t.gone)),
+    Ok(match seen {
+        Seen::Vmo(id) => Named::Vmo(id),
+        Seen::Thread(tid) => Named::Thread(tid),
         // (a process has one name though it can have two objects, the creator's and a `process_self` view: the name is the one in the process's own object
         // while the process is in the table)
-        KObj::Process(p) => Named::Obj(
+        Seen::Process(pid) => Named::Obj(
             procs
-                .get(&p.pid)
+                .get(&pid)
                 .and_then(|r| r.obj)
-                .filter(|&o| matches!(objs.get(o), Some(KObj::Process(_))))
-                .unwrap_or(entry.obj),
+                .filter(|&o| ipc::is_kind(objs, o, abi::info::kind::PROCESS))
+                .unwrap_or(entry.id),
         ),
-        _ => Named::Obj(entry.obj),
+        Seen::Other => Named::Obj(entry.id),
     })
 }
 
@@ -468,7 +499,7 @@ fn name_topic<M: PhysMem, X: Machine>(
 ) -> Result<(), Status> {
     let target = name_target(c.handles, c.objs, c.procs, c.machine, h, Rights::INSPECT)?;
     let name = match target {
-        Named::Obj(o) => c.objs.get(o).and_then(|o| o.display_name().copied()),
+        Named::Obj(o) => ipc::display_name_of(c.objs, o),
         Named::Vmo(id) => c.mem.fam(id).vmos.name(id),
         Named::Thread(t) => t.and_then(|t| c.machine.thread_name(t)),
     }
@@ -515,7 +546,7 @@ fn name_from_user<M: PhysMem, X: Machine>(
     if !c.procs.contains_key(&c.me) {
         return Err(Status::BadState);
     }
-    let bytes = kcore::usercopy::copy_from_user_in(c.spaces.get_mut(c.me), &mut *c.mem, ptr, len)?;
+    let bytes = kcore::usercopy::copy_from_user_in(&mut c.spaces.of(c.me), &mut *c.mem, ptr, len)?;
     DisplayName::new(&bytes).map_err(|_| Status::InvalidArgs)
 }
 

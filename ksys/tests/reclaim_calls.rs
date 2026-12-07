@@ -6,7 +6,6 @@ use abi::rights::Rights;
 use abi::syscall as nr;
 use kcore::aspace::AddressSpace;
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Jobs, Resource};
 use kcore::pagetable::PageTable;
@@ -53,7 +52,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, pid: u64) -> Process {
     Process {
         live_tids: Default::default(),
         aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -111,7 +110,7 @@ impl W {
         let p = self.us.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_with(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             id,
             rights,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -123,7 +122,7 @@ impl W {
         let p = self.us.procs.get_mut(&1).unwrap();
         ipc::process_object_create_in(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             pid,
             false,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),

@@ -46,7 +46,7 @@ fn supply_is_never_lost(buggy: bool) {
             let mut p = Pagers::new();
             p.reserve_room(8).unwrap();
             p.reserve_pager().unwrap();
-            p.create(PAGER);
+            p.create(PAGER, kcore::object::ObjId::from_words([0, 1]).unwrap());
             p
         },
         present: false,
@@ -93,7 +93,7 @@ fn shuttle_a_failure_wakes_every_waiter_once() {
                     let mut p = Pagers::new();
                     p.reserve_room(8).unwrap();
                     p.reserve_pager().unwrap();
-                    p.create(PAGER);
+                    p.create(PAGER, kcore::object::ObjId::from_words([0, 1]).unwrap());
                     p
                 },
                 present: false,

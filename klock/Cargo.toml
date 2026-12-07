@@ -5,6 +5,7 @@ edition = "2021"
 description = "OS track: the kernel spinlock type and the lock-order checker (SCHED-SMP-SPEC 3.4). The one pure-side crate allowed `unsafe`."
 
 [dependencies]
+abi = { path = "../abi" }
 kcore = { path = "../kcore" }
 
 [target.'cfg(loom)'.dev-dependencies]
@@ -15,3 +16,26 @@ shuttle = "0.8"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)", "cfg(kani)"] }
+
+[features]
+# Negative controls (the model check in `tests/epoch_concurrency.rs` must FAIL with each; `make os-models-loom`, `make os-models-shuttle`).
+fault-epoch-reclaim-early = []
+fault-epoch-no-fence = []
+fault-epoch-ignore-participant = []
+fault-epoch-retire-no-fence = []
+fault-epoch-advance-no-fence = []
+# (SW1, OSP4 part 3: `tests/sweep_grace.rs` must FAIL with it) a grace period that ends at once
+fault-epoch-grace-early = []
+# (OSP5: `tests/slot_pool_concurrency.rs` must FAIL with each) a freed object slot goes straight back to its hart's cache, not through the epoch
+fault-slot-reuse-no-epoch = []
+# (OSP5) a cache's refill reads the shared list under one take of its lock and cuts it under a second
+fault-slot-list-unlocked = []
+# (OSP5, review finding 2) a cache's drain reads the list's head under one take of its lock and links its batch in under a second
+fault-slot-drain-unlocked = []
+# (OSP5 item 3: `tests/ptab_concurrency.rs` must FAIL with each) a removed process-table record freed at once, not through the epoch; a record
+# published with a `Relaxed` store
+fault-ptab-free-early = []
+fault-ptab-publish-relaxed = []
+# (OSP5 item 3, PT2: `tests/ptab_concurrency.rs` must FAIL with it) a teardown takes a process's cell back without waiting for the walkers that
+# found its header (`ptab::wait_walkers` returns at once)
+fault-ptab-vacate-no-wait = []

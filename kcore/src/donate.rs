@@ -95,6 +95,10 @@ struct Node {
     first_in: Option<Tid>,
     next_in: Option<Tid>,
     prev_in: Option<Tid>,
+    /// The `channel_call` this thread is in (0: none; DC1): a server that reads one of its requests lends it the priority only while this is that
+    /// request's call, checked in the take of the graph's lock that makes the edge, so a donation cannot outlive the call (`call_end` clears it and
+    /// revokes in one take).
+    call: u64,
 }
 
 #[derive(Default)]
@@ -139,6 +143,7 @@ impl Donations {
                     first_in: None,
                     next_in: None,
                     prev_in: None,
+                    call: 0,
                 },
             )
             .map(|_| ())
@@ -364,6 +369,35 @@ impl Donations {
         let mut ch = Changes::new();
         self.propagate(t, &mut ch);
         sink(ch.as_slice());
+    }
+
+    /// `tid` is in call `call` (DC1; 0 ends it with no revoke: see [`Donations::call_end`]). A thread not in the graph is not recorded.
+    pub fn call_begin(&mut self, tid: Tid, call: u64) {
+        if let Some(n) = self.nodes.get_mut(&tid) {
+            n.call = call;
+        }
+    }
+
+    /// `tid`'s call ended (DC1): it is in none, and whatever it lent goes back, in one change.
+    pub fn call_end(&mut self, tid: Tid) -> Changes {
+        if let Some(n) = self.nodes.get_mut(&tid) {
+            n.call = 0;
+        }
+        self.revoke(tid)
+    }
+
+    /// `from` lends to `to` (`donate`) only if it is still in call `call` (DC1: the reader of a request lends from its caller while that call lasts).
+    /// Nothing changes for a call that has ended (or a thread that is gone).
+    pub fn donate_for_call(
+        &mut self,
+        from: Tid,
+        call: u64,
+        to: Tid,
+    ) -> Result<Changes, DonateError> {
+        if call == 0 || self.nodes.get(&from).map(|n| n.call) != Some(call) {
+            return Ok(Changes::new());
+        }
+        self.donate(from, to)
     }
 
     /// End `from`'s donation (its wait ended): whatever it lifted drops back.

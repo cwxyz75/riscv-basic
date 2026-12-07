@@ -1141,6 +1141,19 @@ impl<B: Buckets> FutexTable<B> {
     /// `leave`, saying where the sleeper was: on the futex it queued on, on another (a requeue moved it: its wait was never about the word it now
     /// sleeps on, and a caller that would start the wait again must not), or nowhere (a wake had taken it out).
     pub fn leave_at(&self, key: Key, mark: u64, who: Waiter) -> Left {
+        // (the negative control `fault-futex-leave-walks-all`, of the counts row `futex_sleepers_elsewhere`: a sleeper that leaves looks at every
+        // sleeper of every bucket, a walk that grows with the other processes' sleepers)
+        if cfg!(feature = "fault-futex-leave-walks-all") {
+            let mut seen = 0u64;
+            for b in 0..self.buckets.count() {
+                self.buckets.with(b, |f| {
+                    for (w, _) in f.sleeping_on.iter() {
+                        seen = seen.wrapping_add(*w);
+                    }
+                });
+            }
+            core::hint::black_box(seen);
+        }
         let (gone, moved) = self.buckets.with(self.bucket_of(key), |f| {
             let g = f.forget_key(who);
             (g, f.moved_out != mark)

@@ -118,7 +118,7 @@ pub fn order_check(held: Class, probe: Class, instance: u32) -> bool {
     me.order_probe_hits.store(0, Ordering::Relaxed);
     me.order_probing.store(true, Ordering::Relaxed);
     match probe {
-        Class::Obj => {
+        Class::Obj0 => {
             lock();
             unlock();
         }
@@ -166,7 +166,7 @@ pub fn lock() {
         "the object lock taken by a hart that holds it (L20)"
     );
     // the order check: a path that holds a later lock (HEAP, UART, ...) and then takes this one is taking it in the wrong order
-    note_acquire(Class::Obj, 0);
+    note_acquire(Class::Obj0, 0);
     #[cfg(feature = "latency-trace")]
     let asked = crate::timer::now();
     let spins = core::cell::Cell::new(0u64);
@@ -182,8 +182,8 @@ pub fn lock() {
         spins.set(n);
     });
     match first_wait.get() {
-        0 => count_take(Class::Obj, false, 0),
-        t0 => count_take(Class::Obj, true, crate::timer::now().saturating_sub(t0)),
+        0 => count_take(Class::Obj0, false, 0),
+        t0 => count_take(Class::Obj0, true, crate::timer::now().saturating_sub(t0)),
     }
     OWNER.store(me as usize + 1, Ordering::Relaxed);
     percpu::this().bkl_takes.fetch_add(1, Ordering::Relaxed);
@@ -217,6 +217,23 @@ pub fn ensure<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Run `f` under the lock in a trap's context (interrupts off): taken and let go by hand when this hart does not hold it, so the end is **not** a
+/// preemption point (the end of an outermost `irq::without` is one, and a trap must reach its own return before it switches). For the trap paths' rare
+/// ways that still read the user state (OSP7: a device interrupt's kernel-owned and vector sources, the FP bookkeeping's slow save, the return's slow
+/// way). The wakes the section collected are made as the lock is let go (`unlock`).
+#[track_caller]
+pub fn in_trap<R>(f: impl FnOnce() -> R) -> R {
+    let held = holds();
+    if !held {
+        lock();
+    }
+    let r = f();
+    if !held {
+        unlock();
+    }
+    r
+}
+
 /// Take the BKL only if it is free.
 pub fn try_lock() -> bool {
     debug_assert!(!crate::irq::enabled());
@@ -224,12 +241,12 @@ pub fn try_lock() -> bool {
     let reentrant = LOCK.held_by(me);
     if LOCK.try_lock(me, &percpu::this().bkl_depth) {
         if !reentrant {
-            note_acquire(Class::Obj, 0);
+            note_acquire(Class::Obj0, 0);
         }
         OWNER.store(me as usize + 1, Ordering::Relaxed);
         if !reentrant {
             percpu::this().bkl_takes.fetch_add(1, Ordering::Relaxed); // (an outermost take, as `lock` counts it: the spin report reads it)
-            count_take(Class::Obj, false, 0);
+            count_take(Class::Obj0, false, 0);
         }
         true
     } else {
@@ -261,7 +278,7 @@ pub(crate) fn unlock_quiet() {
     // clear the mirror before the release: another hart may take the lock the moment it is out
     let outermost = percpu::this().bkl_depth.get() == 1;
     if outermost {
-        note_release(Class::Obj, 0);
+        note_release(Class::Obj0, 0);
         OWNER.store(0, Ordering::Relaxed);
         crate::latency::bkl_released();
     }
@@ -272,6 +289,7 @@ pub(crate) fn unlock_quiet() {
 /// follow a thread across a context switch; the switching thread keeps its depth and takes it back with `reacquire` when it
 /// resumes). Interrupts stay off throughout.
 pub fn release_all() -> u32 {
+    switch_point("bkl::release_all");
     let depth = percpu::this().bkl_depth.get();
     for _ in 0..depth {
         unlock();
@@ -396,7 +414,127 @@ pub struct Machine;
 /// (the `klock` spin locks by `Machine::counted`, the object lock and the console's by their own take).
 #[inline(always)]
 fn count_take(class: Class, contended: bool, waited: u64) {
-    percpu::this().lock_stats.record(class, contended, waited);
+    let me = percpu::this();
+    me.lock_stats.record(class, contended, waited);
+    // (the class first: at a call site with a constant class the test folds away, and only `OBJ0`, `COLLECTOR` and `AS` pay the load)
+    if matches!(class, Class::Obj0 | Class::Collector | Class::As)
+        && WATCHING.load(Ordering::Relaxed)
+    {
+        charge_watched(me, class);
+    }
+}
+
+/// The threads whose own takes of `OBJ0`, `COLLECTOR` and `AS` are counted (`debug_stat` 347 to 350, the OSP7 follow-up; `AS` since the red epic
+/// gate 47895947248, where `lock_takes_are_counted_per_class` read the hart's counter and so counted another thread's take): up to four kernel thread ids, 0 for
+/// a free place. A take is charged to the thread the hart runs as it is made, wherever that is, so the takes of other threads and other harts are not
+/// in the count by construction; the work of no thread is left out too (`uncharged`: a kernel-owned device's handler, an MSI vector's notice, the
+/// CPU-clock alarm), and nothing else.
+static WATCHED: [core::sync::atomic::AtomicU64; 4] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+/// Some thread is watched (the one load every take pays when none is).
+static WATCHING: AtomicBool = AtomicBool::new(false);
+/// The takes charged to the watched threads since the watch was set: `OBJ0`, `COLLECTOR`, `AS` (in `Watched`'s order).
+static WATCHED_TAKES: [core::sync::atomic::AtomicU64; 3] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The classes whose takes are charged to the watched threads (`debug_stat` 348, 349 and 350).
+#[derive(Clone, Copy)]
+pub enum Watched {
+    Obj0 = 0,
+    Collector = 1,
+    As = 2,
+}
+
+#[inline(never)]
+fn charge_watched(me: &percpu::PerHart, class: Class) {
+    if me.uncharged.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let tid = me.running.load(Ordering::Relaxed);
+    if tid != 0 && WATCHED.iter().any(|w| w.load(Ordering::Relaxed) == tid) {
+        let i = match class {
+            Class::Collector => Watched::Collector,
+            Class::As => Watched::As,
+            _ => Watched::Obj0,
+        } as usize;
+        if let Some(c) = WATCHED_TAKES.get(i) {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// `debug_stat` 347: `add` puts thread `tid` in the watched set (false: the set is full), else the set is emptied and the counts start from 0.
+pub fn watch(add: bool, tid: u64) -> bool {
+    if !add {
+        WATCHING.store(false, Ordering::SeqCst);
+        for w in &WATCHED {
+            w.store(0, Ordering::SeqCst);
+        }
+        for c in &WATCHED_TAKES {
+            c.store(0, Ordering::SeqCst);
+        }
+        return true;
+    }
+    let placed = WATCHED.iter().any(|w| {
+        w.load(Ordering::SeqCst) == tid
+            || w.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    });
+    if placed {
+        WATCHING.store(true, Ordering::SeqCst);
+    }
+    placed
+}
+
+/// `debug_stat` 348, 349 and 350: the takes of `OBJ0` (348), `COLLECTOR` (349) and `AS` (350) charged to the watched threads since the watch was set.
+pub fn watched_takes(class: Watched) -> u64 {
+    WATCHED_TAKES
+        .get(class as usize)
+        .map_or(0, |c| c.load(Ordering::SeqCst))
+}
+
+/// Run `f`, the work of no thread (a kernel-owned device's handler, an MSI vector's notice, the CPU-clock alarm), taking the object lock by hand as
+/// `in_trap` does: what it takes is not charged to the thread the hart happens to run (`debug_stat` 348).
+pub fn in_trap_uncharged<R>(f: impl FnOnce() -> R) -> R {
+    let me = percpu::this();
+    me.uncharged.store(
+        me.uncharged.load(Ordering::Relaxed).saturating_add(1),
+        Ordering::Relaxed,
+    );
+    let r = in_trap(f);
+    let me = percpu::this();
+    me.uncharged.store(
+        me.uncharged.load(Ordering::Relaxed).saturating_sub(1),
+        Ordering::Relaxed,
+    );
+    r
+}
+
+/// An object lock (`OBJ`) was taken on this hart: the outermost of a nested pair starts the hold's clock (OSP4 part 3, `debug_stat` 318). Interrupts are
+/// off (a spin lock's take), so the hart's record is its own.
+#[inline(always)]
+fn obj_hold_begin() {
+    let me = percpu::this();
+    let d = me.obj_hold_depth.load(Ordering::Relaxed);
+    if d == 0 {
+        me.obj_hold_at.store(crate::timer::now(), Ordering::Relaxed);
+    }
+    me.obj_hold_depth
+        .store(d.saturating_add(1), Ordering::Relaxed);
+}
+
+/// An object lock was let go: the outermost ends the hold, and the longest is kept.
+#[inline(always)]
+fn obj_hold_end() {
+    let me = percpu::this();
+    let d = me.obj_hold_depth.load(Ordering::Relaxed).saturating_sub(1);
+    me.obj_hold_depth.store(d, Ordering::Relaxed);
+    if d == 0 {
+        let held = crate::timer::now().saturating_sub(me.obj_hold_at.load(Ordering::Relaxed));
+        if held > me.obj_hold_max.load(Ordering::Relaxed) {
+            me.obj_hold_max.store(held, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Count a take of one of the three memory locks on this hart (T304, `PerHart::mem_takes`): what the suite's lock-narrowing tests read.
@@ -443,6 +581,9 @@ impl klock::Machine for Machine {
         percpu::this().spins.store(0, Ordering::Relaxed);
         note_acquire(class, instance);
         count_mem_take(class);
+        if class == Class::Obj {
+            obj_hold_begin();
+        }
         crate::chaos::point(crate::chaos::Point::Acquired);
     }
     fn cycles() -> u64 {
@@ -452,7 +593,36 @@ impl klock::Machine for Machine {
         count_take(class, contended, waited);
     }
     fn released(class: Class, instance: u32) {
+        if class == Class::Obj {
+            obj_hold_end();
+        }
         note_release(class, instance);
         crate::chaos::point(crate::chaos::Point::Released);
+    }
+    /// A thread that is interrupted with interrupts on may resume on another hart (`irq::window`): a hart's own records are safe to touch only with
+    /// them off (OSP2: the epoch read section's precondition).
+    fn preemption_disabled() -> bool {
+        !crate::irq::enabled()
+    }
+    fn pinned() {
+        percpu::this().held.with(|h| h.pin());
+    }
+    fn unpinned() {
+        percpu::this().held.with(|h| h.unpin());
+    }
+    /// (preemption disabled is interrupts off here: `preemption_disabled` above)
+    fn preemption_disabled_masks_irqs() -> bool {
+        true
+    }
+}
+
+/// A switch point is reached: `irq::window`, `schedule` (`thread::reschedule`) and `release_all`. The hart must not be inside an epoch read section
+/// (OSP2, SCHED-SMP-SPEC 3.3 as amended 2026-12-04 (b)): it panics, in every build, as the order checker does. Interrupts are off when it can matter (see below).
+#[track_caller]
+pub fn switch_point(what: &'static str) {
+    // (a pin is entered only with preemption disabled, which here is interrupts off: a hart that reaches a switch point with them on, as a call that
+    // runs without the big lock does when it asks `released`, is not inside one, and its record may not be read from a thread that can move)
+    if !crate::irq::enabled() {
+        percpu::this().held.with(|h| h.switch_point(what));
     }
 }

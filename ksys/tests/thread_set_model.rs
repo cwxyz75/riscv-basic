@@ -4,7 +4,6 @@
 use abi::user::{BASE, TOP};
 use kcore::aspace::AddressSpace;
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::job::JobId;
 use kcore::pagetable::PageTable;
 use kcore::Mm;
@@ -18,7 +17,7 @@ fn process(pid: u64, aspace: AddressSpace) -> Process {
     Process {
         live_tids: Default::default(),
         aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, aspace)),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag {

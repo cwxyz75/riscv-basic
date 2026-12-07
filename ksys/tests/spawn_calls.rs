@@ -5,7 +5,6 @@ use abi::status::Status;
 use abi::user::{BASE, STACK_ARENA_BASE, STACK_ARENA_END, TOP};
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Limits, Resource, SchedLimits};
 use kcore::pagetable::{PageTable, Perms};
@@ -26,7 +25,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
             1,
             AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
         )),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -98,7 +97,7 @@ fn world() -> W {
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
         &mut us.objs,
-        &mut p.handles,
+        p.handles.held_mut(),
         2,
         false,
         &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -172,7 +171,11 @@ fn a_thread_gets_a_stack_between_guards_in_the_arena() {
         (0x1234, 7, CODE, true, false, 2)
     );
     assert!(
-        w.us.procs[&1].handles.get(abi::Handle(s.handle)).is_ok(),
+        w.us.procs[&1]
+            .handles
+            .held_ref()
+            .get(abi::Handle(s.handle))
+            .is_ok(),
         "a joinable thread has a handle"
     );
     let t = &w.us.procs[&2];
@@ -252,6 +255,7 @@ fn the_error_rows_in_order() {
             .get_mut(&1)
             .unwrap()
             .handles
+            .held_mut()
             .duplicate(&mut w.us.objs, abi::Handle(w.ph), Rights::INSPECT)
             .unwrap();
     w.record(r);
@@ -413,7 +417,7 @@ fn the_priority_is_inherited_and_clamped_to_the_job() {
     assert_eq!(prio_of(2), 2, "inherited below the maximum");
     // (a job's maximum is at least 1, OD185, so no clamp reaches 0, the idle priority: `clamp_prio` asserts it)
     assert_eq!(
-        ksys::clamp_prio(&w.jobs, JobId::ROOT, 200),
+        ksys::clamp_prio(&mut w.jobs, JobId::ROOT, 200),
         63.min(w.jobs.sched(JobId::ROOT).unwrap().max_prio)
     );
 }
@@ -426,7 +430,7 @@ fn a_full_handle_table_refuses_with_quota_and_charges_nothing() {
     {
         let ksys::UserState { objs, procs, .. } = &mut w.us;
         let p = procs.get_mut(&1).unwrap();
-        while let Ok(h) = kcore::ipc::event_create(objs, &mut p.handles) {
+        while let Ok(h) = kcore::ipc::event_create(objs, p.handles.held_mut()) {
             held.push(h);
         }
         assert!(held.len() >= 50, "the table filled up");
@@ -437,7 +441,10 @@ fn a_full_handle_table_refuses_with_quota_and_charges_nothing() {
     assert_eq!(w.threads_charged(JobId::ROOT), 0, "nothing was charged");
     let ksys::UserState { objs, procs, .. } = &mut w.us;
     let p = procs.get_mut(&1).unwrap();
-    p.handles.close(objs, held.pop().unwrap()).unwrap();
+    p.handles
+        .held_mut()
+        .close(objs, held.pop().unwrap())
+        .unwrap();
     assert!(w.spawn(plain).is_ok());
 }
 

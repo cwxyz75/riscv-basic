@@ -53,18 +53,20 @@ fn kind_of(w: &World, h: u64) -> Kind {
     let Ok(e) = w.handles.get(Handle(h)) else {
         return Kind::Any;
     };
-    match w.objs.get(e.obj) {
-        Some(KObj::Channel(_)) => Kind::Channel,
-        Some(KObj::Socket(_)) => Kind::Socket,
-        Some(KObj::Event(_)) => Kind::Event,
-        Some(KObj::Port(_)) => Kind::Port,
-        Some(KObj::Vmo(_)) => Kind::Vmo,
-        Some(KObj::Job(_)) => Kind::Job,
-        Some(KObj::Resource) => Kind::Resource,
-        Some(KObj::IoDomain(_)) => Kind::IoDomain,
-        Some(KObj::Interrupt(i)) if i.vector.is_some() => Kind::Interrupt,
-        _ => Kind::Any,
-    }
+    w.objs
+        .with_obj(e.obj, |o| match o {
+            KObj::Channel(_) => Kind::Channel,
+            KObj::Socket(_) => Kind::Socket,
+            KObj::Event(_) => Kind::Event,
+            KObj::Port(_) => Kind::Port,
+            KObj::Vmo(_) => Kind::Vmo,
+            KObj::Job(_) => Kind::Job,
+            KObj::Resource => Kind::Resource,
+            KObj::IoDomain(_) => Kind::IoDomain,
+            KObj::Interrupt(i) if i.vector.is_some() => Kind::Interrupt,
+            _ => Kind::Any,
+        })
+        .unwrap_or(Kind::Any)
 }
 
 /// One sequence. Returns a hash of every call and its reply (two runs of a seed must agree), or the first problem.
@@ -361,7 +363,7 @@ fn check_waits(
             .objs
             .live_ids()
             .into_iter()
-            .filter(|&id| !matches!(w.objs.get(id), Some(KObj::Port(_))))
+            .filter(|&id| w.objs.with_obj(id, |o| matches!(o, KObj::Port(_))) != Some(true))
             .collect();
         if ids.is_empty() {
             continue;

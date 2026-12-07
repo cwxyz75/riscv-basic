@@ -13,9 +13,10 @@ use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::futex::{Buckets, FutexTable, Key, Mapped};
 use kcore::ipc::{self, ReadError};
-use kcore::job::Jobs;
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::{copy_from_user_in, copy_to_user_verified, verify_writable_in};
+use kcore::usercopy::{copy_from_user_in, copy_to_user_verified_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
 
 fn fail(s: Status) -> Reply {
@@ -36,9 +37,7 @@ pub struct ObjectWait {
 pub fn object_wait_check(us: &UserState, me: u64, a: [u64; 6]) -> Result<ObjectWait, Status> {
     let (handle, deadline) = (Handle(a[0]), a[2]);
     let p = us.procs.get(&me).ok_or(Status::BadState)?;
-    if !p.handles.get(handle)?.rights.contains(Rights::WAIT) {
-        return Err(Status::AccessDenied);
-    }
+    ipc::resolve_entry(&p.handles, handle, Rights::WAIT)?;
     if a[1] > u64::from(u32::MAX) || a[1] == 0 || (a[1] as u32) & !abi::signals::WAITABLE != 0 {
         return Err(Status::InvalidArgs);
     }
@@ -92,12 +91,13 @@ pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64, usi
 /// One poll of the port for up to `cap` items, written as records of `rec` bytes at `buf` (`abi::port_packet`: the key, the signals observed, the kind and the
 /// payload; the 48 bytes the kernel knows, then zeros up to `rec`). A record shorter than a user packet's (below `PORT_PACKET_BYTES`) has no room for its payload:
 /// the call takes the signal packets before it and stops at a user packet, which stays queued (BUFFER_TOO_SMALL when it is the first). The buffer is verified
-/// writable before anything is dequeued (INVALID_ARGS, nothing changes), and the records are written in the same locked step that dequeues them, so a packet
-/// is never taken and then lost. The number of records written (0: nothing ready).
+/// writable before anything is taken (INVALID_ARGS, nothing changes), and the poll (`ipc::port_poll_with`, the hot poll over the registry's own view) takes the
+/// items out, the records are written, and only then are the items taken for good: a write that fails puts them back, so a packet is never taken and lost. The
+/// caller's handle table is only looked at (no `HT`). The number of records written (0: nothing ready).
 #[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX and rec at most PORT_PACKET_MAX_RECORD (checked by `port_wait_many_check`)
 pub fn port_poll_many<M: PhysMem>(
     us: &mut UserState,
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     h: Handle,
@@ -111,113 +111,43 @@ pub fn port_poll_many<M: PhysMem>(
         Status::Retry => Status::Retry,
         _ => Status::InvalidArgs,
     })?;
-    // (one record, the system library's `port_wait`: no allocation, so never NO_MEMORY; T313)
-    if cap == 1 {
-        port_poll_one(us, (space, mem), me, h, buf, rec)
-    } else {
-        port_poll_records(us, (space, mem), me, h, buf, cap, rec)
-    }
-}
-
-/// `port_poll_many` of more than one record, after the buffer was verified (a frame of its own: KT13).
-#[inline(never)]
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: cap records of rec bytes, as above
-fn port_poll_records<M: PhysMem>(
-    us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
-    me: u64,
-    h: Handle,
-    buf: u64,
-    cap: usize,
-    rec: usize,
-) -> Result<usize, Status> {
     let UserState { objs, procs, .. } = us;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
-    // (the buffer is reserved before the poll takes anything: NO_MEMORY consumes no packet, T248)
-    let mut bytes: Vec<u8> = Vec::new();
-    bytes
-        .try_reserve_exact(
-            cap.min(ipc::port_listed_in(objs, &p.handles, h)?)
-                .saturating_mul(rec),
-        )
-        .map_err(|_| Status::NoMemory)?;
-    let got = ipc::port_poll_many_in(
+    let mut out: Vec<ipc::PortItem> = Vec::new();
+    ipc::port_poll_with(
         objs,
         &p.handles,
         h,
-        mem.jobs(),
-        cap,
-        rec >= abi::limits::PORT_PACKET_BYTES,
-    )?;
-    packet_records(&mut bytes, &got, rec);
-    copy_to_user_verified(space, mem.mm(), buf, &bytes)?;
-    Ok(got.len())
+        (cap, rec >= abi::limits::PORT_PACKET_BYTES),
+        &mut out,
+        mem,
+        |items, mem| write_records(space, mem, buf, items, rec),
+        |mem| mem.ledger(),
+    )
 }
 
-/// `port_poll_many` of one record (the system library's `port_wait`, T313), after the buffer was verified: `port_poll_one_in` gives what a poll of one would, and
-/// the record is written from the stack, so nothing is allocated and the call is never NO_MEMORY (a frame of its own: KT13).
+/// The records of a poll written to `buf` (verified writable): each `rec` bytes, the 48 the kernel knows and zeros after (or the first `rec` of them, for
+/// a record below 48: only signal packets are written to one, and their payload is zero). The buffer is made before anything is written (NO_MEMORY:
+/// the poll puts its items back). A frame of its own (KT13).
 #[inline(never)]
-fn port_poll_one<M: PhysMem>(
-    us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
-    me: u64,
-    h: Handle,
-    buf: u64,
-    rec: usize,
-) -> Result<usize, Status> {
-    let UserState { objs, procs, .. } = us;
-    let p = procs.get_mut(&me).ok_or(Status::BadState)?;
-    let Some(item) = ipc::port_poll_one_in(
-        objs,
-        &p.handles,
-        h,
-        mem.jobs(),
-        rec >= abi::limits::PORT_PACKET_BYTES,
-    )?
-    else {
-        return Ok(0);
-    };
-    let mut bytes = [0u8; abi::limits::PORT_PACKET_BYTES];
-    encode_record(&mut bytes, &item);
-    // (the known part, or the first `rec` bytes of it; a longer record's tail is written as zeros from a fixed buffer, which allocates nothing)
-    let known = rec.min(abi::limits::PORT_PACKET_BYTES);
-    copy_to_user_verified(
-        &mut *space,
-        mem.mm(),
-        buf,
-        bytes.get(..known).unwrap_or(&bytes),
-    )?;
-    zero_tail(space, mem, buf, known, rec)?;
-    Ok(1)
-}
-
-/// A record longer than the 48 bytes the kernel knows: its tail is written as zeros, from a fixed buffer (nothing is allocated; a frame of its own: KT13).
-#[inline(never)]
-fn zero_tail<M: PhysMem>(
-    space: &mut AddressSpace,
+fn write_records<M: PhysMem>(
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     buf: u64,
-    known: usize,
+    items: &[ipc::PortItem],
     rec: usize,
 ) -> Result<(), Status> {
-    let zeros = [0u8; 64];
-    let mut at = known;
-    while at < rec {
-        let n = rec.saturating_sub(at).min(zeros.len());
-        copy_to_user_verified(
-            &mut *space,
-            mem.mm(),
-            buf.wrapping_add(at as u64),
-            zeros.get(..n).unwrap_or(&zeros),
-        )?;
-        at = at.saturating_add(n);
-    }
-    Ok(())
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes
+        .try_reserve_exact(items.len().saturating_mul(rec))
+        .map_err(|_| Status::NoMemory)?;
+    packet_records(&mut bytes, items, rec);
+    copy_to_user_verified_in(space, mem, buf, &bytes)
 }
 
-/// One item as the 48-byte record the kernel knows (`abi::port_packet`).
+/// One item as the 48-byte record the kernel knows (`abi::port_packet`). Public for the kernel's hot `port_wait` (OSP4 part 3), which writes the same records.
 #[allow(clippy::indexing_slicing)] // INVARIANT: the fields are constant ranges of the 48 bytes
-fn encode_record(out: &mut [u8; abi::limits::PORT_PACKET_BYTES], item: &ipc::PortItem) {
+pub fn encode_record(out: &mut [u8; abi::limits::PORT_PACKET_BYTES], item: &ipc::PortItem) {
     use abi::port_packet as pp;
     match item {
         ipc::PortItem::Signal { key, observed } => {
@@ -995,7 +925,7 @@ fn le64(b: &[u8], at: usize) -> u64 {
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked first, so nhandles * 4 is small; the record read is of fixed size
 pub fn channel_call_send<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     caller: u64,
     a: [u64; 6],
@@ -1009,7 +939,7 @@ pub fn channel_call_send<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: as `channel_call_send`
 pub fn channel_call_send_staged<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     caller: u64,
     a: [u64; 6],
@@ -1034,7 +964,7 @@ pub fn channel_call_send_staged<M: PhysMem>(
 #[inline(never)]
 fn call_send_record<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     (me, caller): (u64, u64),
     (a, r): ([u64; 6], &CallRecord),
     staged: Option<crate::Staged>,
@@ -1069,7 +999,7 @@ fn call_send_record<M: PhysMem>(
 #[inline(never)]
 fn call_send<M: PhysMem>(
     (objs, threads, next_call): (&mut ipc::Kobjs, &mut crate::state::Threads, &mut u64),
-    (p, space): (&mut crate::Process, &mut AddressSpace),
+    (p, space): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
     mem: &mut dyn MemAccess<M>,
     (ch, caller): (Handle, u64),
     r: &CallRecord,
@@ -1089,7 +1019,7 @@ fn call_send<M: PhysMem>(
 #[inline(never)]
 fn call_write<M: PhysMem>(
     objs: &mut ipc::Kobjs,
-    (p, space): (&mut crate::Process, &mut AddressSpace),
+    (p, space): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
     mem: &mut dyn MemAccess<M>,
     (ch, caller): (Handle, u64),
     r: &CallRecord,
@@ -1097,7 +1027,7 @@ fn call_write<M: PhysMem>(
     next_call: &mut u64,
 ) -> Result<(u64, u32), Status> {
     let (data, raw, call) = call_message(space, mem, r, staged, next_call)?;
-    send_call(objs, p, mem.jobs(), ch, (&data, &raw), (caller, call))?;
+    send_call(objs, p, mem.ledger(), ch, (&data, &raw), (caller, call))?;
     Ok((call, le32(&data, 0)))
 }
 
@@ -1131,7 +1061,7 @@ struct CallRecord {
 /// The `channel_call` record at `ptr` (a bad pointer is the first error), with its sizes checked. A frame of its own (KT13).
 #[inline(never)]
 fn call_record<M: PhysMem>(
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     ptr: u64,
 ) -> Result<CallRecord, Status> {
@@ -1160,12 +1090,12 @@ fn call_record<M: PhysMem>(
 #[inline(never)]
 fn call_rights(
     objs: &ipc::Kobjs,
-    handles: &kcore::handle::HandleTable,
+    handles: &dyn kcore::hview::Lookup,
     ch: Handle,
 ) -> Result<(), Status> {
-    let entry = handles.get(ch)?;
-    if !(entry.rights.contains(Rights::READ) && entry.rights.contains(Rights::WRITE)) {
-        if !matches!(objs.get(entry.obj), Some(ipc::KObj::Channel(_))) {
+    let (r, code) = ipc::resolve_with(objs, handles, ch, None, Rights::NONE, |o| o.kind_code())?;
+    if !(r.rights.contains(Rights::READ) && r.rights.contains(Rights::WRITE)) {
+        if code != abi::info::kind::CHANNEL {
             return Err(Status::WrongType);
         }
         return Err(Status::AccessDenied);
@@ -1176,7 +1106,7 @@ fn call_rights(
 /// The request's bytes and handle words (`call_bytes`, `call_handle_words`), and the call's id, taken between them. A frame of its own (KT13).
 #[inline(never)]
 fn call_message<M: PhysMem>(
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     staged: Option<crate::Staged>,
@@ -1194,7 +1124,7 @@ fn call_message<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked by `call_record`
 #[inline(never)]
 fn call_bytes<M: PhysMem>(
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     staged: Option<crate::Staged>,
@@ -1214,7 +1144,7 @@ fn call_bytes<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked by `call_record`
 #[inline(never)]
 fn call_handle_words<M: PhysMem>(
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     raw: Vec<u8>,
@@ -1231,14 +1161,14 @@ fn call_handle_words<M: PhysMem>(
 fn send_call(
     objs: &mut ipc::Kobjs,
     p: &mut crate::Process,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     ch: Handle,
     (data, raw): (&[u8], &[u8]),
     (caller, call): (kcore::sched::Tid, u64),
 ) -> Result<(), Status> {
     ipc::channel_write_from(
         objs,
-        &mut p.handles,
+        p.handles.held_mut(),
         ch,
         data,
         &crate::handle_list(raw)?,
@@ -1260,7 +1190,7 @@ pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) 
     !matches!(
         ipc::channel_peek(
             &us.objs,
-            &p.handles,
+            p.handles.held_ref(),
             c.ch,
             Some(c.txid),
             c.rd_max_bytes,
@@ -1270,12 +1200,22 @@ pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) 
     )
 }
 
+/// Whether `channel_call`'s reply half waits again after reply `r` (OSP4 part 3, review m4 and re-review A1): only for nothing to take (TIMED_OUT from
+/// the take, which a held reply or a reply taken between the wait's look and the take also gives) before the deadline, and only while the caller's
+/// process lives and is not killed. A killed or ending process (`killed`, which also ends the wait at once: `channel_call_ready`) gets the TIMED_OUT
+/// and leaves the call, as before the review: waiting again would loop for ever with no reply coming.
+pub fn channel_call_waits_again(us: &UserState, me: u64, c: &Call, r: &Reply, now_ns: u64) -> bool {
+    matches!(r, Err((Status::TimedOut, ..)))
+        && now_ns < c.deadline
+        && us.procs.get(&me).is_some_and(|p| p.killed.is_none())
+}
+
 /// `channel_call`, the reply half: copy out the reply with the call's transaction id and then take it (peek, copy, commit, OD161: the destinations
 /// are checked first and a failed copy takes nothing, so the reply stays queued), or report TIMED_OUT, BUFFER_TOO_SMALL... An interrupt that ended
 /// the wait reports INTERRUPTED (the request stays queued).
 pub fn channel_call_reply<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     c: &Call,
     take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
@@ -1289,7 +1229,7 @@ pub fn channel_call_reply<M: PhysMem>(
 #[allow(clippy::too_many_arguments)]
 pub fn channel_call_reply_deferred<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
@@ -1303,7 +1243,6 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
         n_interrupts,
         ..
     } = us;
-    objs.clear_dequeued_calls(); // (the reply is read here, not by a server: a note an earlier read left must not be attributed to a later one, L22)
     let Some(p) = procs.get_mut(&me) else {
         return fail(Status::BadState);
     };
@@ -1316,47 +1255,36 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
     }
 }
 
-/// `channel_call_reply_deferred`'s peek and read of the reply (peek, copy, commit, OD161: a copy that fails leaves the reply queued, and the call
-/// reports the copy's status; nothing there yet is TIMED_OUT). A frame of its own (KT13).
+/// `channel_call_reply_deferred`'s read of the reply (take, copy, commit, OD161: a copy that fails leaves the reply queued, and the call reports the copy's
+/// status; nothing there to take is TIMED_OUT, which the kernel's reply half waits again for while the deadline is ahead). One take: a look first and
+/// a read after would be two, and a hot read of the same end (OSP4 part 3, with no `OBJ0`) could hold the reply between them, so the read would answer
+/// SHOULD_WAIT, which `channel_call` never reports (review m4). A frame of its own (KT13).
 #[inline(never)]
 fn call_reply_read<M: PhysMem>(
     objs: &mut ipc::Kobjs,
-    (p, pa): (&mut crate::Process, &mut AddressSpace),
+    (p, pa): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
     mem: &mut dyn MemAccess<M>,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
     defer_out: bool,
 ) -> Reply {
-    let ph = &mut p.handles;
-    match ipc::channel_peek(
+    let ph = p.handles.held_mut();
+    match crate::read_message(
         objs,
         ph,
+        pa,
+        mem,
         c.ch,
         Some(c.txid),
+        c.rd_bytes,
         c.rd_max_bytes,
+        c.rd_handles,
         c.rd_max_handles,
+        defer_out,
+        // (a reply is read here, not a request: it lends nothing, L22)
+        (deferred, &mut None),
     ) {
-        // (peek, copy, commit, OD161: a copy that fails leaves the reply queued, and the call reports the copy's status)
-        Ok(_) => crate::read_message(
-            objs,
-            ph,
-            pa,
-            mem,
-            c.ch,
-            Some(c.txid),
-            c.rd_bytes,
-            c.rd_max_bytes,
-            c.rd_handles,
-            c.rd_max_handles,
-            defer_out,
-            deferred,
-        ),
-        Err(ReadError::TooSmall { bytes, handles }) => Err((
-            Status::BufferTooSmall,
-            Some(bytes as u64),
-            Some(handles as u64),
-        )),
-        Err(ReadError::Status(Status::ShouldWait)) => Err((Status::TimedOut, None, None)),
-        Err(ReadError::Status(st)) => Err((st, None, None)),
+        Err((Status::ShouldWait, ..)) => Err((Status::TimedOut, None, None)),
+        other => other,
     }
 }

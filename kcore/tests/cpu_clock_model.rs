@@ -22,8 +22,10 @@ use kcore::cpuclock::{CpuSource, NEVER as NO_ALARM};
 use kcore::object::ObjId;
 use kcore::sched2::{FixedPrio, SchedAttr, MS};
 use kcore::sched_smp::Sched2;
-use kcore::timer::{CpuSubject, Spec, Subject, TimerSet, BATCH, MAX_CPU_TIMERS, NEVER};
+use kcore::timer::{CpuSubject, Spec, Subject, BATCH, MAX_CPU_TIMERS, NEVER};
+mod timertab;
 use std::sync::atomic::{AtomicU64, Ordering};
+use timertab::Tab;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -128,7 +130,7 @@ struct Tm {
 
 struct World {
     s: &'static Src,
-    t: TimerSet,
+    t: Tab,
     harts: usize,
     now: u64,
     th: Vec<Th>,
@@ -153,8 +155,7 @@ impl World {
         let tags = (0..procs)
             .map(|_| s.0.clock_table().alloc().unwrap())
             .collect();
-        let mut t = TimerSet::new();
-        t.set_harts(harts).unwrap();
+        let mut t = Tab::new(harts);
         t.set_cpu_source(s);
         World {
             s,
@@ -390,9 +391,7 @@ impl World {
     }
 
     fn make_timer(&mut self) -> u32 {
-        let slot = self.t.alloc(0, 0).unwrap();
-        self.t.bind(slot, obj_of(slot));
-        slot
+        self.t.alloc(0, 0).unwrap()
     }
 
     /// `timer_set` on a CPU clock of `sub`, at an absolute CPU time `deadline`.
@@ -876,16 +875,9 @@ impl CpuSource for Stub {
 #[test]
 fn the_timer_tables_cpu_paths_allocate_nothing() {
     let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let mut t = TimerSet::new();
-    t.set_harts(2).unwrap();
+    let mut t = Tab::new(2);
     t.set_cpu_source(&Stub);
-    let slots: Vec<u32> = (0..8)
-        .map(|_| {
-            let s = t.alloc(0, 0).unwrap();
-            t.bind(s, obj_of(s));
-            s
-        })
-        .collect();
+    let slots: Vec<u32> = (0..8).map(|_| t.alloc(0, 0).unwrap()).collect();
     let spec = |c, d| Spec {
         clock: c,
         deadline: d,

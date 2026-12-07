@@ -3,7 +3,6 @@ use abi::rights::Rights;
 use abi::status::Status;
 use kcore::aspace::Vmos;
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Limits, Resource};
 use kcore::pagetable::PageTable;
@@ -38,7 +37,7 @@ fn world(frames: usize) -> W {
     let mut creator = blank(&mut mm, &kernel, JobId::ROOT);
     let (_, obj, pid) = ipc::process_object_create_own_in(
         &mut us.objs,
-        &mut creator.handles,
+        creator.handles.held_mut(),
         false,
         &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
@@ -61,7 +60,7 @@ fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Process 
             1,
             kcore::aspace::AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
         )),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -106,7 +105,7 @@ impl W {
 
         ipc::job_object_create(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             job,
             rights,
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -125,7 +124,11 @@ fn a_process_is_made_in_the_created_state_and_charged() {
         w.jobs.kernel_frames(),
     );
     let h = w.create(true, [0; 6]).unwrap();
-    let e = w.us.procs[&1].handles.get(abi::Handle(h)).unwrap();
+    let e = w.us.procs[&1]
+        .handles
+        .held_ref()
+        .get(abi::Handle(h))
+        .unwrap();
     assert!(
         e.rights.contains(Rights::PROCESS),
         "the creator holds the process's authority"
@@ -210,6 +213,7 @@ fn koid_of(w: &W, h: u64) -> u64 {
             .get(&1)
             .unwrap()
             .handles
+            .held_ref()
             .get(abi::Handle(h))
             .unwrap();
     w.us.objs.koid(entry.obj).unwrap()
@@ -286,7 +290,7 @@ fn the_job_handle_is_checked_and_the_new_process_is_charged_to_that_job() {
     let ev = w.us.procs.get_mut(&1).unwrap();
     let e = ipc::event_create_in(
         &mut w.us.objs,
-        &mut ev.handles,
+        ev.handles.held_mut(),
         &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap();
@@ -497,7 +501,7 @@ mod payer {
                     PageTable::new_with_kernel_half(mm, kernel).unwrap(),
                 ),
             )),
-            handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+            handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
                 .ok()
                 .expect("a handle table"),
             tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -608,14 +612,14 @@ mod payer {
             let p = r.us.procs.get_mut(&1).unwrap();
             r.wrong = ipc::event_create_in(
                 &mut r.us.objs,
-                &mut p.handles,
+                p.handles.held_mut(),
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
             .unwrap()
             .0;
             r.resource = ipc::resource_object_create_in(
                 &mut r.us.objs,
-                &mut p.handles,
+                p.handles.held_mut(),
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
             .unwrap()
@@ -623,7 +627,7 @@ mod payer {
             let id = r.vmos.create_in(&mut r.jobs, 4, JobId::ROOT).unwrap();
             r.source = ipc::vmo_object_create_in(
                 &mut r.us.objs,
-                &mut p.handles,
+                p.handles.held_mut(),
                 id,
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
@@ -631,7 +635,7 @@ mod payer {
             .0;
             r.process2 = ipc::process_object_create_in(
                 &mut r.us.objs,
-                &mut p.handles,
+                p.handles.held_mut(),
                 2,
                 false,
                 &mut q(&mut r.jobs, JobId::ROOT),
@@ -641,7 +645,7 @@ mod payer {
              .0;
             r.process3 = ipc::process_object_create_in(
                 &mut r.us.objs,
-                &mut p.handles,
+                p.handles.held_mut(),
                 3,
                 false,
                 &mut q(&mut r.jobs, JobId::ROOT),
@@ -663,7 +667,7 @@ mod payer {
             let p = self.us.procs.get_mut(&1).unwrap();
             ipc::job_object_create(
                 &mut self.us.objs,
-                &mut p.handles,
+                p.handles.held_mut(),
                 job,
                 rights,
                 &mut q(&mut self.jobs, JobId::ROOT),
@@ -687,7 +691,7 @@ mod payer {
             (
                 ids.iter().map(|&j| self.jobs.usage(j).unwrap()).collect(),
                 self.us.objs.live(),
-                self.us.procs.get(&1).unwrap().handles.room(),
+                self.us.procs.get(&1).unwrap().handles.held_ref().room(),
                 self.us.procs.len(),
                 self.jobs.kernel_frames(),
             )
@@ -712,7 +716,7 @@ mod payer {
             let cell = p.aspace.clone();
             let mut c = Ctx {
                 objs,
-                handles: &mut p.handles,
+                handles: ksys::Handles::new(&p.handles),
                 job: self.a,
                 aspace: cell.held_mut(),
                 mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -722,6 +726,7 @@ mod payer {
                 windows: self.windows,
                 defer_out: false,
                 deferred: None,
+                lent: None,
             };
             ksys::vmo_call(
                 nr::VMO_CREATE_PHYSICAL,
@@ -752,7 +757,7 @@ mod payer {
                     let mut c = ksys::JobCtx {
                         o: ksys::ObjCtx {
                             objs: &mut self.us.objs,
-                            handles: &mut p.handles,
+                            handles: ksys::Handles::new(&p.handles),
                             job: self.a,
                             faults: ksys::Faults::default(),
                             timer: Default::default(),
@@ -797,7 +802,7 @@ mod payer {
                     let cell = p.aspace.clone();
                     let mut c = Ctx {
                         objs,
-                        handles: &mut p.handles,
+                        handles: ksys::Handles::new(&p.handles),
                         job: self.a,
                         aspace: cell.held_mut(),
                         mem: &mut kcore::vmofam::Single::new(
@@ -811,6 +816,7 @@ mod payer {
                         windows: self.windows,
                         defer_out: false,
                         deferred: None,
+                        lent: None,
                     };
                     status(ksys::vmo_call(n, a, &mut c).or_else(|| ksys::job_call(n, a, &mut c)))
                 }
@@ -1505,4 +1511,81 @@ fn the_thread_charge_asks_the_policy_again() {
         Err(kcore::job::JobError::Denied)
     );
     assert_eq!((jobs.usage(j).unwrap(), jobs.kernel_frames()), before);
+}
+
+/// The ledger as the kernel's memory section holds it once reached (`Session::jobs_mm`): `JOBS` kept from the first use to the end, so every
+/// object taken while it lives is taken under `JOBS` (the host's order oracle, `kcore::order`, panics at such a take).
+struct KeptJobs<'a> {
+    jobs: &'a mut kcore::job::Jobs,
+    _held: kcore::order::Hold,
+}
+
+impl kcore::job::JobsAt for KeptJobs<'_> {
+    fn ledger(&mut self) -> &mut kcore::job::Jobs {
+        self.jobs
+    }
+}
+
+/// OSP4 part 2 (charge-then-publish): `process_create` as the kernel ran it, with its memory section's ledger and frames held across the whole
+/// call, takes the payer's handle and the new process's object under `JOBS` and `FRAME`, and the order oracle panics; the kernel's three steps,
+/// the memory locks held for the build alone, pass and make the process.
+#[test]
+fn process_create_takes_its_objects_with_no_memory_lock_held() {
+    let mut w = world(400);
+    let before = w.us.procs.len();
+    let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _frame = kcore::order::hold(kcore::order::After::Frame);
+        let mut jobs = KeptJobs {
+            jobs: &mut w.jobs,
+            _held: kcore::order::hold(kcore::order::After::Jobs),
+        };
+        ksys::process_create(
+            &mut w.us,
+            &mut w.mm,
+            &mut jobs,
+            &w.kernel,
+            true,
+            1,
+            abi::user::STACK_ARENA_BASE,
+            [0; 6],
+        )
+    }));
+    let msg = bad
+        .err()
+        .and_then(|e| e.downcast::<String>().ok())
+        .map(|m| *m)
+        .unwrap_or_default();
+    assert!(
+        msg.contains("slot lock"),
+        "an object taken under the section's JOBS and FRAME panics with the oracle's report: {msg:?}"
+    );
+    // (the kernel's shape: the charge and the publish reach the ledger a use at a time, the build holds the section)
+    let mut w = world(400);
+    let payer = ksys::process_create_charge(&w.us, &mut w.jobs, true, 1, [0; 6]).unwrap();
+    let built = {
+        let _frame = kcore::order::hold(kcore::order::After::Frame);
+        let mut jobs = KeptJobs {
+            jobs: &mut w.jobs,
+            _held: kcore::order::hold(kcore::order::After::Jobs),
+        };
+        ksys::process_create_build(
+            &mut w.us,
+            &mut w.mm,
+            &mut jobs,
+            &w.kernel,
+            payer,
+            abi::user::STACK_ARENA_BASE,
+        )
+        .unwrap()
+    };
+    let mm = &mut w.mm;
+    let h = ksys::process_create_publish(
+        &mut w.us,
+        &mut w.jobs,
+        &mut |t| PageTable::destroy_user(t, mm),
+        1,
+        built,
+    );
+    assert!(h.is_ok(), "the three steps make the process: {h:?}");
+    assert_eq!(w.us.procs.len(), before + 1);
 }

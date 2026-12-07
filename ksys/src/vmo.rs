@@ -10,7 +10,7 @@ use abi::Handle;
 use kcore::ipc;
 use kcore::job::Payer;
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::{copy_from_user_in, copy_to_user_verified, verify_writable_in};
+use kcore::usercopy::{copy_from_user_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
 
 /// `None`: `n` is not a VMO call (the caller handles it). Each call is a frame of its own (KT13): this one only routes.
@@ -31,9 +31,9 @@ pub fn vmo_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
 fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<Payer, Status> {
     crate::payer_admit(
         c.objs,
-        c.handles,
+        &c.handles,
         c.job,
-        c.mem.jobs(),
+        c.mem.ledger(),
         (value, abi::deny::VMO),
     )
 }
@@ -41,8 +41,10 @@ fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<Payer, Status> {
 /// The object of a new VMO `id` and the caller's handle to it, with `rights`, charged to `payer`; without them the VMO goes again.
 #[inline(never)]
 fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights, payer: Payer) -> Reply {
-    let mut quota = ipc::Quota::new(c.mem.jobs(), payer);
-    match ipc::vmo_object_create_with(c.objs, c.handles, id, rights, &mut quota) {
+    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and `JOBS`)
+    c.mem.end();
+    let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
+    match ipc::vmo_object_create_with(c.objs, c.handles.table(), id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             let f = c.mem.fam(id);
@@ -73,12 +75,14 @@ pub fn vmo_view_object<M: PhysMem>(
             | Rights::INSPECT.0,
     );
     mem.fam(id).vmos.retain(id).map_err(|_| Status::BadState)?;
+    // (the section ends before the object is made: OSP4 part 2)
+    mem.end();
     let made = ipc::vmo_object_create_with(
         objs,
         handles,
         id,
         rights,
-        &mut ipc::Quota::new(mem.jobs(), payer),
+        &mut ipc::Quota::new(mem.ledger(), payer),
     );
     if made.is_err() {
         let f = mem.fam(id);
@@ -116,14 +120,16 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Err(e) => return fail(e),
     };
     // (the handle's object is charged to the job the memory is charged to)
-    let mut quota = ipc::Quota::new(c.mem.jobs(), payer);
+    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and `JOBS`)
+    c.mem.end();
+    let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
     // (OD213 (6): only a RESERVE VMO's handle carries COMMIT, the right to charge its job by committing; an ordinary one is committed with WRITE)
     let rights = if reserve {
         Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
     } else {
         Rights::VMO
     };
-    match ipc::vmo_object_create_with(c.objs, c.handles, id, rights, &mut quota) {
+    match ipc::vmo_object_create_with(c.objs, c.handles.table(), id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             let f = c.mem.fam(id);
@@ -131,6 +137,46 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
             fail(e)
         }
     }
+}
+
+/// Does `vmo_create(bytes, job, flags)` take the hot path (OSP5)? Not LARGE (its blocks are made in sections of their own), and arguments `vmo_create`
+/// accepts (an INVALID_ARGS is the full path's to answer, before the job's handle is looked at).
+pub fn vmo_create_hot_args(a: &[u64; 6]) -> bool {
+    a[2] & abi::vmo_flags::LARGE == 0
+        && a[0] != 0
+        && a[0] <= abi::user::TOP
+        && a[2] & !(abi::vmo_flags::RESIZABLE | abi::vmo_flags::RESERVE) == 0
+}
+
+/// The store half of a `vmo_create` whose arguments [`vmo_create_hot_args`] accepted, for the kernel's hot path (OSP5): the VMO made in a section of
+/// `mem`, charged to `payer`'s job (QUOTA, NO_MEMORY: nothing made), the section ended (before the object's lock, OSP4 part 2, `OBJ` before `VMO` and
+/// `JOBS`), and the id and the rights its handle carries (`vmo_create`'s). The object is the caller's to make (`ipc::hot::vmo_object_create`); if it is
+/// not, [`vmo_create_unmake`] gives the VMO back.
+pub fn vmo_create_store<M: PhysMem>(
+    mem: &mut dyn MemAccess<M>,
+    a: &[u64; 6],
+    payer: Payer,
+) -> Result<(u64, Rights), Status> {
+    let reserve = a[2] & abi::vmo_flags::RESERVE != 0;
+    let id = vmo_create_made(
+        mem,
+        (a[0].div_ceil(4096), payer.job()),
+        (reserve, a[2] & abi::vmo_flags::RESIZABLE != 0),
+    )?;
+    mem.end();
+    let rights = if reserve {
+        Rights(Rights::VMO.0 | VmoRights::COMMIT.bits())
+    } else {
+        Rights::VMO
+    };
+    Ok((id, rights))
+}
+
+/// A VMO [`vmo_create_store`] made whose object was not: it goes again (`vmo_create`'s failure path).
+pub fn vmo_create_unmake<M: PhysMem>(mem: &mut dyn MemAccess<M>, id: u64) {
+    let f = mem.fam(id);
+    let _ = f.vmos.release(f.mm, f.jobs, id);
+    mem.end();
 }
 
 /// The pages of a LARGE `vmo_create` (T318): `bytes` is a whole number of blocks, nothing is user-visible beyond the user limit, and LARGE comes alone.
@@ -180,8 +226,10 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(id) => id,
         Err(e) => return fail(large_status(e)),
     };
-    let mut quota = ipc::Quota::new(c.mem.jobs(), payer);
-    match ipc::vmo_object_create_with(c.objs, c.handles, id, large_rights(), &mut quota) {
+    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and `JOBS`)
+    c.mem.end();
+    let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
+    match ipc::vmo_object_create_with(c.objs, c.handles.table(), id, large_rights(), &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             let f = c.mem.fam(id);
@@ -213,7 +261,7 @@ pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
         c.objs,
         &caller.handles,
         caller.job,
-        c.mem.jobs(),
+        c.mem.ledger(),
         (a[1], abi::deny::VMO),
     )?;
     let f = c.mem.fresh()?;
@@ -253,10 +301,12 @@ pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
         vmo_create_large_abort(c.mem, make);
         return fail(Status::BadState);
     };
-    let mut quota = ipc::Quota::new(c.mem.jobs(), make.payer);
+    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and `JOBS`)
+    c.mem.end();
+    let mut quota = ipc::Quota::new(c.mem.ledger(), make.payer);
     match ipc::vmo_object_create_with(
         c.objs,
-        &mut caller.handles,
+        caller.handles.held_mut(),
         make.id,
         large_rights(),
         &mut quota,
@@ -303,11 +353,11 @@ fn vmo_create_made<M: PhysMem>(
 /// `vmo_set_size`, by a handle with RESIZE. The handles are checked in argument order (the pager, then the job), then the arguments, then the job's policy.
 #[inline(never)]
 fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let pager = match ipc::pager_of(c.objs, c.handles, Handle(a[0]), Rights::MANAGE) {
+    let pager = match ipc::pager_of(c.objs, &c.handles, Handle(a[0]), Rights::MANAGE) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    let job = match ipc::payer_of(c.objs, c.handles, c.job, a[4]) {
+    let job = match ipc::payer_of(c.objs, &c.handles, c.job, a[4]) {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
@@ -319,10 +369,10 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         return fail(Status::InvalidArgs);
     }
     // (T324: a swap area's pager supplies swap pages only: a VMO made over it could never be served)
-    if c.mem.jobs().swap_is_area(pager) {
+    if c.mem.ledger().at(|j| j.swap_is_area(pager)) {
         return fail(Status::BadState);
     }
-    let payer = match c.mem.jobs().admit(job, abi::deny::VMO) {
+    let payer = match c.mem.ledger().at(|j| j.admit(job, abi::deny::VMO)) {
         Ok(p) => p,
         Err(e) => return fail(crate::job_status(e)),
     };
@@ -347,10 +397,10 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 /// then `MAX_PHYSICAL_PAGES`), then the policy.
 #[inline(never)]
 fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    if let Err(e) = ipc::resource_of(c.objs, c.handles, Handle(a[0])) {
+    if let Err(e) = ipc::resource_of(c.objs, &c.handles, Handle(a[0])) {
         return fail(e);
     }
-    let job = match ipc::payer_of(c.objs, c.handles, c.job, a[3]) {
+    let job = match ipc::payer_of(c.objs, &c.handles, c.job, a[3]) {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
@@ -362,7 +412,7 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     if bytes / 4096 > abi::limits::MAX_PHYSICAL_PAGES {
         return fail(Status::TooBig);
     }
-    let payer = match c.mem.jobs().admit(job, abi::deny::VMO) {
+    let payer = match c.mem.ledger().at(|j| j.admit(job, abi::deny::VMO)) {
         Ok(p) => p,
         Err(e) => return fail(crate::job_status(e)),
     };
@@ -388,7 +438,7 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 /// `vmo_commit(vmo, offset, length)`: (offset, length) in bytes, page aligned: commit those pages now (slice V).
 #[inline(never)]
 fn vmo_commit<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let (id, rights) = match vmo_and_rights(c.objs, c.handles, Handle(a[0])) {
+    let (id, rights) = match vmo_and_rights(c.objs, &c.handles, Handle(a[0])) {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
@@ -399,11 +449,21 @@ fn vmo_commit<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 #[inline(never)]
 pub fn vmo_and_rights(
     objs: &ipc::Kobjs,
-    handles: &kcore::handle::HandleTable,
+    handles: &dyn kcore::hview::Lookup,
     h: Handle,
 ) -> Result<(u64, Rights), Status> {
-    let id = ipc::vmo_of(objs, handles, h, Rights::NONE)?;
-    Ok((id, handles.get(h)?.rights))
+    let (r, id) = ipc::resolve_with(
+        objs,
+        handles,
+        h,
+        Some(abi::info::kind::VMO),
+        Rights::NONE,
+        |o| match o {
+            ipc::KObj::Vmo(id) => Some(*id),
+            _ => None,
+        },
+    )?;
+    Ok((id.ok_or(Status::WrongType)?, r.rights))
 }
 
 /// The right `vmo_commit` needs on a handle to VMO `id` (OD213 (6), OD159, T307 B): COMMIT for a RESERVE VMO, whose commit is where its job is charged
@@ -424,7 +484,7 @@ pub fn commit_right(vmos: &kcore::aspace::Vmos, id: u64) -> Option<Rights> {
 fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let writing = n == nr::VMO_WRITE;
     let need = if writing { Rights::WRITE } else { Rights::READ };
-    let id = match ipc::vmo_of(c.objs, c.handles, Handle(a[0]), need) {
+    let id = match ipc::vmo_of(c.objs, &c.handles, Handle(a[0]), need) {
         Ok(id) => id,
         Err(e) => return fail(e),
     };
@@ -476,7 +536,7 @@ pub fn vmo_commit_resolved<M: PhysMem>(
 // INVARIANT: a is [u64; 6] and every index is a constant below 6; len <= MAX_MSG_BYTES before any sum, and `checked_add` guards the VMO range
 pub fn vmo_rw_resolved<M: PhysMem>(
     writing: bool,
-    aspace: &mut kcore::aspace::AddressSpace,
+    aspace: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     id: u64,
     a: [u64; 6],
@@ -493,7 +553,7 @@ pub fn vmo_rw_resolved<M: PhysMem>(
 #[inline(never)]
 fn vmo_rw_in<M: PhysMem>(
     writing: bool,
-    (aspace, mem): (&mut kcore::aspace::AddressSpace, &mut dyn MemAccess<M>),
+    (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     id: u64,
     a: &[u64; 6],
 ) -> Result<(), Status> {
@@ -542,7 +602,7 @@ fn vmo_write_bytes<M: PhysMem>(
 /// `vmo_read`'s copy: the destination checked, the bytes read into a buffer (allocated first), then copied out.
 #[inline(never)]
 fn vmo_read_out<M: PhysMem>(
-    (aspace, mem): (&mut kcore::aspace::AddressSpace, &mut dyn MemAccess<M>),
+    (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     id: u64,
     (offset, buf, len): (u64, u64, usize),
 ) -> Result<(), Status> {
@@ -559,5 +619,5 @@ fn vmo_read_out<M: PhysMem>(
                 _ => Status::InvalidArgs,
             })?;
     }
-    copy_to_user_verified(aspace, mem.mm(), buf, &data)
+    kcore::usercopy::copy_to_user_verified_in(aspace, mem, buf, &data)
 }

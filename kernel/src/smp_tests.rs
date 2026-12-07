@@ -584,6 +584,10 @@ fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> 
         thread::join(tid);
         let homed = probe::homed_on(t);
         let fired_in_time = wait_for(100, || probe::signalled(t));
+        // (the tick counts its expiries after the timer's lock, which the signal is raised under (OSP7: no `OBJ0` around both), so the count may
+        // trail the signal by a moment: the count is read once the total moved, or after a bound)
+        let total = before.iter().sum::<u64>();
+        wait_for(100, || all().iter().sum::<u64>() > total);
         let after = all();
         probe::close(t);
         if homed != Some(h) {
@@ -628,6 +632,9 @@ fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> 
         if !wait_for(500, || probe::signalled(t)) {
             return Err(format!("the timer of the offline hart {v} did not fire"));
         }
+        // (the count trails the signal, as above)
+        let total = before.iter().sum::<u64>();
+        wait_for(100, || all().iter().sum::<u64>() > total);
         let after = all();
         if after[v] != before[v] {
             return Err(format!("the offline hart {v} ran an expiry"));
@@ -1178,12 +1185,14 @@ fn order_count(probes: u32, classes: u32, flagged: u32) {
     );
 }
 
-fn lock_order_violations_are_detected() -> Result<(), String> {
+/// Every ordered pair of the classes (SCHED-SMP-SPEC 3.3, T85 (3)), generated from `Class::ALL`: holding one at instance 0, taking
+/// another at instance 0, and for a class held two at a time a second instance above the first. The expected answer is the table
+/// (a later class, a reentrant class again, a greater instance of a class that allows two); the take goes through the kernel's own
+/// path for OBJ0, HEAP and UART and through the checker for the rest (the same pairs are proved on the host, `klock/tests/order.rs`).
+/// Returns how many were probed and how many the checker flagged. (A frame of its own: KT13.)
+#[inline(never)]
+fn probe_every_pair() -> Result<(u32, u32), String> {
     use crate::bkl::{order_check, Class};
-    // every ordered pair of the classes (SCHED-SMP-SPEC 3.3, T85 (3)), generated from `Class::ALL`: holding one at instance 0, taking
-    // another at instance 0, and for a class held two at a time a second instance above the first. The expected answer is the table
-    // (a later class, a reentrant class again, a greater instance of a class that allows two); the take goes through the kernel's own
-    // path for OBJ, HEAP and UART and through the checker for the rest (the same pairs are proved on the host, `klock/tests/order.rs`).
     let mut probes = 0u32;
     let mut flagged = 0u32;
     for &held in &Class::ALL {
@@ -1206,10 +1215,16 @@ fn lock_order_violations_are_detected() -> Result<(), String> {
             }
         }
     }
+    Ok((probes, flagged))
+}
+
+fn lock_order_violations_are_detected() -> Result<(), String> {
+    use crate::bkl::Class;
+    let (probes, flagged) = probe_every_pair()?;
     let n = Class::ALL.len() as u32;
     let two = Class::ALL.iter().filter(|c| c.allows_two()).count() as u32;
     let reentrant = Class::ALL.iter().filter(|c| c.reentrant()).count() as u32;
-    // (every descending pair, and every class taken again at the same instance unless it is reentrant: 136 + 15 of the 17 classes)
+    // (every descending pair, and every class taken again at the same instance unless it is reentrant)
     let want = n * (n - 1) / 2 + (n - reentrant);
     order_count(probes, n, flagged);
     if probes != n * n + two || flagged != want {

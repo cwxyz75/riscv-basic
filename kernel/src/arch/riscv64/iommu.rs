@@ -380,50 +380,66 @@ fn timed_out(device: Option<u32>) {
     let _ = writeln!(crate::console::Console, "{}", FenceTimeoutLine(device));
 }
 
-/// The fault-queue interrupt (IOMMU-SPEC 7.1, 7.2), under the object lock with interrupts off: drain at most 64 records under
-/// `IOMMU`, count them, and print the lines the rate limit admits once the lock is released. Returns whether records were left.
+/// One record of the fault queue under `IOMMU`: the object of its domain to signal, if any, and whether records are left. `None` before the IOMMU
+/// is up.
+fn fault_one() -> Option<(Option<kcore::object::ObjId>, bool)> {
+    let mut g = STATE.lock();
+    let (Some(s), Some(mut r)) = (g.as_mut(), Mmio::new()) else {
+        return None;
+    };
+    let second = crate::timer::cycles_from_ns(1_000_000_000);
+    let now = crate::timer::now();
+    let State {
+        store,
+        fq,
+        rate,
+        lines,
+    } = s;
+    let mut tag = None;
+    let d = driver::drain_faults(&mut r, &Direct, fq, 1, |rec| {
+        FAULTS.fetch_add(1, Ordering::Relaxed);
+        let out = store.fault(rec, now, second);
+        tag = out.tag.and_then(kcore::object::ObjId::from_words);
+        LAST_DID.store(u64::from(rec.device_id), Ordering::Relaxed);
+        LAST_IOVA.store(rec.iotval, Ordering::Relaxed);
+        LAST_CAUSE.store(
+            u64::from(rec.cause) | (u64::from(rec.ttype.code()) << 32),
+            Ordering::Relaxed,
+        );
+        // (a line admitted while the buffer is still full of another hart's unprinted ones is counted as dropped)
+        match lines.iter_mut().find(|l| l.is_none()) {
+            Some(slot) if rate.admit(now, second) => *slot = Some(rec),
+            _ => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    });
+    if d.overflow {
+        OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+    }
+    Some((tag, d.more))
+}
+
+/// The fault-queue interrupt (IOMMU-SPEC 7.1, 7.2), under the object lock with interrupts off: drain at most 64 records, one at a time under
+/// `IOMMU`, count them, raise DEVICE_FAULT on the object of each record's domain once `IOMMU` is let go (OSP4 part 2: the object locks come before
+/// it), and print the lines the rate limit admits once the lock is released. Returns whether records were left.
 fn fault_interrupt(_source: u32) -> bool {
-    let more = {
-        let mut g = STATE.lock();
-        let (Some(s), Some(mut r)) = (g.as_mut(), Mmio::new()) else {
+    let mut more = false;
+    for _ in 0..driver::DRAIN_PER_INTERRUPT {
+        let Some((tag, left)) = fault_one() else {
             return false;
         };
-        let second = crate::timer::cycles_from_ns(1_000_000_000);
-        let now = crate::timer::now();
-        let State {
-            store,
-            fq,
-            rate,
-            lines,
-        } = s;
-        let d = driver::drain_faults(&mut r, &Direct, fq, driver::DRAIN_PER_INTERRUPT, |rec| {
-            FAULTS.fetch_add(1, Ordering::Relaxed);
-            // 7.4: the record goes to the ring of the device's domain, if it has a live one, which raises DEVICE_FAULT on its object
-            // (the object lock is this handler's: the signal and the ring change in one section, as `iodomain_fault_read` reads them)
-            let out = store.fault(rec, now, second);
-            if let Some(obj) = out.tag.and_then(kcore::object::ObjId::from_words) {
-                // (the waiters for DEVICE_FAULT are in the answer of this section: the settle is in the call, and the wake is made as the lock is let go)
-                crate::user::with_objs(|objs| kcore::ipc::iodomain_fault_added(objs, obj));
-            }
-            LAST_DID.store(u64::from(rec.device_id), Ordering::Relaxed);
-            LAST_IOVA.store(rec.iotval, Ordering::Relaxed);
-            LAST_CAUSE.store(
-                u64::from(rec.cause) | (u64::from(rec.ttype.code()) << 32),
-                Ordering::Relaxed,
-            );
-            // (a line admitted while the buffer is still full of another hart's unprinted ones is counted as dropped)
-            match lines.iter_mut().find(|l| l.is_none()) {
-                Some(slot) if rate.admit(now, second) => *slot = Some(rec),
-                _ => {
-                    DROPPED.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        });
-        if d.overflow {
-            OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+        // 7.4: the record went to the ring of the device's domain, if it has a live one, which raises DEVICE_FAULT on its object (the object
+        // section is this handler's, as `iodomain_fault_read`'s is: no read of the ring comes between the record and the signal)
+        if let Some(obj) = tag {
+            // (the waiters for DEVICE_FAULT are in the answer of this section: the settle is in the call, and the wake is made as the lock is let go)
+            crate::user::with_objs(|objs| kcore::ipc::iodomain_fault_added(objs, obj));
         }
-        d.more
-    };
+        more = left;
+        if !left {
+            break;
+        }
+    }
     // (IOMMU-SPEC 11.1: the console line is printed with `IOMMU` released, from a copy taken under it, one line at a time)
     loop {
         let rec = STATE
@@ -524,13 +540,14 @@ impl ksys::iodomain::IoEnv for Kenv {
         f: impl FnOnce(
             &mut kcore::ipc::Kobjs,
             &kcore::handle::HandleTable,
-            &mut IoDomains,
             &Direct,
-            &mut Mmio,
+            &mut dyn ksys::iodomain::IommuAt<Mmio>,
         ) -> T,
     ) -> Option<T> {
         crate::user::with_caller(|objs, handles, _| {
-            Kenv::locked(|s, r| f(objs, handles, s, &Direct, r))
+            // (`IOMMU` at the section's first reach of it, after its object takes: OSP4 part 2)
+            let mut io = LazyIommu { held: None };
+            f(objs, handles, &Direct, &mut io)
         })
     }
     fn mem<T>(
@@ -582,15 +599,15 @@ impl ksys::iodomain::IoEnv for Kenv {
     }
     fn irq<T>(&mut self, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct) -> T) -> Option<T> {
         crate::user::with_caller_opt(|objs, caller| {
-            // (`JOBS` inside `OBJ`, as object quotas are: IOMMU-SPEC 11.2)
-            let mut j_g = crate::kmem::jobs();
-            let j = j_g.parts();
+            // (`JOBS` inside `OBJ`, as object quotas are: IOMMU-SPEC 11.2; held around each charge or credit only, so an object is never taken
+            // under it: OSP4 part 2)
+            let mut jobs = crate::kmem::lazy_jobs();
             crate::aia::with_irq(|ids, vecs, harts| {
                 f(
                     ksys::iodomain::IrqCtx {
                         objs,
                         caller,
-                        jobs: j.jobs,
+                        jobs: &mut jobs,
                         ids,
                         vecs,
                         harts,
@@ -602,39 +619,63 @@ impl ksys::iodomain::IoEnv for Kenv {
     }
     fn irq_iommu<T>(
         &mut self,
-        f: impl FnOnce(
-            ksys::iodomain::IrqCtx<'_>,
-            &mut IoDomains,
-            &Direct,
-            &mut Mmio,
-            &mut kcore::frame::FrameDb,
-        ) -> T,
+        f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct, &mut dyn ksys::iodomain::IommuAt<Mmio>) -> T,
     ) -> Option<T> {
         crate::user::with_caller_opt(|objs, caller| {
-            let mut j_g = crate::kmem::jobs();
-            let j = j_g.parts();
+            let mut jobs = crate::kmem::lazy_jobs();
             crate::aia::with_irq(|ids, vecs, harts| {
-                // (`OBJ`, `JOBS`, then `IOMMU` and `FRAME` inside it: 11.1)
-                Kenv::locked(|s, r| {
-                    let mut k_g = crate::kmem::frames();
-                    let k = k_g.parts();
-                    f(
-                        ksys::iodomain::IrqCtx {
-                            objs,
-                            caller,
-                            jobs: j.jobs,
-                            ids,
-                            vecs,
-                            harts,
-                        },
-                        s,
-                        &Direct,
-                        r,
-                        &mut k.mm.db,
-                    )
-                })
+                // (`OBJ`, `JOBS`, then `IOMMU` and `FRAME` inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
+                let mut io = LazyIommu { held: None };
+                f(
+                    ksys::iodomain::IrqCtx {
+                        objs,
+                        caller,
+                        jobs: &mut jobs,
+                        ids,
+                        vecs,
+                        harts,
+                    },
+                    &Direct,
+                    &mut io,
+                )
             })
         })
+    }
+}
+
+/// `IOMMU`, then `FRAME` inside it, for a section of `obj_iommu` or `irq_iommu`: taken at the first reach, let go by `let_go` (a later reach takes them
+/// again) or when the section ends. The section takes its objects and charges before them or after they are let go (OSP4 part 2).
+struct LazyIommu {
+    held: Option<(
+        klock::Guard<'static, Option<State>, crate::bkl::Machine>,
+        crate::kmem::Frames,
+        Mmio,
+    )>,
+}
+
+impl ksys::iodomain::IommuAt<Mmio> for LazyIommu {
+    #[allow(clippy::expect_used)] // INVARIANT: `init` filled the state and the tree names the register page before any process runs
+    fn get(&mut self) -> (&mut IoDomains, &mut Mmio, &mut kcore::frame::FrameDb) {
+        let (g, k, r) = self.held.get_or_insert_with(|| {
+            let g = STATE.lock();
+            let r = Mmio::new().expect("the IOMMU's register page");
+            // (`FRAME` inside `IOMMU`: 11.2)
+            (g, crate::kmem::frames(), r)
+        });
+        let s = g.as_mut().expect("the IOMMU is up before user mode");
+        (&mut s.store, r, &mut k.mm().db)
+    }
+    fn let_go(&mut self) {
+        if let Some((g, k, _)) = self.held.take() {
+            drop(k); // (`FRAME` first: the last taken)
+            drop(g);
+        }
+    }
+}
+
+impl Drop for LazyIommu {
+    fn drop(&mut self) {
+        ksys::iodomain::IommuAt::let_go(self);
     }
 }
 
@@ -686,7 +727,8 @@ pub fn vector_closed(v: kcore::ipc::VectorRef) {
 /// The first `object_wait` on an interrupt object (IOMMU-SPEC 8.5, placement): a vector is moved to the calling hart once. No lock
 /// held; one look when no vector waits for its placement.
 pub fn first_wait(h: u64) {
-    if crate::bkl::holds() {
+    // (the quick look, with no lock: nearly every wait is on something else while no vector waits, and then takes no section at all)
+    if crate::bkl::holds() || !crate::aia::vectors_unplaced() {
         return;
     }
     ksys::iodomain::first_wait_vector(&mut Kenv, abi::Handle(h));
@@ -705,7 +747,7 @@ pub fn settle_moves() {
 /// target, `None` for anything else (`debug_stat` 148). Under the object lock.
 pub fn vector_route(
     objs: &kcore::ipc::Kobjs,
-    handles: &kcore::handle::HandleTable,
+    handles: &dyn kcore::hview::Lookup,
     h: u64,
 ) -> Option<u64> {
     let (_, v) =

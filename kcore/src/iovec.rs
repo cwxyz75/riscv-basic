@@ -22,7 +22,7 @@
 //! atomic operations: the store frees the file after the fence that follows the route's end.
 
 use crate::iodomain::{DomainId, IoDomains, IoError, Ticket, VECTOR_DATA};
-use crate::ipc::{KObj, Kobjs, VectorRef};
+use crate::ipc::{self, Kobjs, VectorRef};
 use crate::job::JobId;
 use crate::msiid::{MsiIds, Place, Route, Slot};
 use crate::object::ObjId;
@@ -222,17 +222,7 @@ pub fn file_strays<M: PhysMem64>(mem: &M, file: u64) -> u64 {
 }
 
 fn fire(objs: &mut Kobjs, obj: ObjId) -> bool {
-    let first = match objs.get_mut(obj) {
-        Some(KObj::Interrupt(i)) if i.vector.is_some() => {
-            i.claims = i.claims.saturating_add(1);
-            let first = !i.fired;
-            i.fired = true;
-            first
-        }
-        _ => return false,
-    };
-    objs.settle_asserting(obj, abi::signals::INTERRUPT); // (WOB3: each firing asserts)
-    first
+    ipc::interrupt_vector_fire(objs, obj)
 }
 
 impl Vectors {
@@ -574,7 +564,7 @@ impl Vectors {
             return Some(false); // (granting: the arm takes the bit; revoking or dead: nobody's)
         };
         let file = r.file;
-        let fired = matches!(objs.get(obj), Some(KObj::Interrupt(i)) if i.fired);
+        let fired = ipc::interrupt_fired(objs, obj);
         if fired {
             return Some(false); // (a stale notice: the bit is the acknowledgement's to take)
         }
@@ -599,12 +589,7 @@ impl Vectors {
             .ok_or(Status::BadState)?;
         let file = r.file;
         let place = !r.placed;
-        match objs.get_mut(obj) {
-            Some(KObj::Interrupt(i)) if i.fired => i.fired = false,
-            Some(KObj::Interrupt(_)) => return Err(Status::BadState),
-            _ => return Err(Status::BadHandle),
-        }
-        objs.settle(obj);
+        ipc::interrupt_vector_clear(objs, obj)?;
         self.strays = self.strays.saturating_add(file_strays(mem, file));
         if ack_arm(mem, file) {
             fire(objs, obj);
@@ -612,10 +597,7 @@ impl Vectors {
         if place {
             self.placed(v);
         }
-        let claims = match objs.get(obj) {
-            Some(KObj::Interrupt(i)) => i.claims,
-            _ => 0,
-        };
+        let claims = ipc::interrupt_claims(objs, obj);
         Ok((claims, place))
     }
 
@@ -629,10 +611,7 @@ impl Vectors {
     /// The first `object_wait` on vector object `obj` (8.5, placement): `Some(route)` the first time (the caller moves it to the
     /// calling hart), `None` after, or for a wired source or a dead vector.
     pub fn first_wait(&mut self, objs: &Kobjs, obj: ObjId) -> Option<VectorRef> {
-        let v = match objs.get(obj) {
-            Some(KObj::Interrupt(i)) => i.vector?,
-            _ => return None,
-        };
+        let v = ipc::interrupt_vector(objs, obj)?;
         let r = self.at(v)?;
         if r.placed || r.state != RState::Live || r.obj != Some(obj) {
             return None;

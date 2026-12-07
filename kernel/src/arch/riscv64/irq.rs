@@ -100,6 +100,7 @@ pub fn window() {
     };
     {
         let me = crate::percpu::this();
+        crate::bkl::switch_point("irq::window");
         debug_assert!(!crate::bkl::holds(), "irq::window with the big lock held");
         debug_assert!(
             me.held.with(|h| h.is_empty()),
@@ -121,7 +122,6 @@ pub fn window() {
     save_and_disable();
     me.syscall_window.store(false, Ordering::SeqCst);
     crate::latency::switch_in();
-    crate::bkl::lock();
+    // (the switch the trap asked for, with no lock: OSP7)
     crate::thread::preempt_point();
-    crate::bkl::unlock();
 }

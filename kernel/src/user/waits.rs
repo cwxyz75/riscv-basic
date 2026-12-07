@@ -17,13 +17,13 @@ pub(super) fn signals_now(h: Handle) -> Result<u32, Status> {
 /// lock held, after the predicate was found false and the thread prepared to block: PK1). The registration is made **through** the handle (the table's identity
 /// and the handle's value), so that the handle's removal wakes this waiter and no other's. A handle that names nothing has no registration (its wait ended
 /// already: the predicate was true). Whether the thread is registered or needs no registration (false: no room, `thread::wait_deadline_registered` polls).
-pub(super) fn register_wait(thread: Tid, h: Handle, mask: u32) -> bool {
+pub(super) fn register_wait(thread: Tid, h: Handle, mask: u32) -> thread::Registered {
     register_wait_kind(thread, h, ObsKind::Mask(mask))
 }
 
 /// `register_wait` for a thread in `port_wait` or `port_wait_many`: it polls the port when it wakes, so the port wakes one such waiter at a time and relies on the
 /// poll to pass the wake on (L21b). Any other wait on a port (`object_wait` on its READABLE) is released with the rest and takes no baton.
-pub(super) fn register_poll_wait(thread: Tid, h: Handle) -> bool {
+pub(super) fn register_poll_wait(thread: Tid, h: Handle) -> thread::Registered {
     register_wait_kind(thread, h, ObsKind::Poller(abi::signals::READABLE))
 }
 
@@ -31,8 +31,16 @@ pub(super) fn register_poll_wait(thread: Tid, h: Handle) -> bool {
 fn port_obj_of(h: Handle) -> Option<kcore::object::ObjId> {
     locked_state(|s| {
         let pid = caller_pid(s).ok()?;
-        let entry = s.procs.get(&pid).and_then(|p| p.handles.get(h).ok())?;
-        matches!(s.objs.get(entry.obj), Some(ipc::KObj::Port(_))).then_some(entry.obj)
+        let p = s.procs.get(&pid)?;
+        ipc::resolve(
+            &s.objs,
+            &p.handles,
+            h,
+            Some(abi::info::kind::PORT),
+            abi::rights::Rights::NONE,
+        )
+        .ok()
+        .map(|r| r.id)
     })
 }
 
@@ -40,7 +48,7 @@ fn port_obj_of(h: Handle) -> Option<kcore::object::ObjId> {
 /// went, even this thread's own) must still pass it on (L21b). By the port's identity, not through a handle: the handle may be gone by now.
 pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
     locked_state(|s| {
-        if matches!(s.objs.get(obj), Some(ipc::KObj::Port(_))) {
+        if ipc::is_kind(&s.objs, obj, abi::info::kind::PORT) {
             s.objs.settle_port(obj);
         }
     });
@@ -50,36 +58,46 @@ pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
 /// Idempotent; no memory is `NoMemory` and nothing has changed.
 pub(super) fn admit_caller() -> Result<(), ReplyErr> {
     locked_state(|s| {
-        s.objs
-            .obs_admit(thread::current())
-            .map_err(|_| Status::NoMemory)
+        let me = thread::current();
+        if s.objs.obs_rec_of(me).is_some() {
+            return Ok(());
+        }
+        s.objs.obs_admit(me).map_err(|_| Status::NoMemory)?;
+        // (OSP4 part 3: the record cached in the thread's own, for the hot calls' registrations, `user::hot`; the section that admits writes it)
+        thread::set_obs_rec(me, s.objs.obs_rec_of(me));
+        Ok(())
     })
     .map_err(|e| (e, None, None))
 }
 
-fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> bool {
+fn register_wait_kind(thread: Tid, h: Handle, kind: ObsKind) -> thread::Registered {
     with_state(|s| {
         let Some(pid) = s.pid_of(thread) else {
-            return true;
+            return thread::Registered::Yes;
         };
         let Some(p) = s.procs.get(&pid) else {
-            return true;
+            return thread::Registered::Yes;
         };
         let via = Via {
-            table: p.handles.id(),
+            table: kcore::hview::Lookup::id(&*p.handles),
             handle: h.0,
         };
-        match p.handles.get(h) {
+        match ipc::resolve(&s.objs, &p.handles, h, None, abi::rights::Rights::NONE).map(|r| r.id) {
             // (a port's READABLE follows what it binds: its own stored word does, kept by every binding's settle)
-            Ok(entry) => s.objs.obs_register(thread, entry.obj, kind, via).is_ok(),
-            Err(_) => true,
+            Ok(obj) => match s.objs.obs_register(thread, obj, kind, via) {
+                Ok(true) => thread::Registered::Yes,
+                // (the predicate holds already, or the object went: the look is made again, no sleep)
+                Ok(false) => thread::Registered::Met,
+                Err(_) => thread::Registered::Poll,
+            },
+            Err(_) => thread::Registered::Yes,
         }
     })
 }
 
 /// Register `thread` to wait for the reply with `txid` on the channel end the calling process's handle `h` names (a `channel_call`, L21d): woken by that
 /// reply (found through the end's map, not by a look at its queue) or by the peer going. Whether it is registered (false: no room for the map's entry).
-pub(super) fn register_call_wait(thread: Tid, h: Handle, txid: u32) -> bool {
+pub(super) fn register_call_wait(thread: Tid, h: Handle, txid: u32) -> thread::Registered {
     register_wait_kind(thread, h, ObsKind::Call(txid))
 }
 
@@ -97,19 +115,43 @@ fn in_process<R>(f: impl FnOnce(&mut UserState, u64) -> Result<R, Status>) -> Re
 fn in_process_mem<R>(
     f: impl FnOnce(
         &mut UserState,
-        &mut AddressSpace,
+        &mut dyn kcore::usercopy::SpaceAt,
         &mut dyn MemAccess<kmem::DirectMap>,
         u64,
     ) -> Result<R, Status>,
 ) -> Result<R, ReplyErr> {
     locked_state(|s| {
         let me = caller_pid(s)?;
-        let mut own = AsLocks::one(s, me); // (the caller's address space, before the memory locks)
+        let _ht = super::htlocks::TableLocks::one(s, me); // (the caller's table, for the calls that move handles: `HT` before `AS`)
+                                                          // (the caller's address space, taken at each reach of its memory: after the object locks, before the memory locks, OSP4 part 2)
+        let mut own = AsLocks::one(s, me);
         if !own.holds(me) {
             return Err(Status::BadState);
         }
         let mut mem = crate::vmofam::Session::call();
-        f(s, own.get_mut(me), &mut mem, me)
+        f(s, &mut *own, &mut mem, me)
+    })
+    .map_err(|e| (e, None, None))
+}
+
+/// `in_process_mem` for a call that only looks its caller's handles up (the table's `HT` is not taken: no copy is made under it).
+fn in_process_mem_no_table<R>(
+    f: impl FnOnce(
+        &mut UserState,
+        &mut dyn kcore::usercopy::SpaceAt,
+        &mut dyn MemAccess<kmem::DirectMap>,
+        u64,
+    ) -> Result<R, Status>,
+) -> Result<R, ReplyErr> {
+    locked_state(|s| {
+        let me = caller_pid(s)?;
+        // (the caller's address space, taken at each reach of its memory: after the object locks, before the memory locks, OSP4 part 2)
+        let mut own = AsLocks::one(s, me);
+        if !own.holds(me) {
+            return Err(Status::BadState);
+        }
+        let mut mem = crate::vmofam::Session::call();
+        f(s, &mut *own, &mut mem, me)
     })
     .map_err(|e| (e, None, None))
 }
@@ -476,6 +518,8 @@ fn pi_ended(s: &mut UserState, who: Tid, addr: u64, key: Key) -> Option<kcore::p
     let word = match (&own, me) {
         (Some(own), Some(me)) => {
             let mut mem = crate::vmofam::Session::local();
+            // (the caller's space before the frames: `AS` comes first, OSP4 part 2)
+            own.hold_before(&mut mem);
             ksys::futex_pi_peek(own, mem.mm(), me, addr, key)
         } // (the memory locks are let go: `FUTEX` is before them)
         _ => None,
@@ -514,6 +558,8 @@ fn pi_word_of(s: &UserState, own: &mut ksys::Spaces, pid: u64, key: Key) -> Opti
     // (a local session, so the memory locks are let go on return, before the bucket lock: a page of a pager's VMO that is not there is a need this thread,
     // which is leaving, does not wait for)
     let mut mem = crate::vmofam::Session::local();
+    // (the owner's space before the frames: `AS` comes first, OSP4 part 2)
+    own.hold_before(&mut mem);
     match key {
         // (T257: a lookup first, which allocates nothing; the full resolve, which may fault the page in and may be refused for want of
         // memory, only for a word whose page is not there: then the word is not poisoned, and the waiters still get OWNER_DIED from the record)
@@ -576,17 +622,14 @@ pub fn futex_wake(pid: u64, a: [u64; 6]) -> Reply {
     }
 }
 
-/// The first half of `futex_wake` of either kind: the arguments and the futex they name (the big lock and the caller's `AS` lock held; the memory locks of the
-/// lookup are let go on return: `FUTEX` is before them).
+/// The first half of `futex_wake` of either kind: the arguments and the futex they name (the big lock held, the caller's `AS` lock taken at the lookup's
+/// reach; the memory locks of the lookup and the space are let go on return: `FUTEX` is before them). Its own frame: the space's record is not the caller's.
 #[inline(never)]
-fn wake_resolve(
-    (s, own): (&UserState, &ksys::Spaces),
-    me: u64,
-    a: [u64; 6],
-) -> Result<(Key, ksys::WakeArgs), Status> {
+fn wake_resolve(s: &UserState, me: u64, a: [u64; 6]) -> Result<(Key, ksys::WakeArgs), Status> {
     if !s.procs.contains_key(&me) {
         return Err(Status::BadState);
     }
+    let own = AsLocks::one(s, me);
     let mut mem = crate::vmofam::Session::call();
     ksys::futex_wake_resolve(own.get(me), &mut mem, me, a)
 }
@@ -595,8 +638,7 @@ fn wake_resolve(
 pub(super) fn futex_wake_full(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let own = AsLocks::one(s, me);
-        let (key, w) = wake_resolve((s, &own), me, a).map_err(|e| (e, None, None))?;
+        let (key, w) = wake_resolve(s, me, a).map_err(|e| (e, None, None))?;
         let n = ksys::futex_wake_keyed(&futex_table(), key, &w, thread::wake_many_quiet);
         Ok((Some(n as u64), None))
     })
@@ -826,8 +868,9 @@ fn port_wait_many_until(
     rec: usize,
     deadline: u64,
 ) -> Result<usize, ReplyErr> {
+    // (the poll only looks the caller's handle up: no `HT`, so the records are written holding none, OSP4 part 3)
     let poll = || {
-        in_process_mem(|s, space, mem, me| {
+        in_process_mem_no_table(|s, space, mem, me| {
             ksys::port_poll_many(s, space, mem, me, h, buf, cap, rec)
         })
     };
@@ -851,7 +894,7 @@ pub(super) fn channel_call(a: [u64; 6]) -> Reply {
         if let Some(t) = s.thread_mut(me) {
             t.call = None;
         }
-        thread::pi_revoke(me);
+        thread::pi_call_end(me);
     });
     r
 }
@@ -860,6 +903,10 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
     admit_caller()?; // (before anything is sent: the wait below registers without allocating)
                      // the request: read the record, check it, send (an interrupt already pending ends the call before anything is sent)
     let call = in_process_mem(|s, space, mem, me| {
+        // (DC1, OSP4 part 3 review m3: the call is this thread's in the donation graph **before** its request is queued: a hot read takes no `OBJ0`, so it
+        // could take and commit the request between the enqueue and a begin made after it, and lend nothing. The number is the one the send gives the
+        // call (`next_call`, under this section). A refused send ends it: `channel_call`'s `pi_call_end`, whichever way the call ends)
+        thread::pi_call_begin(thread::current(), s.next_call);
         let sent = ksys::channel_call_send_staged(
             s,
             (space, mem),
@@ -869,9 +916,18 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
             staged,
             take_interrupt_in,
         );
-        if sent.is_ok() {
-            // (the request is queued and this thread blocks next: the server it wakes, at the end of this section, runs on this hart, L24)
-            super::wake::ask_sync_wake();
+        match &sent {
+            Ok(_) => {
+                // (the request is queued and this thread blocks next: the server it wakes, at the end of this section, runs on this hart, L24)
+                super::wake::ask_sync_wake();
+                debug_assert!(
+                    s.thread(thread::current())
+                        .and_then(|t| t.call)
+                        .is_some_and(|c| c.wrapping_add(1) == s.next_call),
+                    "the call began under the number its send gave it"
+                );
+            }
+            Err(_) => thread::pi_call_end(thread::current()),
         }
         sent
     })?;
@@ -880,10 +936,17 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
     call_reply(&call)
 }
 
+/// A big reply's copy and commit (`trap::finish_read`; a frame of its own, KT13). A held message is never taken by another read: the commit always
+/// answers.
+#[inline(never)]
+fn finish_reply(d: ksys::Deferred) -> Reply {
+    super::trap::finish_read(d, &mut None).unwrap_or(Err((Status::BadState, None, None)))
+}
+
 /// The wait for `channel_call`'s reply and its taking: a reply that came wins; an interrupt that ended the wait reports INTERRUPTED, and the request
 /// stays queued.
 #[inline(never)]
-fn call_reply(call: &ksys::Call) -> Reply {
+pub(super) fn call_reply(call: &ksys::Call) -> Reply {
     let me = thread::current();
     let ready = || {
         with_state(|s| {
@@ -891,6 +954,8 @@ fn call_reply(call: &ksys::Call) -> Reply {
                 return true;
             };
             let interrupted = s.interrupt_pending(thread::current());
+            // (the peek reads the table's room, which only its writer knows: its lock, taken for the look)
+            let _ht = super::htlocks::TableLocks::one(s, pid);
             ksys::channel_call_ready(s, pid, call, interrupted)
         })
     };
@@ -905,36 +970,42 @@ fn call_reply(call: &ksys::Call) -> Reply {
             locked_state(|s| s.objs.obs_forget(me));
         }
         let mut deferred = None;
-        let mut r = locked_state(|s| {
-            let pid = caller_pid(s).map_err(|e| (e, None, None))?;
+        // (OSP4 part 3, review m4: nothing to take before the deadline: the reply the wait saw was taken or is held by another read of the end (a hot read,
+        // with no `OBJ0`, between the wait's look and this take): wait again, as the call's TIMED_OUT is for the deadline only)
+        // (never for a killed caller, whose wait ends at once: it would loop here for ever, re-review A1; `ksys::channel_call_waits_again`)
+        // (the choice is made in the take's own section, on the state the take saw: this half runs with no lock held between its sections, so a look of
+        // its own would need a section of its own; the smoke of 2026-12-07 caught one opened with `with_state` here, with no lock at all)
+        let (mut r, again) = locked_state(|s| {
+            let pid = match caller_pid(s) {
+                Ok(pid) => pid,
+                Err(e) => return (Err((e, None, None)), false),
+            };
+            let _ht = super::htlocks::TableLocks::one(s, pid); // (the reply's handles go into the caller's table: `HT` before `AS`)
             let mut own = AsLocks::one(s, pid);
             if !own.holds(pid) {
-                return Err((Status::BadState, None, None));
+                return (Err((Status::BadState, None, None)), false);
             }
             let mut mem = crate::vmofam::Session::call();
-            ksys::channel_call_reply_deferred(
+            let r = ksys::channel_call_reply_deferred(
                 s,
-                (own.get_mut(pid), &mut mem),
+                (&mut *own, &mut mem),
                 pid,
                 call,
                 &mut deferred,
                 true,
                 take_interrupt_in,
-            )
+            );
+            let again = ksys::channel_call_waits_again(s, pid, call, &r, thread::now_ns());
+            (r, again)
         });
         if let Some(d) = deferred {
-            // (OD161, as in `trap.rs`: the reply is claimed, not taken; the copy and the commit follow, and another read that took the reply in
-            // between makes this one look for it again)
+            // (OD161, as in `trap.rs`: the reply is held by this read, not taken; the copy and the commit follow. A held message is never taken by another
+            // read, so the commit always answers)
             crate::chaos::point(crate::chaos::Point::CopyOut);
-            match super::trap::finish_read(&d) {
-                Some(done) => r = done,
-                None => {
-                    // (another thread of the caller read the reply off the channel in between: the call waits again, to its deadline, rather than
-                    // report TIMED_OUT before the deadline has passed)
-                    wait = true;
-                    continue;
-                }
-            }
+            r = finish_reply(d);
+        } else if again {
+            wait = true;
+            continue;
         }
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time
@@ -946,7 +1017,7 @@ fn call_reply(call: &ksys::Call) -> Reply {
                     if let Some(t) = s.thread_mut(me) {
                         t.call = None;
                     }
-                    thread::pi_revoke(me);
+                    thread::pi_call_end(me);
                 });
                 match pager_wait(need, true) {
                     Ok(()) => continue,

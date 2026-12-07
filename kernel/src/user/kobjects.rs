@@ -38,7 +38,7 @@ impl KernelEnd {
                 self.handle,
                 data,
                 &[],
-                kmem::jobs().jobs(),
+                &mut kmem::lazy_jobs(),
             )
         });
         notify();
@@ -54,9 +54,8 @@ impl KernelEnd {
                 self.handle,
                 MAX_MSG_BYTES,
                 MAX_MSG_HANDLES,
-                kmem::jobs().jobs(),
+                &mut kmem::lazy_jobs(),
             );
-            s.objs.clear_dequeued_calls(); // (a kernel end's read lends nothing: L22)
             match got {
                 Ok(msg) => {
                     for h in msg.handles {
@@ -78,16 +77,16 @@ impl KernelEnd {
         let r = locked_state(|s| {
             // (charged to the root job whole, now: a machine with no commit left refuses it)
             let id = crate::vmofam::vmo_with_bytes(image, JobId::ROOT)?;
-            let mut jobs_g = kmem::jobs();
+            // (the ledger lazily: `JOBS` for each charge alone, OBJ before it)
+            let mut jobs_l = kmem::lazy_jobs();
             let h = match ipc::vmo_object_create_in(
                 &mut s.objs,
                 &mut s.ktable,
                 id,
-                &mut ipc::Quota::new(jobs_g.jobs(), kcore::job::Payer::unpoliced(JobId::ROOT)),
+                &mut ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT)),
             ) {
                 Ok(h) => h,
                 Err(e) => {
-                    drop(jobs_g);
                     crate::vmofam::release_vmo(id);
                     return Err(e);
                 }
@@ -98,7 +97,7 @@ impl KernelEnd {
                 self.handle,
                 data,
                 &[h],
-                jobs_g.jobs(),
+                &mut jobs_l,
             );
             if r.is_err() {
                 let _ = s.ktable.close(&mut s.objs, h);
@@ -119,7 +118,7 @@ impl KernelEnd {
                 self.handle,
                 data,
                 handles,
-                kmem::jobs().jobs(),
+                &mut kmem::lazy_jobs(),
             )
         });
         notify();
@@ -149,19 +148,22 @@ impl KernelEnd {
                         table: s.ktable.id(),
                         handle: h.0,
                     };
-                    match s.ktable.get(h) {
-                        Ok(entry) => s
-                            .objs
-                            .obs_register(
-                                me,
-                                entry.obj,
-                                kcore::observe::ObsKind::Mask(
-                                    abi::signals::READABLE | abi::signals::PEER_CLOSED,
-                                ),
-                                via,
-                            )
-                            .is_ok(),
-                        Err(_) => true,
+                    match ipc::resolve(&s.objs, &s.ktable, h, None, abi::rights::Rights::NONE)
+                        .map(|r| r.id)
+                    {
+                        Ok(obj) => match s.objs.obs_register(
+                            me,
+                            obj,
+                            kcore::observe::ObsKind::Mask(
+                                abi::signals::READABLE | abi::signals::PEER_CLOSED,
+                            ),
+                            via,
+                        ) {
+                            Ok(true) => thread::Registered::Yes,
+                            Ok(false) => thread::Registered::Met,
+                            Err(_) => thread::Registered::Poll,
+                        },
+                        Err(_) => thread::Registered::Yes,
                     }
                 })
             },
@@ -225,7 +227,7 @@ pub fn ktable_readonly_vmo(bytes: &[u8]) -> Result<Handle, Status> {
             &mut s.ktable,
             id,
             &mut ipc::Quota::new(
-                kmem::jobs().jobs(),
+                &mut kmem::lazy_jobs(),
                 kcore::job::Payer::unpoliced(JobId::ROOT),
             ),
         );
@@ -264,7 +266,7 @@ impl KernelSocket {
                 &s.ktable,
                 self.handle,
                 max,
-                kmem::jobs().jobs(),
+                &mut kmem::lazy_jobs(),
             )
         });
         notify();
@@ -279,7 +281,7 @@ impl KernelSocket {
                 &s.ktable,
                 self.handle,
                 data,
-                kmem::jobs().jobs(),
+                &mut kmem::lazy_jobs(),
             )
         });
         notify();
@@ -307,9 +309,10 @@ impl Roots {
     /// Make the three objects. Charged to the root job (they are its own).
     pub fn make() -> Result<Roots, Status> {
         locked_state(|s| {
-            let mut jobs_g = kmem::jobs();
-            let mut q = ipc::Quota::new(jobs_g.jobs(), kcore::job::Payer::unpoliced(JobId::ROOT));
-            q.jobs().retain(JobId::ROOT);
+            // (the ledger lazily: `JOBS` for each charge alone, OBJ before it)
+            let mut jobs_l = kmem::lazy_jobs();
+            let mut q = ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT));
+            q.jobs().at(|j| j.retain(JobId::ROOT));
             let job = match ipc::job_object_create(
                 &mut s.objs,
                 &mut s.ktable,
@@ -319,7 +322,7 @@ impl Roots {
             ) {
                 Ok(h) => h,
                 Err(e) => {
-                    q.jobs().release(JobId::ROOT);
+                    q.jobs().at(|j| j.release(JobId::ROOT));
                     return Err(e);
                 }
             };
@@ -327,7 +330,6 @@ impl Roots {
             {
                 Ok(h) => h,
                 Err(e) => {
-                    drop(jobs_g);
                     let _ = s.ktable.close(&mut s.objs, job);
                     return Err(e);
                 }
@@ -339,7 +341,6 @@ impl Roots {
                     debug,
                 }),
                 Err(e) => {
-                    drop(jobs_g);
                     let _ = s.ktable.close(&mut s.objs, job);
                     let _ = s.ktable.close(&mut s.objs, resource);
                     Err(e)

@@ -130,6 +130,9 @@ struct Hint {
     cur_eff: AtomicU8,
     /// The length of the queues.
     queued_len: AtomicUsize,
+    /// The best queued effective priority of a thread that may run anywhere, in either band (0: none; `HartRq::queued_best`): a pull compares it
+    /// with its own best candidate before it takes this hart's lock (SCHED-SMP-SPEC 4.4's `queued_top`; a pinned thread is queued on its own hart).
+    queued_top: AtomicU8,
     /// Bit `p` (1 to 63): a thread of priority `p` queued here would run instead of what runs now (`HartRq::would_run`).
     would_run: AtomicU64,
     /// The `would_run_key` the mask above was computed for (`u64::MAX`: none yet).
@@ -141,6 +144,7 @@ impl Hint {
         Hint {
             cur_eff: AtomicU8::new(0),
             queued_len: AtomicUsize::new(0),
+            queued_top: AtomicU8::new(0),
             would_run: AtomicU64::new(0),
             key: AtomicU64::new(u64::MAX),
         }
@@ -150,6 +154,8 @@ impl Hint {
         // bit, then read this hart's hint" must not both miss each other: store-then-load on two atomics from two harts needs one total order, SC2 review)
         self.cur_eff.store(rq.cur_eff(), Ordering::SeqCst);
         self.queued_len.store(rq.queued_len(), Ordering::Release);
+        // (SeqCst, like `cur_eff`: a pull that reads it low takes no lock, and a thread queued after that read sends its own mark)
+        self.queued_top.store(rq.queued_best(), Ordering::SeqCst);
         let key = rq.would_run_key();
         if self.key.load(Ordering::Relaxed) != key {
             self.would_run.store(rq.would_run_mask(), Ordering::SeqCst);
@@ -1089,9 +1095,20 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: the thread was found queued under the same two locks a few lines above
     fn pull_work(&self, h: usize) -> usize {
         let mut n = 0;
+        // this hart's best candidate (`pull_one`'s `mine`; it only rises with a pull, so it is read again after one)
+        let mut mine = self.mine(h);
         // only the harts that say they have a queued thread, lowest first (the mask is a hint: what is found is re-checked under the locks)
         for g in self.masks.overloaded.iter(Ordering::SeqCst) {
             if g == h {
+                continue;
+            }
+            // 4.4: a hart's lock is taken only if its published `queued_top` outranks this hart's best candidate (OD322). Busy harts with threads
+            // queued at the priority they run look at each other's queues through the hint alone: under the lock nothing would move (`pull_one`
+            // asks for `p > mine`). The mark that brought this hart here may have been owed for that thread, so it is handed on as the look under
+            // the lock would have (`push_marks`), from the hints.
+            let top = self.view_queued_top(g);
+            if top <= mine {
+                self.hand_on_hinted(top, h);
                 continue;
             }
             self.pull_looks.fetch_add(1, Ordering::Relaxed);
@@ -1105,6 +1122,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             if moved {
                 self.pulls.fetch_add(1, Ordering::Relaxed);
                 n += 1;
+                mine = self.mine(h);
                 // (what is left on `g` may be for `g` itself or another hart, and the one mark owed for it was consumed by this pull: a hart whose
                 // real-time share is spent runs its own normal threads, and a pull of the real-time one above them must not hide them)
                 self.push_queue_from(g, h);
@@ -1115,6 +1133,40 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             }
         }
         n
+    }
+
+    /// Hart `h`'s best candidate, under its own lock: what it runs, or the best it has queued (the `p` of SCHED-SMP-SPEC 4.4's pull).
+    fn mine(&self, h: usize) -> Prio {
+        let q = self.lq(h);
+        q.cur_eff().max(q.queued_top().unwrap_or(0))
+    }
+
+    /// The hint of hart `g`'s best queued priority (`Hint::queued_top`; 0: nothing queued).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: g is a hart index below the hart count
+    fn view_queued_top(&self, g: usize) -> Prio {
+        self.hint[g].queued_top.load(Ordering::SeqCst)
+    }
+
+    /// `push_marks` for a thread of priority `top` that may run anywhere, queued on another hart, which `caller` saw through the hints alone
+    /// and will not pull: the online hart (not `caller`) that runs the lowest priority and would run it instead is marked (its look under the
+    /// locks takes it). A hart that would not run it is never marked, so the hand-on ends.
+    fn hand_on_hinted(&self, top: Prio, caller: usize) {
+        if top == 0 {
+            return;
+        }
+        let mut best: Option<(Prio, usize)> = None;
+        for x in 0..self.harts() {
+            if x == caller || !self.is_online(x) || !self.would_run_hint(x, top) {
+                continue;
+            }
+            let key = (self.view_cur(x), x);
+            if best.is_none_or(|b| key < b) {
+                best = Some(key);
+            }
+        }
+        if let Some((_, x)) = best {
+            self.mark(x);
+        }
     }
 
     /// `pull_work`'s move from hart `g`, under both harts' locks: whether a thread came over (a frame of its own: KT13).

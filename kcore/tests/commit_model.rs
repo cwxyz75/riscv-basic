@@ -637,3 +637,98 @@ fn a_hidden_nodes_frames_are_charged_exactly_when_the_source_changed_between_pre
         );
     }
 }
+
+/// OSP4 part 2 (review M1): the kernel makes a child's object between `child_prepare` and the attach with the family's section ended, so the
+/// source may gain frames in the window (a fault or a `vmo_commit` on another hart). `child_attach_paid` charges the gain before anything changes:
+/// with room the node is charged exactly what it holds; at the job's limit the attach is QUOTA, nothing changed, and the prepared child goes.
+#[test]
+fn a_snapshots_attach_pays_for_frames_the_source_gained_in_the_window_or_is_refused() {
+    for room in [true, false] {
+        let mut w = World::new();
+        let src = w.vmos.create_in(&mut w.jobs, 8, w.job_ids[0]).unwrap();
+        w.vmos.commit(&mut w.mm, &mut w.jobs, src, 0, 2).unwrap();
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+            .unwrap();
+        w.vmos.commit(&mut w.mm, &mut w.jobs, src, 2, 3).unwrap();
+        let before = w.usage(0);
+        if !room {
+            // (a filler takes every page the job has left: the gain of three cannot be paid)
+            let left = JOB_PAGES[0] - before;
+            w.vmos.create_in(&mut w.jobs, left, w.job_ids[0]).unwrap();
+        }
+        let r = w
+            .vmos
+            .child_attach_paid(&mut w.jobs, c, src, 0, 8, ChildMode::Snapshot);
+        if room {
+            assert_eq!(r, Ok(()));
+            assert_eq!(
+                w.usage(0),
+                8 + 8 + 5,
+                "the node pays for the five frames it holds"
+            );
+        } else {
+            assert_eq!(r, Err(kcore::aspace::VmoError::Quota));
+            assert_eq!(w.usage(0), JOB_PAGES[0], "nothing more was charged");
+            assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c), Ok(()));
+            assert_eq!(
+                w.vmos.committed_pages(src),
+                Some(5),
+                "the source keeps its frames"
+            );
+        }
+    }
+}
+
+/// OSP4 part 2 re-review: a SNAPSHOT of a source that hangs under a hidden node with no page of its own reuses that node; if the source gains a page
+/// between the prepare and the attach the attach would need a new node, which the prepare neither paid nor reserved for. `child_attach_paid` refuses
+/// it (BUSY, RETRY at the call) with nothing changed, and the prepared child goes with nothing left charged.
+#[test]
+fn a_snapshot_whose_choice_of_node_changed_in_the_window_is_refused_and_leaves_nothing() {
+    let mut w = World::new();
+    let src = w.vmos.create_in(&mut w.jobs, 8, w.job_ids[0]).unwrap();
+    w.vmos.commit(&mut w.mm, &mut w.jobs, src, 0, 2).unwrap();
+    w.vmos.reserve_n(2).unwrap();
+    let first = w
+        .vmos
+        .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+        .unwrap();
+    w.vmos
+        .child_attach_paid(&mut w.jobs, first, src, 0, 8, ChildMode::Snapshot)
+        .unwrap();
+    // (the source now hangs under the hidden node with no page of its own: a second SNAPSHOT reuses the node)
+    w.vmos.reserve_n(2).unwrap();
+    let second = w
+        .vmos
+        .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+        .unwrap();
+    let before = w.usage(0);
+    // (the window: the source gets a page of its own)
+    w.vmos.write(&mut w.mm, &mut w.jobs, src, 0, &[7]).unwrap();
+    let after_write = w.usage(0);
+    assert_eq!(
+        w.vmos
+            .child_attach_paid(&mut w.jobs, second, src, 0, 8, ChildMode::Snapshot),
+        Err(kcore::aspace::VmoError::Busy)
+    );
+    assert_eq!(
+        w.usage(0),
+        after_write,
+        "nothing was charged by the refusal"
+    );
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, second), Ok(()));
+    assert!(
+        w.usage(0) < before.max(after_write),
+        "the prepared child's charge came back"
+    );
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, first), Ok(()));
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, src), Ok(()));
+    assert_eq!(w.usage(0), 0, "nothing is left charged");
+    assert_eq!(
+        w.mm.db.free_count(),
+        LIMIT as usize + 12,
+        "and no frame is held"
+    );
+}

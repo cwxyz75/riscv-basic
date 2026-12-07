@@ -419,6 +419,17 @@ impl JobsAt for Ledger {
         self.jobs().expect("JOBS")
     }
 
+    /// `JOBS` around `f` alone when the section does not keep it (OSP4 part 2: what takes objects between its charges reaches the ledger here).
+    #[allow(clippy::expect_used)] // INVARIANT: as `ledger`
+    fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
+        let kept = self.held.is_some();
+        self.take();
+        f(self.jobs().expect("JOBS"));
+        if !kept {
+            self.drop_held();
+        }
+    }
+
     fn promised_build(&mut self, f: &mut dyn FnMut()) {
         let me = crate::percpu::this();
         me.promise_build.fetch_add(1, Ordering::Relaxed);
@@ -643,6 +654,11 @@ impl Session {
             let id = u64::from(cell.tag) << 32;
             let noted = crate::percpu::owed(|_, o| o.note(id, owed));
             debug_assert!(noted, "room was made for the family as its section opened");
+        }
+        // (a VMO this section left dying is the thread's to wait for, as its copies are: the thread's own return drains, `calls::cow_sync`, and a hot
+        // call's quiet return looks at this and not at the global `DRAIN_PENDING`, so a thread that left nothing dying never pays for another's drain)
+        if vmos.take_left_dying() {
+            crate::percpu::owed(|_, o| o.owe_drain());
         }
         let dying = vmos.has_dying() && !cell.queued_drain.load(Ordering::Acquire);
         let notice = vmos.has_notices() && !cell.queued_notice.load(Ordering::Acquire);
@@ -888,6 +904,14 @@ impl MemAccess<DirectMap> for Session {
         self.jobs.ledger()
     }
 
+    fn ledger(&mut self) -> &mut dyn JobsAt {
+        &mut self.jobs
+    }
+
+    fn end(&mut self) {
+        Session::end(self);
+    }
+
     fn mm(&mut self) -> &mut Mm<DirectMap> {
         self.take_tail();
         self.view()
@@ -992,7 +1016,17 @@ impl MemAccess<DirectMap> for Session {
     }
 }
 
-/// Give back up to `budget` pages of one family's dying VMOs (`Vmos::drain_dying`); whether any family still has some.
+/// Families popped off the drains list by `drain_step` whose batch is under way (each goes back on the list at its section's end if it has
+/// more). Changed with the store's lock held at the pop and after the section's end, so a `drain_step` that finds the list empty and this zero
+/// knows that no VMO is dying anywhere.
+static DRAINS_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Give back up to `budget` pages of one family's dying VMOs (`Vmos::drain_dying`); whether any family still has some, **or is being drained
+/// on another hart**: a caller that loops while this says so (`calls::drain_dying`, unless it holds the big lock: then it takes one step and
+/// leaves the rest, which only the sleep paths that do not return to user mode do) returns only when nothing is dying, so a thread whose call
+/// left a VMO dying is never back in user mode while another hart still holds that VMO's batches (the Fable review of the red epic gate
+/// 47849355044's fix: the empty list seen while another hart had the family popped cleared `DRAIN_PENDING` and let the closer return with its
+/// DMA pages still in the backstop).
 pub fn drain_step(budget: usize) -> bool {
     let next = {
         let mut g = STORE.lock();
@@ -1004,9 +1038,15 @@ pub fn drain_step(budget: usize) -> bool {
                 let cell = unsafe { c.cell() };
                 cell.queued_drain.store(false, Ordering::Release);
                 cell.pins.fetch_add(1, Ordering::Relaxed);
+                DRAINS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
                 Some(c)
             }
             None => {
+                // (a batch under way on another hart puts its family back on the list at its end if it has more, and only then leaves the
+                // count: the flag stays up, and the caller looks again, until it is done)
+                if DRAINS_IN_FLIGHT.load(Ordering::Acquire) != 0 {
+                    return true;
+                }
                 kcore::aspace::DRAIN_PENDING.store(false, Ordering::Release);
                 None
             }
@@ -1021,7 +1061,8 @@ pub fn drain_step(budget: usize) -> bool {
         let f = s.sec();
         let _ = f.vmos.drain_dying(f.mm, f.jobs, budget);
     } // (the section's end puts the family back on the list if it has more)
-    kcore::aspace::DRAIN_PENDING.load(Ordering::Acquire)
+    DRAINS_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    true // (the next step pops the family again, another, or finds the list empty and nothing in flight, and clears the flag)
 }
 
 /// Take the pager need the calling thread's call left (another thread's is never taken: it is that thread's to wait for). The flag that says some need is

@@ -286,7 +286,8 @@ fn setup() -> Setup {
     let k = Arc::new(Kernel {
         mem,
         obj: Mutex::new(Obj {
-            objs: Kobjs::new(),
+            // (the registry is behind the model's own `obj` lock: cells of the standard library's, which add no scheduling point inside it)
+            objs: Kobjs::with_cells(std::sync::Arc::new(kcore::stdcells::SerialCells::new())),
             table: HandleTable::new(1000),
             ids,
             vecs: Vectors::new(64).unwrap(),
@@ -575,7 +576,7 @@ fn shuttle_destroy_against_the_notice_interrupt() {
             {
                 let o = s.k.obj.lock().unwrap();
                 assert!(
-                    matches!(o.objs.get(s.obj), Some(KObj::Interrupt(_))),
+                    o.objs.with_obj(s.obj, |x| matches!(x, KObj::Interrupt(_))) == Some(true),
                     "the handle stays, dead"
                 );
             }

@@ -22,7 +22,7 @@ struct Bare {
 impl Bare {
     fn new() -> Bare {
         Bare {
-            objs: Kobjs::new(),
+            objs: ksys::host_kobjs(),
             handles: HandleTable::new(64),
             jobs: Jobs::new(),
         }
@@ -33,7 +33,7 @@ impl Bare {
             a,
             &mut ObjCtx {
                 objs: &mut self.objs,
-                handles: &mut self.handles,
+                handles: ksys::Handles::exclusive(&mut self.handles),
                 job: JobId::ROOT,
                 faults: Faults::default(),
                 timer: Default::default(),
@@ -47,7 +47,7 @@ impl Bare {
             &mut JobCtx {
                 o: ObjCtx {
                     objs: &mut self.objs,
-                    handles: &mut self.handles,
+                    handles: ksys::Handles::exclusive(&mut self.handles),
                     job: JobId::ROOT,
                     faults: Faults::default(),
                     timer: Default::default(),

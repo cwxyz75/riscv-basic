@@ -12,7 +12,8 @@
 //! one from the registry; `close` and `drain` give them back.
 
 use crate::chunkvec::ChunkVec;
-use crate::object::{ObjId, Object, Registry};
+use crate::hview::{CellDir, Lookup};
+use crate::object::{Barrier, ObjId, Object, Registry};
 use abi::rights::Rights;
 use abi::status::Status;
 use abi::Handle;
@@ -24,10 +25,10 @@ pub struct Entry {
 }
 
 /// Bits of a handle value that hold the slot number plus one.
-const SLOT_BITS: u32 = 24;
-const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
+pub(crate) const SLOT_BITS: u32 = 24;
+pub(crate) const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 /// The generations a slot goes through before it is retired (40 bits).
-const GENERATIONS: u64 = 1 << (64 - SLOT_BITS);
+pub(crate) const GENERATIONS: u64 = 1 << (64 - SLOT_BITS);
 
 /// The most handles a table can name.
 pub const MAX_SLOTS: usize = SLOT_MASK as usize;
@@ -118,6 +119,9 @@ pub struct HandleTable {
     drain_next: usize,
     /// This table's growth record (KSC4); a process's table shares the one its address-space cell keeps (`with_growth`).
     growth: alloc::sync::Arc<Growth>,
+    /// The cells readers look the table up in with no lock (OSP3, `kcore::hview`): every change to a slot is written to its cell too. `None`: a table
+    /// nobody reads without owning it (the host tests of this crate).
+    dir: Option<alloc::sync::Arc<dyn CellDir>>,
 }
 
 impl Drop for HandleTable {
@@ -151,7 +155,20 @@ impl HandleTable {
             first_gen: 0,
             slot_cap: MAX_SLOTS,
             drain_next: 0,
+            dir: None,
         }
+    }
+
+    /// `with_growth`, with the directory of cells readers look the table up in (OSP3): the table writes every change of a slot to its cell, and its
+    /// memory is part of the table's (`slot_bytes`). The directory is the table's alone.
+    pub fn with_dir(
+        limit: usize,
+        growth: alloc::sync::Arc<Growth>,
+        dir: alloc::sync::Arc<dyn CellDir>,
+    ) -> HandleTable {
+        let mut t = HandleTable::with_growth(limit, growth);
+        t.dir = Some(dir);
+        t
     }
 
     /// The table's growth record (KSC4).
@@ -208,6 +225,10 @@ impl HandleTable {
         self.free
             .try_reserve(self.slots.len() + fresh - self.free.len())
             .map_err(|_| Status::NoMemory)?;
+        // the readers' cells cover every slot there will be (OSP3: a cell is written where the slot is, so a slot made later finds its cell)
+        if let Some(dir) = &self.dir {
+            dir.extend(self.slots.len() + fresh)?;
+        }
         Ok(())
     }
 
@@ -218,6 +239,7 @@ impl HandleTable {
         self.slots
             .heap_bytes()
             .saturating_add(self.free.heap_bytes())
+            .saturating_add(self.dir.as_ref().map_or(0, |d| d.bytes()))
     }
 
     /// Bytes of growth charged so far.
@@ -302,16 +324,26 @@ impl HandleTable {
     /// forgotten (MM10): while a sweep runs, a new handle shades its object, or a handle moved out of a queued message could hide the
     /// object from the marker.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: s is a free slot index or the new last slot; live is at most the table's limit
-    pub fn insert<T: Object>(
+    pub fn insert<B: Barrier + ?Sized>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut B,
         obj: ObjId,
         rights: Rights,
     ) -> Result<Handle, Status> {
         if self.live >= self.limit {
             return Err(Status::Quota);
         }
-        reg.shade(obj);
+        // (SW1: the new handle shades its object before the table holds it; a section that holds this table's `HT` and the registry's mark. The negative
+        // control leaves it out: a handle moved out of a queued message mid-sweep then loses its object)
+        // (the registry is in hand: `Registry::shade` marks the object black and puts it on the marker's work list, so it costs the marker no scan for greys.
+        // `Shared::shade` (grey) is only for a barrier that has no registry)
+        // (OSP6's negative control `fault-copy-no-barrier` leaves it out too: with the take-out's, the whole barrier of a handle moved out of a queue)
+        if !cfg!(any(
+            feature = "fault-insert-no-shade",
+            feature = "fault-copy-no-barrier"
+        )) {
+            reg.shade(obj);
+        }
         let entry = Some(Entry { obj, rights });
         let slot = match self.free.pop() {
             Some(s) => {
@@ -335,7 +367,23 @@ impl HandleTable {
             }
         };
         self.live += 1;
-        Ok(Self::encode(slot, self.slots[slot].gen))
+        let gen = self.slots[slot].gen;
+        self.publish_set(slot, gen, Entry { obj, rights });
+        Ok(Self::encode(slot, gen))
+    }
+
+    /// The cell of `slot` holds `entry` at `gen` (the readers' copy, OSP3).
+    fn publish_set(&self, slot: usize, gen: u64, entry: Entry) {
+        if let Some(cell) = self.dir.as_ref().and_then(|d| d.cell(slot)) {
+            cell.set(gen, entry);
+        }
+    }
+
+    /// The cell of `slot` is free and the next handle to name it has generation `next_gen` (`GENERATIONS`: retired).
+    fn publish_clear(&self, slot: usize, next_gen: u64) {
+        if let Some(cell) = self.dir.as_ref().and_then(|d| d.cell(slot)) {
+            cell.clear(next_gen);
+        }
     }
 
     /// Free a slot, returning its entry (the reference moves to the caller).
@@ -353,7 +401,9 @@ impl HandleTable {
         if s.gen < GENERATIONS {
             self.free.push(slot as u32);
         }
+        let next = s.gen;
         self.live -= 1;
+        self.publish_clear(slot, next);
         entry
     }
 
@@ -373,11 +423,23 @@ impl HandleTable {
         reg: &mut Registry<T>,
         h: Handle,
     ) -> Result<(), Status> {
+        let entry = self.close_entry(reg, h)?;
+        reg.release_bounded(entry.obj, crate::object::RELEASE_UNITS);
+        Ok(())
+    }
+
+    /// The first half of a close (OSP5: `handle_close` with no `OBJ0`, `ipc::hot::close`): the handle out of the table and its removal told to `reg`
+    /// (the observers registered through it are woken, and its bindings noted for ending, `Barrier::handle_gone`); the entry, whose reference is now the
+    /// caller's to release. BAD_HANDLE, and nothing changed, for a handle the table does not hold.
+    pub fn close_entry<B: Barrier + ?Sized>(
+        &mut self,
+        reg: &mut B,
+        h: Handle,
+    ) -> Result<Entry, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
         let entry = self.remove(slot);
         reg.handle_gone(entry.obj, self.id, h.0);
-        reg.release_bounded(entry.obj, crate::object::RELEASE_UNITS);
-        Ok(())
+        Ok(entry)
     }
 
     /// The rights of a duplicate or a replacement: `SAME`, or a subset of the source's that the object's kind may hold (H3, AC2). A source holds only
@@ -403,8 +465,12 @@ impl HandleTable {
         if !entry.rights.contains(Rights::DUPLICATE) {
             return Err(Status::AccessDenied);
         }
-        let mask = reg.get(entry.obj).map_or(0, |o| o.kind_rights_mask());
-        let rights = Self::resolve_rights(entry.rights, rights, mask)?;
+        // (SAME keeps the source's rights, which its kind already allows: the object's kind is asked, under its lock, only for a narrowing; OD322)
+        let rights = if rights == Rights::SAME {
+            entry.rights
+        } else {
+            Self::resolve_rights(entry.rights, rights, reg.kind_rights_mask_of(entry.obj))?
+        };
         if self.room() == 0 {
             return Err(Status::Quota);
         }
@@ -531,7 +597,15 @@ impl HandleTable {
             return Err(Status::Quota);
         }
         let free = self.merge_history(&mut plan, len)?;
-        let bytes = plan.slots.heap_bytes().saturating_add(free.heap_bytes());
+        // (the readers' cells cover the clone's slots, before anything is charged or taken: OSP3)
+        if let Some(dir) = &self.dir {
+            dir.extend(len)?;
+        }
+        let bytes = plan
+            .slots
+            .heap_bytes()
+            .saturating_add(free.heap_bytes())
+            .saturating_add(self.dir.as_ref().map_or(0, |d| d.bytes()));
         let more = bytes.saturating_sub(self.charged);
         charge(more)?;
         self.charged = self.charged.saturating_add(more);
@@ -540,7 +614,22 @@ impl HandleTable {
         self.free = free;
         self.live = taken;
         self.drain_next = 0;
+        // (the readers' copy of every slot of the clone: the cells were all free)
+        self.publish_all();
         Ok(taken)
+    }
+
+    /// The readers' copy of every slot (the cells were all free): a frame of its own (KT13).
+    #[inline(never)]
+    fn publish_all(&self) {
+        if self.dir.is_some() {
+            for (i, s) in self.slots.iter().enumerate() {
+                match s.entry {
+                    Some(e) => self.publish_set(i, s.gen, e),
+                    None => self.publish_clear(i, s.gen),
+                }
+            }
+        }
     }
 
     /// Swap a handle for one with fewer rights; the old value stops working. On an
@@ -558,7 +647,7 @@ impl HandleTable {
     ) -> Result<Handle, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
         let old = self.slots[slot].entry.expect("occupied");
-        let mask = reg.get(old.obj).map_or(0, |o| o.kind_rights_mask());
+        let mask = reg.kind_rights_mask_of(old.obj);
         let rights = Self::resolve_rights(old.rights, rights, mask)?;
         // Removing may retire this slot (its last generation); then the new handle needs another
         // one, and if there is none the replace must fail with the old handle untouched.
@@ -578,9 +667,9 @@ impl HandleTable {
     /// Take a handle out of the table to send it somewhere (needs TRANSFER). The
     /// reference goes with the returned entry.
     #[allow(clippy::expect_used, clippy::indexing_slicing)] // INVARIANT: the slot was resolved by `decode` just above (in range and occupied)
-    pub fn remove_for_transfer<T: Object>(
+    pub fn remove_for_transfer<B: Barrier + ?Sized>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut B,
         h: Handle,
     ) -> Result<Entry, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
@@ -594,18 +683,76 @@ impl HandleTable {
         }
         let entry = self.remove(slot);
         // (the deletion barrier of a sliced sweep, T206: the handle is on its way into a message, perhaps of a queue the marker has already passed, and the
-        // table it left may be one whose roots the sweep has not shaded yet)
+        // table it left may be one whose roots the sweep has not shaded yet; the registry is in hand: black and on the work list)
         reg.shade(entry.obj);
         reg.note_transfer();
         reg.handle_gone(entry.obj, self.id, h.0);
         Ok(entry)
     }
 
+    /// The first step of a transfer that may still be refused (OSP4 re-review finding 1): take `h` out of the table (needs TRANSFER) so that nothing
+    /// else can use it, and give its entry, with its reference, to the caller. The slot is held for it: no lookup finds the handle (the readers' cell is
+    /// cleared, and `get` answers BAD_HANDLE), no insert takes the slot, and its generation is unchanged, so `restore_transfer` puts the same handle back.
+    /// `finish_transfer` ends it. The caller holds this table's lock (`HT`) from here to the end, which is what keeps every other path off the held slot.
+    /// The object is shaded as it leaves (SW1's deletion barrier, as `remove_for_transfer`).
+    #[allow(clippy::expect_used, clippy::indexing_slicing)] // INVARIANT: the slot was resolved by `decode` just above (in range and occupied)
+    pub fn detach_for_transfer<B: Barrier + ?Sized>(
+        &mut self,
+        reg: &mut B,
+        h: Handle,
+    ) -> Result<Entry, Status> {
+        let slot = self.decode(h).ok_or(Status::BadHandle)?;
+        let s = &mut self.slots[slot];
+        if !s.entry.expect("occupied").rights.contains(Rights::TRANSFER) {
+            return Err(Status::AccessDenied);
+        }
+        let entry = s.entry.take().expect("occupied");
+        let gen = s.gen;
+        self.publish_clear(slot, gen);
+        reg.shade(entry.obj);
+        Ok(entry)
+    }
+
+    /// A refused transfer: the handle `detach_for_transfer` took out is back, the same value with the same entry and its reference (the caller's).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: `h` was detached from this table, so its slot is in range
+    pub fn restore_transfer(&mut self, h: Handle, entry: Entry) {
+        let slot = ((h.0 & SLOT_MASK) as usize).saturating_sub(1);
+        let s = &mut self.slots[slot];
+        debug_assert!(
+            s.entry.is_none() && s.gen == h.0 >> SLOT_BITS,
+            "a detached slot"
+        );
+        s.entry = Some(entry);
+        let gen = s.gen;
+        self.publish_set(slot, gen, entry);
+    }
+
+    /// A transfer made: the slot `detach_for_transfer` held is freed (its generation moves on, so the value stops working), and the waiters and bindings
+    /// made through the handle end (`handle_gone`, as for `remove_for_transfer`). The reference went with the message.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: `h` was detached from this table, so its slot is in range and counted live; gen is below GENERATIONS while the slot is in use
+    pub fn finish_transfer<B: Barrier + ?Sized>(&mut self, reg: &mut B, h: Handle, obj: ObjId) {
+        let slot = ((h.0 & SLOT_MASK) as usize).saturating_sub(1);
+        let s = &mut self.slots[slot];
+        debug_assert!(
+            s.entry.is_none() && s.gen == h.0 >> SLOT_BITS,
+            "a detached slot"
+        );
+        s.gen += 1;
+        if s.gen < GENERATIONS {
+            self.free.push(slot as u32);
+        }
+        let next = s.gen;
+        self.live -= 1;
+        self.publish_clear(slot, next);
+        reg.note_transfer();
+        reg.handle_gone(obj, self.id, h.0);
+    }
+
     /// Undo an `insert` whose handle the caller never saw (OD161: a read whose copy of the handle numbers failed puts the message's handles back):
     /// the slot is freed and its reference moves back to the caller, whatever the rights. The barriers are those of `remove_for_transfer`.
-    pub fn take_back<T: Object>(
+    pub fn take_back<B: Barrier + ?Sized>(
         &mut self,
-        reg: &mut Registry<T>,
+        reg: &mut B,
         h: Handle,
     ) -> Result<Entry, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
@@ -623,6 +770,11 @@ impl HandleTable {
         } else {
             Err(Status::AccessDenied)
         }
+    }
+
+    /// The directory of cells readers look this table up in, if it has one (OSP3).
+    pub fn dir(&self) -> Option<&alloc::sync::Arc<dyn CellDir>> {
+        self.dir.as_ref()
     }
 
     /// Every object this table refers to (the roots for `Registry::sweep`).
@@ -687,6 +839,16 @@ impl HandleTable {
         }
         self.drain_next = 0;
         true
+    }
+}
+
+impl Lookup for HandleTable {
+    fn get(&self, h: Handle) -> Result<Entry, Status> {
+        Self::get(self, h)
+    }
+
+    fn id(&self) -> u64 {
+        self.id
     }
 }
 

@@ -23,9 +23,17 @@
     )
 )] // KT3 (KERNEL-V1-SPEC 7.4); sites that remain carry `#[allow] // INVARIANT:`
 #![no_std]
+extern crate alloc;
 
 pub mod aslock;
+pub mod epoch;
+pub mod htcell;
+pub mod htdir;
+pub mod kdomain;
+pub mod objcells;
 pub mod owner;
+pub mod ptab;
+pub mod slotpool;
 pub mod stats;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
@@ -33,46 +41,87 @@ use core::ops::{Deref, DerefMut};
 use kcore::ticket::{Depth, Ticket};
 pub use owner::{Mirrored, OwnerCell};
 
-/// The lock classes in acquisition order (SCHED-SMP-SPEC 3.3). `Obj` is the object lock (L20: what was the big kernel lock): the object registry, every handle table, the process table, the wait table and the rest of `UserState`; reentrant until its users are all explicit.
+/// The lock classes in acquisition order (SCHED-SMP-SPEC 3.3, amended 2026-12-04 (b) and 2026-12-06 (e); OSP2, OD318).
+///
+/// `Obj0` is the old global object lock (L20: what was the big kernel lock): the object registry, every handle table, the process table, the wait
+/// table and the rest of `UserState`; reentrant until its users are all explicit. OD316: no `OBJ0` class is built beside it; the old lock is
+/// instance 0 of the object domain and stays **first in the order** until OSP5 and OSP7 remove it, so `Obj0` is the first class and the
+/// per-object lock, [`Class::Obj`], is a later one (an object is never locked before a handle table, and the global lock is held, where it
+/// still is, outside both).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[repr(u8)]
 pub enum Class {
-    Obj = 1,
-    As = 2,
-    Procs = 3,
+    Obj0 = 1,
+    /// The collector's own state (OSP6; OD316): taken by the collector thread, and by a creating call only when it is short of room. Before the
+    /// tables and the objects: a pass takes them under it. One instance, never two.
+    Collector = 2,
+    /// One instance per process (its id): that process's handle table (insert, remove, replace; a lookup takes none, OD276). Two at once, ascending
+    /// process id, for a call that moves handles between two tables. Never taken under an `Obj` (a handle moved out of a message is taken out of
+    /// the channel under its object's lock, which is let go before the reader's table is taken).
+    Ht = 3,
+    /// The interrupt controller's route table (OSP7, OD325): the identities of every interrupt file, each source's route and the vector routes. One
+    /// instance, the controller's: a lock per hardware unit (SCHED-SMP-SPEC amendment of 2026-12-06 (e), exception 3). A device interrupt takes it to
+    /// look up what an identity routes to and lets it go before it takes the interrupt object's `OBJ`. After `HT` (the device-domain calls hold the
+    /// caller's table around it) and before the objects (a vector's grant and notice reach their objects under it), the ledger and the IOMMU. Never two.
+    Aia = 4,
+    /// One instance per object (its `ObjId`): that object's state, its stored signal word and its observers. Two at once, ascending `ObjId` (the two
+    /// ends of a pair, an operation on two objects).
+    Obj = 5,
+    /// One instance per port: its ready list, its waiters, its running count and limit. Never two.
+    Portq = 6,
+    /// One instance per hart: that hart's timer queue. Never two.
+    Timerq = 7,
+    As = 8,
+    Procs = 9,
     /// One instance per bucket (its index): two at once only in `futex_requeue`, ascending (`allows_two`).
-    Futex = 4,
+    Futex = 10,
     /// One instance per VMO family (KERNEL-V1-SPEC 4.3, the amendment of 2026-11-30): never two held (`allows_two` is false), so no edge between two
     /// families exists; the instance is the family's tag.
-    Vmo = 5,
+    Vmo = 11,
     /// The VMO store's own state, which belongs to no family (T305 B, OD213 (7)): which tags are in use, each family's cell and pins, the
     /// families owed a drain or a copy sync, the pager-need slot. Taken alone or inside a family's lock; under it only the heap (the room of its
     /// lists; an allocation short of headroom may charge it under `JOBS` itself, T271 PR B, OD227) and, in the frame ledger's audit alone,
     /// `JOBS`, the kernel table's lock and `FRAME`.
-    VmoStore = 6,
-    Jobs = 7,
-    Pi = 8,
-    Tt = 9,
-    Rq = 10,
-    Kstack = 11,
+    VmoStore = 12,
+    Jobs = 13,
+    Pi = 14,
+    Tt = 15,
+    Rq = 16,
+    Kstack = 17,
     /// The IOMMU (IOMMU-SPEC 11.1): the device directory, the command and fault queues, and (from IOMMU6) the domain store. After
     /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOBS`, before `FRAME` (a map takes table frames under it).
-    Iommu = 12,
+    Iommu = 18,
+    /// The object slot table's growth (OD316): taken once per chunk by a refill of a hart's cache of slots that finds the shared list empty, from
+    /// wherever a creating call stands (under an object's or a table's lock too). Under it only the memory leaves (`FRAME`, `HEAP`, `PALLOC`) and
+    /// the shared list ([`Class::SlotList`], to put the new chunk on it: `slotpool`, OSP5); the chunk's charge is made by the caller before it takes
+    /// the lock (OSP5: the chunk's cells are the kernel's own heap, which charges no job under it: `JOBS` cannot be taken there). Never two.
+    SlotGrow = 19,
     /// The frame database's records (reference counts, the IOMMU marks); the free lists are `Palloc`'s (T271, OD224).
-    Frame = 13,
-    Heap = 14,
+    Frame = 20,
+    Heap = 21,
     /// The leaf frame allocator (T271, OD224; SCHED-SMP-SPEC 3.3 as amended 2026-11-30): the free frame lists and the refill and drain of
     /// the per-hart frame caches. Taken with interrupts off (the heap refills a slab under it from an interrupt handler too); under it
     /// nothing takes another lock and nothing allocates.
-    Palloc = 15,
-    Entropy = 16,
-    Uart = 17,
+    Palloc = 22,
+    Entropy = 23,
+    Uart = 24,
+    /// The shared free list of object slots (OSP5): the per-hart caches of free slots refill from it and drain to it a batch at a time
+    /// (`klock::slotpool`), and a growth of the slot table puts its new chunk on it. A **leaf**: nothing is taken and nothing is allocated under it
+    /// (the list is linked through the slots' own cells, so it never needs room), so it may be taken under any lock, `SlotGrow` and `Uart` included.
+    /// Never two.
+    SlotList = 25,
 }
 
 impl Class {
     /// Every class, in order.
-    pub const ALL: [Class; 17] = [
+    pub const ALL: [Class; 25] = [
+        Class::Obj0,
+        Class::Collector,
+        Class::Ht,
+        Class::Aia,
         Class::Obj,
+        Class::Portq,
+        Class::Timerq,
         Class::As,
         Class::Procs,
         Class::Futex,
@@ -84,20 +133,30 @@ impl Class {
         Class::Rq,
         Class::Kstack,
         Class::Iommu,
+        Class::SlotGrow,
         Class::Frame,
         Class::Heap,
         Class::Palloc,
         Class::Entropy,
         Class::Uart,
+        Class::SlotList,
     ];
 
     /// May a hart hold two locks of this class at once (in ascending instance order)? The run queues (migration,
-    /// pull), the address spaces (a call that names a target process takes the caller's and the target's, ascending by process id), and the futex
-    /// buckets (`futex_requeue` moves sleepers from one bucket to another with both locked, the lower index first, OF4); every other class "never two" (3.3).
+    /// pull), the address spaces (a call that names a target process takes the caller's and the target's, ascending by process id), the handle
+    /// tables (a call that moves handles between two processes, ascending by process id), the objects (the two ends of a pair, ascending `ObjId`)
+    /// and the futex buckets (`futex_requeue` moves sleepers from one bucket to another with both locked, the lower index first, OF4); every other
+    /// class "never two" (3.3).
     pub fn allows_two(self) -> bool {
         matches!(
             self,
-            Class::Rq | Class::As | Class::Tt | Class::Kstack | Class::Futex
+            Class::Rq
+                | Class::As
+                | Class::Tt
+                | Class::Kstack
+                | Class::Futex
+                | Class::Ht
+                | Class::Obj
         )
     }
 
@@ -114,7 +173,7 @@ impl Class {
     /// Is a recursive take by the holding hart legal? The legacy lock (a depth count) and the console line (a panic
     /// breaks it); every other class panics on a recursive take.
     pub fn reentrant(self) -> bool {
-        matches!(self, Class::Obj | Class::Uart)
+        matches!(self, Class::Obj0 | Class::Uart)
     }
 }
 
@@ -125,6 +184,13 @@ pub struct Violation {
     pub held_instance: u32,
     pub taking: Class,
     pub instance: u32,
+}
+
+/// A switch point was reached inside an epoch read section ([`Held::check_switch_point`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Pinned {
+    /// The nesting depth of the pins the hart held.
+    pub pins: u32,
 }
 
 /// The most locks one hart may hold at once: the sum of every class's limit (a bound: most classes allow one, and the order forbids holding more
@@ -150,6 +216,9 @@ pub const MAX_HELD: usize = 8;
 pub struct Held {
     stack: [(Class, u32); MAX_HELD],
     len: usize,
+    /// How many epoch read sections ([`epoch`]) the hart is inside (they nest). A pin is in no order and takes no place on the stack: it is held
+    /// "like a lock" for one rule, that no switch point is reached inside it ([`Held::switch_point`]).
+    pins: u32,
 }
 
 impl Default for Held {
@@ -161,8 +230,9 @@ impl Default for Held {
 impl Held {
     pub const fn new() -> Held {
         Held {
-            stack: [(Class::Obj, 0); MAX_HELD],
+            stack: [(Class::Obj0, 0); MAX_HELD],
             len: 0,
+            pins: 0,
         }
     }
 
@@ -208,16 +278,16 @@ impl Held {
             // classes are the same class (the console re-taken by itself)
             return if top <= class { Ok(()) } else { Err(bad) };
         }
-        // ("two" means two: a third lock of the class is refused)
-        let same = self.stack[..self.len]
-            .iter()
-            .filter(|&&(c, _)| c == class)
-            .count();
+        // ("two" means two: a third lock of the class is refused; the stack is counted only for a second take of a class, every take pays the comparison)
         if class > top
             || (class == top
                 && class.allows_two()
                 && instance > top_instance
-                && same < class.most_at_once())
+                && self.stack[..self.len]
+                    .iter()
+                    .filter(|&&(c, _)| c == class)
+                    .count()
+                    < class.most_at_once())
         {
             Ok(())
         } else {
@@ -235,6 +305,49 @@ impl Held {
         assert!(self.len < MAX_HELD, "more than {MAX_HELD} locks held");
         self.stack[self.len] = (class, instance);
         self.len += 1;
+    }
+
+    /// Enter an epoch read section (a pin; they nest). It changes no answer of [`Held::check`].
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the depth of nested pins is a handful; a wrap would need four billion
+    pub fn pin(&mut self) {
+        self.pins += 1;
+    }
+
+    /// Leave an epoch read section. Leaving one that was not entered is a bug and panics, in every build.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `pins` is at least 1 here, by the assert
+    pub fn unpin(&mut self) {
+        assert!(self.pins > 0, "left an epoch read section: not pinned");
+        self.pins -= 1;
+    }
+
+    /// How many epoch read sections the hart is inside.
+    pub fn pins(&self) -> u32 {
+        self.pins
+    }
+
+    /// May the hart reach a switch point now? Not inside a pin: `irq::window()`, `schedule()` and `bkl::release_all` each ask (OSP2: a pin never
+    /// spans one, so a hart that is pinned and gone for a long time cannot hold back the epoch's advance for ever).
+    pub fn check_switch_point(&self) -> Result<(), Pinned> {
+        if self.pins == 0 {
+            Ok(())
+        } else {
+            Err(Pinned { pins: self.pins })
+        }
+    }
+
+    /// [`Held::check_switch_point`], and a panic (in every build, as the order checker's) naming the switch point when the hart is pinned.
+    #[track_caller]
+    pub fn switch_point(&self, what: &'static str) {
+        if let Err(p) = self.check_switch_point() {
+            #[allow(clippy::panic)]
+            // INVARIANT: a switch point inside an epoch read section is a kernel bug, caught here in every build
+            {
+                panic!(
+                    "{what} reached inside an epoch read section ({} pins held)",
+                    p.pins
+                );
+            }
+        }
     }
 
     /// Record a release. Locks are normally released in reverse order, but any held lock may go (a guard can be
@@ -290,6 +403,20 @@ pub trait Machine {
     /// to the lock being its own (0 when not contended). The kernel adds them to the hart's [`stats::HartStats`]. Called once per take, with
     /// the lock held and interrupts off.
     fn counted(_class: Class, _contended: bool, _waited: u64) {}
+    /// May the hart be moved to another or switched away by the scheduler right now? `epoch::Domain::pin` asserts it is not (a pin stores to the hart's own
+    /// record). The kernel answers "interrupts are off" (a thread that is interrupted with them on may resume on another hart, `irq::window`).
+    fn preemption_disabled() -> bool {
+        true
+    }
+    /// Does "preemption disabled" mean "interrupts off" on this machine? Then a section that has asserted [`Machine::preemption_disabled`] needs no
+    /// [`Machine::irq_save`] of its own to keep a handler on the hart out (the kernel's answer: yes; the default, for a machine that preempts otherwise: no).
+    fn preemption_disabled_masks_irqs() -> bool {
+        false
+    }
+    /// The hart entered an epoch read section (every nesting level): the kernel tells its held-lock checker ([`Held::pin`]).
+    fn pinned() {}
+    /// The hart left one ([`Held::unpin`]).
+    fn unpinned() {}
 }
 
 /// The calling hart's index as the ticket lock's owner id (`kcore::ticket` keeps `id + 1` in a `u32`, 0 meaning free). Panics
@@ -339,6 +466,11 @@ impl<T, M: Machine> Spin<T, M> {
             value: UnsafeCell::new(value),
             _m: PhantomData,
         }
+    }
+
+    /// Change the lock's instance (the owner's: `&mut self`, no one else can hold it).
+    pub fn set_instance(&mut self, instance: u32) {
+        self.instance = instance;
     }
 
     #[track_caller]
@@ -397,6 +529,11 @@ impl<T, M: Machine> Spin<T, M> {
     /// Does the calling hart hold the lock?
     pub fn held_by_this_hart(&self) -> bool {
         self.ticket.held_by(owner_id::<M>())
+    }
+
+    /// The lock's instance (the process id of a handle table's, OSP3).
+    pub fn instance(&self) -> u32 {
+        self.instance
     }
 
     /// The value's address, for a holder that proved it holds the lock (`aslock`).

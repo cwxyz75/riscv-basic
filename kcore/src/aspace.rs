@@ -1474,7 +1474,9 @@ const FAMILY_GEN_MAX: u32 = 0xffff;
 const OWE_LOGGED: u32 = 1;
 const OWE_REPLACED: u32 = 2;
 const OWE_REFUSED: u32 = 4;
-const SYNCING_SHIFT: u32 = 6;
+/// This section left a VMO dying (`stash_dying`): the thread it runs for gives the pages back before it is in user mode again (`take_left_dying`).
+const OWE_DRAIN: u32 = 64;
+const SYNCING_SHIFT: u32 = 7;
 /// Flags kept in `Vmos::copy_state` below the count of walks (so that three bools do not make the record a word longer: the family's cell has a byte
 /// budget, `vmofam::FAMILY_CELL_BYTES`).
 const F_ZERO_PINNED: u32 = 8;
@@ -4554,6 +4556,55 @@ impl Vmos {
         })
     }
 
+    /// [`Vmos::child_attach`] after the hidden node's frames are paid up (OSP4 part 2): the kernel makes the child's object between the prepare and
+    /// the attach with the family's section ended (an object lock comes before `VMO` and `JOBS`), and the source may gain frames meanwhile (a fault,
+    /// `vmo_write`, `vmo_commit` on another hart, which take no object lock). The frames a SNAPSHOT's hidden node will take over beyond what the prepare
+    /// paid are charged here, in the same hold of the family as the attach, before anything changes: QUOTA when the job's limit refuses them (nothing
+    /// changed; the caller lets the prepared child go), BUSY when the window changed the prepare's choice of node (below), GONE for a source that
+    /// went. Then the attach cannot fail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn child_attach_paid(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        child: u64,
+        source: u64,
+        offset: u64,
+        pages: u64,
+        mode: ChildMode,
+    ) -> Result<(), VmoError> {
+        // (the prepare chose between reusing the source's hidden parent and making a new node, and paid and reserved for that choice alone: a new
+        // node's index floor (at least one leaf, the source having a page) and its list of two. A change of the source in the window can change the
+        // choice (a first entry of its own, or its last gone): then nothing is attached and the call is to be made again, BUSY (RETRY), the prepared
+        // child let go by the caller; OSP4 part 2 re-review)
+        if mode == ChildMode::Snapshot {
+            let prepared_new = self.vmo(child).is_some_and(|c| c.hidden_floor_paid > 0);
+            let new_now = self.snapshot_reuse(source, offset, pages).is_none();
+            if prepared_new != new_now {
+                return Err(VmoError::Busy);
+            }
+        }
+        if mode == ChildMode::Snapshot && self.snapshot_reuse(source, offset, pages).is_none() {
+            let Some((job, held)) = self.vmo(source).map(|v| {
+                (
+                    v.job,
+                    (v.committed.len() as u64).saturating_add(v.committed.swapped() as u64),
+                )
+            }) else {
+                return Err(VmoError::Gone);
+            };
+            let paid = self.vmo(child).map_or(0, |c| c.hidden_frames_paid);
+            if held > paid {
+                jobs.at(|j| j.charge(job, Resource::Pages, held.saturating_sub(paid)))
+                    .map_err(|_| VmoError::Quota)?;
+                if let Some(c) = Self::vmo_in(&mut self.slots, child) {
+                    c.hidden_frames_paid = held;
+                }
+            }
+        }
+        self.child_attach(jobs, child, source, offset, pages, mode);
+        Ok(())
+    }
+
     /// Step two: make `child` (from `child_prepare` with the same arguments) part of the family. Cannot fail. SNAPSHOT: the source's
     /// committed pages move to a hidden node that the source and the child hang under (or the source's parent is used, see
     /// `snapshot_reuse`), so each sees the contents as they were and writes after that are private to the writer; the caller write-protects
@@ -4665,9 +4716,9 @@ impl Vmos {
 
     /// The pages the hidden node is charged for the frames it takes from `source`, one each: what the child paid at `child_prepare` (`paid`), less a
     /// surplus given back (frames the source lost between the two), or plus a shortfall charged now (frames it gained: an ordinary VMO's commit is
-    /// free). Nothing changes between the two in the kernel, which holds the memory locks across both, so neither is expected there; the node
-    /// is charged for the frames it holds (a shortfall that the job's limit refuses, which cannot happen under that hold, leaves it short by the
-    /// difference in a release kernel and stops a debug one: T297 review).
+    /// free). The kernel attaches through `child_attach_paid`, which charges a shortfall first in the attach's hold (the source may gain frames
+    /// while the object is made, OSP4 part 2), so none is expected here; the node is charged for the frames it holds (a shortfall that the job's
+    /// limit refuses leaves it short by the difference in a release kernel and stops a debug one: T297 review).
     #[inline(never)]
     fn settle_frames_paid(&mut self, jobs: &mut dyn JobsAt, source: u64, paid: u64) -> u64 {
         let Some(v) = self.vmo(source) else {
@@ -5013,6 +5064,15 @@ impl Vmos {
         );
         self.copy_state &= !(OWE_LOGGED | OWE_REPLACED);
         owed
+    }
+
+    /// Did this section leave a VMO dying (a release of more than `RANGE_STEP` pages, whose pages go back in batches: `drain_dying`), since the
+    /// last call? The holder of the families reads it as the section ends and keeps it with the thread (`cowsync::Owed::owe_drain`): that thread,
+    /// and no other, waits for the drain before it is back in user mode, so a thread that left nothing dying does not pay for another's.
+    pub fn take_left_dying(&mut self) -> bool {
+        let left = self.copy_state & OWE_DRAIN != 0;
+        self.copy_state &= !OWE_DRAIN;
+        left
     }
 
     /// A fault of this section took translations away from its space (`take_owed`).
@@ -5405,12 +5465,15 @@ impl Vmos {
         });
         slot.dying_next = head;
         self.dying_head = slot_i as u32 + 1;
+        self.copy_state |= OWE_DRAIN;
         self.flag(&DRAIN_PENDING, true);
     }
 
     /// Give back up to `budget` pages of the VMOs that are dying (T207 PR 3c): the frames' references go, the job is credited as they do, and a VMO
-    /// that has nothing left releases its job and frees its slot. Returns whether work is left. Every caller of `release` reaches a call to this before
-    /// the thread it runs for goes back to user mode (the kernel's call and fault tails, and teardown).
+    /// that has nothing left releases its job and frees its slot. Returns whether work is left. Every caller of `release` that leaves a VMO dying
+    /// marks its section (`take_left_dying`), which the kernel keeps as the thread's own wait for the drain: that thread reaches a call to this before it
+    /// goes back to user mode (the full call and fault tails, a hot call's tail when it owes the wait, and teardown). A caller holding the big lock
+    /// takes one step and leaves the rest to the next full call (the kernel's `DRAIN_PENDING`), and keeps the wait only if it was its own.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: dying_head - 1 is a slot with a dying VMO; the leaf count only falls
     pub fn drain_dying<M: PhysMem>(
         &mut self,
@@ -7084,6 +7147,9 @@ pub struct MappedPages {
 /// Fault-around works inside a window of this many pages (64 KiB), aligned (KERNEL-V1-SPEC 4.5): at most 15 neighbours.
 pub const FAULT_AROUND_WINDOW_PAGES: u64 = 16;
 
+/// How many of the latest faults into a range being replaced an address space remembers the place of (`AddressSpace::refaulted_since`, OD322).
+pub const REFAULT_RING: usize = 8;
+
 /// What one region holds in the two maps that list it (`job::REGION_RECORD_BYTES`): its entry in its space's map of regions and its entry in
 /// its VMO's list of mappings, each at most `fmap::entry_bytes` of its type.
 pub const REGION_ENTRIES_BYTES: u64 =
@@ -7211,6 +7277,11 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// Counts the faults that mapped a page of a region being replaced (T306): the replacement clears the range in steps with the lock let go between
     /// them, and makes the new mapping only when no fault has mapped a page there since its clearing pass began (see `Region::replacing`).
     refaults: u64,
+    /// Where the latest `REFAULT_RING` of those faults mapped (OD322): fault `k` (the count after it) at `(k - 1) % REFAULT_RING`, as the page number
+    /// of the base of the window it may have mapped, its low bit set for a block slot (2 MiB) and clear for the fault-around window
+    /// (`FAULT_AROUND_WINDOW_PAGES`; both bases are even page numbers, and a user page number fits 32 bits): a replacement's end clears just those
+    /// (`refaulted_window`) instead of scanning its range. Kept small: the record is charged by its size.
+    refault_at: [u32; REFAULT_RING],
     /// The main stack, `[start, end)` as the region that ended at the first thread's stack pointer was when the process started (`note_main_stack`, T208): the
     /// place ANYWHERE keeps `ANYWHERE_STACK_GAP_PAGES` away from, as page numbers (the user half is 2^27 pages); `(0, 0)` before the start (and for a stack that was not a
     /// region): the record is charged by its size (`PROCESS_RECORD_BYTES`), so it is kept small.
@@ -7265,6 +7336,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             region_paid: 0,
             prune_gen: 0,
             refaults: 0,
+            refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
             replace_token: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
@@ -7324,6 +7396,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             region_paid: 0,
             prune_gen: 0,
             refaults: 0,
+            refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
             replace_token: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
@@ -8936,6 +9009,28 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.refaults
     }
 
+    /// How many faults since the `seen`-th of `refaults` the space remembers the windows of (`refaulted_window`): all of them, or `None` when more
+    /// than `REFAULT_RING` came (the caller scans its range).
+    pub fn refaulted_since(&self, seen: u64) -> Option<u64> {
+        let n = self.refaults.wrapping_sub(seen);
+        (n <= REFAULT_RING as u64).then_some(n)
+    }
+
+    /// The window `[lo, hi)` the `i`-th fault after the `seen`-th of `refaults` may have mapped pages in (the fault-around window, or a block's 2 MiB
+    /// slot); `i` below `refaulted_since(seen)`.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: an index modulo REFAULT_RING is in the ring; the windows are aligned user addresses, far below 2^64
+    pub fn refaulted_window(&self, seen: u64, i: u64) -> (u64, u64) {
+        let at = self.refault_at[(seen.wrapping_add(i) % REFAULT_RING as u64) as usize];
+        let lo = u64::from(at & !1) * PAGE_SIZE;
+        let len = if at & 1 != 0 {
+            BLOCK_BYTES
+        } else {
+            FAULT_AROUND_WINDOW_PAGES * PAGE_SIZE
+        };
+        (lo, lo + len)
+    }
+
     /// The regions that overlap `[start, end)`: how many, and whether one of them is dying or being replaced.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
     fn overlapping(&self, start: u64, end: u64) -> (usize, bool) {
@@ -9507,8 +9602,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
             _ => return Err(FaultMapError::Stale),
         };
         if replacing {
-            // (T306: a page of a region being replaced comes back while the replacement clears the range: it starts its pass again)
-            self.refaults = self.refaults.wrapping_add(1);
+            // (T306: a page of a region being replaced comes back while the replacement clears the range: it starts its pass again, or its end clears
+            // the window this fault maps, OD322)
+            self.note_refault(plan.start, plan.page_va);
         }
         // a page the VMO only inherits is mapped read-only: a write fault copies it first
         let page_va = plan.page_va;
@@ -9539,6 +9635,21 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let r = self.fault_map_held(mm, vmos, plan, (pfn, perms, managed));
         mm.db.frames_release(held);
         r
+    }
+
+    /// A fault maps a page of a region being replaced (`refaults`): counted, and the window it may map in remembered (`refault_at`). A frame of its
+    /// own (KT13).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: the masks are of powers of two; an index modulo REFAULT_RING is in the ring
+    #[inline(never)]
+    fn note_refault(&mut self, start: u64, page_va: u64) {
+        let at = if self.block_slot_at(start, page_va) {
+            ((page_va & !(BLOCK_BYTES - 1)) / PAGE_SIZE) as u32 | 1
+        } else {
+            ((page_va & !(FAULT_AROUND_WINDOW_PAGES * PAGE_SIZE - 1)) / PAGE_SIZE) as u32
+        };
+        self.refault_at[(self.refaults % REFAULT_RING as u64) as usize] = at;
+        self.refaults = self.refaults.wrapping_add(1);
     }
 
     /// Does a block leaf map the page at `page_va` of the region that starts at `start` (T318: the region maps a LARGE VMO and the page's 2 MiB slot lies

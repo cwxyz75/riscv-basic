@@ -119,6 +119,27 @@ pub fn reclaim_age_owner<M: PhysMem, X: Machine>(
     step.used |= used << up;
 }
 
+/// `reclaim_age_owner` over the parts of a visit with no `PCtx` (the kernel's, which takes no object lock: OSP5 item 3).
+pub fn reclaim_age_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
+    (owners, spaces): (&O, &mut crate::Spaces),
+    mem: &mut dyn kcore::vmofam::MemAccess<M>,
+    machine: &mut X,
+    step: &mut Step,
+    visit: Visit,
+) {
+    let Some((first, m, up)) = visit.age_window(step.pick.base, step.mask()) else {
+        return;
+    };
+    let used = crate::proc::visit_in(
+        (owners, spaces),
+        mem,
+        machine,
+        (&visit, Shoot::Sweep),
+        |a, mm| a.age_vmo_pages(mm, visit.node, first, m),
+    );
+    step.used |= used << up;
+}
+
 /// Decide, after the aging: the victims whose mappings showed a use stay (their `recent` bit is set again), and the counters move. Whether the run may be
 /// dropped (no victim was used: the run is one piece for the decommit's steps, so a used page keeps the whole run for the next round, where the
 /// sweep finds it aged and takes it a step later).

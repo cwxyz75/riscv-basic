@@ -2,14 +2,97 @@
 
 use super::*;
 
-/// An interrupt source fired (trap context, BKL held): hand it to the interrupt object that owns it.
+/// An interrupt source fired (trap context, interrupts off): hand it to the interrupt object that owns it. OSP5 item 4 (OD316, SCHED-SMP-SPEC amendment
+/// 2026-12-06 (e)): **no `OBJ0` and no user state**. The owner is read from the source's word with no lock (`kcore::irqown`), and the claim, the flag and
+/// the settle are one take of the interrupt object's own `OBJ` (its bindings' ports under their `PORTQ`), through a view over the registry's shared part in
+/// an epoch read section, collecting into this hart's interrupt answer (made at boot with a fixed room: nothing is allocated, X8). The wakes are made
+/// after the locks: at once when the caller holds no object lock, else at the end of its section (`deliver_wakes`, K4). (The trap paths call it with no
+/// object lock: `aia::deliver` looks at its route table under the table's own lock, OSP7.)
 pub fn irq_fired(irq: u32) -> bool {
-    with_state(|s| {
-        let Some(&Some(obj)) = s.irq_objs.get(irq as usize) else {
-            return false;
-        };
-        ipc::interrupt_fire(&mut s.objs, obj, irq)
-    })
+    let (Some(owners), Some(shared), Some(timers)) =
+        (irq_owners(), obj_shared(), super::hot::hot_timers())
+    else {
+        return false; // (no user state yet: no source has an owner)
+    };
+    if !owners.has(irq) {
+        return false;
+    }
+    let me = crate::percpu::this();
+    let Some(mut ans) = me.irq_ans.take() else {
+        // (boot made one for every hart, and nothing re-enters while it is out: interrupts are off from the take to the put)
+        debug_assert!(false, "this hart's interrupt answer is missing");
+        return false;
+    };
+    let fired = {
+        let _pin = klock::kdomain::pin();
+        let mut v = kcore::observe::View::new(shared, timers, &mut ans);
+        ipc::interrupt_fire_owner(&mut v, owners, irq)
+    };
+    drop(me.irq_ans.put(ans));
+    if !crate::bkl::holds() {
+        deliver_irq_wakes();
+    }
+    fired
+}
+
+/// `f` over a view of the object slots with this hart's interrupt answer, in an epoch read section, with no object lock (OSP7: the timer tick's raise, as
+/// `irq_fired`'s claim). Interrupts off (a trap's context: nothing re-enters while the answer is out). The wakes `f` collected are made after it, at once
+/// when the caller holds no object lock, else at the end of its section. `None` (and `f` not run) before the user state exists.
+pub(crate) fn with_irq_view<R>(
+    f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>) -> R,
+) -> Option<R> {
+    let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
+        return None;
+    };
+    let me = crate::percpu::this();
+    let Some(mut ans) = me.irq_ans.take() else {
+        debug_assert!(false, "this hart's interrupt answer is missing");
+        return None;
+    };
+    let r = {
+        let _pin = klock::kdomain::pin();
+        let mut v = kcore::observe::View::new(shared, timers, &mut ans);
+        f(&mut v)
+    };
+    drop(me.irq_ans.put(ans));
+    if !crate::bkl::holds() {
+        deliver_irq_wakes();
+    }
+    Some(r)
+}
+
+/// Has this hart's interrupt answer wakes to make (interrupts off)?
+fn irq_wakes_pending() -> bool {
+    let me = crate::percpu::this();
+    match me.irq_ans.take() {
+        Some(a) => {
+            let pending = !a.is_empty();
+            drop(me.irq_ans.put(a));
+            pending
+        }
+        None => false,
+    }
+}
+
+/// Make the wakes this hart's interrupt answer collected (interrupts off, no object lock held, K4), and empty it: the threads as one batch, then the
+/// records a wake past its room flagged owed. Allocates nothing (the answer keeps its room).
+fn deliver_irq_wakes() {
+    let me = crate::percpu::this();
+    let Some(mut ans) = me.irq_ans.take() else {
+        return;
+    };
+    if !ans.is_empty() {
+        crate::heap::nofail(|| {
+            ans.threads().slices().for_each(thread::wake_many);
+            if ans.owed() {
+                if let Some(shared) = obj_shared() {
+                    shared.take_owed(&mut |t| thread::wake_many(&[t]));
+                }
+            }
+        });
+        ans.clear();
+    }
+    drop(me.irq_ans.put(ans));
 }
 
 /// The end of the outermost critical section (called by `bkl::unlock` with the object lock still held; W-SPEC amendment of 2026-12-04, items 2 and 5; WOB2):
@@ -47,9 +130,9 @@ pub(crate) fn collect_wakes() -> bool {
         // bindings made through a handle that was just removed end (L21c); the ports they leave are settled, so their pollers are in the answer
         if objs.gone_pending() {
             let gone = objs.take_gone();
-            let mut j_g = kmem::jobs();
-            let j = j_g.parts();
-            crate::heap::nofail(|| ipc::end_bindings_made_through(objs, j.jobs, &gone));
+            // (the ledger lazily: the bindings' objects are taken between their credits, and OBJ comes before JOBS)
+            let mut jobs = kmem::lazy_jobs();
+            crate::heap::nofail(|| ipc::end_bindings_made_through(objs, &mut jobs, &gone));
         }
         if objs.notify_pending() {
             let n = objs.take_notify();
@@ -66,6 +149,10 @@ pub(crate) fn collect_wakes() -> bool {
         if let Err(e) = objs.obs_audit_waiting() {
             panic!("wait-audit: {e}");
         }
+        // (OSP7: what a call's `notify` would find to clean, stored at the end of every outermost section of the object lock, after this end's own
+        // changes; a section a switch interrupts (`bkl::release_all_quiet`) stores it at its own end, after the thread resumes, and its thread's
+        // `notify` comes after that)
+        CLEANUP_HINT.store(cleanup_due(s), Ordering::SeqCst);
     });
     if kick {
         me.wake_kick.store(true, Ordering::Relaxed);
@@ -73,7 +160,8 @@ pub(crate) fn collect_wakes() -> bool {
     if !owed {
         me.wake_sync.store(false, Ordering::Relaxed); // (a hand-off asked for by a section that woke nobody)
     }
-    owed || kick
+    // (OSP5 item 4: what this hart's external interrupts fired inside the section, collected into its interrupt answer, is woken with the rest)
+    owed || kick || irq_wakes_pending()
 }
 
 /// Are wakes owed by the section this hart is in (`bkl::flush_wakes`)? Called with the lock held.
@@ -81,7 +169,9 @@ pub(crate) fn wakes_owed() -> bool {
     if !super::USER_READY.load(Ordering::Acquire) {
         return false;
     }
-    with_state(|s| s.objs.notify_pending() || s.objs.gone_pending()) || pressure_moved()
+    with_state(|s| s.objs.notify_pending() || s.objs.gone_pending())
+        || pressure_moved()
+        || irq_wakes_pending()
 }
 
 /// Has the machine's memory-pressure level moved since the objects were last brought up to date (two loads, no lock)? (T320)
@@ -110,6 +200,7 @@ pub(crate) fn deliver_wakes() {
     if me.wake_kick.swap(false, Ordering::Relaxed) {
         super::collector::kick();
     }
+    deliver_irq_wakes();
 }
 
 /// The next wake made at the end of this hart's section is a direct hand-off to this hart (L24: a `channel_call` that queued its request and blocks next).
@@ -156,7 +247,31 @@ pub fn notify_sync() {
 }
 
 fn notify_with() {
+    // (OSP7: nearly every call destroyed nothing that needs the cleaning, and left no pager dead and no pager waiter to wake: one load, no object lock)
+    if !crate::bkl::holds() && !CLEANUP_HINT.load(Ordering::SeqCst) {
+        QUIET_NOTIFIES.fetch_add(1, Ordering::Relaxed);
+        crate::heap::service();
+        return;
+    }
     crate::bkl::ensure(notify_held);
+}
+
+/// Is there anything for `notify` and `cleanup_dead` to do, as the end of the last section of the object lock saw it (OSP7)? The graveyard, a deferred
+/// teardown, a destroyed pager channel (its log or its overflow) and a pager waiter to wake all change only under the object lock, and every outermost
+/// section's end stores what it left here (`collect_wakes`, after the end's own changes), so a call that finds it false has nothing of its own to clean: its own sections ended before its
+/// `notify`. True until the first section (conservative).
+static CLEANUP_HINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The calls' `notify`s that found nothing to clean and took no object lock, since boot (`debug_stat` 345).
+pub static QUIET_NOTIFIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// What `CLEANUP_HINT` stores: is there anything for the cleaning to do in `s`? Under the object lock.
+fn cleanup_due(s: &UserState) -> bool {
+    s.objs.has_dead()
+        || !s.deferred_teardowns.is_empty()
+        || !s.objs.closed_pending(kcore::object::CLOSE_PAGER).is_empty()
+        || s.objs.closed_overflow(kcore::object::CLOSE_PAGER)
+        || s.pagers.has_woken()
 }
 
 fn notify_held() {
@@ -182,6 +297,10 @@ fn notify_held() {
 /// to be one global flag, so while a cleaner was preempted every other hart skipped the cleanup).
 #[allow(clippy::indexing_slicing)] // INVARIANT: the irq slot comes from an interrupt object the kernel made, below the table size; the time counter is far below u64::MAX
 pub(super) fn cleanup_dead() {
+    // (OSP7: nothing to clean, as the last section's end saw it: no object lock, `notify_with`)
+    if !crate::bkl::holds() && !CLEANUP_HINT.load(Ordering::SeqCst) {
+        return;
+    }
     // (one section when the caller holds none: the steps below take `any_state`, which is this section, and a wake they make lets the lock go for it, `wake_ids`)
     crate::bkl::ensure(cleanup_dead_held);
 }
@@ -189,6 +308,11 @@ pub(super) fn cleanup_dead() {
 #[allow(clippy::indexing_slicing)] // INVARIANT: as above
 fn cleanup_dead_held() {
     let me = thread::current();
+    // (OD322: nearly every call that notifies destroyed nothing and left no teardown: one look, not the cleaning's five sections and their table
+    // lookups. A cleanup further up this thread's stack would return here too; what it has left to do it sees in its own loop)
+    if any_state(|s| !s.objs.has_dead() && s.deferred_teardowns.is_empty()) {
+        return;
+    }
     if !any_state(|s| s.begin_cleaning(me)) {
         return; // a cleanup is already running further up this thread's stack; it will see our work
     }
@@ -231,13 +355,13 @@ fn bury(obj: ipc::KObj) {
         // the last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the
         // thread's room, OD155 (4)); its room is made whole again best effort (T257)
         ipc::KObj::Exception(e) => act_on_resolution(any_state(|s| {
-            ksys::exception::exception_gone(s, kmem::jobs().jobs(), &e)
+            ksys::exception::exception_gone(s, &mut kmem::lazy_jobs(), &e)
         })),
         // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9)
-        ipc::KObj::Pager(id) => {
+        ipc::KObj::Pager(p) => {
             any_state(|s| {
                 let mut mem = crate::vmofam::Session::call();
-                ksys::pager::pager_destroyed(s, &mut mem, id)
+                ksys::pager::pager_destroyed(s, &mut mem, p)
             });
             super::waits::wake_pager_waiters();
         }
@@ -248,13 +372,14 @@ fn bury(obj: ipc::KObj) {
             }
         }),
         ipc::KObj::Interrupt(i) => any_state(|s| {
-            // mask the source and end its route (its identity is retired by its hart) unless a newer object already owns it
-            let owned = matches!(s.irq_objs.get(i.irq as usize), Some(Some(o))
-                if matches!(s.objs.get(*o), Some(ipc::KObj::Interrupt(n)) if n.irq == i.irq));
-            if !owned {
-                if let Some(slot) = s.irq_objs.get_mut(i.irq as usize) {
-                    *slot = None;
-                }
+            // mask the source and end its route (its identity is retired by its hart) unless a newer object already owns it (OSP5 item 4: the source's
+            // word, cleared by a compare-and-swap; the newer owner is a live interrupt object of the source, checked under its own lock)
+            let objs = &s.objs;
+            if s.irq_owners
+                .release_unless_owned(objs.shared().cells(), i.irq, |o| {
+                    ipc::interrupt_owns(objs, o, i.irq)
+                })
+            {
                 crate::aia::release(i.irq);
             }
         }),

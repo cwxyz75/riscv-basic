@@ -7,6 +7,10 @@
 
 pub mod aia {
     pub const PAGE_COUNT: usize = 0;
+    /// (OSP4 part 3) no interrupt vector waits to be placed on this port.
+    pub fn vectors_unplaced() -> bool {
+        false
+    }
     /// A wired source the kernel itself handles (IOMMU5: the IOMMU's own interrupts).
     pub struct KernelSource {
         pub source: u32,
@@ -133,7 +137,7 @@ pub mod iommu {
     }
     pub fn vector_route(
         objs: &kcore::ipc::Kobjs,
-        handles: &kcore::handle::HandleTable,
+        handles: &dyn kcore::hview::Lookup,
         h: u64,
     ) -> Option<u64> {
         unimplemented!()
@@ -158,6 +162,12 @@ pub mod finisher {
 
 pub mod fp {
     use super::trap::TrapFrame;
+    /// (OSP4 part 3, debug_stat 337 and 338) the lock-free loads and the locked returns: none on this port.
+    pub static QUIET_LOADS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static LOCKED_RETURNS: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    /// (OSP7, debug_stat 343) the entry saves that took the slow way: none on this port.
+    pub static SLOW_SAVES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     pub fn trap_entry(frame: &mut TrapFrame) {
         unimplemented!()
     }
@@ -479,6 +489,16 @@ pub mod cpu {
         unimplemented!()
     }
     pub fn stack_pointer() -> usize {
+        unimplemented!()
+    }
+    /// # Safety
+    /// As the riscv64 layer's.
+    pub unsafe fn fill_words(_p: *mut u64, _n: usize, _v: u64) {
+        unimplemented!()
+    }
+    /// # Safety
+    /// As the riscv64 layer's.
+    pub unsafe fn first_word_not(_p: *const u64, _n: usize, _v: u64) -> usize {
         unimplemented!()
     }
     pub fn thread_pointer() -> usize {

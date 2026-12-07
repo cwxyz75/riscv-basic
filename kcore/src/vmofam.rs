@@ -43,8 +43,15 @@ pub trait MemAccess<M: PhysMem> {
     /// A section of a new family, for a VMO about to be made (`create`, `create_in`, `create_pager_in`, ...). The family exists from now on: a
     /// later `fam` of the id made finds it. One that is still empty when its section ends goes again. `NoMemory` when there is no room for it.
     fn fresh(&mut self) -> Result<Sec<'_, M>, Status>;
-    /// The job ledger (`JOBS`), with the family held now if there is one.
+    /// The job ledger (`JOBS`), with the family held now if there is one. **Held to the section's end** (the kernel's session keeps `JOBS` once it took
+    /// it): code that takes an object's lock after it ends the section first (`end`), or reaches the ledger through `ledger` instead.
     fn jobs(&mut self) -> &mut Jobs;
+    /// The ledger reached a use at a time (OSP4 part 2): `JobsAt::with` takes `JOBS` around its closure alone when the section does not hold it, so
+    /// code that takes objects between its charges passes this (`kcore::ipc`'s calls take a `&mut dyn JobsAt`).
+    fn ledger(&mut self) -> &mut dyn JobsAt;
+    /// End the open section: its family, the ledger and the frame database are let go (OSP4 part 2: before an object's lock is taken, which comes
+    /// before them in the order). Nothing borrowed from it is left (the borrow checker holds that).
+    fn end(&mut self);
     /// The frame database (`FRAME`), with what is held now.
     fn mm(&mut self) -> &mut Mm<M>;
     /// Both.
@@ -79,6 +86,12 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     fn jobs(&mut self) -> &mut Jobs {
         (**self).jobs()
     }
+    fn ledger(&mut self) -> &mut dyn JobsAt {
+        (**self).ledger()
+    }
+    fn end(&mut self) {
+        (**self).end()
+    }
     fn mm(&mut self) -> &mut Mm<M> {
         (**self).mm()
     }
@@ -99,12 +112,51 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     }
 }
 
+/// A host section's ledger (OSP4 part 2): it stands for the kernel's session's, which takes `JOBS` at the first `ledger` and keeps it to the section's
+/// end, and takes it around a closure alone (`with`) when it is not kept. It marks those holds for the host's order oracle (`crate::order`).
+pub struct SecJobs<'a> {
+    inner: &'a mut dyn JobsAt,
+}
+
+impl<'a> SecJobs<'a> {
+    pub fn new(inner: &'a mut dyn JobsAt) -> SecJobs<'a> {
+        SecJobs { inner }
+    }
+}
+
+impl JobsAt for SecJobs<'_> {
+    fn ledger(&mut self) -> &mut Jobs {
+        crate::order::section_hold(crate::order::After::Jobs);
+        self.inner.ledger()
+    }
+
+    fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
+        let _h = crate::order::hold(crate::order::After::Jobs);
+        f(self.inner.ledger())
+    }
+
+    fn promised_build(&mut self, f: &mut dyn FnMut()) {
+        self.inner.promised_build(f)
+    }
+}
+
 /// Every VMO in one store: every section is that store (`Vmos::new`).
 pub struct Single<'a, M: PhysMem> {
     mm: &'a mut Mm<M>,
     vmos: &'a mut Vmos,
-    jobs: &'a mut dyn JobsAt,
+    jobs: SecJobs<'a>,
     transit: i64,
+    _end: SectionEnd,
+}
+
+/// A memory section's end on the host's order oracle when the access that opened it goes (`crate::order::section_end`). A field, not a `Drop` of
+/// the access itself, so the access's borrows end at its last use as before.
+struct SectionEnd;
+
+impl Drop for SectionEnd {
+    fn drop(&mut self) {
+        crate::order::section_end();
+    }
 }
 
 impl<'a, M: PhysMem> Single<'a, M> {
@@ -112,8 +164,9 @@ impl<'a, M: PhysMem> Single<'a, M> {
         Single {
             mm,
             vmos,
-            jobs,
+            jobs: SecJobs::new(jobs),
             transit: 0,
+            _end: SectionEnd,
         }
     }
 
@@ -125,10 +178,13 @@ impl<'a, M: PhysMem> Single<'a, M> {
 
 impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
     fn fam_keyed(&mut self, _id: u64, _key: u64) -> Sec<'_, M> {
+        // (the host's order oracle: a section's family is held to its end, as the kernel's is)
+        crate::order::section_end();
+        crate::order::section_hold(crate::order::After::Vmo);
         Sec {
             mm: &mut *self.mm,
             vmos: &mut *self.vmos,
-            jobs: &mut *self.jobs,
+            jobs: &mut self.jobs,
         }
     }
     fn fresh(&mut self) -> Result<Sec<'_, M>, Status> {
@@ -137,10 +193,18 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
     fn jobs(&mut self) -> &mut Jobs {
         self.jobs.ledger()
     }
+    fn ledger(&mut self) -> &mut dyn JobsAt {
+        &mut self.jobs
+    }
+    fn end(&mut self) {
+        crate::order::section_end();
+    }
     fn mm(&mut self) -> &mut Mm<M> {
+        crate::order::section_hold(crate::order::After::Frame);
         &mut *self.mm
     }
     fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
+        crate::order::section_hold(crate::order::After::Frame);
         (self.jobs.ledger(), &mut *self.mm)
     }
     fn transit(&mut self, delta: i64) {
@@ -355,7 +419,7 @@ impl Families {
         FamAccess {
             fams: self,
             mm,
-            jobs,
+            jobs: SecJobs::new(jobs),
             open: None,
         }
     }
@@ -424,7 +488,7 @@ impl Families {
 pub struct FamAccess<'a, M: PhysMem> {
     fams: &'a mut Families,
     mm: &'a mut Mm<M>,
-    jobs: &'a mut Jobs,
+    jobs: SecJobs<'a>,
     /// The slot of the family whose section is open.
     open: Option<usize>,
 }
@@ -433,6 +497,7 @@ impl<M: PhysMem> FamAccess<'_, M> {
     /// End the open section: a family left empty goes.
     #[allow(clippy::indexing_slicing)] // INVARIANT: an open slot is below fams.len()
     fn close(&mut self) {
+        crate::order::section_end();
         if let Some(i) = self.open.take() {
             if self.fams.fams[i].as_ref().is_some_and(|f| f.is_empty()) {
                 if let Some(f) = self.fams.fams[i].take() {
@@ -493,10 +558,11 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
                 &mut self.fams.void
             }
         };
+        crate::order::section_hold(crate::order::After::Vmo);
         Sec {
             mm: &mut *self.mm,
             vmos,
-            jobs: &mut *self.jobs,
+            jobs: &mut self.jobs,
         }
     }
 
@@ -520,23 +586,34 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         }
         self.open = Some(i);
         let vmos = self.fams.fams[i].as_mut().unwrap_or(&mut self.fams.void);
+        crate::order::section_hold(crate::order::After::Vmo);
         Ok(Sec {
             mm: &mut *self.mm,
             vmos,
-            jobs: &mut *self.jobs,
+            jobs: &mut self.jobs,
         })
     }
 
     fn jobs(&mut self) -> &mut Jobs {
-        &mut *self.jobs
+        self.jobs.ledger()
+    }
+
+    fn ledger(&mut self) -> &mut dyn JobsAt {
+        &mut self.jobs
+    }
+
+    fn end(&mut self) {
+        self.close();
     }
 
     fn mm(&mut self) -> &mut Mm<M> {
+        crate::order::section_hold(crate::order::After::Frame);
         &mut *self.mm
     }
 
     fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
-        (&mut *self.jobs, &mut *self.mm)
+        crate::order::section_hold(crate::order::After::Frame);
+        (self.jobs.ledger(), &mut *self.mm)
     }
 
     fn transit(&mut self, delta: i64) {
@@ -554,10 +631,11 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         self.open = Some(i);
         let f = self.fams.fams.get_mut(i)?.as_mut()?;
         f.set_dma_share(self.fams.dma_cap, room);
+        crate::order::section_hold(crate::order::After::Vmo);
         Some(Sec {
             mm: &mut *self.mm,
             vmos: f,
-            jobs: &mut *self.jobs,
+            jobs: &mut self.jobs,
         })
     }
 
@@ -580,10 +658,11 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         self.open = Some(i);
         let f = self.fams.fams.get_mut(i)?.as_mut()?;
         f.set_dma_share(self.fams.dma_cap, room);
+        crate::order::section_hold(crate::order::After::Vmo);
         Some(Sec {
             mm: &mut *self.mm,
             vmos: f,
-            jobs: &mut *self.jobs,
+            jobs: &mut self.jobs,
         })
     }
 
@@ -606,10 +685,11 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         self.open = Some(i);
         let f = self.fams.fams.get_mut(i)?.as_mut()?;
         f.set_dma_share(self.fams.dma_cap, room);
+        crate::order::section_hold(crate::order::After::Vmo);
         Some(Sec {
             mm: &mut *self.mm,
             vmos: f,
-            jobs: &mut *self.jobs,
+            jobs: &mut self.jobs,
         })
     }
 }

@@ -1,0 +1,235 @@
+//! The in-flight collector's barrier under the checkers (OSP6, OD324; INVARIANTS SW1 and IF1): a pass (`kcore::collect::Pass`, stepped a unit at a
+//! time under the registry's lock, as KSC6's thread steps it) runs while a reader takes handles out of queues and a writer puts one into a queue, on
+//! the hot paths (`ipc::hot`, no registry lock).
+//!
+//! The graph: the reader's table holds `qb`; `cb` waits in `qb`'s queue and `xa` in `cb`'s, with no other holder. Both are all in flight: candidates.
+//! `cb` is a root of the pass (its reference from `qb`'s queue is not a candidate's) and `xa` is reached only by following `cb`. The reader reads `cb`
+//! out of `qb`, then `xa` out of `cb`; if the pass follows `cb` after the second read, only the take-out's barrier (the count first, then the shade)
+//! keeps `xa`. Meanwhile the writer moves an event out of its table into a queue its own table names (the count first, then the shade: an object
+//! that turns all in flight during the gather is either seen with its count or made live).
+//!
+//! After every interleaving, with the pass finished and its owed references paid: nothing a table names is freed, and every live object's in-flight
+//! count is the number of queued entries that name it.
+//!
+//! Negative control: `fault-copy-no-barrier` (the take-out, and a table's insert, do not shade what they move): some interleaving frees an object the
+//! reader holds, and the test fails (`scripts/neg_control.sh`).
+//!
+//!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --test inflight_concurrency
+//!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test inflight_concurrency
+//!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency
+#![cfg(any(loom, shuttle))]
+
+use abi::Handle;
+use kcore::collect::Pass;
+use kcore::handle::HandleTable;
+use kcore::ipc::{channel_create, channel_write_from, event_create, hot, Kobjs};
+use kcore::job::Jobs;
+use kcore::object::{ObjId, Shared, SweepStep};
+use kcore::observe::{Answer, View};
+use kcore::sync::{AtomicBool, Ordering};
+use kcore::timer::TimerSet;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[cfg(loom)]
+use loom::{sync::Mutex, thread};
+#[cfg(shuttle)]
+use shuttle::{sync::Mutex, thread};
+
+fn read_one(shared: &Shared<kcore::ipc::KObj>, table: &mut HandleTable, ch: Handle) -> Handle {
+    let timers = TimerSet::new();
+    let mut jobs = Jobs::new();
+    let mut ans = Answer::new();
+    ans.fit(shared).unwrap();
+    let mut view = View::new(shared, &timers, &mut ans);
+    let got = hot::channel_read(
+        &mut view,
+        table,
+        ch,
+        None,
+        (64, 4),
+        &mut jobs,
+        (|_: &[u8]| Ok(()), |_: &[Handle]| Ok(())),
+        &mut |_| {},
+    )
+    .unwrap();
+    got.handles[0]
+}
+
+/// The objects every queue names, with their entries.
+fn queued(reg: &Kobjs) -> BTreeMap<ObjId, u32> {
+    let mut q: BTreeMap<ObjId, u32> = BTreeMap::new();
+    for &id in reg.live_ids().iter() {
+        reg.with_obj(id, |o| {
+            use kcore::object::Object;
+            o.held(&mut |r| *q.entry(r).or_default() += 1);
+        });
+    }
+    q
+}
+
+fn model() {
+    let mut reg = Kobjs::new();
+    reg.obs_enable().unwrap();
+    let mut jobs = Jobs::new();
+    let mut setup = HandleTable::new(16);
+    let (qa, qb) = channel_create(&mut reg, &mut setup).unwrap();
+    let (ca, cb) = channel_create(&mut reg, &mut setup).unwrap();
+    let (xa, xb) = channel_create(&mut reg, &mut setup).unwrap();
+    channel_write_from(&mut reg, &mut setup, ca, b"", &[xa], &mut jobs, None).unwrap();
+    channel_write_from(&mut reg, &mut setup, qa, b"", &[cb], &mut jobs, None).unwrap();
+    setup.close(&mut reg, ca).unwrap();
+    setup.close(&mut reg, xb).unwrap();
+    // (the reader's table takes qb; the writer's has a pair and an event of its own)
+    let mut rtable = HandleTable::new(16);
+    let e = setup.remove_for_transfer(&mut reg, qb).unwrap();
+    let qb = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
+    let mut wtable = HandleTable::new(16);
+    let (wa, _wb) = channel_create(&mut reg, &mut wtable).unwrap();
+    let ev = event_create(&mut reg, &mut wtable).unwrap();
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new(reg));
+    // (the reader starts its reads when the pass has its roots: the window the barrier is for; without the gate the reads are almost always over
+    // before the gather is)
+    let rooted = Arc::new(AtomicBool::new(false));
+    // (and the pass follows `cb` once the reader has it: what is left to race is the take-out of `xa` against the flood's look at `cb`'s queue)
+    let first = Arc::new(AtomicBool::new(false));
+
+    let collector = {
+        let reg = reg.clone();
+        let rooted = rooted.clone();
+        let first = first.clone();
+        thread::spawn(move || {
+            let mut pass = Pass::new();
+            assert!(pass.begin(&mut reg.lock().unwrap()));
+            let mut n = 0;
+            loop {
+                let done = matches!(pass.step(&mut reg.lock().unwrap(), 1), SweepStep::Done(_));
+                if done || pass.flooding() {
+                    rooted.store(true, Ordering::SeqCst);
+                }
+                if pass.flooding() {
+                    while !first.load(Ordering::SeqCst) {
+                        thread::yield_now();
+                    }
+                }
+                if done {
+                    break;
+                }
+                n += 1;
+                assert!(n < 200, "a pass does not end");
+                thread::yield_now();
+            }
+        })
+    };
+    let reader = {
+        let shared = shared.clone();
+        let first = first.clone();
+        thread::spawn(move || {
+            while !rooted.load(Ordering::SeqCst) {
+                thread::yield_now();
+            }
+            let cb = read_one(&shared, &mut rtable, qb);
+            first.store(true, Ordering::SeqCst);
+            let _xa = read_one(&shared, &mut rtable, cb);
+            rtable
+        })
+    };
+    let writer = {
+        let shared = shared.clone();
+        thread::spawn(move || {
+            let timers = TimerSet::new();
+            let mut jobs = Jobs::new();
+            let mut ans = Answer::new();
+            ans.fit(&shared).unwrap();
+            let mut view = View::new(&shared, &timers, &mut ans);
+            hot::channel_write(
+                &mut view,
+                &mut wtable,
+                wa,
+                b"e".to_vec(),
+                &[ev],
+                &mut jobs,
+                None,
+            )
+            .unwrap();
+            wtable
+        })
+    };
+    collector.join().unwrap();
+    let rtable = reader.join().unwrap();
+    let wtable = writer.join().unwrap();
+    let mut reg = reg.lock().unwrap();
+    let mut n = 0;
+    while !reg.release_step(kcore::object::RELEASE_UNITS) {
+        n += 1;
+        assert!(n < 1000);
+    }
+    for t in [&setup, &rtable, &wtable] {
+        for o in t.objects() {
+            assert!(
+                reg.is_alive(o),
+                "SW1: a pass freed {o:?}, which a table names"
+            );
+        }
+    }
+    let q = queued(&reg);
+    let shared = reg.shared();
+    for &id in reg.live_ids().iter() {
+        assert_eq!(
+            shared.infl(id),
+            q.get(&id).copied().unwrap_or(0),
+            "IF1: the in-flight count of {id:?} is not its queued entries"
+        );
+    }
+    drop(reg);
+    let _ = (rtable, wtable, setup);
+}
+
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most (a random search alone missed `fault-cpu-alarm-no-retry` and `fault-takeout-no-shade` about one run in thirty). Each seed is one
+/// schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
+fn explore(f: impl Fn() + Send + Sync + 'static) {
+    #[cfg(loom)]
+    {
+        let mut b = loom::model::Builder::new();
+        b.preemption_bound = Some(2);
+        b.check(f);
+    }
+    #[cfg(shuttle)]
+    {
+        // (random schedules, and PCT, which puts one thread ahead of another for long runs: the take-out before the flood's look is such a run)
+        let f = Arc::new(f);
+        let g = f.clone();
+        let h = f.clone();
+        // (`fault-copy-no-barrier`, then `fault-takeout-no-shade`)
+        known_schedules(
+            move || h(),
+            &[
+                10772752911454768784,
+                11102492361636621194,
+                10407082793478373859,
+                13253303149411875409,
+            ],
+        );
+        shuttle::check_random(move || f(), 1000);
+        shuttle::check_pct(move || g(), 2000, 3);
+    }
+}
+
+#[test]
+fn a_pass_beside_reads_and_writes_frees_nothing_held() {
+    explore(model);
+}

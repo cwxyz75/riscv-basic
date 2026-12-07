@@ -6,7 +6,7 @@ use abi::rights::{JobRights, ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
 use kcore::ipc::{self, Kobjs};
-use kcore::job::{JobId, Jobs, SchedError, SchedLimits};
+use kcore::job::{JobId, JobsAt, SchedError, SchedLimits};
 use kcore::sched::Tid;
 
 /// `process_kill`: the pid to end. A process that has ended (or is gone) is BAD_STATE.
@@ -53,18 +53,21 @@ pub fn stop_target(
 pub fn job_kill_begin(
     objs: &Kobjs,
     procs: &crate::ProcTable,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     me: u64,
     jh: Handle,
 ) -> Result<(JobId, bool), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let job = ipc::job_of(objs, &caller.handles, jh, JobRights::KILL)?;
-    let mut limits = jobs.limits(job).ok_or(Status::BadState)?;
-    limits.processes = 0;
-    limits.threads = 0;
-    let _ = jobs.set_limits(job, limits);
-    let me_inside = procs.get(&me).is_some_and(|p| jobs.is_within(p.job, job));
-    Ok((job, me_inside))
+    // (the ledger after the handle: OBJ comes before JOBS)
+    jobs.at(|jl| {
+        let mut limits = jl.limits(job).ok_or(Status::BadState)?;
+        limits.processes = 0;
+        limits.threads = 0;
+        let _ = jl.set_limits(job, limits);
+        let me_inside = procs.get(&me).is_some_and(|p| jl.is_within(p.job, job));
+        Ok((job, me_inside))
+    })
 }
 
 /// The next process inside `job` (and below it) other than `me`, after process id `after` (ids are never reused: a cursor by id survives the
@@ -73,7 +76,7 @@ pub fn job_kill_begin(
 pub fn job_kill_next(
     objs: &Kobjs,
     procs: &crate::ProcTable,
-    jobs: &Jobs,
+    jobs: &mut dyn JobsAt,
     me: u64,
     jh: Handle,
     job: JobId,
@@ -84,11 +87,13 @@ pub fn job_kill_next(
         return None;
     }
     // (the job's index of its processes: a search from the cursor, and at most one step past the caller's own id, whatever the number of processes)
-    let next = jobs.next_member(job, after)?;
-    if next != me {
-        return Some(next);
-    }
-    jobs.next_member(job, next)
+    jobs.at(|jl| {
+        let next = jl.next_member(job, after)?;
+        if next != me {
+            return Some(next);
+        }
+        jl.next_member(job, next)
+    })
 }
 
 /// The kernel thread behind a thread handle with `need`, and the process it belongs to. Handle 0 is the calling thread.
@@ -105,12 +110,18 @@ pub fn thread_target(
     }
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let handle = Handle(h);
-    ipc::thread_of(objs, &caller.handles, handle, need)?;
-    let obj = caller.handles.get(handle)?.obj;
-    let (pid, tid) = match objs.get(obj) {
-        Some(ipc::KObj::Thread(t)) => (t.pid, t.tid),
-        _ => return Err(Status::WrongType),
-    };
+    let (_, found) = ipc::resolve_with(
+        objs,
+        &caller.handles,
+        handle,
+        Some(abi::info::kind::THREAD),
+        need,
+        |o| match o {
+            ipc::KObj::Thread(t) => Some((t.pid, t.tid)),
+            _ => None,
+        },
+    )?;
+    let (pid, tid) = found.ok_or(Status::WrongType)?;
     // (live: registered by its spawner and not yet ended)
     let tid = tid.filter(|t| procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
     match tid {
@@ -124,7 +135,7 @@ pub fn thread_target(
 pub fn thread_set_sched_target(
     objs: &Kobjs,
     procs: &crate::ProcTable,
-    jobs: &Jobs,
+    jobs: &mut dyn JobsAt,
     me: u64,
     current: Tid,
     a: [u64; 6],
@@ -135,7 +146,9 @@ pub fn thread_set_sched_target(
     }
     let (tid, pid) = thread_target(objs, procs, me, current, a[0], Rights::MANAGE)?;
     let job = procs.get(&pid).ok_or(Status::BadState)?.job;
-    let max = jobs.sched(job).ok_or(Status::BadState)?.max_prio;
+    let max = jobs
+        .at(|jl| jl.sched(job).map(|j| j.max_prio))
+        .ok_or(Status::BadState)?;
     if prio as u8 > max {
         return Err(Status::AccessDenied);
     }
@@ -147,7 +160,7 @@ pub fn thread_set_sched_target(
 pub fn job_set_sched(
     objs: &Kobjs,
     procs: &crate::ProcTable,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     me: u64,
     a: [u64; 6],
 ) -> Result<JobId, Status> {
@@ -163,10 +176,11 @@ pub fn job_set_sched(
         rt_budget: a[2],
         cpu_weight: a[3] as u32,
     };
-    jobs.set_sched(job, limits).map_err(|e| match e {
-        SchedError::NoSuchJob => Status::BadState,
-        SchedError::AboveParent => Status::AccessDenied,
-        SchedError::Invalid => Status::InvalidArgs,
-    })?;
+    jobs.at(|jl| jl.set_sched(job, limits))
+        .map_err(|e| match e {
+            SchedError::NoSuchJob => Status::BadState,
+            SchedError::AboveParent => Status::AccessDenied,
+            SchedError::Invalid => Status::InvalidArgs,
+        })?;
     Ok(job)
 }

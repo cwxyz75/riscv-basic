@@ -1,9 +1,11 @@
-//! Peek, copy, commit (OD161, T285) under shuttle, over the real `kcore::ipc` queue: two readers of one endpoint that claim under the
-//! object lock, copy with it let go (a yield point, where the copy may fail), and commit under it again, against a writer (the channel's
-//! last message, the stream's second half), a killer that
+//! Take, copy, commit (OD161, T285; OSP4 part 3: a channel read holds its message, `hot::HeldRead`) under shuttle, over the real `kcore::ipc`
+//! queue: two readers of one endpoint that take (a channel) or claim (a stream) under the object lock, copy with it let go (a yield point, where
+//! the copy may fail), and commit under it again, against a writer (the channel's last message, the stream's second half), a killer that
 //! closes the readers' handle (what a process teardown does to the table) and a peer that closes. Whatever the interleaving: every message
-//! and every stream byte is delivered exactly once, in the queue's order, a failed copy loses nothing, the bytes a reader copied are the
-//! bytes its commit removed, and when everything is closed nothing is left alive (H4, H7). Run with
+//! is delivered exactly once (two readers of one end may commit a held message after the one behind it: SYSCALLS, "Two readers of one end") and
+//! every stream byte exactly once in the stream's order, a failed copy loses nothing, the bytes a reader copied are the
+//! bytes its commit removed, and when everything is closed nothing is left alive (H4, H7). A channel read that fails its copy puts the message back
+//! (`channel_abort`). Run with
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
 //! Without the cfg this file is empty.
 //!
@@ -18,6 +20,7 @@ use abi::Handle;
 use kcore::handle::HandleTable;
 use kcore::ipc::{self, CommitError, Kobjs};
 use kcore::job::Jobs;
+use kcore::job::JobsAt;
 use shuttle::sync::{Arc, Mutex};
 use shuttle::thread;
 
@@ -32,7 +35,7 @@ struct Dom {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Protocol {
-    /// OD161: claim, copy, commit by the claim.
+    /// OD161: take (a channel: the message held) or claim (a stream), copy, commit what was taken or claimed.
     PeekCopyCommit,
     /// Before OD161: take the message at the claim, then copy (a failed copy loses it).
     TakeThenCopy,
@@ -44,7 +47,7 @@ enum Protocol {
 fn channel_reader(d: Arc<Mutex<Dom>>, y: Handle, fail_first: bool, p: Protocol, msgs: u8) {
     let mut fail = fail_first;
     for _ in 0..msgs + 2 {
-        let copied = {
+        let (held, bytes) = {
             let mut g = d.lock().unwrap();
             let Dom {
                 reg, table, jobs, ..
@@ -54,17 +57,17 @@ fn channel_reader(d: Arc<Mutex<Dom>>, y: Handle, fail_first: bool, p: Protocol, 
                     Ok(r) => (None, r.data),
                     Err(_) => return,
                 },
-                _ => match ipc::channel_claim(reg, table, y, None, 64, 4) {
-                    Ok((c, _, _)) => (Some(c), ipc::claimed_bytes(reg, &c).unwrap().to_vec()),
+                _ => match ipc::channel_take(reg, table, y, None, 64, 4) {
+                    Ok(h) => {
+                        let b = h.data().to_vec();
+                        (Some(h), b)
+                    }
                     Err(_) => return,
                 },
             }
         };
         // the copy, with the object lock let go
         thread::yield_now();
-        if std::mem::take(&mut fail) {
-            continue; // (the copy failed: the call reports its status; the caller reads again)
-        }
         let mut g = d.lock().unwrap();
         let Dom {
             reg,
@@ -72,20 +75,28 @@ fn channel_reader(d: Arc<Mutex<Dom>>, y: Handle, fail_first: bool, p: Protocol, 
             jobs,
             delivered,
         } = &mut *g;
-        match copied {
-            (None, bytes) => delivered.push(bytes),
-            (Some(c), bytes) => match ipc::channel_commit(reg, table, y, &c, jobs, |_, _| Ok(())) {
-                Ok(r) => {
-                    assert_eq!(
-                        r.data, bytes,
-                        "the commit took the message the reader copied"
-                    );
-                    delivered.push(bytes);
-                }
-                Err(CommitError::Moved) => {}
-                Err(CommitError::Status(Status::BadHandle)) => return,
-                Err(e) => panic!("unexpected commit error {e:?}"),
-            },
+        if std::mem::take(&mut fail) {
+            // (the copy failed: the call reports its status, the held message goes back; the caller reads again)
+            if let Some(h) = held {
+                ipc::channel_abort(reg, h);
+            }
+            continue;
+        }
+        let Some(h) = held else {
+            delivered.push(bytes);
+            continue;
+        };
+        let jobs: &mut dyn JobsAt = jobs;
+        match ipc::channel_finish_with(reg, table, h, jobs, |_, _| Ok(()), ipc::as_ledger) {
+            Ok(r) => {
+                assert_eq!(
+                    r.data, bytes,
+                    "the commit took the message the reader copied"
+                );
+                delivered.push(bytes);
+            }
+            Err(Status::BadHandle) => return,
+            Err(e) => panic!("unexpected commit error {e:?}"),
         }
     }
 }
@@ -159,11 +170,14 @@ fn channel_model(p: Protocol, msgs: u8, closer: bool) {
     while let Ok(r) = ipc::channel_read_in(reg, table, y, 64, 4, jobs) {
         delivered.push(r.data);
     }
-    let ids: Vec<u8> = delivered.iter().map(|m| m[0]).collect();
+    // (two readers of one end: a read that skipped a held message may deliver a later one first, SYSCALLS "Two readers of one end"; each message is
+    // delivered exactly once)
+    let mut ids: Vec<u8> = delivered.iter().map(|m| m[0]).collect();
+    ids.sort_unstable();
     assert_eq!(
         ids,
         (0..msgs).collect::<Vec<u8>>(),
-        "every message delivered once, in order (a lost message is missing here)"
+        "every message delivered once (a lost message is missing here, a doubled one twice)"
     );
     table.drain(reg);
     while !reg.release_step(1 << 20) {}
@@ -184,8 +198,8 @@ fn socket_reader(d: Arc<Mutex<Dom>>, t: Handle, fail_first: bool, p: Protocol) {
             let Dom { reg, table, .. } = &mut *g;
             match ipc::socket_claim(reg, table, t, 7) {
                 Ok((c, n)) => {
-                    let (a, b) = ipc::claimed_stream(reg, &c, n).unwrap();
-                    (c, n, [a, b].concat())
+                    let bytes = ipc::claimed_stream(reg, &c, n, |a, b| [a, b].concat()).unwrap();
+                    (c, n, bytes)
                 }
                 Err(Status::ShouldWait) => {
                     drop(g);

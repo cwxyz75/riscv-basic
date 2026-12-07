@@ -104,7 +104,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
     Process {
         live_tids: Default::default(),
         aspace: std::sync::Arc::new(klock::aslock::AsCell::new(pid, space)),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -139,11 +139,11 @@ fn world() -> W {
         mem: FakeMem::default(),
     };
     let kernel = PageTable::new(&mut mm).unwrap();
-    let mut procs = kcore::fmap::FMap::new();
+    let mut procs = ksys::ProcTable::new();
     ksys::put_process(&mut procs, 1, process(&mut mm, &kernel, JobId::ROOT, 1));
     ksys::put_process(&mut procs, 2, process(&mut mm, &kernel, JobId::ROOT, 2));
     let mut w = W {
-        objs: Kobjs::new(),
+        objs: ksys::host_kobjs(),
         procs,
         mm,
         vmos: Vmos::new(),
@@ -161,13 +161,13 @@ impl W {
         Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
     }
     fn handles(&mut self) -> &mut HandleTable {
-        &mut self.procs.get_mut(&1).unwrap().handles
+        self.procs.get_mut(&1).unwrap().handles.held_mut()
     }
     fn process_handle(&mut self, pid: u64) -> u64 {
         let p = self.procs.get_mut(&1).unwrap();
         ipc::process_object_create_in(
             &mut self.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             pid,
             false,
             &mut Self::q(&mut self.jobs),
@@ -184,7 +184,7 @@ impl W {
         let p = self.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_in(
             &mut self.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             id,
             &mut Self::q(&mut self.jobs),
         )
@@ -196,7 +196,7 @@ impl W {
         let p = self.procs.get_mut(&1).unwrap();
         ipc::job_object_create(
             &mut self.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             id,
             Rights::JOB,
             &mut Self::q(&mut self.jobs),
@@ -209,7 +209,7 @@ impl W {
         let p = self.procs.get_mut(&1).unwrap();
         let (h, o) = ipc::thread_object_create_in(
             &mut self.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             pid,
             &mut Self::q(&mut self.jobs),
         )
@@ -227,6 +227,7 @@ impl W {
     fn narrowed(&mut self, h: u64, rights: Rights) -> u64 {
         let p = self.procs.get_mut(&1).unwrap();
         p.handles
+            .held_mut()
             .duplicate(&mut self.objs, abi::Handle(h), rights)
             .unwrap()
             .0
@@ -318,11 +319,11 @@ fn objects(w: &mut W) -> Objects {
     let job = w.job_handle(child);
     let (channel, _) = {
         let p = w.procs.get_mut(&1).unwrap();
-        ipc::channel_create_in(&mut w.objs, &mut p.handles, &mut W::q(&mut w.jobs)).unwrap()
+        ipc::channel_create_in(&mut w.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap()
     };
     let event = {
         let p = w.procs.get_mut(&1).unwrap();
-        ipc::event_create_in(&mut w.objs, &mut p.handles, &mut W::q(&mut w.jobs)).unwrap()
+        ipc::event_create_in(&mut w.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap()
     };
     Objects {
         vmo,
@@ -515,7 +516,7 @@ fn handle_basic_names_the_object_its_peer_its_kind_and_the_rights() {
     let o = objects(&mut w);
     let (a, b) = {
         let p = w.procs.get_mut(&1).unwrap();
-        ipc::channel_create_in(&mut w.objs, &mut p.handles, &mut W::q(&mut w.jobs)).unwrap()
+        ipc::channel_create_in(&mut w.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs)).unwrap()
     };
     let ra = HandleBasic::from_bytes(&w.record(a.0, info::HANDLE_BASIC));
     let rb = HandleBasic::from_bytes(&w.record(b.0, info::HANDLE_BASIC));
@@ -532,7 +533,7 @@ fn handle_basic_names_the_object_its_peer_its_kind_and_the_rights() {
     );
     {
         let p = w.procs.get_mut(&1).unwrap();
-        p.handles.close(&mut w.objs, b).unwrap();
+        p.handles.held_mut().close(&mut w.objs, b).unwrap();
     }
     assert_eq!(
         HandleBasic::from_bytes(&w.record(a.0, info::HANDLE_BASIC)).peer_koid,
@@ -580,8 +581,13 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
             .unwrap()
             .vmo;
         let p = w.procs.get_mut(&1).unwrap();
-        let h = ipc::vmo_object_create_in(&mut w.objs, &mut p.handles, id, &mut W::q(&mut w.jobs))
-            .unwrap();
+        let h = ipc::vmo_object_create_in(
+            &mut w.objs,
+            p.handles.held_mut(),
+            id,
+            &mut W::q(&mut w.jobs),
+        )
+        .unwrap();
         w.vmos.retain(id).unwrap();
         (h.0, id)
     };
@@ -597,9 +603,14 @@ fn the_vmo_topic_is_the_size_the_flags_and_the_pages_committed() {
     w.vmos.set_resizable(id);
     let h = {
         let p = w.procs.get_mut(&1).unwrap();
-        ipc::vmo_object_create_in(&mut w.objs, &mut p.handles, id, &mut W::q(&mut w.jobs))
-            .unwrap()
-            .0
+        ipc::vmo_object_create_in(
+            &mut w.objs,
+            p.handles.held_mut(),
+            id,
+            &mut W::q(&mut w.jobs),
+        )
+        .unwrap()
+        .0
     };
     assert_eq!(
         VmoInfo::from_bytes(&w.record(h, info::VMO)).flags,
@@ -826,7 +837,10 @@ fn reading_charges_nothing_and_settles_first() {
     let n = JobInfo::from_bytes(&w.record(root, info::JOB)).objects_used;
     {
         let p = w.procs.get_mut(&1).unwrap();
-        p.handles.close(&mut w.objs, abi::Handle(o.event)).unwrap();
+        p.handles
+            .held_mut()
+            .close(&mut w.objs, abi::Handle(o.event))
+            .unwrap();
     }
     assert_eq!(
         JobInfo::from_bytes(&w.record(root, info::JOB)).objects_used,
@@ -865,7 +879,7 @@ fn nameable(w: &mut W) -> Vec<(&'static str, u64)> {
     let o = objects(w);
     let port = {
         let p = w.procs.get_mut(&1).unwrap();
-        ipc::port_create_in(&mut w.objs, &mut p.handles, &mut W::q(&mut w.jobs))
+        ipc::port_create_in(&mut w.objs, p.handles.held_mut(), &mut W::q(&mut w.jobs))
             .unwrap()
             .0
     };
@@ -873,7 +887,7 @@ fn nameable(w: &mut W) -> Vec<(&'static str, u64)> {
         let p = w.procs.get_mut(&1).unwrap();
         ipc::timer_create_in(
             &mut w.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             &kcore::timer::Env {
                 now: 0,
                 hart: 0,
@@ -1079,7 +1093,7 @@ fn a_thread_that_has_ended_has_no_name_to_set_and_reads_empty() {
     // a thread with no tid yet (not registered)
     let p = w.procs.get_mut(&1).unwrap();
     let (h3, _) =
-        ipc::thread_object_create_in(&mut w.objs, &mut p.handles, 2, &mut W::q(&mut w.jobs))
+        ipc::thread_object_create_in(&mut w.objs, p.handles.held_mut(), 2, &mut W::q(&mut w.jobs))
             .unwrap();
     assert_eq!(set_name(&mut w, h3.0, b"x"), Err(Status::BadState));
 }
@@ -1112,10 +1126,13 @@ fn a_name_is_not_an_identity_two_objects_share_one_and_a_process_has_one_name() 
     assert_eq!(name_of(&mut w, view), b"daemon2");
     // (the view's own record was never written)
     let view_obj = w.handles().get(abi::Handle(view)).unwrap().obj;
-    assert!(matches!(
-        w.objs.get(view_obj),
-        Some(ipc::KObj::Process(p)) if p.name.as_bytes().is_empty()
-    ));
+    assert_eq!(
+        w.objs.with_obj(
+            view_obj,
+            |o| matches!(o, ipc::KObj::Process(p) if p.name.as_bytes().is_empty())
+        ),
+        Some(true)
+    );
 }
 
 #[test]

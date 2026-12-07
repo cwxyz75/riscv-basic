@@ -13,20 +13,15 @@ use abi::status::Status;
 use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
 use kcore::ipc::*;
-use kcore::object::ObjId;
-use kcore::timer::{Env, Hints, Spec, TimerSet, BATCH, NEVER};
+use kcore::timer::{Env, Popped, Spec, BATCH, NEVER};
+mod timertab;
+use timertab::{id, Hs, Tab};
 
 const HARTS: usize = 3;
 
-fn hints() -> &'static Hints {
-    Box::leak(Box::new(Hints::new(HARTS)))
-}
-
-fn set_with_hints() -> (TimerSet, &'static Hints) {
-    let h = hints();
-    let mut t = TimerSet::new();
-    t.set_harts(HARTS).unwrap();
-    t.set_hints(h);
+fn set_with_hints() -> (Tab, Hs) {
+    let t = Tab::new(HARTS);
+    let h = t.hints();
     (t, h)
 }
 
@@ -39,6 +34,9 @@ struct M {
     slack: u64,
     taken: u64,
     signaled: bool,
+    /// Popped by an expiry's first step whose second has not run (OSP4): the number of that pop. A set, cancel, take or close of the timer meanwhile
+    /// clears it, and then that pop's raise must fire nothing (TM1).
+    flying: Option<u64>,
 }
 
 impl M {
@@ -58,7 +56,7 @@ impl M {
     }
     /// Waiting in the hart's queue: an instant ahead and no signal up.
     fn queued(&self) -> bool {
-        self.armed() && !self.signaled && self.next().is_some()
+        self.armed() && !self.signaled && self.next().is_some() && self.flying.is_none()
     }
     fn hard(&self) -> u64 {
         self.next().unwrap().saturating_add(self.slack)
@@ -82,11 +80,16 @@ impl M {
 }
 
 struct World {
-    t: TimerSet,
-    hints: &'static Hints,
+    t: Tab,
+    hints: Hs,
     m: Vec<Option<M>>,
     slots: Vec<u32>,
     now: u64,
+    /// Pops whose raise has not run: what was popped, the time of the pop, the pop's number.
+    flight: Vec<(Popped, u64, u64)>,
+    pops: u64,
+    /// The negative control (a test-only variant): the raise decided under `TIMERQ` alone, without the timer's lock (`raise_blind`).
+    blind: bool,
 }
 
 impl World {
@@ -98,12 +101,14 @@ impl World {
             m: Vec::new(),
             slots: Vec::new(),
             now: 1000,
+            flight: Vec::new(),
+            pops: 0,
+            blind: false,
         }
     }
 
     fn create(&mut self, hart: usize, slack: u64) {
         let s = self.t.alloc(hart, slack).unwrap();
-        self.t.bind(s, ObjId::from_words([s as u64, 0]).unwrap());
         self.m.push(Some(M {
             hart,
             d0: NEVER,
@@ -111,6 +116,7 @@ impl World {
             slack: slack.min(kcore::timer::MAX_SLACK),
             taken: 0,
             signaled: false,
+            flying: None,
         }));
         self.slots.push(s);
     }
@@ -128,6 +134,7 @@ impl World {
         }
         m.taken = 0;
         m.signaled = false;
+        m.flying = None;
         if m.armed() && m.d0 <= now {
             m.signaled = true;
         }
@@ -138,6 +145,7 @@ impl World {
         let m = self.m[i].as_mut().unwrap();
         m.d0 = NEVER;
         m.signaled = false;
+        m.flying = None;
     }
 
     fn take(&mut self, i: usize) {
@@ -150,6 +158,7 @@ impl World {
             let was = m.signaled;
             m.signaled = false;
             m.taken = if m.period == 0 { 1 } else { m.taken + want };
+            m.flying = None;
             assert_eq!(changed, was, "take reports the signal change: {m:?}");
         } else {
             assert!(!changed);
@@ -161,10 +170,9 @@ impl World {
         self.m[i] = None;
     }
 
-    fn expire(&mut self, hart: usize) {
+    /// The timers an expiry on `hart` at the time now must pop, in order (the reference).
+    fn due_on(&self, hart: usize) -> Vec<usize> {
         let now = self.now;
-        let mut out = [None; BATCH];
-        let n = self.t.expire(hart, now, &mut out);
         // the reference: the hart's queued timers by (hard expiry, slot), fired from the front while the soft expiry has passed, at most a batch
         let mut q: Vec<(u64, usize)> = (0..self.m.len())
             .filter(|&i| {
@@ -182,6 +190,14 @@ impl World {
             }
             want.push(i);
         }
+        want
+    }
+
+    fn expire(&mut self, hart: usize) {
+        let now = self.now;
+        let mut out = [None; BATCH];
+        let n = self.t.expire(hart, now, &mut out);
+        let want = self.due_on(hart);
         let got: Vec<u32> = out
             .iter()
             .take(n)
@@ -191,6 +207,49 @@ impl World {
         assert_eq!(got, want_slots, "expire on hart {hart} at {now}");
         for i in want {
             self.m[i].as_mut().unwrap().signaled = true;
+        }
+    }
+
+    /// An expiry's first step alone (OSP4): the hart's queue pops what is due; the raises wait in `flight` while other calls run.
+    fn pop(&mut self, hart: usize) {
+        let now = self.now;
+        let mut popped = [None; BATCH];
+        let k = self.t.qs.pop(hart, now, &mut popped);
+        let want = self.due_on(hart);
+        let got: Vec<u32> = popped[..k]
+            .iter()
+            .map(|p| p.unwrap().obj.to_words()[0] as u32)
+            .collect();
+        let want_slots: Vec<u32> = want.iter().map(|&i| self.slots[i]).collect();
+        assert_eq!(got, want_slots, "pop on hart {hart} at {now}");
+        for (p, i) in popped[..k].iter().zip(want) {
+            self.pops += 1;
+            self.m[i].as_mut().unwrap().flying = Some(self.pops);
+            self.flight.push((p.unwrap(), now, self.pops));
+        }
+    }
+
+    /// The second step of every pop in flight: a timer raises iff nothing re-armed, cancelled, took or closed it since its pop (TM1).
+    fn raise(&mut self) {
+        for (p, now, no) in std::mem::take(&mut self.flight) {
+            let s = p.obj.to_words()[0] as u32;
+            let got = if self.blind {
+                raise_blind(&mut self.t, p, now)
+            } else {
+                self.t.raise(p, now)
+            };
+            let i = self.slots.iter().position(|&x| x == s).unwrap();
+            let want = self.m[i].as_ref().is_some_and(|m| m.flying == Some(no));
+            assert_eq!(
+                got, want,
+                "raise of timer {i} popped at {now}: {:?}",
+                self.m[i]
+            );
+            if want {
+                let m = self.m[i].as_mut().unwrap();
+                m.signaled = true;
+                m.flying = None;
+            }
         }
     }
 
@@ -207,7 +266,14 @@ impl World {
     }
 
     fn check(&self) {
-        self.t.audit().unwrap();
+        // (the pops in flight whose timer nothing touched since: their entries are keyed NEVER until the raise)
+        let flying: Vec<u32> = self
+            .flight
+            .iter()
+            .filter(|f| self.m.iter().flatten().any(|m| m.flying == Some(f.2)))
+            .map(|f| f.0.obj.to_words()[0] as u32)
+            .collect();
+        self.t.audit_flying(&flying).unwrap();
         for (i, m) in self.m.iter().enumerate() {
             let s = self.slots[i];
             match m {
@@ -260,6 +326,17 @@ impl World {
     }
 }
 
+/// The negative control for TM1: the signal raised under the hart's `TIMERQ` from what the pop saw, **without the timer's lock**, so with no look at the
+/// timer's arming since (its generation, whether it was cancelled, or whether it is still there). Every popped entry fires; a live timer's signal goes up
+/// with the arming it has now. The two-step scenarios below must catch it.
+fn raise_blind(t: &mut Tab, p: Popped, _now: u64) -> bool {
+    if let Some(Some(b)) = t.bodies.get_mut(p.obj.to_words()[0] as usize) {
+        let g = b.generation();
+        b.raise_gone(g);
+    }
+    true
+}
+
 fn spec(rng: &mut Rng, now: u64) -> Spec {
     let deadline = match rng.below(10) {
         0 => NEVER,
@@ -287,7 +364,7 @@ fn random_sequences_agree_with_the_reference() {
         for step in 0..STEPS {
             let live: Vec<usize> = (0..w.m.len()).filter(|&i| w.m[i].is_some()).collect();
             let pick = |rng: &mut Rng| live[rng.below(live.len() as u64) as usize];
-            match rng.below(14) {
+            match rng.below(16) {
                 0 | 1 if w.t.live() < 40 => {
                     w.create(rng.below(HARTS as u64) as usize, rng.below(80))
                 }
@@ -315,6 +392,11 @@ fn random_sequences_agree_with_the_reference() {
                     let h = rng.below(HARTS as u64) as usize;
                     w.expire(h);
                 }
+                14 => {
+                    let h = rng.below(HARTS as u64) as usize;
+                    w.pop(h);
+                }
+                15 if rng.chance(50) => w.raise(),
                 13 if rng.chance(20) => {
                     let (a, b) = (
                         rng.below(HARTS as u64) as usize,
@@ -334,7 +416,6 @@ fn random_sequences_agree_with_the_reference() {
 fn a_periodic_count_is_exact_and_saturates() {
     let (mut t, _) = set_with_hints();
     let s = t.alloc(0, 0).unwrap();
-    t.bind(s, ObjId::from_words([1, 0]).unwrap());
     // period 7 from 100: at 100 one, at 106 one, at 107 two, at 120 three (100, 107, 114)
     t.set(
         s,
@@ -393,7 +474,6 @@ fn a_periodic_count_is_exact_and_saturates() {
 fn a_periodic_timer_fires_once_however_many_periods_pass() {
     let (mut t, _) = set_with_hints();
     let s = t.alloc(0, 0).unwrap();
-    t.bind(s, ObjId::from_words([5, 0]).unwrap());
     t.set(
         s,
         0,
@@ -438,7 +518,6 @@ fn a_storm_of_expiries_is_taken_in_batches() {
     let slots: Vec<u32> = (0..100)
         .map(|i| {
             let s = t.alloc(0, 0).unwrap();
-            t.bind(s, ObjId::from_words([i, 0]).unwrap());
             t.set(
                 s,
                 0,
@@ -475,8 +554,6 @@ fn a_storm_of_expiries_is_taken_in_batches() {
 fn slack_coalesces_a_timer_that_is_due_with_one_that_is_not_yet_hard() {
     let (mut t, h) = set_with_hints();
     let (a, b) = (t.alloc(0, 0).unwrap(), t.alloc(0, 0).unwrap());
-    t.bind(a, ObjId::from_words([1, 0]).unwrap());
-    t.bind(b, ObjId::from_words([2, 0]).unwrap());
     t.set(
         a,
         0,
@@ -509,8 +586,8 @@ fn slack_coalesces_a_timer_that_is_due_with_one_that_is_not_yet_hard() {
     assert_eq!(t.expire(0, 110, &mut out), 0);
     // at 120 b fires, and then a (soft 100 has passed, hard 150 has not): the interrupt ends it too
     assert_eq!(t.expire(0, 120, &mut out), 2);
-    assert_eq!(out[0].unwrap().to_words()[0], 2);
-    assert_eq!(out[1].unwrap().to_words()[0], 1);
+    assert_eq!(out[0], Some(id(b)));
+    assert_eq!(out[1], Some(id(a)));
 }
 
 #[test]
@@ -518,7 +595,6 @@ fn migrate_moves_every_timer_and_the_hints_follow() {
     let (mut t, h) = set_with_hints();
     for i in 0..10u64 {
         let s = t.alloc(1, 0).unwrap();
-        t.bind(s, ObjId::from_words([i, 0]).unwrap());
         t.set(
             s,
             1,
@@ -571,7 +647,7 @@ fn the_object_signal_follows_expiry_take_set_and_cancel() {
     let h = make(&mut reg, &mut t, &env);
     assert_eq!(t.get(h).unwrap().rights, Rights::TIMER);
     assert_eq!(
-        reg.get(t.get(h).unwrap().obj).map(|o| o.kind_code()),
+        reg.with_obj(t.get(h).unwrap().obj, |o| o.kind_code()),
         Some(abi::info::kind::TIMER)
     );
     let one_shot = |deadline| Spec {
@@ -656,7 +732,7 @@ fn a_closed_timer_never_fires_and_leaves_no_queue_entry() {
         1,
         "the destroyed timer left its queue with the object"
     );
-    reg.timers.audit().unwrap();
+    timers_audit(&reg).unwrap();
     assert_eq!(
         timers_expire(&mut reg, 1, 2_100),
         0,
@@ -781,9 +857,7 @@ fn creation_is_charged_and_destruction_credits_it() {
 #[test]
 fn a_take_by_another_hart_rehomes_a_periodic_timer_there() {
     let (mut t, h) = set_with_hints();
-    t.set_harts(2).unwrap();
     let s = t.alloc(0, 0).unwrap();
-    t.bind(s, ObjId::from_words([5, 0]).unwrap());
     t.set(
         s,
         0,
@@ -807,4 +881,93 @@ fn a_take_by_another_hart_rehomes_a_periodic_timer_there() {
     assert!(h.hard(1) == Some(30) && h.hard(0).is_none());
     assert_eq!(t.expire(1, 30, &mut out), 1);
     t.audit().unwrap();
+}
+
+// ---- the two-step expiry against set, cancel and destroy (OSP4, TM1) ----
+
+/// What runs between an expiry's pop (under `TIMERQ`) and its raise (under the timer's `OBJ`).
+#[derive(Clone, Copy, Debug)]
+enum Between {
+    Nothing,
+    SetLater,
+    SetPast,
+    Cancel,
+    Take,
+    Destroy,
+}
+
+/// One timer on hart 0 due at 1010: pop it at 1010, run `between`, then raise; the model's raise asserts the timer fires iff nothing touched it since
+/// its pop (TM1), and `check` compares the signal, count, queue and hints with the reference after every step. Then time runs on, so a re-armed timer
+/// must fire at its new deadline and a cancelled or destroyed one never.
+fn two_step(between: Between, blind: bool) {
+    let mut w = World::new();
+    w.blind = blind;
+    w.create(0, 0);
+    w.create(0, 0); // (a bystander, due later, that must fire on its own deadline whatever happens to the first)
+    let one = |deadline| Spec {
+        clock: 0,
+        deadline,
+        period: 0,
+        slack: Some(0),
+    };
+    w.set(0, 0, one(1_010));
+    w.set(1, 0, one(1_500));
+    w.now = 1_010;
+    w.pop(0);
+    assert_eq!(w.flight.len(), 1, "the first timer was popped");
+    w.check();
+    match between {
+        Between::Nothing => {}
+        Between::SetLater => w.set(0, 0, one(1_200)),
+        Between::SetPast => w.set(0, 0, one(900)),
+        Between::Cancel => w.cancel(0),
+        Between::Take => w.take(0),
+        Between::Destroy => w.close(0),
+    }
+    w.check();
+    w.raise();
+    w.check();
+    for t in [1_100, 1_200, 1_500, 2_000, u64::MAX / 2] {
+        w.now = t;
+        w.expire(0);
+        w.check();
+    }
+    let fired_first = w.m[0].as_ref().map(|m| m.signaled);
+    let want = match between {
+        Between::Nothing | Between::SetLater | Between::SetPast => Some(true),
+        Between::Cancel | Between::Take => Some(false),
+        Between::Destroy => None,
+    };
+    assert_eq!(fired_first, want, "{between:?}");
+    assert_eq!(w.m[1].as_ref().map(|m| m.signaled), Some(true));
+    w.t.audit().unwrap();
+}
+
+#[test]
+fn an_expiry_in_two_steps_fires_only_the_arming_it_popped() {
+    for b in [
+        Between::Nothing,
+        Between::SetLater,
+        Between::SetPast,
+        Between::Cancel,
+        Between::Take,
+        Between::Destroy,
+    ] {
+        two_step(b, false);
+    }
+}
+
+#[test]
+fn a_raise_without_the_timers_lock_is_caught() {
+    // (the negative control: each case where the timer changed between the pop and the raise must fail the model under the blind raise)
+    for b in [
+        Between::SetLater,
+        Between::SetPast,
+        Between::Cancel,
+        Between::Take,
+        Between::Destroy,
+    ] {
+        let r = std::panic::catch_unwind(|| two_step(b, true));
+        assert!(r.is_err(), "the blind raise was not caught after {b:?}");
+    }
 }

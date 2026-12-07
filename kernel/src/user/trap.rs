@@ -38,11 +38,17 @@ pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) 
 /// Register writes (`thread_write_state`) that were left for this thread while it was parked: applied here, by the thread to its own frame (the
 /// `&mut` this function was given, so no one else ever writes it). Only a frame from user mode.
 fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
+    // (OSP7: one load when no thread has writes left for it, as the lock-free return reads it)
+    if super::lifecycle::PENDING_REGS.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let pending = any_state(|s| {
         if s.n_pending_regs == 0 {
             return None;
         }
-        s.take_pending_regs(thread::current())
+        let p = s.take_pending_regs(thread::current());
+        super::lifecycle::sync_suspends(s);
+        p
     });
     let Some(p) = pending else {
         return;
@@ -60,16 +66,28 @@ fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
 /// process). Publish the process (`cur_pid`) and its cell (`cur_as`, which the quiet paths read the attention word through), read the process's attention
 /// word and keep it as `attention_seen`, **before** the caller reads the process's marks (`kcore::attention::enter` has the protocol and its rules). Under
 /// the object lock, on the hart the thread will return on: a thread that slept after this (a parked one) publishes again where it wakes.
-pub(super) fn publish_running(pid: u64, cell: Option<&alloc::sync::Arc<klock::aslock::AsCell>>) {
+pub(super) fn publish_running(
+    pid: u64,
+    cell: Option<(
+        &alloc::sync::Arc<klock::aslock::AsCell>,
+        &klock::htcell::HtCell,
+    )>,
+) {
     let me = crate::percpu::this();
     match cell {
-        Some(c) => {
+        Some((c, ht)) => {
             me.cur_as
                 .store(alloc::sync::Arc::as_ptr(c).cast_mut(), Ordering::Release);
+            // (OSP4 part 3: the process's handle table beside its space, for the hot calls; the same lifetime, `user::hot`)
+            me.cur_ht.store(
+                (ht as *const klock::htcell::HtCell).cast_mut(),
+                Ordering::Release,
+            );
             kcore::attention::enter(&me.cur_pid, &me.attention_seen, pid, c.attention());
         }
         None => {
             me.cur_as.store(core::ptr::null_mut(), Ordering::Release);
+            me.cur_ht.store(core::ptr::null_mut(), Ordering::Release);
             me.cur_pid.store(0, Ordering::SeqCst);
             me.attention_seen.store(0, Ordering::SeqCst);
         }
@@ -91,7 +109,7 @@ fn running_word() -> Option<(&'static kcore::attention::Word, u64)> {
 
 /// The running process's handle-table growth record through the hart's `cur_as` (KSC4); `None` when the hart has no process. Read at the start of a call, before anything
 /// in it can sleep: the record is the process's own, not the hart's, so it stays valid for the call wherever the thread runs after.
-fn running_growth() -> Option<&'static kcore::handle::Growth> {
+pub(super) fn running_growth() -> Option<&'static kcore::handle::Growth> {
     let cell = crate::percpu::this().cur_as.load(Ordering::Acquire);
     if cell.is_null() {
         return None;
@@ -106,15 +124,117 @@ fn running_growth() -> Option<&'static kcore::handle::Growth> {
 /// user mode. Needed because the hart's address space belongs to whichever user thread last ran:
 /// threads of different processes are switched between, and the kernel half is shared so
 /// kernel code runs under any of them, but returning to user mode must use *this* one.
+///
+/// **With no lock in the steady state (OD316, OSP7):** the thread has not been switched since this hart published its process for it (`cur_pid` still
+/// names the thread's process: a switch clears it), so the value of the process's attention word the hart saw then is the thread's own; if the word has
+/// not moved since, nothing was marked (no kill, stop or suspend) and the marks this hart read then were clear, no thread has register writes left for
+/// it, and the thread's own record (`thread::user_binding`) gives its space, tag and token: `activate_quick`. Anything else (a mark, a thread switched
+/// since, a tag of an older generation, a thread's first return) takes the slow way below, which reads the process under the object lock.
 pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
+    if activate_quick((0, 0)) {
+        return;
+    }
+    SLOW_RETURNS.fetch_add(1, Ordering::Relaxed);
+    activate_current_slow(frame);
+}
+
+/// The return to user mode of a trap that holds no lock (OD316, OSP7: a syscall's full tail, a tick, an inter-hart or device interrupt, a hot call's full
+/// return): the switch a wake or a tick asked for, made with no lock (the thread may come back on another hart: the return is that hart's), then the
+/// thread's space (`activate_current`, with no lock in the steady state) and the heap's safe point (`heap::service`, its own locks). Interrupts off. The
+/// wakes a section made were made as it ended (`bkl::unlock`), so none is owed here.
+pub fn return_tail(frame: &mut crate::trap::TrapFrame) {
+    return_tail_after(frame, || {});
+}
+
+/// `return_tail` for a trap that switches first (`switch`: a tick's, an inter-hart or device interrupt's, a yield's or a wake's switch, a hot call's
+/// full tail): what the hart published for the thread is read before `switch` runs, so that the return after it is the quick one too (OSP7 review
+/// finding 5).
+pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce()) {
+    debug_assert!(
+        !crate::bkl::holds(),
+        "a lock-free return entered holding the object lock"
+    );
+    // (what this hart published for the thread before a switch: a switch clears `cur_pid`, and the thread, back on this hart or another, still returns
+    // with no lock when its process's word has not moved since this value, as a quiet sleep's return does. A failed quiet return withdraws the
+    // publication, `activate_current_quiet`, so a published `cur_pid` always goes with a value of its process read after it)
+    let before = {
+        let me = crate::percpu::this();
+        (
+            me.cur_pid.load(Ordering::Relaxed),
+            me.attention_seen.load(Ordering::SeqCst),
+        )
+    };
+    switch();
+    thread::preempt_point();
+    if !activate_quick(before) {
+        // (the slow way's section end delivers its wakes after the preemption point above: a hand-off designated to this hart is taken here, and the
+        // thread that comes back goes the slow way again, bounded by the wakes each section makes; OSP7 re-review)
+        loop {
+            SLOW_RETURNS.fetch_add(1, Ordering::Relaxed);
+            activate_current_slow(frame);
+            if !thread::need_resched_pending() {
+                break;
+            }
+            thread::preempt_point();
+        }
+    }
+    crate::heap::service();
+}
+
+/// The returns to user mode that took `activate_current`'s slow way (the object lock), since boot: `debug_stat` 344.
+pub static SLOW_RETURNS: AtomicU64 = AtomicU64::new(0);
+
+/// `activate_current` with no lock: true when the thread is back in its own space and may return (see `activate_current`). Interrupts off (the trap's
+/// return). False: nothing was changed but the hart's published process (the slow way publishes it again).
+///
+/// `before` is what the hart had published (`cur_pid`, `attention_seen`) before a switch the caller made (`return_tail`), `(0, 0)` for none: when the
+/// switch cleared `cur_pid` (the thread ran elsewhere, or other threads ran here) and `before` names the thread's process, the comparison is with
+/// that value, which this thread's own last return read (a value of its process, read after its publication: the hot tail's `cx.seen` rule).
+fn activate_quick(before: (u64, u64)) -> bool {
+    let me = crate::percpu::this();
+    if super::lifecycle::PENDING_REGS.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+    let pid = me.cur_pid.load(Ordering::Relaxed);
+    let (pid, seen) = if pid != 0 {
+        // (the value this hart read when it published the process for this thread: `publish_running` or `activate_current_quiet`; both stored it
+        // with `cur_pid`, and a switch since would have cleared `cur_pid`)
+        (pid, me.attention_seen.load(Ordering::SeqCst))
+    } else {
+        before
+    };
+    if pid == 0 {
+        return false;
+    }
+    match thread::user_binding(thread::current()) {
+        Some(b) if b.pid == pid => {}
+        _ => return false,
+    }
+    activate_current_quiet(seen)
+}
+
+/// `activate_current`'s slow way: the marks and the process under the object lock.
+fn activate_current_slow(frame: &mut crate::trap::TrapFrame) {
+    // (OSP7 review finding 2: the marks, the register writes and the token in one hold of the object lock, taken by hand: the end of an outermost
+    // `irq::without` (each `any_state` of the steps, with no lock held) is a preemption point, and a switch between the publication and the install
+    // would return this thread with the hart's published process, table and attention value another thread's)
+    crate::bkl::in_trap(|| activate_current_slow_held(frame));
+}
+
+/// `activate_current_slow` with the object lock held.
+fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
     // A process that was killed while its thread was not running dies here, at the point
     // where it would otherwise return to user mode. (KSC2: the process is published and its attention word read there, in the same section as
     // the marks, before them: `publish_running`)
     park_while_stopped();
     apply_pending_regs(frame);
-    // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241)
-    crate::bkl::ensure(|| {
-        let token = any_state(|s| {
+    // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241. Not
+    // `irq::without`, whose outermost end is a preemption point: a switch after the install would return this thread to user mode in whatever space the
+    // hart was left in; interrupts are off, as on every trap's return)
+    // (`activate_current_slow` holds the object lock: the token is computed and installed in that one hold)
+    debug_assert!(crate::bkl::holds());
+    {
+        let token = with_state(|s| {
             let UserState {
                 asids,
                 procs,
@@ -151,6 +271,7 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
                         tag: p.tag,
                         token,
                         aspace: alloc::sync::Arc::as_ptr(&p.aspace) as usize,
+                        handles: &*p.handles as *const klock::htcell::HtCell as usize,
                         lib: (p.libsys.text_start, p.libsys.text_end),
                     },
                 );
@@ -172,7 +293,7 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
                 unsafe { crate::arch::aspace_install_noflush(token) };
             }
         }
-    });
+    }
 }
 
 /// The return to user mode of a thread that slept in a quiet call and wakes with nothing to look at (L19): `seen` is the value of the process's attention word the call
@@ -191,14 +312,16 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     // (KSC2: this hart publishes the process, then compares the process's word with the one the call began under; a kill, stop or suspend marked since
     // moved it, and one that moves it after this finds the hart published and kicks it: `kcore::attention::quiet_return`)
     if !kcore::attention::quiet_return(&me.cur_pid, b.pid, cell.attention(), seen) {
-        return false;
-    }
-    if b.tag.gen != asid_generation() {
+        // (OSP7 review finding 1: the hart is published for the process beside an `attention_seen` that is not a value of it read after this
+        // publication; a later return must not compare with it, so the publication is withdrawn: the slow way publishes again)
+        kcore::attention::leave(&me.cur_pid);
         return false;
     }
     // (T312 review: a hart that has not run the space takes the full path, which notes the tag into the space's ASID set and `ran_on` together. A
-    // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it)
-    if !cell.ran_on().contains(me.index.load(Ordering::Relaxed)) {
+    // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it. OSP7 review finding
+    // 3: a hart new to the space is not let through on the set's current entry, which a roll and a prune can overtake between the check and the note)
+    if b.tag.gen != asid_generation() || !cell.ran_on().contains(me.index.load(Ordering::Relaxed)) {
+        kcore::attention::leave(&me.cur_pid);
         return false;
     }
     if b.tag.gen > me.asid_seen.load(Ordering::Relaxed)
@@ -214,6 +337,8 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     me.cur_lib_end.store(b.lib.1, Ordering::Relaxed);
     me.cur_as
         .store(b.aspace as *mut klock::aslock::AsCell, Ordering::Release);
+    me.cur_ht
+        .store(b.handles as *mut klock::htcell::HtCell, Ordering::Release);
     if me.active_aspace.swap(b.token, Ordering::SeqCst) != b.token
         || crate::arch::aspace_current() != b.token
     {
@@ -285,14 +410,18 @@ fn current_space() -> Option<&'static klock::aslock::AsCell> {
 }
 
 /// The bytes one chunk of a big copy moves under one hold of the address-space and memory locks (T206 L4; 3.10: 16 KiB).
-const COPY_CHUNK: usize = 16 * 1024;
+pub(super) const COPY_CHUNK: usize = 16 * 1024;
 
 /// `copy_from_user` of `len` bytes in `COPY_CHUNK` pieces: the address-space lock and the memory locks are taken and let go per piece, with an interrupts
 /// window between (T206), so no hold is proportional to the length. The destination is reserved first; any failure (a bad pointer, no memory, a page a
 /// pager owes, a sibling that unmapped the buffer between pieces) returns `None`, and the caller's own copy under the lock reports the error as always.
 #[inline(never)]
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: done < len, so len - done and done + n (n <= len - done) cannot overflow
-fn copy_in_chunked(cell: &klock::aslock::AsCell, ptr: u64, len: usize) -> Option<Vec<u8>> {
+pub(super) fn copy_in_chunked(
+    cell: &klock::aslock::AsCell,
+    ptr: u64,
+    len: usize,
+) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     // (a buffer for this call alone, as long as the user asked: OD227 point 7)
     crate::heap::transient(|| out.try_reserve_exact(len)).ok()?;
@@ -367,18 +496,20 @@ pub(super) fn stage_call_in(a: [u64; 6]) -> Option<ksys::Staged> {
     Some(ksys::Staged { data, handles })
 }
 
-/// The rest of a big `channel_read`, `socket_read` or `channel_call` reply, after the object lock was let go (T215, OD161: peek, copy,
-/// commit). The call claimed the message (or the bytes) and checked the destinations against it, and nothing has been taken: the copy runs
-/// here under the caller's address-space lock and the memory locks only, a piece at a time, and then the object lock is taken again to take
-/// exactly what was copied. A copy that fails (a sibling that unmapped or decommitted the buffer in between, no memory for a commit or a
-/// copy-on-write, a page a pager owes) takes nothing and reports its status: the message stays queued. `None`: another read took what was
-/// claimed between the claim and the commit, and the caller makes the read again from the start.
+/// The rest of a big `channel_read`, `socket_read` or `channel_call` reply, after the object lock was let go (T215, OD161: take, copy, commit). The
+/// call took the message (held: its bytes out, every other read skips it) or claimed the bytes, and checked the destinations against them, and nothing
+/// has been taken: the copy runs here under the caller's address-space lock and the memory locks only, a piece at a time, with no other lock (not the
+/// object lock, not the caller's `HT`), and then the object lock is taken again to take exactly what was copied (a message's handles are moved into
+/// the table, their numbers written, at the commit). A copy that fails (a sibling that unmapped or decommitted the buffer in between, no memory for a
+/// commit or a copy-on-write, a page a pager owes) takes nothing and reports its status: the message goes back first in the queue. `None`: another
+/// read took the socket bytes that were claimed between the claim and the commit, and the caller makes the read again from the start.
 #[inline(never)]
-pub(super) fn finish_read(d: &ksys::Deferred) -> Option<Reply> {
-    if let Err(e) = copy_deferred(d) {
+pub(super) fn finish_read(d: ksys::Deferred, lent: &mut Option<(u64, u64)>) -> Option<Reply> {
+    if let Err(e) = copy_deferred(&d) {
+        locked_state(|s| ksys::deferred_abort(&mut s.objs, d));
         return Some(Err((e, None, None)));
     }
-    match locked_state(|s| commit_deferred(s, d)) {
+    match locked_state(|s| commit_deferred(s, d, lent)) {
         ksys::Committed::Done(r) => Some(r),
         ksys::Committed::Moved => None,
     }
@@ -387,14 +518,15 @@ pub(super) fn finish_read(d: &ksys::Deferred) -> Option<Reply> {
 /// The copy of `finish_read`, in `COPY_CHUNK` pieces with an interrupts window between them (T206). The pager-need slot is put back as it was,
 /// except after a copy that stopped for a page a pager owes: then the need stays for `pager_after_call` (or `channel_call`) to wait on.
 #[inline(never)]
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at < d.data.len() in the loop, n <= len - at, so at + n <= len
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at < len in the loop, n <= len - at, so at + n <= len
 fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
     let Some(cell) = current_space() else {
         return Err(Status::BadState);
     };
     let mut at = 0usize;
-    while at < d.data.len() {
-        let n = COPY_CHUNK.min(d.data.len() - at);
+    let len = d.data().len();
+    while at < len {
+        let n = COPY_CHUNK.min(len - at);
         {
             let _as = cell.lock();
             let mut mem = crate::vmofam::Session::local();
@@ -409,32 +541,49 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
             done?;
         }
         at += n;
-        if at < d.data.len() {
+        if at < len {
             crate::irq::window();
         }
     }
     Ok(())
 }
 
-/// The commit of `finish_read`, under the object lock with the caller's address space and the memory locks (the order of `dispatch`). A
-/// process that was killed while its thread copied takes nothing: the message stays for another reader of the endpoint (the thread never
+/// The commit of `finish_read`, under the object lock with the caller's table and address space and the memory locks (the order of `dispatch`). A
+/// process that was killed while its thread copied takes nothing: the message goes back for another reader of the endpoint (the thread never
 /// returns to see it).
 #[inline(never)]
-fn commit_deferred(s: &mut UserState, d: &ksys::Deferred) -> ksys::Committed {
+fn commit_deferred(
+    s: &mut UserState,
+    d: ksys::Deferred,
+    lent: &mut Option<(u64, u64)>,
+) -> ksys::Committed {
     let Ok(pid) = caller_pid(s) else {
+        ksys::deferred_abort(&mut s.objs, d);
         return ksys::Committed::Done(fail(Status::BadState));
     };
+    let _ht = super::htlocks::TableLocks::one(s, pid); // (the reader's table takes the handles: `HT` before `AS`)
     let UserState { objs, procs, .. } = s;
-    let Some(p) = procs.get_mut(&pid) else {
-        return ksys::Committed::Done(fail(Status::BadState));
-    };
-    if p.killed.is_some() {
-        return ksys::Committed::Done(fail(Status::BadState));
+    match procs.get_mut(&pid).filter(|p| p.killed.is_none()) {
+        Some(p) => commit_deferred_in(objs, p, d, lent),
+        None => {
+            ksys::deferred_abort(objs, d);
+            ksys::Committed::Done(fail(Status::BadState))
+        }
     }
-    let as_cell = p.aspace.clone();
-    let _as = klock::aslock::AsCell::hold(&as_cell);
+}
+
+/// `commit_deferred` over the caller's process (a frame of its own: the memory session is the largest part, KT13).
+#[inline(never)]
+fn commit_deferred_in(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    d: ksys::Deferred,
+    lent: &mut Option<(u64, u64)>,
+) -> ksys::Committed {
+    // (the caller's space taken at the copy, after the objects: OSP4 part 2)
+    let mut space = ksys::Spaces::of_cell(&p.aspace);
     let mut mem = crate::vmofam::Session::call();
-    ksys::deferred_commit(objs, &mut p.handles, as_cell.held_mut(), &mut mem, d)
+    ksys::deferred_commit(objs, p.handles.held_mut(), &mut space, &mut mem, d, lent)
 }
 
 /// `vmo_read` and `vmo_write` (T215): the handle under the object lock, the copy under the caller's address-space lock and the memory locks only, so the
@@ -545,16 +694,13 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     // preemption points: one test per sliced work class). The quiet `futex_wait`, `futex_wake` and `thread_yield` leave it as it was (they make none).
     // The handle is checked under the object lock as for every selector; the count is the thread's own (this call sets it only as it ends).
     if a[1] == 300 {
-        let last = crate::percpu::this()
-            .last_call_windows
-            .load(Ordering::Relaxed);
-        locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
-        return Ok((Some(last), None));
+        return last_windows_call(a[0]);
     }
     // 310 to 315 (KSC1): the lock-take counters. Read before the handle is checked, so the reading does not count its own check's take of the object
     // lock (the suite's `LockTakes` says how many sections its own readings make).
-    // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way)
-    if (310..=317).contains(&a[1]) {
+    // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way; 318, OSP4 part 3: the longest object-lock hold of this hart)
+    // (347 to 350, the OSP7 follow-up: the watched threads' takes, `lock_stat_call`)
+    if (310..=318).contains(&a[1]) || (347..=350).contains(&a[1]) {
         return lock_stat_call(a);
     }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
@@ -563,6 +709,24 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
         return Ok((Some(crate::ledger::stat()), None));
     }
     locked_state(|s| debug_stat_locked(s, a))
+}
+
+/// `debug_stat` 300: the window passes of the calling thread's last call (a frame of its own, KT13).
+#[inline(never)]
+fn last_windows_call(handle: u64) -> Reply {
+    let last = crate::percpu::this()
+        .last_call_windows
+        .load(Ordering::Relaxed);
+    locked_state(|s| debug_stat_locked(s, [handle, 0, 0, 0, 0, 0]))?;
+    Ok((Some(last), None))
+}
+
+/// `debug_stat` 347: the watched threads (a frame of its own, KT13).
+#[inline(never)]
+fn watch_call(handle: u64, add: bool) -> Reply {
+    locked_state(|s| debug_stat_locked(s, [handle, 0, 0, 0, 0, 0]))?;
+    let done = crate::bkl::watch(add, thread::current() as u64);
+    Ok((Some(u64::from(done)), None))
 }
 
 /// `debug_stat` under the object lock: the handle, then the counter.
@@ -793,12 +957,25 @@ fn kstack_stat(which: u64) -> Option<u64> {
     Some(0)
 }
 
-/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 17: `OBJ` 1, `AS` 2, ...; all ones
+/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 25: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `AIA` 4, `OBJ` 5, `PORTQ` 6, `TIMERQ` 7, `AS` 8, ..., `SLOTGROW` 19, ..., `UART` 24, `SLOTLIST` 25; all ones
 /// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
 fn lock_stat_call(a: [u64; 6]) -> Reply {
-    let v = if a[1] >= 316 {
+    // (347: `a2` 1 puts the calling thread in the set whose own takes of `OBJ0`, `COLLECTOR` and `AS` are counted (348, 349, 350), 0 empties the set and starts
+    // the counts from 0; 1 when done, 0 when the set (four threads) is full. The handle is checked first, under the object lock)
+    if a[1] == 347 {
+        return watch_call(a[0], a[2] == 1);
+    }
+    let v = if matches!(a[1], 348..=350) {
+        crate::bkl::watched_takes(match a[1] {
+            348 => crate::bkl::Watched::Obj0,
+            349 => crate::bkl::Watched::Collector,
+            _ => crate::bkl::Watched::As,
+        })
+    } else if a[1] == 318 {
+        obj_hold_stat()
+    } else if a[1] >= 316 {
         attention_stat(a[1], a[2])
     } else {
         lock_stat(a[1], a[2])
@@ -831,6 +1008,21 @@ fn lock_stat(which: u64, class: u64) -> u64 {
             .map(|h| field(crate::percpu::hart(h).lock_stats.get(class)))
             .fold(0u64, u64::wrapping_add)
     }
+}
+
+/// `debug_stat` 318 (OSP4 part 3, in every build): the longest hold of an object lock (`OBJ`, the outermost of a nested pair) on the calling hart since the
+/// last reading, in the `time` counter's units, as `(hart << 48) | ticks`; the reading starts the next stretch from 0. What the suite's
+/// `a_big_message_is_copied_outside_the_lock` compares for a big and a small message. A frame of its own (KT13).
+#[inline(never)]
+fn obj_hold_stat() -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    // (interrupts off, so the thread is not moved between the hart's index and its record)
+    let was = crate::irq::save_and_disable();
+    let me = crate::percpu::this();
+    let low = (1u64 << 48) - 1;
+    let v = ((me.index.load(Relaxed) as u64) << 48) | (me.obj_hold_max.swap(0, Relaxed) & low);
+    crate::irq::restore(was);
+    v
 }
 
 /// `debug_stat` 316 and 317 (KSC2, K6), answered through `lock_stat_call`: of the hart whose index is `a[2]` (`u64::MAX` for a hart that was not started), since boot, in every build: 316 the attention kicks
@@ -892,7 +1084,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // 148 (IOMMU7): where the vector of the caller's interrupt handle `a2` sends its notices (the fenced entry's target), as
     // (interrupt file << 16) | identity, or all ones for anything else
     if a[1] == 148 {
-        let at = crate::iommu::vector_route(&s.objs, &p.handles, a[2]);
+        let at = crate::iommu::vector_route(&s.objs, &*p.handles, a[2]);
         return at.unwrap_or(u64::MAX);
     }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
@@ -1003,20 +1195,9 @@ fn fault_alloc_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
         202 => return Some(crate::heap::faultalloc::count()),
         // 205: run a whole reachability sweep now (a destruction that found no memory leaks its objects until one runs: KT9)
         205 => {
-            // (a sweep already running began before what the caller just dropped: it is finished first, then a fresh one runs, T265)
-            while s.objs.sweep_active()
-                && !matches!(
-                    s.sweep_slice(SWEEP_SLICE_BUDGET),
-                    kcore::object::SweepStep::Done(_)
-                )
-            {}
-            s.sweep_start();
-            while s.objs.sweep_active()
-                && !matches!(
-                    s.sweep_slice(SWEEP_SLICE_BUDGET),
-                    kcore::object::SweepStep::Done(_)
-                )
-            {}
+            // (a pass already running began before what the caller just dropped: it is finished first, then a whole-graph sweep runs from every root, T265;
+            // OSP6: the in-flight collector does not reclaim a leaked reference, which only a sweep from the roots sees)
+            super::collector::with_pass(|p| s.sweep_whole(p, SWEEP_SLICE_BUDGET));
             return Some(0);
         }
         // 206: the registry's live objects
@@ -1136,13 +1317,11 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     kmem::flush_pages(m.first, m.last, crate::arch::aspace_current_asid());
     // The log's sync takes the big lock and can switch threads, so it is the full return to user mode (`activate_current` after a switch).
     if log_pending {
-        // (under the big lock, as the full fault path runs it: X7 keeps `irq::window` off a page fault's path, so the sync's points are the big lock's release and a switch point, `copy_sync_point`)
-        crate::bkl::lock();
-        super::calls::cow_sync();
-        crate::bkl::flush_wakes();
-        thread::preempt_point();
-        activate_current(frame);
-        crate::bkl::unlock();
+        // (the sync under the object lock, as the full fault path runs it: X7 keeps `irq::window` off a page fault's path, and a drain under the lock
+        // leaves its rest to the next call, so the sync's points are the lock's release and a switch point, `copy_sync_point`; the return after it
+        // takes no lock, OSP7)
+        crate::bkl::in_trap(super::calls::cow_sync);
+        return_tail(frame);
     }
     true
 }
@@ -1298,12 +1477,9 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
         || thread::need_resched_pending()
     {
-        crate::bkl::lock();
+        // (a system call's tail: the owed syncs take their own locks and may take windows, then the return with no object lock, OSP7)
         super::calls::cow_sync();
-        crate::bkl::flush_wakes();
-        thread::preempt_point();
-        activate_current(frame);
-        crate::bkl::unlock();
+        return_tail(frame);
     }
     true
 }
@@ -1597,18 +1773,24 @@ fn fault_in_space(
 }
 
 /// `resolve_user_fault`'s one try: whether it was resolved, the pager need it met, and why it missed where the caller acts on it (`Miss`).
-#[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
 fn resolve_user_fault_once(
     va: u64,
     access: Access,
 ) -> (bool, Option<kcore::aspace::PagerNeed>, Miss) {
-    let pid = with_state(|s| s.pid_of(thread::current()));
+    // (OSP5 item 3: the faulting thread's process and its space with no lock: the hart's publication, or the thread's own record when it slept since its
+    // last return to user mode)
+    let pid = super::own_pid();
     match pid {
         Some(pid) if va < abi::user::TOP => {
-            // (the address space is cloned out of the section: a reference count, no allocation)
-            let aspace = with_state(|s| s.procs.get(&pid).map(|p| p.aspace.clone()))
-                .expect("process exists");
+            // (the address space is a share of the process's cell: a reference count, no allocation)
+            let Some(aspace) = own_space(pid) else {
+                // (no such process in the table: the thread is its last, past the teardown that took it out; a thread with no process)
+                if cfg!(feature = "fault-log") {
+                    fault_log_no_process();
+                }
+                return (false, None, Miss::Other);
+            };
             let _as = klock::aslock::AsCell::hold(&aspace);
             let (r, fence) = fault_in_space(&aspace, va, access);
             let mut pager_need = None;
@@ -1653,6 +1835,14 @@ fn resolve_user_fault_once(
             (false, None, Miss::Other)
         }
     }
+}
+
+/// A share of the address-space cell of `pid`, the calling thread's own process, found with **no lock** in the process table's index (OSP5 item 3):
+/// the header read in an epoch read section, with interrupts off for its length (a pin needs them off).
+/// The share is a walker's (`super::proc_space`, PT2): the teardown waits for it before it vacates the cell, and the process is alive anyway while this
+/// thread runs (a process is torn down only after its last thread ends); it is dropped when the fault is resolved.
+fn own_space(pid: u64) -> Option<alloc::sync::Arc<klock::aslock::AsCell>> {
+    super::proc_space(pid)
 }
 
 /// `fault-log`: a fault the address space did not resolve (the formatting in a frame of its own: KT13).
@@ -1707,7 +1897,7 @@ fn raise_fault(f: ksys::exception::Fault) {
         let Some(pid) = s.pid_of(tid) else {
             return false;
         };
-        if !ksys::exception::deliver(s, kmem::jobs().jobs(), pid, tid, &f, None) {
+        if !ksys::exception::deliver(s, &mut kmem::lazy_jobs(), pid, tid, &f, None) {
             return false;
         }
         // (the thread is stopped before anyone can read the message: the big lock is held throughout)
@@ -2015,7 +2205,8 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
         nr::FUTEX_WAKE if a[2] & abi::futex_flags::SHARED != 0 => futex_wake_full(a),
         nr::FUTEX_WAKE => {
             // (the quiet path of the trap handler takes this call without the big lock when it can; this is the same code with it held)
-            let pid = locked_state(|s| caller_pid(s).unwrap_or(0));
+            // (OSP5 item 3: the caller's process with no lock: the hart's publication, or the thread's own record)
+            let pid = super::own_pid().unwrap_or(0);
             futex_wake(pid, a)
         }
         nr::CHANNEL_CALL => {
@@ -2034,26 +2225,28 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
 fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
     // (L20: the object calls are one section under the object lock, as the final design has them (SCHED-SMP-SPEC 3.3, T70))
     let mut staged = stage_in(n, a);
+    // (L22, DC1: the `channel_call` request a read took, returned by the read itself)
+    let mut lent = None;
     let result = loop {
         let mut deferred = None;
-        let result = irq::without(|| dispatch(n, a, staged.take(), &mut deferred));
+        let result = irq::without(|| dispatch(n, a, staged.take(), (&mut deferred, &mut lent)));
         let Some(d) = deferred else {
             break result;
         };
         // (KT7, T266: under `chaos`, a delay and a yield here switch the reader out between its claim and its copy; nothing without the
         // feature)
         crate::chaos::point(crate::chaos::Point::CopyOut);
-        // (OD161) the copy, then the commit; `None`: another read took what this one claimed, so it reads again (the next message, or
-        // the status an empty queue gives), after a preemption point (KW1: the readers that keep taking the claim do not keep this call in the kernel
+        // (OD161) the copy, then the commit; `None`: another read took the socket bytes this one claimed, so it reads again (the next bytes, or
+        // the status an empty buffer gives), after a preemption point (KW1: the readers that keep taking the claim do not keep this call in the kernel
         // without one)
-        if let Some(r) = finish_read(&d) {
+        if let Some(r) = finish_read(d, &mut lent) {
             break r;
         }
         crate::irq::window();
     };
     if matches!(n, nr::CHANNEL_READ | nr::CHANNEL_READ_TXID) {
         // (L22) a thread that read a `channel_call` request is lent its caller's priority, while the caller still waits for that reply
-        lend_to_reader();
+        lend_to_reader(lent);
     }
     // A syscall that can change a signal wakes every waiter (after the borrows of
     // `dispatch` are gone, since waking may switch threads).
@@ -2086,7 +2279,21 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             | nr::TIMER_CANCEL
             | nr::TIMER_TAKE
     ) {
-        if n == nr::HANDLE_CLOSE {
+        // (OD322: a close that left nothing owed, the usual one, settles the job channels and notifies in one section of the object lock, not three)
+        let settled = n == nr::HANDLE_CLOSE
+            && irq::without(|| {
+                let paid = any_state(|s| {
+                    s.objs.owed() == 0 && {
+                        ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
+                        s.objs.owed() == 0
+                    }
+                });
+                if paid {
+                    notify();
+                }
+                paid
+            });
+        if !settled && n == nr::HANDLE_CLOSE {
             // (T206) what the close left owed (a chain it freed) is paid before the call returns, a slice per critical section
             while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
                 crate::irq::window();
@@ -2094,7 +2301,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             // (EX2) a job exception channel whose user end was just closed: the kernel's end goes (one test of an empty table otherwise); its release is
             // bounded too (KW1), and what it leaves owed is paid the same way
             if locked_state(|s| {
-                ksys::exception::reap_closed_job_channels(s);
+                ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
                 s.objs.owed() > 0
             }) {
                 while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
@@ -2102,7 +2309,9 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
                 }
             }
         }
-        notify();
+        if !settled {
+            notify();
+        }
     }
     // (the threads whose wait this syscall ended were woken at the end of the section that ended it)
     reply(frame, result);
@@ -2110,18 +2319,14 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
 
 /// The requests the call just read (`channel_read`, `channel_read_txid`) were sent by threads blocked in `channel_call`: each lends its priority to
 /// the calling thread, the one that read the request (L22). Skipped for a caller whose call has ended (its request stayed queued after a timeout).
-fn lend_to_reader() {
+fn lend_to_reader(lent: Option<(u64, u64)>) {
+    let Some((caller, call)) = lent else {
+        return;
+    };
     let me = thread::current();
-    // (the donation is made in the section that checked the call is still live: the caller's own end of the call, `pi_revoke` and the removal of its record,
-    // is one section too, so a donation cannot outlive the call it was made for: `PI` is after the object lock in the order)
-    locked_state(|s| {
-        let read = s.objs.take_dequeued_calls();
-        for (caller, call) in read {
-            if s.thread(caller as Tid).and_then(|t| t.call) == Some(call) {
-                thread::pi_donate(caller as Tid, me);
-            }
-        }
-    });
+    // (DC1: the check that the call is still the caller's and the edge are one take of the graph's lock; the caller's end of the call clears its call
+    // and revokes in one take too (`pi_call_end`), so a donation cannot outlive the call it was made for)
+    thread::pi_donate_for_call(caller as Tid, call, me);
 }
 
 pub(super) fn reply(frame: &mut crate::trap::TrapFrame, r: Reply) {
@@ -2227,7 +2432,7 @@ pub(super) fn dispatch(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    deferred: &mut Option<ksys::Deferred>,
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
     let creating = is_creating(n);
     let (r, kick) = with_state(|s| {
@@ -2235,7 +2440,7 @@ pub(super) fn dispatch(
             // (KSC6: a refusal an earlier call noted does not count for this one)
             s.objs.clear_short();
         }
-        let r = dispatch_in(s, n, a, staged, deferred);
+        let r = dispatch_in(s, n, a, staged, out);
         if creating {
             room_decide(s, &r);
         }
@@ -2263,7 +2468,7 @@ fn dispatch_in(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    deferred: &mut Option<ksys::Deferred>,
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
     let tid = thread::current();
     let Some(pid) = s.pid_of(tid) else {
@@ -2274,20 +2479,26 @@ fn dispatch_in(
     if let Some(status) = ksys::wide_argument_error(n, &a) {
         return fail(status);
     }
+    // (the tables the call changes, before anything that comes after `HT` in the order: `AS`, `JOBS`, the memory locks; a lookup takes none. Nearly every
+    // call changes the caller's table alone, which is taken through the record found below, not looked up again)
+    let mut _ht = super::htlocks::TableLocks::of_call_or_mine(s, pid, n, &a);
     let UserState {
         objs,
         procs,
-        irq_objs,
+        irq_owners,
         dtb_vmo,
         ..
     } = s;
     let dtb = *dtb_vmo;
     let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
+    if let super::htlocks::CallTables::Mine = _ht {
+        _ht = super::htlocks::CallTables::Held(super::htlocks::TableLocks::of_cell(&p.handles));
+    }
     // (T304, T204) the calls that touch no memory take none of the memory locks and not the caller's address space
     if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;
     }
-    wide_sections(objs, irq_objs, dtb, p, n, a, deferred)
+    wide_sections(objs, irq_owners, dtb, p, n, a, out)
 }
 
 /// The calls `narrow_sections` left: the kernel's own (before the section over memory, which they do not need), then the `ksys` calls over the
@@ -2295,22 +2506,22 @@ fn dispatch_in(
 #[inline(never)]
 fn wide_sections(
     objs: &mut ipc::Kobjs,
-    irq_objs: &mut [Option<kcore::object::ObjId>],
+    irq_owners: &kcore::irqown::IrqOwners,
     dtb: Option<(u64, u64)>,
     p: &mut ksys::Process,
     n: usize,
     a: [u64; 6],
-    deferred: &mut Option<ksys::Deferred>,
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
     match n {
         // (`DEBUG_WRITE` is answered in `syscall`, before this table: it holds the big lock only for the handle and the tally)
         nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, p, a),
         nr::RESOURCE_DTB => resource_dtb_call(objs, dtb, p, a),
         nr::TIMER_SET => timer_set_call(objs, p, a),
-        nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_objs, p, a),
+        nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_owners, p, a),
         nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
         nr::INTERRUPT_ACK => interrupt_ack_call(objs, p, a),
-        _ => ksys_section(objs, p, n, a, deferred).unwrap_or_else(|| fail(Status::BadSyscall)),
+        _ => ksys_section(objs, p, n, a, out).unwrap_or_else(|| fail(Status::BadSyscall)),
     }
 }
 
@@ -2352,7 +2563,7 @@ fn obj_section(
         a,
         &mut ksys::ObjCtx {
             objs,
-            handles: &mut p.handles,
+            handles: ksys::Handles::new(&p.handles),
             job: p.job,
             faults: ksys_faults(),
             timer: crate::thread::timer_env(n),
@@ -2370,16 +2581,17 @@ fn ledger_section(
     n: usize,
     a: [u64; 6],
 ) -> Reply {
-    let mut jobs = kmem::jobs();
+    // (the ledger lazily, OSP4 part 2: the call resolves its handles first, and OBJ comes before JOBS)
+    let mut jobs = kmem::lazy_jobs();
     let mut ctx = ksys::JobCtx {
         o: ksys::ObjCtx {
             objs,
-            handles: &mut p.handles,
+            handles: ksys::Handles::new(&p.handles),
             job: p.job,
             faults: ksys_faults(),
             timer: crate::thread::timer_env(n),
         },
-        jobs: jobs.jobs(),
+        jobs: &mut jobs,
     };
     ksys::ledger_call(call, a, &mut ctx)
 }
@@ -2393,16 +2605,28 @@ fn ksys_section(
     p: &mut ksys::Process,
     n: usize,
     a: [u64; 6],
-    deferred: &mut Option<ksys::Deferred>,
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Option<Reply> {
-    let as_cell = p.aspace.clone();
-    let _as = klock::aslock::AsCell::hold(&as_cell); // (the caller's address space, before the memory locks)
+    // (the caller's address space, taken at each reach of its memory and let go after it: after the object locks, before the memory locks, OSP4 part 2)
+    let mut space = ksys::Spaces::of_cell(&p.aspace);
+    ksys_section_in(objs, p, &mut space, (n, a), out)
+}
+
+/// `ksys_section`'s context, over the caller's space (a frame of its own: the space's record is the caller's).
+#[inline(never)]
+fn ksys_section_in(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    space: &mut ksys::Spaces,
+    (n, a): (usize, [u64; 6]),
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+) -> Option<Reply> {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
         objs,
-        handles: &mut p.handles,
+        handles: ksys::Handles::new(&p.handles),
         job: p.job,
-        aspace: as_cell.held_mut(),
+        aspace: space,
         mem: &mut mem,
         faults: ksys_faults(),
         timer: crate::thread::timer_env(n),
@@ -2410,8 +2634,9 @@ fn ksys_section(
         windows: crate::kmem::device_windows(),
         defer_out: true,
         deferred: None,
+        lent: None,
     };
-    ksys_calls(n, a, &mut ctx, deferred)
+    ksys_calls(n, a, &mut ctx, out)
 }
 
 /// `ksys_section`'s calls, on the context it built (a frame of its own: KT13).
@@ -2420,11 +2645,12 @@ fn ksys_calls(
     n: usize,
     a: [u64; 6],
     ctx: &mut ksys::Ctx<'_, kmem::DirectMap>,
-    deferred: &mut Option<ksys::Deferred>,
+    (deferred, lent): (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Option<Reply> {
     let r = ksys::ipc_call(n, a, ctx);
     if r.is_some() {
         core::mem::swap(deferred, &mut ctx.deferred);
+        *lent = ctx.lent.take();
         return r;
     }
     let r = ksys::vmo_call(n, a, ctx);
@@ -2458,14 +2684,14 @@ fn timer_set_record(
     p: &mut ksys::Process,
     a: &[u64; 6],
 ) -> Result<(kcore::timer::Spec, u64), Status> {
-    let as_cell = p.aspace.clone();
-    let _as = klock::aslock::AsCell::hold(&as_cell);
+    // (the caller's space taken at each copy, after the objects: OSP4 part 2)
+    let mut space = ksys::Spaces::of_cell(&p.aspace);
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
         objs,
-        handles: &mut p.handles,
+        handles: ksys::Handles::new(&p.handles),
         job: p.job,
-        aspace: as_cell.held_mut(),
+        aspace: &mut space,
         mem: &mut mem,
         faults: ksys_faults(),
         timer: thread::timer_env(nr::TIMER_SET),
@@ -2473,6 +2699,7 @@ fn timer_set_record(
         windows: crate::kmem::device_windows(),
         defer_out: false,
         deferred: None,
+        lent: None,
     };
     ksys::timer_set_read(a, &mut ctx)
 }
@@ -2523,7 +2750,7 @@ fn dtb_object(
     payer: kcore::job::Payer,
 ) -> Result<Handle, Status> {
     let mut mem = crate::vmofam::Session::call();
-    ksys::vmo_view_object(objs, &mut p.handles, &mut mem, id, payer)
+    ksys::vmo_view_object(objs, p.handles.held_mut(), &mut mem, id, payer)
 }
 
 /// Make the kernel's one retained copy of the device tree (T342, OD305), at boot after the user state: the tree's bytes with the firmware's seeds zeroed
@@ -2561,26 +2788,24 @@ fn scrubbed_dtb(blob: &[u8]) -> Option<Vec<u8>> {
 #[inline(never)]
 fn interrupt_create_call(
     objs: &mut ipc::Kobjs,
-    irq_objs: &mut [Option<kcore::object::ObjId>],
+    irq_owners: &kcore::irqown::IrqOwners,
     p: &mut ksys::Process,
     a: [u64; 6],
 ) -> Reply {
-    let (irq, payer) = match interrupt_create_check(objs, irq_objs, p, a) {
+    let (irq, payer) = match interrupt_create_check(objs, irq_owners, p, a) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let slot = irq as usize;
     // an identity on the calling hart's interrupt file first (IOMMU4: the kernel's choice, never source + 1), then the object
     if let Err(e) = crate::aia::take(irq as u32) {
         return fail(e);
     }
     match with_quota(payer, |q| {
-        ipc::interrupt_object_create_in(objs, &mut p.handles, irq as u32, q)
+        ipc::interrupt_object_create_in(objs, p.handles.held_mut(), irq as u32, q)
     }) {
         Ok((hd, obj)) => {
-            if let Some(s) = irq_objs.get_mut(slot) {
-                *s = Some(obj);
-            }
+            // (OSP5 item 4: the source's word names the object before the source is unmasked; the external-interrupt path reads it with no lock)
+            irq_owners.set(irq as u32, obj);
             crate::aia::enable(irq as u32);
             Ok((Some(hd.0), None))
         }
@@ -2598,7 +2823,7 @@ fn interrupt_create_call(
 #[inline(never)]
 fn interrupt_create_check(
     objs: &ipc::Kobjs,
-    irq_objs: &[Option<kcore::object::ObjId>],
+    irq_owners: &kcore::irqown::IrqOwners,
     p: &ksys::Process,
     a: [u64; 6],
 ) -> Result<(u64, kcore::job::Payer), Status> {
@@ -2608,11 +2833,12 @@ fn interrupt_create_check(
     if irq == 0 || irq > u64::from(u32::MAX) || !crate::aia::irq_allowed(irq as u32) {
         return Err(Status::InvalidArgs);
     }
-    let Some(&current) = irq_objs.get(irq as usize) else {
+    if !irq_owners.has(irq as u32) {
         return Err(Status::InvalidArgs);
-    };
-    let owned = matches!(current, Some(o)
-        if matches!(objs.get(o), Some(ipc::KObj::Interrupt(i)) if i.irq == irq as u32));
+    }
+    let owned = irq_owners
+        .owner(objs.shared().cells(), irq as u32)
+        .is_some_and(|o| ipc::interrupt_owns(objs, o, irq as u32));
     if owned {
         return Err(Status::BadState);
     }

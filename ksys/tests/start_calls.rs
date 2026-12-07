@@ -5,7 +5,6 @@ use abi::status::Status;
 use abi::user::{BASE, TOP};
 use kcore::aspace::{AddressSpace, Vmos};
 use kcore::frame::FrameDb;
-use kcore::handle::HandleTable;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Limits, Resource};
 use kcore::pagetable::{PageTable, Perms};
@@ -26,7 +25,7 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
             1,
             AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
         )),
-        handles: kcore::fbox::FBox::try_new(HandleTable::new(64))
+        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
             .ok()
             .expect("a handle table"),
         tag: kcore::asid::AsTag { asid: 1, gen: 1 },
@@ -106,7 +105,7 @@ fn world() -> W {
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
         &mut us.objs,
-        &mut p.handles,
+        p.handles.held_mut(),
         2,
         false,
         &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -143,7 +142,7 @@ impl W {
         let p = self.us.procs.get_mut(&1).unwrap();
         let (a, _b) = ipc::channel_create_in(
             &mut self.us.objs,
-            &mut p.handles,
+            p.handles.held_mut(),
             &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
@@ -196,7 +195,7 @@ impl W {
     /// A handle in process 2 (the target), as `process_clone_handles` would leave one.
     fn target_handle(&mut self) -> abi::Handle {
         let t = self.us.procs.get_mut(&2).unwrap();
-        ipc::event_create(&mut self.us.objs, &mut t.handles).unwrap()
+        ipc::event_create(&mut self.us.objs, t.handles.held_mut()).unwrap()
     }
     fn threads(&self, job: JobId) -> u64 {
         self.jobs.usage(job).unwrap().get(Resource::Threads)
@@ -217,11 +216,15 @@ fn the_channel_end_moves_in_as_handle_one_and_the_process_runs() {
         (ProcState::Running, 1, CODE, 99, SP)
     );
     assert!(
-        t.handles.get(abi::BOOTSTRAP_HANDLE).is_ok(),
+        t.handles.held_ref().get(abi::BOOTSTRAP_HANDLE).is_ok(),
         "handle 1 of the new process"
     );
     assert!(
-        w.us.procs[&1].handles.get(abi::Handle(bh)).is_err(),
+        w.us.procs[&1]
+            .handles
+            .held_ref()
+            .get(abi::Handle(bh))
+            .is_err(),
         "the caller no longer holds the end"
     );
     let st = &w.us.starts[&token];
@@ -250,6 +253,7 @@ fn the_error_rows_in_order() {
             .get_mut(&1)
             .unwrap()
             .handles
+            .held_mut()
             .duplicate(&mut w.us.objs, abi::Handle(w.ph), Rights::INSPECT)
             .unwrap();
     assert_eq!(
@@ -261,6 +265,7 @@ fn the_error_rows_in_order() {
             .get_mut(&1)
             .unwrap()
             .handles
+            .held_mut()
             .duplicate(&mut w.us.objs, abi::Handle(bh), Rights::READ)
             .unwrap();
     assert_eq!(
@@ -296,12 +301,16 @@ fn a_process_whose_table_holds_handles_is_not_started() {
     let bh = w.channel();
     let held = {
         let t = w.us.procs.get_mut(&2).unwrap();
-        ipc::event_create(&mut w.us.objs, &mut t.handles).unwrap()
+        ipc::event_create(&mut w.us.objs, t.handles.held_mut()).unwrap()
     };
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
     assert_eq!(w.us.procs[&2].state, ProcState::Created);
     assert!(
-        w.us.procs[&1].handles.get(abi::Handle(bh)).is_ok(),
+        w.us.procs[&1]
+            .handles
+            .held_ref()
+            .get(abi::Handle(bh))
+            .is_ok(),
         "the caller keeps the channel end"
     );
     assert_eq!(w.threads(JobId::ROOT), 0);
@@ -310,6 +319,7 @@ fn a_process_whose_table_holds_handles_is_not_started() {
         .get_mut(&2)
         .unwrap()
         .handles
+        .held_mut()
         .close(&mut w.us.objs, held)
         .unwrap();
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
@@ -329,15 +339,19 @@ fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing()
         .get_mut(&2)
         .unwrap()
         .handles
+        .held_mut()
         .close(&mut w.us.objs, used)
         .unwrap();
     let bh = w.channel();
-    let (before_len, caller_len) = (w.us.procs[&2].handles.len(), w.us.procs[&1].handles.len());
+    let (before_len, caller_len) = (
+        w.us.procs[&2].handles.held_mut().len(),
+        w.us.procs[&1].handles.held_mut().len(),
+    );
     assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::BadState));
-    let bytes_before = w.us.procs[&2].handles.slot_bytes();
+    let bytes_before = w.us.procs[&2].handles.held_mut().slot_bytes();
     let (token, prio) = w.start_with(w.ph, CODE, SP, 0, 77, NB).unwrap();
     assert_eq!(
-        w.us.procs[&2].handles.slot_bytes(),
+        w.us.procs[&2].handles.held_mut().slot_bytes(),
         bytes_before,
         "no room was reserved for a bootstrap handle"
     );
@@ -347,13 +361,17 @@ fn no_bootstrap_starts_a_process_whose_table_holds_handles_and_inserts_nothing()
         (t.state, t.threads_alive(), t.entry, t.arg, t.start_sp),
         (ProcState::Running, 1, CODE, 77, SP)
     );
-    assert_eq!(t.handles.len(), before_len, "nothing was inserted");
+    assert_eq!(
+        t.handles.held_mut().len(),
+        before_len,
+        "nothing was inserted"
+    );
     assert!(
-        t.handles.get(held).is_ok(),
+        t.handles.held_ref().get(held).is_ok(),
         "the clone's handle keeps its value"
     );
     assert_eq!(
-        w.us.procs[&1].handles.len(),
+        w.us.procs[&1].handles.held_mut().len(),
         caller_len,
         "nothing left the caller"
     );
@@ -378,16 +396,17 @@ fn no_bootstrap_does_not_reset_the_first_generation() {
         .get_mut(&2)
         .unwrap()
         .handles
+        .held_mut()
         .close(&mut w.us.objs, want)
         .unwrap();
     w.us.first_handle_gen = 12345;
     w.start_with(w.ph, CODE, SP, 0, 0, NB).unwrap();
     let t = w.us.procs.get_mut(&2).unwrap();
-    assert!(t.handles.get(held).is_ok());
-    let next = ipc::event_create(&mut w.us.objs, &mut t.handles).unwrap();
+    assert!(t.handles.held_ref().get(held).is_ok());
+    let next = ipc::event_create(&mut w.us.objs, t.handles.held_mut()).unwrap();
     assert_ne!(next, want, "a closed slot's old value is never reused (H2)");
     // (the closed slot is reused first; the next handle needs a slot never used, which is where the hook's generation would show)
-    let fresh = ipc::event_create(&mut w.us.objs, &mut t.handles).unwrap();
+    let fresh = ipc::event_create(&mut w.us.objs, t.handles.held_mut()).unwrap();
     assert!(
         (fresh.0 >> 24) < 12345,
         "the hook's generation was not applied: {:#x}",
@@ -401,9 +420,16 @@ fn no_bootstrap_for_an_empty_table_leaves_it_empty() {
     let mut w = world();
     w.start_with(w.ph, CODE, SP, 0, 5, NB).unwrap();
     let t = &w.us.procs[&2];
-    assert_eq!((t.state, t.handles.len()), (ProcState::Running, 0));
-    assert_eq!(t.handles.slot_bytes(), 0, "and no room was made for one");
-    assert!(t.handles.get(abi::BOOTSTRAP_HANDLE).is_err());
+    assert_eq!(
+        (t.state, t.handles.held_mut().len()),
+        (ProcState::Running, 0)
+    );
+    assert_eq!(
+        t.handles.held_mut().slot_bytes(),
+        0,
+        "and no room was made for one"
+    );
+    assert!(t.handles.held_ref().get(abi::BOOTSTRAP_HANDLE).is_err());
 }
 
 /// OD238: with the bit the bootstrap argument must be 0 (INVALID_ARGS: a channel passed would have nowhere to go), whatever it names, and the call
@@ -423,7 +449,11 @@ fn no_bootstrap_refuses_a_bootstrap_argument_and_keeps_the_other_rows() {
         "a bad handle value is not looked at: the argument is simply not 0"
     );
     assert!(
-        w.us.procs[&1].handles.get(abi::Handle(bh)).is_ok(),
+        w.us.procs[&1]
+            .handles
+            .held_ref()
+            .get(abi::Handle(bh))
+            .is_ok(),
         "the caller keeps the channel end"
     );
     // the process handle: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED come first
@@ -437,6 +467,7 @@ fn no_bootstrap_refuses_a_bootstrap_argument_and_keeps_the_other_rows() {
             .get_mut(&1)
             .unwrap()
             .handles
+            .held_mut()
             .duplicate(&mut w.us.objs, abi::Handle(w.ph), Rights::INSPECT)
             .unwrap();
     assert_eq!(
@@ -512,7 +543,7 @@ fn a_refused_no_bootstrap_start_changes_nothing() {
     assert_eq!(w.start_with(w.ph, CODE, SP, 0, 0, NB), Err(Status::Quota));
     assert_eq!(w.threads(tight), 0);
     assert_eq!(w.us.procs[&2].state, ProcState::Created);
-    assert!(w.us.procs[&2].handles.get(held).is_ok());
+    assert!(w.us.procs[&2].handles.held_ref().get(held).is_ok());
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
     w.start_with(w.ph, CODE, SP, 0, 0, NB).unwrap();
 }
@@ -524,8 +555,8 @@ fn every_refusal_changes_nothing() {
     let snapshot = |w: &W| {
         (
             w.threads(JobId::ROOT),
-            w.us.procs[&1].handles.len(),
-            w.us.procs[&2].handles.len(),
+            w.us.procs[&1].handles.held_mut().len(),
+            w.us.procs[&2].handles.held_mut().len(),
             w.us.procs[&2].state,
             w.us.starts.len(),
         )
@@ -584,11 +615,15 @@ fn a_job_that_denies_threads_refuses_the_start_and_changes_nothing() {
     let below = w.jobs.create(denying, Limits::UNLIMITED).unwrap();
     for j in [denying, below] {
         w.us.procs.get_mut(&2).unwrap().job = j;
-        let held = w.us.procs[&1].handles.len();
+        let held = w.us.procs[&1].handles.held_mut().len();
         assert_eq!(w.start(w.ph, CODE, SP, bh, 0), Err(Status::AccessDenied));
         assert_eq!(w.threads(j), 0, "no thread was charged");
         assert_eq!(w.us.procs[&2].state, ProcState::Created);
-        assert_eq!(w.us.procs[&1].handles.len(), held, "the end stayed");
+        assert_eq!(
+            w.us.procs[&1].handles.held_mut().len(),
+            held,
+            "the end stayed"
+        );
         assert!(w.us.starts.is_empty());
     }
     w.us.procs.get_mut(&2).unwrap().job = JobId::ROOT;
@@ -761,7 +796,11 @@ fn a_library_that_cannot_be_mapped_leaves_the_process_as_it_was() {
     assert_eq!(r.err(), Some(Status::NoMemory));
     assert_eq!(w.us.procs[&2].state, ProcState::Created);
     assert!(
-        w.us.procs[&1].handles.get(abi::Handle(bh)).is_ok(),
+        w.us.procs[&1]
+            .handles
+            .held_ref()
+            .get(abi::Handle(bh))
+            .is_ok(),
         "the caller still holds the end"
     );
     assert_eq!(w.threads(JobId::ROOT), 0, "no thread is charged");
@@ -818,7 +857,11 @@ fn a_library_whose_second_segment_is_refused_gives_everything_back() {
         "no record, table or frame is left charged or built, and no region is left"
     );
     assert_eq!(w.us.procs[&2].state, ProcState::Created);
-    assert!(w.us.procs[&1].handles.get(abi::Handle(bh)).is_ok());
+    assert!(w.us.procs[&1]
+        .handles
+        .held_ref()
+        .get(abi::Handle(bh))
+        .is_ok());
     assert_eq!(w.threads(tight), 0);
 }
 
@@ -987,7 +1030,11 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
     );
     assert_eq!(w.us.procs[&2].state, ProcState::Created, "nothing started");
     assert!(
-        w.us.procs[&1].handles.get(abi::Handle(bh)).is_ok(),
+        w.us.procs[&1]
+            .handles
+            .held_ref()
+            .get(abi::Handle(bh))
+            .is_ok(),
         "the caller still holds the end"
     );
     assert_eq!(w.threads(JobId::ROOT), 0);
@@ -1013,7 +1060,7 @@ fn the_start_record_is_a_versioned_ptr_size_record() {
             "size {size}"
         );
         assert!(
-            t.handles.get(abi::BOOTSTRAP_HANDLE).is_ok(),
+            t.handles.held_ref().get(abi::BOOTSTRAP_HANDLE).is_ok(),
             "the end the record names is handle 1"
         );
     }
@@ -1051,7 +1098,7 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
         vec![2],
         "the rest holds the target's space alone"
     );
-    ksys::process_start(
+    let mut sp = ksys::process_start(
         &mut w.us,
         &mut target,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -1061,4 +1108,11 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
     )
     .expect("the process starts");
     assert_eq!(w.us.procs[&2].state, ProcState::Running);
+    // (OSP4 part 2: the start lets the target's space go before it returns, the main stack noted; the kernel's spawner registers the thread
+    // with the call's spaces still in scope, and the registration takes objects (the room for the thread's exceptions), which come before AS)
+    assert!(
+        !target.is_held(),
+        "the target's space is let go before the thread is registered"
+    );
+    ksys::thread_registered_by_spawner(&mut w.us, 1000, &mut sp);
 }

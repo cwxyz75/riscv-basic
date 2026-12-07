@@ -6,10 +6,12 @@ use abi::status::Status;
 use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::fbox::FBox;
-use kcore::handle::HandleTable;
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
+
 use kcore::handle::MAX_SLOTS as MAX_HANDLES;
 use kcore::ipc::{self, Quota};
-use kcore::job::{Jobs, Resource, PROCESS_RECORD_BYTES};
+use kcore::job::{Resource, PROCESS_RECORD_BYTES};
 use kcore::pagetable::{PageTable, PhysMem};
 use kcore::Mm;
 use klock::aslock::AsCell;
@@ -17,45 +19,102 @@ use klock::aslock::AsCell;
 /// `process_create(job_handle) -> handle` (SYSCALLS.md): `a[0]` names the job the process is charged to (MANAGE), or 0 for the caller's own.
 /// `stack_hint` is where this process's `thread_spawn` stacks start looking for a gap (HD2: a random page of the stack arena's lower half, or its base).
 /// `kernel_half_ok` is whether the kernel's page-table half is still as snapshotted; `kernel` its table.
+///
+/// The three steps in one, for a caller that holds nothing across them (the host tests). The kernel runs them apart ([`process_create_charge`],
+/// [`process_create_build`], [`process_create_publish`]), holding its memory locks for the build alone: the charge and the publish take objects, and
+/// an object lock comes before `JOBS` and `FRAME` (OSP4 part 2, charge-then-publish).
 #[allow(clippy::too_many_arguments)] // (the machine's parts, as the other calls take them)
 #[inline(never)]
 pub fn process_create<M: PhysMem>(
     us: &mut UserState,
     mm: &mut Mm<M>,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     kernel: &PageTable,
     kernel_half_ok: bool,
     me: u64,
     stack_hint: u64,
     a: [u64; 6],
 ) -> Result<u64, Status> {
+    let payer = process_create_charge(us, jobs, kernel_half_ok, me, a)?;
+    let built = process_create_build(us, mm, jobs, kernel, payer, stack_hint)?;
+    process_create_publish(us, jobs, &mut |t| PageTable::destroy_user(t, mm), me, built)
+}
+
+/// What [`process_create_build`] made, before the process's object exists: the payer charged, the page table and the record.
+#[must_use = "a built process is published or undone (`process_create_publish` does both)"]
+pub struct CreateBuilt {
+    payer: kcore::job::Payer,
+    table: PageTable,
+    record: FBox<Process>,
+}
+
+/// `process_create`'s first step: the backstops, then the payer named by `a[0]` (its handle is looked up: objects are taken) charged a process, its
+/// record and its root table's frame. The ledger is reached through `jobs` charge by charge (OSP4 part 2: hold no `JOBS` across it).
+#[inline(never)]
+pub fn process_create_charge(
+    us: &UserState,
+    jobs: &mut dyn JobsAt,
+    kernel_half_ok: bool,
+    me: u64,
+    a: [u64; 6],
+) -> Result<kcore::job::Payer, Status> {
     if us.procs.len() >= us.backstops.processes || !kernel_half_ok {
         return Err(Status::NoMemory);
     }
-    let payer = charge_create(us, jobs, me, a[0])?;
+    charge_create(us, jobs, me, a[0])
+}
+
+/// `process_create`'s second step, under the memory locks and taking no object: the page table, room in the job's index, and the record. On `Err`
+/// what [`process_create_charge`] charged goes back.
+#[inline(never)]
+pub fn process_create_build<M: PhysMem>(
+    us: &mut UserState,
+    mm: &mut Mm<M>,
+    jobs: &mut dyn JobsAt,
+    kernel: &PageTable,
+    payer: kcore::job::Payer,
+    stack_hint: u64,
+) -> Result<CreateBuilt, Status> {
     let job = payer.job();
     let Some(table) = PageTable::new_with_kernel_half(mm, kernel) else {
         give_back(jobs, job);
         return Err(Status::NoMemory);
     };
     // (room in the index of the job's processes, for the job and every job above it: the insert in `publish` allocates nothing, T335 F)
-    if jobs.reserve_member(job).is_err() {
+    if jobs.at(|jl| jl.reserve_member(job)).is_err() {
         PageTable::destroy_user(table, mm);
         give_back(jobs, job);
         return Err(Status::NoMemory);
     }
     // (KT9, T177: everything that can fail for want of memory comes first, before the object exists; what follows allocates nothing. The cell comes from the
     // pool, the record and its handle table are fallible boxes, the table has room)
-    let tag = us.asids.alloc();
-    let record = match make_record(us, tag, job, stack_hint) {
-        Ok(r) => r,
+    let tag = us.asid_allocator().alloc();
+    match make_record(us, tag, job, stack_hint) {
+        Ok(record) => Ok(CreateBuilt {
+            payer,
+            table,
+            record,
+        }),
         Err(e) => {
             PageTable::destroy_user(table, mm);
             give_back(jobs, job);
-            return Err(e);
+            Err(e)
         }
-    };
-    let h = publish(us, mm, jobs, (me, payer), table, record)?;
+    }
+}
+
+/// `process_create`'s last step, holding no memory lock: the process's object and the creator's handle, the record put in the table, and the job's
+/// signals. On `Err` everything goes back; the page table through `drop_table` (the caller takes its memory locks for it, after the objects).
+#[inline(never)]
+pub fn process_create_publish(
+    us: &mut UserState,
+    jobs: &mut dyn JobsAt,
+    drop_table: &mut dyn FnMut(PageTable),
+    me: u64,
+    built: CreateBuilt,
+) -> Result<u64, Status> {
+    let job = built.payer.job();
+    let h = publish(us, jobs, drop_table, me, built)?;
     // (the job and its ancestors have a process now: their NO_PROCESSES falls, T308)
     ipc::sync_job_signals(&mut us.objs, jobs, job);
     Ok(h)
@@ -66,7 +125,7 @@ pub fn process_create<M: PhysMem>(
 #[inline(never)]
 fn charge_create(
     us: &UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     me: u64,
     a0: u64,
 ) -> Result<kcore::job::Payer, Status> {
@@ -80,38 +139,44 @@ fn charge_create(
         (a0, abi::deny::PROCESS),
     )?;
     let job = payer.job();
-    jobs.charge(job, Resource::Processes, 1)
-        .map_err(crate::job_status)?;
-    // the kernel's record of the process (T294)
-    if let Err(e) = jobs.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES) {
-        jobs.credit(job, Resource::Processes, 1);
-        return Err(crate::job_status(e));
-    }
-    // and its root page table, a frame of kernel memory (OD152: kernel bytes that take the machine's commit)
-    if let Err(e) = jobs.charge_frames(job, 1) {
-        jobs.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
-        jobs.credit(job, Resource::Processes, 1);
-        return Err(crate::job_status(e));
-    }
-    jobs.retain(job);
+    // (the three charges and their rollback in one take of the ledger: all or nothing against another hart's charges, J1)
+    jobs.at(|jl| {
+        jl.charge(job, Resource::Processes, 1)?;
+        // the kernel's record of the process (T294)
+        if let Err(e) = jl.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES) {
+            jl.credit(job, Resource::Processes, 1);
+            return Err(e);
+        }
+        // and its root page table, a frame of kernel memory (OD152: kernel bytes that take the machine's commit)
+        if let Err(e) = jl.charge_frames(job, 1) {
+            jl.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
+            jl.credit(job, Resource::Processes, 1);
+            return Err(e);
+        }
+        jl.retain(job);
+        Ok(())
+    })
+    .map_err(crate::job_status)?;
     Ok(payer)
 }
 
 /// What `charge_create` charged, given back.
-fn give_back(jobs: &mut Jobs, job: kcore::job::JobId) {
-    jobs.credit_frames(job, 1);
-    jobs.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
-    jobs.credit(job, Resource::Processes, 1);
-    jobs.release(job);
+fn give_back(jobs: &mut dyn JobsAt, job: kcore::job::JobId) {
+    jobs.at(|jl| {
+        jl.credit_frames(job, 1);
+        jl.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
+        jl.credit(job, Resource::Processes, 1);
+        jl.release(job);
+    });
 }
 
 /// Everything `process_create` took goes back: the clock, the address space's cell (it is the record's alone: it goes back to the pool, and the rest of the
 /// record is dropped in its box, not copied out: KT13), the page table and the job's charge.
 #[inline(never)]
-fn undo_publish<M: PhysMem>(
+fn undo_publish(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    jobs: &mut Jobs,
+    drop_table: &mut dyn FnMut(PageTable),
+    jobs: &mut dyn JobsAt,
     job: kcore::job::JobId,
     table: PageTable,
     record: FBox<Process>,
@@ -120,7 +185,7 @@ fn undo_publish<M: PhysMem>(
     us.clocks.free(record.clock);
     drop(record);
     us.as_pool.push(cell);
-    PageTable::destroy_user(table, mm);
+    drop_table(table);
     give_back(jobs, job);
 }
 
@@ -128,44 +193,62 @@ fn undo_publish<M: PhysMem>(
 /// table under the object's koid, which is the process's id (KERNEL-V1-SPEC 3.3, CNT1: the koid admission is the id's refusal, so a process id is never
 /// issued twice and the counter never wraps; allocates nothing after the object). On `Err` everything `process_create` took goes back. A frame of its own (KT13).
 #[inline(never)]
-fn publish<M: PhysMem>(
+fn publish(
     us: &mut UserState,
-    mm: &mut Mm<M>,
-    jobs: &mut Jobs,
-    (me, payer): (u64, kcore::job::Payer),
-    table: PageTable,
-    mut record: FBox<Process>,
+    jobs: &mut dyn JobsAt,
+    drop_table: &mut dyn FnMut(PageTable),
+    me: u64,
+    built: CreateBuilt,
 ) -> Result<u64, Status> {
+    let CreateBuilt {
+        payer,
+        table,
+        record,
+    } = built;
     let job = payer.job();
     let UserState { objs, procs, .. } = us;
     let Some(creator) = procs.get_mut(&me) else {
         // (the creator is gone: everything `process_create` took goes back all the same, the clock and the cell included)
-        undo_publish(us, mm, jobs, job, table, record);
+        undo_publish(us, drop_table, jobs, job, table, record);
         return Err(Status::BadState);
     };
     let (handle, obj, pid) = match ipc::process_object_create_own_in(
         objs,
-        &mut creator.handles,
+        creator.handles.held_mut(),
         true,
         &mut Quota::new(jobs, payer),
     ) {
         Ok(x) => x,
         Err(e) => {
-            undo_publish(us, mm, jobs, job, table, record);
+            undo_publish(us, drop_table, jobs, job, table, record);
             return Err(e);
         }
     };
+    install(objs, procs, record, table, (pid, job, obj));
+    jobs.at(|jl| jl.add_member(job, pid));
+    Ok(handle.0)
+}
+
+/// The record armed for process `pid` (its space, its table's lock instance, its object and clock) and put in the table: allocates nothing (the room was
+/// reserved). A frame of its own (KT13).
+#[inline(never)]
+fn install(
+    objs: &mut ipc::Kobjs,
+    procs: &mut crate::ProcTable,
+    mut record: FBox<Process>,
+    table: PageTable,
+    (pid, job, obj): (u64, kcore::job::JobId, kcore::object::ObjId),
+) {
     // (every key of the table is the koid of a process object that was made, and koids are never issued twice: no entry is there already)
     debug_assert!(
         !procs.contains_key(&pid),
         "a process id is a koid, issued once"
     );
     arm_space(&mut record, table, (pid, job));
+    record.handles.set_pid(pid);
     record.obj = Some(obj);
     ipc::process_set_clock(objs, obj, record.clock);
     procs.insert_reserved(pid, record);
-    jobs.add_member(job, pid);
-    Ok(handle.0)
 }
 
 /// The record's pooled cell armed with the process's address space, metered to its job (its regions' records and tables are charged to it: T297). A pooled
@@ -189,9 +272,12 @@ fn make_record(
 ) -> Result<FBox<Process>, Status> {
     us.procs.reserve(1).map_err(|_| Status::NoMemory)?;
     let cell = us.as_pool.pop().ok_or(Status::NoMemory)?;
-    let Ok(handles) = FBox::try_new(HandleTable::with_growth(
+    // (its lock's instance is the process id, which the process object gives when it is made: `set_pid`, in `publish`)
+    let Ok(handles) = FBox::try_new(klock::htcell::HtCell::new(
+        0,
         MAX_HANDLES,
         cell.handle_growth().clone(),
+        cell.handle_dir().clone(),
     )) else {
         us.as_pool.push(cell);
         return Err(Status::NoMemory);

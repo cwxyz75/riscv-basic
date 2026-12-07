@@ -1,7 +1,9 @@
 //! The collector (KSC6, OD297 layer 4, KERNEL-V1-SPEC 4.6 as amended on 2026-12-05, INVARIANTS SW1): a kernel thread that runs the reachability passes
 //! that free objects nothing can reach (cycles of channel ends queued in each other's channels), so that **no system call and no process exit runs a pass**.
 //!
-//! * **Triggers only ask.** A creating call that finds the object count past the threshold of the last pass (`Registry::collect_due`), a teardown whose drain no
+//! * **The pass looks only at what is in flight** (OSP6, OD297 layer 3, OD324: `kcore::collect`): trial deletion over the objects whose every reference is in a
+//!   queued message, so its cost is what is in flight, not what is live. Its state is [`PASS`], under its own lock.
+//! * **Triggers only ask.** A call that finds the objects in flight past the threshold of the last pass (`Registry::collect_due`), a teardown whose drain no
 //!   pass has begun after (`Registry::request_pass_after`), a creation short of room (`Registry::room_step`), the memory-pressure level at LOW or CRITICAL
 //!   (`Registry::on_pressure`) and the refusal of one of the five calls that answer at once (`Registry::on_refusal`, SFU7, OD306) set the registry's `wanted` flag, in the section
 //!   that made the decision, and wake the thread. The thread sleeps in `wait_deadline_private`, which looks at the flag under the big lock and, finding
@@ -18,7 +20,8 @@
 //!   (`trap::room_restart`, the pattern of the fence's restart, OD284); it answers QUOTA or NO_MEMORY only when a pass that began after its shortage has ended
 //!   and freed nothing. So a busy system cannot starve the collection that a refusal waits for (the work is lent to the waiter, as the fence lends its waiter's
 //!   priority to a walker), and an idle one runs the passes that nothing waits for.
-//! * **Nothing here takes a lock of its own**: the thread takes the object lock once for each unit, as a system call does, and never holds it across a unit.
+//! * **One lock of its own** ([`PASS`], class `Collector`): the thread takes the object lock once for each unit, as a system call does, and the collector's
+//!   lock inside it; it holds neither across a unit.
 
 use super::*;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +43,17 @@ pub const SLICE_BUDGET: usize = 256;
 
 /// The collector thread's id (0 before it is made).
 static TID: AtomicU64 = AtomicU64::new(0);
+
+/// The in-flight collector's state (OSP6, `kcore::collect::Pass`): its own lock, class `Collector` (after `OBJ0`, before `HT` and `OBJ`: a pass takes
+/// objects under it), taken by the collector thread and by a creating call short of room (`help`), never on a hot path.
+static PASS: klock::Spin<kcore::collect::Pass, crate::bkl::Machine> =
+    klock::Spin::new(klock::Class::Collector, 0, kcore::collect::Pass::new());
+
+/// `f` on the collector's state, under its lock (`Collector`); called inside the object domain's section (`OBJ0` is before it in the order).
+pub(super) fn with_pass<R>(f: impl FnOnce(&mut kcore::collect::Pass) -> R) -> R {
+    let mut g = PASS.lock();
+    f(&mut g)
+}
 
 /// Passes begun, and slices run, by the collector thread and by creating calls that were short of room (`debug_stat` 320 to 323: the suite's check that no
 /// call pays for a pass reads them), and the passes that ended (324).
@@ -94,7 +108,8 @@ pub fn lift_in_section(urgent: bool) {
 
 /// The collector's triggers, **in the section of the call or the commit that saw them** (the registry's flag is set and the thread lifted there; the caller wakes it
 /// after the section when this says so: no wait, no pass, no slice and no other lock). Three, all of which only ask:
-/// * the object count past the threshold of the last pass, for the six creating calls (`creating`, KSC6), lifting when it is half as much again (`overdue`);
+/// * the objects in flight past the threshold of the last pass (OSP6, OD324: `Registry::trigger_count`), for every call of the full path, lifting when it is
+///   half as much again (`overdue`);
 /// * the memory-pressure level (SFU7, OD306), whatever the call: LOW asks, CRITICAL asks and lifts (`Registry::on_pressure`; the level is memd's, `ledger::PRESSURE`);
 /// * the refusal of one of the five calls that answer QUOTA or NO_MEMORY at once (`status`: the answer's, if it was one; `ksys::ask_on_refusal`): asks and lifts.
 ///   The last two ask only when an event came after the latest pass began (`Registry::garbage_possible`): there is something a pass could free.
@@ -106,7 +121,10 @@ pub(super) fn triggers(
 ) -> bool {
     let mut wake = false;
     let mut lift = false;
-    if creating {
+    // (OSP6: the trigger counts the objects in flight, which any call that moves handles changes (a write, a call, a read, a close that destroys a
+    // channel), so every call of the full path looks; a hot write past it comes here (`Full::Collect`). Under KSC6's live trigger, the negative
+    // control, only the creating calls did)
+    if creating || !kcore::object::LIVE_TRIGGER {
         wake |= s.objs.collect_due();
         lift |= s.objs.overdue();
     }
@@ -153,7 +171,9 @@ pub(super) fn refused_in_section(
 
 /// Is a pass running or asked for? (The end-of-suite checks and the suite's waits.)
 pub fn busy() -> bool {
-    locked_state(|s| s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0)
+    locked_state(|s| {
+        s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0 || s.objs.leaks_unswept()
+    })
 }
 
 /// Count one unit of work done by the collector (`by_caller` false) or by a creating call's round.
@@ -189,7 +209,7 @@ fn main(_: usize) {
         // (the lift ends when the pass it was asked for has ended and nothing asks again, the count is under the mark and the level is not CRITICAL (`Registry::lift_wanted`):
         // it is lowered in the section that read that)
         let unit = locked_state(|s| {
-            let unit = s.collect_unit(SLICE_BUDGET);
+            let unit = with_pass(|p| s.collect_unit(p, SLICE_BUDGET));
             if !s.objs.lift_wanted(crate::ledger::PRESSURE.level())
                 && BOOSTED.swap(false, Ordering::AcqRel)
             {
@@ -215,7 +235,7 @@ fn main(_: usize) {
 /// One round of a creating call that is short of room (`trap::room_restart`): begin the pass if none runs, or run one slice of it, in a section of its own.
 /// (the registry's `room_step`, asked in the section that refused the call, decides when the call answers).
 pub fn help() {
-    let unit = locked_state(|s| s.help_unit(SLICE_BUDGET));
+    let unit = locked_state(|s| with_pass(|p| s.help_unit(p, SLICE_BUDGET)));
     count(unit, true);
     // (the collector is asked as well: on another hart it runs the pass beside the call)
     kick();

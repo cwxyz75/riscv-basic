@@ -496,7 +496,7 @@ fn run(seed: u64, cov: &mut Cov) {
         }
         // --- the ports and the words
         for id in nw.reg.live_ids().iter().copied() {
-            if matches!(nw.reg.get(id), Some(KObj::Port(_))) {
+            if nw.reg.with_obj(id, |o| matches!(o, KObj::Port(_))) == Some(true) {
                 if !port_ready_list(&nw.reg, id).is_empty() {
                     cov.port_lists_nonempty += 1;
                 }
@@ -547,7 +547,7 @@ fn run(seed: u64, cov: &mut Cov) {
                     continue;
                 };
                 let obj = nw.tables[ti].get(h).unwrap().obj;
-                let is_port = matches!(nw.reg.get(obj), Some(KObj::Port(_)));
+                let is_port = nw.reg.with_obj(obj, |o| matches!(o, KObj::Port(_))) == Some(true);
                 let kind = if is_port && rng.chance(60) {
                     Kind::Poller(signals::READABLE)
                 } else if is_port {
@@ -740,10 +740,11 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             }
             3..=5 if !chans.is_empty() => {
                 let h = pick_pair(&mut rng, &chans);
-                let peer = w.tables[t]
-                    .get(h)
-                    .ok()
-                    .and_then(|e| kcore::object::Object::peer(w.reg.get(e.obj)?));
+                let peer = w.tables[t].get(h).ok().and_then(|e| {
+                    w.reg
+                        .with_obj(e.obj, |o| kcore::object::Object::peer(o))
+                        .flatten()
+                });
                 if channel_write(&mut w.reg, &mut w.tables[t], h, b"m", &[]).is_ok() {
                     // (a message arrived at the peer's end: READABLE is asserted, whether or not it was already 1)
                     explicit.push((peer.unwrap(), signals::READABLE));
@@ -755,10 +756,11 @@ fn run_edge(seed: u64, cov: &mut Cov) {
             }
             7 | 8 if !socks.is_empty() => {
                 let h = pick_pair(&mut rng, &socks);
-                let peer = w.tables[t]
-                    .get(h)
-                    .ok()
-                    .and_then(|e| kcore::object::Object::peer(w.reg.get(e.obj)?));
+                let peer = w.tables[t].get(h).ok().and_then(|e| {
+                    w.reg
+                        .with_obj(e.obj, |o| kcore::object::Object::peer(o))
+                        .flatten()
+                });
                 if let Ok(n) = socket_write(&mut w.reg, &w.tables[t], h, &[1u8; 50]) {
                     if n > 0 {
                         explicit.push((peer.unwrap(), signals::READABLE));

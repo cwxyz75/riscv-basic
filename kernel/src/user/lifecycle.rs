@@ -1,6 +1,7 @@
 //! A user thread's life: its first code, ending a process, the kernel's own probes of kill, stop and interrupt.
 
 use super::*;
+use kcore::job::JobsAt;
 use kcore::sched2::MS;
 
 pub(super) fn user_thread_main(token: usize) {
@@ -238,11 +239,12 @@ pub(super) fn teardown(pid: u64) -> i32 {
 #[inline(never)]
 fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
     any_state(|s| {
-        let mut jobs_g = kmem::jobs();
-        let jobs = jobs_g.parts();
-        jobs.jobs.credit(job, Resource::Processes, 1);
-        ipc::sync_job_signals(&mut s.objs, jobs.jobs, job);
-        jobs.jobs.release(job);
+        // (`JOBS` for each step alone, OSP4 part 2: the job's signals take its object, and OBJ comes before JOBS; the big lock holds the three
+        // steps together for every reader of the ledger's counts)
+        let mut jobs = kmem::lazy_jobs();
+        jobs.with(&mut |j| j.credit(job, Resource::Processes, 1));
+        ipc::sync_job_signals(&mut s.objs, &mut jobs, job);
+        jobs.with(&mut |j| j.release(job));
         if let Some(obj) = obj {
             ipc::process_mark_terminated(&mut s.objs, obj, code);
         }
@@ -271,7 +273,7 @@ pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
         done,
         || {
             TEARDOWN_WAITER.store(me, Ordering::Release);
-            true
+            thread::Registered::Yes
         },
         deadline,
     );
@@ -294,7 +296,7 @@ fn end_threads(s: &mut UserState, p: &Process) {
     for tid in p.live_tids.iter() {
         // (its exception room goes back to its job: T257)
         let tobj = s
-            .unregister_thread(*tid, kmem::jobs().jobs())
+            .unregister_thread(*tid, &mut kmem::lazy_jobs())
             .and_then(|t| t.obj);
         ipc::thread_cpu_final(&mut s.objs, tobj, p.obj, thread::cpu_ns(*tid));
         // (OF2: a timer on the thread's CPU clock fires once, whether or not its deadline was reached, and is disarmed)
@@ -362,7 +364,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
     // it never starts, up to its job's limit, had each one of them end only after its own sweep, some nine milliseconds apiece, and the job's charge for
     // the program, which is credited last, came back that much later)
     let leaves_nothing = process.state == ProcState::Created
-        && process.handles.is_empty()
+        && process.handles.with_table(|t| t.is_empty())
         && process.kernel_end.is_none()
         && process.exc_channel.is_none()
         && process.live_tids.is_empty();
@@ -370,7 +372,11 @@ pub(super) fn teardown_objects(process: &mut Process) {
     // The last slice reads the sweep number (T265): any sweep that begins after it no longer has these handles among its roots.
     let mark = loop {
         let done = locked_state(|s| {
-            let done = process.handles.drain_some(&mut s.objs, TEARDOWN_HANDLES);
+            // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
+            let done = process
+                .handles
+                .lock()
+                .drain_some(&mut s.objs, TEARDOWN_HANDLES);
             if done {
                 if let Some(end) = process.kernel_end.take() {
                     let _ = s.ktable.close_bounded(&mut s.objs, end);
@@ -387,7 +393,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
                     let _ = s.ktable.close_bounded(&mut s.objs, end);
                 }
                 // (the process's handles were drained: a job exception channel it held the user end of is reaped now)
-                ksys::exception::reap_closed_job_channels(s);
+                ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
                 return Some(s.objs.sweep_epoch());
             }
             None
@@ -412,7 +418,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
             irq::window();
         }
         if !locked_state(|s| {
-            ksys::exception::reap_closed_job_channels(s);
+            ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
             s.objs.owed() > 0
         }) {
             break;
@@ -474,6 +480,9 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // and went offline since has flushed; OD158 (1), TLB2: each chunk's shootdown below reaches these)
     // (OD279: the bits stay in the vacated cell, which keeps them until it is armed again, so no set is made here: a teardown allocates nothing it cannot be refused)
     let asids = process.aspace.asids().snapshot_after_change();
+    // (OSP5 item 3, PT2: a walker that found the process's header before `teardown_take` removed it took a share of the cell with no lock; the cell is
+    // vacated only after a grace period, when no such walker can still be about to take one, and after every share it took was dropped)
+    wait_walkers(pid, &process.aspace);
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
     {
         let ran = process.aspace.ran_on().after_change();
@@ -489,7 +498,52 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // stack, KT13; once the box is gone the pool's cell has this one holder again)
     let cell = alloc::sync::Arc::clone(&process.aspace);
     drop(process);
+    // (OSP3: the cells the process's table published are taken out of the pooled cell and retired through the epoch, so that the next process to use the
+    // cell starts with none: a reader that began before this has finished with them before they are freed)
+    cell.reset_handle_dir();
     any_state(|s| s.return_as_cell(cell));
+}
+
+/// The looks one call of `klock::ptab::wait_walkers` makes (a share lasts one visit, a few microseconds, held with interrupts off; each look after the
+/// first is a switch point).
+const WALKERS_LOOKS: u64 = 4096;
+/// How long `wait_walkers` waits before it says so on the console, and again each time as long again (a second).
+const WALKERS_PATIENCE_NS: u64 = 1_000 * MS;
+/// How long it waits before it gives up (a minute: a share held that long is a kernel bug, one that would have made `vacate` panic before).
+const WALKERS_GIVE_UP_NS: u64 = 60_000 * MS;
+
+/// Wait until no walker holds a share of process `pid`'s cell (OSP5 item 3, INVARIANTS PT2, `klock::ptab::wait_walkers`): a grace period of the epoch
+/// (every section that could have read the removed header has ended), then the cell's count back to the record's own. Holds no lock (the caller let the
+/// big lock go): a walker it waits for needs only its own space's and family's locks. Between looks a switch point. Allocates nothing. A wait past its
+/// patience is said on the console (pid, grace, shares out, looks) and waited again; past `WALKERS_GIVE_UP_NS` it panics with the same.
+#[inline(never)]
+#[allow(clippy::panic)] // INVARIANT: a walker's share lasts one visit; one held for a minute is a kernel bug, which the panic names (as `vacate`'s did)
+fn wait_walkers(pid: u64, cell: &alloc::sync::Arc<klock::aslock::AsCell>) {
+    let mut q = klock::ptab::KernelQuiesce(|_round: u64| irq::window());
+    // (the shares other than the record's own; no weak reference is ever made to a cell)
+    let shares = || alloc::sync::Arc::strong_count(cell).saturating_sub(1);
+    let start = thread::now_ns();
+    let mut next_word = start.saturating_add(WALKERS_PATIENCE_NS);
+    while let Err(stuck) = klock::ptab::wait_walkers(&mut q, shares, WALKERS_LOOKS) {
+        let now = thread::now_ns();
+        if now < next_word {
+            continue;
+        }
+        next_word = now.saturating_add(WALKERS_PATIENCE_NS);
+        let _ = writeln!(
+            Console,
+            "kernel: teardown of process {pid} waits for walkers: grace over {}, shares {}, {} ms",
+            stuck.grace_over,
+            stuck.shares,
+            now.saturating_sub(start) / MS
+        );
+        if now.saturating_sub(start) >= WALKERS_GIVE_UP_NS {
+            panic!(
+                "teardown of process {pid}: a walker's share of its address space was never dropped ({} out)",
+                stuck.shares
+            );
+        }
+    }
 }
 
 /// `teardown_memory`, part 1.
@@ -642,6 +696,8 @@ fn teardown_vmo_release(id: u64) {
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
 fn teardown_credits(pid: u64, process: &Process) {
+    // (the table's charge is read before `JOBS` is taken: `HT` comes first)
+    let table_charge = process.handles.with_table(|t| t.charged());
     let mut j_g = kmem::jobs();
     let k = j_g.parts();
     // (the root and the tables of its regions, as `teardown_take` counted them)
@@ -653,11 +709,8 @@ fn teardown_credits(pid: u64, process: &Process) {
         Resource::KernelBytes,
         regions.saturating_mul(kcore::job::REGION_RECORD_BYTES),
     );
-    k.jobs.credit(
-        process.job,
-        Resource::KernelBytes,
-        process.handles.charged(),
-    );
+    k.jobs
+        .credit(process.job, Resource::KernelBytes, table_charge);
     k.jobs.credit(
         process.job,
         Resource::KernelBytes,
@@ -765,7 +818,7 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
     if let Some(o) = tobj {
         ipc::thread_mark_terminated(objs, o, code);
     }
-    credit_thread(kmem::jobs().jobs(), p.job);
+    credit_thread(&mut kmem::lazy_jobs(), p.job);
     if !whole {
         // (a whole-process exit leaves the stacks to the teardown)
         free_spawn_stack(p, tid);
@@ -805,8 +858,9 @@ fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
 #[inline(never)]
 fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::object::ObjId>)> {
     crate::fp::thread_gone(tid);
+    thread::set_obs_rec(tid, None);
     s.objs.obs_retire(tid);
-    let rec = s.unregister_thread(tid, kmem::jobs().jobs()); // (its exception room goes back to its job: T257)
+    let rec = s.unregister_thread(tid, &mut kmem::lazy_jobs()); // (its exception room goes back to its job: T257)
     sync_interrupts(s);
     sync_suspends(s);
     rec.map(|r| (r.pid, r.obj))
@@ -857,12 +911,15 @@ pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
             return;
         };
         let job = p.job;
-        let mut j_g = kmem::jobs();
-        let j = j_g.parts();
-        p.handles.settle_growth(|n| {
-            j.jobs
-                .charge(job, kcore::job::Resource::KernelBytes, n)
-                .is_ok()
+        // (the table's lock before `JOBS`: the call that ran may hold it still, which `with_table_mut` goes by)
+        p.handles.with_table_mut(|t| {
+            let mut j_g = kmem::jobs();
+            let j = j_g.parts();
+            t.settle_growth(|n| {
+                j.jobs
+                    .charge(job, kcore::job::Resource::KernelBytes, n)
+                    .is_ok()
+            });
         });
     });
 }
@@ -900,7 +957,7 @@ pub(super) fn park_while_stopped() {
             // (KSC2, K6: this hart publishes the process and reads its attention word **before** the marks below: a kill, stop or suspend that lands after
             // this is told to this hart by its kick, or moves the word this hart will find moved at its next trap. A pass after a sleep, perhaps on another
             // hart, publishes there)
-            super::trap::publish_running(pid.unwrap_or(0), p.map(|p| &p.aspace));
+            super::trap::publish_running(pid.unwrap_or(0), p.map(|p| (&p.aspace, &*p.handles)));
             (
                 p.and_then(|p| p.killed),
                 p.is_some_and(|p| p.stopped),
@@ -964,9 +1021,16 @@ pub(super) fn sync_interrupts(s: &UserState) {
     INTERRUPT_FLAGS.store(s.n_interrupts, Ordering::Release);
 }
 
-/// Record the size of the suspend table after a change (under the big lock).
+/// How many threads have register writes left for them (`thread_write_state` on a parked thread): a copy of `UserState::n_pending_regs`, kept by
+/// `sync_suspends`, read with no lock by the return to user mode (`trap::activate_current`, OSP7): a return that may have writes to apply takes the
+/// slow way.
+pub(super) static PENDING_REGS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Record the size of the suspend table, and the count of threads with pending register writes, after a change (under the big lock).
 pub(super) fn sync_suspends(s: &UserState) {
     SUSPEND_STATES.store(s.n_suspended, Ordering::Release);
+    PENDING_REGS.store(s.n_pending_regs, Ordering::Release);
 }
 
 /// Called before a thread blocks in a call: a thread that was suspended after it entered the call has stopped where it is (SUSPENDED rises).

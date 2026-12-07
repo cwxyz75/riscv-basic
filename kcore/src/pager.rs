@@ -39,7 +39,9 @@ struct Wait {
 /// (`take_woken`) once it let go of its locks.
 #[derive(Default)]
 pub struct Pagers {
-    pagers: FMap<u64, ()>,
+    /// The live pagers, each with its object (OSP5 item 4: the pager's own state, its request channel's kernel end, is in the object, under its `OBJ`;
+    /// this names the object for a path that knows the pager only by id: a fault's need, a VMO's pager, a notice).
+    pagers: FMap<u64, crate::object::ObjId>,
     /// One entry per waiting thread, in no order: a vector with room for every thread (a tree would need nodes at a wait).
     waits: ChunkVec<(Tid, Wait)>,
     /// Requests not yet written to their pager's channel (it was full), oldest first, all pagers: at most one per page waited for.
@@ -64,6 +66,11 @@ impl Pagers {
         self.woken
             .try_reserve(n.saturating_sub(self.woken.len()))
             .map_err(|_| NoMem)
+    }
+
+    /// Are threads waiting to be woken (`take_woken` would hand some out)?
+    pub fn has_woken(&self) -> bool {
+        !self.woken.is_empty()
     }
 
     /// Move up to `out.len()` of the threads whose wait ended into `out` (the caller wakes them after it let go of its locks); returns how many.
@@ -93,14 +100,29 @@ impl Pagers {
         self.pagers.reserve(1)
     }
 
-    /// A new pager (its id is the caller's); `reserve_pager` came first.
-    pub fn create(&mut self, pager: u64) {
-        self.pagers.insert_reserved(pager, ());
+    /// A new pager (its id is the caller's), whose object is `obj`; `reserve_pager` came first.
+    pub fn create(&mut self, pager: u64, obj: crate::object::ObjId) {
+        self.pagers.insert_reserved(pager, obj);
     }
 
     /// Does the pager exist (it has not been destroyed)?
     pub fn exists(&self, pager: u64) -> bool {
         self.pagers.contains_key(&pager)
+    }
+
+    /// The object of a live pager.
+    pub fn object(&self, pager: u64) -> Option<crate::object::ObjId> {
+        self.pagers.get(&pager).copied()
+    }
+
+    /// The live pagers and their objects, in id order (the scan the KSC4 log replaced: the tests' oracle, the log's fallback).
+    pub fn live(&self) -> impl Iterator<Item = (u64, crate::object::ObjId)> + '_ {
+        self.pagers.iter().map(|(p, o)| (*p, *o))
+    }
+
+    /// How many pagers are alive (a leak check).
+    pub fn count(&self) -> usize {
+        self.pagers.len()
     }
 
     /// Thread `tid` needs `page` of `vmo`, a VMO of `pager`. Returns the request to send (none if one for the page is pending already), or `Err`
