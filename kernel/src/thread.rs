@@ -223,6 +223,8 @@ pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
     if let Some(t) = k.threads.get_mut(&tid) {
         t.fp_bufs = bufs;
     }
+    // (a Relaxed store to another hart's cell is enough: that hart runs `tid` parked, and its resume goes through a lock, which orders the store and the
+    // box's contents before its next return to user mode)
     for y in 0..crate::smp::started() {
         let h = crate::percpu::hart(y);
         if h.running.load(Ordering::Relaxed) == tid {

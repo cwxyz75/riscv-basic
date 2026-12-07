@@ -629,8 +629,8 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
         if !fs_ok && lazy_of(fsb, FS_CLEAN, FS_DIRTY) == kcore::fp::Lazy::Clean && bufs[0] != 0 {
             // SAFETY: `bufs[0]` is the address of this thread's boxed FP copy, published by the locked paths that make or replace the box (`publish_bufs`)
             // and cleared before it is freed, read from this hart's copy (`PerHart::run_fp_bufs`, written with `running` when the thread was switched in
-            // and by `set_fp_bufs` while it runs here, so it is the running thread's); it is freed or replaced only for a thread that is not running (`thread_gone`, a debugger's write to a
-            // parked thread), and this thread is running here with interrupts off, so the box is alive and nothing else writes it (every trap from user
+            // and by `set_fp_bufs` while it runs here, so it is the running thread's); it is freed only by the thread itself on its way out (`thread_gone`, after its copy here was cleared, and it
+            // never returns to user mode) or replaced for a parked thread (a debugger's write), and this thread is running here with interrupts off, so the box is alive and nothing else writes it (every trap from user
             // mode saved what the thread dirtied into it). Read only.
             let regs = unsafe { &*(bufs[0] as *const FpRegs) };
             kcore::fp::claim_quiet(&FpCells, &mut HartUnit, regs, tid, h);

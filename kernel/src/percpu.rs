@@ -327,7 +327,8 @@ pub struct PerHart {
     pub running: AtomicU64,
     /// Where the running thread's saved FP and vector copies are (`thread::set_fp_bufs`, 0: none; OSP4 part 3, re-review B3): the lock-free return to
     /// user mode (`fp::return_to_user_with`) reads them here with no lock. Written with `running` (`thread::pick_next`, under `TT`) and by
-    /// `set_fp_bufs` (under `TT`) for a thread running here; a thread's boxes are freed only while it runs nowhere, after `set_fp_bufs` cleared them.
+    /// `set_fp_bufs` (under `TT`) for a thread running here; a thread's boxes are freed by the thread itself on its way out (`thread_gone`, after `set_fp_bufs` cleared them; it never returns to user
+    /// mode) or replaced for a parked thread (a debugger's write).
     pub run_fp_bufs: [AtomicUsize; 2],
     /// The thread this hart is switching away from (set just before the switch, taken by the `finish_switch` that completes it; 0:
     /// none): the thread that resumes here finds out whether the one it replaced has exited and must be reaped (SCHED-SMP-SPEC 3.6).
