@@ -189,6 +189,11 @@ pub(super) fn cleanup_dead() {
 #[allow(clippy::indexing_slicing)] // INVARIANT: as above
 fn cleanup_dead_held() {
     let me = thread::current();
+    // (OD322: nearly every call that notifies destroyed nothing and left no teardown: one look, not the cleaning's five sections and their table
+    // lookups. A cleanup further up this thread's stack would return here too; what it has left to do it sees in its own loop)
+    if any_state(|s| !s.objs.has_dead() && s.deferred_teardowns.is_empty()) {
+        return;
+    }
     if !any_state(|s| s.begin_cleaning(me)) {
         return; // a cleanup is already running further up this thread's stack; it will see our work
     }

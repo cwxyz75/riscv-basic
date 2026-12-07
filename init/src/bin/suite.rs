@@ -320,15 +320,15 @@ impl LockTakes {
 /// * `handle_duplicate` (`object_call`): the call's section (`irq::without(dispatch)`, 1; what it leaves for the waiters is taken at its end, and woken after the
 ///   lock is let go, WOB2: no section of its own; the call is not in the list that runs `notify`, and a duplicate grows no table, so `settle_handle_table`
 ///   returns before the lock): 1.
-/// * `handle_close` (`object_call`): the call's section (1), the release of what the close left owed (`release_step`, one `locked_state`: 1, the close of
-///   a duplicate leaves nothing owed), the reap of closed job exception channels (`locked_state`, 1, nothing owed after) and `notify` (`bkl::ensure`: 1;
-///   the cleanup and the pager steps inside it are in that section): 4.
+/// * `handle_close` (`object_call`): the call's section (1), then one section (OD322) for the rest when the close left nothing owed, as the close of a
+///   duplicate does: the reap of closed job exception channels (nothing owed after it) and `notify` (the cleanup, which finds nothing dead, and the pager
+///   steps), 1. (Before OD322 the release, the reap and `notify` were a section each, 3.) 2 in all.
 ///
-/// So 4 + 1 + 4 + 4 = 13 in all (a first boot of this test read 6 for the duplicate alone and 9 for the close alone, which is how the fixed 4 was
+/// So 4 + 1 + 4 + 2 = 11 in all (13 before OD322) (a first boot of this test read 6 for the duplicate alone and 9 for the close alone, which is how the fixed 4 was
 /// found: a count by reading only the call's own path had said 7). Two controls: an empty bracket costs nothing (the readings' own sections are taken out), and a call over memory (`vmo_write` into a
 /// new VMO takes the caller's `AS`) moves the `AS` counter, so the zero below is not a counter that never moves.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = (4 + 1) + (4 + 4);
+    const OBJ_SECTIONS: u64 = (4 + 1) + (4 + 2);
     let e = event()?;
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
     let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
