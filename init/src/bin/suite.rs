@@ -501,6 +501,17 @@ fn object_calls_take_no_global_lock() -> Outcome {
         [rt::debug::handle() as usize, 347, 0, 0, 0, 0],
     );
     ensure_eq!(r.status, 0, "debug_stat 347 (the watch emptied)");
+    /// Empties the watched set as the test ends, whichever way it ends (a set left full makes every later take of the two classes look at it).
+    struct Unwatch;
+    impl Drop for Unwatch {
+        fn drop(&mut self) {
+            let _ = rt::syscall(
+                rt::abi::syscall::DEBUG_STAT,
+                [rt::debug::handle() as usize, 347, 0, 0, 0, 0],
+            );
+        }
+    }
+    let _unwatch = Unwatch;
     ensure!(watch_me(), "the calling thread is watched");
     WATCHERS.store(0, Ordering::SeqCst);
     let server = new_thread(watched_call_server, theirs as usize)?;
@@ -698,10 +709,6 @@ fn object_calls_take_no_global_lock() -> Outcome {
             r
         })
     });
-    let _ = rt::syscall(
-        rt::abi::syscall::DEBUG_STAT,
-        [rt::debug::handle() as usize, 347, 0, 0, 0, 0],
-    );
     END.store(1, Ordering::SeqCst);
     sys::event_signal(gate, 0, 1 << 24);
     sys::object_wait(helper, sig::TERMINATED, sys::clock_get() + 5_000);

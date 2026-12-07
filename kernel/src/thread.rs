@@ -1331,6 +1331,12 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
 #[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the kernel table holds (every scheduler thread has a KThread: the same insert)
 fn reschedule() {
     crate::bkl::switch_point("schedule");
+    // (the work of no thread, `bkl::in_trap_uncharged`, never switches: its depth would follow the hart to the next thread)
+    debug_assert_eq!(
+        crate::percpu::this().uncharged.load(Ordering::Relaxed),
+        0,
+        "a switch inside work of no thread"
+    );
     crate::chaos::point(crate::chaos::Point::Schedule);
     // (WOB2: wakes the section that brought this thread here still owes are made before it goes: the threads they name run before this one sleeps, and no wake is
     // made inside the switch below)

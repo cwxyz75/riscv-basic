@@ -416,7 +416,8 @@ pub struct Machine;
 fn count_take(class: Class, contended: bool, waited: u64) {
     let me = percpu::this();
     me.lock_stats.record(class, contended, waited);
-    if WATCHING.load(Ordering::Relaxed) && matches!(class, Class::Obj0 | Class::Collector) {
+    // (the class first: at a call site with a constant class the test folds away, and only `OBJ0` and `COLLECTOR` pay the load)
+    if matches!(class, Class::Obj0 | Class::Collector) && WATCHING.load(Ordering::Relaxed) {
         charge_watched(me, class);
     }
 }
