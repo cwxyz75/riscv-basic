@@ -2138,6 +2138,15 @@ pub struct HeldRead {
     peer: Option<ObjId>,
     list: Vec<Entry>,
     handles: Vec<Handle>,
+    /// Set by `finish` and `abort`: a held read dropped without either would leave its message skipped by every read until its end goes (the second
+    /// re-review's finding 1), so the drop asserts it in the builds that check.
+    done: bool,
+}
+
+impl Drop for HeldRead {
+    fn drop(&mut self) {
+        debug_assert!(self.done, "a HeldRead ends with finish or abort");
+    }
 }
 
 impl HeldRead {
@@ -2148,18 +2157,22 @@ impl HeldRead {
 
     /// Take the message (`commit_take`): the read is done. `Moved` when it went since the look (its handles are given back).
     pub fn finish(
-        self,
+        mut self,
         reg: &mut Kobjs,
         table: &mut HandleTable,
         jobs: &mut Jobs,
         claim: &ReadClaim,
     ) -> Result<Received, CommitError> {
-        commit_finish(reg, table, jobs, (self.me, self.peer), claim, self.handles)
+        self.done = true;
+        let handles = core::mem::take(&mut self.handles);
+        commit_finish(reg, table, jobs, (self.me, self.peer), claim, handles)
     }
 
     /// Give the handles back to the message, which stays queued, first (a copy that failed).
-    pub fn abort(self, reg: &mut Kobjs, table: &mut HandleTable, claim: &ReadClaim) {
-        commit_undo(reg, table, self.me, claim, &self.handles, self.list);
+    pub fn abort(mut self, reg: &mut Kobjs, table: &mut HandleTable, claim: &ReadClaim) {
+        self.done = true;
+        let list = core::mem::take(&mut self.list);
+        commit_undo(reg, table, self.me, claim, &self.handles, list);
     }
 }
 
@@ -2177,6 +2190,7 @@ pub fn channel_commit_begin(
         peer,
         list,
         handles,
+        done: false,
     })
 }
 
@@ -2325,8 +2339,8 @@ fn commit_find(
             if m.out > 0 || m.handles.len() != claim.handles {
                 return None;
             }
-            // (SW1: the objects in flight are shaded as they leave the message, under the end's lock: a pass that traces this end after the take still
-            // reaches them, OSP4 re-review)
+            // (SW1: the objects in flight are shaded as they leave the message, under the end's lock: a pass that traced this end before the take and
+            // scanned the reader's table before the insert still reaches them, OSP4 re-review)
             for e in &m.handles {
                 reg.shared().shade(e.obj);
             }
@@ -3405,7 +3419,8 @@ fn port_bind_made(
     // (OF3) ready already? then it joins the list now, behind what is waiting: it became ready when it was bound
     let signals = object_signals(reg, obj);
     let job = reg.job_of(port_obj);
-    // (the binding is charged, made and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review)
+    // (the binding is charged, made and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review.
+    // A QUOTA refusal inside the take runs the port's settle with its word unchanged: harmless, and a second take to look first would cost every bind)
     let slot = reg
         .with_port_settled(port_obj, |q| {
             let p = q.port.as_mut()?;
@@ -3765,7 +3780,8 @@ fn port_queue_made(
     })
     .ok_or(Status::BadHandle)??;
     let job = reg.job_of(port_obj);
-    // (the packet is charged, listed and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review)
+    // (the packet is charged, listed and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review.
+    // A QUOTA refusal inside the take runs the port's settle with its word unchanged: harmless, and a second take to look first would cost every post)
     reg.with_port_settled(port_obj, |q| {
         q.port.as_mut().map(|p| {
             if let Some(j) = job {

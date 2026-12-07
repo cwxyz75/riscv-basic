@@ -1659,7 +1659,8 @@ endpoint. Tests: `ksys/tests/read_commit.rs`, the `*_big_deferred` scenarios of 
 the message is that read's until it is taken: another read of the same end skips it (it delivers the message behind it, or answers SHOULD_WAIT
 if there is none, while READABLE stays up), so a handle is held by one table at a time. A read whose copy then fails puts the handles back and
 the message stays first in the queue; a read that skipped it may meanwhile have delivered a later message. With one reader per end the order is
-the order of the queue.
+the order of the queue. A second reader that waits on READABLE while the only queued message is held may be answered SHOULD_WAIT
+again and again for the length of the first read's copy (a short window: the first read copies the handle numbers with nothing to wait for).
 
 ### channel_read_txid(channel, txid, max_bytes, max_handles) -> status, bytes, handles
 

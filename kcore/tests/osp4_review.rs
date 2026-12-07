@@ -361,3 +361,70 @@ fn the_queued_data_budget_is_never_passed_and_a_refusal_gives_its_reservation_ba
     while channel_read(&mut reg, &mut t, d, 1024, 0).is_ok() {}
     assert_eq!(reg.meter(), 0);
 }
+
+/// OSP4 re-review finding 3, the job's half: a write the receiving end's job refuses (QUOTA) gives back the system's reservation it made first and charges
+/// the job nothing; so does a port post the port's job refuses.
+#[test]
+fn a_quota_refusal_gives_back_the_reservation_and_charges_nothing() {
+    use kcore::job::{JobId, Limits, Payer};
+    let mut reg = Kobjs::new();
+    let mut jobs = Jobs::new();
+    let j = jobs
+        .create(
+            JobId::ROOT,
+            Limits {
+                ipc_bytes: 2000,
+                ..Limits::UNLIMITED
+            },
+        )
+        .unwrap();
+    let mut t = HandleTable::new(64);
+    let (a, _b) = channel_create_in(
+        &mut reg,
+        &mut t,
+        &mut Quota::new(&mut jobs, Payer::unpoliced(j)),
+    )
+    .unwrap();
+    let port = port_create_in(
+        &mut reg,
+        &mut t,
+        &mut Quota::new(&mut jobs, Payer::unpoliced(j)),
+    )
+    .unwrap();
+    let used = |jobs: &Jobs| jobs.usage(j).unwrap().ipc_bytes;
+    let mut sent = 0;
+    loop {
+        let (m, u) = (reg.meter(), used(&jobs));
+        match channel_write_in(&mut reg, &mut t, a, &[1u8; 700], &[], &mut jobs) {
+            Ok(()) => sent += 1,
+            Err(st) => {
+                assert_eq!(st, Status::Quota);
+                assert_eq!(reg.meter(), m, "the reservation given back");
+                assert_eq!(used(&jobs), u, "nothing charged");
+                break;
+            }
+        }
+    }
+    assert!(sent > 0);
+    let mut posted = 0;
+    loop {
+        let (m, u) = (reg.meter(), used(&jobs));
+        match port_queue_in(
+            &mut reg,
+            &t,
+            port,
+            1,
+            [0; abi::port_packet::PAYLOAD_BYTES],
+            &mut jobs,
+        ) {
+            Ok(()) => posted += 1,
+            Err(st) => {
+                assert_eq!(st, Status::Quota);
+                assert_eq!(reg.meter(), m, "the reservation given back");
+                assert_eq!(used(&jobs), u, "nothing charged");
+                break;
+            }
+        }
+        assert!(posted < 1000);
+    }
+}
