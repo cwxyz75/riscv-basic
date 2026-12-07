@@ -491,6 +491,8 @@ fn pi_ended(s: &mut UserState, who: Tid, addr: u64, key: Key) -> Option<kcore::p
     let word = match (&own, me) {
         (Some(own), Some(me)) => {
             let mut mem = crate::vmofam::Session::local();
+            // (the caller's space before the frames: `AS` comes first, OSP4 part 2)
+            own.hold_before(&mut mem);
             ksys::futex_pi_peek(own, mem.mm(), me, addr, key)
         } // (the memory locks are let go: `FUTEX` is before them)
         _ => None,
@@ -529,6 +531,8 @@ fn pi_word_of(s: &UserState, own: &mut ksys::Spaces, pid: u64, key: Key) -> Opti
     // (a local session, so the memory locks are let go on return, before the bucket lock: a page of a pager's VMO that is not there is a need this thread,
     // which is leaving, does not wait for)
     let mut mem = crate::vmofam::Session::local();
+    // (the owner's space before the frames: `AS` comes first, OSP4 part 2)
+    own.hold_before(&mut mem);
     match key {
         // (T257: a lookup first, which allocates nothing; the full resolve, which may fault the page in and may be refused for want of
         // memory, only for a word whose page is not there: then the word is not poisoned, and the waiters still get OWNER_DIED from the record)
