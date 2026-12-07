@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj-split
-blocked_by: [OSP6]
+blocked_by: [Q-OBJ0]
 refs: [OSP0, OD276, OD312, OD316, T70, T267, K1, K5, K6, G1, X3, X7, KERNEL-V1-SPEC, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 ---
 
