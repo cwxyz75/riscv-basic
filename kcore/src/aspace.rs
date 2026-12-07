@@ -4558,7 +4558,8 @@ impl Vmos {
     /// the attach with the family's section ended (an object lock comes before `VMO` and `JOBS`), and the source may gain frames meanwhile (a fault,
     /// `vmo_write`, `vmo_commit` on another hart, which take no object lock). The frames a SNAPSHOT's hidden node will take over beyond what the prepare
     /// paid are charged here, in the same hold of the family as the attach, before anything changes: QUOTA when the job's limit refuses them (nothing
-    /// changed; the caller lets the prepared child go). Then the attach cannot fail.
+    /// changed; the caller lets the prepared child go), BUSY when the window changed the prepare's choice of node (below), GONE for a source that
+    /// went. Then the attach cannot fail.
     #[allow(clippy::too_many_arguments)]
     pub fn child_attach_paid(
         &mut self,
@@ -4569,6 +4570,17 @@ impl Vmos {
         pages: u64,
         mode: ChildMode,
     ) -> Result<(), VmoError> {
+        // (the prepare chose between reusing the source's hidden parent and making a new node, and paid and reserved for that choice alone: a new
+        // node's index floor (at least one leaf, the source having a page) and its list of two. A change of the source in the window can change the
+        // choice (a first entry of its own, or its last gone): then nothing is attached and the call is to be made again, BUSY (RETRY), the prepared
+        // child let go by the caller; OSP4 part 2 re-review)
+        if mode == ChildMode::Snapshot {
+            let prepared_new = self.vmo(child).is_some_and(|c| c.hidden_floor_paid > 0);
+            let new_now = self.snapshot_reuse(source, offset, pages).is_none();
+            if prepared_new != new_now {
+                return Err(VmoError::Busy);
+            }
+        }
         if mode == ChildMode::Snapshot && self.snapshot_reuse(source, offset, pages).is_none() {
             let Some((job, held)) = self.vmo(source).map(|v| {
                 (

@@ -681,3 +681,54 @@ fn a_snapshots_attach_pays_for_frames_the_source_gained_in_the_window_or_is_refu
         }
     }
 }
+
+/// OSP4 part 2 re-review: a SNAPSHOT of a source that hangs under a hidden node with no page of its own reuses that node; if the source gains a page
+/// between the prepare and the attach the attach would need a new node, which the prepare neither paid nor reserved for. `child_attach_paid` refuses
+/// it (BUSY, RETRY at the call) with nothing changed, and the prepared child goes with nothing left charged.
+#[test]
+fn a_snapshot_whose_choice_of_node_changed_in_the_window_is_refused_and_leaves_nothing() {
+    let mut w = World::new();
+    let src = w.vmos.create_in(&mut w.jobs, 8, w.job_ids[0]).unwrap();
+    w.vmos.commit(&mut w.mm, &mut w.jobs, src, 0, 2).unwrap();
+    w.vmos.reserve_n(2).unwrap();
+    let first = w
+        .vmos
+        .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+        .unwrap();
+    w.vmos
+        .child_attach_paid(&mut w.jobs, first, src, 0, 8, ChildMode::Snapshot)
+        .unwrap();
+    // (the source now hangs under the hidden node with no page of its own: a second SNAPSHOT reuses the node)
+    w.vmos.reserve_n(2).unwrap();
+    let second = w
+        .vmos
+        .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+        .unwrap();
+    let before = w.usage(0);
+    // (the window: the source gets a page of its own)
+    w.vmos.write(&mut w.mm, &mut w.jobs, src, 0, &[7]).unwrap();
+    let after_write = w.usage(0);
+    assert_eq!(
+        w.vmos
+            .child_attach_paid(&mut w.jobs, second, src, 0, 8, ChildMode::Snapshot),
+        Err(kcore::aspace::VmoError::Busy)
+    );
+    assert_eq!(
+        w.usage(0),
+        after_write,
+        "nothing was charged by the refusal"
+    );
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, second), Ok(()));
+    assert!(
+        w.usage(0) < before.max(after_write),
+        "the prepared child's charge came back"
+    );
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, first), Ok(()));
+    assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, src), Ok(()));
+    assert_eq!(w.usage(0), 0, "nothing is left charged");
+    assert_eq!(
+        w.mm.db.free_count(),
+        LIMIT as usize + 12,
+        "and no frame is held"
+    );
+}
