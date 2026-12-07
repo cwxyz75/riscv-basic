@@ -458,20 +458,41 @@ fn handle_lookups_take_no_lock() -> Outcome {
 }
 
 /// OSP5 (OD316, SCHED-SMP-SPEC amendment of 2026-12-06 (e)): object creation and the last close take no global object lock. For each kind the ticket
-/// names (a channel's two ends, a port, an event, a timer, a one-page VMO), this thread makes and closes 1,000 in rounds of [`CREATE_ROUND`], each round
-/// bracketed by KSC1's counters, while a second thread does the same on another hart (on one hart: this thread alone). Per kind: (1) `OBJ0` (class 1)
-/// is not taken by the calls: a take by one create or one close would show in every round, so at least half the rounds must read zero (the hart's other
-/// work, a tick or another thread, only adds, so a round may read more); (2) the slot table's growth lock (`SLOT_GROW`) is taken at most once per chunk
-/// the table grew by over the kind's rounds (`debug_stat` 342, the chunks made, machine-wide: both threads' growth). Fails before OSP5: every create and
-/// close is an object call, four sections of `OBJ0` and its own.
+/// names (a channel's two ends, a port, an event, a timer, a one-page VMO), this thread makes and closes 1,000 in rounds of [`CREATE_ROUND`] (a round
+/// makes all its objects, then closes them all), each round bracketed by KSC1's counters, while a second thread does the same on another hart (on one
+/// hart: this thread alone). Per kind:
+/// 1. `OBJ0` (class 1) is not taken by the calls: at least half the rounds read zero, and the takes over all the counted rounds are at most one per
+///    round (the hart's other work, a tick or another thread, only adds; a take by even one create or close in [`CREATE_ROUND`] would be one or more
+///    in every round);
+/// 2. the hot path's fallbacks to the full path (`debug_stat` 339, machine-wide) and its full tails (341) moved by at most [`FALLBACK_NOISE`] over the
+///    kind's counted rounds: this thread alone makes over 2,000 calls of the kind, so a systematic fallback of one in a hundred would be twenty; the
+///    bound is the other processes' hot calls that end on the full path meanwhile (a wait ended by an interrupt) and a collector trigger crossed;
+/// 3. the slot table's growth lock (`SLOT_GROW`) is taken by this hart at most once per chunk made over the kind's rounds (`debug_stat` 342).
+///
+/// The churner's errors are recorded and fail the test, and with two harts or more its passes must have advanced during the counted rounds.
+///
+/// Then the growth itself, with the churner stopped: events are made and kept, in rounds of [`CREATE_ROUND`], until the slot table has grown by
+/// [`GROW_CHUNKS`] chunks (the objects needed are the free slots, the chunks' slots less the live objects, `debug_stat` 342 and 325, plus the chunks
+/// wanted; at most [`GROW_MAX`], which bounds the objects held); the growth lock's takes on every hart (`debug_stat` 313) and on this one are at
+/// most one per chunk made, and at least one chunk was made. When the table has more free slots than [`GROW_MAX`] covers (an earlier test made it
+/// larger), the growth is not reached and only the bound is checked (printed). The events are closed at the end. Fails before OSP5: every create
+/// and close is an object call, four sections of `OBJ0` and its own.
 fn object_create_and_close_take_no_global_lock() -> Outcome {
     static STOP: AtomicU32 = AtomicU32::new(0);
     static ROUNDS_DONE: AtomicU32 = AtomicU32::new(0);
+    // (the churner's first error: 1 + the kind whose round failed; 0 none)
+    static CHURN_ERR: AtomicU32 = AtomicU32::new(0);
     extern "C" fn churn(_arg: usize) -> ! {
         while STOP.load(Ordering::SeqCst) == 0 {
             for kind in 0..CREATE_KINDS {
                 if create_close_round(kind).is_err() {
-                    break;
+                    let _ = CHURN_ERR.compare_exchange(
+                        0,
+                        kind as u32 + 1,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    );
+                    sys::thread_exit(1)
                 }
             }
             ROUNDS_DONE.fetch_add(1, Ordering::SeqCst);
@@ -487,23 +508,44 @@ fn object_create_and_close_take_no_global_lock() -> Outcome {
     }
     STOP.store(0, Ordering::SeqCst);
     ROUNDS_DONE.store(0, Ordering::SeqCst);
+    CHURN_ERR.store(0, Ordering::SeqCst);
     let helper = if harts >= 2 {
         let t = new_thread(churn, 0)?;
         let until = sys::clock_get() + 5_000;
-        while ROUNDS_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+        while ROUNDS_DONE.load(Ordering::SeqCst) == 0
+            && CHURN_ERR.load(Ordering::SeqCst) == 0
+            && sys::clock_get() < until
+        {
             sys::thread_yield();
         }
         Some(t)
     } else {
         None
     };
+    let churned_before = ROUNDS_DONE.load(Ordering::SeqCst);
     let r = create_close_counted();
+    let churned = ROUNDS_DONE
+        .load(Ordering::SeqCst)
+        .wrapping_sub(churned_before);
     STOP.store(1, Ordering::SeqCst);
     if let Some(t) = helper {
         sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
         sys::handle_close(t);
     }
-    r
+    r?;
+    let err = CHURN_ERR.load(Ordering::SeqCst);
+    ensure!(
+        err == 0,
+        "the churner's round of kind {} failed",
+        err.wrapping_sub(1)
+    );
+    if harts >= 2 {
+        ensure!(
+            churned >= 1,
+            "the churner made no pass during the counted rounds: nothing ran beside them"
+        );
+    }
+    slot_table_growth()
 }
 
 /// The kinds `object_create_and_close_take_no_global_lock` makes: channel, port, event, timer, VMO.
@@ -512,33 +554,44 @@ const CREATE_KINDS: usize = 5;
 const CREATE_ROUND: u32 = 25;
 /// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 18).
 const SLOT_GROW: usize = 17;
+/// The most fallbacks and full tails (`debug_stat` 339 and 341, machine-wide) one kind's counted rounds may see (see the test's comment).
+const FALLBACK_NOISE: u64 = 8;
+/// The chunks the growth phase makes the slot table grow by (the kernel's chunk is 64 slots, a hart's cache 32).
+const GROW_CHUNKS: u64 = 2;
+/// The slots in one chunk of the kernel's slot table (`klock::slotpool::PoolConfig::KERNEL`).
+const SLOT_CHUNK: u64 = 64;
+/// The most events the growth phase keeps at once.
+const GROW_MAX: u64 = 2048;
 
-/// One round: [`CREATE_ROUND`] objects of `kind` made and closed.
+/// One round: [`CREATE_ROUND`] objects of `kind` made, all held, then all closed.
 fn create_close_round(kind: usize) -> Outcome {
-    for _ in 0..CREATE_ROUND {
-        match kind {
-            0 => {
-                let (a, b) = channel()?;
-                ok(sys::handle_close(a), "close a channel end")?;
-                ok(sys::handle_close(b), "close the other end")?;
-            }
-            1 => {
-                let p = ok(sys::port_create(), "port_create")?.a1 as u64;
-                ok(sys::handle_close(p), "close a port")?;
-            }
-            2 => {
-                ok(sys::handle_close(event()?), "close an event")?;
-            }
-            3 => {
-                let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
-                ok(sys::handle_close(t), "close a timer")?;
-            }
-            _ => {
-                ok(sys::handle_close(vmo(1)?), "close a VMO")?;
+    let mut held: Vec<u64> = Vec::with_capacity(2 * CREATE_ROUND as usize);
+    let made = (|| -> Outcome {
+        for _ in 0..CREATE_ROUND {
+            match kind {
+                0 => {
+                    let (a, b) = channel()?;
+                    held.push(a);
+                    held.push(b);
+                }
+                1 => held.push(ok(sys::port_create(), "port_create")?.a1 as u64),
+                2 => held.push(event()?),
+                3 => held.push(ok(sys::timer_create(), "timer_create")?.a1 as u64),
+                _ => held.push(vmo(1)?),
             }
         }
+        Ok(())
+    })();
+    let mut closed = Ok(());
+    for h in held {
+        if closed.is_ok() {
+            closed = ok(sys::handle_close(h), "close").map(|_| ());
+        } else {
+            sys::handle_close(h);
+        }
     }
-    Ok(())
+    made?;
+    closed
 }
 
 /// The counted rounds of `object_create_and_close_take_no_global_lock`, kind by kind.
@@ -547,6 +600,7 @@ fn create_close_counted() -> Outcome {
     let names = ["channel", "port", "event", "timer", "vmo"];
     for (kind, name) in names.iter().enumerate() {
         let chunks_before = sys::debug_stat(342);
+        let fell_before = sys::debug_stat(339).wrapping_add(sys::debug_stat(341));
         let (mut zero, mut counted, mut obj0_sum, mut grow_sum) = (0u32, 0u32, 0u64, 0u64);
         for _ in 0..ROUNDS {
             let Some((own, raw)) = LockTakes::bracket(&mut || create_close_round(kind))? else {
@@ -560,13 +614,17 @@ fn create_close_counted() -> Outcome {
             obj0_sum += net.takes(LockTakes::OBJ);
             grow_sum += net.takes(SLOT_GROW);
         }
+        let fell = sys::debug_stat(339)
+            .wrapping_add(sys::debug_stat(341))
+            .wrapping_sub(fell_before);
         let chunks = sys::debug_stat(342).wrapping_sub(chunks_before);
         println!(
-            "object_create_and_close_take_no_global_lock: {name}: {zero} of {counted} rounds with no OBJ0 ({obj0_sum} takes in all), {grow_sum} growth takes, {chunks} chunks made"
+            "object_create_and_close_take_no_global_lock: {name}: {zero} of {counted} rounds with no OBJ0 ({obj0_sum} takes in all), {fell} hot \
+             fallbacks and full tails, {grow_sum} growth takes, {chunks} chunks made"
         );
         ensure!(
-            chunks_before != u64::MAX,
-            "debug_stat 342 (the slot table's chunks) is not counted"
+            chunks_before != u64::MAX && fell_before != u64::MAX,
+            "debug_stat 342 (the slot table's chunks) or 339 and 341 (the hot fallbacks) are not counted"
         );
         ensure!(
             counted * 2 >= ROUNDS,
@@ -578,8 +636,71 @@ fn create_close_counted() -> Outcome {
             counted - zero
         );
         ensure!(
+            obj0_sum <= u64::from(counted),
+            "{name}: {obj0_sum} takes of OBJ0 over {counted} rounds of {CREATE_ROUND} creates and closes"
+        );
+        ensure!(
+            fell <= FALLBACK_NOISE,
+            "{name}: the hot path fell back or ended on the full path {fell} times over {ROUNDS} rounds of {CREATE_ROUND} creates and closes"
+        );
+        ensure!(
             grow_sum <= chunks,
             "{name}: the slot table's growth lock was taken {grow_sum} times for {chunks} chunks"
+        );
+    }
+    Ok(())
+}
+
+/// The growth phase of `object_create_and_close_take_no_global_lock` (see its comment): events kept until the slot table grew by [`GROW_CHUNKS`]
+/// chunks (or [`GROW_MAX`] are held), every round bracketed; the growth lock's takes (this hart's, and every hart's, `debug_stat` 313) at most one
+/// per chunk made. The events are closed at the end, on every path.
+fn slot_table_growth() -> Outcome {
+    let chunks0 = sys::debug_stat(342);
+    let live = sys::debug_stat(325);
+    let takes0 = LockTakes::read(313, SLOT_GROW);
+    ensure!(
+        chunks0 != u64::MAX && live != u64::MAX && takes0 != u64::MAX,
+        "debug_stat 342, 325 or 313 is not counted"
+    );
+    let free = (chunks0 * SLOT_CHUNK).saturating_sub(live);
+    let want = free.saturating_add(GROW_CHUNKS * SLOT_CHUNK);
+    let mut held: Vec<u64> = Vec::new();
+    let mut grow_sum = 0u64;
+    let r = (|| -> Outcome {
+        while (held.len() as u64) < want.min(GROW_MAX)
+            && sys::debug_stat(342).wrapping_sub(chunks0) < GROW_CHUNKS
+        {
+            let got = LockTakes::bracket(&mut || {
+                for _ in 0..CREATE_ROUND {
+                    held.push(event()?);
+                }
+                Ok(())
+            })?;
+            if let Some((own, raw)) = got {
+                grow_sum += LockTakes::net(&raw, &own).takes(SLOT_GROW);
+            }
+        }
+        Ok(())
+    })();
+    let chunks = sys::debug_stat(342).wrapping_sub(chunks0);
+    let takes = LockTakes::read(313, SLOT_GROW).wrapping_sub(takes0);
+    let n = held.len();
+    for h in held {
+        sys::handle_close(h);
+    }
+    r?;
+    println!(
+        "object_create_and_close_take_no_global_lock: growth: {n} events held ({free} slots were free), {chunks} chunks made, {takes} growth takes \
+         on every hart, {grow_sum} on this one"
+    );
+    ensure!(
+        takes <= chunks && grow_sum <= chunks,
+        "the slot table's growth lock was taken {takes} times on every hart ({grow_sum} on this one) for {chunks} chunks"
+    );
+    if want <= GROW_MAX {
+        ensure!(
+            chunks >= 1,
+            "{n} events held past the {free} free slots and the table did not grow"
         );
     }
     Ok(())
