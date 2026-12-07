@@ -139,29 +139,35 @@ fn charge_create(
         (a0, abi::deny::PROCESS),
     )?;
     let job = payer.job();
-    jobs.at(|jl| jl.charge(job, Resource::Processes, 1))
-        .map_err(crate::job_status)?;
-    // the kernel's record of the process (T294)
-    if let Err(e) = jobs.at(|jl| jl.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES)) {
-        jobs.at(|jl| jl.credit(job, Resource::Processes, 1));
-        return Err(crate::job_status(e));
-    }
-    // and its root page table, a frame of kernel memory (OD152: kernel bytes that take the machine's commit)
-    if let Err(e) = jobs.at(|jl| jl.charge_frames(job, 1)) {
-        jobs.at(|jl| jl.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES));
-        jobs.at(|jl| jl.credit(job, Resource::Processes, 1));
-        return Err(crate::job_status(e));
-    }
-    jobs.at(|jl| jl.retain(job));
+    // (the three charges and their rollback in one take of the ledger: all or nothing against another hart's charges, J1)
+    jobs.at(|jl| {
+        jl.charge(job, Resource::Processes, 1)?;
+        // the kernel's record of the process (T294)
+        if let Err(e) = jl.charge(job, Resource::KernelBytes, PROCESS_RECORD_BYTES) {
+            jl.credit(job, Resource::Processes, 1);
+            return Err(e);
+        }
+        // and its root page table, a frame of kernel memory (OD152: kernel bytes that take the machine's commit)
+        if let Err(e) = jl.charge_frames(job, 1) {
+            jl.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
+            jl.credit(job, Resource::Processes, 1);
+            return Err(e);
+        }
+        jl.retain(job);
+        Ok(())
+    })
+    .map_err(crate::job_status)?;
     Ok(payer)
 }
 
 /// What `charge_create` charged, given back.
 fn give_back(jobs: &mut dyn JobsAt, job: kcore::job::JobId) {
-    jobs.at(|jl| jl.credit_frames(job, 1));
-    jobs.at(|jl| jl.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES));
-    jobs.at(|jl| jl.credit(job, Resource::Processes, 1));
-    jobs.at(|jl| jl.release(job));
+    jobs.at(|jl| {
+        jl.credit_frames(job, 1);
+        jl.credit(job, Resource::KernelBytes, PROCESS_RECORD_BYTES);
+        jl.credit(job, Resource::Processes, 1);
+        jl.release(job);
+    });
 }
 
 /// Everything `process_create` took goes back: the clock, the address space's cell (it is the record's alone: it goes back to the pool, and the rest of the

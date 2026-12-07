@@ -55,7 +55,7 @@ pub static KFUZZ_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kfuzz.el
 pub static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
 
 /// Run `f` with the quota to charge new objects to: `payer` (the creating call's, admitted by its job's policy, or an unpoliced payer of the root for the
-/// kernel's own objects), over the ledger with `JOBS` held for the call (T304: the quota borrows the guard, so nothing keeps the ledger past the lock).
+/// kernel's own objects), over the ledger reached lazily: `JOBS` around each charge or credit alone (OSP4 part 2: `f` takes objects, which come first).
 #[track_caller]
 fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -> R) -> R {
     // (the ledger lazily, OSP4 part 2: `f` takes objects, and OBJ comes before JOBS, so `JOBS` is taken for each charge or credit alone)

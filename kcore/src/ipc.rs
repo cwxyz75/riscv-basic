@@ -3065,12 +3065,13 @@ fn socket_append(
         if n == 0 {
             return refused(Err(Status::NoMemory));
         }
-        if !socket_put(&mut p.buf, data.get(..n).unwrap_or(&[])) {
-            cx.shared.meter_sub(n);
-            return refused(Err(Status::NoMemory));
-        }
-        if let Some(j) = job {
-            let _ = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, n as u64));
+        if let Err(st) = socket_charge_put(
+            cx.shared,
+            &mut p.buf,
+            (job, jobs),
+            data.get(..n).unwrap_or(&[]),
+        ) {
+            return refused(Err(st));
         }
         // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
         Settled {
@@ -3081,6 +3082,33 @@ fn socket_append(
         }
     })
     .unwrap_or(Err(Status::PeerClosed))
+}
+
+/// `socket_append`'s charge and put of `data` (its `len` already taken from the meter): the job's charge is made, not assumed (the ledger was let go
+/// since its room was read, and another hart may have used it; OSP4 part 2 review m1), then the bytes go on; on `Err` the meter and the charge are
+/// given back. A frame of its own (KT13).
+#[inline(never)]
+fn socket_charge_put(
+    shared: &crate::object::Shared<KObj>,
+    buf: &mut VecDeque<u8>,
+    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
+    data: &[u8],
+) -> Result<(), Status> {
+    let n = data.len();
+    if let Some(j) = job {
+        if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, n as u64)) {
+            shared.meter_sub(n);
+            return Err(e.status());
+        }
+    }
+    if !socket_put(buf, data) {
+        shared.meter_sub(n);
+        if let Some(j) = job {
+            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, n as u64));
+        }
+        return Err(Status::NoMemory);
+    }
+    Ok(())
 }
 
 /// `data` onto a socket's buffer, which grows by doubling, but never past its bound, so the buffer is one block of at most 64 KiB (OD227 point 7). False,

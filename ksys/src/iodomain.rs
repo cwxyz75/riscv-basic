@@ -232,12 +232,13 @@ impl<P: PhysMem64> IoFrames for Counted<'_, '_, P> {
 const DIR_PREPAY: u64 = 2;
 
 /// Settle the kernel's own IOMMU charge after a call whose store work took `net` single frames more than it gave back, `prepaid` of which were
-/// charged before (`JOBS` held by the caller). A positive balance was checked to fit (a grant's budget) or prepaid; a negative one is frames freed.
+/// charged before (`JOBS` held by the caller). A positive balance is within what was prepaid (a grant's file frame, a create's directory pages) or,
+/// for a create, its store work's own; a negative one is frames freed.
 fn settle_own_io(jobs: &mut Jobs, prepaid: u64, net: i64) {
     let kept = u64::try_from(net).unwrap_or(0);
     let freed = u64::try_from(net.saturating_neg()).unwrap_or(0);
     if kept > prepaid {
-        // (within the budget the caller checked under the same `JOBS`)
+        // (beyond the prepaid: not reached for a grant, whose budget is what it prepaid)
         let more = kept.saturating_sub(prepaid);
         let charged = jobs.charge_own(Own::Io, more);
         debug_assert!(
@@ -1324,8 +1325,10 @@ fn grant_written<E: IoEnv>(
 ) -> bool {
     wait_until(e, |e| {
         let w = e.irq_iommu(|c, mem, io| {
-            // (a file frame, the first grant of its group of eight, only if the commit has room for it: T255; `JOBS` before `IOMMU`)
-            let room = u64::from(c.jobs.at(|j| j.commit_fits(1)));
+            // (a file frame, the first grant of its group of eight, only if the commit has room for it: T255. It is **prepaid** here, `JOBS` before
+            // `IOMMU`, and settled after: the ledger is let go between the two, and another hart's fault could take the last commit meanwhile,
+            // OSP4 part 2 review M2)
+            let room = u64::from(c.jobs.at(|j| j.charge_own(Own::Io, 1).is_ok()));
             let (s, regs, db) = io.get();
             let mut f = DbFrames { db, mem };
             let mut k = Counted::new(&mut f, room);
@@ -1334,7 +1337,7 @@ fn grant_written<E: IoEnv>(
                 .grant_write(c.ids, &*c.harts, s, mem, regs, &mut k, v);
             let net = k.net;
             io.let_go();
-            c.jobs.at(|j| settle_own_io(j, 0, net));
+            c.jobs.at(|j| settle_own_io(j, room, net));
             r
         });
         match w {

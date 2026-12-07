@@ -637,3 +637,47 @@ fn a_hidden_nodes_frames_are_charged_exactly_when_the_source_changed_between_pre
         );
     }
 }
+
+/// OSP4 part 2 (review M1): the kernel makes a child's object between `child_prepare` and the attach with the family's section ended, so the
+/// source may gain frames in the window (a fault or a `vmo_commit` on another hart). `child_attach_paid` charges the gain before anything changes:
+/// with room the node is charged exactly what it holds; at the job's limit the attach is QUOTA, nothing changed, and the prepared child goes.
+#[test]
+fn a_snapshots_attach_pays_for_frames_the_source_gained_in_the_window_or_is_refused() {
+    for room in [true, false] {
+        let mut w = World::new();
+        let src = w.vmos.create_in(&mut w.jobs, 8, w.job_ids[0]).unwrap();
+        w.vmos.commit(&mut w.mm, &mut w.jobs, src, 0, 2).unwrap();
+        w.vmos.reserve_n(2).unwrap();
+        let c = w
+            .vmos
+            .child_prepare(&mut w.jobs, src, 0, 8, w.job_ids[0], ChildMode::Snapshot)
+            .unwrap();
+        w.vmos.commit(&mut w.mm, &mut w.jobs, src, 2, 3).unwrap();
+        let before = w.usage(0);
+        if !room {
+            // (a filler takes every page the job has left: the gain of three cannot be paid)
+            let left = JOB_PAGES[0] - before;
+            w.vmos.create_in(&mut w.jobs, left, w.job_ids[0]).unwrap();
+        }
+        let r = w
+            .vmos
+            .child_attach_paid(&mut w.jobs, c, src, 0, 8, ChildMode::Snapshot);
+        if room {
+            assert_eq!(r, Ok(()));
+            assert_eq!(
+                w.usage(0),
+                8 + 8 + 5,
+                "the node pays for the five frames it holds"
+            );
+        } else {
+            assert_eq!(r, Err(kcore::aspace::VmoError::Quota));
+            assert_eq!(w.usage(0), JOB_PAGES[0], "nothing more was charged");
+            assert_eq!(w.vmos.release(&mut w.mm, &mut w.jobs, c), Ok(()));
+            assert_eq!(
+                w.vmos.committed_pages(src),
+                Some(5),
+                "the source keeps its frames"
+            );
+        }
+    }
+}
