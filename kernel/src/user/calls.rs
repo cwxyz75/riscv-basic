@@ -513,7 +513,6 @@ fn range_walk(n: usize, call: ksys::RangeCall, batch: &mut ksys::RangeBatch) -> 
             WalkStep::Done => return Ok(()),
         };
         // (a section of the owner's `AS` and the family's lock alone, no object lock: OSP5 item 3)
-        super::own_pid().ok_or(Status::BadState)?;
         visit_section(visit.owner, VisitKind::Call, |owners, mem, machine| {
             ksys::vmo_range_unmap_in(owners, mem, machine, (n, batch), visit)
         });
@@ -1679,8 +1678,11 @@ fn copy_section<R>(f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMac
 
 /// The calling thread's process, with no lock (OSP5 item 3, `super::own_pid`): the hart's publication when it answers, the thread's own record
 /// otherwise; never the thread table. The state the caller holds is not read.
-pub(super) fn caller_pid(_s: &UserState) -> Result<u64, Status> {
-    super::own_pid().ok_or(Status::BadState)
+pub(super) fn caller_pid(s: &UserState) -> Result<u64, Status> {
+    // (the hart's `cur_pid` with no lock; after a sleep the state already held answers, so the scheduler's thread table is not taken under `OBJ0`)
+    super::current_pid()
+        .or_else(|| s.pid_of(thread::current()))
+        .ok_or(Status::BadState)
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)

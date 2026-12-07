@@ -221,6 +221,8 @@ fn check_poison(slot: u32, bottom: usize, n: u32) {
     if i < n as usize {
         // SAFETY: `i` is below `n`, a word of the same stack, as above.
         let w = unsafe { core::ptr::read_volatile(at.add(i)) };
+        // (`w` is read again for the report: a thread still writing the stack may have changed it since the loop saw it differ, even back to
+        // POISON; the index is the word that broke)
         poison_broken(slot, i, n, w);
     }
 }
