@@ -335,6 +335,8 @@ impl HandleTable {
         }
         // (SW1: the new handle shades its object before the table holds it; a section that holds this table's `HT` and the registry's mark. The negative
         // control leaves it out: a handle moved out of a queued message mid-sweep then loses its object)
+        // (the registry is in hand: `Registry::shade` marks the object black and puts it on the marker's work list, so it costs the marker no scan for greys.
+        // `Shared::shade` (grey) is only for a barrier that has no registry)
         if !cfg!(feature = "fault-insert-no-shade") {
             reg.shade(obj);
         }
@@ -661,11 +663,69 @@ impl HandleTable {
         }
         let entry = self.remove(slot);
         // (the deletion barrier of a sliced sweep, T206: the handle is on its way into a message, perhaps of a queue the marker has already passed, and the
-        // table it left may be one whose roots the sweep has not shaded yet)
+        // table it left may be one whose roots the sweep has not shaded yet; the registry is in hand: black and on the work list)
         reg.shade(entry.obj);
         reg.note_transfer();
         reg.handle_gone(entry.obj, self.id, h.0);
         Ok(entry)
+    }
+
+    /// The first step of a transfer that may still be refused (OSP4 re-review finding 1): take `h` out of the table (needs TRANSFER) so that nothing
+    /// else can use it, and give its entry, with its reference, to the caller. The slot is held for it: no lookup finds the handle (the readers' cell is
+    /// cleared, and `get` answers BAD_HANDLE), no insert takes the slot, and its generation is unchanged, so `restore_transfer` puts the same handle back.
+    /// `finish_transfer` ends it. The caller holds this table's lock (`HT`) from here to the end, which is what keeps every other path off the held slot.
+    /// The object is shaded as it leaves (SW1's deletion barrier, as `remove_for_transfer`).
+    #[allow(clippy::expect_used, clippy::indexing_slicing)] // INVARIANT: the slot was resolved by `decode` just above (in range and occupied)
+    pub fn detach_for_transfer<T: Object>(
+        &mut self,
+        reg: &mut Registry<T>,
+        h: Handle,
+    ) -> Result<Entry, Status> {
+        let slot = self.decode(h).ok_or(Status::BadHandle)?;
+        let s = &mut self.slots[slot];
+        if !s.entry.expect("occupied").rights.contains(Rights::TRANSFER) {
+            return Err(Status::AccessDenied);
+        }
+        let entry = s.entry.take().expect("occupied");
+        let gen = s.gen;
+        self.publish_clear(slot, gen);
+        reg.shade(entry.obj);
+        Ok(entry)
+    }
+
+    /// A refused transfer: the handle `detach_for_transfer` took out is back, the same value with the same entry and its reference (the caller's).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: `h` was detached from this table, so its slot is in range
+    pub fn restore_transfer(&mut self, h: Handle, entry: Entry) {
+        let slot = ((h.0 & SLOT_MASK) as usize).saturating_sub(1);
+        let s = &mut self.slots[slot];
+        debug_assert!(
+            s.entry.is_none() && s.gen == h.0 >> SLOT_BITS,
+            "a detached slot"
+        );
+        s.entry = Some(entry);
+        let gen = s.gen;
+        self.publish_set(slot, gen, entry);
+    }
+
+    /// A transfer made: the slot `detach_for_transfer` held is freed (its generation moves on, so the value stops working), and the waiters and bindings
+    /// made through the handle end (`handle_gone`, as for `remove_for_transfer`). The reference went with the message.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: `h` was detached from this table, so its slot is in range and counted live; gen is below GENERATIONS while the slot is in use
+    pub fn finish_transfer<T: Object>(&mut self, reg: &mut Registry<T>, h: Handle, obj: ObjId) {
+        let slot = ((h.0 & SLOT_MASK) as usize).saturating_sub(1);
+        let s = &mut self.slots[slot];
+        debug_assert!(
+            s.entry.is_none() && s.gen == h.0 >> SLOT_BITS,
+            "a detached slot"
+        );
+        s.gen += 1;
+        if s.gen < GENERATIONS {
+            self.free.push(slot as u32);
+        }
+        let next = s.gen;
+        self.live -= 1;
+        self.publish_clear(slot, next);
+        reg.note_transfer();
+        reg.handle_gone(obj, self.id, h.0);
     }
 
     /// Undo an `insert` whose handle the caller never saw (OD161: a read whose copy of the handle numbers failed puts the message's handles back):

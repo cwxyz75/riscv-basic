@@ -374,11 +374,11 @@ pub(super) fn stage_call_in(a: [u64; 6]) -> Option<ksys::Staged> {
 /// copy-on-write, a page a pager owes) takes nothing and reports its status: the message stays queued. `None`: another read took what was
 /// claimed between the claim and the commit, and the caller makes the read again from the start.
 #[inline(never)]
-pub(super) fn finish_read(d: &ksys::Deferred) -> Option<Reply> {
+pub(super) fn finish_read(d: &ksys::Deferred, lent: &mut Option<(u64, u64)>) -> Option<Reply> {
     if let Err(e) = copy_deferred(d) {
         return Some(Err((e, None, None)));
     }
-    match locked_state(|s| commit_deferred(s, d)) {
+    match locked_state(|s| commit_deferred(s, d, lent)) {
         ksys::Committed::Done(r) => Some(r),
         ksys::Committed::Moved => None,
     }
@@ -420,7 +420,11 @@ fn copy_deferred(d: &ksys::Deferred) -> Result<(), Status> {
 /// process that was killed while its thread copied takes nothing: the message stays for another reader of the endpoint (the thread never
 /// returns to see it).
 #[inline(never)]
-fn commit_deferred(s: &mut UserState, d: &ksys::Deferred) -> ksys::Committed {
+fn commit_deferred(
+    s: &mut UserState,
+    d: &ksys::Deferred,
+    lent: &mut Option<(u64, u64)>,
+) -> ksys::Committed {
     let Ok(pid) = caller_pid(s) else {
         return ksys::Committed::Done(fail(Status::BadState));
     };
@@ -435,7 +439,14 @@ fn commit_deferred(s: &mut UserState, d: &ksys::Deferred) -> ksys::Committed {
     let as_cell = p.aspace.clone();
     let _as = klock::aslock::AsCell::hold(&as_cell);
     let mut mem = crate::vmofam::Session::call();
-    ksys::deferred_commit(objs, p.handles.held_mut(), as_cell.held_mut(), &mut mem, d)
+    ksys::deferred_commit(
+        objs,
+        p.handles.held_mut(),
+        as_cell.held_mut(),
+        &mut mem,
+        d,
+        lent,
+    )
 }
 
 /// `vmo_read` and `vmo_write` (T215): the handle under the object lock, the copy under the caller's address-space lock and the memory locks only, so the
@@ -2035,9 +2046,11 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
 fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
     // (L20: the object calls are one section under the object lock, as the final design has them (SCHED-SMP-SPEC 3.3, T70))
     let mut staged = stage_in(n, a);
+    // (L22, DC1: the `channel_call` request a read took, returned by the read itself)
+    let mut lent = None;
     let result = loop {
         let mut deferred = None;
-        let result = irq::without(|| dispatch(n, a, staged.take(), &mut deferred));
+        let result = irq::without(|| dispatch(n, a, staged.take(), (&mut deferred, &mut lent)));
         let Some(d) = deferred else {
             break result;
         };
@@ -2047,14 +2060,14 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
         // (OD161) the copy, then the commit; `None`: another read took what this one claimed, so it reads again (the next message, or
         // the status an empty queue gives), after a preemption point (KW1: the readers that keep taking the claim do not keep this call in the kernel
         // without one)
-        if let Some(r) = finish_read(&d) {
+        if let Some(r) = finish_read(&d, &mut lent) {
             break r;
         }
         crate::irq::window();
     };
     if matches!(n, nr::CHANNEL_READ | nr::CHANNEL_READ_TXID) {
         // (L22) a thread that read a `channel_call` request is lent its caller's priority, while the caller still waits for that reply
-        lend_to_reader();
+        lend_to_reader(lent);
     }
     // A syscall that can change a signal wakes every waiter (after the borrows of
     // `dispatch` are gone, since waking may switch threads).
@@ -2111,16 +2124,16 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
 
 /// The requests the call just read (`channel_read`, `channel_read_txid`) were sent by threads blocked in `channel_call`: each lends its priority to
 /// the calling thread, the one that read the request (L22). Skipped for a caller whose call has ended (its request stayed queued after a timeout).
-fn lend_to_reader() {
+fn lend_to_reader(lent: Option<(u64, u64)>) {
+    let Some((caller, call)) = lent else {
+        return;
+    };
     let me = thread::current();
     // (the donation is made in the section that checked the call is still live: the caller's own end of the call, `pi_revoke` and the removal of its record,
     // is one section too, so a donation cannot outlive the call it was made for: `PI` is after the object lock in the order)
     locked_state(|s| {
-        let read = s.objs.take_dequeued_calls();
-        for (caller, call) in read {
-            if s.thread(caller as Tid).and_then(|t| t.call) == Some(call) {
-                thread::pi_donate(caller as Tid, me);
-            }
+        if s.thread(caller as Tid).and_then(|t| t.call) == Some(call) {
+            thread::pi_donate(caller as Tid, me);
         }
     });
 }
@@ -2228,7 +2241,7 @@ pub(super) fn dispatch(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    deferred: &mut Option<ksys::Deferred>,
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
     let creating = is_creating(n);
     let (r, kick) = with_state(|s| {
@@ -2236,7 +2249,7 @@ pub(super) fn dispatch(
             // (KSC6: a refusal an earlier call noted does not count for this one)
             s.objs.clear_short();
         }
-        let r = dispatch_in(s, n, a, staged, deferred);
+        let r = dispatch_in(s, n, a, staged, out);
         if creating {
             room_decide(s, &r);
         }
@@ -2264,7 +2277,7 @@ fn dispatch_in(
     n: usize,
     a: [u64; 6],
     staged: Option<ksys::Staged>,
-    deferred: &mut Option<ksys::Deferred>,
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
     let tid = thread::current();
     let Some(pid) = s.pid_of(tid) else {
@@ -2294,7 +2307,7 @@ fn dispatch_in(
     if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;
     }
-    wide_sections(objs, irq_objs, dtb, p, n, a, deferred)
+    wide_sections(objs, irq_objs, dtb, p, n, a, out)
 }
 
 /// The calls `narrow_sections` left: the kernel's own (before the section over memory, which they do not need), then the `ksys` calls over the
@@ -2307,7 +2320,7 @@ fn wide_sections(
     p: &mut ksys::Process,
     n: usize,
     a: [u64; 6],
-    deferred: &mut Option<ksys::Deferred>,
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Reply {
     match n {
         // (`DEBUG_WRITE` is answered in `syscall`, before this table: it holds the big lock only for the handle and the tally)
@@ -2317,7 +2330,7 @@ fn wide_sections(
         nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_objs, p, a),
         nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
         nr::INTERRUPT_ACK => interrupt_ack_call(objs, p, a),
-        _ => ksys_section(objs, p, n, a, deferred).unwrap_or_else(|| fail(Status::BadSyscall)),
+        _ => ksys_section(objs, p, n, a, out).unwrap_or_else(|| fail(Status::BadSyscall)),
     }
 }
 
@@ -2400,7 +2413,7 @@ fn ksys_section(
     p: &mut ksys::Process,
     n: usize,
     a: [u64; 6],
-    deferred: &mut Option<ksys::Deferred>,
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Option<Reply> {
     let as_cell = p.aspace.clone();
     let _as = klock::aslock::AsCell::hold(&as_cell); // (the caller's address space, before the memory locks)
@@ -2417,8 +2430,9 @@ fn ksys_section(
         windows: crate::kmem::device_windows(),
         defer_out: true,
         deferred: None,
+        lent: None,
     };
-    ksys_calls(n, a, &mut ctx, deferred)
+    ksys_calls(n, a, &mut ctx, out)
 }
 
 /// `ksys_section`'s calls, on the context it built (a frame of its own: KT13).
@@ -2427,11 +2441,12 @@ fn ksys_calls(
     n: usize,
     a: [u64; 6],
     ctx: &mut ksys::Ctx<'_, kmem::DirectMap>,
-    deferred: &mut Option<ksys::Deferred>,
+    (deferred, lent): (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Option<Reply> {
     let r = ksys::ipc_call(n, a, ctx);
     if r.is_some() {
         core::mem::swap(deferred, &mut ctx.deferred);
+        *lent = ctx.lent.take();
         return r;
     }
     let r = ksys::vmo_call(n, a, ctx);
@@ -2480,6 +2495,7 @@ fn timer_set_record(
         windows: crate::kmem::device_windows(),
         defer_out: false,
         deferred: None,
+        lent: None,
     };
     ksys::timer_set_read(a, &mut ctx)
 }

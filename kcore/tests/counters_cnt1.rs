@@ -8,6 +8,7 @@ use kcore::sched_smp::Sched2;
 
 struct Plain;
 impl Object for Plain {
+    type Q = ();
     fn held(&self, _out: &mut dyn FnMut(kcore::object::ObjId)) {}
 }
 
@@ -68,22 +69,22 @@ fn koids_cross_2_32_and_are_never_reused() {
 #[test]
 fn a_slot_whose_generation_is_exhausted_is_retired_not_wrapped() {
     let mut r: Registry<Plain> = Registry::new();
-    r.set_first_generation(u64::MAX - 1);
+    r.set_first_generation(kcore::object::GEN_LAST - 1);
     let a = r.create(Plain);
     r.release(a);
     let b = r.create(Plain); // the slot at generation MAX
-    assert!(r.get(a).is_none(), "the old id is dead");
+    assert!(!r.is_alive(a), "the old id is dead");
     r.release(b); // exhausts the slot: retired
     let c = r.create(Plain);
     assert!(
-        r.get(b).is_none() && r.get(a).is_none(),
+        !r.is_alive(b) && !r.is_alive(a),
         "no old id comes back to life"
     );
-    assert!(r.get(c).is_some());
+    assert!(r.is_alive(c));
     r.release(c);
     let d = r.create(Plain);
-    assert!(r.get(b).is_none() && r.get(a).is_none());
-    assert!(r.get(d).is_some());
+    assert!(!r.is_alive(b) && !r.is_alive(a));
+    assert!(r.is_alive(d));
 }
 
 #[test]

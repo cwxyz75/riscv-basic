@@ -367,10 +367,27 @@ impl UserState {
         s
     }
 
+    /// `with_irq_slots` over the object slots `cells` (OSP4: the kernel's store, built on its own lock machine; an empty store).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`)
+    pub fn with_cells(
+        cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
+        slots: usize,
+    ) -> UserState {
+        let mut s = UserState::over(cells);
+        s.irq_objs = alloc::vec![None; slots];
+        s
+    }
+
+    /// A state whose registry's slots are the host's store ([`host_cells`]: the host tests' worlds).
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
     pub fn new() -> UserState {
+        UserState::over(host_cells())
+    }
+
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
+    fn over(cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>) -> UserState {
         let mut s = UserState {
-            objs: Kobjs::new(),
+            objs: Kobjs::with_cells(cells),
             procs: kcore::fmap::FMap::new(),
             as_pool: kcore::chunkvec::ChunkVec::new(),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
@@ -716,6 +733,21 @@ impl UserState {
             None => Ok(()),
         }
     }
+}
+
+/// The host's store of object slots (OSP4): `klock::objcells::SpinCells` over the hook machine, the store the kernel's is built like (a take
+/// allocates nothing, so the allocation-failure tests see the kernel's paths). The host tests' worlds use it through [`host_kobjs`].
+pub fn host_cells() -> alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>> {
+    alloc::sync::Arc::new(klock::objcells::SpinCells::<
+        kcore::ipc::KObj,
+        klock::aslock::HookMachine,
+    >::new())
+}
+
+/// A registry over [`host_cells`] (the host tests' worlds that build their own).
+#[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (a test world's registry)
+pub fn host_kobjs() -> Kobjs {
+    Kobjs::with_cells(host_cells())
 }
 
 impl Default for UserState {

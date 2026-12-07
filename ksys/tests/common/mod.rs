@@ -102,7 +102,7 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
         .map_region(&mut vmos, RO, 1, ro, 0, Perms::R.user())
         .unwrap();
     World {
-        objs: Kobjs::new(),
+        objs: ksys::host_kobjs(),
         handles: HandleTable::new(handles),
         mm,
         vmos,
@@ -173,6 +173,7 @@ impl World {
             &mut self.aspace,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
             d,
+            &mut None,
         ) {
             ksys::Committed::Done(r) => Some(r),
             ksys::Committed::Moved => None,
@@ -236,6 +237,7 @@ impl World {
             windows: &WINDOWS,
             defer_out,
             deferred: None,
+            lent: None,
         };
         let r = ipc_call(n, a, &mut c)
             .or_else(|| vmo_call(n, a, &mut c))
@@ -475,18 +477,22 @@ pub fn audit(w: &mut World) -> Result<(), String> {
     }
     for &id in &ids {
         let mut held = Vec::new();
-        if let Some(obj) = w.objs.get(id) {
-            obj.held(&mut |r| held.push(r));
-            if let Some(p) = obj.peer() {
-                if !w.objs.is_alive(p) {
-                    // (a peer end that has been destroyed is forgotten by the survivor: it must not still be named)
-                    return Err(format!("{id:?} names a dead peer {p:?}"));
-                }
-                if w.objs.get(p).and_then(|x| x.peer()) != Some(id) {
-                    return Err(format!(
-                        "{id:?} names the peer {p:?}, which does not name it back"
-                    ));
-                }
+        let peer = w
+            .objs
+            .with_obj(id, |obj| {
+                obj.held(&mut |r| held.push(r));
+                obj.peer()
+            })
+            .flatten();
+        if let Some(p) = peer {
+            if !w.objs.is_alive(p) {
+                // (a peer end that has been destroyed is forgotten by the survivor: it must not still be named)
+                return Err(format!("{id:?} names a dead peer {p:?}"));
+            }
+            if w.objs.with_obj(p, |x| x.peer()).flatten() != Some(id) {
+                return Err(format!(
+                    "{id:?} names the peer {p:?}, which does not name it back"
+                ));
             }
         }
         for h in held {
@@ -507,11 +513,14 @@ pub fn audit(w: &mut World) -> Result<(), String> {
     let mut charged: Vec<(JobId, usize)> = Vec::new();
     let mut jobs = vec![JobId::ROOT, w.job];
     for &id in &ids {
-        if let Some(KObj::Job(j)) = w.objs.get(id) {
-            jobs.push(j.id);
+        if let Some(Some(j)) = w.objs.with_obj(id, |o| match o {
+            KObj::Job(j) => Some(j.id),
+            _ => None,
+        }) {
+            jobs.push(j);
         }
         if let Some(j) = w.objs.job_of(id) {
-            let bytes = w.objs.get(id).map_or(0, |o| o.charged_bytes());
+            let bytes = w.objs.charged_bytes(id).unwrap_or(0);
             charged.push((j, bytes));
             jobs.push(j);
         }

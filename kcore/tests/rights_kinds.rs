@@ -64,7 +64,7 @@ fn kit() -> Kit {
 
 fn mask_of(k: &Kit, h: Handle) -> u32 {
     let e = k.t.get(h).unwrap();
-    k.reg.get(e.obj).unwrap().kind_rights_mask()
+    k.reg.with_obj(e.obj, |o| o.kind_rights_mask()).unwrap()
 }
 
 #[test]

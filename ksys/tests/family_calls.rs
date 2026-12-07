@@ -50,7 +50,7 @@ fn fworld() -> FW {
         rw
     };
     FW {
-        objs: Kobjs::new(),
+        objs: ksys::host_kobjs(),
         handles: HandleTable::new(64),
         mm,
         fams,
@@ -87,6 +87,7 @@ impl FW {
             windows: &WINDOWS,
             defer_out: false,
             deferred: None,
+            lent: None,
         };
         ipc_call(n, a, &mut c)
             .or_else(|| vmo_call(n, a, &mut c))

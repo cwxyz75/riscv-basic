@@ -726,6 +726,7 @@ mod payer {
                 windows: self.windows,
                 defer_out: false,
                 deferred: None,
+                lent: None,
             };
             ksys::vmo_call(
                 nr::VMO_CREATE_PHYSICAL,
@@ -815,6 +816,7 @@ mod payer {
                         windows: self.windows,
                         defer_out: false,
                         deferred: None,
+                        lent: None,
                     };
                     status(ksys::vmo_call(n, a, &mut c).or_else(|| ksys::job_call(n, a, &mut c)))
                 }

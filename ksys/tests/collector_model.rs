@@ -84,9 +84,8 @@ fn reachable(m: &Model, with_dying: bool) -> BTreeSet<ObjId> {
         if !seen.insert(id) {
             continue;
         }
-        if let Some(obj) = m.us.objs.get(id) {
-            obj.held(&mut |r| work.push(r));
-        }
+        m.us.objs
+            .with_obj(id, |obj| obj.held(&mut |r| work.push(r)));
     }
     seen
 }
@@ -371,7 +370,7 @@ impl Model {
                 if !d.done && epoch > mark && !active {
                     for &id in &d.cycle {
                         assert!(
-                            self.us.objs.get(id).is_none(),
+                            !self.us.objs.is_alive(id),
                             "a pass began after the drain and ended, but the cycle {id:?} is alive"
                         );
                     }
@@ -384,7 +383,7 @@ impl Model {
     fn check_safety(&self) {
         for id in reachable(self, false) {
             assert!(
-                self.us.objs.get(id).is_some(),
+                self.us.objs.is_alive(id),
                 "a reachable object {id:?} was freed"
             );
         }

@@ -197,7 +197,7 @@ fn world(skip_remote: bool) -> (World, u64) {
     ksys::put_process(&mut procs, 1, process(&mut mm, &kernel, 1));
     ksys::put_process(&mut procs, 2, process(&mut mm, &kernel, 2));
     let mut w = World {
-        objs: Kobjs::new(),
+        objs: ksys::host_kobjs(),
         procs,
         mm,
         vmos: Vmos::new(),

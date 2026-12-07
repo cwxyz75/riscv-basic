@@ -202,6 +202,8 @@ os-models-loom:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --test observer_concurrency --target-dir target/loom
 
 os-models-shuttle:
+	# OSP4's timer negative control: an expiry that raises under its hart's TIMERQ deadlocks against a set's OBJ then TIMERQ (shuttle)
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-timer-raise-under-timerq was not caught by timer_concurrency (shuttle)' cargo test -p kcore --release --features fault-timer-raise-under-timerq --test timer_concurrency --target-dir target/neg-shuttle
 	# OSP3's negative control: a handle table's insert that does not shade its object (the sweep's write barrier) must fail the sweep's slice tests, the one with an insert under another hart's slice included
 	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade
 	@scripts/neg_control.sh 'fault-offline-skip-blocked was not caught by sched_offline' cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline

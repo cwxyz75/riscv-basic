@@ -270,6 +270,10 @@ fn more_answers_out_than_eight_lose_nothing_and_a_second_reply_stays_counted() {
     }
     let n = r.reg.take_notify();
     r.reg.recycle_notify(n);
+    // (the signal goes down again: a registration whose predicate already holds is not made, OSP4 review finding 4)
+    event_signal(&mut r.reg, &r.t, r.event, MASK, 0).unwrap();
+    let n = r.reg.take_notify();
+    r.reg.recycle_notify(n);
     // two replies with one number: reading the first leaves the second counted
     let dup = r.t.duplicate(&mut r.reg, r.event, Rights::SAME).unwrap();
     register(&mut r, dup);

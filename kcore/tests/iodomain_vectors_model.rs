@@ -573,8 +573,11 @@ impl<'m> M<'m> {
             "identities held"
         );
         for r in self.refs.values() {
-            match self.objs.get(r.obj) {
-                Some(KObj::Interrupt(i)) => assert_eq!(i.fired, r.fired, "INTERRUPT of {r:?}"),
+            match self.objs.with_obj(r.obj, |o| match o {
+                KObj::Interrupt(i) => Some(i.fired),
+                _ => None,
+            }) {
+                Some(Some(fired)) => assert_eq!(fired, r.fired, "INTERRUPT of {r:?}"),
                 _ => panic!("the object is alive while its handle is"),
             }
             if !r.dead {

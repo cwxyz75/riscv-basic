@@ -271,7 +271,7 @@ pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
         done,
         || {
             TEARDOWN_WAITER.store(me, Ordering::Release);
-            true
+            thread::Registered::Yes
         },
         deadline,
     );

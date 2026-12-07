@@ -1227,6 +1227,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
             p.aspace.held_mut(),
             &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
             &d,
+            &mut None,
         );
         assert!(matches!(
             done,

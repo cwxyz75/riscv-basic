@@ -506,10 +506,15 @@ fn the_creation_policy_is_the_thirteenth_word_and_only_grows() {
     let root = root_handle(&mut w, Rights::JOB);
     let mask_of = |w: &mut World, h: u64| -> u64 {
         let e = w.handles.get(abi::Handle(h)).unwrap();
-        let ipc::KObj::Job(j) = w.objs.get(e.obj).unwrap() else {
-            panic!("a job")
-        };
-        w.jobs.limits(j.id).unwrap().deny
+        let id = w
+            .objs
+            .with_obj(e.obj, |o| match o {
+                ipc::KObj::Job(j) => Some(j.id),
+                _ => None,
+            })
+            .flatten()
+            .expect("a job");
+        w.jobs.limits(id).unwrap().deny
     };
     // job_create sets it
     w.poke(BASE, &limits_policy(0, 0, 0, 0, CHANNEL | VMO));

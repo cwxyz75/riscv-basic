@@ -64,6 +64,35 @@ fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -
 
 static mut USER: Option<UserState> = None;
 
+/// The kernel's store of object slots (OSP4): each slot in a cell of its own behind its own lock (`klock::objcells`). Over the order checker's
+/// [`klock::objcells::Unordered`] for now: calls still reach the registry from under `JOBS` (`with_quota`) and other locks after `OBJ`, all inside `OBJ0`.
+pub(crate) type ObjCells =
+    klock::objcells::SpinCells<kcore::ipc::KObj, klock::objcells::Unordered<crate::bkl::Machine>>;
+
+/// The store `fresh_state` made, kept for good (the registry holds the other share): where a call that does not take `OBJ0` will reach an object.
+static OBJ_CELLS: core::sync::atomic::AtomicPtr<ObjCells> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The kernel's store of object slots, once the user state is made.
+#[allow(dead_code)] // (OSP4: the calls that reach objects with no `OBJ0` come in its later phases)
+pub(crate) fn obj_cells() -> Option<&'static ObjCells> {
+    let p = OBJ_CELLS.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the store is never freed.
+    unsafe { p.as_ref() }
+}
+
+/// The registry's shared part (OSP4 phase 2: the meter, the sweep's barrier, the observer records), kept for good once `fresh_state` sized it.
+static OBJ_SHARED: core::sync::atomic::AtomicPtr<kcore::object::Shared<kcore::ipc::KObj>> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The registry's shared part, once the user state is made: what a call that does not take `OBJ0` reaches (the meter, `Shared::shade`, the observer records).
+#[allow(dead_code)] // (OSP4: the calls that reach objects with no `OBJ0` come in its later phases)
+pub(crate) fn obj_shared() -> Option<&'static kcore::object::Shared<kcore::ipc::KObj>> {
+    let p = OBJ_SHARED.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the shared part is never freed.
+    unsafe { p.as_ref() }
+}
+
 /// Set once the user state exists (`state()` made it): the commit-on-drop of `irq::without` looks at it before touching the state (L20).
 pub(crate) static USER_READY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -245,12 +274,21 @@ pub fn init_state() {
 /// `ff=` moves. Built once, by the first touch of the state, which is `init_state` in `kmain` (or a boot self-test before it).
 #[allow(clippy::large_stack_frames)]
 // KT13: boot or test only, on a stack nothing else is under (the state is built on the boot stack, once)
+#[allow(clippy::panic)]
+// INVARIANT: no memory for the observer records at boot is a failure to start, before any program runs
 #[cold]
 #[inline(never)]
 fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // (KSC3, OD298: the futex buckets, sized by the harts started, before any thread can wait)
     waits::init_futex_buckets(crate::smp::started());
-    let mut s = UserState::with_irq_slots(crate::aia::slots());
+    // (OSP4) the registry's slots in the kernel's store; one share is leaked, so the store lives for good and `obj_cells` can hand out `&'static`
+    let cells = alloc::sync::Arc::new(ObjCells::new());
+    let kept = alloc::sync::Arc::clone(&cells);
+    OBJ_CELLS.store(
+        alloc::sync::Arc::into_raw(kept).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+    let mut s = UserState::with_cells(cells, crate::aia::slots());
     // the backstops (PL8): derived from the RAM the machine has, the kernel-stack window's slots bounding the threads
     let b = kcore::limits::Backstops::for_ram(
         kmem::stats().memory_frames.saturating_mul(4096),
@@ -262,6 +300,19 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // (KT9, T177: the address-space cells `process_create` arms, one per process the backstop allows)
     s.fill_as_pool(b.processes);
     s.objs.set_caps(b.objects, b.ipc_bytes);
+    // (OSP4 phase 2) an observer record for every thread the kernel-stack window can hold (user and kernel): sized now, while the registry owns its shared part
+    // alone, then one share is kept for good (`obj_shared`)
+    if s.objs
+        .set_obs_capacity(crate::kstack::max_slots() as usize)
+        .is_err()
+    {
+        panic!("the observer records");
+    }
+    let shared = alloc::sync::Arc::clone(s.objs.shared());
+    OBJ_SHARED.store(
+        alloc::sync::Arc::into_raw(shared).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
     // (OSP3, OD319: the epoch domain the handle tables' readers pin in, one participant per hart the tables are sized for, made once and kept for good; from here
     // an object slot is handed out again only after the epoch says no reader that began before it was freed is left)
     // (the bags are fixed rings made here once, each above the stated order of a run: `transient`, as a one-off buffer, not a table that grows)

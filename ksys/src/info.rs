@@ -146,53 +146,58 @@ fn checked<M: PhysMem, X: Machine>(
     c: &InfoCtx<'_, M, X>,
     w: &mut Words<'_>,
 ) -> Result<Target, Status> {
-    let entry = ipc::resolve(c.objs, c.handles, h, None, Rights::NONE)?;
-    let obj = entry.obj;
+    let (entry, (kind_fits, code)) =
+        ipc::resolve_with(c.objs, c.handles, h, None, Rights::NONE, |obj| {
+            let fits = matches!(
+                (topic, &*obj),
+                (info::HANDLE_BASIC, _)
+                    | (info::VMO, KObj::Vmo(_))
+                    | (info::PROCESS, KObj::Process(_))
+                    | (info::THREAD, KObj::Thread(_))
+                    | (info::JOB, KObj::Job(_))
+                    | (info::TIMER, KObj::Timer(_))
+            );
+            (fits, obj.kind_code())
+        })?;
     if topic >= info::TOPICS {
         return Err(Status::InvalidArgs);
     }
-    let kind_fits = matches!(
-        (topic, obj),
-        (info::HANDLE_BASIC, _)
-            | (info::VMO, KObj::Vmo(_))
-            | (info::PROCESS, KObj::Process(_))
-            | (info::THREAD, KObj::Thread(_))
-            | (info::JOB, KObj::Job(_))
-            | (info::TIMER, KObj::Timer(_))
-    );
     if !kind_fits {
         return Err(Status::WrongType);
     }
     if topic != info::HANDLE_BASIC && !entry.rights.contains(Rights::INSPECT) {
         return Err(Status::AccessDenied);
     }
-    Ok(match obj {
-        _ if topic == info::HANDLE_BASIC => {
-            // `abi::info::HandleBasic`
-            let (koid, peer_koid) = ipc::object_info(c.objs, c.handles, h)?;
-            w.push(koid);
-            w.push(peer_koid);
-            w.push(obj.kind_code());
-            w.push(u64::from(entry.rights.0));
-            Target::Done
-        }
-        KObj::Process(p) => {
-            process(p, c, w);
-            Target::Done
-        }
-        KObj::Thread(t) => {
-            thread(t, c, w);
-            Target::Done
-        }
-        KObj::Timer(t) => {
-            timer(t, c, w);
-            Target::Done
-        }
-        KObj::Vmo(id) => Target::Vmo(*id),
-        KObj::Job(j) => Target::Job(j.id),
-        // (not reached: `kind_fits` above)
-        _ => return Err(Status::WrongType),
-    })
+    if topic == info::HANDLE_BASIC {
+        // `abi::info::HandleBasic` (the identities are read with the object's lock let go: the peer's is another object's)
+        let (koid, peer_koid) = ipc::object_info(c.objs, c.handles, h)?;
+        w.push(koid);
+        w.push(peer_koid);
+        w.push(code);
+        w.push(u64::from(entry.rights.0));
+        return Ok(Target::Done);
+    }
+    // (the record of the topic, written under the object's lock: it reads the process table, the scheduler and the timers, no other object)
+    c.objs
+        .with_obj(entry.id, |obj| match obj {
+            KObj::Process(p) => {
+                process(p, c, w);
+                Ok(Target::Done)
+            }
+            KObj::Thread(t) => {
+                thread(t, c, w);
+                Ok(Target::Done)
+            }
+            KObj::Timer(t) => {
+                timer(t, c, w);
+                Ok(Target::Done)
+            }
+            KObj::Vmo(id) => Ok(Target::Vmo(*id)),
+            KObj::Job(j) => Ok(Target::Job(j.id)),
+            // (not reached: `kind_fits` above)
+            _ => Err(Status::WrongType),
+        })
+        .ok_or(Status::BadHandle)?
 }
 
 /// What `build` found the handle names: a record already written, or the object whose record needs the memory locks' state.
@@ -297,14 +302,14 @@ fn thread<M: PhysMem, X: Machine>(t: &ipc::ThreadObj, c: &InfoCtx<'_, M, X>, w: 
 /// time, with the scheduler's accounts brought up to date, for a CPU clock).
 #[inline(never)]
 fn timer<M: PhysMem, X: Machine>(t: &ipc::TimerObj, c: &InfoCtx<'_, M, X>, w: &mut Words<'_>) {
-    let now = c.objs.timers.clock_time(t.slot, c.machine.now_ns());
-    let r = c.objs.timers.reading(t.slot, now);
-    w.push(r.map_or(0, |r| r.clock));
-    w.push(r.map_or(kcore::timer::NEVER, |r| r.deadline));
-    w.push(r.map_or(0, |r| r.period));
-    w.push(r.map_or(0, |r| r.slack));
-    w.push(r.map_or(0, |r| u64::from(r.armed)));
-    w.push(r.map_or(0, |r| r.expirations));
+    let now = c.objs.timers.clock_time(&t.timer, c.machine.now_ns());
+    let r = t.timer.reading(now);
+    w.push(r.clock);
+    w.push(r.deadline);
+    w.push(r.period);
+    w.push(r.slack);
+    w.push(u64::from(r.armed));
+    w.push(r.expirations);
 }
 
 /// The THREAD topic for handle 0: the calling thread, which is running.
@@ -436,27 +441,42 @@ fn name_target<X: Machine>(
     if h.0 == 0 {
         return Ok(Named::Thread(Some(machine.current_tid())));
     }
-    let entry = ipc::resolve(objs, handles, h, None, Rights::NONE)?;
-    let obj = entry.obj;
-    if !obj.is_nameable() {
+    /// What the object says, read under its lock.
+    enum Seen {
+        Vmo(u64),
+        Thread(Option<u64>),
+        Process(u64),
+        Other,
+    }
+    let (entry, (nameable, seen)) =
+        ipc::resolve_with(objs, handles, h, None, Rights::NONE, |obj| {
+            let seen = match obj {
+                KObj::Vmo(id) => Seen::Vmo(*id),
+                KObj::Thread(t) => Seen::Thread(t.tid.filter(|_| !t.terminated && !t.gone)),
+                KObj::Process(p) => Seen::Process(p.pid),
+                _ => Seen::Other,
+            };
+            (obj.is_nameable(), seen)
+        })?;
+    if !nameable {
         return Err(Status::WrongType);
     }
     if !entry.rights.contains(need) {
         return Err(Status::AccessDenied);
     }
-    Ok(match obj {
-        KObj::Vmo(id) => Named::Vmo(*id),
-        KObj::Thread(t) => Named::Thread(t.tid.filter(|_| !t.terminated && !t.gone)),
+    Ok(match seen {
+        Seen::Vmo(id) => Named::Vmo(id),
+        Seen::Thread(tid) => Named::Thread(tid),
         // (a process has one name though it can have two objects, the creator's and a `process_self` view: the name is the one in the process's own object
         // while the process is in the table)
-        KObj::Process(p) => Named::Obj(
+        Seen::Process(pid) => Named::Obj(
             procs
-                .get(&p.pid)
+                .get(&pid)
                 .and_then(|r| r.obj)
                 .filter(|&o| ipc::is_kind(objs, o, abi::info::kind::PROCESS))
                 .unwrap_or(entry.id),
         ),
-        _ => Named::Obj(entry.id),
+        Seen::Other => Named::Obj(entry.id),
     })
 }
 

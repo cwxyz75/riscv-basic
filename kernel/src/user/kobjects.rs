@@ -56,7 +56,6 @@ impl KernelEnd {
                 MAX_MSG_HANDLES,
                 kmem::jobs().jobs(),
             );
-            s.objs.clear_dequeued_calls(); // (a kernel end's read lends nothing: L22)
             match got {
                 Ok(msg) => {
                     for h in msg.handles {
@@ -152,18 +151,19 @@ impl KernelEnd {
                     match ipc::resolve(&s.objs, &s.ktable, h, None, abi::rights::Rights::NONE)
                         .map(|r| r.id)
                     {
-                        Ok(obj) => s
-                            .objs
-                            .obs_register(
-                                me,
-                                obj,
-                                kcore::observe::ObsKind::Mask(
-                                    abi::signals::READABLE | abi::signals::PEER_CLOSED,
-                                ),
-                                via,
-                            )
-                            .is_ok(),
-                        Err(_) => true,
+                        Ok(obj) => match s.objs.obs_register(
+                            me,
+                            obj,
+                            kcore::observe::ObsKind::Mask(
+                                abi::signals::READABLE | abi::signals::PEER_CLOSED,
+                            ),
+                            via,
+                        ) {
+                            Ok(true) => thread::Registered::Yes,
+                            Ok(false) => thread::Registered::Met,
+                            Err(_) => thread::Registered::Poll,
+                        },
+                        Err(_) => thread::Registered::Yes,
                     }
                 })
             },

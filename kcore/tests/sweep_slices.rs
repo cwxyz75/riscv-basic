@@ -20,10 +20,10 @@ fn assert_reachable_is_alive(reg: &Kobjs, tables: &[&HandleTable], ctx: &str) {
         if !seen.insert(id) {
             continue;
         }
-        let obj = reg.get(id).unwrap_or_else(|| {
-            panic!("{ctx}: an object reachable from a handle was freed: {id:?}")
-        });
-        obj.held(&mut |r| work.push(r));
+        reg.with_obj(id, |obj| obj.held(&mut |r| work.push(r)))
+            .unwrap_or_else(|| {
+                panic!("{ctx}: an object reachable from a handle was freed: {id:?}")
+            });
     }
 }
 
@@ -192,12 +192,49 @@ fn an_object_made_while_a_sweep_runs_is_born_marked() {
     let id = reg.create(KObj::Vmo(0));
     while let SweepStep::More = reg.sweep_step(1) {}
     assert!(
-        reg.get(id).is_some(),
+        reg.is_alive(id),
         "an object made during a sweep survives that sweep"
     );
     // the next sweep, started after its birth, finds it unreachable
     assert_eq!(reg.sweep(&[]), 1);
-    assert!(reg.get(id).is_none());
+    assert!(!reg.is_alive(id));
+}
+
+/// OSP4 phase 2 (SW1): a handle in flight (taken out of its table, not yet in another) is kept by a grey shade made through `Shared` alone, on another
+/// thread that holds no `&mut Registry`: the marker finds the grey slot, the pass does not end while it is grey, and the object survives the pass
+/// although no table holds it. Negative control: without the shade the pass frees it.
+#[test]
+fn a_handle_in_flight_shaded_through_shared_keeps_its_object() {
+    for shade in [true, false] {
+        let mut reg = Kobjs::new();
+        let mut t = HandleTable::new(8);
+        let ev = event_create(&mut reg, &mut t).unwrap();
+        let id = t.objects().next().unwrap();
+        // (out of its table before the pass begins: its own barrier is a no-op then, so only the shade below can keep it)
+        let e = t.take_back(&mut reg, ev).unwrap();
+        assert!(reg.sweep_begin_pending());
+        // the barrier, from another thread, through the shared part only
+        let shared = reg.shared().clone();
+        std::thread::spawn(move || {
+            if shade {
+                shared.shade(id);
+            }
+        })
+        .join()
+        .unwrap();
+        // the roots are the (now empty) table
+        reg.sweep_roots_done();
+        while let SweepStep::More = reg.sweep_step(1) {}
+        assert_eq!(
+            reg.is_alive(id),
+            shade,
+            "a grey object is kept, a white one in flight is not (shade: {shade})"
+        );
+        assert_eq!(reg.shared().greys(), 0, "a pass ends with no grey slot");
+        if shade {
+            let _ = t.insert(&mut reg, e.obj, e.rights).unwrap();
+        }
+    }
 }
 
 /// T206 B: closing the head of a chain of 3,000 channels (each queues both ends of the next) is many bounded sections, not one: no call destroys
@@ -339,7 +376,7 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
         assert_reachable_is_alive(&reg, &[&t0], "after the sweep");
         let e = lookup_in(&*dirs[0], moved).expect("the inserted handle is published");
         assert!(
-            reg.get(e.obj).is_some(),
+            reg.is_alive(e.obj),
             "the event the inserted handle names was freed"
         );
     }

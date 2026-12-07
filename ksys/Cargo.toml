@@ -18,6 +18,8 @@ fault-collect-restart = ["kcore/fault-collect-restart"]
 fault-collect-help-whole = []
 
 [dev-dependencies]
+# OSP4: the tests' own registries (`Kobjs::new()`) over `kcore::stdcells`.
+kcore = { path = "../kcore", features = ["std-cells"] }
 kfuzz-gen = { path = "../kfuzz-gen" }
 iommucore = { path = "../iommucore", features = ["sim"] }
 

@@ -1,56 +1,98 @@
-//! The kernel timer object's side of the machine (OF1): the cells the tick reads without the object lock, the expiry the tick runs with it, and the move of a
-//! hart's timers when the hart goes offline. The table itself is `kcore::timer`, reached only under the object lock like every other kernel object, so this
-//! adds no lock class: an expiry is the tick taking the object lock (class OBJ, the same entry every other trap path uses) when, and only when, a timer is due.
+//! The kernel timer object's side of the machine (OF1; OSP4): the per-hart queues under their `TIMERQ` locks, the hints the tick reads with no lock, the
+//! two-step expiry the tick runs, and the move of a hart's timers when the hart goes offline. A timer's own state is its object's body (`kcore::timer::Timer`,
+//! under its `OBJ`); its entry waits in its home hart's queue (`kcore::timer::HartQueue`, under that hart's `TIMERQ`). The tick takes **no `OBJ0`** to look
+//! or to pop: its hart's `TIMERQ` alone, let go before any timer's `OBJ` is taken to raise its signal.
 
 use super::*;
 
-/// The per-hart look-ahead the tick and `program_timer` read with no lock (published by the table under the object lock).
-/// The hints are made at `init` for the machine's hart count (OD279) and live for ever; null before.
-static TIMER_HINTS: core::sync::atomic::AtomicPtr<kcore::timer::Hints> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart). Over the order checker's [`klock::objcells::Unordered`], like the object
+/// store: a timer is still made from under `JOBS` (`with_quota`), whose room the queues reserve, all inside `OBJ0`.
+type KQueue = klock::Spin<kcore::timer::HartQueue, klock::objcells::Unordered<crate::bkl::Machine>>;
 
-/// The hints, or `None` before `init`.
-fn hints() -> Option<&'static kcore::timer::Hints> {
-    // SAFETY: the pointer is null or the one `init` leaked (a `Box` made once, never freed or moved), so a shared reference to it is valid for ever.
-    unsafe { TIMER_HINTS.load(Ordering::Acquire).as_ref() }
+/// The machine's timer queues, one per started hart.
+struct KQueues(alloc::boxed::Box<[KQueue]>);
+
+impl kcore::timer::QueueLocks for KQueues {
+    fn harts(&self) -> usize {
+        self.0.len()
+    }
+
+    fn with(&self, hart: usize, f: &mut dyn FnMut(&mut kcore::timer::HartQueue)) {
+        if let Some(q) = self.0.get(hart) {
+            let mut g = q.lock();
+            f(&mut g);
+        }
+    }
 }
 
-/// Make the table serve every hart that was started and give it the hints (boot, with the user state, after the secondaries are up).
-#[allow(clippy::expect_used)] // INVARIANT: boot only, on a heap that has not been used yet
+/// The queues `init` made, kept for good (the registry holds the other share): what the tick and `program_timer` reach with no `OBJ0`. Null before.
+static TIMER_QUEUES: core::sync::atomic::AtomicPtr<kcore::timer::Queues> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The queues, or `None` before `init`.
+fn queues() -> Option<&'static kcore::timer::Queues> {
+    // SAFETY: the pointer is null or points into an `Arc` of which `init` leaked one share, so the queues are never freed or moved.
+    unsafe { TIMER_QUEUES.load(Ordering::Acquire).as_ref() }
+}
+
+/// Give the registry the queues of every hart that was started, and the CPU clocks (boot, with the user state, after the secondaries are up).
+#[allow(clippy::expect_used)] // INVARIANT: boot only, before any timer is made
 pub(super) fn init(objs: &mut ipc::Kobjs) {
-    // (the table makes room for the harts here: a failure this early is the boot heap being out of memory)
+    let harts = crate::smp::started().max(1);
+    let locks: alloc::boxed::Box<[KQueue]> = (0..harts)
+        .map(|h| {
+            klock::Spin::new(
+                klock::Class::Timerq,
+                u32::try_from(h).unwrap_or(u32::MAX),
+                kcore::timer::HartQueue::new(),
+            )
+        })
+        .collect();
+    let qs = alloc::sync::Arc::new(kcore::timer::Queues::new(alloc::boxed::Box::new(KQueues(
+        locks,
+    ))));
+    let kept = alloc::sync::Arc::clone(&qs);
+    TIMER_QUEUES.store(
+        alloc::sync::Arc::into_raw(kept).cast_mut(),
+        Ordering::Release,
+    );
     objs.timers
-        .set_harts(crate::smp::started())
-        .expect("the per-hart timer queues");
-    let hints: &'static kcore::timer::Hints = alloc::boxed::Box::leak(alloc::boxed::Box::new(
-        kcore::timer::Hints::new(crate::smp::started()),
-    ));
-    TIMER_HINTS.store(core::ptr::from_ref(hints).cast_mut(), Ordering::Release);
-    objs.timers.set_hints(hints);
+        .set_queues(qs)
+        .expect("the timer queues, before any timer");
     objs.timers.set_cpu_source(crate::thread::cpu_source()); // (OF2)
 }
 
 /// Is a timer on `hart` due at `now`? Two loads, no lock; false before the user state exists.
 pub fn due(hart: usize, now: u64) -> bool {
-    super::USER_READY.load(Ordering::Acquire) && hints().is_some_and(|h| h.due(hart, now))
+    super::USER_READY.load(Ordering::Acquire) && queues().is_some_and(|q| q.hints().due(hart, now))
 }
 
 /// The hard expiry of the first timer on `hart` (what its hardware timer must be armed for), or `None`. No lock.
 pub fn next_hard(hart: usize) -> Option<u64> {
-    hints().and_then(|h| h.hard(hart))
+    queues().and_then(|q| q.hints().hard(hart))
 }
 
-/// Expire what is due on `hart` at `now` (the tick, trap context, interrupts off): under the object lock, at most one batch; the signalled timers' waiters
-/// are woken in the same section. What stays due is picked up by the next tick, which `program_timer` arms at once.
+/// Expire what is due on `hart` at `now` (the tick, trap context, interrupts off), at most one batch, in two steps: the hart's `TIMERQ` alone to pop what is
+/// due (no `OBJ0`), let go; then each popped timer's `OBJ` to raise its signal if its arming is still the one popped (TM1), and its waiters woken after the
+/// locks. What stays due is picked up by the next tick, which `program_timer` arms at once.
 pub fn tick(hart: usize, now: u64) {
-    // (the lock is taken and let go by hand, not by `irq::without`: the end of an outermost `without` is a preemption point, and this runs inside the timer
-    // interrupt, which must reach its own scheduler step on this hart and, in a window's nested trap, never switches. The switch the wake asks for is made
-    // by the caller's tail, through `need_resched`.)
+    let Some(qs) = queues() else { return };
+    let mut popped = [None; kcore::timer::BATCH];
+    let k = qs.pop(hart, now, &mut popped);
+    if k == 0 {
+        return;
+    }
+    // (the second step's settle and wake answer are still the registry's (`&mut Kobjs`, OSP4 phase 2), so the raise runs inside `OBJ0`; the lock is taken
+    // and let go by hand, not by `irq::without`: the end of an outermost `without` is a preemption point, and this runs inside the timer interrupt, which
+    // must reach its own scheduler step on this hart and, in a window's nested trap, never switches. The switch the wake asks for is made by the caller's
+    // tail, through `need_resched`.)
     let held = crate::bkl::holds();
     if !held {
         crate::bkl::lock();
     }
-    let n = with_state(|s| ipc::timers_expire(&mut s.objs, hart, now));
+    // (each timer raised and settled in one take of its `OBJ`: OSP4 review finding 4)
+    let n =
+        with_state(|s| ipc::timers_raise_settled(&mut s.objs, popped.get(..k).unwrap_or(&[]), now));
     if n > 0 {
         // (a count for the boot self-test: which hart the expiry ran on)
         crate::percpu::hart(hart)
@@ -63,8 +105,8 @@ pub fn tick(hart: usize, now: u64) {
 }
 
 /// The CPU timers' tick (OF2): this hart's charge found a thread's or a process's CPU clock at its alarm. Under the object lock, taken and let go by hand as `tick`
-/// does, the timers on CPU clocks whose deadline has been reached fire (at most one batch), their waiters are woken in the same section; a full batch means more
-/// may be due, and the hart's hit is raised again so that its next event is now.
+/// does (the CPU list is the registry's), the timers on CPU clocks whose deadline has been reached fire (at most one batch), each raised under its own `OBJ`,
+/// their waiters woken in the same section; a full batch means more may be due, and the hart's hit is raised again so that its next event is now.
 pub fn cpu_tick(hart: usize) {
     let held = crate::bkl::holds();
     if !held {
@@ -84,8 +126,9 @@ pub fn cpu_tick(hart: usize) {
     }
 }
 
-/// Move the timers homed on the hart going offline to an online one (`hart_idle_step`, interrupts off): a budget at a time. Returns how many are left; the
-/// destination is poked so that it arms its hardware timer for what it was given.
+/// Move the timers homed on the hart going offline to an online one (`hart_idle_step`, interrupts off): a budget at a time, each under its own `OBJ`, out of
+/// the old hart's `TIMERQ` and into the new one's, one at a time. Returns how many are left; the destination is poked so that it arms its hardware timer for
+/// what it was given.
 pub fn evacuate(from: usize) -> usize {
     const BUDGET: usize = 64;
     if !super::USER_READY.load(Ordering::Acquire) {
@@ -96,7 +139,8 @@ pub fn evacuate(from: usize) -> usize {
     else {
         return 0; // (the last online hart cannot go offline: nothing to do)
     };
-    let left = crate::bkl::ensure(|| with_state(|s| s.objs.timers.migrate(from, to, BUDGET)));
+    let left =
+        crate::bkl::ensure(|| with_state(|s| ipc::timers_migrate(&s.objs, from, to, BUDGET)));
     crate::smp::send_ipi(to, crate::percpu::IPI_RESCHED);
     left
 }
@@ -175,19 +219,19 @@ pub mod probe {
     /// The hart `t` is homed on (where it will fire).
     pub fn homed_on(t: Handle) -> Option<usize> {
         locked_state(|s| {
-            match ipc::resolve(
+            let (_, hart) = ipc::resolve_with(
                 &s.objs,
                 &s.ktable,
                 t,
                 Some(abi::info::kind::TIMER),
                 abi::rights::Rights::NONE,
+                |o| match o {
+                    ipc::KObj::Timer(tm) => Some(tm.timer.hart()),
+                    _ => None,
+                },
             )
-            .ok()?
-            .obj
-            {
-                ipc::KObj::Timer(tm) => s.objs.timers.hart_of(tm.slot),
-                _ => None,
-            }
+            .ok()?;
+            hart
         })
     }
 

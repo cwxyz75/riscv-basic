@@ -22,7 +22,7 @@ struct Bare {
 impl Bare {
     fn new() -> Bare {
         Bare {
-            objs: Kobjs::new(),
+            objs: ksys::host_kobjs(),
             handles: HandleTable::new(64),
             jobs: Jobs::new(),
         }
