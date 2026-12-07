@@ -194,6 +194,9 @@ pub struct Answer {
     pub(crate) call: Option<(u32, u32, Via)>,
     /// Whether that registration was made (false: the reply was already counted, or the mutation changed nothing).
     pub(crate) call_registered: bool,
+    /// References the call holds and could not give back (a hot read whose copy failed after its channel end was destroyed: the message it would put
+    /// its handles back into is gone), for the full path to release (`Registry::release`, which may destroy). Room for `MAX_MSG_HANDLES`, prepaid.
+    release: ChunkVec<ObjId>,
 }
 
 impl Default for Answer {
@@ -214,6 +217,7 @@ impl Answer {
             gone_short: 0,
             call: None,
             call_registered: false,
+            release: ChunkVec::new(),
         }
     }
 
@@ -233,7 +237,31 @@ impl Answer {
         self.baton.try_reserve(p.saturating_sub(self.baton.len()))?;
         self.gone
             .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.gone.len()))?;
+        self.release
+            .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.release.len()))?;
         Ok(())
+    }
+
+    /// The references the call could not give back, for the full path to release (`Registry::release`).
+    pub fn release(&self) -> &ChunkVec<ObjId> {
+        &self.release
+    }
+
+    /// A reference for the full path to release (room prepaid; a note that finds none is counted with the removed handles' notes, a defect).
+    pub(crate) fn push_release(&mut self, obj: ObjId) {
+        if self.release.len() < self.release.capacity()
+            || (self.own && self.release.try_reserve(1).is_ok())
+        {
+            self.release.push(obj);
+        } else {
+            debug_assert!(false, "a reference to release found no room");
+            self.gone_short = self.gone_short.saturating_add(1);
+        }
+    }
+
+    /// Does the full path have anything to do after this call (bindings to end, references to release)?
+    pub fn needs_full_after(&self) -> bool {
+        !self.gone.is_empty() || !self.release.is_empty()
     }
 
     /// The threads to wake.
@@ -267,6 +295,7 @@ impl Answer {
         self.notify.ports.clear();
         self.baton.clear();
         self.gone.clear();
+        self.release.clear();
         self.owed = false;
     }
 
