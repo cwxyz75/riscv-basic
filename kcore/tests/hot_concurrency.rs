@@ -20,7 +20,9 @@
 use abi::signals;
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{channel_create, hot, KObj, Kobjs, PortQ};
+use kcore::ipc::{
+    channel_create, hot, port_audit, port_bind, port_create, signals_of, KObj, Kobjs, PortQ,
+};
 use kcore::job::Jobs;
 use kcore::object::{Aux, ObjId, QCell, Shared, Slot, SlotCells};
 use kcore::observe::{Answer, ObsKind, View};
@@ -518,6 +520,74 @@ fn race_model(v: Race) {
     assert_eq!(reg.obs_len(), 0, "the wait ended and left its list");
 }
 
+// --- a write races a bind ---
+
+/// The binder's key for its binding of the reader end.
+const BIND_KEY: u64 = 7;
+
+/// A binder binds the reader end of a channel to a port on the full path (`OBJ0`: `port_bind`), while a writer writes to the other end through
+/// `hot::channel_write` (its table's lock and no registry lock). Whatever the order, the binding ends ready and the port readable: a write before the
+/// bind's take shows in the word the binding is told, one after it finds the binding in the end's list. (Red epic gate 47913109180: the bind looked
+/// at the word and joined the list in two takes, a write between them was lost, and `netd` never saw a request.) Negative control: the feature
+/// `fault-bind-told-apart`, the two takes of before.
+fn bind_model() {
+    let mut reg = Kobjs::new();
+    reg.obs_enable().unwrap();
+    let mut wtable = HandleTable::new(8);
+    let (hw, hr) = channel_create(&mut reg, &mut wtable).unwrap();
+    let mut btable = HandleTable::new(8);
+    let e = wtable.remove_for_transfer(&mut reg, hr).unwrap();
+    let r = btable.insert(&mut reg, e.obj, e.rights).unwrap();
+    let port = port_create(&mut reg, &mut btable).unwrap();
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new(reg));
+    let binder = {
+        let reg = reg.clone();
+        thread::spawn(move || {
+            let mut g = reg.lock().unwrap();
+            port_bind(
+                &mut g,
+                &btable,
+                port,
+                r,
+                u64::from(signals::READABLE),
+                BIND_KEY,
+            )
+            .unwrap();
+            let n = g.take_notify();
+            g.recycle_notify(n);
+            btable
+        })
+    };
+    let writer = thread::spawn(move || {
+        let timers = TimerSet::new();
+        let mut jobs = Jobs::new();
+        let mut ans = Answer::new();
+        ans.fit(&shared).unwrap();
+        let mut view = View::new(&shared, &timers, &mut ans);
+        hot::channel_write(
+            &mut view,
+            &mut wtable,
+            hw,
+            b"x".to_vec(),
+            &[],
+            &mut jobs,
+            None,
+        )
+        .unwrap();
+        wtable
+    });
+    let btable = binder.join().unwrap();
+    let _wtable = writer.join().unwrap();
+    let g = reg.lock().unwrap();
+    let po = btable.get(port).unwrap().obj;
+    port_audit(&g, po).unwrap_or_else(|e| panic!("a lost bind: {e}"));
+    assert!(
+        signals_of(&g, &btable, port).unwrap() & signals::READABLE != 0,
+        "a lost bind: a message is queued at the bound end and its port is not readable"
+    );
+}
+
 // --- the checkers ---
 
 fn explore(f: impl Fn() + Send + Sync + 'static) {
@@ -580,4 +650,9 @@ fn waking_from_the_lists_after_the_section_is_caught() {
         || race_model(Race::WakeFromTheListsAfterTheSection),
         "PK1"
     ));
+}
+
+#[test]
+fn a_write_races_a_bind_with_no_lost_readiness() {
+    explore(bind_model);
 }

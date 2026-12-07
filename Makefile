@@ -310,6 +310,8 @@ os-models-shuttle-runs:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --target-dir target/shuttle
+	# (red epic gate 47913109180: a bind that looks at the object's word in a take of its own, before the take that joins its list, loses a hot write between them)
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-bind-told-apart was not caught by hot_concurrency' cargo test -p kcore --release --features fault-bind-told-apart --test hot_concurrency --target-dir target/neg-shuttle a_write_races_a_bind
 	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
 	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls
 	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)

@@ -3651,8 +3651,14 @@ fn port_bind_made(
     })
     .ok_or(Status::BadHandle)??;
     reg.bound_reserve(obj).map_err(|_| Status::NoMemory)?;
-    // (OF3) ready already? then it joins the list now, behind what is waiting: it became ready when it was bound
-    let signals = object_signals(reg, obj);
+    // (OF3) ready already? then it joins the list when it joins the object's (`bound_add`), behind what is waiting: it became ready when it was bound.
+    // The word is looked at in that take, not here: a hot mutation of the object on another hart between a look here and the join would be lost
+    // (red epic gate 47913109180). The negative control `fault-bind-told-apart` looks here.
+    let early = if cfg!(feature = "fault-bind-told-apart") {
+        Some(object_signals(reg, obj))
+    } else {
+        None
+    };
     let job = reg.job_of(port_obj);
     // (the binding is charged, made and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review.
     // A QUOTA refusal inside the take runs the port's settle with its word unchanged: harmless, and a second take to look first would cost every bind)
@@ -3674,16 +3680,20 @@ fn port_bind_made(
                 oneshot: flags & abi::port_flags::ONESHOT != 0,
                 edge: flags & abi::port_flags::EDGE != 0,
                 // (an EDGE binding reports, once, the bits of its mask that are set when it is made: Linux's first report of EPOLLET)
-                pending: if flags & abi::port_flags::EDGE != 0 {
-                    signals.unwrap_or(0) & mask
-                } else {
-                    0
+                // (`bound_add` asserts them)
+                pending: match early {
+                    Some(signals) if flags & abi::port_flags::EDGE != 0 => {
+                        signals.unwrap_or(0) & mask
+                    }
+                    _ => 0,
                 },
                 armed: true,
                 dead: false,
             }));
             p.bindings = p.bindings.saturating_add(1);
-            p.note(slot, signals);
+            if let Some(signals) = early {
+                p.note(slot, signals);
+            }
             Some(Ok(slot))
         })
         .flatten()

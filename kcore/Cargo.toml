@@ -37,6 +37,9 @@ fault-port-no-credit = []
 fault-port-binding-starves = []
 fault-port-no-binder-wake = []
 fault-writable-some-room = []
+# The red epic gate 47913109180's negative control (`hot_concurrency` must fail with it): `port_bind` looks at the object's word in a take of its own, before the
+# take that joins the binding to the object's list, so a hot write between the two is lost (the binding stays not ready with a message queued).
+fault-bind-told-apart = []
 # KSC2's negative controls (`attention_concurrency`, loom, must fail with each): the process's word bumped before the mark; a quiet return that compares before it
 # publishes the process (the marker's scan then misses the hart)
 fault-attention-bump-first = []
