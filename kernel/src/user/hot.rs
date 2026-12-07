@@ -138,9 +138,22 @@ enum Out {
     CallCold(ksys::Call),
 }
 
+/// The hot calls that fell back to the full path (nothing changed), since boot: `debug_stat` 339 (OSP4 part 3).
+pub static FALLBACKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The hot calls that ended on the full return (`full_tail`, which takes the big lock), since boot: `debug_stat` 341.
+pub static FULL_TAILS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// The quiet path's entry for the calls [`is_hot`] names (the frame is past the call instruction). True: the call is complete and its reply is in the
 /// frame (the thread may have slept and moved meanwhile). False: nothing was changed and the trap takes the full path.
 pub fn hot_syscall(frame: &mut crate::trap::TrapFrame) -> bool {
+    let done = hot_syscall_inner(frame);
+    if !done {
+        FALLBACKS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    done
+}
+
+fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
     let n = frame.arg(17) as usize;
     let a = [
         frame.arg(10),
@@ -332,6 +345,7 @@ fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
 
 /// The full return to user mode (as the full syscall path's tail).
 fn full_tail(frame: &mut crate::trap::TrapFrame) {
+    FULL_TAILS.fetch_add(1, Ordering::Relaxed);
     crate::bkl::lock();
     // (a thread this call woke onto this hart for a hand-off runs now, as after a quiet `futex_wake`)
     thread::switch_if_designated();
@@ -605,28 +619,38 @@ fn move_handles(
 
 /// `bytes` copied out to `ptr` with no lock but the caller's space and the memory locks, in `COPY_CHUNK` pieces with an interrupts window between them
 /// (T206: a long one may switch the thread, `cx.moved`).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at < len in the loop, n <= len - at, so at + n <= len
 #[inline(never)]
 fn copy_out_chunked(cx: &mut Ctx, ptr: u64, bytes: &[u8]) -> Result<(), Status> {
+    let (r, moved) = copy_out_pieces(cx, ptr, bytes);
+    cx.moved |= moved;
+    r
+}
+
+/// [`copy_out_chunked`] for a caller that holds `cx` shared (the socket read's copy, inside its view): the result, and whether a window was passed (the
+/// thread may have switched).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: at < len in the loop, n <= len - at, so at + n <= len
+fn copy_out_pieces(cx: &Ctx, ptr: u64, bytes: &[u8]) -> (Result<(), Status>, bool) {
     let len = bytes.len();
-    if len > super::trap::COPY_CHUNK {
-        cx.moved = true;
-    }
     let mut at = 0usize;
+    let mut moved = false;
     while at < len {
         let n = super::trap::COPY_CHUNK.min(len - at);
-        let part = bytes.get(at..at + n).ok_or(Status::InvalidArgs)?;
-        copy_out(
-            cx,
-            ptr.checked_add(at as u64).ok_or(Status::InvalidArgs)?,
-            part,
-        )?;
+        let Some(part) = bytes.get(at..at + n) else {
+            return (Err(Status::InvalidArgs), moved);
+        };
+        let Some(to) = ptr.checked_add(at as u64) else {
+            return (Err(Status::InvalidArgs), moved);
+        };
+        if let Err(e) = copy_out(cx, to, part) {
+            return (Err(e), moved);
+        }
         at += n;
         if at < len {
             crate::irq::window();
+            moved = true;
         }
     }
-    Ok(())
+    (Ok(()), moved)
 }
 
 /// `socket_write(h, bytes, n)`: the bytes staged, the write in one pin (the caller's table is only read).
@@ -655,6 +679,7 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     let (buf_at, max) = (a[1], a[2] as usize);
     let mut buf: Vec<u8> = Vec::new();
     let mut copy_failed = false;
+    let mut moved = false;
     let r = {
         let mut pin = Some(klock::kdomain::pin());
         let mut v = View::new(cx.shared, cx.timers, ans);
@@ -667,7 +692,9 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
             &mut kmem::lazy_jobs(),
             |b| {
                 drop(pin.take());
-                let r = copy_out(cx, buf_at, b);
+                // (in `COPY_CHUNK` pieces with a window between, as the channel read's copy: a 64 KiB read is not one stretch with interrupts off)
+                let (r, m) = copy_out_pieces(cx, buf_at, b);
+                moved = m;
                 copy_failed = r.is_err();
                 // (a new section for the commit, which looks the handle up again, or the claim the read starts again with)
                 pin = Some(klock::kdomain::pin());
@@ -675,6 +702,7 @@ fn socket_read_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
             },
         )
     };
+    cx.moved |= moved;
     deliver(cx, ans, false);
     drop(buf);
     if copy_failed {
@@ -748,15 +776,19 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         let _pin = klock::kdomain::pin();
         ipc::resolve_entry(cx.ht, h, Rights::WAIT)
     };
-    if let Err(e) = entry {
-        return Out::Done(fail(e));
-    }
+    let obj = match entry {
+        Ok(e) => e.obj,
+        Err(e) => return Out::Done(fail(e)),
+    };
     if a[1] > u64::from(u32::MAX) || a[1] == 0 || (a[1] as u32) & !abi::signals::WAITABLE != 0 {
         return Out::Done(fail(Status::InvalidArgs));
     }
     let (mask, deadline) = (a[1] as u32, a[2]);
-    // (IOMMU-SPEC 8.5: the first wait on a vector moves it to this hart, with no lock held, as the full path does)
-    crate::iommu::first_wait(a[0]);
+    // (IOMMU-SPEC 8.5: the first wait on a vector moves it to this hart, with no lock held, as the full path does. Only for an interrupt object: the
+    // move's look takes `OBJ0`, and while any vector of the machine is unplaced every other wait would pay it (OSP4 part 3, the pairs' boot))
+    if crate::aia::vectors_unplaced() && is_interrupt(cx, ans, obj) {
+        crate::iommu::first_wait(a[0]);
+    }
     let rec = if deadline != 0 {
         match thread::obs_rec(thread::current()) {
             Some(r) => Some(r),
@@ -766,6 +798,15 @@ fn object_wait_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         None
     };
     object_wait_loop(cx, ans, (h, mask, deadline), rec)
+}
+
+/// Is `obj` a live interrupt object (its kind looked at under its own lock, in one pin)?
+#[inline(never)]
+fn is_interrupt(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId) -> bool {
+    let _pin = klock::kdomain::pin();
+    let v = View::new(cx.shared, cx.timers, ans);
+    v.with_obj(obj, |o| o.kind_code() == abi::info::kind::INTERRUPT)
+        .unwrap_or(false)
 }
 
 /// The looks, registrations and sleeps of a hot `object_wait` (a frame of its own, KT13).

@@ -110,6 +110,9 @@ struct KThread {
     /// The thread's observer record (`Registry::obs_rec_of`), cached when the full path admits it and cleared when it is retired (OSP4 part 3: a hot
     /// call registers a wait by it with no look in the registry's map, `user::hot`). `u32::MAX`: not admitted.
     obs_rec: u32,
+    /// The addresses of the thread's saved FP and vector copies (0: none), published by the locked paths of `fp` that make, replace or drop them, for the
+    /// lock-free return that loads one (OSP4 part 3, `kcore::fp::claim_quiet`).
+    fp_bufs: [usize; 2],
     ctx: Box<Context>,
     /// `None` for the boot thread, which runs on the boot stack.
     stack: Option<crate::kstack::KStack>,
@@ -211,6 +214,18 @@ pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
     if let Some(t) = kernel().threads.get_mut(&tid) {
         t.obs_rec = rec.unwrap_or(u32::MAX);
     }
+}
+
+/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the big lock; a `TT` lock).
+pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
+    if let Some(t) = kernel().threads.get_mut(&tid) {
+        t.fp_bufs = bufs;
+    }
+}
+
+/// Where thread `tid`'s saved FP and vector copies are, as `set_fp_bufs` published them (a `TT` lock, no big lock).
+pub fn fp_bufs(tid: Tid) -> [usize; 2] {
+    kernel().threads.get(&tid).map_or([0, 0], |t| t.fp_bufs)
 }
 
 /// Thread `tid`'s cached observer record (`None`: not admitted; a `TT` lock, no big lock).
@@ -385,6 +400,7 @@ pub fn init(boot_prio: Prio) {
         KThread {
             user: None,
             obs_rec: u32::MAX,
+            fp_bufs: [0, 0],
             ctx: Box::default(),
             stack: None,
             name: "boot",
@@ -466,6 +482,7 @@ pub fn join_scheduler() -> ! {
             KThread {
                 user: None,
                 obs_rec: u32::MAX,
+                fp_bufs: [0, 0],
                 ctx: Box::default(),
                 stack: None,
                 name: "idle",
@@ -1110,6 +1127,7 @@ fn kthread_on(
     KThread {
         user: None,
         obs_rec: u32::MAX,
+        fp_bufs: [0, 0],
         ctx,
         stack: Some(stack),
         name,
@@ -2419,6 +2437,20 @@ fn count_sleep(slept: &mut bool) {
     *slept = true;
 }
 
+/// `debug_stat` 337 to 339 and 341 (OSP4 part 3): the lock-free returns that loaded a thread's FP or vector copy, the returns from a lock-free path that
+/// took the big lock for that state, the hot calls that fell back to the full path, and those that ended on the full return.
+#[inline(never)]
+fn lock_path_stat(which: u64) -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    match which {
+        337 => crate::fp::QUIET_LOADS.load(Relaxed),
+        338 => crate::fp::LOCKED_RETURNS.load(Relaxed),
+        339 => crate::user::hot::FALLBACKS.load(Relaxed),
+        341 => crate::user::hot::FULL_TAILS.load(Relaxed),
+        _ => 0,
+    }
+}
+
 /// The counter `which` (0 sleeps, 1 spurious wakes, 2 wakes); 0 for an unknown index.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the sums are on `which` in the arms that match a range (16..=23 and the like) and on a hart index below the hart count
 pub fn wake_stat(which: u64) -> u64 {
@@ -2428,6 +2460,8 @@ pub fn wake_stat(which: u64) -> u64 {
         // 335 and 336: the registrations of waits that found the predicate already true, and the runs of them that fell back to a poll (OSP4)
         335 => WAIT_MET.load(Relaxed),
         336 => WAIT_MET_POLLS.load(Relaxed),
+        // 337 to 339 and 341: what sends a quiet path to the big lock (OSP4 part 3; a frame of its own, KT13)
+        337..=339 | 341 => lock_path_stat(which),
         // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages
         120 => crate::user::backstops().objects as u64,
         121 => crate::user::backstops().ipc_bytes as u64,

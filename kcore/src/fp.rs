@@ -19,6 +19,12 @@
 //!
 //! Tokens are unique and never reused, so a stale hart (the thread ran elsewhere and changed its
 //! state in between) always reloads. The model runs under the big kernel lock; the kernel's lock-free paths (claims, `kernel/src/arch/riscv64/fp.rs`) only skip a load or save this model would have done as a no-op or do the save into the same buffer.
+//!
+//! **The claim decides (OSP4 part 3).** The kernel's return to user mode loads unless this hart's **claim** names the thread ([`FpHart::return_claimed`]):
+//! a claim is set by the save or load that put the thread's latest state in the hart's registers and cleared on every other hart then ([`claim`],
+//! [`claim_quiet`]), so it says exactly what a kept token said. A thread whose hart's claim names another thread (two threads taking turns on one hart, as a
+//! `channel_call` pair does) loads its saved copy **with no lock** ([`claim_quiet`]: its copy is current, every trap from user mode saved what it dirtied,
+//! and no other hart can touch it while it runs), so the token is no longer what a return goes by; it stays as the record of what the locked paths did.
 
 use alloc::boxed::Box;
 
@@ -315,6 +321,24 @@ impl FpHart {
         self.return_to_user_unsaved(thread, unit, false)
     }
 
+    /// The return to user mode as the kernel makes it (OSP4 part 3): the unit loaded with the thread's saved copy unless `here` (this hart's claim names the
+    /// thread: its registers are the thread's latest, saved or not), and this hart's token set to the thread's. A thread with no state: `Off`.
+    pub fn return_claimed<U: StateUnit>(
+        &mut self,
+        thread: &UnitThread<U::Regs>,
+        unit: &mut U,
+        here: bool,
+    ) -> Fs {
+        let Some((regs, token)) = thread.state.as_ref() else {
+            return Fs::Off;
+        };
+        if !here {
+            unit.load(regs);
+        }
+        self.owner = *token;
+        Fs::Clean
+    }
+
     /// `return_to_user` for a return whose unit may still hold the thread's state unsaved (`unsaved_here`: the thread's frame says the unit
     /// is dirty, a trap that skipped `trap_entry`): that state is the thread's latest, so it is never overwritten by a load, whatever the
     /// token says (a state with no token, CNT1, would otherwise be reloaded over it).
@@ -351,7 +375,8 @@ pub enum Lazy {
 
 /// The per-hart claim cells of one unit (T188): the thread (0: none) whose latest state this hart's register file holds, and the address of that
 /// thread's saved copy. The kernel backs them with atomics in the hart's record; the model with plain cells. Every write is under the big lock; the
-/// lock-free paths read their own hart's cells with interrupts off.
+/// lock-free paths read their own hart's cells with interrupts off, and a lock-free claim ([`claim_quiet`]) writes its own hart's and clears another's with a
+/// compare-and-swap ([`ClaimCells::clear_if`]).
 pub trait ClaimCells {
     /// The thread this hart claims (0: none).
     fn claim(&self, hart: usize) -> u64;
@@ -361,6 +386,33 @@ pub trait ClaimCells {
     fn set(&self, hart: usize, tid: u64, buf: usize);
     /// Drop the claim: store `claim` 0 first, then `buf` 0.
     fn clear(&self, hart: usize);
+    /// How many harts have cells.
+    fn harts(&self) -> usize;
+    /// Drop `hart`'s claim if it names `tid` (one compare-and-swap of the claim; the address is left, and a reader goes by the claim): whether it did. A
+    /// claim of another thread, set meanwhile by that hart, is left alone.
+    fn clear_if(&self, hart: usize, tid: u64) -> bool {
+        if self.claim(hart) == tid {
+            self.clear(hart);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Clear every claim of `tid` but `keep`'s (the copies they name are stale, or about to be); `on_cleared` for each hart cleared. A thread runs on one
+/// hart at a time and only the hart it runs on claims it, so no claim of `tid` can be set meanwhile: what this misses was never there.
+fn clear_others<C: ClaimCells>(
+    cells: &C,
+    tid: u64,
+    keep: Option<usize>,
+    mut on_cleared: impl FnMut(usize),
+) {
+    for h in 0..cells.harts() {
+        if Some(h) != keep && cells.clear_if(h, tid) {
+            on_cleared(h);
+        }
+    }
 }
 
 /// This hart's register file now holds `tid`'s latest state (`claim` follows the save or the load that made it so): record the claim, and drop the one
@@ -372,16 +424,14 @@ pub fn claim<R, C: ClaimCells>(
     tid: u64,
     h: usize,
 ) {
-    if let Some(old) = t.holder() {
-        // (only if the old hart still holds this thread: another thread's load there has replaced the claim already)
-        if old != h && cells.claim(old) == tid {
-            cells.clear(old);
-            // (a save that takes no lock keeps the token, so the old hart's token must stop matching)
-            if let Some(f) = harts.get_mut(old) {
-                f.forget();
-            }
+    // (every other hart that still claims this thread: a lock-free claim, `claim_quiet`, moves a claim without the holder, so every hart is looked at;
+    // another thread's load there has replaced the claim already, and `clear_if` leaves that one)
+    clear_others(cells, tid, Some(h), |old| {
+        // (a save that takes no lock keeps the token, so the old hart's token must stop matching)
+        if let Some(f) = harts.get_mut(old) {
+            f.forget();
         }
-    }
+    });
     // (a state with no token, CNT1, is held all the same: the registers are the thread's; the token only says the next return reloads)
     debug_assert!(
         harts.get(h).is_some_and(|f| f.holds(t))
@@ -404,17 +454,32 @@ pub fn drop_claim<R, C: ClaimCells>(
     tid: u64,
     forget_hart: bool,
 ) {
-    if let Some(h) = t.holder() {
-        // (only if the hart still holds this thread: another thread's load there has replaced the claim already)
-        if cells.claim(h) == tid {
-            cells.clear(h);
-            if forget_hart {
-                if let Some(f) = harts.get_mut(h) {
-                    f.forget();
-                }
+    let _ = t;
+    // (every hart: a lock-free claim moved it without the holder; another thread's load there has replaced the claim already, and is left)
+    clear_others(cells, tid, None, |h| {
+        if forget_hart {
+            if let Some(f) = harts.get_mut(h) {
+                f.forget();
             }
         }
-    }
+    });
+}
+
+/// The return to user mode of thread `tid` on hart `h` with **no lock** (OSP4 part 3), when its frame says Clean (it has state, saved) and `h`'s claim
+/// names another thread or none: `regs`, the thread's saved copy (current: every trap from user mode saved what it dirtied, and nothing else writes it
+/// while the thread runs), is loaded into the unit, every other hart's claim of `tid` is cleared (a thread is claimed by the one hart it runs on, and
+/// this one claims it now) and `h` claims it. The locked paths go by the same claim ([`FpHart::return_claimed`]), so the hart's token, which this does not
+/// set, decides nothing. Only the running thread on its own hart, interrupts off.
+pub fn claim_quiet<C: ClaimCells, U: StateUnit>(
+    cells: &C,
+    unit: &mut U,
+    regs: &U::Regs,
+    tid: u64,
+    h: usize,
+) {
+    unit.load(regs);
+    clear_others(cells, tid, Some(h), |_| {});
+    cells.set(h, tid, regs as *const U::Regs as usize);
 }
 
 /// Where a trap that takes no lock may save the dirty unit: the address of `tid`'s saved copy, when this hart claims `tid` (the buffer is read first,

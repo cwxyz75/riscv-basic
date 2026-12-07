@@ -390,3 +390,64 @@ fn a_refused_retire_always_moves_the_epoch_on() {
         assert_eq!(d.epoch(), before + 1, "refusal {k} did not advance");
     }
 }
+
+/// SW1 (OSP4 part 3, the boot's "the collector never went idle"): a grace period's end waits only for the sections that began before it. Harts that never
+/// pin (idle harts, harts running user code or kernel work with no section) do not hold it: with three of four harts never pinned, the sweeper's own
+/// `grace_over` ends the period at its first look, and it does so again and again (a sweep per slice).
+#[test]
+fn a_hart_that_never_pins_does_not_hold_the_grace() {
+    on_hart(0);
+    let d = domain(4);
+    for _ in 0..100 {
+        let tag = d.grace_begin();
+        assert!(
+            d.grace_over(tag),
+            "harts that never pinned held the grace at epoch {}",
+            d.epoch()
+        );
+    }
+    // (a hart that pinned once and let go is the same)
+    on_hart(2);
+    drop(d.pin());
+    on_hart(0);
+    let tag = d.grace_begin();
+    assert!(d.grace_over(tag));
+}
+
+/// SW1: a section open on another hart when the grace began holds it (that is the point), and its end lets the next look end the period; a section
+/// that begins after the grace began, at the epoch the grace moved to, does not hold it. Mutation: `--features fault-epoch-grace-early` fails the
+/// first assert; for the test above, `advance` counting an unpinned participant (`l >> 1 != g` without `l & 1 == 1`) fails it.
+#[test]
+fn a_section_older_than_the_grace_holds_it_until_it_ends() {
+    let d = std::sync::Arc::new(domain(2));
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let d2 = d.clone();
+    let reader = std::thread::spawn(move || {
+        on_hart(1);
+        let pin = d2.pin();
+        ready_tx.send(()).unwrap();
+        stop_rx.recv().unwrap();
+        drop(pin);
+        // (a new section, at the epoch the sweeper moved to: it is not older than the grace)
+        let _again = d2.pin();
+        ready_tx.send(()).unwrap();
+        stop_rx.recv().unwrap();
+    });
+    ready_rx.recv().unwrap();
+    on_hart(0);
+    let tag = d.grace_begin();
+    for _ in 0..10 {
+        assert!(
+            !d.grace_over(tag),
+            "the grace ended with a section older than it open"
+        );
+    }
+    stop_tx.send(()).unwrap();
+    ready_rx.recv().unwrap();
+    // (the reader is pinned again, at the current epoch: the period still ends, the newer section is not waited for past its epoch)
+    let ended = d.grace_over(tag);
+    stop_tx.send(()).unwrap();
+    reader.join().unwrap();
+    assert!(ended, "the grace did not end after the old section did");
+}

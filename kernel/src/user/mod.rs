@@ -615,7 +615,7 @@ mod calls;
 pub(crate) mod collector;
 pub(crate) mod dying;
 mod fence;
-mod hot;
+pub(crate) mod hot;
 mod htlocks;
 mod kobjects;
 mod lifecycle;

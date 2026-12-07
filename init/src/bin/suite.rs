@@ -470,6 +470,13 @@ fn contended_everywhere() -> [u64; LockTakes::CLASSES] {
     v
 }
 
+/// The machine's counters of what sends a hot call to the big lock (OSP4 part 3): `debug_stat` 337 (lock-free FP/vector loads), 338 (returns that took
+/// the big lock for that state), 339 (hot calls that fell back) and 341 (hot calls ended on the full return). `None` on a kernel that does not count.
+fn hot_diag() -> Option<[u64; 4]> {
+    let v = [337, 338, 339, 341].map(sys::debug_stat);
+    (!v.contains(&u64::MAX)).then_some(v)
+}
+
 /// One `channel_call` of eight bytes on `ch`, whose server echoes it.
 fn echo_call(ch: u64, n: u32) -> Outcome {
     let mut req = [0u8; 8];
@@ -523,6 +530,7 @@ fn pairs_on_different_harts_share_no_lock() -> Outcome {
     const CALLS: u32 = 8;
     let mut least_obj0: Option<u64> = None;
     let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
+    let diag_before = hot_diag();
     for attempt in 0..8 {
         let before = contended_everywhere();
         let b = LockTakes::bracket(&mut || {
@@ -554,6 +562,10 @@ fn pairs_on_different_harts_share_no_lock() -> Outcome {
             break;
         }
     }
+    let diag: [u64; 4] = match (diag_before, hot_diag()) {
+        (Some(b), Some(a)) => core::array::from_fn(|i| a[i].wrapping_sub(b[i])),
+        _ => [0; 4],
+    };
     // (stop the client: it answers with the calls it made, which must be many, or the window had no second pair in it)
     ensure_eq!(
         st(sys::channel_write(
@@ -585,7 +597,12 @@ fn pairs_on_different_harts_share_no_lock() -> Outcome {
     ensure_eq!(
         obj0,
         0,
-        "OBJ0 takes by {CALLS} channel_calls (the least over the attempts)"
+        "OBJ0 takes by {CALLS} channel_calls (the least over the attempts; over every attempt, by both pairs: {} lock-free FP/vector loads, {} \
+         returns that took the big lock for that state, {} hot fallbacks, {} hot calls ended on the full return)",
+        diag[0],
+        diag[1],
+        diag[2],
+        diag[3]
     );
     let l = least_contended.unwrap_or([0; LockTakes::CLASSES]);
     for (c, &v) in l.iter().enumerate() {
@@ -36255,7 +36272,15 @@ fn prot_none_is_a_guard_page() -> Outcome {
 fn map_fixed_replace_is_atomic() -> Outcome {
     let t0 = sys::clock_get();
     let (p, _m) = launch(142)?;
-    wait_ended(p, 120_000)?;
+    if let Err(d) = wait_ended(p, 120_000) {
+        // (OSP4 part 3: a child that does not end is killed, so that its spinning threads do not hold harts for the tests after this one, and the kernel
+        // prints its scheduler state (`##SCHED`, debug builds) to say where the threads were)
+        let _ = sys::debug_stat(132);
+        sys::process_kill(p, -9);
+        let _ = wait_ended(p, 5000);
+        sys::handle_close(p);
+        return Err(d);
+    }
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     progress(

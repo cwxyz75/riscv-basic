@@ -339,12 +339,27 @@ impl kcore::fp::ClaimCells for FpCells {
     fn set(&self, hart: usize, tid: u64, buf: usize) {
         let p = crate::percpu::hart(hart);
         p.fs_buf.store(buf, core::sync::atomic::Ordering::Release);
-        p.fs_claim.store(tid, core::sync::atomic::Ordering::Release);
+        // (a swap, not a store: a lock-free claim's write and another hart's `clear_if` are both read-modify-writes, as the loom model has them)
+        let _ = p.fs_claim.swap(tid, core::sync::atomic::Ordering::AcqRel);
     }
     fn clear(&self, hart: usize) {
         let p = crate::percpu::hart(hart);
         p.fs_claim.store(0, core::sync::atomic::Ordering::Release);
         p.fs_buf.store(0, core::sync::atomic::Ordering::Release);
+    }
+    fn harts(&self) -> usize {
+        crate::percpu::count()
+    }
+    fn clear_if(&self, hart: usize, tid: u64) -> bool {
+        crate::percpu::hart(hart)
+            .fs_claim
+            .compare_exchange(
+                tid,
+                0,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
     }
 }
 
@@ -362,12 +377,27 @@ impl kcore::fp::ClaimCells for VecCells {
     fn set(&self, hart: usize, tid: u64, buf: usize) {
         let p = crate::percpu::hart(hart);
         p.vs_buf.store(buf, core::sync::atomic::Ordering::Release);
-        p.vs_claim.store(tid, core::sync::atomic::Ordering::Release);
+        // (a swap, not a store: a lock-free claim's write and another hart's `clear_if` are both read-modify-writes, as the loom model has them)
+        let _ = p.vs_claim.swap(tid, core::sync::atomic::Ordering::AcqRel);
     }
     fn clear(&self, hart: usize) {
         let p = crate::percpu::hart(hart);
         p.vs_claim.store(0, core::sync::atomic::Ordering::Release);
         p.vs_buf.store(0, core::sync::atomic::Ordering::Release);
+    }
+    fn harts(&self) -> usize {
+        crate::percpu::count()
+    }
+    fn clear_if(&self, hart: usize, tid: u64) -> bool {
+        crate::percpu::hart(hart)
+            .vs_claim
+            .compare_exchange(
+                tid,
+                0,
+                core::sync::atomic::Ordering::AcqRel,
+                core::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
     }
 }
 
@@ -406,8 +436,8 @@ pub fn light_save(frame: &mut TrapFrame) -> bool {
         let Some(buf) = kcore::fp::light_target(&VecCells, me.index.load(Acquire), tid) else {
             return false;
         };
-        // SAFETY: the claim names the thread running here (set only under the object lock together with the holder and `vs_buf`; another hart clears it only when it
-        // loads or saves the same thread, which cannot run in two places, and thread ids are never reused), so its registers are in this hart's unit and nothing else
+        // SAFETY: the claim names the thread running here (set under the object lock together with the holder and `vs_buf`, or by this hart with no lock
+        // when it loaded the thread's copy, `claim_quiet`, OSP4 part 3; another hart clears it only when it loads or saves the same thread, which cannot run in two places, and thread ids are never reused), so its registers are in this hart's unit and nothing else
         // touches its saved copy. `buf` is the address of that copy's box, which is freed or replaced only by `thread_gone` and `write_vec`'s replacement, each of which drops
         // the claim first under the object lock and runs only for a thread that is not running (T242).
         unsafe { VecHartUnit.save_into(&mut *(buf as *mut VecRegs)) };
@@ -510,18 +540,11 @@ fn return_fp(s: &mut FpState, tid: u64, fsb: u64) -> Option<Fs> {
     } else {
         Some(match s.threads.get_mut(&tid) {
             Some(t) => {
-                // (asked before the load: afterwards the hart holds the thread's state whatever it held. A state with no token, CNT1, is
-                // never "held" by the token, so the evidence that the unit has it is this hart's claim, which names the thread while its
-                // registers are the thread's latest: T166)
-                let here = s.harts[hart()].holds(t)
-                    || kcore::fp::ClaimCells::claim(&FpCells, hart()) == tid;
-                // (dirty state still in the unit, a trap that skipped `trap_entry`, is kept only when the unit is the thread's; otherwise the
-                // thread's saved copy is loaded)
-                let fs = s.harts[hart()].return_to_user_unsaved(
-                    t,
-                    &mut HartUnit,
-                    fsb == FS_DIRTY && here,
-                );
+                // (the claim decides, OSP4 part 3: it names the thread while its registers are the thread's latest, saved or not (a trap that
+                // skipped `trap_entry` left them dirty). A lock-free return, `kcore::fp::claim_quiet`, moves claims without the hart's token, so the token
+                // decides nothing)
+                let here = kcore::fp::ClaimCells::claim(&FpCells, hart()) == tid;
+                let fs = s.harts[hart()].return_claimed(t, &mut HartUnit, here);
                 claim(t, &mut s.harts, tid, hart(), true);
                 debug_assert!(
                     fsb != FS_DIRTY || here,
@@ -542,13 +565,8 @@ fn return_vec(s: &mut FpState, tid: u64, vsb: u64) -> Option<Fs> {
     } else {
         Some(match s.vthreads.get_mut(&tid) {
             Some(t) => {
-                let here = s.vharts[hart()].holds(t)
-                    || kcore::fp::ClaimCells::claim(&VecCells, hart()) == tid;
-                let vs = s.vharts[hart()].return_to_user_unsaved(
-                    t,
-                    &mut VecHartUnit,
-                    vsb == VS_DIRTY && here,
-                );
+                let here = kcore::fp::ClaimCells::claim(&VecCells, hart()) == tid;
+                let vs = s.vharts[hart()].return_claimed(t, &mut VecHartUnit, here);
                 claim(t, &mut s.vharts, tid, hart(), false);
                 debug_assert!(
                     vsb != VS_DIRTY || here,
@@ -559,6 +577,29 @@ fn return_vec(s: &mut FpState, tid: u64, vsb: u64) -> Option<Fs> {
             None => Fs::Off,
         })
     }
+}
+
+/// The returns that loaded a thread's saved copy with no lock (`kcore::fp::claim_quiet`, OSP4 part 3): `debug_stat` 337.
+pub static QUIET_LOADS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The returns to user mode from a path that held no lock that took the big lock for the FP or vector state (a first load, a thread whose saved copy is
+/// not current): `debug_stat` 338.
+pub static LOCKED_RETURNS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Publish where thread `tid`'s saved copies live (`thread::set_fp_bufs`) for the lock-free return (`return_to_user_with`), after a locked path made,
+/// replaced or dropped a box (0: none). Under the big lock.
+fn publish_bufs(s: &mut FpState, tid: u64) {
+    let fp = s
+        .threads
+        .get_mut(&tid)
+        .and_then(|t| t.regs_ptr())
+        .map_or(0, |p| p as usize);
+    let vec = s
+        .vthreads
+        .get_mut(&tid)
+        .and_then(|t| t.regs_ptr())
+        .map_or(0, |p| p as usize);
+    crate::thread::set_fp_bufs(tid, [fp, vec]);
 }
 
 fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
@@ -579,12 +620,37 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
     let tid = crate::thread::current();
     let me = crate::percpu::this();
     let h = me.index.load(core::sync::atomic::Ordering::Relaxed);
-    let fs_ok = kcore::fp::quiet_return(&FpCells, h, tid, lazy_of(fsb, FS_CLEAN, FS_DIRTY));
-    let vs_ok = kcore::fp::quiet_return(&VecCells, h, tid, lazy_of(vsb, VS_CLEAN, VS_DIRTY));
+    let mut fs_ok = kcore::fp::quiet_return(&FpCells, h, tid, lazy_of(fsb, FS_CLEAN, FS_DIRTY));
+    let mut vs_ok = kcore::fp::quiet_return(&VecCells, h, tid, lazy_of(vsb, VS_CLEAN, VS_DIRTY));
+    // (OSP4 part 3: a thread whose saved copy is current (its frame says Clean) and whose hart's claim names another thread, two threads taking turns on
+    // one hart, loads its copy here with no lock: `kcore::fp::claim_quiet`. The first entry, which holds the lock, goes the locked way)
+    if !held && !(fs_ok && vs_ok) {
+        let bufs = crate::thread::fp_bufs(tid);
+        if !fs_ok && lazy_of(fsb, FS_CLEAN, FS_DIRTY) == kcore::fp::Lazy::Clean && bufs[0] != 0 {
+            // SAFETY: `bufs[0]` is the address of this thread's boxed FP copy, published by the locked paths that make or replace the box (`publish_bufs`)
+            // and cleared before it is freed; it is freed or replaced only for a thread that is not running (`thread_gone`, a debugger's write to a
+            // parked thread), and this thread is running here with interrupts off, so the box is alive and nothing else writes it (every trap from user
+            // mode saved what the thread dirtied into it). Read only.
+            let regs = unsafe { &*(bufs[0] as *const FpRegs) };
+            kcore::fp::claim_quiet(&FpCells, &mut HartUnit, regs, tid, h);
+            fs_ok = true;
+        }
+        if !vs_ok && lazy_of(vsb, VS_CLEAN, VS_DIRTY) == kcore::fp::Lazy::Clean && bufs[1] != 0 {
+            // SAFETY: as above, for the thread's boxed vector copy.
+            let regs = unsafe { &*(bufs[1] as *const VecRegs) };
+            kcore::fp::claim_quiet(&VecCells, &mut VecHartUnit, regs, tid, h);
+            vs_ok = true;
+        }
+        if fs_ok && vs_ok {
+            QUIET_LOADS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+    }
     if fs_ok && vs_ok {
         return;
     }
     if !held {
+        LOCKED_RETURNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         crate::bkl::lock();
     }
     let s = state();
@@ -645,6 +711,7 @@ fn fp_first_use(frame: &mut TrapFrame) -> bool {
     if enabled {
         // not Off any more: the return path then loads its (zero) state and sets Clean
         frame.sstatus |= 1 << 13;
+        publish_bufs(s, tid);
     }
     enabled
 }
@@ -674,6 +741,7 @@ fn vec_first_use(frame: &mut TrapFrame) -> Option<bool> {
         .enable_with(vtokens, VecRegs::zero(vlenb()));
     if enabled {
         frame.sstatus |= 1 << 9; // Initial: the return path loads the zero state and sets Clean
+        publish_bufs(s, tid);
     }
     Some(enabled)
 }
@@ -728,6 +796,8 @@ pub fn thread_gone(tid: u64) {
     if let Some(t) = s.vthreads.get(&tid) {
         kcore::fp::drop_claim(&VecCells, t, &mut [], tid, false);
     }
+    // (the lock-free return's copies go before the boxes do)
+    crate::thread::set_fp_bufs(tid, [0, 0]);
     s.threads.remove(&tid);
     s.vthreads.remove(&tid);
     credit_state(&mut s.fp_charge, tid);
@@ -801,6 +871,7 @@ pub fn write_fp(tid: u64, job: Option<kcore::job::JobId>, w: &[u64; 33]) -> bool
             r.f.copy_from_slice(&w[..32]);
             r.fcsr = (w[32] & 0xff) as u32;
         });
+    publish_bufs(s, tid);
     true
 }
 
@@ -847,6 +918,7 @@ pub fn write_vec(tid: u64, job: Option<kcore::job::JobId>, bytes: &[u8]) -> bool
         vtokens, vthreads, ..
     } = s;
     vthreads.entry(tid).or_default().replace_regs(vtokens, regs);
+    publish_bufs(s, tid);
     true
 }
 
