@@ -114,11 +114,8 @@ pub static TICK_RAISES: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 /// expiry keeps the object lock, OSP7), the timers on CPU clocks whose deadline has been reached fire (at most one batch), each raised under its own `OBJ`,
 /// their waiters woken in the same section; a full batch means more may be due, and the hart's hit is raised again so that its next event is now.
 pub fn cpu_tick(hart: usize) {
-    let held = crate::bkl::holds();
-    if !held {
-        crate::bkl::lock();
-    }
-    let n = with_state(|s| ipc::cpu_timers_expire(&mut s.objs));
+    // (the work of no thread: not charged to the thread the hart runs, `debug_stat` 348)
+    let n = crate::bkl::in_trap_uncharged(|| with_state(|s| ipc::cpu_timers_expire(&mut s.objs)));
     if n > 0 {
         crate::percpu::hart(hart)
             .timer_fired
@@ -126,9 +123,6 @@ pub fn cpu_tick(hart: usize) {
     }
     if n >= kcore::timer::BATCH {
         crate::thread::raise_cpu_hit(hart);
-    }
-    if !held {
-        crate::bkl::unlock();
     }
 }
 

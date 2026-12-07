@@ -694,16 +694,13 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     // preemption points: one test per sliced work class). The quiet `futex_wait`, `futex_wake` and `thread_yield` leave it as it was (they make none).
     // The handle is checked under the object lock as for every selector; the count is the thread's own (this call sets it only as it ends).
     if a[1] == 300 {
-        let last = crate::percpu::this()
-            .last_call_windows
-            .load(Ordering::Relaxed);
-        locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
-        return Ok((Some(last), None));
+        return last_windows_call(a[0]);
     }
     // 310 to 315 (KSC1): the lock-take counters. Read before the handle is checked, so the reading does not count its own check's take of the object
     // lock (the suite's `LockTakes` says how many sections its own readings make).
     // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way; 318, OSP4 part 3: the longest object-lock hold of this hart)
-    if (310..=318).contains(&a[1]) {
+    // (347 to 349, the OSP7 follow-up: the watched threads' takes, `lock_stat_call`)
+    if (310..=318).contains(&a[1]) || (347..=349).contains(&a[1]) {
         return lock_stat_call(a);
     }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
@@ -712,6 +709,24 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
         return Ok((Some(crate::ledger::stat()), None));
     }
     locked_state(|s| debug_stat_locked(s, a))
+}
+
+/// `debug_stat` 300: the window passes of the calling thread's last call (a frame of its own, KT13).
+#[inline(never)]
+fn last_windows_call(handle: u64) -> Reply {
+    let last = crate::percpu::this()
+        .last_call_windows
+        .load(Ordering::Relaxed);
+    locked_state(|s| debug_stat_locked(s, [handle, 0, 0, 0, 0, 0]))?;
+    Ok((Some(last), None))
+}
+
+/// `debug_stat` 347: the watched threads (a frame of its own, KT13).
+#[inline(never)]
+fn watch_call(handle: u64, add: bool) -> Reply {
+    locked_state(|s| debug_stat_locked(s, [handle, 0, 0, 0, 0, 0]))?;
+    let done = crate::bkl::watch(add, thread::current() as u64);
+    Ok((Some(u64::from(done)), None))
 }
 
 /// `debug_stat` under the object lock: the handle, then the counter.
@@ -947,7 +962,14 @@ fn kstack_stat(which: u64) -> Option<u64> {
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
 fn lock_stat_call(a: [u64; 6]) -> Reply {
-    let v = if a[1] == 318 {
+    // (347: `a2` 1 puts the calling thread in the set whose own takes of `OBJ0` and `COLLECTOR` are counted (348, 349), 0 empties the set and starts
+    // the counts from 0; 1 when done, 0 when the set (four threads) is full. The handle is checked first, under the object lock)
+    if a[1] == 347 {
+        return watch_call(a[0], a[2] == 1);
+    }
+    let v = if matches!(a[1], 348 | 349) {
+        crate::bkl::watched_takes(a[1] == 349)
+    } else if a[1] == 318 {
         obj_hold_stat()
     } else if a[1] >= 316 {
         attention_stat(a[1], a[2])
