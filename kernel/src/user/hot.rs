@@ -115,6 +115,10 @@ struct Ctx {
     seen: u64,
     /// The thread may have left this hart (a sleep, or a window of a long copy): the return publishes again (`activate_current_quiet`).
     moved: bool,
+    /// The hart's published process at entry (`cur_pid`): a switch clears it (`thread::reschedule`, `kcore::attention::leave`), so the return finds
+    /// another value exactly when the thread was switched somewhere in the call that did not set `moved` (a window of the full path's release that a
+    /// last close hands over, `finish_full`; the cleanup after it), and publishes again.
+    pid: u64,
 }
 
 impl Ctx {
@@ -156,6 +160,7 @@ fn enter() -> Option<Ctx> {
         timers: hot_timers()?,
         seen,
         moved: false,
+        pid: me.cur_pid.load(Ordering::Relaxed),
     })
 }
 
@@ -377,8 +382,16 @@ fn finish_full(ans: &mut Answer) {
 /// sleep's; then the heap above its mark, nothing owed, and the thread's space still installed on this hart or installed again from its own record);
 /// otherwise the full return.
 fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
+    // (a switch anywhere in the call, one that set no `moved` included: the full path's release a close handed over has windows, `finish_full`, and a
+    // switch there leaves this hart on the kernel's table or another process's, and its `cur_as` another process's. Returning to user mode without
+    // installing the thread's own space made the instruction after the `ecall` fault for ever, each fault "resolved" in the space `cur_as` named: the
+    // hang of `smp_churn_stress` at two harts. A switch clears `cur_pid`, so a value other than the entry's says the thread moved, interrupts off for
+    // the read as `current_pid` does)
+    let was = crate::irq::save_and_disable();
+    let switched = crate::percpu::this().cur_pid.load(Ordering::Relaxed) != cx.pid || cx.pid == 0;
+    crate::irq::restore(was);
     // (a wake that asked this hart to switch: the switch with no lock, as a quiet sleep's; the thread may come back on another hart)
-    let mut moved = cx.moved;
+    let mut moved = cx.moved || switched;
     if thread::need_resched_pending() {
         thread::preempt_point();
         moved = true;
