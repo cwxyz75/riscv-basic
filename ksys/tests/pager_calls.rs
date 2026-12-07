@@ -930,3 +930,47 @@ fn the_index_of_dead_pager_channels_equals_the_scan_after_random_operations() {
     // (the watch room: every armed watch has its place in the log, so logging never overflowed)
     assert!(!w.us.objs.closed_overflow_take(kcore::object::CLOSE_PAGER));
 }
+
+/// OSP4 part 2 (charge-then-publish): a pager's death undoes a swap area's I/O in a memory section (`kcore::swap::die`, which keeps the family,
+/// `JOBS` and `FRAME`), and every caller of it then takes objects (the kernel's end of the pager's channel, the next dead pager's channel, the
+/// next area's). The section ends inside it, before them. The negative control: an object taken with the section left open panics in the host's
+/// order oracle.
+#[test]
+fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
+    use kcore::vmofam::MemAccess;
+    let mut w = world();
+    let (vmo, _) = w.pager_vmo(1, 4);
+    w.begin(10, vmo, 0).unwrap();
+    {
+        // (the control: a section that reached the family and the ledger, left open, makes the close of the kernel's end panic)
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let _ = mem.fam(vmo).vmos.still_needed(PagerNeed {
+            pager: 1,
+            vmo,
+            page: 0,
+        });
+        mem.jobs();
+        let end = *w.us.pager_ends.get(&1).unwrap();
+        let ksys::UserState { objs, ktable, .. } = &mut w.us;
+        let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ipc::channel_peer_closed(objs, ktable, end)
+        }));
+        assert!(bad.is_err(), "an object taken under an open section panics");
+        mem.end();
+    }
+    // (the same section left open by an earlier step: the death ends it before the channel goes)
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let _ = mem.fam(vmo).vmos.still_needed(PagerNeed {
+        pager: 1,
+        vmo,
+        page: 0,
+    });
+    mem.jobs();
+    pager_destroyed(&mut w.us, &mut mem, 1);
+    drop(mem);
+    assert_eq!(w.woken(), vec![10]);
+    assert!(
+        w.us.pager_ends.get(&1).is_none(),
+        "the kernel's end is closed"
+    );
+}

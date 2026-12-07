@@ -219,6 +219,8 @@ pub fn swap_done<M: PhysMem>(
         .filter(|io| io.sent)
         .ok_or(Status::InvalidArgs)?;
     answer(us, mem, pager, idx, io.kind, status);
+    // (the answer's section ends before the flush takes the area's channel: OBJ comes first, OSP4 part 2)
+    mem.end();
     // (a window page was freed: the reads that waited for one go now, and the requests that did not fit the channel are written)
     pager_flush(us, mem, pager);
     Ok(())
@@ -267,6 +269,9 @@ fn wake_room(us: &mut UserState) {
 pub fn swap_died<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pager: u64) {
     if us.swap.is_area(pager) {
         let _ = ks::die(mem, &mut us.swap, pager);
+        // (the section `die` opened ends here: every caller goes on to take objects (the pager's channel, the next pager's), and OBJ comes before
+        // the family, `JOBS` and `FRAME`, OSP4 part 2)
+        mem.end();
         // (the writes it had in flight will never be answered: the threads that waited for one look again, and fail if there is none left)
         wake_room(us);
     }

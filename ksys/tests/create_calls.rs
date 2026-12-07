@@ -1512,3 +1512,80 @@ fn the_thread_charge_asks_the_policy_again() {
     );
     assert_eq!((jobs.usage(j).unwrap(), jobs.kernel_frames()), before);
 }
+
+/// The ledger as the kernel's memory section holds it once reached (`Session::jobs_mm`): `JOBS` kept from the first use to the end, so every
+/// object taken while it lives is taken under `JOBS` (the host's order oracle, `kcore::order`, panics at such a take).
+struct KeptJobs<'a> {
+    jobs: &'a mut kcore::job::Jobs,
+    _held: kcore::order::Hold,
+}
+
+impl kcore::job::JobsAt for KeptJobs<'_> {
+    fn ledger(&mut self) -> &mut kcore::job::Jobs {
+        self.jobs
+    }
+}
+
+/// OSP4 part 2 (charge-then-publish): `process_create` as the kernel ran it, with its memory section's ledger and frames held across the whole
+/// call, takes the payer's handle and the new process's object under `JOBS` and `FRAME`, and the order oracle panics; the kernel's three steps,
+/// the memory locks held for the build alone, pass and make the process.
+#[test]
+fn process_create_takes_its_objects_with_no_memory_lock_held() {
+    let mut w = world(400);
+    let before = w.us.procs.len();
+    let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _frame = kcore::order::hold(kcore::order::After::Frame);
+        let mut jobs = KeptJobs {
+            jobs: &mut w.jobs,
+            _held: kcore::order::hold(kcore::order::After::Jobs),
+        };
+        ksys::process_create(
+            &mut w.us,
+            &mut w.mm,
+            &mut jobs,
+            &w.kernel,
+            true,
+            1,
+            abi::user::STACK_ARENA_BASE,
+            [0; 6],
+        )
+    }));
+    let msg = bad
+        .err()
+        .and_then(|e| e.downcast::<String>().ok())
+        .map(|m| *m)
+        .unwrap_or_default();
+    assert!(
+        msg.contains("slot lock"),
+        "an object taken under the section's JOBS and FRAME panics with the oracle's report: {msg:?}"
+    );
+    // (the kernel's shape: the charge and the publish reach the ledger a use at a time, the build holds the section)
+    let mut w = world(400);
+    let payer = ksys::process_create_charge(&w.us, &mut w.jobs, true, 1, [0; 6]).unwrap();
+    let built = {
+        let _frame = kcore::order::hold(kcore::order::After::Frame);
+        let mut jobs = KeptJobs {
+            jobs: &mut w.jobs,
+            _held: kcore::order::hold(kcore::order::After::Jobs),
+        };
+        ksys::process_create_build(
+            &mut w.us,
+            &mut w.mm,
+            &mut jobs,
+            &w.kernel,
+            payer,
+            abi::user::STACK_ARENA_BASE,
+        )
+        .unwrap()
+    };
+    let mm = &mut w.mm;
+    let h = ksys::process_create_publish(
+        &mut w.us,
+        &mut w.jobs,
+        &mut |t| PageTable::destroy_user(t, mm),
+        1,
+        built,
+    );
+    assert!(h.is_ok(), "the three steps make the process: {h:?}");
+    assert_eq!(w.us.procs.len(), before + 1);
+}

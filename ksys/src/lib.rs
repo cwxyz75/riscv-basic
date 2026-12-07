@@ -41,7 +41,10 @@ mod thread;
 mod vmo;
 mod wait;
 pub mod walks;
-pub use create::process_create;
+pub use create::{
+    process_create, process_create_build, process_create_charge, process_create_publish,
+    CreateBuilt,
+};
 pub use walks::{copy_sync_all, VmoWalk, WalkEnd};
 pub mod exception;
 pub use job::{job_call, job_ledger_call, job_status};

@@ -986,6 +986,8 @@ fn start_rest<M: PhysMem>(
     // (T208: the region the first thread's stack pointer ends is the main stack; ANYWHERE keeps its gap from it, whichever arena the spawner put it in)
     if us.procs.contains_key(&tpid) {
         spaces.get_mut(tpid).note_main_stack(a[2]);
+        // (and let go again: the registration takes the thread's object, and OBJ comes before AS, OSP4 part 2)
+        spaces.release();
     }
     Ok(start_register(
         us,

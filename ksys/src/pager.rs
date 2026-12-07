@@ -401,6 +401,8 @@ pub fn pager_destroyed<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M
 fn pager_gone<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pager: u64) {
     us.pagers.destroy(pager);
     crate::swap::swap_died(us, mem, pager);
+    // (every caller goes on to take objects: no section is left open, OSP4 part 2)
+    mem.end();
 }
 
 /// Write the requests of `pager` that have not been written yet (its channel was full), oldest first, until one does not fit. Returns the
@@ -455,6 +457,8 @@ fn swap_flush<M: PhysMem>(
 ) {
     // (bounded: each pass of the loop writes a request, begins a read or ends one request of `Pagers::unsent`, and the window holds a bounded number)
     for _ in 0..abi::swap::WINDOW_MAX.saturating_mul(4).saturating_add(64) {
+        // (the section a step left open (a read begun or found gone, an answer) ends before the channel is taken: OBJ comes first, OSP4 part 2)
+        mem.end();
         if ipc::channel_peer_closed(&us.objs, &us.ktable, end) {
             pager_gone(us, mem, area);
             return;
