@@ -750,35 +750,36 @@ fn move_locked(t: &mut Table, irq: u32, at: Place, hart: u16) {
 /// Aim source `irq` at its identity and unmask it.
 fn aim_and_unmask(irq: u32) {
     // (no route, or one whose identity its hart has not opened yet, which aims and unmasks it when it does: the source stays masked)
-    // (the aim in the same section as the look: a delivery calls this with no other lock since OSP7, and an `opened` or a move on another hart that
-    // re-aims the source in between would otherwise be overwritten with the identity it retires, OSP7 review finding 4)
-    let Some(Some(_)) = with_table(|t| {
-        let p =
-            t.at.get(irq as usize)
-                .copied()
-                .flatten()
-                .filter(|&p| matches!(t.ids.slot(p), Some(Slot::Live { .. })))?;
-        aim(irq, p);
-        Some(p)
-    }) else {
-        return;
-    };
+    // (the look, the aim and the unmask in one section of the table's lock: a delivery calls this with no other lock since OSP7, and an `opened`, a
+    // move or a `release` (whose mask and end are one section too) on another hart in between would otherwise be overwritten with the identity it
+    // retires, or the source unmasked after its route ended, OSP7 review finding 4 and its re-review. The writes are MMIO and take no lock)
     // (an edge-triggered kernel source is not re-pended: `setipnum` latches an edge source whatever its line, so it would fire once
     // more for every time it was unmasked; an edge that came while it was masked is already pending)
     let repend = !kernel_edge(irq);
-    // SAFETY: the controller exists (the caller found it in the tree) and `irq` is one of its sources (checked by the caller against the
-    // allow list in user/trap.rs, or a kernel source), so the two registers are inside its mapped window. The set-pending and enable-set
-    // number registers of the supervisor APLIC. Pending goes first: set while masked it is forwarded exactly once when the enable
-    // follows (the reverse order could forward twice). Setting pending on a level source whose line is low is ignored by the hardware.
-    unsafe {
-        #[cfg(not(feature = "fault-aia-no-repend"))]
-        if repend {
-            write_volatile(reg(SETIPNUM), irq);
+    with_table(|t| {
+        let Some(p) =
+            t.at.get(irq as usize)
+                .copied()
+                .flatten()
+                .filter(|&p| matches!(t.ids.slot(p), Some(Slot::Live { .. })))
+        else {
+            return;
+        };
+        aim(irq, p);
+        // SAFETY: the controller exists (the caller found it in the tree) and `irq` is one of its sources (checked by the caller against the
+        // allow list in user/trap.rs, or a kernel source), so the two registers are inside its mapped window. The set-pending and enable-set
+        // number registers of the supervisor APLIC. Pending goes first: set while masked it is forwarded exactly once when the enable
+        // follows (the reverse order could forward twice). Setting pending on a level source whose line is low is ignored by the hardware.
+        unsafe {
+            #[cfg(not(feature = "fault-aia-no-repend"))]
+            if repend {
+                write_volatile(reg(SETIPNUM), irq);
+            }
+            #[cfg(feature = "fault-aia-no-repend")]
+            let _ = repend;
+            write_volatile(reg(SETIENUM), irq);
         }
-        #[cfg(feature = "fault-aia-no-repend")]
-        let _ = repend;
-        write_volatile(reg(SETIENUM), irq);
-    }
+    });
 }
 
 /// A kernel source's handler left work behind: set it pending, so it is taken again once it is unmasked (an edge source's line
@@ -791,11 +792,14 @@ fn repend(irq: u32) {
 
 /// The source `irq`'s object is gone (and no newer one owns it): mask it and end its route; the identity is retired by its hart.
 pub fn release(irq: u32) {
-    disable(irq);
-    // (the mask reaches the APLIC before the identity's hart is told to retire it, as `aim` makes sure of a new target)
-    // SAFETY: a fence orders this hart's device writes; it touches no memory.
-    unsafe { asm!("fence iorw, iorw") };
-    with_table(|t| end_route(t, irq));
+    // (the mask and the end in one section of the table's lock, so that a delivery's `aim_and_unmask` comes wholly before or wholly after them)
+    with_table(|t| {
+        disable(irq);
+        // (the mask reaches the APLIC before the identity's hart is told to retire it, as `aim` makes sure of a new target)
+        // SAFETY: a fence orders this hart's device writes; it touches no memory.
+        unsafe { asm!("fence iorw, iorw") };
+        end_route(t, irq);
+    });
 }
 
 /// Hart `v` (`percpu` index) goes offline (IOMMU-SPEC 8.5): move every route on its file to the online hart with the fewest routes.

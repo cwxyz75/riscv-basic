@@ -167,8 +167,16 @@ pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce
     switch();
     thread::preempt_point();
     if !activate_quick(before) {
-        SLOW_RETURNS.fetch_add(1, Ordering::Relaxed);
-        activate_current_slow(frame);
+        // (the slow way's section end delivers its wakes after the preemption point above: a hand-off designated to this hart is taken here, and the
+        // thread that comes back goes the slow way again, bounded by the wakes each section makes; OSP7 re-review)
+        loop {
+            SLOW_RETURNS.fetch_add(1, Ordering::Relaxed);
+            activate_current_slow(frame);
+            if !thread::need_resched_pending() {
+                break;
+            }
+            thread::preempt_point();
+        }
     }
     crate::heap::service();
 }
@@ -220,13 +228,11 @@ fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
     // the marks, before them: `publish_running`)
     park_while_stopped();
     apply_pending_regs(frame);
-    // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241. By hand, not
+    // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241. Not
     // `irq::without`, whose outermost end is a preemption point: a switch after the install would return this thread to user mode in whatever space the
-    // hart was left in. The callers hold no lock since OSP7; interrupts are off, as on every trap's return)
-    let held = crate::bkl::holds();
-    if !held {
-        crate::bkl::lock();
-    }
+    // hart was left in; interrupts are off, as on every trap's return)
+    // (`activate_current_slow` holds the object lock: the token is computed and installed in that one hold)
+    debug_assert!(crate::bkl::holds());
     {
         let token = with_state(|s| {
             let UserState {
@@ -287,9 +293,6 @@ fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
                 unsafe { crate::arch::aspace_install_noflush(token) };
             }
         }
-    }
-    if !held {
-        crate::bkl::unlock();
     }
 }
 
