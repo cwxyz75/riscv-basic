@@ -328,8 +328,51 @@ impl LockTakes {
 /// So 1 + 0 = 1 in all (5 before OSP7, 11 before OSP5, 13 before OD322). Two controls: an empty bracket costs nothing (the readings' own sections are
 /// taken out), and a call over memory (`vmo_write` into a new VMO takes the caller's `AS`) moves the `AS` counter, so the zero below is not a counter
 /// that never moves.
+///
+/// **`AS` is counted for this thread alone** (`debug_stat` 347 and 350: each take charged to the thread its hart runs as it is made), not on the hart: on
+/// two and four harts another thread that ran on this hart inside the bracket (a fault of another process, between the two calls) put its take in the
+/// hart's count, and the retries, which stop once `OBJ` is exact, kept it (red epic gate 47895947248, `os-ktest-4` and the two-hart `ff=` boot). The
+/// `OBJ` counts stay the hart's, the least over attempts.
 fn lock_takes_are_counted_per_class() -> Outcome {
     const OBJ_SECTIONS: u64 = 1; // (the duplicate's own section; the hot close adds none, the entry and the return none since OSP7)
+    /// The takes of `AS` charged to this thread since the watch was set (`debug_stat` 350).
+    fn own_as() -> Result<u64, Detail> {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, 350, 0, 0, 0, 0],
+        );
+        ensure_eq!(r.status, 0, "debug_stat 350");
+        Ok(r.a1 as u64)
+    }
+    /// `f`'s own takes of `AS`, with the two readings around it (whatever they take: the empty bracket's) and the empty bracket measured the same way.
+    fn as_of(f: &mut dyn FnMut() -> Outcome) -> Result<(u64, u64), Detail> {
+        let a = own_as()?;
+        let b = own_as()?;
+        f()?;
+        let c = own_as()?;
+        Ok((b - a, c - b))
+    }
+    /// Empties the watched set as the test ends, whichever way it ends.
+    struct Unwatch;
+    impl Drop for Unwatch {
+        fn drop(&mut self) {
+            let _ = rt::syscall(
+                rt::abi::syscall::DEBUG_STAT,
+                [rt::debug::handle() as usize, 347, 0, 0, 0, 0],
+            );
+        }
+    }
+    let r = rt::syscall(
+        rt::abi::syscall::DEBUG_STAT,
+        [rt::debug::handle() as usize, 347, 0, 0, 0, 0],
+    );
+    ensure_eq!(r.status, 0, "debug_stat 347 (the watch emptied)");
+    let _unwatch = Unwatch;
+    let r = rt::syscall(
+        rt::abi::syscall::DEBUG_STAT,
+        [rt::debug::handle() as usize, 347, 1, 0, 0, 0],
+    );
+    ensure!(r.status == 0 && r.a1 == 1, "the calling thread is watched");
     let e = event()?;
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
     let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
@@ -337,24 +380,32 @@ fn lock_takes_are_counted_per_class() -> Outcome {
     // over up to eight attempts (a thread moved between harts, or another thread's takes on the same hart, which can only add): the least raw delta and
     // the least calibration delta of each bracket are kept, and the one is taken from the other
     let mut least: [Option<(LockTakes, LockTakes)>; 3] = [None, None, None];
+    let byte = [1u8];
+    let mut pair_of = || -> Outcome {
+        let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+        ok(sys::handle_close(d), "close")?;
+        Ok(())
+    };
+    let mut memory_of = || -> Outcome {
+        let v = vmo(1)?;
+        ensure_eq!(
+            st(sys::vmo_write(v, 0, byte.as_ptr(), 1)),
+            Some(S::Ok),
+            "a write that commits a page"
+        );
+        ok(sys::handle_close(v), "close the VMO")?;
+        Ok(())
+    };
+    // (`AS`, this thread's own: exact, so every attempt is judged, not the least)
+    let (mut pair_as, mut memory_as) = (0u64, u64::MAX);
     for _ in 0..8 {
         let empty = LockTakes::bracket(&mut || Ok(()))?;
-        let pair = LockTakes::bracket(&mut || {
-            let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
-            ok(sys::handle_close(d), "close")?;
-            Ok(())
-        })?;
-        let byte = [1u8];
-        let memory = LockTakes::bracket(&mut || {
-            let v = vmo(1)?;
-            ensure_eq!(
-                st(sys::vmo_write(v, 0, byte.as_ptr(), 1)),
-                Some(S::Ok),
-                "a write that commits a page"
-            );
-            ok(sys::handle_close(v), "close the VMO")?;
-            Ok(())
-        })?;
+        let pair = LockTakes::bracket(&mut pair_of)?;
+        let memory = LockTakes::bracket(&mut memory_of)?;
+        let (own, raw) = as_of(&mut pair_of)?;
+        pair_as = pair_as.max(raw.saturating_sub(own));
+        let (own, raw) = as_of(&mut memory_of)?;
+        memory_as = memory_as.min(raw.saturating_sub(own));
         for (slot, got) in least.iter_mut().zip([empty, pair, memory]) {
             let Some((own, raw)) = got else { continue };
             *slot = Some(match *slot {
@@ -383,13 +434,18 @@ fn lock_takes_are_counted_per_class() -> Outcome {
         "OBJ takes by handle_duplicate and handle_close"
     );
     ensure_eq!(
-        pair.takes(LockTakes::AS),
+        pair_as,
         0,
-        "AS takes by handle_duplicate and handle_close"
+        "AS takes by handle_duplicate and handle_close (this thread's own, the most over the attempts)"
     );
     ensure!(
+        memory_as >= 1,
+        "a vmo_write took no AS of this thread's: the counter does not move"
+    );
+    // (the hart's counter moves too, which the counts of `debug_stat` 310 read)
+    ensure!(
         memory.takes(LockTakes::AS) >= 1,
-        "a vmo_write took no AS: the counter does not move"
+        "a vmo_write took no AS: the hart's counter does not move"
     );
     Ok(())
 }

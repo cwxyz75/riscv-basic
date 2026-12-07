@@ -699,8 +699,8 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     // 310 to 315 (KSC1): the lock-take counters. Read before the handle is checked, so the reading does not count its own check's take of the object
     // lock (the suite's `LockTakes` says how many sections its own readings make).
     // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way; 318, OSP4 part 3: the longest object-lock hold of this hart)
-    // (347 to 349, the OSP7 follow-up: the watched threads' takes, `lock_stat_call`)
-    if (310..=318).contains(&a[1]) || (347..=349).contains(&a[1]) {
+    // (347 to 350, the OSP7 follow-up: the watched threads' takes, `lock_stat_call`)
+    if (310..=318).contains(&a[1]) || (347..=350).contains(&a[1]) {
         return lock_stat_call(a);
     }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
@@ -962,13 +962,17 @@ fn kstack_stat(which: u64) -> Option<u64> {
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
 fn lock_stat_call(a: [u64; 6]) -> Reply {
-    // (347: `a2` 1 puts the calling thread in the set whose own takes of `OBJ0` and `COLLECTOR` are counted (348, 349), 0 empties the set and starts
+    // (347: `a2` 1 puts the calling thread in the set whose own takes of `OBJ0`, `COLLECTOR` and `AS` are counted (348, 349, 350), 0 empties the set and starts
     // the counts from 0; 1 when done, 0 when the set (four threads) is full. The handle is checked first, under the object lock)
     if a[1] == 347 {
         return watch_call(a[0], a[2] == 1);
     }
-    let v = if matches!(a[1], 348 | 349) {
-        crate::bkl::watched_takes(a[1] == 349)
+    let v = if matches!(a[1], 348..=350) {
+        crate::bkl::watched_takes(match a[1] {
+            348 => crate::bkl::Watched::Obj0,
+            349 => crate::bkl::Watched::Collector,
+            _ => crate::bkl::Watched::As,
+        })
     } else if a[1] == 318 {
         obj_hold_stat()
     } else if a[1] >= 316 {
