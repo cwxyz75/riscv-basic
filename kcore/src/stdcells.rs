@@ -148,6 +148,12 @@ where
         let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
         let i = u32::try_from(cells.len()).ok()?;
         cells.try_reserve(1).ok()?;
+        // (the free list has room for every cell, so a give, which a destruction makes, never allocates: KT9)
+        let need = cells.len().saturating_add(1);
+        self.free_list(|f| {
+            let more = need.saturating_sub(f.len());
+            f.try_reserve(more).ok()
+        })?;
         cells.push(Arc::new(Cell {
             word: AtomicU64::new(crate::object::pub_word(0, false)),
             mark: AtomicU64::new(0),
@@ -287,6 +293,13 @@ where
         let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
         let i = u32::try_from(cells.len()).ok()?;
         cells.try_reserve(1).ok()?;
+        // (room on the free list for every cell, as [`StdCells`]'s: a give never allocates)
+        let need = cells.len().saturating_add(1);
+        {
+            let mut f = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            let more = need.saturating_sub(f.len());
+            f.try_reserve(more).ok()?;
+        }
         cells.push(Arc::new(SerialCell {
             word: core::sync::atomic::AtomicU64::new(crate::object::pub_word(0, false)),
             mark: core::sync::atomic::AtomicU64::new(0),
