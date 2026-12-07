@@ -48,6 +48,8 @@ fault-futex-requeue-loses = []
 fault-futex-bitset-ignored = []
 fault-futex-leave-no-search = []
 fault-futex-destroy-one-pass = []
+# The counts row `futex_sleepers_elsewhere`'s negative control (`make os-count-neg`): a futex sleeper that leaves walks every sleeper of every bucket.
+fault-futex-leave-walks-all = []
 fault-futex-search-no-recheck = []
 fault-futex-pass-on-any-requeue = []
 fault-futex-requeue-two-phase = []
