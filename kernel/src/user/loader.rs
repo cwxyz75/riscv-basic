@@ -145,6 +145,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // (OD158 (5): the process has a real process object, and its id is that object's koid. Nobody holds a handle to it: the kernel's own table
     // does, so that the object lives, and is reachable for the sweep, as long as the process does; the teardown lets it go. At the end of the koids
     // (CNT1) or at the process backstop no process is started)
+    // (the memory section ends first, and the object's charge takes `JOBS` around itself alone: OBJ comes before JOBS, OSP4 part 2)
+    kcore::vmofam::MemAccess::end(&mut mem);
     let (hold, tag, first_gen, clock) = with_state(|s| {
         let made = (built.is_ok() && s.procs.len() < s.backstops.processes)
             .then(|| {
@@ -152,7 +154,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
                     &mut s.objs,
                     &mut s.ktable,
                     false,
-                    &mut ipc::Quota::new(mem.jobs(), kcore::job::Payer::unpoliced(JobId::ROOT)),
+                    &mut ipc::Quota::new(
+                        &mut crate::kmem::lazy_jobs(),
+                        kcore::job::Payer::unpoliced(JobId::ROOT),
+                    ),
                 )
                 .ok()
             })
@@ -217,11 +222,16 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     };
     // Every process starts with one handle, value 1: the bootstrap channel (SYSCALLS.md).
     let mut process = process;
+    // (as the process object's: the section ends, and `JOBS` is held around each charge alone)
+    kcore::vmofam::MemAccess::end(&mut mem);
     let made = with_state(|s| -> bool {
         let Ok((kernel_end, process_end)) = ipc::channel_create_in(
             &mut s.objs,
             &mut s.ktable,
-            &mut ipc::Quota::new(mem.jobs(), kcore::job::Payer::unpoliced(JobId::ROOT)),
+            &mut ipc::Quota::new(
+                &mut crate::kmem::lazy_jobs(),
+                kcore::job::Payer::unpoliced(JobId::ROOT),
+            ),
         ) else {
             // (the process will not start: the kernel's hold on its object goes, and the object with it)
             if let Some(obj) = process.obj {
@@ -235,7 +245,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             .ktable
             .remove_for_transfer(&mut s.objs, process_end)
             .expect("a fresh handle can be transferred");
-        // (the table is the process's own, a local no one else can reach yet: no lock, which this stretch could not take anyway, holding the memory session's `JOBS`; HT comes first)
+        // (the table is the process's own, a local no one else can reach yet: no lock)
         process.kernel_end = Some(kernel_end);
         let table = process.handles.owned_table();
         let first = table

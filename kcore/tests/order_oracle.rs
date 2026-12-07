@@ -2,6 +2,8 @@
 //! in a boot. The negative controls: each of the four classes, held by a guard, by the ledger's closure or by an open section, makes a take of an
 //! object panic; let go, the take passes. An address space taken under a memory lock panics too (`AS` before `VMO`, `JOBS` and `FRAME`).
 
+mod common;
+
 use kcore::handle::HandleTable;
 use kcore::ipc::{event_create, Kobjs};
 use kcore::job::{Jobs, JobsAt};
@@ -95,4 +97,50 @@ fn the_ledger_taken_under_the_iommu_or_the_frames_panics() {
         drop(h);
         assert!(!charge(&mut jobs), "{c:?} let go: the ledger may be taken");
     }
+}
+
+/// The first process's object as the kernel's loader made it (OSP4 part 2, the boot's "taking Obj while holding Jobs"): a memory section that reached
+/// the ledger keeps `JOBS` to its end, so an object made with a quota over that ledger is taken under it. The fix: the section ends first and the
+/// charge reaches the ledger a use at a time.
+#[test]
+fn an_object_made_over_a_memory_sections_ledger_panics_until_the_section_ends() {
+    use kcore::vmofam::MemAccess;
+    let mut mm = kcore::Mm {
+        db: kcore::frame::FrameDb::new(2000, 50),
+        mem: common::FakeMem::default(),
+    };
+    let mut vmos = kcore::aspace::Vmos::new();
+    let mut jobs = Jobs::new();
+    let mut reg = Kobjs::new();
+    let mut t = HandleTable::new(64);
+    let root = kcore::job::JobId::ROOT;
+    let mut mem = kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs);
+    // (the loader's shape: the section charged the image's tables, then the object over `mem.jobs()`)
+    mem.jobs().retain(root);
+    let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        kcore::ipc::process_object_create_own_in(
+            &mut reg,
+            &mut t,
+            false,
+            &mut kcore::ipc::Quota::new(mem.jobs(), kcore::job::Payer::unpoliced(root)),
+        )
+    }));
+    let msg = bad
+        .err()
+        .and_then(|e| e.downcast::<String>().ok())
+        .map(|m| *m)
+        .unwrap_or_default();
+    assert!(
+        msg.contains("slot lock") && msg.contains("Jobs"),
+        "an object taken under the section's JOBS panics with the oracle's report: {msg:?}"
+    );
+    // (the fix: the section ends, and the charge takes the ledger around itself alone)
+    mem.end();
+    let made = kcore::ipc::process_object_create_own_in(
+        &mut reg,
+        &mut t,
+        false,
+        &mut kcore::ipc::Quota::new(mem.ledger(), kcore::job::Payer::unpoliced(root)),
+    );
+    assert!(made.is_ok(), "the section ended: the object is made");
 }
