@@ -1617,6 +1617,10 @@ a listed handle without TRANSFER); INVALID_ARGS (a handle listed twice); NOT_SUP
 an endpoint in its own queue); PEER_CLOSED; SHOULD_WAIT (the peer's queue holds
 MAX_QUEUED_MSGS, or MAX_QUEUED_BYTES with this message: the rule of the channel's WRITABLE, below); QUOTA (the peer's job is at its queued-data limit); NO_MEMORY (the system-wide queued-data budget is spent, or the kernel cannot
 allocate the message; nothing changed). On any error the caller's table is unchanged.
+**The transfer is exclusive** (OSP4): once the checks have passed, the listed handles leave the caller's table before the message is queued, so
+from that point no other thread of the caller can use them (a lookup through one is BAD_HANDLE) and the reader of the message never shares one with
+the sender. A write refused after that point (SHOULD_WAIT, QUOTA, NO_MEMORY, PEER_CLOSED from the queue) puts every handle back at the same value
+with the same rights; another thread that used one of them during that window got BAD_HANDLE.
 **WRITABLE** (OF3, OD266 D3, OD269): the signal on an end is up exactly while the peer exists and **the peer's queue has room for a message of the maximum size** (`MAX_MSG_BYTES`, 65,536 bytes) **and a free message slot** (the queue is `MAX_QUEUED_BYTES`, 256 KiB, and `MAX_QUEUED_MSGS`, 128): one threshold, the rule of a pipe's POLLOUT, which means that a write of `PIPE_BUF` will not block. (Before ABI 19 it meant room for some message, so a 32 KiB reply to a client whose queue held 230 KiB was refused with SHOULD_WAIT while WRITABLE was up, and every service polled on a timer.) **WRITABLE observed means that a write of up to the maximum size would have succeeded then**: another writer to the same endpoint may take the room first, so the guarantee is per writer, as a pipe's; the handles of a message are not limited by the queue (they cost the job's quota). It reflects the peer's queue only, never a job's quota: a write refused with QUOTA or NO_MEMORY has no signal that says the quota has room again. A writer that waits for room waits on WRITABLE and writes again when it sees it; a service's held reply is sent that way (`rt::service`: no timer, except the retry of a reply refused for QUOTA or NO_MEMORY). Sockets are unchanged: they take short writes, and their WRITABLE is room for some byte. Tests: `a_writable_channel_takes_a_maximum_message`, `kcore/tests/channel_model.rs` (WRITABLE exactly when the queue has room for a maximum message and a slot; mutation: the old rule, `fault-writable-some-room`).
 
 Invariants: H1, H3, H4. Tests: `channel_basics`, `channel_errors`, `channel_model`.
@@ -1650,6 +1654,12 @@ and takes the lock again to commit: it removes exactly the message (or the bytes
 in between, the read starts again inside the kernel and delivers the next message (or the status an empty queue gives), so every message and
 every byte is delivered once, in order. A process killed during the copy takes nothing; the message stays for another holder of the
 endpoint. Tests: `ksys/tests/read_commit.rs`, the `*_big_deferred` scenarios of `ksys/tests/allocfail.rs`.
+
+**Two readers of one end** (OSP4). A read that commits a message with handles takes the handles out of the message when it looks at it, and
+the message is that read's until it is taken: another read of the same end skips it (it delivers the message behind it, or answers SHOULD_WAIT
+if there is none, while READABLE stays up), so a handle is held by one table at a time. A read whose copy then fails puts the handles back and
+the message stays first in the queue; a read that skipped it may meanwhile have delivered a later message. With one reader per end the order is
+the order of the queue.
 
 ### channel_read_txid(channel, txid, max_bytes, max_handles) -> status, bytes, handles
 

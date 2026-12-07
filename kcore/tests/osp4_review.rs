@@ -285,3 +285,79 @@ fn a_read_whose_copy_fails_puts_the_handles_back_in_the_message() {
     let got2 = channel_read(&mut reg, &mut t, b, 64, 4).unwrap();
     assert_eq!(got2.data, b"second");
 }
+
+/// OSP4 re-review (second), finding 5: between its look and its take a read alone holds the message's handles. Seen from a second read of the same end:
+/// the held message is skipped (it gets the one behind it), a commit of the held message is `Moved`, and the object has exactly one reference, the
+/// reader's table's. An abort puts the message back first, handles and all.
+#[test]
+fn a_message_held_by_a_read_is_skipped_by_every_other_read() {
+    let mut reg = Kobjs::new();
+    reg.obs_enable().unwrap();
+    let mut t = HandleTable::new(64);
+    let mut jobs = Jobs::new();
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    let ev = event_create(&mut reg, &mut t).unwrap();
+    let obj = t.get(ev).unwrap().obj;
+    channel_write(&mut reg, &mut t, a, b"first", &[ev]).unwrap();
+    channel_write(&mut reg, &mut t, a, b"second", &[]).unwrap();
+    let (claim, bytes, nh) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
+    assert_eq!((bytes, nh), (5, 1));
+    let held = channel_commit_begin(&mut reg, &mut t, b, &claim).unwrap();
+    assert_eq!(held.handles().len(), 1);
+    assert_eq!(
+        reg.refs(obj),
+        Some(1),
+        "one holder while the read holds it: the reader's table"
+    );
+    // another read skips the held message
+    let (other, bytes, nh) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
+    assert_eq!((bytes, nh), (6, 0), "the message behind the held one");
+    // and a second commit of the held one finds it held
+    assert_eq!(
+        channel_commit_begin(&mut reg, &mut t, b, &claim).err(),
+        Some(CommitError::Moved)
+    );
+    assert_eq!(reg.refs(obj), Some(1));
+    held.abort(&mut reg, &mut t, &claim);
+    assert_eq!(reg.refs(obj), Some(1), "back in the message");
+    // the message the other read claimed is taken; the held one is first again, whole
+    let got = channel_commit(&mut reg, &mut t, b, &other, &mut jobs, |_, _| Ok(())).unwrap();
+    assert_eq!(got.data, b"second");
+    let got = channel_read(&mut reg, &mut t, b, 64, 4).unwrap();
+    assert_eq!(got.data, b"first");
+    assert_eq!(t.get(got.handles[0]).unwrap().obj, obj);
+    reg.obs_audit().unwrap();
+}
+
+/// OSP4 re-review finding 3: the system's queued-data budget is reserved where it is checked. Writes stop at the cap, never past it, and every refusal
+/// gives back what it reserved: the meter after a refused write is what it was before it, and reading everything brings it back to zero.
+#[test]
+fn the_queued_data_budget_is_never_passed_and_a_refusal_gives_its_reservation_back() {
+    let mut reg = Kobjs::new();
+    let cap = 10_000;
+    reg.set_caps(reg.cap(), cap);
+    let mut t = HandleTable::new(64);
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+    let (c, d) = channel_create(&mut reg, &mut t).unwrap();
+    let mut writes = 0;
+    loop {
+        let before = reg.meter();
+        match channel_write(&mut reg, &mut t, a, &[7u8; 900], &[]) {
+            Ok(()) => writes += 1,
+            Err(st) => {
+                assert_eq!(st, Status::NoMemory, "the system's budget");
+                assert_eq!(reg.meter(), before, "a refusal gives its reservation back");
+                break;
+            }
+        }
+        assert!(reg.meter() <= cap, "never past the cap");
+    }
+    assert!(writes > 0);
+    // a small write on another channel still fits in what is left, and none passes the cap
+    while channel_write(&mut reg, &mut t, c, b"x", &[]).is_ok() {
+        assert!(reg.meter() <= cap);
+    }
+    while channel_read(&mut reg, &mut t, b, 1024, 0).is_ok() {}
+    while channel_read(&mut reg, &mut t, d, 1024, 0).is_ok() {}
+    assert_eq!(reg.meter(), 0);
+}
