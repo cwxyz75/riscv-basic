@@ -10,10 +10,15 @@
 //!
 //! Mutations (by hand, `kcore/src/fp.rs`): `light_target` without the `claim == tid` compare returns U's address before T's claim (first assert);
 //! `claim` without the `== tid` guard on the old hart wipes T's claim after the set (second assert).
+//!
+//! OSP4 part 3, `quiet_claim_races_a_locked_takeover`: hart 0 returns T to user mode with no lock (`claim_quiet`) while hart 1, under the lock, takes over
+//! U, which hart 0 claimed before. Asserted: T's claim on hart 0 stands, whatever the order. Mutation: this file's `clear_if` as a load then a store (the
+//! trait's default, not one compare-and-swap) wipes T's claim when hart 1 compares before hart 0 sets and clears after.
 #![cfg(any(loom, shuttle))]
 
 use kcore::fp::{
-    claim, light_target, quiet_return, ClaimCells, FpHart, Lazy, StateUnit, Tokens, UnitThread,
+    claim, claim_quiet, light_target, quiet_return, ClaimCells, FpHart, Lazy, StateUnit, Tokens,
+    UnitThread,
 };
 use kcore::sync::{AtomicU64, AtomicUsize, Ordering};
 
@@ -52,11 +57,21 @@ impl ClaimCells for Cells {
     }
     fn set(&self, hart: usize, tid: u64, buf: usize) {
         self.buf[hart].store(buf, Ordering::Release);
-        self.claim[hart].store(tid, Ordering::Release);
+        // (a swap, as the kernel's: with a plain store loom lets a racing `clear_if` compare-and-swap read the claim's old value after the store)
+        let _ = self.claim[hart].swap(tid, Ordering::AcqRel);
     }
     fn clear(&self, hart: usize) {
         self.claim[hart].store(0, Ordering::Release);
         self.buf[hart].store(0, Ordering::Release);
+    }
+    fn harts(&self) -> usize {
+        2
+    }
+    // (as the kernel's: one compare-and-swap of the claim)
+    fn clear_if(&self, hart: usize, tid: u64) -> bool {
+        self.claim[hart]
+            .compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
     }
 }
 
@@ -110,6 +125,58 @@ fn takeover_races_the_light_path() {
     );
     assert!(quiet_return(&*cells, 0, T, Lazy::Dirty));
     assert_eq!(cells.claim(1), U);
+}
+
+/// A register file that records the last load, for `claim_quiet`.
+struct Loaded(u8);
+impl StateUnit for Loaded {
+    type Regs = u8;
+    fn save(&mut self) -> u8 {
+        self.0
+    }
+    fn load(&mut self, r: &u8) {
+        self.0 = *r;
+    }
+}
+
+fn quiet_claim_races_a_locked_takeover() {
+    let cells = Arc::new(Cells {
+        claim: [AtomicU64::new(0), AtomicU64::new(0)],
+        buf: [AtomicUsize::new(0), AtomicUsize::new(0)],
+    });
+    // U ran last on hart 0, and is now runnable on hart 1
+    cells.set(0, U, ADDR_U);
+    let big_lock = Arc::new(Mutex::new(()));
+    let (c1, l1) = (cells.clone(), big_lock.clone());
+    let other = thread::spawn(move || {
+        let _g = l1.lock().unwrap();
+        let mut tokens = Tokens::new();
+        let mut u = UnitThread::<u8>::new();
+        u.enable_with(&mut tokens, 0);
+        let mut harts = [FpHart::new(), FpHart::new()];
+        harts[1].return_to_user(&u, &mut Dummy);
+        claim(&*c1, &mut u, &mut harts, U, 1);
+    });
+    // hart 0 returns T with no lock: its saved copy goes in, and hart 0 claims it
+    let t_regs: u8 = 7;
+    let mut unit = Loaded(0);
+    claim_quiet(&*cells, &mut unit, &t_regs, T, 0);
+    assert_eq!(unit.0, 7);
+    other.join().unwrap();
+    assert_eq!(cells.claim(0), T, "the takeover of U wiped T's quiet claim");
+    assert_eq!(cells.claim(1), U);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_quiet_claim_races_a_locked_takeover() {
+    loom::model(quiet_claim_races_a_locked_takeover);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_quiet_claim_races_a_locked_takeover() {
+    shuttle::check_random(quiet_claim_races_a_locked_takeover, 2000);
 }
 
 #[cfg(loom)]

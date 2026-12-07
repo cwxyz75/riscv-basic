@@ -400,6 +400,33 @@ fn count_take(class: Class, contended: bool, waited: u64) {
     percpu::this().lock_stats.record(class, contended, waited);
 }
 
+/// An object lock (`OBJ`) was taken on this hart: the outermost of a nested pair starts the hold's clock (OSP4 part 3, `debug_stat` 318). Interrupts are
+/// off (a spin lock's take), so the hart's record is its own.
+#[inline(always)]
+fn obj_hold_begin() {
+    let me = percpu::this();
+    let d = me.obj_hold_depth.load(Ordering::Relaxed);
+    if d == 0 {
+        me.obj_hold_at.store(crate::timer::now(), Ordering::Relaxed);
+    }
+    me.obj_hold_depth
+        .store(d.saturating_add(1), Ordering::Relaxed);
+}
+
+/// An object lock was let go: the outermost ends the hold, and the longest is kept.
+#[inline(always)]
+fn obj_hold_end() {
+    let me = percpu::this();
+    let d = me.obj_hold_depth.load(Ordering::Relaxed).saturating_sub(1);
+    me.obj_hold_depth.store(d, Ordering::Relaxed);
+    if d == 0 {
+        let held = crate::timer::now().saturating_sub(me.obj_hold_at.load(Ordering::Relaxed));
+        if held > me.obj_hold_max.load(Ordering::Relaxed) {
+            me.obj_hold_max.store(held, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Count a take of one of the three memory locks on this hart (T304, `PerHart::mem_takes`): what the suite's lock-narrowing tests read.
 #[inline(always)]
 fn count_mem_take(class: Class) {
@@ -444,6 +471,9 @@ impl klock::Machine for Machine {
         percpu::this().spins.store(0, Ordering::Relaxed);
         note_acquire(class, instance);
         count_mem_take(class);
+        if class == Class::Obj {
+            obj_hold_begin();
+        }
         crate::chaos::point(crate::chaos::Point::Acquired);
     }
     fn cycles() -> u64 {
@@ -453,6 +483,9 @@ impl klock::Machine for Machine {
         count_take(class, contended, waited);
     }
     fn released(class: Class, instance: u32) {
+        if class == Class::Obj {
+            obj_hold_end();
+        }
         note_release(class, instance);
         crate::chaos::point(crate::chaos::Point::Released);
     }

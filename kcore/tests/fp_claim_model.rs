@@ -10,10 +10,23 @@
 //! 4. `drop_claim` doing nothing (a thread that ended or was written keeps its cells): I1.
 //! 5. `claim` without the `cells.claim(old) == tid` guard: I3 (it clears a claim that now belongs to another thread, which then reloads needlessly, and the
 //!    count of zero-load scenarios fails).
+//!
+//! OSP4 part 3: the return goes by the claim alone (`FpHart::return_claimed`), and a thread whose frame says Clean on a hart whose claim names another may
+//! load its saved copy with no lock (`claim_quiet`), which moves the claim without the holder or the hart's token (so I2, a kept token, is gone: the
+//! token decides nothing now, and I1 no longer asks the holder). Mutations checked by hand, reverted after each:
+//! 6. `claim_quiet` without clearing the other harts' claims: I1 (two claims) and I3 (the thread comes back to the old hart and skips a load).
+//! 7. `claim` looking only at the holder (as before OSP4 part 3), with quiet claims in the walk: I1 and I3.
+//! 8. `return_claimed` skipping the load when the hart's token matches (the old rule) with quiet claims in the walk: I3.
+//! 9. `claim_quiet` without the load: I3.
+//!
+//! Since OSP4 part 3, mutations 1 and 3 **survive**: 1 because no return goes by the hart's token any more (`forget` is bookkeeping), 3 because every
+//! claim of a thread is cleared when its state is dropped or replaced (`drop_claim` looks at every hart), so no walk reaches a claim of an `Initial` frame
+//! (the `Initial` arm stays as defence in depth). 4 and 6-9 fail as named; the loom/shuttle test `fp_claim_concurrency` covers the race of a lock-free
+//! claim with a locked takeover.
 
 use kcore::fp::{
-    claim, drop_claim, light_target, quiet_return, ClaimCells, FpHart, FpRegs, FpThread, Fs, Lazy,
-    StateUnit, Tokens,
+    claim, claim_quiet, drop_claim, light_target, quiet_return, ClaimCells, FpHart, FpRegs,
+    FpThread, Fs, Lazy, StateUnit, Tokens,
 };
 use std::cell::RefCell;
 
@@ -46,6 +59,19 @@ impl ClaimCells for Cells {
     fn clear(&self, h: usize) {
         self.0.borrow_mut()[h] = (0, 0);
     }
+    fn harts(&self) -> usize {
+        self.0.borrow().len()
+    }
+    // (as the kernel's: a compare-and-swap of the claim, the address left)
+    fn clear_if(&self, h: usize, tid: u64) -> bool {
+        let mut c = self.0.borrow_mut();
+        if c[h].0 == tid {
+            c[h].0 = 0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct Unit {
@@ -69,6 +95,11 @@ fn garbage(rng: &mut Rng) -> FpRegs {
         *x = rng.next();
     }
     FpRegs { f, fcsr: 0 }
+}
+
+/// Does this return try the lock-free load (half of them, so that the walk mixes the two)?
+fn quiet_pick(rng: &mut Rng) -> bool {
+    rng.below(2) == 0
 }
 
 fn run(seed: u64, nh: usize, nt: usize, steps: usize) {
@@ -132,6 +163,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                         h,
                         t,
                         tid(t),
+                        quiet_pick(&mut rng),
                     );
                 }
             }
@@ -161,6 +193,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                         h,
                         t,
                         tid(t),
+                        quiet_pick(&mut rng),
                     );
                 }
             }
@@ -182,6 +215,7 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                             h,
                             t,
                             tid(t),
+                            quiet_pick(&mut rng),
                         );
                     } else {
                         let i = rng.below(32) as usize;
@@ -221,15 +255,10 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
             let c = cells.claim(hh);
             if c != 0 {
                 let t = (c - 1) as usize;
-                // I1: one claim per thread, on its holder, naming its box
+                // I1: one claim per thread, naming its box
                 assert!(
                     alive[t] && ts[t].enabled(),
                     "seed {seed} step {step}: I1 claim {c} names no state"
-                );
-                assert_eq!(
-                    ts[t].holder(),
-                    Some(hh),
-                    "seed {seed} step {step}: I1 holder"
                 );
                 assert_eq!(
                     cells.buf(hh),
@@ -242,16 +271,12 @@ fn run_from(seed: u64, nh: usize, nt: usize, steps: usize, first: u64) {
                         "seed {seed} step {step}: I1 two claims"
                     );
                 }
-            } else {
-                assert_eq!(cells.buf(hh), 0);
-            }
-            // I2: a kept token never goes stale
-            for t in 0..nt {
-                if alive[t] && harts[hh].holds(&ts[t]) {
+                // I5: a claim of a thread that is not running names its latest state (it is what a return there keeps)
+                if !on_some_hart(&cur, t) {
                     assert_eq!(
-                        cells.claim(hh),
-                        tid(t),
-                        "seed {seed} step {step}: I2 hart {hh} holds thread {t}'s token without its claim"
+                        &units[hh].regs,
+                        want[t].as_ref().unwrap(),
+                        "seed {seed} step {step}: I5 hart {hh} claims thread {t} without its registers"
                     );
                 }
             }
@@ -271,17 +296,26 @@ fn ret(
     h: usize,
     t: usize,
     tid: u64,
+    quiet: bool,
 ) {
     if want[t].is_none() {
         assert!(quiet_return(cells, h, tid, Lazy::Off));
         return;
     }
     if !quiet_return(cells, h, tid, frame[t]) {
-        let fs = harts[h].return_to_user(&ts[t], &mut units[h]);
-        assert_eq!(fs, Fs::Clean);
-        claim(cells, &mut ts[t], harts, tid, h);
-        if frame[t] == Lazy::Initial {
-            frame[t] = Lazy::Clean;
+        if frame[t] == Lazy::Clean && quiet {
+            // (OSP4 part 3: the saved copy loaded with no lock, the claim moved)
+            let p = ts[t].regs_ptr().unwrap();
+            // SAFETY: `p` is `ts[t]`'s box, alive and not aliased in this single-threaded model (the kernel reads it through the published address).
+            claim_quiet(cells, &mut units[h], unsafe { &*p }, tid, h);
+        } else {
+            let here = cells.claim(h) == tid;
+            let fs = harts[h].return_claimed(&ts[t], &mut units[h], here);
+            assert_eq!(fs, Fs::Clean);
+            claim(cells, &mut ts[t], harts, tid, h);
+            if frame[t] == Lazy::Initial {
+                frame[t] = Lazy::Clean;
+            }
         }
     }
     // I3: whichever path, the unit holds the thread's registers when it returns
@@ -412,4 +446,58 @@ fn another_threads_claim_is_not_cleared_by_a_stale_holder() {
     drop_claim(&cells, &a, &mut harts, 1, false);
     assert_eq!(cells.claim(1), 0);
     assert_eq!(cells.claim(0), 2);
+}
+
+/// OSP4 part 3 (the suite's `pairs_on_different_harts_share_no_lock`): two threads taking turns on one hart, each dirtying its registers between its
+/// trap and the switch (a `channel_call` pair on RVA23U64, whose compiled code touches the vector unit), return with no lock after the first round: each
+/// return loads the thread's saved copy (`claim_quiet`) and the claim follows it, and each sees its own registers.
+#[test]
+fn two_threads_taking_turns_on_one_hart_load_with_no_lock() {
+    let cells = Cells(RefCell::new(vec![(0, 0)]));
+    let mut tokens = Tokens::new();
+    let mut unit = Unit {
+        regs: FpRegs::ZERO,
+        loads: 0,
+    };
+    let mut harts = vec![FpHart::new()];
+    let mut ts = [FpThread::new(), FpThread::new()];
+    let mut want = [FpRegs::ZERO, FpRegs::ZERO];
+    let mut locked = 0u32;
+    for t in &mut ts {
+        assert!(t.enable(&mut tokens));
+    }
+    for round in 0..50u64 {
+        for i in 0..2usize {
+            let tid = i as u64 + 1;
+            // the return to user mode
+            if !quiet_return(&cells, 0, tid, Lazy::Clean) {
+                if round == 0 {
+                    // (the first: Initial, the locked way)
+                    locked += 1;
+                    harts[0].return_claimed(&ts[i], &mut unit, cells.claim(0) == tid);
+                    claim(&cells, &mut ts[i], &mut harts, tid, 0);
+                } else {
+                    let p = ts[i].regs_ptr().unwrap();
+                    // SAFETY: `ts[i]`'s box, alive, not aliased here.
+                    claim_quiet(&cells, &mut unit, unsafe { &*p }, tid, 0);
+                }
+            }
+            assert_eq!(
+                unit.regs, want[i],
+                "thread {i} sees its own registers in round {round}"
+            );
+            assert_eq!(cells.claim(0), tid);
+            // user code dirties a register, then the trap saves it (lightly: the claim names the thread)
+            unit.regs.f[i] = round * 2 + i as u64 + 1;
+            want[i].f[i] = round * 2 + i as u64 + 1;
+            let buf = light_target(&cells, 0, tid).expect("the claim names the running thread");
+            // SAFETY: the thread's own box, as above.
+            unsafe { *(buf as *mut FpRegs) = unit.regs.clone() };
+        }
+    }
+    assert_eq!(
+        locked, 2,
+        "only the first return of each thread takes the lock"
+    );
+    assert_eq!(unit.loads, 100, "every return after a switch loads");
 }

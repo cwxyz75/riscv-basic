@@ -813,6 +813,7 @@ fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
 #[inline(never)]
 fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::object::ObjId>)> {
     crate::fp::thread_gone(tid);
+    thread::set_obs_rec(tid, None);
     s.objs.obs_retire(tid);
     let rec = s.unregister_thread(tid, &mut kmem::lazy_jobs()); // (its exception room goes back to its job: T257)
     sync_interrupts(s);
@@ -911,7 +912,7 @@ pub(super) fn park_while_stopped() {
             // (KSC2, K6: this hart publishes the process and reads its attention word **before** the marks below: a kill, stop or suspend that lands after
             // this is told to this hart by its kick, or moves the word this hart will find moved at its next trap. A pass after a sleep, perhaps on another
             // hart, publishes there)
-            super::trap::publish_running(pid.unwrap_or(0), p.map(|p| &p.aspace));
+            super::trap::publish_running(pid.unwrap_or(0), p.map(|p| (&p.aspace, &*p.handles)));
             (
                 p.and_then(|p| p.killed),
                 p.is_some_and(|p| p.stopped),

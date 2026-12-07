@@ -97,6 +97,9 @@ pub struct UserBinding {
     pub tag: kcore::asid::AsTag,
     pub token: u64,
     pub aspace: usize,
+    /// The address of the process's handle-table cell (`klock::htcell::HtCell`, in the process's `FBox`): it lives as long as the process, as `aspace`
+    /// does (OSP4 part 3: the hot calls take the caller's `HT` through it, `percpu::PerHart::cur_ht`).
+    pub handles: usize,
     /// The library text range of the process (AB8).
     pub lib: (u64, u64),
 }
@@ -104,6 +107,12 @@ pub struct UserBinding {
 struct KThread {
     /// `None` until the thread first returns to user mode (and for kernel threads).
     user: Option<UserBinding>,
+    /// The thread's observer record (`Registry::obs_rec_of`), cached when the full path admits it and cleared when it is retired (OSP4 part 3: a hot
+    /// call registers a wait by it with no look in the registry's map, `user::hot`). `u32::MAX`: not admitted.
+    obs_rec: u32,
+    /// The addresses of the thread's saved FP and vector copies (0: none), published by the locked paths of `fp` that make, replace or drop them, for the
+    /// lock-free return that loads one (OSP4 part 3, `kcore::fp::claim_quiet`).
+    fp_bufs: [usize; 2],
     ctx: Box<Context>,
     /// `None` for the boot thread, which runs on the boot stack.
     stack: Option<crate::kstack::KStack>,
@@ -197,6 +206,59 @@ pub fn try_user_label(tid: Tid) -> Option<(kcore::name::DisplayName, u64)> {
     let g = KERNEL.try_lock()?;
     let t = g.as_ref()?.threads.get(&tid)?;
     Some((t.user_name, t.user?.pid))
+}
+
+/// Cache (or clear: `None`) thread `tid`'s observer record (OSP4 part 3; a `TT` lock): set by the full path where it admits the thread, cleared where it
+/// retires it.
+pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
+    if let Some(t) = kernel().threads.get_mut(&tid) {
+        t.obs_rec = rec.unwrap_or(u32::MAX);
+    }
+}
+
+/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the big lock; a `TT` lock): in its record, and on the hart that runs it if
+/// one does (`PerHart::run_fp_bufs`; `pick_next` writes `running` under the same lock, so the hart found here runs the thread until this returns).
+pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
+    let mut k = kernel();
+    if let Some(t) = k.threads.get_mut(&tid) {
+        t.fp_bufs = bufs;
+    }
+    // (a Relaxed store to another hart's cell is enough: that hart runs `tid` parked, and its resume goes through a lock, which orders the store and the
+    // box's contents before its next return to user mode)
+    for y in 0..crate::smp::started() {
+        let h = crate::percpu::hart(y);
+        if h.running.load(Ordering::Relaxed) == tid {
+            publish_run_fp_bufs(h, bufs);
+        }
+    }
+    drop(k);
+}
+
+/// Hart `h`'s copy of where its running thread's saved FP and vector copies are (`PerHart::run_fp_bufs`; under `TT`). A frame of its own (KT13).
+#[inline(never)]
+fn publish_run_fp_bufs(h: &crate::percpu::PerHart, bufs: [usize; 2]) {
+    for (cell, &b) in h.run_fp_bufs.iter().zip(bufs.iter()) {
+        cell.store(b, Ordering::Relaxed);
+    }
+}
+
+/// Where the thread running on this hart keeps its saved FP and vector copies, as `set_fp_bufs` published them: this hart's own copy, no lock (OSP4
+/// part 3, re-review B3). Interrupts off (the caller's thread cannot move between the read and the use).
+pub fn running_fp_bufs() -> [usize; 2] {
+    let h = crate::percpu::this();
+    [
+        h.run_fp_bufs[0].load(Ordering::Relaxed),
+        h.run_fp_bufs[1].load(Ordering::Relaxed),
+    ]
+}
+
+/// Thread `tid`'s cached observer record (`None`: not admitted; a `TT` lock, no big lock).
+pub fn obs_rec(tid: Tid) -> Option<u32> {
+    kernel()
+        .threads
+        .get(&tid)
+        .map(|t| t.obs_rec)
+        .filter(|&r| r != u32::MAX)
 }
 
 /// What thread `tid`'s return to user mode needs, if the full path has recorded it (a `TT` lock, no big lock).
@@ -361,6 +423,8 @@ pub fn init(boot_prio: Prio) {
         boot,
         KThread {
             user: None,
+            obs_rec: u32::MAX,
+            fp_bufs: [0, 0],
             ctx: Box::default(),
             stack: None,
             name: "boot",
@@ -441,6 +505,8 @@ pub fn join_scheduler() -> ! {
             tid,
             KThread {
                 user: None,
+                obs_rec: u32::MAX,
+                fp_bufs: [0, 0],
                 ctx: Box::default(),
                 stack: None,
                 name: "idle",
@@ -1084,6 +1150,8 @@ fn kthread_on(
     let ctx = Context::new(entry, arg, top);
     KThread {
         user: None,
+        obs_rec: u32::MAX,
+        fp_bufs: [0, 0],
         ctx,
         stack: Some(stack),
         name,
@@ -1224,6 +1292,8 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
     set_running(next);
     crate::percpu::this().prev.store(running, Ordering::Relaxed);
     let incoming = k.threads.get(&next).expect("next thread exists");
+    // (the lock-free FP return's copy of where the incoming thread's saved state is, B3)
+    publish_run_fp_bufs(crate::percpu::this(), incoming.fp_bufs);
     if let Some(stack) = &incoming.stack {
         assert!(
             guard_intact(stack),
@@ -1889,33 +1959,47 @@ pub fn push_owed() {
     });
 }
 
-/// `from`, blocked in a `channel_call`, lends its effective priority to `to`, the thread that read its request (L22). Big lock held (the graph's
-/// lock is taken and the priorities applied). A refused donation leaves the call as it was and is counted.
-pub fn pi_donate(from: Tid, to: Tid) {
+/// `tid` is in `channel_call` number `call` (DC1, OSP4 part 3): from here until [`pi_call_end`], a reader of its request lends it the priority
+/// ([`pi_donate_for_call`]). The graph's lock alone (`PI`); no big lock.
+pub fn pi_call_begin(tid: Tid, call: u64) {
+    irq::off(|| PI.lock().call_begin(tid, call));
+}
+
+/// The reader `to` of call `call`'s request, made by `from`, is lent `from`'s priority if that call is still `from`'s (DC1): the check and the edge in one
+/// take of the graph's lock, so a donation cannot outlive the call. Made under the channel's lock (`PI` after `OBJ`) by the read that takes the request.
+pub fn pi_donate_for_call(from: Tid, call: u64, to: Tid) {
     irq::off(|| {
-        pi_op_changes(|d| ((), donate_changes(d, from, to)));
+        pi_op_changes(|d| ((), donate_changes(d, (from, call), to)));
     });
 }
 
-/// The graph's donation from `from` to `to` and the priority changes it makes (none for a refused one, which is counted). A frame of its own: the
-/// change list is a few hundred bytes, and a frame holds it once (KT13).
+/// The graph's donation for call `call` from `from` to `to` and the priority changes it makes (none for a refused one, which is counted). A frame of
+/// its own: the change list is a few hundred bytes, and a frame holds it once (KT13).
 #[inline(never)]
-fn donate_changes(d: &mut kcore::donate::Donations, from: Tid, to: Tid) -> kcore::donate::Changes {
-    let r = d.donate(from, to);
-    // (a cycle or a chain too long is a deadlock of blocked calls, which their deadlines will break: that is what is counted)
-    if matches!(
-        r,
-        Err(kcore::donate::DonateError::Cycle | kcore::donate::DonateError::TooDeep)
-    ) {
-        DONATIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
+fn donate_changes(
+    d: &mut kcore::donate::Donations,
+    (from, call): (Tid, u64),
+    to: Tid,
+) -> kcore::donate::Changes {
+    match d.donate_for_call(from, call, to) {
+        Ok(c) => c,
+        Err(e) => {
+            // (a cycle or a chain too long is a deadlock of blocked calls, which their deadlines will break: that is what is counted)
+            if matches!(
+                e,
+                kcore::donate::DonateError::Cycle | kcore::donate::DonateError::TooDeep
+            ) {
+                DONATIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
+            }
+            kcore::donate::Changes::default()
+        }
     }
-    r.unwrap_or_default()
 }
 
-/// `tid`'s donation ends (its `channel_call` ended, for any reason): the priority it lent goes back. Big lock held.
-pub fn pi_revoke(tid: Tid) {
+/// `tid`'s `channel_call` ended (DC1): it is in no call, and the priority it lent goes back, in one take of `PI`.
+pub fn pi_call_end(tid: Tid) {
     irq::off(|| {
-        pi_op_changes(|d| ((), d.revoke(tid)));
+        pi_op_changes(|d| ((), d.call_end(tid)));
     });
 }
 
@@ -2379,6 +2463,20 @@ fn count_sleep(slept: &mut bool) {
     *slept = true;
 }
 
+/// `debug_stat` 337 to 339 and 341 (OSP4 part 3): the lock-free returns that loaded a thread's FP or vector copy, the returns from a lock-free path that
+/// took the big lock for that state, the hot calls that fell back to the full path, and those that ended on the full return.
+#[inline(never)]
+fn lock_path_stat(which: u64) -> u64 {
+    use core::sync::atomic::Ordering::Relaxed;
+    match which {
+        337 => crate::fp::QUIET_LOADS.load(Relaxed),
+        338 => crate::fp::LOCKED_RETURNS.load(Relaxed),
+        339 => crate::user::hot::FALLBACKS.load(Relaxed),
+        341 => crate::user::hot::FULL_TAILS.load(Relaxed),
+        _ => 0,
+    }
+}
+
 /// The counter `which` (0 sleeps, 1 spurious wakes, 2 wakes); 0 for an unknown index.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the sums are on `which` in the arms that match a range (16..=23 and the like) and on a hart index below the hart count
 pub fn wake_stat(which: u64) -> u64 {
@@ -2388,6 +2486,8 @@ pub fn wake_stat(which: u64) -> u64 {
         // 335 and 336: the registrations of waits that found the predicate already true, and the runs of them that fell back to a poll (OSP4)
         335 => WAIT_MET.load(Relaxed),
         336 => WAIT_MET_POLLS.load(Relaxed),
+        // 337 to 339 and 341: what sends a quiet path to the big lock (OSP4 part 3; a frame of its own, KT13)
+        337..=339 | 341 => lock_path_stat(which),
         // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages
         120 => crate::user::backstops().objects as u64,
         121 => crate::user::backstops().ipc_bytes as u64,

@@ -3,25 +3,45 @@
 //! **What this is.** Each registry object holds a *stored* signal word and a list of **observers**: a thread waiting for a mask of signals (`Mask`; or
 //! `Poller`, the `port_wait` kind that takes the baton), a `channel_call` waiting for the reply with a transaction id or its peer going (`Call`, found
 //! through a map from `(channel end, transaction id)` so a reply wakes its caller without a look at the queue or at the other callers), and a port
-//! binding (the object's own list of its bindings, `Slot::binds`, one entry per binding). A mutation stores the new word
-//! (`Registry::settle`) and notifies, in the same section: thread observers whose mask the word now meets are removed and their ids collected; each
-//! binding tells its port, which lists it (PQ1: first come, first listed) and is itself settled. The wakes are **returned as a value**
-//! (`Registry::take_notify`): the thread ids to wake and the ports whose ready lists changed, to be acted on after the section's locks are let go.
+//! binding (the object's own list of its bindings, `Slot::binds`, one entry per binding). A mutation stores the new word and notifies, **in the same
+//! take** of the object's lock: thread observers whose mask the word now meets are removed and their ids collected; each binding tells its port, under
+//! the port's `PORTQ` taken under the object's lock (the order allows it: `OBJ`, then `PORTQ`), which lists it (PQ1: first come, first listed) and is
+//! itself settled. The wakes are **returned as a value**: the thread ids to wake and the ports whose ready lists changed, to be acted on after the
+//! section's locks are let go.
 //!
-//! **Room is prepaid (KT9).** A thread is *admitted* once (`obs_admit`, an R point): that makes its wait record and the room in the answer for every
-//! thread admitted. Registering, forgetting, notifying and removing allocate nothing, except that a `Call` registration reserves its map entry, so it can
-//! be refused (`NoMem`) before anything changes. A binding's room is its charge (`port_bind`).
+//! **Where the state is (OSP4 part 3).** Nothing a mutation, a registration or a forget touches is the registry's alone: the per-object lists are in the
+//! slots (`OBJ`) and a port's in its `PORTQ`; the records are `Shared::recs`; the counts (`enabled`, `registered`, `lost`, the admitted threads and the
+//! live ports) are atomics of [`ObsCounters`] in [`crate::object::Shared`]; and the answer a section collects into is the **caller's** ([`Answer`]). So
+//! every one of these operations runs over a [`View`]: the slot cells, the shared part and the caller's answer, with no `&mut Registry`. The registry
+//! keeps an answer of its own for its `&mut` paths (the cold ones, under `OBJ0`), and every `Registry` method here is a thin wrapper that makes a view
+//! over it: one implementation.
 //!
-//! **Handle removal** (`Registry::handle_gone`) returns only the observers registered *through that handle*; a destroyed object returns all of its.
+//! **Room is prepaid (KT9).** A thread is *admitted* once (`obs_admit`, an R point, under `&mut Registry`): that makes its wait record and the room in the
+//! registry's answers for every thread admitted. A caller with an answer of its own makes its room **before it takes any lock** ([`Answer::fit`], from
+//! the counts `Shared` publishes). Registering, forgetting, notifying and removing allocate nothing, except that a `Call` registration on the registry's
+//! own path reserves its map entry under the lock (cold); on a view over a caller's answer it never allocates and answers [`Refused::Full`] when the map
+//! has no room made (the full path then makes it).
 //!
-//! **On in the kernel** (WOB2: `prealloc` turns it on). The registry observes only after `Registry::obs_enable` (the host tests' registries call it themselves): every hook
-//! below is then one test of a flag. The dirty log and the wait table are gone: this is the kernel's only wake path.
-//! (The lists are the registry's here, under its one lock; the epic's split gives each object its own lock and its own copy of this state.)
+//! **The room of a caller's answer, and the bound (OSP4 part 3, the engineer's choice).** A per-call answer is sized for the admitted threads and the
+//! live ports as they are when the caller fits it, before any lock. A wake that still finds no room (a thread admitted on another hart since, or a
+//! thread woken, re-registered and woken again within one call) is **never dropped**: its record is flagged *owed* under the lock that unlinked it
+//! (`RecArena::set_owed`), the answer says so ([`Answer::owed`]), and the caller, after its locks, takes the flagged records
+//! ([`crate::object::Shared::take_owed`]) and wakes their threads. That walk is O(records), and only for a call whose answer overflowed. A port named
+//! in an answer is a hint (the kernel wakes threads, not ports): one that finds no room is not named, which loses no wake. The handles a call removed
+//! from tables whose bindings must end (`gone`) are at most [`MAX_MSG_HANDLES`] per hot call (a write's moved handles, or a failed read's handles taken
+//! back), and that room is prepaid too.
+//!
+//! **Handle removal** (`View::handle_gone`) returns only the observers registered *through that handle*; a destroyed object returns all of its.
+//!
+//! **On in the kernel** (WOB2: `prealloc` turns it on). The registry observes only after `Registry::obs_enable` (the host tests' registries call it
+//! themselves): every hook below is then one test of a flag.
 
 use crate::chunkvec::ChunkVec;
 use crate::fmap::{FMap, NoMem};
-use crate::object::{ObjId, Object, Registry, Slot};
-use crate::obsrec::{ObsList, On, Rec};
+use crate::object::{ObjId, Object, Registry, Shared, Slot, SlotCells};
+use crate::obsrec::{ObsList, On, Rec, RecArena};
+use abi::limits::MAX_MSG_HANDLES;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 /// A thread id as the kernel names it.
 pub type Tid = u64;
@@ -98,32 +118,1046 @@ impl Notify {
     }
 }
 
-/// The observer state of a registry (its object lists are threaded through the registry's slots).
+/// The counts of the observers that every hart reads and moves with no `&mut Registry` (OSP4 part 3): kept in [`Shared`]. `registered` is exact (the audit
+/// compares it with the lists): it moves under the lock of the list a record joins or leaves.
 #[derive(Default)]
+pub struct ObsCounters {
+    /// The registry observes (`obs_enable`).
+    on: AtomicBool,
+    /// Records on a list now.
+    registered: AtomicUsize,
+    /// A wake that found no room in the registry's own answer (a defect: the audit reads it).
+    lost: AtomicU32,
+    /// Threads admitted (the room a caller's answer makes for thread ids).
+    threads: AtomicUsize,
+    /// Live ports (the room a caller's answer makes for ports).
+    ports: AtomicUsize,
+    /// Records flagged owed (a wake that found no room in a caller's answer, `Shared::take_owed`).
+    owed: AtomicUsize,
+}
+
+impl ObsCounters {
+    /// A copy, for a grown table (while the registry is the only owner).
+    pub(crate) fn copy(&self) -> ObsCounters {
+        ObsCounters {
+            on: AtomicBool::new(self.on.load(Relaxed)),
+            registered: AtomicUsize::new(self.registered.load(Relaxed)),
+            lost: AtomicU32::new(self.lost.load(Relaxed)),
+            threads: AtomicUsize::new(self.threads.load(Relaxed)),
+            ports: AtomicUsize::new(self.ports.load(Relaxed)),
+            owed: AtomicUsize::new(self.owed.load(Relaxed)),
+        }
+    }
+
+    /// Is the registry observing?
+    pub fn on(&self) -> bool {
+        self.on.load(Relaxed)
+    }
+
+    /// Records on a list now.
+    pub fn registered(&self) -> usize {
+        self.registered.load(Relaxed)
+    }
+
+    /// Threads admitted and live ports: the room a caller's answer makes ([`Answer::fit`]).
+    pub fn room(&self) -> (usize, usize) {
+        (self.threads.load(Relaxed), self.ports.load(Relaxed))
+    }
+
+    /// Records flagged owed and not yet taken.
+    pub fn owed(&self) -> usize {
+        self.owed.load(Relaxed)
+    }
+
+    pub(crate) fn take_owed_one(&self) {
+        sat_dec(&self.owed);
+    }
+}
+
+/// The answer a section collects into: the threads to wake and the ports that changed ([`Notify`]), the ports that have given their baton in it (a
+/// port wakes one poller per answer), and the handles removed from tables whose bindings must end (`gone`: ended later on the full path by
+/// `ipc::end_bindings_made_through`). The registry keeps one (`own`: its paths are the cold ones, under `OBJ0`); a hot call brings its own, fitted
+/// before any lock ([`Answer::fit`]).
+pub struct Answer {
+    pub(crate) notify: Notify,
+    baton: ChunkVec<ObjId>,
+    gone: ChunkVec<(ObjId, u64, u64)>,
+    /// The registry's own answer: a `Call` entry may be reserved under the lock, and a wake with no room is a defect (`lost`).
+    own: bool,
+    /// A wake found no room and its record was flagged owed (`Shared::take_owed`).
+    owed: bool,
+    /// A removed handle's binding note found no room (a defect: the room is prepaid).
+    gone_short: u32,
+    /// A `Call` registration to make on the **peer** slot of the next [`View::with_pair_settled`] whose mutation changed something, in that take (a
+    /// `channel_call`'s request queued and its caller's wait for the reply registered in one take: OSP4 part 3): the record, the transaction id and
+    /// the handle. The mutation made the room in the end's map (`SettleCx::may_grow`, or `FMap::has_room`).
+    pub(crate) call: Option<(u32, u32, Via)>,
+    /// Whether that registration was made (false: the reply was already counted, or the mutation changed nothing).
+    pub(crate) call_registered: bool,
+    /// References the call holds and could not give back (a hot read whose copy failed after its channel end was destroyed: the message it would put
+    /// its handles back into is gone), for the full path to release (`Registry::release`, which may destroy). Room for `MAX_MSG_HANDLES`, prepaid.
+    release: ChunkVec<ObjId>,
+}
+
+impl Default for Answer {
+    fn default() -> Self {
+        Answer::new()
+    }
+}
+
+impl Answer {
+    /// An empty answer of a caller's (its room is made by [`Answer::fit`]).
+    pub fn new() -> Answer {
+        Answer {
+            notify: Notify::default(),
+            baton: ChunkVec::new(),
+            gone: ChunkVec::new(),
+            own: false,
+            owed: false,
+            gone_short: 0,
+            call: None,
+            call_registered: false,
+            release: ChunkVec::new(),
+        }
+    }
+
+    fn registry_own() -> Answer {
+        Answer {
+            own: true,
+            ..Answer::new()
+        }
+    }
+
+    /// Room for every wake a call can collect (an R point, **before any lock**: it allocates only to grow): a thread id for every admitted thread, a
+    /// port for every live port and its baton, and `MAX_MSG_HANDLES` removed handles. See the module comment for what happens when the counts move
+    /// meanwhile.
+    pub fn fit<T: Object>(&mut self, shared: &Shared<T>) -> Result<(), NoMem> {
+        let (t, p) = shared.obs_counters().room();
+        fit(&mut self.notify, t, p)?;
+        self.baton.try_reserve(p.saturating_sub(self.baton.len()))?;
+        self.gone
+            .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.gone.len()))?;
+        self.release
+            .try_reserve(MAX_MSG_HANDLES.saturating_sub(self.release.len()))?;
+        Ok(())
+    }
+
+    /// The references the call could not give back, for the full path to release (`Registry::release`).
+    pub fn release(&self) -> &ChunkVec<ObjId> {
+        &self.release
+    }
+
+    /// A reference for the full path to release (room prepaid; a note that finds none is counted with the removed handles' notes, a defect).
+    pub(crate) fn push_release(&mut self, obj: ObjId) {
+        if self.release.len() < self.release.capacity()
+            || (self.own && self.release.try_reserve(1).is_ok())
+        {
+            self.release.push(obj);
+        } else {
+            debug_assert!(false, "a reference to release found no room");
+            self.gone_short = self.gone_short.saturating_add(1);
+        }
+    }
+
+    /// Does the full path have anything to do after this call (bindings to end, references to release)?
+    pub fn needs_full_after(&self) -> bool {
+        !self.gone.is_empty() || !self.release.is_empty()
+    }
+
+    /// The threads to wake.
+    pub fn threads(&self) -> &ChunkVec<Tid> {
+        &self.notify.threads
+    }
+
+    /// The ports whose ready lists changed (a hint).
+    pub fn ports(&self) -> &ChunkVec<ObjId> {
+        &self.notify.ports
+    }
+
+    /// The handles removed whose bindings must end on the full path (`Registry::absorb_gone`, then `ipc::end_bindings_made_through`).
+    pub fn gone(&self) -> &ChunkVec<(ObjId, u64, u64)> {
+        &self.gone
+    }
+
+    /// A wake found no room: the caller takes the owed records after its locks (`Shared::take_owed`).
+    pub fn owed(&self) -> bool {
+        self.owed
+    }
+
+    /// Notes of removed handles that found no room (zero in a correct kernel).
+    pub fn gone_short(&self) -> u32 {
+        self.gone_short
+    }
+
+    /// Empty it for the next call (its room stays).
+    pub fn clear(&mut self) {
+        self.notify.threads.clear();
+        self.notify.ports.clear();
+        self.baton.clear();
+        self.gone.clear();
+        self.release.clear();
+        self.owed = false;
+    }
+
+    /// Anything to act on?
+    pub fn is_empty(&self) -> bool {
+        self.notify.is_empty() && self.gone.is_empty() && !self.owed
+    }
+}
+
+/// The central observer state of a registry (admission: the records handed out and the map from thread to record), its own answer and the spares.
 pub struct Observers {
-    pub(crate) enabled: bool,
     /// Records of the shared table handed out so far (`Shared::recs`, OSP4 phase 2): every index below it was a thread's.
     used: u32,
     free: ChunkVec<u32>,
     idx: FMap<Tid, u32>,
-    registered: usize,
-    out: Notify,
+    /// The registry's own answer (its `&mut` paths collect here).
+    pub(crate) ans: Answer,
     /// Emptied answers, sized for every admitted thread and live port, which `take_notify` hands out in turn (so that a section that starts while
     /// another's answer is still being acted on has room). At most `SPARES` answers are outstanding.
     spares: ChunkVec<Notify>,
-    /// The ports that have given their baton in this section (a port wakes one poller per section).
-    baton: ChunkVec<ObjId>,
-    /// Live ports (the room of `out.ports`).
-    ports: usize,
-    /// A wake that found no room in the answer (a defect: the audit reads it).
-    lost: u32,
+}
+
+impl Observers {
+    /// The registry's answer and `want` spares made roomy for `t` threads and `p` ports. A frame of its own (KT13).
+    #[inline(never)]
+    fn fill_spares(&mut self, want: usize, t: usize, p: usize) -> Result<(), NoMem> {
+        fit(&mut self.ans.notify, t, p)?;
+        self.ans.baton.try_reserve(t.max(p))?;
+        while self.spares.len() < want {
+            let mut n = Notify::default();
+            fit(&mut n, t, p)?;
+            self.spares.push(n);
+        }
+        Ok(())
+    }
+
+    /// The registry's answer and the spares topped up for `t` threads and `p` ports. A frame of its own (KT13).
+    #[inline(never)]
+    fn refit(&mut self, t: usize, p: usize) -> Result<(), NoMem> {
+        fit(&mut self.ans.notify, t, p)?;
+        for n in self.spares.iter_mut() {
+            fit(n, t, p)?;
+        }
+        Ok(())
+    }
+}
+
+impl Default for Observers {
+    fn default() -> Self {
+        Observers {
+            used: 0,
+            free: ChunkVec::new(),
+            idx: FMap::new(),
+            ans: Answer::registry_own(),
+            spares: ChunkVec::new(),
+        }
+    }
+}
+
+/// Why a registration on a view was not made (`Ok(false)` is "the predicate holds or the object went").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// No memory for a `Call`'s map entry (the registry's own path), or the registry does not observe.
+    NoMem,
+    /// A `Call`'s map has no room made and a view over a caller's answer does not allocate under a lock: the full path makes it.
+    Full,
+}
+
+impl From<Refused> for NoMem {
+    fn from(_: Refused) -> NoMem {
+        NoMem
+    }
+}
+
+/// What a mutation under [`View::with_pair_settled`] may reach while it holds the slots: the timers (a timer's clock and queues) and the shared words
+/// (the IPC meter, moved in the take that queues or takes the bytes, so a reader's take never runs before the writer's add).
+pub(crate) struct SettleCx<'a, T: Object> {
+    pub timers: &'a crate::timer::TimerSet,
+    pub shared: &'a Shared<T>,
+    /// The section may allocate under the lock (the registry's own paths, under `OBJ0`; a view over a caller's answer may not: K6).
+    pub may_grow: bool,
+}
+
+/// What a mutation under [`View::with_pair_settled`] says of itself: its answer, whether it changed the object (a refusal settles nothing), the
+/// signals of the object it asserted (WOB3) and the reply it queued on it (`(txid, serial)`: the calls waiting for it are woken in the same take).
+/// `Settled::arrived`'s serial for a reply that was queued and counted already and is readable again (a held read's abort): its calls are woken, nothing
+/// is counted (OSP4 part 3, review M5). No message's serial reaches it.
+pub(crate) const REWAKE: u64 = u64::MAX;
+
+pub(crate) struct Settled<R> {
+    pub out: R,
+    pub changed: bool,
+    pub asserted: u32,
+    pub arrived: Option<(u32, u64)>,
+}
+
+/// The observer state a section reaches under the lock of the list in hand: the records, the counts and the caller's answer.
+pub(crate) struct Obs<'a> {
+    recs: &'a RecArena,
+    oc: &'a ObsCounters,
+    units: &'a core::sync::atomic::AtomicU64,
+    ans: &'a mut Answer,
+}
+
+/// A shared-reference view of a registry (OSP4 part 3): the slot cells (each slot under its own lock), the registry's shared part, its timers and a
+/// caller's answer. Everything a hot call needs of the observers runs here; nothing needs the registry's owner (`OBJ0`).
+pub struct View<'a, T: Object> {
+    shared: &'a Shared<T>,
+    timers: &'a crate::timer::TimerSet,
+    ans: &'a mut Answer,
+}
+
+impl<T: Object> crate::object::Barrier for View<'_, T> {
+    fn shade(&mut self, id: ObjId) {
+        self.shared.shade(id);
+    }
+    fn note_transfer(&mut self) {
+        self.shared.note_transfer();
+    }
+    fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
+        View::handle_gone(self, obj, table, handle);
+    }
+}
+
+impl<'a, T: Object> View<'a, T> {
+    /// May the view allocate under an object's lock (the registry's own answer, under `OBJ0`)? A caller's view may not (K6): what would need it goes
+    /// to the full path.
+    pub fn may_grow(&self) -> bool {
+        self.ans.own
+    }
+
+    /// A view over `shared` (and the registry's `timers`), collecting into `ans` (fitted by the caller before any lock).
+    pub fn new(
+        shared: &'a Shared<T>,
+        timers: &'a crate::timer::TimerSet,
+        ans: &'a mut Answer,
+    ) -> View<'a, T> {
+        View {
+            shared,
+            timers,
+            ans,
+        }
+    }
+
+    /// The shared part.
+    pub fn shared(&self) -> &'a Shared<T> {
+        self.shared
+    }
+
+    /// The timers.
+    pub fn timers(&self) -> &'a crate::timer::TimerSet {
+        self.timers
+    }
+
+    /// The answer collected so far.
+    pub fn answer(&mut self) -> &mut Answer {
+        self.ans
+    }
+
+    /// The slot cells.
+    pub fn cells(&self) -> &'a dyn SlotCells<T> {
+        self.shared.cells()
+    }
+
+    /// Is the registry observing?
+    pub fn observing(&self) -> bool {
+        self.shared.obs_counters().on()
+    }
+
+    /// Is `id` a live object (its published generation, read with no lock)?
+    pub fn is_alive(&self, id: ObjId) -> bool {
+        self.cells().published(id.index()) == Some(id.gen())
+    }
+
+    /// `f` on live object `id` under its lock (`None`: not live).
+    pub fn with_obj<R>(&self, id: ObjId, f: impl FnOnce(&mut T) -> R) -> Option<R> {
+        crate::object::with_obj_in(self.cells(), id, f)
+    }
+
+    /// `f` on the objects `a` and `b`, both locked, the lower index first (`None` for one that is not live).
+    pub fn with_pair<R>(
+        &self,
+        a: ObjId,
+        b: ObjId,
+        f: impl FnOnce(Option<&mut T>, Option<&mut T>) -> R,
+    ) -> R {
+        crate::object::slot_pair(self.cells(), a, b, |x, y| {
+            f(
+                x.and_then(|s| s.obj.as_mut()),
+                y.and_then(|s| s.obj.as_mut()),
+            )
+        })
+    }
+
+    /// `f` on what live object `id`'s second lock keeps (`PORTQ`). `None` when `id` names no live object.
+    pub fn with_q<R>(&self, id: ObjId, f: impl FnOnce(&mut T::Q) -> R) -> Option<R> {
+        crate::object::with_q_in(self.cells(), id, f)
+    }
+
+    /// `f` on the slot of live object `id` under its lock.
+    pub(crate) fn with_slot<R>(&self, id: ObjId, f: impl FnOnce(&mut Slot<T>) -> R) -> Option<R> {
+        crate::object::with_slot_in(self.cells(), id, f)
+    }
+
+    /// The observer state of a section, borrowed from the view.
+    fn obs(&mut self) -> Obs<'_> {
+        Obs {
+            recs: &self.shared.recs,
+            oc: self.shared.obs_counters(),
+            units: self.shared.port_units_cell(),
+            ans: self.ans,
+        }
+    }
+
+    /// `f` on the list of observers of `id` (`q`: a port's, under its second lock, while it is `id`'s: a destroyed port's went with its state), its
+    /// stored word and its end's call map. The slot's list by index: a destroyed object's list is emptied this way.
+    fn with_list(&mut self, id: ObjId, q: bool, f: &mut ListFn<'_>) {
+        let cells = self.cells();
+        let mut obs = self.obs();
+        if q {
+            cells.with_q_of(id, &mut |qq| {
+                if let Some((ol, sig)) = T::q_list(qq) {
+                    f(&mut obs, ol, sig, None);
+                }
+            });
+        } else {
+            cells.with(id.index(), &mut |s| {
+                let Slot { ol, sig, obj, .. } = s;
+                f(&mut obs, ol, sig, obj.as_mut().and_then(|o| o.call_map()));
+            });
+        }
+    }
+
+    /// Record `rec` (admitted: `Registry::obs_rec_of`) waits for `kind` on `obj`, through `via`, replacing any earlier registration of its own. The
+    /// predicate is evaluated again against the stored word (and, for a `Call`, the end's map) **under the lock of the list the record goes on**, in
+    /// the take that appends it (PK1 with no lock around the caller's look and the registration: a mutation settles in its own take, so between the
+    /// caller's look and this take it either has stored its word, which this sees, or comes after the append, and wakes the record). `Ok(true)`:
+    /// registered. `Ok(false)`: not registered, because the predicate already holds or the object is gone; the caller does not sleep but looks again.
+    /// `Err`: see [`Refused`]; the record is not registered (an earlier registration of its own is gone).
+    pub fn register(
+        &mut self,
+        rec: u32,
+        obj: ObjId,
+        kind: ObsKind,
+        via: Via,
+    ) -> Result<bool, Refused> {
+        if !self.observing() {
+            return Err(Refused::NoMem);
+        }
+        if !self.is_alive(obj) {
+            return Ok(false);
+        }
+        self.forget(rec);
+        // (on the object's list, and a call in its end's map, in one take of its lock; a port's waiters are under its second lock, taken after)
+        let cells = self.cells();
+        let may_alloc = self.ans.own;
+        let mut obs = self.obs();
+        // (0: gone, 1: registered, 2: a port, 3: the predicate holds already, 4: no room for a call's entry)
+        let mut state = 0u8;
+        cells.with(obj.index(), &mut |s| {
+            state = register_in_slot(&mut obs, s, rec, obj, kind, via, may_alloc);
+        });
+        if state == 2 {
+            state = 0;
+            cells.with_q_of(obj, &mut |q| {
+                if let Some((ol, sig)) = T::q_list(q) {
+                    if met(kind, *sig, None, None) {
+                        state = 3;
+                        return;
+                    }
+                    obs.recs.set_on(rec, Some(On { obj, kind, via }));
+                    obs.recs.set_q(rec, true);
+                    obs.append_in(ol, rec);
+                    state = 1;
+                }
+            });
+        }
+        match state {
+            4 if may_alloc => Err(Refused::NoMem),
+            4 => Err(Refused::Full),
+            s => Ok(s == 1),
+        }
+    }
+
+    /// Record `rec` was woken another way (a timeout, a kill, or it finished): its registration goes. Whether it had one. Takes the lock of the list it
+    /// is on (read first with no lock; checked under the lock: a mutation that unlinked it meanwhile leaves nothing to do).
+    pub fn forget(&mut self, rec: u32) -> bool {
+        let Some(r) = self.shared.recs.get(rec) else {
+            return false;
+        };
+        let Some(on) = r.on else {
+            return false;
+        };
+        let mut out = None;
+        let of = ListOf {
+            index: on.obj.index(),
+            q: r.q,
+        };
+        self.with_list(on.obj, r.q, &mut |obs, ol, _, map| {
+            out = obs.unregister_in(ol, map, rec, of);
+        });
+        out.is_some()
+    }
+
+    /// Is record `rec` still registered (on an object's list)? Read under the lock of the list it is on, so a mutation that woke it (and unlinked it
+    /// under that lock) before this look is seen: what a hot wait asks after it prepared to block and before it sleeps (PK1, OSP4 part 3), since a wake
+    /// that came before the preparation is not remembered.
+    pub fn still_registered(&self, rec: u32) -> bool {
+        let Some(r) = self.shared.recs.get(rec) else {
+            return false;
+        };
+        let Some(on) = r.on else {
+            return false;
+        };
+        let recs = &self.shared.recs;
+        let mut still = false;
+        if r.q {
+            self.cells().with_q_of(on.obj, &mut |_| {
+                still = recs.get(rec).is_some_and(|x| x.on.is_some());
+            });
+        } else {
+            self.cells().with(on.obj.index(), &mut |_| {
+                still = recs.get(rec).is_some_and(|x| x.on.is_some());
+            });
+        }
+        still
+    }
+
+    /// The stored signal word of live object `id` (a port's is with its ready list), read under its lock (`None`: not live). What a hot wait's predicate
+    /// looks at, the word its registration is checked against (PK1).
+    pub fn stored_signals(&self, id: ObjId) -> Option<u32> {
+        stored_signals_in(self.cells(), id)
+    }
+
+    /// The word `id`'s state derives (`None`: not live), its locks (and its peer's) taken for the look: what the full path's `object_wait` decides and
+    /// reports by (OSP4 part 3, review n7: the stored word may lag it between a full-path mutation and its settle, two takes under `OBJ0`, which a hot call
+    /// does not hold; a wait registered in that gap is woken by the settle, PK1).
+    pub fn derived_signals(&self, id: ObjId) -> Option<u32> {
+        derived_word_in(self.cells(), id)
+    }
+
+    // --- the mutation side ---
+
+    /// `id`'s mutation is complete: its stored word, and its peer's (whose word follows it), are brought up to date and their observers notified. A
+    /// no-op when not observing.
+    pub fn settle(&mut self, id: ObjId) {
+        self.settle_asserting(id, 0);
+    }
+
+    /// `settle`, for a mutation that **asserts** the signals `bits` of `id` (WOB3, W-SPEC amendment of 2026-12-04 item 3): it writes them to 1, whether or
+    /// not they were 1. The EDGE bindings of `id` that watch them are listed even when the bits did not rise; a rise alone is an assertion too.
+    pub fn settle_asserting(&mut self, id: ObjId, bits: u32) {
+        if !self.observing() {
+            return;
+        }
+        let Some((peer, port)) = self.with_obj(id, |o| (o.peer(), o.is_port())) else {
+            return;
+        };
+        if port {
+            self.settle_q(id);
+            return;
+        }
+        self.settle_with_peer(id, peer, bits);
+    }
+
+    /// `settle_asserting` of `id`, whose peer (if it has one) the caller knows: the two words worked out, stored, their lists evaluated and their
+    /// bindings told in **one take** of the pair's locks.
+    pub fn settle_with_peer(&mut self, id: ObjId, peer: Option<ObjId>, bits: u32) {
+        let _ = self.with_pair_settled(id, peer, |_, _, _| Settled {
+            out: (),
+            changed: true,
+            asserted: bits,
+            arrived: None,
+        });
+    }
+
+    /// `f` on the slots of `id` and its peer `peer` (which the caller knows; `None` for an object with none, or a peer gone), then **in the same take**
+    /// of the pair's locks (ascending) the two words are stored, the lists evaluated, the calls waiting for the reply `f` says it queued on `id` woken,
+    /// and the bindings of either told (the lower object's first; each port under its `PORTQ`, taken under the object's lock): a mutation and its
+    /// settle are one take (OSP4 review finding 4), so a waiter registering between them cannot be lost, and no later mutation's cascade can overtake
+    /// this one's. `None` when `id` is not live (and `f` did not run). `f` says whether it changed anything ([`Settled::changed`]): a refusal settles
+    /// nothing. `f` is given what of the registry it may read in the take ([`SettleCx`]).
+    pub(crate) fn with_pair_settled<R>(
+        &mut self,
+        id: ObjId,
+        peer: Option<ObjId>,
+        f: impl FnOnce(&SettleCx<'_, T>, &mut Slot<T>, Option<&mut Slot<T>>) -> Settled<R>,
+    ) -> Option<R> {
+        let peer = peer.filter(|&p| p != id);
+        let other = peer.unwrap_or(id);
+        let shared = self.shared;
+        let cx = SettleCx {
+            timers: self.timers,
+            shared,
+            may_grow: self.ans.own,
+        };
+        let cells = shared.cells();
+        let mut obs = self.obs();
+        crate::object::slot_pair(cells, id, other, |a, b| {
+            let b = if peer.is_some() { b } else { None };
+            let a = a?;
+            Some(pair_settle_in(cells, &mut obs, &cx, (id, peer), a, b, f))
+        })
+    }
+
+    /// `settle` of a port whose ready list changed: it is also named in the answer (once), for its waiters to be considered.
+    pub fn settle_port(&mut self, port: ObjId) {
+        if !self.observing() {
+            return;
+        }
+        self.obs().port_changed(port);
+        self.settle_q(port);
+    }
+
+    /// Run `f` on what port `port`'s second lock keeps, then store its word and notify its waiters **in the same take** (`PORTQ`). `None` when `port`
+    /// names no live object (and `f` did not run). The port is named in the answer.
+    pub fn with_port_settled<R>(
+        &mut self,
+        port: ObjId,
+        f: impl FnOnce(&mut T::Q) -> R,
+    ) -> Option<R> {
+        let cells = self.cells();
+        if cells.published(port.index()) != Some(port.gen()) {
+            return None;
+        }
+        let enabled = self.observing();
+        let mut obs = self.obs();
+        let mut f = Some(f);
+        let mut out = None;
+        cells.with_q_of(port, &mut |q| {
+            let Some(f) = f.take() else { return };
+            out = Some(f(q));
+            if enabled {
+                settle_q_in::<T>(&mut obs, q, port);
+            }
+        });
+        if enabled && out.is_some() {
+            obs.port_changed(port);
+        }
+        out
+    }
+
+    /// Store a port's word and notify its waiters, under its second lock (`PORTQ`). A port is bound by nothing, so it tells no binding.
+    fn settle_q(&mut self, port: ObjId) {
+        let cells = self.cells();
+        if cells.published(port.index()) != Some(port.gen()) {
+            return;
+        }
+        let mut obs = self.obs();
+        cells.with_q_of(port, &mut |q| settle_q_in::<T>(&mut obs, q, port));
+    }
+
+    /// A message whose first four bytes are `txid` was queued at channel end `end`, with `serial`: the calls waiting for that reply, if any, are woken
+    /// (their registrations removed; the entry stays, with the serial, until the reply is read: `call_taken`). One take of the end's lock.
+    pub fn call_arrived(&mut self, end: ObjId, txid: u32, serial: u64) {
+        if !self.observing() {
+            return;
+        }
+        let cells = self.cells();
+        let mut obs = self.obs();
+        cells.with(end.index(), &mut |s| {
+            if s.gen == end.gen() {
+                obs.call_arrived_in(s, txid, serial);
+            }
+        });
+    }
+
+    /// The message with `serial` was taken from `end`'s queue (its first four bytes were `txid`): a call's entry for it is complete.
+    pub fn call_taken(&self, end: ObjId, txid: u32, serial: u64) {
+        if !self.observing() {
+            return;
+        }
+        self.with_obj(end, |o| {
+            if let Some(m) = o.call_map() {
+                call_taken_in(m, txid, serial);
+            }
+        });
+    }
+
+    /// A handle to `obj` was removed: the observers registered through it are removed and woken (they return BAD_HANDLE); those registered through
+    /// other handles to the object are untouched.
+    pub fn obs_through(&mut self, obj: ObjId, table: u64, handle: u64) {
+        if !self.observing() {
+            return;
+        }
+        let Some(port) = self.with_obj(obj, |o| o.is_port()) else {
+            return;
+        };
+        let (index, gen) = (obj.index(), obj.gen());
+        let of = ListOf { index, q: port };
+        self.with_list(obj, port, &mut |obs, ol, _, mut map| {
+            let mut cur = ol.head;
+            while cur != NIL {
+                let Some(r) = obs.recs.get(cur) else {
+                    break;
+                };
+                let at = cur;
+                cur = r.next;
+                if r.on.is_some_and(|on| {
+                    on.obj.gen() == gen && on.via.table == table && on.via.handle == handle
+                }) {
+                    obs.unregister_in(ol, map.as_deref_mut(), at, of);
+                    obs.collect(at, r.thread);
+                }
+            }
+        });
+    }
+
+    /// A handle to `obj` (`table`'s identity, the value `handle` it had) was removed from its table: the observers registered through it are woken
+    /// (`obs_through`), and, **when the object has any binding** (its count read under its lock), the removal is noted in the answer for the full path
+    /// to end the bindings made through it (`ipc::end_bindings_made_through`). A plain transfer leaves nothing. Allocates nothing on a caller's answer
+    /// (its room for `MAX_MSG_HANDLES` notes is prepaid; a note that finds none is counted, `Answer::gone_short`).
+    pub fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
+        self.obs_through(obj, table, handle);
+        if self.with_slot(obj, |s| s.watchers).unwrap_or(0) == 0 {
+            return;
+        }
+        let g = &mut self.ans.gone;
+        if g.len() < g.capacity() || (self.ans.own && g.try_reserve(1).is_ok()) {
+            g.push((obj, table, handle));
+        } else {
+            debug_assert!(false, "a removed handle's note found no room");
+            self.ans.gone_short = self.ans.gone_short.saturating_add(1);
+        }
+    }
+
+    /// The object `id` was destroyed (its slot emptied, its generation moved on): every observer of it is removed and woken, its bindings are told it
+    /// is gone, and a port's waiters (in `q`, taken out with it) are woken.
+    pub(crate) fn destroyed(&mut self, id: ObjId, q: Option<&mut T::Q>) {
+        if !self.observing() {
+            return;
+        }
+        let index = id.index();
+        let cells = self.cells();
+        let mut obs = self.obs();
+        // (the slot's list and its bindings in one take of its lock; the bindings' ports under their `PORTQ`, taken under it)
+        cells.with(index, &mut |s| {
+            let Slot {
+                ol,
+                sig,
+                binds,
+                gen,
+                obj,
+                ..
+            } = s;
+            drain_list(&mut obs, ol, sig, ListOf { index, q: false });
+            // (a slot used again since holds another object's list: only the slot of `id`, emptied, is ours)
+            if obj.is_none() && *gen == id.gen().saturating_add(1) {
+                cascade_in(cells, &mut obs, binds.as_deref(), None, 0);
+            }
+        });
+        // (a port's waiters were with its ready list, taken out with it)
+        if let Some((ol, sig)) = q.and_then(|q| T::q_list(q)) {
+            drain_list(&mut obs, ol, sig, ListOf { index, q: true });
+        }
+        // (a port that is gone has no waiters to consider: it leaves the answer, whose room is for the live ports)
+        self.ans.notify.ports.retain(|p| *p != id);
+    }
+}
+
+/// `View::register`'s take of the object's lock: the predicate looked at and the record appended (and a call chained in the end's map) in one take.
+/// The state (see `register`).
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn register_in_slot<T: Object>(
+    obs: &mut Obs<'_>,
+    s: &mut Slot<T>,
+    rec: u32,
+    obj: ObjId,
+    kind: ObsKind,
+    via: Via,
+    may_alloc: bool,
+) -> u8 {
+    if s.gen != obj.gen() || s.obj.is_none() {
+        return 0;
+    }
+    if s.obj.as_ref().is_some_and(|o| o.is_port()) {
+        return 2;
+    }
+    let Slot {
+        ol, obj: o, sig, ..
+    } = s;
+    let ready = match kind {
+        ObsKind::Call(txid) => o.as_ref().and_then(|o| o.reply_ready(txid)),
+        _ => None,
+    };
+    let mut map = o.as_mut().and_then(|o| o.call_map());
+    if met(kind, *sig, map.as_deref(), ready) {
+        return 3;
+    }
+    // (a call's room in the end's own map, made in the take that inserts into it on the registry's own path: OSP4 review finding 5; a caller's view
+    // allocates under no lock and sends the call to the full path instead)
+    if let (ObsKind::Call(_), Some(m)) = (kind, map.as_deref_mut()) {
+        let room = if may_alloc {
+            m.reserve(1).is_ok()
+        } else {
+            m.has_room(1)
+        };
+        if !room {
+            return 4;
+        }
+    }
+    obs.recs.set_on(rec, Some(On { obj, kind, via }));
+    obs.recs.set_q(rec, false);
+    obs.append_in(ol, rec);
+    if let ObsKind::Call(txid) = kind {
+        // (callers waiting for one number on one end are woken together: the entry chains them)
+        if let Some(map) = map {
+            let head = match map.get_mut(&txid) {
+                Some(e) => core::mem::replace(&mut e.head, rec),
+                None => {
+                    map.insert_reserved(
+                        txid,
+                        CallEnt {
+                            head: rec,
+                            serial: None,
+                            queued: 0,
+                        },
+                    );
+                    NIL
+                }
+            };
+            obs.recs.set_cnext(rec, head);
+        }
+    }
+    1
+}
+
+/// `with_pair_settled`'s work inside the take (a frame of its own: KT13): `f`, then the words stored, the lists evaluated and the bindings told.
+#[inline(never)]
+fn pair_settle_in<T: Object, R>(
+    cells: &dyn SlotCells<T>,
+    obs: &mut Obs<'_>,
+    cx: &SettleCx<'_, T>,
+    (id, peer): (ObjId, Option<ObjId>),
+    a: &mut Slot<T>,
+    mut b: Option<&mut Slot<T>>,
+    f: impl FnOnce(&SettleCx<'_, T>, &mut Slot<T>, Option<&mut Slot<T>>) -> Settled<R>,
+) -> R {
+    let st = f(cx, a, b.as_deref_mut());
+    let call = obs.ans.call.take();
+    if obs.oc.on() && st.changed {
+        settled_in(
+            cells,
+            obs,
+            (id, peer),
+            a,
+            b,
+            (st.asserted, st.arrived, call),
+        );
+    }
+    st.out
+}
+
+/// `pair_settle_in` after its mutation changed something: the reply's calls woken, the words stored, the lists evaluated, the bindings told and a
+/// call's registration made (a frame of its own: KT13).
+#[inline(never)]
+#[allow(clippy::type_complexity)]
+fn settled_in<T: Object>(
+    cells: &dyn SlotCells<T>,
+    obs: &mut Obs<'_>,
+    (id, peer): (ObjId, Option<ObjId>),
+    a: &mut Slot<T>,
+    mut b: Option<&mut Slot<T>>,
+    (asserted, arrived, call): (u32, Option<(u32, u64)>, Option<(u32, u32, Via)>),
+) {
+    if let Some((txid, serial)) = arrived {
+        if serial == REWAKE {
+            obs.call_wake_in(a, txid, None);
+        } else {
+            obs.call_arrived_in(a, txid, serial);
+        }
+    }
+    settle_words_in(cells, obs, (id, peer), a, b.as_deref_mut(), asserted);
+    // (a call's wait for the reply, on its own end (the peer of the end its request went to), in the take that queued the request: the reply cannot
+    // come before it)
+    if let (Some(c), Some(p), Some(bs)) = (call, peer, b) {
+        register_call_in(obs, bs, p, c);
+    }
+}
+
+/// The two words of a settled pair stored and their lists and bindings told, the lower object's first (a frame of its own: KT13).
+#[inline(never)]
+fn settle_words_in<T: Object>(
+    cells: &dyn SlotCells<T>,
+    obs: &mut Obs<'_>,
+    (id, peer): (ObjId, Option<ObjId>),
+    a: &mut Slot<T>,
+    mut b: Option<&mut Slot<T>>,
+    asserted: u32,
+) {
+    let (wa, wb) = {
+        let oa = a.obj.as_ref();
+        let ob = b.as_ref().and_then(|s| s.obj.as_ref());
+        (oa.map(|o| o.signal_word(ob)), ob.map(|o| o.signal_word(oa)))
+    };
+    // (the lower object's list and bindings first, as two settles in order did)
+    let lower_first = peer.is_none_or(|p| id < p);
+    if lower_first {
+        settle_slot_in(cells, obs, Some(a), wa, id, asserted);
+        if let Some(p) = peer {
+            settle_slot_in(cells, obs, b.as_deref_mut(), wb, p, 0);
+        }
+    } else {
+        if let Some(p) = peer {
+            settle_slot_in(cells, obs, b, wb, p, 0);
+        }
+        settle_slot_in(cells, obs, Some(a), wa, id, asserted);
+    }
+}
+
+/// A `channel_call`'s wait for its reply registered on its own end `end` (its lock held; the room in the map was made by the mutation). A frame of its
+/// own (KT13).
+#[inline(never)]
+fn register_call_in<T: Object>(
+    obs: &mut Obs<'_>,
+    s: &mut Slot<T>,
+    end: ObjId,
+    (rec, txid, via): (u32, u32, Via),
+) {
+    obs.ans.call_registered =
+        register_in_slot(obs, s, rec, end, ObsKind::Call(txid), via, false) == 1;
+}
+
+/// One object of a settle, its lock held: its word `w` stored, its list evaluated and, if any port binds it, its bindings told under their ports'
+/// `PORTQ` (with what the mutation asserted: `bits`, and every bit that rose). A frame of its own (KT13).
+#[inline(never)]
+fn settle_slot_in<T: Object>(
+    cells: &dyn SlotCells<T>,
+    obs: &mut Obs<'_>,
+    s: Option<&mut Slot<T>>,
+    w: Option<u32>,
+    oid: ObjId,
+    bits: u32,
+) {
+    let (Some(s), Some(w)) = (s, w) else { return };
+    let rose = w & !s.sig;
+    s.sig = w;
+    let Slot {
+        ol,
+        obj,
+        watchers,
+        binds,
+        ..
+    } = s;
+    obs.eval_in(ol, obj.as_mut().and_then(|o| o.call_map()), oid, false, w);
+    if *watchers > 0 {
+        cascade_in(cells, obs, binds.as_deref(), Some(w), (bits & w) | rose);
+    }
+}
+
+/// A port's word stored and its waiters notified, its `PORTQ` held.
+fn settle_q_in<T: Object>(obs: &mut Obs<'_>, q: &mut T::Q, port: ObjId) {
+    let Some(word) = T::q_word(q) else {
+        return;
+    };
+    if let Some((ol, sig)) = T::q_list(q) {
+        *sig = word;
+        obs.eval_in(ol, None, port, true, word);
+    }
+}
+
+/// The bindings `binds` of an object (its lock held) are told its signals (`None`: it is gone): each port's bindings of it, its list and its waiters in
+/// one take of the port's `PORTQ`, taken **under the object's lock** (OSP4 part 3: no scratch copy, and no later mutation's cascade can overtake this
+/// one's); each port whose ready list changed is named in the answer. One unit of port work per binding (OF3). Allocates nothing.
+fn cascade_in<T: Object>(
+    cells: &dyn SlotCells<T>,
+    obs: &mut Obs<'_>,
+    binds: Option<&crate::fmap::FMap<(ObjId, u32), ()>>,
+    signals: Option<u32>,
+    asserted: u32,
+) {
+    use core::ops::Bound::{Excluded, Included, Unbounded};
+    let Some(b) = binds else { return };
+    let mut next = b.first_key_value().map(|(k, _)| k.0);
+    while let Some(port) = next {
+        let group = (Included((port, 0u32)), Included((port, u32::MAX)));
+        let n = b.range(group).count();
+        obs.port_units(n);
+        if port_told(cells, obs, port, b, group, signals, asserted) {
+            obs.port_changed(port);
+        }
+        next = b
+            .range((Excluded((port, u32::MAX)), Unbounded))
+            .next()
+            .map(|(k, _)| k.0);
+    }
+}
+
+type Group = (
+    core::ops::Bound<(ObjId, u32)>,
+    core::ops::Bound<(ObjId, u32)>,
+);
+
+/// The bindings in `group` of `binds` (all of `port`) are told the signals of the object they name; the port's word is stored and its waiters notified,
+/// in one take of its `PORTQ`. Whether its ready list changed.
+fn port_told<T: Object>(
+    cells: &dyn SlotCells<T>,
+    obs: &mut Obs<'_>,
+    port: ObjId,
+    binds: &crate::fmap::FMap<(ObjId, u32), ()>,
+    group: Group,
+    signals: Option<u32>,
+    asserted: u32,
+) -> bool {
+    if cells.published(port.index()) != Some(port.gen()) {
+        return false;
+    }
+    let mut changed = false;
+    cells.with_q_of(port, &mut |q| {
+        for (&(_, slot), _) in binds.range(group) {
+            changed |= T::q_binding_signals(q, slot, signals, asserted);
+        }
+        // (the negative control `fault-port-no-binder-wake`: a bound object's change does not settle the ports that bind it, so their waiters are never woken by it)
+        if cfg!(feature = "fault-port-no-binder-wake") {
+            return;
+        }
+        settle_q_in::<T>(obs, q, port);
+    });
+    changed
+}
+
+/// Every record of a list unlinked and its thread collected (a destroyed object's), the stored word cleared.
+fn drain_list(obs: &mut Obs<'_>, ol: &mut ObsList, sig: &mut u32, of: ListOf) {
+    while ol.head != NIL {
+        let head = ol.head;
+        let thread = obs.recs.thread(head);
+        if obs.unregister_in(ol, None, head, of).is_none() {
+            break;
+        }
+        if let Some(t) = thread {
+            obs.collect(head, t);
+        }
+    }
+    *sig = 0;
 }
 
 impl<T: Object> Registry<T> {
+    /// A view of this registry over its own answer (the `&mut` paths, under `OBJ0`).
+    pub fn view(&mut self) -> View<'_, T> {
+        View {
+            shared: &self.shared,
+            timers: &self.timers,
+            ans: &mut self.obs.ans,
+        }
+    }
+
+    /// The references a call over this registry's own view left for release (`Answer::release`: a read's put-back whose end went meanwhile), released.
+    pub fn release_noted(&mut self) {
+        if self.obs.ans.release.is_empty() {
+            return;
+        }
+        let list = core::mem::take(&mut self.obs.ans.release);
+        for &o in list.iter() {
+            self.release(o);
+        }
+    }
+
     /// Turn observing on: the stored words of the live objects are brought up to date (without a notification), and from here every mutation settles.
     /// Fails without memory for the room of the live ports and the answers. (The kernel's registry observes from `prealloc`; a test's calls this.)
     pub fn obs_enable(&mut self) -> Result<(), NoMem> {
-        if self.obs.enabled {
+        if self.observing() {
             return Ok(());
         }
         let mut ports = 0usize;
@@ -135,17 +1169,12 @@ impl<T: Object> Registry<T> {
                 ports = ports.saturating_add(1);
             }
         }
-        self.obs.ports = ports;
+        let oc = self.shared.obs_counters();
+        oc.ports.store(ports, Relaxed);
         let spares = SPARES.max(crate::harts::boot_harts().saturating_add(1));
         self.obs.spares.try_reserve(spares)?;
-        let (t, p) = (self.obs.idx.len(), ports);
-        fit(&mut self.obs.out, t, p)?;
-        while self.obs.spares.len() < spares {
-            let mut n = Notify::default();
-            fit(&mut n, t, p)?;
-            self.obs.spares.push(n);
-        }
-        self.obs.enabled = true;
+        self.obs.fill_spares(spares, self.obs.idx.len(), ports)?;
+        self.shared.obs_counters().on.store(true, Relaxed);
         for i in 0..self.cells.len() {
             let Some(id) = self.live_at(i) else { continue };
             let word = self.derived_word(id).unwrap_or(0);
@@ -156,32 +1185,17 @@ impl<T: Object> Registry<T> {
 
     /// Is the registry observing?
     pub fn observing(&self) -> bool {
-        self.obs.enabled
+        self.shared.obs_counters().on()
     }
 
     /// The word `id`'s object shows now, worked out from its own state and its peer's (`Object::signal_word`): what the stored word is kept equal to.
     pub fn derived_word(&self, id: ObjId) -> Option<u32> {
-        // (the object and its peer under their locks, the lower first: its word follows its peer's state; a port's, under its second lock)
-        let (peer, port) = self.with_obj(id, |o| (o.peer(), o.is_port()))?;
-        if port {
-            return self.with_q(id, |q| T::q_word(q)).flatten();
-        }
-        match peer {
-            Some(p) if p != id => {
-                self.with_pair(id, p, |o, peer| o.map(|o| o.signal_word(peer.map(|p| &*p))))
-            }
-            _ => self.with_obj(id, |o| o.signal_word(None)),
-        }
+        derived_word_in(&*self.cells, id)
     }
 
     /// The stored signal word of `id` (None if it is gone). Meaningful once the registry observes.
     pub fn stored_signals(&self, id: ObjId) -> Option<u32> {
-        if self.with_obj(id, |o| o.is_port())? {
-            return self
-                .with_q(id, |q| T::q_list(q).map(|(_, sig)| *sig))
-                .flatten();
-        }
-        self.with_slot(id, |s| s.sig)
+        stored_signals_in(&*self.cells, id)
     }
 
     /// Store `word` as `id`'s stored word (in its slot, or with a port's ready list).
@@ -197,27 +1211,6 @@ impl<T: Object> Registry<T> {
         }
     }
 
-    /// `f` on the list of observers of `id` (`q`: a port's, under its second lock, while it is `id`'s: a destroyed port's went with its state), its
-    /// stored word and its end's call map. The slot's list by index: a destroyed object's list is emptied this way.
-    fn with_list(&mut self, id: ObjId, q: bool, f: &mut ListFn<'_>) {
-        let Registry {
-            cells, obs, shared, ..
-        } = self;
-        let recs = &shared.recs;
-        if q {
-            cells.with_q_of(id, &mut |qq| {
-                if let Some((ol, sig)) = T::q_list(qq) {
-                    f(obs, recs, ol, sig, None);
-                }
-            });
-        } else {
-            cells.with(id.index(), &mut |s| {
-                let Slot { ol, sig, obj, .. } = s;
-                f(obs, recs, ol, sig, obj.as_mut().and_then(|o| o.call_map()));
-            });
-        }
-    }
-
     /// Make a thread known (an R point: no memory is `NoMem`, and nothing has changed). Idempotent. It makes the thread's wait record and the room in
     /// the answers for every thread admitted, so that nothing after it allocates (but a `Call`'s map entry).
     pub fn obs_admit(&mut self, thread: Tid) -> Result<(), NoMem> {
@@ -229,11 +1222,29 @@ impl<T: Object> Registry<T> {
         o.idx.reserve(1)?;
         let need = (o.used as usize).saturating_add(1);
         o.free.try_reserve(need.saturating_sub(o.free.len()))?;
-        o.grow_answers(admitted)?;
-        o.baton
-            .try_reserve(admitted.saturating_sub(o.baton.len()))?;
-        // (a record of the shared table: a free one, or the next; the table grows only while the registry owns it alone, the kernel's is sized at boot)
-        let slot = match self.obs.free.pop() {
+        if self.shared.obs_counters().on() {
+            let ports = self.shared.obs_counters().ports.load(Relaxed);
+            self.obs.refit(admitted, ports)?;
+        }
+        let o = &mut self.obs;
+        o.ans
+            .baton
+            .try_reserve(admitted.saturating_sub(o.ans.baton.len()))?;
+        let slot = self.obs_take_rec()?;
+        self.shared.recs.set(slot, Rec::fresh(thread));
+        self.obs.idx.insert_reserved(thread, slot);
+        self.shared
+            .obs_counters()
+            .threads
+            .store(self.obs.idx.len(), Relaxed);
+        Ok(())
+    }
+
+    /// A record of the shared table for a thread being admitted: a free one, or the next (the table grows only while the registry owns it alone, the
+    /// kernel's is sized at boot). A frame of its own (KT13).
+    #[inline(never)]
+    fn obs_take_rec(&mut self) -> Result<u32, NoMem> {
+        Ok(match self.obs.free.pop() {
             Some(s) => s,
             None => {
                 let next = self.obs.used;
@@ -244,30 +1255,35 @@ impl<T: Object> Registry<T> {
                 self.obs.used = next.saturating_add(1);
                 next
             }
-        };
-        self.shared.recs.set(slot, Rec::fresh(thread));
-        self.obs.idx.insert_reserved(thread, slot);
-        Ok(())
+        })
     }
 
     /// The thread ended: its record goes, and any registration it still had.
     pub fn obs_retire(&mut self, thread: Tid) {
         self.obs_forget(thread);
         if let Some(slot) = self.obs.idx.remove(&thread) {
+            // (an owed flag of the thread's goes with it: a wake of a thread that ended is nothing)
+            if self.shared.recs.take_owed(slot) {
+                self.shared.obs_counters().take_owed_one();
+            }
             self.shared.recs.set(slot, Rec::fresh(u64::MAX));
             if self.obs.free.len() < self.obs.free.capacity() {
                 self.obs.free.push(slot);
             }
         }
+        self.shared
+            .obs_counters()
+            .threads
+            .store(self.obs.idx.len(), Relaxed);
     }
 
-    /// `thread` (admitted) waits for `kind` on `obj`, through `via`, replacing any earlier registration of its own. The predicate is evaluated again
-    /// against the stored word (and, for a `Call`, the end's map) **under the lock of the list the record goes on**, in the take that appends it (PK1
-    /// with no lock around the caller's look and the registration, OSP4 review finding 4: a mutation settles in its own take, so between the caller's
-    /// look and this take it either has stored its word, which this sees, or comes after the append, and wakes the record). `Ok(true)`: registered.
-    /// `Ok(false)`: not registered, because the predicate already holds or the object is gone; the caller does not sleep but looks again (a gone
-    /// object's handle answers BAD_HANDLE). `Err`: no room for a `Call`'s map entry (made in the take that inserts it), or the registry does not
-    /// observe (the caller does not call it then): the thread is not registered (an earlier registration of its own is gone).
+    /// The record of an admitted thread (what a hot registration names, so it looks nothing up in the map of admissions).
+    pub fn obs_rec_of(&self, thread: Tid) -> Option<u32> {
+        self.obs.idx.get(&thread).copied()
+    }
+
+    /// `thread` (admitted) waits for `kind` on `obj`, through `via`, replacing any earlier registration of its own ([`View::register`] over the
+    /// registry's own answer). `Err`: no room for a `Call`'s map entry, or the registry does not observe.
     pub fn obs_register(
         &mut self,
         thread: Tid,
@@ -275,99 +1291,22 @@ impl<T: Object> Registry<T> {
         kind: ObsKind,
         via: Via,
     ) -> Result<bool, NoMem> {
-        if !self.obs.enabled {
+        if !self.observing() {
             return Err(NoMem);
         }
-        let Some(&rec) = self.obs.idx.get(&thread) else {
+        let Some(rec) = self.obs_rec_of(thread) else {
             debug_assert!(false, "a thread registers only after it is admitted");
             return Err(NoMem);
         };
-        if !self.is_alive(obj) {
-            return Ok(false);
-        }
-        self.obs_forget(thread);
-        // (on the object's list, and a call in its end's map, in one take of its lock; a port's waiters are under its second lock, taken after)
-        let Registry {
-            cells, obs, shared, ..
-        } = self;
-        let recs = &shared.recs;
-        // (0: gone, 1: registered, 2: a port, 3: the predicate holds already, 4: no room for a call's entry)
-        let mut state = 0u8;
-        cells.with(obj.index(), &mut |s| {
-            if s.gen != obj.gen() || s.obj.is_none() {
-                return;
-            }
-            if s.obj.as_ref().is_some_and(|o| o.is_port()) {
-                state = 2;
-                return;
-            }
-            let Slot {
-                ol, obj: o, sig, ..
-            } = s;
-            let mut map = o.as_mut().and_then(|o| o.call_map());
-            if met(kind, *sig, map.as_deref()) {
-                state = 3;
-                return;
-            }
-            // (a call's room in the end's own map, made in the take that inserts into it: OSP4 review finding 5)
-            if let (ObsKind::Call(_), Some(m)) = (kind, map.as_deref_mut()) {
-                if m.reserve(1).is_err() {
-                    state = 4;
-                    return;
-                }
-            }
-            recs.set_on(rec, Some(On { obj, kind, via }));
-            recs.set_q(rec, false);
-            obs.append_in(recs, ol, rec);
-            if let ObsKind::Call(txid) = kind {
-                // (callers waiting for one number on one end are woken together: the entry chains them)
-                if let Some(map) = map {
-                    let head = match map.get_mut(&txid) {
-                        Some(e) => core::mem::replace(&mut e.head, rec),
-                        None => {
-                            map.insert_reserved(
-                                txid,
-                                CallEnt {
-                                    head: rec,
-                                    serial: None,
-                                    queued: 0,
-                                },
-                            );
-                            NIL
-                        }
-                    };
-                    recs.set_cnext(rec, head);
-                }
-            }
-            state = 1;
-        });
-        if state == 2 {
-            state = 0;
-            cells.with_q_of(obj, &mut |q| {
-                if let Some((ol, sig)) = T::q_list(q) {
-                    if met(kind, *sig, None) {
-                        state = 3;
-                        return;
-                    }
-                    recs.set_on(rec, Some(On { obj, kind, via }));
-                    recs.set_q(rec, true);
-                    obs.append_in(recs, ol, rec);
-                    state = 1;
-                }
-            });
-        }
-        if state == 4 {
-            return Err(NoMem);
-        }
-        Ok(state == 1)
+        Ok(self.view().register(rec, obj, kind, via)?)
     }
 
     /// `thread` was woken another way (a timeout, a kill, or it finished): its registration goes. Whether it had one.
     pub fn obs_forget(&mut self, thread: Tid) -> bool {
-        let Some(&rec) = self.obs.idx.get(&thread) else {
+        let Some(rec) = self.obs_rec_of(thread) else {
             return false;
         };
-        self.unregister(rec).is_some()
+        self.view().forget(rec)
     }
 
     /// Where `thread` waits, if it does: the object, what for and through which handle.
@@ -382,7 +1321,7 @@ impl<T: Object> Registry<T> {
 
     /// How many threads are registered.
     pub fn obs_len(&self) -> usize {
-        self.obs.registered
+        self.shared.obs_counters().registered()
     }
 
     /// Does a `Call` wait for transaction `txid` on `end`?
@@ -397,15 +1336,16 @@ impl<T: Object> Registry<T> {
 
     /// Room for one more port's notice (an R point of `port_create`): the answer can then name every live port. A no-op when not observing.
     pub fn obs_port_made(&mut self) -> Result<(), NoMem> {
-        if !self.obs.enabled {
+        if !self.observing() {
             return Ok(());
         }
-        let (t, want) = (self.obs.idx.len(), self.obs.ports.saturating_add(1));
-        fit(&mut self.obs.out, t, want)?;
+        let oc = self.shared.obs_counters();
+        let (t, want) = (self.obs.idx.len(), oc.ports.load(Relaxed).saturating_add(1));
+        fit(&mut self.obs.ans.notify, t, want)?;
         for n in self.obs.spares.iter_mut() {
             fit(n, t, want)?;
         }
-        self.obs.ports = want;
+        self.shared.obs_counters().ports.store(want, Relaxed);
         Ok(())
     }
 
@@ -413,7 +1353,7 @@ impl<T: Object> Registry<T> {
     /// so a section that starts before this one's wakes are made loses none. Give it back with `recycle_notify` once acted on. At most `SPARES` answers
     /// may be outstanding.
     pub fn take_notify(&mut self) -> Notify {
-        self.obs.baton.clear();
+        self.obs.ans.baton.clear();
         let next = match self.obs.spares.pop() {
             Some(n) => n,
             None => {
@@ -421,11 +1361,11 @@ impl<T: Object> Registry<T> {
                     false,
                     "more answers outstanding than the registry has spares"
                 );
-                self.obs.lost = self.obs.lost.saturating_add(1);
+                self.shared.obs_counters().lost.fetch_add(1, Relaxed);
                 Notify::default()
             }
         };
-        core::mem::replace(&mut self.obs.out, next)
+        core::mem::replace(&mut self.obs.ans.notify, next)
     }
 
     /// The answer, emptied, for a later section's use. (Its room is topped up if a thread or a port was made while it was out, which allocates only
@@ -436,7 +1376,10 @@ impl<T: Object> Registry<T> {
         if self.obs.spares.len() >= self.obs.spares.capacity() {
             return;
         }
-        let (t, p) = (self.obs.idx.len(), self.obs.ports);
+        let (t, p) = (
+            self.obs.idx.len(),
+            self.shared.obs_counters().ports.load(Relaxed),
+        );
         // (kept even when its room could not be topped up: a spare short of room is counted as lost wakes by the audit, a spare dropped is every later
         // section's)
         let _ = fit(&mut n, t, p);
@@ -445,310 +1388,74 @@ impl<T: Object> Registry<T> {
 
     /// Is anything waiting to be taken?
     pub fn notify_pending(&self) -> bool {
-        !self.obs.out.is_empty()
+        !self.obs.ans.notify.is_empty()
     }
 
     /// Wakes that found no room in the answer (zero in a correct kernel).
     pub fn obs_lost(&self) -> u32 {
-        self.obs.lost
+        self.shared.obs_counters().lost.load(Relaxed)
     }
 
-    // --- the mutation side ---
+    /// The removed handles a caller's answer noted (`View::handle_gone`), moved to the registry's own list for the section's end to end their
+    /// bindings (`take_gone`; the full path, under `OBJ0`). Allocates (cold).
+    pub fn absorb_gone(&mut self, ans: &mut Answer) {
+        for &g in ans.gone.iter() {
+            if self.gone.try_reserve(1).is_ok() {
+                self.gone.push(g);
+            }
+        }
+        ans.gone.clear();
+    }
 
-    /// `id`'s mutation is complete: its stored word, and its peer's (whose word follows it), are brought up to date and their observers notified. A
-    /// no-op when not observing.
+    // --- the mutation side (wrappers over the view) ---
+
+    /// `View::settle`.
     pub fn settle(&mut self, id: ObjId) {
-        self.settle_asserting(id, 0);
+        self.view().settle(id);
     }
 
-    /// `settle`, for a mutation that **asserts** the signals `bits` of `id`: it writes them to 1, whether or not they were 1 (WOB3, W-SPEC amendment of
-    /// 2026-12-04 item 3: a message that arrives at a channel end or a socket, the bits `event_signal` sets, a timer's expiry, an interrupt). The EDGE bindings of
-    /// `id` that watch them are listed even when the bits did not rise; a rise alone is an assertion too (an EDGE binding is listed for it as well).
+    /// `View::settle_asserting`.
     pub fn settle_asserting(&mut self, id: ObjId, bits: u32) {
-        if !self.obs.enabled {
-            return;
-        }
-        let Some((peer, port)) = self.with_obj(id, |o| (o.peer(), o.is_port())) else {
-            return;
-        };
-        if port {
-            self.settle_q(id, bits);
-            return;
-        }
-        self.settle_with_peer(id, peer, bits);
+        self.view().settle_asserting(id, bits);
     }
 
-    /// `settle_asserting` of `id`, whose peer (if it has one) the caller knows: the two words are worked out, stored and their lists evaluated in **one
-    /// take** of the pair's locks (OSP4: one take per logical operation), and the bindings of either are told after it, the lower object's first.
+    /// `View::settle_with_peer`.
     pub fn settle_with_peer(&mut self, id: ObjId, peer: Option<ObjId>, bits: u32) {
-        let _ = self.with_pair_settled(id, peer, |_, _, _| Settled {
-            out: (),
-            changed: true,
-            asserted: bits,
-            arrived: None,
-        });
+        self.view().settle_with_peer(id, peer, bits);
     }
 
-    /// `f` on the slots of `id` and its peer `peer` (which the caller knows; `None` for an object with none, or a peer gone), then **in the same take**
-    /// of the pair's locks (ascending) the two words are stored and the lists evaluated, and the calls waiting for the reply `f` says it queued on `id`
-    /// are woken: a mutation and its settle are one take (OSP4 review finding 4), so a waiter registering between them cannot be lost (its
-    /// registration's look under the lock sees the stored word). The bindings of either are told after the take, the lower object's first. `None` when
-    /// `id` is not live (and `f` did not run). `f` says whether it changed anything ([`Settled::changed`]): a refusal settles nothing. `f` is given what
-    /// of the registry it may read in the take ([`SettleCx`]: the timers, the meter).
+    /// `View::with_pair_settled`.
     pub(crate) fn with_pair_settled<R>(
         &mut self,
         id: ObjId,
         peer: Option<ObjId>,
         f: impl FnOnce(&SettleCx<'_, T>, &mut Slot<T>, Option<&mut Slot<T>>) -> Settled<R>,
     ) -> Option<R> {
-        let peer = peer.filter(|&p| p != id);
-        let other = peer.unwrap_or(id);
-        let (out, mine, theirs) = self.pair_settled_take(id, peer, f);
-        let mut casc = [(id, mine), (other, theirs)];
-        if peer.is_some_and(|p| p < id) {
-            casc.swap(0, 1);
-        }
-        for (oid, r) in casc {
-            if let Some((true, word, asserted)) = r {
-                self.cascade(oid, Some(word), asserted);
-            }
-        }
-        out
+        self.view().with_pair_settled(id, peer, f)
     }
 
-    /// `with_pair_settled`'s take: `f`, then the words stored and the lists evaluated; `f`'s answer and `(watched, word, asserted)` of each (a frame of its
-    /// own: KT13).
-    #[inline(never)]
-    #[allow(clippy::type_complexity)]
-    fn pair_settled_take<R>(
-        &mut self,
-        id: ObjId,
-        peer: Option<ObjId>,
-        f: impl FnOnce(&SettleCx<'_, T>, &mut Slot<T>, Option<&mut Slot<T>>) -> Settled<R>,
-    ) -> (
-        Option<R>,
-        Option<(bool, u32, u32)>,
-        Option<(bool, u32, u32)>,
-    ) {
-        let Registry {
-            cells,
-            obs,
-            shared,
-            timers,
-            ..
-        } = self;
-        let recs = &shared.recs;
-        let enabled = obs.enabled;
-        let other = peer.unwrap_or(id);
-        crate::object::slot_pair(&**cells, id, other, |a, b| {
-            let mut b = if peer.is_some() { b } else { None };
-            let Some(a) = a else {
-                return (None, None, None);
-            };
-            let st = f(&SettleCx { timers, shared }, a, b.as_deref_mut());
-            if !enabled || !st.changed {
-                return (Some(st.out), None, None);
-            }
-            if let Some((txid, serial)) = st.arrived {
-                obs.call_arrived_in(recs, a, txid, serial);
-            }
-            let (wa, wb) = {
-                let oa = a.obj.as_ref();
-                let ob = b.as_ref().and_then(|s| s.obj.as_ref());
-                (oa.map(|o| o.signal_word(ob)), ob.map(|o| o.signal_word(oa)))
-            };
-            // (the lower object's list first, as two settles in order did)
-            let lower_first = peer.is_none_or(|p| id < p);
-            let mut one = |s: Option<&mut Slot<T>>, w: Option<u32>, oid: ObjId, bits: u32| {
-                let (s, w) = (s?, w?);
-                let rose = w & !s.sig;
-                s.sig = w;
-                let Slot {
-                    ol, obj, watchers, ..
-                } = s;
-                obs.eval_in(
-                    recs,
-                    ol,
-                    obj.as_mut().and_then(|o| o.call_map()),
-                    oid,
-                    false,
-                    w,
-                );
-                Some((*watchers > 0, w, (bits & w) | rose))
-            };
-            let (ra, rb);
-            if lower_first {
-                ra = one(Some(a), wa, id, st.asserted);
-                rb = peer.and_then(|p| one(b, wb, p, 0));
-            } else {
-                rb = peer.and_then(|p| one(b, wb, p, 0));
-                ra = one(Some(a), wa, id, st.asserted);
-            }
-            (Some(st.out), ra, rb)
-        })
-    }
-
-    /// `settle` of a port whose ready list changed: it is also named in the answer (once), for its waiters to be considered.
+    /// `View::settle_port`.
     pub fn settle_port(&mut self, port: ObjId) {
-        if !self.obs.enabled {
-            return;
-        }
-        self.port_changed(port);
-        self.settle_q(port, 0);
+        self.view().settle_port(port);
     }
 
-    fn port_changed(&mut self, port: ObjId) {
-        if !self.obs.out.ports.contains(&port) {
-            if self.obs.out.ports.len() < self.obs.out.ports.capacity() {
-                self.obs.out.ports.push(port);
-            } else {
-                debug_assert!(false, "the answer has room for every live port");
-                self.obs.lost = self.obs.lost.saturating_add(1);
-            }
-        }
-    }
-
-    /// Run `f` on what port `port`'s second lock keeps, then store its word and notify its waiters **in the same take** (`PORTQ`, OSP4: a port's
-    /// mutation and its settle are one lock take). `None` when `port` names no live object (and `f` did not run). The port is named in the answer.
+    /// `View::with_port_settled`.
     pub fn with_port_settled<R>(
         &mut self,
         port: ObjId,
         f: impl FnOnce(&mut T::Q) -> R,
     ) -> Option<R> {
-        let Registry {
-            cells, obs, shared, ..
-        } = self;
-        if cells.published(port.index()) != Some(port.gen()) {
-            return None;
-        }
-        let enabled = obs.enabled;
-        let mut f = Some(f);
-        let mut out = None;
-        cells.with_q_of(port, &mut |q| {
-            let Some(f) = f.take() else { return };
-            out = Some(f(q));
-            if !enabled {
-                return;
-            }
-            let Some(word) = T::q_word(q) else {
-                return;
-            };
-            if let Some((ol, sig)) = T::q_list(q) {
-                *sig = word;
-                obs.eval_in(&shared.recs, ol, None, port, true, word);
-            }
-        });
-        if enabled && out.is_some() {
-            self.port_changed(port);
-        }
-        out
+        self.view().with_port_settled(port, f)
     }
 
-    /// Store a port's word and notify its waiters, under its second lock (`PORTQ`: its ready list, its waiters and their stored word). `asserted` is what the
-    /// mutation wrote to 1 (a port is bound by nothing, so it tells no binding).
-    fn settle_q(&mut self, port: ObjId, asserted: u32) {
-        let _ = asserted;
-        let Registry {
-            cells, obs, shared, ..
-        } = self;
-        if cells.published(port.index()) != Some(port.gen()) {
-            return;
-        }
-        cells.with_q_of(port, &mut |q| {
-            let Some(word) = T::q_word(q) else {
-                return;
-            };
-            if let Some((ol, sig)) = T::q_list(q) {
-                *sig = word;
-                obs.eval_in(&shared.recs, ol, None, port, true, word);
-            }
-        });
-    }
-
-    /// The bindings of `obj` are told its signals (`None`: it is gone), each port's list is brought up to date, and each port that lost or gained an
-    /// entry is named in the answer and settled (once, after all its bindings of `obj`).
-    fn cascade(&mut self, obj: ObjId, signals: Option<u32>, asserted: u32) {
-        // (the object's bindings in one take of its lock, OSP4; a destroyed object's too; then each port's bindings of it, its list and its waiters in one
-        // take of the port's second lock, `PORTQ`)
-        let binds = self.binds_to_scratch(obj);
-        let mut at = 0usize;
-        while let Some(&(port, _)) = binds.get(at) {
-            let mut end = at;
-            while binds.get(end).is_some_and(|b| b.0 == port) {
-                end = end.saturating_add(1);
-            }
-            self.port_units_add(end.saturating_sub(at) as u64);
-            let changed = self.port_told(port, binds.iter_range(at, end), signals, asserted);
-            if changed {
-                self.port_changed(port);
-            }
-            at = end;
-        }
-        self.binds_scratch_back(binds);
-    }
-
-    /// The bindings `group` of `port` are told the signals of the object they name; the port's word is stored and its waiters notified, in one take of its
-    /// second lock. Whether its ready list changed.
-    fn port_told(
-        &mut self,
-        port: ObjId,
-        group: crate::chunkvec::Iter<'_, (ObjId, u32)>,
-        signals: Option<u32>,
-        asserted: u32,
-    ) -> bool {
-        let Registry {
-            cells, obs, shared, ..
-        } = self;
-        if cells.published(port.index()) != Some(port.gen()) {
-            return false;
-        }
-        let mut changed = false;
-        cells.with_q_of(port, &mut |q| {
-            for &(_, slot) in group.clone() {
-                changed |= T::q_binding_signals(q, slot, signals, asserted);
-            }
-            // (the negative control `fault-port-no-binder-wake`: a bound object's change does not settle the ports that bind it, so their waiters are never woken by it)
-            if cfg!(feature = "fault-port-no-binder-wake") {
-                return;
-            }
-            let Some(word) = T::q_word(q) else {
-                return;
-            };
-            if let Some((ol, sig)) = T::q_list(q) {
-                *sig = word;
-                obs.eval_in(&shared.recs, ol, None, port, true, word);
-            }
-        });
-        changed
-    }
-
-    /// A message whose first four bytes are `txid` was queued at channel end `end`, with `serial`: the calls waiting for that reply, if any, are woken
-    /// (their registrations removed; the entry stays, with the serial, until the reply is read: `obs_call_taken`). One take of the end's lock; a caller
-    /// that holds the end's slot already uses [`Observers::call_arrived_in`].
+    /// `View::call_arrived`.
     pub fn obs_call_arrived(&mut self, end: ObjId, txid: u32, serial: u64) {
-        if !self.obs.enabled {
-            return;
-        }
-        let Registry {
-            cells, obs, shared, ..
-        } = self;
-        cells.with(end.index(), &mut |s| {
-            if s.gen == end.gen() {
-                obs.call_arrived_in(&shared.recs, s, txid, serial);
-            }
-        });
+        self.view().call_arrived(end, txid, serial);
     }
 
-    /// The message with `serial` was taken from `end`'s queue (its first four bytes were `txid`): a call's entry for it is complete.
+    /// `View::call_taken`.
     pub fn obs_call_taken(&mut self, end: ObjId, txid: u32, serial: u64) {
-        if !self.obs.enabled {
-            return;
-        }
-        self.with_obj(end, |o| {
-            if let Some(m) = o.call_map() {
-                call_taken_in(m, txid, serial);
-            }
-        });
+        self.view().call_taken(end, txid, serial);
     }
 
     /// Is a reply with `txid` queued at `end` that a call's entry counted (so a call that registers now must not wait)?
@@ -767,94 +1474,19 @@ impl<T: Object> Registry<T> {
             .flatten()
     }
 
-    /// A handle to `obj` was removed (called by `handle_gone`): the observers registered through it are removed and woken (they return BAD_HANDLE); those
-    /// registered through other handles to the object are untouched.
+    /// `View::obs_through`.
     pub(crate) fn obs_through(&mut self, obj: ObjId, table: u64, handle: u64) {
-        if !self.obs.enabled {
-            return;
-        }
-        let Some(port) = self.with_obj(obj, |o| o.is_port()) else {
-            return;
-        };
-        let (index, gen) = (obj.index(), obj.gen());
-        let of = ListOf { index, q: port };
-        self.with_list(obj, port, &mut |obs, recs, ol, _, mut map| {
-            let mut cur = ol.head;
-            while cur != NIL {
-                let Some(r) = recs.get(cur) else {
-                    break;
-                };
-                let at = cur;
-                cur = r.next;
-                if r.on.is_some_and(|on| {
-                    on.obj.gen() == gen && on.via.table == table && on.via.handle == handle
-                }) {
-                    obs.unregister_in(recs, ol, map.as_deref_mut(), at, of);
-                    obs.collect_in(r.thread);
-                }
-            }
-        });
+        self.view().obs_through(obj, table, handle);
     }
 
-    /// The object in slot `index` was destroyed: every observer of it is removed and woken, and its bindings are told it is gone.
+    /// `View::destroyed`.
     pub(crate) fn obs_destroyed(&mut self, id: ObjId, q: Option<&mut T::Q>) {
-        if !self.obs.enabled {
-            return;
-        }
-        let drain = |obs: &mut Observers,
-                     recs: &crate::obsrec::RecArena,
-                     ol: &mut ObsList,
-                     sig: &mut u32,
-                     of: ListOf| {
-            while ol.head != NIL {
-                let head = ol.head;
-                let thread = recs.thread(head);
-                if obs.unregister_in(recs, ol, None, head, of).is_none() {
-                    break;
-                }
-                if let Some(t) = thread {
-                    obs.collect_in(t);
-                }
-            }
-            *sig = 0;
-        };
-        let index = id.index();
-        self.with_list(id, false, &mut |obs, recs, ol, sig, _| {
-            drain(obs, recs, ol, sig, ListOf { index, q: false })
-        });
-        // (a port's waiters were with its ready list, taken out with it)
-        if let Some((ol, sig)) = q.and_then(|q| T::q_list(q)) {
-            let Registry { obs, shared, .. } = self;
-            drain(obs, &shared.recs, ol, sig, ListOf { index, q: true });
-        }
-        // (a port that is gone has no waiters to consider: it leaves the answer, whose room is for the live ports)
-        self.obs.out.ports.retain(|p| *p != id);
-        // (the calls of the end went with its body)
-        self.cascade(id, None, 0);
+        self.view().destroyed(id, q);
     }
 
     /// A port was destroyed (the room of the answer follows the live ports).
     pub(crate) fn obs_port_gone(&mut self) {
-        self.obs.ports = self.obs.ports.saturating_sub(1);
-    }
-
-    // --- the lists ---
-
-    /// Take record `rec` out of its object's list and its end's call map, in one take of the object's lock (whatever the slot's generation: a destroyed
-    /// object's list is emptied this way); what it waited on.
-    fn unregister(&mut self, rec: u32) -> Option<On> {
-        let r = self.shared.recs.get(rec)?;
-        let on = r.on?;
-        let mut out = None;
-        let of = ListOf {
-            index: on.obj.index(),
-            q: r.q,
-        };
-        // (the record was read with no lock; `unregister_in` checks, under the list's lock, that it is still on this list)
-        self.with_list(on.obj, r.q, &mut |obs, recs, ol, _, map| {
-            out = obs.unregister_in(recs, ol, map, rec, of);
-        });
-        out
+        sat_dec(&self.shared.obs_counters().ports);
     }
 
     /// Every thread that waits now: (thread, object, what for, through which handle), for the stall report and the audits.
@@ -902,7 +1534,7 @@ impl<T: Object> Registry<T> {
     /// its object, in both directions, the `Call` map names exactly the `Call` registrations, and no wake was lost.
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
     pub fn obs_audit(&self) -> Result<(), alloc::string::String> {
-        if self.obs.lost != 0 {
+        if self.obs_lost() != 0 {
             return Err("a wake found no room in the answer".into());
         }
         let mut listed = 0usize;
@@ -942,7 +1574,7 @@ impl<T: Object> Registry<T> {
                 listed = listed.saturating_add(self.audit_list(i, ol, q)?);
             }
         }
-        if listed != self.obs.registered {
+        if listed != self.obs_len() {
             return Err("the lists and the count disagree".into());
         }
         let waiting = self
@@ -1055,32 +1687,44 @@ impl<T: Object> Registry<T> {
     }
 }
 
-/// What `Registry::with_list` runs on a list: the observers, the records, the list, its stored word and its end's call map.
-/// What a mutation under [`Registry::with_pair_settled`] says of itself: its answer, whether it changed the object (a refusal settles nothing), the
-/// signals of the object it asserted (WOB3) and the reply it queued on it (`(txid, serial)`: the calls waiting for it are woken in the same take).
-/// What a mutation under [`Registry::with_pair_settled`] may reach of the registry while it holds the slots: its timers (a timer's clock and queues) and
-/// its shared words (the IPC meter, moved in the take that queues or takes the bytes, so a reader's take never runs before the writer's add).
-pub(crate) struct SettleCx<'a, T: Object> {
-    pub timers: &'a crate::timer::TimerSet,
-    pub shared: &'a crate::object::Shared<T>,
+/// `Registry::derived_word` over the cells alone.
+pub(crate) fn derived_word_in<T: Object>(cells: &dyn SlotCells<T>, id: ObjId) -> Option<u32> {
+    // (the object and its peer under their locks, the lower first: its word follows its peer's state; a port's, under its second lock)
+    let (peer, port) = crate::object::with_obj_in(cells, id, |o| (o.peer(), o.is_port()))?;
+    if port {
+        return crate::object::with_q_in(cells, id, |q| T::q_word(q)).flatten();
+    }
+    match peer {
+        Some(p) if p != id => crate::object::slot_pair(cells, id, p, |a, b| {
+            let a = a.and_then(|s| s.obj.as_ref())?;
+            let b = b.and_then(|s| s.obj.as_ref());
+            Some(a.signal_word(b))
+        }),
+        _ => crate::object::with_obj_in(cells, id, |o| o.signal_word(None)),
+    }
 }
 
-pub(crate) struct Settled<R> {
-    pub out: R,
-    pub changed: bool,
-    pub asserted: u32,
-    pub arrived: Option<(u32, u64)>,
+/// `Registry::stored_signals` over the cells alone.
+pub(crate) fn stored_signals_in<T: Object>(cells: &dyn SlotCells<T>, id: ObjId) -> Option<u32> {
+    if crate::object::with_obj_in(cells, id, |o| o.is_port())? {
+        return crate::object::with_q_in(cells, id, |q| T::q_list(q).map(|(_, sig)| *sig))
+            .flatten();
+    }
+    crate::object::with_slot_in(cells, id, |s| s.sig)
 }
 
 /// Does the predicate of `kind` hold of an object whose stored word is `word` (and, for a `Call`, whose end's map is `map`)? What a waiter would be woken
-/// for (`Observers::eval_in`, `call_arrived_in`): `obs_register` asks it under the list's lock, so a record is never appended to wait for what is already
+/// for (`Obs::eval_in`, `call_arrived_in`): a registration asks it under the list's lock, so a record is never appended to wait for what is already
 /// true.
-fn met(kind: ObsKind, word: u32, map: Option<&CallMap>) -> bool {
+pub(crate) fn met(kind: ObsKind, word: u32, map: Option<&CallMap>, ready: Option<bool>) -> bool {
     match kind {
         ObsKind::Mask(m) | ObsKind::Poller(m) => word & m != 0,
+        // (`ready`: the end's own look at its queue (`Object::reply_ready`): a reply another read holds is not one, so a call registers and is woken when
+        // that read aborts, rather than looking again at once for ever (OSP4 part 3, review M1); the entry's count only for an object that cannot say)
         ObsKind::Call(txid) => {
             word & abi::signals::PEER_CLOSED != 0
-                || map.and_then(|m| m.get(&txid)).is_some_and(|e| e.queued > 0)
+                || ready
+                    .unwrap_or_else(|| map.and_then(|m| m.get(&txid)).is_some_and(|e| e.queued > 0))
         }
     }
 }
@@ -1092,11 +1736,11 @@ struct ListOf {
     q: bool,
 }
 
-type ListFn<'a> = dyn FnMut(&mut Observers, &crate::obsrec::RecArena, &mut ObsList, &mut u32, Option<&mut CallMap>)
-    + 'a;
+/// What `View::with_list` runs on a list: the observer state, the list, its stored word and its end's call map.
+type ListFn<'a> = dyn FnMut(&mut Obs<'_>, &mut ObsList, &mut u32, Option<&mut CallMap>) + 'a;
 
 /// Take record `rec` (whose links are `prev` and `next`) off `list`: it is registered no more.
-fn unlink(recs: &crate::obsrec::RecArena, list: &mut ObsList, rec: u32, prev: u32, next: u32) {
+fn unlink(recs: &RecArena, list: &mut ObsList, rec: u32, prev: u32, next: u32) {
     if prev != NIL {
         recs.set_next(prev, next);
     } else {
@@ -1114,7 +1758,7 @@ fn unlink(recs: &crate::obsrec::RecArena, list: &mut ObsList, rec: u32, prev: u3
 }
 
 /// Take `rec` out of the chain of `txid`'s entry in `map` (the entry goes when it has no waiter and no reply).
-fn chain_remove_map(recs: &crate::obsrec::RecArena, map: &mut CallMap, txid: u32, rec: u32) {
+fn chain_remove_map(recs: &RecArena, map: &mut CallMap, txid: u32, rec: u32) {
     let next = recs.cnext(rec);
     let Some(head) = map.get(&txid).map(|e| e.head) else {
         recs.set_cnext(rec, NIL);
@@ -1157,6 +1801,28 @@ pub fn call_serial_in(map: Option<&CallMap>, txid: u32) -> Option<u64> {
     map.and_then(|m| m.get(&txid)).and_then(|e| e.serial)
 }
 
+/// A record read to be on a list it is not on (a defect: OSP4 review finding 6). Cold, a frame of its own (KT13).
+#[cold]
+#[inline(never)]
+fn not_on_list(obj: ObjId, q: bool, of: ListOf) {
+    debug_assert!(
+        false,
+        "a record is unlinked from a list it is not on ({obj:?}, q {q}, from slot {} q {})",
+        of.index, of.q
+    );
+}
+
+/// Take one from `a`, not below zero.
+fn sat_dec(a: &AtomicUsize) {
+    let mut n = a.load(Relaxed);
+    while n > 0 {
+        match a.compare_exchange_weak(n, n.saturating_sub(1), Relaxed, Relaxed) {
+            Ok(_) => return,
+            Err(m) => n = m,
+        }
+    }
+}
+
 /// Make `n` roomy enough for `threads` admitted threads and `ports` live ports (it allocates only to grow).
 #[inline(never)]
 fn fit(n: &mut Notify, threads: usize, ports: usize) -> Result<(), NoMem> {
@@ -1166,13 +1832,12 @@ fn fit(n: &mut Notify, threads: usize, ports: usize) -> Result<(), NoMem> {
     Ok(())
 }
 
-impl Observers {
+impl Obs<'_> {
     /// The records on `list` (an object's, its lock held) whose predicate `word` meets are taken off the list (and their call chains in `map`, the end's) and
     /// their threads collected. Takes no lock.
     #[inline(never)]
     fn eval_in(
         &mut self,
-        recs: &crate::obsrec::RecArena,
         list: &mut ObsList,
         mut map: Option<&mut CallMap>,
         id: ObjId,
@@ -1185,7 +1850,7 @@ impl Observers {
         };
         let mut cur = list.head;
         while cur != NIL {
-            let Some(r) = recs.get(cur) else {
+            let Some(r) = self.recs.get(cur) else {
                 break;
             };
             let at = cur;
@@ -1193,24 +1858,27 @@ impl Observers {
             let Some(on) = r.on else { continue };
             let hit = match on.kind {
                 ObsKind::Mask(m) => word & m != 0,
-                ObsKind::Poller(m) => {
-                    word & m != 0 && {
-                        if self.baton.contains(&id) {
-                            false
-                        } else if self.baton.len() < self.baton.capacity() {
-                            self.baton.push(id);
-                            true
-                        } else {
-                            true // (no room to remember it: wake this one, and the polls pass it on)
-                        }
-                    }
-                }
+                ObsKind::Poller(m) => word & m != 0 && self.baton(id),
                 ObsKind::Call(_) => word & abi::signals::PEER_CLOSED != 0,
             };
             if hit {
-                self.unregister_in(recs, list, map.as_deref_mut(), at, of);
-                self.collect_in(r.thread);
+                self.unregister_in(list, map.as_deref_mut(), at, of);
+                self.collect(at, r.thread);
             }
+        }
+    }
+
+    /// May port `id` wake a poller in this answer (its baton, PW)? The first time, yes (and it is remembered); no room to remember it: yes again (the
+    /// polls pass it on).
+    fn baton(&mut self, id: ObjId) -> bool {
+        let b = &mut self.ans.baton;
+        if b.contains(&id) {
+            false
+        } else {
+            if b.len() < b.capacity() {
+                b.push(id);
+            }
+            true
         }
     }
 
@@ -1219,56 +1887,60 @@ impl Observers {
     /// a record read with no lock that has moved since) is left alone and `None` returned (OSP4 review, finding 6).
     fn unregister_in(
         &mut self,
-        recs: &crate::obsrec::RecArena,
         list: &mut ObsList,
         map: Option<&mut CallMap>,
         rec: u32,
         of: ListOf,
     ) -> Option<On> {
-        let r = recs.get(rec)?;
+        let r = self.recs.get(rec)?;
         let on = r.on?;
         if on.obj.index() != of.index || r.q != of.q {
-            debug_assert!(
-                false,
-                "a record is unlinked from a list it is not on ({:?}, q {}, from slot {} q {})",
-                on.obj, r.q, of.index, of.q
-            );
+            not_on_list(on.obj, r.q, of);
             return None;
         }
-        unlink(recs, list, rec, r.prev, r.next);
-        self.registered = self.registered.saturating_sub(1);
+        unlink(self.recs, list, rec, r.prev, r.next);
+        self.registered_sub();
         if let ObsKind::Call(txid) = on.kind {
             match map {
-                Some(map) => chain_remove_map(recs, map, txid, rec),
-                None => recs.set_cnext(rec, NIL),
+                Some(map) => chain_remove_map(self.recs, map, txid, rec),
+                None => self.recs.set_cnext(rec, NIL),
             }
         }
         Some(on)
     }
 
+    fn registered_sub(&self) {
+        sat_dec(&self.oc.registered);
+    }
+
     /// Record `rec` at the tail of `list`, registered. Takes no lock: the caller holds the list's.
-    fn append_in(&mut self, recs: &crate::obsrec::RecArena, list: &mut ObsList, rec: u32) {
+    fn append_in(&mut self, list: &mut ObsList, rec: u32) {
         let tail = list.tail;
-        recs.set_prev(rec, tail);
-        recs.set_next(rec, NIL);
+        self.recs.set_prev(rec, tail);
+        self.recs.set_next(rec, NIL);
         if tail != NIL {
-            recs.set_next(tail, rec);
+            self.recs.set_next(tail, rec);
         } else {
             list.head = rec;
         }
         list.tail = rec;
-        self.registered = self.registered.saturating_add(1);
+        self.oc.registered.fetch_add(1, Relaxed);
     }
 
-    /// `obs_call_arrived` with the end's slot in hand (its lock held): the calls waiting for `txid` are woken and the entry keeps the serial.
-    pub fn call_arrived_in<T: Object>(
+    /// `call_arrived` with the end's slot in hand (its lock held): the calls waiting for `txid` are woken and the entry keeps the serial.
+    pub(crate) fn call_arrived_in<T: Object>(
         &mut self,
-        recs: &crate::obsrec::RecArena,
         slot: &mut Slot<T>,
         txid: u32,
         serial: u64,
     ) {
-        if !self.enabled {
+        self.call_wake_in(slot, txid, Some(serial));
+    }
+
+    /// The calls waiting for `txid` on the end in hand woken (its lock held); `arrived`: a reply with that serial was queued (counted, and the serial kept
+    /// if the entry has none), `None`: a reply already counted became readable again (a held read's abort, OSP4 part 3, review M5).
+    fn call_wake_in<T: Object>(&mut self, slot: &mut Slot<T>, txid: u32, arrived: Option<u64>) {
+        if !self.oc.on() {
             return;
         }
         let Slot { ol, obj, .. } = slot;
@@ -1278,44 +1950,61 @@ impl Observers {
         let Some(ent) = map.get_mut(&txid) else {
             return;
         };
-        ent.queued = ent.queued.saturating_add(1);
-        if ent.serial.is_none() {
-            ent.serial = Some(serial); // (a second reply with the same number: the first stays the one a read by number finds)
+        if let Some(serial) = arrived {
+            ent.queued = ent.queued.saturating_add(1);
+            if ent.serial.is_none() {
+                ent.serial = Some(serial); // (a second reply with the same number: the first stays the one a read by number finds)
+            }
         }
         let mut cur = core::mem::replace(&mut ent.head, NIL);
         while cur != NIL {
-            let Some(r) = recs.get(cur) else {
+            let Some(r) = self.recs.get(cur) else {
                 break;
             };
             let rec = cur;
             cur = r.cnext;
-            recs.set_cnext(rec, NIL);
+            self.recs.set_cnext(rec, NIL);
             // (off the list; the chain was emptied above, so the map is not looked at again)
-            unlink(recs, ol, rec, r.prev, r.next);
-            self.registered = self.registered.saturating_sub(1);
-            self.collect_in(r.thread);
+            unlink(self.recs, ol, rec, r.prev, r.next);
+            self.registered_sub();
+            self.collect(rec, r.thread);
         }
     }
 
-    fn collect_in(&mut self, thread: Tid) {
-        if self.out.threads.len() < self.out.threads.capacity() {
-            self.out.threads.push(thread);
-        } else {
+    /// Record `rec`'s thread is to be woken: into the answer, or, with no room there, the record flagged owed (a caller's answer: the caller takes it
+    /// after its locks) or the wake counted lost (the registry's own answer, whose room every admission makes: a defect).
+    fn collect(&mut self, rec: u32, thread: Tid) {
+        let t = &mut self.ans.notify.threads;
+        if t.len() < t.capacity() {
+            t.push(thread);
+        } else if self.ans.own {
             debug_assert!(false, "the answer has room for every admitted thread");
-            self.lost = self.lost.saturating_add(1);
+            self.oc.lost.fetch_add(1, Relaxed);
+        } else {
+            if !self.recs.set_owed(rec) {
+                self.oc.owed.fetch_add(1, Relaxed);
+            }
+            self.ans.owed = true;
         }
     }
 
-    /// Room in the answers (the one collecting and the spares) for `threads` admitted threads.
-    #[inline(never)]
-    fn grow_answers(&mut self, threads: usize) -> Result<(), NoMem> {
-        if self.enabled {
-            let ports = self.ports;
-            fit(&mut self.out, threads, ports)?;
-            for n in self.spares.iter_mut() {
-                fit(n, threads, ports)?;
-            }
+    /// Port `port`'s ready list changed: it is named in the answer (once). A hint: with no room it is not named (the registry's own answer counts that
+    /// as lost, its room being every live port's).
+    fn port_changed(&mut self, port: ObjId) {
+        let p = &mut self.ans.notify.ports;
+        if p.contains(&port) {
+            return;
         }
-        Ok(())
+        if p.len() < p.capacity() {
+            p.push(port);
+        } else if self.ans.own {
+            debug_assert!(false, "the answer has room for every live port");
+            self.oc.lost.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// `n` units of port work (OF3).
+    fn port_units(&self, n: usize) {
+        self.units.fetch_add(n as u64, Relaxed);
     }
 }

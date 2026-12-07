@@ -160,6 +160,46 @@ impl WakeCell {
     }
 }
 
+/// A hart's spare answer for the hot calls (OSP4 part 3): touched only by its own hart with interrupts off, and only to take it out or put it back.
+pub struct AnswerCell(core::cell::UnsafeCell<Option<kcore::fbox::FBox<kcore::observe::Answer>>>);
+
+// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access.
+unsafe impl Sync for AnswerCell {}
+
+impl AnswerCell {
+    const fn new() -> AnswerCell {
+        AnswerCell(core::cell::UnsafeCell::new(None))
+    }
+
+    /// Take this hart's answer out (`None`: a call that sleeps holds it). Interrupts must be off (checked).
+    pub fn take(&self) -> Option<kcore::fbox::FBox<kcore::observe::Answer>> {
+        debug_assert!(
+            !crate::arch::irq::enabled(),
+            "a hart's hot answer is used with interrupts on"
+        );
+        // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
+        unsafe { (*self.0.get()).take() }
+    }
+
+    /// Put an answer back if the hart has none; otherwise it is given back to the caller (to drop with no lock held).
+    pub fn put(
+        &self,
+        a: kcore::fbox::FBox<kcore::observe::Answer>,
+    ) -> Option<kcore::fbox::FBox<kcore::observe::Answer>> {
+        debug_assert!(
+            !crate::arch::irq::enabled(),
+            "a hart's hot answer is used with interrupts on"
+        );
+        // SAFETY: see the `Sync` impl: one hart, interrupts off, no re-entry.
+        let slot = unsafe { &mut *self.0.get() };
+        if slot.is_some() {
+            return Some(a);
+        }
+        *slot = Some(a);
+        None
+    }
+}
+
 /// The running thread's record (`OwedCell`) and its id, with interrupts off **before** the hart is read, so the thread cannot move between the read and
 /// the use (the closure takes no lock and does not switch).
 pub fn owed<R>(f: impl FnOnce(u64, &mut kcore::cowsync::Owed) -> R) -> R {
@@ -245,6 +285,17 @@ pub struct PerHart {
     /// The address-space lock of that process (null: none): the page-fault path without the big lock reaches the space through it (L17 part c).
     /// Valid while this hart runs a thread of the process, which keeps the process (and its `Arc`) alive.
     pub cur_as: core::sync::atomic::AtomicPtr<klock::aslock::AsCell>,
+    /// The handle-table cell of that process (null: none; OSP4 part 3): the hot calls with no `OBJ0` (`user::hot`) take the caller's `HT` through it.
+    /// Written beside `cur_as` (`publish_running`, `activate_current_quiet`); valid while this hart runs a thread of the process, as `cur_as` is.
+    pub cur_ht: core::sync::atomic::AtomicPtr<klock::htcell::HtCell>,
+    /// The answer the hot calls on this hart collect into (OSP4 part 3, `user::hot`): taken out by a call before its locks and put back after (a call
+    /// that sleeps keeps it, and the next call here makes another), so a call never shares one.
+    pub hot_ans: AnswerCell,
+    /// The longest hold of an object lock (`OBJ`, any instance; the outermost of a nested pair) on this hart since `debug_stat` 318 last read it, in
+    /// the clock's units, and when the current hold began and how deep it is (OSP4 part 3: the suite's `a_big_message_is_copied_outside_the_lock`).
+    pub obj_hold_max: AtomicU64,
+    pub obj_hold_at: AtomicU64,
+    pub obj_hold_depth: AtomicU32,
     /// Times this hart took the big kernel lock from free (outermost takes): the measure of how often a hart needs it.
     pub bkl_takes: AtomicU64,
     /// Takes of the three memory locks on this hart (T304): `VMO`, `JOBS`, `FRAME`, in that order (`debug_stat` 241 to 243). Counted by the
@@ -274,6 +325,11 @@ pub struct PerHart {
     pub transient_depth: AtomicU32,
     /// The thread this hart is running (its context's id). Written only by this hart; read by it without the big lock.
     pub running: AtomicU64,
+    /// Where the running thread's saved FP and vector copies are (`thread::set_fp_bufs`, 0: none; OSP4 part 3, re-review B3): the lock-free return to
+    /// user mode (`fp::return_to_user_with`) reads them here with no lock. Written with `running` (`thread::pick_next`, under `TT`) and by
+    /// `set_fp_bufs` (under `TT`) for a thread running here; a thread's boxes are freed by the thread itself on its way out (`thread_gone`, after `set_fp_bufs` cleared them; it never returns to user
+    /// mode) or replaced for a parked thread (a debugger's write).
+    pub run_fp_bufs: [AtomicUsize; 2],
     /// The thread this hart is switching away from (set just before the switch, taken by the `finish_switch` that completes it; 0:
     /// none): the thread that resumes here finds out whether the one it replaced has exited and must be reaped (SCHED-SMP-SPEC 3.6).
     pub prev: AtomicU64,
@@ -452,6 +508,11 @@ impl PerHart {
             cur_lib_start: AtomicU64::new(0),
             cur_lib_end: AtomicU64::new(0),
             cur_as: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            cur_ht: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            hot_ans: AnswerCell::new(),
+            obj_hold_max: AtomicU64::new(0),
+            obj_hold_at: AtomicU64::new(0),
+            obj_hold_depth: AtomicU32::new(0),
             bkl_takes: AtomicU64::new(0),
             mem_takes: [const { AtomicU64::new(0) }; 3],
             lock_stats: klock::stats::HartStats::new(),
@@ -462,6 +523,7 @@ impl PerHart {
             promise_draw: AtomicBool::new(false),
             transient_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),
+            run_fp_bufs: [AtomicUsize::new(0), AtomicUsize::new(0)],
             prev: AtomicU64::new(0),
             need_resched: AtomicBool::new(false),
             syscall_window: AtomicBool::new(false),

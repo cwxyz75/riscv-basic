@@ -2,8 +2,8 @@
 //!
 //! - Finding 1: an object's list of the port bindings that name it, and the cascade's scratch, are kept in blocks of at most `BLOCK_BYTES` (OD227 point 7)
 //!   however many bindings name the object; a removal leaves the rest in order.
-//! - Finding 5: a read's commit finds its message by its serial in the take that removes it, so a take of the same message by another read between the
-//!   look and the commit is seen (`Moved`) and the handles the first read put in its table go back.
+//! - Finding 5: a read holds its message from its take to its commit (OSP4 part 3: `hot::HeldRead`), so another read of the same end skips it and takes
+//!   the one behind it; each read finishes with its own message, and a failed write of the handle numbers puts them back.
 //! - Finding 4: a registration that finds its predicate already true under the list's lock is not made (the caller does not sleep).
 
 use abi::rights::Rights;
@@ -12,7 +12,7 @@ use abi::status::Status;
 use kcore::chunkvec::BLOCK_BYTES;
 use kcore::handle::HandleTable;
 use kcore::ipc::*;
-use kcore::job::Jobs;
+use kcore::job::{Jobs, JobsAt};
 use kcore::observe::{ObsKind, Via};
 
 #[test]
@@ -49,13 +49,8 @@ fn bindings_of_one_object_stay_in_blocks_of_the_stated_order() {
         "the object's bindings hold a block of {} bytes",
         reg.bound_largest_block(obj)
     );
-    // a touch tells every binding through the cascade's scratch: it too is in blocks
+    // a touch tells every binding, walking the object's own list under its lock (no scratch since OSP4 part 3)
     event_signal(&mut reg, &t, event, 0, 1 << 24).unwrap();
-    assert!(
-        reg.casc_largest_block() <= BLOCK_BYTES,
-        "the cascade's scratch holds a block of {} bytes",
-        reg.casc_largest_block()
-    );
     assert_eq!(reg.bound_short_inserts(), 0);
     audit_bound_index(&reg).unwrap();
     // removals (one port's bindings, from the middle of the order) leave the others whole and in order
@@ -77,8 +72,33 @@ fn bindings_of_one_object_stay_in_blocks_of_the_stated_order() {
     assert_eq!(n, made - per_port);
 }
 
+/// A held read's end on the full path: the handles moved and their numbers written (`put` fails when `fail`), then the commit.
+fn finish(
+    reg: &mut Kobjs,
+    t: &mut HandleTable,
+    held: hot::HeldRead,
+    jobs: &mut Jobs,
+    fail: bool,
+) -> Result<Received, Status> {
+    let jobs: &mut dyn JobsAt = jobs;
+    channel_finish_with(
+        reg,
+        t,
+        held,
+        jobs,
+        |_, _| {
+            if fail {
+                Err(Status::InvalidArgs)
+            } else {
+                Ok(())
+            }
+        },
+        as_ledger,
+    )
+}
+
 #[test]
-fn a_commit_after_another_read_took_the_message_is_moved_and_gives_its_handles_back() {
+fn a_message_held_by_one_read_is_skipped_and_each_read_takes_its_own() {
     let mut reg = Kobjs::new();
     reg.obs_enable().unwrap();
     let mut t = HandleTable::new(64);
@@ -88,27 +108,32 @@ fn a_commit_after_another_read_took_the_message_is_moved_and_gives_its_handles_b
     channel_write(&mut reg, &mut t, a, b"one", &[ev]).unwrap();
     channel_write(&mut reg, &mut t, a, b"two", &[]).unwrap();
     let live_before = t.len();
-    // the first read's look
-    let (claim, bytes, handles) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
-    assert_eq!((bytes, handles), (3, 1));
-    // another read takes the same message between the look and the commit (the claim and commit of a second reader)
-    let (other, _, _) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
-    let got = channel_commit(&mut reg, &mut t, b, &other, &mut jobs, |_, _| Ok(())).unwrap();
-    assert_eq!(got.data, b"one");
-    assert_eq!(got.handles.len(), 1);
-    let live_after_other = t.len();
-    // the first read's commit finds its message gone by its serial: Moved, and nothing of its own stays in the table
-    let r = channel_commit(&mut reg, &mut t, b, &claim, &mut jobs, |_, _| Ok(()));
-    assert_eq!(r.unwrap_err(), CommitError::Moved);
-    assert_eq!(t.len(), live_after_other, "the moved commit left no handle");
+    // the first read's take: the message is held, its bytes out
+    let first = channel_take(&mut reg, &t, b, None, 64, 4).unwrap();
+    assert_eq!((first.data(), first.handles()), (&b"one"[..], 1));
+    // another read between the first's take and its commit skips the held message and takes the one behind it
+    let second = channel_take(&mut reg, &t, b, None, 64, 4).unwrap();
+    assert_eq!((second.data(), second.handles()), (&b"two"[..], 0));
+    // and a third finds nothing it may take
     assert_eq!(
-        live_after_other,
-        live_before + 1,
-        "the other read's handle is in the table"
+        channel_take(&mut reg, &t, b, None, 64, 4).unwrap_err(),
+        ReadError::Status(Status::ShouldWait)
     );
-    // the next message is still there, whole, for the next read
-    let next = channel_read(&mut reg, &mut t, b, 64, 4).unwrap();
-    assert_eq!(next.data, b"two");
+    let got = finish(&mut reg, &mut t, second, &mut jobs, false).unwrap();
+    assert_eq!((got.data.as_slice(), got.handles.len()), (&b"two"[..], 0));
+    assert_eq!(t.len(), live_before, "a message with no handles adds none");
+    let got = finish(&mut reg, &mut t, first, &mut jobs, false).unwrap();
+    assert_eq!((got.data.as_slice(), got.handles.len()), (&b"one"[..], 1));
+    assert_eq!(
+        t.len(),
+        live_before + 1,
+        "the first read's handle is in the table"
+    );
+    assert_eq!(
+        channel_read(&mut reg, &mut t, b, 64, 4).unwrap_err(),
+        ReadError::Status(Status::ShouldWait),
+        "each message was delivered once"
+    );
     audit_bound_index(&reg).unwrap();
     reg.obs_audit().unwrap();
 }
@@ -185,30 +210,52 @@ fn a_sent_object_has_one_reference_per_holder_at_every_step() {
     assert!(t.get(ev).is_err(), "the handle left the table");
     assert_eq!(reg.refs(obj), Some(1), "the message");
     // a read whose copy of the handle numbers fails: the message keeps it, the count as it was
-    let (claim, _, _) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
-    let r = channel_commit(&mut reg, &mut t, b, &claim, &mut jobs, |_, _| {
-        Err(Status::InvalidArgs)
-    });
-    assert_eq!(r.unwrap_err(), CommitError::Status(Status::InvalidArgs));
+    let held = channel_take(&mut reg, &t, b, None, 64, 4).unwrap();
+    assert_eq!(
+        reg.refs(obj),
+        Some(1),
+        "a held message keeps its entries until the move"
+    );
+    let r = finish(&mut reg, &mut t, held, &mut jobs, true);
+    assert_eq!(r.unwrap_err(), Status::InvalidArgs);
     assert_eq!(
         reg.refs(obj),
         Some(1),
         "a failed copy gives the reader's reference back"
     );
-    // two reads find the message; the second commits, the first is Moved: one holder, one reference
-    let (first, _, _) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
-    let (second, _, _) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
-    let got = channel_commit(&mut reg, &mut t, b, &second, &mut jobs, |_, _| Ok(())).unwrap();
-    assert_eq!(reg.refs(obj), Some(1), "the reader's table");
+    // a read holds the message: a second read finds nothing it may take, and the first takes it: one holder, one reference
+    let held = channel_take(&mut reg, &t, b, None, 64, 4).unwrap();
     assert_eq!(
-        channel_commit(&mut reg, &mut t, b, &first, &mut jobs, |_, _| Ok(())).unwrap_err(),
-        CommitError::Moved
+        channel_take(&mut reg, &t, b, None, 64, 4).unwrap_err(),
+        ReadError::Status(Status::ShouldWait)
     );
-    assert_eq!(reg.refs(obj), Some(1), "the moved read took nothing");
+    assert_eq!(reg.refs(obj), Some(1), "the held message");
+    let got = finish(&mut reg, &mut t, held, &mut jobs, false).unwrap();
+    assert_eq!(reg.refs(obj), Some(1), "the reader's table");
     // the reader closes it: the last reference, the object goes
     t.close(&mut reg, got.handles[0]).unwrap();
     assert_eq!(reg.refs(obj), None, "destroyed with its last holder");
+    // a held message whose end is destroyed before the move goes with the end, its reference with it; the read's end finds it gone (BAD_HANDLE) and
+    // releases nothing twice
+    let ev3 = event_create(&mut reg, &mut t).unwrap();
+    let obj3 = t.get(ev3).unwrap().obj;
+    channel_write(&mut reg, &mut t, a, b"three", &[ev3]).unwrap();
+    let b2 = t.duplicate(&mut reg, b, Rights::CHANNEL).unwrap();
+    let held = channel_take(&mut reg, &t, b2, None, 64, 4).unwrap();
+    t.close(&mut reg, b2).unwrap();
+    t.close(&mut reg, b).unwrap();
+    assert_eq!(
+        reg.refs(obj3),
+        None,
+        "the destroyed end's message released it"
+    );
+    assert_eq!(
+        finish(&mut reg, &mut t, held, &mut jobs, false).unwrap_err(),
+        Status::BadHandle
+    );
+    assert_eq!(reg.refs(obj3), None);
     // a message that is dropped with its channel releases its reference too
+    let (a, b) = channel_create(&mut reg, &mut t).unwrap();
     let ev2 = event_create(&mut reg, &mut t).unwrap();
     let obj2 = t.get(ev2).unwrap().obj;
     channel_write(&mut reg, &mut t, a, b"two", &[ev2]).unwrap();
@@ -257,8 +304,9 @@ fn a_handle_in_transfer_is_out_of_the_table_until_restored_or_finished() {
     reg.release(e.obj);
 }
 
-/// OSP4 re-review finding 1, the read's half: the look takes a message's handles out of it (the reader's table holds them while it copies), and a read
-/// whose copy fails puts them back, so the next read gets the message whole and in its place.
+/// OSP4 re-review finding 1, the read's half: a read holds its message while it copies; a read whose copy of the bytes fails gives the bytes back, and
+/// one whose write of the handle numbers fails takes the handles out of its table and puts them back, so the next read gets the message whole and in its
+/// place.
 #[test]
 fn a_read_whose_copy_fails_puts_the_handles_back_in_the_message() {
     let mut reg = Kobjs::new();
@@ -269,15 +317,28 @@ fn a_read_whose_copy_fails_puts_the_handles_back_in_the_message() {
     let ev = event_create(&mut reg, &mut t).unwrap();
     channel_write(&mut reg, &mut t, a, b"first", &[ev]).unwrap();
     channel_write(&mut reg, &mut t, a, b"second", &[]).unwrap();
-    let (claim, _, _) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
-    // (a commit whose copy fails, looked at from inside: the message is this read's while it copies)
+    let live = t.len();
+    // a copy of the bytes that fails: the read ends with nothing taken
+    let held = channel_take(&mut reg, &t, b, None, 64, 4).unwrap();
+    channel_abort(&mut reg, held);
+    // a write of the handle numbers that fails, looked at from inside: the handles were in the table while it ran
+    let held = channel_take(&mut reg, &t, b, None, 64, 4).unwrap();
     let mut seen = None;
-    let r = channel_commit(&mut reg, &mut t, b, &claim, &mut jobs, |hs, _| {
-        seen = Some(hs.len());
-        Err(Status::InvalidArgs)
-    });
-    assert_eq!(r.unwrap_err(), CommitError::Status(Status::InvalidArgs));
+    let jobs_dyn: &mut dyn JobsAt = &mut jobs;
+    let r = channel_finish_with(
+        &mut reg,
+        &mut t,
+        held,
+        jobs_dyn,
+        |hs, _| {
+            seen = Some(hs.len());
+            Err(Status::InvalidArgs)
+        },
+        as_ledger,
+    );
+    assert_eq!(r.unwrap_err(), Status::InvalidArgs);
     assert_eq!(seen, Some(1));
+    assert_eq!(t.len(), live, "the handles left the table again");
     // the first message is whole again: the next read gets it, handle and all
     let got = channel_read(&mut reg, &mut t, b, 64, 4).unwrap();
     assert_eq!(got.data, b"first");
@@ -286,9 +347,9 @@ fn a_read_whose_copy_fails_puts_the_handles_back_in_the_message() {
     assert_eq!(got2.data, b"second");
 }
 
-/// OSP4 re-review (second), finding 5: between its look and its take a read alone holds the message's handles. Seen from a second read of the same end:
-/// the held message is skipped (it gets the one behind it), a commit of the held message is `Moved`, and the object has exactly one reference, the
-/// reader's table's. An abort puts the message back first, handles and all.
+/// OSP4 re-review (second), finding 5: between its take and its commit a read alone holds the message. Seen from a second read of the same end: the held
+/// message is skipped (it gets the one behind it), and the object has exactly one reference, the message's (its entries stay in it until the move). An
+/// abort puts the message back first, bytes and all.
 #[test]
 fn a_message_held_by_a_read_is_skipped_by_every_other_read() {
     let mut reg = Kobjs::new();
@@ -300,28 +361,25 @@ fn a_message_held_by_a_read_is_skipped_by_every_other_read() {
     let obj = t.get(ev).unwrap().obj;
     channel_write(&mut reg, &mut t, a, b"first", &[ev]).unwrap();
     channel_write(&mut reg, &mut t, a, b"second", &[]).unwrap();
-    let (claim, bytes, nh) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
-    assert_eq!((bytes, nh), (5, 1));
-    let held = channel_commit_begin(&mut reg, &mut t, b, &claim).unwrap();
-    assert_eq!(held.handles().len(), 1);
-    assert_eq!(
-        reg.refs(obj),
-        Some(1),
-        "one holder while the read holds it: the reader's table"
-    );
+    let held = channel_take(&mut reg, &t, b, None, 64, 4).unwrap();
+    assert_eq!((held.data().len(), held.handles()), (5, 1));
+    assert_eq!(reg.refs(obj), Some(1), "one holder while the read holds it");
     // another read skips the held message
-    let (other, bytes, nh) = channel_claim(&reg, &t, b, None, 64, 4).unwrap();
-    assert_eq!((bytes, nh), (6, 0), "the message behind the held one");
-    // and a second commit of the held one finds it held
+    let other = channel_take(&mut reg, &t, b, None, 64, 4).unwrap();
     assert_eq!(
-        channel_commit_begin(&mut reg, &mut t, b, &claim).err(),
-        Some(CommitError::Moved)
+        (other.data().len(), other.handles()),
+        (6, 0),
+        "the message behind the held one"
     );
-    assert_eq!(reg.refs(obj), Some(1));
-    held.abort(&mut reg, &mut t, &claim);
+    // and a txid read of the held one does not find it either
+    assert_eq!(
+        channel_take(&mut reg, &t, b, Some(u32::from_le_bytes(*b"firs")), 64, 4).unwrap_err(),
+        ReadError::Status(Status::ShouldWait)
+    );
+    channel_abort(&mut reg, held);
     assert_eq!(reg.refs(obj), Some(1), "back in the message");
-    // the message the other read claimed is taken; the held one is first again, whole
-    let got = channel_commit(&mut reg, &mut t, b, &other, &mut jobs, |_, _| Ok(())).unwrap();
+    // the message the other read holds is taken; the aborted one is first again, whole
+    let got = finish(&mut reg, &mut t, other, &mut jobs, false).unwrap();
     assert_eq!(got.data, b"second");
     let got = channel_read(&mut reg, &mut t, b, 64, 4).unwrap();
     assert_eq!(got.data, b"first");

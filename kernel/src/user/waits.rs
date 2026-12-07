@@ -58,9 +58,14 @@ pub(super) fn touch_port_obj(obj: kcore::object::ObjId) {
 /// Idempotent; no memory is `NoMemory` and nothing has changed.
 pub(super) fn admit_caller() -> Result<(), ReplyErr> {
     locked_state(|s| {
-        s.objs
-            .obs_admit(thread::current())
-            .map_err(|_| Status::NoMemory)
+        let me = thread::current();
+        if s.objs.obs_rec_of(me).is_some() {
+            return Ok(());
+        }
+        s.objs.obs_admit(me).map_err(|_| Status::NoMemory)?;
+        // (OSP4 part 3: the record cached in the thread's own, for the hot calls' registrations, `user::hot`; the section that admits writes it)
+        thread::set_obs_rec(me, s.objs.obs_rec_of(me));
+        Ok(())
     })
     .map_err(|e| (e, None, None))
 }
@@ -119,6 +124,28 @@ fn in_process_mem<R>(
         let me = caller_pid(s)?;
         let _ht = super::htlocks::TableLocks::one(s, me); // (the caller's table, for the calls that move handles: `HT` before `AS`)
                                                           // (the caller's address space, taken at each reach of its memory: after the object locks, before the memory locks, OSP4 part 2)
+        let mut own = AsLocks::one(s, me);
+        if !own.holds(me) {
+            return Err(Status::BadState);
+        }
+        let mut mem = crate::vmofam::Session::call();
+        f(s, &mut *own, &mut mem, me)
+    })
+    .map_err(|e| (e, None, None))
+}
+
+/// `in_process_mem` for a call that only looks its caller's handles up (the table's `HT` is not taken: no copy is made under it).
+fn in_process_mem_no_table<R>(
+    f: impl FnOnce(
+        &mut UserState,
+        &mut dyn kcore::usercopy::SpaceAt,
+        &mut dyn MemAccess<kmem::DirectMap>,
+        u64,
+    ) -> Result<R, Status>,
+) -> Result<R, ReplyErr> {
+    locked_state(|s| {
+        let me = caller_pid(s)?;
+        // (the caller's address space, taken at each reach of its memory: after the object locks, before the memory locks, OSP4 part 2)
         let mut own = AsLocks::one(s, me);
         if !own.holds(me) {
             return Err(Status::BadState);
@@ -841,8 +868,9 @@ fn port_wait_many_until(
     rec: usize,
     deadline: u64,
 ) -> Result<usize, ReplyErr> {
+    // (the poll only looks the caller's handle up: no `HT`, so the records are written holding none, OSP4 part 3)
     let poll = || {
-        in_process_mem(|s, space, mem, me| {
+        in_process_mem_no_table(|s, space, mem, me| {
             ksys::port_poll_many(s, space, mem, me, h, buf, cap, rec)
         })
     };
@@ -866,7 +894,7 @@ pub(super) fn channel_call(a: [u64; 6]) -> Reply {
         if let Some(t) = s.thread_mut(me) {
             t.call = None;
         }
-        thread::pi_revoke(me);
+        thread::pi_call_end(me);
     });
     r
 }
@@ -875,6 +903,10 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
     admit_caller()?; // (before anything is sent: the wait below registers without allocating)
                      // the request: read the record, check it, send (an interrupt already pending ends the call before anything is sent)
     let call = in_process_mem(|s, space, mem, me| {
+        // (DC1, OSP4 part 3 review m3: the call is this thread's in the donation graph **before** its request is queued: a hot read takes no `OBJ0`, so it
+        // could take and commit the request between the enqueue and a begin made after it, and lend nothing. The number is the one the send gives the
+        // call (`next_call`, under this section). A refused send ends it: `channel_call`'s `pi_call_end`, whichever way the call ends)
+        thread::pi_call_begin(thread::current(), s.next_call);
         let sent = ksys::channel_call_send_staged(
             s,
             (space, mem),
@@ -884,9 +916,18 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
             staged,
             take_interrupt_in,
         );
-        if sent.is_ok() {
-            // (the request is queued and this thread blocks next: the server it wakes, at the end of this section, runs on this hart, L24)
-            super::wake::ask_sync_wake();
+        match &sent {
+            Ok(_) => {
+                // (the request is queued and this thread blocks next: the server it wakes, at the end of this section, runs on this hart, L24)
+                super::wake::ask_sync_wake();
+                debug_assert!(
+                    s.thread(thread::current())
+                        .and_then(|t| t.call)
+                        .is_some_and(|c| c.wrapping_add(1) == s.next_call),
+                    "the call began under the number its send gave it"
+                );
+            }
+            Err(_) => thread::pi_call_end(thread::current()),
         }
         sent
     })?;
@@ -895,10 +936,17 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
     call_reply(&call)
 }
 
+/// A big reply's copy and commit (`trap::finish_read`; a frame of its own, KT13). A held message is never taken by another read: the commit always
+/// answers.
+#[inline(never)]
+fn finish_reply(d: ksys::Deferred) -> Reply {
+    super::trap::finish_read(d, &mut None).unwrap_or(Err((Status::BadState, None, None)))
+}
+
 /// The wait for `channel_call`'s reply and its taking: a reply that came wins; an interrupt that ended the wait reports INTERRUPTED, and the request
 /// stays queued.
 #[inline(never)]
-fn call_reply(call: &ksys::Call) -> Reply {
+pub(super) fn call_reply(call: &ksys::Call) -> Reply {
     let me = thread::current();
     let ready = || {
         with_state(|s| {
@@ -941,17 +989,23 @@ fn call_reply(call: &ksys::Call) -> Reply {
             )
         });
         if let Some(d) = deferred {
-            // (OD161, as in `trap.rs`: the reply is claimed, not taken; the copy and the commit follow, and another read that took the reply in
-            // between makes this one look for it again)
+            // (OD161, as in `trap.rs`: the reply is held by this read, not taken; the copy and the commit follow. A held message is never taken by another
+            // read, so the commit always answers)
             crate::chaos::point(crate::chaos::Point::CopyOut);
-            match super::trap::finish_read(&d, &mut None) {
-                Some(done) => r = done,
-                None => {
-                    // (another thread of the caller read the reply off the channel in between: the call waits again, to its deadline, rather than
-                    // report TIMED_OUT before the deadline has passed)
-                    wait = true;
-                    continue;
-                }
+            r = finish_reply(d);
+        }
+        // (OSP4 part 3, review m4: nothing to take before the deadline: the reply the wait saw was taken or is held by another read of the end (a hot read,
+        // with no `OBJ0`, between the wait's look and this take): wait again, as the call's TIMED_OUT is for the deadline only)
+        // (never for a killed caller, whose wait ends at once: it would loop here for ever, re-review A1; `ksys::channel_call_waits_again`)
+        if matches!(&r, Err((Status::TimedOut, _, _))) {
+            let now = thread::now_ns();
+            let again = with_state(|s| {
+                s.pid_of(me)
+                    .is_some_and(|pid| ksys::channel_call_waits_again(s, pid, call, &r, now))
+            });
+            if again {
+                wait = true;
+                continue;
             }
         }
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
@@ -964,7 +1018,7 @@ fn call_reply(call: &ksys::Call) -> Reply {
                     if let Some(t) = s.thread_mut(me) {
                         t.call = None;
                     }
-                    thread::pi_revoke(me);
+                    thread::pi_call_end(me);
                 });
                 match pager_wait(need, true) {
                     Ok(()) => continue,
