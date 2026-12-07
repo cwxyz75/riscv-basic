@@ -611,6 +611,17 @@ fn idle_main(_: usize) {
         {
             irq::off(crate::heap::service); // an idle hart is a safe point too
         }
+        // (OSP5, review finding 9: the object slots and blocks this hart retired come back here too, so a hart that destroyed a burst and then idles does
+        // not strand them in its epoch bag; a safe point: no lock held, no read section open. Interrupts stay off, as `reclaim_slots` needs nothing
+        // else; a look that gave nothing back, because a section elsewhere still holds the epoch, goes on to the halt rather than spinning)
+        if klock::kdomain::pending()
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+            && klock::kdomain::reclaim_slots() > 0
+        {
+            irq::restore(was);
+            continue;
+        }
         // (T303, OD210: free kernel-stack slots past the mark are trimmed at this safe point, with no lock held: one batch, a shootdown each,
         // then a fresh look, so that work which arrived meanwhile runs before the next batch)
         if crate::kstack::needs_trim()

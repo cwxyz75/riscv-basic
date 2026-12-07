@@ -661,9 +661,19 @@ pub fn futex_sleepers() -> usize {
     futex_table().len()
 }
 
-/// Threads waiting for a pager and pagers still alive (for leak checks, PG1).
+/// Threads waiting for a pager and pager objects still holding the kernel's end of their request channel (for leak checks, PG1): what the check
+/// counted before OSP5 item 4 moved the ends from the state's map into the objects (an end is held until its object's destruction, so a leaked pager
+/// object, or one whose destruction never closed its end, is seen whether or not its pager has died). A walk of the live objects: a leak check's.
 pub fn pager_leftovers() -> usize {
-    locked_state(|s| s.pagers.waits().saturating_add(s.pagers.count()))
+    locked_state(|s| {
+        let ends = s
+            .objs
+            .live_ids()
+            .iter()
+            .filter(|&&o| ipc::pager_end(&s.objs, o).is_some())
+            .count();
+        s.pagers.waits().saturating_add(ends)
+    })
 }
 
 /// The number of live kernel objects (for leak checks).
