@@ -280,6 +280,7 @@ os-models-shuttle:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --test inflight_concurrency --target-dir target/shuttle
 	# OSP6: the in-flight collector's pass beside a reader and a writer on the hot paths, and its negative control (a take-out with no barrier)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-takeout-no-shade was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-takeout-no-shade --test inflight_concurrency --target-dir target/neg-shuttle
 	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
 	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls
 	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)

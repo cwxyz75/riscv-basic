@@ -193,6 +193,14 @@ impl Pass {
                 }
                 Stage::Free => {
                     let Some(i) = self.next_own(reg) else {
+                        // (a candidate made live since the decision, between two slices of the freeing, is on the barrier's stack: IF1's one way, a
+                        // weak link made strong (a thread's or a process's own object put in the kernel's table), whose object holds no queue. The
+                        // stack is followed and emptied before the pass ends, so the next pass finds none of this one's, and the freeing looks again;
+                        // the doom skips it, its mark being live)
+                        if !reg.shared().barriers_quiet() {
+                            self.stage = Stage::Flood;
+                            continue;
+                        }
                         self.stage = Stage::Idle;
                         reg.inflight_end(self.freed);
                         return SweepStep::Done(self.freed);

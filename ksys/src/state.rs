@@ -314,6 +314,16 @@ impl UserState {
         if pass.active() {
             return Unit::Slice(pass.step(&mut self.objs, budget));
         }
+        // (OSP6: a whole-graph sweep (MM10) that runs: one begun for leaked references)
+        if self.objs.sweep_active() {
+            return Unit::Slice(self.sweep_slice(budget));
+        }
+        // (a reference leaked for want of room on the release list (KT9) keeps its object's count above its in-flight count for ever: no in-flight
+        // pass takes it, and only a sweep from the roots reclaims it. Rare: the list's room is reserved for every live object)
+        if self.objs.leaks_unswept() && self.sweep_start() {
+            self.objs.note_leaks_swept();
+            return Unit::Began;
+        }
         if self.objs.pass_wanted() && pass.begin(&mut self.objs) {
             return Unit::Began;
         }
@@ -350,6 +360,9 @@ impl UserState {
             }
             #[cfg(not(feature = "fault-collect-help-whole"))]
             return Unit::Slice(pass.step(&mut self.objs, budget));
+        }
+        if self.objs.sweep_active() {
+            return Unit::Slice(self.sweep_slice(budget));
         }
         if pass.begin(&mut self.objs) {
             return Unit::Began;

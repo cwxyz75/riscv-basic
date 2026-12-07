@@ -580,3 +580,134 @@ fn a_mapped_object_in_a_cycle_is_kept() {
         "the pass and the sweep disagree about a mapped object"
     );
 }
+
+/// Step `w`'s pass until `at` says it is there (bounded).
+fn step_until(w: &mut World, at: fn(&Pass) -> bool) {
+    let mut n = 0;
+    while !at(&w.pass) {
+        assert!(matches!(w.pass.step(&mut w.reg, 1), SweepStep::More));
+        n += 1;
+        assert!(n < 1000, "the pass never got there");
+    }
+}
+
+/// A weak link made strong between two slices of the freeing (IF1: the kernel puts a thread's or a process's own object in its table with a reference
+/// of its own, `ksys::exception`, `ksys::proc`): the candidate is made live by the insert's barrier, the freeing skips it, the pass follows the stack
+/// before it ends (nothing of it is left for the next pass), and the counts stay exact: what the doomed holders' queues held left the counts with them.
+#[test]
+fn a_candidate_made_strong_during_the_freeing_is_kept_and_counted() {
+    let mut w = World::new();
+    // (an event in a cycle's queues, with every handle gone: a candidate)
+    let (pa, pb) = pair(&mut w, 0);
+    let (ra, rb) = pair(&mut w, 0);
+    let ev = event_create(&mut w.reg, &mut w.tables[0]).unwrap();
+    let e = w.tables[0].get(ev).unwrap();
+    let (t, rights) = (e.obj, e.rights);
+    let holder = w.tables[0].get(pb).unwrap().obj;
+    // (pb in flight first: the pass's freeing takes its cells in the order they first went into flight, so pb, the event's holder, goes first)
+    channel_write_from(
+        &mut w.reg,
+        &mut w.tables[0],
+        ra,
+        b"",
+        &[pb],
+        &mut w.jobs,
+        None,
+    )
+    .unwrap();
+    channel_write_from(
+        &mut w.reg,
+        &mut w.tables[0],
+        pa,
+        b"",
+        &[rb, ev],
+        &mut w.jobs,
+        None,
+    )
+    .unwrap();
+    w.tables[0].close(&mut w.reg, pa).unwrap();
+    w.tables[0].close(&mut w.reg, ra).unwrap();
+    assert!(w.pass.begin(&mut w.reg));
+    step_until(&mut w, Pass::freeing);
+    // (one slice of the freeing at a time until the event's holder is doomed and the event is not yet)
+    let mut n = 0;
+    while w.reg.is_alive(holder) {
+        assert!(matches!(w.pass.step(&mut w.reg, 1), SweepStep::More));
+        n += 1;
+        assert!(n < 100);
+    }
+    assert!(
+        w.reg.is_alive(t),
+        "the test meant to make the event strong before its doom"
+    );
+    assert!(w.reg.retain(t));
+    let strong = w.tables[1].insert(&mut w.reg, t, rights).unwrap();
+    while !matches!(w.pass.step(&mut w.reg, 1), SweepStep::Done(_)) {}
+    w.pay();
+    assert!(w.reg.is_alive(t), "the pass freed an object a table holds");
+    w.audit("after the pass");
+    assert_eq!(
+        w.reg.shared().infl(t),
+        0,
+        "the doomed queues' entries stayed counted"
+    );
+    // (the next pass ends, and leaves only the event)
+    w.inflight_pass(1);
+    assert_eq!(w.reg.live(), 1);
+    w.tables[1].close(&mut w.reg, strong).unwrap();
+    w.pay();
+    assert_eq!(w.reg.live(), 0);
+}
+
+/// A candidate that dies by reference count while the pass runs, and whose slot a creation takes again before the freeing: the new object is never
+/// doomed for the old candidate's mark (`place` gives the slot its born mark under the slot's lock).
+#[test]
+fn a_slot_used_again_during_a_pass_keeps_its_new_object() {
+    let mut w = World::new();
+    // (lb's queue holds y, y's holds x: both candidates while lb has a handle)
+    let (la, lb) = pair(&mut w, 0);
+    let (ya, yb) = pair(&mut w, 0);
+    let (xa, xb) = pair(&mut w, 0);
+    channel_write_from(
+        &mut w.reg,
+        &mut w.tables[0],
+        ya,
+        b"",
+        &[xb],
+        &mut w.jobs,
+        None,
+    )
+    .unwrap();
+    channel_write_from(
+        &mut w.reg,
+        &mut w.tables[0],
+        la,
+        b"",
+        &[yb],
+        &mut w.jobs,
+        None,
+    )
+    .unwrap();
+    for h in [ya, xa] {
+        w.tables[0].close(&mut w.reg, h).unwrap();
+    }
+    assert!(w.pass.begin(&mut w.reg));
+    let mut n = 0;
+    while w.pass.candidates() < 2 {
+        assert!(matches!(w.pass.step(&mut w.reg, 1), SweepStep::More));
+        n += 1;
+        assert!(n < 100);
+    }
+    // (lb goes: y and x die by reference count, and their slots are made again)
+    w.tables[0].close(&mut w.reg, lb).unwrap();
+    w.tables[0].close(&mut w.reg, la).unwrap();
+    w.pay();
+    for _ in 0..8 {
+        event_create(&mut w.reg, &mut w.tables[1]).unwrap();
+    }
+    while !matches!(w.pass.step(&mut w.reg, 1), SweepStep::Done(_)) {}
+    w.pay();
+    w.safe("the objects made during the pass");
+    w.audit("after the pass");
+    assert_eq!(w.reg.live(), 8);
+}

@@ -66,6 +66,9 @@ fault-collect-restart = []
 # fail with it: an uncounted holder makes a held object look all in flight)
 fault-collect-live-trigger = []
 fault-copy-no-barrier = []
+# OSP6's control of the take-out's shade alone (the table's insert still shades, after the take-out: too late, the pass may decide between them);
+# `tests/inflight_concurrency.rs` must fail with it under shuttle
+fault-takeout-no-shade = []
 fault-uncounted-holder = []
 # PM1's negative control: a hart going offline leaves its blocked threads (and their timers) homed there, and the HT1 and HT2 tests must fail.
 fault-offline-skip-blocked = []

@@ -625,6 +625,11 @@ pub struct Registry<T: Object> {
     wanted: bool,
     /// `events` when the running or last pass began.
     began_at: u64,
+    /// OSP6 (KT9): references leaked for want of room on the release list (a destruction or a doom that could not queue what it held), which only a
+    /// whole-graph sweep reclaims (a leaked reference keeps its object's count above its in-flight count, so no in-flight pass takes it), and the count
+    /// the last whole sweep began at: the collector runs one when they differ (`leaks_unswept`).
+    leaks: u64,
+    leaks_swept: u64,
     /// SFU7: a refusal or CRITICAL memory asked for the collector to be lifted, and no pass that began after the request has ended (cleared by `pass_ended` and the
     /// unfinished ends when no new request stands): the lift lasts until the pass the request asked for is done, not for one unit of it.
     lift_for: bool,
@@ -1106,6 +1111,12 @@ impl<T: Object> Shared<T> {
             if m == epoch | CAND {
                 self.pending.fetch_add(1, SeqCst);
                 if self.cells.cas_mark(id.index, m, epoch) {
+                    // (a pass that ended since this look is not pushed for: the next one's `inflight_begin` waited for barriers counted before its
+                    // look at `pending` and drops the stack; this one, counted after it, sees the new epoch here and looks again)
+                    if self.epoch() != epoch {
+                        self.pending.fetch_sub(1, SeqCst);
+                        continue;
+                    }
                     self.push_link(&self.ghead, id.index, Link::Grey);
                     self.pending.fetch_sub(1, SeqCst);
                     return;
@@ -1113,7 +1124,14 @@ impl<T: Object> Shared<T> {
                 self.pending.fetch_sub(1, SeqCst);
                 continue;
             }
+            // (a mark of a later pass than the epoch read: this look is stale, made before that pass began; look again)
+            if m & !CAND > epoch {
+                continue;
+            }
             if self.cells.cas_mark(id.index, m, epoch) {
+                if self.epoch() != epoch {
+                    continue;
+                }
                 return;
             }
         }
@@ -1163,10 +1181,15 @@ impl<T: Object> Shared<T> {
         };
         let first_gen = self.first_gen.load(SeqCst);
         let mut obj = Some(obj);
-        let gen = at_in(&*self.cells, index, |slot| {
+        let cells = &*self.cells;
+        let mut old_mark = 0;
+        let gen = at_in(cells, index, |slot| {
             if slot.koid == 0 {
                 slot.gen = first_gen;
             }
+            // (the born mark under the slot's lock, before the object is there: a pass that doomed this slot's last object by its mark, under this
+            // lock, finds either no object or this mark, never a stale candidate's mark on a new object. OSP6)
+            old_mark = cells.swap_mark(index, born_mark);
             slot.refs = 1;
             slot.koid = koid;
             slot.obj = obj.take();
@@ -1182,7 +1205,9 @@ impl<T: Object> Shared<T> {
         })
         .unwrap_or(0);
         debug_assert!(obj.is_none(), "slot {index} was never made");
-        self.set_mark(index, born_mark);
+        if old_mark & GREY != 0 {
+            self.greys.fetch_sub(1, SeqCst);
+        }
         self.cells.publish(index, gen, true);
         let id = ObjId { index, gen };
         // (WOB1) a new object shows what its own state shows (a pair's ends are settled when they are linked)
@@ -1534,6 +1559,8 @@ impl<T: Object> Registry<T> {
             closed: Default::default(),
             wanted: false,
             began_at: 0,
+            leaks: 0,
+            leaks_swept: 0,
             ended_at: 0,
             last_freed: 0,
             unfinished: 0,
@@ -2027,6 +2054,8 @@ impl<T: Object> Registry<T> {
         // `sweep` to reclaim, as a failed push of a held reference is)
         if self.work.try_reserve(1).is_ok() {
             self.work.push(id);
+        } else {
+            self.leaks = self.leaks.wrapping_add(1);
         }
         self.release_step(budget)
     }
@@ -2101,14 +2130,9 @@ impl<T: Object> Registry<T> {
             // (room for the references the object held, before they are queued: if there is none they are leaked, which `sweep` reclaims later,
             // rather than failing a destruction: KT9. OSP6: each leaves the queues here, so its in-flight count goes down in this step, and the
             // reference is the release list's until it is paid)
-            let room = work.try_reserve(obj.held_count()).is_ok();
-            let shared = &self.shared;
-            obj.held(&mut |r| {
-                shared.infl_out(r);
-                if room {
-                    work.push(r);
-                }
-            });
+            if !leave_queues(&self.shared, &obj, &mut work) {
+                self.leaks = self.leaks.wrapping_add(1);
+            }
             self.watch_ended(&obj);
             if let Some(peer) = obj.peer() {
                 self.peer_gone(peer);
@@ -2386,7 +2410,8 @@ impl<T: Object> Registry<T> {
     /// process that makes them in a loop must not be allowed to grow memory without
     /// bound until it dies (decision OD37).
     pub fn needs_sweep(&self) -> bool {
-        self.trigger_count() > self.threshold
+        // (OSP6: or a reference leaked (KT9) that no whole sweep has covered: the next full-path call asks, and the collector sweeps the whole graph)
+        self.trigger_count() > self.threshold || self.leaks_unswept()
     }
 
     /// What the collector's trigger counts (OSP6, OD324): the objects with a reference in a queued message (garbage that counting cannot free is
@@ -2807,6 +2832,16 @@ impl<T: Object> Registry<T> {
         self.set_wanted(false);
         self.began_at = self.shared.events();
         self.shared.set_phase(Phase::Inflight);
+        // (a barrier of the last pass that saw its epoch is finished before the stale stack is dropped: one that counted itself in `pending` before this
+        // look is waited for, and one that did after finds the new epoch after its swap and does not push. Barriers are a few instructions with
+        // preemption off; none of this pass can push yet, its gather not having marked a candidate)
+        let mut spins = 0u64;
+        while self.shared.pending.load(SeqCst) != 0 {
+            core::hint::spin_loop();
+            spins = spins.wrapping_add(1);
+            debug_assert!(spins < 1 << 32, "a barrier never finished");
+        }
+        let _ = self.shared.take_greys();
         true
     }
 
@@ -2816,6 +2851,21 @@ impl<T: Object> Registry<T> {
         self.reset_threshold();
         self.shared.set_phase(Phase::Idle);
         self.pass_ended(freed);
+    }
+
+    /// Are there leaked references (KT9) no whole-graph sweep has begun after? The collector then runs one (`UserState::collect_unit`).
+    pub fn leaks_unswept(&self) -> bool {
+        self.leaks != self.leaks_swept
+    }
+
+    /// A whole-graph sweep begins: it covers the leaks so far.
+    pub fn note_leaks_swept(&mut self) {
+        self.leaks_swept = self.leaks;
+    }
+
+    /// Count a leaked reference (the tests' way to make one: KT9's leaks need an allocation failure).
+    pub fn note_leak(&mut self) {
+        self.leaks = self.leaks.wrapping_add(1);
     }
 
     /// Count a slice of a pass (`slice_count`).
@@ -2834,6 +2884,8 @@ impl<T: Object> Registry<T> {
         let (id, obj, job, retire) = self
             .at(index, |slot| {
                 slot.obj.as_ref()?;
+                // (the mark decides, under this lock: a reference made outside the queues since the gather made it live through the barrier, and an
+                // object placed in the slot since its candidate went was given its born mark under this lock before it was there, `place`)
                 if !cells.cas_mark(index, cand, 0) {
                     return None;
                 }
@@ -2869,17 +2921,25 @@ impl<T: Object> Registry<T> {
         obj.for_each_watched(&mut |o, slot| {
             self.bound_remove(o, id, slot);
         });
-        // (a survivor is held by this reference until it is paid, so it cannot die and its slot be used again meanwhile; a candidate's slot may have been
-        // used again since it was doomed, which its generation tells)
+        // (every reference it held leaves the queues and is owed, a fellow candidate's too: a candidate that is not doomed after all (a weak link made
+        // strong between two slices of the freeing, which the barrier made live) keeps exact counts, and one that is doomed later finds the owed
+        // release stale. A survivor is held by this reference until it is paid, so it cannot die and its slot be used again meanwhile; a candidate
+        // destroyed already is told by its generation)
+        let mut leaked = false;
         obj.held(&mut |r| {
-            if self.cells.published(r.index) == Some(r.gen) && self.cells.mark(r.index) != cand {
+            if self.cells.published(r.index) == Some(r.gen) {
                 self.shared.infl_out(r);
                 // (no room (never: `reserve_for` made it) leaks the reference, as a failed push of a held reference does)
                 if self.work.try_reserve(1).is_ok() {
                     self.work.push(r);
+                } else {
+                    leaked = true;
                 }
             }
         });
+        if leaked {
+            self.leaks = self.leaks.wrapping_add(1);
+        }
         if let Some(peer) = obj.peer() {
             self.peer_gone(peer);
         }
@@ -3452,4 +3512,19 @@ fn destroy_taken<T: Object>(
         q,
         credit,
     });
+}
+
+/// The references a destroyed object's queue held leave the queues (OSP6, IF1: the in-flight count goes down in this step) and are queued on `work`, the
+/// release list (KT9: with no room for them they are leaked, which a whole sweep reclaims, rather than failing the destruction). False when it leaked.
+/// A frame of its own (KT13: `release_step`'s is near the limit).
+#[inline(never)]
+fn leave_queues<T: Object>(shared: &Shared<T>, obj: &T, work: &mut ChunkVec<ObjId>) -> bool {
+    let room = work.try_reserve(obj.held_count()).is_ok();
+    obj.held(&mut |r| {
+        shared.infl_out(r);
+        if room {
+            work.push(r);
+        }
+    });
+    room || obj.held_count() == 0
 }
