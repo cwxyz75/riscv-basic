@@ -199,9 +199,10 @@ jobs:
       - name: OSP6's in-flight collector under loom and shuttle, and its negative controls
         run: make os-models-objects-inflight
 
-  # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them).
-  models-futex:
-    name: models (futex)
+  # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them), in two jobs
+  # since 2026-12-07 (25 rebuilds in one job met its 10 minutes on a slow runner).
+  models-futex-model:
+    name: models (futex, attention and model)
     needs: changes
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
     runs-on: ubuntu-latest
@@ -211,8 +212,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: The futex table's negative controls
-        run: make os-models-futex
+      - name: The attention word under loom, and the attention, clock, collector and futex-model negative controls
+        run: make os-models-futex-model
+
+  models-futex-requeue:
+    name: models (futex, requeue)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The futex requeue negative controls under loom and shuttle
+        run: make os-models-futex-requeue
 
   # The feature gate's build: everything that is compiled for the target, built and linted but not run (the OS kernel with its user
   # programs, the home computer's kernel), and the optimised system image in a second job. No QEMU.

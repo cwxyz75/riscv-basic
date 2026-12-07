@@ -140,6 +140,9 @@ The shuttle models were split the same way (2026-12-07): `models (shuttle)` (`ma
 negative controls, 15 to 30 s each) ran 7.5 to 8.5 minutes and met its 10 on slow runners (epic gate 47882776391, twice). It is now
 `models (shuttle, controls)` (`make os-models-shuttle-controls`) and `models (shuttle, runs)` (`make os-models-shuttle-runs`), about 4 minutes of
 make each on the green run 47880649327, with the same commands in the same order; `make os-models-shuttle` is their union.
+`models (futex)` (`make os-models-futex`, 25 rebuilds of `kcore`) was split the same way in the same change: it ran 7.5 to 10 minutes and met its
+10 in that change's own gate (run 47887355924). It is now `models (futex, attention and model)` (`make os-models-futex-model`) and
+`models (futex, requeue)` (`make os-models-futex-requeue`), about 4 and 5 minutes of make on that slow runner; `make os-models-futex` is their union.
 
 The host tests were split the same way (2026-12-01): one `host` job outgrew its then budget of 7 minutes (kcore's tests about 127 s, every other crate's about
 96 s, each with its build), so `host` runs kcore's and `host (rest)` the others', side by side.
