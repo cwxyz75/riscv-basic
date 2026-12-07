@@ -1017,7 +1017,8 @@ impl MemAccess<DirectMap> for Session {
 static DRAINS_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 
 /// Give back up to `budget` pages of one family's dying VMOs (`Vmos::drain_dying`); whether any family still has some, **or is being drained
-/// on another hart**: a caller that loops while this says so (`calls::drain_dying`) returns only when nothing is dying, so a thread whose call
+/// on another hart**: a caller that loops while this says so (`calls::drain_dying`, unless it holds the big lock: then it takes one step and
+/// leaves the rest, which only the sleep paths that do not return to user mode do) returns only when nothing is dying, so a thread whose call
 /// left a VMO dying is never back in user mode while another hart still holds that VMO's batches (the Fable review of the red epic gate
 /// 47849355044's fix: the empty list seen while another hart had the family popped cleared `DRAIN_PENDING` and let the closer return with its
 /// DMA pages still in the backstop).
