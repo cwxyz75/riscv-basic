@@ -835,7 +835,7 @@ fn claim_and_copy<M: PhysMem>(
         objs,
         (aspace, mem),
         (bytes_at, handles_at),
-        (ch, claim, nbytes, nhandles),
+        (ch, &claim, nbytes, nhandles),
         defer_out,
         deferred,
     );
@@ -870,7 +870,7 @@ fn read_copy<M: PhysMem>(
     objs: &Kobjs,
     (aspace, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     (bytes_at, handles_at): (u64, u64),
-    (ch, claim, nbytes, nhandles): (Handle, ipc::ReadClaim, usize, usize),
+    (ch, claim, nbytes, nhandles): (Handle, &ipc::ReadClaim, usize, usize),
     defer_out: bool,
     deferred: &mut Option<Deferred>,
 ) -> Result<bool, Status> {
@@ -880,12 +880,12 @@ fn read_copy<M: PhysMem>(
         return defer_channel_read(
             objs,
             (bytes_at, handles_at),
-            (ch, claim, nbytes, nhandles),
+            (ch, *claim, nbytes, nhandles),
             deferred,
         );
     }
     // (copied under the channel's lock: both destinations were checked writable above, so the copy does not wait)
-    ipc::claimed_bytes(objs, &claim, |bytes| {
+    ipc::claimed_bytes(objs, claim, |bytes| {
         copy_to_user_in(aspace, mem, bytes_at, bytes)
     })
     .unwrap_or(Ok(()))?;

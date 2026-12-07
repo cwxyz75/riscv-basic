@@ -101,6 +101,21 @@ impl<K: Ord + Copy, V> FMap<K, V> {
         self.short
     }
 
+    /// The largest block it holds, in bytes (the tests hold it to `chunkvec::BLOCK_BYTES`, OD227 point 7): the list of chunks, a chunk, the
+    /// spare list.
+    pub fn largest_block(&self) -> usize {
+        let entry = core::mem::size_of::<(K, V)>();
+        let mut most = self.chunks.largest_block().max(
+            self.spare
+                .capacity()
+                .saturating_mul(core::mem::size_of::<Vec<(K, V)>>()),
+        );
+        for c in self.chunks.iter().chain(self.spare.iter()) {
+            most = most.max(c.capacity().saturating_mul(entry));
+        }
+        most
+    }
+
     /// Chunks in use (a test reads it: the bound is `4 * len / CHUNK + 1`).
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
@@ -224,7 +239,8 @@ impl<K: Ord + Copy, V> FMap<K, V> {
         self.find(k).is_some()
     }
 
-    /// Remove `k`. Never allocates.
+    /// Remove `k`. Never allocates. Not O(log n) overall: the search is O(log n), the shift inside the chunk at most `CHUNK` entries, and a removal that
+    /// frees or merges a chunk shifts the list of chunks too, O(n / CHUNK) (the commit message of 36212b4e said "O(log n) removal": this is the cost).
     pub fn remove(&mut self, k: &K) -> Option<V> {
         let (ci, i) = self.find(k)?;
         let (_, v) = self.chunks[ci].remove(i);

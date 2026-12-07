@@ -90,12 +90,9 @@ pub fn tick(hart: usize, now: u64) {
     if !held {
         crate::bkl::lock();
     }
-    let n = with_state(|s| {
-        let mut fired = [None; kcore::timer::BATCH];
-        let n = ipc::timers_raise(&s.objs, popped.get(..k).unwrap_or(&[]), now, &mut fired);
-        ipc::settle_fired(&mut s.objs, fired.get(..n).unwrap_or(&[]));
-        n
-    });
+    // (each timer raised and settled in one take of its `OBJ`: OSP4 review finding 4)
+    let n =
+        with_state(|s| ipc::timers_raise_settled(&mut s.objs, popped.get(..k).unwrap_or(&[]), now));
     if n > 0 {
         // (a count for the boot self-test: which hart the expiry ran on)
         crate::percpu::hart(hart)

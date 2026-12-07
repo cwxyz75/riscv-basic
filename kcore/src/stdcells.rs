@@ -16,8 +16,8 @@ extern crate std;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::object::{Object, Slot, SlotCells};
-use crate::sync::{AtomicBool, AtomicU64, Ordering};
+use crate::object::{Object, QCell, Slot, SlotCells};
+use crate::sync::{AtomicU64, Ordering};
 
 #[cfg(loom)]
 use loom::sync::{Mutex, RwLock};
@@ -28,11 +28,10 @@ use std::sync::{Mutex, RwLock};
 
 /// One slot: the published generation and liveness, the sweep's mark, the slot under its lock and what [`Object::Q`] keeps under a second one.
 struct Cell<T: Object> {
-    gen: AtomicU64,
-    live: AtomicBool,
+    word: AtomicU64,
     mark: AtomicU64,
     slot: Mutex<Slot<T>>,
-    q: Mutex<T::Q>,
+    q: Mutex<QCell<T::Q>>,
 }
 
 /// A [`SlotCells`] over standard mutexes, for the host tests.
@@ -138,32 +137,23 @@ where
         let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
         let i = u32::try_from(cells.len()).expect("a slot index fits in 32 bits");
         cells.push(Arc::new(Cell {
-            gen: AtomicU64::new(0),
-            live: AtomicBool::new(false),
+            word: AtomicU64::new(crate::object::pub_word(0, false)),
             mark: AtomicU64::new(0),
             slot: Mutex::new(slot),
-            q: Mutex::new(T::Q::default()),
+            q: Mutex::new(QCell::default()),
         }));
         i
     }
 
     fn published(&self, i: u32) -> Option<u64> {
-        let c = self.cell(i)?;
-        if !c.live.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(c.gen.load(Ordering::Acquire))
+        // (one word, generation and live bit together: see `object::pub_word`)
+        crate::object::pub_gen(self.cell(i)?.word.load(Ordering::Acquire))
     }
 
     fn publish(&self, i: u32, gen: u64, live: bool) {
         if let Some(c) = self.cell(i) {
-            if live {
-                c.gen.store(gen, Ordering::Release);
-                c.live.store(true, Ordering::Release);
-            } else {
-                c.live.store(false, Ordering::Release);
-                c.gen.store(gen, Ordering::Release);
-            }
+            c.word
+                .store(crate::object::pub_word(gen, live), Ordering::Release);
         }
     }
 
@@ -183,8 +173,11 @@ where
         f(&mut g);
     }
 
+    #[allow(clippy::panic)] // INVARIANT: as the kernel's store: a pair out of order is refused in every build
     fn with2(&self, lo: u32, hi: u32, f: &mut dyn FnMut(&mut Slot<T>, &mut Slot<T>)) {
-        debug_assert!(lo < hi, "two slots are taken in ascending order");
+        if lo >= hi {
+            panic!("two slots are taken in ascending order ({lo} then {hi})");
+        }
         let (Some(a), Some(b)) = (self.cell(lo), self.cell(hi)) else {
             return;
         };
@@ -195,10 +188,138 @@ where
         f(&mut ga, &mut gb);
     }
 
-    fn with_q(&self, i: u32, f: &mut dyn FnMut(&mut T::Q)) {
+    fn with_qcell(&self, i: u32, f: &mut dyn FnMut(&mut QCell<T::Q>)) {
         let Some(c) = self.cell(i) else { return };
         // (the second lock comes after the slot's in the order: it may be taken inside `with`, so it is not counted)
         let mut g = take(&c.q);
+        f(&mut g);
+    }
+}
+
+/// A [`SlotCells`] over the standard library's locks and atomics in **every** build, loom and shuttle included, for a model that keeps its whole
+/// registry behind a lock of its own (the IOMMU vector model, `iodomain_vectors_concurrency`): there the registry's cells are never contended, and
+/// the checker's locks would only add scheduling points inside the model's own critical sections, which dilute its search (the negative control that
+/// needs a device's message to land between two steps of a move was no longer found once every registry access was a cell lock of the checker's). A
+/// cell taken twice panics, as in a plain host build. Not for a model whose threads reach the registry concurrently: use [`StdCells`].
+pub struct SerialCells<T: Object> {
+    cells: std::sync::RwLock<Vec<Arc<SerialCell<T>>>>,
+}
+
+struct SerialCell<T: Object> {
+    word: core::sync::atomic::AtomicU64,
+    mark: core::sync::atomic::AtomicU64,
+    slot: std::sync::Mutex<Slot<T>>,
+    q: std::sync::Mutex<QCell<T::Q>>,
+}
+
+impl<T: Object> Default for SerialCells<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Object> SerialCells<T> {
+    pub fn new() -> SerialCells<T> {
+        SerialCells {
+            cells: std::sync::RwLock::new(Vec::new()),
+        }
+    }
+
+    fn cell(&self, i: u32) -> Option<Arc<SerialCell<T>>> {
+        let cells = self.cells.read().unwrap_or_else(|e| e.into_inner());
+        cells.get(i as usize).cloned()
+    }
+}
+
+/// `take` over a standard mutex in every build: `try_lock`, and a panic on a second take (the cells are never contended where they are used).
+#[allow(clippy::panic)] // INVARIANT: host tests only: a held cell here is a re-entrant take, the bug the panic reports
+fn take_serial<X>(m: &std::sync::Mutex<X>) -> std::sync::MutexGuard<'_, X> {
+    match m.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            panic!("a serial slot lock taken twice, or by two threads at once (SerialCells is for a registry kept behind one lock)")
+        }
+    }
+}
+
+impl<T: Object> SlotCells<T> for SerialCells<T>
+where
+    T: Send,
+    T::Q: Send,
+{
+    fn len(&self) -> usize {
+        self.cells.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    fn reserve(&self, total: usize) -> Result<(), crate::fmap::NoMem> {
+        let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
+        let more = total.saturating_sub(cells.len());
+        cells.try_reserve(more).map_err(|_| crate::fmap::NoMem)
+    }
+
+    #[allow(clippy::expect_used)] // INVARIANT: host tests only; four billion slots are not made
+    fn push(&self, slot: Slot<T>) -> u32 {
+        let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
+        let i = u32::try_from(cells.len()).expect("a slot index fits in 32 bits");
+        cells.push(Arc::new(SerialCell {
+            word: core::sync::atomic::AtomicU64::new(crate::object::pub_word(0, false)),
+            mark: core::sync::atomic::AtomicU64::new(0),
+            slot: std::sync::Mutex::new(slot),
+            q: std::sync::Mutex::new(QCell::default()),
+        }));
+        i
+    }
+
+    fn published(&self, i: u32) -> Option<u64> {
+        crate::object::pub_gen(
+            self.cell(i)?
+                .word
+                .load(core::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    fn publish(&self, i: u32, gen: u64, live: bool) {
+        if let Some(c) = self.cell(i) {
+            c.word.store(
+                crate::object::pub_word(gen, live),
+                core::sync::atomic::Ordering::Release,
+            );
+        }
+    }
+
+    fn mark(&self, i: u32) -> u64 {
+        self.cell(i)
+            .map_or(0, |c| c.mark.load(core::sync::atomic::Ordering::Acquire))
+    }
+
+    fn swap_mark(&self, i: u32, m: u64) -> u64 {
+        self.cell(i)
+            .map_or(0, |c| c.mark.swap(m, core::sync::atomic::Ordering::AcqRel))
+    }
+
+    fn with(&self, i: u32, f: &mut dyn FnMut(&mut Slot<T>)) {
+        let Some(c) = self.cell(i) else { return };
+        let mut g = take_serial(&c.slot);
+        f(&mut g);
+    }
+
+    #[allow(clippy::panic)] // INVARIANT: as the kernel's store: a pair out of order is refused in every build
+    fn with2(&self, lo: u32, hi: u32, f: &mut dyn FnMut(&mut Slot<T>, &mut Slot<T>)) {
+        if lo >= hi {
+            panic!("two slots are taken in ascending order ({lo} then {hi})");
+        }
+        let (Some(a), Some(b)) = (self.cell(lo), self.cell(hi)) else {
+            return;
+        };
+        let mut ga = take_serial(&a.slot);
+        let mut gb = take_serial(&b.slot);
+        f(&mut ga, &mut gb);
+    }
+
+    fn with_qcell(&self, i: u32, f: &mut dyn FnMut(&mut QCell<T::Q>)) {
+        let Some(c) = self.cell(i) else { return };
+        let mut g = take_serial(&c.q);
         f(&mut g);
     }
 }

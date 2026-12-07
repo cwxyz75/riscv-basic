@@ -74,14 +74,41 @@ fn with_reaches_one_slot_and_with2_two_in_order() {
     let mut ran = 0;
     c.with(5_000, &mut |_| ran += 1);
     assert_eq!(ran, 0, "an index past the slots runs nothing");
-    c.with_q(b, &mut |q| *q = 9);
-    let mut seen = 0;
-    c.with_q(b, &mut |q| seen = *q);
-    assert_eq!(seen, 9, "the second lock keeps its value");
+    c.with_qcell(b, &mut |q| q.open(7, 9));
+    let mut seen = None;
+    c.with_qcell(b, &mut |q| seen = q.owner());
+    assert_eq!(seen, Some(7), "the second lock keeps its stamp");
     // the second lock is a lock of its own: it can be taken under the slot's
-    c.with(b, &mut |_| c.with_q(b, &mut |q| *q += 1));
-    c.with_q(b, &mut |q| seen = *q);
-    assert_eq!(seen, 10);
+    let mut out = 0;
+    c.with(b, &mut |_| c.with_qcell(b, &mut |q| out = q.close()));
+    assert_eq!(out, 9, "the second lock kept its value");
+    c.with_qcell(b, &mut |q| seen = q.owner());
+    assert_eq!(seen, None, "a closed cell names no object");
+}
+
+#[test]
+#[should_panic(expected = "ascending order")]
+fn a_pair_out_of_order_panics_in_every_build() {
+    let c = cells();
+    push_n(&c, 2);
+    c.with2(1, 0, &mut |_, _| {});
+}
+
+#[test]
+fn the_published_word_holds_the_generation_and_the_live_bit_together() {
+    let c = cells();
+    push_n(&c, 1);
+    let last = kcore::object::GEN_LAST;
+    c.publish(0, last, true);
+    assert_eq!(
+        c.published(0),
+        Some(last),
+        "the last generation is published whole"
+    );
+    c.publish(0, last.saturating_add(1), false);
+    assert_eq!(c.published(0), None, "a retired slot is not live");
+    c.publish(0, 0, true);
+    assert_eq!(c.published(0), Some(0));
 }
 
 #[test]

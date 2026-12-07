@@ -6,6 +6,7 @@ use crate::handle::{Entry, HandleTable};
 use crate::hview::Lookup;
 use crate::job::{JobId, Jobs, JobsAt, Payer, Resource};
 use crate::object::{ObjId, Object, PairTo, Registry};
+use crate::observe::Settled;
 use abi::limits::{
     MAX_MSG_BYTES, MAX_MSG_HANDLES, MAX_QUEUED_BYTES, MAX_QUEUED_MSGS, SOCKET_BUFFER,
 };
@@ -28,6 +29,10 @@ pub struct Message {
     /// This message's number among those its endpoint has queued (OD161): a read that copies it out with no lock held names it by this, so
     /// its commit takes exactly the message it copied, or finds it gone.
     serial: u64,
+    /// The handle entries a read in progress has taken out of this message (OSP4 re-review finding 1: from its look to its take, the reader alone holds
+    /// them, in its table, so no two holders ever share a reference): 0 when no read holds it. A message with handles out is skipped by every other read,
+    /// and its cost still counts them.
+    out: usize,
 }
 
 /// Kernel memory a queued message costs beyond its bytes (the queue node and the `Message`).
@@ -43,7 +48,9 @@ impl Message {
     /// handle entries (they are kernel memory too: found by the trust-boundary audit).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: message sizes are bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES
     fn cost(&self) -> usize {
-        self.data.len() + MSG_OVERHEAD + self.handles.len() * core::mem::size_of::<Entry>()
+        self.data.len()
+            + MSG_OVERHEAD
+            + (self.handles.len() + self.out) * core::mem::size_of::<Entry>()
     }
 }
 
@@ -63,7 +70,8 @@ impl Channel {
     /// write (`write_peer`, `exception_peer`) and, for `MAX_MSG_BYTES`, the peer's WRITABLE (OF3, `writable`): one rule, so the signal and the write agree.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the queue's bytes are bounded by MAX_QUEUED_BYTES and len by MAX_MSG_BYTES
     fn has_room_for(&self, len: usize) -> bool {
-        self.queue.len() < MAX_QUEUED_MSGS && self.queued_bytes() + len <= MAX_QUEUED_BYTES
+        self.queue.len() + self.held < MAX_QUEUED_MSGS
+            && self.queued_bytes() + self.held_bytes + len <= MAX_QUEUED_BYTES
     }
 
     /// A writer of the peer end is WRITABLE while this queue has room for a message of the largest size (`MAX_MSG_BYTES`) and a free message slot (OF3, as a pipe is
@@ -95,6 +103,13 @@ pub struct Channel {
     /// The kernel bytes charged for room kept on this end's queue (`channel_reserve_queue`: an exception channel's user end, T257), credited with
     /// the object (`Object::record_bytes`).
     reserved: u64,
+    /// Places on the queue held for a message being made, and their data bytes (`exception_hold`: the kernel's exception message, whose object is made
+    /// between the take that holds the place and the take that fills it). They count as queued for the room of every write.
+    held: usize,
+    held_bytes: usize,
+    /// The cost of the held places (`Message::cost` of the kernel's messages to come): counted in this end's `meter` and `charged_bytes`, so a
+    /// destruction between the hold and the put gives the charge and the bytes back as it does a queued message's (OSP4 re-review finding 2).
+    held_cost: usize,
     /// The calls waiting on this end, by transaction id (WOB1; OSP4 phase 2: here, under the end's lock, not in the registry).
     calls: crate::observe::CallMap,
     /// The display name (OF6, NM1: **for display only**).
@@ -828,7 +843,7 @@ impl Object for KObj {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: binding and packet counts are bounded by the system-wide queued-data budget
     fn meter(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum(),
+            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum::<usize>() + c.held_cost,
             KObj::Socket(s) => s.buf.len(),
             _ => 0,
         }
@@ -837,7 +852,7 @@ impl Object for KObj {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `meter`
     fn charged_bytes(&self) -> usize {
         match self {
-            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum(),
+            KObj::Channel(c) => c.queue.iter().map(Message::cost).sum::<usize>() + c.held_cost,
             KObj::Socket(s) => s.buf.len(),
             _ => 0,
         }
@@ -950,6 +965,18 @@ pub fn resolve_with<R>(
     need: Rights,
     f: impl FnOnce(&mut KObj) -> R,
 ) -> Result<(ObjRef, R), Status> {
+    resolve_with_id(reg, table, h, kind, need, |o, _| f(o))
+}
+
+/// [`resolve_with`], `f` given the object's id too (the table is looked at once).
+fn resolve_with_id<R>(
+    reg: &Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    kind: Option<u64>,
+    need: Rights,
+    f: impl FnOnce(&mut KObj, ObjId) -> R,
+) -> Result<(ObjRef, R), Status> {
     let entry = table.get(h)?;
     let r = reg
         .with_obj(entry.obj, |obj| {
@@ -959,7 +986,7 @@ pub fn resolve_with<R>(
             if !entry.rights.contains(need) {
                 return Err(Status::AccessDenied);
             }
-            Ok(f(obj))
+            Ok(f(obj, entry.obj))
         })
         .ok_or(Status::BadHandle)??;
     Ok((
@@ -969,6 +996,89 @@ pub fn resolve_with<R>(
         },
         r,
     ))
+}
+
+/// [`resolve`], then `f` on the object and, **in the same take** of its lock, its word stored and its observers told (`Registry::with_pair_settled`, OSP4
+/// review finding 4): a resolve, a mutation and its settle are one take. For an object with no peer (an event, an interrupt, a process). `f` answers
+/// `Err` to refuse (nothing changed, nothing settled) or `Ok((r, asserted))` with the signals it asserted (WOB3).
+fn resolve_settled<R>(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    kind: Option<u64>,
+    need: Rights,
+    f: impl FnOnce(&mut KObj) -> Result<(R, u32), Status>,
+) -> Result<R, Status> {
+    resolve_settled_id(reg, table, h, kind, need, |_, o, _| {
+        f(o).map(|(r, a)| (r, Some(a)))
+    })
+    .map(|(_, r)| r)
+}
+
+/// [`resolve_settled`], `f` given the registry's timers and the object's id too, and answering `Some(asserted)` when it changed the object, `None` when
+/// it changed nothing (nothing is settled). The id and `f`'s answer.
+fn resolve_settled_id<R>(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    kind: Option<u64>,
+    need: Rights,
+    f: impl FnOnce(&crate::timer::TimerSet, &mut KObj, ObjId) -> Result<(R, Option<u32>), Status>,
+) -> Result<(ObjId, R), Status> {
+    let entry = table.get(h)?;
+    let id = entry.obj;
+    reg.with_pair_settled(id, None, |cx, s, _| {
+        let Some(obj) = s.obj.as_mut() else {
+            return refused(Err(Status::BadHandle));
+        };
+        if kind.is_some_and(|k| obj.kind_code() != k) {
+            return refused(Err(Status::WrongType));
+        }
+        if !entry.rights.contains(need) {
+            return refused(Err(Status::AccessDenied));
+        }
+        match f(cx.timers, obj, id) {
+            Ok((r, Some(asserted))) => Settled {
+                out: Ok((id, r)),
+                changed: true,
+                asserted,
+                arrived: None,
+            },
+            Ok((r, None)) => refused(Ok((id, r))),
+            Err(e) => refused(Err(e)),
+        }
+    })
+    .ok_or(Status::BadHandle)?
+}
+
+/// `f` on live object `id`'s body (an object with no peer), then its word stored and its observers told in the same take (as `resolve_settled`, for a
+/// caller that holds the id). `f` answers `None` to change nothing (and settle nothing), or `Some((r, asserted))`. `None` when `id` is not live or `f`
+/// changed nothing.
+fn obj_settled<R>(
+    reg: &mut Kobjs,
+    id: ObjId,
+    f: impl FnOnce(&mut KObj) -> Option<(R, u32)>,
+) -> Option<R> {
+    reg.with_pair_settled(id, None, |_, s, _| match s.obj.as_mut().and_then(f) {
+        Some((r, asserted)) => Settled {
+            out: Some(r),
+            changed: true,
+            asserted,
+            arrived: None,
+        },
+        None => refused(None),
+    })
+    .flatten()
+}
+
+/// What a mutation that changed nothing answers (`Registry::with_pair_settled`): nothing is settled.
+fn refused<R>(out: R) -> Settled<R> {
+    Settled {
+        out,
+        changed: false,
+        asserted: 0,
+        arrived: None,
+    }
 }
 
 /// The handle's own entry (its object and its rights) in `table`, through a handle that carries `need`: [`resolve`] without the object, for a caller that
@@ -1186,7 +1296,8 @@ pub fn unpay_promised(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
 
 /// Apply the credits owed for objects destroyed since the last call: one object and the queued
 /// bytes each held. Every function that charges a job calls this first, so a job that has just
-/// closed things can use the room at once.
+/// closed things can use the room at once. A frame of its own (KT13: its drain is not folded into the callers').
+#[inline(never)]
 pub fn settle(reg: &mut Kobjs, jobs: &mut dyn JobsAt) {
     // (no take of the ledger when nothing is owed)
     if reg.owed_credits() == 0 {
@@ -1230,41 +1341,6 @@ fn create_room(reg: &Kobjs, table: &mut HandleTable, n: usize) -> Result<(), Sta
     Ok(())
 }
 
-/// Charge `n` queued bytes to the job of `obj` (nothing for an object that is not charged).
-fn charge_bytes(reg: &Kobjs, jobs: &mut dyn JobsAt, obj: ObjId, n: usize) -> Result<(), Status> {
-    // (the job is read under the object's lock, which is let go before the ledger's: OSP4 part 2)
-    match reg.job_of(obj) {
-        Some(job) => jobs.at(|j| {
-            j.charge(job, Resource::IpcBytes, n as u64)
-                .map_err(|e| e.status())
-        }),
-        None => Ok(()),
-    }
-}
-
-/// `settle` and `charge_bytes` in one take of the ledger.
-fn settle_charge(
-    reg: &mut Kobjs,
-    jobs: &mut dyn JobsAt,
-    obj: ObjId,
-    n: usize,
-) -> Result<(), Status> {
-    let job = reg.job_of(obj);
-    settle_then(reg, jobs, |j| match job {
-        Some(job) => j
-            .charge(job, Resource::IpcBytes, n as u64)
-            .map_err(|e| e.status()),
-        None => Ok(()),
-    })
-}
-
-/// Charge without a refusal (the room was checked just before).
-fn charge_bytes_unchecked(reg: &Kobjs, jobs: &mut dyn JobsAt, obj: ObjId, n: usize) {
-    if let Some(job) = reg.job_of(obj) {
-        let _ = jobs.at(|j| j.charge(job, Resource::IpcBytes, n as u64));
-    }
-}
-
 fn credit_bytes(reg: &Kobjs, jobs: &mut dyn JobsAt, obj: ObjId, n: usize) {
     if let Some(job) = reg.job_of(obj) {
         jobs.at(|j| j.credit(job, Resource::IpcBytes, n as u64));
@@ -1292,26 +1368,32 @@ pub fn channel_reserve_queue(
         return Ok(());
     }
     let bytes = queue_room_bytes(MAX_QUEUED_MSGS);
-    settle_then(reg, jobs, |j| match job {
-        Some(job) => j
-            .charge(job, Resource::KernelBytes, bytes)
-            .map_err(|e| e.status()),
-        None => Ok(()),
-    })?;
+    settle(reg, jobs);
+    if let Some(job) = job {
+        jobs.at(|jl| jl.charge(job, Resource::KernelBytes, bytes))
+            .map_err(|e| e.status())?;
+    }
+    // (the look at `reserved` is made again in the take that keeps the room: a keeper that came between the first look and this one has kept it, and
+    // this charge goes back; OSP4 review finding 5)
     let kept = with_channel(reg, me, |c| {
+        if c.reserved != 0 {
+            return Some(false);
+        }
         let more = MAX_QUEUED_MSGS.saturating_sub(c.queue.len());
         if c.queue.try_reserve_exact(more).is_err() {
-            return false;
+            return None;
         }
         c.reserved = bytes;
-        true
+        Some(true)
     })
-    .unwrap_or(false);
-    if !kept {
+    .flatten();
+    if kept != Some(true) {
         if let Some(job) = job {
             jobs.at(|j| j.credit(job, Resource::KernelBytes, bytes));
         }
-        return Err(Status::NoMemory);
+        if kept.is_none() {
+            return Err(Status::NoMemory);
+        }
     }
     Ok(())
 }
@@ -1341,7 +1423,7 @@ pub fn exception_send(
     (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
     jobs: &mut dyn JobsAt,
 ) -> Result<ObjId, Status> {
-    let peer = exception_peer(reg, table, ch, m.words.len())?;
+    let (me, peer) = exception_peer(reg, table, ch)?;
     let tobj = table.get(m.thread)?.obj;
     if !reg.is_alive(tobj) || reg.promised() == 0 {
         return Err(Status::BadHandle);
@@ -1350,19 +1432,80 @@ pub fn exception_send(
         return Err(Status::NoMemory);
     }
     let cost = m.words.len() + MSG_OVERHEAD + 2 * core::mem::size_of::<Entry>();
-    if reg.meter() + cost > reg.ipc_cap() {
-        return Err(Status::ShouldWait);
-    }
-    settle_charge(reg, jobs, peer, cost)?;
-    Ok(exception_queue(reg, (peer, tobj, cost), m, (data, entries)))
+    settle(reg, jobs);
+    exception_hold_queue(reg, jobs, (me, peer, tobj, cost), m, (data, entries))
 }
 
-/// `exception_send` once its checks and its charge are done: nothing can fail from here (the references, the object, the message, all in room made
-/// before). A frame of its own (KT13).
+/// `exception_send`'s hold and put (a frame of its own: KT13).
+#[inline(never)]
+fn exception_hold_queue(
+    reg: &mut Kobjs,
+    jobs: &mut dyn JobsAt,
+    (me, peer, tobj, cost): (ObjId, ObjId, ObjId, usize),
+    m: &ExceptionMessage<'_>,
+    (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
+) -> Result<ObjId, Status> {
+    let route = PairTo::new(me, peer);
+    exception_hold(reg, jobs, &route, m.words.len(), cost)?;
+    Ok(exception_queue(
+        reg,
+        (&route, tobj, cost),
+        m,
+        (data, entries),
+    ))
+}
+
+/// `exception_send`'s place on the peer's queue, held for it in **one take** of the pair's locks (the room is looked at where it is taken: OSP4 review
+/// finding 5): a free place in the room kept and room for `len` bytes (SHOULD_WAIT), the system's queued bytes (SHOULD_WAIT: the kernel's message
+/// waits), the receiving end's job charged `cost` (QUOTA), and the meter. The message is made after (its exception object needs the registry) and put in
+/// the held place (`exception_queue`); the held place's cost is the end's (`Channel::held_cost`) until then.
+#[inline(never)]
+fn exception_hold(
+    reg: &mut Kobjs,
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    len: usize,
+    cost: usize,
+) -> Result<(), Status> {
+    reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
+        let job = ps.job();
+        let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
+            return refused(Err(Status::PeerClosed));
+        };
+        if p.queue.len().saturating_add(p.held) >= p.queue.capacity() || !p.has_room_for(len) {
+            return refused(Err(Status::ShouldWait));
+        }
+        // (the system's budget: taken atomically, so two writers under different locks cannot both find room for one: OSP4 re-review finding 3)
+        if !cx.shared.meter_try_add(cost) {
+            return refused(Err(Status::ShouldWait));
+        }
+        if let Some(j) = job {
+            if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost as u64)) {
+                cx.shared.meter_sub(cost);
+                return refused(Err(e.status()));
+            }
+        }
+        p.held = p.held.saturating_add(1);
+        p.held_bytes = p.held_bytes.saturating_add(len);
+        p.held_cost = p.held_cost.saturating_add(cost);
+        // (the place held counts against the writer's WRITABLE: the pair is settled)
+        Settled {
+            out: Ok(()),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
+    })
+    .unwrap_or(Err(Status::PeerClosed))
+}
+
+/// `exception_send` once its place is held and its charge made: nothing can fail from here (the references, the object, the message, all in room made
+/// before). The message goes into the held place in one take of the pair's locks, settled there; a peer that died since dropped the place, and the
+/// message's references are released (its charge and its bytes went back with the end's destruction, which counted the held place). A frame of its own (KT13).
 #[inline(never)]
 fn exception_queue(
     reg: &mut Kobjs,
-    (peer, tobj, cost): (ObjId, ObjId, usize),
+    (route, tobj, cost): (&PairTo, ObjId, usize),
     m: &ExceptionMessage<'_>,
     (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
 ) -> ObjId {
@@ -1380,14 +1523,39 @@ fn exception_queue(
         obj: eobj,
         rights: Rights::EXCEPTION,
     });
-    enqueue_message(
-        reg,
-        peer,
-        core::mem::take(data),
-        core::mem::take(entries),
-        None,
-        cost,
-    );
+    let mut msg = Some(Message {
+        data: core::mem::take(data),
+        handles: core::mem::take(entries),
+        caller: None,
+        serial: 0,
+        out: 0,
+    });
+    let put = reg.with_pair_settled(route.to(), Some(route.from()), |_, ps, _| {
+        let (Some(KObj::Channel(p)), Some(mut mm)) = (ps.obj.as_mut(), msg.take()) else {
+            return refused(false);
+        };
+        p.held = p.held.saturating_sub(1);
+        p.held_bytes = p.held_bytes.saturating_sub(mm.data.len());
+        // (the held cost becomes the queued message's: the meter and the job's charge stay as they are)
+        p.held_cost = p.held_cost.saturating_sub(cost);
+        let serial = p.next_serial;
+        p.next_serial = serial.wrapping_add(1);
+        p.queued = p.queued.saturating_add(mm.data.len());
+        mm.serial = serial;
+        p.queue.push_back(mm); // (room kept: `channel_reserve_queue`, and the place held)
+        Settled {
+            out: true,
+            changed: true,
+            asserted: signals::READABLE,
+            arrived: None,
+        }
+    });
+    if put != Some(true) {
+        // (the peer went between the hold and the put: its destruction gave back the held place's bytes and charge with its `meter` and `charged_bytes`,
+        // so the dropped message only releases its references)
+        reg.release(tobj);
+        reg.release(eobj);
+    }
     eobj
 }
 
@@ -1397,27 +1565,22 @@ fn exception_object(reg: &mut Kobjs, e: &ExceptionObj, job: Option<JobId>) -> Ob
     reg.create_promised(KObj::Exception(e.clone()), job)
 }
 
-/// The peer of `ch` an exception message of `len` bytes can be queued on with nothing allocated: it is there, and its queue has a free place in
-/// the room kept for it and room for the bytes (a frame of its own: KT13).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the queue's bytes are bounded by MAX_QUEUED_BYTES
+/// The channel end `ch` names (WRITE) and its peer, in one take: BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, PEER_CLOSED. The peer's room is looked at where the
+/// place is held (`exception_hold`).
 #[inline(never)]
-fn exception_peer(
-    reg: &Kobjs,
-    table: &dyn Lookup,
-    ch: Handle,
-    len: usize,
-) -> Result<ObjId, Status> {
-    let me = channel_of(reg, table, ch, Rights::WRITE)?;
-    let peer = with_channel(reg, me, |this| this.peer)
-        .ok_or(Status::BadHandle)?
-        .ok_or(Status::PeerClosed)?;
-    match with_channel(reg, peer, |p| {
-        p.queue.len() >= p.queue.capacity() || !p.has_room_for(len)
-    }) {
-        Some(true) => Err(Status::ShouldWait),
-        Some(false) => Ok(peer),
-        None => Err(Status::PeerClosed),
-    }
+fn exception_peer(reg: &Kobjs, table: &dyn Lookup, ch: Handle) -> Result<(ObjId, ObjId), Status> {
+    let (r, peer) = resolve_with(
+        reg,
+        table,
+        ch,
+        Some(abi::info::kind::CHANNEL),
+        Rights::WRITE,
+        |o| match o {
+            KObj::Channel(c) => c.peer,
+            _ => None,
+        },
+    )?;
+    Ok((r.id, peer.ok_or(Status::PeerClosed)?))
 }
 
 /// What `channel_read` returns.
@@ -1459,6 +1622,9 @@ fn new_channel_end(reg: &mut Kobjs, job: Option<JobId>) -> ObjId {
             close_tag: None,
             next_serial: 0,
             reserved: 0,
+            held: 0,
+            held_bytes: 0,
+            held_cost: 0,
             name: crate::name::DisplayName::EMPTY,
             calls: crate::fmap::FMap::new(),
         }),
@@ -1477,13 +1643,21 @@ pub fn channel_create_in(
     q.objects(reg, 2, abi::deny::CHANNEL)?;
     let a = new_channel_end(reg, q.job());
     let b = new_channel_end(reg, q.job());
-    reg.with_pair(a, b, |x, y| {
-        if let (Some(KObj::Channel(x)), Some(KObj::Channel(y))) = (x, y) {
+    // (the two ends joined and their words settled in one take)
+    reg.with_pair_settled(a, Some(b), |_, x, y| {
+        if let (Some(KObj::Channel(x)), Some(KObj::Channel(y))) =
+            (x.obj.as_mut(), y.and_then(|y| y.obj.as_mut()))
+        {
             x.peer = Some(b);
             y.peer = Some(a);
         }
+        Settled {
+            out: (),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
     });
-    reg.settle(a);
     let ha = table
         .insert(reg, a, Rights::CHANNEL)
         .expect("room was checked");
@@ -1530,8 +1704,9 @@ pub fn channel_write_from(
     channel_enqueue(reg, table, &route, data, handles, jobs, caller)
 }
 
-/// `channel_write_from`'s checks, before anything changes: the sizes, the handles, the channel and its right, the transfers, and the peer's room.
-/// The two ends in `ObjId` order and the one the message goes to (the peer's) (a frame of its own: KT13).
+/// `channel_write_from`'s checks, before anything changes: the sizes, the handles, the channel and its right, the transfers, and that the peer is
+/// there. The two ends in `ObjId` order and the one the message goes to (the peer's) (a frame of its own: KT13). The peer's room is looked at where the
+/// message goes in (`enqueue_message`), not here.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,
@@ -1551,18 +1726,21 @@ fn channel_write_checks(
     // BAD_HANDLE: the channel, then each listed handle.
     let ch_entry = table.get(ch)?;
     handles_resolve(table, handles)?;
-    // WRONG_TYPE.
-    match reg.with_obj(ch_entry.obj, |o| matches!(o, KObj::Channel(_))) {
-        Some(true) => {}
-        Some(false) => return Err(Status::WrongType),
+    // WRONG_TYPE (and the peer, in the same take).
+    let peer = match reg.with_obj(ch_entry.obj, |o| match o {
+        KObj::Channel(c) => Some(c.peer),
+        _ => None,
+    }) {
+        Some(Some(peer)) => peer,
+        Some(None) => return Err(Status::WrongType),
         None => return Err(Status::BadHandle),
-    }
+    };
     // ACCESS_DENIED: WRITE on the channel, TRANSFER on each listed handle.
     if !ch_entry.rights.contains(Rights::WRITE) {
         return Err(Status::AccessDenied);
     }
     handles_transferable(table, handles)?;
-    let peer = write_peer(reg, table, ch_entry.obj, handles, data.len())?;
+    let peer = write_peer(table, ch_entry.obj, peer, handles)?;
     Ok(PairTo::new(ch_entry.obj, peer))
 }
 
@@ -1589,26 +1767,15 @@ fn handles_transferable(table: &dyn Lookup, handles: &[Handle]) -> Result<(), St
     Ok(())
 }
 
-/// The peer of channel `me` that a message of `data_len` bytes with `handles` can go to: not itself or its peer among the handles, the peer
-/// still there and with room.
-#[allow(
-    clippy::arithmetic_side_effects,
-    clippy::expect_used,
-    clippy::unreachable
-)] // INVARIANT: `me` was resolved as a channel and the handles were validated; the sizes are bounded
+/// The peer of channel `me` (`peer`, read with its kind) that a message with `handles` can go to: not itself or its peer among the handles, and the peer
+/// still named.
+#[allow(clippy::expect_used)] // INVARIANT: the handles were validated
 fn write_peer(
-    reg: &Kobjs,
     table: &dyn Lookup,
     me: ObjId,
+    peer: Option<ObjId>,
     handles: &[Handle],
-    data_len: usize,
 ) -> Result<ObjId, Status> {
-    let peer = reg
-        .with_obj(me, |o| match o {
-            KObj::Channel(this) => this.peer,
-            _ => unreachable!(),
-        })
-        .expect("resolved");
     // NOT_SUPPORTED: an endpoint of this very channel in the list. Sending either end
     // through the channel would put it in its own queue, a self-cycle.
     for &h in handles {
@@ -1617,18 +1784,15 @@ fn write_peer(
             return Err(Status::NotSupported);
         }
     }
-    let peer = peer.ok_or(Status::PeerClosed)?;
-    match with_channel(reg, peer, |p| p.has_room_for(data_len)) {
-        Some(true) => {}
-        Some(false) => return Err(Status::ShouldWait),
-        None => return Err(Status::PeerClosed),
-    }
-    // The system-wide budget for queued data (a user must not be able to exhaust kernel memory).
-    Ok(peer)
+    peer.ok_or(Status::PeerClosed)
 }
 
-/// `channel_write_from` once every check has passed: the charge, the room, the copy and the move of the handles, and the message on `peer`'s queue
-/// (a frame of its own: KT13).
+/// `channel_write_from` once every check has passed: the message is made (its bytes and its handles' entries, in room made first), the handles are
+/// taken out of the sender's table (`detach_for_transfer`: from here no other thread of the sender can use them, and the message alone holds their
+/// references), the message is queued on `peer` in one take of the pair's locks that looks at the room, charges and settles (`enqueue_message`), and
+/// then the handles' slots are freed (`finish_transfer`). A refused enqueue puts every handle back as it was (`restore_transfer`): the transfer is
+/// exclusive at every step (OSP4 re-review finding 1: a reader that takes the message at once never shares a handle with the sender). The sender's
+/// table is held (`HT`) throughout. A frame of its own (KT13).
 #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: as `channel_write_from`
 fn channel_enqueue(
     reg: &mut Kobjs,
@@ -1639,97 +1803,201 @@ fn channel_enqueue(
     jobs: &mut dyn JobsAt,
     caller: Option<(u64, u64)>,
 ) -> Result<(), Status> {
-    let peer = route.to();
-    let cost = enqueue_charge(reg, jobs, peer, data.len(), handles.len())?;
-    let undo = |reg: &Kobjs, jobs: &mut dyn JobsAt, e: Status| {
-        credit_bytes(reg, jobs, peer, cost);
-        Err(e)
-    };
-    let mut bytes: Vec<u8> = Vec::new();
-    if bytes.try_reserve_exact(data.len()).is_err() {
-        return undo(reg, jobs, Status::NoMemory);
-    }
-    bytes.extend_from_slice(data);
-    let mut entries: Vec<Entry> = Vec::new();
-    if entries.try_reserve_exact(handles.len()).is_err() {
-        return undo(reg, jobs, Status::NoMemory);
-    }
-    // Commit: the handles leave the table and travel with the message.
-    entries.extend(
-        handles
-            .iter()
-            .map(|&h| table.remove_for_transfer(reg, h).expect("validated")),
-    );
-    for e in &entries {
-        reg.debug_assert_not_white(e.obj);
-    }
-    enqueue_message(reg, peer, bytes, entries, caller, cost);
+    let (bytes, mut entries, mut gone) = stage_message(data, handles.len())?;
+    settle(reg, jobs);
+    detach_all(reg, table, handles, &mut entries, &mut gone);
+    queue_or_restore(reg, (table, handles), jobs, route, (bytes, entries, caller))?;
+    // Commit: the slots are freed, and the waiters and bindings made through these handles end (`handle_gone`). The objects were shaded as they left
+    // (SW1's deletion barrier).
+    finish_all(reg, table, handles, &gone);
     Ok(())
 }
 
-/// The message on `peer`'s queue, with its serial, and its bytes on the meter (`channel_enqueue`; a frame of its own: KT13).
-fn enqueue_message(
-    reg: &mut Kobjs,
-    peer: ObjId,
-    bytes: Vec<u8>,
-    entries: Vec<Entry>,
-    caller: Option<(u64, u64)>,
-    cost: usize,
-) {
-    // (one take of the end's lock: the message queued, and the call waiting for this reply, if any, woken: WOB1, OSP4)
-    #[allow(clippy::unreachable)] // INVARIANT: `peer` was resolved to a channel end by the caller
-    let writer = reg.with_obj_arrive(peer, |o| {
-        let KObj::Channel(p) = o else { unreachable!() };
-        let serial = p.next_serial;
-        p.next_serial = serial.wrapping_add(1);
-        p.queued = p.queued.saturating_add(bytes.len());
-        let arrived = txid_of(&bytes).map(|t| (t, serial));
-        p.queue.push_back(Message {
-            data: bytes,
-            handles: entries,
-            caller,
-            serial,
-        });
-        (p.peer, arrived)
-    });
-    if writer.is_some() {
-        reg.meter_add(cost);
+/// `channel_enqueue`'s commit: each held slot freed, and `handle_gone` for its object. A frame of its own (KT13).
+#[inline(never)]
+fn finish_all(reg: &mut Kobjs, table: &mut HandleTable, handles: &[Handle], gone: &[ObjId]) {
+    for (&h, &obj) in handles.iter().zip(gone.iter()) {
+        table.finish_transfer(reg, h, obj);
     }
-    let writer = writer.flatten();
-    // (WOB1) the peer's word, and the writer's WRITABLE, follow
-    // (WOB3: a message that arrives asserts READABLE of the peer's end, whether or not it was up; the pair settled in one take, OSP4)
-    reg.settle_with_peer(peer, writer, signals::READABLE);
 }
 
-/// `channel_enqueue`'s charge of a message of `data_len` bytes and `nhandles` handles to `peer`'s job, and the room on its queue (undone on a
-/// refusal). The cost charged.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the sizes were bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES
-fn enqueue_charge(
+/// What `stage_message` makes: the message's bytes, room for its entries, room for their objects.
+type StagedMsg = (Vec<u8>, Vec<Entry>, Vec<ObjId>);
+
+/// What `commit_begin` gives: the end, its peer, the entries taken out of the message, and their handles in the reader's table.
+type Begun = (ObjId, Option<ObjId>, Vec<Entry>, Vec<Handle>);
+
+/// Allocate before anything is charged or moved, so running out of memory changes nothing: the message's bytes, room for its `n` entries, and room for
+/// their objects (for the commit's `handle_gone` once the entries have gone with the message). A frame of its own (KT13).
+#[inline(never)]
+fn stage_message(data: &[u8], n: usize) -> Result<StagedMsg, Status> {
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes
+        .try_reserve_exact(data.len())
+        .map_err(|_| Status::NoMemory)?;
+    bytes.extend_from_slice(data);
+    let mut entries: Vec<Entry> = Vec::new();
+    entries.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
+    let mut gone: Vec<ObjId> = Vec::new();
+    gone.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
+    Ok((bytes, entries, gone))
+}
+
+/// `channel_enqueue`'s first step: each handle out of the sender's table, its entry into `entries` and its object into `gone` (room made for both). The
+/// checks found each handle live and transferable, and the table has been held since, so none can fail. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: validated by `channel_write_checks` under the same `HT`
+fn detach_all(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    handles: &[Handle],
+    entries: &mut Vec<Entry>,
+    gone: &mut Vec<ObjId>,
+) {
+    for &h in handles {
+        let e = table.detach_for_transfer(reg, h).expect("validated");
+        reg.debug_assert_not_white(e.obj);
+        gone.push(e.obj);
+        entries.push(e);
+    }
+}
+
+/// `msg` queued (`enqueue_message`), or, refused, its entries back in the sender's table where they came from, the same values, with their references.
+/// A frame of its own (KT13).
+#[inline(never)]
+fn queue_or_restore(
+    reg: &mut Kobjs,
+    (table, handles): (&mut HandleTable, &[Handle]),
+    jobs: &mut dyn JobsAt,
+    route: &PairTo,
+    (data, entries, caller): (Vec<u8>, Vec<Entry>, Option<(u64, u64)>),
+) -> Result<(), Status> {
+    let mut msg = Some(Message {
+        data,
+        handles: entries,
+        caller,
+        serial: 0,
+        out: 0,
+    });
+    let r = enqueue_message(reg, jobs, route, &mut msg);
+    if r.is_err() {
+        restore_all(table, handles, msg);
+    }
+    r
+}
+
+/// A refused enqueue: the message's entries go back to the slots they came from, the same values, with their references. A frame of its own (KT13).
+#[inline(never)]
+fn restore_all(table: &mut HandleTable, handles: &[Handle], msg: Option<Message>) {
+    let back = msg.map(|m| m.handles).unwrap_or_default();
+    for (&h, &e) in handles.iter().zip(back.iter()) {
+        table.restore_transfer(h, e);
+    }
+}
+
+/// `msg` on `route`'s peer's queue, in **one take** of the two ends' locks (ascending), with nothing one take found acted on in another (OSP4 review
+/// findings 4 and 5): the queue's room (SHOULD_WAIT), the system's queued bytes (NO_MEMORY), the receiving end's job (QUOTA), the queue's place for it
+/// (NO_MEMORY), then the message with its serial, the meter, the calls waiting for this reply woken, and the pair's words settled (WOB3: a message that
+/// arrives asserts READABLE of the peer's end, whether or not it was up). Nothing changes on `Err`.
+#[allow(clippy::arithmetic_side_effects)]
+// INVARIANT: the sizes were bounded by MAX_MSG_BYTES and MAX_MSG_HANDLES; the counts by the queue's limits
+#[inline(never)]
+fn enqueue_message(
     reg: &mut Kobjs,
     jobs: &mut dyn JobsAt,
-    peer: ObjId,
-    data_len: usize,
-    nhandles: usize,
-) -> Result<usize, Status> {
-    let cost = data_len + MSG_OVERHEAD + nhandles * core::mem::size_of::<Entry>();
-    if reg.meter() + cost > reg.ipc_cap() {
+    route: &PairTo,
+    msg: &mut Option<Message>,
+) -> Result<(), Status> {
+    let cost = msg.as_ref().map_or(0, Message::cost);
+    let r = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
+        let job = ps.job();
+        let Some(KObj::Channel(p)) = ps.obj.as_mut() else {
+            return refused(Err(Status::PeerClosed));
+        };
+        // (no message is not reached: looked at before anything is charged)
+        let Some(len) = msg.as_ref().map(|m| m.data.len()) else {
+            return refused(Err(Status::BadState));
+        };
+        if let Err(st) = admit_message(cx.shared, p, (job, jobs), len, cost) {
+            return refused(Err(st));
+        }
+        let Some(m) = msg.take() else {
+            // (not reached: looked at above; what was charged goes back)
+            unadmit_message(cx.shared, (job, jobs), cost);
+            return refused(Err(Status::BadState));
+        };
+        put_message(cx.shared, p, m)
+    });
+    r.unwrap_or(Err(Status::PeerClosed))
+}
+
+/// `enqueue_message`'s put, under the pair's locks, the message admitted: shaded, numbered and queued, and the pair's settle (a frame of its own: KT13).
+#[inline(never)]
+fn put_message(
+    shared: &crate::object::Shared<KObj>,
+    p: &mut Channel,
+    mut m: Message,
+) -> Settled<Result<(), Status>> {
+    // (SW1: the objects the message carries are shaded as they go in, under the receiving end's lock: a pass that has traced this end already
+    // still reaches them; the sender's table, which a pass may scan later, no longer holds them, OSP4 re-review)
+    for e in &m.handles {
+        shared.shade(e.obj);
+    }
+    let serial = p.next_serial;
+    p.next_serial = serial.wrapping_add(1);
+    p.queued = p.queued.saturating_add(m.data.len());
+    let arrived = txid_of(&m.data).map(|t| (t, serial));
+    m.serial = serial;
+    p.queue.push_back(m);
+    Settled {
+        out: Ok(()),
+        changed: true,
+        asserted: signals::READABLE,
+        arrived,
+    }
+}
+
+/// `enqueue_message`'s admission, under the pair's locks: the queue's room for `len` bytes (SHOULD_WAIT), the system's queued bytes reserved (NO_MEMORY),
+/// the receiving end's job charged `cost` (QUOTA), the queue's place for it (NO_MEMORY). Nothing taken on `Err`. A frame of its own (KT13).
+#[inline(never)]
+fn admit_message(
+    shared: &crate::object::Shared<KObj>,
+    p: &mut Channel,
+    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
+    len: usize,
+    cost: usize,
+) -> Result<(), Status> {
+    if !p.has_room_for(len) {
+        return Err(Status::ShouldWait);
+    }
+    // (the system-wide budget for queued data: a user must not be able to exhaust kernel memory; taken atomically, OSP4 re-review finding 3)
+    if !shared.meter_try_add(cost) {
         return Err(Status::NoMemory);
     }
-    // The job of the endpoint that receives the message pays for it, until it is read or the
-    // endpoint goes; the charge comes before anything is allocated or moved, and is given back
-    // if an allocation then fails.
-    settle_charge(reg, jobs, peer, cost)?;
-    let undo = |reg: &Kobjs, jobs: &mut dyn JobsAt, e: Status| {
-        credit_bytes(reg, jobs, peer, cost);
-        Err(e)
-    };
-    match with_channel(reg, peer, |p| p.queue.try_reserve(1).is_ok()) {
-        Some(true) => {}
-        Some(false) => return undo(reg, jobs, Status::NoMemory),
-        None => return undo(reg, jobs, Status::PeerClosed),
+    // (the job of the endpoint that receives the message pays for it, until it is read or the endpoint goes)
+    if let Some(j) = job {
+        if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost as u64)) {
+            shared.meter_sub(cost);
+            return Err(e.status());
+        }
     }
-    // Allocate before committing, so running out of memory changes nothing.
-    Ok(cost)
+    if p.queue.try_reserve(1).is_err() {
+        unadmit_message(shared, (job, jobs), cost);
+        return Err(Status::NoMemory);
+    }
+    Ok(())
+}
+
+/// What `admit_message` took, given back.
+fn unadmit_message(
+    shared: &crate::object::Shared<KObj>,
+    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
+    cost: usize,
+) {
+    if let Some(j) = job {
+        jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
+    }
+    shared.meter_sub(cost);
 }
 
 /// What a read will take, named so that the read can copy it out first and take it after (OD161: peek, copy, commit). For a channel it is
@@ -1739,6 +2007,8 @@ fn enqueue_charge(
 pub struct ReadClaim {
     obj: ObjId,
     mark: u64,
+    /// The handles the message carries (a channel's; 0 for a socket): the commit makes room for them before its one look under the end's lock.
+    handles: usize,
 }
 
 /// Why a commit took nothing.
@@ -1767,11 +2037,12 @@ fn txid_of(data: &[u8]) -> Option<u32> {
 /// The index of the message a read would take: the oldest, or the oldest with `txid` in its first four bytes.
 #[allow(clippy::indexing_slicing)] // INVARIANT: the length test precedes the slice
 fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
+    // (a message whose handles a read in progress holds is that read's: skipped, OSP4 re-review finding 1)
     match txid {
         Some(t) => q
             .iter()
-            .position(|m| m.data.len() >= 4 && m.data[..4] == t.to_le_bytes()),
-        None => (!q.is_empty()).then_some(0),
+            .position(|m| m.out == 0 && m.data.len() >= 4 && m.data[..4] == t.to_le_bytes()),
+        None => q.iter().position(|m| m.out == 0),
     }
 }
 
@@ -1781,7 +2052,7 @@ fn pick(q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
 fn pick_at(serial: Option<u64>, q: &VecDeque<Message>, txid: Option<u32>) -> Option<usize> {
     if let Some(serial) = serial {
         let at = q.partition_point(|m| m.serial < serial);
-        if q.get(at).is_some_and(|m| m.serial == serial) {
+        if q.get(at).is_some_and(|m| m.serial == serial && m.out == 0) {
             return Some(at);
         }
     }
@@ -1829,6 +2100,7 @@ pub fn channel_claim(
             ReadClaim {
                 obj: me,
                 mark: msg.serial,
+                handles: msg.handles.len(),
             },
             msg.data.len(),
             msg.handles.len(),
@@ -1850,8 +2122,12 @@ pub fn claimed_bytes<R>(reg: &Kobjs, claim: &ReadClaim, f: impl FnOnce(&[u8]) ->
 
 /// Take the message `claim` names (OD161: the commit of peek, copy, commit): its handles go into the caller's table, `put` writes their
 /// numbers to the caller's buffer, and only when that succeeded does the message leave the queue. A `put` that fails takes the handles out of
-/// the table again and leaves the message as it was, so a failed copy loses nothing. `Moved`: the message is gone (another read took it after
+/// the table again and puts them back in the message, so a failed copy loses nothing. `Moved`: the message is gone (another read took it after
 /// the claim); the read starts again. Everything that can fail for lack of memory is done before anything moves.
+///
+/// The handles are **moved**, never shared (OSP4 re-review finding 1): the look takes the message's entries out of it (the message is marked as this
+/// read's, and every other read skips it), so from the look to the take the reader's table alone holds their references; a failed copy gives them back
+/// to the message, and a message that went with its channel meanwhile leaves them to the reader to release.
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: `me` was resolved to a live channel just above; `i` was found in the queue just above and nothing removes from it in between; room was reserved for every handle
 pub fn channel_commit<'j>(
     reg: &mut Kobjs,
@@ -1881,45 +2157,170 @@ pub fn channel_commit_with<C: ?Sized>(
     put: impl FnOnce(&[Handle], &mut C) -> Result<(), Status>,
     ledger: impl FnOnce(&mut C) -> &mut dyn JobsAt,
 ) -> Result<Received, CommitError> {
-    let (me, i, n) = commit_find(reg, table, ch, claim)?;
-    let handles = commit_move(reg, table, me, i, n)?;
-    if let Err(st) = put(&handles, cx) {
-        commit_undo(reg, table, &handles);
+    let held = channel_commit_begin(reg, table, ch, claim)?;
+    if let Err(st) = put(held.handles(), cx) {
+        held.abort(reg, table, claim);
         return Err(st.into());
     }
-    let (data, lent) = commit_take(reg, ledger(cx), me, i);
-    Ok(Received {
-        data,
+    held.finish(reg, table, ledger(cx), claim)
+}
+
+/// A read between its look and its take (`channel_commit_begin`): the message's handles are in the reader's table (`handles`) and out of the message,
+/// which every other read skips. It ends with `finish` (the message taken) or `abort` (the handles back in the message).
+#[must_use]
+pub struct HeldRead {
+    me: ObjId,
+    peer: Option<ObjId>,
+    list: Vec<Entry>,
+    handles: Vec<Handle>,
+    /// Set by `finish` and `abort`: a held read dropped without either would leave its message skipped by every read until its end goes (the second
+    /// re-review's finding 1), so the drop asserts it in the builds that check.
+    done: bool,
+}
+
+impl Drop for HeldRead {
+    fn drop(&mut self) {
+        debug_assert!(self.done, "a HeldRead ends with finish or abort");
+    }
+}
+
+impl HeldRead {
+    /// The handles the message's entries got in the reader's table, in the message's order.
+    pub fn handles(&self) -> &[Handle] {
+        &self.handles
+    }
+
+    /// Take the message (`commit_take`): the read is done. `Moved` when it went since the look (its handles are given back).
+    pub fn finish(
+        mut self,
+        reg: &mut Kobjs,
+        table: &mut HandleTable,
+        jobs: &mut dyn JobsAt,
+        claim: &ReadClaim,
+    ) -> Result<Received, CommitError> {
+        self.done = true;
+        let handles = core::mem::take(&mut self.handles);
+        commit_finish(reg, table, jobs, (self.me, self.peer), claim, handles)
+    }
+
+    /// Give the handles back to the message, which stays queued, first (a copy that failed).
+    pub fn abort(mut self, reg: &mut Kobjs, table: &mut HandleTable, claim: &ReadClaim) {
+        self.done = true;
+        let list = core::mem::take(&mut self.list);
+        commit_undo(reg, table, self.me, claim, &self.handles, list);
+    }
+}
+
+/// The first half of `channel_commit`: room for the claim's handles in the reader's table, the look that takes the message's entries out of it
+/// (`commit_find`), and their handles into the table. The read then copies the handle numbers out and ends with `HeldRead::finish` or `abort`.
+pub fn channel_commit_begin(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    ch: Handle,
+    claim: &ReadClaim,
+) -> Result<HeldRead, CommitError> {
+    let (me, peer, list, handles) = commit_begin(reg, table, ch, claim)?;
+    Ok(HeldRead {
+        me,
+        peer,
+        list,
         handles,
-        lent,
+        done: false,
     })
 }
 
-/// The handles of the message at `i` of channel `me` (`n` of them) into the reader's table, in room reserved first: their numbers. A frame of
-/// its own (KT13).
+/// `channel_commit`'s first steps: room for the claim's handles in the reader's table, the look that takes the message's entries out of it (`commit_find`),
+/// and their handles into the table. A frame of its own (KT13).
 #[inline(never)]
-fn commit_move(
+fn commit_begin(
     reg: &mut Kobjs,
     table: &mut HandleTable,
-    me: ObjId,
-    i: usize,
-    n: usize,
-) -> Result<Vec<Handle>, Status> {
-    let mut handles = commit_room(table, n)?;
-    let list = commit_entries(reg, me, i, n)?;
+    ch: Handle,
+    claim: &ReadClaim,
+) -> Result<Begun, CommitError> {
+    let mut handles = commit_room(table, claim.handles)?;
+    let (me, peer, list) = commit_find(reg, table, ch, claim)?;
     commit_handles(reg, table, &list, &mut handles);
-    Ok(handles)
+    Ok((me, peer, list, handles))
 }
 
-/// The reader's copy of the handles goes again (the caller could not take the message).
-fn commit_undo(reg: &mut Kobjs, table: &mut HandleTable, handles: &[Handle]) {
-    for &h in handles {
-        let _ = table.take_back(reg, h);
+/// `channel_commit`'s take (`commit_take`) and its answer: the message, or `Moved` with the reader's handles given back (the message went since the
+/// look: another read took a message with no handles, or the end was destroyed; the read starts again). A frame of its own (KT13).
+#[inline(never)]
+fn commit_finish(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    jobs: &mut dyn JobsAt,
+    (me, peer): (ObjId, Option<ObjId>),
+    claim: &ReadClaim,
+    handles: Vec<Handle>,
+) -> Result<Received, CommitError> {
+    match commit_take(reg, jobs, me, peer, claim) {
+        Some((data, lent)) => Ok(Received {
+            data,
+            handles,
+            lent,
+        }),
+        None => {
+            // (only a message with no handles can be taken by another read, and then there are none here; a message this read held went with its
+            // destroyed end, which left its handles to this read: they go, as the queue would have released them)
+            for &h in &handles {
+                if let Ok(e) = table.take_back(reg, h) {
+                    reg.release(e.obj);
+                }
+            }
+            Err(CommitError::Moved)
+        }
     }
 }
 
-/// The entries of a message into the reader's table (the room was reserved), their handles into `handles`.
+/// What `commit_take` takes: the message's data, and the caller of a `channel_call` request (L22).
+type Taken = (Vec<u8>, Option<(u64, u64)>);
+
+/// A read that could not take the message gives its handles back: out of the reader's table and into the message again (`list`, the entries the look
+/// took out, with their references), which other reads may then take. A message that went with its end meanwhile cannot have them back: they are
+/// released, as its queue would have released them. A frame of its own (KT13).
+#[inline(never)]
+fn commit_undo(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    me: ObjId,
+    claim: &ReadClaim,
+    handles: &[Handle],
+    list: Vec<Entry>,
+) {
+    for &h in handles {
+        let _ = table.take_back(reg, h);
+    }
+    if list.is_empty() {
+        return;
+    }
+    let mut list = Some(list);
+    let reg_shared = reg.shared().clone();
+    let _ = reg.with_obj(me, |o| {
+        let KObj::Channel(c) = o else { return };
+        if let Some(m) = c
+            .queue
+            .iter_mut()
+            .find(|m| m.serial == claim.mark && m.out > 0)
+        {
+            m.handles = list.take().unwrap_or_default();
+            m.out = 0;
+            // (SW1: shaded as they go back in, under the end's lock: a pass that traced the end while they were out still reaches them)
+            for e in &m.handles {
+                reg_shared.shade(e.obj);
+            }
+        }
+    });
+    for e in list.unwrap_or_default() {
+        reg.release(e.obj);
+    }
+}
+
+/// The entries of a message into the reader's table (the room was reserved), their handles into `handles`: each takes over the reference the message
+/// held (the look took the entries out of the message).
 #[allow(clippy::expect_used)] // INVARIANT: the room was reserved by the caller
+#[inline(never)]
 fn commit_handles(
     reg: &mut Kobjs,
     table: &mut HandleTable,
@@ -1946,70 +2347,97 @@ fn commit_room(table: &mut HandleTable, n: usize) -> Result<Vec<Handle>, Status>
     Ok(handles)
 }
 
-/// A copy of the handle entries of the message at `i` of channel `me` (`n` of them), made in room reserved first.
-fn commit_entries(reg: &Kobjs, me: ObjId, i: usize, n: usize) -> Result<Vec<Entry>, Status> {
-    let mut list: Vec<Entry> = Vec::new();
-    list.try_reserve_exact(n).map_err(|_| Status::NoMemory)?;
-    with_channel(reg, me, |c| {
-        if let Some(m) = c.queue.get(i) {
-            list.extend_from_slice(&m.handles);
-        }
-    });
-    Ok(list)
-}
-
-/// `channel_commit`'s look-up of the claimed message: the channel, the message's place in its queue, and how many handles it carries (each step a
-/// frame of its own: KT13).
-#[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: `channel_of` resolved a channel
+/// `channel_commit`'s look at the claimed message, in one take of the end's lock (the resolve's): the channel, its peer, and the message's handle
+/// entries, **taken out of it** (the message is this read's from here: `Message::out`, skipped by every other read, OSP4 re-review finding 1). The
+/// message is found by its serial, never by a place in the queue kept from another take (OSP4 review finding 5). `Moved` when it is gone, another read
+/// holds it, or another message has the serial's place. A frame of its own (KT13).
 #[inline(never)]
 fn commit_find(
     reg: &Kobjs,
     table: &dyn Lookup,
     ch: Handle,
     claim: &ReadClaim,
-) -> Result<(ObjId, usize, usize), CommitError> {
-    let me = channel_of(reg, table, ch, Rights::READ)?;
-    if me != claim.obj {
+) -> Result<(ObjId, Option<ObjId>, Vec<Entry>), CommitError> {
+    let (r, found) = resolve_with_id(
+        reg,
+        table,
+        ch,
+        Some(abi::info::kind::CHANNEL),
+        Rights::READ,
+        |o, id| {
+            // (the handle may name another end now: its serials are its own)
+            if id != claim.obj {
+                return None;
+            }
+            let KObj::Channel(c) = o else { return None };
+            let m = c.queue.iter_mut().find(|m| m.serial == claim.mark)?;
+            if m.out > 0 || m.handles.len() != claim.handles {
+                return None;
+            }
+            // (SW1: the objects in flight are shaded as they leave the message, under the end's lock: a pass that traced this end before the take and
+            // scanned the reader's table before the insert still reaches them, OSP4 re-review)
+            for e in &m.handles {
+                reg.shared().shade(e.obj);
+            }
+            let list = core::mem::take(&mut m.handles);
+            m.out = list.len();
+            Some((c.peer, list))
+        },
+    )?;
+    let Some((peer, list)) = found else {
         return Err(CommitError::Moved);
-    }
-    reg.with_obj(me, |o| {
-        let KObj::Channel(c) = o else { unreachable!() };
-        let Some(i) = c.queue.iter().position(|m| m.serial == claim.mark) else {
-            return Err(CommitError::Moved);
-        };
-        Ok((me, i, c.queue.get(i).map_or(0, |m| m.handles.len())))
-    })
-    .expect("resolved")
+    };
+    Ok((r.id, peer, list))
 }
 
-/// `channel_commit`'s removal of the message at `i` (its handles were moved): its bytes come off the meter and the queue's job; its data, and the
-/// caller of a `channel_call` request (L22).
-#[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: the message was found at `i` under the same lock
-#[inline(never)]
+/// `channel_commit`'s removal of the message `claim` names (its handles were moved), found by its serial, in one take of the end's and its peer's locks:
+/// its bytes come off the meter and the end's job, a call's entry for it is complete, and the pair is settled there (OSP4 review findings 4 and 5). Its
+/// data, and the caller of a `channel_call` request (L22). `None` when the message is gone (another read took it since the look, or the end went).
+#[allow(clippy::unreachable)] // INVARIANT: the message was found by its serial under the same lock
 fn commit_take(
     reg: &mut Kobjs,
     jobs: &mut dyn JobsAt,
     me: ObjId,
-    i: usize,
-) -> (Vec<u8>, Option<(u64, u64)>) {
-    let (msg, peer) = reg
-        .with_obj(me, |o| {
-            let KObj::Channel(c) = o else { unreachable!() };
-            let msg = c.queue.remove(i).expect("found");
-            c.queued = c.queued.saturating_sub(msg.data.len());
-            // (WOB1) a call's reply was read: its entry is complete (in the same take, OSP4)
-            if let Some(txid) = txid_of(&msg.data) {
-                crate::observe::call_taken_in(&mut c.calls, txid, msg.serial);
-            }
-            (msg, c.peer)
-        })
-        .expect("resolved");
-    // (WOB1) the end's READABLE, and the peer's WRITABLE, may have changed
-    reg.settle_with_peer(me, peer, 0);
-    reg.meter_sub(msg.cost());
-    credit_bytes(reg, jobs, me, msg.cost());
-    // (a call's request was read: its reader is lent the caller's priority, by the reader's caller after the call, L22)
-    (msg.data, msg.caller)
+    peer: Option<ObjId>,
+    claim: &ReadClaim,
+) -> Option<Taken> {
+    reg.with_pair_settled(me, peer, |cx, ms, _| {
+        let job = ms.job();
+        let Some(KObj::Channel(c)) = ms.obj.as_mut() else {
+            return refused(None);
+        };
+        let Some(msg) = take_serial(c, claim.mark) else {
+            return refused(None);
+        };
+        let cost = msg.cost();
+        cx.shared.meter_sub(cost);
+        if let Some(j) = job {
+            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
+        }
+        // (WOB1) the end's READABLE, and the peer's WRITABLE, may have changed. A call's request was read: its reader is lent the caller's priority, by
+        // the reader's caller after the call, L22
+        Settled {
+            out: Some((msg.data, msg.caller)),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
+    })
+    .flatten()
+}
+
+/// The message with serial `mark` out of end `c`'s queue, its bytes off the end's count and a call's entry for it complete (WOB1). A frame of its own
+/// (KT13).
+#[inline(never)]
+fn take_serial(c: &mut Channel, mark: u64) -> Option<Message> {
+    let i = c.queue.iter().position(|m| m.serial == mark)?;
+    let msg = c.queue.remove(i)?;
+    c.queued = c.queued.saturating_sub(msg.data.len());
+    // (WOB1) a call's reply was read: its entry is complete
+    if let Some(txid) = txid_of(&msg.data) {
+        crate::observe::call_taken_in(&mut c.calls, txid, msg.serial);
+    }
+    Some(msg)
 }
 
 /// Claim and commit in one step, for a caller that holds every lock across both (the kernel's own reads, the tests).
@@ -2092,14 +2520,25 @@ pub fn event_signal(
     clear: u32,
     set: u32,
 ) -> Result<(), Status> {
-    let ev_id = resolve(reg, table, ev, Some(abi::info::kind::EVENT), Rights::SIGNAL)?.id;
-    if (clear | set) & !signals::USER_MASK != 0 {
-        return Err(Status::InvalidArgs);
-    }
-    with_event(reg, ev_id, |e| e.signals = (e.signals & !clear) | set);
-    // (WOB3: the bits it sets are asserted, whether or not they were up; an event has no peer)
-    reg.settle_with_peer(ev_id, None, set);
-    Ok(())
+    // (one take of the event's lock: the resolve, the change and its settle, OSP4 review finding 4; WOB3: the bits it sets are asserted, whether or not
+    // they were up; an event has no peer)
+    resolve_settled(
+        reg,
+        table,
+        ev,
+        Some(abi::info::kind::EVENT),
+        Rights::SIGNAL,
+        |o| {
+            if (clear | set) & !signals::USER_MASK != 0 {
+                return Err(Status::InvalidArgs);
+            }
+            let KObj::Event(e) = o else {
+                return Err(Status::WrongType);
+            };
+            e.signals = (e.signals & !clear) | set;
+            Ok(((), set))
+        },
+    )
 }
 
 /// The signal word of the object a handle names.
@@ -2513,13 +2952,21 @@ pub fn socket_create_in(
     q.objects(reg, 2, abi::deny::SOCKET)?;
     let a = new_socket_end(reg, q.job());
     let b = new_socket_end(reg, q.job());
-    reg.with_pair(a, b, |x, y| {
-        if let (Some(KObj::Socket(x)), Some(KObj::Socket(y))) = (x, y) {
+    // (the two ends joined and their words settled in one take)
+    reg.with_pair_settled(a, Some(b), |_, x, y| {
+        if let (Some(KObj::Socket(x)), Some(KObj::Socket(y))) =
+            (x.obj.as_mut(), y.and_then(|y| y.obj.as_mut()))
+        {
             x.peer = Some(b);
             y.peer = Some(a);
         }
+        Settled {
+            out: (),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
     });
-    reg.settle(a);
     let ha = table
         .insert(reg, a, Rights::SOCKET)
         .expect("room was checked");
@@ -2554,66 +3001,35 @@ pub fn socket_write_in(
     jobs: &mut dyn JobsAt,
 ) -> Result<usize, Status> {
     settle(reg, jobs);
-    let me = socket_of(reg, table, h, Rights::WRITE)?;
+    // (the end and its state in one take; then the peer's room, the append, its charge and the pair's settle in one take of the two locks, ascending:
+    // nothing one take found is acted on in another, OSP4 review findings 4 and 5)
+    let (me, st) = resolve_with_id(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::SOCKET),
+        Rights::WRITE,
+        |o, _| match o {
+            KObj::Socket(s) => (s.shut, s.peer_closed, s.peer),
+            _ => (false, true, None),
+        },
+    )?;
+    let me = me.id;
     if data.len() > SOCKET_BUFFER {
         return Err(Status::TooBig);
     }
-    let meter = reg.meter();
-    let peer = socket_write_peer(reg, me)?;
-    let Some(end_room) = with_socket(reg, peer, |p| SOCKET_BUFFER - p.buf.len()) else {
-        return Err(Status::PeerClosed);
+    let peer = match st {
+        (true, _, _) => return Err(Status::BadState),
+        (false, false, Some(peer)) => peer,
+        _ => return Err(Status::PeerClosed),
     };
-    if data.is_empty() {
-        return Ok(0);
-    }
-    if end_room == 0 {
-        return Err(Status::ShouldWait);
-    }
-    // Both limits apply: this end's buffer and the system-wide budget (NO_MEMORY, not
-    // SHOULD_WAIT: other sockets' readers will not make room for this one).
-    let n = socket_room(reg, jobs, peer, meter)?
-        .min(end_room)
-        .min(data.len());
-    socket_append(
-        reg,
-        jobs,
-        &PairTo::new(me, peer),
-        data.get(..n).unwrap_or(&[]),
-    )
+    socket_append(reg, jobs, &PairTo::new(me, peer), data)
 }
 
-/// The peer a write on socket `me` goes to: BAD_STATE for a socket shut for writing, PEER_CLOSED without one.
-fn socket_write_peer(reg: &Kobjs, me: ObjId) -> Result<ObjId, Status> {
-    match with_socket(reg, me, |s| (s.shut, s.peer_closed, s.peer)) {
-        Some((true, _, _)) => Err(Status::BadState),
-        Some((false, false, peer)) => peer.ok_or(Status::PeerClosed),
-        _ => Err(Status::PeerClosed),
-    }
-}
-
-/// What the IPC backstop and the job of `peer` still allow a socket write (`meter` read before), NO_MEMORY for the backstop's nothing and QUOTA for the job's.
-fn socket_room(
-    reg: &Kobjs,
-    jobs: &mut dyn JobsAt,
-    peer: ObjId,
-    meter: usize,
-) -> Result<usize, Status> {
-    let global_room = reg.ipc_cap().saturating_sub(meter);
-    if global_room == 0 {
-        return Err(Status::NoMemory);
-    }
-    // ... and the job of the receiving endpoint's quota (its creator pays for what is queued).
-    let job = reg.job_of(peer);
-    let job_room = job.map_or(usize::MAX, |j| {
-        jobs.at(|l| l.room(j, Resource::IpcBytes)) as usize
-    });
-    if job_room == 0 {
-        return Err(Status::Quota);
-    }
-    Ok(global_room.min(job_room))
-}
-
-/// `socket_write_in`'s append of `data` (what fits) to `peer`'s buffer, charged to its job. How much went (a frame of its own: KT13).
+/// `socket_write_in`'s append of what fits of `data` to `peer`'s buffer, charged to its job and the meter, and the pair settled, in **one take** of the
+/// two ends' locks: the room is looked at where the bytes go in. Both limits apply: the end's buffer (SHOULD_WAIT) and the system-wide budget (NO_MEMORY,
+/// not SHOULD_WAIT: other sockets' readers will not make room for this one), then the receiving end's job (QUOTA: its creator pays for what is queued).
+/// How much went (a frame of its own: KT13).
 fn socket_append(
     reg: &mut Kobjs,
     jobs: &mut dyn JobsAt,
@@ -2621,26 +3037,67 @@ fn socket_append(
     data: &[u8],
 ) -> Result<usize, Status> {
     let peer = route.to();
-    with_socket(reg, peer, |p| {
-        // Grow by doubling, but never past the buffer's bound, so the buffer is one block of at most 64 KiB (OD227 point 7).
-        let want = p.buf.len().saturating_add(data.len());
-        if want > p.buf.capacity() {
-            let to = want
-                .max(p.buf.capacity().saturating_mul(2))
-                .min(SOCKET_BUFFER.max(want));
-            p.buf
-                .try_reserve_exact(to.saturating_sub(p.buf.len()))
-                .map_err(|_| Status::NoMemory)?;
+    reg.with_pair_settled(peer, Some(route.from()), |cx, ps, _| {
+        let job = ps.job();
+        let Some(KObj::Socket(p)) = ps.obj.as_mut() else {
+            return refused(Err(Status::PeerClosed));
+        };
+        let end_room = SOCKET_BUFFER.saturating_sub(p.buf.len());
+        if data.is_empty() {
+            return refused(Ok(0));
         }
-        p.buf.extend(data);
-        Ok(())
+        if end_room == 0 {
+            return refused(Err(Status::ShouldWait));
+        }
+        if cx.shared.ipc_cap() <= cx.shared.meter() {
+            return refused(Err(Status::NoMemory));
+        }
+        let job_room = job.map_or(usize::MAX, |j| {
+            jobs.at(|jl| jl.room(j, Resource::IpcBytes)) as usize
+        });
+        if job_room == 0 {
+            return refused(Err(Status::Quota));
+        }
+        // (the system's budget is taken atomically, as much of the rest as fits: OSP4 re-review finding 3)
+        let n = cx
+            .shared
+            .meter_take_up_to(job_room.min(end_room).min(data.len()));
+        if n == 0 {
+            return refused(Err(Status::NoMemory));
+        }
+        if !socket_put(&mut p.buf, data.get(..n).unwrap_or(&[])) {
+            cx.shared.meter_sub(n);
+            return refused(Err(Status::NoMemory));
+        }
+        if let Some(j) = job {
+            let _ = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, n as u64));
+        }
+        // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
+        Settled {
+            out: Ok(n),
+            changed: true,
+            asserted: signals::READABLE,
+            arrived: None,
+        }
     })
-    .ok_or(Status::PeerClosed)??;
-    // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
-    reg.settle_with_peer(peer, Some(route.from()), signals::READABLE);
-    reg.meter_add(data.len());
-    charge_bytes_unchecked(reg, jobs, peer, data.len());
-    Ok(data.len())
+    .unwrap_or(Err(Status::PeerClosed))
+}
+
+/// `data` onto a socket's buffer, which grows by doubling, but never past its bound, so the buffer is one block of at most 64 KiB (OD227 point 7). False,
+/// and nothing changed, when the room cannot be had. A frame of its own (KT13).
+#[inline(never)]
+fn socket_put(buf: &mut VecDeque<u8>, data: &[u8]) -> bool {
+    let want = buf.len().saturating_add(data.len());
+    if want > buf.capacity() {
+        let to = want
+            .max(buf.capacity().saturating_mul(2))
+            .min(SOCKET_BUFFER.max(want));
+        if buf.try_reserve_exact(to.saturating_sub(buf.len())).is_err() {
+            return false;
+        }
+    }
+    buf.extend(data);
+    true
 }
 
 /// How many bytes `socket_read` would return for `max` (so the caller can check the
@@ -2670,6 +3127,7 @@ pub fn socket_claim(
         let claim = ReadClaim {
             obj: me,
             mark: s.taken,
+            handles: 0,
         };
         if max == 0 {
             return Ok((claim, 0));
@@ -2723,13 +3181,29 @@ pub fn socket_commit(
     n: usize,
     jobs: &mut dyn JobsAt,
 ) -> Result<(), CommitError> {
-    let me = socket_of(reg, table, h, Rights::READ)?;
+    // (the end and its peer in one take, then the take of the bytes, their credit and the pair's settle in one take of the two locks)
+    let (r, peer) = resolve_with(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::SOCKET),
+        Rights::READ,
+        |o| match o {
+            KObj::Socket(s) => s.peer,
+            _ => None,
+        },
+    )?;
+    let me = r.id;
     if me != claim.obj {
         return Err(CommitError::Moved);
     }
-    let peer = with_socket(reg, me, |s| {
+    reg.with_pair_settled(me, peer, |cx, ms, _| {
+        let job = ms.job();
+        let Some(KObj::Socket(s)) = ms.obj.as_mut() else {
+            return refused(Err(CommitError::from(Status::BadHandle)));
+        };
         if s.taken != claim.mark || s.buf.len() < n {
-            return Err(CommitError::Moved);
+            return refused(Err(CommitError::Moved));
         }
         s.buf.drain(..n);
         s.taken += n as u64;
@@ -2737,13 +3211,18 @@ pub fn socket_commit(
             // give the memory back: an idle socket holds nothing
             s.buf = VecDeque::new();
         }
-        Ok(s.peer)
+        cx.shared.meter_sub(n);
+        if let Some(j) = job {
+            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, n as u64));
+        }
+        Settled {
+            out: Ok(()),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
     })
-    .ok_or(CommitError::from(Status::BadHandle))??;
-    reg.settle_with_peer(me, peer, 0);
-    reg.meter_sub(n);
-    credit_bytes(reg, jobs, me, n);
-    Ok(())
+    .unwrap_or(Err(CommitError::from(Status::BadHandle)))
 }
 
 /// Remove and return up to `max` bytes (see [`socket_peek`]).
@@ -2774,9 +3253,30 @@ pub fn socket_read_in(
 /// end-of-stream; this end can still read; its own writes now fail with BAD_STATE. Idempotent.
 /// Rights: WRITE.
 pub fn socket_shutdown(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
-    let me = socket_of(reg, table, h, Rights::WRITE)?;
-    with_socket(reg, me, |s| s.shut = true);
-    reg.settle(me);
+    let (r, peer) = resolve_with(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::SOCKET),
+        Rights::WRITE,
+        |o| match o {
+            KObj::Socket(s) => s.peer,
+            _ => None,
+        },
+    )?;
+    // (the change and the pair's settle in one take: OSP4 review finding 4)
+    reg.with_pair_settled(r.id, peer, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Socket(s)) => {
+            s.shut = true;
+            Settled {
+                out: (),
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            }
+        }
+        _ => refused(()),
+    });
     Ok(())
 }
 
@@ -2797,12 +3297,14 @@ pub fn port_create_in(
     reg.obs_port_made().map_err(|_| Status::NoMemory)?;
     q.objects(reg, 1, abi::deny::PORT)?;
     let obj = reg.create_charged(KObj::Port(crate::name::DisplayName::EMPTY), q.job());
-    reg.with_q(obj, |pq| {
-        *pq = PortQ {
+    // (the port's state under its second lock, stamped as this port's: whatever the slot's last port left there is dropped, OSP4 review finding 3)
+    reg.q_open(
+        obj,
+        PortQ {
             port: Some(PortObj::new()),
             ..PortQ::default()
-        }
-    });
+        },
+    );
     Ok(table
         .insert(reg, obj, Rights::PORT)
         .expect("room was checked"))
@@ -2918,7 +3420,26 @@ fn bind_add(
     let port_obj = route.to();
     let obj = route.from();
     prune_port(reg, jobs, port_obj);
-    let over = reg.meter().saturating_add(BINDING_COST) > reg.ipc_cap();
+    // (the system's budget is taken atomically first and given back on every refusal after: OSP4 re-review finding 3)
+    let over = !reg.meter_try_add(BINDING_COST);
+    let r = port_bind_made(reg, jobs, (port_obj, obj, via), mask, key, flags, over);
+    if r.is_err() && !over {
+        reg.meter_sub(BINDING_COST);
+    }
+    r
+}
+
+/// `bind_add` once the system's budget is taken (`over`: it was not): the binding made, or the refusal (a frame of its own: KT13).
+#[allow(clippy::too_many_arguments)] // (the binding's fields, as the call gave them)
+fn port_bind_made(
+    reg: &mut Kobjs,
+    jobs: &mut dyn JobsAt,
+    (port_obj, obj, via): (ObjId, ObjId, (u64, u64)),
+    mask: u32,
+    key: u64,
+    flags: u64,
+    over: bool,
+) -> Result<(), Status> {
     with_port(reg, port_obj, |p| {
         if p.find_key(key).is_some() {
             return Err(Status::InvalidArgs);
@@ -2932,14 +3453,21 @@ fn bind_add(
     })
     .ok_or(Status::BadHandle)??;
     reg.bound_reserve(obj).map_err(|_| Status::NoMemory)?;
-    // a binding costs queued-data budget of the port's job, like a queued message would
-    charge_bytes(reg, jobs, port_obj, BINDING_COST)?;
     // (OF3) ready already? then it joins the list now, behind what is waiting: it became ready when it was bound
     let signals = object_signals(reg, obj);
-    // (the binding is made and the port's waiters told in one take of its second lock)
+    let job = reg.job_of(port_obj);
+    // (the binding is charged, made and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review.
+    // A QUOTA refusal inside the take runs the port's settle with its word unchanged: harmless, and a second take to look first would cost every bind)
     let slot = reg
         .with_port_settled(port_obj, |q| {
             let p = q.port.as_mut()?;
+            // a binding costs queued-data budget of the port's job, like a queued message would
+            if let Some(j) = job {
+                if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, BINDING_COST as u64))
+                {
+                    return Some(Err(e.status()));
+                }
+            }
             let slot = p.take_slot(Item::Binding(Binding {
                 via,
                 obj,
@@ -2958,11 +3486,10 @@ fn bind_add(
             }));
             p.bindings = p.bindings.saturating_add(1);
             p.note(slot, signals);
-            Some(slot)
+            Some(Ok(slot))
         })
         .flatten()
-        .ok_or(Status::BadHandle)?;
-    reg.meter_add(BINDING_COST);
+        .ok_or(Status::BadHandle)??;
     reg.bound_add(obj, port_obj, slot);
     Ok(())
 }
@@ -3267,26 +3794,46 @@ pub fn port_queue_in(
     let port_obj = port_of(reg, table, port, Rights::WRITE)?;
     // (the bindings of dead objects are credited first, as every call that charges the port does: a post is not refused for room that is owed back)
     prune_port(reg, jobs, port_obj);
-    if reg.meter().saturating_add(PACKET_COST) > reg.ipc_cap() {
+    // (the system's budget is taken atomically first and given back on every refusal after: OSP4 re-review finding 3)
+    if !reg.meter_try_add(PACKET_COST) {
         return Err(Status::NoMemory);
     }
+    let r = port_queue_made(reg, jobs, port_obj, key, payload);
+    if r.is_err() {
+        reg.meter_sub(PACKET_COST);
+    }
+    r
+}
+
+/// `port_queue`'s packet once the system's budget is taken (a frame of its own: KT13).
+fn port_queue_made(
+    reg: &mut Kobjs,
+    jobs: &mut dyn JobsAt,
+    port_obj: ObjId,
+    key: u64,
+    payload: [u8; abi::port_packet::PAYLOAD_BYTES],
+) -> Result<(), Status> {
     with_port(reg, port_obj, |p| {
         p.room(false).map_err(|_| Status::NoMemory)
     })
     .ok_or(Status::BadHandle)??;
-    charge_bytes(reg, jobs, port_obj, PACKET_COST)?;
-    // (the packet is listed and the port's waiters told in one take of its second lock)
+    let job = reg.job_of(port_obj);
+    // (the packet is charged, listed and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review.
+    // A QUOTA refusal inside the take runs the port's settle with its word unchanged: harmless, and a second take to look first would cost every post)
     reg.with_port_settled(port_obj, |q| {
         q.port.as_mut().map(|p| {
+            if let Some(j) = job {
+                jobs.at(|jl| jl.charge(j, Resource::IpcBytes, PACKET_COST as u64))
+                    .map_err(|e| e.status())?;
+            }
             let slot = p.take_slot(Item::Packet(Packet { key, payload }));
             p.packets = p.packets.saturating_add(1);
             p.list_push(slot);
+            Ok(())
         })
     })
     .flatten()
-    .ok_or(Status::BadHandle)?;
-    reg.meter_add(PACKET_COST);
-    Ok(())
+    .ok_or(Status::BadHandle)?
 }
 
 /// Arm binding `key` again (a one-shot binding that was delivered; harmless on one that is armed): it
@@ -3485,58 +4032,52 @@ pub fn interrupt_of(
 /// already waiting for its ack (the caller has already masked the source).
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a u64 claim counter
 pub fn interrupt_fire(reg: &mut Kobjs, obj: ObjId, irq: u32) -> bool {
-    let first = with_interrupt(reg, obj, |i| {
-        if i.irq == irq && i.vector.is_none() {
+    // (the claim and its settle in one take of the object's lock: OSP4 review finding 4)
+    obj_settled(reg, obj, |o| match o {
+        KObj::Interrupt(i) if i.irq == irq && i.vector.is_none() => {
             i.claims += 1;
             let first = !i.fired;
             i.fired = true;
-            Some(first)
-        } else {
-            None
+            Some((first, signals::INTERRUPT))
         }
+        _ => None,
     })
-    .flatten();
-    match first {
-        Some(first) => {
-            reg.settle_asserting(obj, signals::INTERRUPT);
-            first
-        }
-        None => false,
-    }
+    .unwrap_or(false)
 }
 
 /// Acknowledge: BAD_STATE unless the source fired. Returns the source to unmask and the number
 /// of claims so far.
 pub fn interrupt_ack(reg: &mut Kobjs, obj: ObjId) -> Result<(u32, u64), Status> {
-    let r = with_interrupt(reg, obj, |i| {
+    let mut r = Err(Status::BadHandle);
+    obj_settled(reg, obj, |o| {
+        let KObj::Interrupt(i) = o else {
+            return None;
+        };
         if i.fired && i.vector.is_none() {
             i.fired = false;
-            Ok((i.irq, i.claims))
+            r = Ok((i.irq, i.claims));
+            Some(((), 0))
         } else {
-            Err(Status::BadState)
+            r = Err(Status::BadState);
+            None
         }
-    })
-    .ok_or(Status::BadHandle)??;
-    reg.settle(obj);
-    Ok(r)
+    });
+    r
 }
 
 /// A message arrived for the vector object `obj` (a vector-routed interrupt, IOMMU-SPEC 8): count the claim and assert INTERRUPT (WOB3: each firing asserts).
 /// True if it was not already waiting for its ack; false for an object that is not a live vector interrupt (`kcore::iovec`).
 pub fn interrupt_vector_fire(reg: &mut Kobjs, obj: ObjId) -> bool {
-    let Some(first) = with_interrupt(reg, obj, |i| {
-        i.vector.is_some().then(|| {
+    obj_settled(reg, obj, |o| match o {
+        KObj::Interrupt(i) if i.vector.is_some() => {
             i.claims = i.claims.saturating_add(1);
             let first = !i.fired;
             i.fired = true;
-            first
-        })
+            Some((first, signals::INTERRUPT))
+        }
+        _ => None,
     })
-    .flatten() else {
-        return false;
-    };
-    reg.settle_asserting(obj, signals::INTERRUPT);
-    first
+    .unwrap_or(false)
 }
 
 /// Has the interrupt object `obj` fired and not been acknowledged yet (false for anything else)?
@@ -3557,17 +4098,21 @@ pub fn interrupt_vector(reg: &Kobjs, obj: ObjId) -> Option<VectorRef> {
 /// Acknowledge the vector interrupt object `obj`: clear `fired` and the INTERRUPT signal. BAD_STATE if it had not fired, BAD_HANDLE if it is not an
 /// interrupt object (`kcore::iovec`'s `ack`).
 pub fn interrupt_vector_clear(reg: &mut Kobjs, obj: ObjId) -> Result<(), Status> {
-    with_interrupt(reg, obj, |i| {
+    let mut r = Err(Status::BadHandle);
+    obj_settled(reg, obj, |o| {
+        let KObj::Interrupt(i) = o else {
+            return None;
+        };
         if i.fired {
             i.fired = false;
-            Ok(())
+            r = Ok(());
+            Some(((), 0))
         } else {
-            Err(Status::BadState)
+            r = Err(Status::BadState);
+            None
         }
-    })
-    .ok_or(Status::BadHandle)??;
-    reg.settle(obj);
-    Ok(())
+    });
+    r
 }
 
 /// A new device-domain object for store domain `domain`, paid for by `job` (whose use it takes: released by the object's cleanup), with a
@@ -3636,11 +4181,14 @@ pub fn iodomain_fault_added(reg: &mut Kobjs, obj: ObjId) -> bool {
 }
 
 fn iodomain_fault(reg: &mut Kobjs, obj: ObjId, fault: bool, assert: bool) -> bool {
-    if with_iodomain(reg, obj, |d| d.fault = fault).is_none() {
-        return false;
-    }
-    reg.settle_asserting(obj, if assert { signals::DEVICE_FAULT } else { 0 });
-    true
+    obj_settled(reg, obj, |o| match o {
+        KObj::IoDomain(d) => {
+            d.fault = fault;
+            Some(((), if assert { signals::DEVICE_FAULT } else { 0 }))
+        }
+        _ => None,
+    })
+    .is_some()
 }
 
 /// Mark a device-domain object destroyed (`iodomain_destroy`); true if it was not already.
@@ -3751,19 +4299,14 @@ pub fn sync_job_signals(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
         let mut after = None;
         while let Some(o) = reg.tracked_next(key, after) {
             after = Some(o);
-            // (one take: the object's word changes only when its flag does, and `settle` tells its observers)
-            let changed = reg
-                .with_obj(o, |obj| match obj {
-                    KObj::Job(j) if j.no_processes != want => {
-                        j.no_processes = want;
-                        true
-                    }
-                    _ => false,
-                })
-                .unwrap_or(false);
-            if changed {
-                reg.settle(o);
-            }
+            // (one take: the object's word changes only when its flag does, and its observers are told in the same take)
+            obj_settled(reg, o, |obj| match obj {
+                KObj::Job(j) if j.no_processes != want => {
+                    j.no_processes = want;
+                    Some(((), 0))
+                }
+                _ => None,
+            });
         }
         cur = parent;
     }
@@ -3795,18 +4338,13 @@ pub fn sync_pressure_signals(reg: &mut Kobjs, level: crate::pressure::Level) {
     let mut after = None;
     while let Some(o) = reg.tracked_next(PRESSURE_KEY, after) {
         after = Some(o);
-        let changed = reg
-            .with_obj(o, |obj| match obj {
-                KObj::Pressure(p) if p.level != level => {
-                    p.level = level;
-                    true
-                }
-                _ => false,
-            })
-            .unwrap_or(false);
-        if changed {
-            reg.settle(o);
-        }
+        obj_settled(reg, o, |obj| match obj {
+            KObj::Pressure(p) if p.level != level => {
+                p.level = level;
+                Some(((), 0))
+            }
+            _ => None,
+        });
     }
 }
 
@@ -3851,20 +4389,47 @@ fn timer_with<R>(
     need: impl Into<Need<kind::Timer>>,
     f: impl FnOnce(&mut crate::timer::Timer, &crate::timer::Queues, ObjId) -> R,
 ) -> Result<(ObjId, R), Status> {
-    let id = table.get(h)?.obj;
     let qs = reg.timers.queues();
-    let (r, out) = resolve_with(
+    // (the table is looked at once: the id comes with the object, under its lock)
+    let (r, out) = resolve_with_id(
         reg,
         table,
         h,
         Some(abi::info::kind::TIMER),
         need.into().rights(),
-        |o| match (o, qs) {
+        |o, id| match (o, qs) {
             (KObj::Timer(t), Some(qs)) => Ok(f(&mut t.timer, qs, id)),
             _ => Err(Status::WrongType),
         },
     )?;
     Ok((r.id, out?))
+}
+
+/// [`timer_with`] for a change: `f` answers what it returns and `Some(asserted)` when the timer's signal changed (or was asserted), and the timer's word is
+/// stored and its observers told **in the same take** (OSP4 review finding 4). `f` is given the registry's timers too (a CPU clock's time).
+fn timer_with_settled<R>(
+    reg: &mut Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    need: impl Into<Need<kind::Timer>>,
+    f: impl FnOnce(
+        &mut crate::timer::Timer,
+        &crate::timer::Queues,
+        ObjId,
+        &crate::timer::TimerSet,
+    ) -> (R, Option<u32>),
+) -> Result<(ObjId, R), Status> {
+    resolve_settled_id(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::TIMER),
+        need.into().rights(),
+        |timers, o, id| match (o, timers.queues()) {
+            (KObj::Timer(t), Some(qs)) => Ok(f(&mut t.timer, qs, id, timers)),
+            _ => Err(Status::WrongType),
+        },
+    )
 }
 
 /// The timer behind a handle that carries `need` (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED): its object.
@@ -3939,9 +4504,8 @@ pub fn timer_set_in(
             return Err(Status::InvalidArgs);
         }
     };
-    if changed {
-        reg.settle_asserting(obj, signals::SIGNALED); // (WOB3: a deadline already reached fires in this call, SIGNALED up or not)
-    }
+    // (the change was settled in its own take: `timer_set_mono`, `timer_set_cpu`)
+    let _ = (obj, changed);
     Ok(())
 }
 
@@ -3954,9 +4518,18 @@ fn timer_set_mono(
     env: &crate::timer::Env,
     spec: crate::timer::Spec,
 ) -> Result<(ObjId, bool), Status> {
-    let (obj, changed) = timer_with(reg, table, h, abi::rights::TimerRights::SET, |t, qs, id| {
-        t.set(qs, id, env.hart, env.now, spec)
-    })?;
+    // (the set and its settle in one take of the timer's lock, OSP4 review finding 4; WOB3: a deadline already reached fires in this call, SIGNALED
+    // asserted, up or not)
+    let (obj, changed) = timer_with_settled(
+        reg,
+        table,
+        h,
+        abi::rights::TimerRights::SET,
+        |t, qs, id, _| {
+            let c = t.set(qs, id, env.hart, env.now, spec);
+            (c, c.then_some(signals::SIGNALED))
+        },
+    )?;
     // (a monotonic timer is in no CPU list)
     reg.timers.cpu_leave(obj);
     Ok((obj, changed))
@@ -3971,12 +4544,23 @@ fn timer_set_cpu(
     sub: crate::timer::CpuSubject,
 ) -> Result<bool, Status> {
     let plan = reg.timers.cpu_plan(obj, spec, sub)?;
-    let qs = reg.timers.queues().ok_or(Status::BadHandle)?;
-    let (changed, w) = with_timer(reg, obj, |t| {
-        let c = t.timer.set_cpu(qs, obj, spec, plan);
-        (c, t.timer.cpu_wait())
-    })
-    .ok_or(Status::BadHandle)?;
+    // (the set and its settle in one take of the timer's lock: OSP4 review finding 4)
+    let (changed, w) = reg
+        .with_pair_settled(obj, None, |cx, s, _| {
+            let (Some(KObj::Timer(t)), Some(qs)) = (s.obj.as_mut(), cx.timers.queues()) else {
+                return refused(None);
+            };
+            let c = t.timer.set_cpu(qs, obj, spec, plan);
+            let w = t.timer.cpu_wait();
+            Settled {
+                out: Some((c, w)),
+                changed: c,
+                asserted: signals::SIGNALED,
+                arrived: None,
+            }
+        })
+        .flatten()
+        .ok_or(Status::BadHandle)?;
     reg.timers.cpu_sync(obj, w);
     Ok(changed)
 }
@@ -3991,23 +4575,25 @@ pub fn timer_set_cpu_in(
     subject: crate::timer::CpuSubject,
 ) -> Result<(), Status> {
     let obj = timer_of(reg, table, h, abi::rights::TimerRights::SET)?;
-    if timer_set_cpu(reg, obj, spec, subject)? {
-        reg.settle_asserting(obj, signals::SIGNALED); // (WOB3: a deadline already reached fires in this call, SIGNALED up or not)
-    }
+    // (settled in the set's own take, SIGNALED asserted: WOB3)
+    timer_set_cpu(reg, obj, spec, subject)?;
     Ok(())
 }
 
 /// `timer_cancel` (OF1): disarm, clear the signal and the count. The timer's `OBJ`, then its hart's `TIMERQ` (a new generation: a pop of the old arming
 /// raises nothing, TM1).
 pub fn timer_cancel_in(reg: &mut Kobjs, table: &dyn Lookup, h: Handle) -> Result<(), Status> {
-    let (obj, (changed, w)) =
-        timer_with(reg, table, h, abi::rights::TimerRights::SET, |t, qs, id| {
-            (t.cancel(qs, id), t.cpu_wait())
-        })?;
+    let (obj, w) = timer_with_settled(
+        reg,
+        table,
+        h,
+        abi::rights::TimerRights::SET,
+        |t, qs, id, _| {
+            let changed = t.cancel(qs, id);
+            (t.cpu_wait(), changed.then_some(0))
+        },
+    )?;
     reg.timers.cpu_sync(obj, w);
-    if changed {
-        reg.settle(obj);
-    }
     Ok(())
 }
 
@@ -4019,16 +4605,18 @@ pub fn timer_take_in(
     h: Handle,
     env: &crate::timer::Env,
 ) -> Result<u64, Status> {
-    let timers = &reg.timers;
-    let (obj, ((n, changed), w)) =
-        timer_with(reg, table, h, abi::rights::TimerRights::SET, |t, qs, id| {
+    let (obj, (n, w)) = timer_with_settled(
+        reg,
+        table,
+        h,
+        abi::rights::TimerRights::SET,
+        |t, qs, id, timers| {
             let now = timers.clock_time(t, env.now);
-            (t.take_on(qs, id, env.hart, now), t.cpu_wait())
-        })?;
+            let (n, changed) = t.take_on(qs, id, env.hart, now);
+            ((n, t.cpu_wait()), changed.then_some(0))
+        },
+    )?;
     reg.timers.cpu_sync(obj, w);
-    if changed {
-        reg.settle(obj);
-    }
     Ok(n)
 }
 
@@ -4113,17 +4701,43 @@ pub fn timers_expire_locked(
 /// ports' bindings ready in the same critical section (W1'). Returns how many fired; a full batch means more may be due (the hart's hint still says so, and
 /// the next interrupt takes them). Allocates nothing.
 pub fn timers_expire(reg: &mut Kobjs, hart: usize, now: u64) -> usize {
-    let mut fired = [None; crate::timer::BATCH];
-    let n = timers_expire_locked(reg, hart, now, &mut fired);
-    settle_fired(reg, fired.get(..n).unwrap_or(&[]));
-    n
+    let Some(qs) = reg.timers.queues().cloned() else {
+        return 0;
+    };
+    let mut popped = [None; crate::timer::BATCH];
+    let k = qs.pop(hart, now, &mut popped);
+    timers_raise_settled(reg, popped.get(..k).unwrap_or(&[]), now)
 }
 
-/// The timers an expiry raised are settled (WOB3: each expiry asserts SIGNALED), after every lock of the expiry was let go.
-pub fn settle_fired(reg: &mut Kobjs, fired: &[Option<ObjId>]) {
-    for o in fired.iter().flatten() {
-        reg.settle_asserting(*o, signals::SIGNALED);
+/// The expiry's second step as the kernel runs it (its tick holds the registry): each popped timer, under its `OBJ`, raised if its arming is the one
+/// popped (TM1) and, **in the same take**, its word stored and its observers told (WOB3: each expiry asserts SIGNALED; OSP4 review finding 4). How many
+/// were raised. `timers_raise` is the raise alone, for a caller with no `&mut` registry (the concurrency tests, which do not look at the answer).
+pub fn timers_raise_settled(
+    reg: &mut Kobjs,
+    popped: &[Option<crate::timer::Popped>],
+    now: u64,
+) -> usize {
+    let mut n = 0usize;
+    for p in popped.iter().flatten() {
+        let up = reg
+            .with_pair_settled(p.obj, None, |cx, s, _| {
+                let raised = match (s.obj.as_mut(), cx.timers.queues()) {
+                    (Some(KObj::Timer(t)), Some(qs)) => t.timer.raise(qs, p.obj, p.gen, now),
+                    _ => false,
+                };
+                Settled {
+                    out: raised,
+                    changed: raised,
+                    asserted: signals::SIGNALED,
+                    arrived: None,
+                }
+            })
+            .unwrap_or(false);
+        if up {
+            n = n.saturating_add(1);
+        }
     }
+    n
 }
 
 /// A hart's charge found a CPU clock at its alarm (OF2): the timers on CPU clocks whose deadline has been reached fire (their signal goes up), at most one batch;
@@ -4141,14 +4755,23 @@ pub fn cpu_timers_expire(reg: &mut Kobjs) -> usize {
 /// A CPU expiry's second step for one timer (a frame of its own: KT13): under its `OBJ`, raised if its arming is the one popped; the CPU list follows it.
 #[inline(never)]
 fn cpu_timer_raise(reg: &mut Kobjs, p: crate::timer::Popped) {
-    let r = with_timer(reg, p.obj, |t| {
-        (t.timer.raise_cpu(p.gen, p.gone), t.timer.cpu_wait())
-    });
-    if let Some((up, w)) = r {
+    // (the raise and its settle in one take of the timer's lock, OSP4 review finding 4; the CPU list follows it after)
+    let r = reg
+        .with_pair_settled(p.obj, None, |_, s, _| {
+            let Some(KObj::Timer(t)) = s.obj.as_mut() else {
+                return refused(None);
+            };
+            let up = t.timer.raise_cpu(p.gen, p.gone);
+            Settled {
+                out: Some(t.timer.cpu_wait()),
+                changed: up,
+                asserted: signals::SIGNALED,
+                arrived: None,
+            }
+        })
+        .flatten();
+    if let Some(w) = r {
         reg.timers.cpu_sync(p.obj, w);
-        if up {
-            reg.settle_asserting(p.obj, signals::SIGNALED);
-        }
     }
 }
 
@@ -4158,9 +4781,11 @@ pub fn cpu_subject_gone(reg: &mut Kobjs, subject: crate::timer::Subject) {
         let mut out = [None; crate::timer::BATCH];
         let n = reg.timers.subject_gone(subject, &mut out);
         for p in out.iter().take(n).flatten() {
-            if with_timer(reg, p.obj, |t| t.timer.raise_gone(p.gen)) == Some(true) {
-                reg.settle_asserting(p.obj, signals::SIGNALED);
-            }
+            // (the raise and its settle in one take: OSP4 review finding 4)
+            obj_settled(reg, p.obj, |o| match o {
+                KObj::Timer(t) => t.timer.raise_gone(p.gen).then_some(((), signals::SIGNALED)),
+                _ => None,
+            });
         }
         if n < crate::timer::BATCH {
             break;
@@ -4425,19 +5050,26 @@ pub fn process_of(
 
 /// Record that the process behind `obj` has ended (raises TERMINATED).
 pub fn process_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
-    with_process(reg, obj, |p| {
-        p.terminated = true;
-        p.exit_code = code;
+    // (the change and its settle in one take of the process's lock: OSP4 review finding 4)
+    obj_settled(reg, obj, |o| match o {
+        KObj::Process(p) => {
+            p.terminated = true;
+            p.exit_code = code;
+            Some(((), 0))
+        }
+        _ => None,
     });
-    reg.settle(obj);
 }
 
 /// Record that the process behind `obj` was stopped or continued (raises or clears STOPPED).
 pub fn process_set_stopped(reg: &mut Kobjs, obj: ObjId, stopped: bool) {
-    with_process(reg, obj, |p| {
-        p.stopped = stopped;
+    obj_settled(reg, obj, |o| match o {
+        KObj::Process(p) => {
+            p.stopped = stopped;
+            Some(((), 0))
+        }
+        _ => None,
     });
-    reg.settle(obj);
 }
 
 /// Record that the thread behind `obj` has stopped for `thread_suspend` or runs again (raises or clears SUSPENDED).
@@ -4463,10 +5095,13 @@ pub fn thread_set_tid(reg: &mut Kobjs, obj: ObjId, tid: u64) {
 }
 
 pub fn thread_set_suspended(reg: &mut Kobjs, obj: ObjId, suspended: bool) {
-    with_thread(reg, obj, |t| {
-        t.suspended = suspended && !t.terminated;
+    obj_settled(reg, obj, |o| match o {
+        KObj::Thread(t) => {
+            t.suspended = suspended && !t.terminated;
+            Some(((), 0))
+        }
+        _ => None,
     });
-    reg.settle(obj);
 }
 
 /// An exception object, with a handle in `table` (the kernel's own table, from which the handle travels in the message), charged to `q`.
@@ -4684,11 +5319,14 @@ pub fn thread_cpu_final(
 /// Record that the thread behind `obj` has ended (raises TERMINATED). A thread object that
 /// has already been destroyed (every handle closed) is ignored.
 pub fn thread_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
-    with_thread(reg, obj, |t| {
-        t.terminated = true;
-        t.exit_code = code;
+    obj_settled(reg, obj, |o| match o {
+        KObj::Thread(t) => {
+            t.terminated = true;
+            t.exit_code = code;
+            Some(((), 0))
+        }
+        _ => None,
     });
-    reg.settle(obj);
 }
 
 // --- convenience calls for registries with no charged objects (the pure tests). They settle into a
@@ -4851,7 +5489,7 @@ pub fn port_queue(
 
 /// KSC4: ask the registry to log the destruction of the peer of channel end `h` (a handle in `table`) under `(kind, tag)` (`object::CLOSE_PAGER`, ...), so that
 /// the owner finds the ends whose peer has gone from a list of those, not by looking at every end it keeps. Room for the log entry is made here
-/// (`NoMemory`), and nothing is changed on an error. `BadHandle` for a handle that is not a live channel end, `BadState` for an end whose peer has gone already.
+/// (`NoMemory`), and nothing is changed on an error (but room). `BadHandle` for a handle that is not a live channel end, `BadState` for an end whose peer has gone already.
 pub fn channel_watch_peer_close(
     reg: &mut Kobjs,
     table: &dyn Lookup,
@@ -4860,16 +5498,26 @@ pub fn channel_watch_peer_close(
     tag: u64,
 ) -> Result<(), Status> {
     let obj = table.get(h).map_err(|_| Status::BadHandle)?.obj;
-    match with_channel(reg, obj, |c| c.peer_closed || c.close_tag.is_some()) {
-        Some(true) => return Err(Status::BadState),
-        Some(false) => {}
-        None => return Err(Status::BadHandle),
+    if !is_kind(reg, obj, abi::info::kind::CHANNEL) {
+        return Err(Status::BadHandle);
     }
+    // (the room first, then the look and the watch in one take of the end's lock: no answer of one take is acted on in another, OSP4 review finding 5;
+    // room made for a refused watch is only room)
     reg.close_watch_reserve(kind)?;
-    with_channel(reg, obj, |c| {
+    let r = match with_channel(reg, obj, |c| {
+        if c.peer_closed || c.close_tag.is_some() {
+            return false;
+        }
         c.close_tag = Some((kind, tag));
-    });
-    Ok(())
+        true
+    }) {
+        Some(true) => return Ok(()),
+        Some(false) => Err(Status::BadState),
+        None => Err(Status::BadHandle),
+    };
+    // (refused: the watch counted by the reserve is given back)
+    reg.close_watch_unreserve(kind);
+    r
 }
 
 /// The two figures of the data bytes queued at channel end `obj`: the one kept with the queue, and the queue summed (KSC4: they are always equal; the

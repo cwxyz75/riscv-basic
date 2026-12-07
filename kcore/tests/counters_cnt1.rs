@@ -69,7 +69,7 @@ fn koids_cross_2_32_and_are_never_reused() {
 #[test]
 fn a_slot_whose_generation_is_exhausted_is_retired_not_wrapped() {
     let mut r: Registry<Plain> = Registry::new();
-    r.set_first_generation(u64::MAX - 1);
+    r.set_first_generation(kcore::object::GEN_LAST - 1);
     let a = r.create(Plain);
     r.release(a);
     let b = r.create(Plain); // the slot at generation MAX

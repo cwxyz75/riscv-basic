@@ -1871,6 +1871,15 @@ fn pi_op_changes<R>(
 /// `debug_stat` selector 20.
 pub static DONATIONS_REFUSED: AtomicU64 = AtomicU64::new(0);
 
+/// The registrations of a wait that found the predicate already true (`Registered::Met`), and the times a run of [`MET_RUN`] of them in a row fell
+/// back to a poll of a millisecond (OSP4 re-review finding 4): `debug_stat` 335 and 336.
+pub static WAIT_MET: AtomicU64 = AtomicU64::new(0);
+pub static WAIT_MET_POLLS: AtomicU64 = AtomicU64::new(0);
+
+/// How many `Registered::Met` in a row a wait looks again at once before it backs off to a poll of a millisecond: a predicate that is true at the
+/// registration and false at the look (a waker and a taker in step with the waiter) must not keep the waiter spinning.
+const MET_RUN: u32 = 8;
+
 /// A `channel_call` has finished (L24): a thread it woke for a direct hand-off that is still queued on this hart (the caller did not block after all) is
 /// offered to the other harts, which the hand-off had left unmarked.
 pub fn push_owed() {
@@ -2100,7 +2109,19 @@ pub fn new_queue() -> usize {
 /// other waiters that are woken by id). `ready` runs with interrupts off with the big lock held, so
 /// checking and sleeping are one step against any waker. Returns whether `ready()` held.
 pub fn wait_deadline_private(ready: impl FnMut() -> bool, deadline: u64) -> bool {
-    wait_deadline_registered(ready, || true, deadline)
+    wait_deadline_registered(ready, || Registered::Yes, deadline)
+}
+
+/// What a `wait_deadline_registered` registration did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Registered {
+    /// Registered: the thread sleeps until it is woken or its deadline.
+    Yes,
+    /// Not registered for want of memory (a `channel_call`'s map entry): the thread sleeps for a millisecond at most and looks again, as a poll.
+    Poll,
+    /// Not registered because the predicate holds already (or the object went), as the registration found it under the list's lock (OSP4 review
+    /// finding 4): the thread does not sleep, and looks again at once.
+    Met,
 }
 
 /// `wait_deadline_private` for a wait whose waker holds no big kernel lock (L14, the futex): the thread **prepares first** and only then
@@ -2169,15 +2190,16 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
 /// `wait_deadline_private`, calling `register` (in the same interrupts-off region, with the lock held)
 /// just before each sleep, after `ready` was false and the thread prepared to block (PK1): the waiter's registration as an observer of the object, so that the
 /// mutation that makes its condition true wakes exactly it, in its own section. The caller removes the registration after the wait returns.
-/// `register` says whether it registered; a registration that could not be made for want of memory (a `channel_call`'s map entry) is not waited for: the thread
-/// sleeps for a millisecond at most and looks again, as a poll.
+/// `register` says what it did ([`Registered`]): a registration that could not be made for want of memory (a `channel_call`'s map entry) is not waited for:
+/// the thread sleeps for a millisecond at most and looks again, as a poll; one that found the predicate already true is not slept on at all.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
 pub fn wait_deadline_registered(
     mut ready: impl FnMut() -> bool,
-    mut register: impl FnMut() -> bool,
+    mut register: impl FnMut() -> Registered,
     deadline: u64,
 ) -> bool {
     let mut slept = false;
+    let mut met_run = 0u32;
     loop {
         let result = crate::bkl::ensure(|| {
             // (EX1, MM8) a thread that was suspended after it entered the call has stopped where it is, and the translations a copy made stale
@@ -2194,9 +2216,25 @@ pub fn wait_deadline_registered(
             // (prepared before registering: the order of 3.7 — under the big lock nothing can interleave, but the
             // protocol is the one the later locks need)
             let _ = sched().prepare_block_on(hart());
-            let registered = register();
+            let mut registered = register();
+            if registered == Registered::Met {
+                WAIT_MET.fetch_add(1, Ordering::Relaxed);
+                met_run = met_run.saturating_add(1);
+                if met_run < MET_RUN {
+                    // (the predicate became true between the look and the registration, which saw it under the list's lock: look again, no sleep)
+                    let _ = sched().cancel_block_on(hart());
+                    return None;
+                }
+                // (a run of them: true at each registration and false at each look. Back off to a poll of a millisecond, as a registration that could
+                // not be made does)
+                WAIT_MET_POLLS.fetch_add(1, Ordering::Relaxed);
+                met_run = 0;
+                registered = Registered::Poll;
+            } else {
+                met_run = 0;
+            }
             count_sleep(&mut slept);
-            let until = if registered {
+            let until = if registered == Registered::Yes {
                 deadline
             } else {
                 deadline.min(now_ns().saturating_add(MS))
@@ -2347,6 +2385,9 @@ pub fn wake_stat(which: u64) -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
     match which {
         20 => DONATIONS_REFUSED.load(Relaxed),
+        // 335 and 336: the registrations of waits that found the predicate already true, and the runs of them that fell back to a poll (OSP4)
+        335 => WAIT_MET.load(Relaxed),
+        336 => WAIT_MET_POLLS.load(Relaxed),
         // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages
         120 => crate::user::backstops().objects as u64,
         121 => crate::user::backstops().ipc_bytes as u64,

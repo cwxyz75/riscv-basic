@@ -22,8 +22,8 @@ use crate::{aslock::hooks_installed, Class, Guard, Machine, Spin};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
-use kcore::object::{Object, Slot, SlotCells};
-use kcore::sync::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use kcore::object::{Object, QCell, Slot, SlotCells};
+use kcore::sync::{AtomicU64, AtomicUsize, Ordering};
 
 /// Cells per block.
 pub const BLOCK: usize = 64;
@@ -34,11 +34,11 @@ pub const TOP: usize = 1024;
 
 /// One slot's cell (see the module comment).
 struct Cell<T: Object, M: Machine> {
-    gen: AtomicU64,
-    live: AtomicBool,
+    /// The published state: generation and live bit in one word (`kcore::object::pub_word`).
+    word: AtomicU64,
     mark: AtomicU64,
     slot: Spin<Slot<T>, M>,
-    q: Spin<T::Q, M>,
+    q: Spin<QCell<T::Q>, M>,
 }
 
 /// The store (see the module comment).
@@ -61,6 +61,10 @@ impl<T: Object, M: Machine> Default for SpinCells<T, M> {
 
 /// Take `lock`: a plain take with the machine's hooks installed; on the host without them a `try_lock`, and a panic if the lock is held (a second
 /// take by the one thread of control).
+///
+/// This keys on whether the hooks are installed (`aslock::hooks_installed`, a process-wide flag), not on `M`: every `Machine` the kernel uses installs
+/// them at boot, and a host world without them is one thread of control. A host test that drives one store from several real threads must install
+/// the hooks first (as the kernel does), or a contended take would be reported as a second take. The tests that need several threads use `StdCells`.
 #[track_caller]
 fn take<X, M: Machine>(lock: &Spin<X, M>) -> Guard<'_, X, M> {
     if hooks_installed() {
@@ -139,11 +143,10 @@ impl<T: Object, M: Machine> SpinCells<T, M> {
         for k in 0..BLOCK {
             let index = (n * BLOCK + k) as u32;
             v.push(Cell {
-                gen: AtomicU64::new(0),
-                live: AtomicBool::new(false),
+                word: AtomicU64::new(kcore::object::pub_word(0, false)),
                 mark: AtomicU64::new(0),
                 slot: Spin::new(Class::Obj, index, Slot::vacant()),
-                q: Spin::new(Class::Portq, index, T::Q::default()),
+                q: Spin::new(Class::Portq, index, QCell::default()),
             });
         }
         let p = Box::into_raw(v.into_boxed_slice()) as *mut Cell<T, M> as usize;
@@ -225,22 +228,14 @@ impl<T: Object, M: Machine + 'static> SlotCells<T> for SpinCells<T, M> {
         if i as usize >= self.len() {
             return None;
         }
-        let c = self.cell(i)?;
-        if !c.live.load(Ordering::Acquire) {
-            return None;
-        }
-        Some(c.gen.load(Ordering::Acquire))
+        // (one word, generation and live bit together: a reader never pairs one state's liveness with another's generation)
+        kcore::object::pub_gen(self.cell(i)?.word.load(Ordering::Acquire))
     }
 
     fn publish(&self, i: u32, gen: u64, live: bool) {
         if let Some(c) = self.cell(i) {
-            if live {
-                c.gen.store(gen, Ordering::Release);
-                c.live.store(true, Ordering::Release);
-            } else {
-                c.live.store(false, Ordering::Release);
-                c.gen.store(gen, Ordering::Release);
-            }
+            c.word
+                .store(kcore::object::pub_word(gen, live), Ordering::Release);
         }
     }
 
@@ -262,9 +257,12 @@ impl<T: Object, M: Machine + 'static> SlotCells<T> for SpinCells<T, M> {
         }
     }
 
+    #[allow(clippy::panic)] // INVARIANT: a pair not in ascending order is a caller's bug (a deadlock against another hart's pair), refused in every build
     fn with2(&self, lo: u32, hi: u32, f: &mut dyn FnMut(&mut Slot<T>, &mut Slot<T>)) {
-        debug_assert!(lo < hi, "two slots are taken in ascending order");
-        if hi as usize >= self.len() || lo >= hi {
+        if lo >= hi {
+            panic!("two slots are taken in ascending order ({lo} then {hi})");
+        }
+        if hi as usize >= self.len() {
             return;
         }
         if let (Some(a), Some(b)) = (self.cell(lo), self.cell(hi)) {
@@ -274,7 +272,7 @@ impl<T: Object, M: Machine + 'static> SlotCells<T> for SpinCells<T, M> {
         }
     }
 
-    fn with_q(&self, i: u32, f: &mut dyn FnMut(&mut T::Q)) {
+    fn with_qcell(&self, i: u32, f: &mut dyn FnMut(&mut QCell<T::Q>)) {
         if i as usize >= self.len() {
             return;
         }
