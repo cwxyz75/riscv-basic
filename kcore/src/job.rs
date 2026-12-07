@@ -415,6 +415,11 @@ pub struct Jobs {
     /// `job_kill` and a job's exception channel visit, in id order, so that neither walks every process of the system. Kept by `add_member` and
     /// `remove_member`; beside the records (not in them), so that a record stays under the stack limit of KT13. Empty for a slot with no job.
     members: crate::chunkvec::ChunkVec<crate::fmap::FSet<u64>>,
+    /// For each record's slot, the kernel's end of that job's exception channel (EX2; a handle in the kernel's own table), while the job has one: the
+    /// job's own state, under the lock the job's record is under (OSP5 item 4, OD316: `JOBS` until `ledger-scale` gives each job its own). Beside the
+    /// records like `members` (KT13); its slot is made with the record's, so arming and clearing it allocates nothing (KT9). The channel is charged to
+    /// the job and holds a use of it, so the record outlives the handle.
+    exc: crate::chunkvec::ChunkVec<Option<abi::Handle>>,
     free: crate::chunkvec::ChunkVec<u32>,
     live: usize,
     /// The machine's commit limit in pages (OD192): the most the root job's page usage may be, RAM frames less the kernel's own reserve (`UNLIMITED` until
@@ -451,6 +456,8 @@ pub struct Jobs {
     swap: Vec<SwapArea>,
     /// The slots of the areas that are alive: what the commit limit counts beyond RAM (KERNEL-V1-SPEC 4.7 as amended 2026-12-01).
     swap_commit: u64,
+    /// How many jobs have an exception channel (`Rec::exc`): a fault's look up its job's ancestors is skipped when none has (EX2).
+    exc_count: usize,
     /// The slots of the areas that died, in all (T324): the commit they backed may stand above the limit for ever (a later charge is refused), so the ledger's
     /// L4 allows that much unbacked commit.
     swap_lost: u64,
@@ -584,9 +591,12 @@ impl Jobs {
         }));
         let mut members = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
         members.push(crate::fmap::FSet::new());
+        let mut exc = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
+        exc.push(None);
         Jobs {
             recs,
             members,
+            exc,
             // (a release never allocates: the free list can hold every record there can be, KT9)
             free: crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS),
             live: 1,
@@ -602,6 +612,7 @@ impl Jobs {
             swap: Vec::new(),
             swap_commit: 0,
             swap_lost: 0,
+            exc_count: 0,
         }
     }
 
@@ -1078,6 +1089,7 @@ impl Jobs {
         } else {
             self.recs.push(None);
             self.members.push(crate::fmap::FSet::new());
+            self.exc.push(None);
             self.recs.len() - 1
         }
     }
@@ -1116,6 +1128,10 @@ impl Jobs {
                 debug_assert!(
                     self.members.get(id.0 as usize).is_none_or(|m| m.is_empty()),
                     "a freed job still has processes"
+                );
+                debug_assert!(
+                    self.exc.get(id.0 as usize).is_none_or(|e| e.is_none()),
+                    "a freed job still has an exception channel (its channel holds a use)"
                 );
                 self.free.push(id.0);
                 self.live -= 1;
@@ -1198,6 +1214,47 @@ impl Jobs {
 
     pub fn parent(&self, id: JobId) -> Option<JobId> {
         self.rec(id)?.parent
+    }
+
+    /// The kernel's end of job `id`'s exception channel, if it has one (EX2, OSP5 item 4: the job's own state).
+    pub fn exc_channel(&self, id: JobId) -> Option<abi::Handle> {
+        self.rec(id)?;
+        *self.exc.get(id.0 as usize)?
+    }
+
+    /// Give job `id` the exception channel whose kernel end is `h` (`None`: it has none any more); the end it had is returned, for the caller to close
+    /// once it has let the ledger go. Allocates nothing (its slot was made with the record's, KT9). A job that does not exist keeps nothing and `h` is
+    /// returned.
+    pub fn set_exc_channel(&mut self, id: JobId, h: Option<abi::Handle>) -> Option<abi::Handle> {
+        if self.rec(id).is_none() {
+            return h;
+        }
+        let Some(e) = self.exc.get_mut(id.0 as usize) else {
+            return h;
+        };
+        let old = core::mem::replace(e, h);
+        let now = h.is_some();
+        match (old.is_some(), now) {
+            (false, true) => self.exc_count = self.exc_count.saturating_add(1),
+            (true, false) => self.exc_count = self.exc_count.saturating_sub(1),
+            _ => {}
+        }
+        old
+    }
+
+    /// Has any job an exception channel?
+    pub fn any_exc_channel(&self) -> bool {
+        self.exc_count > 0
+    }
+
+    /// Every job with an exception channel and its kernel end, in job order (the scan the KSC4 log replaced: the tests' oracle, the log's fallback, a
+    /// stall report).
+    pub fn exc_channels(&self) -> impl Iterator<Item = (JobId, abi::Handle)> + '_ {
+        self.exc
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| Some((JobId(u32::try_from(i).ok()?), (*e)?)))
+            .filter(|(j, _)| self.rec(*j).is_some())
     }
 
     /// Is `id` equal to `ancestor` or below it?

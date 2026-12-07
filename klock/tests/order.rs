@@ -38,7 +38,7 @@ const TWO: [Class; 7] = [
 const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 23] = [
+const ORDER: [Class; 24] = [
     Class::Obj0,
     Class::Collector,
     Class::Ht,
@@ -62,6 +62,7 @@ const ORDER: [Class; 23] = [
     Class::Palloc,
     Class::Entropy,
     Class::Uart,
+    Class::SlotList,
 ];
 /// How many of a two-at-a-time class one hart may hold: three stack locks (T224), two of the others (the address spaces too: AS1, T335).
 fn most(c: Class) -> usize {
@@ -116,7 +117,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 23 * 23 * 9);
+    assert_eq!(pairs, 24 * 24 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -256,12 +257,13 @@ fn a_chain_is_checked_against_everything_held() {
         h.check(c, 0).unwrap();
         h.push(c, 0);
     }
-    // anything earlier than the top is refused, and so is anything not above it
+    // anything earlier than the top is refused, and so is anything not above it (the one class after UART is the leaf `SlotList`, OSP5)
     for &c in &Class::ALL {
-        if c != Class::Uart {
+        if c != Class::Uart && c != Class::SlotList {
             assert!(h.check(c, 0).is_err(), "{c:?} under a held UART");
         }
     }
+    assert!(h.check(Class::SlotList, 0).is_ok(), "the leaf after UART");
     assert!(
         h.check(Class::Uart, 0).is_ok(),
         "the console line is reentrant (a panic prints under it)"
@@ -310,7 +312,7 @@ fn more_than_eight_locks_is_a_bug() {
 
 #[test]
 fn the_class_numbers_are_the_documented_ones() {
-    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 23 (OSP2, 2026-12-06: the old global `OBJ` is `Obj0`, class 1; `Collector`, `Ht`, the per-object `Obj`, `Portq`, `Timerq` and `SlotGrow` are new), since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before JOBS: T305 B) and its allocator-leaf amendment (PALLOC after HEAP, before ENTROPY: T271); the kernel's masks and the INVARIANTS table rely on it
+    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 24 (OSP5: `SlotList` 24, the leaf after every other; OSP2, 2026-12-06: the old global `OBJ` is `Obj0`, class 1; `Collector`, `Ht`, the per-object `Obj`, `Portq`, `Timerq` and `SlotGrow` are new), since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before JOBS: T305 B) and its allocator-leaf amendment (PALLOC after HEAP, before ENTROPY: T271); the kernel's masks and the INVARIANTS table rely on it
     for (i, &c) in Class::ALL.iter().enumerate() {
         assert_eq!(c as usize, i + 1, "{c:?}");
     }
@@ -600,6 +602,41 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
     ] {
         assert!(g.check(c, 1).is_err(), "{c:?} under SLOTGROW");
     }
+}
+
+// ---- OSP5: the shared list of free object slots is a leaf after every other class ----
+
+#[test]
+fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
+    // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
+    assert_eq!(Class::SlotList as usize, 24);
+    assert_eq!(
+        *Class::ALL.last().unwrap(),
+        Class::SlotList,
+        "the last class"
+    );
+    for &c in &Class::ALL {
+        if c == Class::SlotList {
+            continue;
+        }
+        assert!(
+            held_with(&[(c, 1)]).check(Class::SlotList, 0).is_ok(),
+            "SLOTLIST under {c:?}"
+        );
+        assert!(
+            held_with(&[(Class::SlotList, 0)]).check(c, 1).is_err(),
+            "{c:?} under SLOTLIST"
+        );
+    }
+    let h = held_with(&[(Class::SlotGrow, 0), (Class::Heap, 0)]);
+    assert!(
+        h.check(Class::SlotList, 0).is_ok(),
+        "under SLOTGROW and HEAP"
+    );
+    assert!(!Class::SlotList.allows_two() && !Class::SlotList.reentrant());
+    assert!(held_with(&[(Class::SlotList, 0)])
+        .check(Class::SlotList, 1)
+        .is_err());
 }
 
 // ---- OSP2: a pin (an epoch read section) is held like a lock for one rule: no switch point inside it ----

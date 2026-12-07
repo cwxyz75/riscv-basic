@@ -419,11 +419,23 @@ impl HandleTable {
         reg: &mut Registry<T>,
         h: Handle,
     ) -> Result<(), Status> {
+        let entry = self.close_entry(reg, h)?;
+        reg.release_bounded(entry.obj, crate::object::RELEASE_UNITS);
+        Ok(())
+    }
+
+    /// The first half of a close (OSP5: `handle_close` with no `OBJ0`, `ipc::hot::close`): the handle out of the table and its removal told to `reg`
+    /// (the observers registered through it are woken, and its bindings noted for ending, `Barrier::handle_gone`); the entry, whose reference is now the
+    /// caller's to release. BAD_HANDLE, and nothing changed, for a handle the table does not hold.
+    pub fn close_entry<B: Barrier + ?Sized>(
+        &mut self,
+        reg: &mut B,
+        h: Handle,
+    ) -> Result<Entry, Status> {
         let slot = self.decode(h).ok_or(Status::BadHandle)?;
         let entry = self.remove(slot);
         reg.handle_gone(entry.obj, self.id, h.0);
-        reg.release_bounded(entry.obj, crate::object::RELEASE_UNITS);
-        Ok(())
+        Ok(entry)
     }
 
     /// The rights of a duplicate or a replacement: `SAME`, or a subset of the source's that the object's kind may hold (H3, AC2). A source holds only

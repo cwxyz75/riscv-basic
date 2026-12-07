@@ -1,6 +1,7 @@
 //! The hot calls with **no `OBJ0`** (OSP4 part 3; SCHED-SMP-SPEC amendment of 2026-12-04 (b)): `channel_write`, `channel_read`, `channel_read_txid`,
 //! `channel_call`, `socket_write`, `socket_read`, `socket_shutdown`, `event_signal`, `port_queue`, `port_wait` (`port_wait_many`) and `object_wait`,
-//! reached from the trap handler's quiet path (`arch::trap::lock_free_syscall`) as `futex_wait` is. Each runs `kcore::ipc::hot` over a view of the
+//! and since OSP5 item 5 object creation and the last close: `channel_create`, `event_create`, `port_create`, `timer_create`, `vmo_create` (the
+//! object; its store is made before, in its own section under the memory locks) and `handle_close` (`create_hot`, `close_hot`), reached from the trap handler's quiet path (`arch::trap::lock_free_syscall`) as `futex_wait` is. Each runs `kcore::ipc::hot` over a view of the
 //! registry's shared part (`View`: the slot cells, each slot under its own lock) with an answer of this call's own, and the caller's handle table
 //! under its `HT`, taken **before** any object lock (HT < OBJ) and never under one.
 //!
@@ -15,10 +16,22 @@
 //! is not quiet at entry (the attention word moved, a suspend or interrupt pending anywhere, a copy-on-write sync owed, a pager notice pending); a
 //! 32-bit argument too wide; a size over its limit; a thread not yet admitted to the observers (for a wait: the full path admits it once); a staging
 //! failure (a bad pointer, a page a pager owes, no memory: the full path reports the error in the order SYSCALLS.md gives); a copy out that failed, or
-//! a read whose process was marked or whose thread was interrupted during its copy (the hot read put everything back); `HotError::Full` (an allocation under a lock, a credit owed, a port to prune); a wait that ended for an interrupt or
+//! a read whose process was marked or whose thread was interrupted during its copy (the hot read put everything back); `HotError::Full` (an allocation under a lock, a credit owed, a port to prune,
+//! a creation the table, the job's quota or policy, the registry's room or its lists' room refuses, or one past the collector's trigger: the full path
+//! reports the refusal or starts the collector); a creation under memory pressure; a LARGE or physical `vmo_create`, or one whose arguments the full path
+//! refuses; a wait that ended for an interrupt or
 //! a move of the attention word (the registration is forgotten first). Each is cold. A `channel_call` whose request was queued cannot be made again:
 //! its fallbacks after the send (an interrupt, a kill, a stop, a reply whose copy failed, a re-registration with no room) end on the full path's reply
 //! half (`waits::call_reply`, under `OBJ0`), which reports as the full call always has.
+//!
+//! **Creation and the last close (OSP5 item 5).** A create resolves its payer (the caller's job, or the one a `JOB` handle names) under `HT` and
+//! keeps a use of the job until the call ends (`payer_take`, `payer_give`: a job's ledger slot is reused once its record is freed), makes its slots
+//! and queues before `HT` (`CreateRoom`, given back if unused), and then under `HT` and one pin admits, charges the job under
+//! `JOBS`, places and inserts (SW1). A close removes the handle under `HT` and, when it was the last reference of an object `release_hot` finds
+//! simple (`hot_ok`: a kind the hot path destroys, no handles queued in it, no close watch, not tracked, not a CPU-clock timer), destroys it in the same
+//! pin, its observers drained and its bindings told in place (`View::destroyed`); the credit back to
+//! the job (`JOBS`), a VMO's store and the body's drop come after every lock. A close the hot path finds not simple pushes the release into the
+//! answer, which ends on the full path's bounded release (`finish_full`, under `OBJ0`): the handle is already gone, so the close is never made twice.
 //!
 //! **Staging (K6).** A write's bytes and handle words are copied in before any lock. A read holds its message (`hot::HeldRead`: its bytes moved out
 //! under the end's lock, every other read skips it), copies the bytes with **no lock held** (in `COPY_CHUNK` pieces with a window between), and only
@@ -39,18 +52,29 @@ use kcore::ipc::hot;
 use kcore::ipc::HotError;
 use kcore::observe::{Answer, ObsKind, View};
 
-/// The timers the hot views carry: an empty set of the kernel's (none of the hot calls reaches a timer: `event_signal` is an event's, the rest are
-/// channels', sockets' and ports'). Made once at boot (`init`) and kept for good.
+/// The timers the hot views carry: a set over the kernel's timer queues (OSP5: `timer_create` enters a new timer in its hart's queue, and the last
+/// `handle_close` of one takes it out, `TimerSet::queues`; the CPU list stays the registry's, and a timer on a CPU clock is closed on the full path).
+/// An empty set from `init` until the queues exist (`set_timer_queues`, at boot); each kept for good.
 static HOT_TIMERS: core::sync::atomic::AtomicPtr<kcore::timer::TimerSet> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
-/// Make the hot calls' timer set (boot, once, with the user state).
+/// Make the hot calls' timer set (boot, once, with the user state): with no queues yet (a hot `timer_create` goes to the full path until they exist).
 pub(super) fn init() {
     let t = alloc::boxed::Box::leak(alloc::boxed::Box::new(kcore::timer::TimerSet::new()));
     HOT_TIMERS.store(t, Ordering::Release);
 }
 
-fn hot_timers() -> Option<&'static kcore::timer::TimerSet> {
+/// The hot calls' timer set over the kernel's queues (boot, once, from `timers::init`, before any timer is made): the share of the queues the
+/// registry's set holds too.
+pub(super) fn set_timer_queues(qs: alloc::sync::Arc<kcore::timer::Queues>) {
+    let mut set = kcore::timer::TimerSet::new();
+    if set.set_queues(qs).is_ok() {
+        let t = alloc::boxed::Box::leak(alloc::boxed::Box::new(set));
+        HOT_TIMERS.store(t, Ordering::Release);
+    }
+}
+
+pub(super) fn hot_timers() -> Option<&'static kcore::timer::TimerSet> {
     let p = HOT_TIMERS.load(Ordering::Acquire);
     // SAFETY: null, or the leaked box `init` stored (never freed, never written after it is published).
     unsafe { p.as_ref() }
@@ -71,6 +95,13 @@ pub fn is_hot(n: usize) -> bool {
             | nr::PORT_QUEUE
             | nr::PORT_WAIT_MANY
             | nr::OBJECT_WAIT
+            // (OSP5: creation and the last close with no `OBJ0`)
+            | nr::CHANNEL_CREATE
+            | nr::EVENT_CREATE
+            | nr::PORT_CREATE
+            | nr::TIMER_CREATE
+            | nr::VMO_CREATE
+            | nr::HANDLE_CLOSE
     )
 }
 
@@ -84,6 +115,14 @@ struct Ctx {
     seen: u64,
     /// The thread may have left this hart (a sleep, or a window of a long copy): the return publishes again (`activate_current_quiet`).
     moved: bool,
+    /// The hart's published process at entry (`cur_pid`): a switch clears it (`thread::reschedule`, `kcore::attention::leave`), so the return finds
+    /// another value exactly when the thread was switched somewhere in the call that did not set `moved` (a window of the full path's release that a
+    /// last close hands over, `finish_full`; the cleanup after it), and publishes again.
+    pid: u64,
+    /// The hart's page-table register at entry: a call that installs another table with no switch (a last close handed to the full path that tears down a
+    /// never-started child process, whose `lifecycle::teardown` loads the kernel's table first) leaves a different value, and the return installs the
+    /// thread's own space again (`activate_current_quiet`).
+    table: u64,
 }
 
 impl Ctx {
@@ -125,6 +164,8 @@ fn enter() -> Option<Ctx> {
         timers: hot_timers()?,
         seen,
         moved: false,
+        pid: me.cur_pid.load(Ordering::Relaxed),
+        table: crate::arch::aspace_current(),
     })
 }
 
@@ -237,6 +278,12 @@ fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         nr::PORT_QUEUE => port_queue_hot(cx, ans, a),
         nr::PORT_WAIT_MANY => port_wait_hot(cx, ans, a),
         nr::OBJECT_WAIT => object_wait_hot(cx, ans, a),
+        nr::HANDLE_CLOSE => close_hot(cx, ans, Handle(a[0])),
+        nr::CHANNEL_CREATE
+        | nr::EVENT_CREATE
+        | nr::PORT_CREATE
+        | nr::TIMER_CREATE
+        | nr::VMO_CREATE => create_hot(cx, ans, n, a),
         _ => Out::Fallback,
     }
 }
@@ -307,27 +354,58 @@ fn deliver(cx: &Ctx, ans: &mut Answer, sync: bool) {
 }
 
 /// What a hot call left for the full path (`Answer::gone`, `Answer::release`), finished under `OBJ0` (cold: a moved handle whose object has
-/// bindings, a failed copy whose end was destroyed).
+/// bindings, a failed copy whose end was destroyed, a close the hot path does not destroy: `ipc::hot::close`). As `handle_close` pays a close (T206,
+/// KW1): each reference released with a bounded slice, what that leaves owed paid a slice per section with a window between; then the reap of the job
+/// exception channels a close may have ended (EX2, KSC4: a close watch fired), paid the same way; then `notify` (the graveyard's cleanup, the wakes).
 #[cold]
 #[inline(never)]
 fn finish_full(ans: &mut Answer) {
-    crate::bkl::lock();
-    with_state(|s| {
+    let units = kcore::object::RELEASE_UNITS;
+    let mut owed = locked_state(|s| {
         s.objs.absorb_gone(ans);
         for &o in ans.release().iter() {
-            s.objs.release(o);
+            s.objs.release_bounded(o, units);
         }
+        s.objs.owed() > 0
     });
-    crate::bkl::unlock();
+    while owed {
+        crate::irq::window();
+        owed = locked_state(|s| !s.objs.release_step(units));
+    }
+    if locked_state(|s| {
+        ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
+        s.objs.owed() > 0
+    }) {
+        while locked_state(|s| !s.objs.release_step(units)) {
+            crate::irq::window();
+        }
+    }
     notify();
+    // (what the full path's call does after `syscall`, with no lock held: a vector's revoke and a device domain's destruction that the burial began are
+    // completed before the call returns (IOMMU6, IOMMU7: `iommu::drain`), and a dying space's drain and a pager's notice are made; `msi_revoke_stops_the_vector`
+    // found the vector still live after a hot close. A switch it makes is seen by `tail`)
+    super::calls::cow_sync();
 }
 
 /// The return to user mode of a hot call: with no lock when nothing asks for it (a switch a wake asked for is made here with no lock, as a quiet
 /// sleep's; then the heap above its mark, nothing owed, and the thread's space still installed on this hart or installed again from its own record);
 /// otherwise the full return.
 fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
+    // (a switch anywhere in the call, one that set no `moved` included: the full path's release a close handed over has windows, `finish_full`, and a
+    // switch there leaves this hart on the kernel's table or another process's, and its `cur_as` another process's. Returning to user mode without
+    // installing the thread's own space made the instruction after the `ecall` fault for ever, each fault "resolved" in the space `cur_as` named: the
+    // hang of `smp_churn_stress` at two harts. A switch clears `cur_pid`, so a value other than the entry's says the thread moved, interrupts off for
+    // the read as `current_pid` does)
+    let was = crate::irq::save_and_disable();
+    // (and a table installed with no switch: `lifecycle::teardown` of a never-started child whose process handle was the closed one loads the kernel's
+    // table, and a quiet return on it faulted at the instruction after the `ecall` for ever, each fault "resolved" in the space `cur_as` named: the
+    // same hang at one hart)
+    let switched = crate::percpu::this().cur_pid.load(Ordering::Relaxed) != cx.pid
+        || cx.pid == 0
+        || crate::arch::aspace_current() != cx.table;
+    crate::irq::restore(was);
     // (a wake that asked this hart to switch: the switch with no lock, as a quiet sleep's; the thread may come back on another hart)
-    let mut moved = cx.moved;
+    let mut moved = cx.moved || switched;
     if thread::need_resched_pending() {
         thread::preempt_point();
         moved = true;
@@ -1254,4 +1332,239 @@ fn call_cold(call: &ksys::Call) -> Reply {
     call_end(thread::current());
     notify();
     r
+}
+
+/// `handle_close(h)` with no `OBJ0` (OSP5): the close under the caller's `HT` in one pin (`hot::close`: the handle out, its reference dropped, the
+/// object destroyed here when nothing of the full path is needed); then, with no lock, the destroyed object's credit applied to its job (`JOBS`), a
+/// destroyed VMO's store reference released (`vmofam::release_vmo`, as the graveyard's cleanup does), its body dropped, and the wakes made; a close the
+/// hot path handed over (`Answer::release`: queued handles, a close watch, a kind whose going is the owner's) is finished on the full path in this
+/// call (`deliver`, `finish_full`). BAD_HANDLE is answered here. Then this hart's epoch work (the slots a destruction retired, two epochs on).
+#[inline(never)]
+fn close_hot(cx: &mut Ctx, ans: &mut Answer, h: Handle) -> Out {
+    let r = close_and_free(cx, ans, h);
+    deliver(cx, ans, false);
+    klock::kdomain::reclaim_slots();
+    reply_of(r.map(|()| (None, None)))
+}
+
+/// The close of [`close_hot`] and what it leaves done after its locks: the credit, a VMO's store, the body dropped. A frame of its own (KT13: a body
+/// is large).
+#[inline(never)]
+fn close_and_free(cx: &mut Ctx, ans: &mut Answer, h: Handle) -> Result<(), HotError> {
+    let mut closed = hot::Closed::default();
+    let r = close_locked(cx, ans, h, &mut closed);
+    if let Some(credit) = closed.credit {
+        ipc::apply_credit(&mut kmem::lazy_jobs(), credit);
+    }
+    if let Some(id) = closed.vmo {
+        crate::vmofam::release_vmo(id);
+    }
+    // (the body, a queue's messages or a port's slab, is freed with no lock held, as `closed` goes)
+    r
+}
+
+/// The locked part of [`close_hot`]: the caller's `HT`, one pin, `hot::close` into `closed`. A frame of its own (KT13).
+#[inline(never)]
+fn close_locked(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    h: Handle,
+    closed: &mut hot::Closed,
+) -> Result<(), HotError> {
+    let mut g = cx.ht.lock();
+    let _pin = klock::kdomain::pin();
+    let mut v = View::new(cx.shared, cx.timers, ans);
+    hot::close(&mut v, &mut g, h, closed)
+}
+
+/// What a hot creation makes before its locks besides its room (OSP5): a VMO's store half, a timer's room in the queues.
+struct Made {
+    /// A `vmo_create`'s VMO and its handle's rights (`ksys::vmo_create_store`), given back if the object is not made.
+    vmo: Option<(u64, Rights)>,
+    /// A `timer_create`'s room in every hart's queue (`TimerSet::reserve`), given back if the timer is not made.
+    timer: bool,
+}
+
+/// The creating calls with no `OBJ0` (OSP5): `channel_create(job)`, `event_create(job)`, `port_create(job)`, `timer_create(job)` and a non-LARGE
+/// `vmo_create(bytes, job, flags)`. In order: a memory-pressure level other than NORMAL falls back (SFU7: the full path's creation asks for a pass);
+/// a VMO's arguments are looked at (any refusal falls back: the full path reports it first); the payer (`hot_payer`: 0 the caller's own job, read
+/// from its process's header with no lock; a job handle resolved under the caller's `HT`, its BAD_HANDLE, WRONG_TYPE and ACCESS_DENIED answered here;
+/// the policy's admission and a use of the job held to the end of the call, `payer_take`/`payer_give`, a refusal of which falls back); then everything allocated **before any lock** (the slots, the queues or the
+/// slab, a timer's room in the queues and its hart, a VMO's store half in a memory session of its own); then the creation under the caller's `HT` in
+/// one pin (`hot::*_create`: a refusal is `Full` with nothing changed, and what was made before the locks is given back); then the wakes and this
+/// hart's epoch work.
+#[inline(never)]
+fn create_hot(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
+    if crate::ledger::PRESSURE.level() != kcore::pressure::Level::Normal {
+        return Out::Fallback;
+    }
+    let (value, kind) = match n {
+        nr::CHANNEL_CREATE => (a[0], abi::deny::CHANNEL),
+        nr::EVENT_CREATE => (a[0], abi::deny::EVENT),
+        nr::PORT_CREATE => (a[0], abi::deny::PORT),
+        nr::TIMER_CREATE => (a[0], abi::deny::TIMER),
+        _ if ksys::vmo_create_hot_args(&a) => (a[1], abi::deny::VMO),
+        _ => return Out::Fallback,
+    };
+    let payer = match hot_payer(cx, value, kind) {
+        Ok(Some(p)) => p,
+        Ok(None) => return Out::Fallback,
+        Err(s) => return Out::Done(fail(s)),
+    };
+    let made = create_made(cx, ans, n, &a, payer);
+    // (the use of the job `hot_payer` took, given back on every path: the charge, if any, was made while it was held)
+    hot::payer_give(&mut kmem::lazy_jobs(), payer);
+    let Some(r) = made else {
+        return Out::Fallback;
+    };
+    deliver(cx, ans, false);
+    klock::kdomain::reclaim_slots();
+    reply_of(r)
+}
+
+/// The room of [`create_hot`] and what else it makes before its locks, the creation, and what a refusal gives back (the slots go back when the room
+/// is dropped). `None`: nothing could be made (the full path makes the call). A frame of its own (KT13).
+#[inline(never)]
+fn create_made(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    n: usize,
+    a: &[u64; 6],
+    payer: kcore::job::Payer,
+) -> Option<NewHandles> {
+    let mut room = room_for(cx, n)?;
+    // (the room's unused slots go back as it goes)
+    create_in(cx, ans, (n, a), payer, &mut room)
+}
+
+/// [`create_made`] with its room: what else is made before the locks, the creation, and what a refusal gives back. A frame of its own (KT13).
+#[inline(never)]
+fn create_in(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    (n, a): (usize, &[u64; 6]),
+    payer: kcore::job::Payer,
+    room: &mut hot::CreateRoom<'static>,
+) -> Option<NewHandles> {
+    let made = make_more(cx, n, a, payer)?;
+    let r = create_locked(cx, ans, n, room, made.vmo, payer);
+    if r.is_err() {
+        unmake(cx, &made);
+    }
+    Some(r)
+}
+
+/// The handles' numbers a creation answers (one, or a channel's two), or its refusal.
+type NewHandles = Result<(Option<u64>, Option<u64>), HotError>;
+
+/// The room of a creation of syscall `n`'s kind (`None`: the store could not grow, or a queue or slab not made).
+#[inline(never)]
+fn room_for(cx: &Ctx, n: usize) -> Option<hot::CreateRoom<'static>> {
+    match n {
+        nr::CHANNEL_CREATE => hot::CreateRoom::channel(cx.shared),
+        nr::PORT_CREATE => hot::CreateRoom::port(cx.shared),
+        _ => hot::CreateRoom::one(cx.shared),
+    }
+    .ok()
+}
+
+/// The locked part of [`create_hot`]: the caller's `HT`, one pin, the kind's `hot::*_create` over the room made before (a timer's home and slack read
+/// here, `thread::timer_env`). The new handles' numbers. A frame of its own (KT13).
+#[inline(never)]
+fn create_locked(
+    cx: &mut Ctx,
+    ans: &mut Answer,
+    n: usize,
+    room: &mut hot::CreateRoom<'static>,
+    vmo: Option<(u64, Rights)>,
+    payer: kcore::job::Payer,
+) -> Result<(Option<u64>, Option<u64>), HotError> {
+    let env = if n == nr::TIMER_CREATE {
+        thread::timer_env(nr::TIMER_CREATE)
+    } else {
+        kcore::timer::Env::default()
+    };
+    let mut g = cx.ht.lock();
+    let _pin = klock::kdomain::pin();
+    let mut v = View::new(cx.shared, cx.timers, ans);
+    let jobs = &mut kmem::lazy_jobs();
+    match (n, vmo) {
+        (nr::CHANNEL_CREATE, _) => hot::channel_create(&mut v, &mut g, room, payer, jobs)
+            .map(|(x, y)| (Some(x.0), Some(y.0))),
+        (nr::EVENT_CREATE, _) => {
+            hot::event_create(&mut v, &mut g, room, payer, jobs).map(|h| (Some(h.0), None))
+        }
+        (nr::PORT_CREATE, _) => {
+            hot::port_create(&mut v, &mut g, room, payer, jobs).map(|h| (Some(h.0), None))
+        }
+        (nr::TIMER_CREATE, _) => {
+            hot::timer_create(&mut v, &mut g, room, &env, payer, jobs).map(|h| (Some(h.0), None))
+        }
+        (_, Some(vmo)) => hot::vmo_object_create(&mut v, &mut g, room, vmo, payer, jobs)
+            .map(|h| (Some(h.0), None)),
+        _ => Err(HotError::Full(ipc::Full::Refused)),
+    }
+}
+
+/// The payer of a hot creation (AC4, SYSCALLS.md P5), resolved under the caller's `HT` and held (`hot::payer_take`): `value` 0 is the caller's own
+/// job (its process's header, read in a pin with no lock: OSP5 item 3); any other value a job handle with MANAGE, looked up in the caller's table
+/// under its lock (`Err`: BAD_HANDLE, WRONG_TYPE or ACCESS_DENIED, the call's answer). Then, in one take of `JOBS` (after `HT`), the job's creation
+/// policy admits `kind` (`Jobs::admit`) and a use of the job is taken, which [`create_hot`] gives back (`hot::payer_give`) on every path after the
+/// creation: so a close of the job's last handle and a `job_create` that reuses its ledger slot cannot move the charge to another job (review of
+/// OSP5, finding 1). `Ok(None)`: the full path (no published process, or the policy refused: the full path answers in its order; no use is held).
+/// A frame of its own (KT13).
+#[inline(never)]
+fn hot_payer(cx: &Ctx, value: u64, kind: u64) -> Result<Option<kcore::job::Payer>, Status> {
+    let Some(pid) = super::current_pid() else {
+        return Ok(None);
+    };
+    let g = cx.ht.lock();
+    let pin = klock::kdomain::pin();
+    let Some(own) = super::proc_head(pid, &pin).map(|p| p.job()) else {
+        return Ok(None);
+    };
+    hot::payer_take(
+        cx.shared.cells(),
+        &g,
+        (own, value, kind),
+        &mut kmem::lazy_jobs(),
+    )
+}
+
+/// What a hot creation makes before its locks besides its room (`Made`): a timer's room in every hart's queue, a VMO's store half. `None`: no queues
+/// yet, or a VMO's store refused (the full path makes the call and reports). A frame of its own (KT13).
+#[inline(never)]
+fn make_more(cx: &Ctx, n: usize, a: &[u64; 6], payer: kcore::job::Payer) -> Option<Made> {
+    let mut made = Made {
+        vmo: None,
+        timer: false,
+    };
+    if n == nr::TIMER_CREATE {
+        cx.timers.reserve().ok()?;
+        made.timer = true;
+    }
+    if n == nr::VMO_CREATE {
+        made.vmo = Some(vmo_store(a, payer)?);
+    }
+    Some(made)
+}
+
+/// A hot `vmo_create`'s store half, in a memory session of its own before any lock (`ksys::vmo_create_store`). A frame of its own (KT13: a session is
+/// large).
+#[inline(never)]
+fn vmo_store(a: &[u64; 6], payer: kcore::job::Payer) -> Option<(u64, Rights)> {
+    let mut mem = crate::vmofam::Session::call();
+    ksys::vmo_create_store(&mut mem, a, payer).ok()
+}
+
+/// What a refused hot creation made before its locks given back (the slots go back when the room is dropped).
+#[inline(never)]
+fn unmake(cx: &Ctx, made: &Made) {
+    if made.timer {
+        cx.timers.unreserve();
+    }
+    if let Some((id, _)) = made.vmo {
+        let mut mem = crate::vmofam::Session::call();
+        ksys::vmo_create_unmake(&mut mem, id);
+    }
 }

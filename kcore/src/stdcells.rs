@@ -8,8 +8,9 @@
 //! reaches a second object instead of deadlocking on it. Under loom and shuttle the checker's mutexes are taken plainly (their threads are not OS
 //! threads, so the per-thread count is not kept).
 //!
-//! Unlike the kernel's store, a `push` here makes its cell (an allocation): the tests that fail allocations one at a time build their registries
-//! over the kernel's kind of store instead (`ksys::host_kobjs`).
+//! Unlike the kernel's store, this one grows by one cell at a time (a chunk of one slot) and keeps its free slots on one list behind a lock, with no
+//! per-hart caches and no epoch: a freed slot is free at once (`retire_free` is `give_free`), last freed first, as the registry's single free list was.
+//! The tests that fail allocations one at a time build their registries over the kernel's kind of store instead (`ksys::host_kobjs`).
 
 extern crate std;
 
@@ -37,6 +38,8 @@ struct Cell<T: Object> {
 /// A [`SlotCells`] over standard mutexes, for the host tests.
 pub struct StdCells<T: Object> {
     cells: RwLock<Vec<Arc<Cell<T>>>>,
+    /// The free slots, last freed on top.
+    free: Mutex<Vec<u32>>,
 }
 
 impl<T: Object> Default for StdCells<T> {
@@ -49,12 +52,23 @@ impl<T: Object> StdCells<T> {
     pub fn new() -> StdCells<T> {
         StdCells {
             cells: RwLock::new(Vec::new()),
+            free: Mutex::new(Vec::new()),
         }
     }
 
     fn cell(&self, i: u32) -> Option<Arc<Cell<T>>> {
         let cells = self.cells.read().unwrap_or_else(|e| e.into_inner());
         cells.get(i as usize).cloned()
+    }
+
+    /// `f` on the free list, under its lock (a plain take: it is not a slot, and two threads may want it at once).
+    #[allow(clippy::unwrap_used)] // INVARIANT: host tests only; a poisoned lock is a test that already failed
+    fn free_list<R>(&self, f: impl FnOnce(&mut Vec<u32>) -> R) -> R {
+        #[cfg(not(any(loom, shuttle)))]
+        let mut g = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(any(loom, shuttle))]
+        let mut g = self.free.lock().unwrap();
+        f(&mut g)
     }
 }
 
@@ -126,23 +140,40 @@ where
         self.cells.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    fn reserve(&self, total: usize) -> Result<(), crate::fmap::NoMem> {
+    fn take_free(&self) -> Option<u32> {
+        if let Some(i) = self.free_list(|f| f.pop()) {
+            return Some(i);
+        }
+        // (no free slot: the table grows by one, a chunk of one slot)
         let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
-        let more = total.saturating_sub(cells.len());
-        cells.try_reserve(more).map_err(|_| crate::fmap::NoMem)
-    }
-
-    #[allow(clippy::expect_used)] // INVARIANT: host tests only; four billion slots are not made
-    fn push(&self, slot: Slot<T>) -> u32 {
-        let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
-        let i = u32::try_from(cells.len()).expect("a slot index fits in 32 bits");
+        let i = u32::try_from(cells.len()).ok()?;
+        cells.try_reserve(1).ok()?;
+        // (the free list has room for every cell, so a give, which a destruction makes, never allocates: KT9)
+        let need = cells.len().saturating_add(1);
+        self.free_list(|f| {
+            let more = need.saturating_sub(f.len());
+            f.try_reserve(more).ok()
+        })?;
         cells.push(Arc::new(Cell {
             word: AtomicU64::new(crate::object::pub_word(0, false)),
             mark: AtomicU64::new(0),
-            slot: Mutex::new(slot),
+            slot: Mutex::new(Slot::vacant()),
             q: Mutex::new(QCell::default()),
         }));
-        i
+        Some(i)
+    }
+
+    fn give_free(&self, i: u32) {
+        self.free_list(|f| f.push(i));
+    }
+
+    fn retire_free(&self, i: u32) {
+        // (no epoch here: the host's worlds read slots under the registry's own lock)
+        self.give_free(i);
+    }
+
+    fn chunks(&self) -> usize {
+        self.len()
     }
 
     fn published(&self, i: u32) -> Option<u64> {
@@ -203,6 +234,8 @@ where
 /// cell taken twice panics, as in a plain host build. Not for a model whose threads reach the registry concurrently: use [`StdCells`].
 pub struct SerialCells<T: Object> {
     cells: std::sync::RwLock<Vec<Arc<SerialCell<T>>>>,
+    /// The free slots, last freed on top (as [`StdCells`]'s).
+    free: std::sync::Mutex<Vec<u32>>,
 }
 
 struct SerialCell<T: Object> {
@@ -222,6 +255,7 @@ impl<T: Object> SerialCells<T> {
     pub fn new() -> SerialCells<T> {
         SerialCells {
             cells: std::sync::RwLock::new(Vec::new()),
+            free: std::sync::Mutex::new(Vec::new()),
         }
     }
 
@@ -252,23 +286,39 @@ where
         self.cells.read().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    fn reserve(&self, total: usize) -> Result<(), crate::fmap::NoMem> {
+    fn take_free(&self) -> Option<u32> {
+        if let Some(i) = self.free.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return Some(i);
+        }
         let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
-        let more = total.saturating_sub(cells.len());
-        cells.try_reserve(more).map_err(|_| crate::fmap::NoMem)
-    }
-
-    #[allow(clippy::expect_used)] // INVARIANT: host tests only; four billion slots are not made
-    fn push(&self, slot: Slot<T>) -> u32 {
-        let mut cells = self.cells.write().unwrap_or_else(|e| e.into_inner());
-        let i = u32::try_from(cells.len()).expect("a slot index fits in 32 bits");
+        let i = u32::try_from(cells.len()).ok()?;
+        cells.try_reserve(1).ok()?;
+        // (room on the free list for every cell, as [`StdCells`]'s: a give never allocates)
+        let need = cells.len().saturating_add(1);
+        {
+            let mut f = self.free.lock().unwrap_or_else(|e| e.into_inner());
+            let more = need.saturating_sub(f.len());
+            f.try_reserve(more).ok()?;
+        }
         cells.push(Arc::new(SerialCell {
             word: core::sync::atomic::AtomicU64::new(crate::object::pub_word(0, false)),
             mark: core::sync::atomic::AtomicU64::new(0),
-            slot: std::sync::Mutex::new(slot),
+            slot: std::sync::Mutex::new(Slot::vacant()),
             q: std::sync::Mutex::new(QCell::default()),
         }));
-        i
+        Some(i)
+    }
+
+    fn give_free(&self, i: u32) {
+        self.free.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+    }
+
+    fn retire_free(&self, i: u32) {
+        self.give_free(i);
+    }
+
+    fn chunks(&self) -> usize {
+        self.len()
     }
 
     fn published(&self, i: u32) -> Option<u64> {

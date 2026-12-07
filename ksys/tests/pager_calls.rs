@@ -97,6 +97,30 @@ fn world() -> W {
 }
 
 impl W {
+    /// Close process 1's handle `pager` to a pager object, its last, and do what the kernel does with the objects that destruction leaves (`bury`): each
+    /// destroyed pager's body (its id and its request channel's kernel end, OSP5 item 4) goes to `pager_destroyed`. Returns the bodies.
+    fn destroy_pager(&mut self, pager: u64) -> Vec<ipc::PagerObj> {
+        let p = self.us.procs.get_mut(&1).unwrap();
+        p.handles
+            .held_mut()
+            .close(&mut self.us.objs, Handle(pager))
+            .unwrap();
+        let mut bodies = Vec::new();
+        for obj in self.us.objs.drain_dead() {
+            if let ipc::KObj::Pager(b) = obj {
+                bodies.push(b);
+            }
+        }
+        for &b in &bodies {
+            pager_destroyed(
+                &mut self.us,
+                &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
+                b,
+            );
+        }
+        bodies
+    }
+
     /// A VMO handle in process 1 for store id `id`.
     fn vmo_handle(&mut self, id: u64, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
@@ -275,17 +299,54 @@ fn a_failure_wakes_the_waiters_with_the_status_and_asks_nothing_again_until_some
     assert_eq!(w.requests().len(), 1, "a new wait asks again");
 }
 
+/// OSP5 item 4 (OD316): the kernel's end of a pager's request channel is the pager object's own state, under its lock: found through the object (the pager's
+/// id names the object, `Pagers::object`), a channel end in the kernel's table whose peer is the user end the caller got, and handed over with the object's
+/// body when the object is destroyed, which closes it; then the pager names no object and no end.
+#[test]
+fn a_pager_s_request_channel_end_is_its_object_s_and_goes_with_it() {
+    let mut w = world();
+    let obj = w.us.pagers.object(1).expect("the pager names its object");
+    let p1 = w.us.procs.get(&1).unwrap();
+    assert_eq!(
+        p1.handles.held_ref().get(Handle(w.pager)).unwrap().obj,
+        obj,
+        "the object the caller's handle names"
+    );
+    let end = ipc::pager_end(&w.us.objs, obj).expect("the object keeps its end");
+    assert_eq!(pager_end(&w.us, 1), Some(end));
+    let kobj =
+        w.us.ktable
+            .get(end)
+            .expect("a handle in the kernel's table")
+            .obj;
+    let user = p1.handles.held_ref().get(Handle(w.chan)).unwrap().obj;
+    assert_eq!(
+        w.us.objs
+            .with_obj(kobj, |o| kcore::object::Object::peer(o))
+            .flatten(),
+        Some(user),
+        "the other end of the caller's channel"
+    );
+    let pager = w.pager;
+    let bodies = w.destroy_pager(pager);
+    assert_eq!(
+        bodies,
+        vec![ipc::PagerObj { id: 1, end }],
+        "the body brings the end"
+    );
+    assert!(w.us.ktable.get(end).is_err(), "the end is closed");
+    assert_eq!(w.us.pagers.object(1), None);
+    assert_eq!(pager_end(&w.us, 1), None);
+}
+
 #[test]
 fn a_destroyed_pager_fails_every_wait_and_refuses_new_ones() {
     let mut w = world();
     let (vmo, _) = w.pager_vmo(1, 4);
     w.begin(10, vmo, 0).unwrap();
     w.begin(11, vmo, 1).unwrap();
-    pager_destroyed(
-        &mut w.us,
-        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        1,
-    );
+    let pager = w.pager;
+    assert_eq!(w.destroy_pager(pager).len(), 1, "the pager's object went");
     assert_eq!(w.woken(), vec![10, 11]);
     assert_eq!(pager_wait_end(&mut w.us, 10), Some(Err(Status::PeerClosed)));
     assert_eq!(pager_wait_end(&mut w.us, 11), Some(Err(Status::PeerClosed)));
@@ -899,11 +960,9 @@ fn the_index_of_dead_pager_channels_equals_the_scan_after_random_operations() {
             3 => {
                 let i = pick % made.len();
                 if !gone[i] {
-                    pager_destroyed(
-                        &mut w.us,
-                        &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-                        i as u64 + 1,
-                    );
+                    let b = w.destroy_pager(made[i].0);
+                    assert_eq!(b.len(), 1, "step {step}: the pager's object went");
+                    assert_eq!(b[0].id, i as u64 + 1);
                     gone[i] = true;
                 }
             }
@@ -941,6 +1000,8 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
     let mut w = world();
     let (vmo, _) = w.pager_vmo(1, 4);
     w.begin(10, vmo, 0).unwrap();
+    // (the kernel's end, read through the pager's object before any section: OSP5 item 4)
+    let end = pager_end(&w.us, 1).unwrap();
     {
         // (the control: a section that reached the family and the ledger, left open, makes the close of the kernel's end panic)
         let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
@@ -950,7 +1011,6 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
             page: 0,
         });
         mem.jobs();
-        let end = *w.us.pager_ends.get(&1).unwrap();
         let ksys::UserState { objs, ktable, .. } = &mut w.us;
         let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ipc::channel_peer_closed(objs, ktable, end)
@@ -966,11 +1026,9 @@ fn a_dead_pager_s_section_ends_before_its_channel_is_closed() {
         page: 0,
     });
     mem.jobs();
-    pager_destroyed(&mut w.us, &mut mem, 1);
+    // (the body the object's destruction hands over: its id and its end, OSP5 item 4)
+    pager_destroyed(&mut w.us, &mut mem, ipc::PagerObj { id: 1, end });
     drop(mem);
     assert_eq!(w.woken(), vec![10]);
-    assert!(
-        w.us.pager_ends.get(&1).is_none(),
-        "the kernel's end is closed"
-    );
+    assert!(w.us.ktable.get(end).is_err(), "the kernel's end is closed");
 }

@@ -1643,8 +1643,12 @@ fn copy_section<R>(
     })
 }
 
+/// The calling thread's process: the hart's publication when it answers (no lock, `current_pid`: the thread has not switched since its trap), the
+/// thread table otherwise (OSP5 item 3).
 pub(super) fn caller_pid(s: &UserState) -> Result<u64, Status> {
-    s.pid_of(thread::current()).ok_or(Status::BadState)
+    super::current_pid()
+        .or_else(|| s.pid_of(thread::current()))
+        .ok_or(Status::BadState)
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)

@@ -17,7 +17,7 @@ fn requests_are_made_once_and_every_waiter_is_woken_exactly_once() {
         let mut alive: BTreeSet<u64> = BTreeSet::new();
         for id in 1..=2u64 {
             p.reserve_pager().unwrap();
-            p.create(id);
+            p.create(id, kcore::object::ObjId::from_words([0, 1]).unwrap());
             alive.insert(id);
         }
         // the model: who waits for what, what is requested, who got which result
@@ -162,7 +162,7 @@ fn unsent_requests_wait_for_room_in_order_and_go_with_their_pages() {
     let mut p = Pagers::new();
     p.reserve_room(64).unwrap();
     p.reserve_pager().unwrap();
-    p.create(1);
+    p.create(1, kcore::object::ObjId::from_words([0, 1]).unwrap());
     assert!(p.wait(1, 1, 10, 0).unwrap().is_some());
     assert!(p.wait(2, 1, 10, 1).unwrap().is_some());
     assert!(

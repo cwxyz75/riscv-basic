@@ -19,17 +19,23 @@
 //! allocation under a lock (a queue, a call map, a socket buffer or a port's slab full to its capacity) answers [`HotError::Full`] before anything
 //! changed, and the kernel runs the call on the full path, which makes the room.
 //!
-//! **No hot call destroys an object.** References only move: a write moves the sender's handles into the message (detach, queue, finish: the slot is
-//! freed, the reference goes with the message), a read moves them from the message into the reader's table, a refused write restores them, a failed
-//! write of a read's handle numbers puts them back. The one place a reference could be left over (a failed copy whose channel end was destroyed meanwhile, so the message
-//! is gone) does not release it here: it is put in the answer (`Answer::release`) for the full path to release, as the removed handles whose bindings
-//! must end are (`Answer::gone`). The credits of destroyed objects (`Registry::credits`) are only applied by the full path: a hot call that a job's
-//! quota refuses while credits are owed answers `Full(CreditsOwed)`.
+//! **Destruction (OSP5 item 5).** The IPC calls destroy nothing: references only move. A write moves the sender's handles into the message (detach,
+//! queue, finish: the slot is freed, the reference goes with the message), a read moves them from the message into the reader's table, a refused write
+//! restores them, a failed write of a read's handle numbers puts them back. The one place a reference could be left over (a failed copy whose channel
+//! end was destroyed meanwhile, so the message is gone) does not release it here: it is put in the answer (`Answer::release`) for the full path to
+//! release, as the removed handles whose bindings must end are (`Answer::gone`). Only [`close`] destroys, and only a simple object
+//! (`object::release_hot`: its last reference, a kind it destroys, no handles queued in it, no close watch, not tracked, a timer only on the
+//! monotonic clock with the queues at hand; its observers are drained and its bindings told in place, `View::destroyed`); anything else it pushes into the answer for the full path's release. The destruction is the full path's, step for step
+//! (KT9: it allocates nothing; the registry's lists hold room for every live object, `Shared::list_room`), and its credit is handed back in
+//! [`Closed`] for the caller to apply under `JOBS` after every lock. A hot creation that a job's quota refuses while credits are owed answers
+//! `Full(CreditsOwed)`, as a hot call does.
 //!
 //! **The full-path cases** ([`Full`]): `NotObserving` (a registration with the registry not observing), `QueueRoom` (a channel end's queue full to its
 //! capacity), `CallRoom` (a channel end's call map with no room made for a call's entry), `SocketRoom` (a socket buffer that holds bytes and has no room
-//! for the write's), `PortRoom` (a port's slab full to its capacity), `Prune` (a port with bindings of destroyed objects to prune) and `CreditsOwed`.
-//! Each is answered before the call changed anything; each is cured by one run of the full path.
+//! for the write's), `PortRoom` (a port's slab full to its capacity), `Prune` (a port with bindings of destroyed objects to prune), `CreditsOwed`,
+//! `Refused` (a creation the table, the job's policy or quota, the registry's capacity or its lists' room refuses: the full path makes the room or
+//! reports the error in the order SYSCALLS.md gives) and `Collect` (a creation past the collector's trigger, `Shared::trigger_due`: the full path
+//! starts the pass). Each is answered before the call changed anything; each is cured by one run of the full path.
 
 use super::*;
 use crate::observe::{ObsKind, Refused, Via};
@@ -1185,4 +1191,459 @@ pub fn wait_register_at(
         Refused::NoMem => HotError::Full(Full::NotObserving),
     })?;
     Ok((r, entry.obj))
+}
+
+// --- OSP5: creation and the last close with no `OBJ0` ---
+
+/// What a hot creation makes **before any lock** (OSP5): the vacant slots of its objects (taken from the store, whose growth takes `SlotGrow` and
+/// allocates: never under `HT`), and what a kind's body needs allocated (a channel's two first queues, a port's slab). Handed to the creation under the
+/// caller's `HT`; what it did not use goes back to the store when the room is dropped (slots never published: straight to the free list).
+pub struct CreateRoom<'a> {
+    cells: &'a dyn SlotCells<KObj>,
+    slots: [Option<u32>; 2],
+    queues: Option<(VecDeque<Message>, VecDeque<Message>)>,
+    port: Option<PortObj>,
+}
+
+impl<'a> CreateRoom<'a> {
+    /// `n` (at most two) vacant slots of `shared`'s store (NO_MEMORY: the store could not grow), then what `fill` adds. The room is built here only
+    /// (KT13: the constructors return this call's result, no frame holds a second room).
+    fn with_slots(
+        shared: &'a crate::object::Shared<KObj>,
+        n: usize,
+        fill: fn(&mut Self) -> Result<(), Status>,
+    ) -> Result<Self, Status> {
+        let mut room = CreateRoom {
+            cells: shared.cells(),
+            slots: [None, None],
+            queues: None,
+            port: None,
+        };
+        match room.take_slots(n).and_then(|()| fill(&mut room)) {
+            Ok(()) => Ok(room),
+            // (the slots taken go back with the room's drop)
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `n` (at most two) vacant slots into the room (NO_MEMORY: the store could not grow).
+    fn take_slots(&mut self, n: usize) -> Result<(), Status> {
+        for s in self.slots.iter_mut().take(n) {
+            *s = Some(self.cells.take_free().ok_or(Status::NoMemory)?);
+        }
+        Ok(())
+    }
+
+    /// The room of one object with nothing more (an event, a timer, a VMO's object).
+    pub fn one(shared: &'a crate::object::Shared<KObj>) -> Result<Self, Status> {
+        Self::with_slots(shared, 1, |_| Ok(()))
+    }
+
+    /// The room of a channel: two slots and the ends' first queues (`QUEUE_FIRST` messages each).
+    pub fn channel(shared: &'a crate::object::Shared<KObj>) -> Result<Self, Status> {
+        Self::with_slots(shared, 2, Self::fill_queues)
+    }
+
+    /// The ends' first queues into the room. A frame of its own (KT13).
+    #[inline(never)]
+    fn fill_queues(&mut self) -> Result<(), Status> {
+        let a = first_queue()?;
+        let b = first_queue()?;
+        self.queues = Some((a, b));
+        Ok(())
+    }
+
+    /// The room of a port: a slot and its slab, with room for `PORT_FIRST` slots (a hot `port_queue` fills them with no allocation under `PORTQ`).
+    pub fn port(shared: &'a crate::object::Shared<KObj>) -> Result<Self, Status> {
+        Self::with_slots(shared, 1, Self::fill_port)
+    }
+
+    /// The port's slab into the room. A frame of its own (KT13).
+    #[inline(never)]
+    fn fill_port(&mut self) -> Result<(), Status> {
+        let mut port = PortObj::new();
+        port.slots
+            .try_reserve(PORT_FIRST)
+            .map_err(|_| Status::NoMemory)?;
+        self.port = Some(port);
+        Ok(())
+    }
+
+    /// Has the room `n` slots?
+    fn has(&self, n: usize) -> bool {
+        self.slots.iter().filter(|s| s.is_some()).count() >= n
+    }
+
+    /// The next slot (`None`: the room has none left: a caller's mistake, checked by [`CreateRoom::has`] before anything changed).
+    fn take_slot(&mut self) -> Option<u32> {
+        self.slots.iter_mut().find_map(Option::take)
+    }
+}
+
+impl Drop for CreateRoom<'_> {
+    fn drop(&mut self) {
+        for s in self.slots.iter_mut() {
+            if let Some(i) = s.take() {
+                // (never published: no reader can hold it)
+                self.cells.give_free(i);
+            }
+        }
+    }
+}
+
+/// The payer of a creating call (`ipc::payer_of`'s order, OSP5), resolved **under the caller's `HT`** (`table` is the locked table) and **held**:
+/// `value` 0 is the caller's own job `own`; any other value must be a job handle with MANAGE (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, in that order,
+/// the call's answer). Then, in one take of the ledger (`JOBS`, after `HT`), the job's creation policy admits `kind` (`Jobs::admit`; `Ok(None)` on a
+/// refusal: the full path answers in its order) and **a use of the job is taken** (`Jobs::retain`), which the caller gives back with
+/// [`payer_give`] on every path once the creation is made or refused.
+///
+/// Why held: a `JobId` is a slot of the ledger that is reused once the job's record is freed. The handle is found under `HT`, so no close of it can
+/// run meanwhile and its object (which holds a use of the job) is alive at the retain; after it, the record lives until `payer_give` whatever
+/// happens to the job's handles, so the charge made later (after `HT` was let go, or in a VMO's memory session before it) reaches the job the
+/// handle named and never a job made later in the same slot (review of OSP5, finding 1).
+pub fn payer_take(
+    cells: &dyn SlotCells<KObj>,
+    table: &HandleTable,
+    (own, value, kind): (JobId, u64, u64),
+    jobs: &mut dyn JobsAt,
+) -> Result<Option<Payer>, Status> {
+    let job = if value == 0 {
+        own
+    } else {
+        let (_, r) = resolve_in(
+            cells,
+            table,
+            Handle(value),
+            Some(abi::info::kind::JOB),
+            Rights::MANAGE,
+            |o, _| match o {
+                KObj::Job(j) => Ok(j.id),
+                _ => Err(Status::WrongType),
+            },
+        )?;
+        r?
+    };
+    Ok(jobs.at(|j| {
+        let p = j.admit(job, kind).ok()?;
+        #[cfg(not(feature = "fault-hot-payer-unheld"))]
+        j.retain(job);
+        Some(p)
+    }))
+}
+
+/// The use of the job [`payer_take`] took, given back (one take of the ledger, `JOBS`, with no other lock needed): the job's record is freed here
+/// if every other holder let it go meanwhile (its last handle closed and nothing charged to it).
+pub fn payer_give(jobs: &mut dyn JobsAt, payer: Payer) {
+    #[cfg(not(feature = "fault-hot-payer-unheld"))]
+    jobs.at(|j| j.release(payer.job()));
+    #[cfg(feature = "fault-hot-payer-unheld")]
+    let _ = (jobs, payer);
+}
+
+/// The admission of a hot creation of `n` objects of `kind` (each holding `extra` record bytes) charged to `payer` (OSP5), under the caller's `HT` and
+/// in its epoch section, with the full path's checks: each refusal is [`HotError::Full`] with nothing changed (the full path settles what is owed and
+/// answers in its order, and a refusal for room there waits for a pass), in this order: credits owed (`CreditsOwed`); a collector trigger due
+/// (`Collect`: the threshold or the overdue mark, which the full path's creation asks for); the payer's kinds (ACCESS_DENIED, a kernel bug, as
+/// `Quota::objects_with`); the table's room, made (`Refused`); the live count admitted under the cap and the lists' room (`Shared::admit_live`,
+/// `Refused`); the policy and the charge, in one take of the ledger (`Refused`); the koids (`Refused`). The first koid. A frame of its own (KT13).
+#[inline(never)]
+fn create_admit(
+    v: &View<'_, KObj>,
+    table: &mut HandleTable,
+    (payer, kind, extra): (Payer, u64, u64),
+    n: usize,
+    jobs: &mut dyn JobsAt,
+) -> Result<u64, HotError> {
+    let shared = v.shared();
+    if shared.credits_owed() {
+        return Err(HotError::Full(Full::CreditsOwed));
+    }
+    if shared.trigger_due(n) {
+        return Err(HotError::Full(Full::Collect));
+    }
+    payer_covers(payer, kind)?;
+    if table.room() < n || table.reserve(n).is_err() {
+        return Err(HotError::Full(Full::Refused));
+    }
+    if !shared.admit_live(n) {
+        return Err(HotError::Full(Full::Refused));
+    }
+    let job = payer.job();
+    let charged = jobs.at(|j| {
+        j.policy(job, payer.kinds())
+            .map_err(|e| e.status())
+            .and_then(|()| charge_objects(j, job, n as u64, extra))
+    });
+    if charged.is_err() {
+        shared.unadmit(n);
+        return Err(HotError::Full(Full::Refused));
+    }
+    let Some(koid) = shared.take_koids(n) else {
+        jobs.at(|j| uncharge_objects(j, job, n as u64, extra));
+        shared.unadmit(n);
+        return Err(HotError::Full(Full::Refused));
+    };
+    Ok(koid)
+}
+
+/// `channel_create(job)` with no `OBJ0` (OSP5): the two ends made in the room's slots (with its queues), charged to `payer` (admitted by the caller,
+/// `Jobs::admit`), joined and their words settled in one take of the pair's locks, and their handles inserted, all in the caller's `HT` and one epoch
+/// section (SW1: an object is made and its handle inserted in the same pin, so a sweep's start, which waits out pins, finds it in the table). The
+/// refusals are [`create_admit`]'s.
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was made by `create_admit` under the caller's `HT`
+pub fn channel_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<(Handle, Handle), HotError> {
+    if !room.has(2) || room.queues.is_none() {
+        return Err(HotError::Full(Full::Refused));
+    }
+    let koid = create_admit(v, table, (payer, abi::deny::CHANNEL, 0), 2, jobs)?;
+    let job = Some(payer.job());
+    let a = place_made(v.shared(), room, job, koid, |r| {
+        r.queues
+            .as_mut()
+            .map(|(q, _)| channel_body(core::mem::take(q)))
+    });
+    let b = place_made(v.shared(), room, job, koid.saturating_add(1), |r| {
+        r.queues.take().map(|(_, q)| channel_body(q))
+    });
+    // (the two ends joined and their words settled in one take)
+    v.with_pair_settled(a, Some(b), |_, x, y| {
+        if let (Some(KObj::Channel(x)), Some(KObj::Channel(y))) =
+            (x.obj.as_mut(), y.and_then(|y| y.obj.as_mut()))
+        {
+            x.peer = Some(b);
+            y.peer = Some(a);
+        }
+        Settled {
+            out: (),
+            changed: true,
+            asserted: 0,
+            arrived: None,
+        }
+    });
+    let ha = table.insert(v, a, Rights::CHANNEL).expect("room was made");
+    let hb = table.insert(v, b, Rights::CHANNEL).expect("room was made");
+    Ok((ha, hb))
+}
+
+/// The body `make` takes from the room (`None`: a caller's mistake, checked before anything changed) placed in the room's next slot as `koid`,
+/// charged to `job`. A frame of its own (KT13: a body is large).
+#[inline(never)]
+#[allow(clippy::expect_used)] // INVARIANT: the callers checked the room's slots and what `make` takes from it before the admission
+fn place_made(
+    shared: &crate::object::Shared<KObj>,
+    room: &mut CreateRoom<'_>,
+    job: Option<JobId>,
+    koid: u64,
+    make: impl FnOnce(&mut CreateRoom<'_>) -> Option<KObj>,
+) -> ObjId {
+    let body = make(room).expect("checked by the caller");
+    let slot = room.take_slot().expect("checked by the caller");
+    shared.place_new(slot, body, job, koid)
+}
+
+/// One object made in the room's slot with the body `make` builds, charged to `payer` for `kind` (with `extra` record bytes), and its handle with
+/// `rights` (`event_create`, `vmo_object_create`, `port_create`, `timer_create`; [`channel_create`]'s rules). `then` runs on the new object before its
+/// handle is inserted.
+#[allow(clippy::expect_used)] // INVARIANT: the table's room was made by `create_admit` under the caller's `HT`
+fn create_one(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    (payer, kind, extra): (Payer, u64, u64),
+    jobs: &mut dyn JobsAt,
+    (make, rights): (impl FnOnce(&mut CreateRoom<'_>) -> Option<KObj>, Rights),
+    then: impl FnOnce(&View<'_, KObj>, ObjId),
+) -> Result<Handle, HotError> {
+    if !room.has(1) {
+        return Err(HotError::Full(Full::Refused));
+    }
+    let koid = create_admit(v, table, (payer, kind, extra), 1, jobs)?;
+    let id = place_made(v.shared(), room, Some(payer.job()), koid, make);
+    then(v, id);
+    Ok(table.insert(v, id, rights).expect("room was made"))
+}
+
+/// `event_create(job)` with no `OBJ0` (OSP5; [`channel_create`]'s rules).
+pub fn event_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<Handle, HotError> {
+    create_one(
+        v,
+        table,
+        room,
+        (payer, abi::deny::EVENT, 0),
+        jobs,
+        (|_| Some(KObj::Event(Event { signals: 0 })), Rights::EVENT),
+        |_, _| {},
+    )
+}
+
+/// The object of a new VMO `id` (its store half made by the caller, `ksys::vmo_create_store`) and the caller's handle with `rights`, with no `OBJ0`
+/// (OSP5; [`channel_create`]'s rules). On `Err` the caller releases the VMO.
+pub fn vmo_object_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    (id, rights): (u64, Rights),
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<Handle, HotError> {
+    create_one(
+        v,
+        table,
+        room,
+        (payer, abi::deny::VMO, crate::job::VMO_RECORD_BYTES),
+        jobs,
+        (move |_| Some(KObj::Vmo(id)), rights),
+        |_, _| {},
+    )
+}
+
+/// `port_create(job)` with no `OBJ0` (OSP5; [`channel_create`]'s rules): the room's slab becomes the port's state under its second lock. The answers'
+/// room to name it is counted first (`ObsCounters::port_made`: `Full(Refused)` when the registry's answers have none, which the full path makes).
+pub fn port_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<Handle, HotError> {
+    if room.port.is_none() || !room.has(1) {
+        return Err(HotError::Full(Full::Refused));
+    }
+    if !v.shared().obs_counters().port_made() {
+        return Err(HotError::Full(Full::Refused));
+    }
+    let mut port = room.port.take();
+    let r = create_one(
+        v,
+        table,
+        room,
+        (payer, abi::deny::PORT, 0),
+        jobs,
+        (
+            |_| Some(KObj::Port(crate::name::DisplayName::EMPTY)),
+            Rights::PORT,
+        ),
+        |v, id| open_port(v, id, &mut port),
+    );
+    if r.is_err() {
+        v.shared().obs_counters().port_gone();
+    }
+    r
+}
+
+/// A new port's state under its second lock, stamped as this port's (whatever the slot's last port left there is dropped, OSP4 review finding 3),
+/// with the room's slab. A frame of its own (KT13).
+#[inline(never)]
+fn open_port(v: &View<'_, KObj>, id: ObjId, port: &mut Option<PortObj>) {
+    v.shared().q_open(
+        id,
+        PortQ {
+            port: port.take(),
+            ..PortQ::default()
+        },
+    );
+}
+
+/// `timer_create(job)` with no `OBJ0` (OSP5, OF1; [`channel_create`]'s rules): homed on `env.hart` with `env.slack`, charged its record's bytes
+/// (`timer::record_bytes`), and entered in its hart's queue (`OBJ`, then that hart's `TIMERQ`). The caller made the room in every hart's queue
+/// **before any lock** (`TimerSet::reserve` on the view's timers) and gives it back on `Err` (`TimerSet::unreserve`). `Full(Refused)` when the view
+/// has no queues.
+pub fn timer_create(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    room: &mut CreateRoom<'_>,
+    env: &crate::timer::Env,
+    payer: Payer,
+    jobs: &mut dyn JobsAt,
+) -> Result<Handle, HotError> {
+    let Some(qs) = v.timers().queues() else {
+        return Err(HotError::Full(Full::Refused));
+    };
+    create_one(
+        v,
+        table,
+        room,
+        (payer, abi::deny::TIMER, crate::timer::record_bytes()),
+        jobs,
+        (
+            |_| {
+                Some(KObj::Timer(TimerObj {
+                    timer: crate::timer::Timer::new(env.hart, env.slack),
+                    name: crate::name::DisplayName::EMPTY,
+                }))
+            },
+            Rights::TIMER,
+        ),
+        |v, id| {
+            crate::object::with_obj_in(v.cells(), id, |o| {
+                if let KObj::Timer(t) = o {
+                    t.timer.enter(qs, id);
+                }
+            });
+        },
+    )
+}
+
+/// What a hot close leaves to its caller (OSP5), to act on **after its locks**: the credit of a destroyed charged object (applied at once,
+/// `ipc::apply_credit`: the ledger is taken after `OBJ`, and it is never left owed), a destroyed VMO's store id (its reference released,
+/// `vmofam::release_vmo`, as the graveyard's cleanup does), and the destroyed body itself, dropped with this (a queue's messages, a port's slab:
+/// freeing is not done under a lock).
+#[derive(Default)]
+pub struct Closed {
+    pub credit: Option<(JobId, usize, u64)>,
+    pub vmo: Option<u64>,
+    gone: Option<crate::object::Destroyed<KObj>>,
+}
+
+impl Closed {
+    /// Was an object destroyed?
+    pub fn destroyed(&self) -> bool {
+        self.gone.is_some()
+    }
+}
+
+/// `handle_close(h)` with no `OBJ0` (OSP5), under the caller's `HT` and in its epoch section: the handle out of the table (BAD_HANDLE, nothing changed,
+/// for one it does not hold) and its removal told (the observers registered through it woken; its bindings noted in the answer when the object has any,
+/// for the full path to end, `Answer::gone`), then its reference dropped (`object::release_hot`): a count that stays above zero, or the object
+/// destroyed here when it is a kind and a state that need nothing of the full path. **The cold cases** hand the reference to the full path in the
+/// same call (`Answer::release`, released under `OBJ0` by the kernel's `finish_full` before the call returns, bounded as `close_bounded` is, then the
+/// reap of closed job channels): an object that holds references (a channel end with queued handles: their release is a cascade the full path pays in
+/// slices, T206), one watched for its peer's close or whose peer is (KSC4: the log of watches is the registry's, and the reap of job exception
+/// channels reads it), a timer on a CPU clock (the CPU list is the registry's), and every other kind (a process, a job, a thread, an interrupt, a
+/// domain, an exception, a pager, a resource: their going is the owner's work, the graveyard's, a kill or a tracked list).
+///
+/// What the close leaves is written to `out` (the caller's, `Closed::default()`: KT13, a body is large).
+pub fn close(
+    v: &mut View<'_, KObj>,
+    table: &mut HandleTable,
+    h: Handle,
+    out: &mut Closed,
+) -> Result<(), HotError> {
+    let entry = table.close_entry(v, h)?;
+    match crate::object::release_hot(v, entry.obj, &mut out.gone) {
+        crate::object::HotRelease::Dropped => {}
+        crate::object::HotRelease::Cold => v.answer().push_release(entry.obj),
+        crate::object::HotRelease::Destroyed => {
+            if let Some(d) = out.gone.as_ref() {
+                out.credit = d.credit;
+                out.vmo = match d.body {
+                    KObj::Vmo(id) => Some(id),
+                    _ => None,
+                };
+            }
+        }
+    }
+    Ok(())
 }

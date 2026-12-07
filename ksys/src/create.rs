@@ -203,7 +203,7 @@ fn publish(
     let CreateBuilt {
         payer,
         table,
-        mut record,
+        record,
     } = built;
     let job = payer.job();
     let UserState { objs, procs, .. } = us;
@@ -224,6 +224,21 @@ fn publish(
             return Err(e);
         }
     };
+    install(objs, procs, record, table, (pid, job, obj));
+    jobs.at(|jl| jl.add_member(job, pid));
+    Ok(handle.0)
+}
+
+/// The record armed for process `pid` (its space, its table's lock instance, its object and clock) and put in the table: allocates nothing (the room was
+/// reserved). A frame of its own (KT13).
+#[inline(never)]
+fn install(
+    objs: &mut ipc::Kobjs,
+    procs: &mut crate::ProcTable,
+    mut record: FBox<Process>,
+    table: PageTable,
+    (pid, job, obj): (u64, kcore::job::JobId, kcore::object::ObjId),
+) {
     // (every key of the table is the koid of a process object that was made, and koids are never issued twice: no entry is there already)
     debug_assert!(
         !procs.contains_key(&pid),
@@ -234,8 +249,6 @@ fn publish(
     record.obj = Some(obj);
     ipc::process_set_clock(objs, obj, record.clock);
     procs.insert_reserved(pid, record);
-    jobs.at(|jl| jl.add_member(job, pid));
-    Ok(handle.0)
 }
 
 /// The record's pooled cell armed with the process's address space, metered to its job (its regions' records and tables are charged to it: T297). A pooled

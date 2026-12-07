@@ -32,6 +32,8 @@ pub mod htdir;
 pub mod kdomain;
 pub mod objcells;
 pub mod owner;
+pub mod ptab;
+pub mod slotpool;
 pub mod stats;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
@@ -85,8 +87,9 @@ pub enum Class {
     /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOBS`, before `FRAME` (a map takes table frames under it).
     Iommu = 17,
     /// The object slot table's growth (OD316): taken once per chunk by a refill of a hart's cache of slots that finds the shared list empty, from
-    /// wherever a creating call stands (under an object's or a table's lock too). Under it only the memory leaves (`FRAME`, `HEAP`, `PALLOC`); the
-    /// chunk's charge is made by the caller before it takes the lock. Never two.
+    /// wherever a creating call stands (under an object's or a table's lock too). Under it only the memory leaves (`FRAME`, `HEAP`, `PALLOC`) and
+    /// the shared list ([`Class::SlotList`], to put the new chunk on it: `slotpool`, OSP5); the chunk's charge is made by the caller before it takes
+    /// the lock (OSP5: the chunk's cells are the kernel's own heap, which charges no job under it: `JOBS` cannot be taken there). Never two.
     SlotGrow = 18,
     /// The frame database's records (reference counts, the IOMMU marks); the free lists are `Palloc`'s (T271, OD224).
     Frame = 19,
@@ -97,11 +100,16 @@ pub enum Class {
     Palloc = 21,
     Entropy = 22,
     Uart = 23,
+    /// The shared free list of object slots (OSP5): the per-hart caches of free slots refill from it and drain to it a batch at a time
+    /// (`klock::slotpool`), and a growth of the slot table puts its new chunk on it. A **leaf**: nothing is taken and nothing is allocated under it
+    /// (the list is linked through the slots' own cells, so it never needs room), so it may be taken under any lock, `SlotGrow` and `Uart` included.
+    /// Never two.
+    SlotList = 24,
 }
 
 impl Class {
     /// Every class, in order.
-    pub const ALL: [Class; 23] = [
+    pub const ALL: [Class; 24] = [
         Class::Obj0,
         Class::Collector,
         Class::Ht,
@@ -125,6 +133,7 @@ impl Class {
         Class::Palloc,
         Class::Entropy,
         Class::Uart,
+        Class::SlotList,
     ];
 
     /// May a hart hold two locks of this class at once (in ascending instance order)? The run queues (migration,

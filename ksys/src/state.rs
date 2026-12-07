@@ -117,21 +117,18 @@ pub struct UserState {
     /// after it.
     pub sweep_grace: Option<Option<u64>>,
     // ======== domain OBJ ========
-    // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers, swap areas,
-    // interrupt owners, job exception channels, the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending
-    // `ObjId`, `ObjPair`), `PORTQ` per port for its ready list, `TIMERQ` for the timers; what has no owner stays under the residual lock of the epic that
-    // removes it (OSP2 to OSP6). Accessors: `objects`, `objects_mut`, `timers`, `timers_mut`.
+    // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers' waits, swap areas,
+    // the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
+    // ready list, `TIMERQ` for the timers; what has no owner stays under the residual lock of the epic that removes it (OSP2 to OSP6). OSP5 item 4 gave three
+    // their owners: a pager's request-channel end is in its object (`ipc::PagerObj`), a job's exception channel in its job's record (`kcore::job::Jobs`), and
+    // the owner of each interrupt source is a word read with no lock (`irq_owners`). Accessors: `objects`, `objects_mut`, `timers`, `timers_mut`.
     pub objs: Kobjs,
     /// The system-wide ceilings (PL8): processes and user threads are checked against them, the object and IPC ones live in the registry.
     pub backstops: kcore::limits::Backstops,
-    /// Pagers and the threads waiting for their pages (MM9).
+    /// Pagers (each with its object, which keeps its request channel's kernel end: `ipc::PagerObj`) and the threads waiting for their pages (MM9).
     pub pagers: kcore::pager::Pagers,
-    /// The kernel's end (a handle in `ktable`) of each pager's request channel, by pager id.
-    pub pager_ends: kcore::fmap::FMap<u64, abi::Handle>,
     /// The swap areas and the I/O in flight on them (T324): an area is a pager that was registered with `swap_attach`.
     pub swap: kcore::swap::Swap,
-    /// The kernel's end of each job's exception channel (EX2; handles in `ktable`).
-    pub job_exc: kcore::fmap::FMap<kcore::job::JobId, abi::Handle>,
     /// The creating calls that are short of room (KSC6): what each has waited through (`Registry::room_step`), by thread, kept across the attempts of one call and
     /// gone when it is answered, succeeds or the thread ends (`unregister_thread`). Filled only by a refusal (an allocation that fails answers the call at once).
     pub room_waits: kcore::fmap::FMap<Tid, kcore::object::RoomWait>,
@@ -139,10 +136,10 @@ pub struct UserState {
     /// that puts the fence up (NO_MEMORY, nothing changed), the record made in the section that puts it up, and taken away once the walk's sleepers are
     /// woken.
     pub walkers: crate::fence::Walkers,
-    /// The interrupt object that owns each interrupt source (S6a-2).
-    /// The interrupt object that owns each source, by source number: sized once at boot to the controller's source count (`with_irq_slots`;
-    /// empty without a controller) and never grown, so no syscall allocates here.
-    pub irq_objs: alloc::vec::Vec<Option<kcore::object::ObjId>>,
+    /// The interrupt object that owns each source, by source number (S6a-2): sized once at boot to the controller's source count (`with_irq_slots`;
+    /// empty without a controller) and never grown, so no syscall allocates here. A word per source read by the external-interrupt path with no lock
+    /// (OSP5 item 4, `kcore::irqown`); the kernel keeps a share for that path.
+    pub irq_owners: alloc::sync::Arc<kcore::irqown::IrqOwners>,
     /// The kernel's one retained copy of the device tree (T342, OD305): the VMO store id of a read-only VMO made once at boot (the firmware's seeds zeroed, its
     /// pages charged to the root job, the kernel's own reference held for good), and the tree's length in bytes. `resource_dtb` makes an object over this
     /// VMO with a reference of its own and copies nothing. `None`: the machine gave the kernel no tree, or there was no memory for the copy at boot.
@@ -377,7 +374,7 @@ impl UserState {
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
     pub fn with_irq_slots(slots: usize) -> UserState {
         let mut s = UserState::new();
-        s.irq_objs = alloc::vec![None; slots];
+        s.irq_owners = alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(slots));
         s
     }
 
@@ -388,7 +385,7 @@ impl UserState {
         slots: usize,
     ) -> UserState {
         let mut s = UserState::over(cells);
-        s.irq_objs = alloc::vec![None; slots];
+        s.irq_owners = alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(slots));
         s
     }
 
@@ -402,7 +399,7 @@ impl UserState {
     fn over(cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>) -> UserState {
         let mut s = UserState {
             objs: Kobjs::with_cells(cells),
-            procs: kcore::fmap::FMap::new(),
+            procs: crate::ProcTable::new(),
             as_pool: kcore::chunkvec::ChunkVec::new(),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             next_call: 1,
@@ -412,10 +409,8 @@ impl UserState {
             root_cursor: 0,
             sweep_grace: None,
             off_path_slices: 0,
-            job_exc: kcore::fmap::FMap::new(),
             room_waits: kcore::fmap::FMap::new(),
             pagers: kcore::pager::Pagers::new(),
-            pager_ends: kcore::fmap::FMap::new(),
             next_pager: 1,
             swap: kcore::swap::Swap::new(),
             next_exc: 1,
@@ -433,7 +428,7 @@ impl UserState {
             // object cap, whose charges the objects themselves carry)
             ktable: HandleTable::new(abi::limits::MAX_OBJECTS),
             backstops: kcore::limits::Backstops::DEFAULT,
-            irq_objs: alloc::vec::Vec::new(),
+            irq_owners: alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(0)),
             dtb_vmo: None,
             line: String::new(),
             pass: 0,

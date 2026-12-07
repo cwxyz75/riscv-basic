@@ -131,14 +131,16 @@ impl SlotCells<KObj> for RecCells {
     fn len(&self) -> usize {
         self.len.load(Ordering::SeqCst)
     }
-    fn reserve(&self, _total: usize) -> Result<(), kcore::fmap::NoMem> {
-        Ok(())
-    }
-    fn push(&self, slot: Slot<KObj>) -> u32 {
+    fn take_free(&self) -> Option<u32> {
         let i = self.len.fetch_add(1, Ordering::SeqCst);
         assert!(i < N, "the model's store holds {N} slots");
-        *self.cells[i].slot.lock().unwrap() = slot;
-        i as u32
+        Some(i as u32)
+    }
+    // (the model never needs a slot again: a freed one is left unused)
+    fn give_free(&self, _i: u32) {}
+    fn retire_free(&self, _i: u32) {}
+    fn chunks(&self) -> usize {
+        self.len()
     }
     fn published(&self, i: u32) -> Option<u64> {
         kcore::object::pub_gen(self.cells.get(i as usize)?.word.load(Ordering::Acquire))

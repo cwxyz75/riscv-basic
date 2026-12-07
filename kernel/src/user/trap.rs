@@ -832,7 +832,7 @@ fn kstack_stat(which: u64) -> Option<u64> {
     Some(0)
 }
 
-/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 23: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `OBJ` 4, `PORTQ` 5, `TIMERQ` 6, `AS` 7, ...; all ones
+/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 24: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `OBJ` 4, `PORTQ` 5, `TIMERQ` 6, `AS` 7, ..., `SLOTGROW` 18, ..., `UART` 23, `SLOTLIST` 24; all ones
 /// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
@@ -1653,18 +1653,24 @@ fn fault_in_space(
 }
 
 /// `resolve_user_fault`'s one try: whether it was resolved, the pager need it met, and why it missed where the caller acts on it (`Miss`).
-#[allow(clippy::expect_used)] // INVARIANT: the process of a trapping thread exists
 #[inline(never)]
 fn resolve_user_fault_once(
     va: u64,
     access: Access,
 ) -> (bool, Option<kcore::aspace::PagerNeed>, Miss) {
-    let pid = with_state(|s| s.pid_of(thread::current()));
+    // (OSP5 item 3: the faulting thread's process and its space with no lock when the hart's publication answers; the thread table under the object lock
+    // otherwise, a thread that slept since its last return to user mode)
+    let pid = super::current_pid().or_else(|| with_state(|s| s.pid_of(thread::current())));
     match pid {
         Some(pid) if va < abi::user::TOP => {
-            // (the address space is cloned out of the section: a reference count, no allocation)
-            let aspace = with_state(|s| s.procs.get(&pid).map(|p| p.aspace.clone()))
-                .expect("process exists");
+            // (the address space is a share of the process's cell: a reference count, no allocation)
+            let Some(aspace) = own_space(pid) else {
+                // (no such process in the table: the thread is its last, past the teardown that took it out; a thread with no process)
+                if cfg!(feature = "fault-log") {
+                    fault_log_no_process();
+                }
+                return (false, None, Miss::Other);
+            };
             let _as = klock::aslock::AsCell::hold(&aspace);
             let (r, fence) = fault_in_space(&aspace, va, access);
             let mut pager_need = None;
@@ -1709,6 +1715,21 @@ fn resolve_user_fault_once(
             (false, None, Miss::Other)
         }
     }
+}
+
+/// A share of the address-space cell of `pid`, the calling thread's own process, found with **no lock** in the process table's index (OSP5 item 3):
+/// the header read in an epoch read section, with interrupts off for its length (a pin needs them off).
+fn own_space(pid: u64) -> Option<alloc::sync::Arc<klock::aslock::AsCell>> {
+    let was = irq::save_and_disable();
+    let cell = {
+        let pin = klock::kdomain::pin();
+        // SAFETY: `pid` is the calling thread's process (`current_pid`, or `pid_of` of this thread), so the process is alive while this thread runs (a
+        // process is torn down only after its last thread ends), and the share is dropped when this fault is resolved, before the thread can end and its
+        // teardown vacate the cell; the thread's fault held such a share under the object lock before (OSP5).
+        super::proc_head(pid, &pin).map(|h| unsafe { h.aspace_arc() })
+    };
+    irq::restore(was);
+    cell
 }
 
 /// `fault-log`: a fault the address space did not resolve (the formatting in a frame of its own: KT13).
@@ -2071,7 +2092,9 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
         nr::FUTEX_WAKE if a[2] & abi::futex_flags::SHARED != 0 => futex_wake_full(a),
         nr::FUTEX_WAKE => {
             // (the quiet path of the trap handler takes this call without the big lock when it can; this is the same code with it held)
-            let pid = locked_state(|s| caller_pid(s).unwrap_or(0));
+            // (OSP5 item 3: the caller's process with no lock when the hart's publication answers)
+            let pid = super::current_pid()
+                .unwrap_or_else(|| locked_state(|s| caller_pid(s).unwrap_or(0)));
             futex_wake(pid, a)
         }
         nr::CHANNEL_CALL => {
@@ -2149,7 +2172,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             && irq::without(|| {
                 let paid = any_state(|s| {
                     s.objs.owed() == 0 && {
-                        ksys::exception::reap_closed_job_channels(s);
+                        ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
                         s.objs.owed() == 0
                     }
                 });
@@ -2166,7 +2189,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             // (EX2) a job exception channel whose user end was just closed: the kernel's end goes (one test of an empty table otherwise); its release is
             // bounded too (KW1), and what it leaves owed is paid the same way
             if locked_state(|s| {
-                ksys::exception::reap_closed_job_channels(s);
+                ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
                 s.objs.owed() > 0
             }) {
                 while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
@@ -2350,7 +2373,7 @@ fn dispatch_in(
     let UserState {
         objs,
         procs,
-        irq_objs,
+        irq_owners,
         dtb_vmo,
         ..
     } = s;
@@ -2363,7 +2386,7 @@ fn dispatch_in(
     if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;
     }
-    wide_sections(objs, irq_objs, dtb, p, n, a, out)
+    wide_sections(objs, irq_owners, dtb, p, n, a, out)
 }
 
 /// The calls `narrow_sections` left: the kernel's own (before the section over memory, which they do not need), then the `ksys` calls over the
@@ -2371,7 +2394,7 @@ fn dispatch_in(
 #[inline(never)]
 fn wide_sections(
     objs: &mut ipc::Kobjs,
-    irq_objs: &mut [Option<kcore::object::ObjId>],
+    irq_owners: &kcore::irqown::IrqOwners,
     dtb: Option<(u64, u64)>,
     p: &mut ksys::Process,
     n: usize,
@@ -2383,7 +2406,7 @@ fn wide_sections(
         nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, p, a),
         nr::RESOURCE_DTB => resource_dtb_call(objs, dtb, p, a),
         nr::TIMER_SET => timer_set_call(objs, p, a),
-        nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_objs, p, a),
+        nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_owners, p, a),
         nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
         nr::INTERRUPT_ACK => interrupt_ack_call(objs, p, a),
         _ => ksys_section(objs, p, n, a, out).unwrap_or_else(|| fail(Status::BadSyscall)),
@@ -2653,15 +2676,14 @@ fn scrubbed_dtb(blob: &[u8]) -> Option<Vec<u8>> {
 #[inline(never)]
 fn interrupt_create_call(
     objs: &mut ipc::Kobjs,
-    irq_objs: &mut [Option<kcore::object::ObjId>],
+    irq_owners: &kcore::irqown::IrqOwners,
     p: &mut ksys::Process,
     a: [u64; 6],
 ) -> Reply {
-    let (irq, payer) = match interrupt_create_check(objs, irq_objs, p, a) {
+    let (irq, payer) = match interrupt_create_check(objs, irq_owners, p, a) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let slot = irq as usize;
     // an identity on the calling hart's interrupt file first (IOMMU4: the kernel's choice, never source + 1), then the object
     if let Err(e) = crate::aia::take(irq as u32) {
         return fail(e);
@@ -2670,9 +2692,8 @@ fn interrupt_create_call(
         ipc::interrupt_object_create_in(objs, p.handles.held_mut(), irq as u32, q)
     }) {
         Ok((hd, obj)) => {
-            if let Some(s) = irq_objs.get_mut(slot) {
-                *s = Some(obj);
-            }
+            // (OSP5 item 4: the source's word names the object before the source is unmasked; the external-interrupt path reads it with no lock)
+            irq_owners.set(irq as u32, obj);
             crate::aia::enable(irq as u32);
             Ok((Some(hd.0), None))
         }
@@ -2690,7 +2711,7 @@ fn interrupt_create_call(
 #[inline(never)]
 fn interrupt_create_check(
     objs: &ipc::Kobjs,
-    irq_objs: &[Option<kcore::object::ObjId>],
+    irq_owners: &kcore::irqown::IrqOwners,
     p: &ksys::Process,
     a: [u64; 6],
 ) -> Result<(u64, kcore::job::Payer), Status> {
@@ -2700,11 +2721,12 @@ fn interrupt_create_check(
     if irq == 0 || irq > u64::from(u32::MAX) || !crate::aia::irq_allowed(irq as u32) {
         return Err(Status::InvalidArgs);
     }
-    let Some(&current) = irq_objs.get(irq as usize) else {
+    if !irq_owners.has(irq as u32) {
         return Err(Status::InvalidArgs);
-    };
-    let owned = matches!(current, Some(o)
-        if ipc::interrupt_owns(objs, o, irq as u32));
+    }
+    let owned = irq_owners
+        .owner(objs.shared().cells(), irq as u32)
+        .is_some_and(|o| ipc::interrupt_owns(objs, o, irq as u32));
     if owned {
         return Err(Status::BadState);
     }

@@ -291,6 +291,10 @@ pub struct PerHart {
     /// The answer the hot calls on this hart collect into (OSP4 part 3, `user::hot`): taken out by a call before its locks and put back after (a call
     /// that sleeps keeps it, and the next call here makes another), so a call never shares one.
     pub hot_ans: AnswerCell,
+    /// The answer the external-interrupt path collects its wakes into (OSP5 item 4, `user::irq_fired`): made at boot with a fixed room (`user::fresh_state`)
+    /// and never fitted again, so an interrupt allocates nothing (X8). Taken out for a fire and put back with what it collected; its wakes are made after the
+    /// interrupt's locks (`user::deliver_wakes` at the end of the object lock's section, or at once when none is held), which empty it.
+    pub irq_ans: AnswerCell,
     /// The longest hold of an object lock (`OBJ`, any instance; the outermost of a nested pair) on this hart since `debug_stat` 318 last read it, in
     /// the clock's units, and when the current hold began and how deep it is (OSP4 part 3: the suite's `a_big_message_is_copied_outside_the_lock`).
     pub obj_hold_max: AtomicU64,
@@ -510,6 +514,7 @@ impl PerHart {
             cur_as: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             cur_ht: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             hot_ans: AnswerCell::new(),
+            irq_ans: AnswerCell::new(),
             obj_hold_max: AtomicU64::new(0),
             obj_hold_at: AtomicU64::new(0),
             obj_hold_depth: AtomicU32::new(0),

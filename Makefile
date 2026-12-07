@@ -193,6 +193,15 @@ os-models-loom:
 	# OSP4 part 3, SW1: a handle in flight from a message to a table is moved in one pin, which a sweep's start waits out; and its negative control (a grace period that ends at once)
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test sweep_grace --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-epoch-grace-early was not caught by sweep_grace' cargo test -p klock --release --features fault-epoch-grace-early --test sweep_grace --target-dir target/neg-loom
+	# OSP5: the pool of free object slots (per-hart caches, the shared list, growth, reuse through the epoch) against a reference allocator; and its three negative controls (a freed slot reused without the epoch, a refill that reads and cuts the list under two takes of its lock, a drain that reads the head and links its batch under two)
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test slot_pool_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-reuse-no-epoch was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-reuse-no-epoch --test slot_pool_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-list-unlocked was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-list-unlocked --test slot_pool_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-drain-unlocked was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-drain-unlocked --test slot_pool_concurrency --target-dir target/neg-loom
+	# OSP5 item 3: the process table's lookup with no lock against an exit (the record retired, the epoch moved on, reclaimed) and an insert; and its negative controls (a removed record freed at once, a record published with a relaxed store)
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test ptab_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ptab-publish-relaxed was not caught by ptab_concurrency' cargo test -p klock --release --features fault-ptab-publish-relaxed --test ptab_concurrency --target-dir target/neg-loom
 	# OSP3: the published copy of a handle table's slot (a sequence lock), and its three negative controls (a reader that does not look at the version again, a version stored before the words, a version stored without the fence that orders the removal before the new words)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test hview_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-loom
@@ -235,6 +244,13 @@ os-models-shuttle:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-epoch-ignore-participant was not caught by epoch_concurrency (shuttle)' cargo test -p klock --release --features fault-epoch-ignore-participant --test epoch_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test sweep_grace --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-epoch-grace-early was not caught by sweep_grace (shuttle)' cargo test -p klock --release --features fault-epoch-grace-early --test sweep_grace --target-dir target/neg-shuttle
+	# OSP5: the slot pool under shuttle (with a fourth model, three harts churning through everything at once), and its three negative controls
+	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test slot_pool_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-reuse-no-epoch was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-reuse-no-epoch --test slot_pool_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-list-unlocked was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-list-unlocked --test slot_pool_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-drain-unlocked was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-drain-unlocked --test slot_pool_concurrency --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ptab_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-shuttle
 	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hview_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-shuttle
@@ -254,6 +270,12 @@ os-models-shuttle:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --target-dir target/shuttle
+	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
+	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls
+	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hot_create_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-payer-unheld was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-payer-unheld --test hot_create_concurrency --target-dir target/neg-shuttle a_hot_creation_charges_the_job
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-admit-no-slack was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-admit-no-slack --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
 
 # Miri needs a nightly toolchain with the miri component (rustup toolchain install
 # nightly --profile minimal --component miri); CI runs it, `make check` does not.
@@ -266,7 +288,7 @@ os-models-shuttle:
 # refuses a file in none or in two).
 MIRI_KSYS_1 := iodomain_calls create_calls exception_calls job_calls pager_calls place_anywhere narrow_calls rights_table fence_lend
 MIRI_KSYS_2 := fuzz proc_calls read_commit ipc_calls spawn_calls start_calls vmo_calls wait_calls allocfail
-MIRI_KSYS_3 := collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls
+MIRI_KSYS_3 := collector_model thread_set_model shootdown_model io_frames record_bytes family_calls reclaim_calls nonpaged_calls info_calls proc_table
 MIRI_IOMMU_3 := msi_model vectors accessors sim_bringup store_order
 MIRI_IOMMU_4 := iopt_model queues ddt_model
 MIRI_IOMMU_5 := iova_props sim_conformance

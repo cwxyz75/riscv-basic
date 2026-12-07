@@ -2,7 +2,9 @@
 //! looked the object up twice (its kind for the rights, then the reference) and a close four times (its kind, its list of observers, its count of
 //! bindings, then the reference). Each look is a take of the object's lock, which on the kernel is a lock with its checker and its counters. A duplicate
 //! that keeps the rights (`SAME`) takes the object's lock once, and a close of anything but a port takes it twice (the observers and the bindings in one
-//! take, then the reference); a port's waiters are under its second lock, one more.
+//! take, then the reference); a port's waiters are under its second lock, one more. OSP5: the hot close (`ipc::hot::close`, no `OBJ0`) of one handle of
+//! several takes the object's lock as often (the handle's removal told, then the count), and the last close of an event three times (then the
+//! destruction's drain of its observers).
 
 use abi::rights::Rights;
 use kcore::handle::HandleTable;
@@ -52,4 +54,33 @@ fn a_duplicate_and_a_close_look_at_the_object_once_each() {
     // the last handle's close still destroys the object
     t.close_bounded(&mut reg, ev).unwrap();
     assert!(t.get(ev).is_err());
+}
+
+#[test]
+fn a_hot_close_looks_at_the_object_as_often_as_the_full_one() {
+    let mut reg = Kobjs::new();
+    let mut t = HandleTable::new(4096);
+    let ev = event_create(&mut reg, &mut t).unwrap();
+    let d = t.duplicate(&mut reg, ev, Rights::SAME).unwrap();
+    let mut ans = kcore::observe::Answer::new();
+    ans.fit(reg.shared()).unwrap();
+    let mut v = kcore::observe::View::new(reg.shared(), &reg.timers, &mut ans);
+    let (r, n) = takes(|| {
+        let mut c = hot::Closed::default();
+        hot::close(&mut v, &mut t, d, &mut c).map(|()| c)
+    });
+    assert!(!r.unwrap().destroyed());
+    assert_eq!(
+        n, 2,
+        "a hot close of one handle of two: the observers and bindings in one take, then the reference"
+    );
+    let (r, n) = takes(|| {
+        let mut c = hot::Closed::default();
+        hot::close(&mut v, &mut t, ev, &mut c).map(|()| c)
+    });
+    assert!(r.unwrap().destroyed());
+    assert_eq!(
+        n, 3,
+        "the last: the observers and bindings, the reference and the object taken out, its observers drained"
+    );
 }

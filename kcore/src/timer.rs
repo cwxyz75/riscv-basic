@@ -363,6 +363,11 @@ impl Timer {
         true
     }
 
+    /// Is the timer set on a CPU clock (OF2: armed or not; its going is then the registry's, which keeps the CPU list, OSP5)?
+    pub fn on_cpu_clock(&self) -> bool {
+        self.clock != abi::timer::CLOCK_MONOTONIC
+    }
+
     /// What the CPU list keeps of the timer: `Some` while it is armed on a CPU clock.
     pub fn cpu_wait(&self) -> Option<CpuWait> {
         (self.clock != abi::timer::CLOCK_MONOTONIC && self.armed).then_some(CpuWait {
