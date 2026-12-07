@@ -69,6 +69,10 @@ static mut USER: Option<UserState> = None;
 /// (`crate::bkl::Machine`): a slot is taken before `AS`, the memory locks, `JOBS` and `IOMMU`, never under them (OSP4 part 2).
 pub(crate) type ObjCells = klock::objcells::SpinCells<kcore::ipc::KObj, crate::bkl::Machine>;
 
+// (who pays for a chunk of cells, KERNEL-V1-SPEC 4.7 and the amendment of 2026-11-30 (3): a cell that holds an object is the object's body, charged to its
+// job with it at its size class, `OBJECT_BYTES`, so the charge covers the whole cell; a free cell is the heap's room, the kernel's own charge, `Own::Heap`)
+const _: () = assert!(ObjCells::cell_bytes() as u64 <= kcore::ipc::OBJECT_BYTES);
+
 /// The registry's shared part (OSP4 phase 2: the meter, the sweep's barrier, the observer records), kept for good once `fresh_state` sized it.
 static OBJ_SHARED: core::sync::atomic::AtomicPtr<kcore::object::Shared<kcore::ipc::KObj>> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());

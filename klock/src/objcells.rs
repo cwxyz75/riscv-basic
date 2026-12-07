@@ -102,6 +102,12 @@ fn take<X, M: Machine>(lock: &Spin<X, M>) -> Guard<'_, X, M> {
 }
 
 impl<T: Object, M: Machine> SpinCells<T, M> {
+    /// The bytes of one slot's cell (its object, its count and observers, its second lock's state, its words): what one object holds of a chunk, which
+    /// the object's charge covers (`kcore::ipc::OBJECT_BYTES`, checked by `tests/objcells.rs`).
+    pub const fn cell_bytes() -> usize {
+        core::mem::size_of::<Cell<T, M>>()
+    }
+
     /// An empty store for one hart (the host's worlds): [`SpinCells::with_harts`].
     pub fn new() -> SpinCells<T, M> {
         Self::with_harts(1)
