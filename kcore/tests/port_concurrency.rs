@@ -272,7 +272,34 @@ fn run_once() {
     assert_eq!(used, 0, "the queued-data charge after everything closed");
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most (a random search alone missed `fault-cpu-alarm-no-retry` and `fault-takeout-no-shade` about one run in thirty). Each seed is one
+/// schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[test]
 fn packets_signals_and_closes_interleave_without_loss_or_duplication() {
+    // (`fault-port-packet-twice`, `fault-port-no-credit`, `fault-port-no-binder-wake`)
+    known_schedules(
+        run_once,
+        &[
+            12347908851227108612,
+            13518589855558649087,
+            11809916025807189773,
+            12676826318669571093,
+            11985071089277640020,
+            14207243169925783938,
+        ],
+    );
     shuttle::check_random(run_once, 3000);
 }

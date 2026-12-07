@@ -73,9 +73,34 @@ fn loom_cell_reuse_is_never_torn() {
     loom::model(cell_reuse_is_never_torn);
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most (a random search alone missed `fault-cpu-alarm-no-retry` and `fault-takeout-no-shade` about one run in thirty). Each seed is one
+/// schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[cfg(shuttle)]
 #[test]
 fn shuttle_cell_reuse_is_never_torn() {
+    // (`fault-hview-no-recheck`, then `fault-hview-publish-first`)
+    known_schedules(
+        cell_reuse_is_never_torn,
+        &[
+            10521059259313907360,
+            10741014770497867265,
+            10274175043372128588,
+            15460930112426244588,
+        ],
+    );
     shuttle::check_random(cell_reuse_is_never_torn, 5000);
 }
 

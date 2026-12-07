@@ -325,15 +325,44 @@ fn churn_model() {
     account(w, &[]);
 }
 
-fn explore(f: fn()) {
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most (a random search alone missed `fault-cpu-alarm-no-retry` and `fault-takeout-no-shade` about one run in thirty). Each seed is one
+/// schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
+/// T346 (OD160): the PCT scheduler's search from a fixed seed (shuttle's `PctScheduler::new_from_seed`), for a fault that the random scheduler
+/// reaches too rarely to have a seed of its own. The same seed and count give the same schedules on every run; the count is a few times the
+/// iterations the seed needed to show the fault when it was chosen.
+#[cfg(shuttle)]
+fn known_pct(f: impl Fn() + Send + Sync + 'static, seed: u64, iterations: usize) {
+    shuttle::Runner::new(
+        shuttle::scheduler::PctScheduler::new_from_seed(seed, 3, iterations),
+        Default::default(),
+    )
+    .run(f);
+}
+
+fn explore(f: fn(), seeds: &[u64]) {
     #[cfg(loom)]
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(2);
         b.check(f);
+        let _ = seeds;
     }
     #[cfg(shuttle)]
     {
+        known_schedules(f, seeds);
         shuttle::check_pct(f, 5000, 3);
         shuttle::check_random(f, 5000);
     }
@@ -341,21 +370,35 @@ fn explore(f: fn()) {
 
 #[test]
 fn a_freed_slot_is_not_reused_under_a_pinned_reader() {
-    explore(epoch_model);
+    // (`fault-slot-reuse-no-epoch`: PCT reaches it here, the random scheduler rarely)
+    #[cfg(shuttle)]
+    known_pct(epoch_model, 0, 100);
+    explore(epoch_model, &[]);
 }
 
 #[test]
 fn refills_drains_and_growth_never_lose_or_double_a_slot() {
-    explore(list_model);
+    explore(list_model, &[10936589784060434055, 14735985921565364790]); // (`fault-slot-list-unlocked`)
 }
 
 #[test]
 fn a_drain_racing_a_refill_never_loses_or_doubles_a_slot() {
-    explore(drain_model);
+    explore(drain_model, &[12695329927366886530, 16008957336608605801]); // (`fault-slot-list-unlocked`)
 }
 
 #[cfg(shuttle)]
 #[test]
 fn harts_churning_through_the_pool_and_the_epoch() {
-    explore(churn_model);
+    // (`fault-slot-drain-unlocked`, `fault-slot-list-unlocked`, `fault-slot-reuse-no-epoch`)
+    explore(
+        churn_model,
+        &[
+            11066317222583537399,
+            13301910328967335460,
+            13796423044389957179,
+            14045319797767951880,
+            14916765441953923725,
+            18001628575916855160,
+        ],
+    );
 }

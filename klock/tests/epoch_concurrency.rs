@@ -122,6 +122,18 @@ fn model(readers: &'static [usize]) {
     assert!(w.freed.load(Ordering::Relaxed), "the item never came back");
 }
 
+/// T346 (OD160): the PCT scheduler's search from a fixed seed (shuttle's `PctScheduler::new_from_seed`), for a fault that the random scheduler
+/// reaches too rarely to have a seed of its own. The same seed and count give the same schedules on every run; the count is a few times the
+/// iterations the seed needed to show the fault when it was chosen.
+#[cfg(shuttle)]
+fn known_pct(f: impl Fn() + Send + Sync + 'static, seed: u64, iterations: usize) {
+    shuttle::Runner::new(
+        shuttle::scheduler::PctScheduler::new_from_seed(seed, 3, iterations),
+        Default::default(),
+    )
+    .run(f);
+}
+
 fn explore(readers: &'static [usize]) {
     #[cfg(loom)]
     {
@@ -133,6 +145,8 @@ fn explore(readers: &'static [usize]) {
     {
         // (the writer must run its dozen steps between two of the reader's: a random walk finds that rarely, the PCT scheduler's few forced
         // preemption points find it at once)
+        // (`fault-epoch-reclaim-early` and `fault-epoch-ignore-participant`, with either set of readers)
+        known_pct(move || model(readers), 0, 50);
         shuttle::check_pct(move || model(readers), 5000, 3);
         shuttle::check_random(move || model(readers), 20_000);
     }

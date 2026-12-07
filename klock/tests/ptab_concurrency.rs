@@ -365,15 +365,32 @@ fn walk_model() {
     }
 }
 
-fn explore(f: fn()) {
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most (a random search alone missed `fault-cpu-alarm-no-retry` and `fault-takeout-no-shade` about one run in thirty). Each seed is one
+/// schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
+fn explore(f: fn(), seeds: &[u64]) {
     #[cfg(loom)]
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(3);
         b.check(f);
+        let _ = seeds;
     }
     #[cfg(shuttle)]
     {
+        known_schedules(f, seeds);
         shuttle::check_pct(f, 5000, 3);
         shuttle::check_random(f, 5000);
     }
@@ -381,15 +398,15 @@ fn explore(f: fn()) {
 
 #[test]
 fn a_lookup_concurrent_with_exit_never_returns_a_reclaimed_record() {
-    explore(exit_model);
+    explore(exit_model, &[12406734842208512206, 1355231799904232100]); // (`fault-ptab-free-early`)
 }
 
 #[test]
 fn a_lookup_concurrent_with_an_insert_finds_nothing_or_the_whole_record() {
-    explore(insert_model);
+    explore(insert_model, &[]);
 }
 
 #[test]
 fn a_walk_concurrent_with_exit_never_sees_a_vacated_cell() {
-    explore(walk_model);
+    explore(walk_model, &[1441364836849629062, 1639930990146559516]); // (`fault-ptab-vacate-no-wait`)
 }
