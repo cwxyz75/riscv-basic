@@ -41582,41 +41582,58 @@ fn scale_futex_shared_row(n: u64) -> Result<Figures, Detail> {
     scale_futex(n, true)
 }
 
-/// The instructions of the kill and the end of a process started in mode `arg` (the least of six, after two that warm the paths: a timer tick that falls in
-/// the window, or a sweep that is helped there, only adds): the child says `r` on its channel when it is about to sleep (`ready`), or is given a moment to start.
-fn kill_and_end_cost(arg: u64, ready: bool) -> Result<u64, Detail> {
-    let mut least = u64::MAX;
-    for i in 0..8u64 {
-        let (p, m) = launch(arg)?;
-        let r = (|| -> Result<u64, Detail> {
-            if ready {
-                let up = sys::object_wait(m, sig::READABLE, sys::clock_get() + SLOW_MS);
-                ensure_eq!(up.status, 0, "the victim says it is about to sleep");
-            }
-            nap(4)?; // (it enters its sleep)
-            let i0 = instret();
-            ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
-            wait_ended(p, 60_000)?;
-            Ok(instret() - i0)
-        })();
-        if r.is_err() {
-            sys::process_kill(p, 9);
-            sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
+/// The instructions of the kill and the end of one process started in mode `arg`: the child says `r` on its channel when it is about to sleep (`ready`),
+/// or is given a moment to start.
+fn kill_and_end_once(arg: u64, ready: bool) -> Result<u64, Detail> {
+    let (p, m) = launch(arg)?;
+    let r = (|| -> Result<u64, Detail> {
+        if ready {
+            let up = sys::object_wait(m, sig::READABLE, sys::clock_get() + SLOW_MS);
+            ensure_eq!(up.status, 0, "the victim says it is about to sleep");
         }
-        sys::handle_close(p);
-        sys::handle_close(m);
-        let instr = r?;
-        if i >= 2 {
-            least = least.min(instr);
+        nap(4)?; // (it enters its sleep)
+        let i0 = instret();
+        ensure_eq!(st(sys::process_kill(p, 3)), Some(S::Ok), "kill it");
+        wait_ended(p, 60_000)?;
+        Ok(instret() - i0)
+    })();
+    if r.is_err() {
+        sys::process_kill(p, 9);
+        sys::object_wait(p, sig::TERMINATED, sys::clock_get() + 5000);
+    }
+    sys::handle_close(p);
+    sys::handle_close(m);
+    r
+}
+
+/// Pairs of ends measured for `own_sleeper_adds`, after `OWN_SLEEPER_WARM` that warm the paths.
+const OWN_SLEEPER_PAIRS: usize = 21;
+const OWN_SLEEPER_WARM: usize = 2;
+
+/// What a victim's own futex sleeper adds to the end of a process: the **median** of `OWN_SLEEPER_PAIRS` differences, each the end of a victim with one
+/// sleeper of its own (mode 151) less the end of one without (mode 16) measured right after it. One end varies by a few thousand instructions from run to
+/// run even under `-icount` (what lands in its window: the amortised work of the teardown, a tick), as much as the figure itself; the least of six of
+/// each, subtracted, was decided by one unlucky draw and failed the 2x check now and then with nothing grown (red counts of gate runs 47867517144 and
+/// 47917062471). The pairs alternate, so a drift over the row cancels, and the median of their differences moves by a fraction of that. Returns the
+/// median and the least and the most difference (the spread, printed).
+fn own_sleeper_adds() -> Result<(u64, i64, i64), Detail> {
+    let mut d: Vec<i64> = Vec::with_capacity(OWN_SLEEPER_PAIRS);
+    for i in 0..OWN_SLEEPER_WARM + OWN_SLEEPER_PAIRS {
+        let with = kill_and_end_once(151, true)?;
+        let without = kill_and_end_once(16, false)?;
+        if i >= OWN_SLEEPER_WARM {
+            d.push(with as i64 - without as i64);
         }
     }
-    Ok(least)
+    d.sort_unstable();
+    let median = d[d.len() / 2].max(0) as u64;
+    Ok((median, d[0], d[d.len() - 1]))
 }
 
 /// KSC3 (F4, `futex_sleepers_elsewhere`): the end of a process that sleeps on a futex costs the same whatever the other processes' sleepers are. `n`
 /// threads of a helper process each sleep on a private word of their own (`crash` mode 152), so the helper has sleepers in every bucket. The end of any process costs more with more threads in the system (the
 /// reclaim sweep of its teardown looks at every object, a thread's among them), so the figure is what the victim's own sleeper adds: the end of a victim with
-/// one sleeper of its own (mode 151) less the end of one without (mode 16). A teardown that looked in every bucket, or through every sleeper, for the
+/// one sleeper of its own (mode 151) less the end of one without (mode 16), the median of pairs (`own_sleeper_adds`). A teardown that looked in every bucket, or through every sleeper, for the
 /// victim's would add to it with the helper's.
 fn scale_futex_sleepers_elsewhere(n: u64) -> Result<Figures, Detail> {
     let (h, hm) = launch(16)?;
@@ -41640,10 +41657,9 @@ fn scale_futex_sleepers_elsewhere(n: u64) -> Result<Figures, Detail> {
             ts.push(r.a1 as u64);
         }
         nap(20)?; // (the sleepers start and sleep)
-        let with = kill_and_end_cost(151, true)?;
-        let without = kill_and_end_cost(16, false)?;
-        println!("scale_futex_sleepers_elsewhere: {n} sleepers elsewhere: the end of a process costs {with} with a sleeper of its own, {without} without");
-        Ok(vec![("own_sleeper_adds", with.saturating_sub(without))])
+        let (adds, least, most) = own_sleeper_adds()?;
+        println!("scale_futex_sleepers_elsewhere: {n} sleepers elsewhere: a sleeper of its own adds {adds} to the end of a process (the median of {OWN_SLEEPER_PAIRS} pairs; from {least} to {most})");
+        Ok(vec![("own_sleeper_adds", adds)])
     })();
     sys::process_kill(h, 9);
     sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 20_000);
