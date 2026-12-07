@@ -161,6 +161,10 @@ pub fn hot_syscall(frame: &mut crate::trap::TrapFrame) -> bool {
     let Some(mut cx) = enter() else {
         return false;
     };
+    // (AC6, KW1: the preemption points of this call are counted from here, as the full path counts them; a fallback's full path starts the count again)
+    crate::percpu::this()
+        .call_windows
+        .store(0, core::sync::atomic::Ordering::Relaxed);
     // (KSC4: the process's own growth record, read before anything can switch: the call settles what it added to its table, as the full path does)
     let growth = super::trap::running_growth();
     let mut ans = match take_answer(cx.shared) {
@@ -180,6 +184,7 @@ pub fn hot_syscall(frame: &mut crate::trap::TrapFrame) -> bool {
             reply(frame, r);
             settle_handle_table(growth);
             full_tail(frame);
+            windows_end();
             return true;
         }
     };
@@ -187,7 +192,17 @@ pub fn hot_syscall(frame: &mut crate::trap::TrapFrame) -> bool {
     reply(frame, done);
     settle_handle_table(growth);
     tail(frame, &cx);
+    windows_end();
     true
+}
+
+/// The preemption points of the call that ends here, for `debug_stat` 300 (AC6), on the hart the thread is on now (a switch carries its count).
+fn windows_end() {
+    let me = crate::percpu::this();
+    me.last_call_windows.store(
+        me.call_windows.load(core::sync::atomic::Ordering::Relaxed),
+        core::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 /// One call, by number (a frame of its own: each call's frame is its own, KT13).
