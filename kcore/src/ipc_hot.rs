@@ -801,7 +801,7 @@ enum Undo {
     Packet(u32),
     /// A binding reported: which binding it was (its slot's generation, and its object and key: the slot may be freed and handed to another binding,
     /// even one of the same object and key, while the poll copies with no lock held; OSP4 part 3, review M2 and re-review B4), what it was before
-    /// (armed, pending), and its object's signals as the put-back looked at them (`now`, read before `PORTQ`, as a report reads them).
+    /// (armed, pending).
     Binding {
         slot: u32,
         gen: u32,
@@ -809,7 +809,6 @@ enum Undo {
         key: u64,
         armed: bool,
         pending: u32,
-        now: Option<u32>,
     },
 }
 
@@ -842,7 +841,7 @@ pub fn port_poll<C: ?Sized>(
             Ok(out.len())
         }
         Err(st) => {
-            poll_put_back(v, port_obj, &mut undo);
+            poll_put_back(v, port_obj, &undo);
             out.clear();
             Err(st.into())
         }
@@ -938,8 +937,10 @@ fn poll_head_in(v: &View<'_, KObj>, port: ObjId, user_ok: bool) -> Result<Head, 
     .ok_or(Status::BadHandle)?
 }
 
-/// A binding at the head: its object's signals looked at with the port's lock let go, then reported in a second take of `PORTQ` if it is still the
-/// head (`None`: another poll took it). A frame of its own (KT13).
+/// A binding at the head, reported in a second take of `PORTQ` if it is still the head (`None`: another poll took it), that take under the lock of
+/// the binding's object (and its peer's), so the observed bits are its word as it is when the binding is reported (`View::with_word_q`; the order
+/// of a cascade, which tells the port under the object's lock). It costs no lock the look of before did not: that look took the object's lock in a
+/// take of its own, then the port's. A frame of its own (KT13).
 #[inline(never)]
 fn poll_report_in(
     v: &View<'_, KObj>,
@@ -947,9 +948,8 @@ fn poll_report_in(
     (slot, gen, obj): (u32, u32, ObjId),
     (out, undo): (&mut Vec<PortItem>, &mut Vec<Undo>),
 ) -> Result<bool, Status> {
-    let signals = crate::observe::derived_word_in(v.cells(), obj);
     let r = v
-        .with_q(port, |q| {
+        .with_word_q(obj, port, |signals, q| {
             q.port
                 .as_mut()
                 .map(|p| poll_report(p, (slot, gen, obj), signals))
@@ -1038,7 +1038,6 @@ fn poll_report(
         key: b.key,
         armed: b.armed,
         pending: b.pending,
-        now: None,
     };
     let observed = if b.edge {
         b.pending
@@ -1096,20 +1095,21 @@ fn poll_commit(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo], jobs: &mut dy
     }
 }
 
-/// The poll's put-back: what it took relinked at the head of the ready list in its order, the bindings' state restored, and the port settled. A
-/// binding is put back only if its slot still holds **that** binding (the slot's generation, its object and key; another thread may have unbound it,
-/// its handle closed or its object died while the poll copied with no lock, and the slot may hold another binding, even of the same object and key, or
-/// nothing now: OSP4 part 3, review M2 and re-review B4), and it is listed by
-/// its object's signals as they are now (`note`), so a level or one-shot binding whose signals dropped meanwhile is not reported for them. A frame of its
-/// own (KT13).
+/// The poll's put-back, after a failed copy. A binding is put back only if its slot still holds **that** binding (the slot's generation, its object and
+/// key; another thread may have unbound it, its handle closed or its object died while the poll copied with no lock, and the slot may hold another
+/// binding, even of the same object and key, or nothing now: OSP4 part 3, review M2 and re-review B4). A frame of its own (KT13).
 ///
-/// Each binding is restored and told its object's word in one take of the object's lock with `PORTQ` under it (`View::tell_bound`), as a bind is:
-/// a word looked at before the port's take, and the restore and the note in that take, lost a hot write between them (a one-shot binding disarmed by
-/// the report, its end drained: the look said not ready, the write's cascade found it disarmed and did not list it, and the restore armed it and
-/// noted the old word, so it stayed unlisted with a message queued; the review of #899). Packets go back in a take of `PORTQ` each, in reverse, so
-/// the order is kept.
+/// Two steps. **First, one take of `PORTQ`** (and the port settled): every packet and every binding still listed is relinked at the head of the ready
+/// list in the order the poll took them, ahead of anything listed since, and each binding's state (armed, pending) is restored. One take, so a poll on
+/// another hart sees all of them back or none, and in their order: the oldest first, as before the poll (a take per item, in reverse, let another poll
+/// take the last item put back before the first: the re-review of #899, negative control `fault-putback-per-entry`). **Then each binding is told its
+/// object's word** in a take of the object's lock with `PORTQ` under it (`View::tell_bound`, as a bind and a rearm are): a binding the report
+/// unlisted (a one-shot or an edge binding) is listed again if it is ready now, **at the tail**, behind what is waiting, and a level binding whose
+/// signals dropped meanwhile is unlisted, so it is not reported for them. No write is lost between the steps: one before the object's take is in the
+/// word told, one after it finds the binding armed (restored in the first step) in the object's list and lists it. (A word looked at before the port's
+/// take and noted in it lost a write between the look and the take: the review of #899, negative control `fault-putback-told-apart`.)
 #[inline(never)]
-fn poll_put_back(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
+fn poll_put_back(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo]) {
     if undo.is_empty() {
         return;
     }
@@ -1117,6 +1117,77 @@ fn poll_put_back(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
         poll_put_back_apart(v, port, undo);
         return;
     }
+    if cfg!(feature = "fault-putback-per-entry") {
+        poll_put_back_per_entry(v, port, undo);
+        return;
+    }
+    v.with_port_settled(port, |q| {
+        let Some(p) = q.port.as_mut() else { return };
+        for u in undo.iter().rev() {
+            match *u {
+                Undo::Packet(slot) => p.list_push_front(slot),
+                Undo::Binding {
+                    slot,
+                    gen,
+                    obj,
+                    key,
+                    armed,
+                    pending,
+                } => {
+                    let Some(b) = same_binding(p, (slot, gen, obj, key)) else {
+                        continue;
+                    };
+                    b.armed = armed;
+                    b.pending |= pending;
+                    if p.slots.get(slot as usize).is_some_and(|s| s.listed) {
+                        p.list_remove(slot);
+                        p.list_push_front(slot);
+                    }
+                }
+            }
+        }
+    });
+    for u in undo {
+        if let Undo::Binding {
+            slot,
+            gen,
+            obj,
+            key,
+            ..
+        } = *u
+        {
+            v.tell_bound(
+                (obj, port, slot),
+                false,
+                false,
+                (
+                    |q| {
+                        q.port
+                            .as_mut()
+                            .is_some_and(|p| same_binding(p, (slot, gen, obj, key)).is_some())
+                    },
+                    |_| {},
+                ),
+            );
+        }
+    }
+}
+
+/// The binding in `slot` if it is still the one a poll took (the slot's generation, the object and key, not dead).
+fn same_binding(
+    p: &mut PortObj,
+    (slot, gen, obj, key): (u32, u32, ObjId, u64),
+) -> Option<&mut Binding> {
+    if p.slots.get(slot as usize).is_none_or(|s| s.gen != gen) {
+        return None;
+    }
+    p.binding_mut(slot)
+        .filter(|b| b.obj == obj && b.key == key && !b.dead)
+}
+
+/// The negative control `fault-putback-per-entry`: each item put back in a take of its own, in reverse (a packet in a take of `PORTQ`, a binding
+/// restored and told in a take of its object's lock), so another poll can take the last item put back before the first.
+fn poll_put_back_per_entry(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo]) {
     for u in undo.iter().rev() {
         match *u {
             Undo::Packet(slot) => {
@@ -1133,7 +1204,6 @@ fn poll_put_back(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
                 key,
                 armed,
                 pending,
-                ..
             } => {
                 v.tell_bound(
                     (obj, port, slot),
@@ -1141,15 +1211,10 @@ fn poll_put_back(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
                     false,
                     (
                         |q| {
-                            let Some(p) = q.port.as_mut() else {
-                                return false;
-                            };
-                            if p.slots.get(slot as usize).is_none_or(|s| s.gen != gen) {
-                                return false;
-                            }
-                            let Some(b) = p
-                                .binding_mut(slot)
-                                .filter(|b| b.obj == obj && b.key == key && !b.dead)
+                            let Some(b) = q
+                                .port
+                                .as_mut()
+                                .and_then(|p| same_binding(p, (slot, gen, obj, key)))
                             else {
                                 return false;
                             };
@@ -1172,18 +1237,20 @@ fn poll_put_back(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
     }
 }
 
-/// The put-back of before, the negative control `fault-putback-told-apart`: the words looked at first, each under its object's lock, then the
-/// restores and the notes in one take of `PORTQ`.
-fn poll_put_back_apart(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
+/// The negative control `fault-putback-told-apart`: the words looked at first, each under its object's lock, then the restores and the notes in one
+/// take of `PORTQ`.
+fn poll_put_back_apart(v: &mut View<'_, KObj>, port: ObjId, undo: &[Undo]) {
     // (the bindings' objects' signals, each under its own lock, before `PORTQ`: an object's lock is never taken under a port's)
-    for u in undo.iter_mut() {
-        if let Undo::Binding { obj, now, .. } = u {
-            *now = crate::observe::derived_word_in(v.cells(), *obj);
-        }
-    }
+    let now: Vec<Option<u32>> = undo
+        .iter()
+        .map(|u| match *u {
+            Undo::Binding { obj, .. } => crate::observe::derived_word_in(v.cells(), obj),
+            Undo::Packet(_) => None,
+        })
+        .collect();
     v.with_port_settled(port, |q| {
         let Some(p) = q.port.as_mut() else { return };
-        for u in undo.iter().rev() {
+        for (u, &now) in undo.iter().zip(now.iter()).rev() {
             match *u {
                 Undo::Packet(slot) => p.list_push_front(slot),
                 Undo::Binding {
@@ -1193,15 +1260,8 @@ fn poll_put_back_apart(v: &mut View<'_, KObj>, port: ObjId, undo: &mut [Undo]) {
                     key,
                     armed,
                     pending,
-                    now,
                 } => {
-                    if p.slots.get(slot as usize).is_none_or(|s| s.gen != gen) {
-                        continue;
-                    }
-                    let Some(b) = p
-                        .binding_mut(slot)
-                        .filter(|b| b.obj == obj && b.key == key && !b.dead)
-                    else {
+                    let Some(b) = same_binding(p, (slot, gen, obj, key)) else {
                         continue;
                     };
                     b.armed = armed;

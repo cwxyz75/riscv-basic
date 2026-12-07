@@ -828,6 +828,40 @@ impl<'a, T: Object> View<'a, T> {
         told
     }
 
+    /// `f` over `obj`'s signal word (`None`: gone) and `port`'s queue, in one take of the object's lock (and its peer's, for the word) with `PORTQ` under
+    /// it, as `tell_bound` takes them: a poll's report of a binding of `obj` (the observed bits are the word as it is while the binding is reported, not
+    /// as it was in a look before the port's take). `None` when the port is not live. No settle: the caller's `PORTQ` work is a report, which `poll`
+    /// settles after. `obj` is not a port (a port is never bound).
+    pub fn with_word_q<R>(
+        &self,
+        obj: ObjId,
+        port: ObjId,
+        f: impl FnOnce(Option<u32>, &mut T::Q) -> R,
+    ) -> Option<R> {
+        let cells = self.cells();
+        if cells.published(port.index()) != Some(port.gen()) {
+            return None;
+        }
+        let peer = self.with_obj(obj, |o| o.peer()).flatten();
+        let other = peer.filter(|&p| p != obj);
+        let mut f = Some(f);
+        let mut out = None;
+        crate::object::slot_pair(cells, obj, other.unwrap_or(obj), |a, b| {
+            let b = if other.is_some() { b } else { None };
+            let word = a.as_ref().and_then(|a| {
+                a.obj
+                    .as_ref()
+                    .map(|o| o.signal_word(b.as_ref().and_then(|s| s.obj.as_ref())))
+            });
+            cells.with_q_of(port, &mut |q| {
+                if let Some(f) = f.take() {
+                    out = Some(f(word, q));
+                }
+            });
+        });
+        out
+    }
+
     /// `settle` of a port whose ready list changed: it is also named in the answer (once), for its waiters to be considered.
     pub fn settle_port(&mut self, port: ObjId) {
         if !self.observing() {

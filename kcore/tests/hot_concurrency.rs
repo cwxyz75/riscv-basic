@@ -25,7 +25,7 @@ use kcore::handle::HandleTable;
 use kcore::ipc::{
     audit_bound_index, channel_create, channel_read, channel_write, hot, port_audit,
     port_bind_flags_in, port_bind_in, port_create, port_poll_many, port_poll_many_in, port_queue,
-    port_rearm_in, port_unbind, signals_of, KObj, Kobjs, PortQ,
+    port_rearm_in, port_unbind, signals_of, KObj, Kobjs, PortItem, PortQ,
 };
 use kcore::job::Jobs;
 use kcore::object::{Aux, ObjId, QCell, Shared, Slot, SlotCells};
@@ -998,6 +998,87 @@ fn put_back_model() {
     port_holds(&reg, &btable, port, "a lost put-back");
 }
 
+/// The order of a put-back: two packets queued (keys 1 and 2); a poller takes up to two and its copy fails, so it puts them back, while another
+/// poller on a handle of its own polls one item at a time and keeps what it gets. When the first took both, what the second got, then what is left,
+/// is the queue's order, 1 then 2, whatever the interleaving: the put-back relinks every item in one take of `PORTQ` (the negative control `fault-putback-per-entry` puts back each
+/// item in a take of its own, in reverse, and the other poller takes 2 before 1; the re-review of #899).
+fn put_back_order_model() {
+    let Bw {
+        reg,
+        shared,
+        btable,
+        port,
+        qtable,
+        qport,
+        ..
+    } = bind_world();
+    {
+        let mut g = reg.lock().unwrap();
+        for key in [1u64, 2] {
+            port_queue(&mut g, &qtable, qport, key, [0; port_packet::PAYLOAD_BYTES]).unwrap();
+        }
+    }
+    fn poll(
+        shared: &Shared<KObj>,
+        table: &HandleTable,
+        port: Handle,
+        max: usize,
+        ok: bool,
+    ) -> Vec<u64> {
+        hot_run(shared, |v, jobs| {
+            let mut out = Vec::new();
+            let mut keys = Vec::new();
+            let _ = hot::port_poll(
+                v,
+                table,
+                port,
+                (max, true),
+                &mut out,
+                jobs,
+                |items, _: &mut Jobs| {
+                    for it in items {
+                        if let PortItem::User { key, .. } = it {
+                            keys.push(*key);
+                        }
+                    }
+                    if ok {
+                        Ok(())
+                    } else {
+                        Err(abi::status::Status::InvalidArgs)
+                    }
+                },
+                |j| j,
+            );
+            keys
+        })
+    }
+    let shared2 = shared.clone();
+    let (taken, (mut keys, qtable, shared)) = both(
+        move || poll(&shared2, &btable, port, 2, false),
+        move || {
+            let mut got = Vec::new();
+            for _ in 0..2 {
+                got.extend(poll(&shared, &qtable, qport, 1, true));
+            }
+            (got, qtable, shared)
+        },
+    );
+    keys.extend(poll(&shared, &qtable, qport, 2, true));
+    let mut all = keys.clone();
+    all.sort_unstable();
+    assert_eq!(all, [1, 2], "a lost or doubled packet: {keys:?}");
+    // (a poll takes an item a take, so the other poller may take 2 while the first holds 1 alone; what the first took together it puts back
+    // together, in its order)
+    if taken == [1, 2] {
+        assert_eq!(
+            keys,
+            [1, 2],
+            "a put-back out of order: both taken and put back, then polled in the order {keys:?}"
+        );
+    }
+    drop(reg);
+}
+
 // --- the binding models' tests and their negative controls ---
 
 /// A model under the checker, the schedules in `seeds` first (shuttle; T346, OD160: a planted fault's control is caught on every run, not on most),
@@ -1077,6 +1158,7 @@ const REARM_DISARMED_SEEDS: &[u64] = &[
     15828774149917046587,
 ];
 const PUTBACK_SEEDS: &[u64] = &[];
+const ORDER_SEEDS: &[u64] = &[];
 /// The fixed PCT search's schedules (a few times what seed 0 needed to show `fault-putback-told-apart` when it was chosen).
 const PCT_ITERATIONS: usize = 200;
 const UNBIND_SEEDS: &[u64] = &[
@@ -1192,4 +1274,15 @@ fn a_write_races_the_put_back_of_a_failed_poll() {
 #[test]
 fn control_putback_told_apart() {
     control(put_back_model, PUTBACK_SEEDS, "ready true but listed false");
+}
+
+#[test]
+fn a_poll_sees_a_put_back_oldest_first() {
+    explore_seeded(put_back_order_model, ORDER_SEEDS);
+}
+
+#[cfg(feature = "fault-putback-per-entry")]
+#[test]
+fn control_putback_per_entry() {
+    control(put_back_order_model, ORDER_SEEDS, "a put-back out of order");
 }
