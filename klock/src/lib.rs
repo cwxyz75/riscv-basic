@@ -32,6 +32,7 @@ pub mod htdir;
 pub mod kdomain;
 pub mod objcells;
 pub mod owner;
+pub mod ptab;
 pub mod stats;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;

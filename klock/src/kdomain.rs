@@ -19,6 +19,9 @@ pub enum BlockKind {
     Cells,
     /// A block of words (a middle directory's pointers).
     Words,
+    /// A block of any type, freed by its own function, held as its address (OSP5: a process table's header record, `crate::ptab::Erased`; an address,
+    /// not the pointer, so that the kinds compare as data); the length is unused.
+    Erased(usize),
 }
 
 /// A block of a handle table's directory, taken out of the directory and waiting to be freed: where it is, how many elements it has and what they are.
@@ -57,6 +60,11 @@ impl RawBlock {
                     self.len,
                 ))
             }),
+            BlockKind::Erased(f) => {
+                // SAFETY: `f` is the address of an `unsafe fn(usize)` (`retire_erased` made it from one), the function made for the block's type; the
+                // caller's contract is that function's.
+                unsafe { core::mem::transmute::<usize, unsafe fn(usize)>(f)(self.ptr) }
+            }
         }
     }
 }
@@ -127,6 +135,17 @@ pub(crate) fn retire_block(b: RawBlock) {
         return;
     };
     retire(d, Item::Block(b));
+}
+
+/// Retire a block of any type (a process table's header record, OSP5): freed when no reader can hold it (at once with no domain installed). As
+/// [`retire_block`].
+#[track_caller]
+pub(crate) fn retire_erased(e: crate::ptab::Erased) {
+    retire_block(RawBlock::new(
+        e.addr(),
+        0,
+        BlockKind::Erased(e.dropper() as usize),
+    ));
 }
 
 /// Retire an object slot that the registry freed (its object is gone from it and its generation moved on): the registry takes it back to its

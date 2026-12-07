@@ -149,8 +149,127 @@ impl<M: PhysMem, X: Machine> PCtx<'_, M, X> {
     }
 }
 
-/// The process table: ordered by process id, with fallible growth (KT9: `FMap`, and a process record in an `FBox`, so that making a process can say no).
-pub type ProcTable = kcore::fmap::FMap<u64, kcore::fbox::FBox<Process>>;
+/// Shards of the process table per hart (OSP5 item 3, OD316: at least four; the count is rounded up to a power of two).
+pub const PROC_SHARDS_PER_HART: usize = 4;
+
+/// The process table's shared index: what a hart with no `UserState` reads, by process id, with no lock (`klock::ptab::Shared::head`).
+pub type ProcShared = klock::ptab::Shared<klock::ptab::ProcHead, klock::aslock::HookMachine>;
+
+/// The process table (OSP5 item 3, `klock::ptab`): the records ordered by process id, with fallible growth (KT9: a process record in an `FBox`, and the
+/// room for an insert made by `reserve`, so that making a process can say no), and beside them a sharded index of each record's header
+/// (`klock::ptab::ProcHead`: the id, the job, the address-space and handle-table cells) that is read under an epoch and written under the shard's `PROCS`
+/// lock. The full path reads the records through `Deref` (the map's `get`, `contains_key`, `iter`, `range`, ...) and changes them through the methods
+/// here; only `insert_reserved`, `try_insert` and `remove` change which processes are in the table, and they keep the index in step.
+pub struct ProcTable(
+    klock::ptab::ProcTab<
+        klock::ptab::ProcHead,
+        kcore::fbox::FBox<Process>,
+        klock::aslock::HookMachine,
+        klock::ptab::KernelRetire,
+    >,
+);
+
+impl Default for ProcTable {
+    fn default() -> Self {
+        ProcTable::new()
+    }
+}
+
+impl core::ops::Deref for ProcTable {
+    type Target = kcore::fmap::FMap<u64, kcore::fbox::FBox<Process>>;
+    fn deref(&self) -> &Self::Target {
+        self.0.index()
+    }
+}
+
+impl ProcTable {
+    /// An empty table of `PROC_SHARDS_PER_HART` shards (the host tests' worlds: one hart).
+    pub fn new() -> ProcTable {
+        ProcTable::for_harts(1)
+    }
+
+    /// An empty table for a machine of `harts` harts: `PROC_SHARDS_PER_HART` shards per hart, rounded up to a power of two (the kernel's, at boot).
+    pub fn for_harts(harts: usize) -> ProcTable {
+        ProcTable(klock::ptab::ProcTab::new(
+            harts.max(1).saturating_mul(PROC_SHARDS_PER_HART),
+            klock::ptab::KernelRetire,
+        ))
+    }
+
+    /// The shared index (the kernel keeps a share of it for good: `user::proc_head`).
+    pub fn shared(&self) -> &alloc::sync::Arc<ProcShared> {
+        self.0.shared()
+    }
+
+    /// The header of process `pid`, with no lock, for the length of the epoch read section `s`.
+    pub fn head<'a, S: klock::ptab::Section>(
+        &'a self,
+        pid: u64,
+        s: &'a S,
+    ) -> Option<&'a klock::ptab::ProcHead> {
+        self.0.shared().head(pid, s)
+    }
+
+    /// The header a record has in the index.
+    fn head_of(pid: u64, p: &Process) -> klock::ptab::ProcHead {
+        klock::ptab::ProcHead::new(pid, p.job, &p.aspace, &p.handles)
+    }
+
+    /// Room for `n` inserts (at most `kcore::fmap::MAX_RESERVE`).
+    pub fn reserve(&mut self, n: usize) -> Result<(), kcore::fmap::NoMem> {
+        self.0.reserve(n)
+    }
+
+    /// Put process `pid` in the table (its header in its shard, under the shard's lock): allocates nothing after `reserve`.
+    pub fn insert_reserved(
+        &mut self,
+        pid: u64,
+        p: kcore::fbox::FBox<Process>,
+    ) -> Option<kcore::fbox::FBox<Process>> {
+        // (`PROCS` comes after `AS` and before the memory locks and `JOBS`: the host's order oracle checks that none of those is held, as the boot's checker would)
+        kcore::order::check_take(kcore::order::After::As);
+        let head = ProcTable::head_of(pid, &p);
+        self.0.insert_reserved(pid, head, p)
+    }
+
+    /// `reserve(1)` and `insert_reserved`.
+    pub fn try_insert(
+        &mut self,
+        pid: u64,
+        p: kcore::fbox::FBox<Process>,
+    ) -> Result<Option<kcore::fbox::FBox<Process>>, kcore::fmap::NoMem> {
+        kcore::order::check_take(kcore::order::After::As);
+        let head = ProcTable::head_of(pid, &p);
+        self.0.try_insert(pid, head, p)
+    }
+
+    /// Take process `pid` out of the table: its header is unlinked under its shard's lock and retired through the epoch (a reader that found it keeps it
+    /// whole until its section ends). Allocates nothing.
+    pub fn remove(&mut self, pid: &u64) -> Option<kcore::fbox::FBox<Process>> {
+        kcore::order::check_take(kcore::order::After::As);
+        self.0.remove(*pid)
+    }
+
+    /// Process `pid`'s record, to change.
+    pub fn get_mut(&mut self, pid: &u64) -> Option<&mut kcore::fbox::FBox<Process>> {
+        self.0.get_mut(pid)
+    }
+
+    /// Every record, to change, in pid order.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut kcore::fbox::FBox<Process>> {
+        self.0.values_mut()
+    }
+
+    /// Every record with its id, to change, in pid order.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&u64, &mut kcore::fbox::FBox<Process>)> {
+        self.0.iter_mut()
+    }
+
+    /// Inserts that found no room reserved (a caller's bug: the audits read it).
+    pub fn short_inserts(&self) -> u32 {
+        self.0.short_inserts()
+    }
+}
 
 /// Put a process in the table (the boot loader and the host tests, which have nobody to tell). Panics when there is no memory.
 #[allow(clippy::expect_used)] // INVARIANT: boot and test setup only: allocation failure there is a failure to start
@@ -2464,13 +2583,7 @@ fn process_clone_handles<M: PhysMem, X: Machine>(
     let (spid, tpid, job) = clone_handles_check(a, objs, procs, *me)?;
     // (the plan is made from the source alone, then installed into the target: the two tables are not borrowed together)
     // (not the target's own process object: its creator's handle is the kill-on-close one, and a copy in its own table would keep it alive)
-    let own = procs.get(&tpid).and_then(|t| t.obj);
-    let plan = procs
-        .get(&spid)
-        .ok_or(Status::BadState)?
-        .handles
-        .held_ref()
-        .clone_plan(own)?;
+    let plan = clone_plan_of(procs, spid, tpid)?;
     let target = procs.get_mut(&tpid).ok_or(Status::BadState)?;
     let jobs = mem.ledger();
     target
@@ -2481,6 +2594,23 @@ fn process_clone_handles<M: PhysMem, X: Machine>(
                 .map_err(crate::job_status)
         })
         .map(|_| (None, None))
+}
+
+/// The plan of `process_clone_handles`: the source's table read for the handles to copy, leaving out the target's own process object (a frame of its
+/// own: KT13).
+#[inline(never)]
+fn clone_plan_of(
+    procs: &ProcTable,
+    spid: u64,
+    tpid: u64,
+) -> Result<kcore::handle::ClonePlan, Status> {
+    let own = procs.get(&tpid).and_then(|t| t.obj);
+    procs
+        .get(&spid)
+        .ok_or(Status::BadState)?
+        .handles
+        .held_ref()
+        .clone_plan(own)
 }
 
 /// The process id a handle of `me` names, with `need` (a frame of its own: KT13).

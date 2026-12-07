@@ -81,6 +81,35 @@ pub(crate) fn obj_shared() -> Option<&'static kcore::object::Shared<kcore::ipc::
     unsafe { p.as_ref() }
 }
 
+/// The process table's shared index (OSP5 item 3), kept for good once `fresh_state` made the table: what a path that holds no `UserState` reads a process's
+/// header through ([`proc_head`]).
+static PROCS_SHARED: core::sync::atomic::AtomicPtr<ksys::ProcShared> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The header of process `pid` (its id, its job, its address-space and handle-table cells), found with **no lock**, inside the epoch read section `s`
+/// (`klock::kdomain::pin`); `None` when no such process is in the table, or before the table exists. The header lives as long as the section; what its
+/// cells' addresses point at is alive only as `ProcHead::aspace` says.
+pub(crate) fn proc_head(pid: u64, s: &klock::kdomain::Section) -> Option<&klock::ptab::ProcHead> {
+    let p = PROCS_SHARED.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the index is never freed.
+    let shared = unsafe { p.as_ref() }?;
+    shared.head(pid, s)
+}
+
+/// The process of the thread running on this hart, with **no lock** (OSP5 item 3, `pid_of` for the running thread): the hart's published `cur_pid`. The
+/// hart publishes it at every return to user mode, for the thread it returns with (`trap::publish_running`), and clears it at every switch
+/// (`thread::reschedule`'s `kcore::attention::leave`), so a value that is not 0 is the running thread's own: the thread has not been switched since it
+/// was published (a trap from user mode, a fault, a call before it slept). `None` (0): the thread was switched since, or is a kernel thread; the caller
+/// asks the thread table under the object lock (`UserState::pid_of`). Read with interrupts off (the thread cannot move between the read and the use).
+pub(crate) fn current_pid() -> Option<u64> {
+    let was = crate::irq::save_and_disable();
+    let pid = crate::percpu::this()
+        .cur_pid
+        .load(core::sync::atomic::Ordering::Relaxed);
+    crate::irq::restore(was);
+    (pid != 0).then_some(pid)
+}
+
 /// Set once the user state exists (`state()` made it): the commit-on-drop of `irq::without` looks at it before touching the state (L20).
 pub(crate) static USER_READY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
@@ -288,6 +317,13 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // them for good)
     let cells = alloc::sync::Arc::new(ObjCells::new());
     let mut s = UserState::with_cells(cells, crate::aia::slots());
+    // (OSP5 item 3: the process table sharded for the harts there are, `ksys::PROC_SHARDS_PER_HART` each, before any process is in it; one share of its
+    // index kept for good, `proc_head`)
+    s.procs = ksys::ProcTable::for_harts(crate::percpu::count());
+    PROCS_SHARED.store(
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(s.procs.shared())).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
     // the backstops (PL8): derived from the RAM the machine has, the kernel-stack window's slots bounding the threads
     let b = kcore::limits::Backstops::for_ram(
         kmem::stats().memory_frames.saturating_mul(4096),
