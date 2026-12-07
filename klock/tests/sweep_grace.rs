@@ -144,6 +144,21 @@ fn model() {
     );
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most (a random search alone missed `fault-cpu-alarm-no-retry` and `fault-takeout-no-shade` about one run in thirty). Each seed is one
+/// schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 #[test]
 fn a_handle_in_flight_is_never_freed_under_its_new_table() {
     #[cfg(loom)]
@@ -154,6 +169,8 @@ fn a_handle_in_flight_is_never_freed_under_its_new_table() {
     }
     #[cfg(shuttle)]
     {
+        // (`fault-epoch-grace-early`)
+        known_schedules(model, &[15865673833177748852, 17795014063686321734]);
         shuttle::check_pct(model, 5000, 3);
         shuttle::check_random(model, 20_000);
     }

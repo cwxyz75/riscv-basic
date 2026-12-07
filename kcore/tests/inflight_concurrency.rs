@@ -186,6 +186,21 @@ fn model() {
     let _ = (rtable, wtable, setup);
 }
 
+/// T346 (OD160): schedules known to show a planted fault, run before the random search so that the fault's negative control is caught on every run,
+/// not on most (a random search alone missed `fault-cpu-alarm-no-retry` and `fault-takeout-no-shade` about one run in thirty). Each seed is one
+/// schedule of shuttle's random scheduler: the one it prints as "failing seed" when a run catches the fault, replayed with
+/// `check_random_with_seed(.., seed, 1)`. Without the fault they are a few more schedules of the search. A seed names a schedule of this model over
+/// this code: when a change moves the schedules and a control is no longer caught (`scripts/neg_control.sh` says so), run the control's command
+/// with the fault, take the new "failing seed" lines from its output and put them here.
+#[cfg(shuttle)]
+fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    let f = std::sync::Arc::new(f);
+    for &seed in seeds {
+        let f = f.clone();
+        shuttle::check_random_with_seed(move || f(), seed, 1);
+    }
+}
+
 fn explore(f: impl Fn() + Send + Sync + 'static) {
     #[cfg(loom)]
     {
@@ -198,6 +213,17 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
         // (random schedules, and PCT, which puts one thread ahead of another for long runs: the take-out before the flood's look is such a run)
         let f = Arc::new(f);
         let g = f.clone();
+        let h = f.clone();
+        // (`fault-copy-no-barrier`, then `fault-takeout-no-shade`)
+        known_schedules(
+            move || h(),
+            &[
+                10772752911454768784,
+                11102492361636621194,
+                10407082793478373859,
+                13253303149411875409,
+            ],
+        );
         shuttle::check_random(move || f(), 1000);
         shuttle::check_pct(move || g(), 2000, 3);
     }
