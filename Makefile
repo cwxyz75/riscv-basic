@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-futex feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: os-models-collector os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-futex feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -161,12 +161,6 @@ os-models-futex:
 	# KSC6's negative controls (OD301), host tests of the collector model: a pass that restarts when the graph changes (`fault-collect-restart`), and a creating call that runs its whole pass in its round (`fault-collect-help-whole`)
 	@scripts/neg_control.sh 'fault-collect-restart was not caught by collector_model' cargo test -p ksys --features fault-collect-restart --test collector_model --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-collect-help-whole was not caught by collector_model' cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect
-	# OSP6's negative controls (OD324): the trigger on the live objects (KSC6's) must fail the liveness test; a holder that keeps its object with no counted reference, and a
-	# take-out of a queue with no barrier, must fail the in-flight collector's oracle against the whole-graph sweep
-	@scripts/neg_control.sh 'fault-collect-live-trigger was not caught by collector_model' cargo test -p ksys --features fault-collect-live-trigger --test collector_model --target-dir target/neg-collect
-	@scripts/neg_control.sh 'fault-uncounted-holder was not caught by inflight_oracle' cargo test -p kcore --features fault-uncounted-holder --test inflight_oracle --target-dir target/neg-collect
-	@scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_oracle' cargo test -p kcore --features fault-copy-no-barrier --test inflight_oracle --target-dir target/neg-collect
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-loom
 	@scripts/neg_control.sh 'fault-futex-key-pid was not caught by futex_model' cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-requeue-loses was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-moved-to-drops was not caught by futex_model' cargo test -p kcore --features fault-futex-moved-to-drops --test futex_model --target-dir target/neg-futex
@@ -186,7 +180,7 @@ os-models-futex:
 
 # The loom and shuttle model checkers alone. CI runs them as two jobs, `models (loom)` (os-models-loom) and `models (shuttle)` (os-models-shuttle: the
 # negative controls of the model checkers and the shuttle runs), side by side, because together they took over the 10 minutes of a job (TESTING.md, "Budgets").
-os-models: os-models-loom os-models-shuttle
+os-models: os-models-loom os-models-shuttle os-models-collector
 
 os-models-loom:
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test spin_concurrency --test epoch_concurrency --target-dir target/loom
@@ -218,7 +212,21 @@ os-models-loom:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --test observer_concurrency --test hot_concurrency --test inflight_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --test observer_concurrency --test hot_concurrency --target-dir target/loom
+
+# OSP6 (OD324): the in-flight collector's model checks and negative controls, a CI job of their own (`models (collector)`): the loom, shuttle and
+# futex jobs were at their 10 minutes. The pass beside a reader and a writer on the hot paths (loom and shuttle); a take-out with no barrier (loom and
+# shuttle) and the take-out's shade alone (shuttle) must fail it; a holder with no counted reference and a take-out with no barrier must fail the
+# oracle against the whole-graph sweep; KSC6's trigger on the live objects must fail the liveness test.
+os-models-collector:
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test inflight_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test inflight_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-takeout-no-shade was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-takeout-no-shade --test inflight_concurrency --target-dir target/neg-shuttle
+	@scripts/neg_control.sh 'fault-uncounted-holder was not caught by inflight_oracle' cargo test -p kcore --features fault-uncounted-holder --test inflight_oracle --target-dir target/neg-collect
+	@scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_oracle' cargo test -p kcore --features fault-copy-no-barrier --test inflight_oracle --target-dir target/neg-collect
+	@scripts/neg_control.sh 'fault-collect-live-trigger was not caught by collector_model' cargo test -p ksys --features fault-collect-live-trigger --test collector_model --target-dir target/neg-collect
 
 os-models-shuttle:
 	# OSP4's timer negative control: an expiry that raises under its hart's TIMERQ deadlocks against a set's OBJ then TIMERQ (shuttle)
@@ -277,10 +285,7 @@ os-models-shuttle:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --test inflight_concurrency --target-dir target/shuttle
-	# OSP6: the in-flight collector's pass beside a reader and a writer on the hot paths, and its negative control (a take-out with no barrier)
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-takeout-no-shade was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-takeout-no-shade --test inflight_concurrency --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --target-dir target/shuttle
 	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
 	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls
 	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)
@@ -775,7 +780,7 @@ epic-bisect:
 # Tier 0, the feature gate (OD144, TESTING.md): what a pull request into an epic branch must pass. Format, the docs check, clippy,
 # the host tests, the model checkers, and a build of everything for the target. Nothing here starts QEMU (the docs check refuses it).
 # CI runs it (the `host`, `models` and `build` jobs); it is not a local routine.
-FEATURE_TARGETS := fmt-check docs-check lint test os-models-loom os-models-shuttle os-models-futex os-aarch64-check build os-release
+FEATURE_TARGETS := fmt-check docs-check lint test os-models-loom os-models-shuttle os-models-futex os-models-collector os-aarch64-check build os-release
 feature: $(FEATURE_TARGETS)
 
 # Tier 1, the epic gate (OD144, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, then the

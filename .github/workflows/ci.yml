@@ -140,6 +140,21 @@ jobs:
       - name: OS crates under the shuttle model checker, and the negative controls
         run: make os-models-shuttle
 
+  # OSP6's in-flight collector: its loom and shuttle runs and negative controls (the other model jobs were at their 10 minutes).
+  models-collector:
+    name: models (collector)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The in-flight collector's model checks and negative controls
+        run: make os-models-collector
+
   # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them).
   models-futex:
     name: models (futex)
