@@ -52,6 +52,8 @@ struct Creator {
 
 struct Model {
     us: UserState,
+    /// The collector's state (OSP6: the in-flight pass, under the kernel's `Collector` lock).
+    pass: kcore::collect::Pass,
     /// The handles (in the kernel's table, the living process's roots) of garbage makers that have not closed them yet: their objects are reachable until they do.
     held: Vec<Vec<abi::Handle>>,
     dying: Vec<Dying>,
@@ -112,6 +114,7 @@ impl Model {
         us.objs.set_caps(cap, 1 << 20);
         Model {
             us,
+            pass: kcore::collect::Pass::new(),
             held: Vec::new(),
             dying: Vec::new(),
             creators: Vec::new(),
@@ -136,9 +139,9 @@ impl Model {
         let before = self.us.objs.slice_count();
         let was_active = self.us.objs.sweep_active();
         let u = if creator {
-            self.us.help_unit(self.budget)
+            self.us.help_unit(&mut self.pass, self.budget)
         } else {
-            self.us.collect_unit(self.budget)
+            self.us.collect_unit(&mut self.pass, self.budget)
         };
         let did = self.us.objs.slice_count() - before;
         if creator {
@@ -245,7 +248,12 @@ impl Model {
             5 => {
                 if self.dying.len() < 6 {
                     let mut t = HandleTable::new(64);
-                    if let Some(ids) = cycle(&mut self.us.objs, &mut t) {
+                    let made = cycle(&mut self.us.objs, &mut t);
+                    if made.is_none() {
+                        // (a table is never dropped with handles in it: what a failed setup made is let go, as a teardown would)
+                        while !t.drain_some(&mut self.us.objs, 8) {}
+                    }
+                    if let Some(ids) = made {
                         for _ in 0..3 {
                             let _ = event_create(&mut self.us.objs, &mut t);
                         }
@@ -694,13 +702,59 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
         most_live = most_live.max(m.us.objs.live());
     }
     assert!(m.passes_ended >= 3, "only {} passes ended", m.passes_ended);
+    // (OSP6: a cycle leaves two objects, both in flight, which is what the trigger counts; a pass of N of them takes about 4N/16 units, in which 4N/16
+    // more cycles are let go, and the mark resets to twice what is in flight when it ends: the live set settles near 1,500, and 1,600 is its bound)
     assert!(
-        most_live < 1_500 || cfg!(miri),
+        most_live < 1_600 || cfg!(miri),
         "{most_live} objects were live at the most: the garbage was not bounded by the threshold (16,000 were made)"
     );
 }
 
 /// A refusal that is not for room (a full handle table) is answered at once, with no pass.
+/// OSP6's liveness (OD297 layer 3): the trigger counts what is in flight, not what is live. With 6,000 live objects held (events, none in flight) and cycles
+/// let go beside them, a pass is asked for once the cycles' objects in flight pass the threshold, so the garbage stays near the threshold whatever the live
+/// set is. Negative control: `fault-collect-live-trigger` (KSC6's trigger, on the live objects: its mark is twice the live set, so thousands of garbage
+/// objects pile up before a pass is asked for).
+#[test]
+fn many_live_objects_do_not_hold_back_the_collection_of_cycles() {
+    const HELD: usize = 6_000;
+    let mut m = Model::new(100_000, 16);
+    let mut keep = HandleTable::new(HELD + 8);
+    for _ in 0..HELD {
+        event_create(&mut m.us.objs, &mut keep).unwrap();
+        m.after_create();
+    }
+    // (any pass the events asked for under the control runs out, which puts its mark at twice the live set)
+    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() {
+        let _ = m.unit(false);
+    }
+    let base = m.us.objs.live();
+    let mut most = 0;
+    for _ in 0..(if cfg!(miri) { 400u32 } else { 4000 }) {
+        let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
+        if cycle(&mut m.us.objs, &mut m.us.ktable).is_some() {
+            m.after_create();
+            let mine: Vec<abi::Handle> =
+                m.us.ktable
+                    .handle_values()
+                    .filter(|h| !before.contains(&h.0))
+                    .collect();
+            for h in mine {
+                let _ = m.us.ktable.close(&mut m.us.objs, h);
+            }
+        }
+        let _ = m.unit(false);
+        most = most.max(m.us.objs.live().saturating_sub(base));
+    }
+    // (the bound of the test above, which has no live set: the live objects change nothing)
+    assert!(
+        most < 1_600 || cfg!(miri),
+        "{most} garbage objects beside {HELD} live ones: the trigger waited for the live set"
+    );
+    assert!(m.passes_ended >= 3, "only {} passes ended", m.passes_ended);
+    while !keep.drain_some(&mut m.us.objs, 64) {}
+}
+
 #[test]
 fn a_full_handle_table_is_answered_at_once() {
     let mut m = Model::new(1000, 4);
@@ -891,6 +945,8 @@ fn idle_event(m: &mut Model) {
 #[test]
 fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
     let mut m = with_garbage();
+    // (OSP6: a pass over the two objects in flight is short; a unit of one object makes it several, so the lift is seen across them)
+    m.budget = 1;
     assert_eq!(
         m.us.objs.on_refusal(),
         Ask {

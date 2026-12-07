@@ -161,6 +161,12 @@ os-models-futex:
 	# KSC6's negative controls (OD301), host tests of the collector model: a pass that restarts when the graph changes (`fault-collect-restart`), and a creating call that runs its whole pass in its round (`fault-collect-help-whole`)
 	@scripts/neg_control.sh 'fault-collect-restart was not caught by collector_model' cargo test -p ksys --features fault-collect-restart --test collector_model --target-dir target/neg-collect
 	@scripts/neg_control.sh 'fault-collect-help-whole was not caught by collector_model' cargo test -p ksys --features fault-collect-help-whole --test collector_model --target-dir target/neg-collect
+	# OSP6's negative controls (OD324): the trigger on the live objects (KSC6's) must fail the liveness test; a holder that keeps its object with no counted reference, and a
+	# take-out of a queue with no barrier, must fail the in-flight collector's oracle against the whole-graph sweep
+	@scripts/neg_control.sh 'fault-collect-live-trigger was not caught by collector_model' cargo test -p ksys --features fault-collect-live-trigger --test collector_model --target-dir target/neg-collect
+	@scripts/neg_control.sh 'fault-uncounted-holder was not caught by inflight_oracle' cargo test -p kcore --features fault-uncounted-holder --test inflight_oracle --target-dir target/neg-collect
+	@scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_oracle' cargo test -p kcore --features fault-copy-no-barrier --test inflight_oracle --target-dir target/neg-collect
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (loom)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-loom
 	@scripts/neg_control.sh 'fault-futex-key-pid was not caught by futex_model' cargo test -p kcore --features fault-futex-key-pid --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-requeue-loses was not caught by futex_model' cargo test -p kcore --features fault-futex-requeue-loses --test futex_model --target-dir target/neg-futex
 	@scripts/neg_control.sh 'fault-futex-moved-to-drops was not caught by futex_model' cargo test -p kcore --features fault-futex-moved-to-drops --test futex_model --target-dir target/neg-futex
@@ -212,7 +218,7 @@ os-models-loom:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test latch_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
-	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --test observer_concurrency --test hot_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --test observer_concurrency --test hot_concurrency --test inflight_concurrency --target-dir target/loom
 
 os-models-shuttle:
 	# OSP4's timer negative control: an expiry that raises under its hart's TIMERQ deadlocks against a set's OBJ then TIMERQ (shuttle)
@@ -271,7 +277,9 @@ os-models-shuttle:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_concurrency --target-dir target/shuttle
-	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --target-dir target/shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --test inflight_concurrency --target-dir target/shuttle
+	# OSP6: the in-flight collector's pass beside a reader and a writer on the hot paths, and its negative control (a take-out with no barrier)
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-copy-no-barrier was not caught by inflight_concurrency (shuttle)' cargo test -p kcore --release --features fault-copy-no-barrier --test inflight_concurrency --target-dir target/neg-shuttle
 	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
 	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls
 	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)

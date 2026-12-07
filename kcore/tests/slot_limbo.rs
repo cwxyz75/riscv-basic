@@ -7,7 +7,7 @@
 //! a refusal changes nothing, and the full path stays exact beside it.
 use abi::status::Status;
 use kcore::ipc::{KObj, Kobjs};
-use kcore::object::{ObjId, Object, QCell, Slot, SlotCells, CREATE_SLACK};
+use kcore::object::{Aux, ObjId, Object, QCell, Slot, SlotCells, CREATE_SLACK};
 use kcore::stdcells::StdCells;
 use std::sync::{Arc, Mutex};
 
@@ -64,6 +64,12 @@ impl SlotCells<KObj> for Deferred {
     }
     fn swap_mark(&self, i: u32, m: u64) -> u64 {
         self.inner.swap_mark(i, m)
+    }
+    fn cas_mark(&self, i: u32, cur: u64, new: u64) -> bool {
+        self.inner.cas_mark(i, cur, new)
+    }
+    fn aux(&self, i: u32, f: &mut dyn FnMut(&Aux)) {
+        self.inner.aux(i, f)
     }
     fn with(&self, i: u32, f: &mut dyn FnMut(&mut Slot<KObj>)) {
         self.inner.with(i, f)

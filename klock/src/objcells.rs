@@ -3,8 +3,8 @@
 //!
 //! **Cells.** Slot `i` is a cell of its own: the slot (`kcore::object::Slot`: the object, its count, its stored signal word, its observers) behind a
 //! [`Spin`] of class [`Class::Obj`] whose instance is `i`, what the object keeps under its second lock (`Object::Q`) behind a [`Spin`] of class
-//! [`Class::Portq`], two words read with no lock: the published generation of a live slot, and the sweep's mark, and the link of the shared free
-//! list ([`crate::slotpool::Links`], read and written under the list's lock).
+//! [`Class::Portq`], words read with no lock: the published generation of a live slot, and the sweep's mark, the in-flight collector's words
+//! (`kcore::object::Aux`, OSP6), and the link of the shared free list ([`crate::slotpool::Links`], read and written under the list's lock).
 //!
 //! **Layout.** Cells are made in blocks of [`BLOCK`] and **never move** once made: a `&Cell` found by any hart stays good for as long as the store
 //! lives. A block's address is published into a middle array of [`MID`] block addresses with a `Release` store, and a middle array's into the top array
@@ -30,7 +30,7 @@ use crate::{aslock::hooks_installed, Class, Guard, Machine, Spin};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
-use kcore::object::{Object, QCell, Slot, SlotCells};
+use kcore::object::{Aux, Object, QCell, Slot, SlotCells};
 use kcore::sync::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Cells per block.
@@ -45,6 +45,8 @@ struct Cell<T: Object, M: Machine> {
     /// The published state: generation and live bit in one word (`kcore::object::pub_word`).
     word: AtomicU64,
     mark: AtomicU64,
+    /// The in-flight collector's words (OSP6, OD324: the count of references in queued messages, the collector's links and its trial count).
+    aux: Aux,
     /// The next slot on the shared free list ([`Links`]; [`NIL`] for none).
     link: AtomicU32,
     slot: Spin<Slot<T>, M>,
@@ -184,6 +186,7 @@ impl<T: Object, M: Machine> SpinCells<T, M> {
             v.push(Cell {
                 word: AtomicU64::new(kcore::object::pub_word(0, false)),
                 mark: AtomicU64::new(0),
+                aux: Aux::new(),
                 link: AtomicU32::new(NIL),
                 slot: Spin::new(Class::Obj, index, Slot::vacant()),
                 q: Spin::new(Class::Portq, index, QCell::default()),
@@ -279,6 +282,20 @@ impl<T: Object, M: Machine + 'static> SlotCells<T> for SpinCells<T, M> {
 
     fn swap_mark(&self, i: u32, m: u64) -> u64 {
         self.cell(i).map_or(0, |c| c.mark.swap(m, Ordering::AcqRel))
+    }
+
+    fn cas_mark(&self, i: u32, cur: u64, new: u64) -> bool {
+        self.cell(i).is_some_and(|c| {
+            c.mark
+                .compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        })
+    }
+
+    fn aux(&self, i: u32, f: &mut dyn FnMut(&Aux)) {
+        if let Some(c) = self.cell(i) {
+            f(&c.aux);
+        }
     }
 
     fn with(&self, i: u32, f: &mut dyn FnMut(&mut Slot<T>)) {

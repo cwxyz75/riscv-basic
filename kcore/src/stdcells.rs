@@ -17,7 +17,7 @@ extern crate std;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::object::{Object, QCell, Slot, SlotCells};
+use crate::object::{Aux, Object, QCell, Slot, SlotCells};
 use crate::sync::{AtomicU64, Ordering};
 
 #[cfg(loom)]
@@ -31,6 +31,8 @@ use std::sync::{Mutex, RwLock};
 struct Cell<T: Object> {
     word: AtomicU64,
     mark: AtomicU64,
+    /// The in-flight collector's words (OSP6).
+    aux: Aux,
     slot: Mutex<Slot<T>>,
     q: Mutex<QCell<T::Q>>,
 }
@@ -157,6 +159,7 @@ where
         cells.push(Arc::new(Cell {
             word: AtomicU64::new(crate::object::pub_word(0, false)),
             mark: AtomicU64::new(0),
+            aux: Aux::new(),
             slot: Mutex::new(Slot::vacant()),
             q: Mutex::new(QCell::default()),
         }));
@@ -194,6 +197,20 @@ where
 
     fn swap_mark(&self, i: u32, m: u64) -> u64 {
         self.cell(i).map_or(0, |c| c.mark.swap(m, Ordering::AcqRel))
+    }
+
+    fn cas_mark(&self, i: u32, cur: u64, new: u64) -> bool {
+        self.cell(i).is_some_and(|c| {
+            c.mark
+                .compare_exchange(cur, new, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        })
+    }
+
+    fn aux(&self, i: u32, f: &mut dyn FnMut(&Aux)) {
+        if let Some(c) = self.cell(i) {
+            f(&c.aux);
+        }
     }
 
     fn with(&self, i: u32, f: &mut dyn FnMut(&mut Slot<T>)) {
@@ -241,6 +258,7 @@ pub struct SerialCells<T: Object> {
 struct SerialCell<T: Object> {
     word: core::sync::atomic::AtomicU64,
     mark: core::sync::atomic::AtomicU64,
+    aux: Aux,
     slot: std::sync::Mutex<Slot<T>>,
     q: std::sync::Mutex<QCell<T::Q>>,
 }
@@ -303,6 +321,7 @@ where
         cells.push(Arc::new(SerialCell {
             word: core::sync::atomic::AtomicU64::new(crate::object::pub_word(0, false)),
             mark: core::sync::atomic::AtomicU64::new(0),
+            aux: Aux::new(),
             slot: std::sync::Mutex::new(Slot::vacant()),
             q: std::sync::Mutex::new(QCell::default()),
         }));
@@ -346,6 +365,25 @@ where
     fn swap_mark(&self, i: u32, m: u64) -> u64 {
         self.cell(i)
             .map_or(0, |c| c.mark.swap(m, core::sync::atomic::Ordering::AcqRel))
+    }
+
+    fn cas_mark(&self, i: u32, cur: u64, new: u64) -> bool {
+        self.cell(i).is_some_and(|c| {
+            c.mark
+                .compare_exchange(
+                    cur,
+                    new,
+                    core::sync::atomic::Ordering::SeqCst,
+                    core::sync::atomic::Ordering::SeqCst,
+                )
+                .is_ok()
+        })
+    }
+
+    fn aux(&self, i: u32, f: &mut dyn FnMut(&Aux)) {
+        if let Some(c) = self.cell(i) {
+            f(&c.aux);
+        }
     }
 
     fn with(&self, i: u32, f: &mut dyn FnMut(&mut Slot<T>)) {

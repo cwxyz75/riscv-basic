@@ -16,6 +16,8 @@ klock = { path = "../klock" }
 # finishes the pass itself instead of one slice
 fault-collect-restart = ["kcore/fault-collect-restart"]
 fault-collect-help-whole = []
+# OSP6's negative control of the liveness test (`tests/collector_model.rs`): KSC6's trigger on the live objects instead of the ones in flight
+fault-collect-live-trigger = ["kcore/fault-collect-live-trigger"]
 
 [dev-dependencies]
 # OSP4: the tests' own registries (`Kobjs::new()`) over `kcore::stdcells`.

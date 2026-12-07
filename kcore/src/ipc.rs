@@ -1666,7 +1666,7 @@ fn exception_queue(
         taken: 0,
         held: false,
     });
-    let put = reg.with_pair_settled(route.to(), Some(route.from()), |_, ps, _| {
+    let put = reg.with_pair_settled(route.to(), Some(route.from()), |cx, ps, _| {
         let (Some(KObj::Channel(p)), Some(mut mm)) = (ps.obj.as_mut(), msg.take()) else {
             return refused(false);
         };
@@ -1678,6 +1678,10 @@ fn exception_queue(
         p.next_serial = serial.wrapping_add(1);
         p.queued = p.queued.saturating_add(mm.data.len());
         mm.serial = serial;
+        // (OSP6, IF1: the thread's and the exception's references are in flight from this step)
+        for e in &mm.handles {
+            cx.shared.infl_in(e.obj);
+        }
         p.queue.push_back(mm); // (room kept: `channel_reserve_queue`, and the place held)
         Settled {
             out: true,
@@ -1752,7 +1756,8 @@ pub enum Full {
     /// near, the job's quota or policy refusing, a port the answers have no room to name. The full path settles and decides, in its order, and a
     /// refusal for room waits for a pass (`room_restart`).
     Refused,
-    /// A creation that would fire a collector trigger (the threshold, the overdue mark: `Shared::trigger_due`): the full path asks for the pass.
+    /// A creation that would fire a collector trigger (the threshold, the overdue mark: `Shared::trigger_due`), or (OSP6) a write whose handles would
+    /// carry the objects in flight past it (`Shared::inflight_due`): the full path asks for the pass.
     Collect,
 }
 
@@ -2041,6 +2046,11 @@ pub(crate) fn enqueue_staged(
     jobs: &mut dyn JobsAt,
     caller: Option<(u64, u64)>,
 ) -> Result<(), HotError> {
+    // (OSP6: handles that would carry the objects in flight past the collector's trigger go to the full path, which asks for the pass after the call;
+    // the registry's own view asks there itself. Before anything changed)
+    if !handles.is_empty() && !v.may_grow() && v.shared().inflight_due(handles.len()) {
+        return Err(HotError::Full(Full::Collect));
+    }
     detach_all(v, table, handles, &mut entries, &mut gone);
     queue_or_restore(v, (table, handles), jobs, route, (bytes, entries, caller))?;
     // Commit: the slots are freed, and the waiters and bindings made through these handles end (`handle_gone`). The objects were shaded as they left
@@ -2230,8 +2240,10 @@ fn put_message(
     mut m: Message,
 ) -> Settled<Result<(), HotError>> {
     // (SW1: the objects the message carries are shaded as they go in, under the receiving end's lock: a pass that has traced this end already
-    // still reaches them; the sender's table, which a pass may scan later, no longer holds them, OSP4 re-review)
+    // still reaches them; the sender's table, which a pass may scan later, no longer holds them, OSP4 re-review. OSP6, IF1: each reference is in
+    // flight from this step, counted before the shade)
     for e in &m.handles {
+        shared.infl_in(e.obj);
         shared.shade(e.obj);
     }
     let serial = p.next_serial;

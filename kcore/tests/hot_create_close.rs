@@ -571,6 +571,8 @@ fn refusals_change_nothing() {
     assert_eq!(usage(&w).0, 0);
 }
 
+/// KSC6's live trigger (kept as the `fault-collect-live-trigger` control of OSP6): a hot creation past the threshold of live objects goes to the full path.
+#[cfg(feature = "fault-collect-live-trigger")]
 #[test]
 fn a_creation_past_the_collectors_threshold_goes_to_the_full_path() {
     let mut w = world();
@@ -591,6 +593,24 @@ fn a_creation_past_the_collectors_threshold_goes_to_the_full_path() {
     made.push(event_create_in(&mut w.reg, &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap());
     assert!(w.reg.collect_due());
     made.push(hot_event(&mut w).unwrap());
+    for h in made {
+        close_hot(&mut w, h).unwrap();
+    }
+}
+
+/// OSP6: the trigger counts the objects in flight, not the live ones: past any number of live objects a hot creation stays hot and no pass is asked for.
+#[cfg(not(feature = "fault-collect-live-trigger"))]
+#[test]
+fn live_objects_alone_ask_for_no_pass() {
+    let mut w = world();
+    let pe = payer(&w, abi::deny::EVENT);
+    let mut made = Vec::new();
+    while w.reg.live() < 600 {
+        made.push(event_create_in(&mut w.reg, &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap());
+    }
+    assert!(w.reg.live() > 2 * w.reg.threshold());
+    made.push(hot_event(&mut w).unwrap());
+    assert!(!w.reg.collect_due(), "live objects asked for a pass");
     for h in made {
         close_hot(&mut w, h).unwrap();
     }
