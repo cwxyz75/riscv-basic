@@ -457,6 +457,201 @@ fn handle_lookups_take_no_lock() -> Outcome {
     Ok(())
 }
 
+/// The lock classes a `channel_call` pair may still contend on with no `OBJ0` (OSP4 part 3): its own objects' `OBJ` locks, and the classes later epics
+/// take off the path (OD312): `VMOSTORE`, `JOBS`, `PI`, `TT`, `FRAME`, `HEAP` and `PALLOC` (`klock::Class` numbers less one).
+const PAIR_MAY_CONTEND: [usize; 8] = [3, 10, 11, 12, 13, 18, 19, 20];
+
+/// The machine's contended takes per class (`debug_stat` 314, the sum over the harts).
+fn contended_everywhere() -> [u64; LockTakes::CLASSES] {
+    let mut v = [0u64; LockTakes::CLASSES];
+    for (c, x) in v.iter_mut().enumerate() {
+        *x = LockTakes::read(314, c);
+    }
+    v
+}
+
+/// One `channel_call` of eight bytes on `ch`, whose server echoes it.
+fn echo_call(ch: u64, n: u32) -> Outcome {
+    let mut req = [0u8; 8];
+    req[..4].copy_from_slice(&(n | 1).to_le_bytes());
+    let mut reply = [0u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 8,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5000,
+    };
+    let r = sys::channel_call(ch, &args);
+    ensure_eq!((r.status, r.a1), (0, 8), "a call (status, nbytes)");
+    ensure!(reply == req, "the reply is the echo");
+    Ok(())
+}
+
+/// OSP4 part 3 (SCHED-SMP-SPEC amendment 2026-12-04 (b)): two `channel_call` pairs on different harts share no lock. Pair A is this thread and a server
+/// child (`crash` mode 153); pair B a client child (mode 154) and another server child, each process with its own table, space and channel. While pair B
+/// calls without pause, this thread makes calls of its own, and KSC1's counters say: (1) the calls of pair A take **no `OBJ0`** on this hart (the
+/// bracket's net, the least over attempts, as `lock_takes_are_counted_per_class` reads it); (2) over the same window, no class is contended anywhere
+/// but those `PAIR_MAY_CONTEND` names (the least over attempts: other work only adds). A pair's client and server stay on one hart (the server is woken
+/// onto its caller's, L24), so two pairs are on two harts when the machine has them. On one hart there is nothing beside the pair to share with: skipped.
+fn pairs_on_different_harts_share_no_lock() -> Outcome {
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    if harts < 2 {
+        println!("pairs_on_different_harts_share_no_lock: skipped (one hart: no second pair runs beside the first)");
+        return Ok(());
+    }
+    let (sa, ma) = launch(153)?;
+    let (sb, mb) = launch(153)?;
+    let (cb, mc) = launch(154)?;
+    // (the client's server: our end of the second server's bootstrap channel, moved to the client)
+    ensure_eq!(
+        st(sys::channel_write(mc, b"srv".as_ptr(), 3, &mb, 1)),
+        Some(S::Ok),
+        "hand the client its server"
+    );
+    // (warm-up: each thread's first wait is on the full path, which admits it to the observers once)
+    for i in 0..8 {
+        echo_call(ma, i)?;
+    }
+    nap_ticks(2);
+    const CALLS: u32 = 8;
+    let mut least_obj0: Option<u64> = None;
+    let mut least_contended: Option<[u64; LockTakes::CLASSES]> = None;
+    for attempt in 0..8 {
+        let before = contended_everywhere();
+        let b = LockTakes::bracket(&mut || {
+            for i in 0..CALLS {
+                echo_call(ma, i)?;
+            }
+            Ok(())
+        })?;
+        let after = contended_everywhere();
+        let mut d = [0u64; LockTakes::CLASSES];
+        for (c, x) in d.iter_mut().enumerate() {
+            *x = after[c].wrapping_sub(before[c]);
+        }
+        least_contended = Some(match least_contended {
+            Some(l) => core::array::from_fn(|c| l[c].min(d[c])),
+            None => d,
+        });
+        if let Some((own, raw)) = b {
+            let n = LockTakes::net(&raw, &own).takes(LockTakes::OBJ);
+            least_obj0 = Some(least_obj0.map_or(n, |l| l.min(n)));
+        }
+        let quiet = least_contended.is_some_and(|l| {
+            l.iter()
+                .enumerate()
+                .all(|(c, &v)| v == 0 || PAIR_MAY_CONTEND.contains(&c))
+        });
+        if least_obj0 == Some(0) && quiet {
+            println!("pairs_on_different_harts_share_no_lock: quiet at attempt {attempt}");
+            break;
+        }
+    }
+    // (stop the client: it answers with the calls it made, which must be many, or the window had no second pair in it)
+    ensure_eq!(
+        st(sys::channel_write(
+            mc,
+            b"stop".as_ptr(),
+            4,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "stop the client"
+    );
+    sys::object_wait(mc, sig::READABLE, sys::clock_get() + 5000);
+    let mut made = [0u8; 8];
+    let r = sys::channel_read(mc, made.as_mut_ptr(), 8, core::ptr::null_mut(), 0);
+    ensure_eq!((r.status, r.a1), (0, 8), "the client's count");
+    let made = u64::from_le_bytes(made);
+    for (p, m) in [(cb, mc), (sb, 0), (sa, ma)] {
+        if m != 0 {
+            sys::handle_close(m);
+        }
+        let _ = wait_ended(p, 3000);
+        sys::handle_close(p);
+    }
+    ensure!(made >= 8, "the second pair made only {made} calls");
+    let Some(obj0) = least_obj0 else {
+        return Err(detail("no bracket stayed on one hart"));
+    };
+    ensure_eq!(
+        obj0,
+        0,
+        "OBJ0 takes by {CALLS} channel_calls (the least over the attempts)"
+    );
+    let l = least_contended.unwrap_or([0; LockTakes::CLASSES]);
+    for (c, &v) in l.iter().enumerate() {
+        ensure!(
+            v == 0 || PAIR_MAY_CONTEND.contains(&c),
+            "class {} was contended {v} times while two pairs called (the least over the attempts; {made} calls by the second pair): {l:?}",
+            c + 1
+        );
+    }
+    Ok(())
+}
+
+/// The longest hold of an object lock on this hart since the last reading (`debug_stat` 318), and the hart: `(hart, ticks)`.
+fn obj_hold() -> (u64, u64) {
+    let v = sys::debug_stat(318);
+    (v >> 48, v & ((1 << 48) - 1))
+}
+
+/// OSP4 part 3 (K6): a message's bytes are copied in before the channel's lock and out after it, so the lock's hold for a 64 KiB `channel_write` is that of
+/// an 8-byte one, within the counter's resolution. The hold is `debug_stat` 318's (the longest `OBJ` hold on this hart since the last reading, in the
+/// `time` counter's ticks); the least of eight attempts each (a timer interrupt inside a hold only lengthens it). Copying 64 KiB under the lock would hold it
+/// for tens of microseconds on QEMU; the bound allows twice the small hold and two microseconds.
+fn a_big_message_is_copied_outside_the_lock() -> Outcome {
+    let (a, b) = channel()?;
+    let big: Vec<u8> = (0..MAX_MSG_BYTES).map(|i| (i % 253) as u8).collect();
+    let mut back = vec![0u8; MAX_MSG_BYTES];
+    let mut hold = |n: usize| -> Result<Option<u64>, Detail> {
+        let (h0, _) = obj_hold();
+        let r = sys::channel_write(a, big.as_ptr(), n, core::ptr::null(), 0);
+        let (h1, t) = obj_hold();
+        ensure_eq!(st(r), Some(S::Ok), "write {n} bytes");
+        let r = sys::channel_read(b, back.as_mut_ptr(), n, core::ptr::null_mut(), 0);
+        ensure_eq!((r.status, r.a1), (0, n), "read {n} bytes back");
+        ensure!(back[..n] == big[..n], "the {n} bytes arrive whole");
+        Ok((h0 == h1).then_some(t))
+    };
+    // (a first round of each outside the count: the queue's first growth)
+    hold(8)?;
+    hold(MAX_MSG_BYTES)?;
+    let (mut small, mut large) = (u64::MAX, u64::MAX);
+    for _ in 0..8 {
+        if let Some(t) = hold(8)? {
+            small = small.min(t);
+        }
+        if let Some(t) = hold(MAX_MSG_BYTES)? {
+            large = large.min(t);
+        }
+    }
+    println!("a_big_message_is_copied_outside_the_lock: OBJ hold {small} ticks for 8 bytes, {large} for {MAX_MSG_BYTES}");
+    ensure!(
+        small != u64::MAX && large != u64::MAX,
+        "no attempt stayed on one hart"
+    );
+    ensure!(
+        small > 0,
+        "an 8-byte write held no object lock: the counter does not move"
+    );
+    ensure!(
+        large <= small * 2 + 20,
+        "the channel's lock was held {large} ticks for a {MAX_MSG_BYTES}-byte write against {small} for 8 bytes: the bytes were copied under it"
+    );
+    sys::handle_close(a);
+    sys::handle_close(b);
+    Ok(())
+}
+
 static CLOSER_GO: AtomicU32 = AtomicU32::new(0);
 static CLOSER_STATUS: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -41748,6 +41943,14 @@ pub fn app_main() -> i32 {
         (
             "child_exit_code_and_terminated_signal",
             child_exit_code_and_terminated_signal,
+        ),
+        (
+            "pairs_on_different_harts_share_no_lock",
+            pairs_on_different_harts_share_no_lock,
+        ),
+        (
+            "a_big_message_is_copied_outside_the_lock",
+            a_big_message_is_copied_outside_the_lock,
         ),
         (
             "programs_are_placed_at_random",
