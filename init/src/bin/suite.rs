@@ -838,7 +838,7 @@ fn handle_lookups_take_no_lock() -> Outcome {
 ///    in every round);
 /// 2. the hot path's fallbacks to the full path (`debug_stat` 339, machine-wide) and its full tails (341) moved by at most [`FALLBACK_NOISE`] over the
 ///    kind's counted rounds: this thread alone makes over 2,000 calls of the kind, so a systematic fallback of one in a hundred would be twenty; the
-///    bound is the other processes' hot calls that end on the full path meanwhile (a wait ended by an interrupt) and a collector trigger crossed;
+///    bound is the other processes' hot calls that end on the full path meanwhile (a wait ended by an interrupt, a return while another process's large VMO is draining) and a collector trigger crossed;
 /// 3. the slot table's growth lock (`SLOT_GROW`) is taken by this hart at most once per chunk made over the kind's rounds (`debug_stat` 342).
 ///
 /// The churner's errors are recorded and fail the test, and with two harts or more its passes must have advanced during the counted rounds.

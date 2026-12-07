@@ -584,6 +584,10 @@ fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> 
         thread::join(tid);
         let homed = probe::homed_on(t);
         let fired_in_time = wait_for(100, || probe::signalled(t));
+        // (the tick counts its expiries after the timer's lock, which the signal is raised under (OSP7: no `OBJ0` around both), so the count may
+        // trail the signal by a moment: the count is read once the total moved, or after a bound)
+        let total = before.iter().sum::<u64>();
+        wait_for(100, || all().iter().sum::<u64>() > total);
         let after = all();
         probe::close(t);
         if homed != Some(h) {
@@ -628,6 +632,9 @@ fn timers_fire_on_every_hart_and_after_one_goes_offline() -> Result<(), String> 
         if !wait_for(500, || probe::signalled(t)) {
             return Err(format!("the timer of the offline hart {v} did not fire"));
         }
+        // (the count trails the signal, as above)
+        let total = before.iter().sum::<u64>();
+        wait_for(100, || all().iter().sum::<u64>() > total);
         let after = all();
         if after[v] != before[v] {
             return Err(format!("the offline hart {v} ran an expiry"));
