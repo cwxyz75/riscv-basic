@@ -336,13 +336,16 @@ fn process_rows() -> Vec<Row> {
                 &rec,
             )
             .unwrap();
-            st(ksys::process_start_sections(
+            let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+            let r = st(ksys::process_start_sections(
                 &mut w.us,
-                &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                &mut mem,
                 &mut ksys::NoMap,
                 1,
                 [ph, REC, abi::start_record::BYTES as u64, 0, 0, 0],
-            ))
+            ));
+            drop(mem);
+            r
         },
     ));
     // thread_spawn(process, record, size): THREADS
@@ -367,13 +370,16 @@ fn process_rows() -> Vec<Row> {
             .unwrap();
             // (the target runs, so that a spawn into it is not BAD_STATE for want of a first thread)
             w.us.procs.get_mut(&2).unwrap().state = ProcState::Running;
-            st(ksys::thread_spawn_sections(
+            let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+            let r = st(ksys::thread_spawn_sections(
                 &mut w.us,
-                &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                &mut mem,
                 1,
                 10,
                 [ph, REC, abi::spawn::ARGS_BYTES as u64, 0, 0, 0],
-            ))
+            ));
+            drop(mem);
+            r
         },
     ));
     // process_kill(process, code): KILL

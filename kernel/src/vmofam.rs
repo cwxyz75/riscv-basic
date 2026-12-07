@@ -419,6 +419,17 @@ impl JobsAt for Ledger {
         self.jobs().expect("JOBS")
     }
 
+    /// `JOBS` around `f` alone when the section does not keep it (OSP4 part 2: what takes objects between its charges reaches the ledger here).
+    #[allow(clippy::expect_used)] // INVARIANT: as `ledger`
+    fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
+        let kept = self.held.is_some();
+        self.take();
+        f(self.jobs().expect("JOBS"));
+        if !kept {
+            self.drop_held();
+        }
+    }
+
     fn promised_build(&mut self, f: &mut dyn FnMut()) {
         let me = crate::percpu::this();
         me.promise_build.fetch_add(1, Ordering::Relaxed);
@@ -886,6 +897,14 @@ impl MemAccess<DirectMap> for Session {
 
     fn jobs(&mut self) -> &mut Jobs {
         self.jobs.ledger()
+    }
+
+    fn ledger(&mut self) -> &mut dyn JobsAt {
+        &mut self.jobs
+    }
+
+    fn end(&mut self) {
+        Session::end(self);
     }
 
     fn mm(&mut self) -> &mut Mm<DirectMap> {

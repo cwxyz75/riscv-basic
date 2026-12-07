@@ -13,9 +13,10 @@ use alloc::vec::Vec;
 use kcore::aspace::AddressSpace;
 use kcore::futex::{Buckets, FutexTable, Key, Mapped};
 use kcore::ipc::{self, ReadError};
-use kcore::job::Jobs;
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
 use kcore::pagetable::PhysMem;
-use kcore::usercopy::{copy_from_user_in, copy_to_user_verified, verify_writable_in};
+use kcore::usercopy::{copy_from_user_in, copy_to_user_verified_in, verify_writable_in};
 use kcore::vmofam::MemAccess;
 
 fn fail(s: Status) -> Reply {
@@ -95,7 +96,7 @@ pub fn port_wait_many_check(a: [u64; 6]) -> Result<(Handle, u64, usize, u64, usi
 #[allow(clippy::too_many_arguments, clippy::arithmetic_side_effects)] // INVARIANT: cap is at most PORT_PACKETS_MAX and rec at most PORT_PACKET_MAX_RECORD (checked by `port_wait_many_check`)
 pub fn port_poll_many<M: PhysMem>(
     us: &mut UserState,
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     me: u64,
     h: Handle,
@@ -122,7 +123,7 @@ pub fn port_poll_many<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: cap records of rec bytes, as above
 fn port_poll_records<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     h: Handle,
     buf: u64,
@@ -143,12 +144,12 @@ fn port_poll_records<M: PhysMem>(
         objs,
         &p.handles,
         h,
-        mem.jobs(),
+        mem.ledger(),
         cap,
         rec >= abi::limits::PORT_PACKET_BYTES,
     )?;
     packet_records(&mut bytes, &got, rec);
-    copy_to_user_verified(space, mem.mm(), buf, &bytes)?;
+    copy_to_user_verified_in(space, mem, buf, &bytes)?;
     Ok(got.len())
 }
 
@@ -157,7 +158,7 @@ fn port_poll_records<M: PhysMem>(
 #[inline(never)]
 fn port_poll_one<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     h: Handle,
     buf: u64,
@@ -169,30 +170,42 @@ fn port_poll_one<M: PhysMem>(
         objs,
         &p.handles,
         h,
-        mem.jobs(),
+        mem.ledger(),
         rec >= abi::limits::PORT_PACKET_BYTES,
     )?
     else {
         return Ok(0);
     };
+    poll_one_out(space, mem, &item, buf, rec)?;
+    Ok(1)
+}
+
+/// `port_poll_one`'s record written to `buf` (verified writable): the known part, or the first `rec` bytes of it; a longer record's tail is written
+/// as zeros from a fixed buffer, which allocates nothing. A frame of its own (KT13).
+#[inline(never)]
+fn poll_one_out<M: PhysMem>(
+    space: &mut dyn kcore::usercopy::SpaceAt,
+    mem: &mut dyn MemAccess<M>,
+    item: &ipc::PortItem,
+    buf: u64,
+    rec: usize,
+) -> Result<(), Status> {
     let mut bytes = [0u8; abi::limits::PORT_PACKET_BYTES];
-    encode_record(&mut bytes, &item);
-    // (the known part, or the first `rec` bytes of it; a longer record's tail is written as zeros from a fixed buffer, which allocates nothing)
+    encode_record(&mut bytes, item);
     let known = rec.min(abi::limits::PORT_PACKET_BYTES);
-    copy_to_user_verified(
+    copy_to_user_verified_in(
         &mut *space,
-        mem.mm(),
+        &mut *mem,
         buf,
         bytes.get(..known).unwrap_or(&bytes),
     )?;
-    zero_tail(space, mem, buf, known, rec)?;
-    Ok(1)
+    zero_tail(space, mem, buf, known, rec)
 }
 
 /// A record longer than the 48 bytes the kernel knows: its tail is written as zeros, from a fixed buffer (nothing is allocated; a frame of its own: KT13).
 #[inline(never)]
 fn zero_tail<M: PhysMem>(
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     buf: u64,
     known: usize,
@@ -202,9 +215,9 @@ fn zero_tail<M: PhysMem>(
     let mut at = known;
     while at < rec {
         let n = rec.saturating_sub(at).min(zeros.len());
-        copy_to_user_verified(
+        copy_to_user_verified_in(
             &mut *space,
-            mem.mm(),
+            &mut *mem,
             buf.wrapping_add(at as u64),
             zeros.get(..n).unwrap_or(&zeros),
         )?;
@@ -993,7 +1006,7 @@ fn le64(b: &[u8], at: usize) -> u64 {
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked first, so nhandles * 4 is small; the record read is of fixed size
 pub fn channel_call_send<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     caller: u64,
     a: [u64; 6],
@@ -1007,7 +1020,7 @@ pub fn channel_call_send<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects, clippy::too_many_arguments)] // INVARIANT: as `channel_call_send`
 pub fn channel_call_send_staged<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     caller: u64,
     a: [u64; 6],
@@ -1032,7 +1045,7 @@ pub fn channel_call_send_staged<M: PhysMem>(
 #[inline(never)]
 fn call_send_record<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     (me, caller): (u64, u64),
     (a, r): ([u64; 6], &CallRecord),
     staged: Option<crate::Staged>,
@@ -1067,7 +1080,7 @@ fn call_send_record<M: PhysMem>(
 #[inline(never)]
 fn call_send<M: PhysMem>(
     (objs, threads, next_call): (&mut ipc::Kobjs, &mut crate::state::Threads, &mut u64),
-    (p, space): (&mut crate::Process, &mut AddressSpace),
+    (p, space): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
     mem: &mut dyn MemAccess<M>,
     (ch, caller): (Handle, u64),
     r: &CallRecord,
@@ -1087,7 +1100,7 @@ fn call_send<M: PhysMem>(
 #[inline(never)]
 fn call_write<M: PhysMem>(
     objs: &mut ipc::Kobjs,
-    (p, space): (&mut crate::Process, &mut AddressSpace),
+    (p, space): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
     mem: &mut dyn MemAccess<M>,
     (ch, caller): (Handle, u64),
     r: &CallRecord,
@@ -1095,7 +1108,7 @@ fn call_write<M: PhysMem>(
     next_call: &mut u64,
 ) -> Result<(u64, u32), Status> {
     let (data, raw, call) = call_message(space, mem, r, staged, next_call)?;
-    send_call(objs, p, mem.jobs(), ch, (&data, &raw), (caller, call))?;
+    send_call(objs, p, mem.ledger(), ch, (&data, &raw), (caller, call))?;
     Ok((call, le32(&data, 0)))
 }
 
@@ -1129,7 +1142,7 @@ struct CallRecord {
 /// The `channel_call` record at `ptr` (a bad pointer is the first error), with its sizes checked. A frame of its own (KT13).
 #[inline(never)]
 fn call_record<M: PhysMem>(
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     ptr: u64,
 ) -> Result<CallRecord, Status> {
@@ -1174,7 +1187,7 @@ fn call_rights(
 /// The request's bytes and handle words (`call_bytes`, `call_handle_words`), and the call's id, taken between them. A frame of its own (KT13).
 #[inline(never)]
 fn call_message<M: PhysMem>(
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     staged: Option<crate::Staged>,
@@ -1192,7 +1205,7 @@ fn call_message<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked by `call_record`
 #[inline(never)]
 fn call_bytes<M: PhysMem>(
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     staged: Option<crate::Staged>,
@@ -1212,7 +1225,7 @@ fn call_bytes<M: PhysMem>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: nhandles <= MAX_MSG_HANDLES was checked by `call_record`
 #[inline(never)]
 fn call_handle_words<M: PhysMem>(
-    space: &mut AddressSpace,
+    space: &mut dyn kcore::usercopy::SpaceAt,
     mem: &mut dyn MemAccess<M>,
     r: &CallRecord,
     raw: Vec<u8>,
@@ -1229,7 +1242,7 @@ fn call_handle_words<M: PhysMem>(
 fn send_call(
     objs: &mut ipc::Kobjs,
     p: &mut crate::Process,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     ch: Handle,
     (data, raw): (&[u8], &[u8]),
     (caller, call): (kcore::sched::Tid, u64),
@@ -1273,7 +1286,7 @@ pub fn channel_call_ready(us: &UserState, me: u64, c: &Call, interrupted: bool) 
 /// the wait reports INTERRUPTED (the request stays queued).
 pub fn channel_call_reply<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     c: &Call,
     take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
@@ -1287,7 +1300,7 @@ pub fn channel_call_reply<M: PhysMem>(
 #[allow(clippy::too_many_arguments)]
 pub fn channel_call_reply_deferred<M: PhysMem>(
     us: &mut UserState,
-    (space, mem): (&mut AddressSpace, &mut dyn MemAccess<M>),
+    (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
@@ -1318,7 +1331,7 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
 #[inline(never)]
 fn call_reply_read<M: PhysMem>(
     objs: &mut ipc::Kobjs,
-    (p, pa): (&mut crate::Process, &mut AddressSpace),
+    (p, pa): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
     mem: &mut dyn MemAccess<M>,
     c: &Call,
     deferred: &mut Option<crate::Deferred>,

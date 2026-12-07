@@ -9,9 +9,11 @@ use abi::Handle;
 use alloc::vec::Vec;
 use kcore::chunkvec::ChunkVec;
 use kcore::fbox::FBox;
-use kcore::handle::Entry;
-use kcore::ipc::{self, ExcLevel, ExceptionObj, Quota};
-use kcore::job::{JobId, Jobs, Payer, Resource};
+use kcore::handle::{Entry, HandleTable};
+use kcore::ipc::{self, ExcLevel, ExceptionObj, Kobjs, Quota};
+#[allow(unused_imports)]
+use kcore::job::JobsAt;
+use kcore::job::{JobId, Payer, Resource};
 use kcore::object::ObjId;
 use kcore::sched::Tid;
 
@@ -36,10 +38,15 @@ pub enum Resolved {
 }
 
 /// The level after `l`: a process's channel is followed by its job's, a job's by its parent's.
-pub fn next_level(us: &UserState, jobs: &Jobs, pid: u64, l: ExcLevel) -> Option<ExcLevel> {
+pub fn next_level(
+    us: &UserState,
+    jobs: &mut dyn JobsAt,
+    pid: u64,
+    l: ExcLevel,
+) -> Option<ExcLevel> {
     match l {
         ExcLevel::Process => us.procs.get(&pid).map(|p| ExcLevel::Job(p.job)),
-        ExcLevel::Job(j) => jobs.parent(j).map(ExcLevel::Job),
+        ExcLevel::Job(j) => jobs.at(|l| l.parent(j)).map(ExcLevel::Job),
     }
 }
 
@@ -48,7 +55,7 @@ pub fn next_level(us: &UserState, jobs: &Jobs, pid: u64, l: ExcLevel) -> Option<
 /// the process ends as it always did.
 pub fn deliver(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     pid: u64,
     tid: Tid,
     f: &Fault,
@@ -83,7 +90,14 @@ fn level_channel(us: &UserState, pid: u64, l: ExcLevel) -> Option<abi::Handle> {
 /// Offer it at one level. Nothing is left behind when the level does not take it. With the thread's room ready (made when the thread was covered,
 /// `room_make`, a level deep for each level that covers it), this allocates nothing and charges nothing but the message's queued bytes to the receiving end's job (T257, OD155 (4)); a thread
 /// with no room ready gets one first, which may allocate and may be refused (the level does not take it then).
-fn offer(us: &mut UserState, jobs: &mut Jobs, pid: u64, tid: Tid, f: &Fault, l: ExcLevel) -> bool {
+fn offer(
+    us: &mut UserState,
+    jobs: &mut dyn JobsAt,
+    pid: u64,
+    tid: Tid,
+    f: &Fault,
+    l: ExcLevel,
+) -> bool {
     let Some(chan) = level_channel(us, pid, l) else {
         return false;
     };
@@ -218,13 +232,18 @@ fn slot_new() -> Result<Slot, Status> {
 
 /// Is a thread of process `pid` covered by an exception channel (its process's, or its job's or an ancestor's)? A channel whose user end has closed
 /// still counts until it is replaced or reaped.
-pub fn covered(us: &UserState, jobs: &Jobs, pid: u64) -> bool {
+pub fn covered(us: &UserState, jobs: &mut dyn JobsAt, pid: u64) -> bool {
     levels(us, jobs, pid, None) > 0
 }
 
 /// How many levels cover a thread of process `pid`: its process's channel, its job's and each ancestor's, counting a channel about to be made on
 /// `adding` (a process, or a job) as there. A channel whose user end has closed still counts until it is replaced or reaped.
-fn levels(us: &UserState, jobs: &Jobs, pid: u64, adding: Option<Result<u64, JobId>>) -> u32 {
+fn levels(
+    us: &UserState,
+    jobs: &mut dyn JobsAt,
+    pid: u64,
+    adding: Option<Result<u64, JobId>>,
+) -> u32 {
     let Some(p) = us.procs.get(&pid) else {
         return 0;
     };
@@ -237,7 +256,7 @@ fn levels(us: &UserState, jobs: &Jobs, pid: u64, adding: Option<Result<u64, JobI
         if us.job_exc.contains_key(&x) || adding == Some(Err(x)) {
             n = n.saturating_add(1);
         }
-        j = jobs.parent(x);
+        j = jobs.at(|j| j.parent(x));
     }
     n
 }
@@ -245,12 +264,12 @@ fn levels(us: &UserState, jobs: &Jobs, pid: u64, adding: Option<Result<u64, JobI
 /// Charge one object (its count and its body) to `job`, with its room promised: all or nothing (QUOTA, NO_MEMORY). The charge holds a use of the job,
 /// as a charged object does. It pays for the exception object (and the thread object) the kernel makes when a thread faults, which no creating call
 /// makes: an unpoliced charge (T329, SYSCALLS.md "Creation policies").
-fn pay_object(objs: &mut ipc::Kobjs, jobs: &mut Jobs, job: JobId) -> Result<(), Status> {
+fn pay_object(objs: &mut ipc::Kobjs, jobs: &mut dyn JobsAt, job: JobId) -> Result<(), Status> {
     Quota::new(jobs, Payer::unpoliced(job)).pay_promised(objs)
 }
 
 /// Give back what `pay_object` took.
-fn unpay_object(objs: &mut ipc::Kobjs, jobs: &mut Jobs, job: JobId) {
+fn unpay_object(objs: &mut ipc::Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
     ipc::unpay_promised(objs, jobs, job);
 }
 
@@ -258,7 +277,7 @@ fn unpay_object(objs: &mut ipc::Kobjs, jobs: &mut Jobs, job: JobId) {
 /// installed if `with_object` (the thread will have none of its own). QUOTA or NO_MEMORY with nothing changed.
 pub fn room_make(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     pid: u64,
     with_object: bool,
 ) -> Result<FBox<ExcRoom>, Status> {
@@ -271,7 +290,7 @@ pub fn room_make(
 #[inline(never)]
 fn room_new(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (pid, depth): (u64, u32),
     with_object: bool,
 ) -> Result<FBox<ExcRoom>, Status> {
@@ -288,11 +307,11 @@ fn room_new(
     })
     .map_err(|_| Status::NoMemory)?;
     ipc::settle(&mut us.objs, jobs);
-    jobs.charge(job, Resource::KernelBytes, ROOM_BYTES)
+    jobs.at(|j| j.charge(job, Resource::KernelBytes, ROOM_BYTES))
         .map_err(|e| e.status())?;
     if with_object {
         if let Err(e) = pay_object(&mut us.objs, jobs, job) {
-            jobs.credit(job, Resource::KernelBytes, ROOM_BYTES);
+            jobs.at(|j| j.credit(job, Resource::KernelBytes, ROOM_BYTES));
             return Err(e);
         }
         room.thread_obj = true;
@@ -308,7 +327,7 @@ fn room_new(
 /// nothing changed.
 fn room_grow(
     objs: &mut ipc::Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     room: &mut ExcRoom,
     to: u32,
 ) -> Result<(), Status> {
@@ -331,16 +350,20 @@ fn room_grow(
 }
 
 /// One level more for a room whose list has room for it: its slot, its bytes and its object paid. Nothing changes on `Err`.
-fn room_add(objs: &mut ipc::Kobjs, jobs: &mut Jobs, room: &mut ExcRoom) -> Result<(), Status> {
+fn room_add(
+    objs: &mut ipc::Kobjs,
+    jobs: &mut dyn JobsAt,
+    room: &mut ExcRoom,
+) -> Result<(), Status> {
     if room.slots.len() >= room.slots.capacity() {
         return Err(Status::NoMemory); // (not reached: `room_grow` made the list's room)
     }
     let slot = slot_new()?;
     ipc::settle(objs, jobs);
-    jobs.charge(room.job, Resource::KernelBytes, SLOT_BYTES)
+    jobs.at(|j| j.charge(room.job, Resource::KernelBytes, SLOT_BYTES))
         .map_err(|e| e.status())?;
     if let Err(e) = pay_object(objs, jobs, room.job) {
-        jobs.credit(room.job, Resource::KernelBytes, SLOT_BYTES);
+        jobs.at(|j| j.credit(room.job, Resource::KernelBytes, SLOT_BYTES));
         return Err(e);
     }
     room.slots.push(slot); // (within the capacity checked above)
@@ -350,10 +373,10 @@ fn room_add(objs: &mut ipc::Kobjs, jobs: &mut Jobs, room: &mut ExcRoom) -> Resul
 }
 
 /// Undo `room_grow`'s levels down to `to` (each a slot it pushed and an object it paid).
-fn room_shrink(objs: &mut ipc::Kobjs, jobs: &mut Jobs, room: &mut ExcRoom, to: u32) {
+fn room_shrink(objs: &mut ipc::Kobjs, jobs: &mut dyn JobsAt, room: &mut ExcRoom, to: u32) {
     while room.depth > to {
         room.depth = room.depth.saturating_sub(1);
-        jobs.credit(room.job, Resource::KernelBytes, SLOT_BYTES);
+        jobs.at(|j| j.credit(room.job, Resource::KernelBytes, SLOT_BYTES));
         let _ = room.slots.pop();
         if room.paid > 0 {
             room.paid = room.paid.saturating_sub(1);
@@ -400,7 +423,7 @@ pub fn room_install(us: &mut UserState, tid: Tid, mut room: FBox<ExcRoom>, obj: 
 pub fn room_release(
     objs: &mut ipc::Kobjs,
     ktable: &mut kcore::handle::HandleTable,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     room: FBox<ExcRoom>,
 ) {
     for _ in 0..room.paid {
@@ -409,11 +432,13 @@ pub fn room_release(
     if room.thread_obj {
         unpay_object(objs, jobs, room.job);
     }
-    jobs.credit(
-        room.job,
-        Resource::KernelBytes,
-        ROOM_BYTES.saturating_add(SLOT_BYTES.saturating_mul(u64::from(room.depth))),
-    );
+    jobs.at(|j| {
+        j.credit(
+            room.job,
+            Resource::KernelBytes,
+            ROOM_BYTES.saturating_add(SLOT_BYTES.saturating_mul(u64::from(room.depth))),
+        )
+    });
     if let Some(th) = room.th {
         let _ = ktable.close(objs, th);
     }
@@ -430,7 +455,7 @@ fn room_ready(us: &UserState, tid: Tid) -> bool {
 
 /// Thread `tid` has a room, made now if it had none (best effort: false when it could not be made).
 #[inline(never)]
-fn room_ensure(us: &mut UserState, jobs: &mut Jobs, tid: Tid) -> bool {
+fn room_ensure(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid) -> bool {
     let Some(t) = us.threads.get(&tid) else {
         return false;
     };
@@ -450,7 +475,7 @@ fn room_ensure(us: &mut UserState, jobs: &mut Jobs, tid: Tid) -> bool {
 /// Make thread `tid`'s room whole again after exceptions used it (best effort: a slot's buffers and an object's charge may be refused, and then the
 /// next delivery uses what is left): called when an exception of the thread is resolved and when one's object goes, so the room is ready before
 /// the thread can fault again (T257). Whether it is ready for a delivery.
-pub fn room_refill(us: &mut UserState, jobs: &mut Jobs, tid: Tid) -> bool {
+pub fn room_refill(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid) -> bool {
     let UserState {
         objs,
         ktable,
@@ -492,7 +517,7 @@ fn refill_slots(room: &mut ExcRoom) {
 fn refill_handle(
     objs: &mut ipc::Kobjs,
     ktable: &mut kcore::handle::HandleTable,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (t, tid): (&mut crate::UThread, Tid),
     room: &mut ExcRoom,
 ) {
@@ -533,7 +558,7 @@ fn ready(r: &ExcRoom) -> bool {
 #[inline(never)]
 fn cover(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     target: Result<u64, kcore::job::JobId>,
 ) -> Result<ChunkVec<(Tid, u32)>, Status> {
     let tids = in_reach(us, jobs, target)?;
@@ -551,7 +576,7 @@ fn cover(
 #[inline(never)]
 fn cover_one(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     tid: Tid,
     target: Result<u64, kcore::job::JobId>,
 ) -> Result<(), Status> {
@@ -584,7 +609,7 @@ fn cover_one(
 #[inline(never)]
 fn in_reach(
     us: &UserState,
-    jobs: &Jobs,
+    jobs: &mut dyn JobsAt,
     target: Result<u64, kcore::job::JobId>,
 ) -> Result<ChunkVec<(Tid, u32)>, Status> {
     let n = reach_count(us, jobs, target);
@@ -609,7 +634,7 @@ fn in_reach(
 /// job's index of its processes (`Jobs::next_member`, T335 F: a search from a cursor, not a walk of every process of the system). A cursor of `0` starts.
 fn next_reach<'a>(
     us: &'a UserState,
-    jobs: &Jobs,
+    jobs: &mut dyn JobsAt,
     target: Result<u64, kcore::job::JobId>,
     after: u64,
 ) -> Option<(u64, &'a Process)> {
@@ -621,7 +646,7 @@ fn next_reach<'a>(
         Err(j) => {
             let mut cur = after;
             // (a member that is not in the table is skipped: the index is kept with the table, so this loops once)
-            while let Some(pid) = jobs.next_member(j, cur) {
+            while let Some(pid) = jobs.at(|l| l.next_member(j, cur)) {
                 if let Some(p) = us.procs.get(&pid) {
                     return Some((pid, &**p));
                 }
@@ -634,7 +659,11 @@ fn next_reach<'a>(
 
 /// How many live threads a new channel on `target` covers. A frame of its own (KT13).
 #[inline(never)]
-fn reach_count(us: &UserState, jobs: &Jobs, target: Result<u64, kcore::job::JobId>) -> usize {
+fn reach_count(
+    us: &UserState,
+    jobs: &mut dyn JobsAt,
+    target: Result<u64, kcore::job::JobId>,
+) -> usize {
     let (mut n, mut after) = (0usize, 0u64);
     while let Some((pid, p)) = next_reach(us, jobs, target, after) {
         n = n.saturating_add(p.live_tids.len());
@@ -644,7 +673,11 @@ fn reach_count(us: &UserState, jobs: &Jobs, target: Result<u64, kcore::job::JobI
 }
 
 /// Undo `cover`: a room it made goes again (and the thread object it made with it: the record forgets it), a room it deepened is as deep as before.
-fn uncover<'a>(us: &mut UserState, jobs: &mut Jobs, tids: impl Iterator<Item = &'a (Tid, u32)>) {
+fn uncover<'a>(
+    us: &mut UserState,
+    jobs: &mut dyn JobsAt,
+    tids: impl Iterator<Item = &'a (Tid, u32)>,
+) {
     let UserState {
         objs,
         ktable,
@@ -714,7 +747,7 @@ fn current(us: &UserState, e: &ExceptionObj) -> bool {
 }
 
 /// Act on a decision for exception `e` (not yet resolved, its process alive).
-fn resolve(us: &mut UserState, jobs: &mut Jobs, e: &ExceptionObj, how: u64) -> Resolved {
+fn resolve(us: &mut UserState, jobs: &mut dyn JobsAt, e: &ExceptionObj, how: u64) -> Resolved {
     let fault = Fault {
         kind: e.kind,
         pc: e.pc,
@@ -748,7 +781,7 @@ fn resolve(us: &mut UserState, jobs: &mut Jobs, e: &ExceptionObj, how: u64) -> R
 /// process has ended.
 pub fn exception_resume(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     me: u64,
     h: u64,
     how: u64,
@@ -771,7 +804,7 @@ pub fn exception_resume(
 /// The last handle to an exception was closed without a decision: it is NEXT. `None` when it was resolved already or its process is gone.
 pub fn exception_dropped(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     e: &ExceptionObj,
 ) -> Option<Resolved> {
     if e.resolved || !current(us, e) {
@@ -782,7 +815,11 @@ pub fn exception_dropped(
 
 /// An exception object has gone (its last handle closed, or it was destroyed with what held it): without a decision it is NEXT
 /// (`exception_dropped`); either way its thread's room, which it used, is made whole again (best effort, T257).
-pub fn exception_gone(us: &mut UserState, jobs: &mut Jobs, e: &ExceptionObj) -> Option<Resolved> {
+pub fn exception_gone(
+    us: &mut UserState,
+    jobs: &mut dyn JobsAt,
+    e: &ExceptionObj,
+) -> Option<Resolved> {
     let r = exception_dropped(us, jobs, e);
     room_refill(us, jobs, e.tid);
     r
@@ -798,7 +835,7 @@ pub enum Target {
 /// call while the first channel's user end is open is BAD_STATE; one whose user end has closed replaces it.
 pub fn exception_channel(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     me: u64,
     target: Target,
 ) -> Result<u64, Status> {
@@ -806,7 +843,7 @@ pub fn exception_channel(
     // (AC4: the channel's job may forbid channels: ACCESS_DENIED before any room is charged, so nothing is charged and undone; the channel is charged to the
     // payer it gives, T329)
     let payer = jobs
-        .admit(job, abi::deny::CHANNEL)
+        .at(|j| j.admit(job, abi::deny::CHANNEL))
         .map_err(crate::job_status)?;
     // (every thread the channel covers holds the room for its exception from now on: made first, undone if the channel cannot be made, T257)
     let made = cover(us, jobs, pid_or_job)?;
@@ -899,7 +936,7 @@ fn exc_of(
 #[inline(never)]
 fn exc_make(
     us: &mut UserState,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     me: u64,
     (existing, payer, pid_or_job): (Option<Handle>, Payer, Result<u64, kcore::job::JobId>),
 ) -> Result<u64, Status> {
@@ -914,22 +951,7 @@ fn exc_make(
     if let Err(job) = pid_or_job {
         watch_job_end(objs, ktable, (kernel_end, user_end), job)?;
     }
-    let entry = ktable
-        .remove_for_transfer(objs, user_end)
-        .map_err(|_| Status::BadState)?;
-    let handle = match procs
-        .get_mut(&me)
-        .ok_or(Status::BadState)?
-        .handles
-        .held_mut()
-        .insert(objs, entry.obj, entry.rights)
-    {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = ktable.close(objs, kernel_end);
-            return Err(e);
-        }
-    };
+    let handle = exc_user_end(objs, ktable, procs, me, (kernel_end, user_end))?;
     // (the old channel's kernel end goes now that the new one is in place)
     if let Some(old) = existing {
         let _ = ktable.close(objs, old);
@@ -945,6 +967,33 @@ fn exc_make(
         }
     }
     Ok(handle.0)
+}
+
+/// `exc_make`'s user end moved into the caller's table: its handle. The kernel's end goes on a refusal. A frame of its own (KT13).
+#[inline(never)]
+fn exc_user_end(
+    objs: &mut Kobjs,
+    ktable: &mut HandleTable,
+    procs: &mut crate::ProcTable,
+    me: u64,
+    (kernel_end, user_end): (Handle, Handle),
+) -> Result<Handle, Status> {
+    let entry = ktable
+        .remove_for_transfer(objs, user_end)
+        .map_err(|_| Status::BadState)?;
+    match procs
+        .get_mut(&me)
+        .ok_or(Status::BadState)?
+        .handles
+        .held_mut()
+        .insert(objs, entry.obj, entry.rights)
+    {
+        Ok(h) => Ok(h),
+        Err(e) => {
+            let _ = ktable.close(objs, kernel_end);
+            Err(e)
+        }
+    }
 }
 
 /// KSC4: the job's exception channel is logged when its user end's last handle goes, so `reap_closed_job_channels` finds it without a look at every job's. Both
@@ -975,7 +1024,7 @@ fn watch_job_end(
 fn exc_pair(
     objs: &mut ipc::Kobjs,
     ktable: &mut kcore::handle::HandleTable,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     payer: Payer,
 ) -> Result<(Handle, Handle), Status> {
     // (AC4: the channel is charged to the job of the object it belongs to, through the payer its CHANNEL policy admitted: the charge asks it again, T329)

@@ -417,7 +417,7 @@ fn the_priority_is_inherited_and_clamped_to_the_job() {
     assert_eq!(prio_of(2), 2, "inherited below the maximum");
     // (a job's maximum is at least 1, OD185, so no clamp reaches 0, the idle priority: `clamp_prio` asserts it)
     assert_eq!(
-        ksys::clamp_prio(&w.jobs, JobId::ROOT, 200),
+        ksys::clamp_prio(&mut w.jobs, JobId::ROOT, 200),
         63.min(w.jobs.sched(JobId::ROOT).unwrap().max_prio)
     );
 }

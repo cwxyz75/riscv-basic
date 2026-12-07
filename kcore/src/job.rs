@@ -497,6 +497,11 @@ pub enum SwapAttach {
 pub trait JobsAt {
     /// The ledger, its lock taken now if it was not held.
     fn ledger(&mut self) -> &mut Jobs;
+    /// Run `f` on the ledger with its lock held for `f` alone when it was not held already (OSP4 part 2: `OBJ` comes before `JOBS`, so code that takes
+    /// objects between its charges charges here, and no slot is taken under the ledger). `f` takes no object's lock.
+    fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
+        f(self.ledger())
+    }
     /// Run `f`, the build of an index leaf a VMO's job paid for ahead (OD228, `Vmo::put`): what it allocates is paid for by the promise. The
     /// ledger's own marks it in `crate::pagemap::PROMISED_BUILDS` (its holder holds the ledger, so only one build is under way); the kernel's
     /// session marks the hart instead, since builds of unrelated families run at once without the ledger.
@@ -508,6 +513,28 @@ pub trait JobsAt {
 impl JobsAt for Jobs {
     fn ledger(&mut self) -> &mut Jobs {
         self
+    }
+
+    fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
+        // (the host's order oracle: `f` holds the ledger, `crate::order`)
+        crate::order::check_take(crate::order::After::Jobs);
+        let _h = crate::order::hold(crate::order::After::Jobs);
+        f(self)
+    }
+}
+
+impl dyn JobsAt + '_ {
+    /// `with`, returning what `f` gives.
+    #[allow(clippy::expect_used)] // INVARIANT: `with` runs its closure once
+    pub fn at<R>(&mut self, f: impl FnOnce(&mut Jobs) -> R) -> R {
+        let mut f = Some(f);
+        let mut out = None;
+        self.with(&mut |j| {
+            if let Some(f) = f.take() {
+                out = Some(f(j));
+            }
+        });
+        out.expect("`JobsAt::with` runs its closure")
     }
 }
 

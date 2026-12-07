@@ -1098,7 +1098,7 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
         vec![2],
         "the rest holds the target's space alone"
     );
-    ksys::process_start(
+    let mut sp = ksys::process_start(
         &mut w.us,
         &mut target,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
@@ -1108,4 +1108,11 @@ fn a_start_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
     )
     .expect("the process starts");
     assert_eq!(w.us.procs[&2].state, ProcState::Running);
+    // (OSP4 part 2: the start lets the target's space go before it returns, the main stack noted; the kernel's spawner registers the thread
+    // with the call's spaces still in scope, and the registration takes objects (the room for the thread's exceptions), which come before AS)
+    assert!(
+        !target.is_held(),
+        "the target's space is let go before the thread is registered"
+    );
+    ksys::thread_registered_by_spawner(&mut w.us, 1000, &mut sp);
 }

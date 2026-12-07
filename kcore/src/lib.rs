@@ -69,6 +69,7 @@ pub mod name;
 pub mod object;
 pub mod observe;
 pub mod obsrec;
+pub mod order;
 pub mod pagemap;
 pub mod pager;
 pub mod pagetable;

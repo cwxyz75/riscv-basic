@@ -1428,6 +1428,11 @@ impl<T: Object> Registry<T> {
         self.credits.iter()
     }
 
+    /// How many credits are owed (none: a charging call need not take the ledger to apply them).
+    pub fn owed_credits(&self) -> usize {
+        self.credits.len()
+    }
+
     /// The same credits, drained in place: the vector keeps its capacity, so the next destruction of a charged object does not allocate.
     pub fn drain_credits(&mut self) -> crate::chunkvec::Drain<'_, (JobId, usize, u64)> {
         self.credits.drain_all()

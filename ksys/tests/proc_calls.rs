@@ -949,7 +949,7 @@ fn kill_and_stop_name_their_target_and_refuse_the_ended() {
 fn job_kill_victims(w: &mut W, me: u64, jh: abi::Handle) -> Result<(Vec<u64>, bool), Status> {
     let (job, inside) = ksys::job_kill_begin(&w.objs, &w.procs, &mut w.jobs, me, jh)?;
     let (mut v, mut after) = (Vec::new(), 0);
-    while let Some(p) = ksys::job_kill_next(&w.objs, &w.procs, &w.jobs, me, jh, job, after) {
+    while let Some(p) = ksys::job_kill_next(&w.objs, &w.procs, &mut w.jobs, me, jh, job, after) {
         v.push(p);
         after = p;
     }
@@ -1035,7 +1035,7 @@ fn thread_target_and_set_sched_rows() {
     );
     // set_sched: range of the priority and flags, then the job's maximum
     let a = |prio, flags| [th.0, prio, flags, 0, 0, 0];
-    let jobs = &w.jobs;
+    let jobs = &mut w.jobs;
     assert_eq!(
         ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(0, 0)),
         Err(Status::InvalidArgs)
@@ -1063,7 +1063,7 @@ fn thread_target_and_set_sched_rows() {
         )
         .unwrap();
     w.procs.get_mut(&2).unwrap().job = low;
-    let jobs = &w.jobs;
+    let jobs = &mut w.jobs;
     assert_eq!(
         ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(6, 0)),
         Err(Status::AccessDenied),
@@ -1719,12 +1719,14 @@ fn the_count_of_committed_pages_runs_in_slices_of_bounded_leaves_and_skips_holes
     let buf = info_buffer(&mut w);
     // (the sections the kernel runs apart: begin, the slices, finish; the record comes back through the caller's buffer)
     let run_sized = |w: &mut W, ph: u64, at: u64, size: u64| -> (u64, u32) {
+        let mut spaces = ksys::Spaces::every(&w.procs).unwrap();
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
         let mut c = PCtx {
-            spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+            spaces: &mut spaces,
             objs: &mut w.objs,
             procs: &mut w.procs,
             me: 1,
-            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            mem: &mut mem,
             machine: &mut w.tlb,
         };
         let mut call = ksys::MapInfoCall::default();
@@ -1735,6 +1737,8 @@ fn the_count_of_committed_pages_runs_in_slices_of_bounded_leaves_and_skips_holes
             assert!(slices < 1000, "the count makes progress");
         }
         ksys::map_info_finish(&mut c, &call).unwrap();
+        drop(mem);
+        drop(spaces);
         let rec = read_buf(w, buf, 64);
         (
             u64::from_le_bytes(rec[56..64].try_into().unwrap()),
@@ -3275,12 +3279,13 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
     put(&mut w, 2, VA + 4096, 9);
     let a = [ph, n, VA + 4096, 0, 2 * 4096, R | REPLACE];
     let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
     let mut c = PCtx {
         spaces: &mut held,
         objs: &mut w.objs,
         procs: &mut w.procs,
         me: 1,
-        mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+        mem: &mut mem,
         machine: &mut w.tlb,
     };
     let call = ksys::process_replace_begin(&mut c, a).expect("begins");
@@ -3301,6 +3306,7 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
         .expect("handled")
         .expect("beside the range");
     ksys::process_replace_abort(&mut c, &call);
+    drop(mem);
     drop(held);
     // given up: the old mapping as it was, and the calls go through
     assert_eq!(byte(&mut w, 2, VA + 4096), 9);
@@ -4863,4 +4869,43 @@ fn a_snapshot_clone_holds_its_pair_then_walks_the_mappers_one_at_a_time() {
     put(&mut w, 4, VA, 40);
     assert_eq!(byte(&mut w, 3, VA), 40, "the source's mappers agree");
     assert_eq!(byte(&mut w, 2, VA), 4, "the clone does not see it");
+}
+
+/// OSP4 part 2: `process_unmap` the kernel's way, each step a section of its own with a fresh lazy hold of the target's space (`Spaces::one`) and a
+/// fresh memory session: the step that frees the tables takes the target's space before the ledger and the frames (`AS` before `JOBS` and `FRAME`;
+/// the boot's checker caught it the other way round). The host's order oracle panics at a space taken under a memory section.
+#[test]
+fn process_unmap_steps_take_the_space_before_the_memory_locks() {
+    let (mut w, ph) = world();
+    let v = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 2 * 4096, R]);
+    let call = {
+        let mut c = PCtx {
+            spaces: &mut ksys::Spaces::every(&w.procs).unwrap(),
+            objs: &mut w.objs,
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        let call = ksys::process_unmap_begin(&mut c, [ph, VA, 0, 0, 0, 0]).unwrap();
+        while !ksys::process_unmap_step(&mut c, call).unwrap() {}
+        call
+    };
+    let mut cursor = call.start;
+    loop {
+        let mut spaces = ksys::Spaces::one(&w.procs, call.tpid);
+        let mut c = PCtx {
+            spaces: &mut spaces,
+            objs: &mut w.objs,
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+            machine: &mut w.tlb,
+        };
+        if ksys::process_unmap_end_step(&mut c, call, &mut cursor) {
+            break;
+        }
+    }
+    assert_eq!(w.procs[&2].aspace.held_ref().table_pages(), 0);
 }

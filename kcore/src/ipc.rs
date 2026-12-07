@@ -4,7 +4,7 @@
 
 use crate::handle::{Entry, HandleTable};
 use crate::hview::Lookup;
-use crate::job::{JobId, Jobs, Payer, Resource};
+use crate::job::{JobId, Jobs, JobsAt, Payer, Resource};
 use crate::object::{ObjId, Object, PairTo, Registry};
 use crate::observe::Settled;
 use abi::limits::{
@@ -1157,14 +1157,15 @@ pub const NO_KIND: u64 = 0;
 /// (`Jobs::policy`, the union of the denials from the job up to the root) under the ledger, before anything is charged, so no object is ever charged to a job
 /// for a call whose kind it, or a job above it, denies (INVARIANTS J10). The fields are private: a charged quota is made only by [`Quota::new`].
 pub struct Quota<'a> {
-    jobs: &'a mut Jobs,
+    /// The ledger, reached a charge at a time (OSP4 part 2: `JobsAt::with`, so no object is taken under `JOBS`).
+    jobs: &'a mut dyn JobsAt,
     /// `None`: the objects are not charged to anyone (the pure tests' convenience calls).
     payer: Option<Payer>,
 }
 
 impl<'a> Quota<'a> {
     /// Charge the objects made to `payer` (its job and every ancestor).
-    pub fn new(jobs: &'a mut Jobs, payer: Payer) -> Quota<'a> {
+    pub fn new(jobs: &'a mut dyn JobsAt, payer: Payer) -> Quota<'a> {
         Quota {
             jobs,
             payer: Some(payer),
@@ -1172,13 +1173,13 @@ impl<'a> Quota<'a> {
     }
 
     /// Charge nobody (the pure tests' convenience: the objects carry no job).
-    pub fn uncharged(jobs: &'a mut Jobs) -> Quota<'a> {
+    pub fn uncharged(jobs: &'a mut dyn JobsAt) -> Quota<'a> {
         Quota { jobs, payer: None }
     }
 
     /// The ledger, for the charges of a creating call that are not objects (a job's use, a VMO's pages).
-    pub fn jobs(&mut self) -> &mut Jobs {
-        self.jobs
+    pub fn jobs(&mut self) -> &mut dyn JobsAt {
+        &mut *self.jobs
     }
 
     /// The job charged (`None`: nobody).
@@ -1210,98 +1211,118 @@ impl<'a> Quota<'a> {
                 );
                 return Err(Status::AccessDenied);
             }
-            self.jobs
-                .policy(p.job(), p.kinds())
-                .map_err(|e| e.status())?;
         }
-        settle(reg, self.jobs);
+        // (the policy and the credits owed, in one take of the ledger: OSP4 part 2, nothing of the registry's slots under it)
+        let payer = self.payer;
+        settle_then(reg, self.jobs, |j| match payer {
+            Some(p) => j.policy(p.job(), p.kinds()).map_err(|e| e.status()),
+            None => Ok(()),
+        })?;
         // (room for the object's destruction to record itself, before anything is charged or made: KT9. KSC6: a refusal for the registry's room, the job's
         // objects or its kernel bytes is for room that garbage may hold: the kernel waits for a pass before it answers)
         if let Err(e) = reg.reserve_for(n as usize) {
             reg.note_short();
             return Err(e);
         }
-        match self.job() {
-            Some(job) => {
-                if let Err(e) = self.jobs.charge(job, Resource::Objects, n) {
-                    reg.note_short();
-                    return Err(e.status());
-                }
-                // (the bodies' memory: all or nothing with the count)
-                if self
-                    .jobs
-                    .charge(
-                        job,
-                        Resource::KernelBytes,
-                        n.saturating_mul(OBJECT_BYTES.saturating_add(extra)),
-                    )
-                    .is_err()
-                {
-                    self.jobs.credit(job, Resource::Objects, n);
-                    reg.note_short();
-                    return Err(Status::Quota);
-                }
-                // each charged object holds a use of its job until its credit is applied
-                // (`settle`), so the record cannot be freed while it still has usage
-                for _ in 0..n {
-                    self.jobs.retain(job);
-                }
-                Ok(())
+        let Some(job) = self.job() else {
+            return Ok(());
+        };
+        let r = self.jobs.at(|j| {
+            j.charge(job, Resource::Objects, n)
+                .map_err(|e| e.status())?;
+            // (the bodies' memory: all or nothing with the count)
+            if j.charge(
+                job,
+                Resource::KernelBytes,
+                n.saturating_mul(OBJECT_BYTES.saturating_add(extra)),
+            )
+            .is_err()
+            {
+                j.credit(job, Resource::Objects, n);
+                return Err(Status::Quota);
             }
-            None => Ok(()),
+            // each charged object holds a use of its job until its credit is applied
+            // (`settle`), so the record cannot be freed while it still has usage
+            for _ in 0..n {
+                j.retain(job);
+            }
+            Ok(())
+        });
+        if r.is_err() {
+            reg.note_short();
         }
+        r
     }
 
     /// One object paid for ahead of its making (the room of an exception, T257): its count and its body charged to the job and its room in `reg` promised,
     /// all or nothing (QUOTA, NO_MEMORY); the charge holds a use of the job, as a charged object's does. The policy first, as for any object. Given back by
     /// [`unpay_promised`]. A quota that charges nobody promises the room alone.
     pub fn pay_promised(&mut self, reg: &mut Kobjs) -> Result<(), Status> {
-        if let Some(p) = self.payer {
-            self.jobs
-                .policy(p.job(), p.kinds())
-                .map_err(|e| e.status())?;
-        }
-        settle(reg, self.jobs);
+        let payer = self.payer;
+        settle_then(reg, self.jobs, |j| match payer {
+            Some(p) => j.policy(p.job(), p.kinds()).map_err(|e| e.status()),
+            None => Ok(()),
+        })?;
         reg.promise()?;
         let Some(job) = self.job() else {
             return Ok(());
         };
-        if let Err(e) = self.jobs.charge(job, Resource::Objects, 1) {
+        let r = self.jobs.at(|j| {
+            j.charge(job, Resource::Objects, 1)
+                .map_err(|e| e.status())?;
+            if let Err(e) = j.charge(job, Resource::KernelBytes, OBJECT_BYTES) {
+                j.credit(job, Resource::Objects, 1);
+                return Err(e.status());
+            }
+            j.retain(job);
+            Ok(())
+        });
+        if r.is_err() {
             reg.unpromise();
-            return Err(e.status());
         }
-        if let Err(e) = self.jobs.charge(job, Resource::KernelBytes, OBJECT_BYTES) {
-            self.jobs.credit(job, Resource::Objects, 1);
-            reg.unpromise();
-            return Err(e.status());
-        }
-        self.jobs.retain(job);
-        Ok(())
+        r
     }
 }
 
 /// Give back what [`Quota::pay_promised`] took for `job`.
-pub fn unpay_promised(reg: &mut Kobjs, jobs: &mut Jobs, job: JobId) {
+pub fn unpay_promised(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
     reg.unpromise();
-    jobs.credit(job, Resource::Objects, 1);
-    jobs.credit(job, Resource::KernelBytes, OBJECT_BYTES);
-    jobs.release(job);
+    jobs.at(|j| {
+        j.credit(job, Resource::Objects, 1);
+        j.credit(job, Resource::KernelBytes, OBJECT_BYTES);
+        j.release(job);
+    });
 }
 
 /// Apply the credits owed for objects destroyed since the last call: one object and the queued
 /// bytes each held. Every function that charges a job calls this first, so a job that has just
-/// closed things can use the room at once.
-pub fn settle(reg: &mut Kobjs, jobs: &mut Jobs) {
-    for (job, bytes, record) in reg.drain_credits() {
-        jobs.credit(job, Resource::Objects, 1);
-        jobs.credit(
-            job,
-            Resource::KernelBytes,
-            OBJECT_BYTES.saturating_add(record),
-        );
-        jobs.credit(job, Resource::IpcBytes, bytes as u64);
-        jobs.release(job); // the use the object held (see `Quota::objects`)
+/// closed things can use the room at once. A frame of its own (KT13: its drain is not folded into the callers').
+#[inline(never)]
+pub fn settle(reg: &mut Kobjs, jobs: &mut dyn JobsAt) {
+    // (no take of the ledger when nothing is owed)
+    if reg.owed_credits() == 0 {
+        return;
     }
+    settle_then(reg, jobs, |_| ());
+}
+
+/// `settle`, then `f` on the ledger, in **one take** of it (OSP4 part 2: the ledger is taken around its uses alone, and nothing of the registry's slots is
+/// taken under it: `f` cannot reach `reg`, which the credits borrow).
+pub fn settle_then<R>(reg: &mut Kobjs, jobs: &mut dyn JobsAt, f: impl FnOnce(&mut Jobs) -> R) -> R {
+    let credits = reg.drain_credits();
+    jobs.at(|j| {
+        for (job, bytes, record) in credits {
+            j.credit(job, Resource::Objects, 1);
+            j.credit(
+                job,
+                Resource::KernelBytes,
+                OBJECT_BYTES.saturating_add(record),
+            );
+            j.credit(job, Resource::IpcBytes, bytes as u64);
+            j.release(job); // the use the object held (see `Quota::objects`)
+        }
+        f(j)
+    })
 }
 
 /// Room for `n` new objects with `n` handles each in `table` (OD188): QUOTA when the process's handle table is full (its own limit), NO_MEMORY
@@ -1320,9 +1341,9 @@ fn create_room(reg: &Kobjs, table: &mut HandleTable, n: usize) -> Result<(), Sta
     Ok(())
 }
 
-fn credit_bytes(reg: &Kobjs, jobs: &mut Jobs, obj: ObjId, n: usize) {
+fn credit_bytes(reg: &Kobjs, jobs: &mut dyn JobsAt, obj: ObjId, n: usize) {
     if let Some(job) = reg.job_of(obj) {
-        jobs.credit(job, Resource::IpcBytes, n as u64);
+        jobs.at(|j| j.credit(job, Resource::IpcBytes, n as u64));
     }
 }
 
@@ -1339,7 +1360,7 @@ pub fn channel_reserve_queue(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     h: Handle,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let me = channel_of(reg, table, h, Rights::NONE)?;
     let job = reg.job_of(me);
@@ -1349,7 +1370,7 @@ pub fn channel_reserve_queue(
     let bytes = queue_room_bytes(MAX_QUEUED_MSGS);
     settle(reg, jobs);
     if let Some(job) = job {
-        jobs.charge(job, Resource::KernelBytes, bytes)
+        jobs.at(|jl| jl.charge(job, Resource::KernelBytes, bytes))
             .map_err(|e| e.status())?;
     }
     // (the look at `reserved` is made again in the take that keeps the room: a keeper that came between the first look and this one has kept it, and
@@ -1368,7 +1389,7 @@ pub fn channel_reserve_queue(
     .flatten();
     if kept != Some(true) {
         if let Some(job) = job {
-            jobs.credit(job, Resource::KernelBytes, bytes);
+            jobs.at(|j| j.credit(job, Resource::KernelBytes, bytes));
         }
         if kept.is_none() {
             return Err(Status::NoMemory);
@@ -1400,7 +1421,7 @@ pub fn exception_send(
     ch: Handle,
     m: &ExceptionMessage<'_>,
     (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<ObjId, Status> {
     let (me, peer) = exception_peer(reg, table, ch)?;
     let tobj = table.get(m.thread)?.obj;
@@ -1419,7 +1440,7 @@ pub fn exception_send(
 #[inline(never)]
 fn exception_hold_queue(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (me, peer, tobj, cost): (ObjId, ObjId, ObjId, usize),
     m: &ExceptionMessage<'_>,
     (data, entries): (&mut Vec<u8>, &mut Vec<Entry>),
@@ -1441,7 +1462,7 @@ fn exception_hold_queue(
 #[inline(never)]
 fn exception_hold(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     route: &PairTo,
     len: usize,
     cost: usize,
@@ -1459,7 +1480,7 @@ fn exception_hold(
             return refused(Err(Status::ShouldWait));
         }
         if let Some(j) = job {
-            if let Err(e) = jobs.charge(j, Resource::IpcBytes, cost as u64) {
+            if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost as u64)) {
                 cx.shared.meter_sub(cost);
                 return refused(Err(e.status()));
             }
@@ -1656,7 +1677,7 @@ pub fn channel_write_in(
     ch: Handle,
     data: &[u8],
     handles: &[Handle],
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     channel_write_from(reg, table, ch, data, handles, jobs, None)
 }
@@ -1676,7 +1697,7 @@ pub fn channel_write_from(
     ch: Handle,
     data: &[u8],
     handles: &[Handle],
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     caller: Option<(u64, u64)>,
 ) -> Result<(), Status> {
     let route = channel_write_checks(reg, table, ch, data, handles)?;
@@ -1779,20 +1800,13 @@ fn channel_enqueue(
     route: &PairTo,
     data: &[u8],
     handles: &[Handle],
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     caller: Option<(u64, u64)>,
 ) -> Result<(), Status> {
     let (bytes, mut entries, mut gone) = stage_message(data, handles.len())?;
     settle(reg, jobs);
     detach_all(reg, table, handles, &mut entries, &mut gone);
-    let msg = Message {
-        data: bytes,
-        handles: entries,
-        caller,
-        serial: 0,
-        out: 0,
-    };
-    queue_or_restore(reg, (table, handles), jobs, route, msg)?;
+    queue_or_restore(reg, (table, handles), jobs, route, (bytes, entries, caller))?;
     // Commit: the slots are freed, and the waiters and bindings made through these handles end (`handle_gone`). The objects were shaded as they left
     // (SW1's deletion barrier).
     finish_all(reg, table, handles, &gone);
@@ -1854,11 +1868,17 @@ fn detach_all(
 fn queue_or_restore(
     reg: &mut Kobjs,
     (table, handles): (&mut HandleTable, &[Handle]),
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     route: &PairTo,
-    msg: Message,
+    (data, entries, caller): (Vec<u8>, Vec<Entry>, Option<(u64, u64)>),
 ) -> Result<(), Status> {
-    let mut msg = Some(msg);
+    let mut msg = Some(Message {
+        data,
+        handles: entries,
+        caller,
+        serial: 0,
+        out: 0,
+    });
     let r = enqueue_message(reg, jobs, route, &mut msg);
     if r.is_err() {
         restore_all(table, handles, msg);
@@ -1884,7 +1904,7 @@ fn restore_all(table: &mut HandleTable, handles: &[Handle], msg: Option<Message>
 #[inline(never)]
 fn enqueue_message(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     route: &PairTo,
     msg: &mut Option<Message>,
 ) -> Result<(), Status> {
@@ -1901,30 +1921,40 @@ fn enqueue_message(
         if let Err(st) = admit_message(cx.shared, p, (job, jobs), len, cost) {
             return refused(Err(st));
         }
-        let Some(mut m) = msg.take() else {
+        let Some(m) = msg.take() else {
             // (not reached: looked at above; what was charged goes back)
             unadmit_message(cx.shared, (job, jobs), cost);
             return refused(Err(Status::BadState));
         };
-        // (SW1: the objects the message carries are shaded as they go in, under the receiving end's lock: a pass that has traced this end already
-        // still reaches them; the sender's table, which a pass may scan later, no longer holds them, OSP4 re-review)
-        for e in &m.handles {
-            cx.shared.shade(e.obj);
-        }
-        let serial = p.next_serial;
-        p.next_serial = serial.wrapping_add(1);
-        p.queued = p.queued.saturating_add(m.data.len());
-        let arrived = txid_of(&m.data).map(|t| (t, serial));
-        m.serial = serial;
-        p.queue.push_back(m);
-        Settled {
-            out: Ok(()),
-            changed: true,
-            asserted: signals::READABLE,
-            arrived,
-        }
+        put_message(cx.shared, p, m)
     });
     r.unwrap_or(Err(Status::PeerClosed))
+}
+
+/// `enqueue_message`'s put, under the pair's locks, the message admitted: shaded, numbered and queued, and the pair's settle (a frame of its own: KT13).
+#[inline(never)]
+fn put_message(
+    shared: &crate::object::Shared<KObj>,
+    p: &mut Channel,
+    mut m: Message,
+) -> Settled<Result<(), Status>> {
+    // (SW1: the objects the message carries are shaded as they go in, under the receiving end's lock: a pass that has traced this end already
+    // still reaches them; the sender's table, which a pass may scan later, no longer holds them, OSP4 re-review)
+    for e in &m.handles {
+        shared.shade(e.obj);
+    }
+    let serial = p.next_serial;
+    p.next_serial = serial.wrapping_add(1);
+    p.queued = p.queued.saturating_add(m.data.len());
+    let arrived = txid_of(&m.data).map(|t| (t, serial));
+    m.serial = serial;
+    p.queue.push_back(m);
+    Settled {
+        out: Ok(()),
+        changed: true,
+        asserted: signals::READABLE,
+        arrived,
+    }
 }
 
 /// `enqueue_message`'s admission, under the pair's locks: the queue's room for `len` bytes (SHOULD_WAIT), the system's queued bytes reserved (NO_MEMORY),
@@ -1933,7 +1963,7 @@ fn enqueue_message(
 fn admit_message(
     shared: &crate::object::Shared<KObj>,
     p: &mut Channel,
-    (job, jobs): (Option<JobId>, &mut Jobs),
+    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
     len: usize,
     cost: usize,
 ) -> Result<(), Status> {
@@ -1946,7 +1976,7 @@ fn admit_message(
     }
     // (the job of the endpoint that receives the message pays for it, until it is read or the endpoint goes)
     if let Some(j) = job {
-        if let Err(e) = jobs.charge(j, Resource::IpcBytes, cost as u64) {
+        if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, cost as u64)) {
             shared.meter_sub(cost);
             return Err(e.status());
         }
@@ -1961,11 +1991,11 @@ fn admit_message(
 /// What `admit_message` took, given back.
 fn unadmit_message(
     shared: &crate::object::Shared<KObj>,
-    (job, jobs): (Option<JobId>, &mut Jobs),
+    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
     cost: usize,
 ) {
     if let Some(j) = job {
-        jobs.credit(j, Resource::IpcBytes, cost as u64);
+        jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
     }
     shared.meter_sub(cost);
 }
@@ -2099,15 +2129,20 @@ pub fn claimed_bytes<R>(reg: &Kobjs, claim: &ReadClaim, f: impl FnOnce(&[u8]) ->
 /// read's, and every other read skips it), so from the look to the take the reader's table alone holds their references; a failed copy gives them back
 /// to the message, and a message that went with its channel meanwhile leaves them to the reader to release.
 #[allow(clippy::expect_used, clippy::unreachable)] // INVARIANT: `me` was resolved to a live channel just above; `i` was found in the queue just above and nothing removes from it in between; room was reserved for every handle
-pub fn channel_commit(
+pub fn channel_commit<'j>(
     reg: &mut Kobjs,
     table: &mut HandleTable,
     ch: Handle,
     claim: &ReadClaim,
-    jobs: &mut Jobs,
-    put: impl FnOnce(&[Handle], &mut Jobs) -> Result<(), Status>,
+    jobs: &mut (dyn JobsAt + 'j),
+    put: impl FnOnce(&[Handle], &mut (dyn JobsAt + 'j)) -> Result<(), Status>,
 ) -> Result<Received, CommitError> {
-    channel_commit_with(reg, table, ch, claim, jobs, put, |j| j)
+    channel_commit_with(reg, table, ch, claim, jobs, put, as_ledger)
+}
+
+/// The ledger itself, as `channel_commit_with`'s ledger.
+fn as_ledger<'r>(j: &'r mut (dyn JobsAt + '_)) -> &'r mut dyn JobsAt {
+    j
 }
 
 /// `channel_commit` over a context of the caller's (`cx`): `put` gets it, and the ledger is reached through it only after `put` (T305 B: a
@@ -2120,7 +2155,7 @@ pub fn channel_commit_with<C: ?Sized>(
     claim: &ReadClaim,
     cx: &mut C,
     put: impl FnOnce(&[Handle], &mut C) -> Result<(), Status>,
-    ledger: impl FnOnce(&mut C) -> &mut Jobs,
+    ledger: impl FnOnce(&mut C) -> &mut dyn JobsAt,
 ) -> Result<Received, CommitError> {
     let held = channel_commit_begin(reg, table, ch, claim)?;
     if let Err(st) = put(held.handles(), cx) {
@@ -2160,7 +2195,7 @@ impl HeldRead {
         mut self,
         reg: &mut Kobjs,
         table: &mut HandleTable,
-        jobs: &mut Jobs,
+        jobs: &mut dyn JobsAt,
         claim: &ReadClaim,
     ) -> Result<Received, CommitError> {
         self.done = true;
@@ -2215,7 +2250,7 @@ fn commit_begin(
 fn commit_finish(
     reg: &mut Kobjs,
     table: &mut HandleTable,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (me, peer): (ObjId, Option<ObjId>),
     claim: &ReadClaim,
     handles: Vec<Handle>,
@@ -2361,7 +2396,7 @@ fn commit_find(
 #[allow(clippy::unreachable)] // INVARIANT: the message was found by its serial under the same lock
 fn commit_take(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     me: ObjId,
     peer: Option<ObjId>,
     claim: &ReadClaim,
@@ -2377,7 +2412,7 @@ fn commit_take(
         let cost = msg.cost();
         cx.shared.meter_sub(cost);
         if let Some(j) = job {
-            jobs.credit(j, Resource::IpcBytes, cost as u64);
+            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, cost as u64));
         }
         // (WOB1) the end's READABLE, and the peer's WRITABLE, may have changed. A call's request was read: its reader is lent the caller's priority, by
         // the reader's caller after the call, L22
@@ -2413,7 +2448,7 @@ fn read_now(
     txid: Option<u32>,
     max_bytes: usize,
     max_handles: usize,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<Received, ReadError> {
     let (claim, _, _) = channel_claim(reg, table, ch, txid, max_bytes, max_handles)?;
     channel_commit(reg, table, ch, &claim, jobs, |_, _| Ok(())).map_err(|e| match e {
@@ -2444,7 +2479,7 @@ pub fn channel_read_in(
     ch: Handle,
     max_bytes: usize,
     max_handles: usize,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<Received, ReadError> {
     read_now(reg, table, ch, None, max_bytes, max_handles, jobs)
 }
@@ -2457,7 +2492,7 @@ pub fn channel_read_txid_in(
     txid: u32,
     max_bytes: usize,
     max_handles: usize,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<Received, ReadError> {
     read_now(reg, table, ch, Some(txid), max_bytes, max_handles, jobs)
 }
@@ -2963,7 +2998,7 @@ pub fn socket_write_in(
     table: &dyn Lookup,
     h: Handle,
     data: &[u8],
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<usize, Status> {
     settle(reg, jobs);
     // (the end and its state in one take; then the peer's room, the append, its charge and the pair's settle in one take of the two locks, ascending:
@@ -2997,7 +3032,7 @@ pub fn socket_write_in(
 /// How much went (a frame of its own: KT13).
 fn socket_append(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     route: &PairTo,
     data: &[u8],
 ) -> Result<usize, Status> {
@@ -3017,7 +3052,9 @@ fn socket_append(
         if cx.shared.ipc_cap() <= cx.shared.meter() {
             return refused(Err(Status::NoMemory));
         }
-        let job_room = job.map_or(usize::MAX, |j| jobs.room(j, Resource::IpcBytes) as usize);
+        let job_room = job.map_or(usize::MAX, |j| {
+            jobs.at(|jl| jl.room(j, Resource::IpcBytes)) as usize
+        });
         if job_room == 0 {
             return refused(Err(Status::Quota));
         }
@@ -3028,12 +3065,13 @@ fn socket_append(
         if n == 0 {
             return refused(Err(Status::NoMemory));
         }
-        if !socket_put(&mut p.buf, data.get(..n).unwrap_or(&[])) {
-            cx.shared.meter_sub(n);
-            return refused(Err(Status::NoMemory));
-        }
-        if let Some(j) = job {
-            let _ = jobs.charge(j, Resource::IpcBytes, n as u64);
+        if let Err(st) = socket_charge_put(
+            cx.shared,
+            &mut p.buf,
+            (job, jobs),
+            data.get(..n).unwrap_or(&[]),
+        ) {
+            return refused(Err(st));
         }
         // (WOB3: a write that arrives asserts READABLE of the peer's end, whether or not it was up)
         Settled {
@@ -3044,6 +3082,33 @@ fn socket_append(
         }
     })
     .unwrap_or(Err(Status::PeerClosed))
+}
+
+/// `socket_append`'s charge and put of `data` (its `len` already taken from the meter): the job's charge is made, not assumed (the ledger was let go
+/// since its room was read, and another hart may have used it; OSP4 part 2 review m1), then the bytes go on; on `Err` the meter and the charge are
+/// given back. A frame of its own (KT13).
+#[inline(never)]
+fn socket_charge_put(
+    shared: &crate::object::Shared<KObj>,
+    buf: &mut VecDeque<u8>,
+    (job, jobs): (Option<JobId>, &mut dyn JobsAt),
+    data: &[u8],
+) -> Result<(), Status> {
+    let n = data.len();
+    if let Some(j) = job {
+        if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, n as u64)) {
+            shared.meter_sub(n);
+            return Err(e.status());
+        }
+    }
+    if !socket_put(buf, data) {
+        shared.meter_sub(n);
+        if let Some(j) = job {
+            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, n as u64));
+        }
+        return Err(Status::NoMemory);
+    }
+    Ok(())
 }
 
 /// `data` onto a socket's buffer, which grows by doubling, but never past its bound, so the buffer is one block of at most 64 KiB (OD227 point 7). False,
@@ -3142,7 +3207,7 @@ pub fn socket_commit(
     h: Handle,
     claim: &ReadClaim,
     n: usize,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<(), CommitError> {
     // (the end and its peer in one take, then the take of the bytes, their credit and the pair's settle in one take of the two locks)
     let (r, peer) = resolve_with(
@@ -3176,7 +3241,7 @@ pub fn socket_commit(
         }
         cx.shared.meter_sub(n);
         if let Some(j) = job {
-            jobs.credit(j, Resource::IpcBytes, n as u64);
+            jobs.at(|jl| jl.credit(j, Resource::IpcBytes, n as u64));
         }
         Settled {
             out: Ok(()),
@@ -3194,7 +3259,7 @@ pub fn socket_read_in(
     table: &dyn Lookup,
     h: Handle,
     max: usize,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<Vec<u8>, Status> {
     let (claim, n) = socket_claim(reg, table, h, max)?;
     // (the result is allocated before anything leaves the buffer, so a failed allocation loses no data)
@@ -3276,7 +3341,7 @@ pub fn port_create_in(
 /// Drop the bindings whose object has been destroyed (the spec says they disappear at once, so every operation that looks at the binding set prunes first).
 /// Each dead binding is on the port's dead chain already (`settle`'s cascade put it there when its object was destroyed); this takes the chain: one unit of work per
 /// dead binding, and none when nothing died. Allocation-free, so a pruning cannot fail for lack of memory (KT9).
-fn prune_port(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId) {
+fn prune_port(reg: &mut Kobjs, jobs: &mut dyn JobsAt, port_obj: ObjId) {
     let mut removed = 0usize;
     loop {
         // (one take of the port per dead binding: the binding is looked at and unlinked under the same lock)
@@ -3315,7 +3380,7 @@ pub fn port_bind_in(
     object: Handle,
     mask: u64,
     key: u64,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     port_bind_flags_in(reg, table, port, object, mask, key, 0, jobs)
 }
@@ -3331,7 +3396,7 @@ pub fn port_bind_flags_in(
     mask: u64,
     key: u64,
     flags: u64,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     settle(reg, jobs);
     let route = bind_checks(reg, table, port, object, mask, flags)?;
@@ -3372,7 +3437,7 @@ fn bind_checks(
 #[allow(clippy::too_many_arguments)] // (the binding's fields, as the call gave them)
 fn bind_add(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     route: &PairTo,
     via: (u64, u64),
     mask: u64,
@@ -3396,7 +3461,7 @@ fn bind_add(
 #[allow(clippy::too_many_arguments)] // (the binding's fields, as the call gave them)
 fn port_bind_made(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     (port_obj, obj, via): (ObjId, ObjId, (u64, u64)),
     mask: u32,
     key: u64,
@@ -3426,7 +3491,8 @@ fn port_bind_made(
             let p = q.port.as_mut()?;
             // a binding costs queued-data budget of the port's job, like a queued message would
             if let Some(j) = job {
-                if let Err(e) = jobs.charge(j, Resource::IpcBytes, BINDING_COST as u64) {
+                if let Err(e) = jobs.at(|jl| jl.charge(j, Resource::IpcBytes, BINDING_COST as u64))
+                {
                     return Some(Err(e.status()));
                 }
             }
@@ -3460,7 +3526,7 @@ fn port_bind_made(
 /// replacing or sending the handle a binding was made through ends it). The ports are touched, so that their waiters look again.
 pub fn end_bindings_made_through(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     gone: &crate::chunkvec::ChunkVec<(ObjId, u64, u64)>,
 ) {
     if gone.is_empty() {
@@ -3490,7 +3556,7 @@ pub fn end_bindings_made_through(
 #[inline(never)]
 fn end_object_bindings(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     obj: ObjId,
     gone: &alloc::collections::BTreeSet<(ObjId, u64, u64)>,
 ) {
@@ -3544,7 +3610,7 @@ pub fn port_unbind_in(
     table: &dyn Lookup,
     port: Handle,
     key: u64,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let port_obj = port_of(reg, table, port, Rights::MANAGE)?;
     prune_port(reg, jobs, port_obj);
@@ -3567,7 +3633,7 @@ pub fn port_unbind_in(
 /// stays and the poll reports BUFFER_TOO_SMALL, so a packet is never taken and lost. `None`: the list is empty.
 fn take_head(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     port_obj: ObjId,
     user_ok: bool,
 ) -> Result<Option<PortItem>, Status> {
@@ -3598,7 +3664,7 @@ fn take_head(
 
 /// The head of the list is a user packet and the record has room for it: free it, credit it, report it.
 #[inline(never)] // (KT13: the packet's 32 bytes stay out of the caller's frame)
-fn take_packet(reg: &mut Kobjs, jobs: &mut Jobs, port_obj: ObjId, head: u32) -> PortItem {
+fn take_packet(reg: &mut Kobjs, jobs: &mut dyn JobsAt, port_obj: ObjId, head: u32) -> PortItem {
     let mut item = PortItem::User {
         key: 0,
         payload: [0; 32],
@@ -3675,7 +3741,7 @@ pub fn port_poll_one_in(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     port: Handle,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     user_ok: bool,
 ) -> Result<Option<PortItem>, Status> {
     let port_obj = port_of(reg, table, port, Rights::WAIT)?;
@@ -3693,7 +3759,7 @@ pub fn port_poll_in(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     port: Handle,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<Option<(u64, u32)>, Status> {
     Ok(match port_poll_one_in(reg, table, port, jobs, false)? {
         Some(PortItem::Signal { key, observed }) => Some((key, observed)),
@@ -3715,7 +3781,7 @@ pub fn port_poll_many_in(
     reg: &mut Kobjs,
     table: &dyn Lookup,
     port: Handle,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     max: usize,
     user_ok: bool,
 ) -> Result<Vec<PortItem>, Status> {
@@ -3750,7 +3816,7 @@ pub fn port_queue_in(
     port: Handle,
     key: u64,
     payload: [u8; abi::port_packet::PAYLOAD_BYTES],
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     settle(reg, jobs);
     let port_obj = port_of(reg, table, port, Rights::WRITE)?;
@@ -3770,7 +3836,7 @@ pub fn port_queue_in(
 /// `port_queue`'s packet once the system's budget is taken (a frame of its own: KT13).
 fn port_queue_made(
     reg: &mut Kobjs,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     port_obj: ObjId,
     key: u64,
     payload: [u8; abi::port_packet::PAYLOAD_BYTES],
@@ -3785,7 +3851,7 @@ fn port_queue_made(
     reg.with_port_settled(port_obj, |q| {
         q.port.as_mut().map(|p| {
             if let Some(j) = job {
-                jobs.charge(j, Resource::IpcBytes, PACKET_COST as u64)
+                jobs.at(|jl| jl.charge(j, Resource::IpcBytes, PACKET_COST as u64))
                     .map_err(|e| e.status())?;
             }
             let slot = p.take_slot(Item::Packet(Packet { key, payload }));
@@ -3805,7 +3871,7 @@ pub fn port_rearm_in(
     table: &dyn Lookup,
     port: Handle,
     key: u64,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
     let port_obj = port_of(reg, table, port, Rights::MANAGE)?;
     prune_port(reg, jobs, port_obj);
@@ -4089,7 +4155,7 @@ pub fn iodomain_object_create_in(
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
     q.objects(reg, 1, abi::deny::DEVICE_DOMAIN)?;
-    q.jobs.retain(job);
+    q.jobs.at(|j| j.retain(job));
     let obj = reg.create_charged(
         KObj::IoDomain(IoDomainObj {
             domain,
@@ -4180,6 +4246,31 @@ pub fn vmo_object_create_in(
 }
 
 /// A VMO object with a handle carrying exactly `rights`.
+/// `vmo_object_create_with` in two steps (OSP4 part 2): the object made and charged, with room kept in `table` for its handle (`vmo_object_make`),
+/// and the handle inserted later (`object_publish`), so that a caller can finish the VMO in its family's section between the two with no handle to
+/// it yet (nothing can reach the object before it is published). The object, or nothing on `Err`.
+pub fn vmo_object_make(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    id: u64,
+    q: &mut Quota,
+) -> Result<ObjId, Status> {
+    create_room(reg, table, 1)?;
+    q.objects_with(reg, 1, crate::job::VMO_RECORD_BYTES, abi::deny::VMO)?;
+    Ok(reg.create_charged(KObj::Vmo(id), q.job()))
+}
+
+/// The handle to an object `vmo_object_make` made (the room was kept then).
+#[allow(clippy::expect_used)] // INVARIANT: `vmo_object_make` kept the room
+pub fn object_publish(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    obj: ObjId,
+    rights: Rights,
+) -> Handle {
+    table.insert(reg, obj, rights).expect("room was kept")
+}
+
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn vmo_object_create_with(
     reg: &mut Kobjs,
@@ -4207,7 +4298,7 @@ pub fn job_object_create(
     create_room(reg, table, 1)?;
     reg.reserve_tracked()?;
     q.objects(reg, 1, abi::deny::JOB)?;
-    let no_processes = q.jobs.usage(id).is_none_or(|u| u.processes == 0);
+    let no_processes = q.jobs.at(|j| j.usage(id).is_none_or(|u| u.processes == 0));
     let obj = reg.create_charged(
         KObj::Job(JobObj {
             id,
@@ -4226,10 +4317,12 @@ pub fn job_object_create(
 /// jobs; a teardown credits the process's own count last, after the rest of its credits, in one section with this sync and the release of its
 /// use of the job, so the signal never rises before what the process was charged is back or while a job record it held lives on. Only objects whose signal changes are touched (their waiters are woken by the commit). Proportional to the depth of the
 /// job and the job objects on that line (each found in the ordered list), not to all job objects (SCHED-SMP X4).
-pub fn sync_job_signals(reg: &mut Kobjs, jobs: &Jobs, job: JobId) {
+pub fn sync_job_signals(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
     let mut cur = Some(job);
     while let Some(id) = cur {
-        let want = jobs.usage(id).is_none_or(|u| u.processes == 0);
+        // (the ledger is read a level at a time and let go before the job objects are taken: OSP4 part 2)
+        let (want, parent) =
+            jobs.at(|j| (j.usage(id).is_none_or(|u| u.processes == 0), j.parent(id)));
         let key = u64::from(id.index());
         let mut after = None;
         while let Some(o) = reg.tracked_next(key, after) {
@@ -4243,7 +4336,7 @@ pub fn sync_job_signals(reg: &mut Kobjs, jobs: &Jobs, job: JobId) {
                 _ => None,
             });
         }
-        cur = jobs.parent(id);
+        cur = parent;
     }
 }
 

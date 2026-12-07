@@ -1610,7 +1610,7 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     drop(process);
     w.us.return_as_cell(cell);
     w.jobs.credit(job, Resource::Processes, 1);
-    kcore::ipc::sync_job_signals(&mut w.us.objs, &w.jobs, job);
+    kcore::ipc::sync_job_signals(&mut w.us.objs, &mut w.jobs, job);
     w.jobs.release(job);
     if let Some(obj) = obj {
         kcore::ipc::process_mark_terminated(&mut w.us.objs, obj, -9);

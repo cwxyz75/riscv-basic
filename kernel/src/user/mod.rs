@@ -55,19 +55,19 @@ pub static KFUZZ_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kfuzz.el
 pub static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
 
 /// Run `f` with the quota to charge new objects to: `payer` (the creating call's, admitted by its job's policy, or an unpoliced payer of the root for the
-/// kernel's own objects), over the ledger with `JOBS` held for the call (T304: the quota borrows the guard, so nothing keeps the ledger past the lock).
+/// kernel's own objects), over the ledger reached lazily: `JOBS` around each charge or credit alone (OSP4 part 2: `f` takes objects, which come first).
 #[track_caller]
 fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -> R) -> R {
-    let mut held = kmem::jobs();
-    f(&mut ipc::Quota::new(held.jobs(), payer))
+    // (the ledger lazily, OSP4 part 2: `f` takes objects, and OBJ comes before JOBS, so `JOBS` is taken for each charge or credit alone)
+    let mut jobs = kmem::lazy_jobs();
+    f(&mut ipc::Quota::new(&mut jobs, payer))
 }
 
 static mut USER: Option<UserState> = None;
 
-/// The kernel's store of object slots (OSP4): each slot in a cell of its own behind its own lock (`klock::objcells`). Over the order checker's
-/// [`klock::objcells::Unordered`] for now: calls still reach the registry from under `JOBS` (`with_quota`) and other locks after `OBJ`, all inside `OBJ0`.
-pub(crate) type ObjCells =
-    klock::objcells::SpinCells<kcore::ipc::KObj, klock::objcells::Unordered<crate::bkl::Machine>>;
+/// The kernel's store of object slots (OSP4): each slot in a cell of its own behind its own lock (`klock::objcells`), seen by the order checker
+/// (`crate::bkl::Machine`): a slot is taken before `AS`, the memory locks, `JOBS` and `IOMMU`, never under them (OSP4 part 2).
+pub(crate) type ObjCells = klock::objcells::SpinCells<kcore::ipc::KObj, crate::bkl::Machine>;
 
 /// The store `fresh_state` made, kept for good (the registry holds the other share): where a call that does not take `OBJ0` will reach an object.
 static OBJ_CELLS: core::sync::atomic::AtomicPtr<ObjCells> =
@@ -364,7 +364,7 @@ pub fn reported() -> (u32, u32) {
 pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
     // (`any_state`: as `process_count`)
     any_state(|s| {
-        ipc::settle(&mut s.objs, kmem::jobs().jobs());
+        ipc::settle(&mut s.objs, &mut kmem::lazy_jobs());
         // (the memory locks before the job ledger's: the lock order)
         let mut index = 0u64;
         crate::vmofam::each_family(|v| {

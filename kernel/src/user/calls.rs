@@ -326,19 +326,29 @@ fn map_info_call(a: [u64; 6]) -> Reply {
     ) -> Result<R, Status> {
         locked_state(|s| -> Result<R, Status> {
             let me = caller_pid(s)?;
-            let mut machine = KernelMachine::default();
             let mut held = own(s, me)?;
-            let mut mem = crate::vmofam::Session::call();
-            let mut ctx = ksys::PCtx {
-                objs: &mut s.objs,
-                procs: &mut s.procs,
-                spaces: &mut held,
-                me,
-                mem: &mut mem,
-                machine: &mut machine,
-            };
-            Ok(f(&mut ctx))
+            Ok(run(s, me, &mut held, f))
         })
+    }
+    // (the context in a frame of its own: the spaces' record is the section's)
+    #[inline(never)]
+    fn run<R>(
+        s: &mut UserState,
+        me: u64,
+        held: &mut AsLocks,
+        f: impl FnOnce(&mut ksys::PCtx<'_, kmem::DirectMap, KernelMachine>) -> R,
+    ) -> R {
+        let mut machine = KernelMachine::default();
+        let mut mem = crate::vmofam::Session::call();
+        let mut ctx = ksys::PCtx {
+            objs: &mut s.objs,
+            procs: &mut s.procs,
+            spaces: held,
+            me,
+            mem: &mut mem,
+            machine: &mut machine,
+        };
+        f(&mut ctx)
     }
     let mut call = ksys::MapInfoCall::default();
     // (the first section: the handle resolved first, then the target's space alone, T335; the copy-on-write sync is the call's tail's, which every call runs)
@@ -1658,22 +1668,62 @@ fn process_create_in(s: &mut UserState, a: [u64; 6]) -> Reply {
     {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let _ht = super::htlocks::TableLocks::one(s, me); // (the creator's table takes the process's first handle; `HT` before `AS` and the memory locks)
-        let kernel_half_ok = kmem::kernel_half_unchanged(); // (before the memory locks: it takes them itself)
-        let mut mem = crate::vmofam::Session::call();
-        let (jobs, mm) = mem.jobs_mm();
-        let handle = ksys::process_create(
-            s,
-            mm,
-            jobs,
-            &kmem::kernel_table(),
-            kernel_half_ok,
-            me,
-            random_stack_hint(),
-            a,
-        )
-        .map_err(|e| (e, None, None))?;
+        let handle = create_steps(s, me, a).map_err(|e| (e, None, None))?;
         Ok((Some(handle), None))
     }
+}
+
+/// `process_create`'s three steps, under the creator's table lock (a frame of its own: KT13). Charge-then-publish (OSP4 part 2): the payer's
+/// handle and the new process's object are taken holding no memory lock, an object lock coming before `JOBS` and `FRAME`; the ledger is taken
+/// around each charge alone, and the memory locks for the page table and the record alone.
+#[inline(never)]
+fn create_steps(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<u64, Status> {
+    let kernel_half_ok = kmem::kernel_half_unchanged(); // (before the memory locks: it takes them itself)
+    let payer = create_charge(s, kernel_half_ok, me, a)?;
+    let built = create_build(s, payer)?;
+    create_publish(s, me, built)
+}
+
+/// `process_create`'s charge: the payer's handle looked up holding no memory lock, `JOBS` around each charge alone (a frame of its own: KT13).
+#[inline(never)]
+fn create_charge(
+    s: &mut UserState,
+    kernel_half_ok: bool,
+    me: u64,
+    a: [u64; 6],
+) -> Result<kcore::job::Payer, Status> {
+    ksys::process_create_charge(s, &mut kmem::lazy_jobs(), kernel_half_ok, me, a)
+}
+
+/// `process_create`'s publish: the objects taken holding no memory lock; a refusal drops the page table in a section of its own, after them
+/// (a frame of its own: KT13).
+#[inline(never)]
+fn create_publish(s: &mut UserState, me: u64, built: ksys::CreateBuilt) -> Result<u64, Status> {
+    ksys::process_create_publish(
+        s,
+        &mut kmem::lazy_jobs(),
+        &mut |t| {
+            let mut mem = crate::vmofam::Session::call();
+            kcore::pagetable::PageTable::destroy_user(t, kcore::vmofam::MemAccess::mm(&mut mem));
+        },
+        me,
+        built,
+    )
+}
+
+/// `process_create`'s build under the memory locks (held in this frame alone: KT13), taking no object.
+#[inline(never)]
+fn create_build(s: &mut UserState, payer: kcore::job::Payer) -> Result<ksys::CreateBuilt, Status> {
+    let mut mem = crate::vmofam::Session::call();
+    let (jobs, mm) = mem.jobs_mm();
+    ksys::process_create_build(
+        s,
+        mm,
+        jobs,
+        &kmem::kernel_table(),
+        payer,
+        random_stack_hint(),
+    )
 }
 
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
@@ -1748,6 +1798,9 @@ fn start_in(
 ) -> Result<ksys::Spawn, Status> {
     let mut mem = crate::vmofam::Session::call();
     super::syslib::ensure(&mut mem);
+    // (a library built just now leaves its family's section open: it ends before the start takes objects and the target's space, which come before
+    // the memory locks, OSP4 part 2)
+    mem.end();
     ksys::process_start(s, held, &mut mem, &mut super::syslib::KernelLib, me, rec)
 }
 
@@ -1950,7 +2003,7 @@ pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let _ht = super::htlocks::TableLocks::one(s, me); // (before `JOBS`)
-        let (p, c) = ksys::pager::pager_create(s, kmem::jobs().jobs(), me, a)
+        let (p, c) = ksys::pager::pager_create(s, &mut kmem::lazy_jobs(), me, a)
             .map_err(|e| (e, None, None))?;
         Ok((Some(p), Some(c)))
     })
@@ -2008,8 +2061,7 @@ pub(super) fn pager_query_dirty_call(a: [u64; 6]) -> Reply {
         if !own.holds(me) {
             return Err((Status::BadState, None, None));
         }
-        let (actual, avail) =
-            query_dirty_in(s, (me, own.get_mut(me)), a).map_err(|e| (e, None, None))?;
+        let (actual, avail) = query_dirty_in(s, (me, &mut *own), a).map_err(|e| (e, None, None))?;
         Ok((Some(actual), Some(avail)))
     })
 }
@@ -2018,7 +2070,7 @@ pub(super) fn pager_query_dirty_call(a: [u64; 6]) -> Reply {
 #[inline(never)]
 fn query_dirty_in(
     s: &mut UserState,
-    (me, space): (u64, &mut kcore::aspace::AddressSpace),
+    (me, space): (u64, &mut dyn kcore::usercopy::SpaceAt),
     a: [u64; 6],
 ) -> Result<(u64, u64), Status> {
     ksys::pager::pager_query_dirty(s, space, &mut crate::vmofam::Session::call(), me, a)
@@ -2122,7 +2174,7 @@ pub(super) fn exception_channel_call(a: [u64; 6], job: bool) -> Reply {
         } else {
             ksys::exception::Target::Process(a[0])
         };
-        let h = ksys::exception::exception_channel(s, kmem::jobs().jobs(), me, target)
+        let h = ksys::exception::exception_channel(s, &mut kmem::lazy_jobs(), me, target)
             .map_err(|e| (e, None, None))?;
         Ok((Some(h), None))
     })
@@ -2148,7 +2200,7 @@ pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
 pub(super) fn exception_resume_call(a: [u64; 6]) -> Reply {
     let r = locked_state(|s| -> Result<ksys::exception::Resolved, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        ksys::exception::exception_resume(s, kmem::jobs().jobs(), me, a[0], a[1])
+        ksys::exception::exception_resume(s, &mut kmem::lazy_jobs(), me, a[0], a[1])
             .map_err(|e| (e, None, None))
     })?;
     act_on_resolution(Some(r));
@@ -2329,7 +2381,7 @@ fn copy_state_in(
         return Err(Status::BadState);
     }
     let mut mem = crate::vmofam::Session::call();
-    kcore::usercopy::copy_from_user_in(own.get_mut(me), &mut mem, buf, len)
+    kcore::usercopy::copy_from_user_in(&mut *own, &mut mem, buf, len)
 }
 
 /// A GENERAL write: into the starting image of a thread that has not run, else left for the thread to apply (`pending_regs`).
@@ -2441,7 +2493,7 @@ fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
         return Err((Status::BadState, None, None));
     }
     let mut mem = crate::vmofam::Session::call();
-    kcore::usercopy::copy_to_user_in(own.get_mut(me), &mut mem, buf, bytes)
+    kcore::usercopy::copy_to_user_in(&mut *own, &mut mem, buf, bytes)
         .map_err(|e| (e, None, None))?;
     Ok((None, None))
 }
@@ -2480,7 +2532,7 @@ pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
         let (tid, prio, flags) = ksys::thread_set_sched_target(
             &s.objs,
             &s.procs,
-            kmem::jobs().jobs(),
+            &mut kmem::lazy_jobs(),
             me,
             thread::current(),
             a,
@@ -2514,10 +2566,10 @@ pub(super) fn job_set_sched(a: [u64; 6]) -> Reply {
 /// `thread::priority_of` takes the big kernel lock, which comes before it.)
 #[inline(never)]
 fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::JobId, Status> {
+    // (the handle before the ledger: OBJ comes before JOBS, so the call takes `JOBS` for its change alone)
+    let job = ksys::job_set_sched(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, a)?;
     let mut jobs_g = kmem::jobs();
-    let jobs = jobs_g.parts();
-    let job = ksys::job_set_sched(&s.objs, &s.procs, jobs.jobs, me, a)?;
-    thread::job_sched().sync_budgets(jobs.jobs);
+    thread::job_sched().sync_budgets(jobs_g.parts().jobs);
     Ok(job)
 }
 
@@ -2554,7 +2606,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
     let (job, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let (job, me_inside) =
-            ksys::job_kill_begin(&s.objs, &s.procs, kmem::jobs().jobs(), me, Handle(a[0]))
+            ksys::job_kill_begin(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, Handle(a[0]))
                 .map_err(|e| (e, None, None))?;
         Ok((job, me_inside, me))
     })?;
@@ -2566,7 +2618,7 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
         ksys::job_kill_next(
             &s.objs,
             &s.procs,
-            kmem::jobs().jobs(),
+            &mut kmem::lazy_jobs(),
             me,
             Handle(a[0]),
             job,

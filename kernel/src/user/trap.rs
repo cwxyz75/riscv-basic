@@ -436,17 +436,10 @@ fn commit_deferred(
     if p.killed.is_some() {
         return ksys::Committed::Done(fail(Status::BadState));
     }
-    let as_cell = p.aspace.clone();
-    let _as = klock::aslock::AsCell::hold(&as_cell);
+    // (the caller's space taken at the copy, after the objects: OSP4 part 2)
+    let mut space = ksys::Spaces::of_cell(&p.aspace);
     let mut mem = crate::vmofam::Session::call();
-    ksys::deferred_commit(
-        objs,
-        p.handles.held_mut(),
-        as_cell.held_mut(),
-        &mut mem,
-        d,
-        lent,
-    )
+    ksys::deferred_commit(objs, p.handles.held_mut(), &mut space, &mut mem, d, lent)
 }
 
 /// `vmo_read` and `vmo_write` (T215): the handle under the object lock, the copy under the caller's address-space lock and the memory locks only, so the
@@ -1719,7 +1712,7 @@ fn raise_fault(f: ksys::exception::Fault) {
         let Some(pid) = s.pid_of(tid) else {
             return false;
         };
-        if !ksys::exception::deliver(s, kmem::jobs().jobs(), pid, tid, &f, None) {
+        if !ksys::exception::deliver(s, &mut kmem::lazy_jobs(), pid, tid, &f, None) {
             return false;
         }
         // (the thread is stopped before anyone can read the message: the big lock is held throughout)
@@ -2390,7 +2383,8 @@ fn ledger_section(
     n: usize,
     a: [u64; 6],
 ) -> Reply {
-    let mut jobs = kmem::jobs();
+    // (the ledger lazily, OSP4 part 2: the call resolves its handles first, and OBJ comes before JOBS)
+    let mut jobs = kmem::lazy_jobs();
     let mut ctx = ksys::JobCtx {
         o: ksys::ObjCtx {
             objs,
@@ -2399,7 +2393,7 @@ fn ledger_section(
             faults: ksys_faults(),
             timer: crate::thread::timer_env(n),
         },
-        jobs: jobs.jobs(),
+        jobs: &mut jobs,
     };
     ksys::ledger_call(call, a, &mut ctx)
 }
@@ -2415,14 +2409,26 @@ fn ksys_section(
     a: [u64; 6],
     out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
 ) -> Option<Reply> {
-    let as_cell = p.aspace.clone();
-    let _as = klock::aslock::AsCell::hold(&as_cell); // (the caller's address space, before the memory locks)
+    // (the caller's address space, taken at each reach of its memory and let go after it: after the object locks, before the memory locks, OSP4 part 2)
+    let mut space = ksys::Spaces::of_cell(&p.aspace);
+    ksys_section_in(objs, p, &mut space, (n, a), out)
+}
+
+/// `ksys_section`'s context, over the caller's space (a frame of its own: the space's record is the caller's).
+#[inline(never)]
+fn ksys_section_in(
+    objs: &mut ipc::Kobjs,
+    p: &mut ksys::Process,
+    space: &mut ksys::Spaces,
+    (n, a): (usize, [u64; 6]),
+    out: (&mut Option<ksys::Deferred>, &mut Option<(u64, u64)>),
+) -> Option<Reply> {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
         objs,
         handles: ksys::Handles::new(&p.handles),
         job: p.job,
-        aspace: as_cell.held_mut(),
+        aspace: space,
         mem: &mut mem,
         faults: ksys_faults(),
         timer: crate::thread::timer_env(n),
@@ -2480,14 +2486,14 @@ fn timer_set_record(
     p: &mut ksys::Process,
     a: &[u64; 6],
 ) -> Result<(kcore::timer::Spec, u64), Status> {
-    let as_cell = p.aspace.clone();
-    let _as = klock::aslock::AsCell::hold(&as_cell);
+    // (the caller's space taken at each copy, after the objects: OSP4 part 2)
+    let mut space = ksys::Spaces::of_cell(&p.aspace);
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
         objs,
         handles: ksys::Handles::new(&p.handles),
         job: p.job,
-        aspace: as_cell.held_mut(),
+        aspace: &mut space,
         mem: &mut mem,
         faults: ksys_faults(),
         timer: thread::timer_env(nr::TIMER_SET),

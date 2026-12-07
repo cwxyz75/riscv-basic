@@ -100,6 +100,8 @@ mod held {
 #[cfg(not(any(loom, shuttle)))]
 #[allow(clippy::panic)] // INVARIANT: host tests only: a held slot lock here is a re-entrant take, the bug the panic reports
 fn take<X>(m: &Mutex<X>) -> std::sync::MutexGuard<'_, X> {
+    // (the order oracle: no slot under a class after it, `crate::order`)
+    crate::order::check_slot();
     match m.try_lock() {
         Ok(g) => g,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),

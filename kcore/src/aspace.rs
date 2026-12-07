@@ -4554,6 +4554,55 @@ impl Vmos {
         })
     }
 
+    /// [`Vmos::child_attach`] after the hidden node's frames are paid up (OSP4 part 2): the kernel makes the child's object between the prepare and
+    /// the attach with the family's section ended (an object lock comes before `VMO` and `JOBS`), and the source may gain frames meanwhile (a fault,
+    /// `vmo_write`, `vmo_commit` on another hart, which take no object lock). The frames a SNAPSHOT's hidden node will take over beyond what the prepare
+    /// paid are charged here, in the same hold of the family as the attach, before anything changes: QUOTA when the job's limit refuses them (nothing
+    /// changed; the caller lets the prepared child go), BUSY when the window changed the prepare's choice of node (below), GONE for a source that
+    /// went. Then the attach cannot fail.
+    #[allow(clippy::too_many_arguments)]
+    pub fn child_attach_paid(
+        &mut self,
+        jobs: &mut dyn JobsAt,
+        child: u64,
+        source: u64,
+        offset: u64,
+        pages: u64,
+        mode: ChildMode,
+    ) -> Result<(), VmoError> {
+        // (the prepare chose between reusing the source's hidden parent and making a new node, and paid and reserved for that choice alone: a new
+        // node's index floor (at least one leaf, the source having a page) and its list of two. A change of the source in the window can change the
+        // choice (a first entry of its own, or its last gone): then nothing is attached and the call is to be made again, BUSY (RETRY), the prepared
+        // child let go by the caller; OSP4 part 2 re-review)
+        if mode == ChildMode::Snapshot {
+            let prepared_new = self.vmo(child).is_some_and(|c| c.hidden_floor_paid > 0);
+            let new_now = self.snapshot_reuse(source, offset, pages).is_none();
+            if prepared_new != new_now {
+                return Err(VmoError::Busy);
+            }
+        }
+        if mode == ChildMode::Snapshot && self.snapshot_reuse(source, offset, pages).is_none() {
+            let Some((job, held)) = self.vmo(source).map(|v| {
+                (
+                    v.job,
+                    (v.committed.len() as u64).saturating_add(v.committed.swapped() as u64),
+                )
+            }) else {
+                return Err(VmoError::Gone);
+            };
+            let paid = self.vmo(child).map_or(0, |c| c.hidden_frames_paid);
+            if held > paid {
+                jobs.at(|j| j.charge(job, Resource::Pages, held.saturating_sub(paid)))
+                    .map_err(|_| VmoError::Quota)?;
+                if let Some(c) = Self::vmo_in(&mut self.slots, child) {
+                    c.hidden_frames_paid = held;
+                }
+            }
+        }
+        self.child_attach(jobs, child, source, offset, pages, mode);
+        Ok(())
+    }
+
     /// Step two: make `child` (from `child_prepare` with the same arguments) part of the family. Cannot fail. SNAPSHOT: the source's
     /// committed pages move to a hidden node that the source and the child hang under (or the source's parent is used, see
     /// `snapshot_reuse`), so each sees the contents as they were and writes after that are private to the writer; the caller write-protects
@@ -4665,9 +4714,9 @@ impl Vmos {
 
     /// The pages the hidden node is charged for the frames it takes from `source`, one each: what the child paid at `child_prepare` (`paid`), less a
     /// surplus given back (frames the source lost between the two), or plus a shortfall charged now (frames it gained: an ordinary VMO's commit is
-    /// free). Nothing changes between the two in the kernel, which holds the memory locks across both, so neither is expected there; the node
-    /// is charged for the frames it holds (a shortfall that the job's limit refuses, which cannot happen under that hold, leaves it short by the
-    /// difference in a release kernel and stops a debug one: T297 review).
+    /// free). The kernel attaches through `child_attach_paid`, which charges a shortfall first in the attach's hold (the source may gain frames
+    /// while the object is made, OSP4 part 2), so none is expected here; the node is charged for the frames it holds (a shortfall that the job's
+    /// limit refuses leaves it short by the difference in a release kernel and stops a debug one: T297 review).
     #[inline(never)]
     fn settle_frames_paid(&mut self, jobs: &mut dyn JobsAt, source: u64, paid: u64) -> u64 {
         let Some(v) = self.vmo(source) else {

@@ -47,9 +47,9 @@ pub(crate) fn collect_wakes() -> bool {
         // bindings made through a handle that was just removed end (L21c); the ports they leave are settled, so their pollers are in the answer
         if objs.gone_pending() {
             let gone = objs.take_gone();
-            let mut j_g = kmem::jobs();
-            let j = j_g.parts();
-            crate::heap::nofail(|| ipc::end_bindings_made_through(objs, j.jobs, &gone));
+            // (the ledger lazily: the bindings' objects are taken between their credits, and OBJ comes before JOBS)
+            let mut jobs = kmem::lazy_jobs();
+            crate::heap::nofail(|| ipc::end_bindings_made_through(objs, &mut jobs, &gone));
         }
         if objs.notify_pending() {
             let n = objs.take_notify();
@@ -231,7 +231,7 @@ fn bury(obj: ipc::KObj) {
         // the last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the
         // thread's room, OD155 (4)); its room is made whole again best effort (T257)
         ipc::KObj::Exception(e) => act_on_resolution(any_state(|s| {
-            ksys::exception::exception_gone(s, kmem::jobs().jobs(), &e)
+            ksys::exception::exception_gone(s, &mut kmem::lazy_jobs(), &e)
         })),
         // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9)
         ipc::KObj::Pager(id) => {

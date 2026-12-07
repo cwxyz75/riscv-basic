@@ -754,6 +754,53 @@ impl JobsRef {
     }
 }
 
+/// The job ledger reached lazily (OSP4 part 2: `OBJ` and `PORTQ` come before `JOBS`): `JOBS` is taken for each charge or credit alone
+/// (`JobsAt::with`, `<dyn JobsAt>::at`), so code that takes objects between its charges holds no ledger while it does. A reach of the whole
+/// ledger (`JobsAt::ledger`) takes `JOBS` and keeps it until this goes.
+pub struct LazyJobs {
+    held: Option<JobsRef>,
+}
+
+impl LazyJobs {
+    pub fn new() -> LazyJobs {
+        LazyJobs { held: None }
+    }
+}
+
+impl Default for LazyJobs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl kcore::job::JobsAt for LazyJobs {
+    fn ledger(&mut self) -> &mut kcore::job::Jobs {
+        self.held.get_or_insert_with(jobs).jobs()
+    }
+
+    fn with(&mut self, f: &mut dyn FnMut(&mut kcore::job::Jobs)) {
+        match self.held.as_mut() {
+            Some(g) => f(g.jobs()),
+            None => f(jobs().jobs()),
+        }
+    }
+
+    /// As a memory section's ledger (`vmofam::Ledger`): the build's allocations are paid from the promise whether `JOBS` is held or not.
+    fn promised_build(&mut self, f: &mut dyn FnMut()) {
+        let me = crate::percpu::this();
+        me.promise_build
+            .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        f();
+        me.promise_build
+            .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A lazy ledger (`LazyJobs`): `JOBS` taken at each charge or credit, not now.
+pub fn lazy_jobs() -> LazyJobs {
+    LazyJobs::new()
+}
+
 /// Take `JOBS` alone (not inside `get`'s three locks: taking it again would be a recursive take).
 #[track_caller]
 pub fn jobs() -> JobsRef {

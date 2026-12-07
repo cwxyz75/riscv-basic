@@ -87,15 +87,15 @@ fn job_create<M: PhysMem>(
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     // credits of objects destroyed since the last charge come first: a job that has just closed its children must be able
     // to make another at once
-    ipc::settle(c.objs, c.mem.jobs());
+    ipc::settle(c.objs, c.mem.ledger());
     let parent = ipc::job_of(c.objs, &c.handles, Handle(a[0]), Rights::MANAGE)?;
     let limits = read_limits(c, a[1], a[2])?;
     // (AC4: the new job and its object are charged to the parent, the job the call names; the parent's policy says whether it may have a child: ACCESS_DENIED
     // with nothing charged or made)
     let payer = c
         .mem
-        .jobs()
-        .admit(parent, abi::deny::JOB)
+        .ledger()
+        .at(|j| j.admit(parent, abi::deny::JOB))
         .map_err(job_status)?;
     job_make(c, payer, limits)
 }
@@ -109,21 +109,21 @@ fn job_make<M: PhysMem>(
 ) -> Result<(Option<u64>, Option<u64>), Status> {
     let id = c
         .mem
-        .jobs()
-        .create(payer.job(), limits)
+        .ledger()
+        .at(|j| j.create(payer.job(), limits))
         .map_err(job_status)?;
     c.job_sched.reset(id.index()); // (the slot may have been used before)
-    c.job_sched.sync_budgets(c.mem.jobs());
+    c.mem.ledger().at(|j| c.job_sched.sync_budgets(j));
     match ipc::job_object_create(
         c.objs,
         c.handles.table(),
         id,
         Rights::JOB,
-        &mut ipc::Quota::new(c.mem.jobs(), payer),
+        &mut ipc::Quota::new(c.mem.ledger(), payer),
     ) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(x) => {
-            c.mem.jobs().release(id);
+            c.mem.ledger().at(|j| j.release(id));
             Err(x)
         }
     }
@@ -136,7 +136,7 @@ fn job_make<M: PhysMem>(
 fn job_set_nonpaged(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
     ipc::swap_of(c.o.objs, &c.o.handles, Handle(a[0]))?;
     let job = ipc::job_of(c.o.objs, &c.o.handles, Handle(a[1]), JobRights::SET_LIMITS)?;
-    c.jobs.set_nonpaged(job).map_err(job_status)
+    c.jobs.at(|j| j.set_nonpaged(job)).map_err(job_status)
 }
 
 /// `job_set_limits(job, limits, size)`: the limits record of `size` bytes at `limits` (`read_limits`) replaces every limit the job has of its own, the region
@@ -146,5 +146,8 @@ fn job_set_nonpaged(a: &[u64; 6], c: &mut JobCtx<'_>) -> Result<(), Status> {
 fn job_set_limits<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Result<(), Status> {
     let job = ipc::job_of(c.objs, &c.handles, Handle(a[0]), JobRights::SET_LIMITS)?;
     let limits = read_limits(c, a[1], a[2])?;
-    c.mem.jobs().set_limits(job, limits).map_err(job_status)
+    c.mem
+        .ledger()
+        .at(|j| j.set_limits(job, limits))
+        .map_err(job_status)
 }

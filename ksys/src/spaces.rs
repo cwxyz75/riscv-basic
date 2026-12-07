@@ -13,8 +13,10 @@ use abi::rights::{kind, Need, ProcessRights, Rights};
 use abi::status::Status;
 use abi::syscall as nr;
 use abi::Handle;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 use kcore::aspace::AddressSpace;
 use kcore::ipc::{self, Kobjs};
 use klock::aslock::{AsCell, AsHold};
@@ -95,10 +97,9 @@ pub fn spawn_target(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Option<
     resolve(objs, procs, me, h, ProcessRights::THREADS).ok()
 }
 
-/// Process `pid`'s space, locked (nothing when there is no such process).
-#[track_caller]
-fn hold(procs: &ProcTable, pid: u64) -> Option<Held> {
-    procs.get(&pid).map(|p| (pid, AsCell::hold(&p.aspace)))
+/// Process `pid`'s space, not yet locked (nothing when there is no such process).
+fn cell(procs: &ProcTable, pid: u64) -> Option<Want> {
+    procs.get(&pid).map(|p| (pid, Arc::clone(&p.aspace)))
 }
 
 /// The process the caller's handle `h` names with `rights` (`ipc::process_of`, the lookup every call that names a process makes).
@@ -117,13 +118,30 @@ fn resolve(
 /// One held space: the process id (the process table's key) and the hold.
 pub type Held = (u64, AsHold);
 
+/// One space a section will hold: the process id and its cell.
+type Want = (u64, Arc<AsCell>);
+
+/// The spaces [`Spaces::every`] names, and their holds while held.
+struct Many {
+    want: Vec<Want>,
+    held: OnceCell<Vec<Held>>,
+}
+
 /// The `AS` locks a section holds, released when this is dropped (the last taken first: the order the checker and the saved interrupt states
 /// expect). One or two, held inline: no allocation, and the checker's limit (`klock::Class::As`). The host tests' worlds may hold more
 /// ([`Spaces::every`]); the kernel never does.
+///
+/// **Taken at the first reach** (OSP4 part 2: `AS` comes after the object locks). [`Spaces::one`] and [`Spaces::pair`] name the spaces and take no lock;
+/// the first reach of any of them ([`Spaces::get`], [`Spaces::get_mut`], ...) takes them all, the lower id first, so a call resolves its handles
+/// (object locks) before it touches a space. [`Spaces::release`] lets them go before a later object take; a later reach takes them again.
 pub struct Spaces {
-    first: Option<Held>,
-    second: Option<Held>,
-    many: Vec<Held>,
+    want: [Option<Want>; 2],
+    first: OnceCell<Held>,
+    second: OnceCell<Held>,
+    /// The spaces [`Spaces::every`] names, and their holds while held (boxed: the kernel never names them, and a section's frame stays small).
+    many: Option<Box<Many>>,
+    /// The host's order oracle's mark of the holds (`kcore::order`), while any is held.
+    mark: OnceCell<kcore::order::Hold>,
 }
 
 impl Drop for Spaces {
@@ -142,49 +160,58 @@ impl Spaces {
     /// No space.
     pub fn none() -> Spaces {
         Spaces {
-            first: None,
-            second: None,
-            many: Vec::new(),
+            want: [None, None],
+            first: OnceCell::new(),
+            second: OnceCell::new(),
+            many: None,
+            mark: OnceCell::new(),
         }
     }
 
-    /// Process `pid`'s space (nothing when there is no such process). Allocates nothing.
-    #[track_caller]
+    /// Process `pid`'s space (nothing when there is no such process), taken at its first reach. Allocates nothing.
     pub fn one(procs: &ProcTable, pid: u64) -> Spaces {
         let mut s = Spaces::none();
-        s.first = hold(procs, pid);
+        s.want[0] = cell(procs, pid);
+        s
+    }
+
+    /// The space of cell `cell` alone (the caller's own, whose cell its section has: `Ctx::aspace`), taken at its first reach. It is named as process
+    /// 0's: a section that has it reaches it as its only space (`SpaceAt::space`).
+    pub fn of_cell(cell: &Arc<AsCell>) -> Spaces {
+        let mut s = Spaces::none();
+        s.want[0] = Some((0, Arc::clone(cell)));
         s
     }
 
     /// Two processes' spaces, the lower id first; equal ids take one (SCHED-SMP-SPEC amendment of 2026-12-04 (a)). A process that is absent is
-    /// left out. Allocates nothing.
-    #[track_caller]
+    /// left out. Taken at the first reach. Allocates nothing.
     pub fn pair(procs: &ProcTable, a: u64, b: u64) -> Spaces {
         if a == b {
             return Spaces::one(procs, a);
         }
         let (lo, hi) = if a < b { (a, b) } else { (b, a) };
         let mut s = Spaces::none();
-        s.first = hold(procs, lo);
-        s.second = hold(procs, hi);
+        s.want = [cell(procs, lo), cell(procs, hi)];
         s
     }
 
-    /// Every process's space, ascending (the host tests only: a test world has a few processes and no order checker; the kernel's calls hold at most two,
-    /// `klock::Class::As`). `NoMemory` when the list cannot be made.
+    /// Every process's space, ascending, taken at the first reach (the host tests only: a test world has a few processes and no order checker; the kernel's calls
+    /// hold at most two, `klock::Class::As`). `NoMemory` when the list cannot be made.
     #[track_caller]
     pub fn every(procs: &ProcTable) -> Result<Spaces, Status> {
         let mut many = Vec::new();
         many.try_reserve_exact(procs.len())
             .map_err(|_| Status::NoMemory)?;
-        many.extend(procs.iter().map(|(&pid, p)| (pid, AsCell::hold(&p.aspace))));
+        many.extend(procs.iter().map(|(&pid, p)| (pid, Arc::clone(&p.aspace))));
         let mut s = Spaces::none();
-        s.many = many;
+        s.many = Some(Box::new(Many {
+            want: many,
+            held: OnceCell::new(),
+        }));
         Ok(s)
     }
 
     /// The spaces `need` names.
-    #[track_caller]
     pub fn lock(procs: &ProcTable, need: SpaceNeed) -> Result<Spaces, Status> {
         Ok(match need {
             SpaceNeed::None => Spaces::none(),
@@ -193,42 +220,108 @@ impl Spaces {
         })
     }
 
-    /// Release every lock held (the last taken first).
+    /// Take the named spaces' locks if they are not held: every one at once, the lower id first.
+    #[track_caller]
+    fn take(&self) {
+        let [a, b] = &self.want;
+        if a.is_none() && b.is_none() && self.many.is_none() {
+            return;
+        }
+        if self.mark.get().is_some() {
+            return;
+        }
+        kcore::order::check_take(kcore::order::After::As);
+        let _ = self.mark.set(kcore::order::hold(kcore::order::After::As));
+        if let Some((pid, c)) = a {
+            let _ = self.first.set((*pid, AsCell::hold(c)));
+        }
+        if let Some((pid, c)) = b {
+            let _ = self.second.set((*pid, AsCell::hold(c)));
+        }
+        if let Some(m) = &self.many {
+            let _ = m.held.set(
+                m.want
+                    .iter()
+                    .map(|(pid, c)| (*pid, AsCell::hold(c)))
+                    .collect(),
+            );
+        }
+    }
+
+    /// Are the named spaces' locks held now?
+    pub fn is_held(&self) -> bool {
+        self.mark.get().is_some()
+    }
+
+    /// Take the named spaces' locks now if they are not held, ending `mem`'s open section first (`AS` comes before the memory locks): for code that
+    /// reaches a space between two reaches of the memory.
+    pub fn hold_before<M: kcore::pagetable::PhysMem>(
+        &self,
+        mem: &mut dyn kcore::vmofam::MemAccess<M>,
+    ) {
+        if !self.is_held() {
+            mem.end();
+            self.take();
+        }
+    }
+
+    /// Release every lock held (the last taken first). A later reach takes the named spaces again.
     pub fn release(&mut self) {
-        while let Some(h) = self.many.pop() {
-            drop(h);
+        if let Some(mut many) = self.many.as_mut().and_then(|m| m.held.take()) {
+            while let Some(h) = many.pop() {
+                drop(h);
+            }
         }
         drop(self.second.take());
         drop(self.first.take());
+        drop(self.mark.take());
     }
 
-    /// The process ids whose spaces are held, ascending (the order they were taken in).
+    /// The process ids whose spaces the section names, ascending (the order they are taken in).
     pub fn pids(&self) -> Vec<u64> {
-        self.iter().map(|h| h.0).collect()
+        self.named().collect()
     }
 
-    /// Is process `pid`'s space held?
+    /// Does the section name process `pid`'s space?
     pub fn holds(&self, pid: u64) -> bool {
-        self.iter().any(|h| h.0 == pid)
+        self.named().any(|p| p == pid)
     }
 
-    fn iter(&self) -> impl Iterator<Item = &Held> {
-        self.first
+    fn named(&self) -> impl Iterator<Item = u64> + '_ {
+        self.want
             .iter()
-            .chain(self.second.iter())
-            .chain(self.many.iter())
+            .flatten()
+            .map(|w| w.0)
+            .chain(self.many.iter().flat_map(|m| m.want.iter().map(|w| w.0)))
     }
 
+    #[track_caller]
+    fn iter(&self) -> impl Iterator<Item = &Held> {
+        self.take();
+        self.first.get().into_iter().chain(self.second.get()).chain(
+            self.many
+                .iter()
+                .flat_map(|m| m.held.get().into_iter().flatten()),
+        )
+    }
+
+    #[track_caller]
     fn iter_mut(&mut self) -> impl Iterator<Item = &mut Held> {
+        self.take();
         self.first
-            .iter_mut()
-            .chain(self.second.iter_mut())
-            .chain(self.many.iter_mut())
+            .get_mut()
+            .into_iter()
+            .chain(self.second.get_mut())
+            .chain(
+                self.many
+                    .iter_mut()
+                    .flat_map(|m| m.held.get_mut().into_iter().flatten()),
+            )
     }
 
     #[track_caller]
     #[inline(never)] // (KT13: the search stays out of its callers' frames)
-    #[allow(clippy::panic)] // INVARIANT: a call reaches only the spaces `call_spaces` named for it, which its section locked; a space reached without its lock is a kernel bug the first run finds (as `AsCell::held_mut`'s assertion was)
+    #[allow(clippy::panic)] // INVARIANT: a call reaches only the spaces `call_spaces` named for it, which its section locks; a space reached without its lock is a kernel bug the first run finds (as `AsCell::held_mut`'s assertion was)
     fn hold_mut(&mut self, pid: u64) -> &mut AsHold {
         match self.iter_mut().find(|h| h.0 == pid) {
             Some(h) => &mut h.1,
@@ -236,13 +329,13 @@ impl Spaces {
         }
     }
 
-    /// Process `pid`'s held space. Panics when the section does not hold it (a kernel bug: see [`call_spaces`]).
+    /// Process `pid`'s space, its lock taken if it is not held. Panics when the section does not name it (a kernel bug: see [`call_spaces`]).
     #[track_caller]
     pub fn get_mut(&mut self, pid: u64) -> &mut AddressSpace {
         self.hold_mut(pid).get_mut()
     }
 
-    /// Process `pid`'s held space, for reading. Panics as [`Spaces::get_mut`].
+    /// Process `pid`'s space, for reading. Panics as [`Spaces::get_mut`].
     #[track_caller]
     #[inline(never)] // (KT13, as `hold_mut`)
     #[allow(clippy::panic)] // INVARIANT: as `hold_mut`
@@ -253,19 +346,57 @@ impl Spaces {
         }
     }
 
-    /// Process `pid`'s cell and held space (a change, then the shootdown of the harts that ran it). Panics as [`Spaces::get_mut`].
+    /// Process `pid`'s cell and space (a change, then the shootdown of the harts that ran it). Panics as [`Spaces::get_mut`].
     #[track_caller]
     pub fn parts(&mut self, pid: u64) -> (&Arc<AsCell>, &mut AddressSpace) {
         self.hold_mut(pid).parts()
     }
 
-    /// Every held space, for reading, ascending (as [`Spaces::each_mut`]).
+    /// Every named space, for reading, ascending (as [`Spaces::each_mut`]).
     pub fn each(&self) -> impl Iterator<Item = &AddressSpace> {
         self.iter().map(|h| h.1.get())
     }
 
-    /// Every held space with its cell, ascending (a host test's world that holds them all: [`Spaces::every`]).
+    /// Every named space with its cell, ascending (a host test's world that holds them all: [`Spaces::every`]).
     pub fn each_mut(&mut self) -> impl Iterator<Item = (&Arc<AsCell>, &mut AddressSpace)> {
         self.iter_mut().map(|h| h.1.parts())
+    }
+}
+
+/// Process `pid`'s space of a section as a user copy's space ([`Spaces::of`]): taken at the copy, and the section's spaces let go after it.
+pub struct SpaceOf<'a> {
+    spaces: &'a mut Spaces,
+    pid: u64,
+}
+
+impl Spaces {
+    /// Process `pid`'s space as a user copy's space: the copy takes the section's spaces and lets them go (OSP4 part 2: the call's next object take
+    /// finds no `AS` held).
+    pub fn of(&mut self, pid: u64) -> SpaceOf<'_> {
+        SpaceOf { spaces: self, pid }
+    }
+}
+
+impl kcore::usercopy::SpaceAt for SpaceOf<'_> {
+    #[track_caller]
+    fn space(&mut self) -> &mut AddressSpace {
+        self.spaces.get_mut(self.pid)
+    }
+
+    fn let_go(&mut self) {
+        self.spaces.release();
+    }
+}
+
+/// A section's only space (the caller's own: `Ctx::aspace`) as a user copy's space: taken at the copy, let go after it.
+impl kcore::usercopy::SpaceAt for Spaces {
+    #[allow(clippy::expect_used)] // INVARIANT: a section with no space has no user memory to reach; the first run of one that does panics
+    fn space(&mut self) -> &mut AddressSpace {
+        let pid = self.named().next().expect("a section's space");
+        self.get_mut(pid)
+    }
+
+    fn let_go(&mut self) {
+        self.release();
     }
 }

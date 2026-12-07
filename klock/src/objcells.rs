@@ -15,10 +15,8 @@
 //! control: the tests' worlds) a take is a `try_lock`, and a lock found held is a second take by the same caller, which panics at once instead of
 //! spinning for ever.
 //!
-//! **Order.** The slot locks are class `Obj`: at most two at once, the lower index first ([`SlotCells::with2`]). The machine given decides whether the
-//! order checker sees them: OSP4's first phase builds the kernel's store over [`Unordered`], because callers still reach the registry from under locks
-//! that come after `Obj` (`JOBS`, `PROCS`, a timer queue) while `OBJ0` serialises them all; the later phases move those callers and give the store the
-//! checked machine.
+//! **Order.** The slot locks are class `Obj`: at most two at once, the lower index first ([`SlotCells::with2`]). The kernel builds the store over its checked
+//! machine, so every take is in the order checker's record: a slot is never taken under a lock that comes after `Obj` (OSP4 part 2).
 
 use crate::{aslock::hooks_installed, Class, Guard, Machine, Spin};
 use alloc::boxed::Box;
@@ -41,45 +39,6 @@ struct Cell<T: Object, M: Machine> {
     mark: AtomicU64,
     slot: Spin<Slot<T>, M>,
     q: Spin<QCell<T::Q>, M>,
-}
-
-/// A [`Machine`] that is `M` in everything but the order checker: its takes are not noted (see the module comment, **Order**). The take statistics
-/// (`counted`) still are.
-pub struct Unordered<M: Machine>(PhantomData<fn() -> M>);
-
-impl<M: Machine> Machine for Unordered<M> {
-    fn irq_save() -> bool {
-        M::irq_save()
-    }
-    fn irq_restore(was: bool) {
-        M::irq_restore(was)
-    }
-    fn hart() -> usize {
-        M::hart()
-    }
-    fn relax() {
-        M::relax()
-    }
-    fn acquired(_class: Class, _instance: u32) {}
-    fn released(_class: Class, _instance: u32) {}
-    fn cycles() -> u64 {
-        M::cycles()
-    }
-    fn counted(class: Class, contended: bool, waited: u64) {
-        M::counted(class, contended, waited)
-    }
-    fn preemption_disabled() -> bool {
-        M::preemption_disabled()
-    }
-    fn preemption_disabled_masks_irqs() -> bool {
-        M::preemption_disabled_masks_irqs()
-    }
-    fn pinned() {
-        M::pinned()
-    }
-    fn unpinned() {
-        M::unpinned()
-    }
 }
 
 /// The store (see the module comment).
@@ -111,6 +70,8 @@ fn take<X, M: Machine>(lock: &Spin<X, M>) -> Guard<'_, X, M> {
     if hooks_installed() {
         return lock.lock();
     }
+    // (the host's order oracle: no slot under a class after it, `kcore::order`)
+    kcore::order::check_slot();
     match lock.try_lock() {
         Some(g) => g,
         #[allow(clippy::panic)]
