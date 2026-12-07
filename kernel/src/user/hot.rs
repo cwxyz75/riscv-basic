@@ -119,6 +119,10 @@ struct Ctx {
     /// another value exactly when the thread was switched somewhere in the call that did not set `moved` (a window of the full path's release that a
     /// last close hands over, `finish_full`; the cleanup after it), and publishes again.
     pid: u64,
+    /// The hart's page-table register at entry: a call that installs another table with no switch (a last close handed to the full path that tears down a
+    /// never-started child process, whose `lifecycle::teardown` loads the kernel's table first) leaves a different value, and the return installs the
+    /// thread's own space again (`activate_current_quiet`).
+    table: u64,
 }
 
 impl Ctx {
@@ -161,6 +165,7 @@ fn enter() -> Option<Ctx> {
         seen,
         moved: false,
         pid: me.cur_pid.load(Ordering::Relaxed),
+        table: crate::arch::aspace_current(),
     })
 }
 
@@ -388,7 +393,12 @@ fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
     // hang of `smp_churn_stress` at two harts. A switch clears `cur_pid`, so a value other than the entry's says the thread moved, interrupts off for
     // the read as `current_pid` does)
     let was = crate::irq::save_and_disable();
-    let switched = crate::percpu::this().cur_pid.load(Ordering::Relaxed) != cx.pid || cx.pid == 0;
+    // (and a table installed with no switch: `lifecycle::teardown` of a never-started child whose process handle was the closed one loads the kernel's
+    // table, and a quiet return on it faulted at the instruction after the `ecall` for ever, each fault "resolved" in the space `cur_as` named: the
+    // same hang at one hart)
+    let switched = crate::percpu::this().cur_pid.load(Ordering::Relaxed) != cx.pid
+        || cx.pid == 0
+        || crate::arch::aspace_current() != cx.table;
     crate::irq::restore(was);
     // (a wake that asked this hart to switch: the switch with no lock, as a quiet sleep's; the thread may come back on another hart)
     let mut moved = cx.moved || switched;
