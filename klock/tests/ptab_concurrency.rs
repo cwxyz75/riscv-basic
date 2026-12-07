@@ -1,17 +1,21 @@
 //! The process table under loom and shuttle (OSP5 item 3): a lookup by process id that runs with no lock, inside an epoch read section, concurrently
 //! with the exit of the process it looks for (the record taken out of its shard under the shard's lock, retired, the epoch moved on, reclaimed) never
-//! holds a record that was given back; and a lookup concurrent with an insert finds nothing or the whole record. Run with
+//! holds a record that was given back; a lookup concurrent with an insert finds nothing or the whole record; and a **walk** concurrent with the exit
+//! (a walker finds the owner's header with no lock and takes a share of its cell in the section, uses it and drops it, while the teardown removes the
+//! process, waits for the walkers as `ptab::wait_walkers` does and vacates and re-arms the cell: PT2) never sees a vacated or re-armed cell, and the
+//! teardown never vacates while a share is out. Run with
 //!   RUSTFLAGS="--cfg loom"    cargo test -p klock --release --test ptab_concurrency --target-dir target/loom
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ptab_concurrency --target-dir target/shuttle
 //! and, for the negative controls (each must FAIL; `make os-models-loom`):
 //!   --features fault-ptab-free-early        a removed record is given back at once, not through the epoch
 //!   --features fault-ptab-publish-relaxed   an insert publishes the record with a `Relaxed` store (loom only: shuttle's memory is sequentially consistent)
+//!   --features fault-ptab-vacate-no-wait    the teardown takes the cell back without waiting for the walkers
 //!
 //! The model's records are never really freed while the model runs: the reclaim (and, under the first control, the remove itself) marks the record's
 //! header `freed` and keeps its memory in a graveyard until the threads are joined, so a reader that holds a reclaimed record sees the mark instead of
 //! freed memory. Pids 1 and 65 share a shard and a bucket (4 shards: `pid & 3`; then `(pid >> 2) & 15`), so the reader of one walks through the other.
 #![cfg(any(loom, shuttle))]
-use kcore::sync::{AtomicBool, AtomicU64, Ordering};
+use kcore::sync::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use klock::epoch::{Config, Domain};
 use klock::ptab::{self, Erased, ProcTab, Retire};
 use klock::{Class, Machine};
@@ -218,6 +222,149 @@ fn insert_model() {
     finish(w, tab);
 }
 
+/// The model's address-space cell: the shares walkers took (an `Arc`'s count less the owner's), and the process it is armed for (0: vacated).
+struct Cell {
+    shares: AtomicUsize,
+    armed: AtomicU64,
+}
+
+/// The walk model's header: the owner's cell, by address (as `ProcHead`'s).
+struct WHead {
+    cell: usize,
+}
+
+/// The walk model's world: the domain, the graveyard, and the cell (it lives to the end of the model, so a walker that used it too late reads its
+/// state, not freed memory).
+struct WWorld {
+    domain: Domain<M, Erased>,
+    grave: Mutex<Vec<Erased>>,
+    cell: Cell,
+}
+
+/// The walk model's retire: into its domain; at once, into the graveyard (the records' memory is not the point here).
+struct WR(Arc<WWorld>);
+
+impl Retire for WR {
+    fn retire(&self, e: Erased) {
+        assert!(self.0.domain.retire(e).is_ok(), "the bag has room");
+    }
+    fn free_now(&self, e: Erased) {
+        self.0.grave.lock().unwrap().push(e);
+    }
+}
+
+/// The teardown's wait in the model: the domain's grace period, a yield between two looks (as the kernel's `teardown_memory`).
+struct Q<'a>(&'a Domain<M, Erased>);
+
+impl ptab::Quiesce for Q<'_> {
+    fn grace_begin(&mut self) -> Option<u64> {
+        Some(self.0.grace_begin())
+    }
+    fn grace_over(&mut self, tag: Option<u64>) -> bool {
+        tag.is_none_or(|t| self.0.grace_over(t))
+    }
+    fn pause(&mut self, _round: u64) {
+        thread::yield_now();
+    }
+}
+
+const OWNER: u64 = 7;
+const NEXT: u64 = 99;
+
+/// Walk concurrent with exit (PT2): the walker looks the owner up under a pin, takes a share of its cell inside the section, lets the section go, and
+/// uses the cell (it must still be the owner's) across a yield before it drops the share; the teardown removes the owner (its header retired), waits
+/// for the walkers (`ptab::wait_walkers`), and takes the cell back (vacated, then armed for another process), which it may do only with no share out.
+fn walk_model() {
+    ME.with(|m| m.set(MAIN));
+    let w = Arc::new(WWorld {
+        domain: Domain::new(5, CFG),
+        grave: Mutex::new(Vec::new()),
+        cell: Cell {
+            shares: AtomicUsize::new(0),
+            armed: AtomicU64::new(OWNER),
+        },
+    });
+    let mut tab: ProcTab<WHead, u64, M, WR> = ProcTab::new(4, WR(w.clone()));
+    assert!(tab.reserve(1).is_ok());
+    tab.insert_reserved(
+        OWNER,
+        WHead {
+            cell: &w.cell as *const Cell as usize,
+        },
+        OWNER,
+    );
+    let shared = tab.shared().clone();
+    let teardown = {
+        let w = w.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(WRITER));
+            assert_eq!(tab.remove(OWNER), Some(OWNER));
+            let waited = ptab::wait_walkers(
+                &mut Q(&w.domain),
+                // (as `Arc::strong_count`: a relaxed look)
+                || w.cell.shares.load(Ordering::Relaxed),
+                1_000,
+            );
+            assert!(
+                waited.is_ok(),
+                "the wait for walkers did not end: {waited:?}"
+            );
+            // (as `Arc::get_mut` in `AsCell::vacate`: an acquiring look at the count, which must be the owner's alone)
+            assert_eq!(
+                w.cell.shares.load(Ordering::Acquire),
+                0,
+                "the teardown vacated a cell while a walker held a share of it"
+            );
+            w.cell.armed.store(0, Ordering::Relaxed);
+            // (the pool arms it for another process)
+            w.cell.armed.store(NEXT, Ordering::Relaxed);
+            tab
+        })
+    };
+    let walker = {
+        let w = w.clone();
+        thread::spawn(move || {
+            ME.with(|m| m.set(READER));
+            let pin = w.domain.pin();
+            let cell = shared.head(OWNER, &pin).map(|h| {
+                // SAFETY: the address is of `w.cell`, which lives as long as `w` does (to the end of the model).
+                let c = unsafe { &*(h.cell as *const Cell) };
+                // (as `ProcHead::aspace_arc`: the share is taken inside the section that found the header)
+                c.shares.fetch_add(1, Ordering::Relaxed);
+                c
+            });
+            drop(pin);
+            if let Some(c) = cell {
+                assert_eq!(
+                    c.armed.load(Ordering::Relaxed),
+                    OWNER,
+                    "a walker used a cell that was vacated or armed for another process"
+                );
+                thread::yield_now();
+                assert_eq!(
+                    c.armed.load(Ordering::Relaxed),
+                    OWNER,
+                    "a cell was vacated while a walker held a share of it"
+                );
+                // (as an `Arc`'s drop)
+                c.shares.fetch_sub(1, Ordering::Release);
+            }
+        })
+    };
+    let tab = teardown.join().unwrap();
+    walker.join().unwrap();
+    ME.with(|m| m.set(WRITER));
+    drop(tab);
+    for _ in 0..3 {
+        w.domain.advance();
+    }
+    w.domain.reclaim(|e| w.grave.lock().unwrap().push(e));
+    for e in w.grave.lock().unwrap().drain(..) {
+        // SAFETY: each item is a record out of its table, given back once, and no reader is left.
+        unsafe { e.free() };
+    }
+}
+
 fn explore(f: fn()) {
     #[cfg(loom)]
     {
@@ -240,4 +387,9 @@ fn a_lookup_concurrent_with_exit_never_returns_a_reclaimed_record() {
 #[test]
 fn a_lookup_concurrent_with_an_insert_finds_nothing_or_the_whole_record() {
     explore(insert_model);
+}
+
+#[test]
+fn a_walk_concurrent_with_exit_never_sees_a_vacated_cell() {
+    explore(walk_model);
 }

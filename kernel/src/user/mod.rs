@@ -69,6 +69,10 @@ static mut USER: Option<UserState> = None;
 /// (`crate::bkl::Machine`): a slot is taken before `AS`, the memory locks, `JOBS` and `IOMMU`, never under them (OSP4 part 2).
 pub(crate) type ObjCells = klock::objcells::SpinCells<kcore::ipc::KObj, crate::bkl::Machine>;
 
+// (who pays for a chunk of cells, KERNEL-V1-SPEC 4.7 and the amendment of 2026-11-30 (3): a cell that holds an object is the object's body, charged to its
+// job with it at its size class, `OBJECT_BYTES`, so the charge covers the whole cell; a free cell is the heap's room, the kernel's own charge, `Own::Heap`)
+const _: () = assert!(ObjCells::cell_bytes() as u64 <= kcore::ipc::OBJECT_BYTES);
+
 /// The registry's shared part (OSP4 phase 2: the meter, the sweep's barrier, the observer records), kept for good once `fresh_state` sized it.
 static OBJ_SHARED: core::sync::atomic::AtomicPtr<kcore::object::Shared<kcore::ipc::KObj>> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
@@ -114,6 +118,52 @@ pub(crate) fn proc_head(pid: u64, s: &klock::kdomain::Section) -> Option<&klock:
     // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the index is never freed.
     let shared = unsafe { p.as_ref() }?;
     shared.head(pid, s)
+}
+
+/// A share of process `pid`'s address-space cell, found with **no lock** (OSP5 item 3, INVARIANTS PT2): the header read in an epoch read section (with
+/// interrupts off for its length: a pin needs them off) and the share taken inside it. `None`: no such process in the table. The share is a walker's:
+/// the process's teardown, after it took the header out, waits for a grace period and for every such share to go before it vacates the cell
+/// (`lifecycle::teardown_memory`, `klock::ptab::wait_walkers`), so the cell is the process's for as long as the share is held. Hold it for a section
+/// (a visit, a call's `AS` locks), never across a sleep. Allocates nothing.
+pub(crate) fn proc_space(pid: u64) -> Option<alloc::sync::Arc<klock::aslock::AsCell>> {
+    let was = irq::save_and_disable();
+    let cell = {
+        let pin = klock::kdomain::pin();
+        // SAFETY: the header was found by this section, which is still open, and the share is taken in it; the teardown waits for this section and
+        // then for the share before it vacates the cell (`ProcHead::aspace_arc`'s contract, PT2).
+        proc_head(pid, &pin).map(|h| unsafe { h.aspace_arc() })
+    };
+    irq::restore(was);
+    cell
+}
+
+/// Is process `pid` in the table? Asked with **no lock** (the index, in an epoch read section).
+pub(crate) fn proc_present(pid: u64) -> bool {
+    let was = irq::save_and_disable();
+    let there = {
+        let pin = klock::kdomain::pin();
+        proc_head(pid, &pin).is_some()
+    };
+    irq::restore(was);
+    there
+}
+
+/// The process table's index as a walk's visit asks it (`ksys::Owners`, PT2): with no lock.
+pub(crate) struct Index;
+
+impl ksys::Owners for Index {
+    fn present(&self, pid: u64) -> bool {
+        proc_present(pid)
+    }
+}
+
+/// The process of the calling thread, with **no lock** (OSP5 item 3): the hart's publication when it answers (`current_pid`), else the thread's own
+/// record (`thread::user_binding`: the process its last return to user mode ran, which never changes for a thread; a `TT` lock, no big lock). `None`:
+/// a kernel thread, or a user thread that has never returned to user mode (it has made no call and taken no fault). Like `current_pid`, it still
+/// names the process after the thread left the thread table (its exit, its process's teardown): a caller that needs the process looks it up and finds
+/// it gone (process ids are never reused).
+pub(crate) fn own_pid() -> Option<u64> {
+    current_pid().or_else(|| thread::user_binding(thread::current()).map(|b| b.pid))
 }
 
 /// The process of the thread running on this hart, with **no lock** (OSP5 item 3, `pid_of` for the running thread): the hart's published `cur_pid`. The
@@ -252,8 +302,9 @@ pub(crate) fn any_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
 pub(crate) fn with_caller<R>(
     f: impl FnOnce(&mut ipc::Kobjs, &mut HandleTable, JobId) -> R,
 ) -> Option<R> {
+    // (the caller's process with no lock, `own_pid`: the thread's own record, not the thread table)
+    let pid = own_pid()?;
     locked_state(|s| {
-        let pid = s.pid_of(thread::current())?;
         let UserState { objs, procs, .. } = s;
         let p = procs.get_mut(&pid)?;
         let job = p.job;
@@ -267,8 +318,10 @@ pub(crate) fn with_caller<R>(
 pub(crate) fn with_caller_opt<R>(
     f: impl FnOnce(&mut ipc::Kobjs, Option<(&mut HandleTable, JobId)>) -> R,
 ) -> R {
+    // (the caller's process with no lock, `own_pid`. After a teardown the thread's record still names a process the table no longer holds (process ids are
+    // never reused), and the lookup below finds none: the step runs with no caller, as it did when the thread table no longer had the thread)
+    let pid = own_pid();
     locked_state(|s| {
-        let pid = s.pid_of(thread::current());
         let UserState { objs, procs, .. } = s;
         match pid.and_then(|pid| procs.get_mut(&pid)) {
             Some(p) => {

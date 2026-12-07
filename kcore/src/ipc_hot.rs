@@ -1614,6 +1614,15 @@ impl Closed {
     }
 }
 
+/// May a creation or a close run with no `OBJ0` at memory-pressure level `level` (memd's, the kernel's `ledger::PRESSURE`)? Only at NORMAL. At LOW
+/// or CRITICAL the full path's section runs the pressure trigger of the collector (SFU7, OD306, `Registry::on_pressure`: a pass asked for when garbage
+/// may exist, the collector lifted at CRITICAL), for a creation and for a close alike (a close is an event that can make garbage, and the trigger is
+/// whatever the call), and these paths have no `&mut Registry` to ask with: the kernel's `create_hot` and `close_hot` ask this first and hand the
+/// call to the full path, before anything changed, when it says no.
+pub fn pressure_allows(level: crate::pressure::Level) -> bool {
+    level == crate::pressure::Level::Normal
+}
+
 /// `handle_close(h)` with no `OBJ0` (OSP5), under the caller's `HT` and in its epoch section: the handle out of the table (BAD_HANDLE, nothing changed,
 /// for one it does not hold) and its removal told (the observers registered through it woken; its bindings noted in the answer when the object has any,
 /// for the full path to end, `Answer::gone`), then its reference dropped (`object::release_hot`): a count that stays above zero, or the object

@@ -480,6 +480,9 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // and went offline since has flushed; OD158 (1), TLB2: each chunk's shootdown below reaches these)
     // (OD279: the bits stay in the vacated cell, which keeps them until it is armed again, so no set is made here: a teardown allocates nothing it cannot be refused)
     let asids = process.aspace.asids().snapshot_after_change();
+    // (OSP5 item 3, PT2: a walker that found the process's header before `teardown_take` removed it took a share of the cell with no lock; the cell is
+    // vacated only after a grace period, when no such walker can still be about to take one, and after every share it took was dropped)
+    wait_walkers(pid, &process.aspace);
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
     {
         let ran = process.aspace.ran_on().after_change();
@@ -499,6 +502,48 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     // cell starts with none: a reader that began before this has finished with them before they are freed)
     cell.reset_handle_dir();
     any_state(|s| s.return_as_cell(cell));
+}
+
+/// The looks one call of `klock::ptab::wait_walkers` makes (a share lasts one visit, a few microseconds, held with interrupts off; each look after the
+/// first is a switch point).
+const WALKERS_LOOKS: u64 = 4096;
+/// How long `wait_walkers` waits before it says so on the console, and again each time as long again (a second).
+const WALKERS_PATIENCE_NS: u64 = 1_000 * MS;
+/// How long it waits before it gives up (a minute: a share held that long is a kernel bug, one that would have made `vacate` panic before).
+const WALKERS_GIVE_UP_NS: u64 = 60_000 * MS;
+
+/// Wait until no walker holds a share of process `pid`'s cell (OSP5 item 3, INVARIANTS PT2, `klock::ptab::wait_walkers`): a grace period of the epoch
+/// (every section that could have read the removed header has ended), then the cell's count back to the record's own. Holds no lock (the caller let the
+/// big lock go): a walker it waits for needs only its own space's and family's locks. Between looks a switch point. Allocates nothing. A wait past its
+/// patience is said on the console (pid, grace, shares out, looks) and waited again; past `WALKERS_GIVE_UP_NS` it panics with the same.
+#[inline(never)]
+#[allow(clippy::panic)] // INVARIANT: a walker's share lasts one visit; one held for a minute is a kernel bug, which the panic names (as `vacate`'s did)
+fn wait_walkers(pid: u64, cell: &alloc::sync::Arc<klock::aslock::AsCell>) {
+    let mut q = klock::ptab::KernelQuiesce(|_round: u64| irq::window());
+    // (the shares other than the record's own; no weak reference is ever made to a cell)
+    let shares = || alloc::sync::Arc::strong_count(cell).saturating_sub(1);
+    let start = thread::now_ns();
+    let mut next_word = start.saturating_add(WALKERS_PATIENCE_NS);
+    while let Err(stuck) = klock::ptab::wait_walkers(&mut q, shares, WALKERS_LOOKS) {
+        let now = thread::now_ns();
+        if now < next_word {
+            continue;
+        }
+        next_word = now.saturating_add(WALKERS_PATIENCE_NS);
+        let _ = writeln!(
+            Console,
+            "kernel: teardown of process {pid} waits for walkers: grace over {}, shares {}, {} ms",
+            stuck.grace_over,
+            stuck.shares,
+            now.saturating_sub(start) / MS
+        );
+        if now.saturating_sub(start) >= WALKERS_GIVE_UP_NS {
+            panic!(
+                "teardown of process {pid}: a walker's share of its address space was never dropped ({} out)",
+                stuck.shares
+            );
+        }
+    }
 }
 
 /// `teardown_memory`, part 1.

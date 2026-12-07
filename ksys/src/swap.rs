@@ -347,6 +347,23 @@ pub fn swap_unmap_owner<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>, visit: V
     });
 }
 
+/// `swap_unmap_owner` over the parts of a visit with no `PCtx` (the kernel's, which takes no object lock: OSP5 item 3).
+pub fn swap_unmap_in<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
+    (owners, spaces): (&O, &mut crate::Spaces),
+    mem: &mut dyn kcore::vmofam::MemAccess<M>,
+    machine: &mut X,
+    visit: Visit,
+) {
+    let (first, count) = visit.span();
+    crate::proc::visit_in(
+        (owners, spaces),
+        mem,
+        machine,
+        (&visit, Shoot::Sweep),
+        |a, mm| a.unmap_vmo_pages(mm, visit.node, first, count),
+    );
+}
+
 /// Stage the write of page `page` of VMO `vmo` (frame `pfn`, begun, its mappings gone) on an area that takes the VMO's job and has a window page free
 /// (`kcore::swap::out_stage`). `Full` when there is none (the page is as it was).
 pub fn swap_out_stage<M: PhysMem>(

@@ -97,6 +97,20 @@ pub fn spawn_target(objs: &Kobjs, procs: &ProcTable, me: u64, h: u64) -> Option<
     resolve(objs, procs, me, h, ProcessRights::THREADS).ok()
 }
 
+/// Who says whether process `pid` is in the table, for a walk's visit (OSP5 item 3, INVARIANTS PT2): the full path's table (`ProcTable`, under the
+/// object lock), or the kernel's index read with no lock (`user::Index`). A visit asks after it took the owner's `AS` lock: a process the answer
+/// finds there is torn down only after that lock goes (its teardown's take holds the space after the remove).
+pub trait Owners {
+    /// Is process `pid` in the table?
+    fn present(&self, pid: u64) -> bool;
+}
+
+impl Owners for ProcTable {
+    fn present(&self, pid: u64) -> bool {
+        self.contains_key(&pid)
+    }
+}
+
 /// Process `pid`'s space, not yet locked (nothing when there is no such process).
 fn cell(procs: &ProcTable, pid: u64) -> Option<Want> {
     procs.get(&pid).map(|p| (pid, Arc::clone(&p.aspace)))
@@ -180,6 +194,18 @@ impl Spaces {
     pub fn of_cell(cell: &Arc<AsCell>) -> Spaces {
         let mut s = Spaces::none();
         s.want[0] = Some((0, Arc::clone(cell)));
+        s
+    }
+
+    /// The spaces of the cells `want` names (each a process id and a share of its cell, found by the caller: the kernel's lock-free lookup,
+    /// `user::proc_space`, INVARIANTS PT2), the lower id first; taken at the first reach. Allocates nothing.
+    pub fn of_cells(want: [Option<(u64, Arc<AsCell>)>; 2]) -> Spaces {
+        let mut s = Spaces::none();
+        s.want = match want {
+            [Some(a), Some(b)] if b.0 < a.0 => [Some(b), Some(a)],
+            [Some(a), Some(b)] if a.0 == b.0 => [Some(a), None],
+            w => w,
+        };
         s
     }
 

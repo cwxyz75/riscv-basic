@@ -36,3 +36,6 @@ fault-slot-drain-unlocked = []
 # published with a `Relaxed` store
 fault-ptab-free-early = []
 fault-ptab-publish-relaxed = []
+# (OSP5 item 3, PT2: `tests/ptab_concurrency.rs` must FAIL with it) a teardown takes a process's cell back without waiting for the walkers that
+# found its header (`ptab::wait_walkers` returns at once)
+fault-ptab-vacate-no-wait = []

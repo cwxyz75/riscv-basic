@@ -15,6 +15,12 @@
 //! counted), the first slot of the chunk is the caller's and the rest go on the list. Two harts that find the list empty at once each grow a chunk
 //! (no look again under the growth lock), so every take of the growth lock that succeeds makes exactly one chunk.
 //!
+//! **Who pays for a chunk** (KERNEL-V1-SPEC 4.7 and its amendment of 2026-11-30 (3)): a cell that holds an object is the object's body, charged to the
+//! object's job at its size class with the object and credited when it is destroyed (`kcore::ipc::OBJECT_BYTES` covers the whole cell: the kernel checks
+//! it at build time, `tests/objcells.rs` on the host); a free cell is the kernel heap's room, the kernel's own charge against the commit (`Own::Heap`:
+//! the chunk is an allocation of the heap, paid from its charged headroom or refused, NO_MEMORY, never taken unpaid), for the table's lifetime (a chunk
+//! is never freed). A job's creations can grow the table only as far as its live objects, each of which it pays for.
+//!
 //! **Reuse through the epoch.** A slot that held an object is not given back at once: [`SlotPool::retire`] passes it to the caller's epoch retire,
 //! which gives it to [`SlotPool::give`] on the hart that reclaims it, two epochs later (the kernel: `kdomain`'s slot sink). A slot that was taken and
 //! never published (a create that gave up) needs no epoch and is given back at once.

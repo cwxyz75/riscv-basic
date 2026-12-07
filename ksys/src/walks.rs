@@ -130,8 +130,8 @@ pub fn walk_next_visit<M: PhysMem>(mem: &mut dyn MemAccess<M>, w: &mut VmoWalk) 
 /// write permission (or, for a supply, go), and every hart that ran the space drops what it cached before the locks go (TLB2: the space's `ran_on`
 /// read after the change, by its ASIDs and the pages that changed). A process that is gone holds nothing to change. Returns how many translations
 /// changed.
-pub fn walk_visit<M: PhysMem, X: Machine>(
-    (procs, spaces): (&ProcTable, &mut Spaces),
+pub fn walk_visit<O: crate::Owners + ?Sized, M: PhysMem, X: Machine>(
+    (procs, spaces): (&O, &mut Spaces),
     mem: &mut dyn MemAccess<M>,
     machine: &mut X,
     w: &VmoWalk,

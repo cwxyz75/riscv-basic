@@ -1658,9 +1658,9 @@ fn resolve_user_fault_once(
     va: u64,
     access: Access,
 ) -> (bool, Option<kcore::aspace::PagerNeed>, Miss) {
-    // (OSP5 item 3: the faulting thread's process and its space with no lock when the hart's publication answers; the thread table under the object lock
-    // otherwise, a thread that slept since its last return to user mode)
-    let pid = super::current_pid().or_else(|| with_state(|s| s.pid_of(thread::current())));
+    // (OSP5 item 3: the faulting thread's process and its space with no lock: the hart's publication, or the thread's own record when it slept since its
+    // last return to user mode)
+    let pid = super::own_pid();
     match pid {
         Some(pid) if va < abi::user::TOP => {
             // (the address space is a share of the process's cell: a reference count, no allocation)
@@ -1719,17 +1719,10 @@ fn resolve_user_fault_once(
 
 /// A share of the address-space cell of `pid`, the calling thread's own process, found with **no lock** in the process table's index (OSP5 item 3):
 /// the header read in an epoch read section, with interrupts off for its length (a pin needs them off).
+/// The share is a walker's (`super::proc_space`, PT2): the teardown waits for it before it vacates the cell, and the process is alive anyway while this
+/// thread runs (a process is torn down only after its last thread ends); it is dropped when the fault is resolved.
 fn own_space(pid: u64) -> Option<alloc::sync::Arc<klock::aslock::AsCell>> {
-    let was = irq::save_and_disable();
-    let cell = {
-        let pin = klock::kdomain::pin();
-        // SAFETY: `pid` is the calling thread's process (`current_pid`, or `pid_of` of this thread), so the process is alive while this thread runs (a
-        // process is torn down only after its last thread ends), and the share is dropped when this fault is resolved, before the thread can end and its
-        // teardown vacate the cell; the thread's fault held such a share under the object lock before (OSP5).
-        super::proc_head(pid, &pin).map(|h| unsafe { h.aspace_arc() })
-    };
-    irq::restore(was);
-    cell
+    super::proc_space(pid)
 }
 
 /// `fault-log`: a fault the address space did not resolve (the formatting in a frame of its own: KT13).
@@ -2092,9 +2085,8 @@ fn direct_call(n: usize, a: [u64; 6]) -> Option<Reply> {
         nr::FUTEX_WAKE if a[2] & abi::futex_flags::SHARED != 0 => futex_wake_full(a),
         nr::FUTEX_WAKE => {
             // (the quiet path of the trap handler takes this call without the big lock when it can; this is the same code with it held)
-            // (OSP5 item 3: the caller's process with no lock when the hart's publication answers)
-            let pid = super::current_pid()
-                .unwrap_or_else(|| locked_state(|s| caller_pid(s).unwrap_or(0)));
+            // (OSP5 item 3: the caller's process with no lock: the hart's publication, or the thread's own record)
+            let pid = super::own_pid().unwrap_or(0);
             futex_wake(pid, a)
         }
         nr::CHANNEL_CALL => {

@@ -1,7 +1,8 @@
 //! The `AS` locks a syscall takes (L17, SCHED-SMP-SPEC 3.3 and its amendment of 2026-12-04 (a), KERNEL-V1-SPEC 4.5): the address spaces it
 //! touches, locked in ascending process order **before** the memory locks (`vmofam::Session`), because `AS` comes first in the order. A call that
 //! names a process resolves its handle(s) first (`ksys::call_spaces`, under the object lock and before any `AS`) and locks only the spaces that
-//! names: one, or a pair (T335 slice B). The pure code under them reaches a space through the holds (`ksys::Spaces`, handed to it in `PCtx`).
+//! names: one, or a pair (T335 slice B). The pure code under them reaches a space through the holds (`ksys::Spaces`, handed to it in `PCtx`). The
+//! owners' cells are found in the process table's index with no lock (OSP5 item 3, INVARIANTS PT2).
 //!
 //! While the big lock is held nothing else needs a process's address space except a page fault on another hart (L17 part c), which takes the
 //! one lock and nothing else of the big lock's. A syscall never sleeps with these held: they are dropped (the value goes out of scope) before
@@ -27,15 +28,31 @@ impl core::ops::DerefMut for AsLocks {
 }
 
 impl AsLocks {
-    /// The address space of process `pid` (nothing when it is absent). The big lock is held. Allocates nothing.
-    pub(super) fn one(s: &UserState, pid: u64) -> AsLocks {
-        AsLocks(ksys::Spaces::one(&s.procs, pid))
+    /// The address space of process `pid` (nothing when it is absent): found with **no lock** (OSP5 item 3, PT2: `super::proc_space`, a walker's share of
+    /// the cell, which the process's teardown waits for). The state is not read: a caller that holds the big lock finds what the table holds (the index
+    /// and the records change together under it). Allocates nothing.
+    pub(super) fn one(_s: &UserState, pid: u64) -> AsLocks {
+        AsLocks::of(pid)
+    }
+
+    /// `one` for a section that holds no object lock (a walk's visit).
+    pub(super) fn of(pid: u64) -> AsLocks {
+        AsLocks(ksys::Spaces::of_cells([
+            super::proc_space(pid).map(|c| (pid, c)),
+            None,
+        ]))
     }
 
     /// The address spaces of processes `a` and `b`, the lower id first (equal ids take one; an absent process is left out): a call's source and
-    /// target (SCHED-SMP-SPEC amendment of 2026-12-04 (a)). The big lock is held. Allocates nothing.
-    pub(super) fn pair(s: &UserState, a: u64, b: u64) -> AsLocks {
-        AsLocks(ksys::Spaces::pair(&s.procs, a, b))
+    /// target (SCHED-SMP-SPEC amendment of 2026-12-04 (a)). Found with no lock, as `one`. Allocates nothing.
+    pub(super) fn pair(_s: &UserState, a: u64, b: u64) -> AsLocks {
+        if a == b {
+            return AsLocks::of(a);
+        }
+        AsLocks(ksys::Spaces::of_cells([
+            super::proc_space(a).map(|c| (a, c)),
+            super::proc_space(b).map(|c| (b, c)),
+        ]))
     }
 
     /// No address space (a call that touches none).

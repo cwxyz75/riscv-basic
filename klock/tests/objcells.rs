@@ -138,3 +138,16 @@ fn a_second_take_of_a_slot_panics_on_the_host() {
     push_n(&c, 1);
     c.with(0, &mut |_| c.with(0, &mut |_| {}));
 }
+
+/// Who pays for a chunk (KERNEL-V1-SPEC 4.7 and its amendment of 2026-11-30 (3)): a cell that holds an object is that object's body, charged to its job
+/// at its size class with the object (`kcore::ipc::OBJECT_BYTES`, credited when it is destroyed), so the charge must cover the whole cell; a free cell
+/// is the kernel heap's room, the kernel's own charge against the commit (`Own::Heap`). The kernel checks the same at build time (`user::ObjCells`).
+#[test]
+fn an_objects_charge_covers_its_whole_cell() {
+    let cell = SpinCells::<kcore::ipc::KObj, HookMachine>::cell_bytes() as u64;
+    assert!(
+        cell <= kcore::ipc::OBJECT_BYTES,
+        "a cell of {cell} bytes, an object charged {}",
+        kcore::ipc::OBJECT_BYTES
+    );
+}

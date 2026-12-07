@@ -201,14 +201,11 @@ fn poison(bottom: usize) -> u32 {
         crate::arch::stack_pointer() as u64,
         POISON_MARGIN,
     );
-    let at = bottom as *mut u64;
-    for i in 0..n as usize {
-        // SAFETY: the slot's stack pages are mapped read-write (the stack is being freed and is not on the free list yet, so no trim has it) and
-        // `i` is below the stack's word count; the stack is being freed, so nothing may use these words now except a thread that is still
-        // running on it, which is the bug this detects, and below this frame's stack pointer less the margin (`poison_words`), so not this
-        // code's own frames.
-        unsafe { core::ptr::write_volatile(at.add(i), POISON) };
-    }
+    // SAFETY: the slot's stack pages are mapped read-write (the stack is being freed and is not on the free list yet, so no trim has it) and the
+    // `n` words from `bottom` are the stack's (aligned: a stack's bottom is a page); the stack is being freed, so nothing may use these words now
+    // except a thread that is still running on it, which is the bug this detects, and they are below this frame's stack pointer less the margin
+    // (`poison_words`), so not this code's own frames. (Every word written, by the machine's own loop: `arch::fill_words`.)
+    unsafe { crate::arch::fill_words(bottom as *mut u64, n as usize, POISON) };
     n as u32
 }
 
@@ -217,15 +214,16 @@ fn poison(bottom: usize) -> u32 {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < n <= the stack's word count, so bottom + 8 * i is a word of the stack
 fn check_poison(slot: u32, bottom: usize, n: u32) {
     let at = bottom as *const u64;
-    for i in 0..n as usize {
-        // SAFETY: as in `poison`: a word of the slot's stack, mapped (the slot was just taken from the free list, or is being trimmed under the
-        // slot lock and is unmapped only after this check); the slot is now this caller's alone, unless a thread still runs on it, which is
-        // what the check is for. A volatile read, so every word is read.
+    // SAFETY: as in `poison`: the slot's stack words, mapped (the slot was just taken from the free list, or is being trimmed under the slot lock
+    // and is unmapped only after this check) and aligned; the slot is now this caller's alone, unless a thread still runs on it, which is what the
+    // check is for. Every word is read, by the machine's own loop (`arch::first_word_not`).
+    let i = unsafe { crate::arch::first_word_not(at, n as usize, POISON) };
+    if i < n as usize {
+        // SAFETY: `i` is below `n`, a word of the same stack, as above.
         let w = unsafe { core::ptr::read_volatile(at.add(i)) };
-        if w != POISON {
-            poison_broken(slot, i, n, w);
-            return;
-        }
+        // (`w` is read again for the report: a thread still writing the stack may have changed it since the loop saw it differ, even back to
+        // POISON; the index is the word that broke)
+        poison_broken(slot, i, n, w);
     }
 }
 

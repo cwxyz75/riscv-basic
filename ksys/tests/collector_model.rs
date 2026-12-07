@@ -753,6 +753,53 @@ fn settle(m: &mut Model) {
     }
 }
 
+/// SFU7 for a close (OSP5): the pressure trigger is the full path's for every call, a close too (a reference dropped is an event that can make garbage),
+/// and the quiet path has no registry to ask with, so a close at LOW or CRITICAL is the full path's (`hot::pressure_allows`, which the kernel's `close_hot`
+/// asks before anything changed, as `create_hot` does): there, the close's event makes the trigger ask for a pass that it had nothing to ask for before.
+#[test]
+fn a_close_under_memory_pressure_is_the_full_paths_and_asks_for_a_pass() {
+    use kcore::ipc::hot;
+    assert!(hot::pressure_allows(Level::Normal));
+    assert!(!hot::pressure_allows(Level::Low));
+    assert!(!hot::pressure_allows(Level::Critical));
+    let mut m = with_garbage();
+    settle(&mut m);
+    let e = event_create(&mut m.us.objs, &mut m.us.ktable).unwrap();
+    let d =
+        m.us.ktable
+            .duplicate(&mut m.us.objs, e, abi::rights::Rights::SAME)
+            .unwrap();
+    // (a pass that begins after the duplicate: what came before the close is covered)
+    m.us.objs.want_pass();
+    settle(&mut m);
+    assert!(!m.us.objs.garbage_possible(), "the pass saw every event");
+    for level in [Level::Low, Level::Critical] {
+        assert_eq!(
+            m.us.objs.on_pressure(level),
+            Ask::default(),
+            "{level:?} before the close"
+        );
+    }
+    // the full path's close of one handle of two: the object lives on, its reference went
+    m.us.ktable.close(&mut m.us.objs, d).unwrap();
+    assert!(
+        m.us.objs.garbage_possible(),
+        "a close is an event that can make garbage"
+    );
+    assert_eq!(
+        m.us.objs.on_pressure(Level::Low),
+        Ask {
+            wake: true,
+            lift: false
+        },
+        "the close's section at LOW asks for a pass"
+    );
+    assert!(m.us.objs.pass_wanted());
+    settle(&mut m);
+    m.us.ktable.close(&mut m.us.objs, e).unwrap();
+    settle(&mut m);
+}
+
 /// The pressure level is a trigger (decision 1): LOW asks, CRITICAL asks and lifts, NORMAL does neither, and none of them does sweep work or asks twice or asks
 /// when no event came after the latest pass began (nothing to collect: a machine that stays short of memory does not keep the collector running).
 #[test]

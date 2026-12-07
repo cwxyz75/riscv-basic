@@ -489,6 +489,16 @@ pub mod cpu {
     pub fn stack_pointer() -> usize {
         unimplemented!()
     }
+    /// # Safety
+    /// As the riscv64 layer's.
+    pub unsafe fn fill_words(_p: *mut u64, _n: usize, _v: u64) {
+        unimplemented!()
+    }
+    /// # Safety
+    /// As the riscv64 layer's.
+    pub unsafe fn first_word_not(_p: *const u64, _n: usize, _v: u64) -> usize {
+        unimplemented!()
+    }
     pub fn thread_pointer() -> usize {
         unimplemented!()
     }
