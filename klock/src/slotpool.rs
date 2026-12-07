@@ -19,8 +19,8 @@
 //! which gives it to [`SlotPool::give`] on the hart that reclaims it, two epochs later (the kernel: `kdomain`'s slot sink). A slot that was taken and
 //! never published (a create that gave up) needs no epoch and is given back at once.
 //!
-//! The model checks are `klock/tests/slot_pool_concurrency.rs` (loom and shuttle; negative controls `fault-slot-reuse-no-epoch` and
-//! `fault-slot-list-unlocked`).
+//! The model checks are `klock/tests/slot_pool_concurrency.rs` (loom and shuttle; negative controls `fault-slot-reuse-no-epoch`,
+//! `fault-slot-list-unlocked` and `fault-slot-drain-unlocked`).
 
 use crate::{Class, Machine, Spin};
 use alloc::boxed::Box;
@@ -78,6 +78,8 @@ pub struct SlotPool<M: Machine> {
     grow: Spin<(), M>,
     /// Chunks made so far (written under the growth lock with `Release`, after the chunk's cells exist).
     chunks: AtomicUsize,
+    /// Drains made so far (a statistic).
+    drains: AtomicUsize,
 }
 
 // SAFETY: the caches are the only part that is not a lock or an atomic; cache `h` is touched only by hart `h` with its interrupts off
@@ -103,6 +105,7 @@ impl<M: Machine> SlotPool<M> {
             list: Spin::new(Class::SlotList, 0, List { head: NIL, len: 0 }),
             grow: Spin::new(Class::SlotGrow, 0, ()),
             chunks: AtomicUsize::new(0),
+            drains: AtomicUsize::new(0),
         }
     }
 
@@ -219,7 +222,18 @@ impl<M: Machine> SlotPool<M> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the list's length counts slots, below u32::MAX
     fn drain<L: Links + ?Sized>(&self, links: &L, c: &mut Vec<u32>) {
         let n = self.cfg.batch.min(c.len());
-        {
+        if cfg!(feature = "fault-slot-drain-unlocked") {
+            // the negative control: the head is read under one take and the batch linked in under a second, so a refill between the two hands out
+            // the old head and the list keeps it too
+            let mut head = self.list.lock().head;
+            for &x in c.iter().take(n) {
+                links.set_next(x, head);
+                head = x;
+            }
+            let mut l = self.list.lock();
+            l.head = head;
+            l.len += n;
+        } else {
             let mut l = self.list.lock();
             for &x in c.iter().take(n) {
                 links.set_next(x, l.head);
@@ -227,7 +241,13 @@ impl<M: Machine> SlotPool<M> {
                 l.len += 1;
             }
         }
+        self.drains.fetch_add(1, Ordering::Relaxed);
         c.drain(..n);
+    }
+
+    /// Drains made so far (a cache's batch to the list; the model checks count them).
+    pub fn drains(&self) -> usize {
+        self.drains.load(Ordering::Relaxed)
     }
 
     /// One slot off the list (a hart with no cache).

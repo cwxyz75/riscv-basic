@@ -8,6 +8,7 @@
 //! and, for each negative control (each must FAIL; `make os-models-loom`, `make os-models-shuttle`):
 //!   --features fault-slot-reuse-no-epoch   a freed slot goes straight back to its hart's cache, not through the epoch
 //!   --features fault-slot-list-unlocked    a refill reads the shared list under one take of its lock and cuts it under a second
+//!   --features fault-slot-drain-unlocked   a drain reads the list's head under one take of its lock and links its batch in under a second
 //!
 //! The pool is `klock::slotpool::SlotPool` itself, with the kernel's code and small sizes (a cache of 2, batches of 1, chunks of 2 or 4), so that a
 //! few steps refill, drain and grow. The links are the model's own atomics, read `Relaxed`: the order comes from the list's lock.
@@ -227,8 +228,9 @@ fn epoch_model() {
     account(w, &[]);
 }
 
-/// The list: two harts refill from one list (a chunk of 4: the grower keeps slot 0, the list has 1 to 3) and drain to it (a cache of 2 drains one
-/// on its third give), and grow when it runs dry. No epoch (the slots are never published).
+/// The list: two harts refill from one list (a chunk of 4: the grower keeps slot 0, the list has 1 to 3) and grow when it runs dry. No epoch (the
+/// slots are never published). Neither hart drains here (each hart's cache holds 0, 1 and 1 slots at its gives, below the cache of 2): the drains
+/// racing a refill are [`drain_model`]'s.
 fn list_model() {
     let w = world(4, MAX);
     be(2);
@@ -251,6 +253,42 @@ fn list_model() {
     for h in hs {
         h.join().unwrap();
     }
+    account(w, &[first]);
+}
+
+/// A drain racing a refill: hart 0 takes three slots (each refill moves one: a chunk of 8, the grower keeps slot 0, the list has 1 to 7) and gives
+/// them back, so its third give finds its cache full (2) and drains its oldest slot to the list; hart 1, its cache empty, refills from the same list
+/// meanwhile and gives its slot back. Checked as the others, and that the drain happened (`SlotPool::drains`). No epoch.
+fn drain_model() {
+    let w = world(8, MAX);
+    be(2);
+    let first = alloc(&w, 9); // (hart 2 grows chunk 0 and holds slot 0 to the end)
+    let giver = {
+        let w = w.clone();
+        thread::spawn(move || {
+            be(0);
+            let got = [alloc(&w, 10), alloc(&w, 11), alloc(&w, 12)];
+            for i in got {
+                give_unused(&w, i);
+            }
+        })
+    };
+    let refiller = {
+        let w = w.clone();
+        thread::spawn(move || {
+            be(1);
+            let a = alloc(&w, 20);
+            give_unused(&w, a);
+        })
+    };
+    giver.join().unwrap();
+    refiller.join().unwrap();
+    assert!(w.pool.drains() >= 1, "hart 0's third give drained");
+    assert_eq!(
+        w.pool.chunks(),
+        1,
+        "the list never ran dry: no second chunk"
+    );
     account(w, &[first]);
 }
 
@@ -309,6 +347,11 @@ fn a_freed_slot_is_not_reused_under_a_pinned_reader() {
 #[test]
 fn refills_drains_and_growth_never_lose_or_double_a_slot() {
     explore(list_model);
+}
+
+#[test]
+fn a_drain_racing_a_refill_never_loses_or_doubles_a_slot() {
+    explore(drain_model);
 }
 
 #[cfg(shuttle)]

@@ -30,6 +30,8 @@ fault-epoch-grace-early = []
 fault-slot-reuse-no-epoch = []
 # (OSP5) a cache's refill reads the shared list under one take of its lock and cuts it under a second
 fault-slot-list-unlocked = []
+# (OSP5, review finding 2) a cache's drain reads the list's head under one take of its lock and links its batch in under a second
+fault-slot-drain-unlocked = []
 # (OSP5 item 3: `tests/ptab_concurrency.rs` must FAIL with each) a removed process-table record freed at once, not through the epoch; a record
 # published with a `Relaxed` store
 fault-ptab-free-early = []
