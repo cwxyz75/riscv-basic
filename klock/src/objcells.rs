@@ -3,13 +3,20 @@
 //!
 //! **Cells.** Slot `i` is a cell of its own: the slot (`kcore::object::Slot`: the object, its count, its stored signal word, its observers) behind a
 //! [`Spin`] of class [`Class::Obj`] whose instance is `i`, what the object keeps under its second lock (`Object::Q`) behind a [`Spin`] of class
-//! [`Class::Portq`], and two words read with no lock: the published generation of a live slot, and the sweep's mark.
+//! [`Class::Portq`], two words read with no lock: the published generation of a live slot, and the sweep's mark, and the link of the shared free
+//! list ([`crate::slotpool::Links`], read and written under the list's lock).
 //!
 //! **Layout.** Cells are made in blocks of [`BLOCK`] and **never move** once made: a `&Cell` found by any hart stays good for as long as the store
 //! lives. A block's address is published into a middle array of [`MID`] block addresses with a `Release` store, and a middle array's into the top array
 //! (made with the store, [`TOP`] of them) the same way; a reader finds them with `Acquire` loads. `BLOCK * MID * TOP` is 2^26 slots, past any
-//! registry the kernel can hold. Blocks are made by [`SlotCells::reserve`] (and, if it was not asked enough, by `push`), by the registry's owner, one
-//! writer at a time; they are freed only when the store is dropped (the kernel's store lives for ever).
+//! registry the kernel can hold. A block is one chunk of the pool of free slots ([`crate::slotpool::SlotPool`], OSP5): it is made by a take that finds
+//! its hart's cache and the shared list empty, under the growth lock ([`Class::SlotGrow`], once per block), so one writer at a time; blocks are freed
+//! only when the store is dropped (the kernel's store lives for ever).
+//!
+//! **Free slots** (OSP5). [`SlotCells::take_free`] takes from the calling hart's cache (refilled a batch at a time from the shared list, under
+//! [`Class::SlotList`]), [`SlotCells::give_free`] gives back to it, and [`SlotCells::retire_free`] retires a slot whose object was just destroyed
+//! through the kernel's epoch domain ([`crate::kdomain::retire_slot`]): the slot reaches `give_free` on the hart that reclaims it two epochs later
+//! (`kdomain`'s slot sink), or at once when no domain or no sink is installed (the host's worlds, one thread of control).
 //!
 //! **Takes.** With the machine's hooks installed (the kernel) a take spins for the lock as every [`Spin`] does. On the host with no hooks (one thread of
 //! control: the tests' worlds) a take is a `try_lock`, and a lock found held is a second take by the same caller, which panics at once instead of
@@ -18,12 +25,13 @@
 //! **Order.** The slot locks are class `Obj`: at most two at once, the lower index first ([`SlotCells::with2`]). The kernel builds the store over its checked
 //! machine, so every take is in the order checker's record: a slot is never taken under a lock that comes after `Obj` (OSP4 part 2).
 
+use crate::slotpool::{Links, PoolConfig, SlotPool, NIL};
 use crate::{aslock::hooks_installed, Class, Guard, Machine, Spin};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use kcore::object::{Object, QCell, Slot, SlotCells};
-use kcore::sync::{AtomicU64, AtomicUsize, Ordering};
+use kcore::sync::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Cells per block.
 pub const BLOCK: usize = 64;
@@ -37,6 +45,8 @@ struct Cell<T: Object, M: Machine> {
     /// The published state: generation and live bit in one word (`kcore::object::pub_word`).
     word: AtomicU64,
     mark: AtomicU64,
+    /// The next slot on the shared free list ([`Links`]; [`NIL`] for none).
+    link: AtomicU32,
     slot: Spin<Slot<T>, M>,
     q: Spin<QCell<T::Q>, M>,
 }
@@ -45,10 +55,8 @@ struct Cell<T: Object, M: Machine> {
 pub struct SpinCells<T: Object, M: Machine> {
     /// Addresses of the middle arrays (0: not made); boxed, so that the store is small wherever it is built (KT13).
     top: Box<[AtomicUsize]>,
-    /// Slots pushed so far.
-    len: AtomicUsize,
-    /// Blocks made so far (the writer's count: the next block made is number `blocks`).
-    blocks: AtomicUsize,
+    /// The free slots: per-hart caches, the shared list, the growth (its chunks are the blocks: the next block made is number `pool.chunks()`).
+    pool: SlotPool<M>,
     /// The store owns its cells (for `Send`, `Sync` and drop: the blocks are reached through addresses).
     _cells: PhantomData<Box<[Cell<T, M>]>>,
 }
@@ -56,6 +64,19 @@ pub struct SpinCells<T: Object, M: Machine> {
 impl<T: Object, M: Machine> Default for SpinCells<T, M> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// The shared free list's links, in the cells (read and written only under the list's lock, or by the grower of a block before it is on the list).
+impl<T: Object, M: Machine> Links for SpinCells<T, M> {
+    fn next(&self, i: u32) -> u32 {
+        self.cell(i).map_or(NIL, |c| c.link.load(Ordering::Relaxed))
+    }
+
+    fn set_next(&self, i: u32, next: u32) {
+        if let Some(c) = self.cell(i) {
+            c.link.store(next, Ordering::Relaxed);
+        }
     }
 }
 
@@ -81,16 +102,27 @@ fn take<X, M: Machine>(lock: &Spin<X, M>) -> Guard<'_, X, M> {
 }
 
 impl<T: Object, M: Machine> SpinCells<T, M> {
-    /// An empty store: allocates its top array (TOP words) and no cell.
+    /// An empty store for one hart (the host's worlds): [`SpinCells::with_harts`].
     pub fn new() -> SpinCells<T, M> {
+        Self::with_harts(1)
+    }
+
+    /// An empty store whose pool has a cache of free slots for each of `harts` harts (the kernel: the harts it was sized for); allocates its top
+    /// array (TOP words) and the caches, and no cell.
+    pub fn with_harts(harts: usize) -> SpinCells<T, M> {
         let mut top = Vec::with_capacity(TOP);
         for _ in 0..TOP {
             top.push(AtomicUsize::new(0));
         }
         SpinCells {
             top: top.into_boxed_slice(),
-            len: AtomicUsize::new(0),
-            blocks: AtomicUsize::new(0),
+            pool: SlotPool::new(
+                harts,
+                PoolConfig {
+                    chunk: BLOCK,
+                    ..PoolConfig::KERNEL
+                },
+            ),
             _cells: PhantomData,
         }
     }
@@ -120,7 +152,8 @@ impl<T: Object, M: Machine> SpinCells<T, M> {
         Some(unsafe { &*(p as *const Cell<T, M>).add(within) })
     }
 
-    /// Make block number `n` (cells `n * BLOCK` up), and its middle array if it is the first of one. The writer's (one at a time).
+    /// Make block number `n` (cells `n * BLOCK` up), and its middle array if it is the first of one. The pool's growth (under its growth lock: one
+    /// writer at a time).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: n < TOP * MID (checked first), so the products fit and the indices are in range
     fn make_block(&self, n: usize) -> Result<(), kcore::fmap::NoMem> {
         if n >= TOP * MID {
@@ -145,6 +178,7 @@ impl<T: Object, M: Machine> SpinCells<T, M> {
             v.push(Cell {
                 word: AtomicU64::new(kcore::object::pub_word(0, false)),
                 mark: AtomicU64::new(0),
+                link: AtomicU32::new(NIL),
                 slot: Spin::new(Class::Obj, index, Slot::vacant()),
                 q: Spin::new(Class::Portq, index, QCell::default()),
             });
@@ -153,7 +187,6 @@ impl<T: Object, M: Machine> SpinCells<T, M> {
         if let Some(word) = self.mid_word(m, w) {
             word.store(p, Ordering::Release);
         }
-        self.blocks.store(n + 1, Ordering::Release);
         Ok(())
     }
 }
@@ -198,30 +231,25 @@ unsafe impl<T: Object, M: Machine> Send for SpinCells<T, M> {}
 unsafe impl<T: Object, M: Machine> Sync for SpinCells<T, M> {}
 
 impl<T: Object, M: Machine + 'static> SlotCells<T> for SpinCells<T, M> {
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: chunks <= TOP * MID, so the product is at most 2^26
     fn len(&self) -> usize {
-        self.len.load(Ordering::Acquire)
+        self.pool.chunks() * BLOCK
     }
 
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `total` is a slot count, far below usize::MAX - BLOCK
-    fn reserve(&self, total: usize) -> Result<(), kcore::fmap::NoMem> {
-        let want = total.div_ceil(BLOCK);
-        let mut n = self.blocks.load(Ordering::Acquire);
-        while n < want {
-            self.make_block(n)?;
-            n += 1;
-        }
-        Ok(())
+    fn take_free(&self) -> Option<u32> {
+        self.pool.take(self, |n| self.make_block(n))
     }
 
-    #[allow(clippy::expect_used, clippy::arithmetic_side_effects)] // INVARIANT: the registry reserves room before it pushes (`reserve_tables`), so the block is made and no allocation fails here; len < 2^26
-    fn push(&self, slot: Slot<T>) -> u32 {
-        let i = self.len.load(Ordering::Acquire);
-        self.reserve(i + 1).expect("the registry reserved the slot");
-        let index = i as u32;
-        let cell = self.cell(index).expect("the block was made");
-        *take(&cell.slot) = slot;
-        self.len.store(i + 1, Ordering::Release);
-        index
+    fn give_free(&self, i: u32) {
+        self.pool.give(self, i);
+    }
+
+    fn retire_free(&self, i: u32) {
+        self.pool.retire(self, i, crate::kdomain::retire_slot);
+    }
+
+    fn chunks(&self) -> usize {
+        self.pool.chunks()
     }
 
     fn published(&self, i: u32) -> Option<u64> {

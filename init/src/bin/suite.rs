@@ -185,7 +185,7 @@ fn mem_takes_of(
 }
 
 /// KSC1 (OD275: acceptance is structural): the lock-take counters of the calling hart, per lock class, as `debug_stat` 310 to 312 give them (the class
-/// numbers are `klock::Class`'s, 1 to 23: `OBJ0`, the old global object lock, is 1; `AS` 7). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
+/// numbers are `klock::Class`'s, 1 to 24: `OBJ0`, the old global object lock, is 1; `AS` 7; `SLOTGROW` 18; `SLOTLIST` 24, OSP5). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
 /// closure between two and says what it cost, with the cost of the readings' own sections measured beside it (`least` and `net` take them out).
 #[derive(Clone, Copy)]
 struct LockTakes {
@@ -196,7 +196,7 @@ struct LockTakes {
 }
 
 impl LockTakes {
-    const CLASSES: usize = 23;
+    const CLASSES: usize = 24;
     /// The class numbers the tests name.
     const OBJ: usize = 0;
     const HT: usize = 2;

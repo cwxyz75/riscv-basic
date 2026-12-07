@@ -117,17 +117,33 @@ fn entry() -> kcore::handle::Entry {
     }
 }
 
+/// What the slot sink of this binary was given (OSP5).
+static SUNK: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+fn sink(i: u32) {
+    SUNK.lock().unwrap_or_else(|e| e.into_inner()).push(i);
+}
+
 #[test]
-fn a_retired_slot_comes_back_through_the_callback_after_the_epoch() {
+fn a_retired_slot_comes_back_through_the_sink_after_the_epoch() {
     let _g = domain();
-    assert!(klock::kdomain::retire_slot(41));
-    assert!(klock::kdomain::retire_slot(42));
-    let mut back = Vec::new();
+    // (OSP5: with no sink installed a slot is not retired, so it cannot be reclaimed into nowhere: the store gives it back at once)
+    assert!(!klock::kdomain::retire_slot(40_000), "no sink yet");
+    klock::kdomain::set_slot_sink(sink);
+    assert!(klock::kdomain::retire_slot(41_000));
+    assert!(klock::kdomain::retire_slot(42_000));
     for _ in 0..4 {
-        klock::kdomain::reclaim(|i| back.push(i));
+        klock::kdomain::reclaim_slots();
     }
+    let mut back: Vec<u32> = SUNK
+        .lock()
+        .unwrap()
+        .iter()
+        .copied()
+        .filter(|&i| i >= 41_000)
+        .collect();
     back.sort_unstable();
-    assert_eq!(back, [41, 42]);
+    assert_eq!(back, [41_000, 42_000]);
 }
 
 #[test]

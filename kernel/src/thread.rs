@@ -2485,7 +2485,8 @@ fn count_sleep(slept: &mut bool) {
 }
 
 /// `debug_stat` 337 to 339 and 341 (OSP4 part 3): the lock-free returns that loaded a thread's FP or vector copy, the returns from a lock-free path that
-/// took the big lock for that state, the hot calls that fell back to the full path, and those that ended on the full return.
+/// took the big lock for that state, the hot calls that fell back to the full path, and those that ended on the full return; 342 (OSP5): the chunks of
+/// the object slot table made since boot (each one take of `SLOTGROW`).
 #[inline(never)]
 fn lock_path_stat(which: u64) -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
@@ -2494,6 +2495,7 @@ fn lock_path_stat(which: u64) -> u64 {
         338 => crate::fp::LOCKED_RETURNS.load(Relaxed),
         339 => crate::user::hot::FALLBACKS.load(Relaxed),
         341 => crate::user::hot::FULL_TAILS.load(Relaxed),
+        342 => crate::user::obj_shared().map_or(0, |s| s.cells().chunks() as u64),
         _ => 0,
     }
 }
@@ -2507,8 +2509,8 @@ pub fn wake_stat(which: u64) -> u64 {
         // 335 and 336: the registrations of waits that found the predicate already true, and the runs of them that fell back to a poll (OSP4)
         335 => WAIT_MET.load(Relaxed),
         336 => WAIT_MET_POLLS.load(Relaxed),
-        // 337 to 339 and 341: what sends a quiet path to the big lock (OSP4 part 3; a frame of its own, KT13)
-        337..=339 | 341 => lock_path_stat(which),
+        // 337 to 339 and 341: what sends a quiet path to the big lock (OSP4 part 3; a frame of its own, KT13); 342: the slot table's chunks (OSP5)
+        337..=339 | 341 | 342 => lock_path_stat(which),
         // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages
         120 => crate::user::backstops().objects as u64,
         121 => crate::user::backstops().ipc_bytes as u64,

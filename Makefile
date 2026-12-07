@@ -193,6 +193,10 @@ os-models-loom:
 	# OSP4 part 3, SW1: a handle in flight from a message to a table is moved in one pin, which a sweep's start waits out; and its negative control (a grace period that ends at once)
 	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test sweep_grace --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-epoch-grace-early was not caught by sweep_grace' cargo test -p klock --release --features fault-epoch-grace-early --test sweep_grace --target-dir target/neg-loom
+	# OSP5: the pool of free object slots (per-hart caches, the shared list, growth, reuse through the epoch) against a reference allocator; and its two negative controls (a freed slot reused without the epoch, a refill that reads and cuts the list under two takes of its lock)
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test slot_pool_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-reuse-no-epoch was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-reuse-no-epoch --test slot_pool_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-list-unlocked was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-list-unlocked --test slot_pool_concurrency --target-dir target/neg-loom
 	# OSP3: the published copy of a handle table's slot (a sequence lock), and its three negative controls (a reader that does not look at the version again, a version stored before the words, a version stored without the fence that orders the removal before the new words)
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test hview_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-loom
@@ -235,6 +239,10 @@ os-models-shuttle:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-epoch-ignore-participant was not caught by epoch_concurrency (shuttle)' cargo test -p klock --release --features fault-epoch-ignore-participant --test epoch_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test sweep_grace --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-epoch-grace-early was not caught by sweep_grace (shuttle)' cargo test -p klock --release --features fault-epoch-grace-early --test sweep_grace --target-dir target/neg-shuttle
+	# OSP5: the slot pool under shuttle (with a third model, three harts churning through everything at once), and its two negative controls
+	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test slot_pool_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-reuse-no-epoch was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-reuse-no-epoch --test slot_pool_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-list-unlocked was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-list-unlocked --test slot_pool_concurrency --target-dir target/neg-shuttle
 	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hview_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-shuttle

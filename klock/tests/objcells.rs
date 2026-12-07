@@ -1,6 +1,7 @@
-//! `klock::objcells::SpinCells` (OSP4): the kernel's store of object slots, on the host with no hooks (a take is a `try_lock`).
+//! `klock::objcells::SpinCells` (OSP4, OSP5): the kernel's store of object slots, on the host with no hooks (a take is a `try_lock`; one hart, 0; no
+//! epoch domain, so a retired slot is free at once).
 
-use kcore::object::{ObjId, Object, Slot, SlotCells};
+use kcore::object::{ObjId, Object, SlotCells};
 use klock::aslock::HookMachine;
 use klock::objcells::{SpinCells, BLOCK};
 
@@ -15,24 +16,43 @@ fn cells() -> SpinCells<Plain, HookMachine> {
     SpinCells::new()
 }
 
-/// `n` vacant slots.
-fn push_n(c: &SpinCells<Plain, HookMachine>, n: usize) {
-    for _ in 0..n {
-        c.push(Slot::vacant());
-    }
+/// Take `n` vacant slots (the store grows a block at a time as it needs).
+fn push_n(c: &SpinCells<Plain, HookMachine>, n: usize) -> Vec<u32> {
+    (0..n).map(|_| c.take_free().expect("a slot")).collect()
 }
 
 #[test]
-fn reserve_makes_room_and_push_counts_slots_across_blocks() {
+fn takes_grow_the_table_a_block_at_a_time_and_hand_out_slots_in_order() {
     let c = cells();
-    assert_eq!(c.len(), 0);
-    c.reserve(3 * BLOCK + 1).unwrap();
-    assert_eq!(c.len(), 0, "reserving makes cells, not slots");
-    push_n(&c, 3 * BLOCK + 1);
-    assert_eq!(c.len(), 3 * BLOCK + 1);
-    // a push past the reserved room still works (the store makes the block)
-    c.push(Slot::vacant());
-    assert_eq!(c.len(), 3 * BLOCK + 2);
+    assert_eq!((c.len(), c.chunks()), (0, 0));
+    let got = push_n(&c, 3 * BLOCK + 1);
+    assert_eq!(
+        got,
+        (0..(3 * BLOCK + 1) as u32).collect::<Vec<_>>(),
+        "lowest first"
+    );
+    assert_eq!(c.chunks(), 4, "one block per 64 slots, made as needed");
+    assert_eq!(c.len(), 4 * BLOCK, "every slot of a made block counts");
+    // a fresh slot holds nothing
+    assert_eq!(c.published(got[5]), None);
+}
+
+#[test]
+fn a_slot_given_back_is_the_next_one_handed_out_and_none_is_lost() {
+    let c = cells();
+    let got = push_n(&c, 100);
+    // (the cache holds 32: a hundred gives drain batches to the shared list, and the takes come back last given first, through it)
+    for &i in &got {
+        c.give_free(i);
+    }
+    let again = push_n(&c, 100);
+    let mut want = got.clone();
+    want.reverse();
+    assert_eq!(again, want, "last given, first taken, across the list");
+    assert_eq!(c.chunks(), 2, "no block made for slots that came back");
+    // (no epoch domain on the host: a retired slot is free at once)
+    c.retire_free(again[0]);
+    assert_eq!(c.take_free(), Some(again[0]));
 }
 
 #[test]
