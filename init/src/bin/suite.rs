@@ -185,7 +185,7 @@ fn mem_takes_of(
 }
 
 /// KSC1 (OD275: acceptance is structural): the lock-take counters of the calling hart, per lock class, as `debug_stat` 310 to 312 give them (the class
-/// numbers are `klock::Class`'s, 1 to 24: `OBJ0`, the old global object lock, is 1; `AS` 7; `SLOTGROW` 18; `SLOTLIST` 24, OSP5). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
+/// numbers are `klock::Class`'s, 1 to 25: `OBJ0`, the old global object lock, is 1; `AIA` 4 (OSP7); `AS` 8; `SLOTGROW` 19; `SLOTLIST` 25, OSP5). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
 /// closure between two and says what it cost, with the cost of the readings' own sections measured beside it (`least` and `net` take them out).
 #[derive(Clone, Copy)]
 struct LockTakes {
@@ -196,11 +196,12 @@ struct LockTakes {
 }
 
 impl LockTakes {
-    const CLASSES: usize = 24;
-    /// The class numbers the tests name.
+    const CLASSES: usize = 25;
+    /// The class numbers the tests name (less one).
     const OBJ: usize = 0;
+    const COLLECTOR: usize = 1;
     const HT: usize = 2;
-    const AS: usize = 6;
+    const AS: usize = 7;
 
     fn read(which: u64, class: usize) -> u64 {
         let r = rt::syscall(
@@ -313,22 +314,23 @@ impl LockTakes {
 /// KSC1: the lock-take counters count per class, exactly. On one hart, a `handle_duplicate` and a `handle_close` of an event take `OBJ` exactly as
 /// many times as the code makes sections, and never `AS`.
 ///
-/// The sections, read from `kernel/src/arch/riscv64/trap.rs` and `kernel/src/user/trap.rs`. Every call, whatever it is, costs 4 outside its own
-/// sections: the trap entry (`bkl::lock` around `fp::trap_entry`, 1) and the way back to user mode (`park_while_stopped`, `apply_pending_regs` and
-/// `activate_current`, one section each: 3); the tail's own take happens only when a switch, the heap or a kill is pending, which can only add
-/// (hence the least of several attempts). Then:
+/// The sections, read from `kernel/src/arch/riscv64/trap.rs` and `kernel/src/user/trap.rs`. Since OSP7 a call costs nothing outside its own sections:
+/// the trap entry's FP save takes no lock (`fp::entry_save`: the hart's claim names the thread) and the way back to user mode none either
+/// (`user::return_tail`: `activate_current`'s quick way reads the thread's binding and the hart's attention word; `park_while_stopped` and
+/// `apply_pending_regs` run only when a mark or a register write is pending, which can only add, hence the least of several attempts). Before OSP7
+/// these were four sections (the entry, and three on the way back). Then:
 /// * `handle_duplicate` (`object_call`): the call's section (`irq::without(dispatch)`, 1; what it leaves for the waiters is taken at its end, and woken after the
 ///   lock is let go, WOB2: no section of its own; the call is not in the list that runs `notify`, and a duplicate grows no table, so `settle_handle_table`
 ///   returns before the lock): 1.
 /// * `handle_close`: a hot call since OSP5 item 5 (`kernel/src/user/hot.rs`, `close_hot`): the close of a duplicate takes the table's `HT` and the
-///   object's slot, and no `OBJ0` at all, not even the fixed 4 (a hot call returns on the quiet path of `lock_free_syscall`): 0. (Before OSP5 it was the
-///   call's section and one section for the rest, OD322, 2 in all; 3 before OD322.)
+///   object's slot, and no `OBJ0` at all (a hot call returns on the quiet path of `lock_free_syscall`): 0. (Before OSP5 it was the call's section and
+///   one section for the rest, OD322, 2 in all; 3 before OD322.)
 ///
-/// So 4 + 1 + 0 = 5 in all (11 before OSP5, 13 before OD322) (a first boot of this test read 6 for the duplicate alone and 9 for the close alone, which is how the fixed 4 was
-/// found: a count by reading only the call's own path had said 7). Two controls: an empty bracket costs nothing (the readings' own sections are taken out), and a call over memory (`vmo_write` into a
-/// new VMO takes the caller's `AS`) moves the `AS` counter, so the zero below is not a counter that never moves.
+/// So 1 + 0 = 1 in all (5 before OSP7, 11 before OSP5, 13 before OD322). Two controls: an empty bracket costs nothing (the readings' own sections are
+/// taken out), and a call over memory (`vmo_write` into a new VMO takes the caller's `AS`) moves the `AS` counter, so the zero below is not a counter
+/// that never moves.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = 4 + 1; // (the hot close adds none)
+    const OBJ_SECTIONS: u64 = 1; // (the duplicate's own section; the hot close adds none, the entry and the return none since OSP7)
     let e = event()?;
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
     let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
@@ -391,6 +393,292 @@ fn lock_takes_are_counted_per_class() -> Outcome {
         "a vmo_write took no AS: the counter does not move"
     );
     Ok(())
+}
+
+/// OSP7 (OD316, the obj-split epic's structural acceptance): the object calls, the paths around them and the interrupts that wake them take no
+/// object-domain lock with one instance: `OBJ0` (class 1) and `COLLECTOR` (class 2) are never taken on this hart by
+/// * a `channel_call` and its reply (a server thread echoes it), and a `channel_write` and a `channel_read`;
+/// * an `event_signal`;
+/// * a `timer_set` on the monotonic clock and a `port_wait_many` that blocks until that timer's expiry (the tick on this hart, the timer homed here)
+///   wakes it: the arming, the expiry in the interrupt and the port's wake;
+/// * an `object_wait` on an event that blocks until a helper thread signals it (the helper waits for this thread's `event_signal` of a gate);
+/// * a device interrupt: the RTC's alarm raised and the `object_wait` on its interrupt object, which the external interrupt wakes (the
+///   acknowledgement, a full-path call, is outside the bracket; a machine with no RTC window or no controller skips this part, said);
+/// * a full-path return: `handle_duplicate` takes `OBJ0` exactly once, for its own section (`irq::without(dispatch)`), and the entry's FP save and the
+///   way back to user mode none (they took four before OSP7); the hot `handle_close` of the duplicate takes none.
+///
+/// Each is bracketed as `lock_takes_are_counted_per_class` brackets (the readings' own sections taken out), the least of up to eight attempts kept: other
+/// work on the hart only adds. Fails before OSP7: every return to user mode took `OBJ0` three times and the trap entry once, a tick that fired a timer
+/// once, and a device interrupt once.
+fn object_calls_take_no_global_lock() -> Outcome {
+    const COLLECTOR: usize = LockTakes::COLLECTOR;
+    /// The least net takes of `f` over up to eight brackets (`after` runs between attempts, outside them), stopping at the first that meets `want` OBJ0
+    /// takes and no `COLLECTOR`. `None` when no attempt stayed on one hart.
+    fn least(
+        f: &mut dyn FnMut() -> Outcome,
+        after: &mut dyn FnMut() -> Outcome,
+        want: u64,
+    ) -> Result<Option<LockTakes>, Detail> {
+        // (the empty bracket's least and the call's: the first is checked to be nothing by `lock_takes_are_counted_per_class`)
+        let mut kept: [Option<(LockTakes, LockTakes)>; 2] = [None, None];
+        for _ in 0..8 {
+            let empty = LockTakes::bracket(&mut || Ok(()))?;
+            let got = LockTakes::bracket(f);
+            after()?;
+            for (slot, got) in kept.iter_mut().zip([empty, got?]) {
+                let Some((own, raw)) = got else { continue };
+                *slot = Some(match *slot {
+                    Some((o, r)) => (o.least(&own), r.least(&raw)),
+                    None => (own, raw),
+                });
+            }
+            if let Some((own, raw)) = kept[1] {
+                let net = LockTakes::net(&raw, &own);
+                if net.takes(LockTakes::OBJ) == want && net.takes(COLLECTOR) == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(kept[1].map(|(o, r)| LockTakes::net(&r, &o)))
+    }
+    let check = |name: &str, got: Option<LockTakes>, want: u64| -> Outcome {
+        let Some(n) = got else {
+            return Err(detail(&alloc::format!(
+                "{name}: no attempt stayed on one hart"
+            )));
+        };
+        println!(
+            "object_calls_take_no_global_lock: {name}: OBJ0 {}, COLLECTOR {}, HT {}, OBJ {}, PORTQ {}, TIMERQ {}",
+            n.takes(LockTakes::OBJ),
+            n.takes(COLLECTOR),
+            n.takes(LockTakes::HT),
+            n.takes(4),
+            n.takes(5),
+            n.takes(6)
+        );
+        ensure_eq!(n.takes(LockTakes::OBJ), want, "{name}: OBJ0 takes");
+        ensure_eq!(n.takes(COLLECTOR), 0, "{name}: COLLECTOR takes");
+        Ok(())
+    };
+    let mut nothing = || Ok(());
+    // (calls and wakes): a channel pair, a call's server, an event, a timer bound to a port
+    let (a, b) = channel()?;
+    let (mine, theirs) = channel()?;
+    let server = new_thread(bench_call_server, theirs as usize)?;
+    let ev = event()?;
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    let timer = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+    ok(sys::port_bind(port, timer, sig::SIGNALED, 7), "port_bind")?;
+    let gate = event()?;
+    let target = event()?;
+    static GATES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+    static END: AtomicU32 = AtomicU32::new(0);
+    // (the helper makes hot calls only: its calls run on this hart, inside the bracket, and a full-path one, `object_signals`, takes `OBJ0`)
+    extern "C" fn signaller(_arg: usize) -> ! {
+        let (gate, target) = (
+            GATES[0].load(Ordering::SeqCst),
+            GATES[1].load(Ordering::SeqCst),
+        );
+        loop {
+            if sys::object_wait(gate, 1 << 24, u64::MAX).status != 0 {
+                break;
+            }
+            if END.load(Ordering::SeqCst) != 0 {
+                break; // (the end)
+            }
+            sys::event_signal(gate, 1 << 24, 0);
+            sys::event_signal(target, 0, 1 << 24);
+        }
+        sys::thread_exit(0)
+    }
+    END.store(0, Ordering::SeqCst);
+    GATES[0].store(gate, Ordering::SeqCst);
+    GATES[1].store(target, Ordering::SeqCst);
+    let helper = new_thread(signaller, 0)?;
+    // (a wake sends its thread to an idle hart, SCHED-SMP-SPEC 4.4 rule 4, and a bracket that moved counts nothing: the other harts run a spinner each
+    // while the brackets are made, as `pairs_on_different_harts_share_no_lock` does, so this thread and those it wakes stay on this hart)
+    let r = with_spinners(&mut || -> Outcome {
+        // (a first round of each outside the count: tables and caches grow once)
+        echo_call(mine, 1)?;
+        let byte = [5u8; 8];
+        let mut buf = [0u8; 8];
+        ok(
+            sys::channel_write(a, byte.as_ptr(), 8, core::ptr::null(), 0),
+            "channel_write",
+        )?;
+        ok(
+            sys::channel_read(b, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0),
+            "channel_read",
+        )?;
+        let mut pk = [rt::PortPacket::default(); 4];
+        let call = least(&mut || echo_call(mine, 3), &mut nothing, 0)?;
+        check("channel_call and its reply", call, 0)?;
+        let rw = least(
+            &mut || {
+                ok(
+                    sys::channel_write(a, byte.as_ptr(), 8, core::ptr::null(), 0),
+                    "channel_write",
+                )?;
+                ok(
+                    sys::channel_read(b, buf.as_mut_ptr(), 8, core::ptr::null_mut(), 0),
+                    "channel_read",
+                )?;
+                Ok(())
+            },
+            &mut nothing,
+            0,
+        )?;
+        check("channel_write and channel_read", rw, 0)?;
+        let signal = least(
+            &mut || {
+                ok(sys::event_signal(ev, 1 << 24, 1 << 25), "event_signal")?;
+                ok(sys::event_signal(ev, 1 << 25, 1 << 24), "event_signal")?;
+                Ok(())
+            },
+            &mut nothing,
+            0,
+        )?;
+        check("event_signal", signal, 0)?;
+        let expiry = least(
+            &mut || {
+                ok(
+                    sys::timer_set(timer, sys::clock_ns() + 2_000_000, 0, 0),
+                    "timer_set",
+                )?;
+                let w = ok(
+                    sys::port_wait_many(port, &mut pk, sys::clock_get() + 2_000),
+                    "port_wait_many",
+                )?;
+                ensure_eq!(w.a1, 1, "one record: the timer's");
+                ensure_eq!(pk[0].key, 7, "the timer's binding");
+                Ok(())
+            },
+            &mut nothing,
+            0,
+        )?;
+        check(
+            "timer_set, its expiry and the port_wait_many it wakes",
+            expiry,
+            0,
+        )?;
+        let wait = least(
+            &mut || {
+                ok(
+                    sys::event_signal(gate, 0, 1 << 24),
+                    "event_signal of the gate",
+                )?;
+                ok(
+                    sys::object_wait(target, 1 << 24, sys::clock_get() + 2_000),
+                    "object_wait woken by the helper",
+                )?;
+                Ok(())
+            },
+            &mut || ok(sys::event_signal(target, 1 << 24, 0), "reset").map(|_| ()),
+            0,
+        )?;
+        check("object_wait on an event, woken", wait, 0)?;
+        let full = least(
+            &mut || {
+                let d = ok(sys::handle_duplicate(ev, Rights::SAME.0), "duplicate")?.a1 as u64;
+                ok(sys::handle_close(d), "close")?;
+                Ok(())
+            },
+            &mut nothing,
+            1,
+        )?;
+        check(
+            "a full-path call (handle_duplicate) and its return",
+            full,
+            1,
+        )?;
+        with_rtc(|res| {
+            let Some(irq) = rtc_object(res)? else {
+                println!("object_calls_take_no_global_lock: no RTC interrupt on this machine: the device interrupt is not counted");
+                return Ok(());
+            };
+            let r = (|| -> Outcome {
+                rtc_quiet();
+                // (a spurious pending one from an earlier test, taken first)
+                if sys::object_signals(irq).a1 as u32 & sig::INTERRUPT != 0 {
+                    sys::interrupt_ack(irq);
+                }
+                let got = least(
+                    &mut || {
+                        rtc_raise();
+                        ok(
+                            sys::object_wait(irq, sig::INTERRUPT, sys::clock_get() + 1_000),
+                            "the RTC's interrupt",
+                        )?;
+                        Ok(())
+                    },
+                    &mut || {
+                        rtc_quiet();
+                        // (the acknowledgement routes the source to this hart again: the next attempt's interrupt is taken here)
+                        ok(sys::interrupt_ack(irq), "interrupt_ack").map(|_| ())
+                    },
+                    0,
+                )?;
+                check("a device interrupt and the object_wait it wakes", got, 0)
+            })();
+            rtc_quiet();
+            sys::handle_close(irq);
+            r
+        })
+    });
+    END.store(1, Ordering::SeqCst);
+    sys::event_signal(gate, 0, 1 << 24);
+    sys::object_wait(helper, sig::TERMINATED, sys::clock_get() + 5_000);
+    sys::handle_close(mine);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 5_000);
+    for h in [helper, server, theirs, a, b, ev, port, timer, gate, target] {
+        sys::handle_close(h);
+    }
+    r
+}
+
+/// Run `f` with a spinner on every hart but one (each started before the next, so each takes a hart of its own; at the caller's priority), then stop
+/// them: no hart is idle, so a wake queues its thread on its last hart (SCHED-SMP-SPEC 4.4 rule 5) and a call pair stays on one hart.
+fn with_spinners<R>(f: &mut dyn FnMut() -> Result<R, Detail>) -> Result<R, Detail> {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static STARTED: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn spinner(_arg: usize) -> ! {
+        STARTED.fetch_add(1, Ordering::SeqCst);
+        while STOP.load(Ordering::SeqCst) == 0 {
+            core::hint::spin_loop();
+        }
+        sys::thread_exit(0)
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    STOP.store(0, Ordering::SeqCst);
+    STARTED.store(0, Ordering::SeqCst);
+    let mut spinners = Vec::new();
+    let mut started = Ok(());
+    for n in 1..harts as u32 {
+        match new_thread(spinner, 0) {
+            Ok(t) => spinners.push(t),
+            Err(d) => {
+                started = Err(d);
+                break;
+            }
+        }
+        let until = sys::clock_get() + 5_000;
+        while STARTED.load(Ordering::SeqCst) < n && sys::clock_get() < until {
+            sys::thread_yield();
+        }
+        if STARTED.load(Ordering::SeqCst) < n {
+            started = Err(detail("a spinner did not start within 5 s"));
+            break;
+        }
+    }
+    let r = started.and_then(|()| f());
+    STOP.store(1, Ordering::SeqCst);
+    for t in spinners {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        sys::handle_close(t);
+    }
+    r
 }
 
 /// OSP3 (OD276, OD319): a handle is looked up with no lock, and a table's `HT` lock is taken once by a call that changes the table. On one hart (the
@@ -552,8 +840,8 @@ fn object_create_and_close_take_no_global_lock() -> Outcome {
 const CREATE_KINDS: usize = 5;
 /// Creates and closes of one kind per bracketed round.
 const CREATE_ROUND: u32 = 25;
-/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 18).
-const SLOT_GROW: usize = 17;
+/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 19 since OSP7 put `AIA` at 4).
+const SLOT_GROW: usize = 18;
 /// The most fallbacks and full tails (`debug_stat` 339 and 341, machine-wide) one kind's counted rounds may see (see the test's comment).
 const FALLBACK_NOISE: u64 = 8;
 /// The chunks the growth phase makes the slot table grow by (the kernel's chunk is 64 slots, a hart's cache 32).
@@ -710,7 +998,7 @@ fn slot_table_growth() -> Outcome {
 
 /// The lock classes a `channel_call` pair may still contend on with no `OBJ0` (OSP4 part 3): its own objects' `OBJ` locks, and the classes later epics
 /// take off the path (OD312): `VMOSTORE`, `JOBS`, `PI`, `TT`, `FRAME`, `HEAP` and `PALLOC` (`klock::Class` numbers less one).
-const PAIR_MAY_CONTEND: [usize; 8] = [3, 10, 11, 12, 13, 18, 19, 20];
+const PAIR_MAY_CONTEND: [usize; 8] = [4, 11, 12, 13, 14, 19, 20, 21];
 
 /// The machine's contended takes per class (`debug_stat` 314, the sum over the harts).
 fn contended_everywhere() -> [u64; LockTakes::CLASSES] {
@@ -41601,6 +41889,26 @@ fn scale_collect_with_live_objects(n: u64) -> Result<Figures, Detail> {
     Ok(vec![("pass", instr[1])])
 }
 
+/// OSP7 (the obj-split epic's cost-growth row): a `channel_call` round trip to a server thread costs the same with `n` live objects (16 and 4096) and
+/// 64 other processes (made with no thread) as with few: nothing on the call's path, its entry, its return or the wakes, looks at what is elsewhere.
+fn scale_call_with_objects_elsewhere(n: u64) -> Result<Figures, Detail> {
+    let mut held = Closing(Vec::new());
+    for _ in 0..n {
+        held.0.push(event()?);
+    }
+    for _ in 0..64 {
+        held.0.push(proc_create()?);
+    }
+    let (mine, theirs) = channel()?;
+    held.0.push(theirs);
+    let server = new_thread(bench_call_server, theirs as usize)?;
+    let r = instr_per_op(200, || echo_call(mine, 1));
+    sys::handle_close(mine);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 5000);
+    sys::handle_close(server);
+    Ok(vec![("round_trip", r?)])
+}
+
 /// T335 check 4 (ASC5): many processes, and the calls that took every process's address space until the lift (a limit of 64 processes). N = min(3000,
 /// backstop - 64) processes (192 at 256 MiB, 3000 at the 4 GiB of `os-ktest-big`), each with no thread, one page of a shared VMO mapped and a PRIVATE child
 /// of a second VMO mapped. Then the calls, each checked for its answer and its effect: the mapping calls on the first and the last process, a clone of the
@@ -42265,6 +42573,15 @@ fn cost_does_not_grow_with_the_number_of_objects() -> Outcome {
         exact,
         &mut bad,
     )?;
+    // (OSP7: a call's round trip, its entry, return and wakes, costs the same whatever is live elsewhere)
+    scaling_row(
+        "call_with_objects_elsewhere",
+        (16, 4096),
+        scale_call_with_objects_elsewhere,
+        false,
+        exact,
+        &mut bad,
+    )?;
     for b in &bad {
         println!("scaling: {b}");
     }
@@ -42311,6 +42628,10 @@ pub fn app_main() -> i32 {
         (
             "lock_takes_are_counted_per_class",
             lock_takes_are_counted_per_class,
+        ),
+        (
+            "object_calls_take_no_global_lock",
+            object_calls_take_no_global_lock,
         ),
         ("handle_lookups_take_no_lock", handle_lookups_take_no_lock),
         (

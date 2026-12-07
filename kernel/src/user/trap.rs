@@ -38,11 +38,17 @@ pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) 
 /// Register writes (`thread_write_state`) that were left for this thread while it was parked: applied here, by the thread to its own frame (the
 /// `&mut` this function was given, so no one else ever writes it). Only a frame from user mode.
 fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
+    // (OSP7: one load when no thread has writes left for it, as the lock-free return reads it)
+    if super::lifecycle::PENDING_REGS.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let pending = any_state(|s| {
         if s.n_pending_regs == 0 {
             return None;
         }
-        s.take_pending_regs(thread::current())
+        let p = s.take_pending_regs(thread::current());
+        super::lifecycle::sync_suspends(s);
+        p
     });
     let Some(p) = pending else {
         return;
@@ -118,15 +124,94 @@ pub(super) fn running_growth() -> Option<&'static kcore::handle::Growth> {
 /// user mode. Needed because the hart's address space belongs to whichever user thread last ran:
 /// threads of different processes are switched between, and the kernel half is shared so
 /// kernel code runs under any of them, but returning to user mode must use *this* one.
+///
+/// **With no lock in the steady state (OD316, OSP7):** the thread has not been switched since this hart published its process for it (`cur_pid` still
+/// names the thread's process: a switch clears it), so the value of the process's attention word the hart saw then is the thread's own; if the word has
+/// not moved since, nothing was marked (no kill, stop or suspend) and the marks this hart read then were clear, no thread has register writes left for
+/// it, and the thread's own record (`thread::user_binding`) gives its space, tag and token: `activate_quick`. Anything else (a mark, a thread switched
+/// since, a tag of an older generation, a thread's first return) takes the slow way below, which reads the process under the object lock.
 pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
+    if activate_quick((0, 0)) {
+        return;
+    }
+    SLOW_RETURNS.fetch_add(1, Ordering::Relaxed);
+    activate_current_slow(frame);
+}
+
+/// The return to user mode of a trap that holds no lock (OD316, OSP7: a syscall's full tail, a tick, an inter-hart or device interrupt, a hot call's full
+/// return): the switch a wake or a tick asked for, made with no lock (the thread may come back on another hart: the return is that hart's), then the
+/// thread's space (`activate_current`, with no lock in the steady state) and the heap's safe point (`heap::service`, its own locks). Interrupts off. The
+/// wakes a section made were made as it ended (`bkl::unlock`), so none is owed here.
+pub fn return_tail(frame: &mut crate::trap::TrapFrame) {
+    debug_assert!(
+        !crate::bkl::holds(),
+        "a lock-free return entered holding the object lock"
+    );
+    // (what this hart published for the thread before the switch the tail may make: a switch clears `cur_pid`, and the thread, back on this hart or
+    // another, still returns with no lock when its process's word has not moved since this value, as a quiet sleep's return does)
+    let before = {
+        let me = crate::percpu::this();
+        (
+            me.cur_pid.load(Ordering::Relaxed),
+            me.attention_seen.load(Ordering::SeqCst),
+        )
+    };
+    thread::preempt_point();
+    if !activate_quick(before) {
+        SLOW_RETURNS.fetch_add(1, Ordering::Relaxed);
+        activate_current_slow(frame);
+    }
+    crate::heap::service();
+}
+
+/// The returns to user mode that took `activate_current`'s slow way (the object lock), since boot: `debug_stat` 344.
+pub static SLOW_RETURNS: AtomicU64 = AtomicU64::new(0);
+
+/// `activate_current` with no lock: true when the thread is back in its own space and may return (see `activate_current`). Interrupts off (the trap's
+/// return). False: nothing was changed but the hart's published process (the slow way publishes it again).
+///
+/// `before` is what the hart had published (`cur_pid`, `attention_seen`) before a switch the caller made (`return_tail`), `(0, 0)` for none: when the
+/// switch cleared `cur_pid` (the thread ran elsewhere, or other threads ran here) and `before` names the thread's process, the comparison is with
+/// that value, which this thread's own last return read (a value of its process, read after its publication: the hot tail's `cx.seen` rule).
+fn activate_quick(before: (u64, u64)) -> bool {
+    let me = crate::percpu::this();
+    if super::lifecycle::PENDING_REGS.load(Ordering::Acquire) != 0 {
+        return false;
+    }
+    let pid = me.cur_pid.load(Ordering::Relaxed);
+    let (pid, seen) = if pid != 0 {
+        // (the value this hart read when it published the process for this thread: `publish_running` or `activate_current_quiet`; both stored it
+        // with `cur_pid`, and a switch since would have cleared `cur_pid`)
+        (pid, me.attention_seen.load(Ordering::SeqCst))
+    } else {
+        before
+    };
+    if pid == 0 {
+        return false;
+    }
+    match thread::user_binding(thread::current()) {
+        Some(b) if b.pid == pid => {}
+        _ => return false,
+    }
+    activate_current_quiet(seen)
+}
+
+/// `activate_current`'s slow way: the marks and the process under the object lock.
+fn activate_current_slow(frame: &mut crate::trap::TrapFrame) {
     // A process that was killed while its thread was not running dies here, at the point
     // where it would otherwise return to user mode. (KSC2: the process is published and its attention word read there, in the same section as
     // the marks, before them: `publish_running`)
     park_while_stopped();
     apply_pending_regs(frame);
-    // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241)
-    crate::bkl::ensure(|| {
-        let token = any_state(|s| {
+    // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241. By hand, not
+    // `irq::without`, whose outermost end is a preemption point: a switch after the install would return this thread to user mode in whatever space the
+    // hart was left in. The callers hold no lock since OSP7; interrupts are off, as on every trap's return)
+    let held = crate::bkl::holds();
+    if !held {
+        crate::bkl::lock();
+    }
+    {
+        let token = with_state(|s| {
             let UserState {
                 asids,
                 procs,
@@ -185,7 +270,10 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
                 unsafe { crate::arch::aspace_install_noflush(token) };
             }
         }
-    });
+    }
+    if !held {
+        crate::bkl::unlock();
+    }
 }
 
 /// The return to user mode of a thread that slept in a quiet call and wakes with nothing to look at (L19): `seen` is the value of the process's attention word the call
@@ -210,8 +298,11 @@ pub fn activate_current_quiet(seen: u64) -> bool {
         return false;
     }
     // (T312 review: a hart that has not run the space takes the full path, which notes the tag into the space's ASID set and `ran_on` together. A
-    // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it)
-    if !cell.ran_on().contains(me.index.load(Ordering::Relaxed)) {
+    // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it. OSP7: when the set's
+    // current entry is this very tag, the full path's note would change nothing, and the hart notes itself into `ran_on` below, before `satp`, as the
+    // full path does: a thread that moves to a hart its process has not run on returns with no lock too)
+    if !cell.ran_on().contains(me.index.load(Ordering::Relaxed)) && !cell.asids().is_current(b.tag)
+    {
         return false;
     }
     if b.tag.gen > me.asid_seen.load(Ordering::Relaxed)
@@ -832,7 +923,7 @@ fn kstack_stat(which: u64) -> Option<u64> {
     Some(0)
 }
 
-/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 24: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `OBJ` 4, `PORTQ` 5, `TIMERQ` 6, `AS` 7, ..., `SLOTGROW` 18, ..., `UART` 23, `SLOTLIST` 24; all ones
+/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 25: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `AIA` 4, `OBJ` 5, `PORTQ` 6, `TIMERQ` 7, `AS` 8, ..., `SLOTGROW` 19, ..., `UART` 24, `SLOTLIST` 25; all ones
 /// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
@@ -1181,13 +1272,11 @@ pub fn page_fault_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
     kmem::flush_pages(m.first, m.last, crate::arch::aspace_current_asid());
     // The log's sync takes the big lock and can switch threads, so it is the full return to user mode (`activate_current` after a switch).
     if log_pending {
-        // (under the big lock, as the full fault path runs it: X7 keeps `irq::window` off a page fault's path, so the sync's points are the big lock's release and a switch point, `copy_sync_point`)
-        crate::bkl::lock();
-        super::calls::cow_sync();
-        crate::bkl::flush_wakes();
-        thread::preempt_point();
-        activate_current(frame);
-        crate::bkl::unlock();
+        // (the sync under the object lock, as the full fault path runs it: X7 keeps `irq::window` off a page fault's path, and a drain under the lock
+        // leaves its rest to the next call, so the sync's points are the lock's release and a switch point, `copy_sync_point`; the return after it
+        // takes no lock, OSP7)
+        crate::bkl::in_trap(super::calls::cow_sync);
+        return_tail(frame);
     }
     true
 }
@@ -1343,12 +1432,9 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
         || thread::need_resched_pending()
     {
-        crate::bkl::lock();
+        // (a system call's tail: the owed syncs take their own locks and may take windows, then the return with no object lock, OSP7)
         super::calls::cow_sync();
-        crate::bkl::flush_wakes();
-        thread::preempt_point();
-        activate_current(frame);
-        crate::bkl::unlock();
+        return_tail(frame);
     }
     true
 }

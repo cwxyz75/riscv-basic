@@ -122,7 +122,6 @@ pub fn window() {
     save_and_disable();
     me.syscall_window.store(false, Ordering::SeqCst);
     crate::latency::switch_in();
-    crate::bkl::lock();
+    // (the switch the trap asked for, with no lock: OSP7)
     crate::thread::preempt_point();
-    crate::bkl::unlock();
 }

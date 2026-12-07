@@ -6,8 +6,8 @@ use super::*;
 /// 2026-12-06 (e)): **no `OBJ0` and no user state**. The owner is read from the source's word with no lock (`kcore::irqown`), and the claim, the flag and
 /// the settle are one take of the interrupt object's own `OBJ` (its bindings' ports under their `PORTQ`), through a view over the registry's shared part in
 /// an epoch read section, collecting into this hart's interrupt answer (made at boot with a fixed room: nothing is allocated, X8). The wakes are made
-/// after the locks: at once when the caller holds no object lock, else at the end of its section (`deliver_wakes`, K4). (The trap paths still take the
-/// object lock around the controller's work, `aia::deliver`, whose route table it guards; OSP7 lets it go.)
+/// after the locks: at once when the caller holds no object lock, else at the end of its section (`deliver_wakes`, K4). (The trap paths call it with no
+/// object lock: `aia::deliver` looks at its route table under the table's own lock, OSP7.)
 pub fn irq_fired(irq: u32) -> bool {
     let (Some(owners), Some(shared), Some(timers)) =
         (irq_owners(), obj_shared(), super::hot::hot_timers())
@@ -33,6 +33,32 @@ pub fn irq_fired(irq: u32) -> bool {
         deliver_irq_wakes();
     }
     fired
+}
+
+/// `f` over a view of the object slots with this hart's interrupt answer, in an epoch read section, with no object lock (OSP7: the timer tick's raise, as
+/// `irq_fired`'s claim). Interrupts off (a trap's context: nothing re-enters while the answer is out). The wakes `f` collected are made after it, at once
+/// when the caller holds no object lock, else at the end of its section. `None` (and `f` not run) before the user state exists.
+pub(crate) fn with_irq_view<R>(
+    f: impl FnOnce(&mut kcore::observe::View<'_, ipc::KObj>) -> R,
+) -> Option<R> {
+    let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
+        return None;
+    };
+    let me = crate::percpu::this();
+    let Some(mut ans) = me.irq_ans.take() else {
+        debug_assert!(false, "this hart's interrupt answer is missing");
+        return None;
+    };
+    let r = {
+        let _pin = klock::kdomain::pin();
+        let mut v = kcore::observe::View::new(shared, timers, &mut ans);
+        f(&mut v)
+    };
+    drop(me.irq_ans.put(ans));
+    if !crate::bkl::holds() {
+        deliver_irq_wakes();
+    }
+    Some(r)
 }
 
 /// Has this hart's interrupt answer wakes to make (interrupts off)?
@@ -86,6 +112,8 @@ pub(crate) fn collect_wakes() -> bool {
     let mut owed = false;
     let mut kick = false;
     with_state(|s| {
+        // (OSP7: what a call's `notify` would find to clean, published at the end of every section of the object lock, where all of it changes)
+        CLEANUP_HINT.store(cleanup_due(s), Ordering::SeqCst);
         let UserState { objs, .. } = s;
         if let Some(spent) = me.wakes.with(|c| c.take()) {
             // (class N: the answer a hart held while threads were admitted elsewhere is short of their room, and its top-up cannot be refused)
@@ -217,7 +245,31 @@ pub fn notify_sync() {
 }
 
 fn notify_with() {
+    // (OSP7: nearly every call destroyed nothing that needs the cleaning, and left no pager dead and no pager waiter to wake: one load, no object lock)
+    if !crate::bkl::holds() && !CLEANUP_HINT.load(Ordering::SeqCst) {
+        QUIET_NOTIFIES.fetch_add(1, Ordering::Relaxed);
+        crate::heap::service();
+        return;
+    }
     crate::bkl::ensure(notify_held);
+}
+
+/// Is there anything for `notify` and `cleanup_dead` to do, as the end of the last section of the object lock saw it (OSP7)? The graveyard, a deferred
+/// teardown, a destroyed pager channel (its log or its overflow) and a pager waiter to wake all change only under the object lock, and every section's
+/// end stores what it left here (`collect_wakes`), so a call that finds it false has nothing of its own to clean: its own sections ended before its
+/// `notify`. True until the first section (conservative).
+static CLEANUP_HINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The calls' `notify`s that found nothing to clean and took no object lock, since boot (`debug_stat` 345).
+pub static QUIET_NOTIFIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// What `CLEANUP_HINT` stores: is there anything for the cleaning to do in `s`? Under the object lock.
+fn cleanup_due(s: &UserState) -> bool {
+    s.objs.has_dead()
+        || !s.deferred_teardowns.is_empty()
+        || !s.objs.closed_pending(kcore::object::CLOSE_PAGER).is_empty()
+        || s.objs.closed_overflow(kcore::object::CLOSE_PAGER)
+        || s.pagers.has_woken()
 }
 
 fn notify_held() {
@@ -243,6 +295,10 @@ fn notify_held() {
 /// to be one global flag, so while a cleaner was preempted every other hart skipped the cleanup).
 #[allow(clippy::indexing_slicing)] // INVARIANT: the irq slot comes from an interrupt object the kernel made, below the table size; the time counter is far below u64::MAX
 pub(super) fn cleanup_dead() {
+    // (OSP7: nothing to clean, as the last section's end saw it: no object lock, `notify_with`)
+    if !crate::bkl::holds() && !CLEANUP_HINT.load(Ordering::SeqCst) {
+        return;
+    }
     // (one section when the caller holds none: the steps below take `any_state`, which is this section, and a wake they make lets the lock go for it, `wake_ids`)
     crate::bkl::ensure(cleanup_dead_held);
 }

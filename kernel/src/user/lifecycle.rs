@@ -1021,9 +1021,16 @@ pub(super) fn sync_interrupts(s: &UserState) {
     INTERRUPT_FLAGS.store(s.n_interrupts, Ordering::Release);
 }
 
-/// Record the size of the suspend table after a change (under the big lock).
+/// How many threads have register writes left for them (`thread_write_state` on a parked thread): a copy of `UserState::n_pending_regs`, kept by
+/// `sync_suspends`, read with no lock by the return to user mode (`trap::activate_current`, OSP7): a return that may have writes to apply takes the
+/// slow way.
+pub(super) static PENDING_REGS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Record the size of the suspend table, and the count of threads with pending register writes, after a change (under the big lock).
 pub(super) fn sync_suspends(s: &UserState) {
     SUSPEND_STATES.store(s.n_suspended, Ordering::Release);
+    PENDING_REGS.store(s.n_pending_regs, Ordering::Release);
 }
 
 /// Called before a thread blocks in a call: a thread that was suspended after it entered the call has stopped where it is (SUSPENDED rises).

@@ -217,6 +217,23 @@ pub fn ensure<R>(f: impl FnOnce() -> R) -> R {
     }
 }
 
+/// Run `f` under the lock in a trap's context (interrupts off): taken and let go by hand when this hart does not hold it, so the end is **not** a
+/// preemption point (the end of an outermost `irq::without` is one, and a trap must reach its own return before it switches). For the trap paths' rare
+/// ways that still read the user state (OSP7: a device interrupt's kernel-owned and vector sources, the FP bookkeeping's slow save, the return's slow
+/// way). The wakes the section collected are made as the lock is let go (`unlock`).
+#[track_caller]
+pub fn in_trap<R>(f: impl FnOnce() -> R) -> R {
+    let held = holds();
+    if !held {
+        lock();
+    }
+    let r = f();
+    if !held {
+        unlock();
+    }
+    r
+}
+
 /// Take the BKL only if it is free.
 pub fn try_lock() -> bool {
     debug_assert!(!crate::irq::enabled());

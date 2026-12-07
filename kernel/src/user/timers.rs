@@ -84,30 +84,29 @@ pub fn tick(hart: usize, now: u64) {
     if k == 0 {
         return;
     }
-    // (the second step's settle and wake answer are still the registry's (`&mut Kobjs`, OSP4 phase 2), so the raise runs inside `OBJ0`; the lock is taken
-    // and let go by hand, not by `irq::without`: the end of an outermost `without` is a preemption point, and this runs inside the timer interrupt, which
-    // must reach its own scheduler step on this hart and, in a window's nested trap, never switches. The switch the wake asks for is made by the caller's
-    // tail, through `need_resched`.)
-    let held = crate::bkl::holds();
-    if !held {
-        crate::bkl::lock();
-    }
-    // (each timer raised and settled in one take of its `OBJ`: OSP4 review finding 4)
-    let n =
-        with_state(|s| ipc::timers_raise_settled(&mut s.objs, popped.get(..k).unwrap_or(&[]), now));
+    // (OSP7: no `OBJ0`. Each timer raised and settled in one take of its `OBJ` (OSP4 review finding 4) through a view with this hart's interrupt answer,
+    // whose wakes are made after the locks, as a device interrupt's (`with_irq_view`). The switch a wake asks for is made by the caller's tail, through
+    // `need_resched`: this runs inside the timer interrupt, which must reach its own scheduler step on this hart and, in a window's nested trap, never
+    // switches.)
+    let n = super::wake::with_irq_view(|v| {
+        ipc::timers_raise_in(v, popped.get(..k).unwrap_or(&[]), now)
+    })
+    .unwrap_or(0);
     if n > 0 {
+        TICK_RAISES.fetch_add(n as u64, Ordering::Relaxed);
         // (a count for the boot self-test: which hart the expiry ran on)
         crate::percpu::hart(hart)
             .timer_fired
             .fetch_add(n as u64, Ordering::Relaxed);
     }
-    if !held {
-        crate::bkl::unlock();
-    }
 }
 
-/// The CPU timers' tick (OF2): this hart's charge found a thread's or a process's CPU clock at its alarm. Under the object lock, taken and let go by hand as `tick`
-/// does (the CPU list is the registry's), the timers on CPU clocks whose deadline has been reached fire (at most one batch), each raised under its own `OBJ`,
+/// The timers the tick raised with no object lock, since boot (`debug_stat` 346, OSP7).
+pub static TICK_RAISES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The CPU timers' tick (OF2): this hart's charge found a thread's or a process's CPU clock at its alarm. Under the object lock, taken and let go by hand
+/// (not `irq::without`: the end of an outermost one is a preemption point, and this is the timer interrupt; the CPU list is the registry's, so this rare
+/// expiry keeps the object lock, OSP7), the timers on CPU clocks whose deadline has been reached fire (at most one batch), each raised under its own `OBJ`,
 /// their waiters woken in the same section; a full batch means more may be due, and the hart's hit is raised again so that its next event is now.
 pub fn cpu_tick(hart: usize) {
     let held = crate::bkl::holds();

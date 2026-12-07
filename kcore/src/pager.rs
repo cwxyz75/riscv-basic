@@ -68,6 +68,11 @@ impl Pagers {
             .map_err(|_| NoMem)
     }
 
+    /// Are threads waiting to be woken (`take_woken` would hand some out)?
+    pub fn has_woken(&self) -> bool {
+        !self.woken.is_empty()
+    }
+
     /// Move up to `out.len()` of the threads whose wait ended into `out` (the caller wakes them after it let go of its locks); returns how many.
     pub fn take_woken(&mut self, out: &mut [Tid]) -> usize {
         let mut n = 0;

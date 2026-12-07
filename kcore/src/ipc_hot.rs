@@ -1567,6 +1567,22 @@ fn open_port(v: &View<'_, KObj>, id: ObjId, port: &mut Option<PortObj>) {
     );
 }
 
+/// `timer_set(timer, ptr, size)` on the monotonic clock with no `OBJ0` (OSP7): the record was read and checked by the caller (its errors are the full
+/// path's, which the caller falls back to), `spec.clock` is `CLOCK_MONOTONIC` and the subject 0. The handle's errors are the call's (they come first in
+/// the full path too). `Full(Refused)`: the timer is on a CPU clock now (leaving the CPU list is the full path's), nothing changed.
+pub fn timer_set(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    env: &crate::timer::Env,
+    spec: crate::timer::Spec,
+) -> Result<(), HotError> {
+    match timer_set_mono_view(v, table, h, env, spec)? {
+        Some(_) => Ok(()),
+        None => Err(HotError::Full(Full::Refused)),
+    }
+}
+
 /// `timer_create(job)` with no `OBJ0` (OSP5, OF1; [`channel_create`]'s rules): homed on `env.hart` with `env.slack`, charged its record's bytes
 /// (`timer::record_bytes`), and entered in its hart's queue (`OBJ`, then that hart's `TIMERQ`). The caller made the room in every hart's queue
 /// **before any lock** (`TimerSet::reserve` on the view's timers) and gives it back on `Err` (`TimerSet::unreserve`). `Full(Refused)` when the view

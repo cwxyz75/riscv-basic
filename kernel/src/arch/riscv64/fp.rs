@@ -454,9 +454,34 @@ pub fn light_save(frame: &mut TrapFrame) -> bool {
     true
 }
 
+/// The save at a trap's entry with **no lock** held (OD316, OSP7): a syscall, a tick or an inter-hart interrupt from user mode. What the user left dirty
+/// is saved in place by `light_save` whenever this hart's claim names the running thread, which it does for a thread whose state this hart's unit holds
+/// (every load and save of it here sets the claim, locked or not: T166, OSP4 part 3), so the steady paths take no lock. Only a unit dirty with no claim
+/// here takes the bookkeeping's lock for `trap_entry`'s slow way (counted: `debug_stat` 343). The units are off for the kernel afterwards.
+pub fn entry_save(frame: &mut TrapFrame) {
+    if light_save(frame) {
+        // SAFETY: clears sstatus.FS and sstatus.VS only: the kernel runs with the FP and vector units off.
+        unsafe { core::arch::asm!("csrc sstatus, {}", in(reg) FS_MASK | VS_MASK) };
+        return;
+    }
+    SLOW_SAVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // (by hand, not `irq::without`: this is a trap's entry, and the end of an outermost `without` is a preemption point)
+    let held = crate::bkl::holds();
+    if !held {
+        crate::bkl::lock();
+    }
+    trap_entry(frame);
+    if !held {
+        crate::bkl::unlock();
+    }
+}
+
+/// The entries whose dirty state could not be saved with no lock (`entry_save`'s slow way), since boot: `debug_stat` 343.
+pub static SLOW_SAVES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// A trap from user mode, before anything else can use this hart's FP registers: save what the user
 /// dirtied, and switch the unit off for the kernel. (Idempotent for one trap: the frame says Clean
-/// afterwards.)
+/// afterwards.) The slow way runs under the FP bookkeeping's lock (the object lock); `entry_save` is the lock-free way in.
 pub fn trap_entry(frame: &mut TrapFrame) {
     if frame.sstatus & (1 << 8) != 0 {
         return; // from the kernel

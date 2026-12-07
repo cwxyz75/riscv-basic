@@ -261,6 +261,13 @@ impl AsidSet {
         fence(Ordering::SeqCst);
     }
 
+    /// Is `tag` the set's current entry, ASID and generation both (so [`AsidSet::note`] of it would change nothing)? A reader: the lock-free return to
+    /// user mode asks it before it installs the tag on a hart that has not run the space (OSP7), where the locked return would note the tag first.
+    pub fn is_current(&self, tag: AsTag) -> bool {
+        self.cur.load(Ordering::Acquire) == u64::from(tag.asid)
+            && self.cur_gen.load(Ordering::Acquire) == tag.gen
+    }
+
     /// Does the set hold old ASIDs (so a [`AsidSet::prune`] may have something to drop)? One load, for the install path.
     pub fn has_old(&self) -> bool {
         self.old.load(Ordering::Relaxed) != 0
