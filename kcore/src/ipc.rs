@@ -570,6 +570,24 @@ impl PortObj {
         self.listed = self.listed.saturating_sub(1);
     }
 
+    /// Binding `i` off the dead chain, if it is on it (a singly linked chain, found by walking: a dead binding ended by its handle going, or pruned after
+    /// another died, is rare).
+    fn dead_unlink(&mut self, i: u32) {
+        let mut cur = self.dead;
+        let mut prev = NIL;
+        while cur != NIL && cur != i {
+            prev = cur;
+            cur = self.slots.get(cur as usize).map_or(NIL, |s| s.link);
+        }
+        if cur == i {
+            let next = self.slots.get(i as usize).map_or(NIL, |s| s.link);
+            match self.slots.get_mut(prev as usize) {
+                Some(pr) => pr.link = next,
+                None => self.dead = next,
+            }
+        }
+    }
+
     fn binding(&self, i: u32) -> Option<&Binding> {
         match self.slots.get(i as usize) {
             Some(PortSlot {
@@ -603,6 +621,11 @@ impl PortObj {
     /// Bring binding `i` into line with its object's signals: into the list when it is ready and is not in it, out when it is not and is; a dead one on the
     /// dead chain. The one step of the list's upkeep (every change of a binding's readiness goes through it).
     fn note(&mut self, i: u32, signals: Option<u32>) -> bool {
+        // (only a binding: a slot freed and taken again by a packet is not a binding's to unlist, whatever told it; the cascades tell slots by the
+        // objects' lists, which a removal leaves before it frees the slot, and this is the second guard)
+        if self.binding(i).is_none() && !cfg!(feature = "fault-unbind-frees-first") {
+            return false;
+        }
         if signals.is_none() {
             let dead = self.dead;
             if let Some(b) = self.binding_mut(i) {
@@ -3514,28 +3537,43 @@ pub fn port_create_in(
 fn prune_port(reg: &mut Kobjs, jobs: &mut dyn JobsAt, port_obj: ObjId) {
     let mut removed = 0usize;
     loop {
-        // (one take of the port per dead binding: the binding is looked at and unlinked under the same lock)
+        // (the head of the dead chain looked at, the binding taken off its object's list, then unlinked and its slot freed in a second take of the port:
+        // a slot is freed only once no object's list names it, so no cascade can tell a slot that a packet took meanwhile. The chain may have grown at
+        // its head between the takes, a hot destruction's cascade, so the binding is unlinked from where it is)
         let step = with_port(reg, port_obj, |p| {
             if p.dead == NIL {
                 return None;
             }
             let slot = p.dead;
-            let Some(obj) = p.binding(slot).map(|b| b.obj) else {
-                return Some(None); // (the audit names this)
-            };
-            p.dead = p.slots.get(slot as usize).map_or(NIL, |s| s.link);
-            p.list_remove(slot);
-            p.free_slot(slot);
-            p.bindings = p.bindings.saturating_sub(1);
-            Some(Some((slot, obj)))
+            Some(p.binding(slot).map(|b| (slot, b.obj)))
         })
         .flatten();
         let (slot, obj) = match step {
             None => break,
-            Some(None) => return,
+            Some(None) => break, // (the audit names this; what was removed is still credited below)
             Some(Some(found)) => found,
         };
         reg.bound_remove(obj, port_obj, slot);
+        let unlinked = with_port(reg, port_obj, |p| {
+            if !p.binding(slot).is_some_and(|b| b.dead && b.obj == obj) {
+                return false;
+            }
+            p.dead_unlink(slot);
+            p.list_remove(slot);
+            p.free_slot(slot);
+            p.bindings = p.bindings.saturating_sub(1);
+            true
+        })
+        .unwrap_or(false);
+        if !unlinked {
+            // (not reached: the dead chain changes only at its head and by this full path, which holds `OBJ0`, so the binding looked at is still there; the
+            // loop ends with what it removed credited)
+            debug_assert!(
+                false,
+                "prune_port: the dead binding it looked at left the chain"
+            );
+            break;
+        }
         removed = removed.saturating_add(1);
     }
     reg.port_units_add(removed as u64);
@@ -3651,8 +3689,14 @@ fn port_bind_made(
     })
     .ok_or(Status::BadHandle)??;
     reg.bound_reserve(obj).map_err(|_| Status::NoMemory)?;
-    // (OF3) ready already? then it joins the list now, behind what is waiting: it became ready when it was bound
-    let signals = object_signals(reg, obj);
+    // (OF3) ready already? then it joins the list when it joins the object's (`bound_add`), behind what is waiting: it became ready when it was bound.
+    // The word is looked at in that take, not here: a hot mutation of the object on another hart between a look here and the join would be lost
+    // (red epic gate 47913109180). The negative control `fault-bind-told-apart` looks here.
+    let early = if cfg!(feature = "fault-bind-told-apart") {
+        Some(object_signals(reg, obj))
+    } else {
+        None
+    };
     let job = reg.job_of(port_obj);
     // (the binding is charged, made and the port's waiters told in one take of its second lock: a port that died since charges nothing, OSP4 re-review.
     // A QUOTA refusal inside the take runs the port's settle with its word unchanged: harmless, and a second take to look first would cost every bind)
@@ -3674,16 +3718,20 @@ fn port_bind_made(
                 oneshot: flags & abi::port_flags::ONESHOT != 0,
                 edge: flags & abi::port_flags::EDGE != 0,
                 // (an EDGE binding reports, once, the bits of its mask that are set when it is made: Linux's first report of EPOLLET)
-                pending: if flags & abi::port_flags::EDGE != 0 {
-                    signals.unwrap_or(0) & mask
-                } else {
-                    0
+                // (`bound_add` asserts them)
+                pending: match early {
+                    Some(signals) if flags & abi::port_flags::EDGE != 0 => {
+                        signals.unwrap_or(0) & mask
+                    }
+                    _ => 0,
                 },
                 armed: true,
                 dead: false,
             }));
             p.bindings = p.bindings.saturating_add(1);
-            p.note(slot, signals);
+            if let Some(signals) = early {
+                p.note(slot, signals);
+            }
             Some(Ok(slot))
         })
         .flatten()
@@ -3750,29 +3798,27 @@ fn end_object_bindings(
 /// Binding `slot` of `port`, which names `obj`, is removed: out of the ready list, its slot freed, its entry of the index and its watch gone (the caller
 /// settles the meter and the charge).
 fn remove_binding(reg: &mut Kobjs, port: ObjId, slot: u32, obj: ObjId) {
+    // (off the object's list first, then the slot freed: a hot cascade of `obj` tells the slots its list names, and a slot freed while the list still
+    // named it could be a queued packet by the time a cascade told it)
+    // (the negative control `fault-unbind-frees-first`: the slot freed first, as before, with `note`'s guard off. The order flipped with the guard left
+    // on is not caught by `unbind_model` under the random, seeded or PCT searches: `note` refuses a slot with no binding, and only a binding could take
+    // the freed slot, which needs OBJ0, held here until the list lets go. The order is kept all the same: it is what makes the list never name a free
+    // slot, and the guard is the second line, not the argument)
+    let frees_first = cfg!(feature = "fault-unbind-frees-first");
+    if !frees_first {
+        reg.bound_remove(obj, port, slot);
+    }
     with_port(reg, port, |p| {
-        let dead = p.binding(slot).is_some_and(|b| b.dead);
-        if dead {
-            // (off the dead chain too: it is a singly linked chain, found by walking; a dead binding ended by its handle going is rare)
-            let mut cur = p.dead;
-            let mut prev = NIL;
-            while cur != NIL && cur != slot {
-                prev = cur;
-                cur = p.slots.get(cur as usize).map_or(NIL, |s| s.link);
-            }
-            if cur == slot {
-                let next = p.slots.get(slot as usize).map_or(NIL, |s| s.link);
-                match p.slots.get_mut(prev as usize) {
-                    Some(pr) => pr.link = next,
-                    None => p.dead = next,
-                }
-            }
+        if p.binding(slot).is_some_and(|b| b.dead) {
+            p.dead_unlink(slot);
         }
         p.list_remove(slot);
         p.free_slot(slot);
         p.bindings = p.bindings.saturating_sub(1);
     });
-    reg.bound_remove(obj, port, slot);
+    if frees_first {
+        reg.bound_remove(obj, port, slot);
+    }
 }
 
 pub fn port_unbind_in(
@@ -3977,18 +4023,45 @@ pub fn port_rearm_in(
     prune_port(reg, jobs, port_obj);
     let (at, obj) = with_port(reg, port_obj, |p| {
         let at = p.find_key(key).ok_or(Status::InvalidArgs)?;
-        match p.binding_mut(at) {
-            Some(b) => {
-                b.armed = true;
-                Ok((at, b.obj))
-            }
-            None => Err(Status::InvalidArgs),
-        }
+        Ok((at, p.binding(at).ok_or(Status::InvalidArgs)?.obj))
     })
     .ok_or(Status::BadHandle)??;
-    // (ready at once if its object's signals match now: it joins the list, behind what is waiting; read with the port's lock let go)
-    let signals = object_signals(reg, obj);
-    reg.with_port_settled(port_obj, |q| q.port.as_mut().map(|p| p.note(at, signals)));
+    if cfg!(feature = "fault-rearm-told-apart") {
+        // (the negative control: armed in one take, the word looked at with no lock held, the binding told in a third take, as before; a hot write that
+        // listed it between them is unlisted by a tell of the older word)
+        with_port(reg, port_obj, |p| {
+            if let Some(b) = p.binding_mut(at) {
+                b.armed = true;
+            }
+        });
+        let signals = object_signals(reg, obj);
+        reg.with_port_settled(port_obj, |q| q.port.as_mut().map(|p| p.note(at, signals)));
+        return Ok(());
+    }
+    // (armed, and ready at once if its object's signals match now, behind what is waiting: in one take of the object's lock, the port's under it, so a
+    // hot mutation of the object is before the look, or after the arming and finds the binding armed)
+    let told = reg.view().tell_bound(
+        (obj, port_obj, at),
+        false,
+        false,
+        (
+            |q| match q.port.as_mut().and_then(|p| p.binding_mut(at)) {
+                Some(b) if b.key == key && b.obj == obj => {
+                    b.armed = true;
+                    true
+                }
+                _ => false,
+            },
+            |_| {},
+        ),
+    );
+    // (the binding found above is still in its slot: bindings are made and ended only on the full path, under `OBJ0`, which this call holds. What can
+    // happen meanwhile is the port's destruction on the hot path (another thread closed its last handle): then nothing is armed and the rearm answers
+    // as one that came just before the close would have, OK, with nothing left to see it)
+    debug_assert!(
+        told.ran || !reg.is_alive(port_obj),
+        "port_rearm: the binding it found under OBJ0 left its slot"
+    );
     Ok(())
 }
 

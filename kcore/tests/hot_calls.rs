@@ -671,3 +671,25 @@ fn a_reply_wait_that_was_met_and_finds_nothing_goes_to_the_full_path() {
         ReplyStep::Report
     );
 }
+
+/// A port destroyed (on the hot path, in the kernel) between `port_bind`'s take of the port and the take that joins the bound object's list: the join
+/// finds the port gone and names nothing, so the object's list holds no binding of a dead port and its count of watchers does not grow (the review of the
+/// fix of red epic gate 47913109180, finding 3).
+#[test]
+fn a_bind_whose_port_died_meanwhile_joins_no_list() {
+    let (mut reg, mut t, mut jobs) = world();
+    reg.obs_enable().unwrap();
+    let ev = event_create_in(&mut reg, &mut t, &mut Quota::uncharged(&mut jobs)).unwrap();
+    let port = port_create(&mut reg, &mut t).unwrap();
+    let (ev_obj, port_obj) = (t.get(ev).unwrap().obj, t.get(port).unwrap().obj);
+    t.close(&mut reg, port).unwrap();
+    assert!(!reg.is_alive(port_obj), "the port is destroyed");
+    reg.bound_reserve(ev_obj).unwrap();
+    reg.bound_add(ev_obj, port_obj, 0);
+    assert_eq!(
+        reg.bound_pairs(),
+        0,
+        "a dead port's binding joined the object's list"
+    );
+    audit_bound_index(&reg).unwrap();
+}

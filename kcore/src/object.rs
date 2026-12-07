@@ -1678,20 +1678,15 @@ impl<T: Object> Registry<T> {
         .unwrap_or(Ok(()))
     }
 
-    /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made): one take of `obj`'s lock, its list and its count.
+    /// The binding in `slot` of `port` names `obj` (with the room `bound_reserve` made) and is told `obj`'s signals, the bits set now asserted: one take
+    /// of `obj`'s lock (and its peer's), its list, its count and the port's `PORTQ` under it (`View::tell_bound`: a hot mutation of `obj` on another
+    /// hart is never between the look at its word and the list's join). A port destroyed meanwhile is joined to nothing.
     pub fn bound_add(&mut self, obj: ObjId, port: ObjId, slot: u32) {
-        let short = self.with_slot(obj, |s| {
-            s.watchers = s.watchers.saturating_add(1);
-            match s.binds.as_mut() {
-                Some(b) => {
-                    let before = b.short_inserts();
-                    b.insert_reserved((port, slot), ());
-                    b.short_inserts() != before
-                }
-                None => true,
-            }
-        });
-        if short == Some(true) {
+        let short = self
+            .view()
+            .tell_bound((obj, port, slot), true, true, (|_| true, |_| {}))
+            .short;
+        if short {
             debug_assert!(false, "a binding was added with no room made");
             self.short_binds = self.short_binds.saturating_add(1);
         }

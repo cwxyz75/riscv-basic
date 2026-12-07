@@ -426,6 +426,13 @@ pub(crate) struct SettleCx<'a, T: Object> {
 /// is counted (OSP4 part 3, review M5). No message's serial reaches it.
 pub(crate) const REWAKE: u64 = u64::MAX;
 
+/// What [`View::tell_bound`] did: whether its `f` ran and said go on (the binding was told), and whether the object's list took an insert with no room.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Told {
+    pub ran: bool,
+    pub short: bool,
+}
+
 pub(crate) struct Settled<R> {
     pub out: R,
     pub changed: bool,
@@ -740,6 +747,119 @@ impl<'a, T: Object> View<'a, T> {
             let a = a?;
             Some(pair_settle_in(cells, &mut obs, &cx, (id, peer), a, b, f))
         })
+    }
+
+    /// The binding in `slot` of `port`, which names `obj`, is told `obj`'s signals **in one take** of `obj`'s lock (and its peer's, for the word), the
+    /// port's `PORTQ` taken under it as a cascade takes it: `f` runs on the port's state first (it says whether to go on: `port_rearm` arms the
+    /// binding there, after checking that the slot still holds it), the binding is noted with the word, and the port's word is stored and its waiters
+    /// notified in that take. With `join` (`port_bind`: the binding was made in the port, not yet told anything), it also joins `obj`'s list of
+    /// bindings (the room made by `Registry::bound_reserve`), only if the port is still live in that take (a port destroyed meanwhile, on the hot
+    /// path, is named by no object's list). A mutation of `obj` settles under the same lock: one before this take shows in the word told, one after it
+    /// finds the binding in the list and tells it. (A look at the word and the tell, or the join, in separate takes lost a hot `channel_write` that
+    /// came between them on another hart: the binding stayed not ready with a message queued, or a rearm unlisted a binding the write had just listed,
+    /// and the port never woke. Red epic gate 47913109180.) With `assert`, the bits set now are asserted: a new EDGE binding reports them once. A dead
+    /// `obj` is told `None`. `then` runs after the tell, in the same take, when `f` said go on (a poll's put-back moves the binding to the front there).
+    /// Whether `f` ran and said go on, and whether the list's room was short (a bug: `bound_reserve` was not called).
+    pub fn tell_bound(
+        &mut self,
+        (obj, port, slot): (ObjId, ObjId, u32),
+        join: bool,
+        assert: bool,
+        (f, then): (impl FnOnce(&mut T::Q) -> bool, impl FnOnce(&mut T::Q)),
+    ) -> Told {
+        let enabled = self.observing();
+        let cells = self.cells();
+        if cells.published(port.index()) != Some(port.gen()) {
+            return Told::default();
+        }
+        let peer = self.with_obj(obj, |o| o.peer()).flatten();
+        let other = peer.filter(|&p| p != obj);
+        let mut obs = self.obs();
+        let mut told = Told::default();
+        let mut f = Some(f);
+        let mut then = Some(then);
+        crate::object::slot_pair(cells, obj, other.unwrap_or(obj), |a, b| {
+            let b = if other.is_some() { b } else { None };
+            let word = a.as_ref().and_then(|a| {
+                a.obj
+                    .as_ref()
+                    .map(|o| o.signal_word(b.as_ref().and_then(|s| s.obj.as_ref())))
+            });
+            // (the negative control `fault-bind-told-apart`: `port_bind` told the binding a word it looked at in a take of its own, before this one)
+            let tell = !(join && cfg!(feature = "fault-bind-told-apart"));
+            let mut live = false;
+            cells.with_q_of(port, &mut |q| {
+                live = true;
+                let Some(f) = f.take() else { return };
+                if !f(q) {
+                    return;
+                }
+                told.ran = true;
+                if tell {
+                    // (one unit of port work for the one binding told, as a cascade counts one per binding it tells (OF3, `cascade_in`); the units count
+                    // work done, and this tell is work no cascade did: a later cascade counts its own)
+                    obs.port_units(1);
+                    T::q_binding_signals(q, slot, word, if assert { word.unwrap_or(0) } else { 0 });
+                }
+                if let Some(then) = then.take() {
+                    then(q);
+                }
+                if enabled {
+                    settle_q_in::<T>(&mut obs, q, port);
+                }
+            });
+            if join && live && told.ran {
+                if let Some(a) = a {
+                    a.watchers = a.watchers.saturating_add(1);
+                    told.short = match a.binds.as_mut() {
+                        Some(m) => {
+                            let before = m.short_inserts();
+                            m.insert_reserved((port, slot), ());
+                            m.short_inserts() != before
+                        }
+                        None => true,
+                    };
+                }
+            }
+        });
+        if enabled && told.ran {
+            obs.port_changed(port);
+        }
+        told
+    }
+
+    /// `f` over `obj`'s signal word (`None`: gone) and `port`'s queue, in one take of the object's lock (and its peer's, for the word) with `PORTQ` under
+    /// it, as `tell_bound` takes them: a poll's report of a binding of `obj` (the observed bits are the word as it is while the binding is reported, not
+    /// as it was in a look before the port's take). `None` when the port is not live. No settle: the caller's `PORTQ` work is a report, which `poll`
+    /// settles after. `obj` is not a port (a port is never bound).
+    pub fn with_word_q<R>(
+        &self,
+        obj: ObjId,
+        port: ObjId,
+        f: impl FnOnce(Option<u32>, &mut T::Q) -> R,
+    ) -> Option<R> {
+        let cells = self.cells();
+        if cells.published(port.index()) != Some(port.gen()) {
+            return None;
+        }
+        let peer = self.with_obj(obj, |o| o.peer()).flatten();
+        let other = peer.filter(|&p| p != obj);
+        let mut f = Some(f);
+        let mut out = None;
+        crate::object::slot_pair(cells, obj, other.unwrap_or(obj), |a, b| {
+            let b = if other.is_some() { b } else { None };
+            let word = a.as_ref().and_then(|a| {
+                a.obj
+                    .as_ref()
+                    .map(|o| o.signal_word(b.as_ref().and_then(|s| s.obj.as_ref())))
+            });
+            cells.with_q_of(port, &mut |q| {
+                if let Some(f) = f.take() {
+                    out = Some(f(word, q));
+                }
+            });
+        });
+        out
     }
 
     /// `settle` of a port whose ready list changed: it is also named in the answer (once), for its waiters to be considered.
