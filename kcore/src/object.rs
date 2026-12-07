@@ -2193,6 +2193,11 @@ impl<T: Object> Registry<T> {
         self.closed.get(kind).map_or(&[], |w| w.log.as_slice())
     }
 
+    /// Did logging for `kind` fail since the last `closed_overflow_take` (a look that clears nothing)?
+    pub fn closed_overflow(&self, kind: usize) -> bool {
+        self.closed.get(kind).is_some_and(|w| w.overflow)
+    }
+
     /// Did logging for `kind` fail since the last call (a defect: the room made at each watch is meant to be enough)? The owner then looks at every object it keeps.
     pub fn closed_overflow_take(&mut self, kind: usize) -> bool {
         self.closed

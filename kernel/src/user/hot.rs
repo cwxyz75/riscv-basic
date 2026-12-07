@@ -95,6 +95,8 @@ pub fn is_hot(n: usize) -> bool {
             | nr::PORT_QUEUE
             | nr::PORT_WAIT_MANY
             | nr::OBJECT_WAIT
+            // (OSP7: a timer's arming on the monotonic clock)
+            | nr::TIMER_SET
             // (OSP5: creation and the last close with no `OBJ0`)
             | nr::CHANNEL_CREATE
             | nr::EVENT_CREATE
@@ -279,6 +281,7 @@ fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         nr::PORT_WAIT_MANY => port_wait_hot(cx, ans, a),
         nr::OBJECT_WAIT => object_wait_hot(cx, ans, a),
         nr::HANDLE_CLOSE => close_hot(cx, ans, Handle(a[0])),
+        nr::TIMER_SET => timer_set_hot(cx, ans, a),
         nr::CHANNEL_CREATE
         | nr::EVENT_CREATE
         | nr::PORT_CREATE
@@ -421,18 +424,15 @@ fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
     }
 }
 
-/// The full return to user mode (as the full syscall path's tail).
+/// The full return to user mode (as the full syscall path's tail), with no object lock (OSP7): the switch, the owed syncs (each takes the locks
+/// it needs), then `return_tail`.
 fn full_tail(frame: &mut crate::trap::TrapFrame) {
     FULL_TAILS.fetch_add(1, Ordering::Relaxed);
-    crate::bkl::lock();
     // (a thread this call woke onto this hart for a hand-off runs now, as after a quiet `futex_wake`)
-    thread::switch_if_designated();
-    super::calls::cow_sync();
-    crate::bkl::flush_wakes();
-    thread::preempt_point();
-    activate_current(frame);
-    crate::heap::service();
-    crate::bkl::unlock();
+    super::return_tail_after(frame, || {
+        thread::switch_if_designated();
+        super::calls::cow_sync();
+    });
 }
 
 /// A call over the view and the caller's table read with no lock (`Lookup`), in one pin: `event_signal`, `socket_shutdown`.
@@ -823,6 +823,48 @@ fn port_queue_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
     simple_hot(cx, ans, |v, t| {
         hot::port_queue(v, t, Handle(a[0]), a[1], payload, &mut kmem::lazy_jobs())
             .map(|()| (None, None))
+    })
+}
+
+/// `timer_set(timer, ptr, size)` on the monotonic clock (OSP7): the record copied in before any lock and checked as the full path checks it; anything
+/// but a well-formed monotonic record with no subject is the full path's (it reports the record's errors in its order, after the handle's), as is a timer
+/// on a CPU clock now. Then one take of the timer's `OBJ` (and its hart queues' `TIMERQ`s), and this hart's timer armed again for it.
+#[inline(never)]
+fn timer_set_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+    let Some(spec) = timer_record(cx, a[1], a[2]) else {
+        return Out::Fallback;
+    };
+    let env = thread::timer_env(nr::TIMER_SET);
+    let out = simple_hot(cx, ans, |v, t| {
+        hot::timer_set(v, t, Handle(a[0]), &env, spec).map(|()| (None, None))
+    });
+    if matches!(out, Out::Done(Ok(_))) {
+        // (the timer is homed on this hart and may be due before whatever its hardware timer was armed for: armed again, as the full path's set)
+        thread::timer_call_done();
+    }
+    out
+}
+
+/// A `timer_set` record at `ptr` of `size` bytes, read with no lock and checked as `ksys::timer_set_read` checks it, when it is a monotonic one with no
+/// subject; `None` for anything else (the full path's). A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::indexing_slicing)] // INVARIANT: the record's words are `abi::timer::V2_WORDS` (6), read at indices below 6
+fn timer_record(cx: &mut Ctx, ptr: u64, size: u64) -> Option<kcore::timer::Spec> {
+    use abi::timer as tm;
+    let len = kcore::usercopy::versioned_fit(size, tm::MIN_BYTES).ok()?;
+    let raw = kcore::usercopy::versioned_finish(stage(cx, ptr, len)?, tm::BYTES).ok()?;
+    let mut w = [0u64; tm::V2_WORDS];
+    for (x, c) in w.iter_mut().zip(raw.as_chunks::<8>().0) {
+        *x = u64::from_le_bytes(*c);
+    }
+    if w[4] & !tm::FLAGS_KNOWN != 0 || w[0] != tm::CLOCK_MONOTONIC || w[5] != 0 {
+        return None;
+    }
+    Some(kcore::timer::Spec {
+        clock: w[0],
+        deadline: w[1],
+        period: w[2],
+        slack: (w[3] != tm::SLACK_KEEP).then_some(w[3]),
     })
 }
 

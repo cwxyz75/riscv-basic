@@ -861,14 +861,11 @@ pub fn hart_state_of(v: u64) -> Option<u64> {
 /// First Rust code of every new thread (called from the assembly trampoline).
 #[no_mangle]
 extern "C" fn thread_bootstrap(entry: usize, arg: usize) -> ! {
-    // A new thread starts inside a context switch, with interrupts off and the big kernel lock
-    // released by the thread that switched here (G4): it takes it for its own finish_switch and then runs outside it (K4).
+    // A new thread starts inside a context switch, with interrupts off and the object lock released by the thread that switched here (G4); its first
+    // run takes no object lock (OSP7): the switch's finish and the reap of the thread before it take the scheduler's and the thread table's own locks.
     crate::latency::switch_in();
-    // (the lock was released by the thread that switched here: G4)
     switch_done();
-    crate::bkl::lock();
     reap_prev();
-    crate::bkl::unlock();
     irq::enable();
     // SAFETY: `entry` is the `fn(usize)` that `spawn` stored, round-tripped through
     // a register as an address.
@@ -1274,7 +1271,7 @@ pub fn need_resched_pending() -> bool {
 
 /// A defined point at which a thread may be replaced (X7): switch if a wake asked for it. Cheap when nothing did. Interrupts off. The object lock is held or
 /// not: `irq::without` calls it after the outermost section let the lock go (and after the section's wakes were delivered, `bkl::unlock`), `irq::off` holds none,
-/// and `irq::window` and the trap exits call it with the lock they hold; the switch (`reschedule`) delivers any wakes still owed (`bkl::flush_wakes`) and
+/// and `irq::window` and the trap exits call it with none (OSP7); the switch (`reschedule`) delivers any wakes still owed (`bkl::flush_wakes`) and
 /// lets the lock go completely for the switch itself.
 #[inline]
 pub fn preempt_point() {
@@ -1396,7 +1393,7 @@ fn reschedule() {
     crate::latency::switch_in();
 }
 
-/// Switch threads if the scheduler core has designated another one for this hart (the caller holds the big kernel lock).
+/// Switch threads if the scheduler core has designated another one for this hart (the object lock held or not: a trap's tail holds none, OSP7).
 pub fn switch_if_designated() {
     reschedule();
 }
@@ -2497,7 +2494,8 @@ fn count_sleep(slept: &mut bool) {
 
 /// `debug_stat` 337 to 339 and 341 (OSP4 part 3): the lock-free returns that loaded a thread's FP or vector copy, the returns from a lock-free path that
 /// took the big lock for that state, the hot calls that fell back to the full path, and those that ended on the full return; 342 (OSP5): the chunks of
-/// the object slot table made since boot (each one take of `SLOTGROW`).
+/// the object slot table made since boot (each one take of `SLOTGROW`); 343 and 344 (OSP7): the trap entries whose FP or vector state could not be saved with
+/// no lock (`fp::entry_save`), and the returns to user mode that took the object lock (`user::activate_current`'s slow way).
 #[inline(never)]
 fn lock_path_stat(which: u64) -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
@@ -2507,6 +2505,10 @@ fn lock_path_stat(which: u64) -> u64 {
         339 => crate::user::hot::FALLBACKS.load(Relaxed),
         341 => crate::user::hot::FULL_TAILS.load(Relaxed),
         342 => crate::user::obj_shared().map_or(0, |s| s.cells().chunks() as u64),
+        343 => crate::fp::SLOW_SAVES.load(Relaxed),
+        344 => crate::user::SLOW_RETURNS.load(Relaxed),
+        345 => crate::user::QUIET_NOTIFIES.load(Relaxed),
+        346 => crate::user::timers::TICK_RAISES.load(Relaxed),
         _ => 0,
     }
 }
@@ -2521,7 +2523,9 @@ pub fn wake_stat(which: u64) -> u64 {
         335 => WAIT_MET.load(Relaxed),
         336 => WAIT_MET_POLLS.load(Relaxed),
         // 337 to 339 and 341: what sends a quiet path to the big lock (OSP4 part 3; a frame of its own, KT13); 342: the slot table's chunks (OSP5)
-        337..=339 | 341 | 342 => lock_path_stat(which),
+        // 343 and 344: the trap entries and the returns that took the object lock; 345: the calls' notifies that took none; 346: the timers the tick
+        // raised with no object lock (OSP7)
+        337..=339 | 341..=346 => lock_path_stat(which),
         // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages
         120 => crate::user::backstops().objects as u64,
         121 => crate::user::backstops().ipc_bytes as u64,

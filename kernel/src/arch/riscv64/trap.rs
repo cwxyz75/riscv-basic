@@ -526,23 +526,14 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
         // L14: the bucket lock and the scheduler's own locks, no big lock; the lock only for a switch the wake asked for
         crate::user::futex_wake_quiet(frame);
         if crate::thread::need_resched_pending() {
-            crate::bkl::lock();
-            crate::thread::switch_if_designated();
-            crate::bkl::flush_wakes();
-            crate::thread::preempt_point();
-            crate::user::activate_current(frame);
-            crate::bkl::unlock();
+            // (OSP7: the switch and the return with no lock)
+            crate::user::return_tail_after(frame, crate::thread::switch_if_designated);
         }
     } else {
         frame.set_return(0, None, None);
         if crate::thread::yield_fast() {
-            crate::bkl::lock();
-            crate::thread::switch_if_designated();
-            crate::bkl::flush_wakes();
-            crate::thread::preempt_point();
-            crate::user::activate_current(frame);
-            crate::heap::service();
-            crate::bkl::unlock();
+            // (OSP7: the switch and the return with no lock)
+            crate::user::return_tail_after(frame, crate::thread::switch_if_designated);
         }
     }
     true
@@ -557,9 +548,9 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // SAFETY: clears sstatus.FS and sstatus.VS (bits 14:13 and 10:9) only, turning the FP and vector units off for the kernel; the user's values stay in the frame.
         unsafe { core::arch::asm!("csrc sstatus, {}", in(reg) (3usize << 13) | (3usize << 9)) };
     }
-    // Every trap holds the big kernel lock while the kernel handles it (S5, K2), except the quiet ones of L12b and L12c (INVARIANTS K6); interrupts are
-    // off (the trap cleared SIE). The interrupted code held it only if it was in a locked region,
-    // which the lock's reentrancy covers.
+    // Since OSP7 no trap takes the object lock for its own entry or return in the steady state (INVARIANTS K6): a syscall's sections take it, and
+    // the rare ways (a mark, a thread's first FP save) take it by hand. Interrupts are off (the trap cleared SIE). The interrupted code held it only
+    // if it was in a locked region, which the lock's reentrancy covers.
     //
     let cause = frame.scause;
     let ready = crate::thread::scheduler_ready();
@@ -609,30 +600,20 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             {
                 // nothing to do under the lock
             } else {
-                crate::bkl::lock();
-                crate::thread::switch_if_designated();
-                crate::bkl::flush_wakes();
-                crate::thread::preempt_point();
-                crate::user::activate_current(frame);
-                crate::heap::service();
-                crate::bkl::unlock();
+                // (OSP7: the switch and the return with no lock: the thread's space from its own record, the marks looked at only when its
+                // process's attention word moved)
+                crate::user::return_tail_after(frame, crate::thread::switch_if_designated);
             }
         } else if from_user {
-            crate::bkl::lock();
-            crate::fp::trap_entry(frame);
+            // (dirty state this hart has no claim for: the save's slow way takes the FP bookkeeping's lock for itself, `fp::entry_save`)
+            crate::fp::entry_save(frame);
             let _ = crate::thread::timer_interrupt();
-            crate::thread::switch_if_designated();
-            crate::bkl::flush_wakes();
-            crate::thread::preempt_point();
-            crate::user::activate_current(frame);
-            crate::heap::service();
-            crate::bkl::unlock();
+            crate::user::return_tail_after(frame, crate::thread::switch_if_designated);
         } else if crate::thread::timer_interrupt() && !crate::thread::idle_interrupted() {
-            // (over the idle thread the switch is its loop's, with no lock: `thread::idle_interrupted`)
-            crate::bkl::lock();
+            // (over the idle thread the switch is its loop's, with no lock: `thread::idle_interrupted`; over any other kernel code the switch takes
+            // no lock either, OSP7: the interrupted thread's lock depth, if it holds the object lock, goes with it, `thread::reschedule`)
             crate::thread::switch_if_designated();
             crate::heap::service();
-            crate::bkl::unlock();
         }
     } else if cause == (1 << 63) | 9 {
         external_trap(frame, from_user);
@@ -640,11 +621,9 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         trap_body(frame);
     } else if from_user && cause == 8 && ready {
         // L20: a syscall runs with **no big kernel lock** across the call: every section of it that touches shared state takes the lock itself
-        // (`irq::without`), and the lock is held again only for the FP save at entry and the tail (the wakes the call made, a switch it asked for, the
-        // address space for the return)
-        crate::bkl::lock();
-        crate::fp::trap_entry(frame);
-        crate::bkl::unlock();
+        // (`irq::without`). OSP7 (OD316): the FP save at entry and the tail take none either in the steady state (`fp::entry_save`,
+        // `user::return_tail`)
+        crate::fp::entry_save(frame);
         // (KSC2: a `futex_wait` that began on the quiet path may have slept and woken on another hart, whose `cur_as` and `attention_seen` belong to another
         // thread: its tail takes the full path, which is where the call that did not finish quietly ends anyway)
         let entry_epoch = if frame.arg(17) as usize == abi::syscall::FUTEX_WAIT {
@@ -660,12 +639,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             || crate::heap::needs_service()
             || !crate::user::return_to_user_is_quiet(entry_epoch)
         {
-            crate::bkl::lock();
-            crate::bkl::flush_wakes();
-            crate::thread::preempt_point();
-            crate::user::activate_current(frame);
-            crate::heap::service();
-            crate::bkl::unlock();
+            crate::user::return_tail(frame);
         }
     } else {
         crate::bkl::lock();
@@ -713,10 +687,9 @@ fn window_trap(frame: &mut TrapFrame, cause: u64) {
         let reasons = if ipi { crate::smp::ipi_interrupt() } else { 0 };
         let mut ask = reasons & crate::percpu::IPI_RESCHED != 0 && crate::thread::reschedule_fast();
         if devices || crate::aia::has_work() {
-            crate::bkl::lock();
+            // (no object lock: the route table's own lock, then each interrupt object's, OSP7)
             crate::aia::deliver(crate::user::irq_fired);
             ask = true;
-            crate::bkl::unlock();
         }
         if ask {
             crate::percpu::this()
@@ -744,26 +717,20 @@ fn ipi_trap(frame: &mut TrapFrame) {
             {
                 return;
             }
-            crate::bkl::lock();
-            crate::fp::trap_entry(frame);
-            crate::thread::reschedule_this_hart();
-            crate::thread::preempt_point();
-            crate::user::activate_current(frame);
-            crate::heap::service();
-            crate::bkl::unlock();
+            // (OSP7: the save, the switch and the return with no lock in the steady state)
+            crate::fp::entry_save(frame);
+            crate::user::return_tail_after(frame, crate::thread::reschedule_this_hart);
         } else if crate::thread::reschedule_fast() && !crate::thread::idle_interrupted() {
-            // interrupted kernel code and the hart must switch: only now the big kernel lock (not over the idle thread, whose loop makes the switch
-            // with no lock as soon as this returns: `thread::idle_interrupted`)
-            crate::bkl::lock();
+            // interrupted kernel code and the hart must switch (not over the idle thread, whose loop makes the switch with no lock as soon as this
+            // returns: `thread::idle_interrupted`): with no lock either, OSP7 (the interrupted thread's lock depth goes with it, `thread::reschedule`)
             crate::thread::switch_if_designated();
             crate::heap::service();
-            crate::bkl::unlock();
         }
     }
 }
 
 /// Take every message in this hart's IMSIC file: whether the inter-hart identity was among them, and whether others were (kept in the
-/// hart's own `claimed` set, looked up under the lock by `aia::deliver`; not in this frame, KT13).
+/// hart's own `claimed` set, looked up under the route table's lock by `aia::deliver`; not in this frame, KT13).
 #[inline(always)]
 fn claim_file() -> (bool, bool) {
     let mut ipi = false;
@@ -781,7 +748,7 @@ fn claim_file() -> (bool, bool) {
 }
 
 /// A supervisor external interrupt: take every message in this hart's IMSIC file. The inter-hart interrupt (message 1) is the hot one and needs
-/// no lock unless the hart must switch; a device message goes to its interrupt object under the big lock (S6a-2).
+/// no lock unless the hart must switch; a device message goes to its interrupt object under that object's own lock (S6a-2, OSP7).
 #[inline(never)] // (as `ipi_trap`)
 fn external_trap(frame: &mut TrapFrame, from_user: bool) {
     let (ipi, devices) = claim_file();
@@ -795,12 +762,10 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
     }
     if !online {
         // A hart that is going offline, or is offline, still takes its file's messages: the identities it retires after its routes
-        // moved, and a message that reached one first (IOMMU4, IOMMU-SPEC 8.5). That is work under the lock, and a thread it wakes is
+        // moved, and a message that reached one first (IOMMU4, IOMMU-SPEC 8.5). That is work under the route table's lock, and a thread it wakes is
         // placed on an online hart and poked like any wake; this hart does not schedule or service the heap from it (it is draining or
         // parked, and a switch made here left a runnable thread unserved). The inter-hart part then takes its usual path.
-        crate::bkl::lock();
         crate::aia::deliver(crate::user::irq_fired);
-        crate::bkl::unlock();
         if ipi {
             ipi_trap(frame);
         }
@@ -808,19 +773,26 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
     }
     // (the inter-hart part first, with no lock: its test jobs probe the lock)
     let reasons = if ipi { crate::smp::ipi_interrupt() } else { 0 };
-    crate::bkl::lock();
-    crate::fp::trap_entry(frame);
-    let any = crate::aia::deliver(crate::user::irq_fired);
-    if (any || reasons & crate::percpu::IPI_RESCHED != 0) && crate::thread::scheduler_ready() {
-        crate::thread::reschedule_this_hart();
-    }
+    // (OSP7: no object lock. The save is the thread's own, the delivery takes the route table's lock and then each interrupt object's, and the
+    // switch and the return read per-thread and per-hart state: `fp::entry_save`, `aia::deliver`, `user::return_tail`)
     if from_user {
-        crate::bkl::flush_wakes();
-        crate::thread::preempt_point();
-        crate::user::activate_current(frame);
+        crate::fp::entry_save(frame);
     }
-    crate::heap::service();
-    crate::bkl::unlock();
+    let any = crate::aia::deliver(crate::user::irq_fired);
+    let switch =
+        (any || reasons & crate::percpu::IPI_RESCHED != 0) && crate::thread::scheduler_ready();
+    if from_user {
+        crate::user::return_tail_after(frame, || {
+            if switch {
+                crate::thread::reschedule_this_hart();
+            }
+        });
+    } else {
+        if switch {
+            crate::thread::reschedule_this_hart();
+        }
+        crate::heap::service();
+    }
 }
 
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the kernel's own fault path: va steps over the pages a fault mapped; sepc plus an instruction length stays in kernel text

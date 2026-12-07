@@ -38,10 +38,11 @@ const TWO: [Class; 7] = [
 const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 24] = [
+const ORDER: [Class; 25] = [
     Class::Obj0,
     Class::Collector,
     Class::Ht,
+    Class::Aia,
     Class::Obj,
     Class::Portq,
     Class::Timerq,
@@ -117,7 +118,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 24 * 24 * 9);
+    assert_eq!(pairs, 25 * 25 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -609,7 +610,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
 #[test]
 fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
     // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
-    assert_eq!(Class::SlotList as usize, 24);
+    assert_eq!(Class::SlotList as usize, 25);
     assert_eq!(
         *Class::ALL.last().unwrap(),
         Class::SlotList,
@@ -697,4 +698,34 @@ fn a_switch_point_outside_a_pin_is_quiet() {
 fn an_unpin_without_a_pin_is_a_bug() {
     let mut h = Held::new();
     h.unpin();
+}
+
+/// OSP7 (OD325): the interrupt controller's route table is a lock per hardware unit. A device-domain call takes it under the caller's handle table
+/// (and the old global lock, where its section still is); under it, the objects a vector's grant or notice reaches, the ledger, the IOMMU and the memory
+/// leaves. A device interrupt takes it alone, and lets it go before the interrupt object's lock: so it is never taken under an object.
+#[test]
+fn the_route_table_lock_is_after_the_tables_and_before_the_objects() {
+    let h = held_with(&[(Class::Obj0, 0), (Class::Ht, 3)]);
+    assert!(
+        h.check(Class::Aia, 0).is_ok(),
+        "the route table under a handle table"
+    );
+    let r = held_with(&[(Class::Aia, 0)]);
+    for c in [
+        Class::Obj,
+        Class::Jobs,
+        Class::Iommu,
+        Class::Frame,
+        Class::Heap,
+    ] {
+        assert!(r.check(c, 1).is_ok(), "{c:?} under the route table");
+    }
+    assert!(r.check(Class::Aia, 0).is_err(), "never two");
+    for c in [Class::Obj, Class::Portq, Class::Timerq, Class::Jobs] {
+        assert!(
+            held_with(&[(c, 1)]).check(Class::Aia, 0).is_err(),
+            "the route table under {c:?}"
+        );
+    }
+    assert!(!Class::Aia.reentrant() && !Class::Aia.allows_two());
 }

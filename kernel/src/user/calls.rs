@@ -2339,7 +2339,10 @@ pub(super) fn thread_state_call(a: [u64; 6], write: bool) -> Reply {
         // (before the memory locks: the frame lookup takes the big lock, which must not be taken under a later lock)
         let frame_ptr = thread::user_frame_ptr(tid);
         if write {
-            state_write(s, me, tid, kind, buf, len as usize, frame_ptr)
+            let r = state_write(s, me, tid, kind, buf, len as usize, frame_ptr);
+            // (OSP7: the count of threads with pending writes, which the lock-free return reads)
+            super::lifecycle::sync_suspends(s);
+            r
         } else {
             state_read(s, me, tid, kind, buf, frame_ptr)
         }

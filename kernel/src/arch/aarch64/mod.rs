@@ -166,6 +166,8 @@ pub mod fp {
     pub static QUIET_LOADS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     pub static LOCKED_RETURNS: core::sync::atomic::AtomicU64 =
         core::sync::atomic::AtomicU64::new(0);
+    /// (OSP7, debug_stat 343) the entry saves that took the slow way: none on this port.
+    pub static SLOW_SAVES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
     pub fn trap_entry(frame: &mut TrapFrame) {
         unimplemented!()
     }

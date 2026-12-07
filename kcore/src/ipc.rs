@@ -4663,6 +4663,34 @@ pub fn timer_set_in(
     Ok(())
 }
 
+/// `timer_set` on the monotonic clock over a view (the hot call's, OSP7: no `OBJ0`): one take of the timer's `OBJ` and under it its hart queues'
+/// `TIMERQ`s, as `timer_set_mono`. `Ok(None)` and nothing changed when the timer is on a CPU clock now (its leaving the CPU list is the registry's: the
+/// full path's); else whether the signal changed.
+pub(crate) fn timer_set_mono_view(
+    v: &mut View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    env: &crate::timer::Env,
+    spec: crate::timer::Spec,
+) -> Result<Option<bool>, Status> {
+    resolve_settled_id(
+        v,
+        table,
+        h,
+        Some(abi::info::kind::TIMER),
+        Need::<kind::Timer>::from(abi::rights::TimerRights::SET).rights(),
+        |timers, o, id| match (o, timers.queues()) {
+            (KObj::Timer(t), _) if t.timer.on_cpu_clock() => Ok((None, None)),
+            (KObj::Timer(t), Some(qs)) => {
+                let c = t.timer.set(qs, id, env.hart, env.now, spec);
+                Ok((Some(c), c.then_some(signals::SIGNALED)))
+            }
+            _ => Err(Status::WrongType),
+        },
+    )
+    .map(|(_, r)| r)
+}
+
 /// `timer_set` on the monotonic clock: one take of the timer's `OBJ` (a frame of its own: KT13). Its object and whether the signal changed.
 #[inline(never)]
 fn timer_set_mono(
@@ -4871,9 +4899,19 @@ pub fn timers_raise_settled(
     popped: &[Option<crate::timer::Popped>],
     now: u64,
 ) -> usize {
+    timers_raise_in(&mut reg.view(), popped, now)
+}
+
+/// `timers_raise_settled` over a view (the registry's own, or the tick's, which holds no `OBJ0` and collects into its hart's interrupt answer: OSP7).
+/// Allocates nothing: a wake the answer has no room for flags its observer's record owed (`Answer::owed`).
+pub fn timers_raise_in(
+    v: &mut View<'_, KObj>,
+    popped: &[Option<crate::timer::Popped>],
+    now: u64,
+) -> usize {
     let mut n = 0usize;
     for p in popped.iter().flatten() {
-        let up = reg
+        let up = v
             .with_pair_settled(p.obj, None, |cx, s, _| {
                 let raised = match (s.obj.as_mut(), cx.timers.queues()) {
                     (Some(KObj::Timer(t)), Some(qs)) => t.timer.raise(qs, p.obj, p.gen, now),
