@@ -88,10 +88,15 @@ pub fn tick(hart: usize, now: u64) {
     // whose wakes are made after the locks, as a device interrupt's (`with_irq_view`). The switch a wake asks for is made by the caller's tail, through
     // `need_resched`: this runs inside the timer interrupt, which must reach its own scheduler step on this hart and, in a window's nested trap, never
     // switches.)
-    let n = super::wake::with_irq_view(|v| {
-        ipc::timers_raise_in(v, popped.get(..k).unwrap_or(&[]), now)
-    })
-    .unwrap_or(0);
+    let popped = popped.get(..k).unwrap_or(&[]);
+    // (no view: the hart's interrupt answer missing, a defect a debug build asserts: the popped timers are raised under the object lock rather than
+    // dropped, OSP7 review finding 10)
+    let n =
+        super::wake::with_irq_view(|v| ipc::timers_raise_in(v, popped, now)).unwrap_or_else(|| {
+            crate::bkl::in_trap(|| {
+                with_state(|s| ipc::timers_raise_settled(&mut s.objs, popped, now))
+            })
+        });
     if n > 0 {
         TICK_RAISES.fetch_add(n as u64, Ordering::Relaxed);
         // (a count for the boot self-test: which hart the expiry ran on)

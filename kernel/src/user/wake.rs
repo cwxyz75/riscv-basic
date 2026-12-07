@@ -112,8 +112,6 @@ pub(crate) fn collect_wakes() -> bool {
     let mut owed = false;
     let mut kick = false;
     with_state(|s| {
-        // (OSP7: what a call's `notify` would find to clean, published at the end of every section of the object lock, where all of it changes)
-        CLEANUP_HINT.store(cleanup_due(s), Ordering::SeqCst);
         let UserState { objs, .. } = s;
         if let Some(spent) = me.wakes.with(|c| c.take()) {
             // (class N: the answer a hart held while threads were admitted elsewhere is short of their room, and its top-up cannot be refused)
@@ -151,6 +149,10 @@ pub(crate) fn collect_wakes() -> bool {
         if let Err(e) = objs.obs_audit_waiting() {
             panic!("wait-audit: {e}");
         }
+        // (OSP7: what a call's `notify` would find to clean, stored at the end of every outermost section of the object lock, after this end's own
+        // changes; a section a switch interrupts (`bkl::release_all_quiet`) stores it at its own end, after the thread resumes, and its thread's
+        // `notify` comes after that)
+        CLEANUP_HINT.store(cleanup_due(s), Ordering::SeqCst);
     });
     if kick {
         me.wake_kick.store(true, Ordering::Relaxed);
@@ -255,8 +257,8 @@ fn notify_with() {
 }
 
 /// Is there anything for `notify` and `cleanup_dead` to do, as the end of the last section of the object lock saw it (OSP7)? The graveyard, a deferred
-/// teardown, a destroyed pager channel (its log or its overflow) and a pager waiter to wake all change only under the object lock, and every section's
-/// end stores what it left here (`collect_wakes`), so a call that finds it false has nothing of its own to clean: its own sections ended before its
+/// teardown, a destroyed pager channel (its log or its overflow) and a pager waiter to wake all change only under the object lock, and every outermost
+/// section's end stores what it left here (`collect_wakes`, after the end's own changes), so a call that finds it false has nothing of its own to clean: its own sections ended before its
 /// `notify`. True until the first section (conservative).
 static CLEANUP_HINT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 

@@ -143,12 +143,20 @@ pub fn activate_current(frame: &mut crate::trap::TrapFrame) {
 /// thread's space (`activate_current`, with no lock in the steady state) and the heap's safe point (`heap::service`, its own locks). Interrupts off. The
 /// wakes a section made were made as it ended (`bkl::unlock`), so none is owed here.
 pub fn return_tail(frame: &mut crate::trap::TrapFrame) {
+    return_tail_after(frame, || {});
+}
+
+/// `return_tail` for a trap that switches first (`switch`: a tick's, an inter-hart or device interrupt's, a yield's or a wake's switch, a hot call's
+/// full tail): what the hart published for the thread is read before `switch` runs, so that the return after it is the quick one too (OSP7 review
+/// finding 5).
+pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce()) {
     debug_assert!(
         !crate::bkl::holds(),
         "a lock-free return entered holding the object lock"
     );
-    // (what this hart published for the thread before the switch the tail may make: a switch clears `cur_pid`, and the thread, back on this hart or
-    // another, still returns with no lock when its process's word has not moved since this value, as a quiet sleep's return does)
+    // (what this hart published for the thread before a switch: a switch clears `cur_pid`, and the thread, back on this hart or another, still returns
+    // with no lock when its process's word has not moved since this value, as a quiet sleep's return does. A failed quiet return withdraws the
+    // publication, `activate_current_quiet`, so a published `cur_pid` always goes with a value of its process read after it)
     let before = {
         let me = crate::percpu::this();
         (
@@ -156,6 +164,7 @@ pub fn return_tail(frame: &mut crate::trap::TrapFrame) {
             me.attention_seen.load(Ordering::SeqCst),
         )
     };
+    switch();
     thread::preempt_point();
     if !activate_quick(before) {
         SLOW_RETURNS.fetch_add(1, Ordering::Relaxed);
@@ -198,6 +207,14 @@ fn activate_quick(before: (u64, u64)) -> bool {
 
 /// `activate_current`'s slow way: the marks and the process under the object lock.
 fn activate_current_slow(frame: &mut crate::trap::TrapFrame) {
+    // (OSP7 review finding 2: the marks, the register writes and the token in one hold of the object lock, taken by hand: the end of an outermost
+    // `irq::without` (each `any_state` of the steps, with no lock held) is a preemption point, and a switch between the publication and the install
+    // would return this thread with the hart's published process, table and attention value another thread's)
+    crate::bkl::in_trap(|| activate_current_slow_held(frame));
+}
+
+/// `activate_current_slow` with the object lock held.
+fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
     // A process that was killed while its thread was not running dies here, at the point
     // where it would otherwise return to user mode. (KSC2: the process is published and its attention word read there, in the same section as
     // the marks, before them: `publish_running`)
@@ -292,17 +309,16 @@ pub fn activate_current_quiet(seen: u64) -> bool {
     // (KSC2: this hart publishes the process, then compares the process's word with the one the call began under; a kill, stop or suspend marked since
     // moved it, and one that moves it after this finds the hart published and kicks it: `kcore::attention::quiet_return`)
     if !kcore::attention::quiet_return(&me.cur_pid, b.pid, cell.attention(), seen) {
-        return false;
-    }
-    if b.tag.gen != asid_generation() {
+        // (OSP7 review finding 1: the hart is published for the process beside an `attention_seen` that is not a value of it read after this
+        // publication; a later return must not compare with it, so the publication is withdrawn: the slow way publishes again)
+        kcore::attention::leave(&me.cur_pid);
         return false;
     }
     // (T312 review: a hart that has not run the space takes the full path, which notes the tag into the space's ASID set and `ran_on` together. A
-    // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it. OSP7: when the set's
-    // current entry is this very tag, the full path's note would change nothing, and the hart notes itself into `ran_on` below, before `satp`, as the
-    // full path does: a thread that moves to a hart its process has not run on returns with no lock too)
-    if !cell.ran_on().contains(me.index.load(Ordering::Relaxed)) && !cell.asids().is_current(b.tag)
-    {
+    // hart already in `ran_on` has an `asid_seen` no newer than this tag's generation, so the prune of an old ASID waits for it. OSP7 review finding
+    // 3: a hart new to the space is not let through on the set's current entry, which a roll and a prune can overtake between the check and the note)
+    if b.tag.gen != asid_generation() || !cell.ran_on().contains(me.index.load(Ordering::Relaxed)) {
+        kcore::attention::leave(&me.cur_pid);
         return false;
     }
     if b.tag.gen > me.asid_seen.load(Ordering::Relaxed)

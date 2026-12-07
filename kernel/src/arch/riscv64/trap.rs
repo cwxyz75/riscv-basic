@@ -527,15 +527,13 @@ fn lock_free_syscall(frame: &mut TrapFrame) -> bool {
         crate::user::futex_wake_quiet(frame);
         if crate::thread::need_resched_pending() {
             // (OSP7: the switch and the return with no lock)
-            crate::thread::switch_if_designated();
-            crate::user::return_tail(frame);
+            crate::user::return_tail_after(frame, crate::thread::switch_if_designated);
         }
     } else {
         frame.set_return(0, None, None);
         if crate::thread::yield_fast() {
             // (OSP7: the switch and the return with no lock)
-            crate::thread::switch_if_designated();
-            crate::user::return_tail(frame);
+            crate::user::return_tail_after(frame, crate::thread::switch_if_designated);
         }
     }
     true
@@ -550,9 +548,9 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // SAFETY: clears sstatus.FS and sstatus.VS (bits 14:13 and 10:9) only, turning the FP and vector units off for the kernel; the user's values stay in the frame.
         unsafe { core::arch::asm!("csrc sstatus, {}", in(reg) (3usize << 13) | (3usize << 9)) };
     }
-    // Every trap holds the big kernel lock while the kernel handles it (S5, K2), except the quiet ones of L12b and L12c (INVARIANTS K6); interrupts are
-    // off (the trap cleared SIE). The interrupted code held it only if it was in a locked region,
-    // which the lock's reentrancy covers.
+    // Since OSP7 no trap takes the object lock for its own entry or return in the steady state (INVARIANTS K6): a syscall's sections take it, and
+    // the rare ways (a mark, a thread's first FP save) take it by hand. Interrupts are off (the trap cleared SIE). The interrupted code held it only
+    // if it was in a locked region, which the lock's reentrancy covers.
     //
     let cause = frame.scause;
     let ready = crate::thread::scheduler_ready();
@@ -604,15 +602,13 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             } else {
                 // (OSP7: the switch and the return with no lock: the thread's space from its own record, the marks looked at only when its
                 // process's attention word moved)
-                crate::thread::switch_if_designated();
-                crate::user::return_tail(frame);
+                crate::user::return_tail_after(frame, crate::thread::switch_if_designated);
             }
         } else if from_user {
             // (dirty state this hart has no claim for: the save's slow way takes the FP bookkeeping's lock for itself, `fp::entry_save`)
             crate::fp::entry_save(frame);
             let _ = crate::thread::timer_interrupt();
-            crate::thread::switch_if_designated();
-            crate::user::return_tail(frame);
+            crate::user::return_tail_after(frame, crate::thread::switch_if_designated);
         } else if crate::thread::timer_interrupt() && !crate::thread::idle_interrupted() {
             // (over the idle thread the switch is its loop's, with no lock: `thread::idle_interrupted`; over any other kernel code the switch takes
             // no lock either, OSP7: the interrupted thread's lock depth, if it holds the object lock, goes with it, `thread::reschedule`)
@@ -723,8 +719,7 @@ fn ipi_trap(frame: &mut TrapFrame) {
             }
             // (OSP7: the save, the switch and the return with no lock in the steady state)
             crate::fp::entry_save(frame);
-            crate::thread::reschedule_this_hart();
-            crate::user::return_tail(frame);
+            crate::user::return_tail_after(frame, crate::thread::reschedule_this_hart);
         } else if crate::thread::reschedule_fast() && !crate::thread::idle_interrupted() {
             // interrupted kernel code and the hart must switch (not over the idle thread, whose loop makes the switch with no lock as soon as this
             // returns: `thread::idle_interrupted`): with no lock either, OSP7 (the interrupted thread's lock depth goes with it, `thread::reschedule`)
@@ -767,7 +762,7 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
     }
     if !online {
         // A hart that is going offline, or is offline, still takes its file's messages: the identities it retires after its routes
-        // moved, and a message that reached one first (IOMMU4, IOMMU-SPEC 8.5). That is work under the lock, and a thread it wakes is
+        // moved, and a message that reached one first (IOMMU4, IOMMU-SPEC 8.5). That is work under the route table's lock, and a thread it wakes is
         // placed on an online hart and poked like any wake; this hart does not schedule or service the heap from it (it is draining or
         // parked, and a switch made here left a runnable thread unserved). The inter-hart part then takes its usual path.
         crate::aia::deliver(crate::user::irq_fired);
@@ -784,12 +779,18 @@ fn external_trap(frame: &mut TrapFrame, from_user: bool) {
         crate::fp::entry_save(frame);
     }
     let any = crate::aia::deliver(crate::user::irq_fired);
-    if (any || reasons & crate::percpu::IPI_RESCHED != 0) && crate::thread::scheduler_ready() {
-        crate::thread::reschedule_this_hart();
-    }
+    let switch =
+        (any || reasons & crate::percpu::IPI_RESCHED != 0) && crate::thread::scheduler_ready();
     if from_user {
-        crate::user::return_tail(frame);
+        crate::user::return_tail_after(frame, || {
+            if switch {
+                crate::thread::reschedule_this_hart();
+            }
+        });
     } else {
+        if switch {
+            crate::thread::reschedule_this_hart();
+        }
         crate::heap::service();
     }
 }

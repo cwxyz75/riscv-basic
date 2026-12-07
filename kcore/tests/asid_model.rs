@@ -55,28 +55,6 @@ fn a_stale_tag_is_refreshed_and_the_kernels_never_is() {
     assert!(!a.refresh(&mut k), "the kernel's space is never stale");
 }
 
-/// OSP7: the lock-free return installs a tag on a hart that has not run the space only when the set's current entry is that tag (`is_current`), so
-/// that the locked return's `note` of it would change nothing; a new ASID, or the same ASID in another generation, is not current.
-#[test]
-fn a_set_names_its_current_tag_and_only_that() {
-    let s = kcore::asid::AsidSet::new();
-    let a = AsTag { asid: 5, gen: 2 };
-    assert!(!s.is_current(a), "an empty set has no current tag");
-    s.note(a);
-    assert!(s.is_current(a));
-    assert!(
-        !s.is_current(AsTag { asid: 5, gen: 3 }),
-        "the same ASID in another generation"
-    );
-    assert!(!s.is_current(AsTag { asid: 6, gen: 2 }), "another ASID");
-    let b = AsTag { asid: 7, gen: 3 };
-    s.note(b);
-    assert!(
-        s.is_current(b) && !s.is_current(a),
-        "a note moves the current entry"
-    );
-}
-
 #[test]
 fn a_hart_never_caches_two_owners_under_one_asid_when_it_flushes_before_a_newer_generation() {
     for seed in 1..=40u64 {

@@ -429,9 +429,10 @@ fn tail(frame: &mut crate::trap::TrapFrame, cx: &Ctx) {
 fn full_tail(frame: &mut crate::trap::TrapFrame) {
     FULL_TAILS.fetch_add(1, Ordering::Relaxed);
     // (a thread this call woke onto this hart for a hand-off runs now, as after a quiet `futex_wake`)
-    thread::switch_if_designated();
-    super::calls::cow_sync();
-    super::return_tail(frame);
+    super::return_tail_after(frame, || {
+        thread::switch_if_designated();
+        super::calls::cow_sync();
+    });
 }
 
 /// A call over the view and the caller's table read with no lock (`Lookup`), in one pin: `event_signal`, `socket_shutdown`.

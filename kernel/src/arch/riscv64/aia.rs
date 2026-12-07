@@ -539,7 +539,7 @@ fn ask(file: usize) {
     }
 }
 
-/// Has this hart's file work to do (identities to open or retire)? The trap path takes the lock for it.
+/// Has this hart's file work to do (identities to open or retire)? The trap path then calls `deliver`, which does it under the route table's lock.
 pub fn has_work() -> bool {
     this_file()
         .and_then(work_flag)
@@ -750,15 +750,19 @@ fn move_locked(t: &mut Table, irq: u32, at: Place, hart: u16) {
 /// Aim source `irq` at its identity and unmask it.
 fn aim_and_unmask(irq: u32) {
     // (no route, or one whose identity its hart has not opened yet, which aims and unmasks it when it does: the source stays masked)
-    let Some(Some(p)) = with_table(|t| {
-        t.at.get(irq as usize)
-            .copied()
-            .flatten()
-            .filter(|&p| matches!(t.ids.slot(p), Some(Slot::Live { .. })))
+    // (the aim in the same section as the look: a delivery calls this with no other lock since OSP7, and an `opened` or a move on another hart that
+    // re-aims the source in between would otherwise be overwritten with the identity it retires, OSP7 review finding 4)
+    let Some(Some(_)) = with_table(|t| {
+        let p =
+            t.at.get(irq as usize)
+                .copied()
+                .flatten()
+                .filter(|&p| matches!(t.ids.slot(p), Some(Slot::Live { .. })))?;
+        aim(irq, p);
+        Some(p)
     }) else {
         return;
     };
-    aim(irq, p);
     // (an edge-triggered kernel source is not re-pended: `setipnum` latches an edge source whatever its line, so it would fire once
     // more for every time it was unmasked; an edge that came while it was masked is already pending)
     let repend = !kernel_edge(irq);
