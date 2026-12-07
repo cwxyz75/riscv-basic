@@ -682,8 +682,10 @@ fn slot_table_growth() -> Outcome {
         }
         Ok(())
     })();
-    let chunks = sys::debug_stat(342).wrapping_sub(chunks0);
+    // (takes before chunks: a growth is counted as its lock is taken and its chunk stored later under it, so read in this order a growth on another
+    // hart between the two reads adds to the chunks, never to the takes alone)
     let takes = LockTakes::read(313, SLOT_GROW).wrapping_sub(takes0);
+    let chunks = sys::debug_stat(342).wrapping_sub(chunks0);
     let n = held.len();
     for h in held {
         sys::handle_close(h);

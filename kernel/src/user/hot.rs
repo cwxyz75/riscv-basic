@@ -1384,8 +1384,8 @@ struct Made {
 /// The creating calls with no `OBJ0` (OSP5): `channel_create(job)`, `event_create(job)`, `port_create(job)`, `timer_create(job)` and a non-LARGE
 /// `vmo_create(bytes, job, flags)`. In order: a memory-pressure level other than NORMAL falls back (SFU7: the full path's creation asks for a pass);
 /// a VMO's arguments are looked at (any refusal falls back: the full path reports it first); the payer (`hot_payer`: 0 the caller's own job, read
-/// from its process's header with no lock; a job handle looked up with no lock, its BAD_HANDLE, WRONG_TYPE and ACCESS_DENIED answered here; the
-/// policy's admission, `Jobs::admit`, a refusal of which falls back); then everything allocated **before any lock** (the slots, the queues or the
+/// from its process's header with no lock; a job handle resolved under the caller's `HT`, its BAD_HANDLE, WRONG_TYPE and ACCESS_DENIED answered here;
+/// the policy's admission and a use of the job held to the end of the call, `payer_take`/`payer_give`, a refusal of which falls back); then everything allocated **before any lock** (the slots, the queues or the
 /// slab, a timer's room in the queues and its hart, a VMO's store half in a memory session of its own); then the creation under the caller's `HT` in
 /// one pin (`hot::*_create`: a refusal is `Full` with nothing changed, and what was made before the locks is given back); then the wakes and this
 /// hart's epoch work.

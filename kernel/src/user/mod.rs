@@ -672,7 +672,10 @@ pub fn pager_leftovers() -> usize {
             .iter()
             .filter(|&&o| ipc::pager_end(&s.objs, o).is_some())
             .count();
-        s.pagers.waits().saturating_add(ends)
+        s.pagers
+            .waits()
+            .saturating_add(ends)
+            .saturating_add(s.pagers.count())
     })
 }
 
