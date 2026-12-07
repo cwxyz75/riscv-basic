@@ -185,6 +185,83 @@ pub fn stack_pointer() -> usize {
     p
 }
 
+/// Write `v` to each of the `n` words at `p`, every one of them (eight a turn, in one loop of the machine's own: the kernel stacks' poison, `kstack`,
+/// which a debug build's word-at-a-time loop made a few instructions a word).
+///
+/// # Safety
+/// The `n` words from `p` are writable, `p` is aligned to eight bytes, and nothing else uses them meanwhile.
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the caller's words, so p + 8n does not wrap
+pub unsafe fn fill_words(p: *mut u64, n: usize, v: u64) {
+    let start = p as usize;
+    let end8 = start + (n & !7) * 8;
+    let end = start + n * 8;
+    // SAFETY: the caller's contract: `[start, end)` is the caller's writable, aligned words; the loop writes exactly those, nothing else.
+    unsafe {
+        asm!(
+            "1: bgeu {p}, {e8}, 2f",
+            "sd {v}, 0({p})", "sd {v}, 8({p})", "sd {v}, 16({p})", "sd {v}, 24({p})",
+            "sd {v}, 32({p})", "sd {v}, 40({p})", "sd {v}, 48({p})", "sd {v}, 56({p})",
+            "addi {p}, {p}, 64",
+            "j 1b",
+            "2: bgeu {p}, {e}, 3f",
+            "sd {v}, 0({p})",
+            "addi {p}, {p}, 8",
+            "j 2b",
+            "3:",
+            p = inout(reg) start => _,
+            e8 = in(reg) end8,
+            e = in(reg) end,
+            v = in(reg) v,
+            options(nostack),
+        );
+    }
+}
+
+/// The index of the first of the `n` words at `p` that is not `v`, or `n` when every one is (each word read: the check of a kernel stack's poison,
+/// `kstack`; eight a turn, as [`fill_words`]).
+///
+/// # Safety
+/// The `n` words from `p` are readable and `p` is aligned to eight bytes.
+#[inline(never)]
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: the caller's words, so p + 8n does not wrap, and the scan stops inside them
+pub unsafe fn first_word_not(p: *const u64, n: usize, v: u64) -> usize {
+    let start = p as usize;
+    let end8 = start + (n & !7) * 8;
+    let end = start + n * 8;
+    let at: usize;
+    // SAFETY: the caller's contract: `[start, end)` is readable and aligned; the loop reads only those words. A mismatch inside a block of eight
+    // goes to the one-word loop from the block's start, which stops at it.
+    unsafe {
+        asm!(
+            "1: bgeu {p}, {e8}, 2f",
+            "ld {t}, 0({p})", "bne {t}, {v}, 2f",
+            "ld {t}, 8({p})", "bne {t}, {v}, 2f",
+            "ld {t}, 16({p})", "bne {t}, {v}, 2f",
+            "ld {t}, 24({p})", "bne {t}, {v}, 2f",
+            "ld {t}, 32({p})", "bne {t}, {v}, 2f",
+            "ld {t}, 40({p})", "bne {t}, {v}, 2f",
+            "ld {t}, 48({p})", "bne {t}, {v}, 2f",
+            "ld {t}, 56({p})", "bne {t}, {v}, 2f",
+            "addi {p}, {p}, 64",
+            "j 1b",
+            "2: bgeu {p}, {e}, 3f",
+            "ld {t}, 0({p})",
+            "bne {t}, {v}, 3f",
+            "addi {p}, {p}, 8",
+            "j 2b",
+            "3:",
+            p = inout(reg) start => at,
+            e8 = in(reg) end8,
+            e = in(reg) end,
+            v = in(reg) v,
+            t = out(reg) _,
+            options(nostack, readonly),
+        );
+    }
+    (at - start) / 8
+}
+
 pub fn thread_pointer() -> usize {
     let p: usize;
     // SAFETY: reads `tp`; no memory is touched.
