@@ -268,6 +268,12 @@ os-models-shuttle:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_vectors_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test port_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test observer_concurrency --test hot_concurrency --target-dir target/shuttle
+	# OSP5: creation and the last close with no OBJ0 on several harts (makers and a looker; a hot creation's payer against the close of its job's last handle and a
+	# job_create; lock-free admission beside the full path's admission, creation and promise; a hot creation racing a sweep's start), and its two negative controls
+	# (the payer resolved with no use of the job kept; no room kept for the full path's admissions)
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hot_create_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-payer-unheld was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-payer-unheld --test hot_create_concurrency --target-dir target/neg-shuttle a_hot_creation_charges_the_job
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hot-admit-no-slack was not caught by hot_create_concurrency (shuttle)' cargo test -p kcore --release --features fault-hot-admit-no-slack --test hot_create_concurrency --target-dir target/neg-shuttle lock_free_admission
 
 # Miri needs a nightly toolchain with the miri component (rustup toolchain install
 # nightly --profile minimal --component miri); CI runs it, `make check` does not.

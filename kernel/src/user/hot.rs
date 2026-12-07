@@ -24,10 +24,12 @@
 //! its fallbacks after the send (an interrupt, a kill, a stop, a reply whose copy failed, a re-registration with no room) end on the full path's reply
 //! half (`waits::call_reply`, under `OBJ0`), which reports as the full call always has.
 //!
-//! **Creation and the last close (OSP5 item 5).** A create resolves its payer (the caller's job, or the one a `JOB` handle names, `payer_job`) with no
-//! lock, makes its slots and queues before `HT` (`CreateRoom`, given back if unused), and then under `HT` and one pin admits, charges the job under
+//! **Creation and the last close (OSP5 item 5).** A create resolves its payer (the caller's job, or the one a `JOB` handle names) under `HT` and
+//! keeps a use of the job until the call ends (`payer_take`, `payer_give`: a job's ledger slot is reused once its record is freed), makes its slots
+//! and queues before `HT` (`CreateRoom`, given back if unused), and then under `HT` and one pin admits, charges the job under
 //! `JOBS`, places and inserts (SW1). A close removes the handle under `HT` and, when it was the last reference of an object `release_hot` finds
-//! simple (no handles queued in it, no close watch, no observer registration, not a CPU-clock timer), destroys it in the same pin; the credit back to
+//! simple (`hot_ok`: a kind the hot path destroys, no handles queued in it, no close watch, not tracked, not a CPU-clock timer), destroys it in the same
+//! pin, its observers drained and its bindings told in place (`View::destroyed`); the credit back to
 //! the job (`JOBS`), a VMO's store and the body's drop come after every lock. A close the hot path finds not simple pushes the release into the
 //! answer, which ends on the full path's bounded release (`finish_full`, under `OBJ0`): the handle is already gone, so the close is never made twice.
 //!
@@ -1382,7 +1384,10 @@ fn create_hot(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         Ok(None) => return Out::Fallback,
         Err(s) => return Out::Done(fail(s)),
     };
-    let Some(r) = create_made(cx, ans, n, &a, payer) else {
+    let made = create_made(cx, ans, n, &a, payer);
+    // (the use of the job `hot_payer` took, given back on every path: the charge, if any, was made while it was held)
+    hot::payer_give(&mut kmem::lazy_jobs(), payer);
+    let Some(r) = made else {
         return Out::Fallback;
     };
     deliver(cx, ans, false);
@@ -1474,25 +1479,29 @@ fn create_locked(
     }
 }
 
-/// The payer of a hot creation (AC4, SYSCALLS.md P5): `value` 0 is the caller's own job (its process's header, read in a pin with no lock: OSP5
-/// item 3); any other value a job handle with MANAGE, looked up in the caller's table with no lock (`Err`: BAD_HANDLE, WRONG_TYPE or ACCESS_DENIED,
-/// the call's answer). Then the job's creation policy admits `kind` (`Jobs::admit`, one take of `JOBS`). `Ok(None)`: the full path (no published
-/// process, or the policy refused: the full path answers in its order). A frame of its own (KT13).
+/// The payer of a hot creation (AC4, SYSCALLS.md P5), resolved under the caller's `HT` and held (`hot::payer_take`): `value` 0 is the caller's own
+/// job (its process's header, read in a pin with no lock: OSP5 item 3); any other value a job handle with MANAGE, looked up in the caller's table
+/// under its lock (`Err`: BAD_HANDLE, WRONG_TYPE or ACCESS_DENIED, the call's answer). Then, in one take of `JOBS` (after `HT`), the job's creation
+/// policy admits `kind` (`Jobs::admit`) and a use of the job is taken, which [`create_hot`] gives back (`hot::payer_give`) on every path after the
+/// creation: so a close of the job's last handle and a `job_create` that reuses its ledger slot cannot move the charge to another job (review of
+/// OSP5, finding 1). `Ok(None)`: the full path (no published process, or the policy refused: the full path answers in its order; no use is held).
+/// A frame of its own (KT13).
 #[inline(never)]
 fn hot_payer(cx: &Ctx, value: u64, kind: u64) -> Result<Option<kcore::job::Payer>, Status> {
     let Some(pid) = super::current_pid() else {
         return Ok(None);
     };
-    let job = {
-        let pin = klock::kdomain::pin();
-        let Some(own) = super::proc_head(pid, &pin).map(|p| p.job()) else {
-            return Ok(None);
-        };
-        hot::payer_job(cx.shared.cells(), cx.ht, own, value)?
+    let g = cx.ht.lock();
+    let pin = klock::kdomain::pin();
+    let Some(own) = super::proc_head(pid, &pin).map(|p| p.job()) else {
+        return Ok(None);
     };
-    let mut lazy = kmem::lazy_jobs();
-    let jobs: &mut dyn kcore::job::JobsAt = &mut lazy;
-    Ok(jobs.at(|j| j.admit(job, kind)).ok())
+    hot::payer_take(
+        cx.shared.cells(),
+        &g,
+        (own, value, kind),
+        &mut kmem::lazy_jobs(),
+    )
 }
 
 /// What a hot creation makes before its locks besides its room (`Made`): a timer's room in every hart's queue, a VMO's store half. `None`: no queues

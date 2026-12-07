@@ -660,7 +660,12 @@ pub struct Shared<T: Object> {
 /// How far short of the object cap and of the koids' end a lock-free creation ([`Shared::create`]) stops (OSP5): at least the most objects one
 /// call of the full path admits at once (`Registry::admit(n)` and `reserve_for(n)`: one or two, a channel's or a socket's pair), so an admission of
 /// the full path, made under `OBJ0` while lock-free creations run, still holds when its objects are made.
+#[cfg(not(feature = "fault-hot-admit-no-slack"))]
 pub const CREATE_SLACK: usize = 64;
+/// Negative control (`fault-hot-admit-no-slack`, `hot_create_concurrency`'s full-path model must fail with it): no room kept for the full path's
+/// admissions, so a lock-free creation between a full-path admission (or promise) and its creation carries `live + promised` past the cap.
+#[cfg(feature = "fault-hot-admit-no-slack")]
+pub const CREATE_SLACK: usize = 0;
 
 /// The room the full path keeps in the destruction lists over the objects it admits (`Registry::reserve_tables`, OSP5): twice [`CREATE_SLACK`], so
 /// `list_room - promised - CREATE_SLACK` leaves the lock-free creations at least `CREATE_SLACK` objects of room after each growth.
@@ -787,15 +792,22 @@ impl<T: Object> Shared<T> {
 
     /// The admission of `n` lock-free creations (OSP5, [`Shared::create`]): `live` moved up by `n` in one compare-and-swap if it stays at or below
     /// `min(cap, list_room) - promised - CREATE_SLACK`. False, and nothing changed, otherwise.
+    ///
+    /// The limit is read again at every attempt of the compare-and-swap (inside its closure), so a promise, a cap or a growth of the lists made
+    /// before an attempt is seen by it. One made between an attempt's reads and its swap is not (the swap covers `live` alone): that is one
+    /// promise at most (the full path promises one at a time, under `OBJ0`) or a cap or room that moved by the full path's own admission, both
+    /// within [`CREATE_SLACK`], which is the room kept for exactly this window.
     pub(crate) fn admit_live(&self, n: usize) -> bool {
-        let promised = self.promised.load(SeqCst);
-        let limit = self
-            .cap
-            .load(SeqCst)
-            .min(self.list_room.load(SeqCst))
-            .saturating_sub(promised)
-            .saturating_sub(CREATE_SLACK);
-        update_usize(&self.live, |l| l.checked_add(n).filter(|&t| t <= limit)).is_ok()
+        update_usize(&self.live, |l| {
+            let limit = self
+                .cap
+                .load(SeqCst)
+                .min(self.list_room.load(SeqCst))
+                .saturating_sub(self.promised.load(SeqCst))
+                .saturating_sub(CREATE_SLACK);
+            l.checked_add(n).filter(|&t| t <= limit)
+        })
+        .is_ok()
     }
 
     /// An admission ([`Shared::admit_live`]) given back: no object was made.
@@ -806,10 +818,11 @@ impl<T: Object> Shared<T> {
     /// `n` koids for lock-free creations, the first of them (OSP5, CNT1): `None`, and nothing taken, within [`CREATE_SLACK`] and the promised objects of
     /// the koids' end.
     pub(crate) fn take_koids(&self, n: usize) -> Option<u64> {
-        let koid_limit = u64::MAX
-            .saturating_sub(self.promised.load(SeqCst) as u64)
-            .saturating_sub(CREATE_SLACK as u64);
+        // (the limit read again at every attempt, as `admit_live` does)
         update_u64(&self.next_koid, |k| {
+            let koid_limit = u64::MAX
+                .saturating_sub(self.promised.load(SeqCst) as u64)
+                .saturating_sub(CREATE_SLACK as u64);
             k.checked_add(n as u64).filter(|&t| t <= koid_limit)
         })
         .ok()

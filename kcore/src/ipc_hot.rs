@@ -24,8 +24,8 @@
 //! restores them, a failed write of a read's handle numbers puts them back. The one place a reference could be left over (a failed copy whose channel
 //! end was destroyed meanwhile, so the message is gone) does not release it here: it is put in the answer (`Answer::release`) for the full path to
 //! release, as the removed handles whose bindings must end are (`Answer::gone`). Only [`close`] destroys, and only a simple object
-//! (`object::release_hot`: its last reference, no handles queued in it, no close watch, no observer registration, a timer only on the monotonic clock
-//! with the queues at hand); anything else it pushes into the answer for the full path's release. The destruction is the full path's, step for step
+//! (`object::release_hot`: its last reference, a kind it destroys, no handles queued in it, no close watch, not tracked, a timer only on the
+//! monotonic clock with the queues at hand; its observers are drained and its bindings told in place, `View::destroyed`); anything else it pushes into the answer for the full path's release. The destruction is the full path's, step for step
 //! (KT9: it allocates nothing; the registry's lists hold room for every live object, `Shared::list_room`), and its credit is handed back in
 //! [`Closed`] for the caller to apply under `JOBS` after every lock. A hot creation that a job's quota refuses while credits are owed answers
 //! `Full(CreditsOwed)`, as a hot call does.
@@ -1291,29 +1291,53 @@ impl Drop for CreateRoom<'_> {
     }
 }
 
-/// The job a creating call charges (`ipc::payer_of` over the cells and the caller's table read with no lock, OSP5): 0 is the caller's own job `own`;
-/// any other value must be a job handle with MANAGE (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, in that order).
-pub fn payer_job(
+/// The payer of a creating call (`ipc::payer_of`'s order, OSP5), resolved **under the caller's `HT`** (`table` is the locked table) and **held**:
+/// `value` 0 is the caller's own job `own`; any other value must be a job handle with MANAGE (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, in that order,
+/// the call's answer). Then, in one take of the ledger (`JOBS`, after `HT`), the job's creation policy admits `kind` (`Jobs::admit`; `Ok(None)` on a
+/// refusal: the full path answers in its order) and **a use of the job is taken** (`Jobs::retain`), which the caller gives back with
+/// [`payer_give`] on every path once the creation is made or refused.
+///
+/// Why held: a `JobId` is a slot of the ledger that is reused once the job's record is freed. The handle is found under `HT`, so no close of it can
+/// run meanwhile and its object (which holds a use of the job) is alive at the retain; after it, the record lives until `payer_give` whatever
+/// happens to the job's handles, so the charge made later (after `HT` was let go, or in a VMO's memory session before it) reaches the job the
+/// handle named and never a job made later in the same slot (review of OSP5, finding 1).
+pub fn payer_take(
     cells: &dyn SlotCells<KObj>,
-    table: &dyn Lookup,
-    own: JobId,
-    value: u64,
-) -> Result<JobId, Status> {
-    if value == 0 {
-        return Ok(own);
-    }
-    let (_, r) = resolve_in(
-        cells,
-        table,
-        Handle(value),
-        Some(abi::info::kind::JOB),
-        Rights::MANAGE,
-        |o, _| match o {
-            KObj::Job(j) => Ok(j.id),
-            _ => Err(Status::WrongType),
-        },
-    )?;
-    r
+    table: &HandleTable,
+    (own, value, kind): (JobId, u64, u64),
+    jobs: &mut dyn JobsAt,
+) -> Result<Option<Payer>, Status> {
+    let job = if value == 0 {
+        own
+    } else {
+        let (_, r) = resolve_in(
+            cells,
+            table,
+            Handle(value),
+            Some(abi::info::kind::JOB),
+            Rights::MANAGE,
+            |o, _| match o {
+                KObj::Job(j) => Ok(j.id),
+                _ => Err(Status::WrongType),
+            },
+        )?;
+        r?
+    };
+    Ok(jobs.at(|j| {
+        let p = j.admit(job, kind).ok()?;
+        #[cfg(not(feature = "fault-hot-payer-unheld"))]
+        j.retain(job);
+        Some(p)
+    }))
+}
+
+/// The use of the job [`payer_take`] took, given back (one take of the ledger, `JOBS`, with no other lock needed): the job's record is freed here
+/// if every other holder let it go meanwhile (its last handle closed and nothing charged to it).
+pub fn payer_give(jobs: &mut dyn JobsAt, payer: Payer) {
+    #[cfg(not(feature = "fault-hot-payer-unheld"))]
+    jobs.at(|j| j.release(payer.job()));
+    #[cfg(feature = "fault-hot-payer-unheld")]
+    let _ = (jobs, payer);
 }
 
 /// The admission of a hot creation of `n` objects of `kind` (each holding `extra` record bytes) charged to `payer` (OSP5), under the caller's `HT` and

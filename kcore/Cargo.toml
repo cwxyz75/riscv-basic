@@ -77,6 +77,12 @@ fault-iommu-msi-basic = ["iommucore/fault-msi-basic"]
 # `pci_virtio_blk_interrupts_through_msix` must fail under each.
 fault-vector-no-unmask = []
 fault-vector-no-repend = []
+# OSP5's negative controls (`hot_create_concurrency`, shuttle, must fail with each): the lock-free creations keep no room for the full path's
+# admissions (`CREATE_SLACK` 0: a hot creation between a full-path admission and its creation carries `live + promised` past the cap), and a hot
+# creation's payer resolved with no use of the job kept (a close of the job's last handle and a `job_create` between the resolution and the
+# charge let the charge reach the job that reused the record's slot).
+fault-hot-admit-no-slack = []
+fault-hot-payer-unheld = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

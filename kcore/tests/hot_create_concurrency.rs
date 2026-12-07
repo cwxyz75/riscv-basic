@@ -8,6 +8,20 @@
 //! Negative control (a mutation made by hand once, OSP5: a hot destruction that gives its slot back twice, or a creation's room that gives back a slot
 //! it used) is caught by the duplicate-id check; see the report of the change.
 //!
+//! Three more models (review of OSP5, findings 1 and 4):
+//! * `payer_model`: a hot `channel_create(hJ)` races the close of `hJ`, the job's last handle (its object destroyed on the full path and its use of
+//!   the job let go), and a `job_create` that may reuse the freed record's slot: the creation is charged to the job `hJ` named, or answers
+//!   BAD_HANDLE, or goes to the full path, and never charges the new job. Negative control `fault-hot-payer-unheld` (the payer resolved with no
+//!   use of the job kept) must fail it.
+//! * `admission_model`: two hot makers beside the full path's creations (`Registry::admit` and `create_charged` with a moment between them, and
+//!   `promise` then `create_promised`) under a mutex standing in for `OBJ0`, with the cap a few objects above the setup's: after every step of the
+//!   full path `live + promised` is within the cap and within the lists' room (KT9: every destruction finds room, `Shared::list_room`), and no
+//!   koid is handed out twice. Negative control `fault-hot-admit-no-slack` (`CREATE_SLACK` 0) must fail it.
+//! * `sweep_model`: hot creations racing a sweep's start (the roots shaded under the table's lock, which stands in for `HT` and for the kernel's
+//!   wait for every epoch section before the roots are read): nothing a hot creation made and inserted is freed (SW1: the born mark or the
+//!   root's shade). No negative control of its own: the two protections (the born mark of `Shared::place` and the shade of a new handle,
+//!   `fault-insert-no-shade`) each cover the other's interleavings here, so neither alone can be seen failing.
+//!
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hot_create_concurrency --target-dir target/shuttle
 #![cfg(shuttle)]
 
@@ -16,7 +30,7 @@ use kcore::handle::HandleTable;
 use kcore::ipc::hot::{self, CreateRoom};
 use kcore::ipc::{event_create, KObj, Kobjs};
 use kcore::job::{JobId, Jobs, JobsAt, Limits, Payer, Resource};
-use kcore::object::{ObjId, Shared};
+use kcore::object::{ObjId, Shared, CREATE_SLACK};
 use kcore::observe::{Answer, View};
 use kcore::timer::TimerSet;
 use shuttle::sync::Mutex;
@@ -172,4 +186,379 @@ fn model() {
 #[test]
 fn makers_and_a_looker_never_share_a_slot_or_a_koid_and_the_ledger_returns_to_zero() {
     shuttle::check_random(model, 3000);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// The payer of a hot creation held across the call (review of OSP5, finding 1).
+
+/// A hot `channel_create(hJ)` as the kernel makes it (`user::hot::create_hot`): the payer resolved and held under the caller's `HT`
+/// (`hot::payer_take`), the lock let go, the creation under `HT` again, the use given back (`hot::payer_give`). The job charged, or the call's
+/// answer when the handle was gone (BAD_HANDLE); `None` when the creation went to the full path (`Full`: a credit owed by the close, nothing
+/// changed).
+fn hot_create_payer(
+    shared: &Shared<KObj>,
+    table: &Mutex<HandleTable>,
+    jobs: &Arc<Mutex<Jobs>>,
+    hj: Handle,
+) -> Result<Option<JobId>, abi::status::Status> {
+    let timers = TimerSet::new();
+    let mut ledger = Ledger(jobs.clone());
+    let payer = {
+        let t = table.lock().unwrap();
+        hot::payer_take(
+            shared.cells(),
+            &t,
+            (JobId::ROOT, hj.0, abi::deny::CHANNEL),
+            &mut ledger,
+        )?
+        .expect("the policy admits channels")
+    };
+    // (the window the review found: the handle may be closed and the job's slot reused here)
+    thread::yield_now();
+    let made = {
+        let mut room = CreateRoom::channel(shared).unwrap();
+        let mut ans = Answer::new();
+        let mut t = table.lock().unwrap();
+        let mut v = view(shared, &timers, &mut ans);
+        hot::channel_create(&mut v, &mut t, &mut room, payer, &mut ledger)
+    };
+    hot::payer_give(&mut ledger, payer);
+    Ok(made.ok().map(|_| payer.job()))
+}
+
+/// The job handle's close (its last: the object destroyed on the full path, under the stand-in for `OBJ0`, and its use of the job let go as the
+/// kernel's `bury` does), then a `job_create` that may reuse the freed record's slot. The new job.
+fn close_job_and_make_another(
+    reg: &Mutex<Kobjs>,
+    table: &Mutex<HandleTable>,
+    jobs: &Arc<Mutex<Jobs>>,
+    hj: Handle,
+) -> JobId {
+    let shared = reg.lock().unwrap().shared().clone();
+    let timers = TimerSet::new();
+    let mut ans = Answer::new();
+    {
+        let mut t = table.lock().unwrap();
+        let mut v = view(&shared, &timers, &mut ans);
+        let mut c = hot::Closed::default();
+        hot::close(&mut v, &mut t, hj, &mut c).unwrap();
+        assert!(!c.destroyed(), "a job object is the full path's to destroy");
+    }
+    {
+        let mut r = reg.lock().unwrap();
+        for &o in ans.release().iter() {
+            r.release(o);
+        }
+        for dead in r.drain_dead() {
+            if let KObj::Job(j) = dead {
+                jobs.lock().unwrap().release(j.id);
+            }
+        }
+        kcore::ipc::settle(&mut r, &mut Ledger(jobs.clone()));
+    }
+    jobs.lock()
+        .unwrap()
+        .create(JobId::ROOT, Limits::UNLIMITED)
+        .unwrap()
+}
+
+fn payer_model() {
+    let mut reg = Kobjs::new();
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let mut t = HandleTable::new(16);
+    let hj = kcore::ipc::job_object_create(
+        &mut reg,
+        &mut t,
+        job,
+        abi::rights::Rights::JOB,
+        &mut kcore::ipc::Quota::new(&mut jobs, Payer::unpoliced(JobId::ROOT)),
+    )
+    .unwrap();
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new(reg));
+    let table = Arc::new(Mutex::new(t));
+    let jobs = Arc::new(Mutex::new(jobs));
+    let maker = {
+        let (s, t, j) = (shared.clone(), table.clone(), jobs.clone());
+        thread::spawn(move || hot_create_payer(&s, &t, &j, hj))
+    };
+    let closer = {
+        let (r, t, j) = (reg.clone(), table.clone(), jobs.clone());
+        thread::spawn(move || close_job_and_make_another(&r, &t, &j, hj))
+    };
+    let made = maker.join().unwrap();
+    let other = closer.join().unwrap();
+    let j = jobs.lock().unwrap();
+    // (the job made after the close: nothing of the creation is charged to it, whether or not it reused the old job's slot)
+    assert_eq!(
+        j.usage(other).unwrap().get(Resource::Objects),
+        0,
+        "a hot creation charged a job its caller held no handle to"
+    );
+    match made {
+        Ok(Some(charged)) => {
+            assert_eq!(charged, job, "the job the handle named is charged");
+            assert_ne!(other, job, "the held job's slot was reused");
+            assert_eq!(j.usage(job).unwrap().get(Resource::Objects), 2);
+        }
+        Ok(None) => {}
+        Err(s) => assert_eq!(s, abi::status::Status::BadHandle),
+    }
+}
+
+#[test]
+fn a_hot_creation_charges_the_job_its_handle_named_or_answers_bad_handle() {
+    shuttle::check_random(payer_model, 3000);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// Lock-free admission beside the full path's (review of OSP5, finding 4).
+
+/// The objects the stand-in for the kernel's backstop leaves above the setup's: the lock-free creations may make two (their mark is
+/// `cap - promised - CREATE_SLACK`), and the full path's admissions, made under the stand-in for `OBJ0` while those run, must still fit.
+const ABOVE: usize = 2;
+
+/// The objects the setup makes on the full path (they stay).
+const SETUP: usize = 12;
+
+/// The full path's checks, under the stand-in for `OBJ0`: the cap counts the live and the promised objects (CNT1, T257) and the lists keep room for
+/// each of them to be destroyed with nothing allocated (KT9: `list_room`, the least capacity of the lists a destruction pushes to).
+fn full_audit(r: &Kobjs) {
+    let want = r.live() + r.promised();
+    assert!(
+        want <= r.cap(),
+        "live {} + promised {} past the cap {}",
+        r.live(),
+        r.promised(),
+        r.cap()
+    );
+    assert!(
+        want <= r.shared().list_room(),
+        "a destruction would find no room in the lists (KT9): {want} > {}",
+        r.shared().list_room()
+    );
+}
+
+/// The full path, as its creating calls run under `OBJ0`: an object admitted (`Registry::admit`, its room made, `reserve_for`) and, after a
+/// moment in which the lock-free creations run on (shuttle's atomics are not the registry's, so the moment is a yield), made (`create_charged`);
+/// a promise made and, in a later hold, the promised object made (`promise`, `create_promised`); each followed by the audit; then both destroyed.
+/// The koids it made.
+fn full_creator(reg: Arc<Mutex<Kobjs>>) -> Vec<u64> {
+    let mut koids = Vec::new();
+    let made = {
+        let mut r = reg.lock().unwrap();
+        if r.admit(1).is_ok() && r.reserve_for(1).is_ok() {
+            thread::yield_now();
+            let o = r.create_charged(KObj::Vmo(8), None);
+            koids.push(r.koid(o).unwrap());
+            full_audit(&r);
+            Some(o)
+        } else {
+            None
+        }
+    };
+    let promised = {
+        let mut r = reg.lock().unwrap();
+        let p = r.promise().is_ok();
+        full_audit(&r);
+        p
+    };
+    thread::yield_now();
+    let kept = if promised {
+        let mut r = reg.lock().unwrap();
+        let o = r.create_promised(KObj::Vmo(9), None);
+        koids.push(r.koid(o).unwrap());
+        full_audit(&r);
+        Some(o)
+    } else {
+        None
+    };
+    let mut r = reg.lock().unwrap();
+    for o in [made, kept].into_iter().flatten() {
+        r.release(o);
+    }
+    let _ = r.drain_dead();
+    full_audit(&r);
+    koids
+}
+
+/// A hot maker: two events made (each may be refused at the mark: `Full`, nothing changed), then closed. The koids it made.
+fn hot_maker(shared: Arc<Shared<KObj>>, jobs: Arc<Mutex<Jobs>>, ep: Payer) -> Vec<u64> {
+    let timers = TimerSet::new();
+    let table = Mutex::new(HandleTable::new(8));
+    let mut ledger = Ledger(jobs);
+    let mut ans = Answer::new();
+    let mut hs = Vec::new();
+    let mut koids = Vec::new();
+    for _ in 0..2 {
+        let Ok(mut room) = CreateRoom::one(&shared) else {
+            continue;
+        };
+        let mut t = table.lock().unwrap();
+        let mut v = view(&shared, &timers, &mut ans);
+        if let Ok(h) = hot::event_create(&mut v, &mut t, &mut room, ep, &mut ledger) {
+            koids.push(shared.koid_of(t.get(h).unwrap().obj).unwrap());
+            hs.push(h);
+        }
+    }
+    for h in hs {
+        let mut t = table.lock().unwrap();
+        let mut v = view(&shared, &timers, &mut ans);
+        let mut c = hot::Closed::default();
+        hot::close(&mut v, &mut t, h, &mut c).unwrap();
+        if let Some(c) = c.credit {
+            kcore::ipc::apply_credit(&mut ledger, c);
+        }
+    }
+    koids
+}
+
+fn admission_model() {
+    let mut reg = Kobjs::new();
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
+    let mut lt = HandleTable::new(16);
+    // (twelve objects made first: with the cap a few above them the collector's overdue mark, half as much again as the threshold the cap sets,
+    // stays above the cap, so no creation is sent to the full path for a pass, under the negative control too)
+    let mut koids = Vec::new();
+    for _ in 0..SETUP {
+        let h = event_create(&mut reg, &mut lt).unwrap();
+        koids.push(reg.koid(lt.get(h).unwrap().obj).unwrap());
+    }
+    // (the lists hold room well past the cap, so the cap is the mark that binds; a pass is asked for, so the collector's threshold, which the
+    // cap lowers, does not send the creations to the full path: the overdue mark is half as much again)
+    reg.reserve_for(CREATE_SLACK + 16).unwrap();
+    reg.set_caps(
+        reg.live() + CREATE_SLACK + ABOVE,
+        abi::limits::MAX_IPC_BYTES,
+    );
+    reg.want_pass();
+    full_audit(&reg);
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new(reg));
+    let jobs = Arc::new(Mutex::new(jobs));
+    let mut hot_ts = Vec::new();
+    for _ in 0..2 {
+        let (s, j) = (shared.clone(), jobs.clone());
+        hot_ts.push(thread::spawn(move || hot_maker(s, j, ep)));
+    }
+    let full = {
+        let r = reg.clone();
+        thread::spawn(move || full_creator(r))
+    };
+    let mut hot_made = 0;
+    for t in hot_ts {
+        let k = t.join().unwrap();
+        hot_made += k.len();
+        koids.extend(k);
+    }
+    // (the first lock-free creation is always under the mark, so the model is never one of refusals alone)
+    assert!(hot_made >= 1, "no lock-free creation was made");
+    koids.extend(full.join().unwrap());
+    let n = koids.len();
+    koids.sort_unstable();
+    koids.dedup();
+    assert_eq!(koids.len(), n, "a koid was handed out twice");
+    let r = reg.lock().unwrap();
+    full_audit(&r);
+    assert_eq!(
+        r.live(),
+        SETUP,
+        "every object made was destroyed (the setup's are left)"
+    );
+    assert_eq!(r.promised(), 0);
+    assert_eq!(
+        jobs.lock()
+            .unwrap()
+            .usage(job)
+            .unwrap()
+            .get(Resource::Objects),
+        0
+    );
+}
+
+#[test]
+fn lock_free_admission_beside_the_full_path_keeps_the_cap_the_koids_and_the_lists_room() {
+    shuttle::check_random(admission_model, 3000);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+// A hot creation racing a sweep's start (SW1, review of OSP5, finding 4).
+
+/// The collector: a sweep begun with its roots pending (`sweep_begin_pending`), the maker's table shaded under its lock (the table's mutex stands in
+/// for both the caller's `HT` and the kernel's wait for every epoch section to end before the roots are read: a hot creation places and inserts in
+/// one hold of it, as the kernel does in one `HT` and one pin), the roots declared done and the sweep run to its end, under the stand-in for
+/// `OBJ0`.
+fn collector(reg: Arc<Mutex<Kobjs>>, table: Arc<Mutex<HandleTable>>) {
+    let mut r = reg.lock().unwrap();
+    assert!(r.sweep_begin_pending());
+    drop(r);
+    thread::yield_now();
+    {
+        let roots: Vec<ObjId> = table.lock().unwrap().objects().collect();
+        let mut r = reg.lock().unwrap();
+        for id in roots {
+            r.shade(id);
+        }
+        r.sweep_roots_done();
+    }
+    for _ in 0..64 {
+        let mut r = reg.lock().unwrap();
+        if let kcore::object::SweepStep::Done(_) = r.sweep_step(4) {
+            let _ = r.drain_dead();
+            return;
+        }
+    }
+    panic!("the sweep did not end in 64 slices");
+}
+
+fn sweep_model() {
+    let reg = Kobjs::new();
+    let mut jobs = Jobs::new();
+    let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
+    let cp = jobs.admit(job, abi::deny::CHANNEL).unwrap();
+    let shared = reg.shared().clone();
+    let reg = Arc::new(Mutex::new(reg));
+    let table = Arc::new(Mutex::new(HandleTable::new(16)));
+    let jobs = Arc::new(Mutex::new(jobs));
+    let col = {
+        let (r, t) = (reg.clone(), table.clone());
+        thread::spawn(move || collector(r, t))
+    };
+    {
+        let timers = TimerSet::new();
+        let mut ledger = Ledger(jobs.clone());
+        let mut ans = Answer::new();
+        for i in 0..2 {
+            let mut t = table.lock().unwrap();
+            let mut v = view(&shared, &timers, &mut ans);
+            if i == 0 {
+                let mut room = CreateRoom::one(&shared).unwrap();
+                hot::event_create(&mut v, &mut t, &mut room, ep, &mut ledger).unwrap();
+            } else {
+                let mut room = CreateRoom::channel(&shared).unwrap();
+                hot::channel_create(&mut v, &mut t, &mut room, cp, &mut ledger).unwrap();
+            }
+            drop(t);
+            thread::yield_now();
+        }
+    }
+    col.join().unwrap();
+    let r = reg.lock().unwrap();
+    let t = table.lock().unwrap();
+    for id in t.objects() {
+        assert!(
+            r.with_obj(id, |_| ()).is_some(),
+            "the sweep freed an object a hot creation made and inserted (SW1)"
+        );
+    }
+    assert_eq!(r.live(), 3, "nothing reachable was freed");
+}
+
+#[test]
+fn a_hot_creation_racing_a_sweeps_start_is_never_freed() {
+    shuttle::check_random(sweep_model, 3000);
 }
