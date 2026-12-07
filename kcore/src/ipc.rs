@@ -232,6 +232,16 @@ pub struct VectorRef {
 /// A device domain (IOMMU-SPEC 4): the domain's id in the kernel's store (`kcore::iodomain::DomainId::raw`), the job that pays for it
 /// (the object holds a use of it until its last handle goes: 4.5), and whether a fault record waits in its ring (DEVICE_FAULT, 7.4).
 /// The last handle destroys the domain (`needs_cleanup`).
+/// A pager object (MM9; OSP5 item 4, OD316): its id (the name its VMOs and its waits know it by, `kcore::pager::Pagers`, which finds the object by it) and
+/// the kernel's end of its request channel (a handle in the kernel's own table), the pager's own state under its `OBJ`. Set when the object is made and
+/// never changed; the object's destruction hands it to the owner's cleanup, which closes it (`ksys::pager::pager_destroyed`), so the end lives exactly as
+/// long as the pager object and nothing is allocated or looked up to find it (KT9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PagerObj {
+    pub id: u64,
+    pub end: Handle,
+}
+
 /// A job object (S4.5): the ledger id, of which it holds one use, and whether the job and every job below it have no process (the level signal
 /// NO_PROCESSES, T308), kept by `sync_job_signals` whenever a process is made or its teardown's last credit is done.
 pub struct JobObj {
@@ -634,8 +644,8 @@ pub enum KObj {
     Thread(ThreadObj),
     /// A thread's fault, offered to a handler (EX2).
     Exception(ExceptionObj),
-    /// A pager (MM9): the id of its state in `kcore::pager::Pagers`.
-    Pager(u64),
+    /// A pager (MM9): the id of its state in `kcore::pager::Pagers`, and the kernel's end of its request channel (OSP5 item 4).
+    Pager(PagerObj),
     Socket(SocketEnd),
     /// A port (its ready list, bindings and waiters are under its second lock: `PortQ`); the object keeps its display name.
     Port(crate::name::DisplayName),
@@ -4136,19 +4146,45 @@ pub fn interrupt_of(
 
 /// The source fired: returns true if `obj` is a live interrupt object for `irq` that was not
 /// already waiting for its ack (the caller has already masked the source).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a u64 claim counter
 pub fn interrupt_fire(reg: &mut Kobjs, obj: ObjId, irq: u32) -> bool {
-    // (the claim and its settle in one take of the object's lock: OSP4 review finding 4)
-    obj_settled(reg, obj, |o| match o {
-        KObj::Interrupt(i) if i.irq == irq && i.vector.is_none() => {
+    interrupt_fire_in(&mut reg.view(), obj, irq)
+}
+
+/// `interrupt_fire` over a view (the registry's own, or the external-interrupt path's, which holds no `OBJ0`: [`interrupt_fire_owner`]). The claim, the
+/// flag and the settle (the signal word, its observers into the view's answer, its bindings' ports under their `PORTQ`) are one take of the object's
+/// lock (OSP4 review finding 4). Allocates nothing: a wake the answer has no room for flags its observer's record owed (`Answer::owed`).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: a u64 claim counter
+pub fn interrupt_fire_in(v: &mut View<'_, KObj>, obj: ObjId, irq: u32) -> bool {
+    v.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Interrupt(i)) if i.irq == irq && i.vector.is_none() => {
             i.claims += 1;
             let first = !i.fired;
             i.fired = true;
-            Some((first, signals::INTERRUPT))
+            Settled {
+                out: first,
+                changed: true,
+                asserted: signals::INTERRUPT,
+                arrived: None,
+            }
         }
-        _ => None,
+        _ => refused(false),
     })
     .unwrap_or(false)
+}
+
+/// Wired source `irq` fired (the external-interrupt path, OSP5 item 4, OD316): the object `owners` names for it, if it is a live interrupt object of
+/// that source, counts the claim and asserts INTERRUPT under its own lock, through the view. No `OBJ0`, no handle table, nothing allocated: the owner
+/// is read from the source's word with no lock (`irqown`), and the object's own state, checked in the take, is the authority. True when it was not
+/// already waiting for its ack; false for a source no live object owns.
+pub fn interrupt_fire_owner(
+    v: &mut View<'_, KObj>,
+    owners: &crate::irqown::IrqOwners,
+    irq: u32,
+) -> bool {
+    match owners.owner(v.cells(), irq) {
+        Some(obj) => interrupt_fire_in(v, obj, irq),
+        None => false,
+    }
 }
 
 /// Acknowledge: BAD_STATE unless the source fired. Returns the source to unmask and the number
@@ -4983,18 +5019,19 @@ pub fn payer_of(reg: &Kobjs, table: &dyn Lookup, own: JobId, value: u64) -> Resu
     }
 }
 
-/// A pager object (MM9) with a handle in `table`, charged to `q`.
+/// A pager object (MM9) for pager `id`, whose request channel's kernel end is `end` (a handle in the kernel's table, which the object keeps: OSP5 item
+/// 4), with a handle in `table`, charged to `q`.
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn pager_object_create_in(
     reg: &mut Kobjs,
     table: &mut HandleTable,
-    id: u64,
+    (id, end): (u64, Handle),
     rights: Rights,
     q: &mut Quota,
 ) -> Result<(Handle, ObjId), Status> {
     create_room(reg, table, 1)?;
     q.objects(reg, 1, abi::deny::PAGER)?;
-    let obj = reg.create_charged(KObj::Pager(id), q.job());
+    let obj = reg.create_charged(KObj::Pager(PagerObj { id, end }), q.job());
     Ok((
         table.insert(reg, obj, rights).expect("room was checked"),
         obj,
@@ -5010,10 +5047,19 @@ pub fn pager_of(reg: &Kobjs, table: &dyn Lookup, h: Handle, need: Rights) -> Res
         Some(abi::info::kind::PAGER),
         need,
         |o| match o {
-            KObj::Pager(id) => Ok(*id),
+            KObj::Pager(p) => Ok(p.id),
             _ => Err(Status::WrongType),
         },
     )
+}
+
+/// The kernel's end of the request channel of pager object `obj` (`None`: not a live pager object), read under the object's lock (OSP5 item 4).
+pub fn pager_end(reg: &Kobjs, obj: ObjId) -> Option<Handle> {
+    reg.with_obj(obj, |o| match o {
+        KObj::Pager(p) => Some(p.end),
+        _ => None,
+    })
+    .flatten()
 }
 
 /// The VMO store id behind a VMO handle that carries `need`.

@@ -68,7 +68,6 @@ fn pager_room(
         .held_mut()
         .reserve(2)
         .map_err(|_| Status::NoMemory)?;
-    us.pager_ends.reserve(1).map_err(|_| Status::NoMemory)?;
     us.pagers.reserve_pager().map_err(|_| Status::NoMemory)?;
     Ok(payer)
 }
@@ -86,7 +85,6 @@ fn pager_make(
         objs,
         ktable,
         procs,
-        pager_ends,
         pagers,
         ..
     } = us;
@@ -98,10 +96,9 @@ fn pager_make(
         .handles
         .held_mut();
     let ch = pager_user_end(objs, (handles, ktable), (kernel_end, user_end))?;
-    let ph = pager_object(objs, (handles, ktable), &mut q, id, (ch, kernel_end))?;
+    let (ph, obj) = pager_object(objs, (handles, ktable), &mut q, id, (ch, kernel_end))?;
     us.next_pager = id.saturating_add(1);
-    pagers.create(id);
-    pager_ends.insert_reserved(id, kernel_end);
+    pagers.create(id, obj);
     Ok((ph, ch.0))
 }
 
@@ -124,8 +121,8 @@ fn pager_user_end(
     }
 }
 
-/// `pager_make`'s pager object and the caller's handle to it; on a refusal the caller's channel end and the kernel's go again. A frame of its own
-/// (KT13).
+/// `pager_make`'s pager object (which keeps the kernel's end of the channel: OSP5 item 4) and the caller's handle to it; on a refusal the caller's channel
+/// end and the kernel's go again. A frame of its own (KT13).
 #[inline(never)]
 fn pager_object(
     objs: &mut Kobjs,
@@ -133,9 +130,9 @@ fn pager_object(
     q: &mut Quota<'_>,
     id: u64,
     (ch, kernel_end): (Handle, Handle),
-) -> Result<u64, Status> {
-    match ipc::pager_object_create_in(objs, handles, id, Rights::PAGER, q) {
-        Ok((ph, _)) => Ok(ph.0),
+) -> Result<(u64, kcore::object::ObjId), Status> {
+    match ipc::pager_object_create_in(objs, handles, (id, kernel_end), Rights::PAGER, q) {
+        Ok((ph, obj)) => Ok((ph.0, obj)),
         Err(e) => {
             let _ = handles.close(objs, ch);
             let _ = ktable.close(objs, kernel_end);
@@ -388,13 +385,22 @@ pub fn pager_fail<M: PhysMem>(
     Ok(())
 }
 
-/// The last handle to a pager was closed: the waits for its pages fail, and the kernel's end of its channel goes.
-pub fn pager_destroyed<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, id: u64) {
-    pager_gone(us, mem, id);
-    if let Some(h) = us.pager_ends.remove(&id) {
-        let UserState { objs, ktable, .. } = us;
-        let _ = ktable.close(objs, h);
-    }
+/// The last handle to a pager was closed (`p` is the destroyed object's body, which kept the kernel's end of its channel: OSP5 item 4): the waits for its
+/// pages fail, and that end goes. Nothing is looked up to find the end, and nothing is allocated (KT9).
+pub fn pager_destroyed<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    p: ipc::PagerObj,
+) {
+    pager_gone(us, mem, p.id);
+    let UserState { objs, ktable, .. } = us;
+    let _ = ktable.close(objs, p.end);
+}
+
+/// The kernel's end of live pager `pager`'s request channel: in the pager's object, read under its lock (OSP5 item 4), the object found by the pager's id.
+/// `None` for a pager that is gone (dead or destroyed: nothing is written to it any more).
+pub fn pager_end(us: &UserState, pager: u64) -> Option<Handle> {
+    ipc::pager_end(&us.objs, us.pagers.object(pager)?)
 }
 
 /// A pager is dead: the waits for its pages fail, and if it was a swap area (T324) its I/O is undone and its window unpinned (`swap::swap_died`).
@@ -408,7 +414,7 @@ fn pager_gone<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pager:
 /// Write the requests of `pager` that have not been written yet (its channel was full), oldest first, until one does not fit. Returns the
 /// threads to wake if the pager's channel turned out to have no reader any more (every wait for its pages fails).
 pub fn pager_flush<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pager: u64) {
-    let Some(&end) = us.pager_ends.get(&pager) else {
+    let Some(end) = pager_end(us, pager) else {
         return;
     };
     if us.swap.is_area(pager) {
@@ -599,7 +605,7 @@ pub fn pager_wait_begin<M: PhysMem>(
     // (the VMO's section ends before the channel is looked at: OSP4 part 2)
     mem.end();
     // a pager whose channel has no reader is dead, whether or not it has anything to write
-    if let Some(&end) = us.pager_ends.get(&need.pager) {
+    if let Some(end) = pager_end(us, need.pager) {
         if ipc::channel_peer_closed(&us.objs, &us.ktable, end) {
             pager_gone(us, mem, need.pager);
             return Err(Status::PeerClosed);
@@ -610,20 +616,23 @@ pub fn pager_wait_begin<M: PhysMem>(
     Ok(())
 }
 
-/// The pagers whose request channel has lost its reader, as the scan finds them: every pager of `pager_ends` that is still alive and whose channel's user end
-/// is gone (KSC4: the index `reap_closed_channels` takes them from replaced this look at every pager; it stays as the oracle of the tests, and as the
-/// fallback should the log have lost an entry).
+/// The pagers whose request channel has lost its reader, as the scan finds them: every pager that is still alive and whose channel's user end is gone
+/// (KSC4: the index `reap_closed_channels` takes them from replaced this look at every pager; it stays as the oracle of the tests, and as the fallback
+/// should the log have lost an entry).
 pub fn closed_pagers_scan(us: &UserState) -> Vec<u64> {
     let mut v: Vec<u64> = us
-        .pager_ends
-        .iter()
-        .filter(|(p, h)| {
-            us.pagers.exists(**p) && ipc::channel_peer_closed(&us.objs, &us.ktable, **h)
-        })
-        .map(|(p, _)| *p)
+        .pagers
+        .live()
+        .filter(|&(_, o)| end_closed(us, o))
+        .map(|(p, _)| p)
         .collect();
     v.sort_unstable();
     v
+}
+
+/// Has pager object `o`'s request channel lost its reader?
+fn end_closed(us: &UserState, o: kcore::object::ObjId) -> bool {
+    ipc::pager_end(&us.objs, o).is_some_and(|h| ipc::channel_peer_closed(&us.objs, &us.ktable, h))
 }
 
 /// The pagers the index names (the registry's log of destroyed request-channel peers), kept only where the entry is not stale: the pagers
@@ -643,11 +652,7 @@ pub fn closed_pagers_indexed(us: &UserState) -> Vec<u64> {
 
 /// Is pager `p` alive with a request channel that has lost its reader?
 fn pager_is_closed(us: &UserState, p: u64) -> bool {
-    us.pagers.exists(p)
-        && us
-            .pager_ends
-            .get(&p)
-            .is_some_and(|h| ipc::channel_peer_closed(&us.objs, &us.ktable, *h))
+    us.pagers.object(p).is_some_and(|o| end_closed(us, o))
 }
 
 /// The next pager whose request channel the index says has lost its reader (`scan`: the log lost an entry, so look at every pager). A stale entry (the pager is
@@ -655,12 +660,10 @@ fn pager_is_closed(us: &UserState, p: u64) -> bool {
 fn next_closed_pager(us: &mut UserState, scan: bool) -> Option<u64> {
     if scan {
         return us
-            .pager_ends
-            .iter()
-            .find(|(p, h)| {
-                us.pagers.exists(**p) && ipc::channel_peer_closed(&us.objs, &us.ktable, **h)
-            })
-            .map(|(p, _)| *p);
+            .pagers
+            .live()
+            .find(|&(_, o)| end_closed(us, o))
+            .map(|(p, _)| p);
     }
     while let Some((_, tag)) = us.objs.closed_take(kcore::object::CLOSE_PAGER) {
         if pager_is_closed(us, tag) {
@@ -834,13 +837,9 @@ pub fn pager_send_notices<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAcces
         };
         let Some(n) = n else { continue };
         mem.end(); // (the notice's section ends before its channel is taken: OBJ comes first)
-        let UserState {
-            objs,
-            ktable,
-            pager_ends,
-            ..
-        } = us;
-        let sent = pager_ends.get(&n.pager).is_some_and(|&end| {
+        let end = pager_end(us, n.pager);
+        let UserState { objs, ktable, .. } = us;
+        let sent = end.is_some_and(|end| {
             if ipc::channel_peer_closed(objs, ktable, end) {
                 return false;
             }

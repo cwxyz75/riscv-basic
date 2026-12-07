@@ -49,7 +49,7 @@ fn waits_supplies_failures_cancels_and_destroys_allocate_nothing() {
         p.reserve_room(40).unwrap();
         for id in 1..=3u64 {
             p.reserve_pager().unwrap();
-            p.create(id);
+            p.create(id, kcore::object::ObjId::from_words([0, 1]).unwrap());
         }
         let mut spent = 0;
         let mut live = [true; 3];
@@ -86,7 +86,7 @@ fn a_refused_reservation_changes_nothing_and_a_wait_without_room_reports_no_memo
     let mut p = Pagers::new();
     p.reserve_room(4).unwrap();
     p.reserve_pager().unwrap();
-    p.create(1);
+    p.create(1, kcore::object::ObjId::from_words([0, 1]).unwrap());
     FAILING.with(|c| c.set(true));
     let refused = p.reserve_room(5000).is_err();
     FAILING.with(|c| c.set(false));

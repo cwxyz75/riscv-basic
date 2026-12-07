@@ -2172,7 +2172,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             && irq::without(|| {
                 let paid = any_state(|s| {
                     s.objs.owed() == 0 && {
-                        ksys::exception::reap_closed_job_channels(s);
+                        ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
                         s.objs.owed() == 0
                     }
                 });
@@ -2189,7 +2189,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
             // (EX2) a job exception channel whose user end was just closed: the kernel's end goes (one test of an empty table otherwise); its release is
             // bounded too (KW1), and what it leaves owed is paid the same way
             if locked_state(|s| {
-                ksys::exception::reap_closed_job_channels(s);
+                ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
                 s.objs.owed() > 0
             }) {
                 while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
@@ -2373,7 +2373,7 @@ fn dispatch_in(
     let UserState {
         objs,
         procs,
-        irq_objs,
+        irq_owners,
         dtb_vmo,
         ..
     } = s;
@@ -2386,7 +2386,7 @@ fn dispatch_in(
     if let Some(r) = narrow_sections(objs, p, n, a, staged) {
         return r;
     }
-    wide_sections(objs, irq_objs, dtb, p, n, a, out)
+    wide_sections(objs, irq_owners, dtb, p, n, a, out)
 }
 
 /// The calls `narrow_sections` left: the kernel's own (before the section over memory, which they do not need), then the `ksys` calls over the
@@ -2394,7 +2394,7 @@ fn dispatch_in(
 #[inline(never)]
 fn wide_sections(
     objs: &mut ipc::Kobjs,
-    irq_objs: &mut [Option<kcore::object::ObjId>],
+    irq_owners: &kcore::irqown::IrqOwners,
     dtb: Option<(u64, u64)>,
     p: &mut ksys::Process,
     n: usize,
@@ -2406,7 +2406,7 @@ fn wide_sections(
         nr::SYSTEM_SET_PLACEMENT => set_placement_call(objs, p, a),
         nr::RESOURCE_DTB => resource_dtb_call(objs, dtb, p, a),
         nr::TIMER_SET => timer_set_call(objs, p, a),
-        nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_objs, p, a),
+        nr::INTERRUPT_CREATE => interrupt_create_call(objs, irq_owners, p, a),
         nr::INTERRUPT_DELIVER_HERE => interrupt_deliver_here_call(objs, p, a),
         nr::INTERRUPT_ACK => interrupt_ack_call(objs, p, a),
         _ => ksys_section(objs, p, n, a, out).unwrap_or_else(|| fail(Status::BadSyscall)),
@@ -2676,15 +2676,14 @@ fn scrubbed_dtb(blob: &[u8]) -> Option<Vec<u8>> {
 #[inline(never)]
 fn interrupt_create_call(
     objs: &mut ipc::Kobjs,
-    irq_objs: &mut [Option<kcore::object::ObjId>],
+    irq_owners: &kcore::irqown::IrqOwners,
     p: &mut ksys::Process,
     a: [u64; 6],
 ) -> Reply {
-    let (irq, payer) = match interrupt_create_check(objs, irq_objs, p, a) {
+    let (irq, payer) = match interrupt_create_check(objs, irq_owners, p, a) {
         Ok(x) => x,
         Err(e) => return fail(e),
     };
-    let slot = irq as usize;
     // an identity on the calling hart's interrupt file first (IOMMU4: the kernel's choice, never source + 1), then the object
     if let Err(e) = crate::aia::take(irq as u32) {
         return fail(e);
@@ -2693,9 +2692,8 @@ fn interrupt_create_call(
         ipc::interrupt_object_create_in(objs, p.handles.held_mut(), irq as u32, q)
     }) {
         Ok((hd, obj)) => {
-            if let Some(s) = irq_objs.get_mut(slot) {
-                *s = Some(obj);
-            }
+            // (OSP5 item 4: the source's word names the object before the source is unmasked; the external-interrupt path reads it with no lock)
+            irq_owners.set(irq as u32, obj);
             crate::aia::enable(irq as u32);
             Ok((Some(hd.0), None))
         }
@@ -2713,7 +2711,7 @@ fn interrupt_create_call(
 #[inline(never)]
 fn interrupt_create_check(
     objs: &ipc::Kobjs,
-    irq_objs: &[Option<kcore::object::ObjId>],
+    irq_owners: &kcore::irqown::IrqOwners,
     p: &ksys::Process,
     a: [u64; 6],
 ) -> Result<(u64, kcore::job::Payer), Status> {
@@ -2723,11 +2721,12 @@ fn interrupt_create_check(
     if irq == 0 || irq > u64::from(u32::MAX) || !crate::aia::irq_allowed(irq as u32) {
         return Err(Status::InvalidArgs);
     }
-    let Some(&current) = irq_objs.get(irq as usize) else {
+    if !irq_owners.has(irq as u32) {
         return Err(Status::InvalidArgs);
-    };
-    let owned = matches!(current, Some(o)
-        if ipc::interrupt_owns(objs, o, irq as u32));
+    }
+    let owned = irq_owners
+        .owner(objs.shared().cells(), irq as u32)
+        .is_some_and(|o| ipc::interrupt_owns(objs, o, irq as u32));
     if owned {
         return Err(Status::BadState);
     }

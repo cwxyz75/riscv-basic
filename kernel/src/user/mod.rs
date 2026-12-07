@@ -81,6 +81,26 @@ pub(crate) fn obj_shared() -> Option<&'static kcore::object::Shared<kcore::ipc::
     unsafe { p.as_ref() }
 }
 
+/// The owner of each interrupt source (OSP5 item 4), kept for good once `fresh_state` sized it: what the external-interrupt path reads with no lock
+/// (`irq_fired`).
+static IRQ_OWNERS: core::sync::atomic::AtomicPtr<kcore::irqown::IrqOwners> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The owners of the interrupt sources, once the user state is made.
+pub(crate) fn irq_owners() -> Option<&'static kcore::irqown::IrqOwners> {
+    let p = IRQ_OWNERS.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the table is never freed (nor replaced: the user
+    // state's share is the same table for good).
+    unsafe { p.as_ref() }
+}
+
+/// The room of each hart's interrupt answer (`PerHart::irq_ans`): the wakes one external interrupt's fires collect before they are made. A device's
+/// interrupt object is waited on by its driver's thread or bound to one port, so a fire wakes one or two threads; past this room a wake flags its record
+/// owed and is made all the same (`Shared::take_owed`), so the bound costs only speed.
+const IRQ_WAKES: usize = 32;
+/// The ports one external interrupt's fires may name (a hint) and give their baton.
+const IRQ_PORTS: usize = 8;
+
 /// The process table's shared index (OSP5 item 3), kept for good once `fresh_state` made the table: what a path that holds no `UserState` reads a process's
 /// header through ([`proc_head`]).
 static PROCS_SHARED: core::sync::atomic::AtomicPtr<ksys::ProcShared> =
@@ -350,6 +370,21 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         alloc::sync::Arc::into_raw(shared).cast_mut(),
         core::sync::atomic::Ordering::Release,
     );
+    // (OSP5 item 4) the interrupt sources' owners, one share kept for good for the external-interrupt path, and each hart's interrupt answer, made once
+    // here so that an interrupt allocates nothing (X8)
+    IRQ_OWNERS.store(
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.irq_owners)).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+    for h in 0..crate::percpu::count() {
+        let Ok(room) = kcore::observe::Answer::with_room(IRQ_WAKES, IRQ_PORTS) else {
+            panic!("the interrupt answers");
+        };
+        let Ok(a) = kcore::fbox::FBox::try_new_with(move || room) else {
+            panic!("the interrupt answers");
+        };
+        irq::off(|| drop(crate::percpu::hart(h).irq_ans.put(a)));
+    }
     // (OSP3, OD319: the epoch domain the handle tables' readers pin in, one participant per hart the tables are sized for, made once and kept for good; from here
     // an object slot is handed out again only after the epoch says no reader that began before it was freed is left)
     // (the bags are fixed rings made here once, each above the stated order of a run: `transient`, as a one-off buffer, not a table that grows)
@@ -628,7 +663,7 @@ pub fn futex_sleepers() -> usize {
 
 /// Threads waiting for a pager and pagers still alive (for leak checks, PG1).
 pub fn pager_leftovers() -> usize {
-    locked_state(|s| s.pagers.waits().saturating_add(s.pager_ends.len()))
+    locked_state(|s| s.pagers.waits().saturating_add(s.pagers.count()))
 }
 
 /// The number of live kernel objects (for leak checks).
@@ -710,7 +745,11 @@ fn dump_state_header(s: &UserState) {
     let _ = writeln!(
         crate::console::Console,
         "##SCHED user: job exception channels {:?}, suspends {:?}, parked {:?}",
-        s.job_exc.keys().collect::<alloc::vec::Vec<_>>(),
+        kmem::jobs()
+            .jobs()
+            .exc_channels()
+            .map(|(j, _)| j)
+            .collect::<alloc::vec::Vec<_>>(),
         s.threads
             .iter()
             .filter(|(_, t)| t.suspend.is_some())

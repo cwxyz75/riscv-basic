@@ -1279,7 +1279,7 @@ fn uscenarios() -> Vec<UScenario> {
             class: Class::N,
             teardown: |w| {
                 exc_teardown(w, 5);
-                ksys::exception::reap_closed_job_channels(&mut w.us);
+                ksys::exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
             },
         },
         // RETRY: the thread is released (nothing allocated) and its room made whole again, best effort
@@ -1358,7 +1358,7 @@ fn uscenarios() -> Vec<UScenario> {
             class: Class::Best,
             teardown: |w| {
                 exc_teardown(w, 5);
-                ksys::exception::reap_closed_job_channels(&mut w.us);
+                ksys::exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
             },
         },
         // the last handle to an exception goes without a decision (the kernel's `exception_gone` from the dead-object cleanup)
@@ -1533,6 +1533,62 @@ fn uscenarios() -> Vec<UScenario> {
             class: Class::N,
             teardown: pager_teardown,
         },
+        // OSP5 item 4 (KT9): the last handle to a pager went; its object's body brings the kernel's end of its request channel, so the cleanup
+        // (`pager_destroyed`: every wait fails, the end is closed) looks nothing up and allocates nothing
+        UScenario {
+            name: "pager_destroyed",
+            created: false,
+            setup: |w| {
+                pager_setup(w);
+                let body = pager_close(w);
+                PAGER_BODY.with(|b| b.set(Some(body)));
+                (
+                    |w, _| {
+                        let body = PAGER_BODY.with(|b| b.take()).unwrap();
+                        ksys::pager::pager_destroyed(
+                            &mut w.us,
+                            &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
+                            body,
+                        );
+                        if ksys::pager::pager_end(&w.us, body.id).is_some()
+                            || w.us.ktable.get(body.end).is_ok()
+                        {
+                            return Err(abi::status::Status::BadState);
+                        }
+                        Ok(())
+                    },
+                    0,
+                )
+            },
+            class: Class::N,
+            teardown: pager_waits_end,
+        },
+        // OSP5 item 4 (KT9): a job's exception channel whose user end closed is reaped from the job's own record (its end taken out under the job's
+        // lock, closed after), allocating nothing
+        UScenario {
+            name: "job_channel_reaped",
+            created: false,
+            setup: |w| {
+                let ch = exception_channel_on(w, true);
+                let p = w.us.procs.get_mut(&1).unwrap();
+                p.handles
+                    .held_mut()
+                    .close(&mut w.us.objs, abi::Handle(ch))
+                    .unwrap();
+                (
+                    |w, _| {
+                        ksys::exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+                        if w.jobs.any_exc_channel() {
+                            return Err(abi::status::Status::BadState);
+                        }
+                        Ok(())
+                    },
+                    0,
+                )
+            },
+            class: Class::N,
+            teardown: |_| {},
+        },
     ]
 }
 
@@ -1562,7 +1618,7 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     {
         let _ = w.us.ktable.close(&mut w.us.objs, end);
     }
-    ksys::exception::reap_closed_job_channels(&mut w.us);
+    ksys::exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
     // KSC6: the teardown asks for a pass in the section that read its mark, allocates nothing for it and is over; the collector's pass runs after it, here under
     // the same failing allocator (a pass that finds no memory ends without freeing what is reachable, T177)
     let mark = w.us.objs.sweep_epoch();
@@ -1669,16 +1725,51 @@ fn pager_setup(w: &mut UW) {
 
 /// The pager goes (as the kernel does when its last handle closes), and the waits it ended are collected.
 fn pager_teardown(w: &mut UW) {
-    let id = PAGER.with(|p| p.get())[3];
-    for tid in [10, 11] {
-        let _ = ksys::pager::pager_wait_end(&mut w.us, tid);
-    }
+    let body = pager_close(w);
     ksys::pager::pager_destroyed(
         &mut w.us,
         &mut kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs),
-        id,
+        body,
     );
+    pager_waits_end(w);
+}
+
+/// The waits of the pager scenarios' threads end, and the wakes are collected.
+fn pager_waits_end(w: &mut UW) {
+    for tid in [10, 11] {
+        let _ = ksys::pager::pager_wait_end(&mut w.us, tid);
+    }
     w.us.pagers.drain_woken(&mut |_| {});
+}
+
+/// Close process 1's handle to the scenario's pager, its last: the object goes, and its body (its id and its request channel's kernel end, OSP5 item 4) is
+/// what the kernel's cleanup hands `pager_destroyed`. The other objects the close left dead are cleaned as `UW::cleanup` does.
+fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
+    let pager = PAGER.with(|p| p.get())[0];
+    let p = w.us.procs.get_mut(&1).unwrap();
+    p.handles
+        .held_mut()
+        .close(&mut w.us.objs, abi::Handle(pager))
+        .unwrap();
+    let mut dead = w.us.objs.drain_dead();
+    let mut body = None;
+    for o in dead.drain_all() {
+        match o {
+            kcore::ipc::KObj::Pager(b) => body = Some(b),
+            kcore::ipc::KObj::Vmo(id) => {
+                let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
+            }
+            kcore::ipc::KObj::Job(j) => w.jobs.release(j.id),
+            _ => {}
+        }
+    }
+    w.us.objs.recycle(dead);
+    body.expect("the pager's object went")
+}
+
+thread_local! {
+    /// The body of the pager `pager_destroyed`'s scenario destroyed in its setup.
+    static PAGER_BODY: std::cell::Cell<Option<kcore::ipc::PagerObj>> = const { std::cell::Cell::new(None) };
 }
 
 thread_local! {

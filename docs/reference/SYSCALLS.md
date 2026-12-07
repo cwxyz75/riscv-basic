@@ -1059,6 +1059,8 @@ existed (a device that raised its line while nobody listened): **drivers must to
 interrupt** right after `interrupt_create` and check their device's own status. Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED (the resource without MANAGE, then the job: without MANAGE, or a creation policy that denies interrupts);
 INVALID_ARGS (source 0, not a source of an admitted device, or past 32 bits); BAD_STATE (a live object already owns the source); NO_MEMORY (also when
 the calling hart's file has no free interrupt identity, or the IMSIC does not list the calling hart: nothing changed).
+The object's state (its source, INTERRUPT and its claims) is under its own lock; the kernel finds a source's owner through a word set before the
+source is unmasked and fires it with no global lock and no allocation (INVARIANTS OW1).
 
 ### interrupt_ack(interrupt) -> status, claims
 

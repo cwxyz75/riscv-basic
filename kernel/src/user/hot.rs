@@ -72,7 +72,7 @@ pub(super) fn set_timer_queues(qs: alloc::sync::Arc<kcore::timer::Queues>) {
     }
 }
 
-fn hot_timers() -> Option<&'static kcore::timer::TimerSet> {
+pub(super) fn hot_timers() -> Option<&'static kcore::timer::TimerSet> {
     let p = HOT_TIMERS.load(Ordering::Acquire);
     // SAFETY: null, or the leaked box `init` stored (never freed, never written after it is published).
     unsafe { p.as_ref() }
@@ -361,7 +361,7 @@ fn finish_full(ans: &mut Answer) {
         owed = locked_state(|s| !s.objs.release_step(units));
     }
     if locked_state(|s| {
-        ksys::exception::reap_closed_job_channels(s);
+        ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
         s.objs.owed() > 0
     }) {
         while locked_state(|s| !s.objs.release_step(units)) {

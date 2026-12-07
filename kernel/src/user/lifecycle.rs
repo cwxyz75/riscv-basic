@@ -393,7 +393,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
                     let _ = s.ktable.close_bounded(&mut s.objs, end);
                 }
                 // (the process's handles were drained: a job exception channel it held the user end of is reaped now)
-                ksys::exception::reap_closed_job_channels(s);
+                ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
                 return Some(s.objs.sweep_epoch());
             }
             None
@@ -418,7 +418,7 @@ pub(super) fn teardown_objects(process: &mut Process) {
             irq::window();
         }
         if !locked_state(|s| {
-            ksys::exception::reap_closed_job_channels(s);
+            ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
             s.objs.owed() > 0
         }) {
             break;

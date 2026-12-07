@@ -252,6 +252,16 @@ impl Answer {
         }
     }
 
+    /// An answer with a fixed room, made once and never fitted again: `threads` wakes, and `ports` ports named and batons given (the external-interrupt
+    /// path's, one per hart, made at boot: OSP5 item 4). A wake past the room flags its observer's record owed (`Shared::take_owed`), so none is lost
+    /// and nothing is allocated where an interrupt runs (X8). No room for removed handles or releases: a fire removes no handle.
+    pub fn with_room(threads: usize, ports: usize) -> Result<Answer, NoMem> {
+        let mut a = Answer::new();
+        fit(&mut a.notify, threads, ports)?;
+        a.baton.try_reserve(ports)?;
+        Ok(a)
+    }
+
     fn registry_own() -> Answer {
         Answer {
             own: true,
