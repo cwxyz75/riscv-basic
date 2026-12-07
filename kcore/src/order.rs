@@ -34,6 +34,16 @@ mod imp {
         /// How many holds of each class this thread has: those of a closure or a guard (`hold`) and the one of the open section (`section_hold`).
         static HELD: [Cell<u32>; KINDS] = const { [const { Cell::new(0) }; KINDS] };
         static SECTION: [Cell<bool>; KINDS] = const { [const { Cell::new(false) }; KINDS] };
+        /// The slot locks this thread has taken (`check_slot`): a host test's count of the takes a call makes (`slot_takes`).
+        static SLOT_TAKES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn count_slot() {
+        SLOT_TAKES.with(|n| n.set(n.get().wrapping_add(1)));
+    }
+
+    pub(super) fn slot_takes() -> u64 {
+        SLOT_TAKES.with(Cell::get)
     }
 
     pub(super) fn add(c: After, up: bool) {
@@ -90,6 +100,10 @@ mod imp {
 #[cfg(not(all(feature = "std-cells", not(any(loom, shuttle)))))]
 mod imp {
     use super::After;
+    pub(super) fn count_slot() {}
+    pub(super) fn slot_takes() -> u64 {
+        0
+    }
     pub(super) fn add(_c: After, _up: bool) {}
     pub(super) fn section(_c: After, _on: bool) {}
     pub(super) fn held() -> Option<After> {
@@ -140,6 +154,12 @@ pub fn section_clear(c: After) {
     imp::section(c, false);
 }
 
+/// The slot locks (`OBJ`, `PORTQ`) this thread has taken so far (host builds with `std-cells`; 0 otherwise): a test takes the difference over a call to
+/// see how many times the call took an object's lock (OD322: a handle's duplicate and close look at the object once each).
+pub fn slot_takes() -> u64 {
+    imp::slot_takes()
+}
+
 /// The class after `OBJ` this thread holds, if any.
 pub fn held() -> Option<After> {
     imp::held()
@@ -159,6 +179,7 @@ pub fn check_take(c: After) {
 #[track_caller]
 #[allow(clippy::panic)] // INVARIANT: host tests only: a slot taken under a later class is the order violation the panic reports
 pub fn check_slot() {
+    imp::count_slot();
     if let Some(c) = imp::held() {
         panic!("a slot lock (OBJ) taken while this thread holds {c:?}, which comes after it (OSP4 part 2: OBJ before AS, VMO, JOBS and FRAME)");
     }

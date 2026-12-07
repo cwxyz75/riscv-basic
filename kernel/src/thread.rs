@@ -592,6 +592,13 @@ fn idle_main(_: usize) {
             core::hint::spin_loop();
             continue;
         }
+        // (a switch that a tick or a reschedule IPI over this thread found owed and left to this loop, `idle_interrupted`: made here, with no lock;
+        // the interrupt's handler made it itself before, under the big lock, OD322)
+        if sched().current_on(hart()) != running_here() {
+            irq::restore(was);
+            irq::off(reschedule);
+            continue;
+        }
         // (negative control `fault-skip-poke`: the idle hart's only wake is a poke, which that kernel drops; a tick must not rescue it)
         if !cfg!(feature = "fault-skip-poke") && sched().idle_has_work(hart()) {
             irq::restore(was);
@@ -1429,6 +1436,14 @@ pub fn reschedule_fast() -> bool {
     send_pokes(h);
     program_timer();
     switch
+}
+
+/// Did the interrupt come in over this hart's idle thread? Its loop switches with no lock (`idle_main`: `irq::off(reschedule_this_hart)` once it sees
+/// the work, right after the interrupt returns), so a tick or a reschedule IPI that finds a switch owed leaves it to the loop instead of taking the big
+/// lock for it: a hart woken to run a thread takes no lock on the way (OD312: no global lock on a wake or a switch in steady state; a `channel_call`
+/// pair whose reply wakes its client onto an idle hart, OSP4). Interrupts off.
+pub fn idle_interrupted() -> bool {
+    sched().idle(hart()) == running_here()
 }
 
 /// Print what the scheduler knows (for `debug_stat` 132: `user::trap::debug_stat_call`, which also prints the user state its call holds).

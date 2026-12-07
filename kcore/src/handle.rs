@@ -449,8 +449,12 @@ impl HandleTable {
         if !entry.rights.contains(Rights::DUPLICATE) {
             return Err(Status::AccessDenied);
         }
-        let mask = reg.kind_rights_mask_of(entry.obj);
-        let rights = Self::resolve_rights(entry.rights, rights, mask)?;
+        // (SAME keeps the source's rights, which its kind already allows: the object's kind is asked, under its lock, only for a narrowing; OD322)
+        let rights = if rights == Rights::SAME {
+            entry.rights
+        } else {
+            Self::resolve_rights(entry.rights, rights, reg.kind_rights_mask_of(entry.obj))?
+        };
         if self.room() == 0 {
             return Err(Status::Quota);
         }

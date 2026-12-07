@@ -1040,8 +1040,7 @@ impl<T: Object> Registry<T> {
     /// (T61's old behaviour), not a failure of the close.
     pub fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
         // (WOB1) the observers registered through this handle are woken, and only those
-        self.obs_through(obj, table, handle);
-        if self.watch_count(obj) > 0 && self.gone.try_reserve(1).is_ok() {
+        if self.obs_through(obj, table, handle) > 0 && self.gone.try_reserve(1).is_ok() {
             self.gone.push((obj, table, handle));
         }
     }

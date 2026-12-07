@@ -80,6 +80,44 @@ fn only_the_hart_with_a_waiting_thread_is_looked_at() {
     s.audit(true).unwrap();
 }
 
+/// OD322 (SCHED-SMP-SPEC 4.4: a pull compares its best candidate with the other harts' `queued_top` before it takes a lock): harts that run
+/// threads of one priority, with more of that priority queued, are each overloaded, and a settle on one of them takes no other hart's lock
+/// (nothing there outranks what it has). This is what two `channel_call` pairs and the busy harts around them do all the time
+/// (`pairs_on_different_harts_share_no_lock`). Before, every settle looked into every overloaded hart's queue under its lock to find that.
+#[test]
+fn a_busy_hart_does_not_look_at_queues_that_hold_nothing_better() {
+    let s = Sched2::new(4, FixedPrio::new);
+    s.adopt_current_on(0, attr(10), None).unwrap();
+    // eight threads of 10: one runs on each hart, four queue (where they were made: no hart runs anything lower)
+    for _ in 0..7 {
+        s.spawn_on(0, attr(10), None).unwrap();
+    }
+    for _ in 0..3 {
+        for h in 0..4 {
+            s.reschedule_on(h);
+        }
+    }
+    assert_eq!(
+        (0..4).map(|h| s.queued_on(h)).sum::<usize>(),
+        4,
+        "four wait"
+    );
+    assert!(
+        (0..4).any(|h| s.queued_on(h) > 0),
+        "some hart is overloaded"
+    );
+    let before = s.pull_looks();
+    for h in 0..4 {
+        s.reschedule_on(h);
+    }
+    assert_eq!(
+        s.pull_looks() - before,
+        0,
+        "no settle looked into a queue whose best is no better than its own"
+    );
+    s.audit(true).unwrap();
+}
+
 #[test]
 fn pack_consolidates_onto_low_harts_and_spread_spreads() {
     use kcore::sched_smp::Policy;

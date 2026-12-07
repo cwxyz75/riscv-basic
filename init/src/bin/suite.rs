@@ -504,9 +504,28 @@ fn echo_call(ch: u64, n: u32) -> Outcome {
 /// calls without pause, this thread makes calls of its own, and KSC1's counters say: (1) the calls of pair A take **no `OBJ0`** on this hart (the
 /// bracket's net, the least over attempts, as `lock_takes_are_counted_per_class` reads it); (2) over the same window, no class is contended anywhere
 /// but those `PAIR_MAY_CONTEND` names (the least over attempts: other work only adds). A pair's client and server stay on one hart (the server is woken
-/// onto its caller's, L24), so two pairs are on two harts when the machine has them. On one hart there is nothing beside the pair to share with: the
-/// first pair's calls are checked for `OBJ0` alone (`one_pair_takes_no_obj0`).
+/// onto its caller's, L24), and the reply's wake puts the client back on its own hart only when no hart runs less urgent work (SCHED-SMP-SPEC 4.4: rule
+/// 3 needs the client above the server, which runs at the client's priority, DC1; rule 4 sends it to an idle hart, and the pair moves from hart to hart,
+/// meeting the other pair's run queues on the way). So the harts beyond the two pairs' run a spinner each, at the pairs' priority: no hart is idle, the
+/// reply's wake queues the client on its last hart (rule 5) and each pair stays on one hart. On one hart there is nothing beside the pair to share with:
+/// the first pair's calls are checked for `OBJ0` alone (`one_pair_takes_no_obj0`).
 fn pairs_on_different_harts_share_no_lock() -> Outcome {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static STARTED: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn spinner(_arg: usize) -> ! {
+        STARTED.fetch_add(1, Ordering::SeqCst);
+        while STOP.load(Ordering::SeqCst) == 0 {
+            core::hint::spin_loop();
+        }
+        sys::thread_exit(0)
+    }
+    fn disband(spinners: &mut Vec<u64>) {
+        STOP.store(1, Ordering::SeqCst);
+        for t in spinners.drain(..) {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+            sys::handle_close(t);
+        }
+    }
     let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
     let harts = hart_count(res);
     sys::handle_close(res);
@@ -514,6 +533,28 @@ fn pairs_on_different_harts_share_no_lock() -> Outcome {
         // (one hart: no second pair runs beside the first, but the first pair's calls still take no `OBJ0`: OSP4 part 3, review test gap)
         return one_pair_takes_no_obj0();
     }
+    // (the spinners first, each running before the next is made, so that each takes a hart of its own)
+    STOP.store(0, Ordering::SeqCst);
+    STARTED.store(0, Ordering::SeqCst);
+    let mut spinners = Vec::new();
+    for n in 1..=harts.saturating_sub(2) as u32 {
+        spinners.push(new_thread(spinner, 0)?);
+        let until = sys::clock_get() + 5_000;
+        while STARTED.load(Ordering::SeqCst) < n {
+            if sys::clock_get() > until {
+                disband(&mut spinners);
+                return Err(detail("a spinner did not start within 5 s"));
+            }
+            sys::thread_yield();
+        }
+    }
+    let r = two_pairs_share_no_lock();
+    disband(&mut spinners);
+    r
+}
+
+/// `pairs_on_different_harts_share_no_lock` with the spinners running: the two pairs and their counters.
+fn two_pairs_share_no_lock() -> Outcome {
     let (sa, ma) = launch(153)?;
     let (sb, mb) = launch(153)?;
     let (cb, mc) = launch(154)?;
@@ -36355,15 +36396,7 @@ fn prot_none_is_a_guard_page() -> Outcome {
 fn map_fixed_replace_is_atomic() -> Outcome {
     let t0 = sys::clock_get();
     let (p, _m) = launch(142)?;
-    if let Err(d) = wait_ended(p, 120_000) {
-        // (OSP4 part 3: a child that does not end is killed, so that its spinning threads do not hold harts for the tests after this one, and the kernel
-        // prints its scheduler state (`##SCHED`, debug builds) to say where the threads were)
-        let _ = sys::debug_stat(132);
-        sys::process_kill(p, -9);
-        let _ = wait_ended(p, 5000);
-        sys::handle_close(p);
-        return Err(d);
-    }
+    wait_ended(p, 120_000)?;
     let code = sys::process_exit_code(p).a1 as i64;
     sys::handle_close(p);
     progress(
