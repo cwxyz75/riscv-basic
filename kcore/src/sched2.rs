@@ -1970,6 +1970,11 @@ impl<N: Class> HartRq<N> {
         }
         self.rt.top().or_else(|| self.normal.top())
     }
+    /// The best queued effective priority in either band, whatever the real-time window says (0: nothing queued): the best a pull from another
+    /// hart may find here (`queued_top_for` asks both bands).
+    pub(crate) fn queued_best(&self) -> Prio {
+        self.rt.top().or_else(|| self.normal.top()).unwrap_or(0)
+    }
     /// The best queued thread over the levels `levels` names that `sel` admits and `skip` refuses not (T339: `PrioQueues::top_for`, whose cost does not
     /// grow with the threads `sel` does not admit; the real-time band, then the normal).
     pub(crate) fn queued_top_for(

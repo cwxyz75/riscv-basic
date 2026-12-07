@@ -776,32 +776,56 @@ impl<'a, T: Object> View<'a, T> {
     }
 
     /// A handle to `obj` was removed: the observers registered through it are removed and woken (they return BAD_HANDLE); those registered through
-    /// other handles to the object are untouched.
-    pub fn obs_through(&mut self, obj: ObjId, table: u64, handle: u64) {
-        if !self.observing() {
-            return;
-        }
-        let Some(port) = self.with_obj(obj, |o| o.is_port()) else {
-            return;
-        };
+    /// other handles to the object are untouched. Returns the object's count of port bindings (`Slot::watchers`; 0 when `obj` is not live), read in
+    /// the same take: a close looks at the object once (one take of its lock for anything but a port, whose list is under its second lock), not once
+    /// for its kind, once for its list and once for its bindings (`handle_dup_close`, OD322).
+    pub fn obs_through(&mut self, obj: ObjId, table: u64, handle: u64) -> u32 {
+        let observing = self.observing();
         let (index, gen) = (obj.index(), obj.gen());
-        let of = ListOf { index, q: port };
-        self.with_list(obj, port, &mut |obs, ol, _, mut map| {
-            let mut cur = ol.head;
-            while cur != NIL {
-                let Some(r) = obs.recs.get(cur) else {
-                    break;
-                };
-                let at = cur;
-                cur = r.next;
-                if r.on.is_some_and(|on| {
-                    on.obj.gen() == gen && on.via.table == table && on.via.handle == handle
-                }) {
-                    obs.unregister_in(ol, map.as_deref_mut(), at, of);
-                    obs.collect(at, r.thread);
-                }
+        let cells = self.cells();
+        let mut obs = self.obs();
+        let mut found: Option<(bool, u32)> = None;
+        cells.with(index, &mut |s| {
+            if s.gen != gen {
+                return;
+            }
+            let Slot {
+                obj: o,
+                watchers,
+                ol,
+                ..
+            } = s;
+            let Some(o) = o.as_mut() else {
+                return;
+            };
+            let port = o.is_port();
+            found = Some((port, *watchers));
+            if observing && !port {
+                wake_through(
+                    &mut obs,
+                    ol,
+                    o.call_map(),
+                    ListOf { index, q: false },
+                    (gen, table, handle),
+                );
             }
         });
+        let Some((port, watchers)) = found else {
+            return 0;
+        };
+        if observing && port {
+            // (a port's waiters are under its second lock, `PORTQ`)
+            self.with_list(obj, true, &mut |obs, ol, _, map| {
+                wake_through(
+                    obs,
+                    ol,
+                    map,
+                    ListOf { index, q: true },
+                    (gen, table, handle),
+                );
+            });
+        }
+        watchers
     }
 
     /// A handle to `obj` (`table`'s identity, the value `handle` it had) was removed from its table: the observers registered through it are woken
@@ -809,8 +833,7 @@ impl<'a, T: Object> View<'a, T> {
     /// to end the bindings made through it (`ipc::end_bindings_made_through`). A plain transfer leaves nothing. Allocates nothing on a caller's answer
     /// (its room for `MAX_MSG_HANDLES` notes is prepaid; a note that finds none is counted, `Answer::gone_short`).
     pub fn handle_gone(&mut self, obj: ObjId, table: u64, handle: u64) {
-        self.obs_through(obj, table, handle);
-        if self.with_slot(obj, |s| s.watchers).unwrap_or(0) == 0 {
+        if self.obs_through(obj, table, handle) == 0 {
             return;
         }
         let g = &mut self.ans.gone;
@@ -1475,8 +1498,8 @@ impl<T: Object> Registry<T> {
     }
 
     /// `View::obs_through`.
-    pub(crate) fn obs_through(&mut self, obj: ObjId, table: u64, handle: u64) {
-        self.view().obs_through(obj, table, handle);
+    pub(crate) fn obs_through(&mut self, obj: ObjId, table: u64, handle: u64) -> u32 {
+        self.view().obs_through(obj, table, handle)
     }
 
     /// `View::destroyed`.
@@ -1734,6 +1757,30 @@ pub(crate) fn met(kind: ObsKind, word: u32, map: Option<&CallMap>, ready: Option
 struct ListOf {
     index: u32,
     q: bool,
+}
+
+/// `View::obs_through`'s walk of one list: the records registered on `obj` (`gen`) through handle `handle` of table `table` are removed and woken.
+fn wake_through(
+    obs: &mut Obs<'_>,
+    ol: &mut ObsList,
+    mut map: Option<&mut CallMap>,
+    of: ListOf,
+    (gen, table, handle): (u64, u64, u64),
+) {
+    let mut cur = ol.head;
+    while cur != NIL {
+        let Some(r) = obs.recs.get(cur) else {
+            break;
+        };
+        let at = cur;
+        cur = r.next;
+        if r.on.is_some_and(|on| {
+            on.obj.gen() == gen && on.via.table == table && on.via.handle == handle
+        }) {
+            obs.unregister_in(ol, map.as_deref_mut(), at, of);
+            obs.collect(at, r.thread);
+        }
+    }
 }
 
 /// What `View::with_list` runs on a list: the observer state, the list, its stored word and its end's call map.

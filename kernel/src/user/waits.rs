@@ -970,15 +970,23 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
             locked_state(|s| s.objs.obs_forget(me));
         }
         let mut deferred = None;
-        let mut r = locked_state(|s| {
-            let pid = caller_pid(s).map_err(|e| (e, None, None))?;
+        // (OSP4 part 3, review m4: nothing to take before the deadline: the reply the wait saw was taken or is held by another read of the end (a hot read,
+        // with no `OBJ0`, between the wait's look and this take): wait again, as the call's TIMED_OUT is for the deadline only)
+        // (never for a killed caller, whose wait ends at once: it would loop here for ever, re-review A1; `ksys::channel_call_waits_again`)
+        // (the choice is made in the take's own section, on the state the take saw: this half runs with no lock held between its sections, so a look of
+        // its own would need a section of its own; the smoke of 2026-12-07 caught one opened with `with_state` here, with no lock at all)
+        let (mut r, again) = locked_state(|s| {
+            let pid = match caller_pid(s) {
+                Ok(pid) => pid,
+                Err(e) => return (Err((e, None, None)), false),
+            };
             let _ht = super::htlocks::TableLocks::one(s, pid); // (the reply's handles go into the caller's table: `HT` before `AS`)
             let mut own = AsLocks::one(s, pid);
             if !own.holds(pid) {
-                return Err((Status::BadState, None, None));
+                return (Err((Status::BadState, None, None)), false);
             }
             let mut mem = crate::vmofam::Session::call();
-            ksys::channel_call_reply_deferred(
+            let r = ksys::channel_call_reply_deferred(
                 s,
                 (&mut *own, &mut mem),
                 pid,
@@ -986,27 +994,18 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
                 &mut deferred,
                 true,
                 take_interrupt_in,
-            )
+            );
+            let again = ksys::channel_call_waits_again(s, pid, call, &r, thread::now_ns());
+            (r, again)
         });
         if let Some(d) = deferred {
             // (OD161, as in `trap.rs`: the reply is held by this read, not taken; the copy and the commit follow. A held message is never taken by another
             // read, so the commit always answers)
             crate::chaos::point(crate::chaos::Point::CopyOut);
             r = finish_reply(d);
-        }
-        // (OSP4 part 3, review m4: nothing to take before the deadline: the reply the wait saw was taken or is held by another read of the end (a hot read,
-        // with no `OBJ0`, between the wait's look and this take): wait again, as the call's TIMED_OUT is for the deadline only)
-        // (never for a killed caller, whose wait ends at once: it would loop here for ever, re-review A1; `ksys::channel_call_waits_again`)
-        if matches!(&r, Err((Status::TimedOut, _, _))) {
-            let now = thread::now_ns();
-            let again = with_state(|s| {
-                s.pid_of(me)
-                    .is_some_and(|pid| ksys::channel_call_waits_again(s, pid, call, &r, now))
-            });
-            if again {
-                wait = true;
-                continue;
-            }
+        } else if again {
+            wait = true;
+            continue;
         }
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time

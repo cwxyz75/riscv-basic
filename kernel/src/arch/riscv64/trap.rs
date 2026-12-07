@@ -627,7 +627,8 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             crate::user::activate_current(frame);
             crate::heap::service();
             crate::bkl::unlock();
-        } else if crate::thread::timer_interrupt() {
+        } else if crate::thread::timer_interrupt() && !crate::thread::idle_interrupted() {
+            // (over the idle thread the switch is its loop's, with no lock: `thread::idle_interrupted`)
             crate::bkl::lock();
             crate::thread::switch_if_designated();
             crate::heap::service();
@@ -750,8 +751,9 @@ fn ipi_trap(frame: &mut TrapFrame) {
             crate::user::activate_current(frame);
             crate::heap::service();
             crate::bkl::unlock();
-        } else if crate::thread::reschedule_fast() {
-            // interrupted kernel code and the hart must switch: only now the big kernel lock
+        } else if crate::thread::reschedule_fast() && !crate::thread::idle_interrupted() {
+            // interrupted kernel code and the hart must switch: only now the big kernel lock (not over the idle thread, whose loop makes the switch
+            // with no lock as soon as this returns: `thread::idle_interrupted`)
             crate::bkl::lock();
             crate::thread::switch_if_designated();
             crate::heap::service();

@@ -3316,6 +3316,60 @@ fn an_unmap_or_a_protect_of_a_range_being_replaced_should_wait() {
     assert_eq!(byte(&mut w, 2, VA + 4096), 0);
 }
 
+/// OD322: the end of a replacement lets the target's lock go to resolve the handles (their objects' locks come before it, OSP4 part 2), so a sibling
+/// that reads the range faults a page back in after the clearing pass every time (`map_fixed_replace_is_atomic`: the call answered RETRY for ever).
+/// The end clears what came back under the lock it then holds to the swap, and the replacement is made.
+#[test]
+fn a_page_faulted_back_after_the_clearing_is_cleared_by_the_end() {
+    let (mut w, ph) = world();
+    let v = w.vmo(4, JobId::ROOT);
+    let n = w.vmo(2, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, 4 * 4096, R | W]);
+    put(&mut w, 2, VA, 7);
+    put(&mut w, 2, VA + 4096, 9);
+    let a = [ph, n, VA + 4096, 0, 2 * 4096, R | REPLACE];
+    let call = {
+        let mut held = ksys::Spaces::every(&w.procs).unwrap();
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let mut c = PCtx {
+            spaces: &mut held,
+            objs: &mut w.objs,
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut mem,
+            machine: &mut w.tlb,
+        };
+        let mut call = ksys::process_replace_begin(&mut c, a).expect("begins");
+        while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {}
+        call
+    };
+    // (between the sections: a sibling reads the range, and the old page comes back)
+    assert_eq!(
+        byte(&mut w, 2, VA + 4096),
+        9,
+        "the old mapping until the swap"
+    );
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: &mut w.objs,
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    let r = ksys::process_replace_end(&mut c, &a, &call);
+    assert!(
+        matches!(r, Some(Ok(()))),
+        "the end clears the page that came back and swaps: {r:?}"
+    );
+    drop(mem);
+    drop(held);
+    assert_eq!(byte(&mut w, 2, VA + 4096), 0, "the new mapping");
+    assert_eq!(byte(&mut w, 2, VA), 7, "the edge as it was");
+}
+
 #[test]
 fn a_decommit_of_a_snapshot_source_gives_back_its_own_commitment_not_the_childs_pages() {
     // (T306 item 3, the C library's partial munmap of a mapping a forked child shares: the pages moved to the hidden node stay, and stay

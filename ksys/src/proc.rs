@@ -1392,16 +1392,20 @@ fn replace_swap<M: PhysMem, X: Machine>(
     (perms, max_perms): (Perms, Perms),
 ) -> Option<Result<(), Status>> {
     let PCtx {
-        procs, mem, spaces, ..
+        procs,
+        mem,
+        machine,
+        spaces,
+        ..
     } = c;
     let Some(target) = procs.get(&call.tpid) else {
         return Some(Err(Status::BadState));
     };
     let job = target.job;
-    let space = spaces.get_mut(call.tpid);
-    if space.refaults() != call.seen || call.cursor < call.end {
+    if call.cursor < call.end || !replace_reclear(spaces, &mut **mem, &mut **machine, call) {
         return None;
     }
+    let space = spaces.get_mut(call.tpid);
     let fam = match space.replace_prepare_in(
         &mut **mem,
         (call.start, call.end - call.start, call.token),
@@ -1425,6 +1429,35 @@ fn replace_swap<M: PhysMem, X: Machine>(
         (perms, max_perms),
     );
     Some(Ok(()))
+}
+
+/// `replace_swap`'s second pass (OD322): the end lets the target's lock go for the handles' objects, which come before it (OSP4 part 2), and a sibling
+/// reading the range faults a page back in while it is let go, every time, so a clearing pass in a section of its own never ends clean. What came back
+/// is cleared here, under the lock that is then held to the swap, within one step's budget, with every hart's cached translations before the swap gives
+/// the old frames back. `false`: a range whose second pass is longer than that goes back to the steps. A frame of its own (KT13).
+#[inline(never)]
+fn replace_reclear<M: PhysMem, X: Machine>(
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    machine: &mut X,
+    call: &ReplaceCall,
+) -> bool {
+    let (cell, space) = spaces.parts(call.tpid);
+    if space.refaults() == call.seen {
+        return true;
+    }
+    let mut cursor = call.start;
+    let cleared = space.replace_clear_step(
+        mem.mm(),
+        &mut cursor,
+        call.end,
+        UNMAP_STEP_PTES,
+        UNMAP_STEP_PTES.saturating_mul(kcore::aspace::SCAN_PER_PTE),
+    );
+    if cleared > 0 {
+        machine.shootdown_of_call((cell, space), nr::PROCESS_MAP);
+    }
+    cursor >= call.end
 }
 
 /// The tables of the replacing mapping, charged exactly. A frame of its own (KT13).
