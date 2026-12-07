@@ -7133,6 +7133,9 @@ pub struct MappedPages {
 /// Fault-around works inside a window of this many pages (64 KiB), aligned (KERNEL-V1-SPEC 4.5): at most 15 neighbours.
 pub const FAULT_AROUND_WINDOW_PAGES: u64 = 16;
 
+/// How many of the latest faults into a range being replaced an address space remembers the place of (`AddressSpace::refaulted_since`, OD322).
+pub const REFAULT_RING: usize = 8;
+
 /// What one region holds in the two maps that list it (`job::REGION_RECORD_BYTES`): its entry in its space's map of regions and its entry in
 /// its VMO's list of mappings, each at most `fmap::entry_bytes` of its type.
 pub const REGION_ENTRIES_BYTES: u64 =
@@ -7260,6 +7263,11 @@ pub struct AddressSpace<F: PageTableFormat = Sv39> {
     /// Counts the faults that mapped a page of a region being replaced (T306): the replacement clears the range in steps with the lock let go between
     /// them, and makes the new mapping only when no fault has mapped a page there since its clearing pass began (see `Region::replacing`).
     refaults: u64,
+    /// Where the latest `REFAULT_RING` of those faults mapped (OD322): fault `k` (the count after it) at `(k - 1) % REFAULT_RING`, as the page number
+    /// of the base of the window it may have mapped, its low bit set for a block slot (2 MiB) and clear for the fault-around window
+    /// (`FAULT_AROUND_WINDOW_PAGES`; both bases are even page numbers, and a user page number fits 32 bits): a replacement's end clears just those
+    /// (`refaulted_window`) instead of scanning its range. Kept small: the record is charged by its size.
+    refault_at: [u32; REFAULT_RING],
     /// The main stack, `[start, end)` as the region that ended at the first thread's stack pointer was when the process started (`note_main_stack`, T208): the
     /// place ANYWHERE keeps `ANYWHERE_STACK_GAP_PAGES` away from, as page numbers (the user half is 2^27 pages); `(0, 0)` before the start (and for a stack that was not a
     /// region): the record is charged by its size (`PROCESS_RECORD_BYTES`), so it is kept small.
@@ -7314,6 +7322,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             region_paid: 0,
             prune_gen: 0,
             refaults: 0,
+            refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
             replace_token: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
@@ -7373,6 +7382,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             region_paid: 0,
             prune_gen: 0,
             refaults: 0,
+            refault_at: [0; REFAULT_RING],
             main_stack: (0, 0),
             replace_token: 0,
             batch: crate::unmapbatch::UnmapBatch::new(),
@@ -8985,6 +8995,28 @@ impl<F: PageTableFormat> AddressSpace<F> {
         self.refaults
     }
 
+    /// How many faults since the `seen`-th of `refaults` the space remembers the windows of (`refaulted_window`): all of them, or `None` when more
+    /// than `REFAULT_RING` came (the caller scans its range).
+    pub fn refaulted_since(&self, seen: u64) -> Option<u64> {
+        let n = self.refaults.wrapping_sub(seen);
+        (n <= REFAULT_RING as u64).then_some(n)
+    }
+
+    /// The window `[lo, hi)` the `i`-th fault after the `seen`-th of `refaults` may have mapped pages in (the fault-around window, or a block's 2 MiB
+    /// slot); `i` below `refaulted_since(seen)`.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: an index modulo REFAULT_RING is in the ring; the windows are aligned user addresses, far below 2^64
+    pub fn refaulted_window(&self, seen: u64, i: u64) -> (u64, u64) {
+        let at = self.refault_at[(seen.wrapping_add(i) % REFAULT_RING as u64) as usize];
+        let lo = u64::from(at & !1) * PAGE_SIZE;
+        let len = if at & 1 != 0 {
+            BLOCK_BYTES
+        } else {
+            FAULT_AROUND_WINDOW_PAGES * PAGE_SIZE
+        };
+        (lo, lo + len)
+    }
+
     /// The regions that overlap `[start, end)`: how many, and whether one of them is dying or being replaced.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's start plus its size was checked when it was inserted
     fn overlapping(&self, start: u64, end: u64) -> (usize, bool) {
@@ -9556,8 +9588,9 @@ impl<F: PageTableFormat> AddressSpace<F> {
             _ => return Err(FaultMapError::Stale),
         };
         if replacing {
-            // (T306: a page of a region being replaced comes back while the replacement clears the range: it starts its pass again)
-            self.refaults = self.refaults.wrapping_add(1);
+            // (T306: a page of a region being replaced comes back while the replacement clears the range: it starts its pass again, or its end clears
+            // the window this fault maps, OD322)
+            self.note_refault(plan.start, plan.page_va);
         }
         // a page the VMO only inherits is mapped read-only: a write fault copies it first
         let page_va = plan.page_va;
@@ -9588,6 +9621,21 @@ impl<F: PageTableFormat> AddressSpace<F> {
         let r = self.fault_map_held(mm, vmos, plan, (pfn, perms, managed));
         mm.db.frames_release(held);
         r
+    }
+
+    /// A fault maps a page of a region being replaced (`refaults`): counted, and the window it may map in remembered (`refault_at`). A frame of its
+    /// own (KT13).
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    // INVARIANT: the masks are of powers of two; an index modulo REFAULT_RING is in the ring
+    #[inline(never)]
+    fn note_refault(&mut self, start: u64, page_va: u64) {
+        let at = if self.block_slot_at(start, page_va) {
+            ((page_va & !(BLOCK_BYTES - 1)) / PAGE_SIZE) as u32 | 1
+        } else {
+            ((page_va & !(FAULT_AROUND_WINDOW_PAGES * PAGE_SIZE - 1)) / PAGE_SIZE) as u32
+        };
+        self.refault_at[(self.refaults % REFAULT_RING as u64) as usize] = at;
+        self.refaults = self.refaults.wrapping_add(1);
     }
 
     /// Does a block leaf map the page at `page_va` of the region that starts at `start` (T318: the region maps a LARGE VMO and the page's 2 MiB slot lies

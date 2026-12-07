@@ -674,6 +674,12 @@ fn idle_main(_: usize) {
             }
             let _ = irq::save_and_disable();
         }
+        // (again, interrupts off to the halt: a tick or IPI taken during a pass above, with interrupts on, may have left a switch to this loop)
+        if sched().current_on(hart()) != running_here() {
+            irq::restore(was);
+            irq::off(reschedule);
+            continue;
+        }
         let ev = program_timer(); // (an idle hart with nothing queued and no sleeper arms nothing: no timer interrupt at all)
         if idle_mode() == 2 {
             // (`idle=spin`: look again at once, never halting)

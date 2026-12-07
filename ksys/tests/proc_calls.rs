@@ -3370,6 +3370,54 @@ fn a_page_faulted_back_after_the_clearing_is_cleared_by_the_end() {
     assert_eq!(byte(&mut w, 2, VA), 7, "the edge as it was");
 }
 
+/// OD322, the same over a range longer than a step can scan (4096 pages: a second pass from the start would look at 2048 entries and stop): the end
+/// clears the windows the faults mapped in (`AddressSpace::refaulted_since`), not the range, so a reader of a large mapping does not keep it from ending.
+#[test]
+fn a_page_faulted_back_into_a_large_range_is_cleared_by_the_end() {
+    const PAGES: u64 = 4096;
+    let (mut w, ph) = world();
+    let v = w.vmo(PAGES, JobId::ROOT);
+    let n = w.vmo(PAGES, JobId::ROOT);
+    w.ok(nr::PROCESS_MAP, [ph, v, VA, 0, PAGES * 4096, R | W]);
+    let far = VA + (PAGES - 3) * 4096;
+    put(&mut w, 2, far, 9);
+    let a = [ph, n, VA, 0, PAGES * 4096, R | REPLACE];
+    let call = {
+        let mut held = ksys::Spaces::every(&w.procs).unwrap();
+        let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+        let mut c = PCtx {
+            spaces: &mut held,
+            objs: &mut w.objs,
+            procs: &mut w.procs,
+            me: 1,
+            mem: &mut mem,
+            machine: &mut w.tlb,
+        };
+        let mut call = ksys::process_replace_begin(&mut c, a).expect("begins");
+        while !ksys::process_replace_step(&mut c, &mut call).expect("a step") {}
+        call
+    };
+    assert_eq!(byte(&mut w, 2, far), 9, "the old mapping until the swap");
+    let mut held = ksys::Spaces::every(&w.procs).unwrap();
+    let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
+    let mut c = PCtx {
+        spaces: &mut held,
+        objs: &mut w.objs,
+        procs: &mut w.procs,
+        me: 1,
+        mem: &mut mem,
+        machine: &mut w.tlb,
+    };
+    let r = ksys::process_replace_end(&mut c, &a, &call);
+    assert!(
+        matches!(r, Some(Ok(()))),
+        "the end clears the window that came back and swaps: {r:?}"
+    );
+    drop(mem);
+    drop(held);
+    assert_eq!(byte(&mut w, 2, far), 0, "the new mapping");
+}
+
 #[test]
 fn a_decommit_of_a_snapshot_source_gives_back_its_own_commitment_not_the_childs_pages() {
     // (T306 item 3, the C library's partial munmap of a mapping a forked child shares: the pages moved to the hidden node stay, and stay

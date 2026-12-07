@@ -130,8 +130,8 @@ struct Hint {
     cur_eff: AtomicU8,
     /// The length of the queues.
     queued_len: AtomicUsize,
-    /// The best queued effective priority, in either band (0: nothing queued; `HartRq::queued_best`): a pull compares it with its own best
-    /// candidate before it takes this hart's lock (SCHED-SMP-SPEC 4.4's `queued_top`).
+    /// The best queued effective priority of a thread that may run anywhere, in either band (0: none; `HartRq::queued_best`): a pull compares it
+    /// with its own best candidate before it takes this hart's lock (SCHED-SMP-SPEC 4.4's `queued_top`; a pinned thread is queued on its own hart).
     queued_top: AtomicU8,
     /// Bit `p` (1 to 63): a thread of priority `p` queued here would run instead of what runs now (`HartRq::would_run`).
     would_run: AtomicU64,
@@ -1147,11 +1147,9 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         self.hint[g].queued_top.load(Ordering::SeqCst)
     }
 
-    /// `push_marks` for a thread of priority `top` queued on another hart, which `caller` saw through the hints alone and will not pull: the
-    /// online hart (not `caller`) that runs the lowest priority and would run it instead is marked. The thread's record is not read (that takes
-    /// its hart's lock), so its affinity is not known: a hart it may not run on is marked for nothing, and the look that hart makes under the
-    /// locks finds that out (a pull that moves nothing hands the mark on with `push_marks`, which knows). A hart that would not run it is never
-    /// marked, so the hand-on ends.
+    /// `push_marks` for a thread of priority `top` that may run anywhere, queued on another hart, which `caller` saw through the hints alone
+    /// and will not pull: the online hart (not `caller`) that runs the lowest priority and would run it instead is marked (its look under the
+    /// locks takes it). A hart that would not run it is never marked, so the hand-on ends.
     fn hand_on_hinted(&self, top: Prio, caller: usize) {
         if top == 0 {
             return;

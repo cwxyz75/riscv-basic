@@ -538,7 +538,13 @@ fn pairs_on_different_harts_share_no_lock() -> Outcome {
     STARTED.store(0, Ordering::SeqCst);
     let mut spinners = Vec::new();
     for n in 1..=harts.saturating_sub(2) as u32 {
-        spinners.push(new_thread(spinner, 0)?);
+        match new_thread(spinner, 0) {
+            Ok(t) => spinners.push(t),
+            Err(d) => {
+                disband(&mut spinners);
+                return Err(d);
+            }
+        }
         let until = sys::clock_get() + 5_000;
         while STARTED.load(Ordering::SeqCst) < n {
             if sys::clock_get() > until {
