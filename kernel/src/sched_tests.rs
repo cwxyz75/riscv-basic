@@ -478,7 +478,7 @@ fn a_wake_switches_at_the_end_of_the_outermost_section() -> Outcome {
         thread::DEFAULT_AFFINITY.store(before, SeqCst);
         let mut early = true;
         let mut after_inner = true;
-        crate::irq::without(|| {
+        crate::bkl::section(|| {
             NR_GO.store(true, SeqCst);
             thread::wake_one(q);
             early = NR_RAN.load(SeqCst);

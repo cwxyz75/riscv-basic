@@ -1407,6 +1407,11 @@ pub mod syscall {
     }
     /// One more than the largest number in the table.
     pub const LIMIT: usize = 128;
+
+    /// The name of the call numbered `n` in this build (the constant's name, upper case: `HANDLE_DUPLICATE`), if there is one (the lock census's path names, LA1).
+    pub fn name(n: usize) -> Option<&'static str> {
+        TABLE.iter().find(|&&(_, x)| x == n).map(|&(name, _)| name)
+    }
 }
 
 /// Pagers (MM9, KERNEL-V1-SPEC 4.4): the request message on a pager's channel.

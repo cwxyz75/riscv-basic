@@ -24,6 +24,7 @@ pub fn base() -> Option<u64> {
 /// End the run: exit status 0 for `ok`, 1 otherwise through the test finisher; through the firmware in a release build or when the tree has
 /// no test device.
 pub fn exit(ok: bool) -> ! {
+    crate::census::dump(); // (LA1: with `census=on`, every run's lock census is printed here, a panic's too)
     if let Some(base) = base().filter(|_| !crate::RELEASE) {
         let value = if ok { PASS } else { fail(1) };
         // SAFETY: `base` came from the tree's sifive,test node and is bounded by the direct map's physical limit; the write is skipped in release builds. The SiFive test device the tree names is mapped through the direct map by the early boot table (all physical space below

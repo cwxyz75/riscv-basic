@@ -1,7 +1,7 @@
 //! The latency trace (slice B, SCHED-SMP-SPEC 3.12 and 6.1, task 2): with the `latency-trace` feature the kernel
 //! records, per hart, the **longest interrupts-off span and where it began**, and, per syscall number, how long the
 //! big kernel lock was held and how long a take waited for it. Without the feature every function here is empty and
-//! inlined away, so the hot paths (`irq::without`, `bkl::lock`) cost nothing.
+//! inlined away, so the hot paths (`bkl::section`, `bkl::lock`) cost nothing.
 //!
 //! Per syscall the trace also keeps the **total time** from the call's entry to its return (`SYS_TOTAL`, KSC1, T252's M1), measured inside `syscall()`
 //! (the trap's entry section and its exit tail are outside it, and outside the attribution). A call that blocks counts the time it slept. The big-lock
@@ -11,7 +11,7 @@
 //! attribution and the sections after the wake went to slot 0, so the share was a lower bound, which T70's trigger was read against). The sections that are no
 //! call's (a trap that is not a syscall, a kernel thread's) are booked to slot 0. The accounting itself is `kcore::latrace`, tested on the host.
 //!
-//! Interrupts-off spans are measured at `irq::without` (the kernel's critical section, by far the common way) and
+//! Interrupts-off spans are measured at `bkl::section` (the kernel's critical section, by far the common way) and
 //! around every trap; the site is the caller's `Location`. The numbers are `time` counter cycles (the counter's rate is the device tree's, `timer::timebase`).
 
 #![allow(dead_code)]
@@ -351,7 +351,7 @@ pub fn the_latency_trace_can_see_a_long_section() -> Result<(), alloc::string::S
     reset();
     // (this hart's maximum: another hart waiting for the big lock with interrupts off can record a longer span of its
     // own between the reset and the read, which says nothing about this section)
-    let h = crate::irq::without(|| {
+    let h = crate::bkl::section(|| {
         let start = crate::timer::now();
         while crate::timer::now() < start + len {
             core::hint::spin_loop();

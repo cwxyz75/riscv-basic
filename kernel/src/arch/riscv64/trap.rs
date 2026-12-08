@@ -476,12 +476,41 @@ pub fn flush_tlb() {
     unsafe { core::arch::asm!("sfence.vma zero, zero") };
 }
 
+/// The path of a trap, from its frame: read before anything takes a lock.
+fn trap_path(frame: &TrapFrame) -> u16 {
+    let cause = frame.scause;
+    if cause >> 63 != 0 {
+        return match cause & !(1 << 63) {
+            5 => crate::census::path::TIMER,
+            9 => crate::census::path::DEVICE,
+            _ => crate::census::path::OTHER_EXCEPTION,
+        };
+    }
+    match cause {
+        8 => {
+            let n = frame.arg(17) as usize;
+            if n < abi::syscall::LIMIT {
+                n as u16
+            } else {
+                crate::census::path::OTHER_EXCEPTION
+            }
+        }
+        12 | 13 | 15 => crate::census::path::FAULT_QUIET,
+        2 => crate::census::path::FP_TRAP,
+        _ => crate::census::path::OTHER_EXCEPTION,
+    }
+}
+
 #[no_mangle]
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
     // (a trap runs with interrupts off from entry to return, except where a thread sleeps inside it: the latency
     // trace closes the span at every context switch, so only the stretches really spent with interrupts off count)
     let span = crate::latency::off_begin(true);
+    // (LA1: the trap's id in the lock census, set first, before anything takes a lock: a system call's is its number, read from the frame; the tag of the
+    // code the trap interrupted is put back before the return, so an interrupt over kernel code counts as the interrupt and leaves that path's tag as it was)
+    let interrupted = crate::census::enter(trap_path(frame));
     trap_handler_inner(frame);
+    crate::census::set_path(interrupted);
     crate::latency::off_end(span, core::panic::Location::caller());
 }
 
@@ -621,7 +650,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         trap_body(frame);
     } else if from_user && cause == 8 && ready {
         // L20: a syscall runs with **no big kernel lock** across the call: every section of it that touches shared state takes the lock itself
-        // (`irq::without`). OSP7 (OD316): the FP save at entry and the tail take none either in the steady state (`fp::entry_save`,
+        // (`bkl::section`). OSP7 (OD316): the FP save at entry and the tail take none either in the steady state (`fp::entry_save`,
         // `user::return_tail`)
         crate::fp::entry_save(frame);
         // (KSC2: a `futex_wait` that began on the quiet path may have slept and woken on another hart, whose `cur_as` and `attention_seen` belong to another
@@ -634,7 +663,7 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         trap_body(frame);
         // The tail takes the lock only when there is something to do under it: a switch a wake asked for, the heap below its mark, or a return that is
         // not quiet (a kill, a stop or a suspend recorded, the thread's space not installed on this hart). What the call touched was committed to the
-        // waiters at the end of its own critical sections (`irq::without`, W1'), so there is nothing to commit here.
+        // waiters at the end of its own critical sections (`bkl::section`, W1'), so there is nothing to commit here.
         if crate::thread::need_resched_pending()
             || crate::heap::needs_service()
             || !crate::user::return_to_user_is_quiet(entry_epoch)
@@ -642,6 +671,10 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             crate::user::return_tail(frame);
         }
     } else {
+        if matches!(cause, 12 | 13 | 15) {
+            // (LA1: the quiet way was tried and refused: the full way's page fault)
+            let _ = crate::census::enter(crate::census::path::FAULT_FULL);
+        }
         crate::bkl::lock();
         crate::fp::trap_entry(frame);
         trap_body(frame);

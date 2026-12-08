@@ -18,13 +18,13 @@ use abi::arch::fault::{exit_code, ILLEGAL, PAGE_FAULT};
 /// Free frames, plus the device directory's (IOMMU6): the first domain of a device id grows the directory for good (its device stays
 /// quarantined after the domain goes), which is the kernel's structure, not a leak.
 fn free_frames() -> usize {
-    crate::irq::without(kmem::free_frames_accounted) + crate::iommu::directory_frames()
+    crate::bkl::section(kmem::free_frames_accounted) + crate::iommu::directory_frames()
 }
 
 /// The four terms of `free_frames_accounted`, for a leak report: (the leaf's free frames, per-hart caches, kernel stacks, heap); the first, second
 /// and fourth read under one take of the heap's lock (a slab's frame moves between a cache and the heap only under it, T271).
 fn frame_terms() -> (usize, usize, usize, usize) {
-    let (free, cached, heap) = crate::irq::without(|| {
+    let (free, cached, heap) = crate::bkl::section(|| {
         let mut f = kmem::frames();
         crate::heap::locked(|h| (f.mm().db.free_count(), kmem::cached_frames(), h.frames_held))
     });
@@ -55,7 +55,7 @@ fn frame_extras() -> String {
 /// T227's walk oracle: `(walked, formula)` for the kernel-stack window, with interrupts off (`kstack::frames_walked`). (The heap had a window
 /// of its own until T271 PR B; its frames are slabs and runs now, counted by the heap.)
 pub fn windows_walked() -> (usize, usize) {
-    crate::irq::without(crate::kstack::frames_walked)
+    crate::bkl::section(crate::kstack::frames_walked)
 }
 
 /// The walk oracle as a check: the stack window holds exactly what its formula says (the leak oracle counts the formula, so a frame a path
@@ -248,7 +248,7 @@ pub fn run_all() -> Report {
     let frames = free_frames();
     let frames_terms = frame_terms();
     let frames_extras = frame_extras();
-    let vmos_before = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
+    let vmos_before = crate::bkl::section(|| crate::vmofam::vmo_count() as usize);
     let threads_before = thread::thread_count();
     let tids_before = thread::tids();
     // (T278: whether a failing leak check below has printed the leak report already)
@@ -358,7 +358,7 @@ pub fn run_all() -> Report {
             && user::futex_sleepers() == 0
             && user::pager_leftovers() == 0
             && crate::fp::entry_count() == 0
-            && crate::irq::without(|| crate::vmofam::vmo_count() as usize) == vmos_before
+            && crate::bkl::section(|| crate::vmofam::vmo_count() as usize) == vmos_before
             && user::job_ledger() == (1, 0, 0, 0, 0, 0)
             // (IOMMU6) no device domain, no I/O-mapped page and no leaked mapping record is left
             && (159..=161).all(|w| crate::iommu::stat(w) == 0)
@@ -376,7 +376,7 @@ pub fn run_all() -> Report {
                 "{} processes and {} VMOs left (wanted 0 and {vmos_before}), {} futex sleepers, {} pager waiters or pagers; (jobs, \
                  processes, threads) {:?}, wanted (1, 0, 0, 0, 0, 0); device domains, I/O-mapped pages, leaked holds {:?}; vectors live and                  leaked {:?}",
                 user::process_count(),
-                crate::irq::without(|| crate::vmofam::vmo_count() as usize),
+                crate::bkl::section(|| crate::vmofam::vmo_count() as usize),
                 user::futex_sleepers(),
                 user::pager_leftovers(),
                 user::job_ledger(),

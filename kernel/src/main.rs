@@ -17,6 +17,7 @@ use arch::{aia, finisher, fp, iommu, irq, timer, trap};
 
 mod arch;
 mod bkl;
+mod census;
 mod chaos;
 mod console;
 mod dtb;
@@ -149,6 +150,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
     heap::init_frames(); // (the early-boot arena is done: from here the heap's frames come from the leaf, paid for, T271)
                          // OD279: the hart count comes from the device tree (a tree with more than 4096 is refused here), and every per-hart table is made for it
     let hart_ids = smp::size_for(hart_id);
+    census::init(); // (LA1: with `census=on`, a table of lock takes for every hart, before the first other hart starts)
     if !RELEASE {
         let (used, cap, frees, refused) = heap::arena_stats();
         let _ = writeln!(

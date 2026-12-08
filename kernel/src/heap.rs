@@ -373,6 +373,8 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
         // (a promised build takes an object the magazine has, which costs its promise nothing; else the promise's pool serves it, OD229)
         got = promise_alloc(class);
     } else if got.is_none() {
+        // (LA1: the refill of this hart's magazine, whose takes the lock census counts in its refill column)
+        crate::census::refill_begin();
         let paying = class_here();
         // (a refill needs a frame or two: with the headroom below its low mark, it is topped up now if this hart may take `JOBS` (waiting for
         // it while another hart holds it), so a hart that holds `JOBS`, or a lock after it, finds the low mark less what such holds take
@@ -415,6 +417,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
             settle(h, drawn);
         });
         got = first;
+        crate::census::refill_end();
     }
     irq::restore(was);
     got.map(|a| a as *mut u8)
@@ -466,6 +469,7 @@ pub fn return_magazines() {
     let was = irq::save_and_disable();
     crate::bkl::check_use(klock::Class::Heap);
     let mag = &crate::percpu::this().magazines;
+    crate::census::refill_begin(); // (LA1: a drain of this hart's magazines)
     with_heaps(|h| {
         let drawn = h.acct.drawn();
         let Heaps { slab, acct, .. } = h;
@@ -486,6 +490,7 @@ pub fn return_magazines() {
         }
         settle(h, drawn);
     });
+    crate::census::refill_end();
     irq::restore(was);
 }
 
@@ -511,6 +516,7 @@ fn small_free(addr: usize) {
     }
     // SAFETY: this hart's own magazines, interrupts off.
     if !unsafe { mag.push(class, addr) } {
+        crate::census::refill_begin(); // (LA1: a drain of this hart's magazine)
         with_heaps(|h| {
             let drawn = h.acct.drawn();
             let Heaps { slab, acct, .. } = h;
@@ -536,6 +542,7 @@ fn small_free(addr: usize) {
             }
             settle(h, drawn);
         });
+        crate::census::refill_end();
     }
     irq::restore(was);
 }
@@ -1180,13 +1187,13 @@ fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
 /// Top the headroom up to its target now, whatever its low mark says (the boot self-test `slabs_refill_inline_without_a_pool`, which needs the
 /// units for its burst to be there rather than left by the tests before it). Takes `JOBS`; the caller holds no memory lock.
 pub fn top_up_headroom() {
-    irq::without(rebalance_headroom);
+    crate::bkl::section(rebalance_headroom);
 }
 
 /// The frame allocator and the job ledger exist (`kmem::init`): the heap's first headroom is charged and from here every allocation is a slab
 /// object or a run; the early-boot arena serves no more.
 pub fn init_frames() {
-    irq::without(|| {
+    crate::bkl::section(|| {
         rebalance_headroom(); // (the slabs' first frames are paid for)
         READY.store(true, Ordering::Release);
     });

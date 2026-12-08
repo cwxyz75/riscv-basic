@@ -164,6 +164,8 @@ pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce
             me.attention_seen.load(Ordering::SeqCst),
         )
     };
+    // (LA1: the tail is a path of its own in the lock census; the tag it replaced comes back at the end)
+    let tagged = crate::census::enter(crate::census::path::RETURN_TAIL);
     switch();
     thread::preempt_point();
     if !activate_quick(before) {
@@ -179,6 +181,7 @@ pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce
         }
     }
     crate::heap::service();
+    crate::census::set_path(tagged);
 }
 
 /// The returns to user mode that took `activate_current`'s slow way (the object lock), since boot: `debug_stat` 344.
@@ -216,7 +219,7 @@ fn activate_quick(before: (u64, u64)) -> bool {
 /// `activate_current`'s slow way: the marks and the process under the object lock.
 fn activate_current_slow(frame: &mut crate::trap::TrapFrame) {
     // (OSP7 review finding 2: the marks, the register writes and the token in one hold of the object lock, taken by hand: the end of an outermost
-    // `irq::without` (each `any_state` of the steps, with no lock held) is a preemption point, and a switch between the publication and the install
+    // `bkl::section` (each `any_state` of the steps, with no lock held) is a preemption point, and a switch between the publication and the install
     // would return this thread with the hart's published process, table and attention value another thread's)
     crate::bkl::in_trap(|| activate_current_slow_held(frame));
 }
@@ -229,7 +232,7 @@ fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
     park_while_stopped();
     apply_pending_regs(frame);
     // (the token is computed and installed in one section of the object lock: a switch between the two would install a stale one, T241. Not
-    // `irq::without`, whose outermost end is a preemption point: a switch after the install would return this thread to user mode in whatever space the
+    // `bkl::section`, whose outermost end is a preemption point: a switch after the install would return this thread to user mode in whatever space the
     // hart was left in; interrupts are off, as on every trap's return)
     // (`activate_current_slow` holds the object lock: the token is computed and installed in that one hold)
     debug_assert!(crate::bkl::holds());
@@ -700,7 +703,8 @@ fn debug_stat_call(a: [u64; 6]) -> Reply {
     // lock (the suite's `LockTakes` says how many sections its own readings make).
     // (316 and 317, KSC2: the attention counters of the hart `a[2]`, read the same way; 318, OSP4 part 3: the longest object-lock hold of this hart)
     // (347 to 350, the OSP7 follow-up: the watched threads' takes, `lock_stat_call`)
-    if (310..=318).contains(&a[1]) || (347..=350).contains(&a[1]) {
+    // (351 to 353, LA1: one cell of the lock census, `lock_stat_call`)
+    if (310..=318).contains(&a[1]) || (347..=353).contains(&a[1]) {
         return lock_stat_call(a);
     }
     // 230 (T294): audit the frame ledger. The handle is checked under the object lock; the audit takes the object lock itself if it does not hold it.
@@ -957,7 +961,7 @@ fn kstack_stat(which: u64) -> Option<u64> {
     Some(0)
 }
 
-/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 25: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `AIA` 4, `OBJ` 5, `PORTQ` 6, `TIMERQ` 7, `AS` 8, ..., `SLOTGROW` 19, ..., `UART` 24, `SLOTLIST` 25; all ones
+/// `debug_stat` 310 to 315 (KSC1, OD275): the lock-take counters of class number `class` (`klock::Class` as a number, 1 to 24: `OBJ0` 1, `COLLECTOR` 2, `HT` 3, `AIA` 4, `OBJ` 5, `PORTQ` 6, `TIMERQ` 7, `AS` 8, ..., `SLOTGROW` 18, ..., `UART` 23, `SLOTLIST` 24; all ones
 /// for any other number). 310, 311 and 312 are the takes, the contended takes and the time the contended ones waited (the `time` counter's units) on the
 /// calling hart since boot, as `(hart << 48) | count`; 313, 314 and 315 are the same summed over every started hart. A frame of its own (KT13).
 #[inline(never)]
@@ -967,7 +971,11 @@ fn lock_stat_call(a: [u64; 6]) -> Reply {
     if a[1] == 347 {
         return watch_call(a[0], a[2] == 1);
     }
-    let v = if matches!(a[1], 348..=350) {
+    // (351 to 353, LA1: one cell of the lock census: `a2` a path id, `a3` a class number (351: the takes outside refills, 352: in refills, summed over the harts;
+    // 353: the entries of path `a2`); `u64::MAX` when the kernel line did not say `census=on`, or for a path or class that is out of range)
+    let v = if matches!(a[1], 351..=353) {
+        census_stat(a[1], a[2], a[3])
+    } else if matches!(a[1], 348..=350) {
         crate::bkl::watched_takes(match a[1] {
             348 => crate::bkl::Watched::Obj0,
             349 => crate::bkl::Watched::Collector,
@@ -982,6 +990,23 @@ fn lock_stat_call(a: [u64; 6]) -> Reply {
     };
     locked_state(|s| debug_stat_locked(s, [a[0], 0, 0, 0, 0, 0]))?;
     Ok((Some(v), None))
+}
+
+#[inline(never)]
+fn census_stat(which: u64, path: u64, class: u64) -> u64 {
+    let (Ok(path), Ok(class)) = (usize::try_from(path), usize::try_from(class)) else {
+        return u64::MAX;
+    };
+    if !crate::census::on() || path >= klock::census::PATHS {
+        return u64::MAX;
+    }
+    if which == 353 {
+        return crate::census::entries(path);
+    }
+    if klock::census::cell(path, class, false).is_none() {
+        return u64::MAX;
+    }
+    crate::census::takes(path, class, which == 352)
 }
 
 #[inline(never)]
@@ -2003,7 +2028,7 @@ fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
     {
         return false;
     }
-    let Some(need) = irq::without(crate::vmofam::take_need) else {
+    let Some(need) = crate::bkl::section(crate::vmofam::take_need) else {
         return false;
     };
     // (ASF1, OD291: a bounded look's budget ended and its cursor is kept in the family: a preemption point, nothing held, then the call again)
@@ -2011,14 +2036,14 @@ fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
         crate::irq::window();
         // (a thread that was killed meanwhile does not make the call again, and the look its call kept in the family goes: the kill ends the thread on its
         // way out)
-        if irq::without(super::lifecycle::killed_now).is_some() {
+        if crate::bkl::section(super::lifecycle::killed_now).is_some() {
             super::calls::look_abandon(need.vmo, need.page);
             return false;
         }
         return true;
     }
     if need.pager != kcore::aspace::FENCE_PAGER {
-        irq::without(|| crate::vmofam::put_need(need));
+        crate::bkl::section(|| crate::vmofam::put_need(need));
         return false;
     }
     super::fence::wait(need)
@@ -2229,7 +2254,8 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
     let mut lent = None;
     let result = loop {
         let mut deferred = None;
-        let result = irq::without(|| dispatch(n, a, staged.take(), (&mut deferred, &mut lent)));
+        let result =
+            crate::bkl::section(|| dispatch(n, a, staged.take(), (&mut deferred, &mut lent)));
         let Some(d) = deferred else {
             break result;
         };
@@ -2281,7 +2307,7 @@ fn object_call(frame: &mut crate::trap::TrapFrame, n: usize, a: [u64; 6]) {
     ) {
         // (OD322: a close that left nothing owed, the usual one, settles the job channels and notifies in one section of the object lock, not three)
         let settled = n == nr::HANDLE_CLOSE
-            && irq::without(|| {
+            && crate::bkl::section(|| {
                 let paid = any_state(|s| {
                     s.objs.owed() == 0 && {
                         ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
@@ -2396,7 +2422,7 @@ fn room_restart(frame: &crate::trap::TrapFrame, n: usize) -> bool {
     notify();
     // (KW1: a preemption point between two rounds; a thread that was killed meanwhile does not make the call again)
     crate::irq::window();
-    irq::without(super::lifecycle::killed_now).is_none()
+    crate::bkl::section(super::lifecycle::killed_now).is_none()
 }
 
 /// A creating call's attempt has an answer (`r`), in the section that made it: a refusal for want of room (QUOTA or NO_MEMORY with a shortage the admission noted)

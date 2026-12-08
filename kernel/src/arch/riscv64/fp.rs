@@ -465,7 +465,7 @@ pub fn entry_save(frame: &mut TrapFrame) {
         return;
     }
     SLOW_SAVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    // (by hand, not `irq::without`: this is a trap's entry, and the end of an outermost `without` is a preemption point)
+    // (by hand, not `bkl::section`: this is a trap's entry, and the end of an outermost `bkl::section` is a preemption point)
     let held = crate::bkl::holds();
     if !held {
         crate::bkl::lock();
@@ -834,14 +834,14 @@ pub fn thread_gone(tid: u64) {
 /// (the end-of-range boot, T261 A5) Have the FP and the vector token counters handed out their last token (`kcore::fp::Tokens::exhausted`)?
 #[cfg(not(feature = "release"))]
 pub fn tokens_exhausted() -> (bool, bool) {
-    crate::irq::without(|| {
+    crate::bkl::section(|| {
         let s = state();
         (s.tokens.exhausted(), s.vtokens.exhausted())
     })
 }
 
 pub fn entry_count() -> usize {
-    crate::irq::without(|| {
+    crate::bkl::section(|| {
         let s = state();
         s.threads.len() + s.vthreads.len()
     })

@@ -191,7 +191,7 @@ pub(super) fn object_wait(a: [u64; 6]) -> Reply {
         }
     }
     // The handle may have gone while we slept: BAD_HANDLE, not a wait that quietly times out.
-    let seen = irq::without(|| signals_now(h));
+    let seen = crate::bkl::section(|| signals_now(h));
     ksys::object_wait_report(seen, &w, take_interrupt)
 }
 
@@ -294,7 +294,7 @@ pub(super) fn futex_wait(a: [u64; 6]) -> Reply {
         deadline,
     );
     // still in the table: the deadline (or a kill) ended the wait: leave it
-    irq::without(|| ksys::futex_wait_report(&futex_table(), key, mark, who, take_interrupt))
+    crate::bkl::section(|| ksys::futex_wait_report(&futex_table(), key, mark, who, take_interrupt))
 }
 
 fn pi_status(e: kcore::pifutex::PiError) -> Status {
@@ -803,7 +803,7 @@ pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
     if !kcore::aspace::PAGER_NEED_PENDING.load(core::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let need = irq::without(crate::vmofam::take_need);
+    let need = crate::bkl::section(crate::vmofam::take_need);
     let Some(need) = need else {
         return;
     };
@@ -820,8 +820,8 @@ pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
 fn port_may_wait(deadline: u64) -> bool {
     deadline != 0
         && thread::now_ns() < deadline
-        && irq::without(killed_now).is_none()
-        && !irq::without(interrupted_now)
+        && crate::bkl::section(killed_now).is_none()
+        && !crate::bkl::section(interrupted_now)
 }
 
 /// One sleep of `port_wait_many` on port `h`, until it is ready, the thread is killed or interrupted, or the deadline.
@@ -1010,7 +1010,7 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
         // (MM9) a reply buffer in a page of a pager's VMO that is not there: the reply stays queued; wait for the page here and take the reply
         // again, since a retry by the caller would send the request a second time
         if matches!(&r, Err((Status::Retry, _, _))) {
-            if let Some(need) = irq::without(crate::vmofam::take_need) {
+            if let Some(need) = crate::bkl::section(crate::vmofam::take_need) {
                 // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
                 let me = thread::current();
                 locked_state(|s| {

@@ -233,7 +233,7 @@ pub fn init() {
     for cause in [Cause::FaultQueue, Cause::CommandQueue] {
         let s = t.source(cause).map(|s| s.number);
         // (the route table is under the object lock with interrupts off, as `aia::init` reaches it at the same point of boot)
-        if crate::irq::without(|| s.and_then(crate::aia::route_of)).is_none() {
+        if crate::bkl::section(|| s.and_then(crate::aia::route_of)).is_none() {
             panic!("no IOMMU: its {cause:?} interrupt (source {s:?}) could not be registered with the interrupt controller");
         }
     }

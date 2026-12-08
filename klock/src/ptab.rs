@@ -1,5 +1,5 @@
 //! The process table's lock-free index (OSP5 item 3, OD316, SCHED-SMP-SPEC amendment of 2026-12-06 (e)): read under an epoch, written under
-//! per-shard locks.
+//! by the owner alone.
 //!
 //! **Two halves.** A [`ProcTab`] owns the records' bodies (`V`, the process records) in an ordered map that only its owner reaches (`&self` and
 //! `&mut self`: the full path, which the kernel still runs under `OBJ0`), and shares with every reader a [`Shared`] index of the records' **headers**
@@ -8,9 +8,9 @@
 //! lock-free reader never aliases the `&mut` the owner hands out.
 //!
 //! **Sharding.** `shards` shards (a power of two; the kernel's rule is four per hart, rounded up), process `pid` in shard `pid & (shards - 1)`
-//! (process ids are koids, handed out in order: consecutive processes go to consecutive shards). Each shard has a lock of class `Procs` (its
-//! instance is the shard's index; never two held) taken by every insert and remove, and [`BUCKETS`] lists of header records, a bucket chosen by the
-//! next bits of the id. A shard's lists are written only under its lock and read with no lock.
+//! (process ids are koids, handed out in order: consecutive processes go to consecutive shards). Each shard has [`BUCKETS`] lists of header records, a
+//! bucket chosen by the next bits of the id, and a count of its records. A shard's lists are written only through `&mut ProcTab` (the owner's, which
+//! the kernel reaches under `OBJ0`: one writer at a time by the borrow, so the table has no lock of its own, LA1, OD326) and read with no lock.
 //!
 //! **Publication and reclamation.** A record is made whole, then linked at the head of its bucket with a `Release` store; a reader loads with
 //! `Acquire` at every link. A remove unlinks the record (its predecessor's link gets the record's successor, `Release`), leaving the record's own link
@@ -21,7 +21,7 @@
 //! A header's lifetime is the reader's section ([`Shared::head`] ties it to the section's borrow), never longer: what a header points at (an address
 //! space's cell, a handle table's cell) is the reader's to keep alive by other means (see the kernel's `ProcHead`).
 
-use crate::{Class, Machine, Spin};
+use crate::Machine;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
@@ -200,23 +200,24 @@ pub unsafe fn retired_head<H>(e: &Erased) -> &H {
     unsafe { &(*(e.ptr as *const Rec<H>)).head }
 }
 
-/// One shard: its lock (the count of its records under it) and its buckets.
-struct Shard<M: Machine> {
-    lock: Spin<usize, M>,
+/// One shard: the count of its records (written by the owner alone, read by anyone) and its buckets.
+struct Shard {
+    count: AtomicUsize,
     buckets: alloc::boxed::Box<[AtomicUsize]>,
 }
 
 /// What every reader shares: the shards' lists (see the module comment).
 pub struct Shared<H, M: Machine> {
-    shards: alloc::boxed::Box<[Shard<M>]>,
+    shards: alloc::boxed::Box<[Shard]>,
     /// `shards.len() - 1` (a power of two less one), and its bit count.
     mask: u64,
     bits: u32,
     _h: PhantomData<H>,
+    _m: PhantomData<fn() -> M>,
 }
 
 // SAFETY: the lists hold addresses of `Rec<H>` that readers on any hart read as `&H` (so `H: Sync`), and that a writer on any hart makes and the
-// epoch frees on any hart (so `H: Send`); the locks are `Spin` (Sync for a `Send` value).
+// epoch frees on any hart (so `H: Send`); the counts are atomics.
 unsafe impl<H: Send + Sync, M: Machine> Sync for Shared<H, M> {}
 // SAFETY: as above.
 unsafe impl<H: Send + Sync, M: Machine> Send for Shared<H, M> {}
@@ -236,7 +237,7 @@ impl<H, M: Machine> Shared<H, M> {
     }
 
     #[allow(clippy::indexing_slicing)] // INVARIANT: `place` masks the shard below the shard count and the bucket below BUCKETS, each shard's length
-    fn bucket(&self, pid: u64) -> (&Shard<M>, &AtomicUsize) {
+    fn bucket(&self, pid: u64) -> (&Shard, &AtomicUsize) {
         let (s, b) = self.place(pid);
         let shard = &self.shards[s];
         (shard, &shard.buckets[b])
@@ -259,11 +260,11 @@ impl<H, M: Machine> Shared<H, M> {
         None
     }
 
-    /// How many records the shards hold (each shard's count, read under its lock: an administrative look).
+    /// How many records the shards hold (each shard's count: an administrative look).
     pub fn count(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| *s.lock.lock())
+            .map(|s| s.count.load(Ordering::Relaxed))
             .fold(0usize, usize::saturating_add)
     }
 }
@@ -285,9 +286,9 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `n` is a power of two at least 1: `n - 1` cannot wrap
     pub fn new(shards: usize, retire: R) -> Self {
         let n = shards.max(1).next_power_of_two();
-        let shards: Vec<Shard<M>> = (0..n)
-            .map(|i| Shard {
-                lock: Spin::new(Class::Procs, i as u32, 0),
+        let shards: Vec<Shard> = (0..n)
+            .map(|_| Shard {
+                count: AtomicUsize::new(0),
                 buckets: (0..BUCKETS).map(|_| AtomicUsize::new(0)).collect(),
             })
             .collect();
@@ -298,6 +299,7 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
                 mask: (n - 1) as u64,
                 bits: n.trailing_zeros(),
                 _h: PhantomData,
+                _m: PhantomData,
             }),
             rooms: Vec::new(),
             retire,
@@ -350,14 +352,13 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
         alloc::boxed::Box::into_raw(b.into_box()) as usize
     }
 
-    /// Put process `pid` in the table: the body in the ordered map, the header published in its shard under the shard's lock. A process that was there
+    /// Put process `pid` in the table: the body in the ordered map, the header published in its shard. A process that was there
     /// already is replaced and its old body returned (its old header is retired). Allocates nothing when `reserve` made room.
     pub fn insert_reserved(&mut self, pid: u64, head: H, v: V) -> Option<V> {
         let old = self.remove(pid);
         let rec = self.make_rec(pid, head);
         let (shard, b) = self.shared.bucket(pid);
         {
-            let mut g = shard.lock.lock();
             let first = b.load(Ordering::Relaxed);
             // SAFETY: `rec` was made just above and is not published: this is its only reference.
             unsafe { &*(rec as *const Rec<H>) }
@@ -369,7 +370,10 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
             b.store(rec, Ordering::Release);
             #[cfg(feature = "fault-ptab-publish-relaxed")]
             b.store(rec, Ordering::Relaxed);
-            *g = g.saturating_add(1);
+            shard.count.store(
+                shard.count.load(Ordering::Relaxed).saturating_add(1),
+                Ordering::Relaxed,
+            );
         }
         let _ = self.index.insert_reserved(pid, v);
         old
@@ -381,7 +385,7 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
         Ok(self.insert_reserved(pid, head, v))
     }
 
-    /// Take process `pid` out: its header unlinked under its shard's lock and retired through the epoch, its body returned. Allocates nothing.
+    /// Take process `pid` out: its header unlinked and retired through the epoch, its body returned. Allocates nothing.
     pub fn remove(&mut self, pid: u64) -> Option<V> {
         let v = self.index.remove(&pid)?;
         if let Some(rec) = self.unlink(pid) {
@@ -394,23 +398,25 @@ impl<H: Send + Sync, V, M: Machine, R: Retire> ProcTab<H, V, M, R> {
         Some(v)
     }
 
-    /// Unlink the header of `pid` from its bucket, under its shard's lock: the record, to retire.
-    fn unlink(&self, pid: u64) -> Option<Erased> {
+    /// Unlink the header of `pid` from its bucket (the owner's `&mut`: no other writer): the record, to retire.
+    fn unlink(&mut self, pid: u64) -> Option<Erased> {
         let (shard, b) = self.shared.bucket(pid);
-        let mut g = shard.lock.lock();
         let mut link: &AtomicUsize = b;
         loop {
             let p = link.load(Ordering::Relaxed);
             if p == 0 {
                 return None;
             }
-            // SAFETY: `p` is a record linked in this bucket, which only a writer holding this shard's lock (this one) unlinks: it lives.
+            // SAFETY: `p` is a record linked in this bucket, which only the owner (this `&mut`) unlinks: it lives.
             let r = unsafe { &*(p as *const Rec<H>) };
             if r.pid == pid {
                 // (the record's own link stays: a reader standing on it goes on to its successor; `Release`, so a reader that reads the new link sees
                 // the successor whole, as the insert that published it made it)
                 link.store(r.next.load(Ordering::Relaxed), Ordering::Release);
-                *g = g.saturating_sub(1);
+                shard.count.store(
+                    shard.count.load(Ordering::Relaxed).saturating_sub(1),
+                    Ordering::Relaxed,
+                );
                 return Some(Erased {
                     ptr: p,
                     drop: drop_rec::<H>,
@@ -446,11 +452,10 @@ impl<H, V, M: Machine, R: Retire> Drop for ProcTab<H, V, M, R> {
         // (every header goes: through the epoch while a reader may still hold a share of the index, at once when this was the last)
         let alone = Arc::strong_count(&self.shared) == 1;
         for shard in self.shared.shards.iter() {
-            let mut g = shard.lock.lock();
             for b in shard.buckets.iter() {
                 let mut p = b.swap(0, Ordering::AcqRel);
                 while p != 0 {
-                    // SAFETY: `p` is a record of this bucket, just taken out of it under the shard's lock; its successor is read before it is retired.
+                    // SAFETY: `p` is a record of this bucket, just taken out of it; its successor is read before it is retired.
                     let next = unsafe { &*(p as *const Rec<H>) }
                         .next
                         .load(Ordering::Relaxed);
@@ -466,7 +471,7 @@ impl<H, V, M: Machine, R: Retire> Drop for ProcTab<H, V, M, R> {
                     p = next;
                 }
             }
-            *g = 0;
+            shard.count.store(0, Ordering::Relaxed);
         }
     }
 }

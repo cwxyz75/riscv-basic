@@ -210,6 +210,16 @@ over attempts); a zero that must hold of the calling thread alone ("and no `AS`"
 as `lock_takes_are_counted_per_class` does since the red epic gate 47895947248. With
 `--features latency-trace` the `latency:` report line also prints each syscall's call count and total time beside its big-lock wait and hold.
 
+**The lock census (LA1, OD326).** With `census=on` on the kernel line (`scripts/os_boot_test.py` puts it on every boot that runs user code, except the instruction-count boot, `OS_BENCH_FULL`, and any run with `OS_CENSUS=0`; the release smoke has its own harness and does not) the kernel counts **every** lock take by class and by **path**, the path being what the hart was doing:
+a system call (its number), the timer interrupt, a device interrupt, a page fault on the quiet or the full way, an FP or vector trap, any other exception, the return to user mode's tail, boot, the idle loop, or a kernel
+thread (the collector, the console bridge; any other name is "other kernel thread", which the census prints so a missing name is seen). A second column counts the takes made while a per-hart cache refills or drains
+(the heap's magazines, the frame cache, the slot cache), and each path has its entries (traps or calls that set its tag), so the census can say takes per call. The table is per hart (about 100 KiB, allocated
+only when the census is on), written by its own hart with plain stores (no lock, no read-modify-write), summed over harts when printed. On the way to the exit device (a panic's too) the kernel prints one line per
+non-zero cell, `LOCKCENSUS path=<name> class=<name> takes=<n> refill=<n>`, one per path with entries, `LOCKCENSUS path=<name> entries=<n>`, and `LOCKCENSUS end`; the harness refuses a census that was cut short and,
+when `OS_CENSUS_OUT` names a file, appends the lines of every boot to it (CI sets it and keeps the file as the artifact `census-<job>`). `debug_stat` 351 to 353 read one cell (SYSCALLS.md). Tests: the host
+test `klock/tests/census.rs` (the table's indexing), the suite's `lock_census_counts_by_path` (a Kernel test: 50 `handle_duplicate` and 50 `handle_close` move the cells of their own paths; negative control: set the
+tag after the call's first lock take) and the kernel test `census_path_survives_a_switch` (`smp_tests.rs`: a thread's tag is back after a sleep; negative control: remove the restore in `thread::reschedule`).
+
 ## Host checks
 
 | Target | What |

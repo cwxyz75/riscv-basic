@@ -689,7 +689,7 @@ impl ksys::reclaim::DropSections<kmem::DirectMap, KernelMachine> for HeldSection
 pub(crate) enum Between {
     /// Nothing: the idle loop's pass.
     Nothing,
-    /// A switch point (`irq::without`): a page fault's pass, which takes no interrupt on top of the fault's frame.
+    /// A switch point (`bkl::section`): a page fault's pass, which takes no interrupt on top of the fault's frame.
     Switch,
     /// A preemption point (`irq::window()`): a system call's pass.
     Window,
@@ -700,7 +700,7 @@ impl Between {
     fn point(self) {
         match self {
             Between::Nothing => {}
-            Between::Switch => irq::without(|| {}),
+            Between::Switch => crate::bkl::section(|| {}),
             Between::Window => irq::window(),
         }
     }
@@ -835,7 +835,7 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
         !crate::bkl::holds(),
         "swap_make_room entered with the big lock held"
     );
-    if !kcore::swap::on() || irq::without(super::lifecycle::killed_now).is_some() {
+    if !kcore::swap::on() || crate::bkl::section(super::lifecycle::killed_now).is_some() {
         return false;
     }
     // (a thread of a NONPAGED job is the swap service or what it waits on: the room it would wait for is made by the service's own answers, and it would wait for
@@ -1650,7 +1650,7 @@ pub(super) fn look_abandon(vmo: u64, look: u64) {
 
 /// The point between two sections of the copy sync (KW1, ASF1, OD290): in a call's tail a preemption point (`irq::window`); in a **page fault's tail, and
 /// wherever the caller holds the big lock** (X7 keeps a window off those), the big lock is let go and a switch point is passed as the reclaim pass's
-/// `Between::Switch` is (`bkl::released`, then `irq::without`'s own `preempt_point`), then taken again: nothing else is held, and the callers that hold
+/// `Between::Switch` is (`bkl::released`, then `bkl::section`'s own `preempt_point`), then taken again: nothing else is held, and the callers that hold
 /// the lock across a look at their own state do their sync first (`wait_deadline_registered`). So no stretch of the sync under the big lock is longer
 /// than one section, whatever the number of spaces that map what the thread copied.
 #[inline(never)]
@@ -1662,7 +1662,7 @@ fn copy_sync_point() {
                 crate::percpu::this().held.with(|h| h.is_empty()),
                 "a copy sync's point with a lock held"
             );
-            irq::without(|| {})
+            crate::bkl::section(|| {})
         });
     } else {
         irq::window();

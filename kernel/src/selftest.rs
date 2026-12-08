@@ -417,7 +417,7 @@ fn the_image_is_where_the_loader_put_it() -> Outcome {
 }
 
 fn k_total_frames() -> u64 {
-    crate::irq::without(|| kmem::frames().mm().db.total() as u64)
+    crate::bkl::section(|| kmem::frames().mm().db.total() as u64)
 }
 
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
@@ -665,7 +665,7 @@ fn a_large_allocation_is_a_frame_run_that_comes_back_exactly() -> Outcome {
         crate::heap::headroom() < FRAMES,
         "the run is more than the headroom, so it charges itself",
     )?;
-    let leaf_free = || crate::irq::without(|| kmem::frames().mm().db.free_count());
+    let leaf_free = || crate::bkl::section(|| kmem::frames().mm().db.free_count());
     let runs = || crate::heap::locked(|h| h.run_frames);
     let charge = || kmem::jobs().jobs().own(kcore::job::Own::Heap);
     let (free0, runs0, refused0) = (leaf_free(), runs(), crate::heap::refusals().0);
@@ -916,7 +916,7 @@ fn kernel_frames_come_zeroed() -> Outcome {
         // the frame cache: a frame dirtied and given back comes out again, zeroed
         let a = kmem::frame_alloc().ok_or("a frame")?;
         dirty(a);
-        let again = crate::irq::without(|| {
+        let again = crate::bkl::section(|| {
             kmem::frame_free_sole(a);
             kmem::frame_alloc()
         })
@@ -940,7 +940,7 @@ fn kernel_frames_come_zeroed() -> Outcome {
         let first = core::hint::black_box(Box::<[u8; 2048]>::new_uninit());
         let b = kmem::frame_alloc().ok_or("a frame")?;
         dirty(b);
-        let (boxed, frame) = crate::irq::without(|| {
+        let (boxed, frame) = crate::bkl::section(|| {
             kmem::frame_free_sole(b);
             let boxed = Box::<[u8; 2048]>::new_uninit();
             let frame = (boxed.as_ptr() as u64 & !0xfff).wrapping_sub(base) >> 12;
@@ -1092,7 +1092,7 @@ fn slabs_refill_inline_without_a_pool() -> Outcome {
 }
 
 fn irq_service() {
-    crate::irq::without(crate::heap::service);
+    crate::bkl::section(crate::heap::service);
 }
 
 /// IOMMU5 (A11): QEMU's own walker, through the IOMMU's debug translation interface, agrees with `iommucore`'s tables; every frame
