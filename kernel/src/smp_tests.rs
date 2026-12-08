@@ -594,7 +594,7 @@ fn census_call_tail_drain_has_its_own_path() -> Result<(), String> {
     let (d0, o0) = (t(drain), t(200));
     let before = crate::irq::off(crate::census::path_now);
     crate::irq::off(|| crate::census::set_path(200));
-    crate::aia::VECTORS_DUE.store(true, Ordering::SeqCst);
+    crate::aia::mark_vectors_due();
     crate::iommu::drain();
     let during = crate::irq::off(crate::census::path_now);
     crate::irq::off(|| crate::census::set_path(before));
