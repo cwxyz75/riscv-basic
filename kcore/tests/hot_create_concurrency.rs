@@ -38,7 +38,14 @@ use shuttle::thread;
 use std::sync::Arc;
 
 /// The ledger behind the checker's mutex: taken around each use (`JobsAt::with`), as the kernel's `JOBS` is.
-struct Ledger(Arc<Mutex<Jobs>>);
+struct Ledger(Arc<Mutex<Jobs>>, Arc<kcore::jobhead::JobHeads>);
+
+impl Ledger {
+    fn of(jobs: Arc<Mutex<Jobs>>) -> Ledger {
+        let heads = jobs.lock().unwrap().heads_shared().clone();
+        Ledger(jobs, heads)
+    }
+}
 
 impl JobsAt for Ledger {
     #[allow(clippy::panic)] // INVARIANT: the hot calls reach the ledger only through `with`
@@ -48,6 +55,9 @@ impl JobsAt for Ledger {
     fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
         let mut g = self.0.lock().unwrap();
         f(&mut g);
+    }
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        &self.1
     }
 }
 
@@ -67,7 +77,7 @@ fn view<'a>(shared: &'a Shared<KObj>, timers: &'a TimerSet, ans: &'a mut Answer)
 fn maker(shared: Arc<Shared<KObj>>, jobs: Arc<Mutex<Jobs>>, (cp, ep): (Payer, Payer)) -> Made {
     let timers = TimerSet::new();
     let table = Mutex::new(HandleTable::new(64));
-    let mut ledger = Ledger(jobs);
+    let mut ledger = Ledger::of(jobs);
     let mut ans = Answer::new();
     let mut ids = Vec::new();
     for _ in 0..ROUNDS {
@@ -202,7 +212,7 @@ fn hot_create_payer(
     hj: Handle,
 ) -> Result<Option<JobId>, abi::status::Status> {
     let timers = TimerSet::new();
-    let mut ledger = Ledger(jobs.clone());
+    let mut ledger = Ledger::of(jobs.clone());
     let payer = {
         let t = table.lock().unwrap();
         hot::payer_take(
@@ -251,10 +261,10 @@ fn close_job_and_make_another(
         }
         for dead in r.drain_dead() {
             if let KObj::Job(j) = dead {
-                jobs.lock().unwrap().release(j.id);
+                kcore::ipc::job_object_gone(&mut r, &mut Ledger::of(jobs.clone()), &j);
             }
         }
-        kcore::ipc::settle(&mut r, &mut Ledger(jobs.clone()));
+        kcore::ipc::settle(&mut r, &mut Ledger::of(jobs.clone()));
     }
     jobs.lock()
         .unwrap()
@@ -267,6 +277,8 @@ fn payer_model() {
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let mut t = HandleTable::new(16);
+    // (the new job's object is a live child job object of the root: one in the root's `direct`, JBO1)
+    kcore::ipc::job_direct_up(&mut reg, jobs.heads(), JobId::ROOT).unwrap();
     let hj = kcore::ipc::job_object_create(
         &mut reg,
         &mut t,
@@ -387,7 +399,7 @@ fn full_creator(reg: Arc<Mutex<Kobjs>>) -> Vec<u64> {
 fn hot_maker(shared: Arc<Shared<KObj>>, jobs: Arc<Mutex<Jobs>>, ep: Payer) -> Vec<u64> {
     let timers = TimerSet::new();
     let table = Mutex::new(HandleTable::new(8));
-    let mut ledger = Ledger(jobs);
+    let mut ledger = Ledger::of(jobs);
     let mut ans = Answer::new();
     let mut hs = Vec::new();
     let mut koids = Vec::new();
@@ -530,7 +542,7 @@ fn sweep_model() {
     };
     {
         let timers = TimerSet::new();
-        let mut ledger = Ledger(jobs.clone());
+        let mut ledger = Ledger::of(jobs.clone());
         let mut ans = Answer::new();
         for i in 0..2 {
             let mut t = table.lock().unwrap();

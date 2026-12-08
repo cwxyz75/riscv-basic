@@ -345,18 +345,12 @@ fn bury(obj: ipc::KObj) {
         ipc::KObj::Vmo(id) => crate::vmofam::release_vmo(id),
         // (a kill cannot be refused, and allocates nothing: an unstarted process's teardown has its sweep's room from `process_create`, T257)
         ipc::KObj::Process(p) if p.kill_on_close && !p.terminated => request_kill(p.pid, -2000),
-        ipc::KObj::Job(j) => kmem::jobs().jobs().release(j.id),
         // the last handle of a device domain (IOMMU-SPEC 4.5): its destruction begins (6.3 step 1, under `IOMMU`) and is completed
         // with no lock held at the tail of this call or fault (`iommu::drain`); the object's use of its job goes
         ipc::KObj::IoDomain(d) => {
             crate::iommu::closed(d.domain);
             kmem::jobs().jobs().release(d.job);
         }
-        // the last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the
-        // thread's room, OD155 (4)); its room is made whole again best effort (T257)
-        ipc::KObj::Exception(e) => act_on_resolution(any_state(|s| {
-            ksys::exception::exception_gone(s, &mut kmem::lazy_jobs(), &e)
-        })),
         // the last handle to a pager: every wait for its pages fails, and the kernel's end of its channel goes (MM9)
         ipc::KObj::Pager(p) => {
             any_state(|s| {
@@ -365,13 +359,37 @@ fn bury(obj: ipc::KObj) {
             });
             super::waits::wake_pager_waiters();
         }
+        o @ (ipc::KObj::Job(_) | ipc::KObj::Exception(_) | ipc::KObj::Interrupt(_)) => {
+            act_on_resolution(bury_in_state(o))
+        }
+        _ => {}
+    }
+}
+
+/// The burials that need the state, each in its one section of the object lock (a frame of its own: KT13). An exception's resolution is acted on by the
+/// caller, after the section.
+#[inline(never)]
+fn bury_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
+    any_state(|s| match obj {
+        // (JBO1: its head names nothing and its use of the record goes, then its parent's count; a parent's object that loses its structure reference
+        // is buried in turn, for this cleanup's next round)
+        ipc::KObj::Job(ref j) => {
+            ipc::job_object_gone(&mut s.objs, &mut kmem::lazy_jobs(), j);
+            None
+        }
+        // the last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the
+        // thread's room, OD155 (4)); its room is made whole again best effort (T257)
+        ipc::KObj::Exception(ref e) => {
+            ksys::exception::exception_gone(s, &mut kmem::lazy_jobs(), e)
+        }
         // (IOMMU7: a vector's revoke begins under the object lock, and `drain` completes it with none; it owns no wired source)
-        ipc::KObj::Interrupt(i) if i.vector.is_some() => any_state(|_| {
+        ipc::KObj::Interrupt(ref i) if i.vector.is_some() => {
             if let Some(v) = i.vector {
                 crate::iommu::vector_closed(v);
             }
-        }),
-        ipc::KObj::Interrupt(i) => any_state(|s| {
+            None
+        }
+        ipc::KObj::Interrupt(ref i) => {
             // mask the source and end its route (its identity is retired by its hart) unless a newer object already owns it (OSP5 item 4: the source's
             // word, cleared by a compare-and-swap; the newer owner is a live interrupt object of the source, checked under its own lock)
             let objs = &s.objs;
@@ -382,9 +400,10 @@ fn bury(obj: ipc::KObj) {
             {
                 crate::aia::release(i.irq);
             }
-        }),
-        _ => {}
-    }
+            None
+        }
+        _ => None,
+    })
 }
 
 /// The teardowns `request_kill` left to the cleaner (T308). A frame of its own, not the cleanup's (KT13). Each teardown ends in a cleanup of its

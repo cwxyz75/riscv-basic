@@ -461,6 +461,10 @@ pub struct Jobs {
     /// The slots of the areas that died, in all (T324): the commit they backed may stand above the limit for ever (a later charge is refused), so the ledger's
     /// L4 allows that much unbacked commit.
     swap_lost: u64,
+    /// The job heads (JBO1, OD336 (3), `crate::jobhead`): made with the ledger, outside it and outside any lock. The ledger writes a head's `parent` and
+    /// `obj` under its own lock (`create`, `object_made`, `object_gone`) and resets it when the record is freed (`release`); every other reader and writer
+    /// reaches the heads with no lock (`JobsAt::heads`; the kernel keeps a share for good, `kmem::job_heads`).
+    heads: alloc::sync::Arc<crate::jobhead::JobHeads>,
 }
 
 /// The most swap areas attached at once.
@@ -509,6 +513,9 @@ pub trait JobsAt {
     fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
         f(self.ledger())
     }
+    /// The job heads (JBO1), reached with no lock: the ledger's own (a `Jobs`), or the kernel's share of them (`kmem::job_heads`). Never takes the
+    /// ledger's lock.
+    fn heads(&self) -> &crate::jobhead::JobHeads;
     /// Run `f`, the build of an index leaf a VMO's job paid for ahead (OD228, `Vmo::put`): what it allocates is paid for by the promise. The
     /// ledger's own marks it in `crate::pagemap::PROMISED_BUILDS` (its holder holds the ledger, so only one build is under way); the kernel's
     /// session marks the hart instead, since builds of unrelated families run at once without the ledger.
@@ -520,6 +527,10 @@ pub trait JobsAt {
 impl JobsAt for Jobs {
     fn ledger(&mut self) -> &mut Jobs {
         self
+    }
+
+    fn heads(&self) -> &crate::jobhead::JobHeads {
+        &self.heads
     }
 
     fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
@@ -613,7 +624,38 @@ impl Jobs {
             swap_commit: 0,
             swap_lost: 0,
             exc_count: 0,
+            heads: alloc::sync::Arc::new(crate::jobhead::JobHeads::new()),
         }
+    }
+
+    /// The job heads (JBO1): the share the kernel keeps for good at boot (`kmem::job_heads`) and the host tests' `UserState` holds for its sweep's roots.
+    pub fn heads_shared(&self) -> &alloc::sync::Arc<crate::jobhead::JobHeads> {
+        &self.heads
+    }
+
+    /// The job heads (JBO1), as `JobsAt::heads` gives them.
+    pub fn heads(&self) -> &crate::jobhead::JobHeads {
+        &self.heads
+    }
+
+    /// Job `id`'s one object was made (JBO1, OD336 (1)): its head names it from now on, before the object's first handle exists. A job has one object:
+    /// one made for a job that has one already is a caller's bug (debug-asserted). An object made for a job that already counts processes or child job
+    /// objects (a host world's job made before its object; never the running kernel's, whose objects are made with their jobs and the root's before its
+    /// first process) must take its structure reference at once: true says so, and the caller retains the object after this take of the ledger (no
+    /// object is taken under it, OSP4 part 2), before its first handle, so the rule "the object holds one reference on itself while `direct > 0`" holds
+    /// from the object's first moment.
+    #[must_use = "true: the caller takes the object's structure reference"]
+    pub fn object_made(&mut self, id: JobId, obj: crate::object::ObjId) -> bool {
+        debug_assert!(self.heads.obj(id).is_none(), "a job has one object (JBO1)");
+        self.heads.set_obj(id, Some(obj));
+        self.heads.direct(id) > 0
+    }
+
+    /// Job `id`'s object was destroyed (JBO1, the destruction's step (b)): its head names no object, and the use of the record the object held goes
+    /// (the record is freed here if that was the last, and its head reset).
+    pub fn object_gone(&mut self, id: JobId) {
+        self.heads.set_obj(id, None);
+        self.release(id);
     }
 
     /// Attach swap area `area` with `slots` slots (T324): its slot map is made (all free) and the commit limit rises by `slots`. The map's memory is
@@ -1075,10 +1117,20 @@ impl Jobs {
             uses: 1,
             nonpaged: false,
         });
+        Ok(self.created(slot, parent))
+    }
+
+    /// `create`'s end, the record in its slot: its head's parent, the count of live jobs and the parent's use (a frame of its own: `create` builds a
+    /// record in place, KT13).
+    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: the parent was checked to exist by `create`; live is below MAX_JOBS
+    #[inline(never)]
+    fn created(&mut self, slot: usize, parent: JobId) -> JobId {
         let id = JobId(slot as u32);
+        // (JBO1: the head's parent, written before the record is reachable: the caller holds its only use)
+        self.heads.set_parent(id, Some(parent));
         self.live += 1;
         self.rec_mut(parent).expect("checked").uses += 1;
-        Ok(id)
+        id
     }
 
     /// A free slot of the table for a new job's record, or a new one at its end (empty until the caller fills it).
@@ -1133,6 +1185,8 @@ impl Jobs {
                     self.exc.get(id.0 as usize).is_none_or(|e| e.is_none()),
                     "a freed job still has an exception channel (its channel holds a use)"
                 );
+                // (JBO1: the head of a freed record is empty: its object went first, since it held a use)
+                self.heads.reset(id);
                 self.free.push(id.0);
                 self.live -= 1;
                 if let Some(parent) = cur {

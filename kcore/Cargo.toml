@@ -108,6 +108,10 @@ fault-vector-no-repend = []
 # charge let the charge reach the job that reused the record's slot).
 fault-hot-admit-no-slack = []
 fault-hot-payer-unheld = []
+# JBO1's negative control (`job_head_concurrency`, loom and shuttle, must fail with it): a job's 0 -> 1 step looks at the count, adds, and takes the
+# object's reference only when it looked first (two creations that both saw 0 keep two references; one that saw a count that fell to 0 before its
+# add keeps none, and a close of the last handle then destroys the object of a job with a process).
+fault-jobhead-unretained = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

@@ -212,6 +212,9 @@ os-models-loom:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test ticket_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test usync_concurrency --target-dir target/loom
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test park_concurrency --test fp_claim_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --test cow_sync_concurrency --test observer_concurrency --test hot_concurrency --target-dir target/loom
+	# JBO1: a job's direct count and its object's structure reference (creations racing ends and the last closes), and its negative control (the 0 -> 1 step that looks, adds, and retains after)
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test job_head_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-jobhead-unretained was not caught by job_head_concurrency (loom)' cargo test -p kcore --release --features fault-jobhead-unretained --test job_head_concurrency --target-dir target/neg-loom
 
 # The object split's model checks, CI jobs of their own (`models (objects, ...)`): the loom, shuttle and futex jobs were at their 10 minutes. OSP5's slot
 # pool and process table (loom), and OSP6's in-flight collector (OD324): the pass beside a reader and a writer on the hot paths (loom and shuttle); a
@@ -297,6 +300,9 @@ os-models-shuttle-runs:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-publish-first was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-publish-first --test hview_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p netring --release --test doorbell_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test latch_concurrency --target-dir target/shuttle
+	# JBO1: the job heads' direct count under shuttle, and its negative control
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_head_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-jobhead-unretained was not caught by job_head_concurrency (shuttle)' cargo test -p kcore --release --features fault-jobhead-unretained --test job_head_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --test sched_offline_concurrency --target-dir target/shuttle

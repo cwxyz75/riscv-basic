@@ -130,6 +130,10 @@ impl JobsAt for SecJobs<'_> {
         self.inner.ledger()
     }
 
+    fn heads(&self) -> &crate::jobhead::JobHeads {
+        self.inner.heads()
+    }
+
     fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
         let _h = crate::order::hold(crate::order::After::Jobs);
         f(self.inner.ledger())

@@ -80,6 +80,8 @@ pub fn job_ledger_call(n: usize, a: &[u64; 6], c: &mut JobCtx<'_>) -> Reply {
 
 /// `job_create(parent, limits, size) -> handle`: a child job of the job `parent` (needs MANAGE) with the limits record of `size` bytes at `limits`
 /// (`read_limits`). The child can never use more than any ancestor allows, whatever its own limits say. The handle is checked before the record is read.
+/// The new job's object counts in its parent's `direct` (JBO1) from the admission, right after the handle's resolution, to its destruction; every
+/// refusal after the admission gives the count back.
 #[inline(never)]
 fn job_create<M: PhysMem>(
     a: &[u64; 6],
@@ -89,6 +91,22 @@ fn job_create<M: PhysMem>(
     // to make another at once
     ipc::settle(c.objs, c.mem.ledger());
     let parent = ipc::job_of(c.objs, &c.handles, Handle(a[0]), Rights::MANAGE)?;
+    // (JBO1: the child's object counts in the parent from here; the caller's `HT` holds the parent's handle, so its object is alive for the reference)
+    ipc::job_direct_up(c.objs, c.mem.ledger().heads(), parent)?;
+    let r = job_admit_make(a, c, parent);
+    if r.is_err() {
+        ipc::job_direct_down(c.objs, c.mem.ledger().heads(), parent);
+    }
+    r
+}
+
+/// `job_create` after the admission's count: the limits read, the policy asked, the job and its object made. A frame of its own (KT13).
+#[inline(never)]
+fn job_admit_make<M: PhysMem>(
+    a: &[u64; 6],
+    c: &mut Ctx<'_, M>,
+    parent: kcore::job::JobId,
+) -> Result<(Option<u64>, Option<u64>), Status> {
     let limits = read_limits(c, a[1], a[2])?;
     // (AC4: the new job and its object are charged to the parent, the job the call names; the parent's policy says whether it may have a child: ACCESS_DENIED
     // with nothing charged or made)
@@ -127,6 +145,26 @@ fn job_make<M: PhysMem>(
             Err(x)
         }
     }
+}
+
+/// The end of a process in job `job` (J8, T308; the kernel's `teardown_end`, after every other credit of its teardown), in this order, one take at a time:
+/// the process count credited and the process's use of the job let go (the job's record lives on: its object holds a use while the process is counted
+/// in `direct`); the NO_PROCESSES of the job's line brought up to date (`ipc::sync_job_signals`, the process still counted, so every object on the line
+/// is alive); `terminated`, the caller's (the process object's TERMINATED); then the process's count in its job goes (JBO1), which may release the job
+/// object's structure reference. The signal never rises before what the process was charged is back.
+pub fn process_left_job(
+    objs: &mut ipc::Kobjs,
+    jobs: &mut dyn kcore::job::JobsAt,
+    job: kcore::job::JobId,
+    terminated: impl FnOnce(&mut ipc::Kobjs),
+) {
+    jobs.at(|j| {
+        j.credit(job, kcore::job::Resource::Processes, 1);
+        j.release(job);
+    });
+    ipc::sync_job_signals(objs, jobs, job);
+    terminated(objs);
+    ipc::job_direct_down(objs, jobs.heads(), job);
 }
 
 /// `job_set_nonpaged(swap, job)` (T323, OD253): set the job's NONPAGED flag. `swap` must be a swap resource handle with MANAGE (BAD_HANDLE, WRONG_TYPE,

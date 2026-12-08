@@ -56,6 +56,7 @@ pub mod ipc;
 pub mod irqown;
 pub mod isa;
 pub mod job;
+pub mod jobhead;
 pub mod jobsched;
 pub mod kaslr;
 pub mod kslots;

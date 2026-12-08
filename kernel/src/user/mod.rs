@@ -498,6 +498,12 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
         crate::vmofam::each_family(|v| {
             index = index.saturating_add(v.index_bytes_of_job(JobId::ROOT))
         });
+        // (JBO1: the root job's one object is the kernel's for good, charged to the root at boot: not a leak, so not counted)
+        let (root_objects, root_bytes) = if s.root_job.is_some() {
+            (1, ipc::OBJECT_BYTES)
+        } else {
+            (0, 0)
+        };
         let mut jobs_g = kmem::jobs();
         let jobs = jobs_g.jobs();
         let u = jobs.usage(JobId::ROOT).unwrap_or_default();
@@ -505,9 +511,11 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
             jobs.live(),
             u.processes,
             u.threads,
-            u.objects,
+            u.objects.saturating_sub(root_objects),
             u.ipc_bytes,
-            u.kernel_bytes.saturating_sub(index),
+            u.kernel_bytes
+                .saturating_sub(index)
+                .saturating_sub(root_bytes),
         )
     })
 }

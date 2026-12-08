@@ -419,6 +419,10 @@ impl JobsAt for Ledger {
         self.jobs().expect("JOBS")
     }
 
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        crate::kmem::job_heads()
+    }
+
     /// `JOBS` around `f` alone when the section does not keep it (OSP4 part 2: what takes objects between its charges reaches the ledger here).
     #[allow(clippy::expect_used)] // INVARIANT: as `ledger`
     fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {

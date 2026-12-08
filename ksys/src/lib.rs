@@ -32,6 +32,7 @@ mod lifecycle;
 pub mod pager;
 mod proc;
 pub mod reclaim;
+pub mod roots;
 mod spaces;
 pub use spaces::{
     call_spaces, clone_source, spawn_target, start_target, Held, Owners, SpaceNeed, Spaces,
@@ -45,11 +46,11 @@ mod wait;
 pub mod walks;
 pub use create::{
     process_create, process_create_build, process_create_charge, process_create_publish,
-    CreateBuilt,
+    process_create_unbuilt, CreateBuilt,
 };
 pub use walks::{copy_sync_all, VmoWalk, WalkEnd};
 pub mod exception;
-pub use job::{job_call, job_ledger_call, job_status};
+pub use job::{job_call, job_ledger_call, job_status, process_left_job};
 pub use lifecycle::{
     job_kill_begin, job_kill_next, job_set_sched, kill_target, stop_target,
     thread_set_sched_target, thread_target,

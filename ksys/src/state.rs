@@ -144,6 +144,14 @@ pub struct UserState {
     /// pages charged to the root job, the kernel's own reference held for good), and the tree's length in bytes. `resource_dtb` makes an object over this
     /// VMO with a reference of its own and copies nothing. `None`: the machine gave the kernel no tree, or there was no memory for the copy at boot.
     pub dtb_vmo: Option<(u64, u64)>,
+    /// The root job's one object (JBO1, OD336 (1)): made once at boot (`crate::roots::make_root_job`), its creating reference the kernel's for good, and
+    /// given to each program it starts as a new handle (`crate::roots::give_root_job`). A root of every whole-graph sweep. `None` until made (and in the
+    /// host worlds that make none).
+    pub root_job: Option<kcore::object::ObjId>,
+    /// The job heads (JBO1, `kcore::jobhead`): a share of the ledger's (`Jobs::heads_shared`), which the kernel sets at boot and a host world that pairs a
+    /// ledger with this state sets from it; a fresh, empty table otherwise. Read by the whole-graph sweep for its roots: a job object held only by its
+    /// structure reference (`JobHeads::held_objects`) is reachable.
+    pub job_heads: alloc::sync::Arc<kcore::jobhead::JobHeads>,
     /// The slices of owed references the collector's units and creating calls' rounds paid (not the loops of `handle_close`, exits and teardowns, which pay their
     /// own): with the registry's `slices_paid`, what tells a test whose slice was whose (`debug_stat` 333, 334).
     pub off_path_slices: u64,
@@ -287,6 +295,9 @@ impl UserState {
                     }
                     if to >= len {
                         self.root_cursor = 0;
+                        // (JBO1: the kernel's own references, the last roots: the root job's object, and each job object its structure reference holds,
+                        // a job with a process or a live child job object; a bounded walk of the heads, `MAX_JOBS`, after every table)
+                        self.shade_kernel_held();
                         self.objs.sweep_roots_done();
                     } else {
                         self.root_cursor = to;
@@ -397,7 +408,21 @@ impl UserState {
             q.handles.with_table(|t| all.extend(t.objects()));
         }
         all.extend(self.ktable.objects());
+        all.extend(self.root_job);
+        all.extend(self.job_heads.held_objects());
         all
+    }
+
+    /// The objects the kernel holds with no handle, shaded as roots of a sweep (JBO1): the root job's object (its permanent reference) and every job
+    /// object held by its structure reference. A job whose count rises after its look here was made live by a creation through a handle, which the
+    /// table walk before this, or that handle's insert barrier, shaded.
+    fn shade_kernel_held(&mut self) {
+        if let Some(r) = self.root_job {
+            self.objs.shade(r);
+        }
+        for o in self.job_heads.held_objects() {
+            self.objs.shade(o);
+        }
     }
 }
 
@@ -462,6 +487,8 @@ impl UserState {
             backstops: kcore::limits::Backstops::DEFAULT,
             irq_owners: alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(0)),
             dtb_vmo: None,
+            root_job: None,
+            job_heads: alloc::sync::Arc::new(kcore::jobhead::JobHeads::new()),
             line: String::new(),
             pass: 0,
             fail: 0,

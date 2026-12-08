@@ -243,7 +243,9 @@ pub struct PagerObj {
 }
 
 /// A job object (S4.5): the ledger id, of which it holds one use, and whether the job and every job below it have no process (the level signal
-/// NO_PROCESSES, T308), kept by `sync_job_signals` whenever a process is made or its teardown's last credit is done.
+/// NO_PROCESSES, T308), kept by `sync_job_signals` whenever a process is made or its teardown's last credit is done. **A job has one object** (JBO1,
+/// OD336): every handle to the job names it, and so does its job's head (`crate::jobhead`); it lives while a handle names it or the job has a process
+/// or a live child job object (its structure reference, `job_direct_up`). Its fields are under its own `OBJ`.
 pub struct JobObj {
     pub id: JobId,
     pub no_processes: bool,
@@ -257,8 +259,7 @@ pub struct PressureObj {
     pub level: crate::pressure::Level,
 }
 
-/// The key under which pressure objects are listed (`Object::track_key`): a job object's key is its job's index, below `MAX_JOBS`, so this one is
-/// no job's.
+/// The key under which pressure objects are listed (`Object::track_key`; since JBO1 the only kind listed: a job's object is named by its job's head).
 pub const PRESSURE_KEY: u64 = u64::MAX;
 
 /// A timer object (OF1, KERNEL-V1-SPEC 3.6): its own state (the deadline, the period, the slack, the count, the signal, its home hart and its arming's
@@ -825,7 +826,6 @@ impl Object for KObj {
 
     fn track_key(&self) -> Option<u64> {
         match self {
-            KObj::Job(j) => Some(u64::from(j.id.index())),
             KObj::Pressure(_) => Some(PRESSURE_KEY),
             _ => None,
         }
@@ -4484,8 +4484,9 @@ pub fn vmo_object_create_with(
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
 }
 
-/// A job object for ledger job `id` (whose use the object takes over), with a handle in
-/// `table` carrying `rights`.
+/// Job `id`'s one object (JBO1, OD336 (1)), made for a job that has none (`job_create`'s new job; the root job's is made once at boot with no handle,
+/// [`job_object_make`]), with a handle in `table` carrying `rights`; the object takes over the caller's use of the record. A job that has an object
+/// already is refused (BAD_STATE, a kernel bug, debug-asserted): another handle to a job is a duplicate, a transfer, or [`job_handle_to`].
 #[allow(clippy::expect_used)] // INVARIANT: the table's room was checked at the top
 pub fn job_object_create(
     reg: &mut Kobjs,
@@ -4495,7 +4496,24 @@ pub fn job_object_create(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    reg.reserve_tracked()?;
+    let obj = job_object_body(reg, id, q)?;
+    Ok(table.insert(reg, obj, rights).expect("room was checked"))
+}
+
+/// Job `id`'s one object with no handle: its creating reference is the caller's (the root job's object, made once at boot, whose reference the kernel
+/// keeps for good: `ksys::roots::make_root_job`). As [`job_object_create`] otherwise.
+pub fn job_object_make(reg: &mut Kobjs, id: JobId, q: &mut Quota) -> Result<ObjId, Status> {
+    reg.admit(1)?;
+    job_object_body(reg, id, q)
+}
+
+/// The object of [`job_object_create`] and [`job_object_make`]: charged, made, and named by its job's head (`Jobs::object_made`, a take of the ledger
+/// of its own after the object is made and before its first handle exists).
+fn job_object_body(reg: &mut Kobjs, id: JobId, q: &mut Quota) -> Result<ObjId, Status> {
+    if q.jobs.heads().obj(id).is_some() {
+        // (a job has one object, JBO1: a second is refused before anything is taken)
+        return Err(Status::BadState);
+    }
     q.objects(reg, 1, abi::deny::JOB)?;
     let no_processes = q.jobs.at(|j| j.usage(id).is_none_or(|u| u.processes == 0));
     let obj = reg.create_charged(
@@ -4506,27 +4524,110 @@ pub fn job_object_create(
         }),
         q.job(),
     );
-    Ok(table.insert(reg, obj, rights).expect("room was checked"))
+    if q.jobs.at(|j| j.object_made(id, obj)) {
+        // (a host world's job that counted processes before its object: its structure reference at once, `Jobs::object_made`; after the ledger's take)
+        reg.retain(obj);
+    }
+    Ok(obj)
 }
 
-/// Bring the NO_PROCESSES of the job objects of `job` and of each of its ancestors up to date with the ledger (T308): called by the owner after a
-/// process is made in `job` (`process_create`, the kernel's loader) and after the last credit of the teardown of a process of `job` (while the
-/// job's record still lives: the teardown lets its use of the job go after this), with the object lock held. The job and everything below it
-/// have no process exactly when its process count, which counts the job and its descendants (J1), is 0, and a process's count moves only those
-/// jobs; a teardown credits the process's own count last, after the rest of its credits, in one section with this sync and the release of its
-/// use of the job, so the signal never rises before what the process was charged is back or while a job record it held lives on. Only objects whose signal changes are touched (their waiters are woken by the commit). Proportional to the depth of the
-/// job and the job objects on that line (each found in the ordered list), not to all job objects (SCHED-SMP X4).
+/// Another handle in `table`, carrying `rights`, to job `id`'s one object (`ksys::roots::give_root_job`; the host tests' second name for a job): a
+/// counted reference taken from the head's name, which the caller keeps alive (the reader rule, `crate::jobhead`: for the root's, the kernel's permanent
+/// reference). QUOTA when the table is full, NO_MEMORY when its room cannot be made, BAD_STATE when the job has no object; nothing changes on an error.
+pub fn job_handle_to(
+    reg: &mut Kobjs,
+    table: &mut HandleTable,
+    heads: &crate::jobhead::JobHeads,
+    id: JobId,
+    rights: Rights,
+) -> Result<Handle, Status> {
+    if table.room() < 1 {
+        return Err(Status::Quota);
+    }
+    table.reserve(1).map_err(|_| Status::NoMemory)?;
+    let obj = heads.obj(id).ok_or(Status::BadState)?;
+    if !reg.retain(obj) {
+        return Err(Status::BadState);
+    }
+    match table.insert(reg, obj, rights) {
+        Ok(h) => Ok(h),
+        Err(e) => {
+            reg.release(obj);
+            Err(e)
+        }
+    }
+}
+
+/// One more process or child job object in `job` (JBO1, OD336 (2): `JobHeads::up`), at the creation's admission, in the section that resolved the name
+/// the creation came through and while that name holds (the caller's `HT` with the handle in it, the caller's own process in the job, or the kernel's
+/// permanent reference to the root's object): when this is the first, the structure reference is a counted reference taken through the head's name,
+/// which that holder keeps alive (the reader rule, `crate::jobhead`). BAD_HANDLE when the object is gone (not reached: the holder keeps it). Given back
+/// with [`job_direct_down`] on every refusal after it, and when what it counted ends.
+pub fn job_direct_up(
+    reg: &mut Kobjs,
+    heads: &crate::jobhead::JobHeads,
+    job: JobId,
+) -> Result<(), Status> {
+    let obj = heads.obj(job);
+    let reg = core::cell::RefCell::new(reg);
+    let up = heads.up(
+        job,
+        &mut || match obj {
+            None => crate::jobhead::Held::NoObject,
+            Some(o) if reg.borrow_mut().retain(o) => crate::jobhead::Held::Retained,
+            Some(_) => crate::jobhead::Held::Gone,
+        },
+        &mut || {
+            if let Some(o) = obj {
+                reg.borrow_mut().release(o);
+            }
+        },
+    );
+    if up {
+        Ok(())
+    } else {
+        Err(Status::BadHandle)
+    }
+}
+
+/// One process or child job object less in `job` (JBO1): at 0 the structure reference goes, through the registry's bounded release work (T206: the
+/// object's destruction, if that was its last reference, is a burial the owner's cleanup finishes, never a nested chain here).
+pub fn job_direct_down(reg: &mut Kobjs, heads: &crate::jobhead::JobHeads, job: JobId) {
+    if heads.down(job) {
+        // (the reference being released keeps the object, and so its head's name, alive until here)
+        if let Some(o) = heads.obj(job) {
+            reg.release_bounded(o, crate::object::RELEASE_UNITS);
+        }
+    }
+}
+
+/// A job object's destruction (JBO1, OD336; the owner's cleanup of a buried `KObj::Job`: the kernel's `bury` and the host harnesses'), in order, each
+/// step its own take and nothing held between: its head names no object and its use of the record goes (`Jobs::object_gone`, one take of the ledger);
+/// then its parent's `direct` goes down, which may release the parent's structure reference (and bury the parent's object in turn, for the same
+/// cleanup's next round). Allocates nothing (KT9).
+pub fn job_object_gone(reg: &mut Kobjs, jobs: &mut dyn JobsAt, j: &JobObj) {
+    // (the parent read first: the release may free the record and reset its head)
+    let parent = jobs.heads().parent(j.id);
+    jobs.at(|l| l.object_gone(j.id));
+    if let Some(p) = parent {
+        job_direct_down(reg, jobs.heads(), p);
+    }
+}
+
+/// Bring the NO_PROCESSES of the object of `job` and of each of its ancestors up to date with the ledger (T308): called by the owner after a process is
+/// made in `job` (`process_create`, the kernel's loader) and after the teardown of a process of `job` has credited its count and let its use of the job
+/// go (`ksys::process_left_job`), while the process is still counted in its job's `direct` (JBO1): that count keeps the job's object alive and each
+/// object on the line keeps its parent's, so each level's object and parent are read from the heads with no lock (the reader rule, `crate::jobhead`).
+/// The job and everything below it have no process exactly when its process count, which counts the job and its descendants (J1), is 0, and a
+/// process's count moves only those jobs; the teardown's credits come first, so the signal never rises before what the process was charged is back.
+/// Each level: its count read under the ledger's lock alone (one take, let go), then its one object under its own `OBJ`, the flag compared and set in
+/// one take (its observers told only when it changes, by the commit). One lock at a time; proportional to the depth of the job (SCHED-SMP X4).
 pub fn sync_job_signals(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
     let mut cur = Some(job);
     while let Some(id) = cur {
-        // (the ledger is read a level at a time and let go before the job objects are taken: OSP4 part 2)
-        let (want, parent) =
-            jobs.at(|j| (j.usage(id).is_none_or(|u| u.processes == 0), j.parent(id)));
-        let key = u64::from(id.index());
-        let mut after = None;
-        while let Some(o) = reg.tracked_next(key, after) {
-            after = Some(o);
-            // (one take: the object's word changes only when its flag does, and its observers are told in the same take)
+        // (the ledger is read a level at a time and let go before the job object is taken: OSP4 part 2)
+        let want = jobs.at(|j| j.usage(id).is_none_or(|u| u.processes == 0));
+        if let Some(o) = jobs.heads().obj(id) {
             obj_settled(reg, o, |obj| match obj {
                 KObj::Job(j) if j.no_processes != want => {
                     j.no_processes = want;
@@ -4535,7 +4636,7 @@ pub fn sync_job_signals(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
                 _ => None,
             });
         }
-        cur = parent;
+        cur = jobs.heads().parent(id);
     }
 }
 

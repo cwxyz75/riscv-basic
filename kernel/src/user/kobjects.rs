@@ -296,7 +296,8 @@ impl KernelSocket {
 
 /// The root authority, as three handles in the kernel's table (AC1, P2, INVARIANTS H5): the root job (the rights `Rights::JOB`: every job and process is
 /// below it), the root resource (`Rights::RESOURCE`: device memory, DMA, interrupts, the harts) and a debug resource (`Rights::DEBUG`: `debug_write` and
-/// `debug_stat`). Each is an object the kernel makes here, once for each program it starts (there is no other maker); no system call makes one, and no process is "privileged": the kernel sends them in the startup
+/// `debug_stat`). The two resources are objects the kernel makes here, once for each program it starts (there is no other maker); the root job is a new
+/// handle to the root job's one object, made once at boot (JBO1, `ksys::roots`); no system call makes one, and no process is "privileged": the kernel sends them in the startup
 /// message of the processes it starts itself (`init`, the test harness's `suite` and the `crash` starts that need them), and everything else holds only
 /// what one of those gave it.
 pub struct Roots {
@@ -306,26 +307,32 @@ pub struct Roots {
 }
 
 impl Roots {
-    /// Make the three objects. Charged to the root job (they are its own).
+    /// The three handles: the two resource objects made, charged to the root job (they are its own), and a new handle to the root job's object.
     pub fn make() -> Result<Roots, Status> {
         locked_state(|s| {
             // (the ledger lazily: `JOBS` for each charge alone, OBJ before it)
             let mut jobs_l = kmem::lazy_jobs();
-            let mut q = ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT));
-            q.jobs().at(|j| j.retain(JobId::ROOT));
-            let job = match ipc::job_object_create(
-                &mut s.objs,
-                &mut s.ktable,
-                JobId::ROOT,
-                Rights::JOB,
-                &mut q,
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    q.jobs().at(|j| j.release(JobId::ROOT));
-                    return Err(e);
+            // (JBO1, OD336 (1), OD338 (2)) the root job's one object, made by the first start (the boot's, of `init`) with a reference the kernel keeps
+            // for good, and the job heads the sweep reads the kernel-held job objects from, the ledger's own; every later start reuses both
+            let root = match s.root_job {
+                Some(r) => r,
+                None => {
+                    s.job_heads = (&mut jobs_l as &mut dyn kcore::job::JobsAt)
+                        .at(|j| j.heads_shared().clone());
+                    let r = ksys::roots::make_root_job(&mut s.objs, &mut jobs_l)?;
+                    s.root_job = Some(r);
+                    r
                 }
             };
+            let mut q = ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT));
+            // (a new handle to the root job's one object; nothing is made or charged for it)
+            let job = ksys::roots::give_root_job(
+                &mut s.objs,
+                &mut s.ktable,
+                kmem::job_heads(),
+                root,
+                Rights::JOB,
+            )?;
             let resource = match ipc::resource_object_create_in(&mut s.objs, &mut s.ktable, &mut q)
             {
                 Ok(h) => h,

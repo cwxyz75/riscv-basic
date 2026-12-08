@@ -1738,7 +1738,14 @@ fn process_create_in(s: &mut UserState, a: [u64; 6]) -> Reply {
 fn create_steps(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<u64, Status> {
     let kernel_half_ok = kmem::kernel_half_unchanged(); // (before the memory locks: it takes them itself)
     let payer = create_charge(s, kernel_half_ok, me, a)?;
-    let built = create_build(s, payer)?;
+    let built = match create_build(s, payer) {
+        Ok(b) => b,
+        Err(e) => {
+            // (JBO1: the process's count in its job, after the memory locks)
+            ksys::process_create_unbuilt(s, kmem::job_heads(), payer);
+            return Err(e);
+        }
+    };
     create_publish(s, me, built)
 }
 
