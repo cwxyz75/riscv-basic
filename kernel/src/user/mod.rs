@@ -180,11 +180,11 @@ pub(crate) fn current_pid() -> Option<u64> {
     (pid != 0).then_some(pid)
 }
 
-/// Set once the user state exists (`state()` made it): the commit-on-drop of `irq::without` looks at it before touching the state (L20).
+/// Set once the user state exists (`state()` made it): the commit-on-drop of `bkl::section` looks at it before touching the state (L20).
 pub(crate) static USER_READY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
-/// Run `f` on the user state with the object lock held (L20): the only way in. The lock is the outermost-aware critical section of `irq::without` (reentrant:
+/// Run `f` on the user state with the object lock held (L20): the only way in. The lock is the outermost-aware critical section of `bkl::section` (reentrant:
 /// a helper may take it again), and ending the outermost one commits what `f` touched to the waiters (W1'). The reference does not outlive the closure.
 #[track_caller]
 pub(crate) fn with_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
@@ -341,7 +341,7 @@ pub(crate) fn with_objs<R>(f: impl FnOnce(&mut ipc::Kobjs) -> R) -> R {
 /// `with_state` for the code that does not hold the object lock yet (a kernel thread, a boot-time check): it takes the lock for the closure.
 #[track_caller]
 pub(crate) fn locked_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
-    irq::without(|| {
+    crate::bkl::section(|| {
         // (KT14: the debug guard of `with_state` covers this entry too, so a closure of either kind that opens the other is caught)
         #[cfg(debug_assertions)]
         let _one = StateOpen::enter();

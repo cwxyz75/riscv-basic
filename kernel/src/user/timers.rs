@@ -110,7 +110,7 @@ pub fn tick(hart: usize, now: u64) {
 pub static TICK_RAISES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// The CPU timers' tick (OF2): this hart's charge found a thread's or a process's CPU clock at its alarm. Under the object lock, taken and let go by hand
-/// (not `irq::without`: the end of an outermost one is a preemption point, and this is the timer interrupt; the CPU list is the registry's, so this rare
+/// (not `bkl::section`: the end of an outermost one is a preemption point, and this is the timer interrupt; the CPU list is the registry's, so this rare
 /// expiry keeps the object lock, OSP7), the timers on CPU clocks whose deadline has been reached fire (at most one batch), each raised under its own `OBJ`,
 /// their waiters woken in the same section; a full batch means more may be due, and the hart's hit is raised again so that its next event is now.
 pub fn cpu_tick(hart: usize) {

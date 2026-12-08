@@ -523,7 +523,12 @@ pub mod switch {
     #[derive(Default)]
     pub struct Context;
     impl Context {
-        pub fn new(entry: fn(usize), arg: usize, stack_top: usize) -> alloc::boxed::Box<Context> {
+        pub fn new(
+            entry: fn(usize),
+            arg: usize,
+            stack_top: usize,
+            path: u16,
+        ) -> alloc::boxed::Box<Context> {
             unimplemented!()
         }
         pub fn saved(&self) -> (u64, u64) {

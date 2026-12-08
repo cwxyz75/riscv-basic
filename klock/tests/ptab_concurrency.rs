@@ -1,5 +1,5 @@
 //! The process table under loom and shuttle (OSP5 item 3): a lookup by process id that runs with no lock, inside an epoch read section, concurrently
-//! with the exit of the process it looks for (the record taken out of its shard under the shard's lock, retired, the epoch moved on, reclaimed) never
+//! with the exit of the process it looks for (the record taken out of its shard by the owner, retired, the epoch moved on, reclaimed) never
 //! holds a record that was given back; a lookup concurrent with an insert finds nothing or the whole record; and a **walk** concurrent with the exit
 //! (a walker finds the owner's header with no lock and takes a share of its cell in the section, uses it and drops it, while the teardown removes the
 //! process, waits for the walkers as `ptab::wait_walkers` does and vacates and re-arms the cell: PT2) never sees a vacated or re-armed cell, and the

@@ -1,6 +1,6 @@
 //! The big kernel lock (S5b, spec section 2) and the lock-order checker (K5).
 //!
-//! One lock protects all shared kernel state. It is taken by `irq::without` (disable interrupts,
+//! One lock protects all shared kernel state. It is taken by `bkl::section` (disable interrupts,
 //! lock, run, unlock, restore), explicitly by the traps that take the full path (not the quiet ticks, inter-hart interrupts and ecalls of
 //! INVARIANTS K6's quiet-trap row, nor a page fault the `AS` lock resolves; a syscall since L20 only for its sections and its tail), and released on every path
 //! that leaves kernel code (the trap exit, `enter_user`, the idle loop's `wfi`). It is
@@ -206,6 +206,27 @@ pub fn holds() -> bool {
     LOCK.held_by(who())
 }
 
+/// Run `f` with interrupts disabled and the object lock held (`OBJ0`), restoring the previous interrupt state after: the kernel's locked critical section (OD326:
+/// this was `irq::without`, whose name hid the lock). The outermost one ends in the wakes the section collected and a defined preemption point.
+#[track_caller]
+pub fn section<R>(f: impl FnOnce() -> R) -> R {
+    let site = core::panic::Location::caller();
+    let was = crate::irq::save_and_disable();
+    let started = crate::latency::off_begin(was);
+    lock();
+    let r = f();
+    // the outermost critical section ends here: what it collected for the waiters is taken under the lock and the waiters are woken after it is let go (W-SPEC
+    // item 5, `unlock`), and the end is a defined point for a switch a wake asked for (SCHED-SMP-SPEC X7)
+    let outermost = percpu::this().bkl_depth.get() == 1;
+    unlock();
+    if outermost {
+        crate::thread::preempt_point();
+    }
+    crate::latency::off_end(started, site);
+    crate::irq::restore(was);
+    r
+}
+
 /// Run `f` under the lock: as it is if this hart holds it, else in a critical section of its own. For the few entry points that are reached both ways (from
 /// a syscall's locked section and from the unlocked tail of a trap or a kernel thread); everything below them assumes the lock.
 #[track_caller]
@@ -213,12 +234,12 @@ pub fn ensure<R>(f: impl FnOnce() -> R) -> R {
     if holds() {
         f()
     } else {
-        crate::irq::without(f)
+        section(f)
     }
 }
 
 /// Run `f` under the lock in a trap's context (interrupts off): taken and let go by hand when this hart does not hold it, so the end is **not** a
-/// preemption point (the end of an outermost `irq::without` is one, and a trap must reach its own return before it switches). For the trap paths' rare
+/// preemption point (the end of an outermost `bkl::section` is one, and a trap must reach its own return before it switches). For the trap paths' rare
 /// ways that still read the user state (OSP7: a device interrupt's kernel-owned and vector sources, the FP bookkeeping's slow save, the return's slow
 /// way). The wakes the section collected are made as the lock is let go (`unlock`).
 #[track_caller]
@@ -318,7 +339,7 @@ pub fn flush_wakes() {
 
 /// Run `f` with the lock released however deeply this hart holds it (none at all in a call, which runs without it; one in a page fault, which holds it for the whole
 /// of its handling), and take it again to the same depth after. For the reclaim and swap passes and the waits for a page or a frame: they take their own sections
-/// (`locked_state` is `irq::without`, which asserts that the hart does not hold the lock already, L20) and may switch threads, so they are entered with nothing held
+/// (`locked_state` is `bkl::section`, which asserts that the hart does not hold the lock already, L20) and may switch threads, so they are entered with nothing held
 /// whichever way the caller was reached. Interrupts stay off throughout.
 pub fn released<R>(f: impl FnOnce() -> R) -> R {
     let depth = release_all();
@@ -416,6 +437,10 @@ pub struct Machine;
 fn count_take(class: Class, contended: bool, waited: u64) {
     let me = percpu::this();
     me.lock_stats.record(class, contended, waited);
+    // (LA1: the census, one load and a branch when it is off)
+    if let Some(census) = me.census.mine() {
+        crate::census::note_take(me, census, class);
+    }
     // (the class first: at a call site with a constant class the test folds away, and only `OBJ0`, `COLLECTOR` and `AS` pay the load)
     if matches!(class, Class::Obj0 | Class::Collector | Class::As)
         && WATCHING.load(Ordering::Relaxed)
@@ -591,6 +616,12 @@ impl klock::Machine for Machine {
     }
     fn counted(class: Class, contended: bool, waited: u64) {
         count_take(class, contended, waited);
+    }
+    fn refill_begin() {
+        crate::census::refill_begin();
+    }
+    fn refill_end() {
+        crate::census::refill_end();
     }
     fn released(class: Class, instance: u32) {
         if class == Class::Obj {

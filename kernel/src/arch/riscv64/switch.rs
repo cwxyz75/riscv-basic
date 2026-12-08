@@ -52,6 +52,7 @@ context_switch:                  # a0 = old *mut Context, a1 = new *const Contex
 thread_trampoline:               # a new thread's first instruction (via `ret` above)
     mv   a0, s0                  # entry
     mv   a1, s1                  # argument
+    mv   a2, s2                  # the lock census's path id (LA1)
     call thread_bootstrap
     ebreak
 "#
@@ -63,9 +64,15 @@ extern "C" {
 }
 
 impl Context {
-    /// The context of a thread that has not run: its first switch lands in `thread_bootstrap(entry, arg)`
-    /// on the stack whose top is `stack_top`.
-    pub fn new(entry: fn(usize), arg: usize, stack_top: usize) -> alloc::boxed::Box<Context> {
+    /// The context of a thread that has not run: its first switch lands in `thread_bootstrap(entry, arg, path)`
+    /// on the stack whose top is `stack_top`; `path` is the thread's id in the lock census (`census::kthread_path`), carried in a saved register of the first
+    /// context, not in a field.
+    pub fn new(
+        entry: fn(usize),
+        arg: usize,
+        stack_top: usize,
+        path: u16,
+    ) -> alloc::boxed::Box<Context> {
         let mut ctx = alloc::boxed::Box::<Context>::default();
         ctx.ra = thread_trampoline as *const () as u64;
         ctx.sp = (stack_top & !15) as u64;
@@ -74,6 +81,9 @@ impl Context {
         }
         if let Some(a) = ctx.s.get_mut(1) {
             *a = arg as u64;
+        }
+        if let Some(p) = ctx.s.get_mut(2) {
+            *p = u64::from(path);
         }
         ctx
     }

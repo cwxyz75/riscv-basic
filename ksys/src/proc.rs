@@ -157,8 +157,7 @@ pub type ProcShared = klock::ptab::Shared<klock::ptab::ProcHead, klock::aslock::
 
 /// The process table (OSP5 item 3, `klock::ptab`): the records ordered by process id, with fallible growth (KT9: a process record in an `FBox`, and the
 /// room for an insert made by `reserve`, so that making a process can say no), and beside them a sharded index of each record's header
-/// (`klock::ptab::ProcHead`: the id, the job, the address-space and handle-table cells) that is read under an epoch and written under the shard's `PROCS`
-/// lock. The full path reads the records through `Deref` (the map's `get`, `contains_key`, `iter`, `range`, ...) and changes them through the methods
+/// (`klock::ptab::ProcHead`: the id, the job, the address-space and handle-table cells) that is read under an epoch and written through the owner's `&mut` (the shard lock `PROCS` was deleted by LA1). The full path reads the records through `Deref` (the map's `get`, `contains_key`, `iter`, `range`, ...) and changes them through the methods
 /// here; only `insert_reserved`, `try_insert` and `remove` change which processes are in the table, and they keep the index in step.
 pub struct ProcTable(
     klock::ptab::ProcTab<
@@ -220,13 +219,13 @@ impl ProcTable {
         self.0.reserve(n)
     }
 
-    /// Put process `pid` in the table (its header in its shard, under the shard's lock): allocates nothing after `reserve`.
+    /// Put process `pid` in the table (its header in its shard): allocates nothing after `reserve`.
     pub fn insert_reserved(
         &mut self,
         pid: u64,
         p: kcore::fbox::FBox<Process>,
     ) -> Option<kcore::fbox::FBox<Process>> {
-        // (`PROCS` comes after `AS` and before the memory locks and `JOBS`: the host's order oracle checks that none of those is held, as the boot's checker would)
+        // (the shard lock `PROCS` is gone, LA1; the oracle's check that no memory lock or `JOBS` is held at an insert or a remove stays, as a rule of the full path)
         kcore::order::check_take(kcore::order::After::As);
         let head = ProcTable::head_of(pid, &p);
         self.0.insert_reserved(pid, head, p)
@@ -243,7 +242,7 @@ impl ProcTable {
         self.0.try_insert(pid, head, p)
     }
 
-    /// Take process `pid` out of the table: its header is unlinked under its shard's lock and retired through the epoch (a reader that found it keeps it
+    /// Take process `pid` out of the table: its header is unlinked and retired through the epoch (a reader that found it keeps it
     /// whole until its section ends). Allocates nothing.
     pub fn remove(&mut self, pid: &u64) -> Option<kcore::fbox::FBox<Process>> {
         kcore::order::check_take(kcore::order::After::As);

@@ -149,7 +149,9 @@ impl<M: Machine> SlotPool<M> {
     ) -> Option<u32> {
         let got = self.with_cache(|c| {
             if c.is_empty() {
+                M::refill_begin();
                 self.refill(links, c);
+                M::refill_end();
             }
             c.pop()
         });
@@ -170,7 +172,9 @@ impl<M: Machine> SlotPool<M> {
     pub fn give<L: Links + ?Sized>(&self, links: &L, i: u32) {
         let cached = self.with_cache(|c| {
             if c.len() >= self.cfg.cache {
+                M::refill_begin();
                 self.drain(links, c);
+                M::refill_end();
             }
             // (below `cache` now: within the capacity made at construction, no allocation)
             c.push(i);

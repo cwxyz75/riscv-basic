@@ -185,7 +185,7 @@ fn mem_takes_of(
 }
 
 /// KSC1 (OD275: acceptance is structural): the lock-take counters of the calling hart, per lock class, as `debug_stat` 310 to 312 give them (the class
-/// numbers are `klock::Class`'s, 1 to 25: `OBJ0`, the old global object lock, is 1; `AIA` 4 (OSP7); `AS` 8; `SLOTGROW` 19; `SLOTLIST` 25, OSP5). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
+/// numbers are `klock::Class`'s, 1 to 24: `OBJ0`, the old global object lock, is 1; `AIA` 4 (OSP7); `AS` 8; `SLOTGROW` 18; `SLOTLIST` 24, OSP5; `PROCS` was deleted by LA1 and the later classes moved down one). `snapshot` reads them all, `delta` subtracts an earlier snapshot, and `bracket` runs a
 /// closure between two and says what it cost, with the cost of the readings' own sections measured beside it (`least` and `net` take them out).
 #[derive(Clone, Copy)]
 struct LockTakes {
@@ -196,7 +196,7 @@ struct LockTakes {
 }
 
 impl LockTakes {
-    const CLASSES: usize = 25;
+    const CLASSES: usize = 24;
     /// The class numbers the tests name (less one).
     const OBJ: usize = 0;
     const HT: usize = 2;
@@ -310,6 +310,90 @@ impl LockTakes {
     }
 }
 
+/// LA1 (OD326): the lock census counts every take by class and by path (`debug_stat` 351 to 353; the kernel line says `census=on`: the harness gives it to every boot that
+/// runs user code). 50 `handle_duplicate` and 50 `handle_close` calls move the cells of their own paths: the entries of each rise by at least 50, and the takes of
+/// `OBJ0` outside refills by `handle_duplicate` (a full-path call: its section is one) by at least 50, while `handle_close` (a hot call since OSP5 item 5) does not
+/// take one for each. A tag set at the wrong place (every take counted as a timer interrupt, or as the previous call) fails it: the negative control sets the tag after
+/// the call's first lock take. Skipped, with a line saying so, on a kernel whose census is off.
+fn lock_census_counts_by_path() -> Outcome {
+    const OBJ0: usize = 1;
+    const CALLS: usize = 50;
+    /// `which` 351: the takes of `class` on `path` outside refills; 352: in refills; 353: the entries of `path` (`class` unused). `u64::MAX`: no census.
+    fn cell(which: u64, path: usize, class: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [
+                rt::debug::handle() as usize,
+                which as usize,
+                path,
+                class,
+                0,
+                0,
+            ],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    let (dup, close) = (
+        rt::abi::syscall::HANDLE_DUPLICATE,
+        rt::abi::syscall::HANDLE_CLOSE,
+    );
+    if cell(353, dup, 0) == u64::MAX {
+        println!("lock_census_counts_by_path: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let e = event()?;
+    let read = || {
+        [
+            cell(353, dup, 0),
+            cell(351, dup, OBJ0),
+            cell(353, close, 0),
+            cell(351, close, OBJ0),
+        ]
+    };
+    // (a first round outside the count: whatever the handle table grows by is charged once)
+    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ok(sys::handle_close(d), "close")?;
+    let before = read();
+    let mut made = [0u64; CALLS];
+    for h in made.iter_mut() {
+        *h = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    }
+    for h in made {
+        ok(sys::handle_close(h), "close")?;
+    }
+    let after = read();
+    ensure!(
+        !after.contains(&u64::MAX),
+        "the census went off during the test"
+    );
+    let rose = |i: usize| after[i].wrapping_sub(before[i]);
+    ensure!(
+        rose(0) >= CALLS as u64,
+        "entries of handle_duplicate rose by {} for {CALLS} calls",
+        rose(0)
+    );
+    ensure!(
+        rose(1) >= CALLS as u64,
+        "OBJ0 takes outside refills of handle_duplicate rose by {} for {CALLS} calls (a full-path call takes it for its section)",
+        rose(1)
+    );
+    ensure!(
+        rose(2) >= CALLS as u64,
+        "entries of handle_close rose by {} for {CALLS} calls",
+        rose(2)
+    );
+    ensure!(
+        rose(3) < CALLS as u64,
+        "OBJ0 takes of handle_close rose by {} for {CALLS} calls: the takes of the call before it were counted as its own",
+        rose(3)
+    );
+    Ok(())
+}
+
 /// KSC1: the lock-take counters count per class, exactly. On one hart, a `handle_duplicate` and a `handle_close` of an event take `OBJ` exactly as
 /// many times as the code makes sections, and never `AS`.
 ///
@@ -318,7 +402,7 @@ impl LockTakes {
 /// (`user::return_tail`: `activate_current`'s quick way reads the thread's binding and the hart's attention word; `park_while_stopped` and
 /// `apply_pending_regs` run only when a mark or a register write is pending, which can only add, hence the least of several attempts). Before OSP7
 /// these were four sections (the entry, and three on the way back). Then:
-/// * `handle_duplicate` (`object_call`): the call's section (`irq::without(dispatch)`, 1; what it leaves for the waiters is taken at its end, and woken after the
+/// * `handle_duplicate` (`object_call`): the call's section (`bkl::section(dispatch)`, 1; what it leaves for the waiters is taken at its end, and woken after the
 ///   lock is let go, WOB2: no section of its own; the call is not in the list that runs `notify`, and a duplicate grows no table, so `settle_handle_table`
 ///   returns before the lock): 1.
 /// * `handle_close`: a hot call since OSP5 item 5 (`kernel/src/user/hot.rs`, `close_hot`): the close of a duplicate takes the table's `HT` and the
@@ -460,7 +544,7 @@ fn lock_takes_are_counted_per_class() -> Outcome {
 /// * an `object_wait` on an event that blocks until the helper signals it (the helper waits for this thread's `event_signal` of a gate);
 /// * a device interrupt: the RTC's alarm raised, taken while this thread polls its interrupt object (`object_wait` with a deadline already past)
 ///   (the acknowledgement, a full-path call, is outside the bracket; a machine with no RTC window or no controller skips this part, said);
-/// * a full-path return: `handle_duplicate` takes `OBJ0` exactly once, for its own section (`irq::without(dispatch)`), and the entry's FP save and the
+/// * a full-path return: `handle_duplicate` takes `OBJ0` exactly once, for its own section (`bkl::section(dispatch)`), and the entry's FP save and the
 ///   way back to user mode none (they took four before OSP7); the hot `handle_close` of the duplicate takes none.
 ///
 /// The count is exact, not the least of several attempts (the OSP7 follow-up, the Fable review's finding 6): the kernel charges each take of the two
@@ -980,8 +1064,8 @@ fn object_create_and_close_take_no_global_lock() -> Outcome {
 const CREATE_KINDS: usize = 5;
 /// Creates and closes of one kind per bracketed round.
 const CREATE_ROUND: u32 = 25;
-/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 19 since OSP7 put `AIA` at 4).
-const SLOT_GROW: usize = 18;
+/// The `klock::Class` of the slot table's growth lock, less one (`SlotGrow` = 18: `AIA` is 4 since OSP7, and LA1 deleted `PROCS`).
+const SLOT_GROW: usize = 17;
 /// The most fallbacks and full tails (`debug_stat` 339 and 341, machine-wide) one kind's counted rounds may see (see the test's comment).
 const FALLBACK_NOISE: u64 = 8;
 /// The chunks the growth phase makes the slot table grow by (the kernel's chunk is 64 slots, a hart's cache 32).
@@ -1138,7 +1222,7 @@ fn slot_table_growth() -> Outcome {
 
 /// The lock classes a `channel_call` pair may still contend on with no `OBJ0` (OSP4 part 3): its own objects' `OBJ` locks, and the classes later epics
 /// take off the path (OD312): `VMOSTORE`, `JOBS`, `PI`, `TT`, `FRAME`, `HEAP` and `PALLOC` (`klock::Class` numbers less one).
-const PAIR_MAY_CONTEND: [usize; 8] = [4, 11, 12, 13, 14, 19, 20, 21];
+const PAIR_MAY_CONTEND: [usize; 8] = [4, 10, 11, 12, 13, 18, 19, 20];
 
 /// The machine's contended takes per class (`debug_stat` 314, the sum over the harts).
 fn contended_everywhere() -> [u64; LockTakes::CLASSES] {
@@ -42784,6 +42868,10 @@ pub fn app_main() -> i32 {
         (
             "lock_takes_are_counted_per_class",
             lock_takes_are_counted_per_class,
+        ),
+        (
+            "lock_census_counts_by_path",
+            lock_census_counts_by_path,
         ),
         (
             "object_calls_take_no_global_lock",

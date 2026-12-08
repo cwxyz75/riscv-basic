@@ -38,7 +38,7 @@ const TWO: [Class; 7] = [
 const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 25] = [
+const ORDER: [Class; 24] = [
     Class::Obj0,
     Class::Collector,
     Class::Ht,
@@ -47,7 +47,6 @@ const ORDER: [Class; 25] = [
     Class::Portq,
     Class::Timerq,
     Class::As,
-    Class::Procs,
     Class::Futex,
     Class::Vmo,
     Class::VmoStore,
@@ -118,7 +117,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 25 * 25 * 9);
+    assert_eq!(pairs, 24 * 24 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -249,7 +248,7 @@ fn a_chain_is_checked_against_everything_held() {
     let mut h = Held::new();
     for &c in &[
         Class::Obj0,
-        Class::Procs,
+        Class::As,
         Class::Jobs,
         Class::Rq,
         Class::Heap,
@@ -276,9 +275,9 @@ fn a_chain_is_checked_against_everything_held() {
 #[test]
 fn releases_make_room_again() {
     let mut h = held_with(&[(Class::Obj0, 0), (Class::Futex, 3)]);
-    assert!(h.check(Class::Procs, 0).is_err(), "PROCS after FUTEX");
+    assert!(h.check(Class::As, 0).is_err(), "AS after FUTEX");
     h.pop(Class::Futex, 3);
-    assert!(h.check(Class::Procs, 0).is_ok(), "PROCS after only OBJ");
+    assert!(h.check(Class::As, 0).is_ok(), "AS after only OBJ");
     h.pop(Class::Obj0, 0);
     assert!(h.is_empty());
     assert!(h.check(Class::Obj0, 0).is_ok());
@@ -286,14 +285,12 @@ fn releases_make_room_again() {
 
 #[test]
 fn a_lock_can_be_released_out_of_order() {
-    let mut h = held_with(&[(Class::Procs, 0), (Class::Futex, 0), (Class::Heap, 0)]);
+    let mut h = held_with(&[(Class::As, 0), (Class::Futex, 0), (Class::Heap, 0)]);
     h.pop(Class::Futex, 0); // a guard dropped before the later ones
     assert_eq!(h.len(), 2);
-    assert!(h.holds(Class::Procs) && h.holds(Class::Heap) && !h.holds(Class::Futex));
+    assert!(h.holds(Class::As) && h.holds(Class::Heap) && !h.holds(Class::Futex));
     // (`holds_either` is the two `holds` in one pass)
-    assert!(
-        h.holds_either(Class::Futex, Class::Heap) && h.holds_either(Class::Procs, Class::Futex)
-    );
+    assert!(h.holds_either(Class::Futex, Class::Heap) && h.holds_either(Class::As, Class::Futex));
     assert!(!h.holds_either(Class::Futex, Class::Obj0));
     assert!(
         h.check(Class::Futex, 0).is_err(),
@@ -325,10 +322,10 @@ fn a_held_stack_knows_when_it_is_empty() {
     let mut h = Held::new();
     assert!(h.is_empty());
     assert_eq!(h.len(), 0);
-    h.push(Class::Procs, 0);
+    h.push(Class::As, 0);
     assert!(!h.is_empty());
     assert_eq!(h.len(), 1);
-    h.pop(Class::Procs, 0);
+    h.pop(Class::As, 0);
     assert!(h.is_empty());
 }
 
@@ -440,10 +437,10 @@ fn two_futex_buckets_are_held_in_ascending_order_for_a_requeue() {
     assert!(h.check(Class::Futex, 4).is_err(), "descending");
     let h = held_with(&[(Class::Futex, 5), (Class::Futex, 9)]);
     assert!(h.check(Class::Futex, 10).is_err(), "a third bucket");
-    // and the class's neighbours are as before: AS and PROCS before it, VMO and PI after
+    // and the class's neighbours are as before: AS before it, VMO and PI after
     assert!(h.check(Class::Vmo, 0).is_ok() && h.check(Class::Pi, 0).is_ok());
     let h = held_with(&[(Class::Futex, 5)]);
-    assert!(h.check(Class::Procs, 0).is_err() && h.check(Class::As, 0).is_err());
+    assert!(h.check(Class::As, 0).is_err());
 }
 
 /// T335 check 1 (written by ASC2, enabled by ASC5): a hart holds at most two `AS` locks, the lower process id first (SCHED-SMP-SPEC amendment of
@@ -610,7 +607,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
 #[test]
 fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
     // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
-    assert_eq!(Class::SlotList as usize, 25);
+    assert_eq!(Class::SlotList as usize, 24);
     assert_eq!(
         *Class::ALL.last().unwrap(),
         Class::SlotList,

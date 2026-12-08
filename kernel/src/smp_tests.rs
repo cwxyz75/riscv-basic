@@ -14,7 +14,7 @@ type Test = (&'static str, fn() -> Result<(), String>);
 /// idle protocol relies on it to close the window between "nothing to run" and "sleep" (SCHED-SMP-SPEC 3.9, task 4).
 fn wfi_returns_with_interrupts_masked() -> Result<(), String> {
     let start = crate::timer::now();
-    crate::irq::without(|| {
+    crate::bkl::section(|| {
         // the timer interrupt is enabled (STIE) but globally masked here; program it one tick ahead
         crate::timer::program(Some(crate::timer::now_ns() + 1_000_000));
         crate::arch::cpu_idle(); // returns at once if an interrupt is already pending
@@ -63,7 +63,7 @@ fn rt_threads_take_the_harts() -> Result<(), String> {
     let prio = crate::sched_tests::MAIN_PRIO + 10;
     let mut tids = alloc::vec::Vec::new();
     // (all in one critical section: a spawn that preempted its caller at once would leave the rest unstarted)
-    crate::irq::without(|| {
+    crate::bkl::section(|| {
         for _ in 0..n {
             tids.push(thread::spawn_free("rt_probe", prio, rt_probe, n));
         }
@@ -167,7 +167,7 @@ fn pack_keeps_light_threads_on_few_harts() -> Result<(), String> {
 fn light_pair_harts(n: usize) -> usize {
     SLEEPER_STOP.store(false, Ordering::Relaxed);
     // (both are created with interrupts off, before either has run)
-    let (a, b) = crate::irq::without(|| {
+    let (a, b) = crate::bkl::section(|| {
         (
             thread::spawn_free("light_a", 20, periodic_light, 0),
             thread::spawn_free("light_b", 20, periodic_light, 0),
@@ -450,7 +450,7 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
 
 /// A thread that takes a pager need, as a call of any thread does at its end (`pager_after_call`): it left none of its own.
 fn need_thief(_: usize) {
-    let _ = crate::irq::without(crate::vmofam::take_need);
+    let _ = crate::bkl::section(crate::vmofam::take_need);
 }
 
 /// A pager need is its thread's (smoke 47061581984): a need this thread left is not taken by a call of another, which would wait for a page of a pager it
@@ -461,11 +461,11 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
         vmo: 8,
         page: 9,
     };
-    crate::irq::without(|| crate::vmofam::put_need(need));
+    crate::bkl::section(|| crate::vmofam::put_need(need));
     let t = thread::spawn("need_thief", 20, need_thief, 0);
     thread::join(t);
     let flag_after_thief = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
-    let mine = crate::irq::without(crate::vmofam::take_need);
+    let mine = crate::bkl::section(crate::vmofam::take_need);
     let flag_after_mine = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
     if mine != Some(need) {
         return Err(format!(
@@ -483,7 +483,59 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
     Ok(())
 }
 
+/// LA1: a thread's lock-census path tag goes with it across a switch (`thread::reschedule` reads it into a local before the switch and writes it back
+/// after, on whichever hart the thread resumes). Two threads, each with a tag of its own, sleep a millisecond (a switch, perhaps to another hart, with the
+/// other thread and the idle loop running meanwhile) and check, each time they wake, that the hart's tag is theirs again.
+static CENSUS_BAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static CENSUS_ROUNDS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn census_path_thread(id: usize) {
+    // (two ids in the unused range between the kernel threads' kinds and `OTHER_THREAD`)
+    let own = 200 + id as u16;
+    crate::irq::off(|| crate::census::set_path(own));
+    for _ in 0..20 {
+        thread::sleep_ns(MS);
+        if crate::irq::off(crate::census::path_now) != own {
+            CENSUS_BAD.fetch_add(1, Ordering::SeqCst);
+        }
+        CENSUS_ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn census_path_survives_a_switch() -> Result<(), String> {
+    CENSUS_BAD.store(0, Ordering::SeqCst);
+    CENSUS_ROUNDS.store(0, Ordering::SeqCst);
+    let before = crate::irq::off(crate::census::path_now);
+    let (a, b) = crate::bkl::section(|| {
+        (
+            thread::spawn_on("census_a", 20, census_path_thread, 0, 0),
+            thread::spawn_on("census_b", 20, census_path_thread, 1, 0),
+        )
+    });
+    thread::join(a);
+    thread::join(b);
+    if CENSUS_ROUNDS.load(Ordering::SeqCst) != 40 {
+        return Err(String::from("a census thread stopped early"));
+    }
+    let bad = CENSUS_BAD.load(Ordering::SeqCst);
+    if bad != 0 {
+        return Err(format!(
+            "{bad} of 40 wakes found another thread's path tag on the hart: a switch does not carry the tag with the thread"
+        ));
+    }
+    // (and this thread's own tag is as it was: its sleeps in `join` switched too)
+    let after = crate::irq::off(crate::census::path_now);
+    if after != before {
+        return Err(format!("this thread's tag was {before} and is {after}"));
+    }
+    Ok(())
+}
+
 pub const TESTS: &[Test] = &[
+    (
+        "census_path_survives_a_switch",
+        census_path_survives_a_switch,
+    ),
     (
         "wfi_returns_with_interrupts_masked",
         wfi_returns_with_interrupts_masked,
@@ -1087,7 +1139,7 @@ fn bkl_run(n: usize, until: u64) -> Option<usize> {
     }
     let mut mine = 0u64;
     while !smp::bkl_count_done(mine, BKL_M, until) {
-        crate::irq::without(smp::racy_increment);
+        crate::bkl::section(smp::racy_increment);
         mine += 1;
     }
     BKL_DONE.get(0).store(mine, Ordering::SeqCst);
@@ -1546,7 +1598,7 @@ fn teardown_with_threads_on_other_harts() -> Result<(), String> {
     let (pid, tid) = user::start(user::CRASH_ELF, 41).map_err(|e| format!("{e:?}"))?;
     user::end_process(pid, -9);
     let _ = user::finish(pid, tid);
-    let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
+    let frames_before = crate::bkl::section(crate::kmem::free_frames_accounted);
     for round in 0..120 {
         let (pid, tid) = user::start(user::CRASH_ELF, 41).map_err(|e| format!("{e:?}"))?;
         thread::sleep_ns((1 + (round % 3)) * MS);
@@ -1565,7 +1617,7 @@ fn teardown_with_threads_on_other_harts() -> Result<(), String> {
             user::job_ledger()
         ));
     }
-    let frames_after = crate::irq::without(crate::kmem::free_frames_accounted);
+    let frames_after = crate::bkl::section(crate::kmem::free_frames_accounted);
     if frames_after != frames_before {
         return Err(format!("frames {frames_before} -> {frames_after}"));
     }
@@ -1623,7 +1675,7 @@ fn no_big_lock_for(program: u64, what: &str) -> Result<(), String> {
                 crate::pause::paused_in(started_ns, thread::now_ns())
             );
             #[cfg(debug_assertions)]
-            crate::irq::without(thread::dump_sched);
+            crate::bkl::section(thread::dump_sched);
         }
         thread::sleep_ns(MS);
     }
@@ -1882,9 +1934,9 @@ fn churn_watch_line(secs: u64, window: u64) {
 fn smp_churn_stress() -> Result<(), String> {
     use crate::user;
     thread::sleep_ns(10 * MS); // let earlier tests' exited threads be reaped before counting
-    let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
+    let frames_before = crate::bkl::section(crate::kmem::free_frames_accounted);
     let threads_before = thread::thread_count();
-    let vmos_before = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
+    let vmos_before = crate::bkl::section(|| crate::vmofam::vmo_count() as usize);
     let mut procs = alloc::vec::Vec::new();
     for seed in 1..=6u64 {
         // (AC1: the churn's job churn needs the root job: it is handed it, in a startup message, as `init` is)
@@ -1952,11 +2004,11 @@ fn smp_churn_stress() -> Result<(), String> {
             thread::thread_count()
         ));
     }
-    let vmos_after = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
+    let vmos_after = crate::bkl::section(|| crate::vmofam::vmo_count() as usize);
     if vmos_after != vmos_before {
         return Err(format!("VMOs {vmos_before} -> {vmos_after}"));
     }
-    let frames_after = crate::irq::without(crate::kmem::free_frames_accounted);
+    let frames_after = crate::bkl::section(crate::kmem::free_frames_accounted);
     if frames_after != frames_before {
         return Err(format!("frames {frames_before} -> {frames_after}"));
     }
