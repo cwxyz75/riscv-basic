@@ -54,13 +54,18 @@ are not, stop and file a decision item.
   - `Job`: JBO1's arm: the exception end taken out
 of the body (JBO2), the head's `obj` cleared and the object's record use released in one take of the job's per-job lock, the parent's `direct`
 down (its structure reference released at 1 -> 0, pushed on the destroyer's dying list); the end is closed last, with no lock held.
-  - `IoDomain`, `Interrupt` with a vector, wired `Interrupt`, `Exception`, `Pager`: each arm calls its owner's function as today, in its own
-    `bkl::section` where it reaches `UserState` (exception, pager, irq owners: LA4, LA5, LA6 state). The devices epic replaces the device arms with **a work
-    item queued to the deferred-work thread** (the interface this ticket assumes: `deferred::queue(Work)`, lock-free, wakes the thread, never fails: the
-    item's room is the object's body; ORG1 calls the arm directly until that exists). These arms' `OBJ0` takes are the closing call's own (a close of
-    the last handle of a domain, vector, interrupt, exception or pager) and stay on the allow-list as `to go: <owner epic>` (section Acceptance).
+  - `IoDomain`, `Interrupt` with a vector: 6.3 step 1 at once (`iommu::closed`, `iommu::vector_closed`: the quarantine, under `IOMMU` and `AIA`,
+    OD337 (2)), then `deferred::DEVICE.queue_and_kick(&DEVICE_UNIT)` (ODV1 1.1, 1.2: the rest of the destruction is recorded in the IOMMU store as
+    `Detaching` or `Revoking` by step 1, so the static item carries no payload; nothing is stored in the dying body, which is gone before the worker runs).
+  - wired `Interrupt`, `Exception`, `Pager`: each arm calls its owner's function as today, in its own `bkl::section` where it reaches `UserState` (irq
+    owners, exception rooms, pagers: LA4, LA6, LA5 state). Their owners take the sections out: the wired interrupt's (`aia::release` and the owner word)
+    ODV3, the pager's OMM1, the exception's OLF4.
+  - **Census:** `user::destroyed` runs under ORG5's `object_cleanup` path (kept from ORG5's wrap of `bury`): its arms' `OBJ0` takes are on
+    `OBJ0 object_cleanup` (to go: OLF4, the last arm), its `AIA` and `IOMMU` takes on `AIA`/`IOMMU object_cleanup` (`exception 3, OD337`), whoever the
+    destroyer is (a close, a teardown, a job kill, the collector, a call's `Answer::release`).
 - `cleanup_dead`, `cleanup_dead_held`, `notify_held`'s cleanup call, `CLEANUP_HINT`, `cleanup_due`, `QUIET_NOTIFIES` and U9 `kernel_cleaning`
-  (`begin_cleaning`, `end_cleaning`) are deleted (`wake.rs:263-340`). `notify()` keeps only the pager reap (counter-gated, section 4) and `heap::service`.
+  (`begin_cleaning`, `end_cleaning`) are deleted (`wake.rs:263-340`). `notify()` keeps only the two reaps (counter-gated, section 4: the pager reap and
+  the job-channel reap, each under ORG5's `object_cleanup` path) and `heap::service`.
 - **P3**: gone with the graveyard. **P4**: gone with the hint (no call reads another call's cleanup).
 
 ## 3. Removed-handle notes (K7) and the section's answer (K22 `ans`, `spares`) (pairs P1, P7)
@@ -83,7 +88,8 @@ down (its structure reference released at 1 -> 0, pushed on the destroyer's dyin
 
 - `Registry::closed`, `CloseLog`, `close_watch_reserve`, `close_watch_unreserve`, `closed_take`, `closed_pending`, `closed_overflow`, `close_armed`
   are deleted (`object.rs:2162-2255`). `peer_gone` (`:2209`), in its pair take, stores PEER_CLOSED in the survivor as today and, if the survivor
-  is watched, does `DEAD_PEERS[kind].fetch_add(1, Release)` (two `AtomicU64` in `Shared`). `watch_ended` goes (nothing is armed).
+  is watched, does `DEAD_PEERS[kind].fetch_add(1, Release)` (two `AtomicU64` in `Shared`) and reports `kind` in `Dying::step`'s result
+  (`StepOut::dead_peer`), which the payer passes on with no lock held (OMM1 queues `PAGER_DEATHS` there). `watch_ended` goes (nothing is armed).
 - The reapers swap the counter: `reap_closed_channels` (`ksys/src/pager.rs:677`) and `reap_closed_job_channels` (`ksys/src/exception.rs:1150`) run
   `if DEAD_PEERS[kind].swap(0, Acquire) != 0 { scan }`, where scan is today's overflow branch (every pager's end, `next_closed_pager`; every job whose
   head's `exc_state` bit 0 is set (`with_channel` > 0 first), the end read under the job object's `OBJ` (JBO2), `next_closed_job`), each checked with `channel_peer_closed`. A peer that dies during the scan bumps the counter again, so the next
@@ -102,10 +108,19 @@ down (its structure reference released at 1 -> 0, pushed on the destroyer's dyin
 **Locks.** No new lock and no new class. Taken: the slot's `OBJ` (per take, as today), `PORTQ` under it for a port's queue; the dying list itself
 none. Nothing is taken in IRQ context that was not before.
 
-**Allow-list.** No row leaves in this ticket alone (calls still hold `OBJ0` until ORG4). The `IOMMU` and `AIA` rows the census attributes to cleanup of
-other calls' destructions (`HANDLE_CLOSE` mixed, `PORT_UNBIND`, `PROCESS_EXIT`, `PROCESS_KILL`, `PROCESS_SELF`, `OBJECT_GET_INFO`, `CHANNEL_READ`,
-`return_tail`: LA7 2.3) become the closer's own: the rows of calls that close nothing (`PORT_UNBIND`, `PROCESS_SELF`, `OBJECT_GET_INFO`, `CHANNEL_READ`,
-`return_tail`) must show no take after this ticket and leave the list in this PR (5 `AIA`/`IOMMU` row pairs, each checked against the PR's gate census).
+**Allow-list.** No row of any class leaves or is added in this ticket: the calls still hold `OBJ0` until ORG4, and the burials' `AIA` and `IOMMU` takes
+already left the call paths in ORG5 (they are on `object_cleanup`, `exception 3, OD337`). The PR checks in its gate census that no burial take is back on
+a call path.
+
+**Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes and the review; each is part of this ticket.
+- **The burials**: their device arms queue `DEVICE_UNIT` to ODV1's worker after step 1 (section 2); their census path is ORG5's `object_cleanup`. This
+  supersedes the earlier "16 row pairs leave in this PR" and "5 rows" texts: ORG5 moved them.
+- **For the lifecycle epic**: `request_kill` called from `user::destroyed` always defers, and the outermost payer runs the deferred teardowns under ORG5's
+  `thread_end` path (OLF3 replaces that with `deferred::TEARDOWN`); a teardown keeps its own dying list.
+- **For the memory epic (OMM1)**: the peer-close counter's bump (section 4) is what OMM1 hooks the pager's death to: `peer_gone`'s bump for `CLOSE_PAGER`
+  is reported in `Dying::step`'s result (`StepOut::dead_peer(kind)`), so the kernel's payer can queue an item for it with no lock held. Until OMM1,
+  `notify()`'s counter-gated `reap_closed_channels` scans the pagers through `next_closed_pager` as today. The `Pager` arm of `user::destroyed` runs
+  `pager_destroyed` in the closer's context under `object_cleanup` (OMM1 takes its section out).
 
 **Acceptance, written first.**
 - Host, `kcore/tests/dying_list_concurrency.rs` (loom and shuttle): two callers each close the last handle of one end of a pair of channels whose

@@ -35,10 +35,12 @@ apart from the collector's.
   `sync_pressure_signals`, `kcore/src/ipc.rs:4519`, `:4564`, take one object per step). So no order position was needed; the field leaves instead.
 - **Job objects:** none tracked (JBO1: a job has one object, named by its head; `sync_job_signals` walks the heads, LGS3). Only pressure objects remain, below.
 - **Pressure objects:** listed in the **payer job's** record the same way (`pressure_objs`), made by `memory_pressure_create` under that job's lock.
-  `sync_pressure_signals` runs in the **collector thread** (ORG3 moves the level's trigger there): it walks the jobs by index, one job's lock at a time, and
-  settles each listed object under its `OBJ`; then `set_shown(level)`. Two harts never walk at once (one thread). **P16**: (a) one walker; and the
-  creation stamps the object with `PRESSURE.level()` read under the job lock after the insert, so an object made during a walk that passed its job is
-  created at the new level (b).
+  `sync_pressure_signals` runs in the **collector thread** (ORG3 moves the level's trigger there): it walks the jobs by index; for each job it copies up to
+  16 listed `ObjId`s (with their generations) under the job's lock and **lets the job's lock go**, then settles each object under its own `OBJ`, checking
+  the generation (an object destroyed meanwhile is skipped); then the next 16, then the next job; then `set_shown(level)`. `OBJ` is never taken under a
+  per-job lock (the order puts `OBJ` before the per-job lock). Two harts never walk at once (one thread). **P16**: (a) one walker; and the creation
+  inserts the object into its job's list under the job's lock, lets it go, and then stamps the object with `PRESSURE.level()` under the object's own
+  `OBJ` (read after the insert), so an object made during a walk that passed its job is created at the new level (b).
 - `Registry::tracked`, `reserve_tracked`, `tracked_next`, `untrack`'s map part are deleted.
 
 ## 3. Timers (K19; pair P17; sites F1-F9)
@@ -89,8 +91,8 @@ apart from the collector's.
   object's `OBJ` for `bound_remove`; take 3 `PORTQ` to `free_slot`. The `debug_assert!(false, ..)` goes.
 - **P2f** held by the atomic meter; **P2g** tolerated (c), the caller's `HT` keeps the handle (and so the object) alive.
 
-**Allow-list.** None leaves here alone (the calls hold `OBJ0` until ORG4). New class `CPUTIMERS` is per instance and not on the list; it needs the
-owner's amendment (NOTES (a)) before this ticket starts.
+**Allow-list.** None leaves here alone (the calls hold `OBJ0` until ORG4). New class `CPUTIMERS` is per instance and not on the list; its place is
+approved (SCHED-SMP-SPEC amendment 2026-12-08 (i), OD335).
 
 **Acceptance, written first.**
 - Host, `kcore/tests/hot_create_concurrency.rs` extended: full-path creations (tickets) and hot creations on four threads (shuttle) up to the cap; `live`

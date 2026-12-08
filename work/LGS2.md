@@ -29,12 +29,12 @@ accounts (heap and I/O), the heap grant and float, the swap slot maps and the pr
   swap path's own lock": `swap_done` answers every page written or read (425,752 calls in the census's suite), so a single lock would
   be one instance on a steady-state path. The bitmap needs no lock of its own; obj0-memory's OMM1 later claims slots while it
   holds the area's pager object's `OBJ`, which comes before `JOBS`'s place, so nothing in this design conflicts with it.
-- Suite `section_ends_take_no_heap` (G1): 1,000 `vmo_create` and `handle_close` pairs on two harts take no `HEAP` outside refills
-  once MLK4 has also landed (until then the test asserts only that `at_section_end` and `at_jobs` took none: a kernel counter of
-  their `HEAP` takes, zero).
-- The `heapacct` host model runs the atomic account against the locked one: the same charges, credits and draws give the same
-  totals; negative control: a plain load and store in place of the compare-and-swap loses a payment under loom.
 - **The pressure cell.** Atomics; OD308's input rule is unchanged.
+
+**Allow-list: the `HEAP` rows (review M7).** This ticket removes **no** `HEAP` row. On a path such as `VMO_CREATE` the account's take and a run's
+take (MLK4) are the same class on the same path, and the census cannot tell them apart; so the split is by ticket: every `HEAP` row (67, `to go:
+MLK4`) is MLK4's to remove, and this ticket's check is its own kernel counter of the account paths' `HEAP` takes (`HEAP_ACCT_TAKES`, `debug_stat`'s
+next free number), which must read 0.
 
 **Acceptance, written first.**
 - A host model of the batched commit against an exact reference: no charge is admitted that the exact count would refuse, and

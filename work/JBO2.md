@@ -67,7 +67,7 @@ no longer hold an end), `free_slot`'s push of `exc`.
 - **Per call or event:** a fault: per job level with a channel, one job-object `OBJ` take (0 when no job has a channel); a spawn: none; the channel
   calls (administrative): one take of the target job object plus today's channel takes; a reap: one ledger read and one `OBJ` per closed end.
 - **Two-step pairs.** LA6 **P25** (`job_exception_channel` against `thread_spawn`): unchanged here (still under `OBJ0`); OLF4 closes it with the
-  install serial in `exc_state`'s upper bits, read lock-free by spawns (its replacement text in NOTES (e)). LA3 **U7** (the job records' exception
+  install serial in `exc_state`'s upper bits, read lock-free by spawns (OLF4 section 2). LA3 **U7** (the job records' exception
   channel, `JOBS`-guarded): gone; the end is the object's. The check-then-act of the reap ("peer closed" then "take out"): closed by comparing the
   end inside the take (a replaced end is not taken).
 

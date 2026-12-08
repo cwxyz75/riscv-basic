@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: obj0-memory
 blocked_by: [OMM2]
-refs: [OMM0, OD326, OD276, OD316, OD283, OD284, OD285, OD290, OD291, T215, T335, PT2, KW1, X7, Q-b12, SCHED-SMP-SPEC, KERNEL-V1-SPEC, docs/records/notes/2026-12-08-obj0-inventory-memory.md]
+refs: [OMM0, ORG4, ORG5, MLK3, OD326, OD276, OD337, OD316, OD283, OD284, OD285, OD290, OD291, T215, T335, PT2, KW1, X7, Q-b12, SCHED-SMP-SPEC, KERNEL-V1-SPEC, docs/records/notes/2026-12-08-obj0-inventory-memory.md]
 ---
 
 **What.** Every `OBJ0` take of LA5's rows M01 to M22, M28, M29, M30 (the page-fault arm), M31, M37, M40 to M42, and X2's
@@ -16,29 +16,29 @@ refs: [OMM0, OD326, OD276, OD316, OD283, OD284, OD285, OD290, OD291, T215, T335,
 `UserState`'s except the handle tables, the objects and the process table; this slice reads those with no lock (OD276, PT2) and
 deletes the sections. **No new lock.** It is the epic's riskiest slice (the trap path): the hand-started smoke follows it (OMM0).
 
-**It depends on the registry epic** (which precedes this one, OD326 (7)) for: lock-free handle lookups over the registry's shared
-slot cells (already used by the hot calls, `kernel/src/user/hot.rs`), the object-creation pattern of `kcore::ipc_hot` with no
-`OBJ0`, a kernel-table accessor for `ktable` (LA3 O8), `notify`'s cleanup off `OBJ0`, and the dispatcher's own take gone (X2). Where
-this ticket names a function the registry epic renamed, use its name; where the registry epic did not build one of these, stop and
-file a `kind: decision` item.
+**It uses from the registry epic** (on `main` before this epic, OD337 (1)): lock-free handle lookups over the registry's shared slot cells, the
+object-creation pattern of `kcore::ipc_hot` with no `OBJ0`, the kernel table as `HtCell` 0 (LA3 O8), `notify` with no cleanup, **ORG4's `CallCx`,
+`dispatch_view` and `free_of_obj0`** (X2: the dispatcher's take), and `AsCell::killed`/`exit_code`/`ending()` with the lock-free `killed_now`. And
+from MLK3 the `reclaim_pass` census path: the reclaim and swap passes a refused call runs are not on the call's path, so this ticket deletes every
+memory call's row (the five `VMO_*` rows included).
 
 ## 1. The caller, handles, processes
 
-- **The caller.** `user::Caller { pid, aspace: &'static AsCell, ht: &'static HtCell, job: JobId }`, built at the call's entry from
-  `thread::user_binding(thread::current())` (`kernel/src/thread.rs:265`: pid, the space's and the table's addresses; one `TT` read,
-  TTB1's) and `proc_head(pid, &pin).job()` (`kernel/src/user/mod.rs:116`). It is valid for the call: the process outlives its
-  running thread (`hot.rs`'s module comment). If the registry epic built the full path's caller context, use that.
-  `caller_pid(s)` (`calls.rs:1701`) and the `procs.get(&me)` of every memory function go.
+- **The caller is ORG4's `CallCx`** (review M8: the plan's one caller with no `OBJ0`; no `user::Caller` is written): its `pid` (`own_pid()`, TTB1, no
+  lock), its `AsCell` and `HtCell` (the own record's binding, no lookup) and its job (`proc_head(pid, &pin).job()`, `kernel/src/user/mod.rs:116`). It is
+  valid for the call: the process outlives its running thread (`hot.rs`'s module comment). The memory calls keep their routes (`syscall_special` to
+  `process_call`, `direct_call` for `vmo_read`, `vmo_write`, `vmo_commit`; re-review minor 3) and use the `CallCx` `dispatch_call` passes them; only
+  `pager_create_vmo` and `job_set_nonpaged`, which reach `object_call`, join `free_of_obj0`. `caller_pid(s)` (`calls.rs:1701`) and the `procs.get(&me)` of every memory function go. Below, "the caller" is `CallCx`'s.
 - **Handles.** The typed resolvers `ipc::vmo_of`, `vmo_and_rights` (`ksys`), `process_of`, `pager_of`, `swap_of`, `job_of`,
   `resource_of`, `payer_of` take `(&dyn SlotCells<KObj>, &dyn Lookup, ...)` instead of `(&Kobjs, &dyn Lookup, ...)`, as
   `channel_write_checks` already does (`kcore/src/ipc.rs:1949`), and are called inside one `klock::kdomain::pin()` with
   `obj_shared()?.cells()` and the caller's `HtCell` as the lookup. A lookup takes no `HT` (OD276).
 - **A target process.** `process_of` gives its pid (immutable in the object); its space is a walker's share `proc_space(tpid)`
-  (`mod.rs:128`, PT2); its job is `proc_head(tpid).job()`; "is it ending" is `AsCell::ending()` (OMM1). `procs.get`,
+  (`mod.rs:128`, PT2); its job is `proc_head(tpid).job()`; "is it ending" is `AsCell::ending()` (ORG4). `procs.get`,
   `procs.contains_key`, `Process::exit_code` and `killed` are not read by any memory path after this slice.
 - **Locks.** `HT`: the caller's table only, and only where a handle is inserted (`vmo_create_child`, `pager_create`,
-  `pager_create_vmo`, `resource_swap`, a second process handle of `process_clone_region`), through `TableLocks::of_cell(caller.ht)`.
-  `AS`: `AsLocks::of_cells(&[caller.aspace, target share])`, ascending pid, at most two (amendment 2026-12-04 (a)). Then the memory
+  `pager_create_vmo`, `resource_swap`, a second process handle of `process_clone_region`), through `TableLocks::of_cell(cx.ht)`.
+  `AS`: `AsLocks::of_cells(&[cx.aspace, target share])`, ascending pid, at most two (amendment 2026-12-04 (a)). Then the memory
   session. No `procs` borrow remains in `TableLocks` or `AsLocks` (`kernel/src/user/htlocks.rs`, `aslocks.rs`): P13's "the index and
   the records change together under the big lock" stops being relied on, because nothing reads a record.
 - **Object creation** (the child VMO, the swap object, the pager's channel pair and object, `pager_create_vmo`'s VMO): with
@@ -55,11 +55,17 @@ file a `kind: decision` item.
   `ksys::vmo_range_take`, `vmo_range_next_owner`, `vmo_range_finish` (`ksys/src/proc.rs:680`, `:701`, `:821`),
   `walks::walk_next_in`, `walk_end_in`, `snapshot_walk_begin`, `copy_next_in` (`ksys/src/walks.rs:212`, `:227`, `:243`, `:265`)
   take a `MemCtx`. `range_section` and `copy_section` are deleted (their names leave the `OBJ0` entry-point list). `me` comes from
-  `Caller` where `must` is true; `must == false` sections use none.
-- **The begin sections** (M01, M02, M03's three memory calls, M04 to M11, M15 to M22, X2) become: `Caller`, the pinned resolve, the
+  `CallCx` where `must` is true; `must == false` sections use none.
+- **`process_map`'s small path** (`calls.rs:982`, `Attempt::Small` -> `process_table_call`; ORG4 names it this ticket's): it runs as the other
+  begin sections below, with no `process_table_call` section.
+- **The begin sections** (M01, M02, M03's three memory calls, M04 to M11, M15 to M22, X2) become: `CallCx`, the pinned resolve, the
   `HT`/`AS` locks named above, the session. The memory calls' `ksys` functions that resolve take a new `ksys::CallCtx { cells: &dyn
-  SlotCells<KObj>, caller: &Caller, spaces, mem, machine }` in place of `ksys::PCtx` (`ksys/src/proc.rs:131`); `PCtx` stays, unchanged,
-  for its other users (LA3's LARGE `vmo_create`, LA6's calls) until their epics.
+  SlotCells<KObj>, pid, job, spaces, mem, machine }` (the `ksys` side of `CallCx`, built from it by `dispatch_view`) in place of `ksys::PCtx`
+  (`ksys/src/proc.rs:131`); `PCtx` stays, unchanged, for LA6's calls until the lifecycle epic.
+- **A LARGE `vmo_create`** (`syscall_special`, `vmo_create_large_call`, `large_section_asking`, `calls.rs:884-960`; review M1: ORG4 relabelled its row
+  `to go: OMM3`): each 2 MiB block's section becomes a memory-only section (`mem_section`, section 2) over `CallCx`, with the object made by
+  `vmo_object_create` under the caller's `HT`; the block's `PALLOC` take is in the refill column (MLK2, amendment (k)). `large_section_asking` leaves the
+  `OBJ0` Sites list. The call keeps its `syscall_special` route and uses the `CallCx` it is passed.
 - **The checks of a target (P3).** `ready_target`, `process_unmap_step`, `process_protect_step`, `process_sync_icache`
   (`ksys/src/proc.rs:912` and its callers) read `target.ending() != 0` (BAD_STATE, as today); a caller whose own `ending()` has bit 0
   stops the steps and the end still runs (as `caller_pid(s)?` did).
@@ -69,7 +75,8 @@ file a `kind: decision` item.
 - **M17** `pager_query_dirty`: the runs are written into a kernel `Vec` reserved before the family section (at most 256 runs of 16
   bytes), and copied to the caller after the section, under the caller's `AS` alone.
 - **M28, M29, X4's need slot.** `vmofam::take_need` and `put_need` (`kernel/src/vmofam.rs:1070`, `:1080`) are called directly (MLK3:
-  the per-thread need slots need no store lock); `fence_restart`'s `killed_now` (`trap.rs:2025`) reads the caller's `ending()`.
+  the per-thread need slots need no store lock), and `fence_restart`'s `killed_now` (`trap.rs:2025`) is ORG4's lock-free read: OMM2 made both so
+  as OMM1 did for `pager_after_call`.
 
 ## 3. The fault path (M30, M31, M37, M40, M42)
 
@@ -102,20 +109,21 @@ file a `kind: decision` item.
 
 ## 5. Allow-list rows removed
 
-`OBJ0` rows (19): `PROCESS_MAP`, `PROCESS_UNMAP`, `PROCESS_PROTECT`, `PROCESS_MAP_INFO`, `PROCESS_CLONE_REGION`,
-`PROCESS_SYNC_ICACHE`, `VMO_DECOMMIT`, `PAGER_CREATE`, `PAGER_CREATE_VMO`, `PAGER_SUPPLY`, `PAGER_FAIL`, `PAGER_QUERY_DIRTY`,
-`PAGER_WRITEBACK_BEGIN`, `PAGER_WRITEBACK_DONE`, `SWAP_ATTACH`, `SWAP_DONE`, `RESOURCE_SWAP`, `JOB_SET_NONPAGED`,
-`page_fault_quiet`. The rows for `VMO_READ`, `VMO_WRITE`, `VMO_COMMIT`, `VMO_CREATE_CHILD`, `VMO_SET_SIZE` stay until OMM4 (their
-NO_MEMORY retry runs the reclaim and swap passes, still in `OBJ0` sections), and `page_fault_full` stays relabelled `to go:
-<lifecycle ticket for raise_fault>` (M32) once OMM4 has removed the passes. A row of the 19 that the checkpoint smoke still shows (a
-swap pass reached from a pager wait inside the call) stays, relabelled `to go: OMM4`, with its site, in the PR that finds it.
-Sites: the entry points `range_section`, `copy_section` leave the `OBJ0` list; the count drops by every `locked_state`/`any_state`
-of M01 to M22, M28, M29, M41 and the trap's `bkl::lock` for faults (the PR states the number).
+`OBJ0` rows (26): `VMO_READ`, `VMO_WRITE`, `VMO_COMMIT`, `VMO_DECOMMIT`, `VMO_SET_SIZE`, `VMO_CREATE_CHILD`, `VMO_CREATE` (LARGE), `PROCESS_MAP`,
+`PROCESS_UNMAP`, `PROCESS_PROTECT`, `PROCESS_MAP_INFO`, `PROCESS_CLONE_REGION`, `PROCESS_SYNC_ICACHE`, `PAGER_CREATE`, `PAGER_CREATE_VMO`,
+`PAGER_SUPPLY`, `PAGER_FAIL`, `PAGER_QUERY_DIRTY`, `PAGER_WRITEBACK_BEGIN`, `PAGER_WRITEBACK_DONE`, `SWAP_ATTACH`, `SWAP_DONE`, `RESOURCE_SWAP`,
+`JOB_SET_NONPAGED`, `page_fault_quiet`. The NO_MEMORY retries' reclaim and swap passes are on MLK3's `reclaim_pass` path (`OBJ0 reclaim_pass`: to go:
+OMM4) and the pager and fence waits take no `OBJ0` since OMM1 and OMM2, so none of these rows keeps a take. `OBJ0 page_fault_full` is relabelled
+`to go: OLF2`: its one remaining take is `trap.rs:raise_fault`'s exception delivery (M32). A row of the 26 that the checkpoint smoke still shows means
+this PR is not done (no relabel). Sites: the entry points `range_section`, `copy_section`, `large_section_asking` leave the `OBJ0` list; the count
+drops by every `locked_state`/`any_state` of M01 to M22, M28, M29, M41, the LARGE create's sections and the trap's `bkl::lock` for faults (the PR
+states the number).
 
 ## Acceptance, written first
 
-- **Suite** `memory_calls_take_no_obj0` (census, `debug_stat` 351): on two harts, 500 each of `process_map` then `process_unmap`,
-  `process_protect`, `process_map_info`, `process_clone_region`, `vmo_decommit`, `pager_supply` and `pager_fail` from a user pager,
+- **Suite** `memory_calls_take_no_obj0` (census, `debug_stat` 351; ORG5's `census_noise()` in the window): on two harts, 500 each of `process_map`
+  then `process_unmap`, `process_protect`, `process_map_info`, `process_clone_region`, `vmo_decommit`, `vmo_read`, `vmo_write`, `vmo_commit` (with a
+  forced NO_MEMORY retry: the pass's takes land on `reclaim_pass`), a LARGE `vmo_create` of 4 MiB, `pager_supply` and `pager_fail` from a user pager,
   `swap_done` from a user swap server; the `OBJ0` cell of each path does not move. Skipped with a line when the census is off.
   Negative control: a kernel built with the feature `fault-omm3-resolve-locked` (the pinned resolve of `map_plan` wrapped in
   `bkl::section`) must fail the test on `PROCESS_MAP`.

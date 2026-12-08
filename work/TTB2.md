@@ -40,17 +40,35 @@ yield: a lifecycle event, not a cost of the yield. It goes with the class.
    - The node is made with the record (TTB1 insert), so `pi_reserve_thread` and `pi_register` allocate nothing and are deleted (the graph's
      `reserve_thread` room goes); `pi_gone` is the record's removal (a node with no edges: DN3 asserts it).
 2. **Making or ending an edge** (`pi_donate_for_call` when a server reads a call request, `pi_call_end` at the call's end, `lend_to_reader`, a PI
-   futex's enqueue and give-up in `kcore::pifutex`, `fence::enter` and `fence_leave` of OD284): lock the donor's node and the receiver's,
-   **ascending thread id**; check the edge may be made (DN1: the receiver's chain does not reach the donor; DN2: the chain is at most 8, OD88) by
-   the walk of 3 run **before** the edge is published, with only the receiver's lock held on each step; set `donor.out`, add `donor.eff` to the
-   receiver's counts, record `out_prio`; if the receiver's `eff` did not change, let both go: that is all (the common `channel_call`: the server
-   is at or above its caller). `pi_call_begin`'s per-call record (the call a thread waits in) moves into the caller's node, under its lock.
+   futex's enqueue and give-up in `kcore::pifutex`, `fence::enter` and `fence_leave` of OD284). **Publish, then check** (review M9; the order of
+   `rt_mutex_adjust_prio_chain`, which detects a cycle during the walk after the waiter is enqueued):
+   - **Publish** under the donor's and the receiver's node locks, taken in **ascending thread id** (the order's "two at once"): set `donor.out =
+     (receiver, kind)`, bump `donor.out_gen` (a `u64` in the node, mirrored with `out_tid` in one `AtomicU64` pair read by walkers), add
+     `donor.eff` to the receiver's counts at `out_prio`. Let both go.
+   - **Check** with nothing held: walk from the receiver along `out`, **one node lock at a time**, at most 8 steps (DN2, OD88), whether or not a
+     priority changes (the check walk does not stop early). Each step locks the next node `T`, re-reads the previous node's `(out_tid, out_gen)` pair
+     and stops if it no longer names `T` with the generation seen (the chain changed; whoever changed it walks its own change), and carries the
+     priority change of 3 as it goes. The donor is the stop mark: **reaching it is a cycle (DN1); passing 8 steps is too deep (DN2).**
+   - **Take back** on a cycle or a too-deep chain: lock the two endpoints again in ascending id; if `donor.out_gen` is still the one this maker wrote,
+     clear `donor.out`, bump `out_gen`, move the donor's count out of the receiver, recompute; let both go; walk the change from the receiver (3). Count
+     `pi_cycles` (or `pi_too_deep`); the operation goes on with no edge, as today's refused donation does (`DONATIONS_REFUSED`). If `out_gen` moved, the
+     edge was already ended by its owner: nothing to undo.
+   - **Why this and not a check before publishing or a chain lock.** A check before publishing lets three makers of A->B, B->C, C->A each pass and
+     publish a ring. A lock per chain has no owner (chains merge and split with every edge) and would be a lock of a fixed handful on a per-call path.
+     Publish-then-walk holds at most two node locks, ascending, and one during a walk, as amendment (e) allows. **Concurrent makers of a ring:** the
+     maker whose publish is last in the order of the node locks walks a chain that already holds the others' edges, so it reaches its own donor and
+     takes its edge back; earlier makers may take theirs back too (a refusal may be conservative under a race). So no ring survives to a quiescent
+     point, and DN1 holds "at every quiescent point"; a transient ring between a publish and its take-back is never walked forever (every walk is at
+     most 8 steps).
+   - If the check passes and the receiver's `eff` did not change, that is all (the common `channel_call`: the server is at or above its caller; the
+     check walk still runs its steps, each one node lock). `pi_call_begin`'s per-call record (the call a thread waits in) moves into the caller's node,
+     under its lock.
 3. **Propagation** when a receiver's `eff` changed (Linux `rt_mutex_adjust_prio_chain`): with nothing held, walk from the changed node along `out`,
    **one node lock at a time**, at most 8 steps: lock the next node `T`; check that the previous node `R` still names `T` as its `out` (`R.out` is
    read atomically: a mirror `out_tid: AtomicU64` written under `R`'s lock) and that `R` is counted in `T`'s donors at `R.out_prio`; if not, the edge
    ended or moved meanwhile: stop (whoever moved it walks its own change); else move `R`'s count from `out_prio` to `R`'s current `eff` (atomic read),
-   store the new `out_prio`, recompute `T.eff`; let `T` go; if `T.eff` did not change, stop. A cycle (the walk reaching the donor of the edge
-   being made, in 2's check) is refused and counted as today (`pi_cycles`).
+   store the new `out_prio`, recompute `T.eff`; let `T` go; if `T.eff` did not change, stop (a propagation walk may stop early; 2's check walk may not).
+   A cycle is found and undone by 2's check.
 4. **The scheduler** is told each changed thread (`Sched2::set_effective_on`) after that node's lock is released, in walk order. Between the steps
    of a walk, a thread's effective priority may lag its donors by one walk; at every quiescent point DN1 to DN3 and PF1 to PF2 hold.
 5. **Per-thread work.** `set_priority` (base change) is a walk from that node. `kcore::pifutex`'s owner records stay under their bucket's `FUTEX`
@@ -65,7 +83,7 @@ yield: a lifecycle event, not a cost of the yield. It goes with the class.
    legal, written into DC1.
 
 **Two-step pairs.** LA6 P29 (`futex_lock_pi`: the owner's liveness, then the queueing) keeps its recheck protocol; its liveness read becomes the
-thread table's (OLF3). Edge-make against a walk: item 3's revalidation; edge removal against a walk: the same.
+thread table's (OLF2). Edge-make against a walk: item 3's revalidation; edge removal against a walk: the same.
 
 **Allow-list.** `PI` leaves the covered classes (it has one instance per thread, like `RQ`): its 39 rows (`to go: TTB2`) and its Sites row are
 deleted; `LOCK-ALLOW.md`'s list of covered classes loses `PI`.
@@ -76,6 +94,9 @@ deleted; `LOCK-ALLOW.md`'s list of covered classes loses `PI`.
   refuses.
 - `kcore/tests/donate_concurrency.rs` (loom and shuttle): a chain walk racing an edge removal and a base change on another node ends with the
   reference's priorities. Negative controls: a walk that does not revalidate `R.out`; two node locks taken in descending order (the checker panics).
+  **The three-makers ring** (review M9): three threads make A->B, B->C and C->A at once (and a variant with a fourth making a chain of 9): at every
+  quiescent point there is no cycle and no chain over 8, and every edge that survives is one the sequential reference would accept in some order of
+  the three. Negative control: check-then-publish (the walk before the edge): loom finds a surviving ring.
 - `pifutex_model` and `pifutex_concurrency` stay green on the new graph.
 - Suite `a_call_takes_no_global_lock`: 1,000 `channel_call` round trips with a server at a lower base priority (so a donation changes something)
   show zero takes of a class with one instance (census cells). Fails today (2.09 `PI` per call).

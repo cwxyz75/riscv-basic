@@ -43,13 +43,14 @@ creating call short of room (`collector::help`, exception 2).
 - **P11, the lift:** callers no longer call `thread::set_priority` on the collector. `lift_in_section` (`collector.rs`) becomes `ask_lift()`:
   `lift_for.store(true)`, `LIFTS` counted, and the caller kicks. The collector thread, at the start of every unit under `COLLECTOR`, computes
   `lift_wanted(level)` and sets **its own** priority (`set_priority(current, BOOST_PRIO or COLLECTOR_PRIO)` only when it changes; `BOOSTED` is a plain
-  field of `Collector`). One writer of the priority, so flag and priority cannot drift (b). A lift asked while the collector sleeps takes effect when it
+  field of `Collector`). **Only the collector thread does this** (`main`'s loop checks `thread::current() == COLLECTOR_TID`): `collector::help`, which
+  runs one unit on a creating call's thread, never sets a priority (it would set the caller's). One writer of the priority, so flag and priority cannot drift (b). A lift asked while the collector sleeps takes effect when it
   wakes (the kick), which is when it would matter. (This also takes the `TT`/`RQ` takes of `set_priority` off the calls that trigger.)
 
 ## 3. The collector's sleep (pair P12)
 
-- `collector::main` stops using `wait_deadline_private` with `with_state`: it calls `thread::wait_deadline_futex_quiet` (`kernel/src/thread.rs:2322`,
-  no lock; a kernel thread owes no suspend stop and no copy sync) inside `irq::off`, whose `ready` is: read `hint_wanted`, `pass_active` and
+- `collector::main` stops using `wait_deadline_private` with `with_state`: it calls `thread::wait_prepared` (ODV1 1.5, the plan's one prepare-first sleep;
+  no lock; a kernel thread skips the suspend stop and the copy sync), whose `ready` is: read `hint_wanted`, `pass_active` and
   `Shared::leaks != leaks_swept` (atomics, `Acquire`). That function **prepares to block first, then** calls `ready`, and sleeps if it is false. Every setter stores first, then kicks (`wake_id` after its locks), so a request after the reads
   finds the thread prepared and the sleep returns at once (SCHED-SMP-SPEC 3.7). The `owed` term goes (ORG1: no shared release list).
 - D1 `collector::busy` reads the same atomics (no lock).
@@ -66,9 +67,11 @@ creating call short of room (`collector::help`, exception 2).
 
 ## 5. The roots (pair P22; sites D2's `sweep_slice`)
 
-- `sweep_slice` (`ksys/src/state.rs:227`) walks the process index **under the epoch** instead of `procs.range`: new `klock::ptab::Shared::next_after(
-  (shard, bucket, pid), section) -> Option<&ProcHead>` (the bucket chains in order, `klock/src/ptab.rs:248`'s walk). Per slice: one pin; find the next
-  head; take its table's `HT` (`ProcHead::handles`, `COLLECTOR` before `HT` in the order) and shade up to `budget` slots from the cursor; let `HT` and the
+- `sweep_slice` (`ksys/src/state.rs:227`) walks the process index **under the epoch** instead of `procs.range`, with **the plan's one ordered walk of
+  the process table**, built here (review minor 10): `klock::ptab::Shared::next_at_or_after(pid, &pin) -> Option<&ProcHead>`, the lowest pid at or above
+  `pid` over every shard and bucket. Each bucket list is kept sorted by pid: an insert links the head in place (today's insert, under its present lock;
+  OLF1's `PROCS` keeps the rule). OLF1 (`forget_hart`, `report_processes`) and OMM4 (`ledger::read`) use this function and add no other walk. Per
+  slice: one pin; find the next head (cursor: the last pid + 1); take its table's `HT` (`ProcHead::handles`, `COLLECTOR` before `HT` in the order) and shade up to `budget` slots from the cursor; let `HT` and the
   pin go. **Safety of the table:** `ProcHead::handles` (`ptab.rs:556`) requires the process alive; the teardown (LA6, `lifecycle.rs`) unlinks the head and
   waits a grace period (`wait_walkers`, PT2) before the body (and its `HtCell`) is dropped. This ticket checks that order in
   `kernel/src/user/lifecycle.rs` (teardown's memory part) and, if the body's drop comes before the grace period, moves the drop after it (no other change to
@@ -96,7 +99,10 @@ time, then `OBJ`), `TT`/`RQ` for the collector's own priority. Callers: only `co
 - Host, a loom model of the sleep (`kcore/tests/collector_sleep.rs`): a requester stores `hint_wanted` and kicks while the collector prepares, reads
   and sleeps; the request is never lost. Negative control: read before prepare.
 - Host, the lift: requesters on three threads and the collector on one (shuttle); after the pass ends and nothing asks, the priority equals
-  `COLLECTOR_PRIO`. Negative control: the caller sets the priority (today's `lift_in_section`) drifts.
+  `COLLECTOR_PRIO`. Negative control: the caller sets the priority (today's `lift_in_section`) drifts. A case where `collector::help` runs on a caller's
+  thread: the caller's priority is unchanged after it (review minor 8).
+- Host, `klock/tests/ptab_model.rs` extended: random inserts and removes against a `BTreeMap`; `next_at_or_after` answers the reference's next key at
+  its linearisation point; every bucket stays sorted.
 - Suite: `collector_*` tests, `room_*` (KSC6) tests and `pressure_*` tests stay green; `debug_stat` 320-331 keep their meaning.
 
 **Review.** **Fable**, in this PR. **PR.** One PR into `epic/obj0-registry`.

@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: H
 epic: thread-tables
-blocked_by: [OMM0]
-refs: [OD312, OD314, OD315, OD326, SCHED-SMP-SPEC, LA6, LA7, DN1, PF1, DC1, TR1, PK1, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/sync-scale.md, docs/prompts/lock-audit.md]
+blocked_by: [MLK0]
+refs: [OD312, OD314, OD315, OD326, OD337, SCHED-SMP-SPEC, LA6, LA7, DN1, PF1, DC1, TR1, PK1, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/sync-scale.md, docs/prompts/lock-audit.md]
 ---
 
 **Purpose.** OD312, OD314, OD315 (8), OD326 (3) and (7); SCHED-SMP-SPEC's amendment of 2026-12-06 (e). Read `docs/prompts/sync-scale.md` and
@@ -21,7 +21,11 @@ refs: [OD312, OD314, OD315, OD326, SCHED-SMP-SPEC, LA6, LA7, DN1, PF1, DC1, TR1,
   counts with lock-free mirrors make one thread's pending write or suspend send every thread's return or futex wait the slow way.
 - `PI` (one lock) is taken twice per `channel_call` and per PI futex operation: 39 rows.
 
-It starts when the `OBJ0` area epics (registry, devices, memory) have landed (OD326 (7)); its own blocker in the queue is `mem-locks` (MLK0).
+**It starts when `mem-locks` has landed, before the `OBJ0` area epics** (OD337 (1), which amends OD326 (7)'s order: ledger-scale, mem-locks,
+thread-tables, then registry, devices, memory, lifecycle). `OBJ0` still exists while it runs: the user thread records move under their own lock (TTB3)
+while many `OBJ0` sections still read them (`OBJ0` before `THREAD` in the order: legal). What the area epics then use from here: the thread's own record
+through `PerHart::running_rec` with no lock (TTB1: `own_pid`, the binding), lookups of any record under the epoch with no `TT`, the per-thread interrupt
+flag and `stop_owed`/`regs_owed` (TTB3), and the per-thread `PI` node lock (TTB2).
 
 ## The children, in order
 
@@ -47,7 +51,9 @@ It starts when the `OBJ0` area epics (registry, devices, memory) have landed (OD
 - **`TT`**: the class keeps only the rows of the paths that insert or remove a record, allowed by OD315 (8): `THREAD_SPAWN`, `PROCESS_START`,
   `switch_reap`, `boot`, `other_kernel_thread`, `path_200`, `path_201`. Every other `TT` row (159) is gone.
 - **`PI`**: out of the covered classes; its 39 rows and Sites row gone.
-- **`OBJ0`**: the rows `THREAD_INTERRUPT`, `THREAD_SUSPEND`, `THREAD_RESUME` gone (TTB3).
+- **`OBJ0`**: the calls `thread_interrupt`, `thread_suspend`, `thread_resume` take none of their own (TTB3's suite test); their three rows are relabelled
+  `to go: ORG5`, not removed, because the slow return, the FP slow save and a killed thread's end still land on whatever call is current until ORG5
+  gives them their own census paths (review B1).
 - The epic gate's census check passes with that list (a take on a removed row fails a boot).
 
 ## Done
@@ -55,4 +61,4 @@ It starts when the `OBJ0` area epics (registry, devices, memory) have landed (OD
 Every child merged with its review, the checkpoint smoke after TTB1 green, and the epic gate green. The manager closes the children and this item,
 and removes it from FZ1's `blocked_by`.
 
-(blocks: OLF0, IPF0, IPF1, FZ1)
+(blocks: ORG0, ORG5, FZ1)

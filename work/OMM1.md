@@ -8,11 +8,11 @@ complexity: H
 change_risk: H
 epic: obj0-memory
 blocked_by: [ODV0]
-refs: [OMM0, OD326, OD312, OD316, OD276, OD284, OD254, T248, T317, T324, KSC2, KSC4, MM9, PG1, SCHED-SMP-SPEC, KERNEL-V1-SPEC, docs/records/notes/2026-12-08-obj0-inventory-memory.md, docs/prompts/lock-audit.md]
+refs: [OMM0, ODV1, ORG1, ORG4, ORG5, TTB3, OD326, OD312, OD316, OD276, OD284, OD254, OD337, T248, T317, T324, KSC2, KSC4, MM9, PG1, SCHED-SMP-SPEC, KERNEL-V1-SPEC, docs/records/notes/2026-12-08-obj0-inventory-memory.md, docs/prompts/lock-audit.md]
 ---
 
-**What.** LA5's F1 to F5, F11, F12, the pairs P6, P7, P15, P16, P17, and the two reads every memory wait makes under `OBJ0` today
-(`killed_now`, `interrupted_now`). Today the pagers' waits, unsent requests, woken list, swap areas and id table are fields of
+**What.** LA5's F1 to F5, F11, F12, the pairs P6, P7, P15, P16, P17. The two reads every memory wait made under `OBJ0` (`killed_now`,
+`interrupted_now`) are already lock-free when this epic starts: ORG4's `AsCell::killed` and TTB3's per-thread interrupt flag. Today the pagers' waits, unsent requests, woken list, swap areas and id table are fields of
 `UserState` (`ksys/src/state.rs:100`, `:129`, `:131`), and the lost-wake protection of a pager wait is `OBJ0` itself
 (`thread::wait_deadline_private`, `kernel/src/thread.rs:2261`: "`ready` runs ... with the big lock held"). After this slice no pager
 or swap state is read or written under `OBJ0` and no correctness argument leans on it. The calls that reach that state still open
@@ -20,7 +20,9 @@ or swap state is read or written under `OBJ0` and no correctness argument leans 
 
 SCHED-SMP-SPEC amendment 2026-12-06 (e): "pagers ... are under their own objects' locks". This slice builds that: **the lock of a
 pager's state is the `OBJ` lock of its pager object** (one instance per pager; a swap area is a pager, so also one per area; owner
-answer 4). **No new lock class.** It is never taken in interrupt context.
+answer 4). **No new lock class.** It is never taken in interrupt context. A family's `VMO` is taken under a pager's or a swap area's `OBJ`
+(the presence check of P7, the swap stage): SCHED-SMP-SPEC amendment 2026-12-08 (l) (OD337 (3)) allows it; "`OBJ` and `VMO` never nest" holds
+for every other object.
 
 ## 1. Where each piece goes
 
@@ -51,8 +53,12 @@ carried beside it.
   changed or `AREA_NO` is still 0. The area's death clears `AREA_NO[i]` then `AREA_OBJ[i]` (`Release`). No lock: attach and death
   are one CAS each, and a reader that reaches a dead area's object finds `alive == false` under its `OBJ`. A swap slot's area number
   is mapped to its object by a scan of the eight slots.
-- Tests and the peer-close log's fallback (`pager_leftovers`, `closed_pagers_scan`) walk the registry's live objects of kind
-  `Pager` (the registry epic's iteration).
+- **The pagers of a job** (review M4: the iteration that replaces the pager table for the dead-pager scan and the tests): each payer job's ledger
+  record (LGS3's `JobRec`, under its per-job lock) gains `pagers: ObjList`, a list of the job's live pager objects' `ObjId`s, the same structure ORG2
+  gives `pressure_objs` (room reserved with the pager's own charge at `pager_create`, so the insert allocates nothing under the lock, KT9). Inserted by
+  `pager_create` after the object exists (the job's lock alone), removed by `pager_destroyed` (the job's lock alone). A walk (`next_pager(job, after)`)
+  copies up to 16 `ObjId`s with their generations under the job's lock, lets it go, then takes each pager's `OBJ` with a generation check. Jobs are
+  walked by index (`MAX_JOBS`, the job heads), one job's lock at a time. `pager_leftovers` (M47) and the dead-pager scan (section 3) use it.
 
 **The waiters (F2, F3, F4) on the waiter's own stack.** `pager_wait` (`kernel/src/user/waits.rs:705`) builds a `PagerWaiter` in
 its own frame: `{ tid, vmo, page, req: u8 (0 none, 1 unsent, 2 sending), result: AtomicU32 (0 waiting, 1 supplied, 2 + status
@@ -68,7 +74,11 @@ functions over a `trait Waiters` (an abstract sequence), so `Pagers`' host tests
 - **end** (`supply`, `fail`, `destroy`, T317's shrink, a swap answer, `wake_room`): matching nodes are unlinked, `result` stored with
   `Release`, their ids copied into a 16-entry array on the ender's stack; the ender lets the `OBJ` go, wakes them
   (`wake::wake_ids`, `kernel/src/user/wake.rs:217`), takes the lock again for the next 16, until none matches. The ender never
-  touches a node after letting the lock go.
+  touches a node after letting the lock go. **Every ender takes the pager's `OBJ` only after its family section has ended** (review minor 9):
+  `supply` moves the frames in the family's sections, lets the family's `VMO` go, then takes the pager's `OBJ` (P7); T317's shrink
+  (`vmo_set_size` shrinking a pager-backed VMO) ends its family section first and then, for the pages it removed, takes the pager's `OBJ` to end
+  their waits; the swap stage's answer (`swap_done`) ends the family section that records the page and then takes the area's `OBJ`. No ender takes
+  a pager's `OBJ` inside a family's `VMO` (the order puts `OBJ` first; amendment (l) allows `VMO` under `OBJ`, not the reverse).
 - There is **no woken list (F4 goes)**: `wake_pager_waiters` (`waits.rs:688`, M26) and `Pagers::has_woken` are deleted, and with
   them P16's input to `CLEANUP_HINT`.
 - **No room is reserved**: `Pagers::reserve_room` and T248's reservation at thread creation are deleted. A wait can no longer fail
@@ -78,21 +88,12 @@ functions over a `trait Waiters` (an abstract sequence), so `Pagers`' host tests
 (`ksys/src/swap.rs:414`, `:425`, `:260`), `out_stage`, `answer`'s `out_done` and `in_done`, `in_begin`, `mark_sent`, `has_unsent`,
 `writes_all`. `wake_room` ends the room waits (`vmo == ROOM_VMO`) of every area as today, one area's lock at a time. `swap_out_stage`
 walks `AREA_OBJ` and takes each candidate's lock in turn for `cover && free_index && has_room`. The ledger's cover and room tests are
-LGS2's (NOTES (e)).
+LGS2's (atomic, on `main` since `ledger-scale`).
 
-**A process's end (O3) and a thread's interrupt, with no lock.**
-- O3, answered from the code: no. The attention word (`kcore/src/attention.rs:37`) is a counter bumped after any mark (kill, stop,
-  suspend); it says "look again under the lock" and encodes no state. So `klock::aslock::AsCell` (`klock/src/aslock.rs:134`) gains
-  `ending: AtomicU32` (bit 0 killed, bit 1 exit code set; reset by `arm`, which reuses pooled cells). Written with `fetch_or(Release)`
-  **in the same sections that set the fields, before the attention bump**: `kernel/src/user/wake.rs:508` (`exit_code`), `:523`
-  (`killed`), `kernel/src/user/lifecycle.rs:827`, `:833` (`exit_code`), `:850` (`killed`). Read with `Acquire`
-  (`AsCell::ending()`). `Process::killed` and `exit_code` stay (LA6's) and agree with it.
-- `UThread::interrupt` moves into the kernel thread record: `KThread::interrupt: AtomicBool` (`kernel/src/thread.rs:107`), read by
-  `thread::interrupt_pending(tid)` and changed by `thread::set_interrupt(tid, on) -> bool` (a swap; `INTERRUPT_FLAGS` is incremented or
-  decremented by the swap's outcome, `fetch_add`/`fetch_sub`, replacing `n_interrupts` and `sync_interrupts`). Both take `TT` to
-  find the record (TTB1's class and TTB1's to remove). Every use site changes: `ksys/src/state.rs:643`, `:647`, `:752`, `:813` to
-  `:828`; `ksys/src/wait.rs:979` to `:984`, `:1243` to `:1251` (these get a `&dyn Fn(Tid, bool) -> bool` for the swap);
-  `kernel/src/user/mod.rs:697`, `:705`; `waits.rs:956`; `lifecycle.rs:871`, `:875`, `:880` to `:885`, `:928`; `calls.rs:2043`.
+**A process's end and a thread's interrupt, with no lock.** Built before this epic: ORG4's `AsCell::killed`/`exit_code` (with the derived
+`ending()`), written before the attention bump (it answers O3: the attention word encodes no state), and TTB3's per-thread interrupt flag
+(`interrupt_pending_own()`, `set_interrupt(tid, on)`), reached with no `TT` and no `THREAD`. This ticket only reads them: `pager_wait`'s `ready`,
+`swap_make_room`'s and `pager_wait`'s kill checks, `ksys::pager`'s interrupt checks. Nothing about them is built here.
 
 ## 2. The two-step pairs
 
@@ -110,52 +111,60 @@ LGS2's (NOTES (e)).
   presence in its family (`still_needed`, `swap_still_needed`, under `VMO`, which comes after `OBJ` in 3.3) and the link. The
   supplier moves the frames in its family's sections and **then** takes the pager's `OBJ` to end the waits
   (`pager_supply_finish`, `:289`). A waiter that looked before the move is linked before the ender's scan; one that looked after
-  finds the page and does not link. The sleep is new `thread::wait_prepared(ready, deadline)`: `cow_sync()` and `suspend_blocks()`
-  first (as `wait_deadline_futex` does, their own takes theirs), then `prepare_block_on`, `ready()`, the sleep, as
-  `wait_deadline_futex_quiet` (`kernel/src/thread.rs:2322`), interrupts off, **no `bkl::section`**. `ready = node.result != 0 ||
-  own_cell.ending() & 1 != 0 || (in_call && thread::interrupt_pending(me))`: atomics and one `TT` read, no `OBJ0`. If the registry
-  epic built an equivalent for LA3 B5, use it and do not add a second. The 10 ms retry of an unsent request (`waits.rs:740`) stays;
-  its look at the claim is under the pager's `OBJ`.
+  finds the page and does not link. The sleep is ODV1's `thread::wait_prepared(ready, register, deadline)` (the plan's one prepare-first sleep;
+  no second is added): `register` is the link under the pager's `OBJ` above; `ready = node.result != 0 || own_cell.ending() & 1 != 0 ||
+  (in_call && thread::interrupt_pending_own())`: atomics only, no `TT`, no `OBJ0`. **Every pager wait has a 10 ms deadline** (re-review major 4:
+  today only a wait with an unsent request has one, `waits.rs:738-746`, the rest wait to `u64::MAX`): each tick re-tries an unsent request (under the
+  pager's `OBJ`, as today) and looks for the pager's death (section 3). It costs one wake per waiting fault per 10 ms, which is little next to the
+  pager's own round trip. Chosen over a lift of the memory worker because it needs no new lift registration per waiting fault and answers the
+  waiter whatever the worker's priority and whoever else is running.
 - **P15 (a dead pager).** `alive = false` under the pager's `OBJ` before anything else of the death; a waiter, flusher or notice that
   finds it false answers `PEER_CLOSED` or drops the request. `end_obj` is never written after the `ktable` close: the claim reads
   `alive` under the lock, and destruction clears it before it closes the handle.
-- **P16.** `cleanup_due` (`kernel/src/user/wake.rs:269`) loses `closed_pending(CLOSE_PAGER)`, `closed_overflow(CLOSE_PAGER)` and
-  `pagers.has_woken()`.
+- **P16.** Closed by ORG1 (no `CLEANUP_HINT`, no `cleanup_due`) and this ticket (no woken list, `has_woken` deleted): nothing is left to edit.
 - **P17 (the room wait).** `room_check` and the link of a `ROOM_VMO` node are one hold of the area's `OBJ`; `wake_room` ends them under
   the same lock: fix (a).
 
-## 3. A pager's death and destruction, off the call tail (owner answer 1)
+## 3. A pager's death and destruction, off the call tail (owner answer 1; review M4, M3)
 
-- **Its channel's reader went.** Today the `CLOSE_PAGER` log (`ksys/src/pager.rs:154`) is reaped by `notify_held`
-  (`wake.rs:277`) on the tail of whatever call comes next. The registry's peer-close watch keeps its log; the tag becomes the pager's
-  raw `ObjId`; the site that logs it also queues the static deferred item `PAGER_DEATHS` (the devices epic's interface: "queue a
-  work item to the deferred-work thread; the thread runs it under the locks it names"). The item is a static with an atomic
-  queued flag: queueing allocates nothing and takes no lock, so the watch (under the channel's `OBJ`) gains no edge.
-  **`PAGER_DEATHS` takes:** the registry's log (its own lock, the registry epic's design); per pager, its `OBJ` (`alive = false`,
-  every waiter ended, woken 16 at a time with the lock let go); for an area, its window's family `VMO` sections (`swap_died`: I/O
-  undone, window unpinned) and the ledger's credits (`JOBS` until LGS3), frames through `FRAME`/`PALLOC` as MLK1 and MLK2 leave
-  them; then the `AREA_*` slot cleared. **No `OBJ0`.**
-- A waiter or flusher whose own write finds the peer closed marks the pager dead itself (its own discovery: the ends of that pager's
-  waits) and queues `PAGER_DEATHS` for the area's I/O.
-- **Its last handle went** (`wake.rs:bury`, the `KObj::Pager` arm, M45): `ksys::pager::pager_destroyed` takes the body by value and
-  does the above and then the `ktable` close of `end`. It runs wherever the registry epic runs `bury`; it opens no `OBJ0` section.
-- Deleted: `ksys::pager::reap_closed_channels`, `next_closed_pager`, `closed_pagers_indexed`, `notify_held`'s pager section and its
-  `wake_pager_waiters`.
+What ORG1 left: no peer-close log, no tag and no lock; a counter per kind, `DEAD_PEERS[CLOSE_PAGER]`, bumped by `peer_gone` in the destroying take of the
+pager's channel end, and reported in `Dying::step`'s result (`StepOut::dead_peer`); `notify()`'s counter-gated `reap_closed_channels`, which scans the
+pagers through `next_closed_pager` (the pager table this ticket deletes).
+
+- **Its channel's reader went.** The payer of a dying list (ORG4's `call_end`, a teardown, the collector) that gets `dead_peer(CLOSE_PAGER)` from
+  `Dying::step` queues the static item **`PAGER_DEATHS`** on ODV1's `deferred::MEMORY` (`queue_and_kick`, no lock held there; legal under any lock
+  anyway). `PAGER_DEATHS`'s run: `if DEAD_PEERS[CLOSE_PAGER].swap(0, Acquire) == 0 { return Done }`; else walk every job's `pagers` list (section 1,
+  16 at a time, one job's lock at a time, never with a pager's `OBJ`), and for each pager: under its `OBJ` read `alive` and `end_obj`, let it go;
+  `channel_peer_closed(end_obj)` (one take of the end's `OBJ`); if closed, under the pager's `OBJ` with the generation re-checked: `alive = false`,
+  every waiter ended (16 at a time, woken with the lock let go); for an area, `swap_died` (its window's family `VMO` sections: I/O undone, window
+  unpinned; the ledger's credits are LGS3's atomics; frames through the caches); then the `AREA_*` slot cleared. A peer that dies during the walk bumps
+  the counter again and queues the item again (no loss). Cost: a walk of the pagers only after a pager's reader died, as ORG1's scan. **No `OBJ0`.**
+  `notify()`'s `reap_closed_channels` is deleted (nothing runs on another call's tail).
+- **The waiters do not wait for the worker** (review M3: the memory worker runs at priority 8 with no lift for them): `pager_wait`'s 10 ms tick
+  (every waiter has one, section 2 P7) reads the end's PEER_CLOSED (`end_obj`, one `OBJ` take of the end after the pager's is let go); if it is set, the waiter ends its pager's
+  waits itself as above (`alive = false` under the pager's `OBJ`, the others woken) and queues `PAGER_DEATHS` for the area's I/O. A waiter or flusher
+  whose own write finds the peer closed does the same. So a dead pager's waiter is answered within 10 ms of the death whatever the worker's priority.
+- **Its last handle went** (`user::destroyed`'s `Pager` arm, ORG1; M45): `ksys::pager::pager_destroyed` takes the body by value, does the above,
+  removes the pager from its job's `pagers` list, and closes the kernel table's `end` handle (ORG4's `HT` 0). It opens no `OBJ0` section: the arm's
+  section goes (it runs under ORG5's `object_cleanup` path).
+- Deleted: `ksys::pager::reap_closed_channels`, `next_closed_pager`, `closed_pagers_indexed`, `notify`'s pager reap and `wake_pager_waiters`.
+- **Census:** `PAGER_DEATHS` runs under `memory_worker`. Its takes (`OBJ`, a family's `VMO`, the per-job lock, refills) are of no covered class, so
+  `memory_worker` gains no row from it.
 
 ## 4. Readers
 
 - A waiter reads its own `result` with `Acquire` after it wakes: one word, never torn.
 - `swap_attach` publishes the area (`Release`) after its box is complete; a reader that sees the slot sees the whole area.
 - `alive`, `waiters`, `area` are read only under the pager's `OBJ`.
-- `ending` and `KThread::interrupt` are single words; a reader may see a kill a moment late, which only delays the wake by the
+- `killed` (ORG4) and the thread's interrupt flag (TTB3) are single words; a reader may see a kill a moment late, which only delays the wake by the
   attention protocol's kick (unchanged).
 
 ## 5. Allow-list
 
-No `OBJ0` row leaves the list in this slice (the calls' handle sections stay until OMM3; the census cannot tell sections apart).
-The `OBJ0` **Sites** count drops by the takes deleted, about 16, stated exactly in the PR: `wake_pager_waiters` (1), `notify_held`'s
-pager section (1), `bury`'s pager arm (1), `pager_wait`'s eight `any_state` and one `bkl::ensure` (9), `swap_make_room`'s swap
-reads (2), `thread_interrupt`'s and `take_interrupt`'s flag work where it was the only use (the PR counts).
+The calls' handle sections stay until OMM3, so no call row leaves here. **The pager waits take no `OBJ0` after this ticket** (`pager_wait`,
+`pager_after_call`); the copying calls' rows that ORG4 relabelled `to go: OMM2` stay for their fence waits until OMM2. `notify`'s pager reap leaves
+`object_cleanup`. The `OBJ0` **Sites** count drops by the takes deleted, about 16, stated exactly in the PR: `wake_pager_waiters` (1), the pager reap
+(1), `user::destroyed`'s pager arm (1), `pager_wait`'s eight `any_state` and one `bkl::ensure` (9), `swap_make_room`'s swap reads (2).
 
 ## Acceptance, written first
 
@@ -167,12 +176,15 @@ reads (2), `thread_interrupt`'s and `take_interrupt`'s flag work where it was th
   `sending` claim.
 - **Host model** of `klock::waitlist` under Miri and loom: link, unlink and end-and-collect from two threads; the loom model frees the
   node as soon as its owner sees `result != 0`, and Miri finds no use after free.
-- **Host test** `klock/tests/aslock.rs`: `ending` reset by `arm`; set-then-bump order (a reader that sees the new attention value
-  sees `ending`; negative control: bump first, the model's `fault-attention-bump-first` pattern).
 - **Suite** `pager_request_once_per_page_on_four_harts`: four threads on four harts fault the same absent page of a user pager's VMO;
   the pager reads exactly one request; all four resume. **Suite** `pager_death_runs_off_the_call_tail`: a pager's channel reader
-  closes while a thread on another hart waits; the waiter takes the PAGER exception within 100 ms, and the census cell (`OBJ0`,
-  `CHANNEL_READ`) on a third, unrelated thread's 1,000 reads made meanwhile does not move.
+  closes while a thread on another hart waits **with its request already sent**; the waiter takes the PAGER exception within 100 ms (its 10 ms tick,
+  whatever the worker's priority: a hog thread at priority 20 runs on every hart meanwhile, and the waiting thread runs at priority 30, above the
+  hog, so that it, not the worker, is what the test measures), and the census cells (`OBJ0`, `CHANNEL_READ`) and (`OBJ0`, `object_cleanup`)
+  do not move for a third, unrelated thread's 1,000 reads made meanwhile.
+- **Host model** `kcore/tests/dead_pager_scan.rs` (shuttle): pagers created and destroyed in two jobs while their ends die and the scan runs; every
+  dead pager is found by the run that follows its bump, or by a waiter's tick; none is found twice. Negative control: the counter stored instead of
+  swapped (a death lost).
 - The pager, swap, writeback, notice, interrupt and memd suites stay green (CI).
 
 **Review.** **Fable**, in this PR (a new intrusive list with `unsafe`, a new sleep primitive, the claim protocol, two `OBJ` users).
