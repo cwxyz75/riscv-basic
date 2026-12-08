@@ -112,6 +112,14 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     }
 }
 
+/// The section's tail is taken (the host's order oracle): the ledger's gate, then `FRAME`, as the kernel's session takes them (`Session::take_tail`
+/// enters the gate before `FRAME`, where `JOBS` was taken: the audit shuts the gate, then takes `FRAME`), each to the section's end.
+fn tail_hold() {
+    crate::order::check_gate();
+    crate::order::section_hold(crate::order::After::Job);
+    crate::order::section_hold(crate::order::After::Frame);
+}
+
 /// A host section's ledger (OSP4 part 2; LGS3): it stands for the kernel's session's, which enters the ledger's gate (no lock, but `JOB`'s place in
 /// the order) at the first `ledger` and stays inside to the section's end, and enters it around a closure alone (`with`) when it is not kept. It
 /// marks those for the host's order oracle (`crate::order`), as `JOBS` was marked before LGS3.
@@ -128,7 +136,7 @@ impl<'a> SecJobs<'a> {
 impl JobsAt for SecJobs<'_> {
     fn ledger(&mut self) -> &Jobs {
         // (the kernel's session enters the ledger's gate at its first reach and stays to the section's end: `JOB`'s place in the order)
-        crate::order::check_take(crate::order::After::Job);
+        crate::order::check_gate();
         crate::order::section_hold(crate::order::After::Job);
         self.inner.ledger()
     }
@@ -147,7 +155,7 @@ impl JobsAt for SecJobs<'_> {
 
     fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
         // (the order check and the gate's mark here, not the inner handle's `with`: the section's gate is the kernel's one entry)
-        crate::order::check_take(crate::order::After::Job);
+        crate::order::check_gate();
         let _h = crate::order::hold(crate::order::After::Job);
         f(self.inner.ledger())
     }
@@ -217,11 +225,11 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
         crate::order::section_end();
     }
     fn mm(&mut self) -> &mut Mm<M> {
-        crate::order::section_hold(crate::order::After::Frame);
+        tail_hold();
         &mut *self.mm
     }
     fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>) {
-        crate::order::section_hold(crate::order::After::Frame);
+        tail_hold();
         (&mut self.jobs, &mut *self.mm)
     }
     fn transit(&mut self, delta: i64) {
@@ -624,12 +632,12 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
     }
 
     fn mm(&mut self) -> &mut Mm<M> {
-        crate::order::section_hold(crate::order::After::Frame);
+        tail_hold();
         &mut *self.mm
     }
 
     fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>) {
-        crate::order::section_hold(crate::order::After::Frame);
+        tail_hold();
         (&mut self.jobs, &mut *self.mm)
     }
 
