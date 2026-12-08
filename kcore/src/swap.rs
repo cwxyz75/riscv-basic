@@ -14,8 +14,8 @@
 //! **A read-back is a pager's request.** A touch of a page that is out on swap is a [`crate::aspace::PagerNeed`] whose pager is the area the slot names, so
 //! the wait, the wake, the death of the pager and the PAGER exception are `kcore::pager::Pagers`'s, unchanged (PG1).
 //!
-//! **Locks.** `Swap` is held under the object lock with the family's section of the page it acts on; the slot map is the job ledger's (`Jobs::swap_alloc`,
-//! under `JOBS`): no lock class is added. Nothing here waits.
+//! **Locks.** `Swap` is held under the object lock with the family's section of the page it acts on; the slot map is the machine's (`kcore::swapmap`,
+//! LGS2: a slot is claimed and freed by a compare-and-swap, with no lock). Nothing here waits.
 
 use crate::aspace::PagerNeed;
 use crate::frame::Pfn;
@@ -377,7 +377,7 @@ fn stage_claim<M: PhysMem>(
         out_abandon(mem, id, page, pfn);
         return Err(Stage::GivenUp);
     }
-    let Some(slot) = s.jobs.ledger().swap_alloc(area) else {
+    let Some(slot) = s.jobs.machine().swap().alloc(area) else {
         out_abandon(mem, id, page, pfn);
         return Err(Stage::Full);
     };
@@ -469,7 +469,7 @@ pub fn out_done<M: PhysMem>(
         return Outcome::Swapped;
     }
     s.vmos.swap_cancel(io.vmo, io.page, io.pfn);
-    s.jobs.ledger().swap_free(io.slot);
+    s.jobs.machine().swap().free(io.slot);
     GIVEN_UP.fetch_add(1, Ordering::Relaxed);
     Outcome::Kept
 }
@@ -573,7 +573,7 @@ pub fn in_done<M: PhysMem>(
                 if s.vmos.swap_slot_at(vmo, page) == Some(io.slot)
                     && s.vmos.swap_in_page(vmo, page, io.pfn) == Some(io.slot)
                 {
-                    s.jobs.ledger().swap_free(io.slot);
+                    s.jobs.machine().swap().free(io.slot);
                     READ.fetch_add(1, Ordering::Relaxed);
                     return Read::Brought { vmo, page };
                 }
@@ -605,7 +605,7 @@ pub fn die<M: PhysMem>(mem: &mut dyn MemAccess<M>, swap: &mut Swap, area: u64) -
         match io.kind {
             Kind::Write => {
                 s.vmos.swap_cancel(io.vmo, io.page, io.pfn);
-                s.jobs.ledger().swap_free(io.slot);
+                s.jobs.machine().swap().free(io.slot);
                 GIVEN_UP.fetch_add(1, Ordering::Relaxed);
             }
             Kind::Read => {

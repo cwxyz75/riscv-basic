@@ -1407,12 +1407,15 @@ fn no_object_thread_or_process_is_charged_around_a_payer() {
         count(&files, |l| l.contains("charge(")
             && (l.contains("Resource::Threads")
                 || l.contains("Resource::Processes"))),
-        listed(&[
-            ("kernel/src/user/loader.rs", 1),
-            ("ksys/src/create.rs", 1),
-            ("ksys/src/thread.rs", 1),
-        ]),
+        listed(&[("kernel/src/user/loader.rs", 1), ("ksys/src/create.rs", 1)]),
         "a thread or process count charged around its payer"
+    );
+    // (LGS2: the thread count is charged with the thread's record and stack in one step, kcore's `Jobs::charge_thread`, which only
+    // `ksys::charge_thread` calls, behind its payer)
+    assert_eq!(
+        count(&files, |l| l.contains(".charge_thread(")),
+        listed(&[("ksys/src/thread.rs", 1)]),
+        "a thread charged around ksys::charge_thread"
     );
 }
 
@@ -1454,6 +1457,10 @@ impl kcore::job::JobsAt for KeptJobs<'_> {
 
     fn heads(&self) -> &kcore::jobhead::JobHeads {
         self.jobs.heads()
+    }
+
+    fn machine(&self) -> &kcore::machine::Machine {
+        self.jobs.machine()
     }
 }
 

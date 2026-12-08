@@ -151,6 +151,8 @@ struct Sys {
     jobs: Mutex<Ledger>,
     /// The ledger's job heads, outside its lock (as the kernel's `kmem::job_heads`).
     heads: std::sync::Arc<kcore::jobhead::JobHeads>,
+    /// The machine's state, outside the ledger's lock (as the kernel's `kmem::machine`).
+    machine: std::sync::Arc<kcore::machine::Machine>,
     frame: FrameLock,
     /// Each family's frames as its frame operations and its sections' ends published them, with `FRAME` held.
     published: [AtomicU64; FAMS],
@@ -265,6 +267,9 @@ impl JobsAt for Lazy {
     }
     fn heads(&self) -> &kcore::jobhead::JobHeads {
         &self.sys.heads
+    }
+    fn machine(&self) -> &kcore::machine::Machine {
+        &self.sys.machine
     }
 }
 
@@ -677,6 +682,7 @@ fn run(mutant: u8) {
         spaces: spaces.into_iter().map(Mutex::new).collect(),
         fams: fams.into_iter().map(Mutex::new).collect(),
         heads: jobs.heads_shared().clone(),
+        machine: jobs.machine_shared().clone(),
         jobs: Mutex::new(Ledger { jobs, charged }),
         frame: FrameLock {
             busy: AtomicBool::new(false),

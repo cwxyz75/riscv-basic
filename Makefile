@@ -263,6 +263,16 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-no-recheck was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-no-recheck --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-clear-unversioned was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-clear-unversioned --test ledger_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-charge-no-remark was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-charge-no-remark --test ledger_concurrency --target-dir target/neg-shuttle
+	# LGS2 (OD341): the machine's commit counter against an exact count, the heap's account as atomics against the locked one, both under the checkers
+	cargo test -p kcore --release --test commit_counter_model --test heapacct_model
+	@scripts/neg_control.sh 'fault-commit-no-sum was not caught by commit_counter_model' cargo test -p kcore --release --features fault-commit-no-sum --test commit_counter_model --target-dir target/neg-ledger
+	@scripts/neg_control.sh 'fault-commit-lower-no-drain was not caught by commit_counter_model' cargo test -p kcore --release --features fault-commit-lower-no-drain --test commit_counter_model --target-dir target/neg-ledger
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test commit_concurrency --test heapacct_concurrency --target-dir target/loom
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test commit_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-commit-check-then-add was not caught by commit_concurrency (loom)' cargo test -p kcore --release --features fault-commit-check-then-add --test commit_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-commit-take-store was not caught by commit_concurrency (loom)' cargo test -p kcore --release --features fault-commit-take-store --test commit_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-no-recheck was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-no-recheck --test commit_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-heapacct-load-store was not caught by heapacct_concurrency (loom)' cargo test -p kcore --release --features fault-heapacct-load-store --test heapacct_concurrency --target-dir target/neg-loom
 
 # `os-models-shuttle` is two CI jobs since 2026-12-07 (`models (shuttle, controls)`: os-models-shuttle-controls; `models (shuttle, runs)`:
 # os-models-shuttle-runs): one job ran 7.5 to 8.5 minutes and met its 10 on slow runners (epic gate 47882776391). The union is the same set.

@@ -814,7 +814,7 @@ impl Vmo {
 
             // (T324: a page out on swap goes with its slot, which goes back to its area)
             if let Some(slot) = self.committed.swap_slot(at) {
-                jobs.ledger().swap_free(slot);
+                jobs.machine().swap().free(slot);
             }
             if let Some(pfn) = self.committed.make_hole(at) {
                 if let Some(slot) = out.get_mut(n) {
@@ -881,7 +881,7 @@ impl Vmo {
                 // (a page out on swap goes with its slot, which goes back to its area (T324); the page was committed, so it is credited like a frame that
                 // went, by the count this returns)
                 Entry::Swap(slot) => {
-                    jobs.ledger().swap_free(slot);
+                    jobs.machine().swap().free(slot);
                     swaps = swaps.saturating_add(1);
                 }
                 _ => {}
@@ -1809,7 +1809,7 @@ impl Vmos {
             },
             // (T324: the slot of a page that goes with its VMO goes back to its area)
             |slot| {
-                jobs.ledger().swap_free(slot);
+                jobs.machine().swap().free(slot);
             },
         );
     }
@@ -4837,7 +4837,7 @@ impl Vmos {
             }
             // (T324: the slot of a page nobody sees any more goes back to its area)
             Entry::Swap(slot) => {
-                jobs.ledger().swap_free(slot);
+                jobs.machine().swap().free(slot);
             }
             _ => {}
         };
@@ -5513,7 +5513,7 @@ impl Vmos {
                 }
                 // (T324: the slot goes back to its area)
                 Entry::Swap(slot) => {
-                    jobs.ledger().swap_free(slot);
+                    jobs.machine().swap().free(slot);
                 }
                 _ => {}
             }

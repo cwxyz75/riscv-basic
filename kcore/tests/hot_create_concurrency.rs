@@ -38,12 +38,19 @@ use shuttle::thread;
 use std::sync::Arc;
 
 /// The ledger behind the checker's mutex: taken around each use (`JobsAt::with`), as the kernel's `JOBS` is.
-struct Ledger(Arc<Mutex<Jobs>>, Arc<kcore::jobhead::JobHeads>);
+struct Ledger(
+    Arc<Mutex<Jobs>>,
+    Arc<kcore::jobhead::JobHeads>,
+    std::sync::Arc<kcore::machine::Machine>,
+);
 
 impl Ledger {
     fn of(jobs: Arc<Mutex<Jobs>>) -> Ledger {
-        let heads = jobs.lock().unwrap().heads_shared().clone();
-        Ledger(jobs, heads)
+        let (heads, machine) = {
+            let j = jobs.lock().unwrap();
+            (j.heads_shared().clone(), j.machine_shared().clone())
+        };
+        Ledger(jobs, heads, machine)
     }
 }
 
@@ -58,6 +65,9 @@ impl JobsAt for Ledger {
     }
     fn heads(&self) -> &kcore::jobhead::JobHeads {
         &self.1
+    }
+    fn machine(&self) -> &kcore::machine::Machine {
+        &self.2
     }
 }
 

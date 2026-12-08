@@ -205,3 +205,280 @@ impl HeapAccount {
             .saturating_sub(self.drawn)
     }
 }
+
+/// The heap's account as atomics (LGS2, OD313; the census's G1): the same rules as [`HeapAccount`], kept with no lock, so that no account path
+/// takes `HEAP` (a section's end, a take of the ledger, the safe point) and the slabs' and runs' paths that do take it pay inline with one
+/// compare-and-swap. `HeapAccount` stays as the reference the host model runs this against (`tests/heapacct_model.rs`).
+///
+/// The headroom is one word, **ordinary** headroom in the low half and the **promised** part in the high half: a payment, a promised build's
+/// payment (the promised part first), a grant and the setting of the promised part each move both halves in one compare-and-swap, so no reader
+/// sees a unit in both halves or in neither. What was **drawn** from the class-N reserve is a word of its own (with the most ever drawn): a
+/// draw is made only when the headroom fell short, and a give-back pays it back first, then adds the rest to the headroom; a reader that sees
+/// the two words between the steps of one give-back sees the frame in neither, the lenient side for the floor (the reserve is repaid before the
+/// headroom grows) and invisible to the audit, which reads under `HEAP`, where give-backs are made.
+pub struct AtomicHeapAccount {
+    /// `promised << 32 | ordinary`.
+    headroom: crate::sync::AtomicU64,
+    drawn: crate::sync::AtomicU64,
+    drawn_most: crate::sync::AtomicU64,
+}
+
+/// The two halves of the headroom word: `(ordinary, promised)`.
+const fn split(w: u64) -> (u64, u64) {
+    (w & 0xffff_ffff, w >> 32)
+}
+
+/// The word of `ordinary` and `promised` (each saturating at a half's largest value, 2^32 - 1 frames: 16 TiB of headroom).
+const fn join(ordinary: u64, promised: u64) -> u64 {
+    let o = if ordinary > 0xffff_ffff {
+        0xffff_ffff
+    } else {
+        ordinary
+    };
+    let p = if promised > 0xffff_ffff {
+        0xffff_ffff
+    } else {
+        promised
+    };
+    p << 32 | o
+}
+
+impl Default for AtomicHeapAccount {
+    fn default() -> Self {
+        AtomicHeapAccount::new()
+    }
+}
+
+impl AtomicHeapAccount {
+    /// Nothing charged, nothing drawn.
+    #[cfg(not(any(loom, shuttle)))]
+    pub const fn new() -> AtomicHeapAccount {
+        AtomicHeapAccount {
+            headroom: crate::sync::AtomicU64::new(0),
+            drawn: crate::sync::AtomicU64::new(0),
+            drawn_most: crate::sync::AtomicU64::new(0),
+        }
+    }
+
+    /// Nothing charged, nothing drawn (the checkers' atomics are not `const`).
+    #[cfg(any(loom, shuttle))]
+    pub fn new() -> AtomicHeapAccount {
+        AtomicHeapAccount {
+            headroom: crate::sync::AtomicU64::new(0),
+            drawn: crate::sync::AtomicU64::new(0),
+            drawn_most: crate::sync::AtomicU64::new(0),
+        }
+    }
+
+    fn word(&self) -> u64 {
+        self.headroom.load(crate::sync::Ordering::Acquire)
+    }
+
+    /// Change the headroom word by `f` (`None` leaves it as it is); what `f` returned.
+    fn update<R>(&self, mut f: impl FnMut(u64, u64) -> Option<(u64, u64, R)>) -> Option<R> {
+        use crate::sync::Ordering;
+        let mut w = self.word();
+        loop {
+            let (o, p) = split(w);
+            let (o2, p2, r) = f(o, p)?;
+            #[cfg(feature = "fault-heapacct-load-store")]
+            {
+                // (the negative control: the word read, then stored: a payment between the two is lost)
+                crate::sync::spin_loop();
+                self.headroom.store(join(o2, p2), Ordering::Release);
+                return Some(r);
+            }
+            #[cfg(not(feature = "fault-heapacct-load-store"))]
+            match self.headroom.compare_exchange_weak(
+                w,
+                join(o2, p2),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(r),
+                Err(now) => w = now,
+            }
+        }
+    }
+
+    /// Units of headroom (the promised part included).
+    pub fn headroom(&self) -> u64 {
+        let (o, p) = split(self.word());
+        o.saturating_add(p)
+    }
+
+    /// Of the headroom, the units kept for promised builds.
+    pub fn promised(&self) -> u64 {
+        split(self.word()).1
+    }
+
+    /// The headroom any take may use.
+    pub fn ordinary(&self) -> u64 {
+        split(self.word()).0
+    }
+
+    /// Frames the heap holds from the class-N reserve, uncharged.
+    pub fn drawn(&self) -> u64 {
+        self.drawn.load(crate::sync::Ordering::Acquire)
+    }
+
+    /// The most ever drawn at once.
+    pub fn drawn_most(&self) -> u64 {
+        self.drawn_most.load(crate::sync::Ordering::Relaxed)
+    }
+
+    /// Units of ordinary headroom a take of `n` frames lacks.
+    pub fn shortfall(&self, n: u64) -> u64 {
+        n.saturating_sub(self.ordinary())
+    }
+
+    /// [`HeapAccount::pay`]: one compare-and-swap that takes `n` from the ordinary headroom if it has them; else a draw for class N.
+    pub fn pay(&self, n: u64, class: Class) -> Option<Paid> {
+        if self
+            .update(|o, p| (o >= n).then(|| (o.saturating_sub(n), p, ())))
+            .is_some()
+        {
+            return Some(Paid::Headroom);
+        }
+        if class == Class::N {
+            self.draw(n);
+            return Some(Paid::Reserve);
+        }
+        None
+    }
+
+    /// [`HeapAccount::pay_promised`].
+    pub fn pay_promised(&self, n: u64) -> Paid {
+        let paid = self.update(|o, p| {
+            (o.saturating_add(p) >= n).then(|| {
+                let k = p.min(n);
+                (o.saturating_sub(n.saturating_sub(k)), p.saturating_sub(k), k)
+            })
+        });
+        match paid {
+            Some(k) => Paid::Promised(k),
+            None => {
+                self.draw(n);
+                Paid::Reserve
+            }
+        }
+    }
+
+    fn draw(&self, n: u64) {
+        use crate::sync::Ordering;
+        let now = self.drawn.fetch_add(n, Ordering::AcqRel).saturating_add(n);
+        self.drawn_most.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// Take up to `n` from what was drawn; how many.
+    fn undraw(&self, n: u64) -> u64 {
+        use crate::sync::Ordering;
+        let mut d = self.drawn.load(Ordering::Acquire);
+        loop {
+            let k = d.min(n);
+            if k == 0 {
+                return 0;
+            }
+            match self.drawn.compare_exchange_weak(
+                d,
+                d.saturating_sub(k),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return k,
+                Err(now) => d = now,
+            }
+        }
+    }
+
+    /// [`HeapAccount::unpay`].
+    pub fn unpay(&self, n: u64, paid: Paid) {
+        match paid {
+            Paid::Headroom => self.top_up(n),
+            Paid::Promised(k) => {
+                let _ = self.update(|o, p| {
+                    Some((
+                        o.saturating_add(n.saturating_sub(k)),
+                        p.saturating_add(k),
+                        (),
+                    ))
+                });
+            }
+            Paid::Reserve => {
+                let _ = self.undraw(n);
+            }
+        }
+    }
+
+    /// [`HeapAccount::grant`].
+    pub fn grant(&self, n: u64) {
+        let _ = self.update(|o, p| Some((o, p.saturating_add(n), ())));
+    }
+
+    /// [`HeapAccount::set_promised`]: the promised part becomes `units`, as far as the headroom holds it (one compare-and-swap moves the units
+    /// between the halves).
+    pub fn set_promised(&self, units: u64) {
+        let _ = self.update(|o, p| {
+            let total = o.saturating_add(p);
+            let p2 = units.min(total);
+            Some((total.saturating_sub(p2), p2, ()))
+        });
+    }
+
+    /// [`HeapAccount::give_back`].
+    pub fn give_back(&self, n: u64) {
+        let rest = n.saturating_sub(self.undraw(n));
+        if rest > 0 {
+            self.top_up(rest);
+        }
+    }
+
+    /// [`HeapAccount::give_back_promised`].
+    pub fn give_back_promised(&self, n: u64) {
+        let rest = n.saturating_sub(self.undraw(n));
+        if rest > 0 {
+            self.grant(rest);
+        }
+    }
+
+    /// [`HeapAccount::top_up`].
+    pub fn top_up(&self, n: u64) {
+        let _ = self.update(|o, p| Some((o.saturating_add(n), p, ())));
+    }
+
+    /// [`HeapAccount::surplus`].
+    pub fn surplus(&self, target: u64) -> u64 {
+        self.update(|o, p| {
+            let over = o.saturating_sub(target);
+            Some((o.saturating_sub(over), p, over))
+        })
+        .unwrap_or(0)
+    }
+
+    /// Take up to `n` units of ordinary headroom away (to be credited back to the commit); how many.
+    pub fn take(&self, n: u64) -> u64 {
+        self.update(|o, p| {
+            let k = o.min(n);
+            Some((o.saturating_sub(k), p, k))
+        })
+        .unwrap_or(0)
+    }
+
+    /// [`HeapAccount::repay`]: up to `n` drawn frames were charged to the commit after all; how many were still drawn (the rest of the charge is
+    /// the caller's to give back: a give-back repaid them meanwhile).
+    pub fn repay(&self, n: u64) -> u64 {
+        self.undraw(n)
+    }
+
+    /// [`HeapAccount::floor`].
+    pub fn floor(&self, reserve: u64) -> u64 {
+        reserve.saturating_sub(self.drawn())
+    }
+
+    /// [`HeapAccount::charge_for`].
+    pub fn charge_for(&self, frames: u64) -> u64 {
+        frames
+            .saturating_add(self.headroom())
+            .saturating_sub(self.drawn())
+    }
+}
