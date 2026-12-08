@@ -370,12 +370,15 @@ fn bury(obj: ipc::KObj) {
 /// caller, after the section.
 #[inline(never)]
 fn bury_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
-    any_state(|s| match obj {
+    let mut owed = false;
+    let r = any_state(|s| match obj {
         // (JBO1: its head names nothing and its use of the record goes, then its parent's count; a parent's object that loses its structure reference
-        // is buried in turn, for this cleanup's next round. JBO2: its exception channel end goes with it, closed last; what that close leaves owed is
-        // the collector's and the next close loop's, as a parent's released structure reference is)
+        // is buried in turn, for this cleanup's next round. JBO2: its exception channel end goes with it, closed last. What the bounded releases leave
+        // owed (a channel with many queued handles, a released structure reference) has no close loop here to pay it: the collector is asked, after
+        // the section, and pays it in slices (KW1))
         ipc::KObj::Job(ref j) => {
             ksys::job_object_destroyed(s, &mut kmem::lazy_jobs(), j);
+            owed = s.objs.owed() > 0;
             None
         }
         // the last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the
@@ -404,7 +407,11 @@ fn bury_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
             None
         }
         _ => None,
-    })
+    });
+    if owed {
+        super::collector::kick();
+    }
+    r
 }
 
 /// The teardowns `request_kill` left to the cleaner (T308). A frame of its own, not the cleanup's (KT13). Each teardown ends in a cleanup of its

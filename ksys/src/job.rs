@@ -175,7 +175,8 @@ pub fn process_left_job(
 /// A job object's destruction (JBO1, JBO2): the owner's cleanup of a buried `KObj::Job` (the kernel's `bury`, the host harnesses'). The object's steps
 /// (`ipc::job_object_gone`: its exception channel end out of the dead body with the head's bit, the head's name, its use of the record, its parent's
 /// count), then that end closed on the kernel's table (`close_bounded`: what a channel with queued messages leaves owed is paid by the cleanup's
-/// caller, KW1). So a job's channel lives exactly as long as its object: while a handle, a process of the job or a live child job object holds it.
+/// caller, KW1; the kernel asks the collector for it). So a job's channel never outlives its object, which lives while a handle, a process of the job or
+/// a live child job object holds it.
 /// Allocates nothing (KT9).
 pub fn job_object_destroyed(
     us: &mut crate::UserState,

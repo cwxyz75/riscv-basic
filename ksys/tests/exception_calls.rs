@@ -512,6 +512,11 @@ fn a_closed_job_channel_is_reaped_from_its_object() {
         );
         // the take compares: the stale end takes nothing
         assert!(!ipc::job_take_exc(&w.us.objs, w.jobs.heads(), obj, old_end));
+        // and so does the install: a set that expects the stale end is BAD_STATE and changes nothing
+        assert_eq!(
+            ipc::job_set_exc(&w.us.objs, w.jobs.heads(), obj, (Some(old_end), None)),
+            Err(Status::BadState)
+        );
         assert_eq!(ipc::job_exc(&w.us.objs, obj), Some(new_end));
         assert!(w.jobs.heads().has_channel(w.child));
         w.close(new);
@@ -534,6 +539,15 @@ fn the_levels_of_a_spawn_take_no_job_object_and_no_ledger_lock() {
         kcore::order::slot_takes(),
         before,
         "the levels are read with no object's lock"
+    );
+    // (the counter is live: a read of the job's end under its object's lock counts one take)
+    let obj = w.jobs.heads().obj(w.child).unwrap();
+    let before = kcore::order::slot_takes();
+    assert!(ipc::job_exc(&w.us.objs, obj).is_some());
+    assert_eq!(
+        kcore::order::slot_takes(),
+        before + 1,
+        "a slot take is counted"
     );
 }
 

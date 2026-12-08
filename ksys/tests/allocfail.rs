@@ -379,9 +379,11 @@ fn armed_cleanup(w: &mut World) {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
             }
-            // (no exception channel in this world: the end is none, JBO2)
             kcore::ipc::KObj::Job(j) => {
-                let _ = kcore::ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j);
+                assert!(
+                    kcore::ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
             }
             _ => {}
         }
@@ -722,7 +724,10 @@ impl PW {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
                     }
                     kcore::ipc::KObj::Job(j) => {
-                        let _ = kcore::ipc::job_object_gone(&mut self.objs, &mut self.jobs, &j);
+                        assert!(
+                    kcore::ipc::job_object_gone(&mut self.objs, &mut self.jobs, &j).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
                     }
                     _ => {}
                 }

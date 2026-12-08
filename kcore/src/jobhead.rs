@@ -222,6 +222,17 @@ impl JobHeads {
             .filter(move |&id| self.has_channel(id))
     }
 
+    /// JBO2: the first job at or after slot `from` whose head says it has an exception channel (the reap's fallback scan, a cursor: each step looks only
+    /// at the slots after the last, so a whole scan is one pass over the heads). None when no job has one.
+    pub fn next_with_channel(&self, from: u32) -> Option<JobId> {
+        if !self.any_channel() {
+            return None;
+        }
+        (from..MAX_JOBS as u32)
+            .map(JobId::from_index)
+            .find(|&id| self.has_channel(id))
+    }
+
     /// The jobs whose object holds its structure reference (`direct > 0` and an object), lowest slot first: roots of a whole-graph sweep, which a
     /// structure reference is (the in-flight pass sees it as a reference from outside by itself). Read with no lock: a job whose `direct` rises after
     /// the read was made live by a creation through a handle, which the sweep's table walk or its insert barrier shaded. **The one exception to the

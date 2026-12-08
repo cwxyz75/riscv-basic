@@ -972,7 +972,14 @@ fn exc_make(
             Some(p) => p.exc_channel.replace(kernel_end),
             None => existing,
         },
-        Err((_, obj)) => job_install(objs, ktable, procs, jobs, (me, handle), (obj, kernel_end))?,
+        Err((_, obj)) => job_install(
+            objs,
+            ktable,
+            procs,
+            jobs,
+            (me, handle),
+            (obj, existing, kernel_end),
+        )?,
     };
     // (the old channel's kernel end goes now that the new one is in place, after the target's lock is let go)
     if let Some(old) = old {
@@ -981,10 +988,11 @@ fn exc_make(
     Ok(handle.0)
 }
 
-/// `exc_make`'s install on a job (JBO2): the job's end is its object's, the old one read and the new one stored in one take of the object's `OBJ`, the
-/// head's bit with it (a field, so nothing is allocated); the old end returned, for the caller to close once that lock is let go. An object gone since
-/// the handle was resolved (not reached: the call's section holds the caller's handle) undoes the channel: the kernel's end and the caller's new handle
-/// go. A frame of its own (KT13).
+/// `exc_make`'s install on a job (JBO2): the job's end is its object's, the new one stored in place of `existing` (the end `exc_target` tested, whose
+/// user end closed, or none) in one take of the object's `OBJ`, the head's bit with it (a field, so nothing is allocated); the old end returned, for
+/// the caller to close once that lock is let go. An object gone since the handle was resolved, or an end installed by another call since the test
+/// (neither reached while the channel calls hold `OBJ0`), is BAD_STATE and undoes the channel: the kernel's end and the caller's new handle go. A frame
+/// of its own (KT13).
 #[inline(never)]
 fn job_install(
     objs: &mut Kobjs,
@@ -992,9 +1000,9 @@ fn job_install(
     procs: &mut crate::ProcTable,
     jobs: &mut dyn JobsAt,
     (me, handle): (u64, Handle),
-    (obj, kernel_end): (ObjId, Handle),
+    (obj, existing, kernel_end): (ObjId, Option<Handle>, Handle),
 ) -> Result<Option<Handle>, Status> {
-    ipc::job_set_exc(objs, jobs.heads(), obj, Some(kernel_end)).inspect_err(|_| {
+    ipc::job_set_exc(objs, jobs.heads(), obj, (existing, Some(kernel_end))).inspect_err(|_| {
         let _ = ktable.close(objs, kernel_end);
         if let Some(p) = procs.get_mut(&me) {
             let _ = p.handles.held_mut().close(objs, handle);
@@ -1147,7 +1155,7 @@ fn next_closed_job(
         // (the log lost an entry, a defect: one look at every job with a channel, a job at a time so that no list is made where nothing may be refused)
         loop {
             let from = after.map_or(0, |a| a.index().saturating_add(1));
-            let j = jobs.heads().with_channels().find(|j| j.index() >= from)?;
+            let j = jobs.heads().next_with_channel(from)?;
             *after = Some(j);
             if let Some(found) = closed_channel_of(us, jobs, j) {
                 return Some(found);

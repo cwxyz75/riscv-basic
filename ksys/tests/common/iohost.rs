@@ -372,7 +372,10 @@ impl<'m> Host<'m> {
                         let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);
                     }
                     KObj::Job(j) => {
-                        let _ = kcore::ipc::job_object_gone(&mut self.w.objs, &mut self.w.jobs, &j);
+                        assert!(
+                    kcore::ipc::job_object_gone(&mut self.w.objs, &mut self.w.jobs, &j).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
                     }
                     KObj::IoDomain(d) => {
                         kio::iodomain_closed(&mut self.store, self.io, &mut self.sim, d.domain);

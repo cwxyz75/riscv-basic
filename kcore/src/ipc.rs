@@ -252,7 +252,7 @@ pub struct JobObj {
     /// The kernel's end of the job's exception channel (EX2; JBO2, Q-JOBEXC (b)): a handle in the kernel's table, so the KSC4 close watch, the peer test
     /// and the send are a channel's as before. Changed only under this object's `OBJ` ([`job_set_exc`], [`job_take_exc`]), with the head's mirror bit
     /// (`JobHeads::has_channel`) in the same take; taken out with the dead body by the destroyer ([`job_object_gone`]), which closes it. So the job's
-    /// channel lives exactly as long as the job's object.
+    /// channel lives until its user end closes (the reap) or it is replaced, and never longer than the job's object.
     pub exc: Option<Handle>,
     /// The display name (OF6, NM1: **for display only**, never compared, keyed or decided by).
     pub name: crate::name::DisplayName,
@@ -4668,18 +4668,19 @@ pub fn job_exc_of(
     r
 }
 
-/// Store `new` as job object `obj`'s exception channel end and return the old one, in one take of its `OBJ`, with the head's mirror bit and count
-/// (JBO2; the channel call's install, administrative). The caller closes the old end after this take, never under it (the channel's `OBJ` is another
-/// object's lock). BAD_STATE when `obj` is no live job object (nothing changed).
+/// Store `new` as job object `obj`'s exception channel end in place of `expected` (the end the caller tested: its user end closed, or none) and return
+/// it, in one take of its `OBJ`, with the head's mirror bit and count (JBO2; the channel call's install, administrative): a compare-and-set, so an end
+/// another call installed since the test is never replaced unseen. The caller closes the old end after this take, never under it (the channel's `OBJ`
+/// is another object's lock). BAD_STATE when `obj` is no live job object or its end is no longer `expected` (nothing changed).
 #[inline(never)]
 pub fn job_set_exc(
     reg: &Kobjs,
     heads: &crate::jobhead::JobHeads,
     obj: ObjId,
-    new: Option<Handle>,
+    (expected, new): (Option<Handle>, Option<Handle>),
 ) -> Result<Option<Handle>, Status> {
     reg.with_obj(obj, |o| match o {
-        KObj::Job(j) => {
+        KObj::Job(j) if j.exc == expected => {
             let old = core::mem::replace(&mut j.exc, new);
             heads.set_channel(j.id, new.is_some());
             Ok(old)

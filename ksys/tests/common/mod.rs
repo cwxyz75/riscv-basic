@@ -439,7 +439,10 @@ pub fn cleanup_keep(w: &mut World) {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
                 }
                 KObj::Job(j) => {
-                    let _ = ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j);
+                    assert!(
+                    ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
                 }
                 KObj::IoDomain(d) => w.io_dead.push(d),
                 KObj::Interrupt(i) => {
