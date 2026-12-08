@@ -28,15 +28,12 @@ apart from the collector's.
   room (`ksys/src/exception.rs`, the room record) keep the `SlotTicket`; `create_promised(ticket, obj, job)` places into it, `unpromise(ticket)` gives it
   back. `Shared::promised` stays (the cap counts promised objects).
 
-## 2. Tracked objects (K18) move into the job tree (pair P16; LA3 O4)
+## 2. Tracked objects (K18): pressure objects move into the job tree (pair P16; LA3 O4)
 
 - **O4, answered from the code:** `tracked` is never held with a cell's lock: `create_charged` inserts after `Shared::place` has let the slot go,
   `untrack` runs after `release_step`'s slot take, and `tracked_next` walks hold no borrow between steps (`object.rs:2281`; `sync_job_signals`,
   `sync_pressure_signals`, `kcore/src/ipc.rs:4519`, `:4564`, take one object per step). So no order position was needed; the field leaves instead.
-- **Job objects:** each job's record (LGS3's, under its per-job lock, the class in `JOBS`' old place) gets `objs: SmallVec of ObjId` (room made by
-  `job_object_create` before the object, as `reserve_tracked` does now). `sync_job_signals(job)` walks only that job's list under that job's lock,
-  taking each object's `OBJ` after the job lock is let go (one id at a time: copy the id out, drop the job lock, take `OBJ`). Destruction removes the id
-  under the job's lock (in ORG1's `destroyed` arm for `Job`, which already takes it).
+- **Job objects:** none tracked (JBO1: a job has one object, named by its head; `sync_job_signals` walks the heads, LGS3). Only pressure objects remain, below.
 - **Pressure objects:** listed in the **payer job's** record the same way (`pressure_objs`), made by `memory_pressure_create` under that job's lock.
   `sync_pressure_signals` runs in the **collector thread** (ORG3 moves the level's trigger there): it walks the jobs by index, one job's lock at a time, and
   settles each listed object under its `OBJ`; then `set_shown(level)`. Two harts never walk at once (one thread). **P16**: (a) one walker; and the

@@ -36,7 +36,7 @@ interrupts off and no preemption point nothing can switch):
 (3), `raise_fault` (F3, below), a breakpoint, a misaligned or access fault.
 
 **`raise_fault` (F3, `user/trap.rs`, its `any_state`) goes too.** In order, never two held but as said: the process's `exc_channel` read under
-its `PROC` (OLF1) and let go; each ancestor job's channel handle read under that job's lock (LGS3's per-job lock, one at a time); the stop, the
+its `PROC` (OLF1) and let go; each ancestor job found by the job heads (JBO1: `head.parent`, `head.obj`, no lock) and, where `exc_state` bit 0 is set, its channel end read under that job object's `OBJ` (JBO2), one at a time, no ledger lock; the stop, the
 serial and the room's slot under the own `THREAD` (TTB3, P26's reorder), let go; then the message sent under the channel's `OBJ` (a handle in the
 kernel's table is looked up with no lock, OD276). `U.next_exc` becomes an `AtomicU64` (`fetch_add`, `Relaxed`). The wakes its sections made are delivered at each section's end (`bkl::flush_wakes` is not called). **A kernel-mode trap outside a syscall
 window keeps the pair** (it is the self-tests' kernel page fault, `Session::kernel_as`; LA3 group G, swept by the last epic).

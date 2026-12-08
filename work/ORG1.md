@@ -51,7 +51,9 @@ are not, stop and file a decision item.
   - `Process` with `kill_on_close`: `request_kill(pid, -2000)` (LA6's), which **always defers** the teardown when called from `destroyed` (pushes on
     `deferred_teardowns`, U8, LA6's state, still under `OBJ0`), and the outermost payer runs `run_deferred_teardowns` after its list is empty
     (`wake.rs:398`, unchanged; it keeps T308's one-level nesting by U10).
-  - `Job`: the job's use released (LGS3's per-job lock).
+  - `Job`: JBO1's arm: the exception end taken out
+of the body (JBO2), the head's `obj` cleared and the object's record use released in one take of the job's per-job lock, the parent's `direct`
+down (its structure reference released at 1 -> 0, pushed on the destroyer's dying list); the end is closed last, with no lock held.
   - `IoDomain`, `Interrupt` with a vector, wired `Interrupt`, `Exception`, `Pager`: each arm calls its owner's function as today, in its own
     `bkl::section` where it reaches `UserState` (exception, pager, irq owners: LA4, LA5, LA6 state). The devices epic replaces the device arms with **a work
     item queued to the deferred-work thread** (the interface this ticket assumes: `deferred::queue(Work)`, lock-free, wakes the thread, never fails: the
@@ -83,8 +85,8 @@ are not, stop and file a decision item.
   are deleted (`object.rs:2162-2255`). `peer_gone` (`:2209`), in its pair take, stores PEER_CLOSED in the survivor as today and, if the survivor
   is watched, does `DEAD_PEERS[kind].fetch_add(1, Release)` (two `AtomicU64` in `Shared`). `watch_ended` goes (nothing is armed).
 - The reapers swap the counter: `reap_closed_channels` (`ksys/src/pager.rs:677`) and `reap_closed_job_channels` (`ksys/src/exception.rs:1150`) run
-  `if DEAD_PEERS[kind].swap(0, Acquire) != 0 { scan }`, where scan is today's overflow branch (every pager's end, `next_closed_pager`; every job's
-  exception channel, `next_closed_job`), each checked with `channel_peer_closed`. A peer that dies during the scan bumps the counter again, so the next
+  `if DEAD_PEERS[kind].swap(0, Acquire) != 0 { scan }`, where scan is today's overflow branch (every pager's end, `next_closed_pager`; every job whose
+  head's `exc_state` bit 0 is set (`with_channel` > 0 first), the end read under the job object's `OBJ` (JBO2), `next_closed_job`), each checked with `channel_peer_closed`. A peer that dies during the scan bumps the counter again, so the next
   reap looks again (no loss). Cost: a scan of the pagers or of the jobs with exception channels, only after such a peer died (a pager's death; an
   exception channel's close, administrative by owner answer 2). Steady state: one atomic load per `notify`, no lock. KSC4's "a close costs what closed"
   is traded for no lock and no capacity (recorded in the OD row).
