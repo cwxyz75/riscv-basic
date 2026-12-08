@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: obj0-lifecycle
 blocked_by: [OLF2]
-refs: [OLF0, OLF1, OLF2, TTB1, TTB3, Q-TAILDRAIN, OD326, OD329, LA6, LA7, KT9, T63, T308, T265, T335, J2, K6, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/prompts/lock-audit.md]
+refs: [OLF0, OLF1, OLF2, TTB1, TTB3, ODV1, ORG5, JBO1, LGS3, Q-TAILDRAIN, OD337, OD326, OD329, LA6, LA7, KT9, T63, T308, T265, T335, J2, K6, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/prompts/lock-audit.md]
 ---
 
 **What.** LA6 section 5.4 and rows C1 to C4, D2 and D4 (their lifecycle state), owner answer 1 (Q-TAILDRAIN: deferred teardown work runs in a
@@ -16,11 +16,11 @@ background kernel thread, woken by the call that makes it pending; the closing c
 thread finishes, and the object's state shows it). The objects' own graveyard (`U.objs`'s dead objects, `cleanup_dead`'s object work, the object
 part of `CLEANUP_HINT`) is the registry epic's under the same answer; this slice takes the lifecycle state out of those paths.
 
-**The deferred-work thread.** Answer 1's background kernel thread (Linux workqueues, NT work items), built by the first `OBJ0` area epic that
-needed it (the registry epic's object cleanup or the devices epic's drain, both before this epic in OD326 (7)). This slice adds one work kind,
-**process teardown**, and needs from it: a lock-free push from any context that allocates nothing (an intrusive node the caller provides), a wake of
-the thread after the push, and the thread running pushed work in order. Its queue is its own state (exception 2 of amendment (e)); no lock is taken
-to push.
+**The deferred-work thread.** Answer 1's background kernel thread is ODV1's **`deferred::TEARDOWN`** (its own kind and thread, not the device
+worker's: a teardown must not wait behind a 100 ms fence, and a fence must not wait behind a teardown; ODV1 1). This slice gives it its one item,
+`ProcBody::teardown_work: deferred::Item` (ODV1 1.1: intrusive, in the body, queued with `queue_and_kick` from any context, allocation-free, run in
+queue order; its `run` is the teardown, which frees the body last, so the worker never touches the item after). The thread runs under its census path
+`teardown_worker`. Nothing waits for it but an `object_wait` on the process object's TERMINATED (an ordinary wait: no help, no lift, ODV1 1.4).
 
 **1. The start in the record (5.4; closes P6 with TTB3's complete insert).** `ThreadStart` (`ksys/src/state.rs:14`) becomes a field of the user
 part (TTB3), `start: Option<ThreadStart>`, written by the spawner before the record is inserted (A2, A5, H1). `U.starts`, `U.next_token`,
@@ -38,8 +38,9 @@ and kicks it" holds as today.
 **3. Where teardown runs.**
 - The **last thread's `leave`** (`process_exit`, `thread_exit`, a fault with no handler, `exception_resume` KILL, a killed thread at its return) runs
   the teardown itself, as today: it is that thread's own end, it never returns, and no other call pays for it.
-- **Every other teardown is pushed to the deferred-work thread**: a Created process killed (`request_kill`: OLF1 moved it `Created -> Dead`),
-  a start that lost to a kill (OLF1), a kill made from inside the objects' cleanup. The work node is `ProcBody::teardown_work` (in the body,
+- **Every other teardown is queued to `deferred::TEARDOWN`**: a Created process killed (`request_kill`: OLF1 moved it `Created -> Dead`),
+  a start that lost to a kill (OLF1), a kill made from inside the objects' cleanup (`user::destroyed`'s `Process` arm, ORG1: its `OBJ0` section goes
+  here, so the arm takes no `OBJ0` and `object_cleanup` keeps only the exception arm's, OLF4). The work node is `ProcBody::teardown_work` (in the body,
   so the push allocates nothing, KT9); the body cannot be freed before the work runs (it leaves the table only in `teardown_take`, which the work
   runs). `process_kill` returns at once; the process object shows TERMINATED when the work has ended (answer 1: until then the process is `Dead`
   in its `state` word and `object_get_info`'s PROCESS topic says ENDED only once TERMINATED is raised, as today).
@@ -62,12 +63,14 @@ takes what it uses:
   epoch is the generation) and `request_pass_after(mark)` as the registry epic left them; `reap_closed_job_channels` (OLF4's job channels);
   `U.line` is gone (OLF1).
 - `teardown_memory`: the cell back to `as_pool`'s lock-free stack (OLF1), after `wait_walkers` as today.
-- `teardown_end` (P36, (b)): credit the process count (LGS1's exact counter); release the
-process's use of the job's record (the record lives: the job object holds a use while the job's `direct` count is above 0, JBO1); sync NO_PROCESSES
-for the job and its ancestors (LGS3's lock-free check: one job object's `OBJ` per level whose flag changes, none otherwise); then the job's `direct`
-down (JBO1: at 1 -> 0 the structure reference is released, which may destroy the job object through the dying list); then the process object's
-TERMINATED under its own `OBJ`. No lock is held across steps: the facts a reader can see appear in that order (the counts back, the use gone, then
-the signal), which is what "a count of 0 is never seen while a job record a process held lives on" asks.
+- `teardown_end` (P36, (b)). **The one order of the plan** (review minor 5; it supersedes the wording of JBO1 section 6 and LGS3, which name the same
+steps without TERMINATED's place): (1) credit the process count (LGS1's exact counter); (2) release the process's use of the job's record (the record
+lives: the job object holds a use while the job's `direct` count is above 0, JBO1); (3) sync NO_PROCESSES for the job and its ancestors (LGS3's
+lock-free check: one job object's `OBJ` per level whose flag changes, none otherwise); (4) the process object's TERMINATED under its own `OBJ`;
+(5) last, the job's `direct` down (JBO1: at 1 -> 0 the structure reference is released, which may destroy the job object through the dying list, so
+it comes after every step that signals the job object). No lock is held across steps: the facts a reader can see appear in that order (the counts back,
+the use gone, the job's signal, then the process's), which is what "a count of 0 is never seen while a job record a process held lives on" asks, and a
+waiter woken by TERMINATED already sees NO_PROCESSES.
 
 **5. The CPU-clock timer lists: the registry epic's (ORG2).** ORG2 split `TimerSet::cpu` into 64 buckets under the class `CPUTIMERS`
 (after `TIMERQ`, before `AS`, taken in the timer interrupt) and deleted E1's fallback arm and E3's `bkl::ensure`. This ticket only moves the
@@ -78,14 +81,20 @@ because the registry epic runs first and needs no thread record. Do not build `C
 **Two-step pairs.** P6 (1); P24 (ORG2); P9 ((b) for the sweep, the use count held to `teardown_end` for the member index, as today); P10, P11 (OLF1's state word,
 the deferral now a push); P20 (2); P36 (4); P33 (`CLEANUP_HINT`): its teardown part is deleted; its object part is the registry epic's.
 
-**Allow-list.** `OBJ0` rows removed: `PROCESS_EXIT`, `PROCESS_KILL`, `THREAD_EXIT`, `THREAD_YIELD` (the killed yielder's end: TTB2's analysis),
-`timer_interrupt` once ORG2's E1 and this ticket's E2 are gone (5); `PROCESS_EXIT` and `PROCESS_KILL` provided the registry and devices epics have taken their own takes off those paths (their cleanup tails),
-which OD326 (7) lands first. The `OBJ0` Sites count falls by the lines removed (C1's `bkl::lock`, the 3 `with_state` lines; C3's re-take; C4's
-holds; D2's `run_deferred_teardowns` 3 and the cleaning guards; D4's second `any_state`; E1's 2, E2's 1, E3's 1).
+**Allow-list.** `OBJ0` rows removed: `PROCESS_EXIT`, `PROCESS_KILL`, `THREAD_EXIT`, and `thread_end` (ORG5's path of a thread's end and a
+teardown) (4). `THREAD_YIELD` left with ORG5. `OBJ0 timer_interrupt` is relabelled `to go: ODL1`: with ORG2's E1 and this ticket's E2 gone, its only
+takes are the test builds' timer probes (E4), which ODL1 converts. **Added** (moved takes, amendment (j)): none: a teardown moved from `thread_end` to
+`teardown_worker` takes `OBJ0` before this ticket and nothing of a covered class after it (its burials' `AIA`/`IOMMU` are on `object_cleanup`, nested,
+`exception 3, OD337`); a covered class the gate shows on `teardown_worker` means this PR is not done. The `OBJ0` Sites count falls by the lines
+removed (C1's `bkl::lock`, the 3 `with_state` lines; C3's re-take; C4's holds; D2's `run_deferred_teardowns` 3 and the cleaning guards; D4's second
+`any_state`; E2's 1; the `Process` arm's section; E1's and E3's went in ORG2).
 
-**Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes; each is part of this ticket.
-- **The device worker** (ODV1) takes this ticket's teardown as an intrusive work item (`ProcBody::teardown_work`) with no allocation. `teardown` no longer calls `iommu::drain` (ODV1).
-- **The grace period**: a process body and its `HtCell` are dropped only after the grace period the teardown waits for its address space (PT2), which ORG3's collector relies on.
+**Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes and the review; each is part of this ticket.
+- **The teardown worker** (ODV1's `deferred::TEARDOWN`, its own kind) takes this ticket's teardowns as the intrusive item
+  `ProcBody::teardown_work`, with no allocation. `teardown` no longer calls `iommu::drain` (ODV1 removed it).
+- **The grace period**: a process body and its `HtCell` are dropped only after the grace period the teardown waits for its address space (PT2), which
+  ORG3's collector relies on.
+- Its suite tests run ORG5's `census_noise()` in their window.
 
 **Acceptance, written first.**
 - Host: `kcore/tests/proc_state_model.rs` (OLF1's) extended with the teardown pushed to a worker: a killed Created process is torn down exactly
@@ -93,7 +102,8 @@ holds; D2's `run_deferred_teardowns` 3 and the cleaning guards; D4's second `any
 - Suite `a_thread_runs_only_after_its_record_is_complete` (P6): 10,000 spawns on two harts, each new thread reading its own start at once; never a
   missing start. With the negative control feature `fault-start-after-wake` (the wake made before the start is written) it fails.
 - Suite `lifecycle_calls_take_no_global_lock`: 200 rounds of `process_create`/`process_start`/`process_kill` of a running and of a Created
-  process, `thread_spawn`/`thread_exit`, `process_exit`, and 50 yielding threads killed: zero `OBJ0` on those paths (census cells). Fails today.
+  process, `thread_spawn`/`thread_exit`, `process_exit`, and 50 yielding threads killed: zero `OBJ0` on those paths and on `thread_end` and
+  `teardown_worker` (census cells). Fails today.
 - Suite `process_kill_of_a_created_process_returns_before_its_teardown`: the call returns; the process object's TERMINATED is raised later (the test
   waits for it); `object_get_info` says ENDED only after it.
 - The kill, exit, job, exception, CPU-clock, `bomb` and leak suites stay green (the leak oracle at the end of each boot sees nothing left).

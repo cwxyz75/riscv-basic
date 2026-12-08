@@ -32,8 +32,13 @@ refs: [MLK0, OD315, FC1, T255, T271, OD224, OD226, KERNEL-V1-SPEC, docs/prompts/
       (`kernel/src/kmem.rs:1073`): one `PALLOC` per frame. `iodomain_map` is steady state (owner answer 3), so this ticket routes the
       order-0 `FrameDb::alloc` of the `KernelLeaf` view through the per-hart cache too, not only `SectionLeaf`'s.
     - What stays on the leaf, each caller named: the IOMMU's queues and root at boot (`iommu.rs:246`, `:851`; OD328), a domain's root
-      (`iodomain_create`, exception 4), a LARGE VMO's 2 MiB blocks (`kcore/src/aspace.rs:2719`; the owner's question Q-OMM-1), and a
-      heap run above order 4 (none after MLK4).
+      (`iodomain_create`, exception 4), a LARGE VMO's 2 MiB blocks (`kcore/src/aspace.rs:2719`; a batch under exception 1, SCHED-SMP-SPEC
+      amendment 2026-12-08 (k): the block's allocation runs inside `census::refill_begin`/`refill_end`, so its take is in the refill column and
+      `VMO_CREATE` keeps no `PALLOC` row), and a heap run above order 4 (none after MLK4).
+
+**Allow-list (review M7).** Every `PALLOC` row labelled `to go: MLK2` (65) leaves in this PR, **except** `PALLOC IODOMAIN_CREATE`, relabelled
+`exception 4` (a domain's contiguous root, owner answer 8). `PALLOC boot` and `other_kernel_thread` keep `OD328`. The frames of a drain or a free go
+to the hart's cache (the refill column). A `PALLOC` take the gate shows on any other path means this PR is not done.
 
 **Acceptance, written first.**
 - `kcore/tests/fcache_model.rs` extended with user frames mixed in, tight mode included.
@@ -43,5 +48,7 @@ refs: [MLK0, OD315, FC1, T255, T271, OD224, OD226, KERNEL-V1-SPEC, docs/prompts/
   at most once per refill batch (skipped on a machine with no IOMMU). And 64 `vmo_create_dma_in` of 64 pages take `PALLOC` at most
   once per refill batch.
 - The memory, swap, reclaim and pressure tests stay green.
+- **The census is the check** for the class: the epic gate's census shows `PALLOC` outside the refill column only on `IODOMAIN_CREATE`, `boot` and
+  `other_kernel_thread`.
 
 **Review.** **Fable**, in this PR. **PR.** One PR into `epic/mem-locks`.

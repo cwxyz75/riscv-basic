@@ -72,7 +72,7 @@ first, from ODV2's route words. They take their lock only when the look says the
 - `retarget` (line 1479: until the move's identity is open): the target identity's word is Live.
 - `move_vector_here` (line 1451: until no other move is in flight): the route's `head.busy` is clear.
 
-**T274** (the fence waited for by its completion interrupt, sleeping) stays a tidy item; NOTES (e) updates its text.
+**T274** (the fence waited for by its completion interrupt, sleeping) stays a tidy item; the closing PR of this epic updates its text (ODV0).
 
 ## 2. A lock per device domain: `IODOM` (H7)
 
@@ -143,7 +143,8 @@ first, from ODV2's route words. They take their lock only when the look says the
 ## 5. Allow-list rows
 
 - **No row leaves or is added.** `IOMMU` on `IODOMAIN_*` stays (exception 3, owner answer 3), and `IOMMU` on `device_interrupt` stays
-  (exception 3: the fault handler).
+  (exception 3: the fault handler). The destroyer's step 1 (a burial: the quarantine) keeps its rows `AIA object_cleanup` and `IOMMU object_cleanup`
+  (`exception 3, OD337`, ORG5 their owner); with `IODOM` it takes the domain's `IODOM` and then `IOMMU` once, as the table above says.
 - Their rates fall:
   - `IODOMAIN_MAP` from `1 + steps + polls` per entry to 1;
   - `device_worker` (ODV1) by the polls, which were nearly all of the 12.6 million `call_tail_drain` takes.

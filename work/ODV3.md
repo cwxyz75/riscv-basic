@@ -8,13 +8,14 @@ complexity: H
 change_risk: H
 epic: obj0-devices
 blocked_by: [ODV2]
-refs: [ODV0, ODV2, OD316, OD326, OD329, IOMMU-SPEC, SYSCALLS, docs/records/notes/2026-12-08-obj0-inventory-devices.md, docs/records/notes/2026-12-08-obj0-inventory-memory.md]
+refs: [ODV0, ODV2, ORG4, ORG5, OD316, OD326, OD329, OD337, IOMMU-SPEC, SYSCALLS, docs/records/notes/2026-12-08-obj0-inventory-devices.md, docs/records/notes/2026-12-08-obj0-inventory-memory.md]
 ---
 
 **What.** The device calls stop taking `OBJ0`: `iodomain_create`, `iodomain_map`, `iodomain_unmap`, `iodomain_destroy`,
 `iodomain_fault_read`, `iodomain_grant_vector`, `vmo_create_dma_in` (S6 to S9, `Kenv::obj`, `obj_iommu`, `irq`, `irq_iommu` in
 `kernel/src/arch/riscv64/iommu.rs` about lines 527-655), and `interrupt_create`, `resource_dtb` and `vmo_create_physical` (S11:
-`trap.rs:object_call`'s `irq::without(dispatch)`, through `wide_sections`, about line 2540).
+`trap.rs:object_call`'s `bkl::section(dispatch)`, through `wide_sections`, about line 2540). And the destroyer's arms of a vector and a wired interrupt
+(LA4 S14, S15: `bury`'s `any_state`, now `user::destroyed`'s sections under ORG5's `object_cleanup` path): section 9a.
 
 Fields: F1 (the source's owner word), F2 (`dtb_vmo`), F8 and F9 (`IoDomainObj.domain`, `.job`, `.destroyed`), F11 (the caller's table and
 job). F3 to F7 and F10 are ODV2's.
@@ -22,8 +23,9 @@ job). F3 to F7 and F10 are ODV2's.
 Two-step pairs: P1, P12, P13, P14. Also the DMA backstop pair of the memory inventory (LA5 P12, census 5.1's answer to LA5 O5: "it goes to the
 fix plan's device epic as a two-step pair to add"), here **P18**.
 
-**Also blocked by** the registry epic's slice that gives a creating call its room path with no `OBJ0` (the full path a hot creation's
-`HotError::Full` falls back to: `hot.rs:create_hot` → `Out::Fallback`). Its id is the registry plan's (NOTES (e)).
+**Uses from the registry epic** (on `main` before this epic starts): ORG4's `CallCx`, `dispatch_view` and `free_of_obj0` (the caller with no `OBJ0`;
+its `room` is the creating call's room path a hot creation's `HotError::Full` falls back to, `hot.rs:create_hot` → `Out::Fallback`), ORG2's creation
+from the slot cache, ORG4's kernel-table accessor.
 
 **Owner answers used:** 8 (`vmo_create_dma_in`, `iodomain_create` are administrative), 3 (`iodomain_map` / `unmap` are steady state).
 
@@ -34,8 +36,9 @@ fix plan's device epic as a two-step pair to add"), here **P18**.
 ```
 IoObj { v: &mut View<'_, KObj>, ht: &HtCell, job: JobId, mem: &mut dyn MemAccess<M>, room: Option<&mut CreateRoom> }
 ```
-- It is built by ODV2's `user/devcall.rs:with_caller_view`: `own_pid` → `proc_head` (an epoch pin) → its `HtCell` and job; a `View` of
-  `obj_shared()`.
+- It is built from ORG4's `CallCx` (review M8: the plan's one caller with no `OBJ0`): `own_pid` → `proc_head` (the call's epoch pin) → its `HtCell` and
+  job; a `View` of `obj_shared()`; the call's answer and dying list, delivered by `call_end`. `device_domain_call` builds the `CallCx` as
+  `trap::syscall` does; no `with_caller_view` is written.
 - A lookup takes no lock (`ipc::resolve_entry`, OD276).
 - An insert takes the caller's `HT`, through the cell, after every `OBJ` of the section is let go (`HT` is never taken under `OBJ`). This is
   the hot creations' sequence in `kcore::ipc_hot::create_one`.
@@ -55,11 +58,11 @@ IoObj { v: &mut View<'_, KObj>, ht: &HtCell, job: JobId, mem: &mut dyn MemAccess
 - `interrupt_create` (`IrqObj { irq, vector: None, .. }`);
 - `vector_create` (`IrqObj { irq: 0, vector: Some(v), .. }`).
 
-The DMA VMO, the physical VMO and the device tree's view use the existing `vmo_object_create`. A `HotError::Full` is answered by the
-registry epic's room path (above), never by a section under `OBJ0`.
+The DMA VMO, the physical VMO and the device tree's view use the existing `vmo_object_create`. A `HotError::Full` is answered by ORG4's room path
+(`CallCx::room`, `room_decide`, `room_restart`), never by a section under `OBJ0`.
 
-The five calls of S11 leave `object_call`'s list (`trap.rs` about line 2381) and `wide_sections` (about line 2540). They are dispatched like
-the device-domain calls (`device_domain_call`, line 1949), with no section.
+The three calls of S11 (`interrupt_create`, `resource_dtb`, `vmo_create_physical`) leave `object_call`'s list (`trap.rs` about line 2381) and
+`wide_sections` (about line 2540): they join ORG4's `free_of_obj0` and run through `dispatch_view` with the call's `CallCx`, no section.
 
 ## 2. `interrupt_create`: the owner word is a claim (P1, F1)
 
@@ -125,8 +128,8 @@ Why it holds:
   - The error order of OD171 (a destroyed domain's `iodomain_unmap` is `BAD_STATE` before `INVALID_ARGS`) holds because the object flag is
     still read first.
   - A destroy that comes between the flag's read and the store's step is OD170's case: OK, the destruction took the record.
-- **P13** (`vmo_create_dma_in`: resolve, build, publish): (c). The caller's process may end between, `with_caller_view` then finds no
-  process, the build is undone (`dma_abort`) and nothing is published.
+- **P13** (`vmo_create_dma_in`: resolve, build, publish): (c). The caller's process may end between; `CallCx`'s caller is then killed (its
+  `killed` word, ORG4), the build is undone (`dma_abort`) and nothing is published.
 - **P10** is ODV4's (unchanged here).
 
 ## 5. F2: the device tree's VMO
@@ -184,20 +187,34 @@ the other's pages as not yet taken, and together pass the cap.
 - No `OBJ0`, no `JOBS`.
 - The fence waits are unchanged here (one `IOMMU` take per poll until ODV4).
 
+## 9a. The destroyer's arms of a vector and a wired interrupt (LA4 S14, S15; review M1)
+
+`user::destroyed`'s `Interrupt` arms (ORG1; the inventory's `bury` arms) open an `any_state` section today (S14: around `iommu::vector_closed`; S15:
+around `irq_owners.release_unless_owned` and `aia::release`). With this ticket neither reaches `UserState`:
+- **S14** (vector): `iommu::vector_closed` runs with no `OBJ0` (its `Kenv` takes no `with_caller_opt`, section 1): `AIA`, then `IOMMU` (the order
+  allows it), revoke steps 1-3 at once (the quarantine, OD337 (2)), then ODV1's `DEVICE_UNIT` queued (ORG1).
+- **S15** (wired): `irq_owners` is the static `kcore::irqown::IrqOwners` (F1, section 2); `release_unless_owned` reads the owner word with no lock and
+  the `owns` closure takes the object's `OBJ`; `aia::release` takes `AIA` then `IRQSRC(irq)`. No `OBJ0`.
+- `IoDomain`'s arm (`iommu::closed`, S13) already takes no `OBJ0` after section 1.
+So the device arms of `object_cleanup` take no `OBJ0`; the exception arm (OLF4) and the process arm (OLF3) are the others' to take out.
+
 ## 9. Allow-list rows
 
 - **Removed (10):** `OBJ0` on `IODOMAIN_CREATE`, `IODOMAIN_MAP`, `IODOMAIN_UNMAP`, `IODOMAIN_DESTROY`, `IODOMAIN_FAULT_READ`,
   `IODOMAIN_GRANT_VECTOR`, `VMO_CREATE_DMA_IN`, `VMO_CREATE_PHYSICAL`, `INTERRUPT_CREATE`, `RESOURCE_DTB`.
-- These hold on the same condition as ODV2's: the registry epic has made `notify` and the burials free of `OBJ0`. The PR checks the gate
-  run, and any row the run still shows from a burial becomes `to go: <registry burial ticket>`.
-- `TT` on these paths (the dispatcher's four per call, census 2.2) is `thread-tables`'.
+- The burials' takes are on ORG5's `object_cleanup` path and `notify` has no cleanup (ORG1), so nothing else lands on these paths; a gate take on
+  one of the 10 means this PR is not done.
+- `TT` on these paths (the dispatcher's four per call, census 2.2) went with TTB1, before this epic.
+- **The destroyer's arms (9a):** no row on a call path (they are on `object_cleanup`); `OBJ0 object_cleanup` keeps its label `to go: OLF4` (the
+  exception arm is the last); `AIA`/`IOMMU object_cleanup` keep `exception 3, OD337` (ORG5 owns them).
 - **Sites:** `OBJ0` loses `with_caller` and `with_caller_opt` in `iommu.rs`, and the S11 section's share. Count in the PR.
 
 ## Requirements from other epics (fix plan, 2026-12-08)
 
 Collected from the planners' cross-epic notes; each is part of this ticket.
 - **The DMA backstop (P18)** is this ticket's: `kcore/src/aspace.rs` `dma_begin`/`dma_abort` and `kernel/src/vmofam.rs` `open_cell`/`publish`. The memory epic does not touch them.
-- Needs the registry epic's creation path with no `OBJ0` (ORG2) and the kernel table's accessor (ORG4); both are on `main` before this epic starts (ODV0 is blocked by ORG0).
+- Uses ORG2's creation path, ORG4's `CallCx`, room path and kernel-table accessor; all on `main` before this epic starts (ODV0 is blocked by ORG0).
+- Its suite tests run ORG5's `census_noise()` in their window.
 
 ## Acceptance, written first
 
@@ -217,6 +234,9 @@ Collected from the planners' cross-epic notes; each is part of this ticket.
   and its close.
   - `debug_stat` 351 for `OBJ0` on each of the ten paths: delta 0.
   - `JOBS` has no row by then (`ledger-scale`).
+- **Suite, `device_destroyers_take_no_global_lock`** (9a): 50 rounds of closing the last handle of a granted vector and of a wired interrupt object
+  (the RTC's); the `OBJ0` cell of `object_cleanup` rises by none of them (a round with an exception channel closed in between is the control: it
+  still rises until OLF4).
 - **Suite, existing:** the IOMMU and interrupt tests (`iodomain_*`, `interrupt_object_fires_and_masks`, `msi_*`, the OD171 error-order
   test, the DMA backstop test) stay green.
 - **Negative control:** a build feature `fault-dma-share-snapshot` restores the share logic. The host loom test above is its check (the

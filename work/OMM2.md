@@ -11,8 +11,8 @@ blocked_by: [OMM1]
 refs: [OMM0, OD283, OD284, OD285, OD326, T335, SCHED-SMP-SPEC, KERNEL-V1-SPEC, docs/records/notes/2026-12-08-obj0-inventory-memory.md]
 ---
 
-**What.** LA5's F7 (`UserState::walkers`, `ksys/src/state.rs:138`), F8 (`UThread::{fence, fence_woken, fence_prev, fence_next,
-fence_lent}`), the rows M23 to M25 (`kernel/src/user/fence.rs:wait`, `enter`, `ended`) and the pair P8. Today the record of each
+**What.** LA5's F7 (`UserState::walkers`, `ksys/src/state.rs:138`), F8 (the five fence fields `fence, fence_woken, fence_prev, fence_next,
+fence_lent`, in `UserState::fence_links` since TTB3 moved them out of `UThread`), the rows M23 to M25 (`kernel/src/user/fence.rs:wait`, `enter`, `ended`) and the pair P8. Today the record of each
 fenced VMO (its walker and the head of its sleepers) is in `UserState`, the sleepers are linked through their `UThread` records, and
 "check the walk has not ended, join" and "the walk ended, collect the sleepers" are ordered by `OBJ0` (`fence.rs` comment: "in one
 hold of the object lock").
@@ -28,8 +28,8 @@ the fence's mark (`protect_begin`, `supply_hold`, `snapshot_fence`) and under wh
   takeover). `fence::reserve` (room for records) is deleted: nothing is allocated.
 - **The sleepers.** `FamCell` (`kernel/src/vmofam.rs:44`) gains `fence_sleepers: klock::waitlist::WaitList<FenceSleeper>` (OMM1's
   list), changed only under the family's `VMO`. A `FenceSleeper` lives in the sleeper's frame in `user::fence::wait`:
-  `{ tid, vmo, woken: AtomicBool, lent: bool, links }`. F8's five fields leave `UThread`; `ksys::fence::forget` and its call in
-  `UserState::unregister_thread` (`ksys/src/state.rs:741`) are deleted: a thread cannot end while its node is linked, because the
+  `{ tid, vmo, woken: AtomicBool, lent: bool, links }`. F8's map, `UserState::fence_links` (TTB3), is deleted with its entry made at
+  `register_thread` and removed at `leave`; `ksys::fence::forget` is deleted: a thread cannot end while its node is linked, because the
   wait's exit always unlinks it (a kill wakes it, and it leaves first).
 - **The family stays alive.** The sleeper takes a pin on the family cell when it joins and drops it when it leaves (MLK3's atomic
   pin), so the cell holding its node is not freed while the node is linked, whatever becomes of the VMO.
@@ -42,7 +42,7 @@ census record 5.1: `VMO` (10) comes before `PI` (13) in `klock::Class`, so `PI` 
 is per-thread locks in the same place. `lent` is recorded in the node. A refused lend (DN1/DN2) leaves the node linked with
 `lent = false` and counts `DONATIONS_REFUSED`, as today.
 
-**Sleep.** `thread::wait_prepared` (OMM1) with `ready = node.woken || own_cell.ending() & 1 != 0`. An interrupt does not end a
+**Sleep.** `thread::wait_prepared` (ODV1 1.5, the plan's one prepare-first sleep) with `ready = node.woken || own_cell.ending() & 1 != 0`. An interrupt does not end a
 fence wait (unchanged).
 
 **End (`ended`), after the walk's last section** (`calls.rs:walk_run`, `:544`): under the family's lock, unlink up to 16 nodes whose
@@ -69,7 +69,10 @@ read under the family's lock only.
 
 ## Allow-list
 
-No `OBJ0` row leaves in this slice by itself (the fault path's full trap and the calls still hold `OBJ0` around these; OMM3). Sites:
+**`OBJ0 memory_wait`** (ORG5's path for a wait reached from inside a call) **leaves in this PR**: OMM1 took the pager waits off it and this ticket the
+fence. `fence_restart` runs under `memory_wait` too, so this PR also takes its sections out: `vmofam::take_need`/`put_need` with no section (MLK3's
+per-thread slots) and `bkl::section(killed_now)` as the lock-free `killed_now()` (ORG4). No call row leaves by itself (the fault path's full trap and the calls still
+hold `OBJ0` around these; OMM3). Sites:
 the entry point `enter@kernel/src/user/fence.rs` leaves the `OBJ0` entry-point list (it no longer takes the lock), and the `OBJ0`
 Sites count drops by `wait`'s two, `enter`'s one and `ended`'s two: 5 (M23 to M25).
 

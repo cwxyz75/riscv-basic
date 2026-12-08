@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: obj0-devices
 blocked_by: [ORG0]
-refs: [ODV0, ODV1, OD325, OD326, OD329, IOMMU-SPEC, SCHED-SMP-SPEC, INVARIANTS D5, docs/records/notes/2026-12-08-obj0-inventory-devices.md, docs/prompts/lock-audit.md]
+refs: [ODV0, ODV1, ORG4, ORG5, OD325, OD326, OD329, OD335, OD337, IOMMU-SPEC, SCHED-SMP-SPEC, INVARIANTS D5, docs/records/notes/2026-12-08-obj0-inventory-devices.md, docs/prompts/lock-audit.md]
 ---
 
 **What.** LA4 sections 5a and 5b for the per-event and per-call paths: `device_interrupt` (`AIA` 3.16 per interrupt, `OBJ0` 1.44),
@@ -129,14 +129,15 @@ held across the three.
 
 ## 4. The calls: `interrupt_ack`, `interrupt_deliver_here`, `object_wait`
 
-All three leave `trap.rs:object_call`'s section (S11, `irq::without(dispatch)` at about line 2250, its list at about line 2381) and the
-`Kenv::irq` sections (S8, `with_caller_opt` = `OBJ0`). They run with no section over a **caller view**: new `user/devcall.rs`,
-`with_caller_view(f)`.
-- It finds the caller with `user::own_pid()` and `user::proc_head(pid, &pin)` (its `HtCell` and job), in an epoch read section
-  (`klock::kdomain::pin`, interrupts off for the pin).
-- It resolves the handle with `ipc::resolve_entry(ht, h, rights)`, as `hot.rs:object_wait_hot` does (line 919).
-- It runs the object step over a `kcore::observe::View` of `obj_shared()` with an answer from `hot::take_answer`. The wakes are delivered
-  as `hot::deliver` does (made `pub(super)`).
+Where each runs today: a wired source's `interrupt_ack` and `interrupt_deliver_here` reach `object_call`'s `bkl::section` (S11, `trap.rs:2258`,
+`wide_sections`' arms at `:2545`); a vector's reach `device_domain_call` and its `Kenv::irq` sections (S8, `with_caller_opt` = `OBJ0`); `object_wait` is
+a direct call that ORG4 already runs with no section, so only its first wait's `AIA` take (`iommu::first_wait`) is this ticket's. After this ticket
+they run on **ORG4's caller with no `OBJ0`** (review M8: one design, ORG4's, not a second one here): the wired arms join ORG4's `free_of_obj0` and run
+through `dispatch_view` with the call's `CallCx`; the vector arms get the same `CallCx` from `device_domain_call` (it builds one as `trap::syscall` does).
+- The caller is `CallCx`'s: `own_pid()`, `proc_head(pid, &pin)` (its `HtCell` and job), in the call's epoch read section.
+- A handle is resolved with `ipc::resolve_entry(ht, h, rights)`, as `hot.rs:object_wait_hot` does (line 919).
+- The object step runs over a `kcore::observe::View` of `obj_shared()` with `CallCx`'s answer; the wakes are delivered and the owed kicks made by
+  ORG4's `call_end`.
 - No pin is held across a wait or a fence.
 
 **`interrupt_ack`, vector** (`ksys::iodomain::interrupt_ack_vector`, line 1534):
@@ -156,7 +157,7 @@ All three leave `trap.rs:object_call`'s section (S11, `irq::without(dispatch)` a
 **`interrupt_ack`, wired** (`trap.rs:interrupt_ack_call`, line 2952):
 - `ipc::interrupt_ack` (the object's `OBJ`), then `aia::aim_and_unmask(irq)` under `IRQSRC(irq)`. **No `move_here`** on the call.
 - If `at[irq]`'s hart is not the calling hart's file, a **source move request**:
-  - `aia::SRC_WANT[irq].store(this_file)`, `aia::SRC_MOVES.set(irq)` (a `PendingSet` over sources), `deferred::DEVICE.post_and_kick()`.
+  - `aia::SRC_WANT[irq].store(this_file)`, `aia::SRC_MOVES.set(irq)` (a `PendingSet` over sources), `deferred::DEVICE.queue_and_kick(&DEVICE_UNIT)`.
   - The device worker moves it (section 5).
   - The source follows the acknowledging hart as before, a little later: the next message may still arrive on the old hart.
   - `SYSCALLS.md`'s `interrupt_ack` text says so.
@@ -165,7 +166,8 @@ All three leave `trap.rs:object_call`'s section (S11, `irq::without(dispatch)` a
 - The quick look stays: one load of `aia::UNPLACED`, and `is_interrupt` over the view.
 - Then, over the view, the object's `VectorRef` (the object's `OBJ`, one take), the route words, and a compare-and-swap of `place` from
   (gen, `placed` 0) to (gen, `placed` 1, `want` = this file).
-- On success: `UNPLACED -= 1`, `aia::PLACE_PENDING.set(n)` (a `PendingSet` over routes), `deferred::DEVICE.post_and_kick()`.
+- On success: `UNPLACED -= 1`, `aia::PLACE_PENDING.set(n)` (a `PendingSet` over routes), `deferred::DEVICE.queue_and_kick(&DEVICE_UNIT)`
+  (ODV1 1.1, 1.2).
 - No `AIA`. No `OBJ0`: `first_wait_vector`'s `Kenv::irq` goes.
 
 **`interrupt_deliver_here`** (both kinds) **stays synchronous**: the call returns OK only when the route is on the calling hart (IOMMU-SPEC
@@ -222,10 +224,11 @@ The routes need no `OBJ0`:
   - A placement whose hold comes after the evacuation's sees DRAINING: the lock's release and acquire order the state store before it.
   - A placement whose hold came before is moved by the evacuation.
 - What still needs `OBJ0` there is the scheduler's half (`offline_refused`, `begin_offline`: thread pins), which is the lifecycle epic's
-  (NOTES (e)).
+  (OLF4).
 
-This slice renames `aia::evacuate_locked` to `aia::evacuate`, drops "the caller holds the object lock" from its doc, and takes `IRQSRC(s)`
-in its `Replaced` arm. `hart_change` keeps calling it inside its `bkl::section` until the lifecycle epic removes that section.
+This slice renames `aia::evacuate_locked` to **`aia::evacuate`**, whose doc now says "the caller holds `AIA`" (in place of "the caller holds the object
+lock"; it asserts it), and takes `IRQSRC(s)` in its `Replaced` arm. `hart_change` keeps calling it inside its `bkl::section` until OLF4 replaces that
+section with a hold of `AIA` (OLF4 calls it `aia::evacuate`, with `AIA` held, after `begin_offline` succeeded).
 
 ## 8. Two-step pairs touched
 
@@ -257,9 +260,8 @@ in its `Replaced` arm. `hart_change` keeps calling it inside its `bkl::section` 
   - `IOMMU INTERRUPT_ACK`, `IOMMU OBJECT_WAIT`;
   - `OBJ0 device_interrupt`, `OBJ0 INTERRUPT_ACK`, `OBJ0 INTERRUPT_DELIVER_HERE`.
 
-  That is 8. It holds on one condition: the registry epic has already made `notify` / `cleanup_dead` free of `OBJ0`, and moved the burials,
-  whose device arms take `AIA` and `IOMMU`, off the calls' tails. OD326 (7) puts that epic first. If the gate run still shows a burial's
-  take on these two calls, those rows become `to go: <the registry epic's burial ticket>`, and the PR says so.
+  That is 8. The burials' `AIA` and `IOMMU` takes are on ORG5's `object_cleanup` path (`exception 3, OD337`) and `notify` has no cleanup since ORG1,
+  so nothing else lands on these paths; a gate take on one of the 8 means this PR is not done.
 - **Added:** `AIA route_work` (exception 3: a route change's second half on the identity's hart). The take moved from `device_interrupt`.
 - **Relabelled:**
   - `IOMMU INTERRUPT_DELIVER_HERE`: `to go: OD326` to `exception 4` (OD328's label for the call);
@@ -270,7 +272,9 @@ in its `Replaced` arm. `hart_change` keeps calling it inside its `bkl::section` 
 ## Requirements from other epics (fix plan, 2026-12-08)
 
 Collected from the planners' cross-epic notes; each is part of this ticket.
-- **`aia::evacuate_locked`** must be callable with `AIA` already held by `thread.rs:hart_change` (OLF4). After this ticket `hart_change`'s `bkl::section` covers only the scheduler half (`offline_refused`, `begin_offline`); routes need no `OBJ0` (LA4 Q2).
+- **`aia::evacuate`** (renamed from `evacuate_locked` here) is called with `AIA` held by `thread.rs:hart_change` (OLF4). After this ticket
+  `hart_change`'s `bkl::section` covers only the scheduler half (`offline_refused`, `begin_offline`); routes need no `OBJ0` (LA4 Q2).
+- **Suite tests** of this ticket that assert "no global lock" run ORG5's `census_noise()` in their window.
 
 ## Acceptance, written first
 

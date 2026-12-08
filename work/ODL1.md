@@ -8,7 +8,7 @@ complexity: M
 change_risk: H
 epic: obj0-delete
 blocked_by: [IPF0]
-refs: [ODL0, ORG0, OLF0, OLF2, LA3, LA6, OD326, OD330, docs/records/notes/2026-12-08-obj0-inventory-registry.md, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md]
+refs: [ODL0, ORG0, ORG4, OLF0, OLF2, OLF3, MLK4, LA3, LA6, OD326, OD330, OD337, docs/records/notes/2026-12-08-obj0-inventory-registry.md, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md]
 ---
 
 **What.** Every take of `OBJ0` that the area epics leave, by their umbrellas' lists. Start by regenerating the list:
@@ -27,9 +27,21 @@ The site uses that accessor; nothing is invented here.
   record at a time, under that record's own lock where it reads more than one field. A diagnostic may see a torn total across records; each
   record is self-consistent. `try_process_name` loses its `bkl::try_lock` (an epoch lookup by pid cannot block). G12 `with_objs` is
   `user::objs()` with no section (ORG4).
-- **The kernel-mode trap's `bkl::lock` pair** (`arch/riscv64/trap.rs:trap_handler_inner`, the final `else`; LA6 F4, OLF2 2): a kernel-mode
-  exception that is not a page fault is a kernel bug. It prints and panics through the panic console (no lock), as a page fault in the kernel
-  does since MLK4. No lock is taken.
+- **The kernel-mode trap's `bkl::lock` pair** (`arch/riscv64/trap.rs:trap_handler_inner`, the final `else`, `:678-697`; LA6 F4, OLF2 2). What
+  reaches it from kernel mode, by reading `trap_body` (`:836`) and its kernel branch (`:855-900`):
+  - **A kernel page fault** (cause 12, 13, 15 from S-mode): the self-tests' lazy kernel regions (`selftest.rs:485` `lazy_commit_on_read`, `:506`
+    `lazy_commit_on_write`) and the expected faults of the probes (`expected_here()`). Its handler is kept as it is: a stale entry is flushed and
+    retried with no lock; otherwise it takes `Session::kernel_as` (`vmofam.rs:500`): `KASPACE` (class `KSTACK`, instance 2, `kmem.rs:539`), then the
+    memory leaves the fault needs (frames from the hart's cache, `PALLOC` and `HEAP` only in a refill, MLK1/MLK2/MLK4). **Why the interrupted code
+    cannot hold one of them:** every class the handler takes is at or after `VMO` in the order, and the handler already refuses, with a fatal report, a
+    fault taken while the hart holds any lock of class `VMO` or later (`trap.rs:866`, `bkl::violates(Class::Vmo)`; this check moves to
+    `klock::held::violates` here, since ODL2 deletes `bkl.rs`). A lock before `VMO` held by the interrupted code (an `OBJ`, an `HT`) is below what
+    the handler takes, which the order allows. It runs with interrupts off and reaches no switch point. Its census path is the interrupted code's
+    (MLK4 item 4). So the pair goes and nothing replaces it; the self-tests that fault touch their lazy regions with no lock held (checked: the two
+    above take none), and a self-test that faulted under a memory lock would be a kernel bug the fatal report names.
+  - **Any other kernel-mode exception** (an illegal instruction, a misaligned access, a breakpoint in the kernel): a kernel bug. It prints and panics
+    through the panic console, which takes no lock.
+  No lock is taken by the trap itself; `trap_body`'s kernel branch is called with nothing taken around it.
 - **`reschedule`'s re-take (LA6 G2).** With no caller holding `OBJ0` (ODL1 runs after every area epic), `bkl::release_all` and `reacquire`
   around the switch have nothing to release: delete both, and the debug check that no lock is held across a switch (`klock`'s held-lock
   checker) is the guard.
@@ -41,8 +53,8 @@ The site uses that accessor; nothing is invented here.
   under the epoch, as the diagnostics above. `debug_stat` stays administrative (OD330 (2)), but it takes no `OBJ0`.
 - **The `other_kernel_thread` rows** (the self-tests' threads): go with the self-tests.
 
-**Allow-list.** Every remaining `OBJ0` row goes: `boot`, `other_kernel_thread`, `DEBUG_STAT`, `idle` (if OLF left it) and any row an area
-umbrella relabelled `to go: ODL0`. The Sites count for `OBJ0` reaches 0 except `bkl.rs`'s own definitions, which ODL2 deletes.
+**Allow-list.** Every remaining `OBJ0` row goes: `boot`, `other_kernel_thread`, `DEBUG_STAT` (ORG4's relabel), `timer_interrupt` (OLF3's relabel:
+the timer probes, E4). No other `OBJ0` row is left by the area epics (each named its rows' removing tickets); `idle` went in OLF4. The Sites count for `OBJ0` reaches 0 except `bkl.rs`'s own definitions, which ODL2 deletes.
 
 **Acceptance, written first.**
 - The kernel test `census_boot_takes_no_global_lock`: `debug_stat` 351 to 353 read the `boot` path's `OBJ0` cell after boot: 0. Fails today.

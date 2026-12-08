@@ -12,11 +12,11 @@ of the IPC and synchronisation program (eleven since 2026-12-06, twelve with `lo
 | `lock-audit` | `work/LA0.md` | kernel | `obj-split` has landed (OD326; read `docs/prompts/lock-audit.md` too) |
 | `ledger-scale` | `work/LGS0.md` | kernel | `lock-audit` has landed and its census record (LA7) is on `main` |
 | `mem-locks` | `work/MLK0.md` | kernel | `ledger-scale` has landed |
-| `obj0-registry` | `work/ORG0.md` | kernel | `mem-locks` has landed (OD330, OD331; its first child is the deferred-work worker, ODV1) |
+| `thread-tables` | `work/TTB0.md` | kernel | `mem-locks` has landed (OD334; moved before the `OBJ0` area epics by OD337 (1)) |
+| `obj0-registry` | `work/ORG0.md` | kernel | `thread-tables` has landed (OD330, OD331, OD337; its first children are the census paths, ORG5, and the deferred-work worker, ODV1) |
 | `obj0-devices` | `work/ODV0.md` | kernel | `obj0-registry` has landed (OD332) |
 | `obj0-memory` | `work/OMM0.md` | kernel | `obj0-devices` has landed (OD333) |
-| `thread-tables` | `work/TTB0.md` | kernel | `obj0-memory` has landed (OD334) |
-| `obj0-lifecycle` | `work/OLF0.md` | kernel | `thread-tables` has landed (OD334) |
+| `obj0-lifecycle` | `work/OLF0.md` | kernel | `obj0-memory` has landed (OD334, OD337) |
 | `ipc-fast` | `work/IPF0.md` | kernel | `obj0-lifecycle` has landed |
 | `obj0-delete` | `work/ODL0.md` | kernel | `ipc-fast` has landed (OD326 (7): `OBJ0` deleted, the allow-list holds only exceptions) |
 | `libc-scale` | `work/LSC0.md` | userspace | now, beside the kernel epics |

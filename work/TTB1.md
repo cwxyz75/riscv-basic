@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: H
 epic: thread-tables
-blocked_by: [OMM0]
-refs: [TTB0, OD315, OD326, OD276, LA6, LA7, CNT1, TR1, PK1, PK2, K3, K6, X3, GP1, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/sync-scale.md, docs/prompts/lock-audit.md]
+blocked_by: [MLK0]
+refs: [TTB0, OD315, OD326, OD276, OD337, LA6, LA7, CNT1, TR1, PK1, PK2, K3, K6, X3, GP1, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/sync-scale.md, docs/prompts/lock-audit.md]
 ---
 
 **What.** OD315 (8) and SCHED-SMP-SPEC amendment 2026-12-06 (e) ("`TT` is not taken by a switch, a reap or a wake. Records are found under an
@@ -123,7 +123,12 @@ deleted, `SYSCALL_n` (51), `return_tail`, `fp_trap`, `timer_interrupt`, `device_
 `PROCESS_CREATE` lose their rows: a dying thread's record is removed by the reap on `switch_reap`, not on the call.) The Sites row's count falls
 from 44 to the new entry points' count (`ttab` insert and remove: the PR states the number).
 
-**From the memory epic (OD333).** `user::Caller` (OMM3) is built from `thread::user_binding`: one `TT` read per memory call, which this ticket's epoch lookup removes. `thread::interrupt_pending` and `thread::set_interrupt` (OMM1's `KThread::interrupt`) stay lock-free when the records move. From the registry epic (OD331): `UThread::call`, `UserState::room_waits` and `Observers::idx` no longer exist (do not bring them back); the observer record index (`set_obs_rec`/`obs_rec`) stays readable with no lock from the thread and from `obs_retire`; `prepare_block_on`, `cancel_block_on` and `sleep_until_on` stay callable with interrupts off and nothing held (ORG4's wait protocol).
+**What the later epics use from here (OD337 (1): this epic now runs before the `OBJ0` area epics).** The running thread's own record through
+`PerHart::running_rec` with no lookup and no lock: `user_binding`, `own_pid` (never 0 for a user thread, unlike the hart's `cur_pid`), `current_space`;
+any other thread's record by `ttab::get` under a pin, with no `TT`. ORG4's `CallCx` takes the caller's pid from `own_pid`; OMM3 builds on `CallCx`;
+TTB3 puts the user part and the interrupt flag in the record. The observer record index (`set_obs_rec`/`obs_rec`) stays readable with no lock from the
+thread and from `obs_retire`; `prepare_block_on`, `cancel_block_on` and `sleep_until_on` stay callable with interrupts off and nothing held (ODV1's
+`wait_prepared`, ORG4's wait protocol).
 
 **Acceptance, written first.**
 - Host: `klock/tests/ttab_model.rs`: random inserts, removes and lookups against a `BTreeMap` reference; every lookup answers what the reference

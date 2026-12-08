@@ -19,13 +19,14 @@ and SCHED-SMP-SPEC's amendment (c)). Once the lock is split, this epic builds th
   hook;
 - a shared futex's wait and wake leave the global lock, so `rt::ring` doorbells (SIO1) take no lock of one instance.
 
-It starts when `obj-split` has landed. When it lands, FZ1 is unblocked by this program.
+It starts when `obj0-lifecycle` has landed (OLF0; OD337 (1)'s order: ledger-scale, mem-locks, thread-tables, registry, devices, memory,
+lifecycle, then this epic, then `obj0-delete`). When `obj0-delete` lands after it, FZ1 is unblocked by this program.
 
 ## The children, in order
 
 | # | Item | What | Size (lines of diff) | Review | Blocked by |
 |---|---|---|---|---|---|
-| 1 | IPF1 | `channel_call` in two sections; the reply-and-wait call (ABI); `rt::service::run` uses it and `port_wait_many` | 900-1400 | **Fable** | none (the epic starts after OSP0) |
+| 1 | IPF1 | `channel_call` in two sections; the reply-and-wait call (ABI); `rt::service::run` uses it and `port_wait_many` | 900-1400 | **Fable** | none (the epic starts after OLF0) |
 | 2 | IPF2 | A port's waiters by priority then LIFO; the concurrency limit (ABI) and the scheduler hook | 1000-1500 | **Fable**; **smoke by hand after it** | IPF1 |
 | 3 | IPF3 | Shared futex wait and wake with no lock of one instance | 500-900 | **Fable** | IPF2 |
 
