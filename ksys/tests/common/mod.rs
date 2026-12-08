@@ -94,6 +94,8 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
     let mut aspace = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
+    // (the heads made now, in setup: the ledger makes them at the first reach, and no call under test may be the one that allocates them)
+    let _ = jobs.heads_shared();
     let rw = vmos.create(&mut jobs, 16);
     aspace
         .map_region(&mut vmos, BASE, 16, rw, 0, Perms::RW.user())
@@ -438,7 +440,12 @@ pub fn cleanup_keep(w: &mut World) {
                 KObj::Vmo(id) => {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
                 }
-                KObj::Job(j) => ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j),
+                KObj::Job(j) => {
+                    assert!(
+                    ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
+                }
                 KObj::IoDomain(d) => w.io_dead.push(d),
                 KObj::Interrupt(i) => {
                     if let Some(v) = i.vector {

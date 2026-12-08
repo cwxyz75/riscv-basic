@@ -807,7 +807,7 @@ fn close_in(w: &mut common::procs::ProcWorld, h: u64) {
     }
     for dead in w.us.objs.drain_dead() {
         if let kcore::ipc::KObj::Job(j) = dead {
-            ipc::job_object_gone(&mut w.us.objs, &mut w.jobs, &j);
+            ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j);
         }
     }
 }

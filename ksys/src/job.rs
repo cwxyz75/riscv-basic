@@ -172,6 +172,22 @@ pub fn process_left_job(
     ipc::job_direct_down(objs, jobs.heads(), job);
 }
 
+/// A job object's destruction (JBO1, JBO2): the owner's cleanup of a buried `KObj::Job` (the kernel's `bury`, the host harnesses'). The object's steps
+/// (`ipc::job_object_gone`: its exception channel end out of the dead body with the head's bit, the head's name, its use of the record, its parent's
+/// count), then that end closed on the kernel's table (`close_bounded`: what a channel with queued messages leaves owed is paid by the cleanup's
+/// caller, KW1; the kernel asks the collector for it). So a job's channel never outlives its object, which lives while a handle, a process of the job or
+/// a live child job object holds it.
+/// Allocates nothing (KT9).
+pub fn job_object_destroyed(
+    us: &mut crate::UserState,
+    jobs: &mut dyn kcore::job::JobsAt,
+    j: &ipc::JobObj,
+) {
+    if let Some(end) = ipc::job_object_gone(&mut us.objs, jobs, j) {
+        let _ = us.ktable.close_bounded(&mut us.objs, end);
+    }
+}
+
 /// `job_set_nonpaged(swap, job)` (T323, OD253): set the job's NONPAGED flag. `swap` must be a swap resource handle with MANAGE (BAD_HANDLE, WRONG_TYPE,
 /// ACCESS_DENIED: the root resource is not one), `job` a job handle with SET_LIMITS. The flag is the job's own and is never cleared; a job is NONPAGED
 /// while it or any ancestor has it set. The handles are checked in that order, and nothing changes on an error; setting it again changes nothing.

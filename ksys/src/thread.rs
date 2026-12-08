@@ -342,7 +342,7 @@ fn spawn_room(
     pid: u64,
     with_object: bool,
 ) -> Result<Option<kcore::fbox::FBox<crate::exception::ExcRoom>>, Status> {
-    if !crate::exception::covered(us, jobs, pid) {
+    if !crate::exception::covered(us, pid) {
         return Ok(None);
     }
     crate::exception::room_make(us, jobs, pid, with_object).map(Some)

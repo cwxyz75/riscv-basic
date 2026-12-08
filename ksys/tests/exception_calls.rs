@@ -64,6 +64,8 @@ fn world() -> W {
     let kernel = PageTable::new(&mut mm).unwrap();
     let mut us = UserState::new();
     let mut jobs = kcore::job::Jobs::new();
+    // (the state's job heads are the ledger's, as the kernel shares them: delivery reads them with no lock, JBO1, JBO2)
+    us.job_heads = jobs.heads_shared().clone();
     let child = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, JobId::ROOT));
     ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, child));
@@ -104,6 +106,11 @@ fn world() -> W {
     )
     .unwrap()
     .0;
+    // (process 2 counts in the child job, as `process_create`'s admission counts it: the job's object lives while the process does, JBO1)
+    ipc::job_direct_up(&mut us.objs, jobs.heads(), child).unwrap();
+    jobs.charge(child, kcore::job::Resource::Processes, 1)
+        .unwrap();
+    jobs.retain(child);
     W {
         us,
         jobs,
@@ -381,26 +388,30 @@ fn closing_the_last_exception_handle_is_next_and_a_dead_process_discards_its_exc
     );
 }
 
-/// OSP5 item 4 (OD316): a job's exception channel is the job's own state, in its record under the job's lock, not an index of the object domain: the
-/// kernel's end is found through the job (and only that job), a second job of the same tree has none, a second job object of the same job names the
-/// same channel, and the reap takes it out of the record and closes it.
+/// JBO2 (Q-JOBEXC (b), OD316): a job's exception channel end is its one object's (`JobObj::exc`, under the object's `OBJ`), mirrored in the job's
+/// head (bit 0 of `exc_state`, counted in `with_channel`): found through the job (and only that job), the same through a second handle to the object,
+/// kept while the process keeps the object when every handle to it is closed, and taken out of the object by the reap and closed.
 #[test]
-fn a_job_s_exception_channel_end_is_the_job_s_own_state() {
+fn a_job_s_exception_channel_end_is_in_its_object() {
     let mut w = world();
-    assert_eq!(w.jobs.exc_channel(w.child), None);
+    let obj = w.jobs.heads().obj(w.child).expect("the job's object");
+    let root_obj = w.jobs.heads().obj(JobId::ROOT).expect("the root's object");
+    assert_eq!(ipc::job_exc(&w.us.objs, obj), None);
+    assert!(!w.jobs.heads().has_channel(w.child) && !w.jobs.heads().any_channel());
     let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
-    let end = w.jobs.exc_channel(w.child).expect("the job keeps its end");
+    let end = ipc::job_exc(&w.us.objs, obj).expect("the job's object keeps its end");
     assert!(
         w.us.ktable.get(end).is_ok(),
         "a handle in the kernel's table"
     );
-    assert_eq!(
-        w.jobs.exc_channel(JobId::ROOT),
-        None,
+    assert!(w.jobs.heads().has_channel(w.child), "the head's bit is set");
+    assert_eq!(w.jobs.heads().channel_count(), 1, "and counted");
+    assert!(
+        ipc::job_exc(&w.us.objs, root_obj).is_none() && !w.jobs.heads().has_channel(JobId::ROOT),
         "another job has none"
     );
     assert_eq!(
-        w.jobs.exc_channels().collect::<Vec<_>>(),
+        exception::job_channels(&w.us, &mut w.jobs),
         vec![(w.child, end)]
     );
     // (a second handle to the job's one object (JBO1): the channel is the job's, so it is there, and a second channel is refused while the first is read)
@@ -418,27 +429,126 @@ fn a_job_s_exception_channel_end_is_the_job_s_own_state() {
         exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(jh2)),
         Err(Status::BadState)
     );
-    // (the job objects go: the channel stays the job's, as SYSCALLS.md says: it goes when its user end is closed)
+    // (every handle to the job goes: its process keeps its object, and so its channel)
     for h in [w.jh, jh2] {
-        w.us.procs
-            .get_mut(&1)
-            .unwrap()
-            .handles
-            .held_mut()
-            .close(&mut w.us.objs, Handle(h))
-            .unwrap();
+        w.close(h);
     }
-    assert_eq!(w.jobs.exc_channel(w.child), Some(end));
-    w.us.procs
-        .get_mut(&1)
-        .unwrap()
-        .handles
-        .held_mut()
-        .close(&mut w.us.objs, Handle(jch))
-        .unwrap();
+    w.cleanup();
+    assert_eq!(ipc::job_exc(&w.us.objs, obj), Some(end));
+    w.close(jch);
     exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
-    assert_eq!(w.jobs.exc_channel(w.child), None, "the job's end went");
+    assert_eq!(ipc::job_exc(&w.us.objs, obj), None, "the job's end went");
+    assert!(
+        !w.jobs.heads().has_channel(w.child) && w.jobs.heads().channel_count() == 0,
+        "the head's bit and count with it"
+    );
     assert!(w.us.ktable.get(end).is_err(), "and it is closed");
+}
+
+/// JBO2: the reap finds a closed job channel through the KSC4 log (the tag: the job's index) and through the fallback scan of the heads (a log that
+/// lost an entry), and takes the end out of the job's object; an end replaced since its peer closed is not taken, through either path, and the take
+/// itself compares the end (`ipc::job_take_exc`: a stale end leaves the object's alone).
+#[test]
+fn a_closed_job_channel_is_reaped_from_its_object() {
+    let mut w = world();
+    let obj = w.jobs.heads().obj(w.child).unwrap();
+    for scan in [false, true] {
+        // the log's path, then the scan's
+        let jch =
+            exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+        let end = ipc::job_exc(&w.us.objs, obj).unwrap();
+        w.close(jch);
+        assert_eq!(
+            exception::closed_job_channels_scan(&w.us, &mut w.jobs),
+            vec![w.child],
+            "the scan finds it"
+        );
+        if scan {
+            while w
+                .us
+                .objs
+                .closed_take(kcore::object::CLOSE_JOB_EXC)
+                .is_some()
+            {}
+            w.us.objs.closed_overflow_mark(kcore::object::CLOSE_JOB_EXC);
+        } else {
+            assert_eq!(
+                exception::closed_job_channels_indexed(&w.us, &mut w.jobs),
+                vec![w.child],
+                "the log names it"
+            );
+        }
+        exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+        assert_eq!(
+            ipc::job_exc(&w.us.objs, obj),
+            None,
+            "scan {scan}: taken out"
+        );
+        assert!(w.us.ktable.get(end).is_err(), "scan {scan}: and closed");
+        assert!(!w.jobs.heads().any_channel());
+    }
+    for scan in [false, true] {
+        // a channel whose user end closed, replaced by a new one before the reap: the new end stays
+        let old =
+            exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+        let old_end = ipc::job_exc(&w.us.objs, obj).unwrap();
+        w.close(old);
+        let new =
+            exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+        let new_end = ipc::job_exc(&w.us.objs, obj).unwrap();
+        assert_ne!(new_end, old_end);
+        assert!(
+            w.us.ktable.get(old_end).is_err(),
+            "the replaced end was closed by the call"
+        );
+        if scan {
+            w.us.objs.closed_overflow_mark(kcore::object::CLOSE_JOB_EXC);
+        }
+        exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+        assert_eq!(
+            ipc::job_exc(&w.us.objs, obj),
+            Some(new_end),
+            "scan {scan}: the replacement stays"
+        );
+        // the take compares: the stale end takes nothing
+        assert!(!ipc::job_take_exc(&w.us.objs, w.jobs.heads(), obj, old_end));
+        // and so does the install: a set that expects the stale end is BAD_STATE and changes nothing
+        assert_eq!(
+            ipc::job_set_exc(&w.us.objs, w.jobs.heads(), obj, (Some(old_end), None)),
+            Err(Status::BadState)
+        );
+        assert_eq!(ipc::job_exc(&w.us.objs, obj), Some(new_end));
+        assert!(w.jobs.heads().has_channel(w.child));
+        w.close(new);
+        exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
+        assert_eq!(ipc::job_exc(&w.us.objs, obj), None);
+    }
+}
+
+/// JBO2: a thread spawn in a process under two jobs with channels counts the levels that cover it from the job heads with no lock: no object's lock
+/// (no slot take) and no ledger (`covered` and the count under it, `levels`, have no `JobsAt` to take).
+#[test]
+fn the_levels_of_a_spawn_take_no_job_object_and_no_ledger_lock() {
+    let mut w = world();
+    let _rch =
+        exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.root)).unwrap();
+    let _jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    let before = kcore::order::slot_takes();
+    assert!(exception::covered(&w.us, 2));
+    assert_eq!(
+        kcore::order::slot_takes(),
+        before,
+        "the levels are read with no object's lock"
+    );
+    // (the counter is live: a read of the job's end under its object's lock counts one take)
+    let obj = w.jobs.heads().obj(w.child).unwrap();
+    let before = kcore::order::slot_takes();
+    assert!(ipc::job_exc(&w.us.objs, obj).is_some());
+    assert_eq!(
+        kcore::order::slot_takes(),
+        before + 1,
+        "a slot take is counted"
+    );
 }
 
 #[test]
@@ -446,11 +556,11 @@ fn a_job_channel_whose_user_end_closed_is_reaped_so_nothing_is_left() {
     let mut w = world();
     let before = w.us.ktable.objects().count();
     let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
-    // (OSP5 item 4: the kernel's end is the job's own state, in its record)
-    assert_eq!(w.jobs.exc_channels().count(), 1);
+    // (JBO2: the kernel's end is the job's object's)
+    assert_eq!(exception::job_channels(&w.us, &mut w.jobs).len(), 1);
     // the user end is open: nothing to reap
     exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
-    assert_eq!(w.jobs.exc_channels().count(), 1);
+    assert_eq!(exception::job_channels(&w.us, &mut w.jobs).len(), 1);
     w.us.procs
         .get_mut(&1)
         .unwrap()
@@ -459,7 +569,7 @@ fn a_job_channel_whose_user_end_closed_is_reaped_so_nothing_is_left() {
         .close(&mut w.us.objs, Handle(jch))
         .unwrap();
     exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
-    assert!(!w.jobs.any_exc_channel(), "the job's end goes");
+    assert!(!w.jobs.heads().any_channel(), "the job's end goes");
     // (thread 5 of the job's process holds the room for its exceptions, with the kernel's handle to its object, until it ends: T257)
     assert_eq!(
         w.us.ktable.objects().count(),
@@ -820,4 +930,101 @@ fn the_index_of_dead_job_channels_equals_the_scan_after_random_operations() {
     }
     assert!(reaped > 3, "the run reaped some channels ({reaped})");
     assert!(!w.us.objs.closed_overflow_take(kcore::object::CLOSE_JOB_EXC));
+}
+
+impl W {
+    /// Process 1 closes `h`.
+    fn close(&mut self, h: u64) {
+        self.us
+            .procs
+            .get_mut(&1)
+            .unwrap()
+            .handles
+            .held_mut()
+            .close(&mut self.us.objs, Handle(h))
+            .unwrap();
+    }
+
+    /// The objects destroyed, cleaned up as the kernel's `bury` does, and the deferred credits settled.
+    fn cleanup(&mut self) {
+        for _ in 0..3 {
+            for dead in self.us.objs.drain_dead() {
+                if let ipc::KObj::Job(j) = dead {
+                    ksys::job_object_destroyed(&mut self.us, &mut self.jobs, &j);
+                }
+            }
+        }
+        while !self.us.objs.release_step(kcore::object::RELEASE_UNITS) {}
+        ipc::settle(&mut self.us.objs, &mut self.jobs);
+    }
+
+    /// Process 2 ends, as the kernel's teardown ends it: its thread goes, then its count in its job (`ksys::process_left_job`), then the cleanup.
+    fn process_2_ends(&mut self) {
+        self.us.unregister_thread(5, &mut self.jobs);
+        let p = self.us.procs.remove(&2).unwrap();
+        self.jobs.remove_member(p.job, 2);
+        ksys::process_left_job(&mut self.us.objs, &mut self.jobs, p.job, |_| {});
+        self.cleanup();
+    }
+}
+
+/// JBO2 (Q-JOBEXC (b)): a job's exception channel lives as long as the job's object, which its processes hold: with every handle to J closed, a fault of
+/// J's process still reaches J's channel; when the process ends, the object goes and the channel's kernel end with it, so the handler's end reads
+/// PEER_CLOSED, and once the handler closes it the channel's charge is back and J's record goes.
+#[test]
+fn a_job_channel_outlives_the_job_handles() {
+    let mut w = world();
+    let jch = exception::exception_channel(&mut w.us, &mut w.jobs, 1, Target::Job(w.jh)).unwrap();
+    let obj = w.jobs.heads().obj(w.child).expect("the job's object");
+    w.close(w.jh);
+    w.cleanup();
+    assert!(w.us.objs.is_alive(obj), "the process keeps J's object");
+    assert!(exception::deliver(
+        &mut w.us,
+        &mut w.jobs,
+        2,
+        5,
+        &FAULT,
+        None
+    ));
+    exception::stop_thread(&mut w.us, 5);
+    let (data, h) = w.read(jch);
+    assert_eq!(
+        data.len(),
+        abi::exception::MESSAGE_BYTES,
+        "the fault reached J's channel"
+    );
+    assert!(matches!(
+        exception::exception_resume(&mut w.us, &mut w.jobs, 1, h[1].0, abi::exception::RETRY),
+        Ok(Resolved::Retry { tid: 5, .. })
+    ));
+    for x in h {
+        w.close(x.0);
+    }
+    w.process_2_ends();
+    assert!(!w.us.objs.is_alive(obj), "J's object goes with its process");
+    let p1 = w.us.procs.get_mut(&1).unwrap();
+    assert_eq!(
+        ipc::channel_read_in(
+            &mut w.us.objs,
+            p1.handles.held_mut(),
+            Handle(jch),
+            64,
+            4,
+            &mut w.jobs,
+        )
+        .err(),
+        Some(ipc::ReadError::Status(Status::PeerClosed)),
+        "the kernel's end went with the object"
+    );
+    assert!(
+        w.jobs.usage(w.child).is_some(),
+        "the channel's charge holds J's record"
+    );
+    w.close(jch);
+    w.cleanup();
+    assert!(
+        w.jobs.usage(w.child).is_none(),
+        "the channel's charge is back and J's record goes"
+    );
 }

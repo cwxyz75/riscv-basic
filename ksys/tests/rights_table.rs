@@ -113,6 +113,8 @@ fn pw() -> PW {
         mm,
         tlb: Tlb,
     };
+    // (the state's job heads are the ledger's, as the kernel shares them, JBO2)
+    w.us.job_heads = w.jobs.heads_shared().clone();
     map_region(&mut w, 2, CODE, Perms::RX);
     map_region(&mut w, 2, CODE + 0x10_000, Perms::RW);
     map_region(&mut w, 1, REC, Perms::RW);

@@ -268,7 +268,14 @@ fn close_job_and_make_another(
         }
         for dead in r.drain_dead() {
             if let KObj::Job(j) = dead {
-                kcore::ipc::job_object_gone(&mut r, &mut Ledger(jobs.clone(), heads.clone()), &j);
+                assert!(
+                    kcore::ipc::job_object_gone(
+                    &mut r,
+                    &mut Ledger(jobs.clone(), heads.clone()),
+                    &j,
+                ).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
             }
         }
         kcore::ipc::settle(&mut r, &mut Ledger(jobs.clone(), heads.clone()));

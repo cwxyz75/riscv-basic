@@ -379,7 +379,12 @@ fn armed_cleanup(w: &mut World) {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
             }
-            kcore::ipc::KObj::Job(j) => kcore::ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j),
+            kcore::ipc::KObj::Job(j) => {
+                assert!(
+                    kcore::ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
+            }
             _ => {}
         }
     }
@@ -661,7 +666,12 @@ fn pworld() -> PW {
         procs,
         mm,
         vmos: kcore::aspace::Vmos::new(),
-        jobs: kcore::job::Jobs::new(),
+        jobs: {
+            // (the heads made in setup: no call under test may be the one that allocates them)
+            let j = kcore::job::Jobs::new();
+            let _ = j.heads_shared();
+            j
+        },
     }
 }
 
@@ -719,7 +729,10 @@ impl PW {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
                     }
                     kcore::ipc::KObj::Job(j) => {
-                        kcore::ipc::job_object_gone(&mut self.objs, &mut self.jobs, &j)
+                        assert!(
+                    kcore::ipc::job_object_gone(&mut self.objs, &mut self.jobs, &j).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
                     }
                     _ => {}
                 }
@@ -987,6 +1000,8 @@ fn uworld(created: bool) -> UW {
     ksys::put_process(&mut us.procs, 2, pprocess(&mut mm, &kernel, 2));
     let mut vmos = kcore::aspace::Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
+    // (the state's job heads are the ledger's, as the kernel shares them: delivery reads them with no lock, JBO2)
+    us.job_heads = jobs.heads_shared().clone();
     for pid in [1, 2] {
         jobs.reserve_member(kcore::job::JobId::ROOT).unwrap();
         jobs.add_member(kcore::job::JobId::ROOT, pid);
@@ -1042,7 +1057,7 @@ impl UW {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
                     }
                     kcore::ipc::KObj::Job(j) => {
-                        kcore::ipc::job_object_gone(&mut self.us.objs, &mut self.jobs, &j)
+                        ksys::job_object_destroyed(&mut self.us, &mut self.jobs, &j)
                     }
                     _ => {}
                 }
@@ -1587,7 +1602,7 @@ fn uscenarios() -> Vec<UScenario> {
                 (
                     |w, _| {
                         ksys::exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
-                        if w.jobs.any_exc_channel() {
+                        if w.jobs.heads().any_channel() {
                             return Err(abi::status::Status::BadState);
                         }
                         Ok(())
@@ -1596,6 +1611,56 @@ fn uscenarios() -> Vec<UScenario> {
                 )
             },
             class: Class::N,
+            teardown: |_| {},
+        },
+        // JBO2 (KT9): a job object with an exception channel is destroyed (its last handle closed, no process counted in it): the owner's cleanup takes
+        // the end out of the dead body with the head's bit and closes it, allocating nothing
+        UScenario {
+            name: "job_object_destroyed_with_channel",
+            created: false,
+            setup: |w| {
+                let p = w.us.procs.get_mut(&1).unwrap();
+                let h = kcore::ipc::job_object_create(
+                    &mut w.us.objs,
+                    p.handles.held_mut(),
+                    kcore::job::JobId::ROOT,
+                    abi::rights::Rights::JOB,
+                    &mut kcore::ipc::Quota::new(
+                        &mut w.jobs,
+                        kcore::job::Payer::unpoliced(kcore::job::JobId::ROOT),
+                    ),
+                )
+                .unwrap();
+                let ch = ksys::exception::exception_channel(
+                    &mut w.us,
+                    &mut w.jobs,
+                    1,
+                    ksys::exception::Target::Job(h.0),
+                )
+                .unwrap();
+                let p = w.us.procs.get_mut(&1).unwrap();
+                p.handles.held_mut().close(&mut w.us.objs, h).unwrap();
+                (
+                    |w, _| {
+                        let mut dead = w.us.objs.drain_dead();
+                        for o in dead.drain_all() {
+                            if let kcore::ipc::KObj::Job(j) = o {
+                                ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j);
+                            }
+                        }
+                        w.us.objs.recycle(dead);
+                        if w.jobs.heads().any_channel()
+                            || w.jobs.heads().obj(kcore::job::JobId::ROOT).is_some()
+                        {
+                            return Err(abi::status::Status::BadState);
+                        }
+                        Ok(())
+                    },
+                    ch,
+                )
+            },
+            class: Class::N,
+            // (the handler's end, which reads PEER_CLOSED now, goes with process 1's handles)
             teardown: |_| {},
         },
     ]
@@ -1769,9 +1834,7 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
             }
-            kcore::ipc::KObj::Job(j) => {
-                kcore::ipc::job_object_gone(&mut w.us.objs, &mut w.jobs, &j)
-            }
+            kcore::ipc::KObj::Job(j) => ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j),
             _ => {}
         }
     }

@@ -415,11 +415,6 @@ pub struct Jobs {
     /// `job_kill` and a job's exception channel visit, in id order, so that neither walks every process of the system. Kept by `add_member` and
     /// `remove_member`; beside the records (not in them), so that a record stays under the stack limit of KT13. Empty for a slot with no job.
     members: crate::chunkvec::ChunkVec<crate::fmap::FSet<u64>>,
-    /// For each record's slot, the kernel's end of that job's exception channel (EX2; a handle in the kernel's own table), while the job has one: the
-    /// job's own state, under the lock the job's record is under (OSP5 item 4, OD316: `JOBS` until `ledger-scale` gives each job its own). Beside the
-    /// records like `members` (KT13); its slot is made with the record's, so arming and clearing it allocates nothing (KT9). The channel is charged to
-    /// the job and holds a use of it, so the record outlives the handle.
-    exc: crate::chunkvec::ChunkVec<Option<abi::Handle>>,
     free: crate::chunkvec::ChunkVec<u32>,
     live: usize,
     /// The machine's commit limit in pages (OD192): the most the root job's page usage may be, RAM frames less the kernel's own reserve (`UNLIMITED` until
@@ -456,15 +451,16 @@ pub struct Jobs {
     swap: Vec<SwapArea>,
     /// The slots of the areas that are alive: what the commit limit counts beyond RAM (KERNEL-V1-SPEC 4.7 as amended 2026-12-01).
     swap_commit: u64,
-    /// How many jobs have an exception channel (`Rec::exc`): a fault's look up its job's ancestors is skipped when none has (EX2).
-    exc_count: usize,
     /// The slots of the areas that died, in all (T324): the commit they backed may stand above the limit for ever (a later charge is refused), so the ledger's
     /// L4 allows that much unbacked commit.
     swap_lost: u64,
     /// The job heads (JBO1, OD336 (3), `crate::jobhead`): made with the ledger, outside it and outside any lock. The ledger writes a head's `parent` and
     /// `obj` under its own lock (`create`, `object_made`, `object_gone`) and resets it when the record is freed (`release`); every other reader and writer
-    /// reaches the heads with no lock (`JobsAt::heads`; the kernel keeps a share for good, `kmem::job_heads`).
-    heads: alloc::sync::Arc<crate::jobhead::JobHeads>,
+    /// reaches the heads with no lock (`JobsAt::heads`; the kernel keeps a share for good, `kmem::job_heads`). Made at the first reach (`heads_shared`),
+    /// not by `new`: a scratch ledger that never names a job's object (the pure tests' convenience calls, one per call, under loom too) makes none of the
+    /// `MAX_JOBS` heads. The kernel takes its share at boot, and every host world that uses the heads takes them in its setup, so no head is made
+    /// where an allocation may not be refused.
+    heads: core::cell::OnceCell<alloc::sync::Arc<crate::jobhead::JobHeads>>,
 }
 
 /// The most swap areas attached at once.
@@ -530,7 +526,7 @@ impl JobsAt for Jobs {
     }
 
     fn heads(&self) -> &crate::jobhead::JobHeads {
-        &self.heads
+        self.heads_shared()
     }
 
     fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
@@ -602,12 +598,9 @@ impl Jobs {
         }));
         let mut members = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
         members.push(crate::fmap::FSet::new());
-        let mut exc = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
-        exc.push(None);
         Jobs {
             recs,
             members,
-            exc,
             // (a release never allocates: the free list can hold every record there can be, KT9)
             free: crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS),
             live: 1,
@@ -623,19 +616,19 @@ impl Jobs {
             swap: Vec::new(),
             swap_commit: 0,
             swap_lost: 0,
-            exc_count: 0,
-            heads: alloc::sync::Arc::new(crate::jobhead::JobHeads::new()),
+            heads: core::cell::OnceCell::new(),
         }
     }
 
     /// The job heads (JBO1): the share the kernel keeps for good at boot (`kmem::job_heads`) and the host tests' `UserState` holds for its sweep's roots.
     pub fn heads_shared(&self) -> &alloc::sync::Arc<crate::jobhead::JobHeads> {
-        &self.heads
+        self.heads
+            .get_or_init(|| alloc::sync::Arc::new(crate::jobhead::JobHeads::new()))
     }
 
     /// The job heads (JBO1), as `JobsAt::heads` gives them.
     pub fn heads(&self) -> &crate::jobhead::JobHeads {
-        &self.heads
+        self.heads_shared()
     }
 
     /// Job `id`'s one object was made (JBO1, OD336 (1)): its head names it from now on, before the object's first handle exists. A job has one object:
@@ -646,15 +639,16 @@ impl Jobs {
     /// from the object's first moment.
     #[must_use = "true: the caller takes the object's structure reference"]
     pub fn object_made(&mut self, id: JobId, obj: crate::object::ObjId) -> bool {
-        debug_assert!(self.heads.obj(id).is_none(), "a job has one object (JBO1)");
-        self.heads.set_obj(id, Some(obj));
-        self.heads.direct(id) > 0
+        let heads = self.heads();
+        debug_assert!(heads.obj(id).is_none(), "a job has one object (JBO1)");
+        heads.set_obj(id, Some(obj));
+        heads.direct(id) > 0
     }
 
     /// Job `id`'s object was destroyed (JBO1, the destruction's step (b)): its head names no object, and the use of the record the object held goes
     /// (the record is freed here if that was the last, and its head reset).
     pub fn object_gone(&mut self, id: JobId) {
-        self.heads.set_obj(id, None);
+        self.heads().set_obj(id, None);
         self.release(id);
     }
 
@@ -1127,7 +1121,7 @@ impl Jobs {
     fn created(&mut self, slot: usize, parent: JobId) -> JobId {
         let id = JobId(slot as u32);
         // (JBO1: the head's parent, written before the record is reachable: the caller holds its only use)
-        self.heads.set_parent(id, Some(parent));
+        self.heads().set_parent(id, Some(parent));
         self.live += 1;
         self.rec_mut(parent).expect("checked").uses += 1;
         id
@@ -1141,7 +1135,6 @@ impl Jobs {
         } else {
             self.recs.push(None);
             self.members.push(crate::fmap::FSet::new());
-            self.exc.push(None);
             self.recs.len() - 1
         }
     }
@@ -1181,12 +1174,11 @@ impl Jobs {
                     self.members.get(id.0 as usize).is_none_or(|m| m.is_empty()),
                     "a freed job still has processes"
                 );
-                debug_assert!(
-                    self.exc.get(id.0 as usize).is_none_or(|e| e.is_none()),
-                    "a freed job still has an exception channel (its channel holds a use)"
-                );
                 // (JBO1: the head of a freed record is empty: its object went first, since it held a use)
-                self.heads.reset(id);
+                // (no heads made yet: nothing to reset)
+                if let Some(h) = self.heads.get() {
+                    h.reset(id);
+                }
                 self.free.push(id.0);
                 self.live -= 1;
                 if let Some(parent) = cur {
@@ -1268,47 +1260,6 @@ impl Jobs {
 
     pub fn parent(&self, id: JobId) -> Option<JobId> {
         self.rec(id)?.parent
-    }
-
-    /// The kernel's end of job `id`'s exception channel, if it has one (EX2, OSP5 item 4: the job's own state).
-    pub fn exc_channel(&self, id: JobId) -> Option<abi::Handle> {
-        self.rec(id)?;
-        *self.exc.get(id.0 as usize)?
-    }
-
-    /// Give job `id` the exception channel whose kernel end is `h` (`None`: it has none any more); the end it had is returned, for the caller to close
-    /// once it has let the ledger go. Allocates nothing (its slot was made with the record's, KT9). A job that does not exist keeps nothing and `h` is
-    /// returned.
-    pub fn set_exc_channel(&mut self, id: JobId, h: Option<abi::Handle>) -> Option<abi::Handle> {
-        if self.rec(id).is_none() {
-            return h;
-        }
-        let Some(e) = self.exc.get_mut(id.0 as usize) else {
-            return h;
-        };
-        let old = core::mem::replace(e, h);
-        let now = h.is_some();
-        match (old.is_some(), now) {
-            (false, true) => self.exc_count = self.exc_count.saturating_add(1),
-            (true, false) => self.exc_count = self.exc_count.saturating_sub(1),
-            _ => {}
-        }
-        old
-    }
-
-    /// Has any job an exception channel?
-    pub fn any_exc_channel(&self) -> bool {
-        self.exc_count > 0
-    }
-
-    /// Every job with an exception channel and its kernel end, in job order (the scan the KSC4 log replaced: the tests' oracle, the log's fallback, a
-    /// stall report).
-    pub fn exc_channels(&self) -> impl Iterator<Item = (JobId, abi::Handle)> + '_ {
-        self.exc
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| Some((JobId(u32::try_from(i).ok()?), (*e)?)))
-            .filter(|(j, _)| self.rec(*j).is_some())
     }
 
     /// Is `id` equal to `ancestor` or below it?

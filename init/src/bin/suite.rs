@@ -12906,6 +12906,63 @@ fn next_reaches_the_job_channel_and_closing_the_handle_is_next() -> Outcome {
     Ok(())
 }
 
+/// JBO2 (Q-JOBEXC (b)): a job's exception channel lives as long as the job's object, which its processes hold. Every handle to the job is closed while its
+/// process runs: the process's fault still reaches the job's channel; when the process has ended, the job's object goes and the kernel's end of the
+/// channel with it, so the handler's end reads PEER_CLOSED (and the end-of-suite checks find the channel, the job and their charges gone once it is closed).
+fn a_job_channel_outlives_the_job_handles() -> Outcome {
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let jch = ok(sys::job_exception_channel(j), "the job's channel")?.a1 as u64;
+    // (the child says it is ready, waits for a message on its bootstrap channel, then takes an illegal instruction)
+    let (p, mine) = launch_image_in(IMAGE.load(Ordering::Relaxed), 144, j)?;
+    if let Err(d) = child_ready(p, mine) {
+        sys::process_kill(p, -1);
+        let _ = wait_ended(p, 500);
+        for h in [mine, p, jch, j, root] {
+            sys::handle_close(h);
+        }
+        return Err(d);
+    }
+    // every handle to the job goes: its process keeps its object
+    sys::handle_close(j);
+    sys::handle_close(root);
+    ensure_eq!(
+        st(sys::channel_write(
+            mine,
+            [1u8].as_ptr(),
+            1,
+            core::ptr::null(),
+            0
+        )),
+        Some(S::Ok),
+        "tell the child to fault"
+    );
+    let (kind, _tid, _pc, _addr, _cause, th, eh) = ex2_message(jch)?;
+    ensure_eq!(
+        kind,
+        u64::from(rt::abi::arch::fault::ILLEGAL),
+        "the fault reached the channel of a job with no handle"
+    );
+    ensure_eq!(
+        st(sys::exception_resume(eh, rt::abi::exception::KILL)),
+        Some(S::Ok),
+        "KILL"
+    );
+    wait_ended(p, 500)?;
+    for h in [th, eh, mine, p] {
+        sys::handle_close(h);
+    }
+    // the process has ended: the job's object goes, and the channel's kernel end with it
+    wait_signal(
+        jch,
+        sig::PEER_CLOSED,
+        1000,
+        "the job's channel loses its kernel end with the job's object",
+    )?;
+    sys::handle_close(jch);
+    Ok(())
+}
+
 /// A process with a pending exception that is killed leaks nothing (the end-of-suite checks count objects, frames and charges), and a process
 /// whose channel nobody reads any more ends as it always did.
 fn a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped(
@@ -44004,6 +44061,10 @@ pub fn app_main() -> i32 {
         (
             "a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped",
             a_process_killed_with_a_pending_exception_leaks_nothing_and_a_closed_channel_is_skipped,
+        ),
+        (
+            "a_job_channel_outlives_the_job_handles",
+            a_job_channel_outlives_the_job_handles,
         ),
         (
             "a_pager_serves_a_vmo_to_a_reader_in_another_process",

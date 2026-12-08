@@ -249,6 +249,11 @@ pub struct PagerObj {
 pub struct JobObj {
     pub id: JobId,
     pub no_processes: bool,
+    /// The kernel's end of the job's exception channel (EX2; JBO2, Q-JOBEXC (b)): a handle in the kernel's table, so the KSC4 close watch, the peer test
+    /// and the send are a channel's as before. Changed only under this object's `OBJ` ([`job_set_exc`], [`job_take_exc`]), with the head's mirror bit
+    /// (`JobHeads::has_channel`) in the same take; taken out with the dead body by the destroyer ([`job_object_gone`]), which closes it. So the job's
+    /// channel lives until its user end closes (the reap) or it is replaced, and never longer than the job's object.
+    pub exc: Option<Handle>,
     /// The display name (OF6, NM1: **for display only**, never compared, keyed or decided by).
     pub name: crate::name::DisplayName,
 }
@@ -4520,6 +4525,7 @@ fn job_object_body(reg: &mut Kobjs, id: JobId, q: &mut Quota) -> Result<ObjId, S
         KObj::Job(JobObj {
             id,
             no_processes,
+            exc: None,
             name: crate::name::DisplayName::EMPTY,
         }),
         q.job(),
@@ -4609,13 +4615,100 @@ pub fn job_direct_down(reg: &mut Kobjs, heads: &crate::jobhead::JobHeads, job: J
 /// step its own take and nothing held between: its head names no object and its use of the record goes (`Jobs::object_gone`, one take of the ledger);
 /// then its parent's `direct` goes down, which may release the parent's structure reference (and bury the parent's object in turn, for the same
 /// cleanup's next round). Allocates nothing (KT9).
-pub fn job_object_gone(reg: &mut Kobjs, jobs: &mut dyn JobsAt, j: &JobObj) {
+///
+/// JBO2: first of all, the body's exception channel end is taken out with it and the head's mirror bit cleared (the destroyer owns the dead body: no
+/// `OBJ` guards it any more, and no other writer reaches it), before the head names no object; the end is returned, and the destroyer closes it after
+/// the arm's other steps (`ksys::job_object_destroyed`: `close_bounded` on the kernel's table). The channel holds its own use of the record (its charge).
+#[must_use = "the job's exception channel end, for the destroyer to close"]
+pub fn job_object_gone(reg: &mut Kobjs, jobs: &mut dyn JobsAt, j: &JobObj) -> Option<Handle> {
+    if j.exc.is_some() {
+        jobs.heads().set_channel(j.id, false);
+    }
     // (the parent read first: the release may free the record and reset its head)
     let parent = jobs.heads().parent(j.id);
     jobs.at(|l| l.object_gone(j.id));
     if let Some(p) = parent {
         job_direct_down(reg, jobs.heads(), p);
     }
+    j.exc
+}
+
+/// The kernel's end of job object `obj`'s exception channel (JBO2), read under its `OBJ` (`None`: it has none, or `obj` is no live job object). The
+/// caller holds `obj` alive (a fault: a process of the job or below it; JBO1's reader rule) or found it under the ledger's lock (a reap, a scan), in
+/// which case a dead or reused slot answers `None` (the generation).
+#[inline(never)]
+pub fn job_exc(reg: &Kobjs, obj: ObjId) -> Option<Handle> {
+    reg.with_obj(obj, |o| match o {
+        KObj::Job(j) => j.exc,
+        _ => None,
+    })
+    .flatten()
+}
+
+/// The job a handle names with `need` (`job_of`'s errors and their order), its object and its exception channel end, in one take of the object's `OBJ`
+/// (the channel calls' target, JBO2).
+#[inline(never)]
+pub fn job_exc_of(
+    reg: &Kobjs,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<(JobId, ObjId, Option<Handle>), Status> {
+    let (_, r) = resolve_with_id(
+        reg,
+        table,
+        h,
+        Some(abi::info::kind::JOB),
+        need,
+        |o, id| match o {
+            KObj::Job(j) => Ok((j.id, id, j.exc)),
+            _ => Err(Status::WrongType),
+        },
+    )?;
+    r
+}
+
+/// Store `new` as job object `obj`'s exception channel end in place of `expected` (the end the caller tested: its user end closed, or none) and return
+/// it, in one take of its `OBJ`, with the head's mirror bit and count (JBO2; the channel call's install, administrative): a compare-and-set, so an end
+/// another call installed since the test is never replaced unseen. The caller closes the old end after this take, never under it (the channel's `OBJ`
+/// is another object's lock). BAD_STATE when `obj` is no live job object or its end is no longer `expected` (nothing changed).
+#[inline(never)]
+pub fn job_set_exc(
+    reg: &Kobjs,
+    heads: &crate::jobhead::JobHeads,
+    obj: ObjId,
+    (expected, new): (Option<Handle>, Option<Handle>),
+) -> Result<Option<Handle>, Status> {
+    reg.with_obj(obj, |o| match o {
+        KObj::Job(j) if j.exc == expected => {
+            let old = core::mem::replace(&mut j.exc, new);
+            heads.set_channel(j.id, new.is_some());
+            Ok(old)
+        }
+        _ => Err(Status::BadState),
+    })
+    .unwrap_or(Err(Status::BadState))
+}
+
+/// Take job object `obj`'s exception channel end out if it is still `end` (the reap of an end whose peer closed, JBO2): the comparison and the take are
+/// one take of its `OBJ`, so an end replaced since the reaper looked at it is left alone (the check-then-act of "peer closed" then "take out"). True:
+/// taken (the head's bit and count cleared in the same take), and the caller closes `end` after it lets go.
+#[inline(never)]
+pub fn job_take_exc(
+    reg: &Kobjs,
+    heads: &crate::jobhead::JobHeads,
+    obj: ObjId,
+    end: Handle,
+) -> bool {
+    reg.with_obj(obj, |o| match o {
+        KObj::Job(j) if j.exc == Some(end) => {
+            j.exc = None;
+            heads.set_channel(j.id, false);
+            true
+        }
+        _ => false,
+    })
+    .unwrap_or(false)
 }
 
 /// Bring the NO_PROCESSES of the object of `job` and of each of its ancestors up to date with the ledger (T308): called by the owner after a process is
