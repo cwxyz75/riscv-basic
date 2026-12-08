@@ -1335,7 +1335,8 @@ fn with_stock_elsewhere(j: u64, f: &mut dyn FnMut(u64, u64) -> Outcome) -> Outco
 const STOCK_ROUNDS: u32 = 5;
 
 /// One round of [`with_stock_elsewhere`]: `Some(helpers that wrote on another hart)` when `f` ran (its error passed on), `None` when, with two harts
-/// or more, every helper wrote on this thread's hart (nothing ran: the caller tries again).
+/// or more, every helper wrote on this thread's hart (then `f` does not run) or on the harts `f` began and ended on (`f` ran: the caller runs it again,
+/// in a fresh round with the helpers' messages gone and its own channels closed).
 fn stock_round(
     j: u64,
     harts: u64,
@@ -1381,24 +1382,36 @@ fn stock_round(
     }
     let ready = STOCK_READY.load(Ordering::SeqCst);
     let failed = STOCK_ERR.load(Ordering::SeqCst);
+    // (a helper counts as elsewhere when it wrote on neither the hart this thread starts `f` on nor the one it ends on: the thread may move meanwhile)
+    let elsewhere = |a: u64, b: u64| {
+        STOCK_HART
+            .iter()
+            .filter(|h| {
+                let h = h.load(Ordering::SeqCst);
+                h != u64::MAX && h != a && h != b
+            })
+            .count() as u64
+    };
     let me = sys::debug_stat(241) >> 48;
-    let elsewhere = STOCK_HART
-        .iter()
-        .filter(|h| {
-            let h = h.load(Ordering::SeqCst);
-            h != u64::MAX && h != me
-        })
-        .count() as u64;
     let r = if ready < 3 {
         Err(detail(&format!(
             "{ready} of the three helpers queued their messages"
         )))
     } else if failed != 0 {
         Err(detail(&format!("a helper failed ({failed})")))
-    } else if harts >= 2 && elsewhere == 0 {
+    } else if harts >= 2 && elsewhere(me, me) == 0 {
         Ok(None)
     } else {
-        f(j, cost).map(|()| Some(elsewhere))
+        f(j, cost).map(|()| {
+            let after = sys::debug_stat(241) >> 48;
+            let n = elsewhere(me, after);
+            // (with two harts or more, a round whose helpers all turned out on the harts `f` ran on is done again)
+            if harts >= 2 && n == 0 {
+                None
+            } else {
+                Some(n)
+            }
+        })
     };
     STOCK_STOP.store(1, Ordering::SeqCst);
     for t in threads {

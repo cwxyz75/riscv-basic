@@ -698,7 +698,11 @@ pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
     // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when this hart holds no lock at all)
     let was = irq::save_and_disable();
     // (interrupts off for the reads: the hart's lock record is read by its own hart with interrupts off alone)
-    if crate::bkl::holds() || !crate::percpu::this().held.with(|h| h.is_empty()) {
+    // (nor inside the job ledger's gate: the object lock is never taken there, `bkl::lock`'s assertion)
+    if crate::bkl::holds()
+        || crate::kmem::in_ledger()
+        || !crate::percpu::this().held.with(|h| h.is_empty())
+    {
         irq::restore(was);
         return None;
     }

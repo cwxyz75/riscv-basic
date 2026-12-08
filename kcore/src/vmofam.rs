@@ -128,6 +128,7 @@ impl<'a> SecJobs<'a> {
 impl JobsAt for SecJobs<'_> {
     fn ledger(&mut self) -> &Jobs {
         // (the kernel's session enters the ledger's gate at its first reach and stays to the section's end: `JOB`'s place in the order)
+        crate::order::check_take(crate::order::After::Job);
         crate::order::section_hold(crate::order::After::Job);
         self.inner.ledger()
     }
@@ -145,6 +146,8 @@ impl JobsAt for SecJobs<'_> {
     }
 
     fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
+        // (the order check and the gate's mark here, not the inner handle's `with`: the section's gate is the kernel's one entry)
+        crate::order::check_take(crate::order::After::Job);
         let _h = crate::order::hold(crate::order::After::Job);
         f(self.inner.ledger())
     }

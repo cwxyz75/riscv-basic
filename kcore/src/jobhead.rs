@@ -192,8 +192,9 @@ impl JobHeads {
             .is_none_or(|h| h.np_shown.load(Ordering::SeqCst))
     }
 
-    /// LGS3: the job's object now shows NO_PROCESSES as `v`: only in the take of the object's `OBJ` that set the signal (`ipc::sync_job_signals`), so
-    /// the head's writers are serialised by that lock. `SeqCst`: the store of the store-load pair (the setter reads the counter again after it).
+    /// LGS3: the job's object now shows NO_PROCESSES as `v`: in the take of the object's `OBJ` that set the signal (`ipc::sync_job_signals`), so
+    /// the head's writers are serialised by that lock; and once by `ipc::job_object_body` as the object is made, before `object_made` (no other
+    /// writer can run then: `sync_job_signals` stores only for a job with an object), followed by a sync of the level. `SeqCst`: the store of the store-load pair (the setter reads the counter again after it).
     pub(crate) fn set_np_shown(&self, id: JobId, v: bool) {
         if let Some(h) = self.head(id) {
             h.np_shown.store(v, Ordering::SeqCst);
