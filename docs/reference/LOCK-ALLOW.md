@@ -42,6 +42,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   one file). They are the lock statics' own `.lock(` and `.try_lock(`, and every function that returns a guard or runs a closure under the lock. A function
   that is handed on as a value (`get_or_insert_with(jobs)`) is its own entry.
 - SLOTGROW, SLOTLIST (exception 1) and COLLECTOR (exception 2) also have rows for every creating call that the code already lets reach them, whether or not the checkpoint run did (`is_creating` in `trap.rs` for the collector's help; every call that allocates a slot for the others).
+- Rows added for takes the code already made and the checkpoint run had not reached (run 47968164690 of the epic PR #910; `KSTACK` on `PROCESS_CREATE` in job `kernel (smoke c)`, on `PROCESS_UNMAP` in `kernel (ktest 4 harts, swap)`, on `PROCESS_EXIT` in `kernel (ktest release)`, one take each): a hart that resumes a thread in the middle of a call runs `reap_prev` after the switch (`thread::reap_prev`, `reap_if_dead`, `drop_reaped`), and freeing the detached thread it replaced drops its `KStack` (`Drop for KStack` in `kernel/src/kstack.rs`, the slot lock); the census attributes the take to the resumed thread's path, as for the other calls' `KStack` rows. Not takes the epic made: they go with `MLK4`.
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
   tests at one, two and four harts) after LA1; its census artifacts, summed with `merge`, gave the pairs below.
 
@@ -609,9 +610,12 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | KSTACK | `JOB_KILL` | to go: MLK4 |
 | KSTACK | `OBJECT_WAIT` | to go: MLK4 |
 | KSTACK | `PORT_WAIT_MANY` | to go: MLK4 |
+| KSTACK | `PROCESS_CREATE` | to go: MLK4 |
+| KSTACK | `PROCESS_EXIT` | to go: MLK4 |
 | KSTACK | `PROCESS_KILL` | to go: MLK4 |
 | KSTACK | `PROCESS_MAP` | to go: MLK4 |
 | KSTACK | `PROCESS_START` | to go: MLK4 |
+| KSTACK | `PROCESS_UNMAP` | to go: MLK4 |
 | KSTACK | `THREAD_EXIT` | to go: MLK4 |
 | KSTACK | `THREAD_SET_SCHED` | to go: MLK4 |
 | KSTACK | `THREAD_SPAWN` | to go: MLK4 |
