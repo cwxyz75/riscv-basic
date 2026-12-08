@@ -14,12 +14,14 @@
 //! itself alone, and one that `charged` refuses **sums the per-hart parts**: every cell is drained into `charged` (its stock credited) and the
 //! charge is tried again, so it is refused only when the commit itself, with no stock anywhere, has no room for it: **every refusal is a
 //! refusal of the exact count**. A refusal holds the counter's `summing` mark while it sums: no fill starts and no credit merges into a cell
-//! while it is up (a fill marks itself in `filling` and then looks at `summing`, the summer marks `summing` and then looks at `filling`: a
-//! `SeqCst` pair, so one of the two sees the other), and the charge is refused only when its retry fails with no fill under way and no stock
-//! left anywhere. Otherwise it drains and tries again: so a refill between the drain and the retry cannot take the room the drain gave back,
-//! and a refusal is the exact count's at an instant of it. The mark is what ends the retries: a fill that started before it ends, its stock
-//! is drained on the next turn, and no new stock is made. No one waits on anyone: the summer retries while fills finish, and fills and merges
-//! never look for the summer's end.
+//! while it is up (a fill or a merge marks itself in `filling` and then looks at `summing`, the summer marks `summing` and then looks at
+//! `filling`: a `SeqCst` pair, so one of the two sees the other). Each turn of the summer drains every cell, then looks: if no fill or merge
+//! is under way and no stock is left, none can appear any more (any that starts from here sees the mark and stays out), so the add that
+//! follows sees the exact count, and the charge is refused only if that add fails. Otherwise the turn's add is tried all the same and, if it
+//! fails, the summer drains and looks again: so stock that existed at a failed add can never make a refusal, and a refusal is the exact
+//! count's at the instant of its add. The mark is what ends the retries: a fill or merge that started before it ends, its stock is drained on
+//! the next turn, and no new stock is made. No one waits on anyone: the summer retries while fills finish, and fills and merges never look for
+//! the summer's end.
 //!
 //! **A lowered limit** (a swap area's death, OD254; a boot's setting). The limit is stored, a `SeqCst` fence, and every cell drained: a stock
 //! held below a limit that fell under `charged` would otherwise serve charges the exact count refuses. A fill (or a credit's merge into a cell)
@@ -36,8 +38,11 @@
 //! `charged` moves), so `charged - stocked` is what is committed with every hart's stock as it was at its cell's last change: exact for the
 //! transfers, stale by at most a cell's stock for each hart in the direction of real use (a take from stock is use the input sees at the
 //! cell's next change, as it saw the heap's use only at the next take of the ledger before). The two words move in one **move**
-//! ([`Commit::begin_move`]): the input is read only when no move is under way and none ended while it was read (`moving` and `gen`, a sequence
-//! lock), so a reading never sees one word changed without the other. The heap's transfers between its headroom and the free commit use the
+//! ([`Commit::begin_move`]), and a cell's counted half changes only inside one (a fill's, a flush's or a drain's): the input is read only when
+//! no move is under way and none ended while it was read (`moving` and `gen`, a sequence lock), so a reading never sees one word changed
+//! without the other. A reading that meets a move leaves a mark ([`Commit::miss`]) that the mover takes after its move ends
+//! ([`Commit::take_missed`], `kcore::machine`'s note): a `SeqCst` pair (the reader marks, then looks at `moving`; the mover leaves `moving`, then
+//! looks at the mark), so a reading given up for a move is always made again by someone once no move is under way. The heap's transfers between its headroom and the free commit use the
 //! same moves (`kcore::machine`).
 //!
 //! **Exact report.** [`Commit::committed`] is `charged` less every cell's stock: exact when nothing runs at the same time (the frame ledger's
@@ -111,7 +116,7 @@ const fn amount(w: u64) -> u64 {
 const fn counted(w: u64) -> u64 {
     w >> 32
 }
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: both halves are below 2^32 (a cell holds at most three batches)
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: both halves are below 2^32 (a cell holds a batch for each fill aimed at it at once plus two, and the batch is at most 2^28: far below 2^32 for any hart count)
 const fn word(amount: u64, counted: u64) -> u64 {
     counted << 32 | amount
 }
@@ -141,12 +146,14 @@ pub struct Commit {
     stocked: AtomicU64,
     /// Refusals summing the per-hart parts (no fill starts and no credit merges while one is up: see the module comment).
     summing: AtomicU64,
-    /// Fills under way (from before a fill's look at `summing` to after its cell is stocked).
+    /// Fills and merges under way (from before a fill's or merge's look at `summing` to after its cell is stocked).
     filling: AtomicU64,
     /// Moves under way (a sequence lock with `gen`: see the module comment).
     moving: AtomicU64,
     /// Moves ended.
     gen: AtomicU64,
+    /// A reading of the pressure input was given up for a move (see the module comment).
+    missed: AtomicU64,
     batch: u64,
     harts: Box<dyn Harts>,
 }
@@ -163,6 +170,7 @@ impl Commit {
             filling: AtomicU64::new(0),
             moving: AtomicU64::new(0),
             gen: AtomicU64::new(0),
+            missed: AtomicU64::new(0),
             batch: batch.min(1 << 28),
             harts,
         }
@@ -308,10 +316,17 @@ impl Commit {
             self.summing.fetch_add(1, Ordering::SeqCst);
             let r = loop {
                 self.drain();
+                // (looked at before the add: a refusal is made only by an add that no stock could have served, see the module comment)
+                #[cfg(not(feature = "fault-commit-settle-after-add"))]
+                let settled = self.settled();
                 if self.add(n, self.limit()).is_ok() {
                     break Ok(());
                 }
-                if self.settled() {
+                // (the negative control: looked at after the failed add: stock that was there at the add is taken meanwhile, and the refusal
+                // is one the exact count never makes)
+                #[cfg(feature = "fault-commit-settle-after-add")]
+                let settled = self.settled();
+                if settled {
                     break Err(Refused);
                 }
                 crate::sync::spin_loop();
@@ -321,8 +336,9 @@ impl Commit {
         }
     }
 
-    /// Under the `summing` mark, after a drain and a refused retry: no fill is under way and no stock is left, so the refusal is the exact
-    /// count's (a fill that was under way has stocked its cell by the time `filling` reads 0, and the cells are read after it).
+    /// Under the `summing` mark, after a drain: no fill or merge is under way and no stock is left, and none can appear until the mark is down,
+    /// so an add made after this look sees the exact count (a fill or merge that was under way has stocked its cell by the time `filling` reads
+    /// 0, and the cells are read after it).
     fn settled(&self) -> bool {
         self.filling.load(Ordering::SeqCst) == 0 && self.stock() == 0
     }
@@ -335,6 +351,12 @@ impl Commit {
         }
         let mut summing = false;
         let k = loop {
+            // (short of room before: sum the per-hart parts, as a refusal does, and look before reading `charged`, so a room taken as exact
+            // is one no stock could have added to)
+            let settled = summing && {
+                self.drain();
+                self.settled()
+            };
             let lim = self.limit();
             let c = self.charged.load(Ordering::SeqCst);
             let room = if lim == UNLIMITED {
@@ -343,19 +365,14 @@ impl Commit {
                 lim.saturating_sub(c)
             };
             let k = n.min(room);
-            if k < n && cfg!(not(feature = "fault-commit-no-sum")) {
-                // short: sum the per-hart parts, as a refusal does, until the room is the exact count's
+            if k < n && !settled && cfg!(not(feature = "fault-commit-no-sum")) {
                 if !summing {
                     summing = true;
                     self.summing.fetch_add(1, Ordering::SeqCst);
-                    self.drain();
-                    continue;
-                }
-                if !self.settled() {
+                } else {
                     crate::sync::spin_loop();
-                    self.drain();
-                    continue;
                 }
+                continue;
             }
             if k == 0 {
                 break 0;
@@ -403,52 +420,81 @@ impl Commit {
         if n == 0 {
             return Charged::Stock;
         }
-        // (while a refusal sums, a credit goes to `charged` itself: no stock is made behind the summer's drain)
-        if let (Some(cell), true) = (
-            self.harts.cell(hart),
-            n < self.batch && self.summing.load(Ordering::SeqCst) == 0,
-        ) {
-            let cap = 2 * self.batch;
-            let mut v = cell.load(Ordering::Acquire);
-            loop {
-                let a = amount(v) + n;
-                if a > cap {
-                    // past the cap: the cell keeps a batch, the rest goes back to `charged`, in one move
-                    let keep = self.batch;
-                    match cell.compare_exchange_weak(
-                        v,
-                        word(keep, keep),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            self.begin_move();
-                            self.charged.fetch_sub(a - keep, Ordering::SeqCst);
-                            self.restock(counted(v), keep);
-                            self.end_move();
-                            return Charged::Counter;
-                        }
-                        Err(now) => v = now,
-                    }
-                    continue;
+        // (a merge marks itself in `filling` and then looks at `summing`, as a fill does: while a refusal sums, a credit goes to `charged`
+        // itself, and no stock is made behind the summer's look)
+        if let (Some(cell), true) = (self.harts.cell(hart), n < self.batch) {
+            #[cfg(not(feature = "fault-commit-merge-unmarked"))]
+            self.filling.fetch_add(1, Ordering::SeqCst);
+            if self.summing.load(Ordering::SeqCst) == 0 {
+                let r = self.merge(cell, n);
+                #[cfg(not(feature = "fault-commit-merge-unmarked"))]
+                self.filling.fetch_sub(1, Ordering::SeqCst);
+                if r == Charged::Stock {
+                    // (a limit lowered under `charged` meanwhile: the stock is given back, as a fill's is)
+                    self.recheck(cell);
+                }
+                return r;
+            }
+            #[cfg(not(feature = "fault-commit-merge-unmarked"))]
+            self.filling.fetch_sub(1, Ordering::SeqCst);
+        }
+        self.charged.fetch_sub(n, Ordering::SeqCst);
+        Charged::Counter
+    }
+
+    /// A credit of `n` (below the batch) into `cell`: added to its stock, or, past twice the batch, the cell keeps a batch and the rest goes
+    /// back to `charged` in one move (begun before the cell's counted half changes: see the module comment).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: an amount is far below 2^32 (see `word`)
+    fn merge(&self, cell: &AtomicU64, n: u64) -> Charged {
+        let cap = 2 * self.batch;
+        let keep = self.batch;
+        let mut moving = false;
+        let mut v = cell.load(Ordering::Acquire);
+        let r = loop {
+            let a = amount(v) + n;
+            if a > cap {
+                #[cfg(not(feature = "fault-commit-flush-outside-move"))]
+                if !moving {
+                    moving = true;
+                    self.begin_move();
                 }
                 match cell.compare_exchange_weak(
                     v,
-                    word(a, counted(v)),
+                    word(keep, keep),
                     Ordering::AcqRel,
                     Ordering::Acquire,
                 ) {
                     Ok(_) => {
-                        // (a limit lowered under `charged` meanwhile: the stock is given back, as a fill's is)
-                        self.recheck(cell);
-                        return Charged::Stock;
+                        // (the negative control: the cell's counted half published before the move begins: a drain between the two takes
+                        // `stocked` below zero where a reading of the input can see it)
+                        #[cfg(feature = "fault-commit-flush-outside-move")]
+                        {
+                            crate::sync::spin_loop();
+                            moving = true;
+                            self.begin_move();
+                        }
+                        self.charged.fetch_sub(a - keep, Ordering::SeqCst);
+                        self.restock(counted(v), keep);
+                        break Charged::Counter;
                     }
                     Err(now) => v = now,
                 }
+                continue;
             }
+            match cell.compare_exchange_weak(
+                v,
+                word(a, counted(v)),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break Charged::Stock,
+                Err(now) => v = now,
+            }
+        };
+        if moving {
+            self.end_move();
         }
-        self.charged.fetch_sub(n, Ordering::SeqCst);
-        Charged::Counter
+        r
     }
 
     /// Give `n` back to `charged` itself (the heap's credits, a batch or more).
@@ -596,6 +642,19 @@ impl Commit {
         self.moving.fetch_sub(1, Ordering::SeqCst);
     }
 
+    /// A reading of the input was given up for a move: marked, then `true` if a move is still under way (its mover takes the mark after it,
+    /// [`Commit::take_missed`]), `false` if none is (the reader reads again itself). See the module comment.
+    pub fn miss(&self) -> bool {
+        self.missed.store(1, Ordering::SeqCst);
+        self.moving.load(Ordering::SeqCst) != 0
+    }
+
+    /// After a move (or an operation that may have made one) ended: was a reading given up for a move meanwhile? The mark is taken, and the
+    /// caller reads the input again.
+    pub fn take_missed(&self) -> bool {
+        self.missed.load(Ordering::SeqCst) != 0 && self.missed.swap(0, Ordering::SeqCst) != 0
+    }
+
     /// `(moves under way, moves ended)`: a reading that saw `(0, g)` before and after it saw no move (the frame ledger's audit, the input).
     ///
     /// `moving` is read before `gen`: a reading that saw a move's first write saw its `moving` mark (written before it), so a later look reads the
@@ -607,7 +666,7 @@ impl Commit {
     }
 
     /// The free commit the pressure input counts: the limit less `charged - stocked` (each hart's stock at its cell's last change), or
-    /// `None` while a move is under way or one ended during the reading (its end notes). `UNLIMITED` with no limit.
+    /// `None` while a move is under way or one ended during the reading ([`Commit::miss`]). `UNLIMITED` with no limit.
     pub fn input_room(&self, extra: impl Fn() -> u64) -> Option<(u64, u64)> {
         let (m, g) = self.moves();
         if m != 0 {

@@ -221,6 +221,9 @@ pub struct AtomicHeapAccount {
     headroom: crate::sync::AtomicU64,
     drawn: crate::sync::AtomicU64,
     drawn_most: crate::sync::AtomicU64,
+    /// Changes of `drawn` made (each draw, each take from it): the leaf's floor is set again by whoever changed it (`kernel/src/heap.rs`'s
+    /// settle), told apart by this count rather than by the value, which two changes on two harts can bring back to where it was.
+    drawn_moves: crate::sync::AtomicU64,
 }
 
 /// The two halves of the headroom word: `(ordinary, promised)`.
@@ -257,6 +260,7 @@ impl AtomicHeapAccount {
             headroom: crate::sync::AtomicU64::new(0),
             drawn: crate::sync::AtomicU64::new(0),
             drawn_most: crate::sync::AtomicU64::new(0),
+            drawn_moves: crate::sync::AtomicU64::new(0),
         }
     }
 
@@ -267,6 +271,7 @@ impl AtomicHeapAccount {
             headroom: crate::sync::AtomicU64::new(0),
             drawn: crate::sync::AtomicU64::new(0),
             drawn_most: crate::sync::AtomicU64::new(0),
+            drawn_moves: crate::sync::AtomicU64::new(0),
         }
     }
 
@@ -322,6 +327,12 @@ impl AtomicHeapAccount {
         self.drawn.load(crate::sync::Ordering::Acquire)
     }
 
+    /// How many times what was drawn has changed (read before an operation and again after it: a change in between, this hart's or
+    /// another's, whatever it left the value at).
+    pub fn drawn_moves(&self) -> u64 {
+        self.drawn_moves.load(crate::sync::Ordering::Acquire)
+    }
+
     /// The most ever drawn at once.
     pub fn drawn_most(&self) -> u64 {
         self.drawn_most.load(crate::sync::Ordering::Relaxed)
@@ -372,6 +383,7 @@ impl AtomicHeapAccount {
         use crate::sync::Ordering;
         let now = self.drawn.fetch_add(n, Ordering::AcqRel).saturating_add(n);
         self.drawn_most.fetch_max(now, Ordering::Relaxed);
+        self.drawn_moves.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Take up to `n` from what was drawn; how many.
@@ -389,7 +401,10 @@ impl AtomicHeapAccount {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return k,
+                Ok(_) => {
+                    self.drawn_moves.fetch_add(1, Ordering::AcqRel);
+                    return k;
+                }
                 Err(now) => d = now,
             }
         }

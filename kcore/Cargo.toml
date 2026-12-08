@@ -135,13 +135,24 @@ fault-ledger-charge-no-remark = []
 # added: two charges pass the limit together) and `fault-commit-take-store` (a take from stock that stores what it read less the request: a drain between the
 # two is undone and its stock counted twice), and (shuttle) with `fault-commit-no-recheck` (a fill that does not look at the limit again after it: a stock left
 # under a limit lowered meanwhile). `heapacct_concurrency` (loom) must fail with `fault-heapacct-load-store` (the heap account's word read, then stored: a
-# payment between the two is lost).
+# payment between the two is lost). The Fable review's (OD341): `commit_concurrency` (shuttle) must fail with `fault-commit-settle-after-add` (a summing
+# refusal that looks for stock after its failed add, not before: stock there at the add is taken meanwhile and the refusal is not the exact count's),
+# `fault-commit-merge-unmarked` (a credit's merge outside `filling`: stock made behind the summer's look), `fault-commit-flush-outside-move` (a flush whose
+# move begins after the cell's counted half is published: the pressure input reads `stocked` below zero) and `fault-machine-note-gives-up` (a note that
+# meets a move gives up: a move whose end does not note leaves the pressure cell stale), and `swapmap_concurrency` (shuttle) with
+# `fault-swapmap-sub-then-empty` (an area's last use given back, or its death, then the place emptied in a second step: a use taken between reads a freed
+# bitmap).
 fault-commit-no-sum = []
 fault-commit-lower-no-drain = []
 fault-commit-check-then-add = []
 fault-commit-take-store = []
 fault-commit-no-recheck = []
 fault-heapacct-load-store = []
+fault-commit-settle-after-add = []
+fault-commit-merge-unmarked = []
+fault-commit-flush-outside-move = []
+fault-machine-note-gives-up = []
+fault-swapmap-sub-then-empty = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

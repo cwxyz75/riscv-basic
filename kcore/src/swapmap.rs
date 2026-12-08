@@ -5,14 +5,17 @@
 //! slot count, scope and search hint, and its bitmap, which lives in a [`SwapStore`] (the kernel's holds raw blocks; the host's leaks them).
 //! `uses` counts the slots in use **and** the operations reading or writing the bitmap at this moment: every access to the bitmap is made with
 //! a use held, taken by a compare-and-swap on the state word that names the area's id and generation (so it never lands on an area attached
-//! later in the same place), and the bitmap is freed only by the one who takes `uses` to 0 on an area that is no longer alive (or by the
-//! death itself when no use is held). So no bitmap is freed while anyone can touch it, whatever a caller does wrong (a slot freed twice holds
-//! a use of its own while it looks, finds the bit clear and answers `false`).
+//! later in the same place), and the bitmap is freed only by the one whose compare-and-swap takes `uses` to 0 on an area that is no longer
+//! alive (or by the death's own compare-and-swap when no use is held): that same compare-and-swap clears `present`, so no use can be taken
+//! after it, and the place stays out of an attach's reach (its id still set) until the bitmap is freed and the next generation stored. So no
+//! bitmap is freed while anyone can touch it, whatever a caller does wrong (a slot freed twice holds a use of its own while it looks, finds
+//! the bit clear and answers `false`).
 //!
 //! * **claim** (`alloc`): a use is taken if the area is alive, then a free bit below the slot count is set by a compare-and-swap on its word,
 //!   the search starting at the hint; the use stays with the slot. No free bit: the use goes back and the answer is `None`.
 //! * **free**: a use is taken, the bit cleared (`fetch_and`); if it was set, the slot's use goes with this one's; if not, only this one's.
-//! * **death** (`kill`): `alive` is cleared; with no use held the bitmap is freed and the place emptied at once.
+//! * **death** (`kill`): `alive` is cleared; with no use held, `present` too in the same compare-and-swap, and the bitmap is freed and the
+//!   place emptied at once.
 //! * **attach**: a place that is empty takes the area; the caller serialises attaches and deaths with each other (they are the swap
 //!   resource's administrative calls, under the job ledger's lock until LGS3), never with claims and frees.
 //!
@@ -203,23 +206,58 @@ impl SwapMap {
         }
     }
 
-    /// Give back `n` uses of the area at place `i`; the one who takes them to 0 on a dead area frees its bitmap and empties the place.
+    /// Give back `n` uses of the area at place `i`; the one who takes them to 0 on a dead area clears `present` in the same compare-and-swap
+    /// (no use can be taken after it), then frees its bitmap and empties the place.
     fn drop_uses(&self, i: usize, p: &Place, n: u64) {
-        #[allow(clippy::arithmetic_side_effects)]
-        // INVARIANT: the caller holds the `n` uses it gives back, so `uses >= n`
-        let now = p.state.fetch_sub(n, Ordering::AcqRel) - n;
-        if uses(now) == 0 && !alive(now) {
-            self.empty(i, p, now);
+        let mut w = p.state.load(Ordering::Acquire);
+        loop {
+            debug_assert!(uses(w) >= n, "swap map: a use given back that was not held");
+            let mut next = w.saturating_sub(n.min(uses(w)));
+            let last = uses(next) == 0 && !alive(next);
+            if last {
+                next &= !PRESENT;
+            }
+            #[cfg(feature = "fault-swapmap-sub-then-empty")]
+            {
+                // (the negative control: the uses taken to 0 with a subtraction, the place emptied after it: a use taken between the two reads a
+                // freed bitmap and its give-back borrows through the word)
+                let now = p.state.fetch_sub(n, Ordering::AcqRel).wrapping_sub(n);
+                if uses(now) == 0 && !alive(now) {
+                    crate::sync::spin_loop();
+                    self.empty(i, p, now);
+                }
+                return;
+            }
+            #[cfg(not(feature = "fault-swapmap-sub-then-empty"))]
+            match p
+                .state
+                .compare_exchange_weak(w, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    if last {
+                        self.empty(i, p, next);
+                    }
+                    return;
+                }
+                Err(now) => w = now,
+            }
         }
     }
 
-    /// The area at place `i` (state `w`: dead, no use) is gone: its bitmap freed, the place empty at the next generation.
+    /// The area at place `i` (state `w`: dead, no use, no longer present, its id still set so no attach takes the place) is gone: its bitmap
+    /// freed, the place empty at the next generation.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the generation wraps within its field (masked)
     fn empty(&self, i: usize, p: &Place, w: u64) {
         self.store.free(i);
         p.used.store(0, Ordering::Relaxed);
+        p.scope.store(0, Ordering::Relaxed);
         let gen = (gen_of(w) + 1) & ((1 << (64 - GEN_SHIFT)) - 1);
         p.state.store(gen << GEN_SHIFT, Ordering::Release);
+    }
+
+    /// Is the place empty (no area, none being emptied)? Its word is the generation alone.
+    const fn vacant(w: u64) -> bool {
+        w & ((1 << GEN_SHIFT) - 1) == 0
     }
 
     /// Attach area `area` with `slots` slots, scoped to `scope` (validated by the caller: `area` in 1..2^20, `slots` in 1..=SWAP_SLOTS_MAX).
@@ -231,7 +269,7 @@ impl SwapMap {
         }
         let Some((i, p, w)) = self.places.iter().enumerate().find_map(|(i, p)| {
             let w = p.state.load(Ordering::Acquire);
-            (!present(w)).then_some((i, p, w))
+            Self::vacant(w).then_some((i, p, w))
         }) else {
             return Attached::Exists;
         };
@@ -257,27 +295,41 @@ impl SwapMap {
     /// (`None`: no live area of that number).
     pub fn kill(&self, area: u64) -> Option<(u64, Option<JobId>)> {
         let (i, p, mut w) = self.find(area)?;
-        loop {
-            if !alive(w) || !present(w) || id_of(w) != area {
-                return None;
-            }
-            match p
-                .state
-                .compare_exchange_weak(w, w & !ALIVE, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => break,
-                Err(now) => w = now,
-            }
-        }
+        // (read before the death: the place keeps its scope until it is emptied, so a reader of the live scopes never sees a live area unscoped)
         let n = p.total.load(Ordering::Relaxed);
-        let scope = match p.scope.swap(0, Ordering::Relaxed) {
+        let scope = match p.scope.load(Ordering::Relaxed) {
             0 => None,
             #[allow(clippy::arithmetic_side_effects)] // INVARIANT: s >= 1 here
             s => Some(JobId::from_index((s - 1) as u32)),
         };
+        // (with no use held, `present` goes in the same compare-and-swap: no use is taken between the death and the bitmap's freeing)
+        let next = loop {
+            if !alive(w) || !present(w) || id_of(w) != area {
+                return None;
+            }
+            let next = if uses(w) == 0 && cfg!(not(feature = "fault-swapmap-sub-then-empty")) {
+                w & !ALIVE & !PRESENT
+            } else {
+                w & !ALIVE
+            };
+            match p
+                .state
+                .compare_exchange_weak(w, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break next,
+                Err(now) => w = now,
+            }
+        };
         self.lost.fetch_add(n, Ordering::Relaxed);
-        if uses(w) == 0 {
-            self.empty(i, p, w & !ALIVE);
+        if !present(next) {
+            self.empty(i, p, next);
+        }
+        // (the negative control: the death clears `alive` alone and empties the place after it: a use taken between the two reads a freed
+        // bitmap)
+        #[cfg(feature = "fault-swapmap-sub-then-empty")]
+        if uses(next) == 0 {
+            crate::sync::spin_loop();
+            self.empty(i, p, next);
         }
         Some((n, scope))
     }

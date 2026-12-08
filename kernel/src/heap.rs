@@ -231,10 +231,12 @@ fn note_take(n: u64, build: bool, paid: Paid) {
 static INLINE_REFILLS: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// What the account's change did to the class-N reserve is published: the leaf's floor, when what was drawn moved (`kmem::set_heap_drawn`,
-/// one take of `PALLOC`, after `HEAP` where that is held; it reads the drawn frames itself under `PALLOC`, so the last of two settles on two
-/// harts sets the floor from the account as it is).
-fn settle(drawn_before: u64) {
+/// What the account's change did to the class-N reserve is published: the leaf's floor, when what was drawn changed since `moves_before`
+/// (`AtomicHeapAccount::drawn_moves`, a count of changes, not the value: a draw under `HEAP` and a repay in the rebalance, which takes no lock,
+/// can bring the value back to where it was between the two readings, and each change must still be followed by a setting). One take of
+/// `PALLOC`, after `HEAP` where that is held; it reads the drawn frames itself under `PALLOC`, so of two settles on two harts the last sets the
+/// floor from the account as it is, and every change is followed by its own changer's setting.
+fn settle(moves_before: u64) {
     let drawn = acct().drawn();
     // (class N cannot be refused, so a draw past the reserve would take frames the commit promised: L4 at the next audit; a debug kernel stops
     // at the draw itself)
@@ -243,7 +245,7 @@ fn settle(drawn_before: u64) {
         "class N drew {drawn} frames, past its reserve of {}",
         crate::kmem::class_n_reserve()
     );
-    if drawn != drawn_before {
+    if acct().drawn_moves() != moves_before {
         crate::kmem::set_heap_drawn();
     }
 }
@@ -389,13 +391,18 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
         // every lock an allocation may be made under)
         if ordinary() < HEADROOM_LOW && !headroom_backing_off() {
             rebalance_headroom();
+            // (another hart was settling and this one left it to that one: with no headroom at all, the refill is paid for here, as a large
+            // run's is, so a class-R refill is never refused while the commit has room only because a settling hart was slow)
+            if CHARGED && ordinary() == 0 {
+                crate::kmem::machine().heap_top_up(acct().shortfall(HEADROOM_TARGET as u64));
+            }
         }
         // refill: a batch from the slabs under the lock (the first object is for the caller)
         let mut first = None;
         // (LA1: the refill of this hart's magazine, whose takes the lock census counts in its refill column: not the headroom top-up above)
         crate::census::refill_begin();
         with_heaps(|h| {
-            let drawn = acct().drawn();
+            let moves = acct().drawn_moves();
             let Heaps { slab, .. } = h;
             let mut frames = Inline {
                 class: paying,
@@ -420,7 +427,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
                     }
                 }
             }
-            settle(drawn);
+            settle(moves);
         });
         got = first;
         crate::census::refill_end();
@@ -433,7 +440,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
 /// paid from the promise. Interrupts are off.
 fn promise_alloc(class: usize) -> Option<usize> {
     with_heaps(|h| {
-        let drawn = acct().drawn();
+        let moves = acct().drawn_moves();
         let Heaps { promise, .. } = h;
         let mut frames = Inline {
             class: class_here(),
@@ -442,7 +449,7 @@ fn promise_alloc(class: usize) -> Option<usize> {
             pool: true,
         };
         let got = promise.alloc(&mut DirectMem, &mut frames, class);
-        settle(drawn);
+        settle(moves);
         got.map(|a| a as usize)
     })
 }
@@ -450,7 +457,7 @@ fn promise_alloc(class: usize) -> Option<usize> {
 /// Give an object back to the promise's pool (it was one: its slab's header says so), whoever frees it. Interrupts are off.
 fn promise_free(addr: usize) {
     with_heaps(|h| {
-        let drawn = acct().drawn();
+        let moves = acct().drawn_moves();
         let Heaps { promise, .. } = h;
         let mut frames = Inline {
             class: Class::R,
@@ -464,7 +471,7 @@ fn promise_free(addr: usize) {
         {
             SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
         }
-        settle(drawn);
+        settle(moves);
     });
 }
 
@@ -475,7 +482,7 @@ pub fn return_magazines() {
     let mag = &crate::percpu::this().magazines;
     crate::census::refill_begin(); // (LA1: a drain of this hart's magazines)
     with_heaps(|h| {
-        let drawn = acct().drawn();
+        let moves = acct().drawn_moves();
         let Heaps { slab, .. } = h;
         let mut frames = Inline {
             class: Class::R,
@@ -491,7 +498,7 @@ pub fn return_magazines() {
                 }
             }
         }
-        settle(drawn);
+        settle(moves);
     });
     crate::census::refill_end();
     irq::restore(was);
@@ -521,7 +528,7 @@ fn small_free(addr: usize) {
     if !unsafe { mag.push(class, addr) } {
         crate::census::refill_begin(); // (LA1: a drain of this hart's magazine)
         with_heaps(|h| {
-            let drawn = acct().drawn();
+            let moves = acct().drawn_moves();
             let Heaps { slab, .. } = h;
             let mut frames = Inline {
                 class: Class::R,
@@ -542,7 +549,7 @@ fn small_free(addr: usize) {
             if slab.free(&mut DirectMem, &mut frames, addr as u64).is_err() {
                 SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
             }
-            settle(drawn);
+            settle(moves);
         });
         crate::census::refill_end();
     }
@@ -554,7 +561,7 @@ fn small_free(addr: usize) {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: order <= MAX_ORDER, so 2^order frames fit a usize; run_frames counts frames the heap holds
 fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option<u64> {
     let n = 1u64 << order;
-    let drawn = acct().drawn();
+    let moves = acct().drawn_moves();
     let paid = if promised {
         PROMISE_MOVED.store(true, Ordering::Relaxed);
         Some(acct().pay_promised(n))
@@ -575,7 +582,7 @@ fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option
     if got.is_some() {
         h.run_frames += 1usize << order;
     }
-    settle(drawn);
+    settle(moves);
     got
 }
 
@@ -615,14 +622,14 @@ fn large_alloc(layout: Layout) -> *mut u8 {
         if have < n || (have < n + low && !headroom_backing_off()) {
             let want = acct().shortfall(n + HEADROOM_TARGET as u64);
             if want > 0 {
-                let drawn = acct().drawn();
+                let moves = acct().drawn_moves();
                 let paid = if CHARGED {
                     crate::kmem::machine().heap_top_up(want)
                 } else {
                     acct().top_up(want);
                     want
                 };
-                settle(drawn);
+                settle(moves);
                 if paid < want {
                     HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
                 }
@@ -658,10 +665,10 @@ fn large_free(ptr: *mut u8, layout: Layout) {
     crate::bkl::check_use(klock::Class::Heap);
     with_heaps(|h| {
         if crate::kmem::run_give(pfn, order) {
-            let drawn = acct().drawn();
+            let moves = acct().drawn_moves();
             h.run_frames -= 1usize << order;
             acct().give_back(1u64 << order);
-            settle(drawn);
+            settle(moves);
         } else {
             SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
         }
@@ -1096,12 +1103,12 @@ pub fn at_section_end() {
         return;
     }
     acct_path(|| {
-        let drawn = acct().drawn();
+        let moves = acct().drawn_moves();
         if crate::kmem::machine().take_heap_grant() != 0 {
             PROMISE_MOVED.store(true, Ordering::Relaxed);
         }
         set_promised();
-        settle(drawn);
+        settle(moves);
     });
     at_jobs();
 }
@@ -1153,7 +1160,7 @@ fn rebalance(wait: bool) {
     acct_path(|| {
         let m = crate::kmem::machine();
         let a = m.heap();
-        let drawn = a.drawn();
+        let moves = a.drawn_moves();
         // (a grant for promised index leaves not yet handed over is the heap's now: OD228; the next section end sets the promised part from it)
         if m.take_heap_grant() != 0 {
             PROMISE_MOVED.store(true, Ordering::Relaxed);
@@ -1199,7 +1206,7 @@ fn rebalance(wait: bool) {
             // (a charge that went through, or a credit: a reason to try again)
             HEADROOM_REFUSED_AT.store(0, Ordering::Relaxed);
         }
-        settle(drawn);
+        settle(moves);
     });
     REBALANCING.store(false, Ordering::Release);
 }

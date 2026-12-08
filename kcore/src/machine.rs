@@ -15,7 +15,10 @@
 //! headroom and the free commit is one **move** (the commit's charge or credit and the account's change together: [`Machine::heap_top_up`],
 //! [`Machine::heap_credit`], [`Machine::take_heap_grant`]), and the input is read only when no move is under way, so it never sees one half of
 //! a transfer. A note stores the reading in the cell and reads again; a reading that changed meanwhile is stored again (two notes on two
-//! harts can store in either order, and the later reading wins), so at rest the cell holds what the books say.
+//! harts can store in either order, and the later reading wins). A note that meets a move marks it ([`Commit::miss`]) and leaves the reading
+//! to the mover if the move is still under way, and every operation here that may have moved takes the mark after it and notes
+//! ([`Commit::take_missed`]; a `SeqCst` pair, see `kcore::commit`): no note waits for a move (a move may be under way on the noting hart
+//! itself, beneath an interrupt), and none is lost, so at rest the cell holds what the books say.
 
 use crate::commit::{Charged, Commit, Harts};
 use crate::heapacct::{AtomicHeapAccount, HEADROOM_TARGET};
@@ -110,6 +113,12 @@ impl Machine {
         self.note();
     }
 
+    /// Hart `i`'s stock goes back to the commit (the hart goes offline).
+    pub fn drain_hart(&self, i: usize) {
+        self.commit.drain_hart(i);
+        self.after();
+    }
+
     /// What is committed (exact when nothing runs at the same time).
     pub fn committed(&self) -> u64 {
         self.commit.committed()
@@ -123,12 +132,19 @@ impl Machine {
     /// Charge `n` pages to the commit (a job's pages): `NoCommit` with nothing changed when the machine would pass its limit.
     pub fn charge(&self, n: u64) -> Result<(), JobError> {
         match self.commit.charge(n) {
-            Ok(Charged::Stock) => Ok(()),
+            Ok(Charged::Stock) => {
+                self.after();
+                Ok(())
+            }
             Ok(Charged::Counter) => {
                 self.note();
                 Ok(())
             }
-            Err(crate::commit::Refused) => Err(JobError::NoCommit),
+            Err(crate::commit::Refused) => {
+                // (a refusal drained the cells: moves of its own)
+                self.after();
+                Err(JobError::NoCommit)
+            }
         }
     }
 
@@ -136,6 +152,9 @@ impl Machine {
     pub fn credit(&self, n: u64) {
         if self.commit.credit(n) == Charged::Counter {
             self.note();
+        } else {
+            // (a merge's recheck may have drained its cell)
+            self.after();
         }
     }
 
@@ -193,6 +212,8 @@ impl Machine {
         self.own_cell(a).fetch_add(n, Ordering::AcqRel);
         if n != 0 {
             self.note();
+        } else {
+            self.after();
         }
         n
     }
@@ -274,6 +295,7 @@ impl Machine {
         self.own[0].fetch_add(n, Ordering::AcqRel);
         self.heap.grant(n);
         self.commit.end_move();
+        self.after();
         n
     }
 
@@ -362,18 +384,39 @@ impl Machine {
         Some((room, input))
     }
 
-    /// Note the input in the pressure cell (see the module comment): nothing while a move is under way (its end notes).
+    /// Note the input in the pressure cell (see the module comment): a reading that meets a move is left to the mover while the move is under
+    /// way, and made again here if it has ended.
     pub fn note(&self) {
         let Some(cell) = self.pressure else { return };
-        let Some(mut now) = self.pressure_input() else {
-            return;
-        };
+        let mut stored = None;
         loop {
-            cell.note_room(now.0, now.1);
             match self.pressure_input() {
-                Some(again) if again != now => now = again,
-                _ => return,
+                Some(now) if stored == Some(now) => return,
+                Some(now) => {
+                    cell.note_room(now.0, now.1);
+                    stored = Some(now);
+                }
+                None => {
+                    #[cfg(feature = "fault-machine-note-gives-up")]
+                    {
+                        // (the negative control: a note that meets a move gives up, trusting the move's end to note: not every move's does)
+                        return;
+                    }
+                    #[cfg(not(feature = "fault-machine-note-gives-up"))]
+                    if self.commit.miss() {
+                        return;
+                    }
+                    stored = None;
+                    crate::sync::spin_loop();
+                }
             }
+        }
+    }
+
+    /// After an operation that may have moved: a note given up for a move meanwhile is made now (see the module comment).
+    fn after(&self) {
+        if self.pressure.is_some() && self.commit.take_missed() {
+            self.note();
         }
     }
 }

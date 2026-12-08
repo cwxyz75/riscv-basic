@@ -152,3 +152,113 @@ fn shuttle_fill_against_a_lowering() {
 fn shuttle_input_against_moves() {
     shuttle::check_pct(input_against_moves, 20000, 3);
 }
+
+// Fable review of LGS2 (findings 2, 3 and 4): three races with more steps, under shuttle's random-priority search only.
+
+/// A refusal summing against a credit's merge and a stock that is taken between its add and its look: hart 1 holds 8 of stock, 92 is
+/// committed against a limit of 100; hart 0 charges 5 while another thread credits, charges and takes stock so that the exact count never
+/// passes 92. The 5 is always admitted. Negative controls `fault-commit-settle-after-add` (the look after the failed add) and
+/// `fault-commit-merge-unmarked` (a merge outside `filling`) must fail it.
+#[cfg(shuttle)]
+fn refusal_against_a_merge() {
+    let c = Commit::new(Box::new(HostHarts::new(3)), 8);
+    c.set_ram(100);
+    c.charge_on(1, 1).unwrap(); // a fill: charged 9, hart 1 holds 8, committed 1
+    c.charge_on(2, 91).unwrap(); // exact: charged 100, committed 92
+    assert_eq!((c.charged(), c.stock(), c.committed()), (100, 8, 92));
+    let c = Arc::new(c);
+    let b = {
+        let c = c.clone();
+        thread::spawn(move || {
+            c.credit_on(0, 7); // committed 85
+            c.charge_on(2, 4).unwrap(); // 89
+            c.credit_on(2, 8); // 81
+            c.charge_on(0, 7).unwrap(); // 88
+        })
+    };
+    let a = c.charge_on(0, 5).is_ok();
+    b.join().unwrap();
+    assert!(a, "refused though the exact count never passed 92 of 100");
+    assert_eq!(c.committed(), 93);
+}
+
+/// A credit's flush past the cap against a drain of the same cell: no reading of the pressure input sees `stocked` with the flushed cell's
+/// counted half and not the move that publishes it (the exact room is 956 or 959; the counted lag allows down to 950). Negative control
+/// `fault-commit-flush-outside-move` must fail it.
+#[cfg(shuttle)]
+fn flush_against_a_drain() {
+    let c = Commit::new(Box::new(HostHarts::new(2)), 4);
+    c.set_ram(1000);
+    c.charge_on(0, 50).unwrap(); // a batch or more: exact, no stock
+    c.credit_on(0, 3);
+    c.credit_on(0, 3); // hart 0's cell holds 6, counted 0; committed 44
+    assert_eq!((c.stock(), c.committed()), (6, 44));
+    let c = Arc::new(c);
+    let b = {
+        let c = c.clone();
+        thread::spawn(move || {
+            c.credit_on(0, 3); // past the cap: a flush; committed 41
+        })
+    };
+    let d = {
+        let c = c.clone();
+        thread::spawn(move || c.drain())
+    };
+    for _ in 0..3 {
+        if let Some((room, _)) = c.input_room(|| 0) {
+            assert!((950..=959).contains(&room), "the input read {room}");
+        }
+    }
+    b.join().unwrap();
+    d.join().unwrap();
+}
+
+/// A note that meets a move whose end does not note (the grant handed to the heap): at rest the pressure cell holds what the books say.
+/// Negative control `fault-machine-note-gives-up` must fail it.
+#[cfg(shuttle)]
+fn note_against_a_quiet_move() {
+    let cell: &'static kcore::pressure::PressureCell =
+        Box::leak(Box::new(kcore::pressure::PressureCell::new()));
+    let m = Arc::new(kcore::machine::Machine::new(
+        Box::new(HostHarts::new(2)),
+        8,
+        Box::new(kcore::swapmap::NoStore),
+        Some(cell),
+    ));
+    m.set_commit_limit(1000);
+    m.charge_heap_grant(8).unwrap();
+    assert_eq!(cell.room(), 992);
+    let b = {
+        let m = m.clone();
+        thread::spawn(move || {
+            m.take_heap_grant();
+        })
+    };
+    m.charge(100).unwrap();
+    b.join().unwrap();
+    assert_eq!(m.commit_room(), 892);
+    assert_eq!(
+        cell.room(),
+        892,
+        "the cell at rest is not what the books say"
+    );
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_refusal_against_a_merge() {
+    shuttle::check_random(refusal_against_a_merge, 50000);
+    shuttle::check_pct(refusal_against_a_merge, 300000, 6);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_flush_against_a_drain() {
+    shuttle::check_pct(flush_against_a_drain, 300000, 4);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_note_against_a_quiet_move() {
+    shuttle::check_pct(note_against_a_quiet_move, 20000, 3);
+}

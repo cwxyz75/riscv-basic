@@ -957,8 +957,7 @@ pub fn lazy_jobs() -> LazyJobs {
 #[track_caller]
 pub fn jobs() -> JobsRef {
     let mut g = jobs_lock(false);
-    if let Some(j) = g.as_mut() {
-        let _ = j;
+    if g.is_some() {
         crate::heap::at_jobs(); // (OD227: the heap's headroom settled at this take, if it is low; LGS2: with no lock of its own)
     }
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
