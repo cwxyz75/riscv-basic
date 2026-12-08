@@ -46,6 +46,8 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **`call_tail_drain`** (a path of its own, `census::path::CALL_TAIL_DRAIN`): the deferred work at the tail of a call or fault, which is other calls' work run on whichever call is current: `iommu::drain` (`kernel/src/arch/riscv64/iommu.rs`: the destructions a close began, the moves of a hart's evacuation, the charges of freed vectors; also run at the end of a teardown), and in `calls::cow_sync` `drain_dying` (the pages of VMOs that other calls closed, `vmofam::drain_step`) and `send_notices` (the pagers' dirty hints). `copy_sync` is the thread's own copies and stays on the call's path. Run 47968164690 (the epic PR #910) found these takes on call paths (`IOMMU` and `AIA` on `VMO_READ`, `VMOSTORE` on `JOB_CREATE`; the `VMOSTORE` takes on `IODOMAIN_GRANT_VECTOR` are the call's own, below). Rows by class, with the site: `OBJ0` (`Kenv::obj`, `obj_iommu`, `irq`, `irq_iommu` in `iommu.rs`: `user::with_caller` and `with_caller_opt`), `AIA` (`Kenv::irq`, `irq_iommu`: `aia::with_irq`), `IOMMU` (`Kenv::locked`, `LazyIommu`, the `STATE.lock()` that ends `drain`), `JOBS` (`Kenv::irq`, `irq_iommu`: `kmem::lazy_jobs`), `VMOSTORE` (`Kenv::obj`, `mem`: `vmofam::Session::call`; `vmofam::drain_step`'s `STORE.lock()`), `FRAME` (`Kenv::frame`, `iommu`: `kmem::frames`; the sessions' tails), `HEAP` (`heap::at_jobs` under every `kmem::jobs` and `heap::at_section_end` at a session's end), `PALLOC` (the frames those and the drain give back: `kmem::set_heap_drawn`, `frame_free_sole`), and `TT` (`thread::pick_next`: a switch inside the drain, at the end of the outermost `bkl::section` of `with_caller_opt` or at `Kenv::relax`'s `irq::window`). `HEAP`, `PALLOC` and `TT` were seen by a local one-hart kernel-only boot of this change (150, 625 and 46 takes on 237 entries) before the rows were written; the rest are from reading the code, as the epic's first list was not (so they are the first to prune in LA7). They go with OD326 (the drain under `OBJ0`) or the class's item. The take pre-dates the epic (IOMMU6, IOMMU7).
 - **`VMOSTORE` on `IODOMAIN_GRANT_VECTOR`** is the call's own take, not the drain's: the call's memory session (`Kenv::mem` in `kernel/src/arch/riscv64/iommu.rs`, through `vmofam::Session::call`) can take `STORE`. The epic gate's run 47975120325 (smoke a, PR #910 at 17496747) found it, 6 takes in 177 entries, with `call_tail_drain` already in place. It pre-dates the epic (IOMMU6).
 - **`PI` on `PROCESS_MAP`**: the same run's `ktest release` job found 2 takes in 29722 entries. **The site is not pinned.** `PI` already has rows on many calls that do not donate (`EVENT_CREATE`, `HANDLE_CLOSE`, `PORT_CREATE`), so this is likely shared work run inside the current call rather than the call's own. The candidates from the code are a pager wait during the call's user copy (`user::fence::wait`, a donating wait) and a thread's removal from the donation graph in a section's end-of-section cleanup (`thread::pi_op_changes` with `remove_thread`). LA7 attributes it from the census. The take pre-dates the epic.
+- **The device-domain calls' memory session** (epic gate run 47978350237 on PR #910: `VMOSTORE` on `IODOMAIN_CREATE`, 6 takes in 128 entries; `HEAP` on `IODOMAIN_UNMAP`, 1 in 21). In `kernel/src/arch/riscv64/iommu.rs`, `Kenv::obj` and `Kenv::mem` open a memory session (`vmofam::Session::call`, which can take `STORE`; `HEAP` at the session's end), and `Kenv::irq` and `irq_iommu` take the lazy ledger (`kmem::lazy_jobs`; `HEAP` through `heap::at_jobs`). Rows for the calls whose code (`ksys/src/iodomain.rs`) uses those: `VMOSTORE` on `IODOMAIN_CREATE` (`e.obj`, `e.mem`); `HEAP` on `IODOMAIN_MAP` (`e.obj`, `e.mem`), `IODOMAIN_UNMAP` (`e.obj`) and `IODOMAIN_GRANT_VECTOR` (`e.irq_iommu`, `e.irq`). Calls that use only `obj_iommu` (`iodomain_fault_read`) or only `e.irq` with no charge are not given rows on this reading. The takes pre-date the epic (IOMMU6, IOMMU7).
+- **`PI` on `VMO_CREATE`** (the same run, `ktest`: 2 takes in 18801 entries): as `PI` on `PROCESS_MAP` above, the site is not pinned; `vmo_create` makes no donation of its own.
 - **`JOBS` and `HEAP` on `device_interrupt` and `timer_interrupt`**: the trap's tail runs `heap::service` (`trap.rs`: `external_trap`, `ipi_trap`, the timer's kernel-code branch), which calls `heap::rebalance_headroom` (`kernel/src/heap.rs`) when the headroom wants it: one take of `JOBS` (`kmem::jobs`) and two of `HEAP` (`at_jobs` inside it and `with_heaps`). Run 47968164690 saw it on `device_interrupt` (`JOBS` 1, `HEAP` 2); `timer_interrupt` is the same call. They go with `LGS3` and `MLK4`.
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
   tests at one, two and four harts) after LA1; its census artifacts, summed with `merge`, gave the pairs below.
@@ -316,6 +318,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | VMOSTORE | `page_fault_quiet` | to go: MLK3 |
 | VMOSTORE | `return_tail` | to go: MLK3 |
 | VMOSTORE | `IODOMAIN_GRANT_VECTOR` | to go: MLK3 |
+| VMOSTORE | `IODOMAIN_CREATE` | to go: MLK3 |
 | JOBS | `CHANNEL_CALL` | to go: LGS3 |
 | JOBS | `CHANNEL_CREATE` | to go: LGS3 |
 | JOBS | `CHANNEL_READ` | to go: LGS3 |
@@ -446,6 +449,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | PI | `page_fault_full` | to go: TTB2 |
 | PI | `return_tail` | to go: TTB2 |
 | PI | `PROCESS_MAP` | to go: TTB2 |
+| PI | `VMO_CREATE` | to go: TTB2 |
 | TT | `CHANNEL_CALL` | to go: TTB1 |
 | TT | `CHANNEL_CREATE` | to go: TTB1 |
 | TT | `CHANNEL_READ` | to go: TTB1 |
@@ -829,6 +833,9 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | HEAP | `page_fault_quiet` | to go: MLK4 |
 | HEAP | `return_tail` | to go: MLK4 |
 | HEAP | `timer_interrupt` | to go: MLK4 |
+| HEAP | `IODOMAIN_MAP` | to go: MLK4 |
+| HEAP | `IODOMAIN_UNMAP` | to go: MLK4 |
+| HEAP | `IODOMAIN_GRANT_VECTOR` | to go: MLK4 |
 | PALLOC | `CHANNEL_CALL` | to go: MLK2 |
 | PALLOC | `CHANNEL_CREATE` | to go: MLK2 |
 | PALLOC | `CHANNEL_READ` | to go: MLK2 |
