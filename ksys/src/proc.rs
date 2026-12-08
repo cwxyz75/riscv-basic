@@ -225,7 +225,7 @@ impl ProcTable {
         pid: u64,
         p: kcore::fbox::FBox<Process>,
     ) -> Option<kcore::fbox::FBox<Process>> {
-        // (the shard lock `PROCS` is gone, LA1; the oracle's check that no memory lock or `JOBS` is held at an insert or a remove stays, as a rule of the full path)
+        // (the shard lock `PROCS` is gone, LA1; the oracle's check that no memory lock or the ledger's gate is held at an insert or a remove stays, as a rule of the full path)
         kcore::order::check_take(kcore::order::After::As);
         let head = ProcTable::head_of(pid, &p);
         self.0.insert_reserved(pid, head, p)
@@ -2137,7 +2137,7 @@ fn map_commit_target<M: PhysMem, X: Machine>(
 }
 
 /// `process_map`'s handles: the target process, the VMO and the most the mapping may be raised to, the caller's job, and the VMO object's koid
-/// (`map_koid`): every object read before the call's memory section (OSP4 part 2: `OBJ` before `VMO` and `JOBS`).
+/// (`map_koid`): every object read before the call's memory section (OSP4 part 2: `OBJ` before `VMO` and the ledger's gate).
 #[inline(never)]
 fn map_handles(
     objs: &Kobjs,
@@ -2456,7 +2456,7 @@ fn child_publish<M: PhysMem, X: Machine>(
             .map_or(Rights::NONE, |e| e.rights),
         writable,
     );
-    // (the object is made with the family's section ended (OSP4 part 2: `OBJ` before `VMO` and `JOBS`), and its handle published only once the
+    // (the object is made with the family's section ended (OSP4 part 2: `OBJ` before `VMO` and the ledger's gate), and its handle published only once the
     // child is attached: nothing reaches the child before)
     let obj = child_object(
         objs,
@@ -2708,7 +2708,7 @@ fn clone_do<M: PhysMem, X: Machine>(
 ) -> Result<(), Status> {
     let (map_vmo, map_page, child) = {
         let f = c.mem.fam(cl.region.vmo);
-        clone_source(f.vmos, f.jobs.ledger(), &cl.region, cl.vmo_job, cl.snapshot)?
+        clone_source(f.vmos, f.jobs, &cl.region, cl.vmo_job, cl.snapshot)?
     };
     clone_map(
         c,
@@ -2926,7 +2926,7 @@ fn clone_v1<M: PhysMem>(
 #[inline(never)]
 fn clone_source(
     vmos: &mut Vmos,
-    jobs: &mut Jobs,
+    jobs: &mut dyn JobsAt,
     region: &kcore::aspace::RegionInfo,
     vmo_job: JobId,
     snapshot: bool,
@@ -2966,8 +2966,7 @@ fn clone_tables(
     jobs: &mut dyn JobsAt,
     _: (u64, u64, JobId, bool),
 ) -> Result<(), Status> {
-    jobs.at(|j| space.reserve_regions(j, 1))
-        .map_err(region_status)
+    space.reserve_regions(jobs, 1).map_err(region_status)
 }
 
 /// The status a refused charge of a region or its tables is: QUOTA for the job's limit, NO_MEMORY for the machine's.

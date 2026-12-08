@@ -3,7 +3,7 @@
 //! one of two ways before it is taken:
 //!
 //! * **headroom**: a unit of `Own::Heap` charged against the machine's commit ahead of use (at a safe point, or by the allocation itself
-//!   when it may take `JOBS`), so the frame is commit with a free frame behind it (J6 L4);
+//!   when it may enter the ledger's gate), so the frame is commit with a free frame behind it (J6 L4);
 //! * **the class-N reserve** (OD223): an allocation that must not fail (class N) with no headroom left and no room in the commit takes its
 //!   frames from the reserve the leaf allocator keeps below its floor, outside the commit, and they are counted here as **drawn** until a
 //!   free gives them back or a safe point charges them to the commit after all (`repay`).
@@ -15,7 +15,7 @@
 //!
 //! **Promised headroom** (OD228): part of the headroom is the commit of index leaves a VMO's job was charged for when the VMO was made and
 //! that no page has needed yet (`Jobs::charge_heap_grant`, granted to the heap with the section that made the promise). Those units are
-//! taken only by a **promised build** (`pay_promised`: the allocation that builds such a leaf, under the hold of `JOBS` that builds it),
+//! taken only by a **promised build** (`pay_promised`: the allocation that builds such a leaf, inside the ledger's gate of the section that builds it),
 //! so a touch of committed memory never finds its index refused for a frame another allocation took; every other take sees only the
 //! **ordinary** headroom (`ordinary`), which is what the marks and the surplus are about. A promised build that finds no headroom at all
 //! draws from the class-N reserve: it must not fail. The promised part is set from the machine's promises at the end of every section

@@ -303,7 +303,7 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
                 w.vmos
                     .retain_for_io(v, first, pages, &mut pfns)
                     .map_err(|_| "hold")?;
-                let charge = match charge_map(&mut w.jobs, job, pages) {
+                let charge = match charge_map(&w.jobs, job, pages) {
                     Ok(c) => c,
                     Err(_) => {
                         w.vmos.release(&mut w.mm, &mut w.jobs, v).unwrap();
@@ -311,7 +311,7 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
                     }
                 };
                 let Some(rec) = Record::new(v, first, pages, Access::ReadWrite) else {
-                    charge.refund(&mut w.jobs);
+                    charge.refund(&w.jobs);
                     w.vmos.release(&mut w.mm, &mut w.jobs, v).unwrap();
                     return Err("record");
                 };
@@ -331,7 +331,7 @@ fn map_fails_cleanly_at_every_allocation_point_the_record_among_them() {
                 };
                 match store.map(*mem, sim, &mut f, d, rec, &pfns) {
                     Ok(m) => {
-                        charge.settle(&mut w.jobs, m.tables);
+                        charge.settle(&w.jobs, m.tables);
                         Ok(m)
                     }
                     Err(e) => panic!("the store's half of map allocated and failed: {e:?}"),
@@ -384,7 +384,7 @@ fn create_fails_cleanly_at_every_frame_allocation_on_a_three_level_directory() {
     let mut unlinked = false;
     let mut waited = 0;
     let (d, t) = loop {
-        charge_create(&mut w.jobs, job).unwrap();
+        charge_create(&w.jobs, job).unwrap();
         let r = {
             let World {
                 mem,
@@ -405,7 +405,7 @@ fn create_fails_cleanly_at_every_frame_allocation_on_a_three_level_directory() {
         match r {
             Ok(x) => break x,
             Err(e) => {
-                uncharge_create(&mut w.jobs, job);
+                uncharge_create(&w.jobs, job);
                 assert_eq!(e, IoError::NoMemory, "frame allocation {n}");
                 assert_eq!(w.store.domain_of(did), None);
                 assert_eq!(w.store.device_state(w.mem, did), DeviceState::Unclaimed);

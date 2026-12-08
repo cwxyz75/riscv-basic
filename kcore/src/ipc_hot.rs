@@ -2,7 +2,7 @@
 //! its wait, `channel_read` (and by transaction id), the socket calls, `event_signal`, `port_queue`, `port_wait`'s poll and the registration of a
 //! wait, each over a [`View`]: the slot cells (each slot under its own lock, `OBJ`; a port's queue under `PORTQ`), the registry's shared part, and an
 //! answer of the caller's ([`crate::observe::Answer`], fitted before any lock). The caller holds its handle table (`HT`) and passes the ledger
-//! (`JobsAt`, taken a charge at a time, `JOBS` after `OBJ`).
+//! (`JobsAt`, reached a charge at a time, after `OBJ`; no lock since LGS3).
 //!
 //! **One implementation.** The `&mut Kobjs` entry points of `kcore::ipc` run the same code over the registry's own view (`Registry::view`): a write
 //! (`channel_write_from` → `enqueue_staged`), `event_signal`, `socket_write_in`, `socket_shutdown`, `socket_commit`, `port_queue_in`, the reads
@@ -27,12 +27,12 @@
 //! (`object::release_hot`: its last reference, a kind it destroys, no handles queued in it, no close watch, not tracked, a timer only on the
 //! monotonic clock with the queues at hand; its observers are drained and its bindings told in place, `View::destroyed`); anything else it pushes into the answer for the full path's release. The destruction is the full path's, step for step
 //! (KT9: it allocates nothing; the registry's lists hold room for every live object, `Shared::list_room`), and its credit is handed back in
-//! [`Closed`] for the caller to apply under `JOBS` after every lock. A hot creation that a job's quota refuses while credits are owed answers
-//! `Full(CreditsOwed)`, as a hot call does.
+//! [`Closed`] for the caller to apply after every lock (no lock of the ledger, LGS3). A hot charged creation on a registry with no ledger bound answers
+//! `Full(Unbound)`.
 //!
 //! **The full-path cases** ([`Full`]): `NotObserving` (a registration with the registry not observing), `QueueRoom` (a channel end's queue full to its
 //! capacity), `CallRoom` (a channel end's call map with no room made for a call's entry), `SocketRoom` (a socket buffer that holds bytes and has no room
-//! for the write's), `PortRoom` (a port's slab full to its capacity), `Prune` (a port with bindings of destroyed objects to prune), `CreditsOwed`,
+//! for the write's), `PortRoom` (a port's slab full to its capacity), `Prune` (a port with bindings of destroyed objects to prune), `Unbound`,
 //! `Refused` (a creation the table, the job's policy or quota, the registry's capacity or its lists' room refuses: the full path makes the room or
 //! reports the error in the order SYSCALLS.md gives) and `Collect` (a creation past the collector's trigger, `Shared::trigger_due`: the full path
 //! starts the pass). Each is answered before the call changed anything; each is cured by one run of the full path.
@@ -1446,7 +1446,7 @@ impl Drop for CreateRoom<'_> {
 
 /// The payer of a creating call (`ipc::payer_of`'s order, OSP5), resolved **under the caller's `HT`** (`table` is the locked table) and **held**:
 /// `value` 0 is the caller's own job `own`; any other value must be a job handle with MANAGE (BAD_HANDLE, WRONG_TYPE, ACCESS_DENIED, in that order,
-/// the call's answer). Then, in one take of the ledger (`JOBS`, after `HT`), the job's creation policy admits `kind` (`Jobs::admit`; `Ok(None)` on a
+/// the call's answer). Then, in one reach of the ledger (no lock since LGS3, after `HT`), the job's creation policy admits `kind` (`Jobs::admit`; `Ok(None)` on a
 /// refusal: the full path answers in its order) and **a use of the job is taken** (`Jobs::retain`), which the caller gives back with
 /// [`payer_give`] on every path once the creation is made or refused.
 ///
@@ -1484,7 +1484,7 @@ pub fn payer_take(
     }))
 }
 
-/// The use of the job [`payer_take`] took, given back (one take of the ledger, `JOBS`, with no other lock needed): the job's record is freed here
+/// The use of the job [`payer_take`] took, given back (one reach of the ledger, with no lock needed): the job's record is freed here
 /// if every other holder let it go meanwhile (its last handle closed and nothing charged to it).
 pub fn payer_give(jobs: &mut dyn JobsAt, payer: Payer) {
     #[cfg(not(feature = "fault-hot-payer-unheld"))]
@@ -1495,7 +1495,7 @@ pub fn payer_give(jobs: &mut dyn JobsAt, payer: Payer) {
 
 /// The admission of a hot creation of `n` objects of `kind` (each holding `extra` record bytes) charged to `payer` (OSP5), under the caller's `HT` and
 /// in its epoch section, with the full path's checks: each refusal is [`HotError::Full`] with nothing changed (the full path settles what is owed and
-/// answers in its order, and a refusal for room there waits for a pass), in this order: credits owed (`CreditsOwed`); a collector trigger due
+/// answers in its order, and a refusal for room there waits for a pass), in this order: no ledger bound to the registry (`Unbound`, LGS3); a collector trigger due
 /// (`Collect`: the threshold or the overdue mark, which the full path's creation asks for); the payer's kinds (ACCESS_DENIED, a kernel bug, as
 /// `Quota::objects_with`); the table's room, made (`Refused`); the live count admitted under the cap and the lists' room (`Shared::admit_live`,
 /// `Refused`); the policy and the charge, in one take of the ledger (`Refused`); the koids (`Refused`). The first koid. A frame of its own (KT13).
@@ -1508,8 +1508,8 @@ fn create_admit(
     jobs: &mut dyn JobsAt,
 ) -> Result<u64, HotError> {
     let shared = v.shared();
-    if shared.credits_owed() {
-        return Err(HotError::Full(Full::CreditsOwed));
+    if !shared.ledger_bound() {
+        return Err(HotError::Full(Full::Unbound));
     }
     if shared.trigger_due(n) {
         return Err(HotError::Full(Full::Collect));

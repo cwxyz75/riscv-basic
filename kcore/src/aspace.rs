@@ -2970,7 +2970,7 @@ impl Vmos {
         }
     }
 
-    /// `create_dma_in`'s first step (under `VMO` and `JOBS`): the checks, the backstop's room taken and the charge made, all or nothing.
+    /// `create_dma_in`'s first step (under `VMO` and the ledger's gate): the checks, the backstop's room taken and the charge made, all or nothing.
     /// No frame is taken yet and no VMO exists: the frames are allocated and zeroed by [`DmaBuild::step`], under `FRAME` only, while no
     /// handle can name the VMO.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: pages <= dma_total_cap - dma_pages, checked first, so the sum does not overflow
@@ -3012,7 +3012,7 @@ impl Vmos {
         })
     }
 
-    /// The last step (under `VMO` and `JOBS`, with `FRAME`): the VMO is made and named, holding a use of its job. A store that has no room
+    /// The last step (under `VMO` and the ledger's gate, with `FRAME`): the VMO is made and named, holding a use of its job. A store that has no room
     /// for one more VMO undoes the build (`NoMemory`).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the backstop count holds this build's pages
     pub fn dma_finish<M: PhysMem>(
@@ -3036,7 +3036,7 @@ impl Vmos {
         ))
     }
 
-    /// Undo a build (under `VMO`, `JOBS` and `FRAME`): its frames back, its charge and the backstop's room returned. Allocates nothing.
+    /// Undo a build (under `VMO`, the ledger's gate and `FRAME`): its frames back, its charge and the backstop's room returned. Allocates nothing.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the backstop count holds this build's pages
     pub fn dma_abort<M: PhysMem>(
         &mut self,
@@ -4557,7 +4557,7 @@ impl Vmos {
     }
 
     /// [`Vmos::child_attach`] after the hidden node's frames are paid up (OSP4 part 2): the kernel makes the child's object between the prepare and
-    /// the attach with the family's section ended (an object lock comes before `VMO` and `JOBS`), and the source may gain frames meanwhile (a fault,
+    /// the attach with the family's section ended (an object lock comes before `VMO` and the ledger's gate), and the source may gain frames meanwhile (a fault,
     /// `vmo_write`, `vmo_commit` on another hart, which take no object lock). The frames a SNAPSHOT's hidden node will take over beyond what the prepare
     /// paid are charged here, in the same hold of the family as the attach, before anything changes: QUOTA when the job's limit refuses them (nothing
     /// changed; the caller lets the prepared child go), BUSY when the window changed the prepare's choice of node (below), GONE for a source that
@@ -7852,7 +7852,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
         (start, pages): (u64, u64),
         flush: impl FnOnce(&mut Self),
     ) -> u64 {
-        // (the ledger first, T311: the tables that go and their job's credit are seen by the ledger's audit, which holds `JOBS`, together; then
+        // (the ledger first, T311: the tables that go and their job's credit are seen by the ledger's audit, which shuts the ledger's gate, together; then
         // the tables pruned and counted in one frame operation, as `reserve_tables` builds them)
         let _ = jobs.ledger();
         let regions = &self.regions;
@@ -8109,17 +8109,30 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return Err(self.region_full());
         }
         // (the records of the halves, charged before anything changes, and the ones that went given back at the end: T297)
-        self.reserve_regions(mem.jobs(), splits)?;
+        self.reserve_regions(mem.ledger(), splits)?;
         let split = self
             .split_at_in(mem, start)
             .and_then(|()| self.split_at_in(mem, end));
         if let Err(e) = split {
-            self.settle_regions(mem.jobs());
+            self.settle_regions(mem.ledger());
             return Err(e);
         }
         let n = self.mark_dying(start, end);
-        // (the references of regions that went are given back after each step, with no shootdown between, which is the caller's: so only for a
-        // space no hart runs in, or a `MemAccess` that holds its locks throughout, as `Single` does: TLB2)
+        self.unmap_marked_in(mem, start, end);
+        self.settle_regions(mem.ledger());
+        Ok(n)
+    }
+
+    /// `unmap_range_in`'s steps over the regions it marked dying in `start..end`. The references of regions that went are given back after each
+    /// step, with no shootdown between, which is the caller's: so only for a space no hart runs in, or a `MemAccess` that holds its locks
+    /// throughout, as `Single` does (TLB2). A frame of its own (KT13: `Gone` is a few hundred bytes).
+    #[inline(never)]
+    fn unmap_marked_in<M: PhysMem>(
+        &mut self,
+        mem: &mut dyn crate::vmofam::MemAccess<M>,
+        start: u64,
+        end: u64,
+    ) {
         let mut gone = Gone::new();
         loop {
             let done = self
@@ -8130,8 +8143,6 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 break;
             }
         }
-        self.settle_regions(mem.jobs());
-        Ok(n)
     }
 
     /// First part of an unmap in chunks (T207 PR 3b): everything `unmap_range` can refuse is refused here, the regions are split at the edges, and the
@@ -8451,7 +8462,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
                 _ => ProtectError::TooMany,
             });
         }
-        self.reserve_regions(mem.jobs(), splits)
+        self.reserve_regions(mem.ledger(), splits)
             .map_err(|e| match e {
                 RegionError::Quota => ProtectError::Quota,
                 _ => ProtectError::TooMany,
@@ -8460,12 +8471,12 @@ impl<F: PageTableFormat> AddressSpace<F> {
             .split_at_in(mem, start)
             .and_then(|()| self.split_at_in(mem, end));
         if split.is_err() {
-            self.settle_regions(mem.jobs());
+            self.settle_regions(mem.ledger());
             return Err(ProtectError::TooMany);
         }
         self.protect_set(start, end, perms);
         self.merge_near_in(mem, start, end);
-        self.settle_regions(mem.jobs());
+        self.settle_regions(mem.ledger());
         Ok(())
     }
 
@@ -9079,14 +9090,14 @@ impl<F: PageTableFormat> AddressSpace<F> {
         if peak > self.region_limit as usize {
             return Err(self.region_full());
         }
-        self.reserve_regions(mem.jobs(), peak - have)?;
+        self.reserve_regions(mem.ledger(), peak - have)?;
         let split = self
             .split_at_in(mem, start)
             .and_then(|()| self.split_at_in(mem, end));
         if let Err(e) = split {
             // (a split that was made is merged back: the halves agree on everything)
             self.merge_edges_in(mem, start, end);
-            self.settle_regions(mem.jobs());
+            self.settle_regions(mem.ledger());
             return Err(e);
         }
         self.replace_token = match self.replace_token.wrapping_add(1) {
@@ -9184,7 +9195,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             return Err(self.region_full());
         }
         // (the records: what the begin charged may have been settled by a sibling's call since)
-        self.reserve_regions(mem.jobs(), 1usize.saturating_sub(k))?;
+        self.reserve_regions(mem.ledger(), 1usize.saturating_sub(k))?;
         self.replace_ready_in(mem, (start, len / PAGE_SIZE), (vmo, vmo_page), perms)
     }
 
@@ -9310,7 +9321,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             MapRef { pages, vmo_page },
             self.meter,
         );
-        self.settle_regions(mem.jobs());
+        self.settle_regions(mem.ledger());
         self.merge_edges_in(mem, start, end);
     }
 
@@ -9336,7 +9347,7 @@ impl<F: PageTableFormat> AddressSpace<F> {
             from = s.saturating_add(1);
         }
         self.merge_range_in(mem, start, end);
-        self.settle_regions(mem.jobs());
+        self.settle_regions(mem.ledger());
     }
 
     /// Merge every pair of neighbours that agree from the region that ends at or covers `start` to the one that starts at `end`, with no

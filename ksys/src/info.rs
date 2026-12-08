@@ -328,8 +328,8 @@ fn sched(s: Option<SchedReading>, w: &mut Words<'_>) {
     w.push(s.map_or(0, |s| u64::from(s.flags)));
 }
 
-/// The JOB topic (`abi::info::JobInfo`): every reading of the ledger, the scheduler's accounts and the machine for job `id`. The credits of objects
-/// destroyed since the last charge are applied first (`settle`, T308). Bounded: the ledger's counters, walks of the job's ancestors (the depth of the
+/// The JOB topic (`abi::info::JobInfo`): every reading of the ledger, the scheduler's accounts and the machine for job `id` (a destroyed object's credit
+/// is given at its destruction, LGS3, so the counts are current). Bounded: the ledger's counters, walks of the job's ancestors (the depth of the
 /// job tree), and one pass over the live jobs for the subtree's CPU time (AC6 names it).
 #[inline(never)]
 fn job<M: PhysMem, X: Machine>(
@@ -338,7 +338,6 @@ fn job<M: PhysMem, X: Machine>(
     w: &mut Words<'_>,
 ) -> Result<(), Status> {
     let jobs = c.mem.ledger();
-    ipc::settle(c.objs, jobs);
     let machine = c.machine;
     jobs.at(|jobs| job_words(jobs, id, machine, w))
 }

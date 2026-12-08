@@ -6,7 +6,7 @@
 //! * **Readers** call [`Lookup::get`] on the cell, which takes no lock: it enters an epoch read section ([`crate::kdomain::pin`]; they nest, so a call
 //!   that is already inside one pays a count) and reads the cell the handle names. A reader on one hart and a writer on another are in no order.
 //! * [`HtCell::owned_table`] is the owner's way in (`&mut self`: no other reference exists): building a process before anything can see it, the host tests'
-//!   worlds. A call path in the kernel never uses it: its one user is the loader, which builds a process's first handle before the process can be seen (the lock cannot be taken there: the memory session holds `JOBS`).
+//!   worlds. A call path in the kernel never uses it: its one user is the loader, which builds a process's first handle before the process can be seen (the lock cannot be taken there: the memory session is inside the ledger's gate).
 
 use crate::aslock::HookMachine;
 use crate::{Class, Guard, Spin};
@@ -75,7 +75,7 @@ impl HtCell {
     }
 
     /// Take the lock for a stretch that is not tied to a borrow of the cell: the kernel takes a call's tables before the locks that come after `HT` (`AS`,
-    /// `JOBS`, the memory locks) and the pure code reaches them through [`HtCell::held_mut`]. Released when the [`HtHold`] is dropped.
+    /// `JOB`, the memory locks) and the pure code reaches them through [`HtCell::held_mut`]. Released when the [`HtHold`] is dropped.
     ///
     /// # Safety
     /// The cell must stay where it is, and alive, until the hold is dropped: a process's record is removed from the process table only after its

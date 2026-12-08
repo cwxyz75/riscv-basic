@@ -41,7 +41,7 @@ fn world() -> W {
         db: FrameDb::new(4000, 2000),
         mem: FakeMem::default(),
     };
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let mut frames = Vec::new();
     for _ in 0..WINDOW {

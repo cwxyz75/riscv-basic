@@ -270,48 +270,97 @@ impl Rec {
 #[repr(align(64))]
 struct Line([AtomicU64; 8]);
 
-/// One hart's stock: its header on a cache line of its own, its cells on lines of their own (`Line`), so no two harts' cells share a line.
+/// Lines of cells a hart's stock has: [`STOCK_CELLS`] cells at most.
+const LINES: usize = STOCK_CELLS / 8;
+const _: () = assert!(STOCK_CELLS.is_multiple_of(8));
+
+/// One hart's stock (LGS3: public, so that the kernel keeps each hart's in its per-hart record, sized when the device tree's hart count is known,
+/// as the commit's cells are): its header on a cache line of its own, its cells on lines of their own (`Line`), so no two harts' cells share a line.
+/// A ledger uses the first `Config::cells` of its [`STOCK_CELLS`] cells.
 #[repr(align(64))]
-struct Stock {
-    lines: Vec<Line>,
-    /// How many of the lines' cells are used (`Config::cells`).
-    cells: usize,
+pub struct Stock {
+    lines: [Line; LINES],
     /// The next cell to evict (the hart's own).
     victim: AtomicUsize,
     /// Walks of the shared counters this hart made (`touches`).
     touches: AtomicU64,
+    /// Charges made on this hart through the job ledger (`Ledger::note_charge`, LGS3: a page fault's section counts what it charged, T311).
+    charges: AtomicU64,
 }
 
 impl Stock {
-    /// A hart's stock of `cells` empty cells at the end of `stocks` (a frame of its own, KT13).
-    #[inline(never)]
-    fn push(stocks: &mut Vec<Stock>, cells: usize) {
-        let n = cells.div_ceil(8);
-        let mut lines = Vec::with_capacity(n);
-        for _ in 0..n {
-            lines.push(Line(core::array::from_fn(|_| AtomicU64::new(EMPTY))));
-        }
-        stocks.push(Stock {
-            lines,
-            cells,
+    /// An empty stock (the kernel's per-hart records hold one each, made at compile time).
+    #[cfg(not(any(loom, shuttle)))]
+    pub const fn new() -> Stock {
+        Stock {
+            lines: [const { Line([const { AtomicU64::new(EMPTY) }; 8]) }; LINES],
             victim: AtomicUsize::new(0),
             touches: AtomicU64::new(0),
-        });
-    }
-}
-
-impl Stock {
-    /// The hart's cells.
-    fn cells(&self) -> impl Iterator<Item = &AtomicU64> {
-        self.lines.iter().flat_map(|l| l.0.iter()).take(self.cells)
+            charges: AtomicU64::new(0),
+        }
     }
 
-    /// Cell `at`.
-    fn cell(&self, at: usize) -> Option<&AtomicU64> {
-        if at >= self.cells {
+    /// An empty stock (the model checkers' atomics are not made at compile time).
+    #[cfg(any(loom, shuttle))]
+    pub fn new() -> Stock {
+        Stock {
+            lines: core::array::from_fn(|_| Line(core::array::from_fn(|_| AtomicU64::new(EMPTY)))),
+            victim: AtomicUsize::new(0),
+            touches: AtomicU64::new(0),
+            charges: AtomicU64::new(0),
+        }
+    }
+
+    /// The first `n` cells.
+    fn cells(&self, n: usize) -> impl Iterator<Item = &AtomicU64> {
+        self.lines.iter().flat_map(|l| l.0.iter()).take(n)
+    }
+
+    /// Cell `at` of the first `n`.
+    fn cell(&self, at: usize, n: usize) -> Option<&AtomicU64> {
+        if at >= n {
             return None;
         }
         self.lines.get(at / 8)?.0.get(at % 8)
+    }
+}
+
+impl Default for Stock {
+    fn default() -> Self {
+        Stock::new()
+    }
+}
+
+/// Where the harts' stocks are (LGS3): the kernel's are in its per-hart records (`percpu::PerHart::ledger_stock`), whose number is the started
+/// harts' and may grow after the ledger is made (a hart not yet started has an empty stock); the host's in [`HostStocks`].
+pub trait Stocks: Send + Sync {
+    /// Hart `h`'s stock, if there is such a hart.
+    fn stock(&self, h: usize) -> Option<&Stock>;
+    /// How many harts have a stock (a drain visits `0..count`).
+    fn count(&self) -> usize;
+}
+
+/// The host's stocks: one per hart, made with the ledger.
+pub struct HostStocks(Vec<Stock>);
+
+impl HostStocks {
+    /// `harts` empty stocks (a frame of its own, KT13).
+    #[inline(never)]
+    pub fn new(harts: usize) -> HostStocks {
+        let mut v = Vec::with_capacity(harts);
+        for _ in 0..harts {
+            v.push(Stock::new());
+        }
+        HostStocks(v)
+    }
+}
+
+impl Stocks for HostStocks {
+    fn stock(&self, h: usize) -> Option<&Stock> {
+        self.0.get(h)
+    }
+    fn count(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -329,15 +378,22 @@ enum Scope {
 /// The ledger (see the module comment).
 pub struct Ledger {
     recs: Vec<Rec>,
-    harts: Vec<Stock>,
+    stocks: alloc::boxed::Box<dyn Stocks>,
+    /// The cells of a stock this ledger uses (`Config::cells`, at most [`STOCK_CELLS`]).
+    cells: usize,
     batch: [u64; STOCKED],
     /// How many records have `over` set: 0 lets a credit put its amount in stock without looking at the chain's limits.
     over: AtomicU64,
 }
 
 impl Ledger {
-    /// A ledger for `harts` harts with only the root job (live, unlimited).
+    /// A ledger for `harts` harts with only the root job (live, unlimited), its stocks its own ([`HostStocks`]).
     pub fn new(harts: usize, config: Config) -> Ledger {
+        Ledger::with_stocks(alloc::boxed::Box::new(HostStocks::new(harts)), config)
+    }
+
+    /// A ledger with only the root job (live, unlimited) whose harts' stocks are `stocks` (the kernel's per-hart records).
+    pub fn with_stocks(stocks: alloc::boxed::Box<dyn Stocks>, config: Config) -> Ledger {
         // (every slot must fit a cell's job field, below `NO_JOB`)
         let jobs = config.jobs.clamp(1, NO_JOB as usize);
         let mut recs = Vec::with_capacity(jobs);
@@ -347,15 +403,12 @@ impl Ledger {
         if let Some(root) = recs.first() {
             root.head.live.store(true, Ordering::Release);
         }
-        let mut stocks = Vec::with_capacity(harts);
-        for _ in 0..harts {
-            Stock::push(&mut stocks, config.cells);
-        }
         // (a cell holds at most twice a batch, which must fit its amount field; a batch of 0 would stock nothing and is made 1)
         let batch = config.batch.map(|b| b.clamp(1, AMOUNT / 2));
         Ledger {
             recs,
-            harts: stocks,
+            stocks,
+            cells: config.cells.min(STOCK_CELLS),
             batch,
             over: AtomicU64::new(0),
         }
@@ -363,7 +416,7 @@ impl Ledger {
 
     /// The harts the ledger keeps stock for.
     pub fn harts(&self) -> usize {
-        self.harts.len()
+        self.stocks.count()
     }
 
     fn rec(&self, i: u32) -> Option<&Rec> {
@@ -406,7 +459,7 @@ impl Ledger {
     /// Count a walk of the shared counters by `hart` (the host count of LGS1's acceptance). Not counted under the model checkers (one more atomic).
     fn touch(&self, hart: usize) {
         #[cfg(not(any(loom, shuttle)))]
-        if let Some(s) = self.harts.get(hart) {
+        if let Some(s) = self.stocks.stock(hart) {
             s.touches.fetch_add(1, Ordering::Relaxed);
         }
         #[cfg(any(loom, shuttle))]
@@ -415,9 +468,33 @@ impl Ledger {
 
     /// Walks of the shared counters made by `hart` so far (charges, credits and the cells' counts, each walk once).
     pub fn touches(&self, hart: usize) -> u64 {
-        self.harts
-            .get(hart)
+        self.stocks
+            .stock(hart)
             .map_or(0, |s| s.touches.load(Ordering::Relaxed))
+    }
+
+    /// Count a charge made on `hart` (LGS3, the job ledger's `charges`): a word of the hart's own stock line, written by its hart alone.
+    pub fn note_charge(&self, hart: usize) {
+        if let Some(s) = self.stocks.stock(hart) {
+            s.charges.store(
+                s.charges.load(Ordering::Relaxed).wrapping_add(1),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// The charges counted on `hart` so far (`note_charge`).
+    pub fn charges_on(&self, hart: usize) -> u64 {
+        self.stocks
+            .stock(hart)
+            .map_or(0, |s| s.charges.load(Ordering::Relaxed))
+    }
+
+    /// The charges counted on every hart.
+    pub fn charges(&self) -> u64 {
+        (0..self.stocks.count())
+            .map(|h| self.charges_on(h))
+            .fold(0, u64::wrapping_add)
     }
 
     /// Add `n` to counter `k` of `i` and every ancestor, refusing at the first level it would carry past its limit (or past `u64::MAX`, CNT1); a
@@ -731,13 +808,16 @@ impl Ledger {
                 return; // (no cell names the job or a job below it)
             }
         }
-        for (h, stock) in self.harts.iter().enumerate() {
+        for h in 0..self.stocks.count() {
+            let Some(stock) = self.stocks.stock(h) else {
+                continue;
+            };
             if let Scope::Hart(only) = scope {
                 if h != only {
                     continue;
                 }
             }
-            for cell in stock.cells() {
+            for cell in stock.cells(self.cells) {
                 let mut spins = 0u32;
                 loop {
                     let w = cell.load(Ordering::SeqCst);
@@ -765,8 +845,8 @@ impl Ledger {
 
     /// The hart's cell for job `i` and stock index `s`, and its word (at most one: only the hart fills its cells, and it merges into an existing one).
     fn own_cell(&self, hart: usize, i: u32, s: usize) -> Option<(&AtomicU64, u64)> {
-        let stock = self.harts.get(hart)?;
-        stock.cells().find_map(|c| {
+        let stock = self.stocks.stock(hart)?;
+        stock.cells(self.cells).find_map(|c| {
             let w = c.load(Ordering::Acquire);
             (w & BUSY == 0 && job_of(w) == u64::from(i) && res_of(w) == s).then_some((c, w))
         })
@@ -800,7 +880,7 @@ impl Ledger {
             return;
         }
         let k = stock_counter(s);
-        if hart >= self.harts.len() || !self.may_stock(i, k) {
+        if hart >= self.harts() || !self.may_stock(i, k) {
             self.touch(hart);
             self.chain_credit(i, k, amount);
             return;
@@ -860,18 +940,19 @@ impl Ledger {
 
     /// Whether the hart has an empty cell.
     fn has_empty(&self, hart: usize) -> bool {
-        self.harts
-            .get(hart)
-            .is_some_and(|st| st.cells().any(|c| c.load(Ordering::Acquire) == EMPTY))
+        self.stocks.stock(hart).is_some_and(|st| {
+            st.cells(self.cells)
+                .any(|c| c.load(Ordering::Acquire) == EMPTY)
+        })
     }
 
     /// Put the cell word `new` in one of the hart's cells: an empty one (only this hart fills its cells, so one it saw empty stays empty), or with
     /// `evict` the next victim that is not busy, whose amount is credited first. False when there is no room.
     fn place(&self, hart: usize, new: u64, evict: bool) -> bool {
-        let Some(stock) = self.harts.get(hart) else {
+        let Some(stock) = self.stocks.stock(hart) else {
             return false;
         };
-        for cell in stock.cells() {
+        for cell in stock.cells(self.cells) {
             if cell
                 .compare_exchange(EMPTY, new, Ordering::SeqCst, Ordering::Acquire)
                 .is_ok()
@@ -882,11 +963,11 @@ impl Ledger {
         if !evict {
             return false;
         }
-        let n = stock.cells;
+        let n = self.cells;
         let start = stock.victim.load(Ordering::Relaxed);
         for t in 0..n {
             let at = start.wrapping_add(t).checked_rem(n).unwrap_or(0);
-            let Some(cell) = stock.cell(at) else {
+            let Some(cell) = stock.cell(at, n) else {
                 continue;
             };
             let w = cell.load(Ordering::SeqCst);
@@ -945,7 +1026,7 @@ impl Ledger {
             return self.chain_charge(i, k, n).map_err(|_| JobError::Exceeded);
         };
         let b = self.batch.get(s).copied().unwrap_or(1);
-        if n > 0 && n < b && hart < self.harts.len() {
+        if n > 0 && n < b && hart < self.harts() {
             self.touch(hart);
             // (n < b, a batch fits 32 bits: no overflow)
             if self.chain_charge(i, k, n.saturating_add(b)).is_ok() {
@@ -994,7 +1075,7 @@ impl Ledger {
         let i = id.index();
         let k = counter(r);
         match stock_index(r) {
-            Some(s) if hart < self.harts.len() => self.stock(hart, i, s, n, false),
+            Some(s) if hart < self.harts() => self.stock(hart, i, s, n, false),
             _ => {
                 self.touch(hart);
                 self.chain_credit(i, k, n);
@@ -1144,13 +1225,30 @@ impl Ledger {
             .map_or(0, |u| u.load(orderings(k).1))
     }
 
+    /// The job's own effective limit on `r` as the counters hold it (`Limits::effective`; `UNLIMITED` for a job that is not live).
+    pub fn limit(&self, id: JobId, r: Resource) -> u64 {
+        self.live_rec(id)
+            .and_then(|rec| rec.head.limit.get(counter(r)))
+            .map_or(crate::job::UNLIMITED, |l| l.load(Ordering::Acquire))
+    }
+
+    /// The job's own limit on device resource `r` (`UNLIMITED` for none, or for a job that is not live).
+    pub fn io_limit(&self, id: JobId, r: IoResource) -> u64 {
+        self.live_rec(id)
+            .and_then(|rec| rec.head.limit.get(io_counter(r)))
+            .map_or(crate::job::UNLIMITED, |l| l.load(Ordering::Acquire))
+    }
+
     /// The stock of `r` held on every hart for `id` and the jobs below it.
     pub fn stocked(&self, id: JobId, r: Resource) -> u64 {
         let Some(s) = stock_index(r) else { return 0 };
         let i = id.index();
         let mut sum = 0u64;
-        for stock in &self.harts {
-            for cell in stock.cells() {
+        for h in 0..self.stocks.count() {
+            let Some(stock) = self.stocks.stock(h) else {
+                continue;
+            };
+            for cell in stock.cells(self.cells) {
                 let w = cell.load(Ordering::SeqCst);
                 if self.covers(Scope::Subtree(i, Some(s)), w) {
                     sum = sum.saturating_add(amount_of(w));

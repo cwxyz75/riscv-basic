@@ -365,7 +365,7 @@ fn the_ledger_answers_and_reports_as_the_reference_with_small_batches_and_few_ce
 #[test]
 fn a_refusal_drains_a_siblings_stock_on_another_hart() {
     let l = Ledger::new(2, Config::KERNEL);
-    let mut reference = Jobs::new();
+    let reference = Jobs::new();
     let parent_limits = Limits {
         objects: 100,
         ..Limits::UNLIMITED
@@ -475,7 +475,7 @@ fn a_credit_evicts_no_other_jobs_cell() {
 /// A job's death empties its cells on every hart, credits its parent's jobs and resets its head (JBO1) in the same step.
 #[test]
 fn a_freed_job_leaves_no_stock_and_resets_its_head() {
-    let mut reference = Jobs::new();
+    let reference = Jobs::new();
     let heads: std::sync::Arc<JobHeads> = reference.heads_shared().clone();
     let l = Ledger::new(3, Config::KERNEL);
     let j = reference.create(JobId::ROOT, Limits::UNLIMITED).unwrap();

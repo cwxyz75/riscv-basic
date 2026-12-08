@@ -4,12 +4,13 @@
 //!
 //! | Field | Written | Read |
 //! |---|---|---|
-//! | `obj` | set when the job's object is made, cleared at its destruction, both under the ledger lock (`Jobs::object_made`, `Jobs::object_gone`) | with no lock by a holder that keeps the object alive; under the ledger lock by a scan that holds nothing |
-//! | `parent` | `Jobs::create`, under the ledger lock, before the record is reachable | with no lock by any holder of a use of the record or of a descendant's |
+//! | `obj` | set when the job's object is made, cleared at its destruction, both under the job's own lock (`JOB`, LGS3: `Jobs::object_made`, `Jobs::object_gone`) | with no lock by a holder that keeps the object alive; under the job's lock by a scan that holds nothing |
+//! | `parent` | `Jobs::create`, before the record is reachable | with no lock by any holder of a use of the record or of a descendant's |
 //! | `direct` | [`JobHeads::up`] and [`JobHeads::down`] | with no lock |
 //! | `exc_state` (JBO2) | under the job object's `OBJ`, in the take that changes its exception channel end (`ipc::JobObj::exc`), or by the object's destroyer, which owns the dead body | with no lock |
+//! | `np_shown` (LGS3) | under the job object's `OBJ`, in the take that sets the object's NO_PROCESSES to the same value (`ipc::sync_job_signals`), `SeqCst` | with no lock, `SeqCst` |
 //!
-//! A head is reset when its record is freed (`Jobs::release`, under the ledger lock). **The reader rule:** a lock-free reader of `obj` holds the object
+//! A head is reset when its record is freed (`Jobs::release`, by the holder of its last use). **The reader rule:** a lock-free reader of `obj` holds the object
 //! alive at the time of the read: a resolved handle to it (under the table's `HT`), a process in the job or below it (in a `direct` on the line), or a
 //! live child job object. So no lock-free read races the writes: the set precedes the object's first handle, and the clear follows its last holder.
 //!
@@ -25,7 +26,7 @@
 
 use crate::job::{JobId, MAX_JOBS};
 use crate::object::ObjId;
-use crate::sync::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use crate::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::vec::Vec;
 
 /// One job's head (see the module comment).
@@ -40,6 +41,9 @@ pub struct JobHead {
     direct: AtomicU64,
     /// JBO2: bit 0, the job's object holds an exception channel end (`EXC_CHANNEL`); bits 1 to 63 reserved (OLF4).
     exc_state: AtomicU64,
+    /// LGS3: the value of NO_PROCESSES the job's object shows (true at creation: a new job has no process), stored in the take of the object's `OBJ`
+    /// that sets the signal, so `ipc::sync_job_signals` skips a level whose flag would not change with no lock at all.
+    np_shown: AtomicBool,
 }
 
 /// `exc_state`'s bit 0: the job's object holds the kernel's end of an exception channel.
@@ -53,6 +57,7 @@ impl JobHead {
             parent: AtomicU32::new(0),
             direct: AtomicU64::new(0),
             exc_state: AtomicU64::new(0),
+            np_shown: AtomicBool::new(true),
         }
     }
 }
@@ -85,8 +90,14 @@ impl Default for JobHeads {
 impl JobHeads {
     /// `MAX_JOBS` empty heads (allocates them all now: no write to a head ever allocates).
     pub fn new() -> JobHeads {
-        let mut heads = Vec::with_capacity(MAX_JOBS);
-        for _ in 0..MAX_JOBS {
+        JobHeads::with_slots(MAX_JOBS)
+    }
+
+    /// `slots` empty heads, at most `MAX_JOBS` (a ledger of fewer slots: the model checkers' small worlds).
+    pub fn with_slots(slots: usize) -> JobHeads {
+        let n = slots.min(MAX_JOBS);
+        let mut heads = Vec::with_capacity(n);
+        for _ in 0..n {
             heads.push(JobHead::new());
         }
         JobHeads {
@@ -100,7 +111,7 @@ impl JobHeads {
     }
 
     /// The job's object (`None`: it has none). Lock-free only under the reader rule (the module comment); a scan that keeps nothing alive reads it
-    /// under the ledger lock.
+    /// under the job's own lock.
     pub fn obj(&self, id: JobId) -> Option<ObjId> {
         let h = self.head(id)?;
         let i = h.obj_index.load(Ordering::Acquire);
@@ -108,7 +119,7 @@ impl JobHeads {
         ObjId::from_words([u64::from(index), h.obj_gen.load(Ordering::Acquire)])
     }
 
-    /// Set or clear the job's object. Under the ledger lock (`Jobs::object_made`, `Jobs::object_gone`): the set before the object's first handle, the
+    /// Set or clear the job's object. Under the job's own lock (LGS3) (`Jobs::object_made`, `Jobs::object_gone`): the set before the object's first handle, the
     /// clear after its last holder.
     pub(crate) fn set_obj(&self, id: JobId, obj: Option<ObjId>) {
         let Some(h) = self.head(id) else { return };
@@ -131,7 +142,7 @@ impl JobHeads {
         p.checked_sub(1).map(JobId::from_index)
     }
 
-    /// Set at `Jobs::create`, under the ledger lock, before the record is reachable.
+    /// Set at `Jobs::create`, before the record is reachable.
     pub(crate) fn set_parent(&self, id: JobId, parent: Option<JobId>) {
         if let Some(h) = self.head(id) {
             h.parent.store(
@@ -147,7 +158,7 @@ impl JobHeads {
             .map_or(0, |h| h.direct.load(Ordering::Acquire))
     }
 
-    /// The head of a freed record made empty (`Jobs::release`, under the ledger lock). The object is gone by then (it held a use of the record), and so
+    /// The head of a freed record made empty (`Jobs::release`, by the holder of its last use, LGS3). The object is gone by then (it held a use of the record), and so
     /// `direct` is 0.
     pub(crate) fn reset(&self, id: JobId) {
         if let Some(h) = self.head(id) {
@@ -170,6 +181,60 @@ impl JobHeads {
             h.parent.store(0, Ordering::Release);
             h.direct.store(0, Ordering::Release);
             h.exc_state.store(0, Ordering::Release);
+            h.np_shown.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// LGS3: the NO_PROCESSES value the job's object shows (`np_shown`), read with no lock (`SeqCst`: the load of the store-load pair of
+    /// `ipc::sync_job_signals`).
+    pub fn np_shown(&self, id: JobId) -> bool {
+        self.head(id)
+            .is_none_or(|h| h.np_shown.load(Ordering::SeqCst))
+    }
+
+    /// LGS3: the job's object now shows NO_PROCESSES as `v`: only in the take of the object's `OBJ` that set the signal (`ipc::sync_job_signals`), so
+    /// the head's writers are serialised by that lock. `SeqCst`: the store of the store-load pair (the setter reads the counter again after it).
+    pub(crate) fn set_np_shown(&self, id: JobId, v: bool) {
+        if let Some(h) = self.head(id) {
+            h.np_shown.store(v, Ordering::SeqCst);
+        }
+    }
+
+    /// LGS3: bring job `id`'s NO_PROCESSES up to date with its process count, a level of `ipc::sync_job_signals` (and of the loom model
+    /// `no_processes_concurrency`). `count` reads the job's process count (the ledger's counter: the job and everything below it, never stocked,
+    /// `SeqCst`). `show` takes the job's object's `OBJ` and, under it, calls the closure it is given (which reads the count again, stores the
+    /// value in `np_shown` and returns it) and sets the object's flag to what it returned; `show` returns false when the job has no object (nothing
+    /// to show).
+    ///
+    /// With no lock while the head already shows the count's value: a process's create or end that does not change the signal takes no `OBJ` of
+    /// its job (the common case: a job that keeps a process). When it differs, the set is made under the object's `OBJ`, and the count is read
+    /// again after the lock is let go: a change of the count between the set's read and the head's store (whose own sync saw the head not yet
+    /// stored and skipped) is seen here, and the level done again. Store-load pairs, both `SeqCst`: the changer's count store then head load,
+    /// this setter's head store then count load; one of the two sees the other.
+    pub fn sync_np(
+        &self,
+        id: JobId,
+        count: &dyn Fn() -> u64,
+        show: &mut dyn FnMut(&mut dyn FnMut() -> bool) -> bool,
+    ) {
+        loop {
+            let want = count() == 0;
+            if self.np_shown(id) == want {
+                return;
+            }
+            let mut set = want;
+            let had = show(&mut || {
+                let now = count() == 0;
+                self.set_np_shown(id, now);
+                set = now;
+                now
+            });
+            if !had || cfg!(feature = "fault-np-no-reread") {
+                return;
+            }
+            if (count() == 0) == set {
+                return;
+            }
         }
     }
 
@@ -210,10 +275,10 @@ impl JobHeads {
     }
 
     /// JBO2: the jobs whose head says they have an exception channel, lowest slot first, read with no lock (a scan's list of candidates: each is
-    /// then looked at through its object, under the ledger lock and the object's `OBJ`). None at all when no job has one.
+    /// then looked at through its object, under the job's own lock and the object's `OBJ`, one after the other). None at all when no job has one.
     pub fn with_channels(&self) -> impl Iterator<Item = JobId> + '_ {
         let n = if self.any_channel() {
-            MAX_JOBS as u32
+            self.heads.len() as u32
         } else {
             0
         };
@@ -228,7 +293,7 @@ impl JobHeads {
         if !self.any_channel() {
             return None;
         }
-        (from..MAX_JOBS as u32)
+        (from..self.heads.len() as u32)
             .map(JobId::from_index)
             .find(|&id| self.has_channel(id))
     }
@@ -238,9 +303,9 @@ impl JobHeads {
     /// the read was made live by a creation through a handle, which the sweep's table walk or its insert barrier shaded. **The one exception to the
     /// reader rule:** it holds nothing, so a name may be stale or, if the head is cleared and set again between the two words' loads, mixed; its result
     /// may only be shaded (an extra mark, or an id the registry finds dead and skips), never retained, locked or acted on. A scan that acts on what it
-    /// finds reads under the ledger's lock.
+    /// finds reads under the job's own lock.
     pub fn held_objects(&self) -> impl Iterator<Item = ObjId> + '_ {
-        (0..MAX_JOBS as u32).filter_map(move |i| {
+        (0..self.heads.len() as u32).filter_map(move |i| {
             let id = JobId::from_index(i);
             if self.direct(id) > 0 {
                 self.obj(id)

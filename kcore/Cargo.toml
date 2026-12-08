@@ -129,6 +129,9 @@ fault-ledger-clear-unversioned = []
 # LGS1's re-review: a charge that read a limit before a lowering and adds past the new one after the lowering's clear, with no mark of its own (the
 # counter left above its limit unmarked, so a later credit is stocked); `ledger_concurrency` must fail with it under shuttle.
 fault-ledger-charge-no-remark = []
+# LGS3's negative control: a NO_PROCESSES set that does not read the process count again after it (`JobHeads::sync_np`): a change of the count between
+# the set's read and its store of the head is lost; `no_processes_concurrency` (loom) must fail with it.
+fault-np-no-reread = []
 # LGS2's negative controls (OD341). `commit_counter_model` must fail with `fault-commit-no-sum` (a charge compared against the estimate without summing the
 # per-hart parts: a stock on another hart refuses a charge the exact count admits) and with `fault-commit-lower-no-drain` (a lowered limit that leaves the stock
 # in place: a charge from stock is admitted past it). `commit_concurrency` (loom) must fail with `fault-commit-check-then-add` (the counter looked at, then

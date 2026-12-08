@@ -42,7 +42,7 @@ fn world(frames: usize, limits: Limits) -> (Mm<FakeMem>, Vmos, Jobs, AddressSpac
         db: FrameDb::new(1024, frames),
         mem: FakeMem::default(),
     };
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, limits).unwrap();
     let a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     (mm, Vmos::new(), jobs, a, job)

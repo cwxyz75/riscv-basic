@@ -629,7 +629,6 @@ fn process_ends(w: &mut World, job: JobId) {
     ksys::process_left_job(&mut w.objs, &mut w.jobs, job, |_| {});
     cleanup_keep(w);
     // (the charges of the objects destroyed go back, and with them the uses they held: a child job object is charged to its parent)
-    ipc::settle(&mut w.objs, &mut w.jobs);
 }
 
 fn close(w: &mut World, h: u64) {
@@ -880,7 +879,6 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
     let pid = koid_in(&w, ph);
     drop(w.us.procs.remove(&pid).expect("the new process"));
     close_in(&mut w, ph);
-    ipc::settle(&mut w.us.objs, &mut w.jobs);
     w.jobs.remove_member(id, pid);
     w.jobs.credit_frames(id, 1);
     w.jobs
@@ -994,4 +992,154 @@ fn every_refusal_after_the_job_admission_gives_the_count_back() {
             );
         }
     }
+}
+
+// ---- LGS3: NO_PROCESSES with no lock in the common case ----
+
+/// A slot store that counts the takes of one slot's lock (`OBJ`, its two forms and its second lock), over the host's store: the "counting `Kobjs`"
+/// of LGS3's acceptance.
+struct CountingCells {
+    inner: std::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
+    watched: std::sync::atomic::AtomicU64,
+    takes: std::sync::atomic::AtomicU64,
+}
+
+impl CountingCells {
+    fn note(&self, i: u32) {
+        if self.watched.load(std::sync::atomic::Ordering::Relaxed) == u64::from(i) {
+            self.takes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl kcore::object::SlotCells<kcore::ipc::KObj> for CountingCells {
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+    fn take_free(&self) -> Option<u32> {
+        self.inner.take_free()
+    }
+    fn give_free(&self, i: u32) {
+        self.inner.give_free(i)
+    }
+    fn retire_free(&self, i: u32) {
+        self.inner.retire_free(i)
+    }
+    fn chunks(&self) -> usize {
+        self.inner.chunks()
+    }
+    fn published(&self, i: u32) -> Option<u64> {
+        self.inner.published(i)
+    }
+    fn publish(&self, i: u32, gen: u64, live: bool) {
+        self.inner.publish(i, gen, live)
+    }
+    fn mark(&self, i: u32) -> u64 {
+        self.inner.mark(i)
+    }
+    fn swap_mark(&self, i: u32, m: u64) -> u64 {
+        self.inner.swap_mark(i, m)
+    }
+    fn cas_mark(&self, i: u32, cur: u64, new: u64) -> bool {
+        self.inner.cas_mark(i, cur, new)
+    }
+    fn aux(&self, i: u32, f: &mut dyn FnMut(&kcore::object::Aux)) {
+        self.inner.aux(i, f)
+    }
+    fn with(&self, i: u32, f: &mut dyn FnMut(&mut kcore::object::Slot<kcore::ipc::KObj>)) {
+        self.note(i);
+        self.inner.with(i, f)
+    }
+    fn with2(
+        &self,
+        lo: u32,
+        hi: u32,
+        f: &mut dyn FnMut(
+            &mut kcore::object::Slot<kcore::ipc::KObj>,
+            &mut kcore::object::Slot<kcore::ipc::KObj>,
+        ),
+    ) {
+        self.note(lo);
+        self.note(hi);
+        self.inner.with2(lo, hi, f)
+    }
+    fn with_qcell(
+        &self,
+        i: u32,
+        f: &mut dyn FnMut(
+            &mut kcore::object::QCell<<kcore::ipc::KObj as kcore::object::Object>::Q>,
+        ),
+    ) {
+        self.note(i);
+        self.inner.with_qcell(i, f)
+    }
+}
+
+/// LGS3 (NO_PROCESSES with no lock in the common case): 1,000 process creations and ends in a job that keeps one process take no `OBJ` of the job's
+/// object, nor of the root job's: each level's flag already shows what the count says (`JobHeads::sync_np` skips it), so only a change of the flag
+/// takes its object. The controls: the job's first process and its last end take the object (the flag changes, and the job's structure reference
+/// with the first count in its `direct`).
+#[test]
+fn process_churn_in_a_job_with_a_process_takes_no_obj_of_its_job_object() {
+    let mut w = world();
+    let cells = std::sync::Arc::new(CountingCells {
+        inner: ksys::host_cells(),
+        watched: std::sync::atomic::AtomicU64::new(u64::MAX),
+        takes: std::sync::atomic::AtomicU64::new(0),
+    });
+    w.objs = kcore::ipc::Kobjs::with_cells(cells.clone());
+    let root = root_handle(&mut w, Rights::JOB);
+    let child = child_of(&mut w, root);
+    let id = job_id(&w, child);
+    let o = obj_of(&w, child);
+    let root_obj = obj_of(&w, root);
+    let takes_of = |w: &mut World, watch: kcore::object::ObjId, f: &mut dyn FnMut(&mut World)| {
+        cells
+            .watched
+            .store(watch.to_words()[0], std::sync::atomic::Ordering::Relaxed);
+        cells.takes.store(0, std::sync::atomic::Ordering::Relaxed);
+        f(w);
+        cells
+            .watched
+            .store(u64::MAX, std::sync::atomic::Ordering::Relaxed);
+        cells.takes.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let no_processes = |w: &World, o: kcore::object::ObjId| {
+        w.objs
+            .with_obj(o, |x| match x {
+                kcore::ipc::KObj::Job(j) => j.no_processes,
+                _ => panic!("a job's object"),
+            })
+            .unwrap()
+    };
+    // the control: the first process lowers the job's flag, under its object's `OBJ`
+    let first = takes_of(&mut w, o, &mut |w| {
+        process_in(w, id);
+        ipc::sync_job_signals(&mut w.objs, &mut w.jobs, id);
+    });
+    assert!(!no_processes(&w, o), "the job has a process");
+    assert_eq!(
+        first, 2,
+        "the job's object taken for its structure reference (JBO1: the first count in its `direct`) and for the flag's change"
+    );
+    // 1,000 more come and go, the first staying: no take of the job's object, nor of the root's
+    for watch in [o, root_obj] {
+        let n = takes_of(&mut w, watch, &mut |w| {
+            for _ in 0..1000 {
+                process_in(w, id);
+                ipc::sync_job_signals(&mut w.objs, &mut w.jobs, id);
+                process_ends(w, id);
+            }
+        });
+        assert_eq!(
+            n, 0,
+            "takes of {watch:?} by 1,000 creations and ends beside a process that stays"
+        );
+    }
+    assert!(!no_processes(&w, o), "the job still has its process");
+    // the control's other half: the last end raises the flag, one take
+    let last = takes_of(&mut w, o, &mut |w| process_ends(w, id));
+    assert!(last >= 1, "the flag's change took the job's object");
+    assert!(no_processes(&w, o), "the job has no process");
 }

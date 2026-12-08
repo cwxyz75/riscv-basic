@@ -1134,6 +1134,581 @@ fn section_ends_take_no_heap() -> Outcome {
     Ok(())
 }
 
+/// `klock::Class::Job` as `LockTakes` numbers the classes (the number less one): the per-job locks (LGS3, OD342), where `JOBS` stood in the order.
+const JOB_LOCK: usize = 11;
+
+/// The takes of every job's lock (class `JOB`) since boot, summed over the harts (KSC1, `debug_stat` 313).
+fn job_lock_takes_all() -> u64 {
+    LockTakes::read(313, JOB_LOCK)
+}
+
+/// The takes of job index `i`'s own lock since boot (`debug_stat` 355, LGS3; the root job is 0).
+fn job_lock_takes_of(i: u64) -> u64 {
+    sys::debug_stat2(355, i)
+}
+
+/// One round of `ledger_charges_take_no_global_lock`: a message of 100 bytes written on `a` and read back on `b`, an event made and closed. The
+/// failing call's status.
+fn charge_round(a: u64, b: u64) -> Result<(), i64> {
+    let msg = [5u8; 100];
+    let mut back = [0u8; 128];
+    let w = sys::channel_write(a, msg.as_ptr(), msg.len(), core::ptr::null(), 0);
+    if w.status != 0 {
+        return Err(w.status as i64);
+    }
+    let r = sys::channel_read(b, back.as_mut_ptr(), back.len(), core::ptr::null_mut(), 0);
+    if r.status != 0 {
+        return Err(r.status as i64);
+    }
+    let e = sys::event_create();
+    if e.status != 0 {
+        return Err(e.status as i64);
+    }
+    sys::handle_close(e.a1 as u64);
+    Ok(())
+}
+
+/// LGS3 (OD313, OD342): a charge and a credit take no lock of the ledger. This thread makes 1,000 `channel_write` and `channel_read` pairs (each
+/// write charges the channel's job its queued bytes, each read credits them) and 1,000 event creates and closes (each charges its job an object and
+/// its kernel bytes, each close credits them at once), while a second thread does the same on another hart (on one hart: this thread alone). KSC1's
+/// counters, over every hart, show no take of a job's lock (class `JOB`, `debug_stat` 313) across the stretch: the least over three attempts (another
+/// process's job call only adds). Fails before LGS3: every charge took `JOBS`, and the deferred credits were settled under it.
+fn ledger_charges_take_no_global_lock() -> Outcome {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static ROUNDS: AtomicU32 = AtomicU32::new(0);
+    static ERR: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn churn(_arg: usize) -> ! {
+        let Ok((a, b)) = channel() else {
+            ERR.store(1, Ordering::SeqCst);
+            sys::thread_exit(1)
+        };
+        while STOP.load(Ordering::SeqCst) == 0 {
+            if charge_round(a, b).is_err() {
+                ERR.store(2, Ordering::SeqCst);
+                sys::thread_exit(1)
+            }
+            ROUNDS.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::handle_close(a);
+        sys::handle_close(b);
+        sys::thread_exit(0)
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    let (a, b) = channel()?;
+    // (a first round outside the count: the handle table and the caches grow once)
+    charge_round(a, b).map_err(|e| detail(&format!("a first round failed: {e}")))?;
+    STOP.store(0, Ordering::SeqCst);
+    ROUNDS.store(0, Ordering::SeqCst);
+    ERR.store(0, Ordering::SeqCst);
+    let helper = if harts >= 2 {
+        let t = new_thread(churn, 0)?;
+        let until = sys::clock_get() + 5_000;
+        while ROUNDS.load(Ordering::SeqCst) == 0
+            && ERR.load(Ordering::SeqCst) == 0
+            && sys::clock_get() < until
+        {
+            sys::thread_yield();
+        }
+        Some(t)
+    } else {
+        None
+    };
+    let mut least = u64::MAX;
+    let mut beside = 0u32;
+    let r = (|| -> Outcome {
+        for _ in 0..3 {
+            let before = job_lock_takes_all();
+            let rounds = ROUNDS.load(Ordering::SeqCst);
+            for _ in 0..1000 {
+                charge_round(a, b).map_err(|e| detail(&format!("a counted round failed: {e}")))?;
+            }
+            least = least.min(job_lock_takes_all().wrapping_sub(before));
+            beside = beside.max(ROUNDS.load(Ordering::SeqCst).wrapping_sub(rounds));
+            if least == 0 {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    STOP.store(1, Ordering::SeqCst);
+    if let Some(t) = helper {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        sys::handle_close(t);
+    }
+    sys::handle_close(a);
+    sys::handle_close(b);
+    r?;
+    let err = ERR.load(Ordering::SeqCst);
+    ensure!(err == 0, "the churner failed ({err})");
+    if harts >= 2 {
+        ensure!(
+            beside >= 1,
+            "the churner made no round while the counted ones ran: nothing ran beside them"
+        );
+    }
+    println!("ledger_charges_take_no_global_lock: JOB takes {least} over 1,000 rounds here and {beside} on another hart");
+    ensure_eq!(
+        least,
+        0,
+        "takes of a job's lock (JOB) over 1,000 channel_write/read pairs and 1,000 event creates and closes, and the churner's"
+    );
+    Ok(())
+}
+
+/// The helpers of [`with_stock_elsewhere`]: told to stop, ready (their messages queued), and their first error.
+static STOCK_STOP: AtomicU32 = AtomicU32::new(0);
+static STOCK_READY: AtomicU32 = AtomicU32::new(0);
+static STOCK_ERR: AtomicU32 = AtomicU32::new(0);
+/// The job handle the helpers charge (set before they start).
+static STOCK_JOB: AtomicU64 = AtomicU64::new(0);
+/// Messages each helper leaves queued, and their data bytes.
+const STOCK_MSGS: usize = 8;
+const STOCK_BYTES: usize = 100;
+
+/// A helper of [`with_stock_elsewhere`]: a channel charged to the job, `STOCK_MSGS` messages written into it and left queued (each charge draws the
+/// job's stock on the hart it runs on, LGS1), then a wait for the stop, and the channel closed (the queued bytes credited).
+extern "C" fn stock_holder(_arg: usize) -> ! {
+    let j = STOCK_JOB.load(Ordering::SeqCst);
+    let r = sys::channel_create_in(j);
+    if r.status != 0 {
+        STOCK_ERR.store(1, Ordering::SeqCst);
+        STOCK_READY.fetch_add(1, Ordering::SeqCst);
+        sys::thread_exit(1)
+    }
+    let (a, b) = (r.a1 as u64, r.a2 as u64);
+    let msg = [9u8; STOCK_BYTES];
+    for _ in 0..STOCK_MSGS {
+        if sys::channel_write(a, msg.as_ptr(), msg.len(), core::ptr::null(), 0).status != 0 {
+            STOCK_ERR.store(2, Ordering::SeqCst);
+            break;
+        }
+    }
+    STOCK_READY.fetch_add(1, Ordering::SeqCst);
+    while STOCK_STOP.load(Ordering::SeqCst) == 0 {
+        rt::io::nap(1);
+    }
+    sys::handle_close(a);
+    sys::handle_close(b);
+    sys::thread_exit(0)
+}
+
+/// Run `f(j, cost)` with three helper threads (on the other harts where there are any) that each charged job `j` for `STOCK_MSGS` queued messages
+/// of `STOCK_BYTES` bytes and wait, so the job's stock is held on the harts they ran on (LGS1, OD313: a charge draws a batch into its hart's stock).
+/// `cost` is what one such message charges (read from the JOB topic around one write). The helpers' messages stay queued while `f` runs.
+fn with_stock_elsewhere(j: u64, f: &mut dyn FnMut(u64, u64) -> Outcome) -> Outcome {
+    // the cost of one message, read from the JOB topic around a write of one (nothing else charges the job)
+    let (a, b) = {
+        let r = ok(sys::channel_create_in(j), "a channel in the job")?;
+        (r.a1 as u64, r.a2 as u64)
+    };
+    let (u0, _) = job_use(j, R::IpcBytes)?;
+    let msg = [3u8; STOCK_BYTES];
+    let w = st(sys::channel_write(
+        a,
+        msg.as_ptr(),
+        msg.len(),
+        core::ptr::null(),
+        0,
+    ));
+    let (u1, _) = job_use(j, R::IpcBytes)?;
+    sys::handle_close(a);
+    sys::handle_close(b);
+    ensure_eq!(w, Some(S::Ok), "one message");
+    let cost = u1.wrapping_sub(u0);
+    ensure!(
+        cost > STOCK_BYTES as u64 && cost < 4096,
+        "a message of {STOCK_BYTES} bytes charged {cost}"
+    );
+    STOCK_STOP.store(0, Ordering::SeqCst);
+    STOCK_READY.store(0, Ordering::SeqCst);
+    STOCK_ERR.store(0, Ordering::SeqCst);
+    STOCK_JOB.store(j, Ordering::SeqCst);
+    let mut threads = Vec::new();
+    for _ in 0..3 {
+        threads.push(new_thread(stock_holder, 0)?);
+    }
+    let until = sys::clock_get() + 10_000;
+    while STOCK_READY.load(Ordering::SeqCst) < 3 && sys::clock_get() < until {
+        rt::io::nap(1);
+    }
+    let ready = STOCK_READY.load(Ordering::SeqCst);
+    let failed = STOCK_ERR.load(Ordering::SeqCst);
+    let r = if ready < 3 {
+        Err(detail(&format!(
+            "{ready} of the three helpers queued their messages"
+        )))
+    } else if failed != 0 {
+        Err(detail(&format!("a helper failed ({failed})")))
+    } else {
+        f(j, cost)
+    };
+    STOCK_STOP.store(1, Ordering::SeqCst);
+    for t in threads {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        sys::handle_close(t);
+    }
+    r
+}
+
+/// A child of the root job whose only limit is `ipc` queued bytes: the root's handle and the child's.
+fn ipc_limited_job(ipc: u64) -> Result<(u64, u64), Detail> {
+    let root = root_job()?;
+    let mut limits = OPEN_LIMITS;
+    limits[5] = ipc;
+    let j = ok(
+        sys::job_create(root, &limits),
+        "a job with an IPC-byte limit",
+    )?
+    .a1 as u64;
+    Ok((root, j))
+}
+
+/// LGS3 (OD313): a refusal is exact with the job's stock held on other harts. A job with an IPC-byte limit L has three helpers' messages queued, written
+/// on the harts they ran on (so its stock is held there); this thread then writes messages into a channel of the job until one is refused: each write
+/// is accepted while the job's true usage (the JOB topic) and the message stay within L, the refusal is QUOTA and comes only when they would pass it,
+/// and a message that then fills the job to exactly L is accepted (never refused early for the stock on other harts), after which one byte more is
+/// refused.
+fn a_refusal_is_exact_with_stock_on_other_harts() -> Outcome {
+    const L: u64 = 16 * 1024;
+    let (root, j) = ipc_limited_job(L)?;
+    let r = with_stock_elsewhere(j, &mut |j, cost| {
+        let (c, d) = {
+            let r = ok(
+                sys::channel_create_in(j),
+                "this thread's channel in the job",
+            )?;
+            (r.a1 as u64, r.a2 as u64)
+        };
+        let res = (|| -> Outcome {
+            let msg = [1u8; STOCK_BYTES];
+            let overhead = cost - STOCK_BYTES as u64;
+            let mut written = 0u64;
+            loop {
+                let (used, limit) = job_use(j, R::IpcBytes)?;
+                ensure_eq!(limit, L, "the job's IPC-byte limit");
+                let w = st(sys::channel_write(
+                    c,
+                    msg.as_ptr(),
+                    msg.len(),
+                    core::ptr::null(),
+                    0,
+                ));
+                if used + cost <= L {
+                    ensure_eq!(
+                        w,
+                        Some(S::Ok),
+                        "a write of {cost} with {used} of {L} used (refused early: the other harts' stock counted as used?)"
+                    );
+                    written += 1;
+                    ensure!(written < 10_000, "no refusal after {written} writes");
+                    continue;
+                }
+                ensure_eq!(
+                    w,
+                    Some(S::Quota),
+                    "a write of {cost} with {used} of {L} used"
+                );
+                // the room left, filled exactly by one message
+                let room = L - used;
+                if room > overhead {
+                    let fill = vec![2u8; (room - overhead) as usize];
+                    ensure_eq!(
+                        st(sys::channel_write(
+                            c,
+                            fill.as_ptr(),
+                            fill.len(),
+                            core::ptr::null(),
+                            0
+                        )),
+                        Some(S::Ok),
+                        "a message that fills the job to exactly {L} ({used} used)"
+                    );
+                    ensure_eq!(job_use(j, R::IpcBytes)?.0, L, "the job is full");
+                    let one = [0u8; 1];
+                    ensure_eq!(
+                        st(sys::channel_write(c, one.as_ptr(), 1, core::ptr::null(), 0)),
+                        Some(S::Quota),
+                        "a byte past the limit"
+                    );
+                }
+                println!("a_refusal_is_exact_with_stock_on_other_harts: refused at {used} of {L} after {written} writes of {cost}");
+                return Ok(());
+            }
+        })();
+        sys::handle_close(c);
+        sys::handle_close(d);
+        res
+    });
+    let gone = job_settled(j, R::IpcBytes, 0);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r.and(gone)
+}
+
+/// LGS3 (OD313): the JOB topic's usage is exact while other harts hold the job's stock: with the three helpers' messages queued (their charges drawn
+/// into the stock of the harts they ran on), the job's queued bytes read the sum of what is queued, and again after each message this thread queues
+/// and reads back; when everything is closed it reads 0.
+fn job_usage_is_exact() -> Outcome {
+    let (root, j) = ipc_limited_job(u64::MAX)?;
+    let r = with_stock_elsewhere(j, &mut |j, cost| {
+        let helpers = 3 * STOCK_MSGS as u64 * cost;
+        ensure_eq!(
+            job_use(j, R::IpcBytes)?.0,
+            helpers,
+            "the queued bytes of the helpers' messages, their stock on other harts"
+        );
+        let (c, d) = {
+            let r = ok(
+                sys::channel_create_in(j),
+                "this thread's channel in the job",
+            )?;
+            (r.a1 as u64, r.a2 as u64)
+        };
+        let res = (|| -> Outcome {
+            let msg = [4u8; STOCK_BYTES];
+            for n in 1..=20u64 {
+                ensure_eq!(
+                    st(sys::channel_write(
+                        c,
+                        msg.as_ptr(),
+                        msg.len(),
+                        core::ptr::null(),
+                        0
+                    )),
+                    Some(S::Ok),
+                    "a write"
+                );
+                ensure_eq!(
+                    job_use(j, R::IpcBytes)?.0,
+                    helpers + n * cost,
+                    "the queued bytes after {n} of this thread's messages"
+                );
+            }
+            let mut back = [0u8; 128];
+            for n in (0..20u64).rev() {
+                ensure_eq!(
+                    st(sys::channel_read(
+                        d,
+                        back.as_mut_ptr(),
+                        back.len(),
+                        core::ptr::null_mut(),
+                        0
+                    )),
+                    Some(S::Ok),
+                    "a read"
+                );
+                ensure_eq!(
+                    job_use(j, R::IpcBytes)?.0,
+                    helpers + n * cost,
+                    "the queued bytes with {n} of this thread's messages left"
+                );
+            }
+            Ok(())
+        })();
+        sys::handle_close(c);
+        sys::handle_close(d);
+        res
+    });
+    let gone = job_settled(j, R::IpcBytes, 0);
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r.and(gone)
+}
+
+/// LGS3 (OD342): a process's creation and end take its own job's lock alone, never an ancestor's. 1,000 `process_create`s in a child of the root
+/// job, each closed at once (the never-started process is torn down: its end), on this thread and on a second thread on another hart (on one hart:
+/// this thread alone): the root job's own lock (`JOB`, instance 0, `debug_stat` 355) is not taken across them (the processes' index is each job's own,
+/// T335 F; their counts are the ledger's atomics; NO_PROCESSES skips a level whose flag does not change). The child's lock is taken (the control).
+fn process_churn_takes_no_ancestor_job_lock() -> Outcome {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static PAIRS: AtomicU32 = AtomicU32::new(0);
+    static ERR: AtomicU32 = AtomicU32::new(0);
+    static JOB_H: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn churn(_arg: usize) -> ! {
+        let j = JOB_H.load(Ordering::SeqCst);
+        while STOP.load(Ordering::SeqCst) == 0 {
+            let r = sys::process_create_in(j);
+            if r.status != 0 {
+                ERR.store(r.status as u32, Ordering::SeqCst);
+                sys::thread_exit(1)
+            }
+            sys::handle_close(r.a1 as u64);
+            PAIRS.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::thread_exit(0)
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    let root = root_job()?;
+    let j = job(root, u64::MAX, u64::MAX, u64::MAX)?;
+    let r = (|| -> Outcome {
+        // (a first pair outside the count)
+        let p = proc_create_in(j)?;
+        sys::handle_close(p);
+        job_quiet(j)?;
+        STOP.store(0, Ordering::SeqCst);
+        PAIRS.store(0, Ordering::SeqCst);
+        ERR.store(0, Ordering::SeqCst);
+        JOB_H.store(j, Ordering::SeqCst);
+        let helper = if harts >= 2 {
+            let t = new_thread(churn, 0)?;
+            let until = sys::clock_get() + 5_000;
+            while PAIRS.load(Ordering::SeqCst) == 0
+                && ERR.load(Ordering::SeqCst) == 0
+                && sys::clock_get() < until
+            {
+                sys::thread_yield();
+            }
+            Some(t)
+        } else {
+            None
+        };
+        let (root_before, all_before) = (job_lock_takes_of(0), job_lock_takes_all());
+        let pairs_before = PAIRS.load(Ordering::SeqCst);
+        let mine = (|| -> Outcome {
+            for _ in 0..1000 {
+                let p = proc_create_in(j)?;
+                sys::handle_close(p);
+            }
+            Ok(())
+        })();
+        let pairs = PAIRS.load(Ordering::SeqCst).wrapping_sub(pairs_before);
+        STOP.store(1, Ordering::SeqCst);
+        if let Some(t) = helper {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+            sys::handle_close(t);
+        }
+        mine?;
+        // (the teardowns done: the job has no process)
+        job_quiet(j)?;
+        let root_takes = job_lock_takes_of(0).wrapping_sub(root_before);
+        let all = job_lock_takes_all().wrapping_sub(all_before);
+        let err = ERR.load(Ordering::SeqCst);
+        ensure!(err == 0, "the churner's process_create failed: {err}");
+        if harts >= 2 {
+            ensure!(
+                pairs >= 1,
+                "the churner made no pair while the counted ones ran: nothing ran beside them"
+            );
+        }
+        println!("process_churn_takes_no_ancestor_job_lock: root job's lock {root_takes}, every job's lock {all}, {pairs} pairs on another hart");
+        ensure_eq!(
+            root_takes,
+            0,
+            "takes of the root job's own lock by 1,000 process creations and ends in its child (and {pairs} more)"
+        );
+        ensure!(
+            all >= 1000,
+            "the child's own lock was taken {all} times for 1,000 creations and ends (the control)"
+        );
+        Ok(())
+    })();
+    sys::handle_close(j);
+    sys::handle_close(root);
+    r
+}
+
+/// One cell of the lock census (`debug_stat` 351 to 353, LA1): `u64::MAX` when the census is off.
+fn census_cell(which: u64, path: usize, class: usize) -> u64 {
+    let r = rt::syscall(
+        rt::abi::syscall::DEBUG_STAT,
+        [
+            rt::debug::handle() as usize,
+            which as usize,
+            path,
+            class,
+            0,
+            0,
+        ],
+    );
+    if r.status == 0 {
+        r.a1 as u64
+    } else {
+        u64::MAX
+    }
+}
+
+/// `ledger_paths_take_no_job_lock`'s thread: the floating-point unit's first use (`fp_trap`) and a stack page touched for the first time (a fault).
+extern "C" fn fp_user(arg: usize) -> ! {
+    let x = core::hint::black_box(arg as f64) * 1.5 + 0.25;
+    let page = core::hint::black_box([0u8; 8192]);
+    sys::thread_exit((x as i32) + i32::from(page[100]))
+}
+
+/// LGS3 (LA7 3.1 (a), OD330, OD342): the paths the census measured taking `JOBS` most take no job's lock now (`debug_stat` 351 and 352, class `JOB`):
+/// `thread_spawn`, a full page fault and the floating-point unit's first use (`fp_trap`: its kernel-byte charge is the ledger's atomics), counted over
+/// [`FP_THREADS`] threads spawned here, each of which uses the floating-point unit and touches a fresh stack page; `iodomain_grant_vector` since boot
+/// (it has entries only when a device-domain test ran before in this boot; with none its zero is printed). The window, not the boot: a path's cell
+/// also holds the work another event carries out on it (a process's teardown or a collector pass a refusal asks for, which take the lock of the
+/// process's own job or of the job whose object goes), and that work is not the call's charge. `process_exit` and `job_kill` take their own job's lock
+/// by design (a process leaves its job's index; a kill forbids new processes and walks the subtree one job at a time): their figures are printed, and
+/// `process_churn_takes_no_ancestor_job_lock` and the `job_kill` tests check them. Skipped, with a line saying so, on a kernel whose census is off.
+fn ledger_paths_take_no_job_lock() -> Outcome {
+    /// `klock::Class::Job`'s number (the census's classes are numbered from 1).
+    const JOB_CLASS: usize = JOB_LOCK + 1;
+    /// The threads the window spawns.
+    const FP_THREADS: u64 = 20;
+    let base = rt::abi::syscall::LIMIT;
+    if census_cell(353, rt::abi::syscall::THREAD_SPAWN, 0) == u64::MAX {
+        println!("ledger_paths_take_no_job_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let paths: [(&str, usize, u64); 3] = [
+        ("thread_spawn", rt::abi::syscall::THREAD_SPAWN, FP_THREADS),
+        ("a full page fault", base + 3, 1),
+        ("fp_trap", base + 4, 1),
+    ];
+    let read = |path: usize| {
+        (
+            census_cell(351, path, JOB_CLASS).wrapping_add(census_cell(352, path, JOB_CLASS)),
+            census_cell(353, path, 0),
+        )
+    };
+    let before = paths.map(|(_, path, _)| read(path));
+    for _ in 0..FP_THREADS {
+        let t = new_thread(fp_user, 4)?;
+        let r = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(t);
+        ensure!(r.status == 0, "the floating-point thread did not end");
+    }
+    for (i, (name, path, least)) in paths.into_iter().enumerate() {
+        let (takes, entries) = read(path);
+        let (takes0, entries0) = before[i];
+        ensure!(
+            takes != u64::MAX && entries != u64::MAX,
+            "the census answered no cell for {name}"
+        );
+        let (takes, entries) = (takes.wrapping_sub(takes0), entries.wrapping_sub(entries0));
+        println!("ledger_paths_take_no_job_lock: {name}: {entries} entries, JOB takes {takes} (refills included)");
+        ensure!(
+            entries >= least,
+            "{name} had {entries} entries in the window, want at least {least}"
+        );
+        ensure_eq!(takes, 0, "takes of a job's lock on {name} in the window");
+    }
+    let grant = rt::abi::syscall::IODOMAIN_GRANT_VECTOR;
+    let (takes, entries) = read(grant);
+    println!("ledger_paths_take_no_job_lock: iodomain_grant_vector: {entries} entries since boot, JOB takes {takes} (refills included)");
+    ensure_eq!(
+        takes,
+        0,
+        "takes of a job's lock on iodomain_grant_vector since boot"
+    );
+    for (name, path) in [
+        ("process_exit", rt::abi::syscall::PROCESS_EXIT),
+        ("job_kill", rt::abi::syscall::JOB_KILL),
+    ] {
+        let (takes, entries) = read(path);
+        println!(
+            "ledger_paths_take_no_job_lock: {name}: {entries} entries, JOB takes {takes} (refills included): its own job's lock"
+        );
+    }
+    Ok(())
+}
+
 /// The kinds `object_create_and_close_take_no_global_lock` makes: channel, port, event, timer, VMO.
 const CREATE_KINDS: usize = 5;
 /// Creates and closes of one kind per bracketed round.
@@ -43025,6 +43600,11 @@ pub fn app_main() -> i32 {
             object_create_and_close_take_no_global_lock,
         ),
         ("section_ends_take_no_heap", section_ends_take_no_heap),
+        ("ledger_charges_take_no_global_lock", ledger_charges_take_no_global_lock),
+        ("a_refusal_is_exact_with_stock_on_other_harts", a_refusal_is_exact_with_stock_on_other_harts),
+        ("job_usage_is_exact", job_usage_is_exact),
+        ("process_churn_takes_no_ancestor_job_lock", process_churn_takes_no_ancestor_job_lock),
+        ("ledger_paths_take_no_job_lock", ledger_paths_take_no_job_lock),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
             a_handle_closed_by_a_sibling_mid_call_is_bad_handle,

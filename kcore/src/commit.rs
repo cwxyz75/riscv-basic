@@ -74,6 +74,12 @@ pub trait Harts: Send + Sync {
     fn merging(&self, i: usize) -> Option<&AtomicU64>;
     /// How many harts have a cell (a drain visits `0..count`).
     fn count(&self) -> usize;
+    /// Run `f` with the calling hart's index, on that hart for all of `f` (LGS3: the job ledger fills and takes its own hart's stock cells only,
+    /// so a caller that takes no lock must not be moved or interrupted in the middle; the kernel's turns interrupts off around `f`). The host's
+    /// has no harts to move between.
+    fn pinned(&self, f: &mut dyn FnMut(usize)) {
+        f(self.here())
+    }
 }
 
 /// A cell and its merging count on a line of their own.

@@ -2,7 +2,7 @@
 //! registry's, the handle tables, the wait table, the pagers', the jobs', the VMO families', the kernel-stack slots', the PI futexes' queues,
 //! a port's bindings, a VMO's children, the outer lists of `FMap` and of the VMO slot table) are this, not one `Vec`, so that none of them
 //! asks the heap for a block above the stated order ([`BLOCK_ORDER`]) however large it grows. A `Vec` that doubles past it needs a run of
-//! contiguous frames twice its size, which the leaf allocator may not have although the commit has room, and which under `JOBS` only the
+//! contiguous frames twice its size, which the leaf allocator may not have although the commit has room, and which inside the ledger's gate only the
 //! heap's headroom can pay for.
 //!
 //! Layout: a `head` that grows by doubling like a `Vec` up to a block's worth of elements ([`ChunkVec::LEAF`]); after it, leaves of exactly
@@ -39,7 +39,7 @@ pub enum RunBreak {
 }
 
 /// The rules of a run of `order` (2^order frames): `transient` (inside `heap::transient`), `class_r` (a refusable allocation), `may_take_jobs`
-/// (the hart may take `JOBS`, so a shortfall is charged at once), and the headroom's low mark in frames. Every run of the stated order or
+/// (the hart may enter the ledger's gate, so a shortfall is charged at once), and the headroom's low mark in frames. Every run of the stated order or
 /// less passes when the low mark is at least a block's frames.
 pub fn run_rule(
     order: usize,

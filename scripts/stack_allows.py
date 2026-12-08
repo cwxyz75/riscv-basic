@@ -32,6 +32,8 @@ BOOT = {
     ("kcore/src/job.rs", "new"),
     # LGS2: the same ledger on the machine's state (`Jobs::new` and the kernel's `kmem::init` call it)
     ("kcore/src/job.rs", "with_machine"),
+    # LGS3: the same ledger with its stocks and per-job locks given (`with_machine` and the kernel's `kmem::init` call it)
+    ("kcore/src/job.rs", "with_parts"),
     # LGS2: the machine's state, made once in `kmem::init` (and by `Jobs::new` for the host tests)
     ("kcore/src/machine.rs", "new"),
     ("kernel/src/vmofam.rs", "init"),

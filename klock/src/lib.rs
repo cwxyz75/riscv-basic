@@ -80,21 +80,24 @@ pub enum Class {
     Vmo = 10,
     /// The VMO store's own state, which belongs to no family (T305 B, OD213 (7)): which tags are in use, each family's cell and pins, the
     /// families owed a drain or a copy sync, the pager-need slot. Taken alone or inside a family's lock; under it only the heap (the room of its
-    /// lists; an allocation short of headroom may charge it under `JOBS` itself, T271 PR B, OD227) and, in the frame ledger's audit alone,
-    /// `JOBS`, the kernel table's lock and `FRAME`.
+    /// lists; an allocation short of headroom may charge it, T271 PR B, OD227) and, in the frame ledger's audit alone,
+    /// the kernel table's lock and `FRAME` (LGS3: the audit closes the ledger's gate, `kmem::audit_gate`, after it).
     VmoStore = 11,
-    Jobs = 12,
+    /// One instance per job (its index, LGS3, OD342): the job's structure (its limits as set, its own processes, its child jobs) and the read-mostly
+    /// words beside it; a charge or a credit takes none (the ledger's counters are atomics). Never two held (`allows_two` is false): a walk of the
+    /// job tree takes one job's lock at a time. Taken under an object's, a family's or the VMO store's lock; under it nothing is taken.
+    Job = 12,
     Pi = 13,
     Tt = 14,
     Rq = 15,
     Kstack = 16,
     /// The IOMMU (IOMMU-SPEC 11.1): the device directory, the command and fault queues, and (from IOMMU6) the domain store. After
-    /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOBS`, before `FRAME` (a map takes table frames under it).
+    /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOB`, before `FRAME` (a map takes table frames under it).
     Iommu = 17,
     /// The object slot table's growth (OD316): taken once per chunk by a refill of a hart's cache of slots that finds the shared list empty, from
     /// wherever a creating call stands (under an object's or a table's lock too). Under it only the memory leaves (`FRAME`, `HEAP`, `PALLOC`) and
     /// the shared list ([`Class::SlotList`], to put the new chunk on it: `slotpool`, OSP5); the chunk's charge is made by the caller before it takes
-    /// the lock (OSP5: the chunk's cells are the kernel's own heap, which charges no job under it: `JOBS` cannot be taken there). Never two.
+    /// the lock (OSP5: the chunk's cells are the kernel's own heap, which charges no job under it). Never two.
     SlotGrow = 18,
     /// The frame database's records (reference counts, the IOMMU marks); the free lists are `Palloc`'s (T271, OD224).
     Frame = 19,
@@ -126,7 +129,7 @@ impl Class {
         Class::Futex,
         Class::Vmo,
         Class::VmoStore,
-        Class::Jobs,
+        Class::Job,
         Class::Pi,
         Class::Tt,
         Class::Rq,

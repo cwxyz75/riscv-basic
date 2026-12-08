@@ -323,7 +323,6 @@ fn room_new(
         slots: Vec::new(),
     })
     .map_err(|_| Status::NoMemory)?;
-    ipc::settle(&mut us.objs, jobs);
     jobs.at(|j| j.charge(job, Resource::KernelBytes, ROOM_BYTES))
         .map_err(|e| e.status())?;
     if with_object {
@@ -376,7 +375,6 @@ fn room_add(
         return Err(Status::NoMemory); // (not reached: `room_grow` made the list's room)
     }
     let slot = slot_new()?;
-    ipc::settle(objs, jobs);
     jobs.at(|j| j.charge(room.job, Resource::KernelBytes, SLOT_BYTES))
         .map_err(|e| e.status())?;
     if let Err(e) = pay_object(objs, jobs, room.job) {
@@ -633,9 +631,8 @@ fn in_reach(
     // (one per thread in reach: in blocks of at most the stated order, OD227 point 7)
     let mut tids: ChunkVec<(Tid, u32)> = ChunkVec::new();
     tids.try_reserve(n).map_err(|_| Status::NoMemory)?;
-    let mut after = 0u64;
-    while let Some((pid, p)) = next_reach(us, jobs, target, after) {
-        after = pid;
+    let mut cur = Reach::new(jobs, target);
+    while let Some((_, p)) = next_reach(us, jobs, &mut cur) {
         for t in p.live_tids.iter() {
             if let Some(r) = us.threads.get(t) {
                 if tids.len() < n {
@@ -647,27 +644,35 @@ fn in_reach(
     Ok(tids)
 }
 
-/// The first process after id `after` that a new channel on `target` covers: the process `Ok(pid)` itself, or those of job `Err(j)` and below it, from the
-/// job's index of its processes (`Jobs::next_member`, T335 F: a search from a cursor, not a walk of every process of the system). A cursor of `0` starts.
+/// A cursor over the processes a new channel on `target` covers (LGS3): the process `Ok(pid)` itself, once, or a walk of job `Err(j)`'s subtree
+/// (`kcore::job::Walk`: pre-order of the jobs, by id in each, a job's lock per step; it holds a use of the job it stands on until its end).
+enum Reach {
+    One(Option<u64>),
+    Sub(kcore::job::Walk),
+}
+
+impl Reach {
+    fn new(jobs: &mut dyn JobsAt, target: Result<u64, kcore::job::JobId>) -> Reach {
+        match target {
+            Ok(t) => Reach::One(Some(t)),
+            Err(j) => Reach::Sub(jobs.at(|l| l.walk(j))),
+        }
+    }
+}
+
+/// The next process the cursor reaches that is in the table (a member that is not, a process mid-teardown, is skipped).
 fn next_reach<'a>(
     us: &'a UserState,
     jobs: &mut dyn JobsAt,
-    target: Result<u64, kcore::job::JobId>,
-    after: u64,
+    cur: &mut Reach,
 ) -> Option<(u64, &'a Process)> {
-    match target {
-        Ok(t) => (after < t)
-            .then(|| us.procs.get(&t))
-            .flatten()
-            .map(|p| (t, &**p)),
-        Err(j) => {
-            let mut cur = after;
-            // (a member that is not in the table is skipped: the index is kept with the table, so this loops once)
-            while let Some(pid) = jobs.at(|l| l.next_member(j, cur)) {
+    match cur {
+        Reach::One(t) => t.take().and_then(|t| us.procs.get(&t).map(|p| (t, &**p))),
+        Reach::Sub(w) => {
+            while let Some(pid) = jobs.at(|l| l.walk_next(w)) {
                 if let Some(p) = us.procs.get(&pid) {
                     return Some((pid, &**p));
                 }
-                cur = pid;
             }
             None
         }
@@ -681,10 +686,10 @@ fn reach_count(
     jobs: &mut dyn JobsAt,
     target: Result<u64, kcore::job::JobId>,
 ) -> usize {
-    let (mut n, mut after) = (0usize, 0u64);
-    while let Some((pid, p)) = next_reach(us, jobs, target, after) {
+    let mut n = 0usize;
+    let mut cur = Reach::new(jobs, target);
+    while let Some((_, p)) = next_reach(us, jobs, &mut cur) {
         n = n.saturating_add(p.live_tids.len());
-        after = pid;
     }
     n
 }

@@ -886,7 +886,7 @@ impl Vectors {
     }
 
     /// A spent route: freed now (its generation moves on, so its object is dead for good); its job is returned, for the caller to
-    /// give back the vector's charge (`credit_vector`, `JOBS` under `OBJ`).
+    /// give back the vector's charge (`credit_vector`, the ledger under `OBJ`).
     pub fn take_spent(&mut self) -> Option<JobId> {
         if self.spent == 0 {
             return None;

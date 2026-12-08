@@ -87,9 +87,6 @@ fn job_create<M: PhysMem>(
     a: &[u64; 6],
     c: &mut Ctx<'_, M>,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
-    // credits of objects destroyed since the last charge come first: a job that has just closed its children must be able
-    // to make another at once
-    ipc::settle(c.objs, c.mem.ledger());
     let parent = ipc::job_of(c.objs, &c.handles, Handle(a[0]), Rights::MANAGE)?;
     // (JBO1: the child's object counts in the parent from here; the caller's `HT` holds the parent's handle, so its object is alive for the reference)
     ipc::job_direct_up(c.objs, c.mem.ledger().heads(), parent)?;

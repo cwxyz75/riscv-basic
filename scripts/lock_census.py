@@ -27,7 +27,7 @@ ALLOW = os.path.join("docs", "reference", "LOCK-ALLOW.md")
 SOURCE_DIRS = ("kernel", "ksys", "klock", "kcore")
 
 # The classes the list covers: OBJ0 and every class with one instance or a fixed handful (the census prints the Rust names; case is ignored).
-COVERED = ("OBJ0", "COLLECTOR", "AIA", "VMOSTORE", "JOBS", "PI", "TT", "KSTACK", "IOMMU", "SLOTGROW", "FRAME", "HEAP", "PALLOC", "ENTROPY", "UART", "SLOTLIST")
+COVERED = ("OBJ0", "COLLECTOR", "AIA", "VMOSTORE", "PI", "TT", "KSTACK", "IOMMU", "SLOTGROW", "FRAME", "HEAP", "PALLOC", "ENTROPY", "UART", "SLOTLIST")
 
 ALLOWED_BY = re.compile(r"^(?:(?:exception [1234]|OD\d+)(?:, (?:exception [1234]|OD\d+))*|to go: \S.*)$")
 
@@ -161,7 +161,7 @@ def read_allow(root):
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 # The classes the census has that the list does not cover (one instance per object, process, hart, bucket, family).
-PER_INSTANCE = ("HT", "OBJ", "PORTQ", "TIMERQ", "AS", "FUTEX", "VMO", "RQ")
+PER_INSTANCE = ("HT", "OBJ", "PORTQ", "TIMERQ", "AS", "FUTEX", "VMO", "RQ", "JOB")
 
 
 def unlisted(boots, allowed):
@@ -327,10 +327,9 @@ ST_ENTRIES = {
     "COLLECTOR": "`PASS.lock@pass.rs`",
     "AIA": "`TABLE.lock@zz.rs`",
     "VMOSTORE": "`STORE.lock@zz.rs`",
-    "JOBS": "`JOBS.lock`, `jobs_lock`",
     "PI": "`PI.lock@zz.rs`",
     "TT": "`KERNEL.lock@zz.rs`",
-    "KSTACK": "`SLOTS.lock@zz.rs`",
+    "KSTACK": "`SLOTS.lock`, `slots_lock`",
     "IOMMU": "`STATE.lock@zz.rs`",
     "SLOTGROW": "`self.grow.lock@zz.rs`",
     "FRAME": "`FRAMES.lock@zz.rs`",
@@ -340,14 +339,14 @@ ST_ENTRIES = {
     "UART": "`with_uart@zz.rs`",
     "SLOTLIST": "`self.list.lock@zz.rs`",
 }
-ST_COUNTS = {"OBJ0": 4, "COLLECTOR": 1, "JOBS": 2}  # what the fake tree below has
+ST_COUNTS = {"OBJ0": 4, "COLLECTOR": 1, "KSTACK": 2}  # what the fake tree below has
 
 
 def st_allow(counts=None):
     c = dict(ST_COUNTS)
     c.update(counts or {})
     return (
-        "# fixture\n\n| Class | Path | Allowed by |\n|---|---|---|\n| OBJ0 | `DEBUG_WRITE` | OD326 |\n| JOBS | `boot` | to go: LGS3 |\n| TT | `idle` | exception 2 |\n\n"
+        "# fixture\n\n| Class | Path | Allowed by |\n|---|---|---|\n| OBJ0 | `DEBUG_WRITE` | OD326 |\n| KSTACK | `boot` | to go: MLK4 |\n| TT | `idle` | exception 2 |\n\n"
         "| Class | Entry points | Sites |\n|---|---|---|\n" + "".join(f"| {k} | {v} | {c.get(k, 0)} |\n" for k, v in ST_ENTRIES.items())
     )
 
@@ -356,7 +355,7 @@ ST_GOOD = """# boot: x
 LOCKCENSUS path=DEBUG_WRITE class=Obj0 takes=4 refill=0
 LOCKCENSUS path=DEBUG_WRITE class=Obj takes=9 refill=0
 LOCKCENSUS path=DEBUG_WRITE entries=3
-LOCKCENSUS path=boot class=Jobs takes=0 refill=5
+LOCKCENSUS path=boot class=Kstack takes=0 refill=5
 LOCKCENSUS path=idle class=Tt takes=2 refill=0
 LOCKCENSUS end lines=5
 """
@@ -409,11 +408,11 @@ def self_test():
         r, out = run(check, [write("newclass.log", ST_GOOD.replace("class=Obj takes", "class=Brandnew takes"))], allow)
         expect("a class the script does not know fails", r == 1 and "does not know" in out)
         r, out = run(merge, [good, good])
-        expect("merge sums takes, refill and entries", r == 0 and "OBJ0\tDEBUG_WRITE\t8\t0\t6" in out and "JOBS\tboot\t0\t10\t0" in out)
+        expect("merge sums takes, refill and entries", r == 0 and "OBJ0\tDEBUG_WRITE\t8\t0\t6" in out and "KSTACK\tboot\t0\t10\t0" in out)
 
-        # the fake tree: OBJ0 has four sites (one, two twice, c), JOBS two, COLLECTOR one
+        # the fake tree: OBJ0 has four sites (one, two twice, c), KSTACK two, COLLECTOR one
         write("kernel/src/a.rs", "fn one() { bkl::section(|| 1); }\nfn two() { crate::bkl::section(|| with_state(|s| s)); }\n// bkl::section(|| 3) in a comment\nfn with_state() {}\n/* bkl::section(\n) */\n")
-        write("klock/src/b.rs", "fn lock_them() { let _ = JOBS.lock(); jobs_lock(false); }\n")
+        write("klock/src/b.rs", "fn lock_them() { let _ = SLOTS.lock(); slots_lock(false); }\n")
         write("kcore/src/pass.rs", "fn p() { PASS.lock(); }\n")
         write("ksys/src/other.rs", "fn q() { PASS.lock(); }\n")  # the entry names pass.rs alone
         write("kcore/src/target/skipped.rs", "fn z() { bkl::section(|| 0); }\n")
@@ -426,7 +425,7 @@ def self_test():
         r, out = run(sites, d, st_allow({"OBJ0": 5}), False)
         expect("a count lower than the table fails and says to lower the table", r == 1 and "lower the number" in out)
         r, out = run(sites, d, st_allow(), True)
-        expect("--list names file:function", "OBJ0\tkernel/src/a.rs:one\t" in out and "JOBS\tklock/src/b.rs:lock_them\t" in out)
+        expect("--list names file:function", "OBJ0\tkernel/src/a.rs:one\t" in out and "KSTACK\tklock/src/b.rs:lock_them\t" in out)
         write("kernel/src/c.rs", "fn s(){ bkl::section::<u8>(|| 0); bkl::section(|| 1); }\n")
         r, out = run(sites, d, st_allow(), False)
         expect("a site added fails", r == 1 and "OBJ0: 5" in out)

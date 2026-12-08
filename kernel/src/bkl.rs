@@ -562,14 +562,15 @@ fn obj_hold_end() {
     }
 }
 
-/// Count a take of one of the three memory locks on this hart (T304, `PerHart::mem_takes`): what the suite's lock-narrowing tests read.
+/// Count a take of one of the memory locks on this hart (T304, `PerHart::mem_takes`): what the suite's lock-narrowing tests read. The middle
+/// column, `JOBS`'s until LGS3, counts the outermost entries of the job ledger's gate (`kmem::ledger_gate`, [`count_ledger_entry`]): where the
+/// ledger is reached as `JOBS` was taken. A per-job lock (`JOB`) is not a memory lock and is not counted here (KSC1's counters count it).
 #[inline(always)]
 fn count_mem_take(class: Class) {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     {
         let i = match class {
             Class::Vmo | Class::VmoStore => 0,
-            Class::Jobs => 1,
             Class::Frame => 2,
             _ => return,
         };
@@ -579,6 +580,15 @@ fn count_mem_take(class: Class) {
     }
     #[cfg(all(feature = "release", not(feature = "release-suite")))]
     let _ = class;
+}
+
+/// Count an outermost entry of the job ledger's gate on this hart (`debug_stat` 242, LGS3; [`count_mem_take`]).
+#[inline(always)]
+pub fn count_ledger_entry() {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if let Some(c) = percpu::this().mem_takes.get(1) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl klock::Machine for Machine {
@@ -606,6 +616,12 @@ impl klock::Machine for Machine {
         percpu::this().spins.store(0, Ordering::Relaxed);
         note_acquire(class, instance);
         count_mem_take(class);
+        // (LGS3, OD342: the job ledger's gate stands where `JOBS` stood in the order, so nothing before it is taken inside it: the frame ledger's
+        // audit holds `VMOSTORE` while it waits for the gate to empty)
+        #[cfg(debug_assertions)]
+        if class < Class::Job && class != Class::Obj0 && crate::kmem::in_ledger() {
+            panic!("{class:?} {instance} taken inside the job ledger's gate (it stands where JOBS stood: after VMOSTORE)");
+        }
         if class == Class::Obj {
             obj_hold_begin();
         }

@@ -258,17 +258,18 @@ fn read_dying(t: &mut Terms) {
 /// locks, the kernel table's lock and the heap's lock.
 #[inline(never)]
 fn read_books(t: &mut Terms, s: &ksys::UserState) {
-    // (`VMOSTORE`, `JOBS`, `KPT`, `FRAME`, `HEAP`: no family is made or freed, no stack slot made, no family's section half-published, T305 B,
+    // (`VMOSTORE`, the job ledger's gate shut, `KPT`, `FRAME`, `HEAP`: no family is made or freed, no stack slot made, no family's section half-published, T305 B,
     // and no slab refilled or emptied and no heap run taken or given back, T271)
     crate::vmofam::audit(|families| read_locked(t, s, families));
 }
 
 #[inline(never)]
 fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTotals, i64)) {
-    let mut j_g = kmem::jobs();
+    // (the ledger's gate shut, where `JOBS` was taken: no hart charges or credits while the books are read, LGS3)
+    let _gate = kmem::audit_gate();
     let _kpt = kmem::KPT.lock();
     let mut f_g = kmem::frames();
-    let jobs = j_g.jobs();
+    let jobs = kmem::ledger();
     let mm = f_g.mm();
     // (the live processes' tables are walked under the memory locks too: a fault builds a table with no big lock, under the memory locks)
     read_processes(t, s);

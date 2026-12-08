@@ -41,7 +41,7 @@ fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<Payer, Status> {
 /// The object of a new VMO `id` and the caller's handle to it, with `rights`, charged to `payer`; without them the VMO goes again.
 #[inline(never)]
 fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights, payer: Payer) -> Reply {
-    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and `JOBS`)
+    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
     match ipc::vmo_object_create_with(c.objs, c.handles.table(), id, rights, &mut quota) {
@@ -120,7 +120,7 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Err(e) => return fail(e),
     };
     // (the handle's object is charged to the job the memory is charged to)
-    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and `JOBS`)
+    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
     // (OD213 (6): only a RESERVE VMO's handle carries COMMIT, the right to charge its job by committing; an ordinary one is committed with WRITE)
@@ -150,7 +150,7 @@ pub fn vmo_create_hot_args(a: &[u64; 6]) -> bool {
 
 /// The store half of a `vmo_create` whose arguments [`vmo_create_hot_args`] accepted, for the kernel's hot path (OSP5): the VMO made in a section of
 /// `mem`, charged to `payer`'s job (QUOTA, NO_MEMORY: nothing made), the section ended (before the object's lock, OSP4 part 2, `OBJ` before `VMO` and
-/// `JOBS`), and the id and the rights its handle carries (`vmo_create`'s). The object is the caller's to make (`ipc::hot::vmo_object_create`); if it is
+/// the ledger's gate), and the id and the rights its handle carries (`vmo_create`'s). The object is the caller's to make (`ipc::hot::vmo_object_create`); if it is
 /// not, [`vmo_create_unmake`] gives the VMO back.
 pub fn vmo_create_store<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
@@ -226,7 +226,7 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
         Ok(id) => id,
         Err(e) => return fail(large_status(e)),
     };
-    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and `JOBS`)
+    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
     match ipc::vmo_object_create_with(c.objs, c.handles.table(), id, large_rights(), &mut quota) {
@@ -301,7 +301,7 @@ pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
         vmo_create_large_abort(c.mem, make);
         return fail(Status::BadState);
     };
-    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and `JOBS`)
+    // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
     let mut quota = ipc::Quota::new(c.mem.ledger(), make.payer);
     match ipc::vmo_object_create_with(

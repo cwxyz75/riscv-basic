@@ -19,7 +19,7 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, AddressSpace, JobId) {
         mem: FakeMem::default(),
     };
     let vmos = Vmos::new();
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let a = AddressSpace::new(PageTable::new(&mut mm).unwrap());
     (mm, vmos, jobs, a, job)

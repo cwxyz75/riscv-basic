@@ -1732,7 +1732,7 @@ fn process_create_in(s: &mut UserState, a: [u64; 6]) -> Reply {
 }
 
 /// `process_create`'s three steps, under the creator's table lock (a frame of its own: KT13). Charge-then-publish (OSP4 part 2): the payer's
-/// handle and the new process's object are taken holding no memory lock, an object lock coming before `JOBS` and `FRAME`; the ledger is taken
+/// handle and the new process's object are taken holding no memory lock, an object lock coming before the ledger's gate and `FRAME`; the ledger is taken
 /// around each charge alone, and the memory locks for the page table and the record alone.
 #[inline(never)]
 fn create_steps(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<u64, Status> {
@@ -1749,7 +1749,7 @@ fn create_steps(s: &mut UserState, me: u64, a: [u64; 6]) -> Result<u64, Status> 
     create_publish(s, me, built)
 }
 
-/// `process_create`'s charge: the payer's handle looked up holding no memory lock, `JOBS` around each charge alone (a frame of its own: KT13).
+/// `process_create`'s charge: the payer's handle looked up holding no memory lock, the ledger's gate around each charge alone (a frame of its own: KT13).
 #[inline(never)]
 fn create_charge(
     s: &mut UserState,
@@ -2067,7 +2067,7 @@ fn job_of(s: &UserState, tid: kcore::sched::Tid) -> Option<kcore::job::JobId> {
 pub(super) fn pager_create_call(a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let _ht = super::htlocks::TableLocks::one(s, me); // (before `JOBS`)
+        let _ht = super::htlocks::TableLocks::one(s, me); // (before the ledger's gate)
         let (p, c) = ksys::pager::pager_create(s, &mut kmem::lazy_jobs(), me, a)
             .map_err(|e| (e, None, None))?;
         Ok((Some(p), Some(c)))
@@ -2233,7 +2233,7 @@ pub(super) fn swap_done_call(a: [u64; 6]) -> Reply {
 pub(super) fn exception_channel_call(a: [u64; 6], job: bool) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let _ht = super::htlocks::TableLocks::one(s, me); // (before `JOBS`)
+        let _ht = super::htlocks::TableLocks::one(s, me); // (before the ledger's gate)
         let target = if job {
             ksys::exception::Target::Job(a[0])
         } else {
@@ -2630,11 +2630,11 @@ pub(super) fn job_set_sched(a: [u64; 6]) -> Reply {
     })
 }
 
-/// `job_set_sched`'s change to the ledger, and the scheduler's mirror of every job's RT budget. (`JOBS` is held only while the ledger is read:
+/// `job_set_sched`'s change to the ledger, and the scheduler's mirror of every job's RT budget. (The job's lock is held only while the ledger is read:
 /// `thread::priority_of` takes the big kernel lock, which comes before it.)
 #[inline(never)]
 fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::JobId, Status> {
-    // (the handle before the ledger: OBJ comes before JOBS, so the call takes `JOBS` for its change alone)
+    // (the handle before the ledger: OBJ comes before the ledger's gate, so the call enters the ledger's gate for its change alone)
     let job = ksys::job_set_sched(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, a)?;
     let mut jobs_g = kmem::jobs();
     thread::job_sched().sync_budgets(jobs_g.parts().jobs);
@@ -2671,17 +2671,17 @@ fn cap_priorities(s: &UserState, job: kcore::job::JobId) {
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn job_kill(a: [u64; 6]) -> Reply {
     let code = a[1] as i32;
-    let (job, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
+    let (mut walk, me_inside, me) = locked_state(|s| -> Result<(_, bool, u64), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let (job, me_inside) =
+        let (walk, me_inside) =
             ksys::job_kill_begin(&s.objs, &s.procs, &mut kmem::lazy_jobs(), me, Handle(a[0]))
                 .map_err(|e| (e, None, None))?;
-        Ok((job, me_inside, me))
+        Ok((walk, me_inside, me))
     })?;
-    // (a cursor by process id, one victim per step: no list is made, so nothing here can be refused for want of memory. The handle is looked at
-    // again at every step: a victim's teardown can let go of the big lock, the caller's other threads can close the handle, and a job id is
-    // reused once its job is gone)
-    let mut after = 0u64;
+    // (a cursor on the job and the process id, one victim per step (LGS3): no list is made, so nothing here can be refused for want of memory,
+    // and a step costs the same however many other processes exist. The handle is looked at again at every step: a victim's teardown can let go
+    // of the big lock, the caller's other threads can close the handle, and a job id is reused once its job is gone. The loop runs to the walk's
+    // end, which gives back the use of the job the walk stands on)
     while let Some(pid) = locked_state(|s| {
         ksys::job_kill_next(
             &s.objs,
@@ -2689,11 +2689,9 @@ pub(super) fn job_kill(a: [u64; 6]) -> Reply {
             &mut kmem::lazy_jobs(),
             me,
             Handle(a[0]),
-            job,
-            after,
+            &mut walk,
         )
     }) {
-        after = pid;
         // (each kill allocates nothing: T257)
         request_kill(pid, code);
         // (KW1, AC7: a preemption point between two victims; a kill is a mark set once and wakes, so a victim seen twice is killed once, J1, J2)

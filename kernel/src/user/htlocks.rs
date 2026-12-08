@@ -1,6 +1,6 @@
 //! The `HT` locks a call takes (OSP3, OD276, OD319): the handle tables it changes, locked in ascending process order **before** the address spaces
 //! (`aslocks`) and the memory locks, because `HT` comes first in the order (after the object lock, which is still the one big lock until OSP5, and
-//! before `AS`, `JOBS` and the rest). The call's pure code reaches a table it holds through `ksys::Handles` and `HtCell::held_mut`, which panic if this
+//! before `AS`, `JOB` and the rest). The call's pure code reaches a table it holds through `ksys::Handles` and `HtCell::held_mut`, which panic if this
 //! hart does not hold it, so a call that is classified wrong fails at its first run.
 //!
 //! A lookup takes none of them (`kcore::hview::Lookup`: the cells of the table, inside an epoch read section): `ksys::call_tables` says which calls
@@ -42,7 +42,7 @@ impl TableLocks {
         }
     }
 
-    /// Process `pid`'s table (nothing when it is absent). The object lock is held, and no `AS` or `JOBS`. Allocates nothing.
+    /// Process `pid`'s table (nothing when it is absent). The object lock is held, and no `AS` or the ledger's gate. Allocates nothing.
     #[track_caller]
     pub(super) fn one(s: &UserState, pid: u64) -> TableLocks {
         TableLocks {
@@ -52,7 +52,7 @@ impl TableLocks {
     }
 
     /// The table of a process whose record the caller has in hand (`cell` is its `handles`): `one` without a second look in the process table. The object
-    /// lock is held, and no `AS` or `JOBS`. Allocates nothing.
+    /// lock is held, and no `AS` or the ledger's gate. Allocates nothing.
     #[track_caller]
     pub(super) fn of_cell(cell: &klock::htcell::HtCell) -> TableLocks {
         TableLocks {

@@ -36,7 +36,7 @@ impl Machine for Host {
 
 #[test]
 fn the_guard_gives_exclusive_access_and_restores_interrupts() {
-    let lock: Spin<u32, Host> = Spin::new(Class::Jobs, 0, 5);
+    let lock: Spin<u32, Host> = Spin::new(Class::Job, 0, 5);
     assert!(IRQ_ON.with(|i| *i.borrow()));
     {
         let mut g = lock.lock();
@@ -64,7 +64,7 @@ fn the_guard_gives_exclusive_access_and_restores_interrupts() {
 fn try_lock_takes_a_free_lock_and_is_free_says_so() {
     // (KT10: the mutants "try_lock gives None", "delete !" in it and "is_free gives true" survived the first mutation run)
     LOG.with(|l| l.borrow_mut().clear());
-    let lock: Spin<u32, Host> = Spin::new(Class::Jobs, 7, 1);
+    let lock: Spin<u32, Host> = Spin::new(Class::Job, 7, 1);
     assert!(lock.is_free(), "a new lock is free");
     {
         let mut g = lock.try_lock().expect("try_lock takes a lock nobody holds");
@@ -89,7 +89,7 @@ fn try_lock_takes_a_free_lock_and_is_free_says_so() {
     let log = LOG.with(|l| l.borrow().clone());
     assert_eq!(
         log,
-        vec![("take", Class::Jobs, 7), ("drop", Class::Jobs, 7)],
+        vec![("take", Class::Job, 7), ("drop", Class::Job, 7)],
         "the checker hears a try_lock like any take (the failed one is not a take)"
     );
     assert_eq!(*lock.try_lock().expect("free again"), 2);

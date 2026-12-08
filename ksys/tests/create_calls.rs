@@ -1443,15 +1443,14 @@ fn the_thread_charge_asks_the_policy_again() {
     assert_eq!((jobs.usage(j).unwrap(), jobs.kernel_frames()), before);
 }
 
-/// The ledger as the kernel's memory section holds it once reached (`Session::jobs_mm`): `JOBS` kept from the first use to the end, so every
-/// object taken while it lives is taken under `JOBS` (the host's order oracle, `kcore::order`, panics at such a take).
+/// The ledger as the kernel's memory section holds it once reached (`Session::jobs_mm`): inside the ledger's gate from the first use to the end
+/// (LGS3: no lock; the section's `FRAME`, held beside it, is what the host's order oracle, `kcore::order`, panics at an object's take under).
 struct KeptJobs<'a> {
-    jobs: &'a mut kcore::job::Jobs,
-    _held: kcore::order::Hold,
+    jobs: &'a kcore::job::Jobs,
 }
 
 impl kcore::job::JobsAt for KeptJobs<'_> {
-    fn ledger(&mut self) -> &mut kcore::job::Jobs {
+    fn ledger(&mut self) -> &kcore::job::Jobs {
         self.jobs
     }
 
@@ -1462,10 +1461,14 @@ impl kcore::job::JobsAt for KeptJobs<'_> {
     fn machine(&self) -> &kcore::machine::Machine {
         self.jobs.machine()
     }
+
+    fn processes(&self, id: kcore::job::JobId) -> u64 {
+        self.jobs.processes(id)
+    }
 }
 
 /// OSP4 part 2 (charge-then-publish): `process_create` as the kernel ran it, with its memory section's ledger and frames held across the whole
-/// call, takes the payer's handle and the new process's object under `JOBS` and `FRAME`, and the order oracle panics; the kernel's three steps,
+/// call, takes the payer's handle and the new process's object under `FRAME` (and inside the ledger's gate), and the order oracle panics; the kernel's three steps,
 /// the memory locks held for the build alone, pass and make the process.
 #[test]
 fn process_create_takes_its_objects_with_no_memory_lock_held() {
@@ -1473,10 +1476,7 @@ fn process_create_takes_its_objects_with_no_memory_lock_held() {
     let before = w.us.procs.len();
     let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _frame = kcore::order::hold(kcore::order::After::Frame);
-        let mut jobs = KeptJobs {
-            jobs: &mut w.jobs,
-            _held: kcore::order::hold(kcore::order::After::Jobs),
-        };
+        let mut jobs = KeptJobs { jobs: &w.jobs };
         ksys::process_create(
             &mut w.us,
             &mut w.mm,
@@ -1493,19 +1493,18 @@ fn process_create_takes_its_objects_with_no_memory_lock_held() {
         .and_then(|e| e.downcast::<String>().ok())
         .map(|m| *m)
         .unwrap_or_default();
+    // (LGS3: the job's lock, which the charge step takes for the room in the job's index, is the first take under `FRAME` now; an object's
+    // slot lock follows it. Either is the oracle's report of the shape)
     assert!(
-        msg.contains("slot lock"),
-        "an object taken under the section's JOBS and FRAME panics with the oracle's report: {msg:?}"
+        msg.contains("slot lock") || msg.contains("Job taken while this thread holds Frame"),
+        "an object or a job's lock taken under the section's FRAME panics with the oracle's report: {msg:?}"
     );
     // (the kernel's shape: the charge and the publish reach the ledger a use at a time, the build holds the section)
     let mut w = world(400);
     let payer = ksys::process_create_charge(&mut w.us, &mut w.jobs, true, 1, [0; 6]).unwrap();
     let built = {
         let _frame = kcore::order::hold(kcore::order::After::Frame);
-        let mut jobs = KeptJobs {
-            jobs: &mut w.jobs,
-            _held: kcore::order::hold(kcore::order::After::Jobs),
-        };
+        let mut jobs = KeptJobs { jobs: &w.jobs };
         ksys::process_create_build(
             &mut w.us,
             &mut w.mm,

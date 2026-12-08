@@ -5,7 +5,7 @@
 //!
 //! **The phases.** Every operation is split where the kernel changes locks (IOMMU-SPEC 11.2), and the boundaries are what the
 //! concurrency tests explore. Nothing here takes a lock or knows about one: each method is one critical section under `IOMMU`, and the
-//! steps under `VMO` and `JOBS` are the caller's (`Vmos::retain_for_io`, `Vmos::release`, and the charge helpers at the end of this
+//! steps under `VMO` and the ledger's gate are the caller's (`Vmos::retain_for_io`, `Vmos::release`, and the charge helpers at the end of this
 //! file). A fence is never waited for here: an operation that needs one queues it and returns a [`Ticket`]; the caller polls
 //! ([`IoDomains::poll`]) with no lock held and then completes ([`IoDomains::complete`], [`IoDomains::destroy_complete`]) or, when the
 //! bound passes or the queue fails, abandons ([`IoDomains::abandon`], [`IoDomains::destroy_abandon`]), which leaks what the fence
@@ -13,7 +13,7 @@
 //!
 //! * `create`: the caller charges the job first (`charge_create`); the store writes a `translate` context with an empty MSI page table,
 //!   queues the directory invalidation and a fence.
-//! * `map`: the caller takes the VMO's hold and frame list (`retain_for_io`, under `VMO`), charges the job (`charge_map`, under `JOBS`)
+//! * `map`: the caller takes the VMO's hold and frame list (`retain_for_io`, under `VMO`), charges the job (`charge_map`, inside the ledger's gate)
 //!   and allocates the mapping's [`Record`] with no lock held; [`IoDomains::map`] reserves a range, links the record and writes the
 //!   leaves (the table frames were prepaid), and queues the invalidation and a fence. A failure after a leaf was written is rolled back
 //!   as an unmap.
@@ -968,12 +968,7 @@ impl Released {
     }
     /// Free the table frames the removal detached, credit the job (the I/O-mapped pages, the record's kernel bytes and the tables'), and
     /// free the record. Allocates nothing.
-    pub fn settle<M: PhysMem64, F: TableFrames>(
-        mut self,
-        mem: &M,
-        frames: &mut F,
-        jobs: &mut Jobs,
-    ) {
+    pub fn settle<M: PhysMem64, F: TableFrames>(mut self, mem: &M, frames: &mut F, jobs: &Jobs) {
         let tables = self.rec.chain.free_all(mem, frames);
         jobs.credit_io(self.job, IoResource::MappedPages, self.rec.pages);
         jobs.credit(self.job, Resource::KernelBytes, MAPPING_BYTES);
@@ -1035,12 +1030,7 @@ impl Detached {
     /// job the domain's kernel bytes and its tables', and drop the domain's use of its job, unless a fence of the domain was abandoned
     /// (the leaked charges stay, and so does the use that keeps the job record: J2). Call after every record was taken. Allocates
     /// nothing. Returns the stray bits of the vectors' files.
-    pub fn finish<M: PhysMem64, F: IoFrames>(
-        self,
-        mem: &M,
-        frames: &mut F,
-        jobs: &mut Jobs,
-    ) -> u64 {
+    pub fn finish<M: PhysMem64, F: IoFrames>(self, mem: &M, frames: &mut F, jobs: &Jobs) -> u64 {
         self.finish_counted(mem, frames, jobs).0
     }
 
@@ -1050,7 +1040,7 @@ impl Detached {
         mut self,
         mem: &M,
         frames: &mut F,
-        jobs: &mut Jobs,
+        jobs: &Jobs,
     ) -> (u64, u64) {
         debug_assert!(
             self.dom.pending.is_none() && self.dom.live.is_none(),
@@ -2995,13 +2985,13 @@ impl Drop for IoDomains {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------
-// charging (the caller's steps under `JOBS`: IOMMU-SPEC 5.3, J1, J2)
+// charging (the caller's steps inside the ledger's gate: IOMMU-SPEC 5.3, J1, J2)
 
 /// Charge `job` a domain's kernel bytes and take the use the store's domain record holds of it (from creation until `Detached::finish`,
 /// or for good if a fence of the domain was abandoned: J2). Undo with `uncharge_create` if the creation fails. This is the record's use
 /// only: the kernel's domain object takes its own, held to its last handle and vector object (IOMMU-SPEC 4.5), so a map that read the job
 /// from the object cannot charge a job that a finished destruction let go.
-pub fn charge_create(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
+pub fn charge_create(jobs: &Jobs, job: JobId) -> Result<(), JobError> {
     jobs.charge(job, Resource::KernelBytes, DOMAIN_RECORD_BYTES)?;
     if let Err(e) = jobs.charge_io_frames(job, DOMAIN_FRAMES) {
         jobs.credit(job, Resource::KernelBytes, DOMAIN_RECORD_BYTES);
@@ -3011,7 +3001,7 @@ pub fn charge_create(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
     Ok(())
 }
 
-pub fn uncharge_create(jobs: &mut Jobs, job: JobId) {
+pub fn uncharge_create(jobs: &Jobs, job: JobId) {
     jobs.credit(job, Resource::KernelBytes, DOMAIN_RECORD_BYTES);
     jobs.credit_io_frames(job, DOMAIN_FRAMES);
     jobs.release(job);
@@ -3019,7 +3009,7 @@ pub fn uncharge_create(jobs: &mut Jobs, job: JobId) {
 
 /// Charge a granted vector to its domain's job (IOMMU-SPEC 5.3): one of the job's interrupt vectors (hierarchical, J1) and its
 /// interrupt file's kernel bytes, and a use of the job that keeps its record until the vector's identities are freed. All or nothing.
-pub fn charge_vector(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
+pub fn charge_vector(jobs: &Jobs, job: JobId) -> Result<(), JobError> {
     jobs.charge_io(job, IoResource::Vectors, 1)?;
     if let Err(e) = jobs.charge(job, Resource::KernelBytes, VECTOR_FILE_BYTES) {
         jobs.credit_io(job, IoResource::Vectors, 1);
@@ -3030,7 +3020,7 @@ pub fn charge_vector(jobs: &mut Jobs, job: JobId) -> Result<(), JobError> {
 }
 
 /// Give back what `charge_vector` took: when the vector's last identity is freed (8.5), or when the grant fails before any entry named it.
-pub fn credit_vector(jobs: &mut Jobs, job: JobId) {
+pub fn credit_vector(jobs: &Jobs, job: JobId) {
     jobs.credit_io(job, IoResource::Vectors, 1);
     jobs.credit(job, Resource::KernelBytes, VECTOR_FILE_BYTES);
     jobs.release(job);
@@ -3046,7 +3036,7 @@ pub const fn table_prepay(pages: u64) -> u64 {
 }
 
 /// What a map charged its domain's job before the store was entered: the I/O-mapped pages, the record's kernel bytes and the table
-/// frames it may need (prepaid, because `JOBS` is never taken under `IOMMU`).
+/// frames it may need (prepaid, because nothing charges a job under `IOMMU`).
 #[derive(Debug)]
 #[must_use = "a map's charge is settled or refunded"]
 pub struct MapCharge {
@@ -3056,7 +3046,7 @@ pub struct MapCharge {
 }
 
 /// Charge a map of `pages` pages to `job`, all or nothing (J1).
-pub fn charge_map(jobs: &mut Jobs, job: JobId, pages: u64) -> Result<MapCharge, JobError> {
+pub fn charge_map(jobs: &Jobs, job: JobId, pages: u64) -> Result<MapCharge, JobError> {
     let prepaid = table_prepay(pages);
     jobs.charge_io(job, IoResource::MappedPages, pages)?;
     if let Err(e) = jobs.charge(job, Resource::KernelBytes, MAPPING_BYTES) {
@@ -3079,7 +3069,7 @@ pub fn charge_map(jobs: &mut Jobs, job: JobId, pages: u64) -> Result<MapCharge, 
 impl MapCharge {
     /// The store took `tables` table frames (`Mapped::tables`, `MapFailed::RolledBack`): give back the rest of the prepayment. What
     /// stays is credited when the mapping's record is settled and when its tables are freed.
-    pub fn settle(self, jobs: &mut Jobs, tables: u64) {
+    pub fn settle(self, jobs: &Jobs, tables: u64) {
         debug_assert!(
             tables <= self.prepaid,
             "the prepayment covers every table frame"
@@ -3091,7 +3081,7 @@ impl MapCharge {
     }
 
     /// The map was refused before anything was written: give everything back.
-    pub fn refund(self, jobs: &mut Jobs) {
+    pub fn refund(self, jobs: &Jobs) {
         jobs.credit_io(self.job, IoResource::MappedPages, self.pages);
         jobs.credit(self.job, Resource::KernelBytes, MAPPING_BYTES);
         jobs.credit_io_frames(self.job, self.prepaid);

@@ -530,9 +530,8 @@ pub fn audit(w: &mut World) -> Result<(), String> {
             ));
         }
     }
-    // the ledger: a job's usage, less the credits of destroyed objects that are still owed (the audit does not apply them: a call that forgot to settle must not pass),
-    // is exactly what live objects charged to it or below hold
-    let owed: Vec<(JobId, usize, u64)> = w.objs.pending_credits().copied().collect();
+    // the ledger: a job's usage is exactly what live objects charged to it or below hold (LGS3: a destroyed object's credit is made at once, so
+    // nothing is owed)
     let mut charged: Vec<(JobId, usize)> = Vec::new();
     let mut jobs = vec![JobId::ROOT, w.job];
     for &id in &ids {
@@ -562,13 +561,6 @@ pub fn audit(w: &mut World) -> Result<(), String> {
         let (used, used_bytes) = u.map_or((0, 0), |u| {
             (u.get(Resource::Objects), u.get(Resource::IpcBytes))
         });
-        let owing = owed.iter().filter(|c| w.jobs.is_within(c.0, j));
-        let (owed_objects, owed_bytes) =
-            owing.fold((0u64, 0u64), |a, c| (a.0 + 1, a.1 + c.1 as u64));
-        let (used, used_bytes) = (
-            used.saturating_sub(owed_objects),
-            used_bytes.saturating_sub(owed_bytes),
-        );
         if used != held {
             return Err(format!("job {j:?}: the ledger says {used} objects, {held} are alive and charged to it or below"));
         }
@@ -620,7 +612,6 @@ pub fn baseline(w: &mut World) -> Result<(), String> {
     cleanup(w);
     w.objs.sweep(&[]);
     cleanup(w);
-    ipc::settle(&mut w.objs, &mut w.jobs);
     if w.objs.live() != 0 {
         return Err(format!(
             "{} objects alive after every handle was closed and the sweep ran",
