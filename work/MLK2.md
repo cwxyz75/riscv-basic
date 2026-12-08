@@ -20,12 +20,28 @@ refs: [MLK0, OD315, FC1, T255, T271, OD224, OD226, KERNEL-V1-SPEC, docs/prompts/
   - the tight-frames mode (T255: below the low mark, caches flush and allocation goes to the leaf directly) applies to user frames
     too;
   - commit accounting is unchanged (LGS2's counter);
-  - contiguous and higher-order requests still go to the leaf.
+  - **Contiguous requests (census G5).** What the matrix showed, by reading the code:
+    - `vmo_create_dma_in`'s 59 `PALLOC` takes per entry are **not** contiguous: `DmaBuild::step` takes one frame at a time
+      (`kcore/src/aspace.rs:322`, `db.alloc()` in a memory session's `SectionLeaf` view). They come from the caches with the user pages
+      by this ticket's change; no exception is needed.
+    - `iodomain_create`'s 4.3 per entry: its second-stage root is one `alloc_contiguous(ROOT_FRAMES = 4)` (`ksys/src/iodomain.rs:164`,
+      `DbFrames::alloc_root`). It stays on the leaf: a driver's DMA setup is administrative (owner answer 8); the row `PALLOC
+      IODOMAIN_CREATE` is relabelled `exception 4`. Its order-0 frames come from the caches.
+    - `iodomain_map`'s 0.63 per entry: the I/O page-table frames, order 0, `DbFrames::alloc` (`ksys/src/iodomain.rs:145`) through
+      `Kenv::frame` and `kmem::frames()` (`kernel/src/arch/riscv64/iommu.rs:560`), whose database is over `KernelLeaf`
+      (`kernel/src/kmem.rs:1073`): one `PALLOC` per frame. `iodomain_map` is steady state (owner answer 3), so this ticket routes the
+      order-0 `FrameDb::alloc` of the `KernelLeaf` view through the per-hart cache too, not only `SectionLeaf`'s.
+    - What stays on the leaf, each caller named: the IOMMU's queues and root at boot (`iommu.rs:246`, `:851`; OD328), a domain's root
+      (`iodomain_create`, exception 4), a LARGE VMO's 2 MiB blocks (`kcore/src/aspace.rs:2719`; the owner's question Q-OMM-1), and a
+      heap run above order 4 (none after MLK4).
 
 **Acceptance, written first.**
 - `kcore/tests/fcache_model.rs` extended with user frames mixed in, tight mode included.
 - Suite `faults_take_palloc_only_per_batch`: 4,096 anonymous zero-fill faults on two harts take `PALLOC` at most 4,096 divided
   by the cache's refill batch, plus one per hart. It fails today, with one take per fault.
+- Suite `io_maps_take_palloc_only_per_batch`: 1,000 `iodomain_map` and `iodomain_unmap` pairs of one page on two harts take `PALLOC`
+  at most once per refill batch (skipped on a machine with no IOMMU). And 64 `vmo_create_dma_in` of 64 pages take `PALLOC` at most
+  once per refill batch.
 - The memory, swap, reclaim and pressure tests stay green.
 
 **Review.** **Fable**, in this PR. **PR.** One PR into `epic/mem-locks`.

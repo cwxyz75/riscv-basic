@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj-split
-blocked_by: [OSP7]
+blocked_by: [ODL0]
 refs: [OD275, OD276, OD312, OD316, OD149, T70, T267, SCHED-SMP-SPEC, KERNEL-V1-SPEC, SW1, K1, K5, K6, C1, X3, X7, docs/prompts/sync-scale.md]
 ---
 
@@ -54,3 +54,5 @@ closes the children, this item and **T70** (`work.py done T70 "built by the obj-
 closes T267 if T223 is also done), and removes this item from FZ1's `blocked_by`.
 
 **2026-12-06 (OD312, OD316).** Revised: the owner's rule is that no single-instance lock is taken on a hot path. This epic removes the object side completely (OSP5, OSP7). The other global classes on the hot paths (`JOBS`, `FRAME`, `PALLOC`, `HEAP`, `VMOSTORE`, `Tt`, `PI`, `KSTACK`, `ENTROPY`) are removed by `ledger-scale`, `mem-locks` and `thread-tables`, which follow. So this epic's structural tests count only the classes it removes, and must not be made to fail by takes of those.
+
+**2026-12-08 (OD330).** OSP7's unfinished part (deleting `OBJ0` and the old accessors) is the last epic's, `obj0-delete` (ODL0); OSP7 is closed into it. This umbrella closes when ODL0 does.

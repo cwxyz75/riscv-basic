@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: ledger-scale
-blocked_by: [OSP0]
+blocked_by: []
 refs: [LGS0, OD313, J1, CNT1, docs/prompts/sync-scale.md]
 ---
 
