@@ -14,7 +14,7 @@ type Test = (&'static str, fn() -> Result<(), String>);
 /// idle protocol relies on it to close the window between "nothing to run" and "sleep" (SCHED-SMP-SPEC 3.9, task 4).
 fn wfi_returns_with_interrupts_masked() -> Result<(), String> {
     let start = crate::timer::now();
-    crate::irq::without(|| {
+    crate::bkl::section(|| {
         // the timer interrupt is enabled (STIE) but globally masked here; program it one tick ahead
         crate::timer::program(Some(crate::timer::now_ns() + 1_000_000));
         crate::arch::cpu_idle(); // returns at once if an interrupt is already pending
@@ -63,7 +63,7 @@ fn rt_threads_take_the_harts() -> Result<(), String> {
     let prio = crate::sched_tests::MAIN_PRIO + 10;
     let mut tids = alloc::vec::Vec::new();
     // (all in one critical section: a spawn that preempted its caller at once would leave the rest unstarted)
-    crate::irq::without(|| {
+    crate::bkl::section(|| {
         for _ in 0..n {
             tids.push(thread::spawn_free("rt_probe", prio, rt_probe, n));
         }
@@ -167,7 +167,7 @@ fn pack_keeps_light_threads_on_few_harts() -> Result<(), String> {
 fn light_pair_harts(n: usize) -> usize {
     SLEEPER_STOP.store(false, Ordering::Relaxed);
     // (both are created with interrupts off, before either has run)
-    let (a, b) = crate::irq::without(|| {
+    let (a, b) = crate::bkl::section(|| {
         (
             thread::spawn_free("light_a", 20, periodic_light, 0),
             thread::spawn_free("light_b", 20, periodic_light, 0),
@@ -450,7 +450,7 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
 
 /// A thread that takes a pager need, as a call of any thread does at its end (`pager_after_call`): it left none of its own.
 fn need_thief(_: usize) {
-    let _ = crate::irq::without(crate::vmofam::take_need);
+    let _ = crate::bkl::section(crate::vmofam::take_need);
 }
 
 /// A pager need is its thread's (smoke 47061581984): a need this thread left is not taken by a call of another, which would wait for a page of a pager it
@@ -461,11 +461,11 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
         vmo: 8,
         page: 9,
     };
-    crate::irq::without(|| crate::vmofam::put_need(need));
+    crate::bkl::section(|| crate::vmofam::put_need(need));
     let t = thread::spawn("need_thief", 20, need_thief, 0);
     thread::join(t);
     let flag_after_thief = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
-    let mine = crate::irq::without(crate::vmofam::take_need);
+    let mine = crate::bkl::section(crate::vmofam::take_need);
     let flag_after_mine = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
     if mine != Some(need) {
         return Err(format!(
@@ -483,7 +483,150 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
     Ok(())
 }
 
+/// LA1: a thread's lock-census path tag goes with it across a switch (`thread::reschedule` reads it into a local before the switch and writes it back
+/// after, on whichever hart the thread resumes). Two threads, each with a tag of its own, sleep a millisecond (a switch, perhaps to another hart, with the
+/// other thread and the idle loop running meanwhile) and check, each time they wake, that the hart's tag is theirs again.
+static CENSUS_BAD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static CENSUS_ROUNDS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn census_path_thread(id: usize) {
+    // (two ids in the unused range between the kernel threads' kinds and `OTHER_THREAD`)
+    let own = 200 + id as u16;
+    crate::irq::off(|| crate::census::set_path(own));
+    for _ in 0..20 {
+        thread::sleep_ns(MS);
+        if crate::irq::off(crate::census::path_now) != own {
+            CENSUS_BAD.fetch_add(1, Ordering::SeqCst);
+        }
+        CENSUS_ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn census_path_survives_a_switch() -> Result<(), String> {
+    CENSUS_BAD.store(0, Ordering::SeqCst);
+    CENSUS_ROUNDS.store(0, Ordering::SeqCst);
+    let before = crate::irq::off(crate::census::path_now);
+    let (a, b) = crate::bkl::section(|| {
+        (
+            thread::spawn_on("census_a", 20, census_path_thread, 0, 0),
+            thread::spawn_on("census_b", 20, census_path_thread, 1, 0),
+        )
+    });
+    thread::join(a);
+    thread::join(b);
+    if CENSUS_ROUNDS.load(Ordering::SeqCst) != 40 {
+        return Err(String::from("a census thread stopped early"));
+    }
+    let bad = CENSUS_BAD.load(Ordering::SeqCst);
+    if bad != 0 {
+        return Err(format!(
+            "{bad} of 40 wakes found another thread's path tag on the hart: a switch does not carry the tag with the thread"
+        ));
+    }
+    // (and this thread's own tag is as it was: its sleeps in `join` switched too)
+    let after = crate::irq::off(crate::census::path_now);
+    if after != before {
+        return Err(format!("this thread's tag was {before} and is {after}"));
+    }
+    Ok(())
+}
+
+/// LA1, run 47968164690: the reap after a switch (`thread::reap_prev`) is counted under its own path, `switch_reap`, and not under the path of the thread that
+/// resumed. A thread tagged 200 (a listed path of the kernel tests) yields in a loop on hart 0; a detached thread on the same hart exits, and the switch to the yielder frees its stack (a take of
+/// `KSTACK`): the take is on `switch_reap` and none is on the yielder's tag.
+static CENSUS_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CENSUS_DEAD_RAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn census_yielder(_: usize) {
+    crate::irq::off(|| crate::census::set_path(200));
+    while !CENSUS_STOP.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+}
+
+fn census_mortal(_: usize) {
+    CENSUS_DEAD_RAN.store(true, Ordering::SeqCst);
+}
+
+fn census_reap_has_its_own_path() -> Result<(), String> {
+    if !crate::census::on() {
+        return Ok(()); // (a boot with `census=on` checks it; the kernel line of a local run may leave it off)
+    }
+    let kstack = klock::Class::Kstack as usize;
+    let reap = usize::from(crate::census::path::SWITCH_REAP);
+    let t = |p: usize| crate::census::takes(p, kstack, false);
+    CENSUS_STOP.store(false, Ordering::SeqCst);
+    CENSUS_DEAD_RAN.store(false, Ordering::SeqCst);
+    let (reap0, own0) = (t(reap), t(200));
+    let y = thread::spawn_on("census_yield", 20, census_yielder, 0, 0);
+    thread::sleep_ns(2 * MS); // (the yielder is the only thread of the hart that is ready)
+    thread::spawn_detached_on("census_mortal", 20, census_mortal, 0, 0);
+    for _ in 0..200 {
+        if CENSUS_DEAD_RAN.load(Ordering::SeqCst) && t(reap) > reap0 {
+            break;
+        }
+        thread::sleep_ns(MS);
+    }
+    CENSUS_STOP.store(true, Ordering::SeqCst);
+    thread::join(y);
+    let (reaped, charged) = (t(reap).wrapping_sub(reap0), t(200).wrapping_sub(own0));
+    if reaped == 0 {
+        return Err(String::from(
+            "the reap of an exited detached thread took no KSTACK lock under the path switch_reap",
+        ));
+    }
+    if charged != 0 {
+        return Err(format!("{charged} takes of KSTACK by a reap were counted under the path of the thread that resumed"));
+    }
+    Ok(())
+}
+
+/// LA1: the device-domain drain at the tail of a call (`iommu::drain`) is counted under its own path, `call_tail_drain`, not under the path of the call it runs on.
+/// This thread takes the tag 200 (a call's stand-in), asks for a drain with `VECTORS_DUE` (the work a drain does when a vector's identity is free), and calls it with no
+/// lock held: its takes of the `IOMMU` lock (the drain ends with one) are on `call_tail_drain` and none is on 200; the tag is back after.
+fn census_call_tail_drain_has_its_own_path() -> Result<(), String> {
+    if !crate::census::on() {
+        return Ok(());
+    }
+    let iommu = klock::Class::Iommu as usize;
+    let drain = usize::from(crate::census::path::CALL_TAIL_DRAIN);
+    let t = |p: usize| crate::census::takes(p, iommu, false);
+    let (d0, o0) = (t(drain), t(200));
+    let before = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(200));
+    crate::aia::mark_vectors_due();
+    crate::iommu::drain();
+    let during = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(before));
+    if during != 200 {
+        return Err(format!(
+            "the drain left the tag {during}, not the call's 200"
+        ));
+    }
+    let (drained, charged) = (t(drain).wrapping_sub(d0), t(200).wrapping_sub(o0));
+    if drained == 0 {
+        return Err(String::from(
+            "the drain took no IOMMU lock under the path call_tail_drain",
+        ));
+    }
+    if charged != 0 {
+        return Err(format!(
+            "{charged} takes of IOMMU by the drain were counted under the call's path"
+        ));
+    }
+    Ok(())
+}
+
 pub const TESTS: &[Test] = &[
+    (
+        "census_call_tail_drain_has_its_own_path",
+        census_call_tail_drain_has_its_own_path,
+    ),
+    ("census_reap_has_its_own_path", census_reap_has_its_own_path),
+    (
+        "census_path_survives_a_switch",
+        census_path_survives_a_switch,
+    ),
     (
         "wfi_returns_with_interrupts_masked",
         wfi_returns_with_interrupts_masked,
@@ -1087,7 +1230,7 @@ fn bkl_run(n: usize, until: u64) -> Option<usize> {
     }
     let mut mine = 0u64;
     while !smp::bkl_count_done(mine, BKL_M, until) {
-        crate::irq::without(smp::racy_increment);
+        crate::bkl::section(smp::racy_increment);
         mine += 1;
     }
     BKL_DONE.get(0).store(mine, Ordering::SeqCst);
@@ -1546,7 +1689,7 @@ fn teardown_with_threads_on_other_harts() -> Result<(), String> {
     let (pid, tid) = user::start(user::CRASH_ELF, 41).map_err(|e| format!("{e:?}"))?;
     user::end_process(pid, -9);
     let _ = user::finish(pid, tid);
-    let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
+    let frames_before = crate::bkl::section(crate::kmem::free_frames_accounted);
     for round in 0..120 {
         let (pid, tid) = user::start(user::CRASH_ELF, 41).map_err(|e| format!("{e:?}"))?;
         thread::sleep_ns((1 + (round % 3)) * MS);
@@ -1565,7 +1708,7 @@ fn teardown_with_threads_on_other_harts() -> Result<(), String> {
             user::job_ledger()
         ));
     }
-    let frames_after = crate::irq::without(crate::kmem::free_frames_accounted);
+    let frames_after = crate::bkl::section(crate::kmem::free_frames_accounted);
     if frames_after != frames_before {
         return Err(format!("frames {frames_before} -> {frames_after}"));
     }
@@ -1623,7 +1766,7 @@ fn no_big_lock_for(program: u64, what: &str) -> Result<(), String> {
                 crate::pause::paused_in(started_ns, thread::now_ns())
             );
             #[cfg(debug_assertions)]
-            crate::irq::without(thread::dump_sched);
+            crate::bkl::section(thread::dump_sched);
         }
         thread::sleep_ns(MS);
     }
@@ -1882,9 +2025,9 @@ fn churn_watch_line(secs: u64, window: u64) {
 fn smp_churn_stress() -> Result<(), String> {
     use crate::user;
     thread::sleep_ns(10 * MS); // let earlier tests' exited threads be reaped before counting
-    let frames_before = crate::irq::without(crate::kmem::free_frames_accounted);
+    let frames_before = crate::bkl::section(crate::kmem::free_frames_accounted);
     let threads_before = thread::thread_count();
-    let vmos_before = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
+    let vmos_before = crate::bkl::section(|| crate::vmofam::vmo_count() as usize);
     let mut procs = alloc::vec::Vec::new();
     for seed in 1..=6u64 {
         // (AC1: the churn's job churn needs the root job: it is handed it, in a startup message, as `init` is)
@@ -1952,11 +2095,11 @@ fn smp_churn_stress() -> Result<(), String> {
             thread::thread_count()
         ));
     }
-    let vmos_after = crate::irq::without(|| crate::vmofam::vmo_count() as usize);
+    let vmos_after = crate::bkl::section(|| crate::vmofam::vmo_count() as usize);
     if vmos_after != vmos_before {
         return Err(format!("VMOs {vmos_before} -> {vmos_after}"));
     }
-    let frames_after = crate::irq::without(crate::kmem::free_frames_accounted);
+    let frames_after = crate::bkl::section(crate::kmem::free_frames_accounted);
     if frames_after != frames_before {
         return Err(format!("frames {frames_before} -> {frames_after}"));
     }

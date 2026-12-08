@@ -1331,6 +1331,38 @@ def elf_load_address(kernel: str) -> int:
     raise SystemExit(f"{kernel}: no PT_LOAD segment")
 
 
+def census_on() -> bool:
+    """LA1 (OD326): a boot that runs user code has the lock census on (`census=on` on the kernel line: every lock take counted by class and by path, the table
+    printed as `LOCKCENSUS` lines on the way to the exit device). Not a boot that measures: `OS_BENCH_FULL` (the instruction counts) and `OS_BENCH`, whose numbers
+    stay clean; `OS_CENSUS=0` turns it off for a local run."""
+    return os.environ.get("OS_CENSUS") != "0" and os.environ.get("OS_BENCH_FULL") != "1" and not os.environ.get("OS_BENCH")
+
+
+def keep_census(text: str, label: str) -> list:
+    """The `LOCKCENSUS` lines of a boot's output: appended to the file `OS_CENSUS_OUT` names when it is set (CI keeps it as an artifact, one per job), and
+    checked to end: a census that was on and never printed its last line means the run did not reach the exit device."""
+    lines = [l for l in text.split("\n") if l.startswith("LOCKCENSUS ")]
+    out = os.environ.get("OS_CENSUS_OUT")
+    if out and lines:
+        with open(out, "a") as f:
+            f.write(f"# boot: {label} shard={SHARD or '-'} harts={os.environ.get('OS_SMP', '1')}\n")
+            f.write("\n".join(lines) + "\n")
+    problems_found = []
+    if census_on() and "lock_census_counts_by_path: skipped, the census is off" in text:
+        problems_found.append("the census is on on the kernel line but the kernel says it is off")
+    if census_on() and lines:
+        m = re.fullmatch(r"LOCKCENSUS end lines=(\d+)", lines[-1])
+        if not m:
+            problems_found.append("the lock census was cut short: its last line is not 'LOCKCENSUS end lines=<n>'")
+        elif int(m[1]) != len(lines) - 1:
+            problems_found.append(f"the lock census lost or garbled lines: it says {m[1]}, {len(lines) - 1} came through")
+    if census_on() and lines and not problems_found:
+        # LA2 (OD326 (3)): every take of a covered class is on a path `docs/reference/LOCK-ALLOW.md` names (the epic gate's boots and `make epic-bisect` all come here)
+        import lock_census
+        problems_found += lock_census.problems("\n".join(lines), label)
+    return problems_found
+
+
 def run(kernel: str, extra=()):
     """Boot `kernel`; return (lines, exit status, timed out)."""
     # (first, before anything reads the kernel: the parts of the command line a caller or the environment chooses)
@@ -1433,6 +1465,7 @@ def run_with(kernel, extra, fixtures):
                                            f"shard={SHARD}" if SHARD else "",
                                            "kfast" if SHARD == "k" and KFAST else "",
                                            f"kpart={KPART}" if KPART else "",
+                                           "census=on" if census_on() else "",  # (LA1: every lock take counted by class and path, printed at the end; see `census_on`)
                                            f"ram={os.environ.get('OS_RAM', '256M')}",
                                            f"load={elf_load_address(kernel):#x}",
                                            os.environ.get("OS_BOOT_ARGS", ""),
@@ -1725,6 +1758,7 @@ def main() -> int:
     for kernel, expect_fail, required, label in runs:
         lines, status, timed_out, text = run(kernel)
         found = problems(lines, status, timed_out, expect_fail, required)
+        found += keep_census(text, label)
         want = os.environ.get("OS_REQUIRE_LINE")
         if want and want not in text and not expect_fail:
             # (KT9) a run meant to exercise a build feature (the allocation-failure sweep) must show that it did, or a kernel built without it passes vacuously

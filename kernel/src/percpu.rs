@@ -4,7 +4,9 @@
 //! read only with interrupts off (or by its own hart in the trap path), so a thread that
 //! migrates between harts never sees another hart's record through a stale pointer.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+};
 
 /// A per-hart table sized at boot (OD279, KSC5): hart 0's element is in the image (the boot hart runs before there is a heap, and before the device tree's hart count
 /// is known), and the other harts' are made once, by `init`, from the count the tree gave, on the heap, never freed. Nothing is a static array of 64 any more; an index
@@ -309,6 +311,13 @@ pub struct PerHart {
     /// The lock-take counters of this hart, per class (KSC1: takes, contended takes and the time they waited; `debug_stat` 310 to 315). Written
     /// by this hart only, in every build.
     pub lock_stats: klock::stats::HartStats,
+    /// What this hart is doing, for the lock census (LA1: a system call's number, a trap's id, a kernel thread's kind; `census::path`): written by this hart only,
+    /// with interrupts off, by plain stores; a thread's own tag goes with it across a switch (`thread::reschedule`).
+    pub path: AtomicU16,
+    /// How deep this hart is in the refill or drain of a per-hart cache (LA1): a take made while it is above 0 is in the census's refill column. This hart only.
+    pub refilling: AtomicU8,
+    /// This hart's census table (`klock::census::Census`), null unless the kernel line has `census=on`: set once at boot, before the other harts start, and never freed.
+    pub census: klock::census::Slot,
     /// How deep this hart is in work of no thread that takes the object lock (`bkl::in_trap_uncharged`): its takes are not charged to the watched threads
     /// (`debug_stat` 348, the OSP7 follow-up). Written by this hart only, interrupts off.
     pub uncharged: AtomicU32,
@@ -524,6 +533,9 @@ impl PerHart {
             bkl_takes: AtomicU64::new(0),
             mem_takes: [const { AtomicU64::new(0) }; 3],
             lock_stats: klock::stats::HartStats::new(),
+            path: AtomicU16::new(crate::census::path::BOOT),
+            refilling: AtomicU8::new(0),
+            census: klock::census::Slot::new(),
             uncharged: AtomicU32::new(0),
             mem_open: AtomicUsize::new(0),
             mem_fault: AtomicBool::new(false),

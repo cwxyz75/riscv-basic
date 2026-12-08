@@ -7,11 +7,11 @@ use super::*;
 /// Build a process from `image` and start its first thread. The whole construction runs under the
 /// big kernel lock (it touches the frame database, the VMO store and the process table).
 pub fn start(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadError> {
-    irq::without(|| start_locked(image, arg))
+    crate::bkl::section(|| start_locked(image, arg))
 }
 
 #[allow(clippy::redundant_closure_call)]
-// (the closures stand for the critical sections `irq::without` made: the caller holds the big lock, which must not be taken again after the memory locks)
+// (the closures stand for the critical sections `bkl::section` made: the caller holds the big lock, which must not be taken again after the memory locks)
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::expect_used,

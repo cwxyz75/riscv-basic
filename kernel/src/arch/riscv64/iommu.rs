@@ -233,7 +233,7 @@ pub fn init() {
     for cause in [Cause::FaultQueue, Cause::CommandQueue] {
         let s = t.source(cause).map(|s| s.number);
         // (the route table is under the object lock with interrupts off, as `aia::init` reaches it at the same point of boot)
-        if crate::irq::without(|| s.and_then(crate::aia::route_of)).is_none() {
+        if crate::bkl::section(|| s.and_then(crate::aia::route_of)).is_none() {
             panic!("no IOMMU: its {cause:?} interrupt (source {s:?}) could not be registered with the interrupt controller");
         }
     }
@@ -777,6 +777,9 @@ pub fn drain() {
     if !UNFINISHED.load(Ordering::Acquire) && !vectors {
         return;
     }
+    // (LA1: this is the deferred work of closes and of a hart's evacuation, often another call's, run on whichever call is current: counted under its own path, and the
+    // tag found is put back)
+    let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN); // (interrupts may be on: a teardown on a kernel thread)
     ksys::iodomain::settle_destructions(&mut Kenv);
     // (IOMMU7: the revokes a close began, the moves a hart's evacuation began, and the charges of vectors whose identities are free)
     ksys::iodomain::settle_moves(&mut Kenv);
@@ -785,6 +788,8 @@ pub fn drain() {
     if let Some(s) = g.as_ref() {
         UNFINISHED.store(s.store.unfinished(), Ordering::Release);
     }
+    drop(g);
+    crate::census::set_path_off(was);
 }
 
 /// Directory and table frames for the self-test: zeroed on the way in; on the way out kept off the free lists until the fence

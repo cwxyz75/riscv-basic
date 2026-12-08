@@ -26,6 +26,7 @@
 extern crate alloc;
 
 pub mod aslock;
+pub mod census;
 pub mod epoch;
 pub mod htcell;
 pub mod htdir;
@@ -72,49 +73,48 @@ pub enum Class {
     /// One instance per hart: that hart's timer queue. Never two.
     Timerq = 7,
     As = 8,
-    Procs = 9,
     /// One instance per bucket (its index): two at once only in `futex_requeue`, ascending (`allows_two`).
-    Futex = 10,
+    Futex = 9,
     /// One instance per VMO family (KERNEL-V1-SPEC 4.3, the amendment of 2026-11-30): never two held (`allows_two` is false), so no edge between two
     /// families exists; the instance is the family's tag.
-    Vmo = 11,
+    Vmo = 10,
     /// The VMO store's own state, which belongs to no family (T305 B, OD213 (7)): which tags are in use, each family's cell and pins, the
     /// families owed a drain or a copy sync, the pager-need slot. Taken alone or inside a family's lock; under it only the heap (the room of its
     /// lists; an allocation short of headroom may charge it under `JOBS` itself, T271 PR B, OD227) and, in the frame ledger's audit alone,
     /// `JOBS`, the kernel table's lock and `FRAME`.
-    VmoStore = 12,
-    Jobs = 13,
-    Pi = 14,
-    Tt = 15,
-    Rq = 16,
-    Kstack = 17,
+    VmoStore = 11,
+    Jobs = 12,
+    Pi = 13,
+    Tt = 14,
+    Rq = 15,
+    Kstack = 16,
     /// The IOMMU (IOMMU-SPEC 11.1): the device directory, the command and fault queues, and (from IOMMU6) the domain store. After
     /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOBS`, before `FRAME` (a map takes table frames under it).
-    Iommu = 18,
+    Iommu = 17,
     /// The object slot table's growth (OD316): taken once per chunk by a refill of a hart's cache of slots that finds the shared list empty, from
     /// wherever a creating call stands (under an object's or a table's lock too). Under it only the memory leaves (`FRAME`, `HEAP`, `PALLOC`) and
     /// the shared list ([`Class::SlotList`], to put the new chunk on it: `slotpool`, OSP5); the chunk's charge is made by the caller before it takes
     /// the lock (OSP5: the chunk's cells are the kernel's own heap, which charges no job under it: `JOBS` cannot be taken there). Never two.
-    SlotGrow = 19,
+    SlotGrow = 18,
     /// The frame database's records (reference counts, the IOMMU marks); the free lists are `Palloc`'s (T271, OD224).
-    Frame = 20,
-    Heap = 21,
+    Frame = 19,
+    Heap = 20,
     /// The leaf frame allocator (T271, OD224; SCHED-SMP-SPEC 3.3 as amended 2026-11-30): the free frame lists and the refill and drain of
     /// the per-hart frame caches. Taken with interrupts off (the heap refills a slab under it from an interrupt handler too); under it
     /// nothing takes another lock and nothing allocates.
-    Palloc = 22,
-    Entropy = 23,
-    Uart = 24,
+    Palloc = 21,
+    Entropy = 22,
+    Uart = 23,
     /// The shared free list of object slots (OSP5): the per-hart caches of free slots refill from it and drain to it a batch at a time
     /// (`klock::slotpool`), and a growth of the slot table puts its new chunk on it. A **leaf**: nothing is taken and nothing is allocated under it
     /// (the list is linked through the slots' own cells, so it never needs room), so it may be taken under any lock, `SlotGrow` and `Uart` included.
     /// Never two.
-    SlotList = 25,
+    SlotList = 24,
 }
 
 impl Class {
     /// Every class, in order.
-    pub const ALL: [Class; 25] = [
+    pub const ALL: [Class; 24] = [
         Class::Obj0,
         Class::Collector,
         Class::Ht,
@@ -123,7 +123,6 @@ impl Class {
         Class::Portq,
         Class::Timerq,
         Class::As,
-        Class::Procs,
         Class::Futex,
         Class::Vmo,
         Class::VmoStore,
@@ -413,6 +412,11 @@ pub trait Machine {
     fn preemption_disabled_masks_irqs() -> bool {
         false
     }
+    /// The hart is about to take the shared lock of a per-hart cache to refill or drain it (the lock census's refill column, LA1); depth, nested
+    /// calls pair up. Interrupts are off. The default counts nothing.
+    fn refill_begin() {}
+    /// The refill or drain ended ([`Machine::refill_begin`]).
+    fn refill_end() {}
     /// The hart entered an epoch read section (every nesting level): the kernel tells its held-lock checker ([`Held::pin`]).
     fn pinned() {}
     /// The hart left one ([`Held::unpin`]).

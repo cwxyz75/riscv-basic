@@ -689,7 +689,7 @@ impl ksys::reclaim::DropSections<kmem::DirectMap, KernelMachine> for HeldSection
 pub(crate) enum Between {
     /// Nothing: the idle loop's pass.
     Nothing,
-    /// A switch point (`irq::without`): a page fault's pass, which takes no interrupt on top of the fault's frame.
+    /// A switch point (`bkl::section`): a page fault's pass, which takes no interrupt on top of the fault's frame.
     Switch,
     /// A preemption point (`irq::window()`): a system call's pass.
     Window,
@@ -700,7 +700,7 @@ impl Between {
     fn point(self) {
         match self {
             Between::Nothing => {}
-            Between::Switch => irq::without(|| {}),
+            Between::Switch => crate::bkl::section(|| {}),
             Between::Window => irq::window(),
         }
     }
@@ -835,7 +835,7 @@ pub(crate) fn swap_make_room(want: u64, in_call: bool) -> bool {
         !crate::bkl::holds(),
         "swap_make_room entered with the big lock held"
     );
-    if !kcore::swap::on() || irq::without(super::lifecycle::killed_now).is_some() {
+    if !kcore::swap::on() || crate::bkl::section(super::lifecycle::killed_now).is_some() {
         return false;
     }
     // (a thread of a NONPAGED job is the swap service or what it waits on: the room it would wait for is made by the service's own answers, and it would wait for
@@ -1525,13 +1525,18 @@ pub(crate) fn cow_sync() {
     if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire)
         || crate::percpu::owed(|_, o| o.drain_owed())
     {
+        // (LA1: the pages of VMOs that other calls closed: deferred work of others, counted under its own path with the drain and the notices below)
+        let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
         drain_dying();
+        crate::census::set_path_off(was);
     }
     // (IOMMU6) a device domain whose last handle went in this call or fault is destroyed before the thread is back in user mode (6.3)
     crate::iommu::drain();
     // (T317) a pager whose VMO went dirty is told: a hint written to its channel, once, never queued
     if kcore::aspace::NOTICE_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+        let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
         send_notices();
+        crate::census::set_path_off(was);
     }
     if !crate::percpu::owed(|_, o| o.is_pending()) {
         return;
@@ -1650,7 +1655,7 @@ pub(super) fn look_abandon(vmo: u64, look: u64) {
 
 /// The point between two sections of the copy sync (KW1, ASF1, OD290): in a call's tail a preemption point (`irq::window`); in a **page fault's tail, and
 /// wherever the caller holds the big lock** (X7 keeps a window off those), the big lock is let go and a switch point is passed as the reclaim pass's
-/// `Between::Switch` is (`bkl::released`, then `irq::without`'s own `preempt_point`), then taken again: nothing else is held, and the callers that hold
+/// `Between::Switch` is (`bkl::released`, then `bkl::section`'s own `preempt_point`), then taken again: nothing else is held, and the callers that hold
 /// the lock across a look at their own state do their sync first (`wait_deadline_registered`). So no stretch of the sync under the big lock is longer
 /// than one section, whatever the number of spaces that map what the thread copied.
 #[inline(never)]
@@ -1662,7 +1667,7 @@ fn copy_sync_point() {
                 crate::percpu::this().held.with(|h| h.is_empty()),
                 "a copy sync's point with a lock held"
             );
-            irq::without(|| {})
+            crate::bkl::section(|| {})
         });
     } else {
         irq::window();

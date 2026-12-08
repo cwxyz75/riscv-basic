@@ -573,7 +573,12 @@ impl kcore::fcache::Shared for SharedFrames {
     fn refill(&mut self, out: &mut [u64]) -> usize {
         self.open();
         let class = class_now();
-        with_leaf(|l| {
+        // (LA1: the takes of the leaf's lock (and what it takes) are the cache's refill, the lock census's refill column)
+        let batch = !frames_tight(); // (the tight path moves one frame a call: not a batch)
+        if batch {
+            crate::census::refill_begin();
+        }
+        let got = with_leaf(|l| {
             CacheLeaf {
                 palloc: &mut l.palloc,
                 records: l.records,
@@ -581,10 +586,18 @@ impl kcore::fcache::Shared for SharedFrames {
             }
             .refill(out)
         })
-        .unwrap_or(0)
+        .unwrap_or(0);
+        if batch {
+            crate::census::refill_end();
+        }
+        got
     }
     fn drain(&mut self, frames_back: &[u64]) {
         self.open();
+        let batch = !frames_tight();
+        if batch {
+            crate::census::refill_begin();
+        }
         with_leaf(|l| {
             CacheLeaf {
                 palloc: &mut l.palloc,
@@ -593,6 +606,9 @@ impl kcore::fcache::Shared for SharedFrames {
             }
             .drain(frames_back)
         });
+        if batch {
+            crate::census::refill_end();
+        }
     }
 }
 

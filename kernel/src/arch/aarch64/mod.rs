@@ -11,6 +11,10 @@ pub mod aia {
     pub fn vectors_unplaced() -> bool {
         false
     }
+    /// Ask the next call tail's drain to place the waiting vectors.
+    pub fn mark_vectors_due() {
+        unimplemented!()
+    }
     /// A wired source the kernel itself handles (IOMMU5: the IOMMU's own interrupts).
     pub struct KernelSource {
         pub source: u32,
@@ -523,7 +527,12 @@ pub mod switch {
     #[derive(Default)]
     pub struct Context;
     impl Context {
-        pub fn new(entry: fn(usize), arg: usize, stack_top: usize) -> alloc::boxed::Box<Context> {
+        pub fn new(
+            entry: fn(usize),
+            arg: usize,
+            stack_top: usize,
+            path: u16,
+        ) -> alloc::boxed::Box<Context> {
             unimplemented!()
         }
         pub fn saved(&self) -> (u64, u64) {

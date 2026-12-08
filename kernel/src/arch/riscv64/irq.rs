@@ -1,5 +1,5 @@
-//! Interrupt masking (`sstatus.SIE`), the timer interrupt enable bit, and `without`, the kernel's
-//! critical section: interrupts off *and the big kernel lock held* (S5b; see `bkl.rs`).
+//! Interrupt masking (`sstatus.SIE`), the timer interrupt enable bit, and `off`, the kernel's
+//! critical section with no lock (the one with the object lock is `bkl::section`, `bkl.rs`).
 
 use core::arch::asm;
 
@@ -59,29 +59,9 @@ pub fn off<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// Run `f` with interrupts disabled, restoring the previous state after.
-#[track_caller]
-pub fn without<R>(f: impl FnOnce() -> R) -> R {
-    let site = core::panic::Location::caller();
-    let was = save_and_disable();
-    let started = crate::latency::off_begin(was);
-    crate::bkl::lock();
-    let r = f();
-    // the outermost critical section ends here: what it collected for the waiters is taken under the lock and the waiters are woken after it is let go (W-SPEC
-    // item 5, `bkl::unlock`), and the end is a defined point for a switch a wake asked for (SCHED-SMP-SPEC X7)
-    let outermost = crate::percpu::this().bkl_depth.get() == 1;
-    crate::bkl::unlock();
-    if outermost {
-        crate::thread::preempt_point();
-    }
-    crate::latency::off_end(started, site);
-    restore(was);
-    r
-}
-
 /// T206: a window in a syscall's long loop. Interrupts are taken here (one nested trap at most: the handler only records `need_resched` and returns with
 /// interrupts off, `trap.rs` `window_trap`), then the switch a wake or a tick asked for happens at this depth, as at any preempt point. Called with
-/// **no lock held** (the big lock, and every lock of the hart's held set) between the `without` sections of a sweep, a drain or a teardown.
+/// **no lock held** (the big lock, and every lock of the hart's held set) between the `bkl::section`s of a sweep, a drain or a teardown.
 /// Windows made since boot (T206: `debug_stat(215)`).
 pub static WINDOWS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 

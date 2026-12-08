@@ -407,7 +407,7 @@ a record the full path would refuse, a CPU clock, a subject, or a timer on a CPU
 **The way in and out of every call (OSP7, OD325, INVARIANTS K6).** No call, hot or full, takes the object lock (`OBJ0`) to enter or to leave the
 kernel in the steady state: the trap entry saves the user's FP and vector state in place, and the return to user mode switches if a wake asked for
 it and reinstalls the thread's space from its own record, comparing its process's attention word, all with no object lock. A full-path call takes
-`OBJ0` for its own sections only (`irq::without(dispatch)`, one for most calls), and its `notify` takes it only when a section left something to
+`OBJ0` for its own sections only (`bkl::section(dispatch)`, one for most calls), and its `notify` takes it only when a section left something to
 clean (a destroyed object that needs cleanup, a deferred teardown, a pager's channel destroyed or a pager waiter to wake). The object lock is taken
 on the way out only by the rare cases: a kill, stop or suspend of the caller's process (`park_while_stopped`), a register write pending for one of
 its threads, a thread's first FP or vector save, an older ASID generation. Timer expiries and device interrupts wake their waiters with no object
@@ -514,6 +514,12 @@ nearly every syscall.
 thread's own, reset as each call enters and kept as it ends, and carried across a switch, so another thread's calls and a move to another hart do not
 change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths with no big lock) leave it as it was; they make none. The suite's
 `<call>_takes_windows_in_slices` tests read it straight after the call they measure ("Execution model of a syscall").
+
+`which` 351 to 353 (LA1, OD326): one cell of the lock census, which is on only when the kernel line has `census=on` (the harness gives it to every boot that runs user
+code, TEST-TOOLS.md). `a2` is a path id (`0..=255`: a system call's number below `abi::syscall::LIMIT`, then the traps, the return to user mode's tail, boot, the idle loop and
+the kernel threads, `kernel/src/census.rs`), `a3` a class number (`klock::Class` as a number, 1 to 24). 351 reads the takes of that class on that path outside a refill of a
+per-hart cache, summed over the harts; 352 the same in a refill (the column of takes a cache's refill or drain made); 353 the entries of the path (the traps or calls that set
+its tag; `a3` is ignored). A path above 255, a class out of range, or a kernel without the census answers `u64::MAX`. The suite's `lock_census_counts_by_path` reads them.
 
 `which` 140 to 144 (IOMMU4, IOMMU-SPEC 8): 140 the device messages taken on an interrupt identity with no route (always 0: IO12; the kernel
 prints the first one), 141 the free identities of every hart's IMSIC file together, 142 the highest identity a device message has been taken on,
@@ -1441,7 +1447,7 @@ that was killed before it ever ran never runs user code.
 End the calling thread (see above). Its thread object is TERMINATED with exit code `code`.
 
 Since L20 a syscall does not hold the big lock (the object lock, class OBJ) across the call: it runs with interrupts off and takes
-interrupts only at its `irq::window()` points (T206), takes the object lock (`irq::without`) for each section that touches shared
+interrupts only at its `irq::window()` points (T206), takes the object lock (`bkl::section`) for each section that touches shared
 state, and the other locks it needs in the order of INVARIANTS K5; syscalls on different harts serialise only on the locks they share
 (T11, closed by L20).
 

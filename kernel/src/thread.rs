@@ -3,7 +3,7 @@
 //! (OS-ARCHITECTURE.md, 8).
 //!
 //! All scheduler state lives in one `Kernel` value that is only touched with
-//! interrupts disabled (`irq::off`; `irq::without` adds the object lock for the few that read user state). The core decides
+//! interrupts disabled (`irq::off`; `bkl::section` adds the object lock for the few that read user state). The core decides
 //! which thread *should* run; [`reschedule`] compares that with the thread that *is*
 //! running and switches stacks if they differ. A switch can happen
 //!   * voluntarily (block, sleep, yield, exit, or waking something better), from
@@ -494,7 +494,7 @@ pub fn joined() -> usize {
 /// and it never returns.
 #[allow(clippy::unreachable)] // INVARIANT: a secondary hart that cannot join the scheduler cannot run; the loop never returns
 pub fn join_scheduler() -> ! {
-    irq::without(|| {
+    crate::bkl::section(|| {
         let h = hart();
         let mut k = kernel();
         // the hart's boot context becomes its idle thread (the scheduler made the id when it was built)
@@ -582,6 +582,12 @@ fn idle_mode() -> u8 {
 }
 
 fn idle_main(_: usize) {
+    // (LA1: this hart's idle loop; the other threads' tags come back with them at a switch, so this one does after each)
+    {
+        let was = irq::save_and_disable();
+        crate::census::set_path(crate::census::path::IDLE);
+        irq::restore(was);
+    }
     loop {
         IDLE_SPINS.fetch_add(1, Ordering::Relaxed);
         crate::stalldiag::idle_pass(hart());
@@ -821,7 +827,7 @@ fn hart_change(
         // go at all; under the object lock, so nothing places a route or pins a thread in between. A refusal changes nothing:
         // BAD_STATE (the last hart, a pinned thread), NO_MEMORY (the others have too few free identities). A hart that is Draining is
         // no target, so nothing moves back to it.
-        let r = irq::without(|| {
+        let r = crate::bkl::section(|| {
             if sched().offline_refused(v) {
                 return Err(Status::BadState);
             }
@@ -860,7 +866,9 @@ pub fn hart_state_of(v: u64) -> Option<u64> {
 
 /// First Rust code of every new thread (called from the assembly trampoline).
 #[no_mangle]
-extern "C" fn thread_bootstrap(entry: usize, arg: usize) -> ! {
+extern "C" fn thread_bootstrap(entry: usize, arg: usize, path: usize) -> ! {
+    // (LA1: the thread's id in the lock census, before anything takes a lock: it was carried here in a saved register of its first context)
+    let _ = crate::census::enter(path as u16);
     // A new thread starts inside a context switch, with interrupts off and the object lock released by the thread that switched here (G4); its first
     // run takes no object lock (OSP7): the switch's finish and the reap of the thread before it take the scheduler's and the thread table's own locks.
     crate::latency::switch_in();
@@ -957,6 +965,18 @@ pub fn spawn_free_clocked(
 #[cfg(not(feature = "release"))]
 pub fn spawn_on(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, hart: usize) -> Tid {
     spawn_with_affinity(name, prio, entry, arg, false, Some(hart))
+}
+
+/// (self-test) Create a detached thread that runs only on hart `hart`.
+#[cfg(not(feature = "release"))]
+pub fn spawn_detached_on(
+    name: &'static str,
+    prio: Prio,
+    entry: fn(usize),
+    arg: usize,
+    hart: usize,
+) -> Tid {
+    spawn_with_affinity(name, prio, entry, arg, true, Some(hart))
 }
 
 fn spawn_with(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, detached: bool) -> Tid {
@@ -1168,7 +1188,7 @@ fn kthread_on(
 ) -> KThread {
     stack[..GUARD_WORDS].fill(CANARY);
     let top = stack.top();
-    let ctx = Context::new(entry, arg, top);
+    let ctx = Context::new(entry, arg, top, crate::census::kthread_path(name));
     KThread {
         user: None,
         obs_rec: u32::MAX,
@@ -1192,7 +1212,10 @@ fn finish_switch() {
 /// lock but the scheduler's own (interrupts off), so the resumed thread runs it before it waits for the big kernel lock.
 fn switch_done() {
     let h = hart();
+    // (LA1: the switch's own take of the thread table, `home_of`, is the switch's, not the resumed thread's call's)
+    let was = crate::census::enter(crate::census::path::SWITCH_REAP);
     sched().switched(h);
+    crate::census::set_path(was);
     send_pokes(h);
     program_timer();
     // a mark that is still set (a wake that came after this hart's last settle) must not be left without its flag
@@ -1211,7 +1234,11 @@ fn switch_done() {
 fn reap_prev() {
     let prev = crate::percpu::this().prev.swap(0, Ordering::Relaxed);
     if prev != 0 {
+        // (LA1: the free of a dead thread is the switch's work, not the resumed thread's: its takes are counted under their own path, and the tag found here
+        // is put back, whichever of the three callers this is)
+        let was = crate::census::enter(crate::census::path::SWITCH_REAP);
         reap_if_dead(prev);
+        crate::census::set_path(was);
     }
 }
 
@@ -1249,7 +1276,7 @@ fn drop_reaped(tid: Tid, gone: Option<KThread>) {
 
 /// A wake (or a priority change, or a new thread) may have designated another thread for this hart: send the pokes it owes, and if
 /// the designation is no longer the thread that is running, remember it (`need_resched`). **A wake never switches** (SCHED-SMP-SPEC
-/// X7): the switch happens at the next defined point, `preempt_point`: the end of the outermost critical section (`irq::without`),
+/// X7): the switch happens at the next defined point, `preempt_point`: the end of the outermost critical section (`bkl::section`),
 /// the return to user mode, or the thread's own block, yield or exit. Interrupts are off. The wakes a section owes (an observer's) are made
 /// with the object lock **not** held (`bkl::unlock`, WOB2; K4, `debug_assert_no_object_lock` in `wake`, `wake_counted`, `wake_many`, `wake_many_sync`); the futex's quiet path (L14) wakes under a bucket lock only, and the other callers (priority changes, a PI hand-off) are not held to it.
 fn note_resched() {
@@ -1270,7 +1297,7 @@ pub fn need_resched_pending() -> bool {
 }
 
 /// A defined point at which a thread may be replaced (X7): switch if a wake asked for it. Cheap when nothing did. Interrupts off. The object lock is held or
-/// not: `irq::without` calls it after the outermost section let the lock go (and after the section's wakes were delivered, `bkl::unlock`), `irq::off` holds none,
+/// not: `bkl::section` calls it after the outermost section let the lock go (and after the section's wakes were delivered, `bkl::unlock`), `irq::off` holds none,
 /// and `irq::window` and the trap exits call it with none (OSP7); the switch (`reschedule`) delivers any wakes still owed (`bkl::flush_wakes`) and
 /// lets the lock go completely for the switch itself.
 #[inline]
@@ -1376,12 +1403,16 @@ fn reschedule() {
     };
     // (T335 slice E: what the thread owes before it runs on, its copies to sync, goes with it too; moved, nothing allocated)
     let owed = crate::percpu::owed(|_, o| core::mem::take(o));
+    // (LA1: the thread's lock-census path tag goes with it, on its own stack, as its lock depth does)
+    let path = crate::census::path_now();
     // SAFETY: `old` and `new` point into boxed contexts that stay alive and in
     // place (threads are only reaped once exited and switched away from); the
     // switch saves this thread's state and resumes the other's, as `context_switch`
     // documents. Interrupts are off, the big kernel lock was released just above, and no
     // reference to KERNEL is live.
     unsafe { crate::arch::switch(old, new) };
+    // (LA1: the thread's path tag came back with it, onto whichever hart it runs on now, before anything takes a lock)
+    crate::census::set_path(path);
     // (resumed: on whichever hart now runs this thread, the switch that brought it here has finished saving the one before)
     switch_done();
     crate::latency::resume_call(call);
@@ -2255,7 +2286,7 @@ pub enum Registered {
 pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bool {
     let mut slept = false;
     loop {
-        let result = irq::without(|| {
+        let result = crate::bkl::section(|| {
             // (EX1, MM8: a stop the thread owes and the translations a copy made stale, before it prepares: the stop can itself block it)
             crate::user::suspend_blocks();
             crate::user::cow_sync();
@@ -2435,7 +2466,7 @@ pub fn is_blocked(tid: Tid) -> bool {
 pub fn wait_until(q: usize, mut ready: impl FnMut() -> bool) {
     let mut slept = false;
     loop {
-        let go = irq::without(|| {
+        let go = crate::bkl::section(|| {
             // (the check and the queueing are one step with respect to the wakers, which take the same lock: `ready` is evaluated under the thread table's lock, so it
             // may read atomics and its own state but must take no lock of an earlier class)
             let mut k = kernel();

@@ -282,6 +282,12 @@ static NOTICES_FIRED: AtomicU64 = AtomicU64::new(0);
 /// to be rewritten): work for the next drain with no lock held (`iommu::drain`).
 pub static VECTORS_DUE: AtomicBool = AtomicBool::new(false);
 
+/// Ask the next call tail's drain to place the waiting vectors (`VECTORS_DUE`), as a vector's close does: for the census test
+/// `census_call_tail_drain_has_its_own_path`, which runs on every architecture's interface (the AArch64 stub has it too).
+pub fn mark_vectors_due() {
+    VECTORS_DUE.store(true, Ordering::Release);
+}
+
 /// The delivery counters: `which` 3 taken, 4 taken off the boot hart, 5 misrouted; 140 messages with no route, 141 the free identities of
 /// every file together (read under the table's lock), 142 the highest identity a device message was taken on,
 /// 143 identities retired after a move, 144 the identities of a file (`riscv,num-ids`).
@@ -398,7 +404,7 @@ pub fn init() {
     }
     PRESENT.store(true, Ordering::SeqCst);
     // the kernel's own sources, on the boot hart (the only one running): moved when it goes offline, like any route
-    crate::irq::without(|| {
+    crate::bkl::section(|| {
         for s in kernel().map(|k| k.source) {
             if install_here(s, Route::Kernel(s)).is_ok() {
                 aim_and_unmask(s);

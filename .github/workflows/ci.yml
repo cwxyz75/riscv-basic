@@ -10,6 +10,10 @@ name: ci
 # fails loudly and the budget is raised (or the work cut) on purpose, in TESTING.md. The one exception is `qemu`, the tool-build job
 # (CI's QEMU into the cache; seconds when the cache is warm). The full matrix (tier 2) is `soak.yml`: started
 # only by the owner, by hand (OD142); never required.
+# LA1 (OD326): the harness appends the lock census of every boot to this file; the kernel jobs keep it as an artifact (`census-<job>`).
+env:
+  OS_CENSUS_OUT: ${{ github.workspace }}/census.txt
+
 on:
   push:
     branches: [main]
@@ -303,6 +307,13 @@ jobs:
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
       - run: make os-boot-test-smoke-a
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   kernel-net:
     name: kernel (smoke b)
@@ -324,6 +335,13 @@ jobs:
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
       - run: make os-boot-test-smoke-b
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   kernel-c:
     name: kernel (smoke c)
@@ -345,6 +363,13 @@ jobs:
       - name: The QEMU on the PATH is CI's pinned build (fails otherwise)
         run: .github/actions/install-qemu/check-qemu.sh
       - run: make os-boot-test-smoke-c
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   # The kernel-only boot (KT1), in three parallel jobs: one and two harts (without the slow tests), four harts, and the optimised kernel at four.
   kernel-only:
@@ -367,6 +392,13 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-small
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   kernel-only-4:
     name: kernel (ktest 4 harts)
@@ -388,6 +420,13 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-4
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   kernel-only-4-swap:
     name: kernel (ktest 4 harts, swap)
@@ -409,6 +448,13 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-4-swap
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   kernel-only-big:
     name: kernel (ktest 4 GiB, latency)
@@ -430,6 +476,13 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-big
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   kernel-only-big-threads:
     name: kernel (ktest 4 GiB, threads)
@@ -451,6 +504,13 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-big-threads
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   kernel-only-release:
     name: kernel (ktest release)
@@ -472,6 +532,13 @@ jobs:
       - name: Install QEMU
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-release
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   kernel-only-release-content:
     name: kernel (ktest release content)
@@ -494,6 +561,13 @@ jobs:
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-release-content
       - run: make os-ktest-window-neg
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   # AB8: the negative control of the entry check, and the suite at shuffled syscall numbers (ABI_SHUFFLE_SEED).
   kernel-only-abi:
@@ -517,6 +591,13 @@ jobs:
         uses: ./.github/actions/install-qemu
       - run: make os-ktest-entry-neg
       - run: make os-ktest-shuffle
+      - name: The lock census of the boots (LA1; one file per job)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: census-${{ github.job }}
+          path: census.txt
+          if-no-files-found: ignore
 
   # KT5: the instruction counts of the main syscall paths, at one hart under `-icount shift=0` (deterministic), against bench/counts.tsv (a rise of
   # more than 25 % fails, T223; TEST-TOOLS.md).
