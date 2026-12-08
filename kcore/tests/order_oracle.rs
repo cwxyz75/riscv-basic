@@ -63,17 +63,19 @@ fn an_address_space_taken_under_a_memory_lock_panics() {
     }
 }
 
-/// LGS3: the ledger is no lock (its charges are atomics): a slot taken inside its closure passes. A job's own lock (`JOB`, `StdJobLocks`) is held
-/// for its closure alone, and a slot taken under it panics.
+/// LGS3: the ledger's closure stands inside the kernel's ledger gate (no lock, at `JOB`'s place in the order: nothing before it but `OBJ0` is
+/// taken inside it, which the kernel checks in a debug boot), so a slot taken inside it panics; let go, the take passes. A job's own lock (`JOB`,
+/// `StdJobLocks`) is the same place: a slot taken under it panics too.
 #[test]
-fn the_ledgers_closure_holds_no_lock() {
+fn the_ledgers_closure_stands_inside_the_gate() {
     let (reg, _t, id) = world();
     let mut jobs = Jobs::new();
     let l: &mut dyn JobsAt = &mut jobs;
     assert!(
-        !l.at(|_| take(&reg, id)),
-        "a take inside the ledger's closure passes (LGS3)"
+        l.at(|_| take(&reg, id)),
+        "a take inside the ledger's closure panics"
     );
+    assert!(!take(&reg, id), "after it, the take passes");
     // (a port's second lock is a slot lock too)
     let _h = order::hold(After::Job);
     assert!(
@@ -81,14 +83,21 @@ fn the_ledgers_closure_holds_no_lock() {
     );
 }
 
-/// LGS3: a charge under the IOMMU or the frames passes (no lock); a job's lock taken under them (a creation of a job) panics, and so does a second
-/// job's lock under one.
+/// The ledger's gate entered under the IOMMU or the frames panics (the kernel's gate refuses a later class held at its outer entry), and so does a
+/// job's lock taken under them (a creation of a job); a charge made on the ledger directly, inside a closure already entered, takes no lock.
 #[test]
-fn a_jobs_lock_taken_under_the_iommu_or_the_frames_panics() {
-    let jobs = Jobs::new();
+fn the_gate_or_a_jobs_lock_taken_under_the_iommu_or_the_frames_panics() {
+    let mut jobs = Jobs::new();
     let job = jobs
         .create(kcore::job::JobId::ROOT, kcore::job::Limits::UNLIMITED)
         .unwrap();
+    let enter = |jobs: &mut Jobs| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let j: &mut dyn JobsAt = jobs;
+            j.at(|_| ());
+        }))
+        .is_err()
+    };
     let create = |jobs: &Jobs| {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let c = jobs.create(job, kcore::job::Limits::UNLIMITED).unwrap();
@@ -96,9 +105,11 @@ fn a_jobs_lock_taken_under_the_iommu_or_the_frames_panics() {
         }))
         .is_err()
     };
+    assert!(!enter(&mut jobs), "nothing held: the gate may be entered");
     assert!(!create(&jobs), "nothing held: a job's lock may be taken");
     for c in [After::Iommu, After::Frame] {
         let h = order::hold(c);
+        assert!(enter(&mut jobs), "the gate entered under {c:?} panics");
         assert!(
             jobs.charge(job, kcore::job::Resource::Objects, 1).is_ok(),
             "a charge under {c:?} takes no lock"
@@ -106,15 +117,16 @@ fn a_jobs_lock_taken_under_the_iommu_or_the_frames_panics() {
         jobs.credit(job, kcore::job::Resource::Objects, 1);
         assert!(create(&jobs), "JOB taken under {c:?} panics");
         drop(h);
+        assert!(!enter(&mut jobs), "{c:?} let go: the gate may be entered");
         assert!(!create(&jobs), "{c:?} let go: a job's lock may be taken");
     }
 }
 
-/// The first process's object as the kernel's loader made it (OSP4 part 2): a memory section that reached the ledger kept `JOBS` to its end until
-/// LGS3, so an object made with a quota over that ledger was taken under it. Since LGS3 the ledger is no lock: the object is made over the open
-/// section's ledger, and a slot taken under the section's family still panics.
+/// The first process's object as the kernel's loader made it (OSP4 part 2, the boot's "taking Obj while holding Jobs"): a memory section that reached
+/// the ledger stays inside the ledger's gate to its end (as it kept `JOBS` before LGS3), so an object made with a quota over that ledger is taken
+/// inside it. The fix: the section ends first and the charge reaches the ledger a use at a time.
 #[test]
-fn an_object_made_over_a_memory_sections_ledger_passes() {
+fn an_object_made_over_a_memory_sections_ledger_panics_until_the_section_ends() {
     use kcore::vmofam::MemAccess;
     let mut mm = kcore::Mm {
         db: kcore::frame::FrameDb::new(2000, 50),
@@ -126,15 +138,8 @@ fn an_object_made_over_a_memory_sections_ledger_passes() {
     let mut t = HandleTable::new(64);
     let root = kcore::job::JobId::ROOT;
     let mut mem = kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs);
+    // (the loader's shape: the section charged the image's tables, then the object over `mem.jobs()`)
     mem.jobs().retain(root);
-    let made = kcore::ipc::process_object_create_own_in(
-        &mut reg,
-        &mut t,
-        false,
-        &mut kcore::ipc::Quota::new(mem.ledger(), kcore::job::Payer::unpoliced(root)),
-    );
-    assert!(made.is_ok(), "the ledger is no lock: the object is made");
-    let _ = mem.fam(1);
     let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         kcore::ipc::process_object_create_own_in(
             &mut reg,
@@ -149,8 +154,16 @@ fn an_object_made_over_a_memory_sections_ledger_passes() {
         .map(|m| *m)
         .unwrap_or_default();
     assert!(
-        msg.contains("slot lock") && msg.contains("Vmo"),
-        "an object taken under the section's family panics with the oracle's report: {msg:?}"
+        msg.contains("slot lock") && msg.contains("Job"),
+        "an object taken inside the section's gate panics with the oracle's report: {msg:?}"
     );
+    // (the fix: the section ends, and the charge enters the gate around itself alone)
     mem.end();
+    let made = kcore::ipc::process_object_create_own_in(
+        &mut reg,
+        &mut t,
+        false,
+        &mut kcore::ipc::Quota::new(mem.ledger(), kcore::job::Payer::unpoliced(root)),
+    );
+    assert!(made.is_ok(), "the section ended: the object is made");
 }

@@ -475,6 +475,11 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     s.job_heads = kmem::job_heads_shared();
     // (LGS3, OD342: a destroyed object's charges go back to the kernel's ledger at once, from wherever its last reference went)
     s.objs.bind_ledger(kmem::ledger());
+    // (a destruction's credit inside the ledger's gate, as every charge and credit: the frame ledger's audit reads between none of its steps)
+    s.objs.bind_ledger_bracket(|f| {
+        let _gate = kmem::ledger_gate(false);
+        f();
+    });
     match with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
         ksys::roots::make_root_job_in(&mut s.objs, q)
     }) {

@@ -304,9 +304,10 @@ pub struct PerHart {
     pub obj_hold_depth: AtomicU32,
     /// Times this hart took the big kernel lock from free (outermost takes): the measure of how often a hart needs it.
     pub bkl_takes: AtomicU64,
-    /// Takes of the three memory locks on this hart (T304): `VMO`, `JOB` (a job's own lock, LGS3: it was `JOBS`), `FRAME`, in that order (`debug_stat` 241 to 243). Counted by the
-    /// lock's own acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen; a release kernel
-    /// without the suite counts nothing.
+    /// Takes of the memory locks on this hart (T304): `VMO`, the outermost entries of the job ledger's gate (LGS3: `JOBS`'s takes until then; a job's
+    /// own lock, `JOB`, is not counted here) and `FRAME`, in that order (`debug_stat` 241 to 243). The locks' takes are counted by the lock's own
+    /// acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen, and the gate's by `kmem::ledger_gate`
+    /// (`bkl::count_ledger_entry`); a release kernel without the suite counts nothing.
     pub mem_takes: [AtomicU64; 3],
     /// The lock-take counters of this hart, per class (KSC1: takes, contended takes and the time they waited; `debug_stat` 310 to 315). Written
     /// by this hart only, in every build.

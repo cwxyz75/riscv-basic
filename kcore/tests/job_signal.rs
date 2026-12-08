@@ -193,3 +193,27 @@ fn a_sync_looks_only_at_the_line_of_the_job_named() {
     ipc::sync_job_signals(&mut reg, &mut jobs, b);
     assert!(!quiet(&reg, ob));
 }
+
+/// LGS3 (the Fable review): a job that counted a process before its object was made (a host world's order; `Jobs::object_made`) shows the
+/// object's flag in its head from the object's first moment, so the end of that process raises NO_PROCESSES: with the head left showing the
+/// default (no processes) the last end's level was skipped and the flag stuck down.
+#[test]
+fn no_processes_rises_on_an_object_made_after_its_job_had_a_process() {
+    let mut reg = Kobjs::new();
+    let mut table = HandleTable::new(100);
+    let mut jobs = Jobs::new();
+    let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    // a process first, synced with no object to show it on
+    jobs.charge(j, Resource::Processes, 1).unwrap();
+    ipc::sync_job_signals(&mut reg, &mut jobs, j);
+    let o = job_object(&mut reg, &mut table, &mut jobs, j);
+    assert!(!quiet(&reg, o), "the job has a process");
+    assert!(
+        !jobs.heads().np_shown(j),
+        "the head shows what the object shows"
+    );
+    // the process ends: the level is not skipped
+    jobs.credit(j, Resource::Processes, 1);
+    ipc::sync_job_signals(&mut reg, &mut jobs, j);
+    assert!(quiet(&reg, o), "the last process's end raises NO_PROCESSES");
+}

@@ -586,6 +586,9 @@ pub struct Registry<T: Object> {
     /// The job ledger a destroyed charged object's credit goes to at once (LGS3, OD342: no credit is owed): bound by the kernel when it makes its state,
     /// and by a host world's first charged creation (`Registry::bind_ledger`). A handle of the ledger, which takes no lock for a credit.
     ledger: Option<crate::job::Jobs>,
+    /// Where a destruction's credit is made (`bind_ledger_bracket`): the kernel's runs it inside the job ledger's gate, so the frame ledger's audit
+    /// never reads a credit half made (a dead job's stock drained, its chain not yet credited); `None`, as the host worlds have it: in place.
+    bracket: Option<fn(&mut dyn FnMut())>,
     /// Adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first).
     short_binds: u32,
     /// Handles removed since the last `take_gone` (L21c): the object, the identity of the table and the handle's value. Bindings of a port made through
@@ -1554,6 +1557,7 @@ impl<T: Object> Registry<T> {
             threshold: SWEEP_MIN,
             graveyard: ChunkVec::new(),
             ledger: None,
+            bracket: None,
             short_binds: 0,
             gone: ChunkVec::new(),
             work: ChunkVec::new(),
@@ -1984,6 +1988,12 @@ impl<T: Object> Registry<T> {
         }
     }
 
+    /// Run every destruction's credit through `bracket` (LGS3, the Fable review: the kernel's enters the job ledger's gate around it, as every other
+    /// charge and credit does, so the audit's reading of the ledger never falls between a credit's steps, whichever lock the destruction holds).
+    pub fn bind_ledger_bracket(&mut self, bracket: fn(&mut dyn FnMut())) {
+        self.bracket = Some(bracket);
+    }
+
     /// The ledger bound (`bind_ledger`).
     pub fn ledger(&self) -> Option<&crate::job::Jobs> {
         self.ledger.as_ref()
@@ -2077,9 +2087,12 @@ impl<T: Object> Registry<T> {
     /// lock or none credits in place). A charged object is made only with a ledger bound (`bind_ledger`). A frame of its own (KT13).
     #[inline(never)]
     fn credit_now(&mut self, job: JobId, bytes: usize, record: u64) {
-        match &self.ledger {
-            Some(l) => crate::ipc::credit_one(l, (job, bytes, record)),
-            None => debug_assert!(false, "a charged object destroyed with no ledger bound"),
+        // (the host's order oracle: the kernel's bracket enters the ledger's gate here, which no later class may be held at)
+        crate::order::check_take(crate::order::After::Job);
+        match (&self.ledger, self.bracket) {
+            (Some(l), Some(b)) => b(&mut || crate::ipc::credit_one(l, (job, bytes, record))),
+            (Some(l), None) => crate::ipc::credit_one(l, (job, bytes, record)),
+            (None, _) => debug_assert!(false, "a charged object destroyed with no ledger bound"),
         }
     }
 

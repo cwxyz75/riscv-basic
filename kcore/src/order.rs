@@ -145,7 +145,7 @@ pub fn section_hold(c: After) {
 /// The open memory section ends: its family and frame database are let go. An address space is not the section's (`AS` comes before the
 /// memory locks and is let go by its own holder: `section_clear`).
 pub fn section_end() {
-    for c in [After::Vmo, After::Frame] {
+    for c in [After::Vmo, After::Job, After::Frame] {
         imp::section(c, false);
     }
 }

@@ -4501,10 +4501,14 @@ fn job_object_body(reg: &mut Kobjs, id: JobId, q: &mut Quota) -> Result<ObjId, S
         }),
         q.job(),
     );
+    // (LGS3: the head shows what the object shows before the object is named by it, so a process create or end that runs `sync_np` from now on
+    // compares against the object's flag; the sync after it catches a change of the count between the read above and the naming)
+    q.jobs.heads().set_np_shown(id, no_processes);
     if q.jobs.at(|j| j.object_made(id, obj)) {
         // (a host world's job that counted processes before its object: its structure reference at once, `Jobs::object_made`; after the ledger's take)
         reg.retain(obj);
     }
+    sync_job_signals(reg, &mut *q.jobs, id);
     Ok(obj)
 }
 

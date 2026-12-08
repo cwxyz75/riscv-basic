@@ -112,8 +112,9 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     }
 }
 
-/// A host section's ledger (OSP4 part 2; LGS3): it stands for the kernel's session's, which since LGS3 takes no lock for the ledger (a charge takes
-/// none; a job's lock is taken by the operation that needs it, `crate::stdcells::StdJobLocks` marking it for the host's order oracle).
+/// A host section's ledger (OSP4 part 2; LGS3): it stands for the kernel's session's, which enters the ledger's gate (no lock, but `JOB`'s place in
+/// the order) at the first `ledger` and stays inside to the section's end, and enters it around a closure alone (`with`) when it is not kept. It
+/// marks those for the host's order oracle (`crate::order`), as `JOBS` was marked before LGS3.
 pub struct SecJobs<'a> {
     inner: &'a mut dyn JobsAt,
 }
@@ -126,6 +127,8 @@ impl<'a> SecJobs<'a> {
 
 impl JobsAt for SecJobs<'_> {
     fn ledger(&mut self) -> &Jobs {
+        // (the kernel's session enters the ledger's gate at its first reach and stays to the section's end: `JOB`'s place in the order)
+        crate::order::section_hold(crate::order::After::Job);
         self.inner.ledger()
     }
 
@@ -142,7 +145,8 @@ impl JobsAt for SecJobs<'_> {
     }
 
     fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
-        self.inner.with(f)
+        let _h = crate::order::hold(crate::order::After::Job);
+        f(self.inner.ledger())
     }
 
     fn promised_build(&mut self, f: &mut dyn FnMut()) {

@@ -488,9 +488,14 @@ pub fn ledger_gate(fault: bool) -> Gate {
     // (the hart's count, then a look at the flag, each `SeqCst`; the audit stores the flag, then reads every count: one of the two sees the other)
     let mut waited = false;
     loop {
+        let mut spins = 0u64;
         while AUDIT.load(Ordering::SeqCst) {
             waited = true;
             core::hint::spin_loop();
+            crate::bkl::gate_watchdog(
+                &mut spins,
+                "the ledger's gate, shut by the frame ledger's audit",
+            );
         }
         me.ledger_open.store(1, Ordering::SeqCst);
         if !AUDIT.load(Ordering::SeqCst) {
@@ -533,8 +538,13 @@ pub(crate) fn audit_gate() -> AuditGate {
     AUDIT.store(true, Ordering::SeqCst);
     for i in 0..crate::percpu::count() {
         let h = crate::percpu::hart(i);
+        let mut spins = 0u64;
         while h.ledger_open.load(Ordering::SeqCst) != 0 {
             core::hint::spin_loop();
+            crate::bkl::gate_watchdog(
+                &mut spins,
+                "the ledger's audit, for a hart inside the ledger's gate",
+            );
         }
     }
     AuditGate

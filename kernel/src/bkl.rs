@@ -165,6 +165,12 @@ pub fn lock() {
         !LOCK.held_by(me),
         "the object lock taken by a hart that holds it (L20)"
     );
+    // (LGS3: never a fresh take inside the job ledger's gate: the frame ledger's audit holds this lock while it shuts the gate and waits for the
+    // harts inside it to leave, so a hart inside that waits here waits for the audit forever)
+    debug_assert!(
+        !crate::kmem::in_ledger(),
+        "the object lock taken inside the job ledger's gate (LGS3, OD342)"
+    );
     // the order check: a path that holds a later lock (HEAP, UART, ...) and then takes this one is taking it in the wrong order
     note_acquire(Class::Obj0, 0);
     #[cfg(feature = "latency-trace")]
@@ -262,6 +268,11 @@ pub fn try_lock() -> bool {
     let reentrant = LOCK.held_by(me);
     if LOCK.try_lock(me, &percpu::this().bkl_depth) {
         if !reentrant {
+            // (LGS3: as `lock`: a fresh take is never made inside the ledger's gate)
+            debug_assert!(
+                !crate::kmem::in_ledger(),
+                "the object lock taken inside the job ledger's gate (LGS3, OD342)"
+            );
             note_acquire(Class::Obj0, 0);
         }
         OWNER.store(me as usize + 1, Ordering::Relaxed);
@@ -376,6 +387,12 @@ fn spin_watchdog(spins: &mut u64, what: &str, big: bool) {
             spin_report(what, big);
         }
     }
+}
+
+/// The deadlock detector for a wait that is no lock's (LGS3: the job ledger's gate and its audit, `kmem::ledger_gate`, `audit_gate`): every
+/// 30 million turns the hart reports `what` as a spin lock's wait does, so a gate that never opens is a line on the console, not a silent hang.
+pub(crate) fn gate_watchdog(spins: &mut u64, what: &str) {
+    spin_watchdog(spins, what, false);
 }
 
 /// Hart `owner - 1`'s outermost takes of the big lock (`owner` as `OWNER` holds it: hart + 1, 0 none; 0 for none or a hart not started).

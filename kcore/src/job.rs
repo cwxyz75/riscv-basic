@@ -452,15 +452,27 @@ impl Hot {
         None
     }
 
-    /// The first child at index `from` or above that is not dying (one more use of it taken: `Jobs::try_retain`).
+    /// The first child at index `from` or above that is not dying (one more use of it taken: `Jobs::try_retain`). Called under this job's lock.
+    /// A use taken is kept only if the bit is still set after it: the bit was read with no lock on the child, so the child may have been freed
+    /// meanwhile (its bit cleared, with no lock) and its slot made the child of another job (its first use stored under that job's lock); a set
+    /// bit with a use held proves the record is this job's child, as only this job's lock sets it and the child's free clears it.
     fn retain_child_from(&self, jobs: &Jobs, mut from: u32) -> Option<JobId> {
         while let Some(c) = self.child_from(from) {
             if jobs.try_retain(JobId(c)) {
-                return Some(JobId(c));
+                if cfg!(feature = "fault-job-walk-no-recheck") || self.has_child(c) {
+                    return Some(JobId(c));
+                }
+                jobs.release(JobId(c));
             }
             from = c.checked_add(1)?;
         }
         None
+    }
+
+    /// Is `c` in the set?
+    #[allow(clippy::indexing_slicing)] // INVARIANT: `c` is a job index, below `MAX_JOBS`, so `c / 64 < CHILD_WORDS`
+    fn has_child(&self, c: u32) -> bool {
+        self.children[c as usize / 64].load(Ordering::Acquire) & (1 << (c % 64)) != 0
     }
 
     /// Put child `c` in the set (under this job's lock).
@@ -588,6 +600,14 @@ impl JobsAt for Jobs {
     fn processes(&self, id: JobId) -> u64 {
         Jobs::processes(self, id)
     }
+
+    fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
+        // (the host's order oracle: `f` stands inside the kernel's ledger gate, which sits at `JOB`'s place in the order: nothing before it but
+        // `OBJ0` is taken inside it, and it is not entered under `IOMMU` or `FRAME`, `crate::order`)
+        crate::order::check_take(crate::order::After::Job);
+        let _h = crate::order::hold(crate::order::After::Job);
+        f(self)
+    }
 }
 
 /// A borrowed handle is a ledger too (LGS3: every method of `Jobs` takes `&self`), for a caller already where it may reach the ledger (inside
@@ -607,6 +627,14 @@ impl JobsAt for &Jobs {
 
     fn processes(&self, id: JobId) -> u64 {
         Jobs::processes(self, id)
+    }
+
+    fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
+        // (the host's order oracle: `f` stands inside the kernel's ledger gate, which sits at `JOB`'s place in the order: nothing before it but
+        // `OBJ0` is taken inside it, and it is not entered under `IOMMU` or `FRAME`, `crate::order`)
+        crate::order::check_take(crate::order::After::Job);
+        let _h = crate::order::hold(crate::order::After::Job);
+        f(self)
     }
 }
 
@@ -644,6 +672,7 @@ pub enum Own {
 /// back at the end, and [`Jobs::walk_end`] gives back when the caller stops early. A job made below the target after the walk began is visited if the
 /// cursor has not passed its place; a job that dies before the cursor reaches it is not (a dying job has no process: each holds a use).
 #[derive(Debug)]
+#[must_use = "a walk holds a use of the job it stands on: step it to its end or give it back with `Jobs::walk_end`"]
 pub struct Walk {
     target: JobId,
     job: JobId,
@@ -1185,7 +1214,6 @@ impl Jobs {
             debug_assert!(b.members.is_empty(), "a free slot with processes");
             b.limits = limits;
         });
-        hot.uses.store(1, Ordering::Release);
         hot.deny.store(limits.deny, Ordering::Release);
         hot.regions.store(limits.regions, Ordering::Release);
         hot.nonpaged.store(false, Ordering::Release);
@@ -1194,16 +1222,18 @@ impl Jobs {
         // (a job below `parent` counts against the parent's limit on jobs, and every ancestor's: the counters' charge, exact, no lock)
         if let Err(e) = self.on_hart(|h| self.0.ledger.create(h, id, parent, &limits)) {
             self.0.heads.set_parent(id, None);
-            hot.uses.store(0, Ordering::Release);
             hot.deny.store(0, Ordering::Release);
             hot.regions.store(UNLIMITED, Ordering::Release);
             let _ = self.locked(id, |b| b.limits = Limits::UNLIMITED);
             return Err(e);
         }
         // (the child joins its parent's set, with the parent's scheduling limits read in the same take: a `set_sched` of the parent writes the parent
-        // before it reads its children under this lock, so the child either inherits the new limits or is in the list the walk reads)
+        // before it reads its children under this lock, so the child either inherits the new limits or is in the list the walk reads. Its first use
+        // is stored here, the last step, which cannot fail: until now its use count was 0, so a walk that read the slot's bit in an earlier parent's
+        // set before that job was freed could not retain it, and no refusal above stores over a use someone else took)
         let parent_hot = self.hot(parent);
         let _ = self.locked(parent, |_| {
+            hot.uses.store(1, Ordering::Release);
             if let Some(p) = parent_hot {
                 p.add_child(id.0);
                 hot.sched
@@ -1248,9 +1278,9 @@ impl Jobs {
         false
     }
 
-    /// One holder less; frees the record at the last one, and then releases the parent in turn. The freeing takes the job's lock (its body reset),
-    /// then the parent's (out of its child set), one at a time; the counters' record is freed with its stock drained on every hart
-    /// (`Ledger::free`, which credits the parent's chain one job and resets the head).
+    /// One holder less; frees the record at the last one, and then releases the parent in turn. The freeing takes no job's lock (the last release
+    /// may come under any lock, `FRAME` too): the job leaves its parent's child set by an atomic bit, its hot words are reset by stores, and the
+    /// counters' record is freed with its stock drained on every hart (`Ledger::free`, which credits the parent's chain one job and resets the head).
     pub fn release(&self, id: JobId) {
         let mut cur = Some(id);
         while let Some(id) = cur.take() {

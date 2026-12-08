@@ -132,6 +132,9 @@ fault-ledger-charge-no-remark = []
 # LGS3's negative control: a NO_PROCESSES set that does not read the process count again after it (`JobHeads::sync_np`): a change of the count between
 # the set's read and its store of the head is lost; `no_processes_concurrency` (loom) must fail with it.
 fault-np-no-reread = []
+# LGS3 (the Fable review): a subtree walk keeps a use of a child it found in a set without looking at the bit again after taking it, so a slot
+# freed and made another job's child is walked (`kcore/tests/job_walk_concurrency.rs` must fail)
+fault-job-walk-no-recheck = []
 # LGS2's negative controls (OD341). `commit_counter_model` must fail with `fault-commit-no-sum` (a charge compared against the estimate without summing the
 # per-hart parts: a stock on another hart refuses a charge the exact count admits) and with `fault-commit-lower-no-drain` (a lowered limit that leaves the stock
 # in place: a charge from stock is admitted past it). `commit_concurrency` (loom) must fail with `fault-commit-check-then-add` (the counter looked at, then
