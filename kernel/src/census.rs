@@ -40,11 +40,12 @@ pub mod path {
     pub const COLLECTOR: u16 = SYSCALLS + 9;
     /// The thread that carries the interactive console's bytes (`BootKthread::SerialBridge`).
     pub const SERIAL_BRIDGE: u16 = SYSCALLS + 10;
-    /// The switch's own work after it: `thread::reap_prev`, the free of the detached thread the hart replaced (its kernel stack and record). It is the work of the
+    /// The switch's own work after it: `thread::switch_done` (the thread table's note that the switch ended) and `thread::reap_prev`, the free of the detached thread the hart replaced (its kernel stack and record). It is the work of the
     /// switch and of no thread, so it is not charged to the path of the thread that resumed (run 47968164690: a reap counted as a take of `process_create`).
     pub const SWITCH_REAP: u16 = SYSCALLS + 11;
-    /// The device-domain drain at the tail of a call or a fault (`iommu::drain`): the destructions a close began (possibly another call's), the moves of a hart's evacuation
-    /// and the charges of freed vectors, completed on whichever call is current. It is deferred work of others, so it is not charged to the call's path.
+    /// The deferred work at the tail of a call or a fault (`calls::cow_sync`): the device-domain drain (`iommu::drain`: the destructions a close began, the moves of a hart's
+    /// evacuation, the charges of freed vectors), the dying VMOs' pages (`drain_dying`) and the pagers' dirty notices (`send_notices`), completed on whichever call is current.
+    /// It is the work of other calls, so it is not charged to the path of the call it runs on.
     pub const CALL_TAIL_DRAIN: u16 = SYSCALLS + 12;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
@@ -84,6 +85,17 @@ pub fn enter(id: u16) -> u16 {
 #[inline(always)]
 pub fn set_path(id: u16) {
     percpu::this().path.store(id, Ordering::Relaxed);
+}
+
+/// [`enter`] with interrupts off for the read-and-write of the tag: for the code that may run with them on (a teardown on a kernel thread, the tail of a call), where a
+/// tick between the hart's record and the store would move the thread to another hart and tag the wrong one.
+pub fn enter_off(id: u16) -> u16 {
+    crate::irq::off(|| enter(id))
+}
+
+/// [`set_path`] with interrupts off (see [`enter_off`]).
+pub fn set_path_off(id: u16) {
+    crate::irq::off(|| set_path(id));
 }
 
 /// A per-hart cache of this hart is about to take its shared lock to refill or drain (interrupts off): the takes until [`refill_end`] are in the refill column.

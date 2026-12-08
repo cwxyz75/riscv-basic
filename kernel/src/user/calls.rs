@@ -1525,13 +1525,18 @@ pub(crate) fn cow_sync() {
     if kcore::aspace::DRAIN_PENDING.load(core::sync::atomic::Ordering::Acquire)
         || crate::percpu::owed(|_, o| o.drain_owed())
     {
+        // (LA1: the pages of VMOs that other calls closed: deferred work of others, counted under its own path with the drain and the notices below)
+        let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
         drain_dying();
+        crate::census::set_path_off(was);
     }
     // (IOMMU6) a device domain whose last handle went in this call or fault is destroyed before the thread is back in user mode (6.3)
     crate::iommu::drain();
     // (T317) a pager whose VMO went dirty is told: a hint written to its channel, once, never queued
     if kcore::aspace::NOTICE_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+        let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
         send_notices();
+        crate::census::set_path_off(was);
     }
     if !crate::percpu::owed(|_, o| o.is_pending()) {
         return;

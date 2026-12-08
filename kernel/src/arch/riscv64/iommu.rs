@@ -779,7 +779,7 @@ pub fn drain() {
     }
     // (LA1: this is the deferred work of closes and of a hart's evacuation, often another call's, run on whichever call is current: counted under its own path, and the
     // tag found is put back)
-    let was = crate::census::enter(crate::census::path::CALL_TAIL_DRAIN);
+    let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN); // (interrupts may be on: a teardown on a kernel thread)
     ksys::iodomain::settle_destructions(&mut Kenv);
     // (IOMMU7: the revokes a close began, the moves a hart's evacuation began, and the charges of vectors whose identities are free)
     ksys::iodomain::settle_moves(&mut Kenv);
@@ -789,7 +789,7 @@ pub fn drain() {
         UNFINISHED.store(s.store.unfinished(), Ordering::Release);
     }
     drop(g);
-    crate::census::set_path(was);
+    crate::census::set_path_off(was);
 }
 
 /// Directory and table frames for the self-test: zeroed on the way in; on the way out kept off the free lists until the fence
