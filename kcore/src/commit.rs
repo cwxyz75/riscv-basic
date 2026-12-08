@@ -14,14 +14,18 @@
 //! itself alone, and one that `charged` refuses **sums the per-hart parts**: every cell is drained into `charged` (its stock credited) and the
 //! charge is tried again, so it is refused only when the commit itself, with no stock anywhere, has no room for it: **every refusal is a
 //! refusal of the exact count**. A refusal holds the counter's `summing` mark while it sums: no fill starts and no credit merges into a cell
-//! while it is up (a fill or a merge marks itself in `filling` and then looks at `summing`, the summer marks `summing` and then looks at
-//! `filling`: a `SeqCst` pair, so one of the two sees the other). Each turn of the summer drains every cell, then looks: if no fill or merge
-//! is under way and no stock is left, none can appear any more (any that starts from here sees the mark and stays out), so the add that
-//! follows sees the exact count, and the charge is refused only if that add fails. Otherwise the turn's add is tried all the same and, if it
+//! while it is up (a fill marks itself in `filling`, a merge in its hart's own `merging` word beside its cell, and then each looks at `summing`;
+//! the summer marks `summing` and then looks at `filling` and every hart's word: a `SeqCst` pair, so one of the two sees the other; a merge
+//! writes only its hart's line). A drain marks itself in `draining` before it takes a cell and unmarks after `charged` has the cell's stock
+//! back, so a cell read empty while its stock is not yet back is seen as a drain under way. Each turn of the summer drains every cell, then
+//! looks: if no fill, merge or drain is under way and no stock is left, none can appear any more (any fill or merge that starts from here sees
+//! the mark and stays out), so the add that follows sees the exact count, and the charge is refused only if that add fails. Otherwise the turn's add is tried all the same and, if it
 //! fails, the summer drains and looks again: so stock that existed at a failed add can never make a refusal, and a refusal is the exact
 //! count's at the instant of its add. The mark is what ends the retries: a fill or merge that started before it ends, its stock is drained on
 //! the next turn, and no new stock is made. No one waits on anyone: the summer retries while fills finish, and fills and merges never look for
-//! the summer's end.
+//! the summer's end. The summer's retries are not bounded: what it waits out is a fill, merge or drain of a few instructions, each run with
+//! interrupts off in the kernel (under a spinlock or `irq::off`), so it never waits on its own hart, and a hart stopped by its host in the middle
+//! of one stalls the summer as it would stall a spinlock's next holder.
 //!
 //! **A lowered limit** (a swap area's death, OD254; a boot's setting). The limit is stored, a `SeqCst` fence, and every cell drained: a stock
 //! held below a limit that fell under `charged` would otherwise serve charges the exact count refuses. A fill (or a credit's merge into a cell)
@@ -66,13 +70,15 @@ pub trait Harts: Send + Sync {
     fn here(&self) -> usize;
     /// Hart `i`'s cell, if there is such a hart.
     fn cell(&self, i: usize) -> Option<&AtomicU64>;
+    /// Hart `i`'s count of credits merging into its cell (a word on the hart's own line, beside its cell: see the module comment).
+    fn merging(&self, i: usize) -> Option<&AtomicU64>;
     /// How many harts have a cell (a drain visits `0..count`).
     fn count(&self) -> usize;
 }
 
-/// A cell on a line of its own.
+/// A cell and its merging count on a line of their own.
 #[repr(align(64))]
-struct Line(AtomicU64);
+struct Line(AtomicU64, AtomicU64);
 
 /// The host's cells: `count` of them, each on its own line, the calling hart set by the test ([`HostHarts::set_here`]) or named per call.
 pub struct HostHarts {
@@ -84,7 +90,7 @@ impl HostHarts {
     pub fn new(count: usize) -> HostHarts {
         HostHarts {
             cells: (0..count.max(1))
-                .map(|_| Line(AtomicU64::new(0)))
+                .map(|_| Line(AtomicU64::new(0), AtomicU64::new(0)))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             here: AtomicU64::new(0),
@@ -103,6 +109,9 @@ impl Harts for HostHarts {
     }
     fn cell(&self, i: usize) -> Option<&AtomicU64> {
         self.cells.get(i).map(|l| &l.0)
+    }
+    fn merging(&self, i: usize) -> Option<&AtomicU64> {
+        self.cells.get(i).map(|l| &l.1)
     }
     fn count(&self) -> usize {
         self.cells.len()
@@ -146,8 +155,10 @@ pub struct Commit {
     stocked: AtomicU64,
     /// Refusals summing the per-hart parts (no fill starts and no credit merges while one is up: see the module comment).
     summing: AtomicU64,
-    /// Fills and merges under way (from before a fill's or merge's look at `summing` to after its cell is stocked).
+    /// Fills under way (from before a fill's look at `summing` to after its cell is stocked; a merge marks its hart's `merging` word instead).
     filling: AtomicU64,
+    /// Drains under way (from before a cell is taken to after its stock is back in `charged`).
+    draining: AtomicU64,
     /// Moves under way (a sequence lock with `gen`: see the module comment).
     moving: AtomicU64,
     /// Moves ended.
@@ -168,6 +179,7 @@ impl Commit {
             stocked: AtomicU64::new(0),
             summing: AtomicU64::new(0),
             filling: AtomicU64::new(0),
+            draining: AtomicU64::new(0),
             moving: AtomicU64::new(0),
             gen: AtomicU64::new(0),
             missed: AtomicU64::new(0),
@@ -336,11 +348,17 @@ impl Commit {
         }
     }
 
-    /// Under the `summing` mark, after a drain: no fill or merge is under way and no stock is left, and none can appear until the mark is down,
+    /// Under the `summing` mark, after a drain: no fill, merge or drain is under way and no stock is left, and none can appear until the mark is down,
     /// so an add made after this look sees the exact count (a fill or merge that was under way has stocked its cell by the time `filling` reads
     /// 0, and the cells are read after it).
     fn settled(&self) -> bool {
-        self.filling.load(Ordering::SeqCst) == 0 && self.stock() == 0
+        self.filling.load(Ordering::SeqCst) == 0
+            && (0..self.harts.count())
+                .filter_map(|i| self.harts.merging(i))
+                .all(|m| m.load(Ordering::SeqCst) == 0)
+            && self.stock() == 0
+            // (read after the cells: a cell read empty by a drain that has not yet given its stock back is a drain under way here)
+            && self.draining.load(Ordering::SeqCst) == 0
     }
 
     /// Charge as much of `n` as the machine has room for, exactly (no stock: the heap's top-ups and repays, which are a batch or more); how
@@ -420,23 +438,28 @@ impl Commit {
         if n == 0 {
             return Charged::Stock;
         }
-        // (a merge marks itself in `filling` and then looks at `summing`, as a fill does: while a refusal sums, a credit goes to `charged`
-        // itself, and no stock is made behind the summer's look)
-        if let (Some(cell), true) = (self.harts.cell(hart), n < self.batch) {
+        // (a merge marks itself in its hart's `merging` word, on the hart's own line, and then looks at `summing`, as a fill does: while a
+        // refusal sums, a credit goes to `charged` itself, and no stock is made behind the summer's look)
+        if let (Some(cell), Some(mark), true) = (
+            self.harts.cell(hart),
+            self.harts.merging(hart),
+            n < self.batch,
+        ) {
             #[cfg(not(feature = "fault-commit-merge-unmarked"))]
-            self.filling.fetch_add(1, Ordering::SeqCst);
-            if self.summing.load(Ordering::SeqCst) == 0 {
-                let r = self.merge(cell, n);
-                #[cfg(not(feature = "fault-commit-merge-unmarked"))]
-                self.filling.fetch_sub(1, Ordering::SeqCst);
+            mark.fetch_add(1, Ordering::SeqCst);
+            let clear = self.summing.load(Ordering::SeqCst) == 0;
+            let r = clear.then(|| self.merge(cell, n));
+            #[cfg(not(feature = "fault-commit-merge-unmarked"))]
+            mark.fetch_sub(1, Ordering::SeqCst);
+            #[cfg(feature = "fault-commit-merge-unmarked")]
+            let _ = mark;
+            if let Some(r) = r {
                 if r == Charged::Stock {
                     // (a limit lowered under `charged` meanwhile: the stock is given back, as a fill's is)
                     self.recheck(cell);
                 }
                 return r;
             }
-            #[cfg(not(feature = "fault-commit-merge-unmarked"))]
-            self.filling.fetch_sub(1, Ordering::SeqCst);
         }
         self.charged.fetch_sub(n, Ordering::SeqCst);
         Charged::Counter
@@ -568,13 +591,19 @@ impl Commit {
         if cell.load(Ordering::Acquire) == 0 {
             return;
         }
-        let v = cell.swap(0, Ordering::AcqRel);
+        // (marked before the cell is taken, unmarked once its stock is back in `charged`: a summer that reads the cell empty meanwhile sees the
+        // drain under way, see the module comment)
+        #[cfg(not(feature = "fault-commit-drain-unmarked"))]
+        self.draining.fetch_add(1, Ordering::SeqCst);
+        let v = cell.swap(0, Ordering::SeqCst);
         if v != 0 {
             self.begin_move();
             self.charged.fetch_sub(amount(v), Ordering::SeqCst);
             self.restock(counted(v), 0);
             self.end_move();
         }
+        #[cfg(not(feature = "fault-commit-drain-unmarked"))]
+        self.draining.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Sum the per-hart parts into `charged`: every cell drained.

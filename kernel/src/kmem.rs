@@ -877,6 +877,9 @@ impl kcore::commit::Harts for KernelHarts {
     fn cell(&self, i: usize) -> Option<&AtomicU64> {
         (i < crate::percpu::count()).then(|| &crate::percpu::hart(i).commit_stock)
     }
+    fn merging(&self, i: usize) -> Option<&AtomicU64> {
+        (i < crate::percpu::count()).then(|| &crate::percpu::hart(i).commit_merging)
+    }
     fn count(&self) -> usize {
         crate::percpu::count()
     }

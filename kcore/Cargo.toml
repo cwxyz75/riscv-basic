@@ -141,7 +141,8 @@ fault-ledger-charge-no-remark = []
 # move begins after the cell's counted half is published: the pressure input reads `stocked` below zero) and `fault-machine-note-gives-up` (a note that
 # meets a move gives up: a move whose end does not note leaves the pressure cell stale), and `swapmap_concurrency` (shuttle) with
 # `fault-swapmap-sub-then-empty` (an area's last use given back, or its death, then the place emptied in a second step: a use taken between reads a freed
-# bitmap).
+# bitmap). The Opus re-review's: `commit_concurrency` (shuttle) must fail with `fault-commit-drain-unmarked` (a drain that takes a cell unmarked: a summer
+# that reads the cell empty before its stock is back in `charged` refuses a charge the exact count admits).
 fault-commit-no-sum = []
 fault-commit-lower-no-drain = []
 fault-commit-check-then-add = []
@@ -153,6 +154,7 @@ fault-commit-merge-unmarked = []
 fault-commit-flush-outside-move = []
 fault-machine-note-gives-up = []
 fault-swapmap-sub-then-empty = []
+fault-commit-drain-unmarked = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

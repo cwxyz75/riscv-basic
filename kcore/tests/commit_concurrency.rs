@@ -262,3 +262,29 @@ fn shuttle_flush_against_a_drain() {
 fn shuttle_note_against_a_quiet_move() {
     shuttle::check_pct(note_against_a_quiet_move, 20000, 3);
 }
+
+/// Two refusals summing at once (the Opus re-review): each drains, and one may read a cell the other has taken but not yet given back to
+/// `charged`. 92 is committed against a limit of 100 with hart 1's stock of 8; two charges of 4 both fit and both are admitted. Negative
+/// control `fault-commit-drain-unmarked` must fail it.
+#[cfg(shuttle)]
+fn two_refusals_against_a_drain() {
+    let c = Commit::new(Box::new(HostHarts::new(3)), 8);
+    c.set_ram(100);
+    c.charge_on(1, 1).unwrap(); // a fill: charged 9, hart 1 holds 8
+    c.charge_on(2, 91).unwrap(); // charged 100, committed 92
+    let c = Arc::new(c);
+    let b = {
+        let c = c.clone();
+        thread::spawn(move || c.charge_on(2, 4).is_ok())
+    };
+    let a = c.charge_on(0, 4).is_ok();
+    let b = b.join().unwrap();
+    assert!(a && b, "refused though 92 + 4 + 4 <= 100 (a {a}, b {b})");
+    assert_eq!(c.committed(), 100);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_two_refusals_against_a_drain() {
+    shuttle::check_pct(two_refusals_against_a_drain, 20000, 3);
+}

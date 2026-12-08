@@ -277,6 +277,7 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-merge-unmarked was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-merge-unmarked --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-flush-outside-move was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-flush-outside-move --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-machine-note-gives-up was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-machine-note-gives-up --test commit_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-commit-drain-unmarked was not caught by commit_concurrency (shuttle)' cargo test -p kcore --release --features fault-commit-drain-unmarked --test commit_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swapmap-sub-then-empty was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swapmap-sub-then-empty --test swapmap_concurrency --target-dir target/neg-shuttle
 
 # `os-models-shuttle` is two CI jobs since 2026-12-07 (`models (shuttle, controls)`: os-models-shuttle-controls; `models (shuttle, runs)`:

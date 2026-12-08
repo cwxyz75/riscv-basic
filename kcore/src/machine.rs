@@ -132,10 +132,8 @@ impl Machine {
     /// Charge `n` pages to the commit (a job's pages): `NoCommit` with nothing changed when the machine would pass its limit.
     pub fn charge(&self, n: u64) -> Result<(), JobError> {
         match self.commit.charge(n) {
-            Ok(Charged::Stock) => {
-                self.after();
-                Ok(())
-            }
+            // (from stock: no move, and nothing shared touched)
+            Ok(Charged::Stock) => Ok(()),
             Ok(Charged::Counter) => {
                 self.note();
                 Ok(())
@@ -397,13 +395,8 @@ impl Machine {
                     stored = Some(now);
                 }
                 None => {
-                    #[cfg(feature = "fault-machine-note-gives-up")]
-                    {
-                        // (the negative control: a note that meets a move gives up, trusting the move's end to note: not every move's does)
-                        return;
-                    }
-                    #[cfg(not(feature = "fault-machine-note-gives-up"))]
-                    if self.commit.miss() {
+                    // (the negative control: a note that meets a move gives up, trusting the move's end to note: not every move's does)
+                    if cfg!(feature = "fault-machine-note-gives-up") || self.commit.miss() {
                         return;
                     }
                     stored = None;

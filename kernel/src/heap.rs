@@ -390,10 +390,10 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
         // are atomics, so any hart may charge, whatever it holds, and no lock is taken but `PALLOC` for the leaf's floor, which comes after
         // every lock an allocation may be made under)
         if ordinary() < HEADROOM_LOW && !headroom_backing_off() {
-            rebalance_headroom();
             // (another hart was settling and this one left it to that one: with no headroom at all, the refill is paid for here, as a large
-            // run's is, so a class-R refill is never refused while the commit has room only because a settling hart was slow)
-            if CHARGED && ordinary() == 0 {
+            // run's is, so a class-R refill is never refused while the commit has room only because a settling hart was slow; a settling of
+            // this hart's own that came up short is not tried again)
+            if !rebalance_headroom() && CHARGED && ordinary() == 0 {
                 crate::kmem::machine().heap_top_up(acct().shortfall(HEADROOM_TARGET as u64));
             }
         }
@@ -1063,8 +1063,8 @@ pub fn service() {
 /// or what is above the target credited. With no lock (LGS2, OD341): each transfer between the commit and the account is one move of the
 /// machine's (`kcore::machine::Machine::heap_top_up` and its kin), which the frame ledger's audit waits out; one hart settles at a time (a
 /// hart that finds another settling leaves it to that one).
-fn rebalance_headroom() {
-    rebalance(false);
+fn rebalance_headroom() -> bool {
+    rebalance(false)
 }
 
 /// One hart settles at a time (`rebalance`): set while one does.
@@ -1145,15 +1145,15 @@ fn set_promised() {
 }
 
 /// The settling itself (see [`rebalance_headroom`]). `wait`: wait for another hart's to end and settle after it (a self-test that needs the
-/// headroom at its target); else leave it to that hart.
+/// headroom at its target); else leave it to that hart. `false` if it was left to another hart.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `paid <= want`, `have < target` where subtracted
-fn rebalance(wait: bool) {
+fn rebalance(wait: bool) -> bool {
     while REBALANCING
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         if !wait {
-            return;
+            return false;
         }
         core::hint::spin_loop();
     }
@@ -1209,6 +1209,7 @@ fn rebalance(wait: bool) {
         settle(moves);
     });
     REBALANCING.store(false, Ordering::Release);
+    true
 }
 
 /// Top the headroom up to its target now, whatever its low mark says (the boot self-test `slabs_refill_inline_without_a_pool`, which needs the

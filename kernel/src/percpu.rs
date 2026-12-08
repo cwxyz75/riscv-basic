@@ -339,6 +339,9 @@ pub struct PerHart {
     /// This hart's cell of the machine's commit counter (LGS2, OD341, `kcore::commit`): its stock of commit in the low half, the stock as last
     /// counted in the high half. Changed by one compare-and-swap or swap, mostly by this hart; another hart's drain takes it whole.
     pub commit_stock: AtomicU64,
+    /// Credits merging into this hart's cell now (LGS2, the Opus re-review: `kcore::commit`'s merge marks it, then looks for a summing refusal;
+    /// the summer reads every hart's). Beside the cell, so a credit writes only this hart's line.
+    pub commit_merging: AtomicU64,
     /// How deep this hart is inside an account path of the heap (LGS2: `heap::at_jobs`, `at_section_end`, `at_section_end_unledgered`, the
     /// rebalance), which take no `HEAP`: a take of `HEAP` inside one is counted (`heap::acct_takes`, `debug_stat` 354). Touched with
     /// interrupts off.
@@ -550,6 +553,7 @@ impl PerHart {
             nofail_depth: AtomicU32::new(0),
             promise_draw: AtomicBool::new(false),
             commit_stock: AtomicU64::new(0),
+            commit_merging: AtomicU64::new(0),
             acct_path: AtomicU32::new(0),
             transient_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),

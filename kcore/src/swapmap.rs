@@ -209,7 +209,19 @@ impl SwapMap {
     /// Give back `n` uses of the area at place `i`; the one who takes them to 0 on a dead area clears `present` in the same compare-and-swap
     /// (no use can be taken after it), then frees its bitmap and empties the place.
     fn drop_uses(&self, i: usize, p: &Place, n: u64) {
+        #[cfg(feature = "fault-swapmap-sub-then-empty")]
+        {
+            // (the negative control: the uses taken to 0 with a subtraction, the place emptied after it: a use taken between the two reads a
+            // freed bitmap and its give-back borrows through the word)
+            let now = p.state.fetch_sub(n, Ordering::AcqRel).wrapping_sub(n);
+            if uses(now) == 0 && !alive(now) {
+                crate::sync::spin_loop();
+                self.empty(i, p, now);
+            }
+        }
+        #[cfg(not(feature = "fault-swapmap-sub-then-empty"))]
         let mut w = p.state.load(Ordering::Acquire);
+        #[cfg(not(feature = "fault-swapmap-sub-then-empty"))]
         loop {
             debug_assert!(uses(w) >= n, "swap map: a use given back that was not held");
             let mut next = w.saturating_sub(n.min(uses(w)));
@@ -217,18 +229,6 @@ impl SwapMap {
             if last {
                 next &= !PRESENT;
             }
-            #[cfg(feature = "fault-swapmap-sub-then-empty")]
-            {
-                // (the negative control: the uses taken to 0 with a subtraction, the place emptied after it: a use taken between the two reads a
-                // freed bitmap and its give-back borrows through the word)
-                let now = p.state.fetch_sub(n, Ordering::AcqRel).wrapping_sub(n);
-                if uses(now) == 0 && !alive(now) {
-                    crate::sync::spin_loop();
-                    self.empty(i, p, now);
-                }
-                return;
-            }
-            #[cfg(not(feature = "fault-swapmap-sub-then-empty"))]
             match p
                 .state
                 .compare_exchange_weak(w, next, Ordering::AcqRel, Ordering::Acquire)
