@@ -1,0 +1,1044 @@
+//! The job ledger as hierarchical atomic counters with a per-hart stock (LGS1; OD313, OD340; KERNEL-V1-SPEC 4.7 as amended on 2026-12-06 item 1;
+//! Linux memcg's `page_counter` and `memcg_stock`). A pure model beside [`crate::job::Jobs`]: the kernel does not call it yet (LGS3 moves every charge
+//! and credit onto it and deletes `JOBS`).
+//!
+//! **Counters.** Each job's usage of each resource is an atomic ([`Ledger::counted`]): the job's own and everything below it, plus the stock held for
+//! it and for the jobs below it. A charge walks the job's ancestors and adds to each counter by a compare-and-swap that refuses to pass the level's
+//! limit, so no counter is ever above a limit that was in force when it was raised; a refusal at a level takes back what the walk added below it (all
+//! or nothing, J1). A limit is an atomic per resource, read in the compare-and-swap's loop; a limit lowered below a counter refuses further charges, and
+//! a credit always succeeds. No counter wraps (CNT1): a charge that would carry one past `u64::MAX` is refused, and a credit stops at 0.
+//!
+//! **Stock.** Each hart keeps [`STOCK_CELLS`] cells, each one word: a job, a stocked resource ([`STOCKED_RESOURCES`]: pages, objects, IPC bytes,
+//! kernel bytes) and an amount charged to the counters and not yet used. A charge the hart's cell covers takes it from the cell and touches nothing
+//! shared. A miss charges the request plus the resource's [`BATCH`] to the counters and keeps the batch in the cell (a request of a batch or more is
+//! charged exactly). A credit goes back to the hart's cell; past twice the batch the cell keeps a batch and the rest goes to the counters. Processes,
+//! threads, jobs, large pages and the two device resources are charged exactly; every charge and credit of `processes` is `SeqCst` (LGS3's lock-free
+//! NO_PROCESSES check reads it against the job head's `np_shown` bit, a store-load pair on both sides).
+//!
+//! **Who writes a cell.** Only its hart puts an amount in a cell or takes one from it (the kernel's hart with interrupts off). Any hart may *empty* a
+//! cell: it marks the cell busy by a compare-and-swap (the word keeps its job and amount), credits the amount to the job's counters, and stores the
+//! cell empty. A busy cell is left alone by its own hart; a drain that wants it waits until it is empty again (a few atomics: the busy section is
+//! non-preemptible, and no one waits while holding a cell busy): a job's death for as long as it takes, any other drain for at most a bound
+//! (`WAIT_SPINS`). The death's wait is what lets a job's record be freed: [`Ledger::free`] waits out every cell that names the job, so no credit to
+//! a freed or reused record is ever in flight.
+//!
+//! **Exact refusal.** When the counters refuse a charge at some level, every cell of that resource whose job is the level or below it is emptied, on
+//! every hart, with no IPI; the charge is then tried again, and refused only when it is refused at a level whose subtree was drained (so a few rounds
+//! at most, one per level of the chain). Draining the refusing level's whole subtree, not only the job's own cells and its ancestors', is what makes
+//! the refusal exact: a sibling's stock is counted at the common ancestor too. A refusal therefore never fails a charge that the exact ledger would
+//! allow (when nothing runs at the same time). [`Ledger::set_limits`] that lowers a stocked limit drains the job's subtree too, and while a counter
+//! is above its limit no credit is put in stock for a job at or below it ([`Ledger::credit`]), so a lowered limit refuses further charges, as today.
+//!
+//! **Exact report.** [`Ledger::usage`] is each counter less the cells held for the job and the jobs below it (a walk of every hart's cells; the info
+//! call is not a hot path).
+//!
+//! **Job records.** The slots are the caller's (`JobId` index, the job head's key, JBO1): [`Ledger::create`] fills a free slot the caller chose and
+//! charges the parent's `jobs`; [`Ledger::free`] drains the job's cells, credits the parent and resets the job's head in the same step. The job heads
+//! themselves are outside the ledger.
+//!
+//! Every operation may run on any hart at any time; it takes no lock and allocates nothing. Its cost is the job's depth in the tree, except a refusal,
+//! a lowering of a limit, a job's death and a report, which also walk every hart's cells (`STOCK_CELLS` words per hart).
+
+use crate::job::{IoResource, JobError, JobId, Limits, Resource, Usage, MAX_JOBS, UNLIMITED};
+use crate::sync::{spin_loop, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use alloc::vec::Vec;
+
+/// The resources kept in stock (OD313): the four charged on hot paths. Their index here is the cell's resource field.
+pub const STOCKED_RESOURCES: [Resource; STOCKED] = [
+    Resource::Pages,
+    Resource::Objects,
+    Resource::IpcBytes,
+    Resource::KernelBytes,
+];
+/// How many resources are kept in stock.
+pub const STOCKED: usize = 4;
+/// The batch a miss charges beyond the request, per stocked resource (OD340): 64 pages (Linux's `MEMCG_CHARGE_BATCH`), 64 objects, 64 KiB of IPC
+/// bytes and 64 KiB of kernel bytes. A cell holds at most twice its resource's batch.
+pub const BATCH: [u64; STOCKED] = [64, 64, 64 * 1024, 64 * 1024];
+/// Cells per hart (OD340): four jobs' worth of the four stocked resources.
+pub const STOCK_CELLS: usize = 16;
+
+/// A ledger's shape: how many job slots, how many cells per hart, and the batches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Config {
+    pub jobs: usize,
+    pub cells: usize,
+    pub batch: [u64; STOCKED],
+}
+
+impl Config {
+    /// The kernel's: `MAX_JOBS` slots, [`STOCK_CELLS`] cells, [`BATCH`].
+    pub const KERNEL: Config = Config {
+        jobs: MAX_JOBS,
+        cells: STOCK_CELLS,
+        batch: BATCH,
+    };
+}
+
+/// The eight resources of `Limits` and `Usage`, then the two device resources: the counters' order.
+const RESOURCES: [Resource; 8] = [
+    Resource::Processes,
+    Resource::Threads,
+    Resource::Pages,
+    Resource::Jobs,
+    Resource::Objects,
+    Resource::IpcBytes,
+    Resource::KernelBytes,
+    Resource::LargePages,
+];
+const COUNTERS: usize = 10;
+const PROCESSES: usize = 0;
+const JOBS: usize = 3;
+
+const fn counter(r: Resource) -> usize {
+    match r {
+        Resource::Processes => PROCESSES,
+        Resource::Threads => 1,
+        Resource::Pages => 2,
+        Resource::Jobs => JOBS,
+        Resource::Objects => 4,
+        Resource::IpcBytes => 5,
+        Resource::KernelBytes => 6,
+        Resource::LargePages => 7,
+    }
+}
+
+const fn io_counter(r: IoResource) -> usize {
+    match r {
+        IoResource::MappedPages => 8,
+        IoResource::Vectors => 9,
+    }
+}
+
+/// The stock index of `r`, if it is kept in stock.
+pub const fn stock_index(r: Resource) -> Option<usize> {
+    match r {
+        Resource::Pages => Some(0),
+        Resource::Objects => Some(1),
+        Resource::IpcBytes => Some(2),
+        Resource::KernelBytes => Some(3),
+        _ => None,
+    }
+}
+
+/// The counter of stock index `s`.
+const fn stock_counter(s: usize) -> usize {
+    match s {
+        0 => counter(Resource::Pages),
+        1 => counter(Resource::Objects),
+        2 => counter(Resource::IpcBytes),
+        _ => counter(Resource::KernelBytes),
+    }
+}
+
+/// The orderings of counter `k`: `processes` is `SeqCst` throughout (LGS3's NO_PROCESSES check), every other counter acquire and release.
+const fn orderings(k: usize) -> (Ordering, Ordering) {
+    if k == PROCESSES {
+        (Ordering::SeqCst, Ordering::SeqCst)
+    } else {
+        (Ordering::AcqRel, Ordering::Acquire)
+    }
+}
+
+/// How many times a drain other than a death looks again at a cell another hart has busy before it leaves it (OD340). The busy section is a credit
+/// walk with interrupts off, so on a running hart it ends long before; the bound only keeps a refusal from waiting on a hart its hypervisor stopped.
+/// Under loom it is 3: loom cannot explore two threads waiting on a third's flag with no bound (any such model exceeds its branches).
+#[cfg(not(loom))]
+const WAIT_SPINS: u32 = 1 << 20;
+#[cfg(loom)]
+const WAIT_SPINS: u32 = 3;
+
+// A cell's word: bits 0..32 the amount, 32..34 the stock index, 34 busy, 35..64 the job's index (`NO_JOB`: the cell is empty).
+const AMOUNT: u64 = 0xffff_ffff;
+const RES_SHIFT: u32 = 32;
+const RES_MASK: u64 = 0b11;
+const BUSY: u64 = 1 << 34;
+const JOB_SHIFT: u32 = 35;
+const NO_JOB: u64 = (1 << 29) - 1;
+const EMPTY: u64 = NO_JOB << JOB_SHIFT;
+// (every slot fits the job field with `NO_JOB` to spare; a batch is clamped so that twice it fits the amount)
+const _: () = assert!((MAX_JOBS as u64) < NO_JOB);
+const _: () = assert!(STOCKED as u64 <= RES_MASK + 1);
+
+const fn word(job: u32, s: usize, amount: u64) -> u64 {
+    ((job as u64) << JOB_SHIFT) | (((s as u64) & RES_MASK) << RES_SHIFT) | (amount & AMOUNT)
+}
+const fn job_of(w: u64) -> u64 {
+    w >> JOB_SHIFT
+}
+const fn res_of(w: u64) -> usize {
+    ((w >> RES_SHIFT) & RES_MASK) as usize
+}
+const fn amount_of(w: u64) -> u64 {
+    w & AMOUNT
+}
+/// `w` with its amount replaced (the job and resource kept, not busy).
+const fn with_amount(w: u64, amount: u64) -> u64 {
+    (w & !AMOUNT & !BUSY) | (amount & AMOUNT)
+}
+
+/// An assertion that is `debug_assert!` in the kernel and a hard `assert!` under the model checkers, whose tests run optimised.
+macro_rules! model_assert {
+    ($($t:tt)*) => {
+        #[cfg(any(loom, shuttle))]
+        assert!($($t)*);
+        #[cfg(not(any(loom, shuttle)))]
+        debug_assert!($($t)*);
+    };
+}
+
+/// Take `n` from `a`, stopping at 0 (CNT1: no counter wraps); the value before.
+fn sub_saturating(a: &AtomicU64, n: u64, rmw: Ordering, load: Ordering) -> u64 {
+    let mut v = a.load(load);
+    loop {
+        match a.compare_exchange(v, v.saturating_sub(n), rmw, load) {
+            Ok(was) => return was,
+            Err(now) => v = now,
+        }
+    }
+}
+
+/// A stock take's store: a compare-and-swap of the cell from `w` to `new` (the cell's current word on a failure).
+fn take_word(cell: &AtomicU64, w: u64, new: u64) -> Result<(), u64> {
+    if cfg!(feature = "fault-ledger-take-store") {
+        // (the negative control: a take that stores what it read less the request; a drain between the read and the store is undone, and its amount
+        // is both in the cell and credited)
+        cell.store(new, Ordering::SeqCst);
+        return Ok(());
+    }
+    cell.compare_exchange(w, new, Ordering::SeqCst, Ordering::Acquire)
+        .map(|_| ())
+}
+
+/// One job's record.
+struct Rec {
+    live: AtomicBool,
+    /// The parent's index plus one (0: none, the root or a free slot). Written by `create` before `live` and cleared by `free` after it.
+    parent: AtomicU32,
+    /// The counters (the job and everything below it, and the stock held for them).
+    used: [AtomicU64; COUNTERS],
+    /// The effective limits (`Limits::effective`, and the two device limits).
+    limit: [AtomicU64; COUNTERS],
+    /// The cells, on every hart, that name this job or a job below it, raised before a cell is filled and lowered once its amount is credited: never
+    /// below the cells that hold an amount, so 0 lets a refusal skip the walk of the cells.
+    held: AtomicU64,
+    /// A lowering of a stocked limit left a counter above it (`set_limits`); counted in `Ledger::over`.
+    over: AtomicBool,
+}
+
+impl Rec {
+    /// A free record at the end of `recs` (a frame of its own: a record is 176 bytes, KT13).
+    #[inline(never)]
+    fn push(recs: &mut Vec<Rec>) {
+        recs.push(Rec::new());
+    }
+
+    fn new() -> Rec {
+        Rec {
+            live: AtomicBool::new(false),
+            parent: AtomicU32::new(0),
+            used: core::array::from_fn(|_| AtomicU64::new(0)),
+            limit: core::array::from_fn(|_| AtomicU64::new(UNLIMITED)),
+            held: AtomicU64::new(0),
+            over: AtomicBool::new(false),
+        }
+    }
+}
+
+/// One hart's stock (a cache line of its own for the hart's statistics; the cells are their own allocation).
+#[repr(align(64))]
+struct Stock {
+    cells: Vec<AtomicU64>,
+    /// The next cell to evict (the hart's own).
+    victim: AtomicUsize,
+    /// Walks of the shared counters this hart made (`touches`).
+    touches: AtomicU64,
+}
+
+/// Which cells a drain empties.
+#[derive(Clone, Copy)]
+enum Scope {
+    /// Cells of the job `root` or of a job below it; of one stock index, or of all.
+    Subtree(u32, Option<usize>),
+    /// Cells naming exactly this job (its death).
+    Job(u32),
+    /// Every cell of one hart.
+    Hart(usize),
+}
+
+/// The ledger (see the module comment).
+pub struct Ledger {
+    recs: Vec<Rec>,
+    harts: Vec<Stock>,
+    batch: [u64; STOCKED],
+    /// How many records have `over` set: 0 lets a credit put its amount in stock without looking at the chain's limits.
+    over: AtomicU64,
+}
+
+impl Ledger {
+    /// A ledger for `harts` harts with only the root job (live, unlimited).
+    pub fn new(harts: usize, config: Config) -> Ledger {
+        let mut recs = Vec::with_capacity(config.jobs.max(1));
+        for _ in 0..config.jobs.max(1) {
+            Rec::push(&mut recs);
+        }
+        if let Some(root) = recs.first() {
+            root.live.store(true, Ordering::Release);
+        }
+        let mut stocks = Vec::with_capacity(harts);
+        for _ in 0..harts {
+            let mut cells = Vec::with_capacity(config.cells);
+            for _ in 0..config.cells {
+                cells.push(AtomicU64::new(EMPTY));
+            }
+            stocks.push(Stock {
+                cells,
+                victim: AtomicUsize::new(0),
+                touches: AtomicU64::new(0),
+            });
+        }
+        // (a cell holds at most twice a batch, which must fit its amount field; a batch of 0 would stock nothing and is made 1)
+        let batch = config.batch.map(|b| b.clamp(1, AMOUNT / 2));
+        Ledger {
+            recs,
+            harts: stocks,
+            batch,
+            over: AtomicU64::new(0),
+        }
+    }
+
+    /// The harts the ledger keeps stock for.
+    pub fn harts(&self) -> usize {
+        self.harts.len()
+    }
+
+    fn rec(&self, i: u32) -> Option<&Rec> {
+        self.recs.get(i as usize)
+    }
+
+    fn live_rec(&self, id: JobId) -> Option<&Rec> {
+        self.rec(id.index())
+            .filter(|r| r.live.load(Ordering::Acquire))
+    }
+
+    /// Whether `id` names a live job.
+    pub fn exists(&self, id: JobId) -> bool {
+        self.live_rec(id).is_some()
+    }
+
+    fn parent_of(&self, i: u32) -> Option<u32> {
+        self.rec(i)?.parent.load(Ordering::Acquire).checked_sub(1)
+    }
+
+    /// Whether job `j` is `anc` or below it. Bounded by the table (a walk that meets a slot freed and reused meanwhile cannot loop).
+    fn within(&self, j: u32, anc: u32) -> bool {
+        let mut cur = j;
+        for _ in 0..=self.recs.len() {
+            if cur == anc {
+                return true;
+            }
+            match self.parent_of(cur) {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// Count a walk of the shared counters by `hart` (the host count of LGS1's acceptance). Not counted under the model checkers (one more atomic).
+    fn touch(&self, hart: usize) {
+        #[cfg(not(any(loom, shuttle)))]
+        if let Some(s) = self.harts.get(hart) {
+            s.touches.fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(any(loom, shuttle))]
+        let _ = hart;
+    }
+
+    /// Walks of the shared counters made by `hart` so far (charges, credits and the cells' counts, each walk once).
+    pub fn touches(&self, hart: usize) -> u64 {
+        self.harts
+            .get(hart)
+            .map_or(0, |s| s.touches.load(Ordering::Relaxed))
+    }
+
+    /// Add `n` to counter `k` of `i` and every ancestor, refusing at the first level it would carry past its limit (or past `u64::MAX`, CNT1); a
+    /// refusal takes back what was added below the refusing level, whose index it returns.
+    fn chain_charge(&self, i: u32, k: usize, n: u64) -> Result<(), u32> {
+        let (rmw, load) = orderings(k);
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            let (Some(rec), next) = (self.rec(c), self.parent_of(c)) else {
+                self.undo(i, c, k, n);
+                return Err(c);
+            };
+            let (Some(used), Some(limit)) = (rec.used.get(k), rec.limit.get(k)) else {
+                self.undo(i, c, k, n);
+                return Err(c);
+            };
+            #[cfg(feature = "fault-ledger-check-then-add")]
+            {
+                // (the negative control: look, then add; two charges that both looked pass the limit together)
+                let v = used.load(load);
+                let lim = limit.load(load);
+                if v.checked_add(n).is_none_or(|s| lim != UNLIMITED && s > lim) {
+                    self.undo(i, c, k, n);
+                    return Err(c);
+                }
+                used.fetch_add(n, rmw);
+            }
+            #[cfg(not(feature = "fault-ledger-check-then-add"))]
+            {
+                let mut v = used.load(load);
+                loop {
+                    let lim = limit.load(load);
+                    let Some(s) = v.checked_add(n).filter(|&s| lim == UNLIMITED || s <= lim) else {
+                        self.undo(i, c, k, n);
+                        return Err(c);
+                    };
+                    match used.compare_exchange(v, s, rmw, load) {
+                        Ok(_) => break,
+                        Err(now) => v = now,
+                    }
+                }
+            }
+            cur = next;
+        }
+        Ok(())
+    }
+
+    /// Take `n` back from counter `k` of `i` and its ancestors below `stop` (a refused `chain_charge`'s rollback).
+    fn undo(&self, i: u32, stop: u32, k: usize, n: u64) {
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            if c == stop {
+                return;
+            }
+            let next = self.parent_of(c);
+            self.sub(c, k, n);
+            cur = next;
+        }
+    }
+
+    fn sub(&self, c: u32, k: usize, n: u64) {
+        let (rmw, load) = orderings(k);
+        if let Some(used) = self.rec(c).and_then(|r| r.used.get(k)) {
+            let was = sub_saturating(used, n, rmw, load);
+            model_assert!(was >= n, "a credit of more than was charged");
+        }
+    }
+
+    /// Credit `n` of counter `k` to `i` and every ancestor. Each level's parent is read before its counter moves.
+    fn chain_credit(&self, i: u32, k: usize, n: u64) {
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            model_assert!(
+                self.rec(c).is_some_and(|r| r.live.load(Ordering::Acquire)),
+                "a credit to a freed job"
+            );
+            let next = self.parent_of(c);
+            self.sub(c, k, n);
+            cur = next;
+        }
+        if self.over.load(Ordering::SeqCst) > 0 {
+            self.clear_over(i);
+        }
+    }
+
+    /// A cell for `i` is about to be filled: `held` up along the chain.
+    fn held_up(&self, i: u32) {
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            let next = self.parent_of(c);
+            if let Some(r) = self.rec(c) {
+                r.held.fetch_add(1, Ordering::AcqRel);
+            }
+            cur = next;
+        }
+    }
+
+    /// A cell for `i` was emptied (its amount credited): `held` down along the chain.
+    fn held_down(&self, i: u32) {
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            let next = self.parent_of(c);
+            if let Some(r) = self.rec(c) {
+                let was = sub_saturating(&r.held, 1, Ordering::AcqRel, Ordering::Acquire);
+                model_assert!(was > 0, "a cell's count below 0");
+            }
+            cur = next;
+        }
+    }
+
+    /// Whether some level of `i`'s chain has counter `k` above its limit (a lowered limit): no stock of `k` may be put in a cell for `i`.
+    fn chain_over(&self, i: u32, k: usize) -> bool {
+        // (`SeqCst`: `recheck`'s look after the mark of a lowering must see the lowered limit)
+        let load = Ordering::SeqCst;
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            let Some(r) = self.rec(c) else { return false };
+            let (Some(u), Some(l)) = (r.used.get(k), r.limit.get(k)) else {
+                return false;
+            };
+            let lim = l.load(load);
+            if lim != UNLIMITED && u.load(load) > lim {
+                return true;
+            }
+            cur = self.parent_of(c);
+        }
+        false
+    }
+
+    /// Whether record `c` has any stocked counter above its limit.
+    fn rec_over(&self, c: u32) -> bool {
+        let Some(r) = self.rec(c) else { return false };
+        (0..STOCKED).any(|s| {
+            let k = stock_counter(s);
+            let (Some(u), Some(l)) = (r.used.get(k), r.limit.get(k)) else {
+                return false;
+            };
+            let lim = l.load(Ordering::SeqCst);
+            lim != UNLIMITED && u.load(Ordering::SeqCst) > lim
+        })
+    }
+
+    /// Clear the `over` mark of every level of `i`'s chain that is back within its limits.
+    fn clear_over(&self, i: u32) {
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            let next = self.parent_of(c);
+            if let Some(r) = self.rec(c) {
+                if r.over.load(Ordering::SeqCst)
+                    && !self.rec_over(c)
+                    && r.over
+                        .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                {
+                    self.over.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            cur = next;
+        }
+    }
+
+    /// May stock of counter `k` be put in a cell for `i`? Not while a level of its chain is above its limit. Free of shared writes when no record
+    /// is marked `over`.
+    fn may_stock(&self, i: u32, k: usize) -> bool {
+        self.over.load(Ordering::SeqCst) == 0 || !self.chain_over(i, k)
+    }
+
+    /// Empty one cell whose word was `w` (not busy, naming a job): mark it busy, credit its amount, lower `held`, store it empty. False when the cell
+    /// changed first.
+    fn empty_cell(&self, hart: usize, cell: &AtomicU64, w: u64) -> bool {
+        #[cfg(feature = "fault-ledger-take-no-busy")]
+        {
+            // (the negative control: the cell emptied at once and its amount credited after; a job's death between the two sees no cell, frees the
+            // record, and the credit lands on a freed record)
+            if cell
+                .compare_exchange(w, EMPTY, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return false;
+            }
+            self.give_back(hart, w);
+            true
+        }
+        #[cfg(not(feature = "fault-ledger-take-no-busy"))]
+        {
+            if cell
+                .compare_exchange(w, w | BUSY, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return false;
+            }
+            self.give_back(hart, w);
+            cell.store(EMPTY, Ordering::SeqCst);
+            true
+        }
+    }
+
+    /// Credit a taken cell's amount to its job's counters and lower its job's `held`.
+    #[allow(clippy::cast_possible_truncation)] // INVARIANT: a cell's job field holds a slot index below `MAX_JOBS` (not `NO_JOB`: callers check)
+    fn give_back(&self, hart: usize, w: u64) {
+        let j = job_of(w) as u32;
+        let amount = amount_of(w);
+        if amount > 0 {
+            self.touch(hart);
+            self.chain_credit(j, stock_counter(res_of(w)), amount);
+        }
+        self.touch(hart);
+        self.held_down(j);
+    }
+
+    fn covers(&self, scope: Scope, w: u64) -> bool {
+        let j = job_of(w);
+        if j == NO_JOB {
+            return false;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        // INVARIANT: not NO_JOB, so a slot index below MAX_JOBS
+        let j = j as u32;
+        match scope {
+            Scope::Subtree(root, s) => s.is_none_or(|s| res_of(w) == s) && self.within(j, root),
+            Scope::Job(i) => j == i,
+            Scope::Hart(_) => true,
+        }
+    }
+
+    /// Empty every cell of `scope`, on every hart (or on one). A cell another hart has busy is waited out: by a job's death (`Scope::Job`) until it is
+    /// empty, by any other drain for at most `WAIT_SPINS` looks.
+    fn drain(&self, hart: usize, scope: Scope) {
+        if let Scope::Subtree(root, _) = scope {
+            if self
+                .rec(root)
+                .is_none_or(|r| r.held.load(Ordering::SeqCst) == 0)
+            {
+                return; // (no cell names the job or a job below it)
+            }
+        }
+        for (h, stock) in self.harts.iter().enumerate() {
+            if let Scope::Hart(only) = scope {
+                if h != only {
+                    continue;
+                }
+            }
+            for cell in &stock.cells {
+                let mut spins = 0u32;
+                loop {
+                    let w = cell.load(Ordering::SeqCst);
+                    if !self.covers(scope, w) {
+                        break;
+                    }
+                    if w & BUSY != 0 {
+                        // (another hart is crediting it, a few atomics with interrupts off: a death waits for it to finish, since the credit
+                        // reaches the record; any other drain waits up to `WAIT_SPINS`, so that a refusal retries with the amount on the counters,
+                        // and past that leaves it)
+                        if matches!(scope, Scope::Job(_)) || spins < WAIT_SPINS {
+                            spins = spins.saturating_add(1);
+                            spin_loop();
+                            continue;
+                        }
+                        break;
+                    }
+                    if self.empty_cell(hart, cell, w) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The hart's cell for job `i` and stock index `s`, and its word (at most one: only the hart fills its cells, and it merges into an existing one).
+    fn own_cell(&self, hart: usize, i: u32, s: usize) -> Option<(&AtomicU64, u64)> {
+        let stock = self.harts.get(hart)?;
+        stock.cells.iter().find_map(|c| {
+            let w = c.load(Ordering::Acquire);
+            (w & BUSY == 0 && job_of(w) == u64::from(i) && res_of(w) == s).then_some((c, w))
+        })
+    }
+
+    /// Take `n` from the hart's cell for `i`, `s`: true on a hit.
+    fn take(&self, hart: usize, i: u32, s: usize, n: u64) -> bool {
+        let Some((cell, mut w)) = self.own_cell(hart, i, s) else {
+            return false;
+        };
+        loop {
+            if w & BUSY != 0 || job_of(w) != u64::from(i) || res_of(w) != s {
+                return false; // (emptied by a drain meanwhile)
+            }
+            let a = amount_of(w);
+            if a < n {
+                return false;
+            }
+            match take_word(cell, w, with_amount(w, a.saturating_sub(n))) {
+                Ok(()) => return true,
+                Err(now) => w = now,
+            }
+        }
+    }
+
+    /// Put `amount` of stock index `s` (already charged to the counters) in the hart's cells for `i`: merged into its cell (past the cap, a batch is
+    /// kept and the rest credited), or in an empty cell, or in place of the next victim (whose amount is credited); with every cell busy, or a limit
+    /// of the chain lowered below its counter, it is credited.
+    fn stock(&self, hart: usize, i: u32, s: usize, amount: u64) {
+        if amount == 0 {
+            return;
+        }
+        let k = stock_counter(s);
+        if hart >= self.harts.len() || !self.may_stock(i, k) {
+            self.touch(hart);
+            self.chain_credit(i, k, amount);
+            return;
+        }
+        if self.merge(hart, i, s, amount) {
+            self.recheck(hart, i, s);
+            return;
+        }
+        let b = self.batch.get(s).copied().unwrap_or(1);
+        let (keep, excess) = if amount > b.saturating_mul(2) {
+            (b, amount.saturating_sub(b))
+        } else {
+            (amount, 0)
+        };
+        if excess > 0 {
+            self.touch(hart);
+            self.chain_credit(i, k, excess);
+        }
+        self.touch(hart);
+        self.held_up(i);
+        if self.place(hart, word(i, s, keep)) {
+            self.recheck(hart, i, s);
+        } else {
+            // (every cell busy with a drain: the amount goes back)
+            self.touch(hart);
+            self.chain_credit(i, k, keep);
+            self.touch(hart);
+            self.held_down(i);
+        }
+    }
+
+    /// Merge `amount` into the hart's cell for `i`, `s`, if it has one: past twice the batch the cell keeps a batch and the rest is credited.
+    fn merge(&self, hart: usize, i: u32, s: usize, amount: u64) -> bool {
+        let b = self.batch.get(s).copied().unwrap_or(1);
+        while let Some((cell, w)) = self.own_cell(hart, i, s) {
+            let sum = amount_of(w).saturating_add(amount);
+            let keep = if sum <= b.saturating_mul(2) { sum } else { b };
+            if cell
+                .compare_exchange(w, with_amount(w, keep), Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+            {
+                if keep < sum {
+                    self.touch(hart);
+                    self.chain_credit(i, stock_counter(s), sum.saturating_sub(keep));
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Put the cell word `new` in one of the hart's cells: an empty one (only this hart fills its cells, so one it saw empty stays empty), or the next
+    /// victim that is not busy, whose amount is credited first. False when every cell is busy.
+    fn place(&self, hart: usize, new: u64) -> bool {
+        let Some(stock) = self.harts.get(hart) else {
+            return false;
+        };
+        for cell in &stock.cells {
+            if cell
+                .compare_exchange(EMPTY, new, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        let n = stock.cells.len();
+        let start = stock.victim.load(Ordering::Relaxed);
+        for t in 0..n {
+            let at = start.wrapping_add(t).checked_rem(n).unwrap_or(0);
+            let Some(cell) = stock.cells.get(at) else {
+                continue;
+            };
+            let w = cell.load(Ordering::SeqCst);
+            if w & BUSY != 0 {
+                continue;
+            }
+            if cell
+                .compare_exchange(w, w | BUSY, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+            {
+                if job_of(w) != NO_JOB {
+                    self.give_back(hart, w);
+                }
+                cell.store(new, Ordering::SeqCst);
+                stock.victim.store(at.wrapping_add(1), Ordering::Relaxed);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// After a cell for `i` was filled: if a lowering of a limit began meanwhile (its mark is raised before its drain, and this look is after the
+    /// fill, both `SeqCst`), and the chain is now above a limit, the cell is emptied again; either this look or the lowering's drain sees the other.
+    fn recheck(&self, hart: usize, i: u32, s: usize) {
+        if self.over.load(Ordering::SeqCst) == 0 || !self.chain_over(i, stock_counter(s)) {
+            return;
+        }
+        if let Some((cell, w)) = self.own_cell(hart, i, s) {
+            let _ = self.empty_cell(hart, cell, w);
+        }
+    }
+
+    /// Charge `n` of `r` to `id` and every ancestor, all or nothing, on `hart`. From the hart's stock when it covers the charge; otherwise the counters
+    /// (with a batch for the stock when it fits); a refusal of the counters drains the refusing level's subtree on every hart and tries again, and
+    /// is answered (`Exceeded`) only when the counters still refuse.
+    pub fn charge(&self, hart: usize, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
+        if !self.exists(id) {
+            return Err(JobError::NoSuchJob);
+        }
+        let i = id.index();
+        let k = counter(r);
+        let Some(s) = stock_index(r) else {
+            self.touch(hart);
+            return self.chain_charge(i, k, n).map_err(|_| JobError::Exceeded);
+        };
+        if n > 0 && self.take(hart, i, s, n) {
+            return Ok(());
+        }
+        let b = self.batch.get(s).copied().unwrap_or(1);
+        if n > 0 && n < b && hart < self.harts.len() {
+            self.touch(hart);
+            // (n < b, a batch fits 32 bits: no overflow)
+            if self.chain_charge(i, k, n.saturating_add(b)).is_ok() {
+                self.stock(hart, i, s, b);
+                return Ok(());
+            }
+        }
+        self.charge_exact(hart, i, k, s, n)
+    }
+
+    /// The exact charge with drain before refusal (see `charge`).
+    fn charge_exact(
+        &self,
+        hart: usize,
+        i: u32,
+        k: usize,
+        s: usize,
+        n: u64,
+    ) -> Result<(), JobError> {
+        let mut drained: Option<u32> = None;
+        loop {
+            self.touch(hart);
+            let at = match self.chain_charge(i, k, n) {
+                Ok(()) => return Ok(()),
+                Err(at) => at,
+            };
+            if cfg!(feature = "fault-ledger-no-drain") {
+                return Err(JobError::Exceeded);
+            }
+            // (`at` and `drained` are both on the chain: refused at or below a level already drained is final)
+            if drained.is_some_and(|d| self.within(at, d)) {
+                return Err(JobError::Exceeded);
+            }
+            self.drain(hart, Scope::Subtree(at, Some(s)));
+            drained = Some(at);
+        }
+    }
+
+    /// Give back `n` of `r` that a charge to `id` took, on `hart` (J2: once, by the caller's bookkeeping): into the hart's cell for the job when it
+    /// is stocked (past twice the batch the cell keeps a batch and the rest goes to the counters), else to the counters.
+    pub fn credit(&self, hart: usize, id: JobId, r: Resource, n: u64) {
+        if n == 0 {
+            return;
+        }
+        model_assert!(self.exists(id), "a credit to a job that is gone");
+        let i = id.index();
+        let k = counter(r);
+        match stock_index(r) {
+            Some(s) if hart < self.harts.len() => self.stock(hart, i, s, n),
+            _ => {
+                self.touch(hart);
+                self.chain_credit(i, k, n);
+            }
+        }
+    }
+
+    /// Charge `n` of device resource `r` to `id` and every ancestor, all or nothing (exact: not stocked).
+    pub fn charge_io(&self, id: JobId, r: IoResource, n: u64) -> Result<(), JobError> {
+        if !self.exists(id) {
+            return Err(JobError::NoSuchJob);
+        }
+        self.chain_charge(id.index(), io_counter(r), n)
+            .map_err(|_| JobError::Exceeded)
+    }
+
+    /// Give back what `charge_io` took.
+    pub fn credit_io(&self, id: JobId, r: IoResource, n: u64) {
+        if n > 0 {
+            self.chain_credit(id.index(), io_counter(r), n);
+        }
+    }
+
+    /// Fill slot `id` (free; chosen by the caller, which owns the slots) as a child of `parent` with `limits`, charging one job to the parent and
+    /// every ancestor (`Exceeded` when one is at its limit on jobs; nothing changes then). `NoSuchJob` for a parent that is not live,
+    /// `TooManyJobs` for a slot outside the table or already live.
+    pub fn create(
+        &self,
+        hart: usize,
+        id: JobId,
+        parent: JobId,
+        limits: &Limits,
+    ) -> Result<(), JobError> {
+        if !self.exists(parent) {
+            return Err(JobError::NoSuchJob);
+        }
+        let Some(rec) = self.rec(id.index()) else {
+            return Err(JobError::TooManyJobs);
+        };
+        if rec.live.load(Ordering::Acquire) || id == JobId::ROOT {
+            return Err(JobError::TooManyJobs);
+        }
+        self.touch(hart);
+        self.chain_charge(parent.index(), JOBS, 1)
+            .map_err(|_| JobError::Exceeded)?;
+        for u in &rec.used {
+            model_assert!(u.load(Ordering::Acquire) == 0, "a free slot with usage");
+        }
+        model_assert!(
+            rec.held.load(Ordering::Acquire) == 0,
+            "a free slot with stock"
+        );
+        self.store_limits(rec, limits);
+        rec.parent
+            .store(parent.index().saturating_add(1), Ordering::Release);
+        rec.live.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Store `limits` in `rec`; true when a stocked limit went down.
+    fn store_limits(&self, rec: &Rec, limits: &Limits) -> bool {
+        let mut lowered = false;
+        for r in RESOURCES {
+            let k = counter(r);
+            if let Some(l) = rec.limit.get(k) {
+                let new = limits.effective(r);
+                let old = l.swap(new, Ordering::SeqCst);
+                lowered |= stock_index(r).is_some() && new < old;
+            }
+        }
+        for (r, new) in [
+            (IoResource::MappedPages, limits.io_pages),
+            (IoResource::Vectors, limits.io_vectors),
+        ] {
+            if let Some(l) = rec.limit.get(io_counter(r)) {
+                l.store(new, Ordering::SeqCst);
+            }
+        }
+        lowered
+    }
+
+    /// Change `id`'s limits (usage above a new limit is not an error: later charges are refused until it is back under). A stocked limit lowered
+    /// drains the stock of the job and every job below it, and while a counter of the chain is above its limit no credit is put in stock below it.
+    pub fn set_limits(&self, hart: usize, id: JobId, limits: &Limits) -> Result<(), JobError> {
+        let rec = self.live_rec(id).ok_or(JobError::NoSuchJob)?;
+        let i = id.index();
+        // (marked before the limits move and before the drain: a credit that fills a cell after this mark looks again, `recheck`)
+        let marked = rec
+            .over
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if marked {
+            self.over.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.store_limits(rec, limits) {
+            self.drain(hart, Scope::Subtree(i, None));
+        }
+        self.clear_over(i);
+        Ok(())
+    }
+
+    /// Empty every cell, on every hart, of `id` and the jobs below it (what a lowered limit does; a debug or administrative drain).
+    pub fn drain_job(&self, hart: usize, id: JobId) {
+        self.drain(hart, Scope::Subtree(id.index(), None));
+    }
+
+    /// Empty every cell of hart `of` (a hart going offline), from `hart`.
+    pub fn drain_hart(&self, hart: usize, of: usize) {
+        self.drain(hart, Scope::Hart(of));
+    }
+
+    /// Job `id`'s last use is gone (no charge to it can start): its cells are emptied on every hart (waiting out any another hart is crediting),
+    /// its record freed, one job credited to its parent and every ancestor, and its head reset (JBO1) in the same step. Its usage is 0 by then
+    /// (debug-asserted, as `Jobs::release` does). The root is never freed.
+    pub fn free(&self, hart: usize, id: JobId, heads: Option<&crate::jobhead::JobHeads>) {
+        if id == JobId::ROOT {
+            return;
+        }
+        let i = id.index();
+        let Some(rec) = self.live_rec(id) else { return };
+        self.drain(hart, Scope::Job(i));
+        for u in &rec.used {
+            model_assert!(u.load(Ordering::SeqCst) == 0, "a freed job still has usage");
+        }
+        model_assert!(
+            rec.held.load(Ordering::SeqCst) == 0,
+            "a freed job still has stock"
+        );
+        if rec
+            .over
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            self.over.fetch_sub(1, Ordering::SeqCst);
+        }
+        let parent = self.parent_of(i);
+        rec.live.store(false, Ordering::Release);
+        rec.parent.store(0, Ordering::Release);
+        if let Some(h) = heads {
+            h.reset(id);
+        }
+        if let Some(p) = parent {
+            self.touch(hart);
+            self.chain_credit(p, JOBS, 1);
+        }
+    }
+
+    /// The counter of `r` for `id`: its usage and everything below it, **plus** the stock held for them (0 for a job that is not live).
+    pub fn counted(&self, id: JobId, r: Resource) -> u64 {
+        let k = counter(r);
+        self.live_rec(id)
+            .and_then(|rec| rec.used.get(k))
+            .map_or(0, |u| u.load(orderings(k).1))
+    }
+
+    /// The stock of `r` held on every hart for `id` and the jobs below it.
+    pub fn stocked(&self, id: JobId, r: Resource) -> u64 {
+        let Some(s) = stock_index(r) else { return 0 };
+        let i = id.index();
+        let mut sum = 0u64;
+        for stock in &self.harts {
+            for cell in &stock.cells {
+                let w = cell.load(Ordering::SeqCst);
+                if self.covers(Scope::Subtree(i, Some(s)), w) {
+                    sum = sum.saturating_add(amount_of(w));
+                }
+            }
+        }
+        sum
+    }
+
+    /// What `id` and everything below it use (the JOB topic): each counter less the stock held for them, so exact when nothing runs at the same time.
+    pub fn usage(&self, id: JobId) -> Option<Usage> {
+        let rec = self.live_rec(id)?;
+        let mut v = [0u64; RESOURCES.len()];
+        for (slot, r) in v.iter_mut().zip(RESOURCES) {
+            let k = counter(r);
+            let counted = rec.used.get(k).map_or(0, |u| u.load(orderings(k).1));
+            let held = if cfg!(feature = "fault-ledger-report-no-stock") {
+                0
+            } else {
+                self.stocked(id, r)
+            };
+            *slot = counted.saturating_sub(held);
+        }
+        let [processes, threads, pages, jobs, objects, ipc_bytes, kernel_bytes, large_pages] = v;
+        Some(Usage {
+            processes,
+            threads,
+            pages,
+            jobs,
+            objects,
+            ipc_bytes,
+            kernel_bytes,
+            large_pages,
+        })
+    }
+
+    /// What `id` and everything below it use of device resource `r`.
+    pub fn io_usage(&self, id: JobId, r: IoResource) -> Option<u64> {
+        let k = io_counter(r);
+        self.live_rec(id)?
+            .used
+            .get(k)
+            .map(|u| u.load(Ordering::Acquire))
+    }
+}

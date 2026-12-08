@@ -63,6 +63,7 @@ pub mod kslots;
 pub mod kwindow;
 pub mod latch;
 pub mod latrace;
+pub mod ledger;
 pub mod limits;
 pub mod linestate;
 pub mod mapwalk;

@@ -112,6 +112,16 @@ fault-hot-payer-unheld = []
 # object's reference only when it looked first (two creations that both saw 0 keep two references; one that saw a count that fell to 0 before its
 # add keeps none, and a close of the last handle then destroys the object of a job with a process).
 fault-jobhead-unretained = []
+# LGS1's negative controls (OD340). `ledger_model` must fail with each of the first two: a refusal of the counters answered without draining the stock
+# (a false QUOTA), and a report that forgets the stock. `ledger_concurrency` must fail with each of the other three: a charge that looks at the counter
+# and then adds (two charges pass a limit together; loom and shuttle), a stock take that stores what it read less the request (a drain between the two
+# is undone and its amount counted twice; loom and shuttle), and a drain that empties a cell before crediting its amount (a job's death between the
+# two frees a record the credit then reaches; shuttle).
+fault-ledger-no-drain = []
+fault-ledger-report-no-stock = []
+fault-ledger-check-then-add = []
+fault-ledger-take-store = []
+fault-ledger-take-no-busy = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

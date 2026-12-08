@@ -203,6 +203,22 @@ jobs:
       - name: OSP6's in-flight collector under loom and shuttle, and its negative controls
         run: make os-models-objects-inflight
 
+  # LGS1's ledger model (OD340): the model against today's ledger and the concurrency models under loom and shuttle, with their negative controls
+  # (the other model jobs are near their 10 minutes).
+  models-ledger:
+    name: models (ledger)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: LGS1's job ledger model, under loom and shuttle, and its negative controls
+        run: make os-models-ledger
+
   # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them), in two jobs
   # since 2026-12-07 (25 rebuilds in one job met its 10 minutes on a slow runner).
   models-futex-model:
