@@ -788,6 +788,9 @@ libc-gap: fetch-third-party
 # Contract-document checks (work item T55): known-stale statements and the decision log's bookkeeping.
 docs-check:
 	python3 scripts/check_docs.py
+	# LA2 (OD326 (3)): the take sites of the covered lock classes may not grow (docs/reference/LOCK-ALLOW.md), and the checker's own tests
+	python3 -I scripts/lock_census.py sites
+	python3 -I scripts/lock_census.py --self-test
 	python3 scripts/bench_compare.py --self-test
 	python3 scripts/syscall_tests.py --self-test
 	# T195: two boots at once get their own host fixture ports, and the kernel line tells each guest its own

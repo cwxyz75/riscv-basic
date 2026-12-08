@@ -1,0 +1,469 @@
+#!/usr/bin/env python3
+"""LA2 (OD326 (3), SCHED-SMP-SPEC amendment of 2026-12-07 (g)): the lock allow-list and the two checks that enforce it.
+
+The census (LA1) is what a boot with `census=on` prints: `LOCKCENSUS path=<p> class=<c> takes=<n> refill=<n>` for every non-zero cell, `LOCKCENSUS path=<p>
+entries=<n>`, and `LOCKCENSUS end lines=<n>`. The allow-list is `docs/reference/LOCK-ALLOW.md`: two tables this script parses.
+
+    check LOG...       every (class, path) pair with takes > 0 whose class is covered must be in the Allowed table; a census cut off before its `end`
+                       line fails; a log with no census lines passes (a boot without `census=on`). A log may hold several boots (CI's census artifacts do).
+    sites [--list]     counts each covered class's take sites in the source (the regular expression of each entry point, comments excluded) and compares them
+                       with the Sites table: equal passes, anything else fails. `--list` prints every site as `class, file:function, entry point`.
+    merge LOG...       one table (TSV) of every log's cells summed.
+    --self-test        fixtures of census lines and a small fake source tree.
+
+The entry points of the Sites table are written in backticks, and are read by `entry_regex`: a name is a call (`bkl::section` matches `bkl::section(`, a turbofish
+allowed; a definition `fn name` is not a call); a text with a parenthesis in it is taken literally; `@suffix` limits it to the files whose path ends with the suffix
+(for a name that is common elsewhere: `STATE.lock@riscv64/iommu.rs`). Nothing here runs the kernel.
+"""
+import contextlib
+import io
+import os
+import re
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ALLOW = os.path.join("docs", "reference", "LOCK-ALLOW.md")
+SOURCE_DIRS = ("kernel", "ksys", "klock", "kcore")
+
+# The classes the list covers: OBJ0 and every class with one instance or a fixed handful (the census prints the Rust names; case is ignored).
+COVERED = ("OBJ0", "COLLECTOR", "AIA", "VMOSTORE", "JOBS", "PI", "TT", "KSTACK", "IOMMU", "SLOTGROW", "FRAME", "HEAP", "PALLOC", "ENTROPY", "UART", "SLOTLIST")
+
+ALLOWED_BY = re.compile(r"^(?:(?:exception [1234]|OD\d+)(?:, (?:exception [1234]|OD\d+))*|to go: \S.*)$")
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+# The census
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+CELL = re.compile(r"^LOCKCENSUS path=(\S+) class=(\S+) takes=(\d+) refill=(\d+)$")
+ENTRIES = re.compile(r"^LOCKCENSUS path=(\S+) entries=(\d+)$")
+END = re.compile(r"^LOCKCENSUS end lines=(\d+)$")
+
+
+def parse_log(text, name):
+    """The boots in a log: a list of (cells, entries), cells `{(CLASS, path): (takes, refill)}`, entries `{path: n}`. Raises `Fail` for a census that
+    was cut off or lost lines. No census line at all: an empty list."""
+    boots, cells, entries, count, open_ = [], {}, {}, 0, False
+    for raw in text.split("\n"):
+        line = raw.strip()
+        if not line.startswith("LOCKCENSUS "):
+            continue
+        open_ = True
+        m = END.match(line)
+        if m:
+            if int(m[1]) != count:
+                raise Fail(f"{name}: the census lost or garbled lines: its end line says {m[1]}, {count} came through")
+            boots.append((cells, entries))
+            cells, entries, count, open_ = {}, {}, 0, False
+            continue
+        count += 1
+        m = CELL.match(line)
+        if m:
+            key = (m[2].upper(), m[1])
+            t, r = cells.get(key, (0, 0))
+            cells[key] = (t + int(m[3]), r + int(m[4]))
+            continue
+        m = ENTRIES.match(line)
+        if m:
+            entries[m[1]] = entries.get(m[1], 0) + int(m[2])
+            continue
+        raise Fail(f"{name}: a census line this script does not know: {line}")
+    if open_:
+        raise Fail(f"{name}: the census was cut off: it has lines and no 'LOCKCENSUS end' (a cut-off census is not a pass)")
+    return boots
+
+
+def read_log(path):
+    with open(path, errors="replace") as f:
+        return parse_log(f.read(), path)
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+# The list
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+def table_rows(text, header):
+    """The rows (lists of cells) of the Markdown table whose header row has the cells `header`."""
+    rows, state = [], 0
+    for line in text.split("\n"):
+        s = line.strip()
+        if not s.startswith("|"):
+            state = 0
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if state == 0:
+            if [c.lower() for c in cells] == [h.lower() for h in header]:
+                state = 1
+            continue
+        if state == 1:  # the separator row
+            state = 2
+            continue
+        rows.append(cells)
+    return rows
+
+
+def load_allowed(text):
+    """`{(CLASS, path): allowed_by}` from the Allowed table. Raises `Fail` for an empty cell, an unknown class, a malformed `Allowed by` or a duplicate."""
+    out = {}
+    rows = table_rows(text, ["Class", "Path", "Allowed by"])
+    if not rows:
+        raise Fail(f"{ALLOW}: no Allowed table (| Class | Path | Allowed by |)")
+    for n, r in enumerate(rows, 1):
+        if len(r) != 3 or not all(r):
+            raise Fail(f"{ALLOW}: Allowed row {n} has an empty cell: {r}")
+        cls, path, by = r[0].strip("`").upper(), r[1].strip("`"), r[2].strip("`")
+        if cls not in COVERED:
+            raise Fail(f"{ALLOW}: Allowed row {n}: class {cls} is not a covered class")
+        if not ALLOWED_BY.match(by):
+            raise Fail(f"{ALLOW}: Allowed row {n} ({cls} {path}): 'Allowed by' is '{by}', not 'exception 1|2|3|4', an OD number or 'to go: <item>'")
+        if (cls, path) in out:
+            raise Fail(f"{ALLOW}: Allowed row {n}: {cls} {path} is listed twice")
+        out[(cls, path)] = by
+    return out
+
+
+def load_sites(text):
+    """`{CLASS: ([entry points], count)}` from the Sites table."""
+    out = {}
+    rows = table_rows(text, ["Class", "Entry points", "Sites"])
+    if not rows:
+        raise Fail(f"{ALLOW}: no Sites table (| Class | Entry points | Sites |)")
+    for n, r in enumerate(rows, 1):
+        if len(r) != 3 or not all(r):
+            raise Fail(f"{ALLOW}: Sites row {n} has an empty cell: {r}")
+        cls = r[0].strip("`").upper()
+        if cls not in COVERED:
+            raise Fail(f"{ALLOW}: Sites row {n}: class {cls} is not a covered class")
+        if cls in out:
+            raise Fail(f"{ALLOW}: Sites row {n}: {cls} is listed twice")
+        eps = re.findall(r"`([^`]+)`", r[1])
+        if not eps or not r[2].strip().isdigit():
+            raise Fail(f"{ALLOW}: Sites row {n} ({cls}): entry points are backticked names, Sites is a number: {r}")
+        out[cls] = (eps, int(r[2].strip()))
+    missing = [c for c in COVERED if c not in out]
+    if missing:
+        raise Fail(f"{ALLOW}: the Sites table has no row for {', '.join(missing)}")
+    return out
+
+
+def read_allow(root):
+    with open(os.path.join(root, ALLOW)) as f:
+        return f.read()
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+# check
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+# The classes the census has that the list does not cover (one instance per object, process, hart, bucket, family).
+PER_INSTANCE = ("HT", "OBJ", "PORTQ", "TIMERQ", "AS", "FUTEX", "VMO", "RQ")
+
+
+def unlisted(boots, allowed):
+    """The covered (class, path) pairs with takes > 0 that `allowed` does not name, over the boots of one log: `{(class, path): [takes, entries of the path]}`."""
+    bad = {}
+    for cells, entries in boots:
+        for (cls, path), (takes, _refill) in cells.items():
+            if cls not in COVERED and cls not in PER_INSTANCE and takes > 0:
+                d = bad.setdefault((cls + " (a class this script does not know: add it to COVERED or PER_INSTANCE)", path), [0, 0])
+                d[0] += takes
+                d[1] += entries.get(path, 0)
+            elif cls in COVERED and takes > 0 and (cls, path) not in allowed:
+                d = bad.setdefault((cls, path), [0, 0])
+                d[0] += takes
+                d[1] += entries.get(path, 0)
+    return bad
+
+
+def say_unlisted(bad):
+    lines = ["takes of a covered class on a path the allow-list does not name (docs/reference/LOCK-ALLOW.md):"]
+    for (cls, path), (takes, ents) in sorted(bad.items()):
+        lines.append(f"  {cls:10} {path:28} takes={takes} entries of the path={ents}")
+    lines.append("A take the code already made and no run had reached gets a row (naming the run and the site, SCHED-SMP-SPEC (g)); a new take goes back to the change that made it.")
+    return lines
+
+
+def problems(text, name):
+    """For the boot harness: the problems of one boot's census lines (an unlisted covered pair, a bad list), as a list of strings; empty when it is fine."""
+    try:
+        bad = unlisted(parse_log(text, name), load_allowed(read_allow(ROOT)))
+    except (Fail, OSError) as e:
+        return [f"lock_census: {e}"]
+    return ["lock_census: " + l if i == 0 else l for i, l in enumerate(say_unlisted(bad))] if bad else []
+
+
+def check(logs, allow_text):
+    allowed = load_allowed(allow_text)
+    bad, seen_census = {}, False
+    for log in logs:
+        boots = read_log(log)
+        seen_census |= bool(boots)
+        if not boots:
+            print(f"lock_census check: {log}: no census lines (a boot without census=on): nothing to check")
+        for pair, (takes, ents) in unlisted(boots, allowed).items():
+            d = bad.setdefault(pair, [0, 0])
+            d[0] += takes
+            d[1] += ents
+    if bad:
+        print("lock_census check: FAIL:")
+        print("\n".join(say_unlisted(bad)))
+        return 1
+    if seen_census:
+        print(f"lock_census check: ok ({len(logs)} log(s); every take of a covered class is on a listed path)")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+# merge
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+def merge(logs):
+    cells, entries, boots = {}, {}, 0
+    for log in logs:
+        for c, e in read_log(log):
+            boots += 1
+            for k, (t, r) in c.items():
+                a, b = cells.get(k, (0, 0))
+                cells[k] = (a + t, b + r)
+            for p, n in e.items():
+                entries[p] = entries.get(p, 0) + n
+    print("class\tpath\ttakes\trefill\tentries")
+    for (cls, path), (t, r) in sorted(cells.items()):
+        print(f"{cls}\t{path}\t{t}\t{r}\t{entries.get(path, 0)}")
+    print(f"# {boots} boot(s)", file=sys.stderr)
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+# sites
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+def entry_regex(ep):
+    """(compiled regex, file suffix or None, name) of an entry point's text."""
+    name, _, suffix = ep.partition("@")
+    name = name.strip()
+    pat = re.escape(name) if "(" in name else re.escape(name) + r"\s*(?:::<[^()]*>)?\("
+    if re.match(r"\w", name):
+        pat = r"(?<![\w.])" + pat  # (not the tail of a longer name, and not a method of the same name: `.jobs()` is an accessor)
+    return re.compile(pat), (suffix.strip() or None), name
+
+
+def strip_comments(text):
+    text = re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.S)
+    return "\n".join(re.sub(r"//.*", "", line) for line in text.split("\n"))
+
+
+def source_files(root):
+    for d in SOURCE_DIRS:
+        for dp, dns, fns in os.walk(os.path.join(root, d)):
+            dns[:] = sorted(x for x in dns if x not in ("target", ".git"))
+            for fn in sorted(fns):
+                if fn.endswith(".rs"):
+                    p = os.path.join(dp, fn)
+                    yield os.path.relpath(p, root), p
+
+
+def find_sites(root, eps):
+    """Every call site of the entry points `eps`: a list of (file, line, enclosing function, entry point)."""
+    rx = [(entry_regex(e), e) for e in eps]
+    out, seen = [], set()
+    for rel, p in source_files(root):
+        with open(p, errors="replace") as f:
+            lines = strip_comments(f.read()).split("\n")
+        fn = "-"
+        for i, line in enumerate(lines, 1):
+            m = re.search(r"\bfn\s+(\w+)", line)
+            if m:
+                fn = m[1]
+            for (pat, suffix, name), e in rx:
+                if suffix and not rel.endswith(suffix):
+                    continue
+                for hit in pat.finditer(line):
+                    if re.search(r"\bfn\s+" + re.escape(name) + r"\b", line[: hit.end()]):
+                        continue  # the definition, not a call
+                    if (rel, i, hit.end()) in seen:
+                        continue  # two entry points that match the same call (`kmem::jobs` and `jobs` in kmem.rs)
+                    seen.add((rel, i, hit.end()))
+                    out.append((rel, i, fn, e))
+    return out
+
+
+def sites(root, allow_text, listing):
+    table = load_sites(allow_text)
+    if listing:
+        for cls in COVERED:
+            for rel, _line, fn, e in sorted(find_sites(root, table[cls][0])):
+                print(f"{cls}\t{rel}:{fn}\t{e}")
+        return 0
+    bad = []
+    for cls in COVERED:
+        eps, want = table[cls]
+        got = len(find_sites(root, eps))
+        if got != want:
+            bad.append((cls, want, got))
+    if bad:
+        print("lock_census sites: FAIL (docs/reference/LOCK-ALLOW.md, Sites table):")
+        for cls, want, got in bad:
+            if got > want:
+                print(f"  {cls}: {got} take sites, the table says {want}: a new take site is not allowed (OD326 (3)); `scripts/lock_census.py sites --list` names them")
+            else:
+                print(f"  {cls}: {got} take sites, the table says {want}: lower the number in the table in this PR, so the record of progress moves with the code")
+        return 1
+    print("lock_census sites: ok (" + ", ".join(f"{c} {table[c][1]}" for c in COVERED) + ")")
+    return 0
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+# self test
+# ---------------------------------------------------------------------------------------------------------------------------------------------------------
+
+ST_ENTRIES = {
+    "OBJ0": "`bkl::section`, `with_state`",
+    "COLLECTOR": "`PASS.lock@pass.rs`",
+    "AIA": "`TABLE.lock@zz.rs`",
+    "VMOSTORE": "`STORE.lock@zz.rs`",
+    "JOBS": "`JOBS.lock`, `jobs_lock`",
+    "PI": "`PI.lock@zz.rs`",
+    "TT": "`KERNEL.lock@zz.rs`",
+    "KSTACK": "`SLOTS.lock@zz.rs`",
+    "IOMMU": "`STATE.lock@zz.rs`",
+    "SLOTGROW": "`self.grow.lock@zz.rs`",
+    "FRAME": "`FRAMES.lock@zz.rs`",
+    "HEAP": "`HEAPS.lock@zz.rs`",
+    "PALLOC": "`PALLOC.lock@zz.rs`",
+    "ENTROPY": "`POOL.lock@zz.rs`",
+    "UART": "`with_uart@zz.rs`",
+    "SLOTLIST": "`self.list.lock@zz.rs`",
+}
+ST_COUNTS = {"OBJ0": 4, "COLLECTOR": 1, "JOBS": 2}  # what the fake tree below has
+
+
+def st_allow(counts=None):
+    c = dict(ST_COUNTS)
+    c.update(counts or {})
+    return (
+        "# fixture\n\n| Class | Path | Allowed by |\n|---|---|---|\n| OBJ0 | `DEBUG_WRITE` | OD326 |\n| JOBS | `boot` | to go: LGS3 |\n| TT | `idle` | exception 2 |\n\n"
+        "| Class | Entry points | Sites |\n|---|---|---|\n" + "".join(f"| {k} | {v} | {c.get(k, 0)} |\n" for k, v in ST_ENTRIES.items())
+    )
+
+
+ST_GOOD = """# boot: x
+LOCKCENSUS path=DEBUG_WRITE class=Obj0 takes=4 refill=0
+LOCKCENSUS path=DEBUG_WRITE class=Obj takes=9 refill=0
+LOCKCENSUS path=DEBUG_WRITE entries=3
+LOCKCENSUS path=boot class=Jobs takes=0 refill=5
+LOCKCENSUS path=idle class=Tt takes=2 refill=0
+LOCKCENSUS end lines=5
+"""
+
+
+def self_test():
+    ok = True
+
+    def expect(name, cond):
+        nonlocal ok
+        print(("ok   " if cond else "FAIL ") + name)
+        ok &= bool(cond)
+
+    def run(fn, *a):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                r = fn(*a)
+            except Fail as e:
+                r = f"Fail: {e}"
+        return r, buf.getvalue()
+
+    with tempfile.TemporaryDirectory() as d:
+        def write(rel, text):
+            p = os.path.join(d, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(text)
+            return p
+
+        allow = st_allow()
+        good = write("good.log", ST_GOOD)
+        expect("a listed pair, a refill-only take and an uncovered class pass", run(check, [good], allow)[0] == 0)
+        r, out = run(check, [write("unlisted.log", ST_GOOD.replace("DEBUG_WRITE class=Obj0", "event_signal class=Obj0"))], allow)
+        expect("an unlisted covered pair fails and is named with its takes", r == 1 and "OBJ0" in out and "event_signal" in out and "takes=4" in out)
+        extra = ST_GOOD.replace("LOCKCENSUS end", "LOCKCENSUS path=event_signal class=Obj0 takes=1 refill=0\nLOCKCENSUS end").replace("lines=5", "lines=6")
+        expect("one extra Obj0 line on a good log fails (negative control 2)", run(check, [write("extra.log", extra)], allow)[0] == 1)
+        r, _ = run(check, [write("cut.log", ST_GOOD.replace("LOCKCENSUS end lines=5\n", ""))], allow)
+        expect("a census with no end line fails", isinstance(r, str) and "cut off" in r)
+        expect("an end line that counts wrong fails", isinstance(run(check, [write("short.log", ST_GOOD.replace("lines=5", "lines=9"))], allow)[0], str))
+        r, out = run(check, [write("none.log", "boot ok\nPASS\n")], allow)
+        expect("a log with no census lines passes and says so", r == 0 and "no census lines" in out)
+        two = ST_GOOD + ST_GOOD.replace("DEBUG_WRITE class=Obj0", "zz class=Obj0")
+        expect("a second boot in the same log is checked too", run(check, [write("two.log", two)], allow)[0] == 1)
+        expect("an empty Allowed by fails", isinstance(run(check, [good], allow.replace("exception 2", ""))[0], str))
+        expect("a malformed Allowed by fails", isinstance(run(check, [good], allow.replace("exception 2", "because"))[0], str))
+        expect("an uncovered class in the table fails", isinstance(run(check, [good], allow.replace("| TT |", "| RQ |", 1))[0], str))
+        expect("a duplicate row fails", isinstance(run(check, [good], allow.replace("| TT | `idle` | exception 2 |", "| OBJ0 | `DEBUG_WRITE` | OD326 |"))[0], str))
+
+        r, out = run(check, [write("newclass.log", ST_GOOD.replace("class=Obj takes", "class=Brandnew takes"))], allow)
+        expect("a class the script does not know fails", r == 1 and "does not know" in out)
+        r, out = run(merge, [good, good])
+        expect("merge sums takes, refill and entries", r == 0 and "OBJ0\tDEBUG_WRITE\t8\t0\t6" in out and "JOBS\tboot\t0\t10\t0" in out)
+
+        # the fake tree: OBJ0 has four sites (one, two twice, c), JOBS two, COLLECTOR one
+        write("kernel/src/a.rs", "fn one() { bkl::section(|| 1); }\nfn two() { crate::bkl::section(|| with_state(|s| s)); }\n// bkl::section(|| 3) in a comment\nfn with_state() {}\n/* bkl::section(\n) */\n")
+        write("klock/src/b.rs", "fn lock_them() { let _ = JOBS.lock(); jobs_lock(false); }\n")
+        write("kcore/src/pass.rs", "fn p() { PASS.lock(); }\n")
+        write("ksys/src/other.rs", "fn q() { PASS.lock(); }\n")  # the entry names pass.rs alone
+        write("kcore/src/target/skipped.rs", "fn z() { bkl::section(|| 0); }\n")
+        write("kernel/target/skipped.rs", "fn z() { bkl::section(|| 0); }\n")
+        write("kernel/src/c.rs", "fn s(){ bkl::section::<u8>(|| 0); }\n")
+        r, out = run(sites, d, st_allow(), False)
+        expect("equal counts pass (comments, definitions, target dirs and other files do not count)", r == 0)
+        r, out = run(sites, d, st_allow({"OBJ0": 3}), False)
+        expect("a count higher than the table fails and says a new site is not allowed", r == 1 and "OBJ0: 4 take sites, the table says 3" in out and "new take site" in out)
+        r, out = run(sites, d, st_allow({"OBJ0": 5}), False)
+        expect("a count lower than the table fails and says to lower the table", r == 1 and "lower the number" in out)
+        r, out = run(sites, d, st_allow(), True)
+        expect("--list names file:function", "OBJ0\tkernel/src/a.rs:one\t" in out and "JOBS\tklock/src/b.rs:lock_them\t" in out)
+        write("kernel/src/c.rs", "fn s(){ bkl::section::<u8>(|| 0); bkl::section(|| 1); }\n")
+        r, out = run(sites, d, st_allow(), False)
+        expect("a site added fails", r == 1 and "OBJ0: 5" in out)
+        write("kernel/src/c.rs", "fn s(){}\n")
+        r, out = run(sites, d, st_allow(), False)
+        expect("a site removed fails until the table is lowered", r == 1 and "OBJ0: 3 take sites" in out)
+        expect("a site removed passes once the table is lowered", run(sites, d, st_allow({"OBJ0": 3}), False)[0] == 0)
+    print("lock_census self-test:", "ok" if ok else "FAILED")
+    return 0 if ok else 1
+
+
+def main(argv):
+    root = ROOT
+    args = argv[1:]
+    if "--root" in args:  # (for experiments on a copy of the tree)
+        i = args.index("--root")
+        root = args[i + 1]
+        del args[i : i + 2]
+    if not args:
+        print(__doc__)
+        return 2
+    cmd, rest = args[0], args[1:]
+    try:
+        if cmd == "--self-test":
+            return self_test()
+        if cmd == "check":
+            return check(rest, read_allow(root)) if rest else 2
+        if cmd == "merge":
+            return merge(rest) if rest else 2
+        if cmd == "sites":
+            return sites(root, read_allow(root), "--list" in rest)
+    except Fail as e:
+        print(f"lock_census {cmd}: FAIL: {e}")
+        return 1
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
