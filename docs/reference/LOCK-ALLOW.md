@@ -28,7 +28,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   (`LGS3`), `FRAME` (`MLK1`), `PALLOC` (`MLK2`), `VMOSTORE` (`MLK3`), `HEAP`, `KSTACK` and `ENTROPY` (`MLK4`), `TT` (`TTB1`) and `PI` (`TTB2`); `AIA` and
   `IOMMU` on paths that are not a route change or an I/O domain's own call are `to go: OD326`, as the fix plan names them (LA4's record).
 - The rows' class and path are the census's: a class in upper case, a path as the kernel prints it (`DEBUG_WRITE`, `timer_interrupt`, `SYSCALL_n` for a
-  call number with no name, `path_200` and `path_201` for the kernel test `census_path_survives_a_switch`).
+  call number with no name, `path_200` and `path_201` for the kernel test `census_path_survives_a_switch`, which `census_reap_has_its_own_path` uses too).
 - **`exception 1` on `SLOTGROW` and `SLOTLIST`**: the shared slot list is taken only to refill or drain a hart's cache of slots, to grow the table by a chunk
   (which refills), or by a hart that has no cache yet (boot). The census counts the growth's takes and the boot's in `takes`, not in `refill`, because
   `klock::slotpool` raises the refill flag around the cache's own refill and drain alone, so these rows say what they are rather than hide in the unchecked column.
@@ -42,7 +42,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   one file). They are the lock statics' own `.lock(` and `.try_lock(`, and every function that returns a guard or runs a closure under the lock. A function
   that is handed on as a value (`get_or_insert_with(jobs)`) is its own entry.
 - SLOTGROW, SLOTLIST (exception 1) and COLLECTOR (exception 2) also have rows for every creating call that the code already lets reach them, whether or not the checkpoint run did (`is_creating` in `trap.rs` for the collector's help; every call that allocates a slot for the others).
-- Rows added for takes the code already made and the checkpoint run had not reached (run 47968164690 of the epic PR #910; `KSTACK` on `PROCESS_CREATE` in job `kernel (smoke c)`, on `PROCESS_UNMAP` in `kernel (ktest 4 harts, swap)`, on `PROCESS_EXIT` in `kernel (ktest release)`, one take each): a hart that resumes a thread in the middle of a call runs `reap_prev` after the switch (`thread::reap_prev`, `reap_if_dead`, `drop_reaped`), and freeing the detached thread it replaced drops its `KStack` (`Drop for KStack` in `kernel/src/kstack.rs`, the slot lock); the census attributes the take to the resumed thread's path, as for the other calls' `KStack` rows. Not takes the epic made: they go with `MLK4`.
+- **`switch_reap`** (a path of its own, `census::path::SWITCH_REAP`): the work a context switch does after it, on whichever thread resumed: `thread::switch_done` (the thread table's second instance, `home_of`) and `thread::reap_prev`, which frees the detached thread the hart replaced (`reap_if_dead`, `drop_reaped`, the drop of its `KThread`). Run 47968164690 of the epic PR #910 charged the reap to the path of the resumed thread (`KSTACK` on `PROCESS_CREATE`, `PROCESS_UNMAP` and `PROCESS_EXIT` in three jobs), so a take of the switch looked like a take of a system call. Its takes, by reading the code: `TT` (`kernel()` and the scheduler's table) and `KSTACK` (`Drop for KStack`: the slot lock). The blocks it frees are small (a thread's table node and context are under the heap's 2048-byte slab limit, `slab::MAX_SMALL`: `KERNEL_THREAD_BYTES` is 1024 for both), so they go to the hart's magazine and `HEAP` and `PALLOC` are taken only in a drain, which is the refill column. Both rows go with the ticket that deletes the class's lock (`TTB1`, `MLK4`).
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
   tests at one, two and four harts) after LA1; its census artifacts, summed with `merge`, gave the pairs below.
 
@@ -597,6 +597,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | TT | `path_200` | OD328 |
 | TT | `path_201` | OD328 |
 | TT | `return_tail` | to go: TTB1 |
+| TT | `switch_reap` | to go: TTB1 |
 | TT | `timer_interrupt` | to go: TTB1 |
 | KSTACK | `CHANNEL_CALL` | to go: MLK4 |
 | KSTACK | `CHANNEL_WRITE` | to go: MLK4 |
@@ -610,12 +611,9 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | KSTACK | `JOB_KILL` | to go: MLK4 |
 | KSTACK | `OBJECT_WAIT` | to go: MLK4 |
 | KSTACK | `PORT_WAIT_MANY` | to go: MLK4 |
-| KSTACK | `PROCESS_CREATE` | to go: MLK4 |
-| KSTACK | `PROCESS_EXIT` | to go: MLK4 |
 | KSTACK | `PROCESS_KILL` | to go: MLK4 |
 | KSTACK | `PROCESS_MAP` | to go: MLK4 |
 | KSTACK | `PROCESS_START` | to go: MLK4 |
-| KSTACK | `PROCESS_UNMAP` | to go: MLK4 |
 | KSTACK | `THREAD_EXIT` | to go: MLK4 |
 | KSTACK | `THREAD_SET_SCHED` | to go: MLK4 |
 | KSTACK | `THREAD_SPAWN` | to go: MLK4 |
@@ -628,6 +626,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | KSTACK | `other_kernel_thread` | OD328 |
 | KSTACK | `page_fault_full` | to go: MLK4 |
 | KSTACK | `return_tail` | to go: MLK4 |
+| KSTACK | `switch_reap` | to go: MLK4 |
 | KSTACK | `timer_interrupt` | to go: MLK4 |
 | IOMMU | `CHANNEL_READ` | to go: OD326 |
 | IOMMU | `DEBUG_STAT` | to go: OD326 |

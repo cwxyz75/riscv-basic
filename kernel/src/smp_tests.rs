@@ -531,7 +531,58 @@ fn census_path_survives_a_switch() -> Result<(), String> {
     Ok(())
 }
 
+/// LA1, run 47968164690: the reap after a switch (`thread::reap_prev`) is counted under its own path, `switch_reap`, and not under the path of the thread that
+/// resumed. A thread tagged 200 (a listed path of the kernel tests) yields in a loop on hart 0; a detached thread on the same hart exits, and the switch to the yielder frees its stack (a take of
+/// `KSTACK`): the take is on `switch_reap` and none is on the yielder's tag.
+static CENSUS_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CENSUS_DEAD_RAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn census_yielder(_: usize) {
+    crate::irq::off(|| crate::census::set_path(200));
+    while !CENSUS_STOP.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
+}
+
+fn census_mortal(_: usize) {
+    CENSUS_DEAD_RAN.store(true, Ordering::SeqCst);
+}
+
+fn census_reap_has_its_own_path() -> Result<(), String> {
+    if !crate::census::on() {
+        return Ok(()); // (a boot with `census=on` checks it; the kernel line of a local run may leave it off)
+    }
+    let kstack = klock::Class::Kstack as usize;
+    let reap = usize::from(crate::census::path::SWITCH_REAP);
+    let t = |p: usize| crate::census::takes(p, kstack, false);
+    CENSUS_STOP.store(false, Ordering::SeqCst);
+    CENSUS_DEAD_RAN.store(false, Ordering::SeqCst);
+    let (reap0, own0) = (t(reap), t(200));
+    let y = thread::spawn_on("census_yield", 20, census_yielder, 0, 0);
+    thread::sleep_ns(2 * MS); // (the yielder is the only thread of the hart that is ready)
+    thread::spawn_detached_on("census_mortal", 20, census_mortal, 0, 0);
+    for _ in 0..200 {
+        if CENSUS_DEAD_RAN.load(Ordering::SeqCst) && t(reap) > reap0 {
+            break;
+        }
+        thread::sleep_ns(MS);
+    }
+    CENSUS_STOP.store(true, Ordering::SeqCst);
+    thread::join(y);
+    let (reaped, charged) = (t(reap).wrapping_sub(reap0), t(200).wrapping_sub(own0));
+    if reaped == 0 {
+        return Err(String::from(
+            "the reap of an exited detached thread took no KSTACK lock under the path switch_reap",
+        ));
+    }
+    if charged != 0 {
+        return Err(format!("{charged} takes of KSTACK by a reap were counted under the path of the thread that resumed"));
+    }
+    Ok(())
+}
+
 pub const TESTS: &[Test] = &[
+    ("census_reap_has_its_own_path", census_reap_has_its_own_path),
     (
         "census_path_survives_a_switch",
         census_path_survives_a_switch,

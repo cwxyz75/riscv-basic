@@ -9,7 +9,7 @@
 //! the kinds of kernel thread ([`path`]). The trap handler sets the trap's id on entry and puts the interrupted code's tag back before it returns, so an
 //! interrupt over kernel code counts as the interrupt and leaves the interrupted path's tag as it was; `user::return_tail` does the same for its own;
 //! `thread::reschedule` carries the tag with the thread across a switch (a local on the thread's own stack: it is back when the thread runs again, on
-//! whichever hart); a new thread's first instruction sets its own id (`thread_bootstrap`, the id in a saved register of its first context).
+//! whichever hart), and `thread::switch_done` and `thread::reap_prev` count the switch's work after it (the thread table, the free of a dead thread) as [`path::SWITCH_REAP`] and puts the thread's tag back; a new thread's first instruction sets its own id (`thread_bootstrap`, the id in a saved register of its first context).
 use crate::percpu;
 use core::fmt;
 use core::sync::atomic::Ordering;
@@ -40,10 +40,13 @@ pub mod path {
     pub const COLLECTOR: u16 = SYSCALLS + 9;
     /// The thread that carries the interactive console's bytes (`BootKthread::SerialBridge`).
     pub const SERIAL_BRIDGE: u16 = SYSCALLS + 10;
+    /// The switch's own work after it: `thread::reap_prev`, the free of the detached thread the hart replaced (its kernel stack and record). It is the work of the
+    /// switch and of no thread, so it is not charged to the path of the thread that resumed (run 47968164690: a reap counted as a take of `process_create`).
+    pub const SWITCH_REAP: u16 = SYSCALLS + 11;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
 }
-const _: () = assert!(path::SERIAL_BRIDGE < path::OTHER_THREAD);
+const _: () = assert!(path::SWITCH_REAP < path::OTHER_THREAD);
 
 /// The path id of the kernel thread `name` (the label `thread::spawn` and its siblings were given).
 pub fn kthread_path(name: &str) -> u16 {
@@ -170,6 +173,7 @@ impl fmt::Display for PathName {
             path::IDLE => "idle",
             path::COLLECTOR => "collector",
             path::SERIAL_BRIDGE => "serial_bridge",
+            path::SWITCH_REAP => "switch_reap",
             path::OTHER_THREAD => "other_kernel_thread",
             _ => return write!(f, "path_{n}"),
         })
