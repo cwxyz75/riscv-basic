@@ -1812,3 +1812,12 @@ Rows that change:
 **(j) The census rule (g), for moved work.** Shared work that the code already does, moved to a census path of its own (as the reap after a switch and the call-tail drain were), keeps its rows on the new path. Each row is labelled with its exception: 2 for a background thread's work, 3 for a route change. This is not a new take.
 
 **(k) A LARGE VMO's blocks.** A LARGE `vmo_create` that commits a 2 MiB block takes the leaf frame allocator's lock once per block. That is a batch under exception 1 of (e).
+
+## Amendment 2026-12-08: three nestings the fix plan's designs use (OD337) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-08: the answers to the fix plan's review); an agent may not amend a spec without it.**
+
+**(l)** In the order of 3.3 as amended by (i):
+- **`THREAD`** may be taken at the entry of a timer or device interrupt **from user mode** (the FP and vector slow save of the interrupted thread's own record). The interrupted code is user code and holds no lock. It is taken nowhere else in interrupt context.
+- **A family's `VMO` may be taken under a pager's or a swap area's `OBJ`** (a pager's supply and its waits). The sentence of 3.3 "`OBJ` and `VMO` never nest" holds for every other object.
+- **`AIA` also orders a hart's going offline** against route changes, on `hart_set_online`, an administrative call (exception 4).
