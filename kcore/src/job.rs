@@ -13,6 +13,7 @@
 //! use, so a record with usage is never freed (`debug_assert`ed, and tested).
 #![allow(clippy::len_without_is_empty)]
 
+use crate::sync::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::vec::Vec;
 
 /// Most jobs alive at once (the records live in kernel memory).
@@ -98,17 +99,6 @@ pub enum IoResource {
     Vectors,
 }
 
-const IO_RESOURCES: usize = 2;
-
-impl IoResource {
-    const fn index(self) -> usize {
-        match self {
-            IoResource::MappedPages => 0,
-            IoResource::Vectors => 1,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub processes: u64,
@@ -176,14 +166,6 @@ impl Limits {
         io_vectors: UNLIMITED,
         deny: 0,
     };
-
-    /// The own limit on a device resource (IOMMU-SPEC 5.3).
-    const fn io(&self, r: IoResource) -> u64 {
-        match r {
-            IoResource::MappedPages => self.io_pages,
-            IoResource::Vectors => self.io_vectors,
-        }
-    }
 
     fn get(&self, r: Resource) -> u64 {
         match r {
@@ -267,19 +249,6 @@ pub struct Usage {
 }
 
 impl Usage {
-    fn slot(&mut self, r: Resource) -> &mut u64 {
-        match r {
-            Resource::Processes => &mut self.processes,
-            Resource::Threads => &mut self.threads,
-            Resource::Pages => &mut self.pages,
-            Resource::Jobs => &mut self.jobs,
-            Resource::Objects => &mut self.objects,
-            Resource::IpcBytes => &mut self.ipc_bytes,
-            Resource::KernelBytes => &mut self.kernel_bytes,
-            Resource::LargePages => &mut self.large_pages,
-        }
-    }
-
     pub fn get(&self, r: Resource) -> u64 {
         match r {
             Resource::Processes => self.processes,
@@ -390,50 +359,185 @@ pub enum SchedError {
     Invalid,
 }
 
-struct Rec {
-    parent: Option<JobId>,
+/// One job's body (LGS3, OD313): what changes only with the job tree's structure, under the job's own lock (class `JOB`, one instance per job: the
+/// record's index; after `OBJ`, `VMO` and `VMOSTORE` and before `PI` in the order, never two held). The counters are the ledger's
+/// ([`crate::ledger::Ledger`], atomics with a per-hart stock) and the read-mostly words every charge and creation reads are atomics beside it
+/// (`Hot`), each written under this lock: so a charge, a creation's admission and a process's end take no lock of any job.
+pub struct JobBody {
+    /// The limits as set (`job_set_limits`; the derived kernel-bytes limit kept as asked, `KERNEL_BYTES_DERIVED`): what the JOB topic reports
+    /// and what a lowering's widening check compares with. The ledger holds the effective ones.
     limits: Limits,
-    sched: SchedLimits,
-    // (the job's own limit on the regions of an address space, PL8, and on the two device resources, IOMMU-SPEC 5.3, are `limits.regions`, `limits.io_pages` and
-    // `limits.io_vectors`: `UNLIMITED` unless set; hierarchical, the smallest along the ancestors applies)
-    /// Usage of the two device resources by this job and everything below it (J1: counted on every ancestor).
-    io_used: [u64; IO_RESOURCES],
-    usage: Usage,
-    /// Holders of this id (see the module comment).
-    uses: u32,
-    /// The job's own NONPAGED flag (T323, KERNEL-V1-SPEC 3.5 as amended 2026-12-01): none of the pages of the VMOs charged to this job is ever chosen for
-    /// reclaim or swap. Set by a holder of the swap resource (`job_set_nonpaged`) and **never cleared** (a job's memory does not become pageable while it
-    /// lives: a family the sweep found to have nothing it may take has left the reclaim list, and nothing would put it back); a job is NONPAGED when it or
-    /// any ancestor is (`Jobs::is_nonpaged`), so a child made later, or earlier, is covered.
-    nonpaged: bool,
+    /// The ids of the job's **own** processes (T335 F, LGS3: not those of the jobs below it, so a process's create and end take its job's lock
+    /// alone, never an ancestor's): what `job_kill` and a job's exception channel visit, by a cursor of the job and the process id ([`Walk`]).
+    /// The job's child jobs are beside it, in `Hot::children`.
+    members: crate::fmap::FSet<u64>,
 }
 
-pub struct Jobs {
-    /// The records and the free list, in blocks of the stated order (OD227 point 7).
-    recs: crate::chunkvec::ChunkVec<Option<Rec>>,
-    /// For each record's slot, the ids of the processes in the process table that are charged to that job or to a job below it (T335 slice F, OD287): what
-    /// `job_kill` and a job's exception channel visit, in id order, so that neither walks every process of the system. Kept by `add_member` and
-    /// `remove_member`; beside the records (not in them), so that a record stays under the stack limit of KT13. Empty for a slot with no job.
-    members: crate::chunkvec::ChunkVec<crate::fmap::FSet<u64>>,
-    free: crate::chunkvec::ChunkVec<u32>,
-    live: usize,
+impl JobBody {
+    /// The body of a job slot with no job (and of the root job before its first change): unlimited, no process, no child.
+    pub const fn new() -> JobBody {
+        JobBody {
+            limits: Limits::UNLIMITED,
+            members: crate::fmap::FSet::new(),
+        }
+    }
+}
+
+impl Default for JobBody {
+    fn default() -> Self {
+        JobBody::new()
+    }
+}
+
+/// The per-job locks (LGS3): run `f` on job `job`'s body with its lock held. The kernel's are `klock::Spin`s of class `JOB`, instance = the job's
+/// index; the host's are mutexes (`crate::stdcells::StdJobLocks`). Never two at once: no path holds two (each walk takes one level at a time), and
+/// `f` takes no other lock.
+pub trait JobLocks: Send + Sync {
+    /// How many job slots there are (at most `MAX_JOBS`): the ledger's table is as large.
+    fn slots(&self) -> usize;
+    /// Run `f` with job `job`'s lock held (nothing for a slot past `slots`).
+    fn with(&self, job: usize, f: &mut dyn FnMut(&mut JobBody));
+}
+
+/// The read-mostly words of one job slot (LGS3), read with no lock by every charge's policy check, a thread's priority clamp and the reclaim's
+/// NONPAGED check; written under the job's lock (or, before the job is reachable, by its creator under its parent's lock).
+struct Hot {
+    /// Holders of this id (see the module comment): a job object, a process, a VMO, a child job, a charged object, a swap area's scope, a walk's
+    /// cursor. Raised with no lock by a holder of a use (or, by a walk, only while it is not 0: [`Jobs::try_retain`]); the holder of the last frees
+    /// the record.
+    uses: AtomicU32,
+    /// The job's own creation-policy mask (`Limits::deny`).
+    deny: AtomicU64,
+    /// The job's own limit on regions per address space (`Limits::regions`).
+    regions: AtomicU64,
+    /// The job's own NONPAGED flag (T323): never cleared while the job lives.
+    nonpaged: AtomicBool,
+    /// The scheduling limits, packed (`pack_sched`): one word, so a reader never sees two halves of two settings.
+    sched: AtomicU64,
+    /// The job's child jobs, a bit per job index (LGS3): set by `create` under this job's lock (with the parent's limits read in the same take, so
+    /// a walk that lowers them under the lock either sees the child or the child inherits the new value); cleared with no lock when the child's
+    /// record is freed (the last release of a use, which may come under any lock: `FRAME` too), so the free takes no job's lock. A set bit of a child
+    /// whose last use is going is skipped by the walks (`try_retain`). No room to reserve: a creation cannot fail for want of memory here.
+    children: [AtomicU64; CHILD_WORDS],
+}
+
+/// Words of a job's child set (`Hot::children`): a bit per job slot.
+const CHILD_WORDS: usize = MAX_JOBS.div_ceil(64);
+
+impl Hot {
+    fn new() -> Hot {
+        Hot {
+            uses: AtomicU32::new(0),
+            deny: AtomicU64::new(0),
+            regions: AtomicU64::new(UNLIMITED),
+            nonpaged: AtomicBool::new(false),
+            sched: AtomicU64::new(0),
+            children: core::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    /// The first child at index `from` or above (ascending), if any.
+    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: `w < CHILD_WORDS`; a bit index is below 64
+    fn child_from(&self, from: u32) -> Option<u32> {
+        let mut w = from as usize / 64;
+        let mut mask = u64::MAX.checked_shl(from % 64).unwrap_or(0);
+        while w < CHILD_WORDS {
+            let bits = self.children[w].load(Ordering::Acquire) & mask;
+            if bits != 0 {
+                return Some(w as u32 * 64 + bits.trailing_zeros());
+            }
+            w += 1;
+            mask = u64::MAX;
+        }
+        None
+    }
+
+    /// The first child at index `from` or above that is not dying (one more use of it taken: `Jobs::try_retain`). Called under this job's lock.
+    /// A use taken is kept only if the bit is still set after it: the bit was read with no lock on the child, so the child may have been freed
+    /// meanwhile (its bit cleared, with no lock) and its slot made the child of another job (its first use stored under that job's lock); a set
+    /// bit with a use held proves the record is this job's child, as only this job's lock sets it and the child's free clears it.
+    fn retain_child_from(&self, jobs: &Jobs, mut from: u32) -> Option<JobId> {
+        while let Some(c) = self.child_from(from) {
+            if jobs.try_retain(JobId(c)) {
+                if cfg!(feature = "fault-job-walk-no-recheck") || self.has_child(c) {
+                    return Some(JobId(c));
+                }
+                jobs.release(JobId(c));
+            }
+            from = c.checked_add(1)?;
+        }
+        None
+    }
+
+    /// Is `c` in the set?
+    #[allow(clippy::indexing_slicing)] // INVARIANT: `c` is a job index, below `MAX_JOBS`, so `c / 64 < CHILD_WORDS`
+    fn has_child(&self, c: u32) -> bool {
+        self.children[c as usize / 64].load(Ordering::Acquire) & (1 << (c % 64)) != 0
+    }
+
+    /// Put child `c` in the set (under this job's lock).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: `c` is a job index, below `MAX_JOBS`, so `c / 64 < CHILD_WORDS`
+    fn add_child(&self, c: u32) {
+        self.children[c as usize / 64].fetch_or(1 << (c % 64), Ordering::AcqRel);
+    }
+
+    /// Take child `c` out of the set (its record is freed; no lock).
+    #[allow(clippy::indexing_slicing)] // INVARIANT: as `add_child`
+    fn remove_child(&self, c: u32) {
+        self.children[c as usize / 64].fetch_and(!(1 << (c % 64)), Ordering::AcqRel);
+    }
+
+    /// Has the job no child?
+    fn childless(&self) -> bool {
+        self.children.iter().all(|w| w.load(Ordering::Acquire) == 0)
+    }
+}
+
+/// `SchedLimits` in one word: `max_prio` (8 bits), `cpu_weight` (17 bits: at most 65536), `rt_budget` (the rest: at most `RT_WINDOW_NS`, 27 bits).
+fn pack_sched(s: SchedLimits) -> u64 {
+    u64::from(s.max_prio) | (u64::from(s.cpu_weight) & 0x1_ffff) << 8 | s.rt_budget << 25
+}
+
+fn unpack_sched(w: u64) -> SchedLimits {
+    SchedLimits {
+        max_prio: (w & 0xff) as u8,
+        cpu_weight: ((w >> 8) & 0x1_ffff) as u32,
+        rt_budget: w >> 25,
+    }
+}
+
+const _: () = assert!(RT_WINDOW_NS < 1 << 39);
+
+/// The job ledger (OD313, LGS3): the counters and the per-hart stock ([`crate::ledger::Ledger`]), the job tree's structure under per-job locks
+/// ([`JobLocks`], [`JobBody`]), the read-mostly words beside them, the job heads (JBO1) and a share of the machine's state (LGS2). Every
+/// operation takes `&self`: a charge or a credit takes no lock at all, a change of the tree takes the lock of each job it changes, one at a time.
+/// A `Jobs` is a handle (a clone is another handle to the same ledger): the registry keeps one to credit a destroyed object's job at once.
+#[derive(Clone)]
+pub struct Jobs(alloc::sync::Arc<Tree>);
+
+/// What a [`Jobs`] handle names.
+struct Tree {
+    ledger: crate::ledger::Ledger,
+    locks: alloc::boxed::Box<dyn JobLocks>,
+    hot: Vec<Hot>,
+    /// The slots in use, a bit each: a creation claims one by a compare-and-swap, the last release gives it back.
+    claimed: Vec<AtomicU64>,
+    live: AtomicUsize,
     /// What belongs to the machine and not to a job (LGS2, `crate::machine`): the commit and its limit, the frames of kernel memory jobs pay for,
     /// the kernel's own accounts, the stack slots' frames, the heap's account and grant, the swap areas' slot maps and the pressure cell. All
-    /// atomics, shared: the kernel keeps a share for good (`kmem::machine`), so the heap and the swap paths reach it with no lock. The ledger
-    /// charges the root job's pages, the kernel frames and the stack part through it, under its own lock as before; the room a charge needs is the
-    /// machine's commit, checked after the jobs' limits.
+    /// atomics, shared: the kernel keeps a share for good (`kmem::machine`). A page charge is charged to the jobs first, then to the commit.
     machine: alloc::sync::Arc<crate::machine::Machine>,
-    /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`): a count only, so a holder can say whether a stretch
-    /// of its work charged anything (T311: a fault never charges, KERNEL-V1-SPEC 4.7 as amended 2026-11-30 and OD224 (2)).
-    charges: u64,
-    /// The job heads (JBO1, OD336 (3), `crate::jobhead`): made with the ledger, outside it and outside any lock. The ledger writes a head's `parent` and
-    /// `obj` under its own lock (`create`, `object_made`, `object_gone`) and resets it when the record is freed (`release`); every other reader and writer
-    /// reaches the heads with no lock (`JobsAt::heads`; the kernel keeps a share for good, `kmem::job_heads`). Made at the first reach (`heads_shared`),
-    /// not by `new`: a scratch ledger that never names a job's object (the pure tests' convenience calls, one per call, under loom too) makes none of the
-    /// `MAX_JOBS` heads. The kernel takes its share at boot, and every host world that uses the heads takes them in its setup, so no head is made
-    /// where an allocation may not be refused.
-    heads: core::cell::OnceCell<alloc::sync::Arc<crate::jobhead::JobHeads>>,
+    /// The job heads (JBO1, OD336 (3), `crate::jobhead`), as many as the slots: the ledger writes a head's `parent` before the record is reachable and
+    /// its `obj` under the job's lock (`object_made`, `object_gone`), and resets it when the record is freed; every other reader and writer reaches
+    /// the heads with no lock (`JobsAt::heads`; the kernel keeps a share for good, `kmem::job_heads`).
+    heads: alloc::sync::Arc<crate::jobhead::JobHeads>,
 }
+
+/// The job slots of a host ledger (`Jobs::new`): `MAX_JOBS`, except under the model checkers, whose worlds are small and whose every atomic costs.
+#[cfg(not(any(loom, shuttle)))]
+pub const HOST_JOBS: usize = MAX_JOBS;
+#[cfg(any(loom, shuttle))]
+pub const HOST_JOBS: usize = 8;
 
 pub use crate::swapmap::SWAP_AREAS_MAX;
 /// A swap slot's number is `area << SWAP_AREA_SHIFT | local`, where `area` is the number the swap pager's pager has (never 0): the page index holds one word
@@ -453,48 +557,83 @@ pub enum SwapAttach {
     NoMemory,
 }
 
-/// The job ledger as a memory section reaches it (T311, OD231): a section takes the ledger's lock only when it charges or credits, so code
-/// that may charge holds this and asks for the ledger itself ([`JobsAt::ledger`]) at the charge, not before. A `Jobs` is its own (the host
-/// tests, and every holder of the lock already); the kernel's memory session takes `JOBS` at the first `ledger`.
+/// The job ledger as code that charges reaches it (T311, OD231; LGS3): the ledger itself (a `Jobs`, the host tests), or the kernel's way to it, which
+/// takes no lock (`kmem::LazyJobs`, a memory section's ledger: they mark the hart as inside a ledger bracket for the frame ledger's audit, J6).
 pub trait JobsAt {
-    /// The ledger, its lock taken now if it was not held.
-    fn ledger(&mut self) -> &mut Jobs;
-    /// Run `f` on the ledger with its lock held for `f` alone when it was not held already (OSP4 part 2: `OBJ` comes before `JOBS`, so code that takes
-    /// objects between its charges charges here, and no slot is taken under the ledger). `f` takes no object's lock.
-    fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
+    /// The ledger.
+    fn ledger(&mut self) -> &Jobs;
+    /// Run `f` on the ledger (one bracket of the frame ledger's audit around it in the kernel, when the caller is not in one already). `f` takes no
+    /// object's lock.
+    fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
         f(self.ledger())
     }
-    /// The job heads (JBO1), reached with no lock: the ledger's own (a `Jobs`), or the kernel's share of them (`kmem::job_heads`). Never takes the
-    /// ledger's lock.
+    /// The job heads (JBO1), reached with no lock: the ledger's own (a `Jobs`), or the kernel's share of them (`kmem::job_heads`).
     fn heads(&self) -> &crate::jobhead::JobHeads;
     /// The machine's state (LGS2, `crate::machine`: the commit, the heap's account, the swap slot maps), reached with no lock: the ledger's own, or
-    /// the kernel's share (`kmem::machine`). Never takes the ledger's lock.
+    /// the kernel's share (`kmem::machine`).
     fn machine(&self) -> &crate::machine::Machine;
+    /// The processes in job `id` and below it ([`Jobs::processes`]: one `SeqCst` load of the counter), read with no lock and outside the kernel's
+    /// gate (LGS3: NO_PROCESSES's check, `crate::ipc::sync_job_signals`, reads it before and under a job object's `OBJ`, which is never taken inside
+    /// the gate).
+    fn processes(&self, id: JobId) -> u64;
     /// Run `f`, the build of an index leaf a VMO's job paid for ahead (OD228, `Vmo::put`): what it allocates is paid for by the promise. The
-    /// ledger's own marks it in `crate::pagemap::PROMISED_BUILDS` (its holder holds the ledger, so only one build is under way); the kernel's
-    /// session marks the hart instead, since builds of unrelated families run at once without the ledger.
+    /// ledger's own marks it in `crate::pagemap::PROMISED_BUILDS` (the host's sections build one at a time); the kernel's session marks the hart
+    /// instead, since builds of unrelated families run at once.
     fn promised_build(&mut self, f: &mut dyn FnMut()) {
         crate::pagemap::promised_build(f)
     }
 }
 
 impl JobsAt for Jobs {
-    fn ledger(&mut self) -> &mut Jobs {
+    fn ledger(&mut self) -> &Jobs {
         self
     }
 
     fn heads(&self) -> &crate::jobhead::JobHeads {
-        self.heads_shared()
+        &self.0.heads
     }
 
     fn machine(&self) -> &crate::machine::Machine {
-        &self.machine
+        &self.0.machine
     }
 
-    fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
-        // (the host's order oracle: `f` holds the ledger, `crate::order`)
-        crate::order::check_take(crate::order::After::Jobs);
-        let _h = crate::order::hold(crate::order::After::Jobs);
+    fn processes(&self, id: JobId) -> u64 {
+        Jobs::processes(self, id)
+    }
+
+    fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
+        // (the host's order oracle: `f` stands inside the kernel's ledger gate, which sits at `JOB`'s place in the order: nothing before it but
+        // `OBJ0` is taken inside it, and it is not entered under `IOMMU` or `FRAME`, `crate::order`)
+        crate::order::check_take(crate::order::After::Job);
+        let _h = crate::order::hold(crate::order::After::Job);
+        f(self)
+    }
+}
+
+/// A borrowed handle is a ledger too (LGS3: every method of `Jobs` takes `&self`), for a caller already where it may reach the ledger (inside
+/// the kernel's gate, say) that must pass it as a `JobsAt`.
+impl JobsAt for &Jobs {
+    fn ledger(&mut self) -> &Jobs {
+        self
+    }
+
+    fn heads(&self) -> &crate::jobhead::JobHeads {
+        &self.0.heads
+    }
+
+    fn machine(&self) -> &crate::machine::Machine {
+        &self.0.machine
+    }
+
+    fn processes(&self, id: JobId) -> u64 {
+        Jobs::processes(self, id)
+    }
+
+    fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
+        // (the host's order oracle: `f` stands inside the kernel's ledger gate, which sits at `JOB`'s place in the order: nothing before it but
+        // `OBJ0` is taken inside it, and it is not entered under `IOMMU` or `FRAME`, `crate::order`)
+        crate::order::check_take(crate::order::After::Job);
+        let _h = crate::order::hold(crate::order::After::Job);
         f(self)
     }
 }
@@ -502,7 +641,7 @@ impl JobsAt for Jobs {
 impl dyn JobsAt + '_ {
     /// `with`, returning what `f` gives.
     #[allow(clippy::expect_used)] // INVARIANT: `with` runs its closure once
-    pub fn at<R>(&mut self, f: impl FnOnce(&mut Jobs) -> R) -> R {
+    pub fn at<R>(&mut self, f: impl FnOnce(&Jobs) -> R) -> R {
         let mut f = Some(f);
         let mut out = None;
         self.with(&mut |j| {
@@ -527,6 +666,34 @@ pub enum Own {
     Io,
 }
 
+/// A walk of a job's subtree (LGS3): the jobs in pre-order from the target, each child list read under its job's lock, one job at a time; in each job
+/// its own processes by id. The cursor is the job and the last process id (`after`); the walk holds a use of the job it stands on (so the job, and
+/// the chain above it to the target, cannot be freed under it: each job holds a use of its parent), which [`Jobs::walk_next`] moves along and gives
+/// back at the end, and [`Jobs::walk_end`] gives back when the caller stops early. A job made below the target after the walk began is visited if the
+/// cursor has not passed its place; a job that dies before the cursor reaches it is not (a dying job has no process: each holds a use).
+#[derive(Debug)]
+#[must_use = "a walk holds a use of the job it stands on: step it to its end or give it back with `Jobs::walk_end`"]
+pub struct Walk {
+    target: JobId,
+    job: JobId,
+    after: u64,
+    /// The walk holds a use of `job` (false once it ended).
+    held: bool,
+}
+
+impl Walk {
+    /// Has the walk ended (its use given back)?
+    pub fn ended(&self) -> bool {
+        !self.held
+    }
+
+    /// The job whose subtree is walked.
+    pub fn target(&self) -> JobId {
+        self.target
+    }
+}
+
+#[cfg(feature = "std-cells")]
 impl Default for Jobs {
     fn default() -> Self {
         Jobs::new()
@@ -534,88 +701,176 @@ impl Default for Jobs {
 }
 
 impl Jobs {
-    /// A ledger with only the root job (held by the kernel), on a machine of its own (`Machine::host`).
+    /// A ledger with only the root job (held by the kernel), on a machine of its own (`Machine::host`), with the host's locks and stocks.
+    #[cfg(feature = "std-cells")]
     pub fn new() -> Jobs {
         Jobs::with_machine(alloc::sync::Arc::new(crate::machine::Machine::host()))
     }
 
-    /// A ledger with only the root job, charging the machine `machine` (the kernel's, whose share it keeps for good).
-    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the one ledger is made once, at boot)
+    /// A ledger with only the root job charging the machine `machine`, with the host's locks (`crate::stdcells::StdJobLocks`, [`HOST_JOBS`] slots) and a
+    /// stock for each of the machine's harts.
+    #[cfg(feature = "std-cells")]
     pub fn with_machine(machine: alloc::sync::Arc<crate::machine::Machine>) -> Jobs {
-        let mut recs = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
-        recs.push(Some(Rec {
-            parent: None,
-            limits: Limits::UNLIMITED,
-            sched: SchedLimits::ROOT,
-            io_used: [0; IO_RESOURCES],
-            usage: Usage::default(),
-            uses: 1,
-            nonpaged: false,
-        }));
-        let mut members = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
-        members.push(crate::fmap::FSet::new());
-        Jobs {
-            recs,
-            members,
-            // (a release never allocates: the free list can hold every record there can be, KT9)
-            free: crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS),
-            live: 1,
+        let harts = machine.commit().harts().count();
+        Jobs::with_parts(
             machine,
-            charges: 0,
-            heads: core::cell::OnceCell::new(),
+            alloc::boxed::Box::new(crate::ledger::HostStocks::new(harts)),
+            alloc::boxed::Box::new(crate::stdcells::StdJobLocks::new(HOST_JOBS)),
+        )
+    }
+
+    /// A ledger with only the root job charging `machine`, its harts' stocks in `stocks` and its per-job locks `locks` (the kernel's: its per-hart
+    /// records and `klock` spinlocks of class `JOB`). The root's body is the locks' first (unlimited, as `JobBody::new` makes it).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the one ledger is made once, at boot)
+    pub fn with_parts(
+        machine: alloc::sync::Arc<crate::machine::Machine>,
+        stocks: alloc::boxed::Box<dyn crate::ledger::Stocks>,
+        locks: alloc::boxed::Box<dyn JobLocks>,
+    ) -> Jobs {
+        let slots = locks.slots().clamp(1, MAX_JOBS);
+        let ledger = crate::ledger::Ledger::with_stocks(
+            stocks,
+            crate::ledger::Config {
+                jobs: slots,
+                ..crate::ledger::Config::KERNEL
+            },
+        );
+        let mut hot = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            hot.push(Hot::new());
         }
+        if let Some(root) = hot.first() {
+            root.uses.store(1, Ordering::Relaxed);
+            root.sched
+                .store(pack_sched(SchedLimits::ROOT), Ordering::Relaxed);
+        }
+        let mut claimed = Vec::with_capacity(slots.div_ceil(64));
+        for _ in 0..slots.div_ceil(64) {
+            claimed.push(AtomicU64::new(0));
+        }
+        if let Some(w) = claimed.first() {
+            w.store(1, Ordering::Relaxed); // (the root's slot)
+        }
+        Jobs(alloc::sync::Arc::new(Tree {
+            ledger,
+            locks,
+            hot,
+            claimed,
+            live: AtomicUsize::new(1),
+            machine,
+            heads: alloc::sync::Arc::new(crate::jobhead::JobHeads::with_slots(slots)),
+        }))
+    }
+
+    /// How many job slots the ledger has (`MAX_JOBS` in the kernel).
+    pub fn slots(&self) -> usize {
+        self.0.hot.len()
     }
 
     /// The machine's state (LGS2).
     pub fn machine(&self) -> &crate::machine::Machine {
-        &self.machine
+        &self.0.machine
     }
 
     /// A share of the machine's state (the kernel keeps one for good at boot).
     pub fn machine_shared(&self) -> &alloc::sync::Arc<crate::machine::Machine> {
-        &self.machine
+        &self.0.machine
     }
 
     /// The job heads (JBO1): the share the kernel keeps for good at boot (`kmem::job_heads`) and the host tests' `UserState` holds for its sweep's roots.
     pub fn heads_shared(&self) -> &alloc::sync::Arc<crate::jobhead::JobHeads> {
-        self.heads
-            .get_or_init(|| alloc::sync::Arc::new(crate::jobhead::JobHeads::new()))
+        &self.0.heads
     }
 
     /// The job heads (JBO1), as `JobsAt::heads` gives them.
     pub fn heads(&self) -> &crate::jobhead::JobHeads {
-        self.heads_shared()
+        &self.0.heads
     }
 
-    /// Job `id`'s one object was made (JBO1, OD336 (1)): its head names it from now on, before the object's first handle exists. A job has one object:
-    /// one made for a job that has one already is a caller's bug (debug-asserted). An object made for a job that already counts processes or child job
-    /// objects (a host world's job made before its object; never the running kernel's, whose objects are made with their jobs and the root's before its
-    /// first process) must take its structure reference at once: true says so, and the caller retains the object after this take of the ledger (no
-    /// object is taken under it, OSP4 part 2), before its first handle, so the rule "the object holds one reference on itself while `direct > 0`" holds
-    /// from the object's first moment.
+    /// The counters and the stock (LGS1): the models' and the reports' view.
+    pub fn counters(&self) -> &crate::ledger::Ledger {
+        &self.0.ledger
+    }
+
+    /// Is this handle the same ledger as `other`?
+    pub fn same(&self, other: &Jobs) -> bool {
+        alloc::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Run `f` with the calling hart's index, on that hart (`commit::Harts::pinned`: the kernel's with interrupts off), so that the ledger's stock is
+    /// the hart's own for all of `f`.
+    #[allow(clippy::expect_used)] // INVARIANT: `pinned` runs its closure once
+    fn on_hart<R>(&self, f: impl FnOnce(usize) -> R) -> R {
+        let mut f = Some(f);
+        let mut out = None;
+        self.0.machine.commit().harts().pinned(&mut |h| {
+            if let Some(f) = f.take() {
+                out = Some(f(h));
+            }
+        });
+        out.expect("`Harts::pinned` runs its closure")
+    }
+
+    /// Run `f` on job `id`'s body under its lock (`None` for a slot past the table).
+    #[allow(clippy::expect_used)] // INVARIANT: `JobLocks::with` runs its closure once for a slot in the table
+    fn locked<R>(&self, id: JobId, f: impl FnOnce(&mut JobBody) -> R) -> Option<R> {
+        if id.index() as usize >= self.slots() {
+            return None;
+        }
+        let mut f = Some(f);
+        let mut out = None;
+        self.0.locks.with(id.index() as usize, &mut |b| {
+            if let Some(f) = f.take() {
+                out = Some(f(b));
+            }
+        });
+        out
+    }
+
+    fn hot(&self, id: JobId) -> Option<&Hot> {
+        self.0.hot.get(id.index() as usize)
+    }
+
+    /// Job `id`'s one object was made (JBO1, OD336 (1)): its head names it from now on, before the object's first handle exists (under the job's lock).
+    /// A job has one object: one made for a job that has one already is a caller's bug (debug-asserted). An object made for a job that already counts
+    /// processes or child job objects (a host world's job made before its object; never the running kernel's, whose objects are made with their jobs
+    /// and the root's before its first process) must take its structure reference at once: true says so, and the caller retains the object after this
+    /// (no object is taken under a job's lock), before its first handle, so the rule "the object holds one reference on itself while `direct > 0`"
+    /// holds from the object's first moment.
     #[must_use = "true: the caller takes the object's structure reference"]
-    pub fn object_made(&mut self, id: JobId, obj: crate::object::ObjId) -> bool {
-        let heads = self.heads();
-        debug_assert!(heads.obj(id).is_none(), "a job has one object (JBO1)");
-        heads.set_obj(id, Some(obj));
+    pub fn object_made(&self, id: JobId, obj: crate::object::ObjId) -> bool {
+        let heads = &self.0.heads;
+        let _ = self.locked(id, |_| {
+            debug_assert!(heads.obj(id).is_none(), "a job has one object (JBO1)");
+            heads.set_obj(id, Some(obj));
+        });
         heads.direct(id) > 0
     }
 
-    /// Job `id`'s object was destroyed (JBO1, the destruction's step (b)): its head names no object, and the use of the record the object held goes
-    /// (the record is freed here if that was the last, and its head reset).
-    pub fn object_gone(&mut self, id: JobId) {
-        self.heads().set_obj(id, None);
+    /// Job `id`'s object was destroyed (JBO1, the destruction's step (b)): its head names no object (under the job's lock), and the use of the record
+    /// the object held goes (the record is freed here if that was the last, and its head reset).
+    pub fn object_gone(&self, id: JobId) {
+        let heads = &self.0.heads;
+        let _ = self.locked(id, |_| heads.set_obj(id, None));
         self.release(id);
     }
 
+    /// Job `id`'s object as its head names it, read under the job's lock (JBO1's scan rule: a scan that holds nothing reads it here, then takes the
+    /// object's `OBJ` after letting the job's lock go, one lock at a time).
+    pub fn object_of(&self, id: JobId) -> Option<crate::object::ObjId> {
+        let heads = &self.0.heads;
+        self.locked(id, |_| heads.obj(id)).flatten()
+    }
+
     /// Attach swap area `area` with `slots` slots (T324): its slot map is made (all free) and the commit limit rises by `slots`. The map's memory is
-    /// made first, so nothing changes on a refusal. Attaches and deaths are made under this ledger's lock (the slot map serialises them no other way);
-    /// claims and frees of slots take no lock (`crate::swapmap`).
-    pub fn swap_attach(&mut self, area: u64, slots: u64, scope: Option<JobId>) -> SwapAttach {
+    /// made first, so nothing changes on a refusal. Attaches and deaths are serialised by their caller (the swap table, `ksys::UserState::swap`,
+    /// held exclusively by both); claims and frees of slots take no lock (`crate::swapmap`).
+    pub fn swap_attach(&self, area: u64, slots: u64, scope: Option<JobId>) -> SwapAttach {
         if area == 0 || area >= 1 << 20 || slots == 0 || slots > SWAP_SLOTS_MAX {
             return SwapAttach::Invalid;
         }
-        match self.machine.swap().attach(area, slots, scope) {
+        let m = &self.0.machine;
+        match m.swap().attach(area, slots, scope) {
             crate::swapmap::Attached::Ok => {}
             crate::swapmap::Attached::Exists => return SwapAttach::Exists,
             crate::swapmap::Attached::NoMemory => return SwapAttach::NoMemory,
@@ -623,62 +878,64 @@ impl Jobs {
         if let Some(j) = scope {
             self.retain(j);
         }
-        self.machine.commit().add_swap(slots);
+        m.commit().add_swap(slots);
         crate::swap::set_on();
-        self.machine.note();
+        m.note();
         SwapAttach::Ok
     }
 
     /// Swap area `area` died (its swap pager did, T324; KERNEL-V1-SPEC 4.7 as amended 2026-12-01): no slot is handed out from it any more and the commit
     /// limit falls by its slots. What is committed stays (a commit that no longer fits is refused from now on); the slots in use are given back, one by one, as
     /// their pages go. Returns the slots the area had; 0 for an area that is unknown or died before.
-    pub fn swap_kill(&mut self, area: u64) -> u64 {
-        let Some((n, scope)) = self.machine.swap().kill(area) else {
+    pub fn swap_kill(&self, area: u64) -> u64 {
+        let m = &self.0.machine;
+        let Some((n, scope)) = m.swap().kill(area) else {
             return 0;
         };
-        self.machine.commit().remove_swap(n);
+        m.commit().remove_swap(n);
         if let Some(j) = scope {
             self.release(j);
         }
-        self.machine.note();
+        m.note();
         n
     }
 
     /// A free slot of `area` (a global slot number), now in use; `None` when the area is full, dead or unknown. Never allocates; takes no lock
     /// (`crate::swapmap`: the swap paths reach it through `JobsAt::machine`).
-    pub fn swap_alloc(&mut self, area: u64) -> Option<u64> {
-        self.machine.swap().alloc(area)
+    pub fn swap_alloc(&self, area: u64) -> Option<u64> {
+        self.0.machine.swap().alloc(area)
     }
 
     /// Give back a slot (a global number) that is in use: its page went, or the write that reserved it was given up. Accepted for a dead area too. A slot that
     /// is not in use is a bug of the caller (`false`; nothing changes).
-    pub fn swap_free(&mut self, slot: u64) -> bool {
-        self.machine.swap().free(slot)
+    pub fn swap_free(&self, slot: u64) -> bool {
+        self.0.machine.swap().free(slot)
     }
 
     /// Is `slot` (a global number) in use?
     pub fn swap_in_use(&self, slot: u64) -> bool {
-        self.machine.swap().in_use(slot)
+        self.0.machine.swap().in_use(slot)
     }
 
     /// The slots in use in all areas, dead ones too (the audit: pages on swap plus writes in flight, J6).
     pub fn swap_used(&self) -> u64 {
-        self.machine.swap().used()
+        self.0.machine.swap().used()
     }
 
     /// The slots the commit counts: those of the areas that are alive.
     pub fn swap_slots(&self) -> u64 {
-        self.machine.commit().swap_limit()
+        self.0.machine.commit().swap_limit()
     }
 
     /// Does the area exist and live?
     pub fn swap_alive(&self, area: u64) -> bool {
-        self.machine.swap().alive(area)
+        self.0.machine.swap().alive(area)
     }
 
     /// Does the live area `area` take pages charged to `job`: it has no scope, or the job is the scope or below it.
     pub fn swap_covers(&self, area: u64, job: JobId) -> bool {
-        self.machine
+        self.0
+            .machine
             .swap()
             .live_scopes()
             .any(|(a, s)| a == area && s.is_none_or(|s| self.is_within(job, s)))
@@ -686,7 +943,8 @@ impl Jobs {
 
     /// Does any live area take pages charged to `job`? (A page of a job no area covers is never chosen for swap.)
     pub fn swap_any_covers(&self, job: JobId) -> bool {
-        self.machine
+        self.0
+            .machine
             .swap()
             .live_scopes()
             .any(|(_, s)| s.is_none_or(|s| self.is_within(job, s)))
@@ -694,32 +952,32 @@ impl Jobs {
 
     /// The slots of the areas that died, in all.
     pub fn swap_lost(&self) -> u64 {
-        self.machine.swap().lost()
+        self.0.machine.swap().lost()
     }
 
     /// The free slots of the areas that are alive (they back committed pages not yet touched: the ledger's L4).
     pub fn swap_free_slots(&self) -> u64 {
-        self.machine.swap().free_slots()
+        self.0.machine.swap().free_slots()
     }
 
     /// Does the live area `area` have a free slot?
     pub fn swap_has_room(&self, area: u64) -> bool {
-        self.machine.swap().has_room(area)
+        self.0.machine.swap().has_room(area)
     }
 
     /// Is `area` a swap area (alive, or dead with pages still on it)?
     pub fn swap_is_area(&self, area: u64) -> bool {
-        self.machine.swap().is_area(area)
+        self.0.machine.swap().is_area(area)
     }
 
     /// Is any swap area alive?
     pub fn swap_any_alive(&self) -> bool {
-        self.machine.swap().any_alive()
+        self.0.machine.swap().any_alive()
     }
 
     /// The bits of an area's map agree with its count (the audit).
     pub fn swap_audit(&self) -> Result<(), alloc::string::String> {
-        self.machine.swap().audit()
+        self.0.machine.swap().audit()
     }
 
     /// The commit term of the pressure input (OD308): the free commit as it would stand with the heap's headroom at its target, `room + ordinary -
@@ -728,53 +986,58 @@ impl Jobs {
         match self.commit_room() {
             UNLIMITED => UNLIMITED,
             room => room
-                .saturating_add(self.machine.heap().ordinary())
+                .saturating_add(self.0.machine.heap().ordinary())
                 .saturating_sub(crate::heapacct::HEADROOM_TARGET),
         }
     }
 
     /// The heap's ordinary headroom (the pressure input's float, OD308: the heap's account itself, read with no lock).
     pub fn heap_float(&self) -> u64 {
-        self.machine.heap().ordinary()
-    }
-
-    /// Give the ledger the cell its free commit is noted in, and note it now (a host test's ledger, whose machine no one else holds yet; the
-    /// kernel makes its machine with the cell, `kmem::init`).
-    pub fn set_pressure(&mut self, cell: &'static crate::pressure::PressureCell) {
-        match alloc::sync::Arc::get_mut(&mut self.machine) {
-            Some(m) => m.set_pressure(cell),
-            None => debug_assert!(false, "set_pressure on a shared machine"),
-        }
+        self.0.machine.heap().ordinary()
     }
 
     /// The level the pressure objects show (a new object starts at it: `kcore::pressure::PressureCell::shown`).
     pub fn pressure_shown(&self) -> crate::pressure::Level {
-        self.machine
+        self.0
+            .machine
             .pressure()
             .map_or(crate::pressure::Level::Normal, |c| c.shown())
     }
 
     /// The level of memory pressure now (`Normal` where no cell is set).
     pub fn pressure_level(&self) -> crate::pressure::Level {
-        self.machine
+        self.0
+            .machine
             .pressure()
             .map_or(crate::pressure::Level::Normal, |c| c.level())
     }
 
-    /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`; T311).
+    /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_thread`, `charge_heap_grant`; T311), on every hart: a count only, so a
+    /// holder can say whether a stretch of its work charged anything (a fault never charges, KERNEL-V1-SPEC 4.7 as amended 2026-11-30 and OD224 (2)).
     pub fn charges(&self) -> u64 {
-        self.charges
+        self.0.ledger.charges()
+    }
+
+    /// The charges counted on hart `hart` (a page fault's section reads its own hart's before and after: the section is not moved, its family's lock
+    /// keeps interrupts off).
+    pub fn charges_on(&self, hart: usize) -> u64 {
+        self.0.ledger.charges_on(hart)
+    }
+
+    /// The calling hart's index, as the ledger counts it (`commit::Harts::here`).
+    pub fn here(&self) -> usize {
+        self.0.machine.commit().harts().here()
     }
 
     /// The machine's commit limit in pages: RAM less the kernel's reserve, plus the slots of the swap areas attached and alive (T324).
     pub fn commit_limit(&self) -> u64 {
-        self.machine.commit_limit()
+        self.0.machine.commit_limit()
     }
 
     /// Set the machine's commit limit (at boot: RAM frames less the kernel's reserve). Usage above a new limit is not an error: later charges fail
     /// until usage is back under it.
-    pub fn set_commit_limit(&mut self, pages: u64) {
-        self.machine.set_commit_limit(pages);
+    pub fn set_commit_limit(&self, pages: u64) {
+        self.0.machine.set_commit_limit(pages);
     }
 
     /// Pages committed machine-wide: the root job's page usage, which holds every job's (J1), the frames of kernel stacks, page tables and IOMMU
@@ -782,65 +1045,61 @@ impl Jobs {
     /// slots' frames no thread pays for (`stack_own`) and the heap's grant: the commit counter's exact count (LGS2: `crate::commit`, its
     /// harts' stock not counted).
     pub fn committed(&self) -> u64 {
-        self.machine.committed()
+        self.0.machine.committed()
     }
 
     /// Charge `frames` of commit for the heap's frames of index leaves promised to a VMO (OD228: a VMO is charged its index when it is made, and a
     /// page touched later builds a leaf with no charge, so the heap's frames for it are committed here): `NoCommit` (nothing changes) when the
     /// machine would pass its limit. Held as a grant until the kernel hands it to the heap (`Machine::take_heap_grant`).
-    pub fn charge_heap_grant(&mut self, frames: u64) -> Result<(), JobError> {
-        self.machine.charge_heap_grant(frames)?;
-        self.charges = self.charges.wrapping_add(1);
-        Ok(())
+    pub fn charge_heap_grant(&self, frames: u64) -> Result<(), JobError> {
+        self.on_hart(|h| {
+            self.0.machine.charge_heap_grant(frames)?;
+            self.0.ledger.note_charge(h);
+            Ok(())
+        })
     }
 
     /// The grant `charge_heap_grant` made, moved into `Own::Heap` alone: the caller adds it to its own model of the heap's promised headroom (the host
     /// tests; the kernel moves it into the machine's heap account in one move, `Machine::take_heap_grant`).
-    pub fn take_heap_grant(&mut self) -> u64 {
-        self.machine.take_heap_grant_own()
+    pub fn take_heap_grant(&self) -> u64 {
+        self.0.machine.take_heap_grant_own()
     }
 
     /// The grant not yet handed to the heap.
     pub fn heap_grant(&self) -> u64 {
-        self.machine.heap_grant()
+        self.0.machine.heap_grant()
     }
 
     /// The kernel's own charge in account `a`.
     pub fn own(&self, a: Own) -> u64 {
-        self.machine.own(a)
+        self.0.machine.own(a)
     }
 
     /// Charge `frames` to the kernel's own account `a` against the commit limit: `NoCommit` (nothing changes) when the machine would pass it. A heap
     /// growth or a frame of the IOMMU's own takes its commit here, so a commit and a growth can never both be promised the same frame (OD216).
-    pub fn charge_own(&mut self, a: Own, frames: u64) -> Result<(), JobError> {
-        self.machine.charge_own(a, frames)
+    pub fn charge_own(&self, a: Own, frames: u64) -> Result<(), JobError> {
+        self.on_hart(|_| self.0.machine.charge_own(a, frames))
     }
 
     /// As much of `frames` as the commit has room for, charged to account `a` (the heap's headroom, topped up as far as the commit allows); returns it.
-    pub fn charge_own_upto(&mut self, a: Own, frames: u64) -> u64 {
-        self.machine.charge_own_upto(a, frames)
+    pub fn charge_own_upto(&self, a: Own, frames: u64) -> u64 {
+        self.on_hart(|_| self.0.machine.charge_own_upto(a, frames))
     }
 
     /// Give back what `charge_own` took (J2: once, when the frames are freed).
-    pub fn credit_own(&mut self, a: Own, frames: u64) {
-        self.machine.credit_own(a, frames);
+    pub fn credit_own(&self, a: Own, frames: u64) {
+        self.on_hart(|_| self.0.machine.credit_own(a, frames));
     }
 
-    /// The frames the kernel-stack slots hold now (set by the stack allocator as it makes or returns a slot, under `JOBS`).
-    pub fn set_stack_frames(&mut self, frames: u64) {
-        self.machine.set_stack(frames, self.stack_paid());
-    }
-
-    /// The stack frames the charged threads pay for: `STACK_FRAMES` a thread.
-    fn stack_paid(&self) -> u64 {
-        self.rec(JobId::ROOT)
-            .map_or(0, |r| r.usage.threads)
-            .saturating_mul(STACK_FRAMES)
+    /// The frames the kernel-stack slots hold now (set by the stack allocator as it makes or returns a slot, under its slot lock): the part no thread
+    /// pays for, and the commit, follow (`Machine::set_stack_frames`, lock-free).
+    pub fn set_stack_frames(&self, frames: u64) {
+        self.on_hart(|_| self.0.machine.set_stack_frames(frames));
     }
 
     /// [`Jobs::set_stack_frames`].
     pub fn stack_frames(&self) -> u64 {
-        self.machine.stack_frames()
+        self.0.machine.stack_frames()
     }
 
     /// The stack frames no user thread pays for (free slots and kernel threads' stacks): the kernel's own charge. The threads pay for theirs from the
@@ -849,7 +1108,7 @@ impl Jobs {
     /// A thread charged with [`Jobs::charge_thread`] moves a free slot's frames from this charge to its job's in one step of the commit, so it needs no
     /// room in the commit for them.
     pub fn stack_own(&self) -> u64 {
-        self.machine.stack_own()
+        self.0.machine.stack_own()
     }
 
     /// Would `frames` more fit the commit limit (a stack slot about to be made for a thread not yet charged)?
@@ -860,30 +1119,22 @@ impl Jobs {
     /// The frames of kernel stacks and page tables charged with `charge_frames` and not yet credited (J6: the ledger's L6 holds them to the
     /// stacks of the user threads and the tables of the processes).
     pub fn kernel_frames(&self) -> u64 {
-        self.machine.kernel_frames()
+        self.0.machine.kernel_frames()
     }
 
     /// How many more pages the machine can commit (the commit limit less what is committed; `UNLIMITED` with no limit set).
     pub fn commit_room(&self) -> u64 {
-        self.machine.commit_room()
-    }
-
-    fn rec(&self, id: JobId) -> Option<&Rec> {
-        self.recs.get(id.0 as usize)?.as_ref()
-    }
-
-    fn rec_mut(&mut self, id: JobId) -> Option<&mut Rec> {
-        self.recs.get_mut(id.0 as usize)?.as_mut()
+        self.0.machine.commit_room()
     }
 
     /// How many jobs are alive (the root included).
     pub fn live(&self) -> usize {
-        self.live
+        self.0.live.load(Ordering::Acquire)
     }
 
-    /// Call `f` for every live job (the root included), lowest slot first; allocates nothing.
+    /// Call `f` for every live job (the root included), lowest slot first; allocates nothing, takes no lock.
     pub fn for_each_live(&self, mut f: impl FnMut(JobId)) {
-        for i in 0..MAX_JOBS as u32 {
+        for i in 0..self.slots() as u32 {
             if self.exists(JobId(i)) {
                 f(JobId(i));
             }
@@ -892,199 +1143,355 @@ impl Jobs {
 
     /// The ids of the live jobs (the root included), lowest slot first.
     pub fn live_ids(&self) -> Vec<JobId> {
-        (0..MAX_JOBS as u32)
+        (0..self.slots() as u32)
             .map(JobId)
             .filter(|&id| self.exists(id))
             .collect()
     }
 
     pub fn exists(&self, id: JobId) -> bool {
-        self.rec(id).is_some()
+        self.0.ledger.exists(id)
     }
 
-    /// A new child of `parent` with `limits`; the caller holds the one use of the new id (and
-    /// the child holds one of the parent).
-    #[allow(
-        clippy::arithmetic_side_effects,
-        clippy::expect_used,
-        clippy::indexing_slicing
-    )] // INVARIANT: the parent was checked to exist just above
-    pub fn create(&mut self, parent: JobId, limits: Limits) -> Result<JobId, JobError> {
+    /// Claim a free slot for a new job (`None`: every slot is in use).
+    fn claim_slot(&self) -> Option<u32> {
+        let slots = self.slots();
+        for (wi, w) in self.0.claimed.iter().enumerate() {
+            let mut v = w.load(Ordering::Acquire);
+            loop {
+                let free = !v;
+                if free == 0 {
+                    break;
+                }
+                let bit = free.trailing_zeros();
+                let i = wi.saturating_mul(64).saturating_add(bit as usize);
+                if i >= slots {
+                    break;
+                }
+                match w.compare_exchange_weak(v, v | 1 << bit, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => return Some(i as u32),
+                    Err(now) => v = now,
+                }
+            }
+        }
+        None
+    }
+
+    /// Give slot `i` back (its record is free and reset).
+    fn free_slot(&self, i: u32) {
+        if let Some(w) = self.0.claimed.get(i as usize / 64) {
+            w.fetch_and(!(1u64 << (i % 64)), Ordering::AcqRel);
+        }
+    }
+
+    /// A new child of `parent` with `limits`; the caller holds the one use of the new id (and the child holds one of the parent). Takes the parent's
+    /// lock (the child's place in its child set, with the inherited scheduling limits) and the child's (its body), one after the other; the
+    /// counters' charge of one job to the parent's chain takes none. `NoSuchJob`, `TooManyJobs` (every slot in use), `NoCommit` (the machine's commit,
+    /// through the counters), `Exceeded` (a job limit); nothing changes on `Err`.
+    pub fn create(&self, parent: JobId, limits: Limits) -> Result<JobId, JobError> {
         if !self.exists(parent) {
             return Err(JobError::NoSuchJob);
         }
-        if self.live >= MAX_JOBS {
+        let Some(i) = self.claim_slot() else {
             return Err(JobError::TooManyJobs);
+        };
+        let id = JobId(i);
+        let r = self.create_in(id, parent, limits);
+        if r.is_err() {
+            self.free_slot(i);
         }
-        // a job below `parent` counts against the parent's limit on jobs, and every ancestor's
-        self.charge(parent, Resource::Jobs, 1)?;
-        let inherited = self.rec(parent).expect("checked").sched;
-        let slot = self.free_slot();
-        // (built in its slot, not passed by value: a record is half a KiB, KT13)
-        self.recs[slot] = Some(Rec {
-            parent: Some(parent),
-            limits,
-            sched: inherited,
-            io_used: [0; IO_RESOURCES],
-            usage: Usage::default(),
-            uses: 1,
-            nonpaged: false,
-        });
-        Ok(self.created(slot, parent))
+        r.map(|()| id)
     }
 
-    /// `create`'s end, the record in its slot: its head's parent, the count of live jobs and the parent's use (a frame of its own: `create` builds a
-    /// record in place, KT13).
-    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: the parent was checked to exist by `create`; live is below MAX_JOBS
+    /// `create`'s steps, slot `id` claimed (a frame of its own: a `Limits` is a hundred bytes, KT13).
     #[inline(never)]
-    fn created(&mut self, slot: usize, parent: JobId) -> JobId {
-        let id = JobId(slot as u32);
+    fn create_in(&self, id: JobId, parent: JobId, limits: Limits) -> Result<(), JobError> {
+        let hot = self.hot(id).ok_or(JobError::TooManyJobs)?;
+        // (the child's body and words, before it is reachable: no one else names the slot)
+        debug_assert!(hot.childless(), "a free slot with child jobs");
+        let _ = self.locked(id, |b| {
+            debug_assert!(b.members.is_empty(), "a free slot with processes");
+            b.limits = limits;
+        });
+        hot.deny.store(limits.deny, Ordering::Release);
+        hot.regions.store(limits.regions, Ordering::Release);
+        hot.nonpaged.store(false, Ordering::Release);
         // (JBO1: the head's parent, written before the record is reachable: the caller holds its only use)
-        self.heads().set_parent(id, Some(parent));
-        self.live += 1;
-        self.rec_mut(parent).expect("checked").uses += 1;
-        id
-    }
-
-    /// A free slot of the table for a new job's record, or a new one at its end (empty until the caller fills it).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the table is not empty after a push
-    fn free_slot(&mut self) -> usize {
-        if let Some(i) = self.free.pop() {
-            i as usize
-        } else {
-            self.recs.push(None);
-            self.members.push(crate::fmap::FSet::new());
-            self.recs.len() - 1
+        self.0.heads.set_parent(id, Some(parent));
+        // (a job below `parent` counts against the parent's limit on jobs, and every ancestor's: the counters' charge, exact, no lock)
+        if let Err(e) = self.on_hart(|h| self.0.ledger.create(h, id, parent, &limits)) {
+            self.0.heads.set_parent(id, None);
+            hot.deny.store(0, Ordering::Release);
+            hot.regions.store(UNLIMITED, Ordering::Release);
+            let _ = self.locked(id, |b| b.limits = Limits::UNLIMITED);
+            return Err(e);
         }
-    }
-
-    /// One more holder of `id`.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: uses is a count of live references, bounded by the object quota
-    pub fn retain(&mut self, id: JobId) {
-        if id == JobId::ROOT {
-            return; // permanent: its use count is never touched
-        }
-        if let Some(r) = self.rec_mut(id) {
-            r.uses += 1;
-        }
-    }
-
-    /// One holder less; frees the record at the last one, and then releases the parent in turn.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: uses >= 1 for a reference being released (every release pairs with a retain)
-    pub fn release(&mut self, id: JobId) {
-        let mut cur = Some(id);
-        while let Some(id) = cur {
-            cur = None;
-            if id == JobId::ROOT {
-                return; // the kernel's own use is permanent
+        // (the child joins its parent's set, with the parent's scheduling limits read in the same take: a `set_sched` of the parent writes the parent
+        // before it reads its children under this lock, so the child either inherits the new limits or is in the list the walk reads. Its first use
+        // is stored here, the last step, which cannot fail: until now its use count was 0, so a walk that read the slot's bit in an earlier parent's
+        // set before that job was freed could not retain it, and no refusal above stores over a use someone else took)
+        let parent_hot = self.hot(parent);
+        let _ = self.locked(parent, |_| {
+            hot.uses.store(1, Ordering::Release);
+            if let Some(p) = parent_hot {
+                p.add_child(id.0);
+                hot.sched
+                    .store(p.sched.load(Ordering::Acquire), Ordering::Release);
+                p.uses.fetch_add(1, Ordering::AcqRel);
             }
-            let Some(r) = self.rec_mut(id) else { return };
-            debug_assert!(r.uses > 0);
-            r.uses -= 1;
-            if r.uses == 0 {
-                debug_assert_eq!(r.usage, Usage::default(), "a freed job still has usage");
-                debug_assert_eq!(
-                    r.io_used, [0; IO_RESOURCES],
-                    "a freed job still has device usage"
-                );
-                cur = r.parent;
-                self.recs[id.0 as usize] = None;
-                debug_assert!(
-                    self.members.get(id.0 as usize).is_none_or(|m| m.is_empty()),
-                    "a freed job still has processes"
-                );
-                // (JBO1: the head of a freed record is empty: its object went first, since it held a use)
-                // (no heads made yet: nothing to reset)
-                if let Some(h) = self.heads.get() {
-                    h.reset(id);
-                }
-                self.free.push(id.0);
-                self.live -= 1;
-                if let Some(parent) = cur {
-                    self.credit(parent, Resource::Jobs, 1);
-                }
-            }
-        }
-    }
-
-    /// Room for one more member in `job` and every job above it (a process about to be charged to `job`): `NoCommit` (NO_MEMORY) when the kernel has none. Nothing
-    /// is kept in a set that did not need it; room reserved and not used stays reserved.
-    pub fn reserve_member(&mut self, job: JobId) -> Result<(), JobError> {
-        let mut cur = Some(job);
-        while let Some(j) = cur {
-            let parent = self.rec(j).ok_or(JobError::NoSuchJob)?.parent;
-            let set = self
-                .members
-                .get_mut(j.0 as usize)
-                .ok_or(JobError::NoSuchJob)?;
-            set.reserve(1).map_err(|_| JobError::NoCommit)?;
-            cur = parent;
-        }
+        });
+        self.0.live.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
-    /// Process `pid` is in the process table, charged to `job`: it is a member of `job` and of every job above it (`reserve_member` made the room, so this
-    /// allocates nothing and cannot fail).
-    pub fn add_member(&mut self, job: JobId, pid: u64) {
-        let mut cur = Some(job);
-        while let Some(j) = cur {
-            let Some(r) = self.rec(j) else { return };
-            let parent = r.parent;
-            if let Some(set) = self.members.get_mut(j.0 as usize) {
-                set.insert_reserved(pid);
-            }
-            cur = parent;
+    /// One more holder of `id` (the caller holds a use of it, or of a job below it: the count is not 0). No lock.
+    pub fn retain(&self, id: JobId) {
+        if id == JobId::ROOT {
+            return; // permanent: its use count is never touched
+        }
+        if let Some(h) = self.hot(id) {
+            let was = h.uses.fetch_add(1, Ordering::AcqRel);
+            debug_assert!(was > 0, "a use of a job nobody held");
         }
     }
 
-    /// Process `pid` has left the process table: it is a member of `job` and of the jobs above it no longer. The process still holds its use of `job`, so the
-    /// chain is intact.
-    pub fn remove_member(&mut self, job: JobId, pid: u64) {
-        let mut cur = Some(job);
-        while let Some(j) = cur {
-            let Some(r) = self.rec(j) else { return };
-            let parent = r.parent;
-            if let Some(set) = self.members.get_mut(j.0 as usize) {
-                set.remove(&pid);
+    /// One more holder of `id` if it has one still (a walk that found it in its parent's child set, under the parent's lock): false for a job whose
+    /// last use went (it is being freed and has no process).
+    fn try_retain(&self, id: JobId) -> bool {
+        if id == JobId::ROOT {
+            return true;
+        }
+        let Some(h) = self.hot(id) else { return false };
+        let mut u = h.uses.load(Ordering::Acquire);
+        while u > 0 {
+            match h.uses.compare_exchange_weak(
+                u,
+                u.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(now) => u = now,
             }
-            cur = parent;
+        }
+        false
+    }
+
+    /// One holder less; frees the record at the last one, and then releases the parent in turn. The freeing takes no job's lock (the last release
+    /// may come under any lock, `FRAME` too): the job leaves its parent's child set by an atomic bit, its hot words are reset by stores, and the
+    /// counters' record is freed with its stock drained on every hart (`Ledger::free`, which credits the parent's chain one job and resets the head).
+    pub fn release(&self, id: JobId) {
+        let mut cur = Some(id);
+        while let Some(id) = cur.take() {
+            if id == JobId::ROOT {
+                return; // the kernel's own use is permanent
+            }
+            let Some(h) = self.hot(id) else { return };
+            let was = h.uses.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(was > 0, "a release of a job nobody held");
+            if was != 1 {
+                return;
+            }
+            cur = self.free_record(id);
         }
     }
 
-    /// The first process id above `after` in `job` or below it (a cursor by id: a search, not a walk), or `None`.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: saturating below
-    pub fn next_member(&self, job: JobId, after: u64) -> Option<u64> {
-        self.rec(job)?;
-        self.members
-            .get(job.0 as usize)?
-            .range(after.saturating_add(1)..)
-            .next()
-            .copied()
+    /// Free the record of `id`, whose last use just went: its parent, whose use it held, is returned.
+    #[inline(never)]
+    fn free_record(&self, id: JobId) -> Option<JobId> {
+        // (no job's lock: the last release may come under any lock, `FRAME` too (LGS3). The body is left as it is: a job with no use has no process
+        // (each holds one), and `create` writes the limits of the slot's next job under its lock and checks the set is empty)
+        let parent = self.0.heads.parent(id);
+        debug_assert!(
+            self.hot(id).is_none_or(Hot::childless),
+            "a freed job still has child jobs"
+        );
+        if let Some(ph) = parent.and_then(|p| self.hot(p)) {
+            ph.remove_child(id.0);
+        }
+        debug_assert_eq!(
+            self.0.ledger.usage(id).unwrap_or_default(),
+            Usage {
+                jobs: 0,
+                ..Usage::default()
+            },
+            "a freed job still has usage"
+        );
+        debug_assert!(
+            [IoResource::MappedPages, IoResource::Vectors]
+                .iter()
+                .all(|&r| self.0.ledger.io_usage(id, r).unwrap_or(0) == 0),
+            "a freed job still has device usage"
+        );
+        // (the counters' record, its stock on every hart and its head: `Ledger::free` credits the parent's chain one job)
+        self.on_hart(|h| self.0.ledger.free(h, id, Some(&self.0.heads)));
+        if let Some(h) = self.hot(id) {
+            h.deny.store(0, Ordering::Release);
+            h.regions.store(UNLIMITED, Ordering::Release);
+            h.nonpaged.store(false, Ordering::Release);
+            h.sched.store(0, Ordering::Release);
+        }
+        self.0.live.fetch_sub(1, Ordering::AcqRel);
+        self.free_slot(id.0);
+        parent
     }
 
-    /// The ids of the processes in `job` or below it, ascending.
-    pub fn members(&self, job: JobId) -> impl Iterator<Item = u64> + '_ {
-        self.rec(job)
-            .and_then(|_| self.members.get(job.0 as usize))
-            .into_iter()
-            .flat_map(|m| m.iter().copied())
+    /// Room for one more process in `job`'s own set (a process about to be charged to `job`): `NoCommit` (NO_MEMORY) when the kernel has none. Takes
+    /// the job's lock alone (LGS3: never an ancestor's). Room reserved and not used stays reserved.
+    pub fn reserve_member(&self, job: JobId) -> Result<(), JobError> {
+        if !self.exists(job) {
+            return Err(JobError::NoSuchJob);
+        }
+        self.locked(job, |b| {
+            b.members.reserve(1).map_err(|_| JobError::NoCommit)
+        })
+        .unwrap_or(Err(JobError::NoSuchJob))
     }
 
-    /// How many processes are in `job` or below it.
+    /// Process `pid` is in the process table, charged to `job`: it is a member of `job` (`reserve_member` made the room, so this allocates nothing and
+    /// cannot fail). The job's lock alone.
+    pub fn add_member(&self, job: JobId, pid: u64) {
+        let _ = self.locked(job, |b| b.members.insert_reserved(pid));
+    }
+
+    /// Process `pid` has left the process table: it is a member of `job` no longer. The process still holds its use of `job`. The job's lock alone.
+    pub fn remove_member(&self, job: JobId, pid: u64) {
+        let _ = self.locked(job, |b| b.members.remove(&pid));
+    }
+
+    /// The ids of `job`'s own processes, ascending (not those of the jobs below it; a test's and a report's copy, under the job's lock).
+    pub fn own_members(&self, job: JobId) -> Vec<u64> {
+        if !self.exists(job) {
+            return Vec::new();
+        }
+        self.locked(job, |b| b.members.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    /// A walk of `target`'s subtree (its processes and those of every job below it), from its start. The caller holds a use of `target` (its handle);
+    /// the walk takes one more, given back when it ends.
+    pub fn walk(&self, target: JobId) -> Walk {
+        let held = self.try_retain(target);
+        Walk {
+            target,
+            job: target,
+            after: 0,
+            held,
+        }
+    }
+
+    /// The next process of the walk's subtree, in pre-order of the jobs and by id within each (see [`Walk`]); `None` at the end, when the walk gives
+    /// its use back. Each step takes one job's lock; a step costs the same however many other processes exist.
+    pub fn walk_next(&self, w: &mut Walk) -> Option<u64> {
+        if !w.held {
+            return None;
+        }
+        loop {
+            // (in the job the cursor stands on: a member after the cursor's id, else its first child that is not dying)
+            let after = w.after;
+            let hot = self.hot(w.job);
+            let step = self.locked(w.job, |b| {
+                if let Some(&pid) = b.members.range(after.saturating_add(1)..).next() {
+                    return Ok(pid);
+                }
+                Err(hot.and_then(|h| h.retain_child_from(self, 0)))
+            });
+            match step {
+                Some(Ok(pid)) => {
+                    w.after = pid;
+                    return Some(pid);
+                }
+                Some(Err(Some(child))) => {
+                    let old = core::mem::replace(&mut w.job, child);
+                    w.after = 0;
+                    self.release(old);
+                    continue;
+                }
+                _ => {}
+            }
+            // (up: the next sibling that is not dying, or further up; the target ends the walk)
+            if !self.walk_up(w) {
+                return None;
+            }
+        }
+    }
+
+    /// From a job whose processes and children are all visited, to the next job of the pre-order: true when the walk stands on one, false at the end
+    /// (the walk's use given back).
+    fn walk_up(&self, w: &mut Walk) -> bool {
+        for _ in 0..=self.slots() {
+            if w.job == w.target {
+                self.walk_end(w);
+                return false;
+            }
+            let Some(p) = self.0.heads.parent(w.job) else {
+                self.walk_end(w);
+                return false;
+            };
+            let at = w.job.0;
+            let ph = self.hot(p);
+            let sibling = self
+                .locked(p, |_| {
+                    ph.and_then(|h| h.retain_child_from(self, at.checked_add(1)?))
+                })
+                .flatten();
+            let old = w.job;
+            match sibling {
+                Some(s) => {
+                    w.job = s;
+                    w.after = 0;
+                    self.release(old);
+                    return true;
+                }
+                None => {
+                    // (the parent is held by the job's own use: a plain retain)
+                    self.retain(p);
+                    w.job = p;
+                    w.after = u64::MAX;
+                    self.release(old);
+                }
+            }
+        }
+        self.walk_end(w);
+        false
+    }
+
+    /// End a walk early: its use is given back.
+    pub fn walk_end(&self, w: &mut Walk) {
+        if core::mem::replace(&mut w.held, false) {
+            self.release(w.job);
+        }
+    }
+
+    /// The first process id above `after` among `job`'s own processes (a search, not a walk; the job's lock).
+    pub fn next_own_member(&self, job: JobId, after: u64) -> Option<u64> {
+        self.locked(job, |b| {
+            b.members.range(after.saturating_add(1)..).next().copied()
+        })
+        .flatten()
+    }
+
+    /// How many processes are `job`'s own (not those of the jobs below it).
     pub fn member_count(&self, job: JobId) -> usize {
-        self.rec(job)
-            .and_then(|_| self.members.get(job.0 as usize))
-            .map_or(0, |m| m.len())
+        if !self.exists(job) {
+            return 0;
+        }
+        self.locked(job, |b| b.members.len()).unwrap_or(0)
     }
 
     pub fn parent(&self, id: JobId) -> Option<JobId> {
-        self.rec(id)?.parent
+        if !self.exists(id) {
+            return None;
+        }
+        self.0.heads.parent(id)
     }
 
-    /// Is `id` equal to `ancestor` or below it?
+    /// Is `id` equal to `ancestor` or below it? (A walk of the heads, no lock, bounded by the table.)
     pub fn is_within(&self, id: JobId, ancestor: JobId) -> bool {
         let mut cur = Some(id);
-        while let Some(c) = cur {
+        for _ in 0..=self.slots() {
+            let Some(c) = cur else { return false };
             if c == ancestor {
                 return true;
             }
@@ -1093,68 +1500,114 @@ impl Jobs {
         false
     }
 
-    pub fn limits(&self, id: JobId) -> Option<Limits> {
-        Some(self.rec(id)?.limits)
+    /// The chain from `id` up to the root (a walk of the heads, bounded by the table).
+    fn chain(&self, id: JobId) -> impl Iterator<Item = JobId> + '_ {
+        let mut cur = self.exists(id).then_some(id);
+        let mut steps = 0usize;
+        core::iter::from_fn(move || {
+            let c = cur?;
+            steps = steps.saturating_add(1);
+            cur = if steps > self.slots() {
+                None
+            } else {
+                self.parent(c)
+            };
+            Some(c)
+        })
     }
 
+    /// The job's limits as set (the JOB topic; under the job's lock).
+    pub fn limits(&self, id: JobId) -> Option<Limits> {
+        if !self.exists(id) {
+            return None;
+        }
+        self.locked(id, |b| b.limits)
+    }
+
+    /// The job's scheduling limits (no lock).
     pub fn sched(&self, id: JobId) -> Option<SchedLimits> {
-        Some(self.rec(id)?.sched)
+        if !self.exists(id) {
+            return None;
+        }
+        Some(unpack_sched(self.hot(id)?.sched.load(Ordering::Acquire)))
     }
 
     /// The most regions one address space of a process of `id` may hold: the smallest limit set on the job and its ancestors (`UNLIMITED` if none).
+    /// No lock.
     pub fn region_limit(&self, id: JobId) -> u64 {
-        let mut cur = Some(id);
-        let mut lim = UNLIMITED;
-        while let Some(c) = cur {
-            match self.rec(c) {
-                Some(r) => lim = lim.min(r.limits.regions),
-                None => break,
-            }
-            cur = self.parent(c);
-        }
-        lim
+        self.chain(id)
+            .filter_map(|c| self.hot(c))
+            .map(|h| h.regions.load(Ordering::Acquire))
+            .fold(UNLIMITED, u64::min)
     }
 
     /// Is the job NONPAGED (T323): is the flag set on it or on any ancestor? The pages of the VMOs charged to such a job are never chosen for reclaim or swap.
-    /// A walk of the ancestors (at most the depth of the job tree), no allocation; a job that is gone is not NONPAGED.
+    /// A walk of the ancestors (at most the depth of the job tree), no lock, no allocation; a job that is gone is not NONPAGED.
     pub fn is_nonpaged(&self, id: JobId) -> bool {
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            match self.rec(c) {
-                Some(r) if r.nonpaged => return true,
-                Some(_) => {}
-                None => return false,
-            }
-            cur = self.parent(c);
-        }
-        false
+        self.chain(id)
+            .filter_map(|c| self.hot(c))
+            .any(|h| h.nonpaged.load(Ordering::Acquire))
     }
 
     /// Is the job's own NONPAGED flag set (T323; `is_nonpaged` also counts the ancestors')?
     pub fn is_nonpaged_own(&self, id: JobId) -> bool {
-        self.rec(id).is_some_and(|r| r.nonpaged)
+        self.exists(id)
+            && self
+                .hot(id)
+                .is_some_and(|h| h.nonpaged.load(Ordering::Acquire))
+    }
+
+    /// Forbid new processes and threads in the job (`job_kill`'s first step): its limits on both become 0, in one take of its lock (a
+    /// `job_set_limits` meanwhile comes before or after, never between the read and the write). `NoSuchJob` for a job that is gone.
+    pub fn forbid_new(&self, id: JobId) -> Result<(), JobError> {
+        if !self.exists(id) {
+            return Err(JobError::NoSuchJob);
+        }
+        let hot = self.hot(id).ok_or(JobError::NoSuchJob)?;
+        self.on_hart(|h| {
+            self.locked(id, |b| {
+                b.limits.processes = 0;
+                b.limits.threads = 0;
+                let limits = b.limits;
+                hot.deny.store(limits.deny, Ordering::Release);
+                self.0.ledger.set_limits(h, id, &limits)
+            })
+            .unwrap_or(Err(JobError::NoSuchJob))
+        })
     }
 
     /// Set the job's own NONPAGED flag (T323; the caller has checked the swap resource). It is never cleared: the flag only ever adds pages to what reclaim
-    /// and swap must leave alone. `NoSuchJob` for a job that is gone.
-    pub fn set_nonpaged(&mut self, id: JobId) -> Result<(), JobError> {
-        self.rec_mut(id).ok_or(JobError::NoSuchJob)?.nonpaged = true;
-        Ok(())
+    /// and swap must leave alone. `NoSuchJob` for a job that is gone. Under the job's lock.
+    pub fn set_nonpaged(&self, id: JobId) -> Result<(), JobError> {
+        if !self.exists(id) {
+            return Err(JobError::NoSuchJob);
+        }
+        let hot = self.hot(id).ok_or(JobError::NoSuchJob)?;
+        self.locked(id, |_| hot.nonpaged.store(true, Ordering::Release))
+            .ok_or(JobError::NoSuchJob)
     }
 
-    /// Set the job's own limit on regions per address space (see `region_limit`; the calls set it through `Limits::regions`, AC3).
-    pub fn set_region_limit(&mut self, id: JobId, regions: u64) -> Result<(), JobError> {
-        let rec = self.rec_mut(id).ok_or(JobError::NoSuchJob)?;
-        rec.limits.regions = regions;
-        Ok(())
+    /// Set the job's own limit on regions per address space (see `region_limit`; the calls set it through `Limits::regions`, AC3). Under the job's lock.
+    pub fn set_region_limit(&self, id: JobId, regions: u64) -> Result<(), JobError> {
+        if !self.exists(id) {
+            return Err(JobError::NoSuchJob);
+        }
+        let hot = self.hot(id).ok_or(JobError::NoSuchJob)?;
+        self.locked(id, |b| {
+            b.limits.regions = regions;
+            hot.regions.store(regions, Ordering::Release);
+        })
+        .ok_or(JobError::NoSuchJob)
     }
 
-    /// Set a job's scheduling limits. Each value may not exceed the parent's (PR2); lowering one lowers it in every
-    /// descendant too (PR1), so the caller must then clamp the base priority of the threads in the subtree (see
-    /// `is_within`).
-    #[allow(clippy::indexing_slicing)] // INVARIANT: the job index was bounds-checked by the lookup
-    pub fn set_sched(&mut self, id: JobId, s: SchedLimits) -> Result<(), SchedError> {
-        let parent = self.rec(id).ok_or(SchedError::NoSuchJob)?.parent;
+    /// Set a job's scheduling limits. Each value may not exceed the parent's (PR2, checked under the job's lock against the parent's word); lowering
+    /// one lowers it in every descendant too (PR1): a walk of the subtree in pre-order, each job under its own lock, the job's own value written
+    /// before its children are read (so a child made meanwhile inherits the new value or is in the list the walk reads). The caller must then clamp
+    /// the base priority of the threads in the subtree (see `is_within`).
+    pub fn set_sched(&self, id: JobId, s: SchedLimits) -> Result<(), SchedError> {
+        if !self.exists(id) {
+            return Err(SchedError::NoSuchJob);
+        }
         // (an RT budget is a share of a 100 ms window: more than the window is meaningless, and without this the
         // root, which has no parent to bound it, could be given anything)
         if !(1..=63).contains(&s.max_prio)
@@ -1163,62 +1616,107 @@ impl Jobs {
         {
             return Err(SchedError::Invalid);
         }
-        if let Some(p) = parent.and_then(|p| self.rec(p)) {
-            if s.max_prio > p.sched.max_prio || s.rt_budget > p.sched.rt_budget {
-                return Err(SchedError::AboveParent);
-            }
-        }
-        for i in 0..self.recs.len() as u32 {
-            let within = self.is_within(JobId(i), id);
-            if let Some(r) = self.recs[i as usize].as_mut().filter(|_| within) {
-                if JobId(i) == id {
-                    r.sched = s;
-                } else {
-                    r.sched.max_prio = r.sched.max_prio.min(s.max_prio);
-                    r.sched.rt_budget = r.sched.rt_budget.min(s.rt_budget);
+        let parent = self.parent(id);
+        let hot = self.hot(id).ok_or(SchedError::NoSuchJob)?;
+        let parent_hot = parent.and_then(|p| self.hot(p));
+        let set = self
+            .locked(id, |_| {
+                if let Some(p) = parent_hot {
+                    let ps = unpack_sched(p.sched.load(Ordering::Acquire));
+                    if s.max_prio > ps.max_prio || s.rt_budget > ps.rt_budget {
+                        return Err(SchedError::AboveParent);
+                    }
                 }
+                hot.sched.store(pack_sched(s), Ordering::Release);
+                Ok(())
+            })
+            .unwrap_or(Err(SchedError::NoSuchJob));
+        set?;
+        // (the descendants, one job at a time: a job-level walk of the subtree, which visits each job once)
+        let mut w = self.walk(id);
+        while let Some(j) = self.walk_jobs_next(&mut w) {
+            if let Some(h) = self.hot(j) {
+                let _ = self.locked(j, |_| {
+                    let mut cur = unpack_sched(h.sched.load(Ordering::Acquire));
+                    cur.max_prio = cur.max_prio.min(s.max_prio);
+                    cur.rt_budget = cur.rt_budget.min(s.rt_budget);
+                    h.sched.store(pack_sched(cur), Ordering::Release);
+                });
             }
         }
         Ok(())
     }
 
-    pub fn usage(&self, id: JobId) -> Option<Usage> {
-        Some(self.rec(id)?.usage)
+    /// The next job below the walk's target in pre-order (the target itself is not given), with no process visited: the walk's cursor moves from
+    /// job to job as in `walk_next`.
+    fn walk_jobs_next(&self, w: &mut Walk) -> Option<JobId> {
+        if !w.held {
+            return None;
+        }
+        // (a job-level walk stands on each job with `after` at the end of its members, so `walk_next`'s step goes to the children at once)
+        let hot = self.hot(w.job);
+        let child = self
+            .locked(w.job, |_| hot.and_then(|h| h.retain_child_from(self, 0)))
+            .flatten();
+        if let Some(c) = child {
+            let old = core::mem::replace(&mut w.job, c);
+            self.release(old);
+            return Some(c);
+        }
+        if self.walk_up(w) {
+            Some(w.job)
+        } else {
+            None
+        }
     }
 
-    /// Change a job's limits. Usage above a new limit is not an error: later charges fail until
-    /// usage is back under it.
+    /// What `id` and everything below it use: each counter less the stock held for them on every hart (the JOB topic; exact when nothing runs at the
+    /// same time, OD313). No lock.
+    pub fn usage(&self, id: JobId) -> Option<Usage> {
+        self.0.ledger.usage(id)
+    }
+
+    /// The processes in `id` and below it (no lock: the counter, exact, never stocked; `SeqCst`, the NO_PROCESSES check's load).
+    pub fn processes(&self, id: JobId) -> u64 {
+        self.0.ledger.counted(id, Resource::Processes)
+    }
+
+    /// Change a job's limits. Usage above a new limit is not an error: later charges fail until usage is back under it. Under the job's lock, which
+    /// serialises the changes of one job's limits (as the counters' `set_limits` asks: a lowering drains the stock of the job's subtree).
     ///
     /// The record replaces every limit the job has of its own, the region limit and the two I/O limits with the rest (AC3): a field the record did
     /// not set is [`UNLIMITED`], so a shorter record clears them.
-    pub fn set_limits(&mut self, id: JobId, limits: Limits) -> Result<(), JobError> {
-        let rec = self.rec_mut(id).ok_or(JobError::NoSuchJob)?;
-        // (AC4: the creation-policy mask only grows; the whole call is refused, nothing changes)
-        if rec.limits.deny & !limits.deny != 0 {
-            return Err(JobError::Widened);
+    pub fn set_limits(&self, id: JobId, limits: Limits) -> Result<(), JobError> {
+        if !self.exists(id) {
+            return Err(JobError::NoSuchJob);
         }
-        rec.limits = limits;
-        Ok(())
+        let hot = self.hot(id).ok_or(JobError::NoSuchJob)?;
+        self.on_hart(|h| {
+            self.locked(id, |b| {
+                // (AC4: the creation-policy mask only grows; the whole call is refused, nothing changes)
+                if b.limits.deny & !limits.deny != 0 {
+                    return Err(JobError::Widened);
+                }
+                b.limits = limits;
+                hot.deny.store(limits.deny, Ordering::Release);
+                hot.regions.store(limits.regions, Ordering::Release);
+                self.0.ledger.set_limits(h, id, &limits)
+            })
+            .unwrap_or(Err(JobError::NoSuchJob))
+        })
     }
 
     /// The creation-policy mask that applies to `id` (AC4): its own `Limits::deny` OR every ancestor's, so a kind a job denies is denied to every job below it
-    /// (J5: a child never has more than its parent allows). 0 for a job that does not exist.
+    /// (J5: a child never has more than its parent allows). 0 for a job that does not exist. No lock.
     pub fn effective_deny(&self, id: JobId) -> u64 {
-        let mut cur = Some(id);
-        let mut mask = 0;
-        while let Some(c) = cur {
-            match self.rec(c) {
-                Some(r) => mask |= r.limits.deny,
-                None => break,
-            }
-            cur = self.parent(c);
-        }
-        mask
+        self.chain(id)
+            .filter_map(|c| self.hot(c))
+            .fold(0, |m, h| m | h.deny.load(Ordering::Acquire))
     }
 
     /// The payer of a creating call that charges `job` and makes objects of `kinds` (bits of `abi::deny`, never 0: every policed charge names what it makes; 0 is `Denied`),
     /// if the job's creation policy lets it (AC4, T329): [`JobError::Denied`] (ACCESS_DENIED) if the job's effective mask has any of the kinds. A [`Payer`] is
-    /// the only way to charge a job for a new object (`ipc::Quota::new`), and the charge asks [`Jobs::policy`] again under the ledger, so a creating call cannot
+    /// the only way to charge a job for a new object (`ipc::Quota::new`), and the charge asks [`Jobs::policy`] again, so a creating call cannot
     /// charge a job without naming its kind. It is the first of a creating call's charge checks, before anything is charged, reserved or allocated; it changes
     /// nothing. A job that does not exist is [`JobError::NoSuchJob`].
     pub fn admit(&self, job: JobId, kinds: u64) -> Result<Payer, JobError> {
@@ -1233,7 +1731,7 @@ impl Jobs {
     }
 
     /// The one creation-policy check (T329): `Ok` when `job` exists and no job from it up to the root denies any of `kinds` (the union of the masks,
-    /// [`Jobs::effective_deny`]). `kinds` 0 (an unpoliced charge, [`Payer::unpoliced`]) asks only that the job exists. Changes nothing.
+    /// [`Jobs::effective_deny`]). `kinds` 0 (an unpoliced charge, [`Payer::unpoliced`]) asks only that the job exists. Changes nothing; no lock.
     pub fn policy(&self, job: JobId, kinds: u64) -> Result<(), JobError> {
         if !self.exists(job) {
             return Err(JobError::NoSuchJob);
@@ -1245,251 +1743,213 @@ impl Jobs {
         }
     }
 
-    /// Charge `n` of `r` to `id` and every ancestor; all or nothing.
-    pub fn charge(&mut self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
-        self.check(id, r, n)?;
-        // (the machine's own limit, after the jobs': a caller that sees QUOTA can free its own memory, one that sees NO_MEMORY can only back off)
-        if r == Resource::Pages {
-            self.machine.charge(n)?;
-        }
-        self.apply(id, r, n);
-        self.charges = self.charges.wrapping_add(1);
-        if r == Resource::Threads {
-            self.restack();
-        }
-        Ok(())
-    }
-
-    /// The charged threads changed: the part of the stack slots' frames no thread pays for, and the commit, follow (`Machine::set_stack`).
-    fn restack(&mut self) {
-        self.machine
-            .set_stack(self.machine.stack_frames(), self.stack_paid());
+    /// Charge `n` of `r` to `id` and every ancestor; all or nothing. No lock: the counters, from this hart's stock when it covers the charge
+    /// (OD313); pages are then charged to the machine's commit (after the jobs': a caller that sees QUOTA can free its own memory, one that sees
+    /// NO_MEMORY can only back off), and a refusal there gives the jobs' charge back.
+    pub fn charge(&self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
+        self.on_hart(|h| {
+            self.0.ledger.charge(h, id, r, n)?;
+            if r == Resource::Pages {
+                if let Err(e) = self.0.machine.charge(n) {
+                    self.0.ledger.credit(h, id, r, n);
+                    return Err(e);
+                }
+            }
+            if r == Resource::Threads {
+                // (the charged threads' stack frames: the part of the slots' frames no thread pays for, and the commit, follow)
+                self.0
+                    .machine
+                    .stack_paid_move(n.saturating_mul(STACK_FRAMES), true);
+            }
+            self.0.ledger.note_charge(h);
+            Ok(())
+        })
     }
 
     /// Charge `frames` frames of kernel memory a job holds (its threads' kernel stacks, its processes' page tables: OD152) to `id`: their bytes
     /// (`FRAME_BYTES` each) as `KernelBytes` to the job and every ancestor, and the frames to the machine's commit (`kernel_frames`), all or
     /// nothing (J1). `Exceeded` (QUOTA) when a job would pass its kernel-bytes limit, `NoCommit` (NO_MEMORY) when the machine would pass its commit
     /// limit; nothing changes on `Err`.
-    pub fn charge_frames(&mut self, id: JobId, frames: u64) -> Result<(), JobError> {
+    pub fn charge_frames(&self, id: JobId, frames: u64) -> Result<(), JobError> {
         self.charge_kernel_frames(id, frames, false)
     }
 
-    fn charge_kernel_frames(&mut self, id: JobId, frames: u64, io: bool) -> Result<(), JobError> {
+    fn charge_kernel_frames(&self, id: JobId, frames: u64, io: bool) -> Result<(), JobError> {
         let bytes = frames.saturating_mul(FRAME_BYTES);
-        self.check(id, Resource::KernelBytes, bytes)?;
-        self.machine.charge_kernel_frames(frames, io)?;
-        self.apply(id, Resource::KernelBytes, bytes);
-        self.charges = self.charges.wrapping_add(1);
-        Ok(())
+        self.on_hart(|h| {
+            self.0.ledger.charge(h, id, Resource::KernelBytes, bytes)?;
+            if let Err(e) = self.0.machine.charge_kernel_frames(frames, io) {
+                self.0.ledger.credit(h, id, Resource::KernelBytes, bytes);
+                return Err(e);
+            }
+            self.0.ledger.note_charge(h);
+            Ok(())
+        })
     }
 
     /// Give back what `charge_frames` took (J2: once, by the caller's bookkeeping).
-    pub fn credit_frames(&mut self, id: JobId, frames: u64) {
-        self.machine.credit_kernel_frames(frames, false);
-        self.credit(
-            id,
-            Resource::KernelBytes,
-            frames.saturating_mul(FRAME_BYTES),
-        );
+    pub fn credit_frames(&self, id: JobId, frames: u64) {
+        self.on_hart(|h| {
+            self.0.machine.credit_kernel_frames(frames, false);
+            self.0.ledger.credit(
+                h,
+                id,
+                Resource::KernelBytes,
+                frames.saturating_mul(FRAME_BYTES),
+            );
+        });
     }
 
     /// `charge_frames` for the frames of the IOMMU's structures a job pays for (a domain's root and MSI table, its page tables, IOMMU-SPEC 5.3):
     /// the same charge, counted apart (`io_frames`) so the ledger can hold the rest of `kernel_frames` to the stacks and tables (J6 L6).
-    pub fn charge_io_frames(&mut self, id: JobId, frames: u64) -> Result<(), JobError> {
+    pub fn charge_io_frames(&self, id: JobId, frames: u64) -> Result<(), JobError> {
         self.charge_kernel_frames(id, frames, true)
     }
 
     /// Give back what `charge_io_frames` took.
-    pub fn credit_io_frames(&mut self, id: JobId, frames: u64) {
-        self.machine.credit_kernel_frames(frames, true);
-        self.credit(
-            id,
-            Resource::KernelBytes,
-            frames.saturating_mul(FRAME_BYTES),
-        );
+    pub fn credit_io_frames(&self, id: JobId, frames: u64) {
+        self.on_hart(|h| {
+            self.0.machine.credit_kernel_frames(frames, true);
+            self.0.ledger.credit(
+                h,
+                id,
+                Resource::KernelBytes,
+                frames.saturating_mul(FRAME_BYTES),
+            );
+        });
     }
 
     /// The IOMMU frames jobs pay for (`charge_io_frames`), a part of `kernel_frames`.
     pub fn io_frames(&self) -> u64 {
-        self.machine.io_frames()
+        self.0.machine.io_frames()
     }
 
     /// Charge a new thread to `id` (`ksys::charge_thread`): one `Threads`, `record` kernel bytes for its record, and `frames` frames of kernel stack
     /// (kernel bytes to the job, frames of the commit), all or nothing. The thread takes its stack's frames from the kernel's own charge for the
-    /// slots no thread pays for (`stack_own`) as far as it has them, and the commit moves by the difference in one step (LGS2: the heap charges the
-    /// commit with no lock, so a credit of the slot's frames followed by a charge of the thread's could lose the room to it in between).
+    /// slots no thread pays for (`stack_own`) as far as it has them, and the commit moves by the difference in one step (`Machine::thread_stack`).
     /// `Exceeded` (QUOTA) when a job would pass a limit, `NoCommit` when the machine has no room for what is left; nothing changes on `Err`.
-    pub fn charge_thread(&mut self, id: JobId, record: u64, frames: u64) -> Result<(), JobError> {
+    pub fn charge_thread(&self, id: JobId, record: u64, frames: u64) -> Result<(), JobError> {
         let bytes = frames.saturating_mul(FRAME_BYTES).saturating_add(record);
-        self.check(id, Resource::Threads, 1)?;
-        self.check(id, Resource::KernelBytes, bytes)?;
-        let own = self
-            .machine
-            .stack_frames()
-            .saturating_sub(self.stack_paid().saturating_add(STACK_FRAMES));
-        self.machine.thread_stack(frames, own, true)?;
-        self.apply(id, Resource::Threads, 1);
-        self.apply(id, Resource::KernelBytes, bytes);
-        self.charges = self.charges.wrapping_add(1);
-        Ok(())
+        self.on_hart(|h| {
+            let l = &self.0.ledger;
+            l.charge(h, id, Resource::Threads, 1)?;
+            if let Err(e) = l.charge(h, id, Resource::KernelBytes, bytes) {
+                l.credit(h, id, Resource::Threads, 1);
+                return Err(e);
+            }
+            if let Err(e) = self.0.machine.thread_stack(frames, STACK_FRAMES, true) {
+                l.credit(h, id, Resource::KernelBytes, bytes);
+                l.credit(h, id, Resource::Threads, 1);
+                return Err(e);
+            }
+            l.note_charge(h);
+            Ok(())
+        })
     }
 
     /// Give back what `charge_thread` took (J2: once, when the thread ends), the commit moved in one step as for the charge.
-    pub fn credit_thread(&mut self, id: JobId, record: u64, frames: u64) {
+    pub fn credit_thread(&self, id: JobId, record: u64, frames: u64) {
         let bytes = frames.saturating_mul(FRAME_BYTES).saturating_add(record);
-        self.uncount(id, Resource::Threads, 1);
-        self.uncount(id, Resource::KernelBytes, bytes);
-        let own = self
-            .machine
-            .stack_frames()
-            .saturating_sub(self.stack_paid());
-        let _ = self.machine.thread_stack(frames, own, false);
+        self.on_hart(|h| {
+            self.0.ledger.credit(h, id, Resource::Threads, 1);
+            self.0.ledger.credit(h, id, Resource::KernelBytes, bytes);
+            let _ = self.0.machine.thread_stack(frames, STACK_FRAMES, false);
+        });
     }
 
-    /// Would `n` more of `r` fit every limit along `id`'s chain? (`Exceeded`, `NoSuchJob`.)
-    fn check(&self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            let rec = self.rec(c).ok_or(JobError::NoSuchJob)?;
-            let limit = rec.limits.get(r);
-            if limit != UNLIMITED && rec.usage.get(r).saturating_add(n) > limit {
-                return Err(JobError::Exceeded);
-            }
-            cur = rec.parent;
-        }
-        Ok(())
-    }
-
-    /// Add `n` of `r` along `id`'s chain (after `check`).
-    #[allow(clippy::arithmetic_side_effects, clippy::expect_used)] // INVARIANT: `check` found every record of the chain; a sum within a limit, or of an unlimited resource bounded by what exists
-    fn apply(&mut self, id: JobId, r: Resource, n: u64) {
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            let rec = self.rec_mut(c).expect("checked above");
-            *rec.usage.slot(r) += n;
-            cur = rec.parent;
-        }
-    }
-
-    /// How much more of `r` a charge to `id` could take right now: the smallest room along the
-    /// chain (`u64::MAX` if nothing limits it).
+    /// How much more of `r` a charge to `id` could take right now: the smallest room along the chain (`u64::MAX` if nothing limits it), from the
+    /// exact usage (the counters less the stock: a walk of every hart's cells, so not for a hot path).
     pub fn room(&self, id: JobId, r: Resource) -> u64 {
         let mut room = UNLIMITED;
         if r == Resource::Pages {
             room = self.commit_room();
         }
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            let Some(rec) = self.rec(c) else { return 0 };
-            let limit = rec.limits.get(r);
+        if !self.exists(id) {
+            return 0;
+        }
+        for c in self.chain(id) {
+            let limit = self.0.ledger.limit(c, r);
             if limit != UNLIMITED {
-                room = room.min(limit.saturating_sub(rec.usage.get(r)));
+                let used = self.usage(c).map_or(0, |u| u.get(r));
+                room = room.min(limit.saturating_sub(used));
             }
-            cur = rec.parent;
         }
         room
     }
 
     /// Set the job's own limits on I/O-mapped pages and on interrupt vectors (IOMMU-SPEC 5.3; `UNLIMITED` for none; the calls set them through `Limits`, AC3, and this is for the host tests).
-    /// Usage above a new limit is not an error: later charges fail until usage is back under it.
-    pub fn set_io_limits(
-        &mut self,
-        id: JobId,
-        io_pages: u64,
-        vectors: u64,
-    ) -> Result<(), JobError> {
-        let rec = self.rec_mut(id).ok_or(JobError::NoSuchJob)?;
-        rec.limits.io_pages = io_pages;
-        rec.limits.io_vectors = vectors;
-        Ok(())
+    /// Usage above a new limit is not an error: later charges fail until usage is back under it. Under the job's lock.
+    pub fn set_io_limits(&self, id: JobId, io_pages: u64, vectors: u64) -> Result<(), JobError> {
+        let mut limits = self.limits(id).ok_or(JobError::NoSuchJob)?;
+        limits.io_pages = io_pages;
+        limits.io_vectors = vectors;
+        self.set_limits(id, limits)
     }
 
-    /// The limit on `r` that applies to `id`: the smallest set on the job and its ancestors (`UNLIMITED` if none).
-    #[allow(clippy::indexing_slicing)] // INVARIANT: IoResource::index() < IO_RESOURCES
+    /// The limit on `r` that applies to `id`: the smallest set on the job and its ancestors (`UNLIMITED` if none). No lock (the counters' limits).
     pub fn io_limit(&self, id: JobId, r: IoResource) -> u64 {
-        let mut cur = Some(id);
-        let mut lim = UNLIMITED;
-        while let Some(c) = cur {
-            let Some(rec) = self.rec(c) else { break };
-            lim = lim.min(rec.limits.io(r));
-            cur = rec.parent;
-        }
-        lim
+        self.chain(id)
+            .map(|c| self.0.ledger.io_limit(c, r))
+            .fold(UNLIMITED, u64::min)
     }
 
     /// The job's own limit on `r` as set (not inherited).
-    #[allow(clippy::indexing_slicing)] // INVARIANT: IoResource::index() < IO_RESOURCES
     pub fn io_own_limit(&self, id: JobId, r: IoResource) -> Option<u64> {
-        Some(self.rec(id)?.limits.io(r))
+        self.exists(id).then(|| self.0.ledger.io_limit(id, r))
     }
 
     /// What the job and everything below it use of `r`.
-    #[allow(clippy::indexing_slicing)] // INVARIANT: IoResource::index() < IO_RESOURCES
     pub fn io_usage(&self, id: JobId, r: IoResource) -> Option<u64> {
-        Some(self.rec(id)?.io_used[r.index()])
+        self.0.ledger.io_usage(id, r)
     }
 
     /// Charge `n` of `r` to `id` and every ancestor, all or nothing (J1): refused if the job or any ancestor would pass its own limit, which
-    /// is the same as passing the smallest limit along the chain for the job's own usage.
-    #[allow(
-        clippy::indexing_slicing,
-        clippy::arithmetic_side_effects,
-        clippy::expect_used
-    )] // INVARIANT: IoResource::index() < IO_RESOURCES; the record was checked to exist in the first pass; the first pass checked each sum against a limit below u64::MAX, or it is the unlimited case where usage is bounded by the window
-    pub fn charge_io(&mut self, id: JobId, r: IoResource, n: u64) -> Result<(), JobError> {
-        let i = r.index();
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            let rec = self.rec(c).ok_or(JobError::NoSuchJob)?;
-            let limit = rec.limits.io(r);
-            if limit != UNLIMITED && rec.io_used[i].saturating_add(n) > limit {
-                return Err(JobError::Exceeded);
-            }
-            cur = rec.parent;
-        }
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            let rec = self.rec_mut(c).expect("checked above");
-            rec.io_used[i] = rec.io_used[i].saturating_add(n);
-            cur = rec.parent;
-        }
-        Ok(())
+    /// is the same as passing the smallest limit along the chain for the job's own usage. No lock (exact: not stocked).
+    pub fn charge_io(&self, id: JobId, r: IoResource, n: u64) -> Result<(), JobError> {
+        self.0.ledger.charge_io(id, r, n)
     }
 
     /// Give back what `charge_io` took (J2: exactly once, by the caller's bookkeeping).
-    #[allow(clippy::indexing_slicing)] // INVARIANT: IoResource::index() < IO_RESOURCES
-    pub fn credit_io(&mut self, id: JobId, r: IoResource, n: u64) {
-        let i = r.index();
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            let Some(rec) = self.rec_mut(c) else { return };
-            debug_assert!(rec.io_used[i] >= n, "credit of more than was charged");
-            rec.io_used[i] = rec.io_used[i].saturating_sub(n);
-            cur = rec.parent;
+    pub fn credit_io(&self, id: JobId, r: IoResource, n: u64) {
+        self.0.ledger.credit_io(id, r, n);
+    }
+
+    /// Give back what `charge` took. No lock: into this hart's stock (or the counters), and pages to the machine's commit.
+    pub fn credit(&self, id: JobId, r: Resource, n: u64) {
+        self.on_hart(|h| {
+            self.0.ledger.credit(h, id, r, n);
+            if r == Resource::Pages {
+                self.0.machine.credit(n);
+            }
+            if r == Resource::Threads {
+                self.0
+                    .machine
+                    .stack_paid_move(n.saturating_mul(STACK_FRAMES), false);
+            }
+        });
+    }
+    /// Set the machine's pressure cell (at setup, before the ledger is shared: a registry bound to it holds a handle, `Registry::bind_ledger`).
+    pub fn set_pressure(&mut self, cell: &'static crate::pressure::PressureCell) {
+        match alloc::sync::Arc::get_mut(&mut self.0)
+            .and_then(|t| alloc::sync::Arc::get_mut(&mut t.machine))
+        {
+            Some(m) => m.set_pressure(cell),
+            None => debug_assert!(false, "set_pressure on a shared ledger or machine"),
         }
     }
 
-    /// Give back what `charge` took.
-    pub fn credit(&mut self, id: JobId, r: Resource, n: u64) {
-        self.uncount(id, r, n);
-        if r == Resource::Pages {
-            self.machine.credit(n);
+    /// The ids of the processes in `job` or below it, in the walk's order (pre-order of the jobs, by id in each): a copy, for the host tests and
+    /// the reports; the kernel's paths walk with a cursor ([`Jobs::walk`]).
+    pub fn members(&self, job: JobId) -> Vec<u64> {
+        let mut out = Vec::new();
+        if !self.exists(job) {
+            return out;
         }
-        if r == Resource::Threads {
-            self.restack();
+        let mut w = self.walk(job);
+        while let Some(pid) = self.walk_next(&mut w) {
+            out.push(pid);
         }
-    }
-
-    /// Take `n` of `r` off `id`'s chain (the jobs' side of a credit).
-    fn uncount(&mut self, id: JobId, r: Resource, n: u64) {
-        let mut cur = Some(id);
-        while let Some(c) = cur {
-            let Some(rec) = self.rec_mut(c) else { return };
-            let slot = rec.usage.slot(r);
-            debug_assert!(*slot >= n, "credit of more than was charged");
-            *slot = slot.saturating_sub(n);
-            cur = rec.parent;
-        }
+        out
     }
 }
 
@@ -1537,7 +1997,7 @@ mod tests {
     /// neither refusal moves either account. The pages of the job are not touched.
     #[test]
     fn kernel_frames_take_kernel_bytes_and_the_commit_all_or_nothing() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let a = j
             .create(
                 JobId::ROOT,
@@ -1585,7 +2045,7 @@ mod tests {
     /// the stack slots' frames count once, whether a charged thread or the kernel holds them.
     #[test]
     fn the_kernels_own_charges_and_idle_stacks_share_the_commit() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         j.set_commit_limit(100);
         assert_eq!(j.charge_own(Own::Heap, 30), Ok(()));
         assert_eq!(j.charge_own(Own::Io, 10), Ok(()));
@@ -1679,7 +2139,7 @@ mod tests {
 
     #[test]
     fn the_root_is_unlimited_and_permanent() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         assert_eq!(j.limits(JobId::ROOT), Some(Limits::UNLIMITED));
         assert_eq!(j.charge(JobId::ROOT, Resource::Pages, 1 << 40), Ok(()));
         j.credit(JobId::ROOT, Resource::Pages, 1 << 40);
@@ -1692,7 +2152,7 @@ mod tests {
 
     #[test]
     fn a_charge_stops_at_the_limit_and_changes_nothing_when_it_fails() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let a = j.create(JobId::ROOT, lim(2, 4, 10)).unwrap();
         assert_eq!(j.charge(a, Resource::Processes, 2), Ok(()));
         assert_eq!(j.charge(a, Resource::Processes, 1), Err(JobError::Exceeded));
@@ -1709,7 +2169,7 @@ mod tests {
 
     #[test]
     fn a_child_is_bounded_by_every_ancestor() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let parent = j
             .create(JobId::ROOT, lim(UNLIMITED, UNLIMITED, 10))
             .unwrap();
@@ -1736,7 +2196,7 @@ mod tests {
 
     #[test]
     fn a_failed_charge_touches_no_level() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let top = j.create(JobId::ROOT, lim(UNLIMITED, UNLIMITED, 5)).unwrap();
         let low = j.create(top, Limits::UNLIMITED).unwrap();
         assert_eq!(j.charge(low, Resource::Pages, 6), Err(JobError::Exceeded));
@@ -1747,7 +2207,7 @@ mod tests {
 
     #[test]
     fn lowering_a_limit_below_usage_blocks_new_charges_only() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let a = j.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         j.charge(a, Resource::Pages, 8).unwrap();
         j.set_limits(a, lim(UNLIMITED, UNLIMITED, 4)).unwrap();
@@ -1760,7 +2220,7 @@ mod tests {
 
     #[test]
     fn records_live_until_their_last_use_and_free_their_parents_in_turn() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let a = j.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let b = j.create(a, Limits::UNLIMITED).unwrap();
         assert_eq!(j.live(), 3);
@@ -1787,7 +2247,7 @@ mod tests {
 
     #[test]
     fn child_jobs_are_limited_and_counted_for_every_ancestor() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let top = j
             .create(
                 JobId::ROOT,
@@ -1815,7 +2275,7 @@ mod tests {
 
     #[test]
     fn within_follows_the_tree() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let a = j.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
         let b = j.create(a, Limits::UNLIMITED).unwrap();
         let c = j.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
@@ -1825,7 +2285,7 @@ mod tests {
 
     #[test]
     fn the_number_of_jobs_is_bounded() {
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let mut made = std::vec::Vec::new();
         loop {
             match j.create(JobId::ROOT, Limits::UNLIMITED) {
@@ -1889,7 +2349,7 @@ mod tests {
             seed ^= seed << 17;
             seed % n
         };
-        let mut j = Jobs::new();
+        let j = Jobs::new();
         let mut ids = std::vec![JobId::ROOT];
         let mut m = Model {
             parent: std::vec![None],

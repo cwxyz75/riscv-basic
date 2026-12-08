@@ -238,7 +238,7 @@ pub(super) fn teardown(pid: u64) -> i32 {
 #[inline(never)]
 fn teardown_end(obj: Option<kcore::object::ObjId>, code: i32, job: kcore::job::JobId) {
     any_state(|s| {
-        // (`JOBS` for each step alone, OSP4 part 2: the job's signals take its object, and OBJ comes before JOBS; the big lock holds the steps
+        // (the ledger's gate for each step alone, OSP4 part 2: the job's signals take its object, and OBJ comes before the ledger's gate; the big lock holds the steps
         // together for every reader of the ledger's counts)
         ksys::process_left_job(&mut s.objs, &mut kmem::lazy_jobs(), job, |objs| {
             if let Some(obj) = obj {
@@ -326,7 +326,7 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
         if let Some(p) = process.as_ref() {
             // (it is no longer one of its job's processes, so no `job_kill` or exception channel looks at it; it still holds its use of the job until
             // `teardown_end`, so the chain is whole: T335 F)
-            kmem::jobs().jobs().remove_member(p.job, pid);
+            kmem::ledger().remove_member(p.job, pid);
             // (the frame ledger counts it until its job is credited: T294)
             // (the root and the tables of its regions: exactly what was charged, T297. Nothing changes them now: the process is out of the table, and a
             // touch builds no table)
@@ -693,7 +693,7 @@ fn teardown_vmo_release(id: u64) {
 /// `teardown_memory`, part 3: the credits of what the process was charged.
 #[inline(never)]
 fn teardown_credits(pid: u64, process: &Process) {
-    // (the table's charge is read before `JOBS` is taken: `HT` comes first)
+    // (the table's charge is read before the ledger's gate is taken: `HT` comes first)
     let table_charge = process.handles.with_table(|t| t.charged());
     let mut j_g = kmem::jobs();
     let k = j_g.parts();
@@ -715,7 +715,7 @@ fn teardown_credits(pid: u64, process: &Process) {
     );
     // (the process itself is credited in `teardown_end`, with the sync of its job's signals and the release of its use of the job, in one section:
     // a process count of 0 then means every job record a process held is let go too)
-    crate::ledger::dying_end(pid); // (in this section, `JOBS` held: the audit reads under it)
+    crate::ledger::dying_end(pid); // (in this section, inside the ledger's gate: the audit reads with the gate shut)
 }
 
 /// Unmap and free the stack `thread_spawn` gave thread `tid`, if it has one. The thread is in the kernel, on its
@@ -908,7 +908,7 @@ pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
             return;
         };
         let job = p.job;
-        // (the table's lock before `JOBS`: the call that ran may hold it still, which `with_table_mut` goes by)
+        // (the table's lock before the ledger's gate: the call that ran may hold it still, which `with_table_mut` goes by)
         p.handles.with_table_mut(|t| {
             let mut j_g = kmem::jobs();
             let j = j_g.parts();

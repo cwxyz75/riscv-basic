@@ -32,7 +32,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         return Err(LoadError::KernelHalfChanged);
     }
     // (the copies of a static-PIE's segments its relocations are applied to are made before any memory lock is taken: a segment is larger
-    // than the heap's headroom, and an allocation under `JOBS` cannot charge what it lacks itself, T271 PR B, OD227; a refusal is NO_MEMORY)
+    // than the heap's headroom, and an allocation inside the ledger's gate cannot charge what it lacks itself, T271 PR B, OD227; a refusal is NO_MEMORY)
     let mut copies: Vec<Option<Vec<u8>>> = Vec::new();
     copies
         .try_reserve_exact(parsed.segments.len())
@@ -145,7 +145,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // (OD158 (5): the process has a real process object, and its id is that object's koid. Nobody holds a handle to it: the kernel's own table
     // does, so that the object lives, and is reachable for the sweep, as long as the process does; the teardown lets it go. At the end of the koids
     // (CNT1) or at the process backstop no process is started)
-    // (the memory section ends first, and the object's charge takes `JOBS` around itself alone: OBJ comes before JOBS, OSP4 part 2)
+    // (the memory section ends first, and the object's charge enters the ledger's gate around itself alone: OBJ comes before the ledger's gate, OSP4 part 2)
     kcore::vmofam::MemAccess::end(&mut mem);
     let (hold, tag, first_gen, clock) = with_state(|s| {
         let made = (built.is_ok() && s.procs.len() < s.backstops.processes)
@@ -222,7 +222,7 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     };
     // Every process starts with one handle, value 1: the bootstrap channel (SYSCALLS.md).
     let mut process = process;
-    // (as the process object's: the section ends, and `JOBS` is held around each charge alone)
+    // (as the process object's: the section ends, and the ledger's gate is held around each charge alone)
     kcore::vmofam::MemAccess::end(&mut mem);
     let made = with_state(|s| -> bool {
         let Ok((kernel_end, process_end)) = ipc::channel_create_in(
@@ -284,19 +284,21 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     // (the root job has no limits, so only the boot commit could refuse these, on a machine with almost no RAM: it would leave init's stack
     // and table uncharged and the credits at its end would not balance, so the boot stops there, saying why)
     let charged = jobs.charge_frames(JobId::ROOT, 1).is_ok()
-        && charge_thread(jobs, kcore::job::Payer::unpoliced(JobId::ROOT)).is_ok();
+        && charge_thread(&mut &*jobs, kcore::job::Payer::unpoliced(JobId::ROOT)).is_ok();
     assert!(
         charged,
         "boot: the commit has no room for the first process's root table and kernel stack"
     );
-    // (the root job's index of its processes, which `put_process` below puts in the table: boot, so no room is a failure to start, T335 F)
+    // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
+    drop(mem);
+    // (the root job's index of its processes, which `put_process` below puts in the table, under the root job's lock with no memory lock held
+    // (LGS3: `JOB` comes before `FRAME`): boot, so no room is a failure to start, T335 F)
+    let jobs = crate::kmem::ledger();
     assert!(
         jobs.reserve_member(JobId::ROOT).is_ok(),
         "boot: no memory for the root job's index of its processes"
     );
     jobs.add_member(JobId::ROOT, pid);
-    // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
-    drop(mem);
     // One critical section: the process goes in, the thread is spawned (user threads may run on any hart; kernel threads stay on the boot hart by
     // default) and registered, as `thread_spawn` does (its first act is to take the object lock). Boot: running out of memory here is a failure to start.
     let tid = with_state(|s| {

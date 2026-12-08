@@ -955,7 +955,6 @@ impl W {
             }
         }
         while !self.us.objs.release_step(kcore::object::RELEASE_UNITS) {}
-        ipc::settle(&mut self.us.objs, &mut self.jobs);
     }
 
     /// Process 2 ends, as the kernel's teardown ends it: its thread goes, then its count in its job (`ksys::process_left_job`), then the cleanup.

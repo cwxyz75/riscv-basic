@@ -1,5 +1,5 @@
 //! IOMMU3: the device-domain store's operations, run as the kernel will run them, split into their phases under the locks of the
-//! lock order (VMO, JOBS, IOMMU, FRAME: INVARIANTS.md), on two kernel harts and a device, with shuttle exploring the schedules. Run with
+//! lock order (VMO, the ledger, IOMMU, FRAME: INVARIANTS.md), on two kernel harts and a device, with shuttle exploring the schedules. Run with
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test iodomain_concurrency --target-dir target/shuttle
 //! (`make os-models` does). Without the cfg this file is empty.
 //!
@@ -120,7 +120,7 @@ fn setup() -> Setup {
 // ---------------------------------------------------------------------------------------------------------------------------
 // the kernel's sequences, each phase under its own lock
 
-/// Drop a hold on a VMO (a handle's or a device mapping's): VMO, JOBS, FRAME.
+/// Drop a hold on a VMO (a handle's or a device mapping's): VMO, the ledger, FRAME.
 fn release_vmo(k: &Kernel, vmo: u64) {
     let mut v = k.vmos.lock().unwrap();
     let mut j = k.jobs.lock().unwrap();
@@ -129,7 +129,7 @@ fn release_vmo(k: &Kernel, vmo: u64) {
     v.drain_all(&mut f.mm, &mut *j);
 }
 
-/// 6.1 step 4, with no store lock held across: the hold (VMO, then the VMO store's own release), then the record (JOBS, FRAME).
+/// 6.1 step 4, with no store lock held across: the hold (VMO, then the VMO store's own release), then the record (the ledger, FRAME).
 fn settle(k: &Kernel, rel: Released) {
     release_vmo(k, rel.vmo());
     let mut j = k.jobs.lock().unwrap();
@@ -188,7 +188,7 @@ fn unmap(k: &Kernel, d: DomainId, iova: u64, pages: u64) -> bool {
     }
 }
 
-/// `iodomain_map`: the hold and frame list (VMO), the charge (JOBS), the record (no lock), the store (IOMMU, FRAME), the wait. The I/O
+/// `iodomain_map`: the hold and frame list (VMO), the charge (the ledger), the record (no lock), the store (IOMMU, FRAME), the wait. The I/O
 /// address, or `None` if refused (the VMO gone, the domain being destroyed).
 fn map(k: &Kernel, d: DomainId, vmo: u64, first: u64, pages: u64) -> Option<u64> {
     let job = k.iommu.lock().unwrap().store.job_of(d)?;
@@ -230,7 +230,7 @@ fn map(k: &Kernel, d: DomainId, vmo: u64, first: u64, pages: u64) -> Option<u64>
 }
 
 /// `iodomain_destroy` (or the last handle): phase 1 (IOMMU), the wait, the completion (IOMMU), each record settled, then the domain's
-/// frames and charge (JOBS, FRAME). False if it was already being destroyed.
+/// frames and charge (the ledger, FRAME). False if it was already being destroyed.
 fn destroy(k: &Kernel, d: DomainId) -> bool {
     let x = {
         let mut g = k.iommu.lock().unwrap();

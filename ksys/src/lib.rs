@@ -171,7 +171,7 @@ pub struct ObjCtx<'a> {
 }
 
 /// The calls that touch the job ledger and no memory (T304): [`ObjCtx`] plus the ledger. The kernel runs them
-/// holding `JOBS` alone (`ledger_call`), not `VMO` or `FRAME`, and without the caller's address space: nothing here can copy user memory.
+/// inside the ledger's gate alone (`ledger_call`), not `VMO` or `FRAME`, and without the caller's address space: nothing here can copy user memory.
 pub struct JobCtx<'a> {
     pub o: ObjCtx<'a>,
     pub jobs: &'a mut dyn JobsAt,
@@ -308,7 +308,7 @@ pub fn obj_call(n: usize, a: [u64; 6], c: &mut ObjCtx<'_>) -> Option<Reply> {
     })
 }
 
-/// A call that needs the job ledger and no memory (T304), decoded by [`ledger_call_of`] before the kernel takes `JOBS`: every variant is run by
+/// A call that needs the job ledger and no memory (T304), decoded by [`ledger_call_of`] before the kernel enters the ledger's gate: every variant is run by
 /// [`ledger_call`] (the match is exhaustive), so a call decoded here never reaches for memory and never falls through.
 pub enum LedgerCall {
     /// `channel_create`, `socket_create`, `port_create`, `event_create`, `timer_create` (the syscall number): an object charged to the caller's job.

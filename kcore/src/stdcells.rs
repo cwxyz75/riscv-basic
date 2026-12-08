@@ -442,3 +442,75 @@ impl crate::timer::QueueLocks for StdQueues {
         }
     }
 }
+
+/// The host tests' per-job locks (LGS3): one standard (or, under loom and shuttle, the checker's) mutex per job slot, each the job's `JOB`. In a plain
+/// host build a take while this thread holds another job's lock panics (never two held), and each take asks the order oracle (`crate::order`: no
+/// `JOB` under `IOMMU` or `FRAME`) and holds `JOB` for the closure.
+pub struct StdJobLocks(Vec<Mutex<crate::job::JobBody>>);
+
+impl StdJobLocks {
+    /// Locks for `slots` job slots (at least one, at most `MAX_JOBS`).
+    pub fn new(slots: usize) -> StdJobLocks {
+        let locks: Vec<Mutex<crate::job::JobBody>> = (0..slots.clamp(1, crate::job::MAX_JOBS))
+            .map(|_| Mutex::new(crate::job::JobBody::new()))
+            .collect();
+        // (a plain host mutex may allocate its system lock at its first take, on macOS: made here, so a take on a path that cannot fail allocates
+        // nothing, as the kernel's spin lock does not; the allocation-failure sweep, `ksys/tests/allocfail.rs`, fails every allocation in turn)
+        #[cfg(not(any(loom, shuttle)))]
+        for m in &locks {
+            drop(m.try_lock());
+        }
+        StdJobLocks(locks)
+    }
+}
+
+#[cfg(not(any(loom, shuttle)))]
+mod job_held {
+    //! Whether this thread holds a job's lock (plain host builds).
+    extern crate std;
+    use core::cell::Cell;
+
+    std::thread_local! {
+        static HELD: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Note a take, panicking if this thread already holds a job's lock.
+    #[allow(clippy::panic)] // INVARIANT: host tests only (feature `std-cells`): a second job lock is the bug the panic reports
+    pub(super) fn enter() -> Leave {
+        HELD.with(|h| {
+            if h.replace(true) {
+                panic!("a job's lock taken while this thread holds another (LGS3: never two JOB locks)");
+            }
+        });
+        Leave
+    }
+
+    /// The mark goes when the guard goes (a panicking closure included).
+    pub(super) struct Leave;
+
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            HELD.with(|h| h.set(false));
+        }
+    }
+}
+
+impl crate::job::JobLocks for StdJobLocks {
+    fn slots(&self) -> usize {
+        self.0.len()
+    }
+
+    #[allow(clippy::unwrap_used)] // INVARIANT: host tests only; a poisoned lock is a test that already failed
+    fn with(&self, job: usize, f: &mut dyn FnMut(&mut crate::job::JobBody)) {
+        let Some(m) = self.0.get(job) else { return };
+        crate::order::check_take(crate::order::After::Job);
+        #[cfg(not(any(loom, shuttle)))]
+        let _one = job_held::enter();
+        #[cfg(not(any(loom, shuttle)))]
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(any(loom, shuttle))]
+        let mut g = m.lock().unwrap();
+        let _h = crate::order::hold(crate::order::After::Job);
+        f(&mut g);
+    }
+}

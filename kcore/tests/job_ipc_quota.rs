@@ -54,10 +54,6 @@ impl W {
     fn used(&self, job: JobId, r: Resource) -> u64 {
         self.jobs.usage(job).unwrap().get(r)
     }
-    /// Apply the credits of destroyed objects, as every charging call does first.
-    fn settle(&mut self) {
-        ipc::settle(&mut self.reg, &mut self.jobs);
-    }
 }
 
 #[test]
@@ -105,7 +101,6 @@ fn another_jobs_objects_do_not_count_and_uncharged_objects_never_credit() {
     let (u, v) = ipc::channel_create(&mut w.reg, &mut w.table).unwrap();
     w.table.close(&mut w.reg, u).unwrap();
     w.table.close(&mut w.reg, v).unwrap();
-    w.settle();
     assert_eq!(w.used(small, Resource::Objects), 2);
 }
 
@@ -132,7 +127,6 @@ fn queued_channel_bytes_are_charged_to_the_endpoint_job_and_credited_on_read() {
     // destroying the receiving end gives back everything still queued in it
     w.table.close(&mut w.reg, rx).unwrap();
     w.table.close(&mut w.reg, tx).unwrap();
-    w.settle();
     assert_eq!(w.used(j, Resource::IpcBytes), 0);
     assert_eq!(w.used(j, Resource::Objects), 0);
 }
@@ -184,7 +178,6 @@ fn a_socket_write_takes_what_the_job_has_room_for() {
     // dropping both ends credits what was left in the buffer
     w.table.close(&mut w.reg, a).unwrap();
     w.table.close(&mut w.reg, b).unwrap();
-    w.settle();
     assert_eq!(w.used(j, Resource::IpcBytes), 0);
 }
 
@@ -254,7 +247,6 @@ fn random_operations_keep_the_ledger_equal_to_the_registrys_own_counts() {
             }
             _ => {}
         }
-        w.settle();
         assert_eq!(
             w.used(j, Resource::Objects),
             w.reg.live() as u64,
@@ -309,7 +301,6 @@ fn port_bindings_are_charged_to_the_ports_job() {
     let ev2 = w.event(j).unwrap();
     ipc::port_bind_in(&mut w.reg, &w.table, port, ev2, 1 << 3, 1, &mut w.jobs).unwrap();
     w.table.close(&mut w.reg, port).unwrap();
-    w.settle();
     assert_eq!(w.used(j, Resource::IpcBytes), 0);
 }
 
@@ -352,7 +343,6 @@ fn swept_cycles_and_handles_in_flight_are_credited() {
     assert!(roots.is_empty());
     let swept = w.reg.sweep(&roots);
     assert!(swept >= 2, "the unreachable objects were destroyed");
-    w.settle();
     assert_eq!(w.used(j, Resource::Objects), w.reg.live() as u64);
     assert_eq!(w.used(j, Resource::IpcBytes), w.reg.meter() as u64);
     assert_eq!(w.reg.live(), 0);

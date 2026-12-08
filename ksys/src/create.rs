@@ -22,7 +22,7 @@ use klock::aslock::AsCell;
 ///
 /// The three steps in one, for a caller that holds nothing across them (the host tests). The kernel runs them apart ([`process_create_charge`],
 /// [`process_create_build`], [`process_create_publish`]), holding its memory locks for the build alone: the charge and the publish take objects, and
-/// an object lock comes before `JOBS` and `FRAME` (OSP4 part 2, charge-then-publish).
+/// an object lock comes before the ledger's gate and `FRAME` (OSP4 part 2, charge-then-publish).
 #[allow(clippy::too_many_arguments)] // (the machine's parts, as the other calls take them)
 #[inline(never)]
 pub fn process_create<M: PhysMem>(
@@ -56,7 +56,7 @@ pub struct CreateBuilt {
 
 /// `process_create`'s first step: the backstops, then the payer named by `a[0]` (its handle is looked up: objects are taken) charged a process, its
 /// record and its root table's frame, and the process counted in its job's `direct` (JBO1: in the section that resolved the handle, under the caller's
-/// `HT`). The ledger is reached through `jobs` charge by charge (OSP4 part 2: hold no `JOBS` across it).
+/// `HT`). The ledger is reached through `jobs` charge by charge (OSP4 part 2: stay outside the ledger's gate across it).
 #[inline(never)]
 pub fn process_create_charge(
     us: &mut UserState,
@@ -71,9 +71,9 @@ pub fn process_create_charge(
     charge_create(us, jobs, me, a[0])
 }
 
-/// `process_create`'s second step, under the memory locks and taking no object: the page table, room in the job's index, and the record. On `Err`
+/// `process_create`'s second step, under the memory locks and taking no object or job lock: the page table and the record. On `Err`
 /// what [`process_create_charge`] charged to the ledger goes back; the caller then gives back the job's count with [`process_create_unbuilt`], after
-/// the memory locks (it may release the job object's structure reference: an object comes before `JOBS` and `FRAME`).
+/// the memory locks (it may release the job object's structure reference: an object comes before the ledger's gate and `FRAME`).
 #[inline(never)]
 pub fn process_create_build<M: PhysMem>(
     us: &mut UserState,
@@ -88,12 +88,6 @@ pub fn process_create_build<M: PhysMem>(
         give_back(jobs, job);
         return Err(Status::NoMemory);
     };
-    // (room in the index of the job's processes, for the job and every job above it: the insert in `publish` allocates nothing, T335 F)
-    if jobs.at(|jl| jl.reserve_member(job)).is_err() {
-        PageTable::destroy_user(table, mm);
-        give_back(jobs, job);
-        return Err(Status::NoMemory);
-    }
     // (KT9, T177: everything that can fail for want of memory comes first, before the object exists; what follows allocates nothing. The cell comes from the
     // pool, the record and its handle table are fallible boxes, the table has room)
     let tag = us.asid_allocator().alloc();
@@ -154,6 +148,13 @@ fn charge_create(
     if let Err(e) = charge_process(jobs, job) {
         ipc::job_direct_down(&mut us.objs, jobs.heads(), job);
         return Err(e);
+    }
+    // (room in the index of the job's own processes, under the job's lock alone and before the memory locks (LGS3: `JOB` comes before `FRAME`):
+    // the insert in `publish` allocates nothing, T335 F. Room left over by a creation refused later is room for the next)
+    if jobs.at(|jl| jl.reserve_member(job)).is_err() {
+        give_back(jobs, job);
+        ipc::job_direct_down(&mut us.objs, jobs.heads(), job);
+        return Err(Status::NoMemory);
     }
     Ok(payer)
 }

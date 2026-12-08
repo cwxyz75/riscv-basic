@@ -296,7 +296,7 @@ fn the_ledger_notes_every_change_of_the_commit() {
     assert_eq!(Jobs::new().pressure_level(), Level::Normal);
 }
 
-/// Two writers (the ledger under `JOBS`, the leaf under `PALLOC`) on real threads: at quiescence the level is what the function says of the inputs
+/// Two writers (the ledger inside the ledger's gate, the leaf under `PALLOC`) on real threads: at quiescence the level is what the function says of the inputs
 /// (the review's interleaving: a settle that read old inputs must not leave a stale level behind).
 #[test]
 fn two_writers_leave_the_level_the_function_says() {

@@ -266,7 +266,7 @@ pub fn caught_poison() -> Option<usize> {
     w.checked_sub(1).map(|w| w as usize)
 }
 
-/// The machine side of the slot set for a stack being handed out: map fresh frames into a slot (the caller holds `JOBS` and the slot lock; this
+/// The machine side of the slot set for a stack being handed out: map fresh frames into a slot (the caller is inside the ledger's gate and holds the slot lock; this
 /// takes `KPT`, then `FRAME` for each step).
 struct Map;
 
@@ -349,12 +349,12 @@ fn map_slot(slot: u32, frames: &[u64; PAGES as usize]) -> bool {
     true
 }
 
-/// The machine side of a trim (the caller holds `JOBS` and the slot lock): unmap a free slot's pages under `KPT`, keeping the frames in hand;
+/// The machine side of a trim (the caller is inside the ledger's gate and holds the slot lock): unmap a free slot's pages under `KPT`, keeping the frames in hand;
 /// flush this hart and every other online one; then, under `KPT` and `FRAME`, free the frames and tell the job ledger
-/// (`Jobs::set_stack_frames`) in one section, so the frame ledger's audit (which holds `JOBS`, `KPT` and `FRAME`) reads the frames in hand as
+/// (`Jobs::set_stack_frames`) in one section, so the frame ledger's audit (which shuts the ledger's gate and holds `KPT` and `FRAME`) reads the frames in hand as
 /// the slots' until they are free.
 struct Trim<'j> {
-    jobs: &'j mut kcore::job::Jobs,
+    jobs: &'j kcore::job::Jobs,
     held: [u64; TRIM_BATCH * PAGES as usize],
     /// Frames in hand.
     n: usize,
@@ -363,7 +363,7 @@ struct Trim<'j> {
 }
 
 impl<'j> Trim<'j> {
-    fn new(jobs: &'j mut kcore::job::Jobs) -> Trim<'j> {
+    fn new(jobs: &'j kcore::job::Jobs) -> Trim<'j> {
         Trim {
             jobs,
             held: [0; TRIM_BATCH * PAGES as usize],
@@ -444,7 +444,7 @@ pub fn alloc_for_user() -> Option<KStack> {
 
 /// The slots' frames are inside the machine's commit (T255, OD216): a user thread pays for its stack while it lives (`ksys::charge_thread`,
 /// `charge_frames`), and the frames of a free slot or of a kernel thread's stack are the kernel's own charge (`Jobs::stack_own`), counted from the
-/// frames the slots hold, which this module tells the job ledger as it maps or trims a slot (`Jobs::set_stack_frames`, under `JOBS`, which is
+/// frames the slots hold, which this module tells the job ledger as it maps or trims a slot (`Jobs::set_stack_frames`, inside the ledger's gate, which is
 /// taken before the slot lock). A free slot is reused with no lock but the slot lock; a slot is mapped (an unmapped one first, else a new one)
 /// only when none is free.
 fn alloc_in(metered: bool, kind: Kind) -> Option<KStack> {
@@ -533,7 +533,7 @@ pub fn needs_trim() -> bool {
 
 /// One trim (OD210; SCHED-SMP-SPEC 3.10 as amended on 2026-11-30): at most `TRIM_BATCH` free slots past the mark are unmapped under `KPT`, every
 /// other online hart is flushed, and only then are their frames freed (TLB2). Returns how many. Called at a safe point with no lock held (X3,
-/// X7: the idle loop); takes `JOBS` and the slot lock for the whole batch, `KPT` and `FRAME` inside them for each step (K5), and never runs
+/// X7: the idle loop); enters the ledger's gate and the slot lock for the whole batch, `KPT` and `FRAME` inside them for each step (K5), and never runs
 /// from `KStack::drop` (the reap's tail, with interrupts off: a shootdown waits for the other harts).
 pub fn trim() -> usize {
     let mut jobs_g = crate::kmem::jobs();
@@ -554,7 +554,7 @@ fn trimmed(s: &mut Slots, n: usize, own: u64, now: u64) {
     s.over_commit = s.over_commit.saturating_sub(back);
 }
 
-/// (self-test) Free `stack` and trim its slot, whatever the marks say, under one take of `JOBS` and the slot lock (no other hart can take the
+/// (self-test) Free `stack` and trim its slot, whatever the marks say, under one entry of the ledger's gate and the slot lock (no other hart can take the
 /// slot between the free and the trim): the path of [`trim`] for one slot. The slot is parked, on no list, so no allocation maps it again until
 /// [`unpark`]: the test's sibling keeps reading its address after the trim, and only a fault is the right answer there.
 #[cfg(not(feature = "release"))]

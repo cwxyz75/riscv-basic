@@ -816,7 +816,6 @@ fn reading_charges_nothing_and_settles_first() {
         w.record(h, info::HANDLE_BASIC);
     }
     w.record(0, info::THREAD);
-    ipc::settle(&mut w.objs, &mut w.jobs);
     for r in [
         Resource::Objects,
         Resource::Pages,

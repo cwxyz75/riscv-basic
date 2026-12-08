@@ -607,7 +607,6 @@ fn run(seed: u64) {
     // the end: close the port; everything it held is credited and the meter is empty
     w.table.close(&mut w.reg, w.port).unwrap();
     w.table.close(&mut w.reg, w.port_ro).unwrap();
-    ipc::settle(&mut w.reg, &mut w.jobs);
     assert_eq!(
         w.reg.meter(),
         0,
@@ -788,7 +787,6 @@ fn a_packet_is_charged_to_the_ports_job_when_queued_and_freed_with_the_port() {
     // the port goes with its packets: the credit is exact
     w.table.close(&mut w.reg, w.port).unwrap();
     w.table.close(&mut w.reg, w.port_ro).unwrap();
-    ipc::settle(&mut w.reg, &mut w.jobs);
     assert_eq!(w.used(), 0);
     assert_eq!(w.reg.meter(), 0);
 }

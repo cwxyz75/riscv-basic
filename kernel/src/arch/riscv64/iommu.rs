@@ -599,7 +599,7 @@ impl ksys::iodomain::IoEnv for Kenv {
     }
     fn irq<T>(&mut self, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>, &Direct) -> T) -> Option<T> {
         crate::user::with_caller_opt(|objs, caller| {
-            // (`JOBS` inside `OBJ`, as object quotas are: IOMMU-SPEC 11.2; held around each charge or credit only, so an object is never taken
+            // (the ledger's gate inside `OBJ`, as object quotas are: IOMMU-SPEC 11.2; held around each charge or credit only, so an object is never taken
             // under it: OSP4 part 2)
             let mut jobs = crate::kmem::lazy_jobs();
             crate::aia::with_irq(|ids, vecs, harts| {
@@ -624,7 +624,7 @@ impl ksys::iodomain::IoEnv for Kenv {
         crate::user::with_caller_opt(|objs, caller| {
             let mut jobs = crate::kmem::lazy_jobs();
             crate::aia::with_irq(|ids, vecs, harts| {
-                // (`OBJ`, `JOBS`, then `IOMMU` and `FRAME` inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
+                // (`OBJ`, the ledger's gate, then `IOMMU` and `FRAME` inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
                 let mut io = LazyIommu { held: None };
                 f(
                     ksys::iodomain::IrqCtx {

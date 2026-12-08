@@ -1,6 +1,6 @@
 //! T304 (T204): the calls that touch no memory run over a context that holds none. `ObjCtx` carries the handles and the registry, `JobCtx`
 //! adds the job ledger; neither has an `Mm`, a `Vmos` or an address space, so these tests build no machine at all: the split is the proof
-//! that the kernel may run them without the `VMO` and `FRAME` locks (and the first without `JOBS`).
+//! that the kernel may run them without the `VMO` and `FRAME` locks (and the first outside the ledger's gate).
 use abi::rights::Rights;
 use abi::signals;
 use abi::status::Status;

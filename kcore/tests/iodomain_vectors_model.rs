@@ -126,7 +126,7 @@ impl<'m> M<'m> {
             }
         }
         while let Some(job) = self.vecs.take_spent() {
-            credit_vector(&mut self.w.jobs, job);
+            credit_vector(&self.w.jobs, job);
         }
     }
 
@@ -243,14 +243,14 @@ impl<'m> M<'m> {
         if !free {
             return;
         }
-        charge_vector(&mut self.w.jobs, JobId::ROOT).unwrap();
+        charge_vector(&self.w.jobs, JobId::ROOT).unwrap();
         let v = match self
             .vecs
             .grant_begin(&mut self.ids, &mut self.harts, d, k, JobId::ROOT)
         {
             Ok(v) => v,
             Err(_) => {
-                credit_vector(&mut self.w.jobs, JobId::ROOT);
+                credit_vector(&self.w.jobs, JobId::ROOT);
                 assert_eq!(
                     self.ids.free_total(),
                     before,
@@ -473,7 +473,7 @@ impl<'m> M<'m> {
                 fail: None,
             };
             while !det.step(w.mem, &mut f) {}
-            det.finish(w.mem, &mut f, &mut w.jobs)
+            det.finish(w.mem, &mut f, &w.jobs)
         };
         self.w.store.count_strays(strays);
         // (the stray bits of its live vectors' files are found when the files are freed)

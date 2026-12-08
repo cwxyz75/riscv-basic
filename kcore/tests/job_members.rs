@@ -1,6 +1,9 @@
-//! T335 slice F: a job's index of its processes (`Jobs::members`, `next_member`) against a plain list that asks `is_within` of every process, as `job_kill` and
-//! a job's exception channel did before it. Random trees of jobs, processes added (to any job, ids ascending) and removed, a cursor walked by `next_member`.
-//! Mutation check (by hand): an `add_member` that stops at the job itself (leaves out the ancestors) fails every run that kills or covers from a job above.
+//! T335 slice F, LGS3: each job's index of its **own** processes and the walk of a subtree (`Jobs::walk`, `walk_next`: a cursor of the job and the process
+//! id, the jobs in pre-order, by id within each) against a plain list that asks `is_within` of every process, as `job_kill` and a job's exception
+//! channel did before the index. Random trees of jobs, processes added (to any job, ids ascending) and removed, walks from every job, some with the
+//! table changing between their steps.
+//! Mutation checks (by hand): a walk that does not climb to a job's next sibling (stops at the end of the first subtree) fails every run with two
+//! children; an `add_member` that also records the process in the parent's set visits it twice.
 
 use kcore::job::{JobId, Jobs, Limits};
 
@@ -15,11 +18,27 @@ impl Lcg {
     }
 }
 
+/// The walk's order, from the tree: `job`'s own processes by id, then each child's subtree, children by index.
+fn preorder(jobs: &Jobs, ids: &[JobId], procs: &[(u64, JobId)], job: JobId, out: &mut Vec<u64>) {
+    let mut own: Vec<u64> = procs.iter().filter(|p| p.1 == job).map(|p| p.0).collect();
+    own.sort_unstable();
+    out.extend(own);
+    let mut kids: Vec<JobId> = ids
+        .iter()
+        .copied()
+        .filter(|&c| c != job && jobs.parent(c) == Some(job))
+        .collect();
+    kids.sort_by_key(|c| c.index());
+    for c in kids {
+        preorder(jobs, ids, procs, c, out);
+    }
+}
+
 #[test]
-fn the_index_agrees_with_a_scan_of_every_process() {
+fn the_walk_agrees_with_a_scan_of_every_process() {
     for seed in 1..=60u64 {
         let mut r = Lcg(seed);
-        let mut jobs = Jobs::new();
+        let jobs = Jobs::new();
         let mut ids = vec![JobId::ROOT];
         for _ in 0..r.next(8) + 1 {
             let parent = ids[r.next(ids.len() as u64) as usize];
@@ -40,28 +59,102 @@ fn the_index_agrees_with_a_scan_of_every_process() {
                 jobs.remove_member(job, pid);
             }
             let probe = ids[r.next(ids.len() as u64) as usize];
-            let want: Vec<u64> = procs
+            let mut want: Vec<u64> = procs
                 .iter()
                 .filter(|&&(_, j)| jobs.is_within(j, probe))
                 .map(|&(p, _)| p)
                 .collect();
-            let mut want_sorted = want.clone();
-            want_sorted.sort_unstable();
+            let mut order = Vec::new();
+            preorder(&jobs, &ids, &procs, probe, &mut order);
+            assert_eq!(jobs.members(probe), order, "the walk's order, seed {seed}");
+            want.sort_unstable();
+            order.sort_unstable();
             assert_eq!(
-                jobs.members(probe).collect::<Vec<_>>(),
-                want_sorted,
-                "seed {seed}"
+                order, want,
+                "the walk visits the subtree's processes, seed {seed}"
             );
-            assert_eq!(jobs.member_count(probe), want.len());
-            // the cursor, from every starting point
-            let mut after = 0;
-            let mut seen = Vec::new();
-            while let Some(p) = jobs.next_member(probe, after) {
-                assert!(p > after);
-                seen.push(p);
-                after = p;
+            let own = procs.iter().filter(|p| p.1 == probe).count();
+            assert_eq!(
+                jobs.member_count(probe),
+                own,
+                "a job's own processes only (LGS3)"
+            );
+            assert_eq!(jobs.own_members(probe).len(), own);
+        }
+        // every walk gave its use back: each job is freed when its creator's use goes
+        for &id in ids.iter().skip(1).rev() {
+            for &(pid, j) in &procs {
+                if j == id {
+                    jobs.remove_member(j, pid);
+                }
             }
-            assert_eq!(seen, want_sorted, "a walk by next_member, seed {seed}");
+            procs.retain(|p| p.1 != id);
+            jobs.release(id);
+            assert!(!jobs.exists(id), "seed {seed}: a walk kept a use of {id:?}");
+        }
+        assert_eq!(jobs.live(), 1);
+    }
+}
+
+/// A walk whose table changes between its steps (a `job_kill` whose victims leave, processes made meanwhile, a job made below): each process there for
+/// the whole walk is visited once, none twice, and the walk ends.
+#[test]
+fn a_walk_survives_changes_between_its_steps() {
+    for seed in 1..=60u64 {
+        let mut r = Lcg(seed);
+        let jobs = Jobs::new();
+        let mut ids = vec![JobId::ROOT];
+        for _ in 0..r.next(6) + 2 {
+            let parent = ids[r.next(ids.len() as u64) as usize];
+            ids.push(jobs.create(parent, Limits::UNLIMITED).unwrap());
+        }
+        let mut procs: Vec<(u64, JobId)> = Vec::new();
+        let mut next_pid = 1u64;
+        for _ in 0..40 {
+            let job = ids[r.next(ids.len() as u64) as usize];
+            jobs.reserve_member(job).unwrap();
+            jobs.add_member(job, next_pid);
+            procs.push((next_pid, job));
+            next_pid += 1;
+        }
+        let target = ids[r.next(ids.len() as u64) as usize];
+        let stays: Vec<u64> = procs
+            .iter()
+            .filter(|&&(_, j)| jobs.is_within(j, target))
+            .map(|p| p.0)
+            .collect();
+        let mut gone = Vec::new();
+        let mut w = jobs.walk(target);
+        let mut seen = Vec::new();
+        let mut steps = 0;
+        while let Some(pid) = jobs.walk_next(&mut w) {
+            assert!(!seen.contains(&pid), "seed {seed}: {pid} visited twice");
+            seen.push(pid);
+            steps += 1;
+            assert!(steps < 1000);
+            // (the victim leaves, as a killed process does; sometimes a new process and a new job appear below the target)
+            if r.next(2) == 0 {
+                if let Some(i) = procs.iter().position(|p| p.0 == pid) {
+                    let (p, j) = procs.remove(i);
+                    jobs.remove_member(j, p);
+                    gone.push(p);
+                }
+            }
+            if r.next(4) == 0 {
+                let j = jobs.create(target, Limits::UNLIMITED).unwrap();
+                ids.push(j);
+                jobs.reserve_member(j).unwrap();
+                jobs.add_member(j, next_pid);
+                procs.push((next_pid, j));
+                next_pid += 1;
+            }
+        }
+        assert!(w.ended());
+        for p in stays {
+            assert!(
+                seen.contains(&p),
+                "seed {seed}: {p} was there for the whole walk and not visited"
+            );
         }
     }
 }

@@ -17,7 +17,7 @@
 //! * **death** (`kill`): `alive` is cleared; with no use held, `present` too in the same compare-and-swap, and the bitmap is freed and the
 //!   place emptied at once.
 //! * **attach**: a place that is empty takes the area; the caller serialises attaches and deaths with each other (they are the swap
-//!   resource's administrative calls, under the job ledger's lock until LGS3), never with claims and frees.
+//!   resource's administrative calls: the swap table, `ksys::UserState::swap`, held exclusively by both), never with claims and frees.
 //!
 //! Counts read with no lock (`used`, `free_slots`, ...) are each exact for one area at one instant and summed over the areas without a common
 //! instant: exact at rest, which is when the audit reads them (it waits out the swap's staging and holds the memory locks).

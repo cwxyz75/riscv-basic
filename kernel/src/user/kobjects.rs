@@ -77,7 +77,7 @@ impl KernelEnd {
         let r = locked_state(|s| {
             // (charged to the root job whole, now: a machine with no commit left refuses it)
             let id = crate::vmofam::vmo_with_bytes(image, JobId::ROOT)?;
-            // (the ledger lazily: `JOBS` for each charge alone, OBJ before it)
+            // (the ledger lazily: its gate for each charge alone, OBJ before it)
             let mut jobs_l = kmem::lazy_jobs();
             let h = match ipc::vmo_object_create_in(
                 &mut s.objs,
@@ -310,7 +310,7 @@ impl Roots {
     /// The three handles: the two resource objects made, charged to the root job (they are its own), and a new handle to the root job's object.
     pub fn make() -> Result<Roots, Status> {
         locked_state(|s| {
-            // (the ledger lazily: `JOBS` for each charge alone, OBJ before it)
+            // (the ledger lazily: its gate for each charge alone, OBJ before it)
             let mut jobs_l = kmem::lazy_jobs();
             // (JBO1, OD336 (1): the root job's one object, made in `fresh_state`)
             let root = s.root_job.ok_or(Status::BadState)?;

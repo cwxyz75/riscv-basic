@@ -130,7 +130,7 @@ pub(crate) fn collect_wakes() -> bool {
         // bindings made through a handle that was just removed end (L21c); the ports they leave are settled, so their pollers are in the answer
         if objs.gone_pending() {
             let gone = objs.take_gone();
-            // (the ledger lazily: the bindings' objects are taken between their credits, and OBJ comes before JOBS)
+            // (the ledger lazily: the bindings' objects are taken between their credits, and OBJ comes before the ledger's gate)
             let mut jobs = kmem::lazy_jobs();
             crate::heap::nofail(|| ipc::end_bindings_made_through(objs, &mut jobs, &gone));
         }

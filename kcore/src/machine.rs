@@ -36,9 +36,11 @@ pub struct Machine {
     kernel_frames: AtomicU64,
     io_frames: AtomicU64,
     own: [AtomicU64; 2],
-    stack_frames: AtomicU64,
-    /// The part of `stack_frames` no thread pays for, as charged to the commit.
-    stack_own: AtomicU64,
+    /// The stack slots' frames (low 32 bits) and the frames the charged threads pay for (high 32 bits, `STACK_FRAMES` a thread), in one word
+    /// (LGS3): the part no thread pays for is `frames - paid`, and every change of either moves the commit by the change of that part, computed
+    /// from the pair the change's compare-and-swap replaced, so two changes on two harts (a slot made, a thread charged) move it by their own
+    /// differences in either order, with no lock between them.
+    stack: AtomicU64,
     grant: AtomicU64,
 }
 
@@ -60,8 +62,7 @@ impl Machine {
             kernel_frames: AtomicU64::new(0),
             io_frames: AtomicU64::new(0),
             own: [AtomicU64::new(0), AtomicU64::new(0)],
-            stack_frames: AtomicU64::new(0),
-            stack_own: AtomicU64::new(0),
+            stack: AtomicU64::new(0),
             grant: AtomicU64::new(0),
         }
     }
@@ -311,25 +312,61 @@ impl Machine {
 
     /// The frames the kernel-stack slots hold.
     pub fn stack_frames(&self) -> u64 {
-        self.stack_frames.load(Ordering::Acquire)
+        stack_slots(self.stack.load(Ordering::Acquire))
     }
 
-    /// The stack frames no thread pays for, as charged.
+    /// The stack frames no thread pays for, as charged (`frames - paid`, at least 0).
     pub fn stack_own(&self) -> u64 {
-        self.stack_own.load(Ordering::Acquire)
+        stack_unpaid(self.stack.load(Ordering::Acquire))
     }
 
-    /// The stack part of the books changed (the job ledger's caller holds its lock: the slots' frames, `frames`, or the threads that pay
-    /// for theirs, `paid` frames of them): the part no thread pays for is `frames - paid`, and the commit moves by its change (a rise is
-    /// charged whatever the limit: the slots are there, OD216).
-    pub fn set_stack(&self, frames: u64, paid: u64) {
-        self.stack_frames.store(frames, Ordering::Release);
-        self.move_stack_own(frames.saturating_sub(paid));
+    /// The frames the charged threads pay for (`STACK_FRAMES` a thread).
+    pub fn stack_paid(&self) -> u64 {
+        stack_paid_of(self.stack.load(Ordering::Acquire))
     }
 
-    /// The part no thread pays for becomes `own`: the commit moves by the difference.
-    fn move_stack_own(&self, own: u64) {
-        let was = self.stack_own.swap(own, Ordering::AcqRel);
+    /// The stack slots now hold `frames` (the stack allocator, as it makes or trims a slot): the part no thread pays for moves the commit by its
+    /// change (a rise is charged whatever the limit: the slots are there, OD216).
+    pub fn set_stack_frames(&self, frames: u64) {
+        let frames = frames.min(u64::from(u32::MAX));
+        let mut w = self.stack.load(Ordering::Acquire);
+        loop {
+            let new = (w & !STACK_LOW) | frames;
+            match self
+                .stack
+                .compare_exchange_weak(w, new, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.move_own(stack_unpaid(w), stack_unpaid(new));
+                    return;
+                }
+                Err(now) => w = now,
+            }
+        }
+    }
+
+    /// The charged threads' frames move by `paid` frames (up: threads charged; down: credited) with no frames of kernel memory of their own (a
+    /// charge of `Threads` made apart from `Jobs::charge_thread`): the part no thread pays for, and the commit, follow (a fall is credited, a rise
+    /// charged whatever the limit: the slots are there).
+    pub fn stack_paid_move(&self, paid: u64, up: bool) {
+        let mut w = self.stack.load(Ordering::Acquire);
+        loop {
+            let new = with_paid(w, paid, up);
+            match self
+                .stack
+                .compare_exchange_weak(w, new, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    self.move_own(stack_unpaid(w), stack_unpaid(new));
+                    return;
+                }
+                Err(now) => w = now,
+            }
+        }
+    }
+
+    /// The part no thread pays for went from `was` to `own`: the commit moves by the difference.
+    fn move_own(&self, was: u64, own: u64) {
         if own > was {
             self.commit.force(own.saturating_sub(was));
             self.note();
@@ -338,31 +375,48 @@ impl Machine {
         }
     }
 
-    /// A thread charged (`up`) or credited: its stack's `frames` become frames of kernel memory its job pays for (or stop being), and the
-    /// part of the slots' frames no thread pays for becomes `own`; the commit moves by the net difference, in one charge (`NoCommit`, nothing
-    /// changed, when it does not fit) or one credit. A thread that takes a free slot's frames from the kernel's own charge needs no room in
-    /// the commit, and no other charge can take that room between two halves (the job ledger's caller holds its lock for the stack part).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the terms are frame counts, each far below 2^62
-    pub fn thread_stack(&self, frames: u64, own: u64, up: bool) -> Result<(), JobError> {
-        let was = self.stack_own.load(Ordering::Acquire);
-        let (rise, fall) = if up {
-            (frames + own, was)
-        } else {
-            (own, was + frames)
-        };
-        if rise > fall {
-            self.charge(rise - fall)?;
+    /// A thread charged (`up`) or credited: its stack's `frames` become frames of kernel memory its job pays for (or stop being), the threads'
+    /// paid part moves by `paid` (`STACK_FRAMES`), and the part of the slots' frames no thread pays for follows; the commit moves by the net
+    /// difference, in one charge (`NoCommit`, nothing changed, when it does not fit) or one credit. A thread that takes a free slot's frames from
+    /// the kernel's own charge needs no room in the commit for them. The pair is changed by one compare-and-swap; a charge made for a pair that
+    /// changed meanwhile is given back and made again for the new one (LGS3: no ledger lock orders a thread's charge against a slot's change).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the terms are frame counts, each below 2^33
+    pub fn thread_stack(&self, frames: u64, paid: u64, up: bool) -> Result<(), JobError> {
+        let mut w = self.stack.load(Ordering::Acquire);
+        loop {
+            let new = with_paid(w, paid, up);
+            let (was, own) = (stack_unpaid(w), stack_unpaid(new));
+            let (rise, fall) = if up {
+                (frames + own, was)
+            } else {
+                (own, was + frames)
+            };
+            if rise > fall {
+                self.charge(rise - fall)?;
+            }
+            match self
+                .stack
+                .compare_exchange(w, new, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {}
+                Err(now) => {
+                    if rise > fall {
+                        self.credit(rise - fall);
+                    }
+                    w = now;
+                    continue;
+                }
+            }
+            if up {
+                self.kernel_frames.fetch_add(frames, Ordering::AcqRel);
+            } else {
+                sub(&self.kernel_frames, frames, "kernel frames");
+            }
+            if fall > rise {
+                self.credit(fall - rise);
+            }
+            return Ok(());
         }
-        if up {
-            self.kernel_frames.fetch_add(frames, Ordering::AcqRel);
-        } else {
-            sub(&self.kernel_frames, frames, "kernel frames");
-        }
-        self.stack_own.store(own, Ordering::Release);
-        if fall > rise {
-            self.credit(fall - rise);
-        }
-        Ok(())
     }
 
     /// Set the pressure cell (a machine no one else holds yet: the host tests' ledgers).
@@ -425,4 +479,37 @@ fn sub(a: &AtomicU64, n: u64, what: &str) {
     }
     debug_assert!(v >= n, "{what}");
     let _ = what;
+}
+
+/// The stack word's low half: the slots' frames.
+const STACK_LOW: u64 = 0xffff_ffff;
+
+/// The slots' frames in a stack word.
+const fn stack_slots(w: u64) -> u64 {
+    w & STACK_LOW
+}
+
+/// The frames the charged threads pay for in a stack word.
+const fn stack_paid_of(w: u64) -> u64 {
+    w >> 32
+}
+
+/// The part of the slots' frames no thread pays for in a stack word.
+const fn stack_unpaid(w: u64) -> u64 {
+    stack_slots(w).saturating_sub(stack_paid_of(w))
+}
+
+/// A stack word with the paid half moved by `n` (`add`, or taken away, stopping at 0; a debug kernel stops at a credit past the charge).
+fn with_paid(w: u64, n: u64, add: bool) -> u64 {
+    let paid = stack_paid_of(w);
+    let paid = if add {
+        paid.saturating_add(n).min(STACK_LOW)
+    } else {
+        debug_assert!(
+            paid >= n,
+            "the threads' stack frames credited past their charge"
+        );
+        paid.saturating_sub(n)
+    };
+    (paid << 32) | stack_slots(w)
 }

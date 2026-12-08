@@ -25,7 +25,7 @@
 //! (class N) with neither headroom nor room in the commit, from the **class-N reserve**, frames the leaf keeps below its floor outside the
 //! commit (OD223), counted as drawn until a free or a safe point pays them back. A safe point (`service`) charges what was drawn as far as the
 //! commit allows and keeps the headroom between [`HEADROOM_LOW`] and [`HEADROOM_HIGH`], topping it up to [`HEADROOM_TARGET`]; so does every
-//! take of `JOBS` while the headroom is below its low mark ([`at_jobs`], OD227), so a long call that holds memory locks section after section
+//! entry of the ledger's gate while the headroom is below its low mark ([`at_jobs`], OD227), so a long call that holds memory locks section after section
 //! finds it topped up. An allocation that finds too little headroom charges what it lacks itself, wherever it is made.
 //!
 //! **The account takes no lock (LGS2, OD313, OD341).** The account is the machine's (`kcore::machine::Machine::heap`, an
@@ -43,7 +43,7 @@
 //! builds a leaf later charges nothing and must not fail. So the same call charges the commit for the heap's frames of those leaves
 //! (`kcore::pagemap::PROMISE_LEAF_BYTES` a leaf, `Jobs::charge_heap_grant`), and the end of its memory section (`at_section_end`) moves the
 //! grant into `Own::Heap` as headroom only a **promised build** may take: an allocation made inside
-//! `kcore::pagemap::promised_build` on the hart that holds `JOBS`. The promised part is reset at every section's end to what the machine's
+//! `kcore::pagemap::promised_build` on the hart that is inside the ledger's gate. The promised part is reset at every section's end to what the machine's
 //! VMOs are promised and have not built (the families' totals, `vmofam::promised_bytes`), so what touches built or VMOs gave back becomes
 //! ordinary headroom, which the marks and the surplus are about. A promised build's small objects come from a **slab pool of their own**
 //! (`kcore::heapacct::PROMISE_POOL`, OD229), not the magazines: the spare objects of a frame a promise paid for serve promised builds
@@ -79,10 +79,10 @@ use kcore::slab::{self, FrameSource, Slab, SlabMem};
 /// not reuse), with a margin of nearly three times that for a larger tree or more harts.
 pub const ARENA_BYTES: usize = 1024 * 1024;
 
-/// Frames of charged headroom a safe point tops the heap up to, below which it asks for a safe point (and the next take of `JOBS` settles it,
+/// Frames of charged headroom a safe point tops the heap up to, below which it asks for a safe point (and the next entry of the ledger's gate settles it,
 /// OD227), and above which the safe point credits the surplus back (OD225). The target is the free room the heap kept charged before T271 PR B
-/// (its `LOW_WATER`, 4 MiB): an allocation made under `JOBS` or a lock after it (a registry's table grown inside a create, a family's index)
-/// cannot charge what it lacks itself, so the headroom is all it can draw on until the next safe point or take of `JOBS`.
+/// (its `LOW_WATER`, 4 MiB): an allocation made inside the ledger's gate or a lock after it (a registry's table grown inside a create, a family's index)
+/// cannot charge what it lacks itself, so the headroom is all it can draw on until the next safe point or entry of the ledger's gate.
 pub const HEADROOM_TARGET: usize = kcore::heapacct::HEADROOM_TARGET as usize;
 pub const HEADROOM_LOW: usize = 512;
 pub const HEADROOM_HIGH: usize = 2048;
@@ -343,12 +343,12 @@ pub(crate) fn is_class_n() -> bool {
 
 /// Is the allocation on this hart a promised build (OD228): the build of an index leaf a VMO's job paid for ahead? A memory session's build
 /// marks its hart (`PerHart::promise_build`, T311: builds of unrelated families run at once, each under its own family's lock and without
-/// `JOBS`); a build through the ledger itself (a holder of `JOBS` that passes `Jobs`, `kcore::pagemap::promised_build`, as the kernel's own
-/// family's self-tests do) is the one the hart that holds `JOBS` makes. Interrupts are off.
+/// the ledger's gate); a build through the ledger itself (a caller inside the ledger's gate that passes `Jobs`, `kcore::pagemap::promised_build`,
+/// as the kernel's own family's self-tests do) is the one the hart inside the gate makes. Interrupts are off.
 fn promised_here() -> bool {
     let me = crate::percpu::this();
     me.promise_build.load(Ordering::Relaxed) != 0
-        || (kcore::pagemap::building_promised() && me.held.with(|h| h.holds(klock::Class::Jobs)))
+        || (kcore::pagemap::building_promised() && crate::kmem::in_ledger())
 }
 
 /// The class of an allocation on this hart now. Interrupts are off.
@@ -616,7 +616,7 @@ fn large_alloc(layout: Layout) -> *mut u8 {
     // (too little headroom for the run with the low mark left after it: what is lacking, up to the target after the run, is charged in the
     // same section of `HEAP` as the take, so no other take of headroom comes between the two; as far as the commit allows, so a refusal is the
     // commit's. LGS2, OD341: the charge is the machine's, with no lock, so any hart may make it, whatever it holds (OD227's low mark for the
-    // holds of `JOBS` is no longer needed), and it is one move, which the frame ledger's audit waits out)
+    // holds of `JOBS` was no longer needed), and it is one move, which the frame ledger's audit waits out)
     let pfn = with_heaps(|h| {
         let have = acct().ordinary();
         if have < n || (have < n + low && !headroom_backing_off()) {
@@ -708,7 +708,7 @@ unsafe impl GlobalAlloc for IrqSafeHeap {
     }
 
     /// A block that stays in its slab class or its run's order keeps its place (a run is rounded up to a power of two of frames, so a vector
-    /// that grows within it needs no second run, which under `JOBS` only the headroom could pay for); anything else moves, as the default
+    /// that grows within it needs no second run, which inside the ledger's gate only the headroom could pay for); anything else moves, as the default
     /// does. The arena's blocks always move.
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         if READY.load(Ordering::Acquire) && !in_arena(ptr as usize) {
@@ -877,7 +877,7 @@ pub fn transient<R>(f: impl FnOnce() -> R) -> R {
 ///
 /// * point 7: no run above the stated order outside `transient`: the long-lived tables are in blocks of at most it (`ChunkVec`), so a larger
 ///   run is a table that grows as one block, which a fragmented machine may not have room for although the commit has;
-/// * point 3: no class-R run larger than the headroom's low mark where this hart may not take `JOBS`: such a run is paid from the headroom
+/// * point 3: no class-R run larger than the headroom's low mark where this hart may not enter the ledger's gate: such a run is paid from the headroom
 ///   alone, and the headroom is only kept above the low mark (`at_jobs`), so a larger one could be refused while the commit has room. Every
 ///   run of the stated order or less fits (16 frames against 512).
 #[cfg(debug_assertions)]
@@ -1047,7 +1047,7 @@ fn headroom_wants_service() -> bool {
 }
 
 /// The safe point: the heap's charged headroom between its marks, and what it drew from the class-N reserve charged (see the module comment).
-/// Takes its own locks (`JOBS`, then `HEAP`), so the caller needs none; never from inside `irq::window()` (T206).
+/// Enters the ledger's gate and takes `HEAP` itself, so the caller needs neither; never from inside `irq::window()` (T206).
 pub fn service() {
     // (T255, FC1: frames are tight, so this hart's cache goes back to the leaf here, where no memory lock is held)
     if crate::kmem::cache_wants_flush() {
@@ -1070,7 +1070,7 @@ fn rebalance_headroom() -> bool {
 /// One hart settles at a time (`rebalance`): set while one does.
 static REBALANCING: AtomicBool = AtomicBool::new(false);
 
-/// OD227: `JOBS` was just taken on this hart (`kmem::jobs`, or a memory session's tail): a headroom below its low mark or a draw on the
+/// OD227: the ledger's gate was just entered on this hart (`kmem::jobs`, or a memory session's tail): a headroom below its low mark or a draw on the
 /// class-N reserve is settled here, as a safe point would settle it, so a long call that holds memory locks section after section finds its
 /// headroom topped up at each. No lock is taken (LGS2): the account and the commit are the machine's atomics.
 pub fn at_jobs() {
@@ -1094,7 +1094,7 @@ pub fn at_jobs() {
     });
 }
 
-/// The end of a memory section that holds `JOBS` (`vmofam`; OD228): the commit the section charged for promised index leaves (the machine's
+/// The end of a memory section that is inside the ledger's gate (`vmofam`; OD228): the commit the section charged for promised index leaves (the machine's
 /// grant, `Jobs::charge_heap_grant`) becomes the heap's promised headroom, the promised part is set to what the machine's VMOs are now promised
 /// (`vmofam::promised_bytes`, the families' totals: what touches built or calls gave back is ordinary headroom again), and the headroom is
 /// settled as `at_jobs` would settle it. No lock is taken (LGS2).
@@ -1113,8 +1113,8 @@ pub fn at_section_end() {
     at_jobs();
 }
 
-/// The end of a memory section that did not take `JOBS` but whose promises moved (a fault built a promised leaf, T311): the promised part set
-/// as `at_section_end` sets it, with no lock (a section without `JOBS` charged no grant).
+/// The end of a memory section that did not enter the ledger's gate but whose promises moved (a fault built a promised leaf, T311): the promised part set
+/// as `at_section_end` sets it, with no lock (a section outside the ledger's gate charged no grant).
 pub fn at_section_end_unledgered() {
     if !READY.load(Ordering::Relaxed) {
         return;

@@ -991,7 +991,7 @@ fn the_index_of_dead_pager_channels_equals_the_scan_after_random_operations() {
 }
 
 /// OSP4 part 2 (charge-then-publish): a pager's death undoes a swap area's I/O in a memory section (`kcore::swap::die`, which keeps the family,
-/// `JOBS` and `FRAME`), and every caller of it then takes objects (the kernel's end of the pager's channel, the next dead pager's channel, the
+/// the ledger's gate and `FRAME`), and every caller of it then takes objects (the kernel's end of the pager's channel, the next dead pager's channel, the
 /// next area's). The section ends inside it, before them. The negative control: an object taken with the section left open panics in the host's
 /// order oracle.
 #[test]

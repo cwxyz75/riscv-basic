@@ -17,7 +17,7 @@ fn world() -> (Mm<FakeMem>, Vmos, Jobs, JobId) {
         db: FrameDb::new(2000, 300),
         mem: FakeMem::default(),
     };
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     (mm, Vmos::new(), jobs, j)
 }

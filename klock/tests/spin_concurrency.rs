@@ -38,7 +38,7 @@ impl Machine for M {
 /// the second negative control, both threads given hart number 0 (what T155's shared counter did now and then, T135).
 fn model_rounds_with(rounds: u32, locked: bool, one_number: bool) {
     ME.with(|m| m.set(2)); // the model's main thread (the final read of the counter)
-    let lock: Arc<Spin<AtomicU32, M>> = Arc::new(Spin::new(Class::Jobs, 0, AtomicU32::new(0)));
+    let lock: Arc<Spin<AtomicU32, M>> = Arc::new(Spin::new(Class::Job, 0, AtomicU32::new(0)));
     let plain = Arc::new(AtomicU32::new(0));
     let hs: Vec<_> = (0..2)
         .map(|id| {

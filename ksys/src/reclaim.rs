@@ -12,7 +12,7 @@
 //!    page that was stored to since the pick is not a victim any more), every mapping of them is removed and shot down before the frames go back (TLB2),
 //!    and the pager VMO's job is credited. V4 does not apply (OD234): the next touch is a request to the pager.
 //!
-//! No step holds a lock across another (K5): the family's lock, then `JOBS` to credit and `FRAME` per frame, one address space under its `AS` lock
+//! No step holds a lock across another (K5): the family's lock, then the ledger's gate to credit and `FRAME` per frame, one address space under its `AS` lock
 //! at a time. [`reclaim_all`] runs the steps one after another for the host tests, where nothing runs between them.
 
 use crate::proc::{
@@ -86,7 +86,7 @@ pub fn reclaim_pick<M: PhysMem, X: Machine>(c: &mut PCtx<'_, M, X>) -> Picked {
     let Some(f) = c.mem.reclaimable() else {
         return Picked::Nothing;
     };
-    // (T323: no page of a NONPAGED job is chosen; the family's lock, then `JOBS` for the question, in the order of the credit that follows a drop)
+    // (T323: no page of a NONPAGED job is chosen; the family's lock, then the ledger for the question, in the order of the credit that follows a drop)
     let jobs = f.jobs;
     let Some(pick) = f.vmos.reclaim_scan(&mut |j| jobs.ledger().is_nonpaged(j)) else {
         return Picked::Drained;

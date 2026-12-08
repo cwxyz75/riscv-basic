@@ -131,6 +131,15 @@ fn world() -> (W, u64) {
 
 /// `world`, with `frames` frames of memory.
 fn world_with(frames: usize) -> (W, u64) {
+    world_full(frames, None)
+}
+
+/// `world`, its ledger given the pressure cell `cell` before anything shares it (a charged creation binds the registry to the ledger, LGS3).
+fn world_pressured(cell: &'static kcore::pressure::PressureCell) -> (W, u64) {
+    world_full(400, Some(cell))
+}
+
+fn world_full(frames: usize, cell: Option<&'static kcore::pressure::PressureCell>) -> (W, u64) {
     let mut mm = Mm {
         db: FrameDb::new(3000, frames),
         mem: FakeMem::default(),
@@ -147,6 +156,9 @@ fn world_with(frames: usize) -> (W, u64) {
         jobs: kcore::job::Jobs::new(),
         tlb: Tlb::default(),
     };
+    if let Some(c) = cell {
+        w.jobs.set_pressure(c);
+    }
     for pid in [1, 2] {
         w.jobs.reserve_member(JobId::ROOT).unwrap();
         w.jobs.add_member(JobId::ROOT, pid);
@@ -682,9 +694,8 @@ fn resource_swap_needs_the_root_resource_and_makes_a_narrower_one() {
 fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
     use kcore::pressure::{Level, PressureCell, Thresholds};
     let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
-    let (mut w, ph) = world();
     cell.set_thresholds(Thresholds::for_ram(1000));
-    w.jobs.set_pressure(cell);
+    let (mut w, ph) = world_pressured(cell);
     // (LGS2, OD341: the input counts the heap's live headroom, so the heap is topped up to its target first, and the limit has room for it
     // beside the 1,000 pages the thresholds are made for: the input starts at 1,000)
     let target = kcore::heapacct::HEADROOM_TARGET;
@@ -943,14 +954,14 @@ fn kill_and_stop_name_their_target_and_refuse_the_ended() {
     );
 }
 
-/// `job_kill` as the kernel runs it: the begin step, then the victims one at a time by process id.
+/// `job_kill` as the kernel runs it: the begin step, then the victims one at a time by the walk's cursor (job, process id).
 fn job_kill_victims(w: &mut W, me: u64, jh: abi::Handle) -> Result<(Vec<u64>, bool), Status> {
-    let (job, inside) = ksys::job_kill_begin(&w.objs, &w.procs, &mut w.jobs, me, jh)?;
-    let (mut v, mut after) = (Vec::new(), 0);
-    while let Some(p) = ksys::job_kill_next(&w.objs, &w.procs, &mut w.jobs, me, jh, job, after) {
+    let (mut walk, inside) = ksys::job_kill_begin(&w.objs, &w.procs, &mut w.jobs, me, jh)?;
+    let mut v = Vec::new();
+    while let Some(p) = ksys::job_kill_next(&w.objs, &w.procs, &mut w.jobs, me, jh, &mut walk) {
         v.push(p);
-        after = p;
     }
+    assert!(walk.ended(), "the walk gave its use back at its end");
     Ok((v, inside))
 }
 
@@ -4968,7 +4979,7 @@ fn a_snapshot_clone_holds_its_pair_then_walks_the_mappers_one_at_a_time() {
 }
 
 /// OSP4 part 2: `process_unmap` the kernel's way, each step a section of its own with a fresh lazy hold of the target's space (`Spaces::one`) and a
-/// fresh memory session: the step that frees the tables takes the target's space before the ledger and the frames (`AS` before `JOBS` and `FRAME`;
+/// fresh memory session: the step that frees the tables takes the target's space before the ledger and the frames (`AS` before the ledger's gate and `FRAME`;
 /// the boot's checker caught it the other way round). The host's order oracle panics at a space taken under a memory section.
 #[test]
 fn process_unmap_steps_take_the_space_before_the_memory_locks() {

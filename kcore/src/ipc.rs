@@ -1284,7 +1284,7 @@ pub const NO_KIND: u64 = 0;
 /// (`Jobs::policy`, the union of the denials from the job up to the root) under the ledger, before anything is charged, so no object is ever charged to a job
 /// for a call whose kind it, or a job above it, denies (INVARIANTS J10). The fields are private: a charged quota is made only by [`Quota::new`].
 pub struct Quota<'a> {
-    /// The ledger, reached a charge at a time (OSP4 part 2: `JobsAt::with`, so no object is taken under `JOBS`).
+    /// The ledger, reached a charge at a time (OSP4 part 2: `JobsAt::with`, so no object is taken inside the ledger's gate).
     jobs: &'a mut dyn JobsAt,
     /// `None`: the objects are not charged to anyone (the pure tests' convenience calls).
     payer: Option<Payer>,
@@ -1332,12 +1332,18 @@ impl<'a> Quota<'a> {
         if let Some(p) = self.payer {
             payer_covers(p, kind)?;
         }
-        // (the policy and the credits owed, in one take of the ledger: OSP4 part 2, nothing of the registry's slots under it)
-        let payer = self.payer;
-        settle_then(reg, self.jobs, |j| match payer {
-            Some(p) => j.policy(p.job(), p.kinds()).map_err(|e| e.status()),
-            None => Ok(()),
-        })?;
+        // (the policy: no lock, LGS3; a charged object's destruction credits the ledger bound to the registry at once, so a host world binds its
+        // ledger here, at its first charged creation)
+        if let Some(p) = self.payer {
+            self.jobs
+                .at(|j| j.policy(p.job(), p.kinds()))
+                .map_err(|e| e.status())?;
+            // (through `at`, and only when none is bound: a `JobsAt::ledger` reach would keep the kernel's gate entered for the rest of the call,
+            // and the kernel's registry is bound at boot)
+            if reg.ledger().is_none() {
+                self.jobs.at(|j| reg.bind_ledger(j));
+            }
+        }
         // (room for the object's destruction to record itself, before anything is charged or made: KT9. KSC6: a refusal for the registry's room, the job's
         // objects or its kernel bytes is for room that garbage may hold: the kernel waits for a pass before it answers)
         if let Err(e) = reg.reserve_for(n as usize) {
@@ -1358,11 +1364,16 @@ impl<'a> Quota<'a> {
     /// all or nothing (QUOTA, NO_MEMORY); the charge holds a use of the job, as a charged object's does. The policy first, as for any object. Given back by
     /// [`unpay_promised`]. A quota that charges nobody promises the room alone.
     pub fn pay_promised(&mut self, reg: &mut Kobjs) -> Result<(), Status> {
-        let payer = self.payer;
-        settle_then(reg, self.jobs, |j| match payer {
-            Some(p) => j.policy(p.job(), p.kinds()).map_err(|e| e.status()),
-            None => Ok(()),
-        })?;
+        if let Some(p) = self.payer {
+            self.jobs
+                .at(|j| j.policy(p.job(), p.kinds()))
+                .map_err(|e| e.status())?;
+            // (through `at`, and only when none is bound: a `JobsAt::ledger` reach would keep the kernel's gate entered for the rest of the call,
+            // and the kernel's registry is bound at boot)
+            if reg.ledger().is_none() {
+                self.jobs.at(|j| reg.bind_ledger(j));
+            }
+        }
         reg.promise()?;
         let Some(job) = self.job() else {
             return Ok(());
@@ -1401,7 +1412,7 @@ pub(crate) fn payer_covers(p: Payer, kind: u64) -> Result<(), Status> {
 /// The ledger part of an object charge (`Quota::objects_with`, and a hot creation's, OSP5), the ledger held: `n` objects to `job` and their bodies'
 /// kernel bytes (each `OBJECT_BYTES` and `extra` of its kind's record), all or nothing (QUOTA for the bytes), and a use of the job for each (each
 /// charged object holds one until its credit is applied, so the record cannot be freed while it still has usage).
-pub(crate) fn charge_objects(j: &mut Jobs, job: JobId, n: u64, extra: u64) -> Result<(), Status> {
+pub(crate) fn charge_objects(j: &Jobs, job: JobId, n: u64, extra: u64) -> Result<(), Status> {
     j.charge(job, Resource::Objects, n)
         .map_err(|e| e.status())?;
     // (the bodies' memory: all or nothing with the count)
@@ -1422,7 +1433,7 @@ pub(crate) fn charge_objects(j: &mut Jobs, job: JobId, n: u64, extra: u64) -> Re
 }
 
 /// [`charge_objects`] given back (a hot creation that failed after its charge, OSP5), the ledger held.
-pub(crate) fn uncharge_objects(j: &mut Jobs, job: JobId, n: u64, extra: u64) {
+pub(crate) fn uncharge_objects(j: &Jobs, job: JobId, n: u64, extra: u64) {
     j.credit(job, Resource::Objects, n);
     j.credit(
         job,
@@ -1434,9 +1445,9 @@ pub(crate) fn uncharge_objects(j: &mut Jobs, job: JobId, n: u64, extra: u64) {
     }
 }
 
-/// One destroyed object's credit (`(job, queued bytes, record bytes)`, as `Registry::credits` and `object::Destroyed::credit` hold it), the ledger
-/// held: its count, its body's kernel bytes, its queued bytes, and the use of the job it held.
-pub(crate) fn credit_one(j: &mut Jobs, (job, bytes, record): (JobId, usize, u64)) {
+/// One destroyed object's credit (`(job, queued bytes, record bytes)`, as `Registry::credit_now` and `object::Destroyed::credit` give it, LGS3: at once,
+/// no lock): its count, its body's kernel bytes, its queued bytes, and the use of the job it held.
+pub(crate) fn credit_one(j: &Jobs, (job, bytes, record): (JobId, usize, u64)) {
     j.credit(job, Resource::Objects, 1);
     j.credit(
         job,
@@ -1447,8 +1458,7 @@ pub(crate) fn credit_one(j: &mut Jobs, (job, bytes, record): (JobId, usize, u64)
     j.release(job); // the use the object held (see `Quota::objects`)
 }
 
-/// A credit a hot destruction returned (`object::Destroyed::credit`, OSP5) applied to the ledger at once, after the caller's locks (it is never owed:
-/// the registry's list of credits is the full path's).
+/// A credit a hot destruction returned (`object::Destroyed::credit`, OSP5) applied to the ledger at once, after the caller's locks.
 pub fn apply_credit(jobs: &mut dyn JobsAt, credit: (JobId, usize, u64)) {
     jobs.at(|j| credit_one(j, credit));
 }
@@ -1461,30 +1471,6 @@ pub fn unpay_promised(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
         j.credit(job, Resource::KernelBytes, OBJECT_BYTES);
         j.release(job);
     });
-}
-
-/// Apply the credits owed for objects destroyed since the last call: one object and the queued
-/// bytes each held. Every function that charges a job calls this first, so a job that has just
-/// closed things can use the room at once. A frame of its own (KT13: its drain is not folded into the callers').
-#[inline(never)]
-pub fn settle(reg: &mut Kobjs, jobs: &mut dyn JobsAt) {
-    // (no take of the ledger when nothing is owed)
-    if reg.owed_credits() == 0 {
-        return;
-    }
-    settle_then(reg, jobs, |_| ());
-}
-
-/// `settle`, then `f` on the ledger, in **one take** of it (OSP4 part 2: the ledger is taken around its uses alone, and nothing of the registry's slots is
-/// taken under it: `f` cannot reach `reg`, which the credits borrow).
-pub fn settle_then<R>(reg: &mut Kobjs, jobs: &mut dyn JobsAt, f: impl FnOnce(&mut Jobs) -> R) -> R {
-    let credits = reg.drain_credits();
-    jobs.at(|j| {
-        for c in credits {
-            credit_one(j, c);
-        }
-        f(j)
-    })
 }
 
 /// Room for `n` new objects with `n` handles each in `table` (OD188): QUOTA when the process's handle table is full (its own limit), NO_MEMORY
@@ -1530,7 +1516,6 @@ pub fn channel_reserve_queue(
         return Ok(());
     }
     let bytes = queue_room_bytes(MAX_QUEUED_MSGS);
-    settle(reg, jobs);
     if let Some(job) = job {
         jobs.at(|jl| jl.charge(job, Resource::KernelBytes, bytes))
             .map_err(|e| e.status())?;
@@ -1594,7 +1579,6 @@ pub fn exception_send(
         return Err(Status::NoMemory);
     }
     let cost = m.words.len() + MSG_OVERHEAD + 2 * core::mem::size_of::<Entry>();
-    settle(reg, jobs);
     exception_hold_queue(reg, jobs, (me, peer, tobj, cost), m, (data, entries))
 }
 
@@ -1778,8 +1762,9 @@ pub enum Full {
     PortRoom,
     /// A port has bindings of destroyed objects to prune (freeing slots and index entries, and crediting their charge).
     Prune,
-    /// A job refused a charge while credits are owed for destroyed objects (the full path applies them first, `settle`).
-    CreditsOwed,
+    /// A charged creation on a registry with no ledger bound yet (LGS3: a host world before its first charged creation; the kernel binds its ledger
+    /// when it makes its state): the full path binds it (`Registry::bind_ledger`).
+    Unbound,
     /// A creation the full path answers (OSP5): a full handle table, the cap or the lists' room (KT9, `Shared::list_room`) reached, the koids' end
     /// near, the job's quota or policy refusing, a port the answers have no room to name. The full path settles and decides, in its order, and a
     /// refusal for room waits for a pass (`room_restart`).
@@ -2047,7 +2032,6 @@ fn channel_enqueue(
     caller: Option<(u64, u64)>,
 ) -> Result<(), Status> {
     let (bytes, entries, gone) = stage_message(data, handles.len())?;
-    settle(reg, jobs);
     let mut v = reg.view();
     enqueue_staged(
         &mut v,
@@ -2325,14 +2309,9 @@ fn admit_message(
     Ok(())
 }
 
-/// A job's refusal of a charge on a hot path while credits are owed (destroyed objects' charges not yet given back): the full path applies them first
-/// and asks again (`settle`), so the refusal is its to make.
-fn quota_or_full(cx: &crate::observe::SettleCx<'_, KObj>, st: Status) -> HotError {
-    if !cx.may_grow && st == Status::Quota && cx.shared.credits_owed() {
-        HotError::Full(Full::CreditsOwed)
-    } else {
-        HotError::Status(st)
-    }
+/// A job's refusal of a charge on a hot path: its own (LGS3: no credit is ever owed, so the full path would answer the same).
+fn quota_or_full(_cx: &crate::observe::SettleCx<'_, KObj>, st: Status) -> HotError {
+    HotError::Status(st)
 }
 
 /// What `admit_message` took, given back.
@@ -2480,7 +2459,6 @@ fn read_now(
     jobs: &mut dyn JobsAt,
 ) -> Result<Received, ReadError> {
     // (one implementation: the hot read over the registry's own view, with nothing to copy; the caller lends a request's priority from `lent`)
-    settle(reg, jobs);
     let r = hot::channel_read(
         &mut reg.view(),
         table,
@@ -3056,7 +3034,6 @@ pub fn socket_write_in(
     data: &[u8],
     jobs: &mut dyn JobsAt,
 ) -> Result<usize, Status> {
-    settle(reg, jobs);
     let route = socket_route(&**reg.cells(), table, h, data.len())?;
     let mut staged: Vec<u8> = Vec::new();
     staged
@@ -3611,7 +3588,6 @@ pub fn port_bind_flags_in(
     flags: u64,
     jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
-    settle(reg, jobs);
     let route = bind_checks(reg, table, port, object, mask, flags)?;
     bind_add(reg, jobs, &route, (table.id(), object.0), mask, key, flags)
 }
@@ -3946,7 +3922,6 @@ pub fn port_queue_in(
     payload: [u8; abi::port_packet::PAYLOAD_BYTES],
     jobs: &mut dyn JobsAt,
 ) -> Result<(), Status> {
-    settle(reg, jobs);
     let port_obj = port_of(reg, table, port, Rights::WRITE)?;
     // (the bindings of dead objects are credited first, as every call that charges the port does: a post is not refused for room that is owed back)
     prune_port(reg, jobs, port_obj);
@@ -3972,7 +3947,6 @@ pub(crate) fn port_queue_in_view(
 ) -> Result<(), HotError> {
     let job = v.with_slot(port_obj, |s| s.job()).flatten();
     let may_grow = v.may_grow();
-    let owed = v.shared().credits_owed();
     v.with_port_settled(port_obj, |q| {
         q.port.as_mut().map(|p| {
             if p.free == NIL && p.slots.len() >= p.slots.capacity() {
@@ -3983,10 +3957,7 @@ pub(crate) fn port_queue_in_view(
             }
             if let Some(j) = job {
                 jobs.at(|jl| jl.charge(j, Resource::IpcBytes, PACKET_COST as u64))
-                    .map_err(|e| match e.status() {
-                        Status::Quota if !may_grow && owed => HotError::Full(Full::CreditsOwed),
-                        st => HotError::Status(st),
-                    })?;
+                    .map_err(|e| HotError::Status(e.status()))?;
             }
             let slot = p.take_slot(Item::Packet(Packet { key, payload }));
             p.packets = p.packets.saturating_add(1);
@@ -4530,10 +4501,14 @@ fn job_object_body(reg: &mut Kobjs, id: JobId, q: &mut Quota) -> Result<ObjId, S
         }),
         q.job(),
     );
+    // (LGS3: the head shows what the object shows before the object is named by it, so a process create or end that runs `sync_np` from now on
+    // compares against the object's flag; the sync after it catches a change of the count between the read above and the naming)
+    q.jobs.heads().set_np_shown(id, no_processes);
     if q.jobs.at(|j| j.object_made(id, obj)) {
         // (a host world's job that counted processes before its object: its structure reference at once, `Jobs::object_made`; after the ledger's take)
         reg.retain(obj);
     }
+    sync_job_signals(reg, &mut *q.jobs, id);
     Ok(obj)
 }
 
@@ -4711,29 +4686,46 @@ pub fn job_take_exc(
     .unwrap_or(false)
 }
 
-/// Bring the NO_PROCESSES of the object of `job` and of each of its ancestors up to date with the ledger (T308): called by the owner after a process is
-/// made in `job` (`process_create`, the kernel's loader) and after the teardown of a process of `job` has credited its count and let its use of the job
-/// go (`ksys::process_left_job`), while the process is still counted in its job's `direct` (JBO1): that count keeps the job's object alive and each
-/// object on the line keeps its parent's, so each level's object and parent are read from the heads with no lock (the reader rule, `crate::jobhead`).
-/// The job and everything below it have no process exactly when its process count, which counts the job and its descendants (J1), is 0, and a
-/// process's count moves only those jobs; the teardown's credits come first, so the signal never rises before what the process was charged is back.
-/// Each level: its count read under the ledger's lock alone (one take, let go), then its one object under its own `OBJ`, the flag compared and set in
-/// one take (its observers told only when it changes, by the commit). One lock at a time; proportional to the depth of the job (SCHED-SMP X4).
+/// Bring the NO_PROCESSES of the object of `job` and of each of its ancestors up to date with the ledger (T308; LGS3): called by the owner after a
+/// process is made in `job` (`process_create`, the kernel's loader) and after the teardown of a process of `job` has credited its count and let its use
+/// of the job go (`ksys::process_left_job`), while the process is still counted in its job's `direct` (JBO1): that count keeps the job's object alive and
+/// each object on the line keeps its parent's, so each level's object and parent are read from the heads with no lock (the reader rule,
+/// `crate::jobhead`). The job and everything below it have no process exactly when its process count, which counts the job and its descendants (J1),
+/// is 0, and a process's count moves only those jobs; the teardown's credits come first, so the signal never rises before what the process was
+/// charged is back. Each level is `JobHeads::sync_np`: the count read with no lock (the ledger's counter, `SeqCst`, never stocked) and compared with
+/// what the head says the object shows; only a change takes the object's `OBJ` (the flag set in one take, its observers told by the commit), and the
+/// count is read again after it. One lock at a time, none for a level whose signal does not change; proportional to the depth of the job (SCHED-SMP X4).
 pub fn sync_job_signals(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
+    // (no gate and no clone of the ledger's handle: the count is one load (`JobsAt::processes`), and the job objects' `OBJ` is never taken inside the
+    // kernel's gate)
+    let jobs: &dyn JobsAt = jobs;
+    let heads = jobs.heads();
     let mut cur = Some(job);
+    let mut steps = 0usize;
     while let Some(id) = cur {
-        // (the ledger is read a level at a time and let go before the job object is taken: OSP4 part 2)
-        let want = jobs.at(|j| j.usage(id).is_none_or(|u| u.processes == 0));
-        if let Some(o) = jobs.heads().obj(id) {
+        let count = || jobs.processes(id);
+        heads.sync_np(id, &count, &mut |set| {
+            let Some(o) = heads.obj(id) else { return false };
             obj_settled(reg, o, |obj| match obj {
-                KObj::Job(j) if j.no_processes != want => {
-                    j.no_processes = want;
-                    Some(((), 0))
+                KObj::Job(j) => {
+                    let want = set();
+                    if j.no_processes != want {
+                        j.no_processes = want;
+                        Some(((), 0))
+                    } else {
+                        None
+                    }
                 }
                 _ => None,
             });
-        }
-        cur = jobs.heads().parent(id);
+            true
+        });
+        steps = steps.saturating_add(1);
+        cur = if steps > crate::job::MAX_JOBS {
+            None
+        } else {
+            heads.parent(id)
+        };
     }
 }
 
@@ -5802,24 +5794,29 @@ pub fn thread_mark_terminated(reg: &mut Kobjs, obj: ObjId, code: i32) {
     });
 }
 
-// --- convenience calls for registries with no charged objects (the pure tests). They settle into a
-// scratch ledger, so they must not be used on a registry that holds charged objects. ---
+// --- convenience calls for registries with no charged objects (the pure tests, feature `std-cells`). They charge nothing and reach a scratch
+// ledger, so they must not be used on a registry that holds charged objects. ---
 
+#[cfg(feature = "std-cells")]
 pub fn channel_create(
     reg: &mut Kobjs,
     table: &mut HandleTable,
 ) -> Result<(Handle, Handle), Status> {
     channel_create_in(reg, table, &mut Quota::uncharged(&mut Jobs::new()))
 }
+#[cfg(feature = "std-cells")]
 pub fn event_create(reg: &mut Kobjs, table: &mut HandleTable) -> Result<Handle, Status> {
     event_create_in(reg, table, &mut Quota::uncharged(&mut Jobs::new()))
 }
+#[cfg(feature = "std-cells")]
 pub fn socket_create(reg: &mut Kobjs, table: &mut HandleTable) -> Result<(Handle, Handle), Status> {
     socket_create_in(reg, table, &mut Quota::uncharged(&mut Jobs::new()))
 }
+#[cfg(feature = "std-cells")]
 pub fn port_create(reg: &mut Kobjs, table: &mut HandleTable) -> Result<Handle, Status> {
     port_create_in(reg, table, &mut Quota::uncharged(&mut Jobs::new()))
 }
+#[cfg(feature = "std-cells")]
 pub fn vmo_object_create(
     reg: &mut Kobjs,
     table: &mut HandleTable,
@@ -5827,6 +5824,7 @@ pub fn vmo_object_create(
 ) -> Result<Handle, Status> {
     vmo_object_create_in(reg, table, id, &mut Quota::uncharged(&mut Jobs::new()))
 }
+#[cfg(feature = "std-cells")]
 pub fn process_object_create(
     reg: &mut Kobjs,
     table: &mut HandleTable,
@@ -5841,6 +5839,7 @@ pub fn process_object_create(
         &mut Quota::uncharged(&mut Jobs::new()),
     )
 }
+#[cfg(feature = "std-cells")]
 pub fn thread_object_create(
     reg: &mut Kobjs,
     table: &mut HandleTable,
@@ -5848,6 +5847,7 @@ pub fn thread_object_create(
 ) -> Result<(Handle, ObjId), Status> {
     thread_object_create_in(reg, table, pid, &mut Quota::uncharged(&mut Jobs::new()))
 }
+#[cfg(feature = "std-cells")]
 pub fn channel_write(
     reg: &mut Kobjs,
     table: &mut HandleTable,
@@ -5857,6 +5857,7 @@ pub fn channel_write(
 ) -> Result<(), Status> {
     channel_write_in(reg, table, ch, data, handles, &mut Jobs::new())
 }
+#[cfg(feature = "std-cells")]
 pub fn channel_read(
     reg: &mut Kobjs,
     table: &mut HandleTable,
@@ -5866,6 +5867,7 @@ pub fn channel_read(
 ) -> Result<Received, ReadError> {
     channel_read_in(reg, table, ch, max_bytes, max_handles, &mut Jobs::new())
 }
+#[cfg(feature = "std-cells")]
 pub fn channel_read_txid(
     reg: &mut Kobjs,
     table: &mut HandleTable,
@@ -5884,6 +5886,7 @@ pub fn channel_read_txid(
         &mut Jobs::new(),
     )
 }
+#[cfg(feature = "std-cells")]
 pub fn socket_write(
     reg: &mut Kobjs,
     table: &dyn Lookup,
@@ -5892,6 +5895,7 @@ pub fn socket_write(
 ) -> Result<usize, Status> {
     socket_write_in(reg, table, h, data, &mut Jobs::new())
 }
+#[cfg(feature = "std-cells")]
 pub fn socket_read(
     reg: &mut Kobjs,
     table: &dyn Lookup,
@@ -5900,6 +5904,7 @@ pub fn socket_read(
 ) -> Result<Vec<u8>, Status> {
     socket_read_in(reg, table, h, max, &mut Jobs::new())
 }
+#[cfg(feature = "std-cells")]
 pub fn port_bind(
     reg: &mut Kobjs,
     table: &dyn Lookup,
@@ -5910,6 +5915,7 @@ pub fn port_bind(
 ) -> Result<(), Status> {
     port_bind_in(reg, table, port, object, mask, key, &mut Jobs::new())
 }
+#[cfg(feature = "std-cells")]
 pub fn port_unbind(
     reg: &mut Kobjs,
     table: &dyn Lookup,
@@ -5918,6 +5924,7 @@ pub fn port_unbind(
 ) -> Result<(), Status> {
     port_unbind_in(reg, table, port, key, &mut Jobs::new())
 }
+#[cfg(feature = "std-cells")]
 /// A batch poll for the signal packets of a port (the tests of bindings: `(key, observed)` pairs; a user packet is BUFFER_TOO_SMALL, as it is for a record of
 /// 16 bytes).
 pub fn port_poll_many(
@@ -5936,6 +5943,7 @@ pub fn port_poll_many(
             .collect(),
     )
 }
+#[cfg(feature = "std-cells")]
 /// A poll for one signal packet (see `port_poll_many`).
 pub fn port_poll(
     reg: &mut Kobjs,
@@ -5949,6 +5957,7 @@ pub fn port_poll(
         },
     )
 }
+#[cfg(feature = "std-cells")]
 /// `port_queue` with no ledger (the tests).
 pub fn port_queue(
     reg: &mut Kobjs,

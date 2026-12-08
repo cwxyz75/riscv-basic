@@ -97,7 +97,7 @@ fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
 /// and a job with room for the body but not the record refuses it and keeps nothing.
 #[test]
 fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
-    use kcore::ipc::{settle, OBJECT_BYTES};
+    use kcore::ipc::OBJECT_BYTES;
     use kcore::job::{Limits, Resource, VMO_RECORD_BYTES};
     let mut reg = Kobjs::new();
     let mut t = HandleTable::new(4);
@@ -112,7 +112,6 @@ fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
     };
     assert_eq!(kb(&jobs), OBJECT_BYTES + VMO_RECORD_BYTES);
     t.close(&mut reg, h).unwrap();
-    settle(&mut reg, &mut jobs);
     assert_eq!(kb(&jobs), 0, "the credit is the same as the charge");
     // room for the body and not the record: one page of limit is 512 bytes of kernel memory
     let small = jobs

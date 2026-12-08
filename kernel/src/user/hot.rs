@@ -27,10 +27,10 @@
 //! **Creation and the last close (OSP5 item 5).** A create resolves its payer (the caller's job, or the one a `JOB` handle names) under `HT` and
 //! keeps a use of the job until the call ends (`payer_take`, `payer_give`: a job's ledger slot is reused once its record is freed), makes its slots
 //! and queues before `HT` (`CreateRoom`, given back if unused), and then under `HT` and one pin admits, charges the job under
-//! `JOBS`, places and inserts (SW1). A close removes the handle under `HT` and, when it was the last reference of an object `release_hot` finds
+//! the ledger (no lock), places and inserts (SW1). A close removes the handle under `HT` and, when it was the last reference of an object `release_hot` finds
 //! simple (`hot_ok`: a kind the hot path destroys, no handles queued in it, no close watch, not tracked, not a CPU-clock timer), destroys it in the same
 //! pin, its observers drained and its bindings told in place (`View::destroyed`); the credit back to
-//! the job (`JOBS`), a VMO's store and the body's drop come after every lock. A close the hot path finds not simple pushes the release into the
+//! the job (the ledger, no lock), a VMO's store and the body's drop come after every lock. A close the hot path finds not simple pushes the release into the
 //! answer, which ends on the full path's bounded release (`finish_full`, under `OBJ0`): the handle is already gone, so the close is never made twice.
 //!
 //! **Staging (K6).** A write's bytes and handle words are copied in before any lock. A read holds its message (`hot::HeldRead`: its bytes moved out
@@ -1384,7 +1384,7 @@ fn call_cold(call: &ksys::Call) -> Reply {
 
 /// `handle_close(h)` with no `OBJ0` (OSP5). A memory-pressure level other than NORMAL falls back first (SFU7: the full path's close runs the
 /// collector's pressure trigger, `hot::pressure_allows`). Then the close under the caller's `HT` in one pin (`hot::close`: the handle out, its reference dropped, the
-/// object destroyed here when nothing of the full path is needed); then, with no lock, the destroyed object's credit applied to its job (`JOBS`), a
+/// object destroyed here when nothing of the full path is needed); then, with no lock, the destroyed object's credit applied to its job (the ledger, no lock), a
 /// destroyed VMO's store reference released (`vmofam::release_vmo`, as the graveyard's cleanup does), its body dropped, and the wakes made; a close the
 /// hot path handed over (`Answer::release`: queued handles, a close watch, a kind whose going is the owner's) is finished on the full path in this
 /// call (`deliver`, `finish_full`). BAD_HANDLE is answered here. Then this hart's epoch work (the slots a destruction retired, two epochs on).
@@ -1561,7 +1561,7 @@ fn create_locked(
 
 /// The payer of a hot creation (AC4, SYSCALLS.md P5), resolved under the caller's `HT` and held (`hot::payer_take`): `value` 0 is the caller's own
 /// job (its process's header, read in a pin with no lock: OSP5 item 3); any other value a job handle with MANAGE, looked up in the caller's table
-/// under its lock (`Err`: BAD_HANDLE, WRONG_TYPE or ACCESS_DENIED, the call's answer). Then, in one take of `JOBS` (after `HT`), the job's creation
+/// under its lock (`Err`: BAD_HANDLE, WRONG_TYPE or ACCESS_DENIED, the call's answer). Then, in one entry of the ledger's gate (after `HT`), the job's creation
 /// policy admits `kind` (`Jobs::admit`) and a use of the job is taken, which [`create_hot`] gives back (`hot::payer_give`) on every path after the
 /// creation: so a close of the job's last handle and a `job_create` that reuses its ledger slot cannot move the charge to another job (review of
 /// OSP5, finding 1). `Ok(None)`: the full path (no published process, or the policy refused: the full path answers in its order; no use is held).

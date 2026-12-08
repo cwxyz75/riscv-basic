@@ -9,7 +9,7 @@ use kcore::job::{JobId, Jobs, Limits, SchedError, SchedLimits};
 fn random_walk_keeps_every_job_within_its_parent() {
     for seed in 0..300u64 {
         let mut rng = Rng::new(seed);
-        let mut jobs = Jobs::new();
+        let jobs = Jobs::new();
         let mut ids = vec![JobId::ROOT];
         for step in 0..200 {
             let what = format!("seed {seed} step {step}");
@@ -73,7 +73,7 @@ fn random_walk_keeps_every_job_within_its_parent() {
 
 #[test]
 fn lowering_a_parent_lowers_its_whole_subtree() {
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let a = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let b = jobs.create(a, Limits::UNLIMITED).unwrap();
     assert_eq!(jobs.sched(b).unwrap().max_prio, 63);
@@ -126,7 +126,7 @@ fn lowering_a_parent_lowers_its_whole_subtree() {
 #[test]
 fn a_maximum_of_zero_is_refused_and_changes_nothing() {
     // OD185: a job max_prio is 1 to 63; priority 0 is the idle thread.
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let a = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let b = jobs.create(a, Limits::UNLIMITED).unwrap();
     let zero = SchedLimits {

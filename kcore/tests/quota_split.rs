@@ -54,7 +54,7 @@ fn every_ledger_kind_over_its_limit_is_quota_and_the_job_count_backstop_is_no_me
         }
     }
     // the system-wide backstop on the number of jobs is the machine's, not a job's
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let mut made = 0;
     let e = loop {
         match jobs.create(JobId::ROOT, Limits::UNLIMITED) {

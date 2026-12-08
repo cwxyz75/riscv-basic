@@ -110,7 +110,7 @@ fn in_process<R>(f: impl FnOnce(&mut UserState, u64) -> Result<R, Status>) -> Re
     .map_err(|e| (e, None, None))
 }
 
-/// The calling process, its address space and the machine's memory (`AS`, then a family at a time, `JOBS`, `FRAME`: a call's session, T305 B),
+/// The calling process, its address space and the machine's memory (`AS`, then a family at a time, the ledger's gate, `FRAME`: a call's session, T305 B),
 /// for a `ksys` function that copies user memory (interrupts off, lock held).
 fn in_process_mem<R>(
     f: impl FnOnce(

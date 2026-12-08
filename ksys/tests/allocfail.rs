@@ -951,7 +951,6 @@ fn pchild(name: &str, n: usize, persist: bool) {
     w.cleanup();
     w.objs.sweep(&[]);
     w.cleanup();
-    kcore::ipc::settle(&mut w.objs, &mut w.jobs);
     assert_eq!(
         w.objs.live(),
         0,
@@ -1975,7 +1974,6 @@ fn uchild(name: &str, n: usize, persist: bool) {
     w.cleanup();
     w.us.objs.sweep(&[]);
     w.cleanup();
-    kcore::ipc::settle(&mut w.us.objs, &mut w.jobs);
     assert_eq!(
         w.us.objs.live(),
         0,
@@ -2169,7 +2167,6 @@ fn ichild(name: &str, n: usize, persist: bool) {
     h.settle();
     h.w.objs.sweep(&[]);
     h.settle();
-    kcore::ipc::settle(&mut h.w.objs, &mut h.w.jobs);
     let st = h.store.stats();
     assert_eq!(
         (
