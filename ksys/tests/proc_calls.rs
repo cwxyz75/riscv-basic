@@ -685,7 +685,11 @@ fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
     let (mut w, ph) = world();
     cell.set_thresholds(Thresholds::for_ram(1000));
     w.jobs.set_pressure(cell);
-    w.jobs.set_commit_limit(1000);
+    // (LGS2, OD341: the input counts the heap's live headroom, so the heap is topped up to its target first, and the limit has room for it
+    // beside the 1,000 pages the thresholds are made for: the input starts at 1,000)
+    let target = kcore::heapacct::HEADROOM_TARGET;
+    w.jobs.set_commit_limit(1000 + target);
+    assert_eq!(w.jobs.machine().heap_top_up(target), target);
     // no handle: BAD_HANDLE; a handle of another kind: WRONG_TYPE; nothing was made
     let objects = w.objs.live();
     assert_eq!(
