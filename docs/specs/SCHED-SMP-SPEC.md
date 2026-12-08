@@ -1772,3 +1772,11 @@ The check is structural (OD275, OD312): per-class lock-take counters show zero t
 - The suite runs with the counting on, and its table is the census.
 - An **allow-list** in `docs/reference/` names, for each class with one instance or a fixed handful, the paths that may take it outside a refill, each with the exception of (e) or the OD that allows it. It names no hot path. A take on a path the list does not name fails the epic gate. A row leaves the list when its take goes; a row is added only for a take that the code already made and a run had not yet reached, never for a new one.
 - The number of places in the source that take such a lock may not grow. The feature gate counts them.
+
+## Amendment 2026-12-08: `COLLECTOR` and `SLOTGROW` in the order (OD330; LA7 Q13) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-08: the answer to the lock census's question 13); an agent may not amend a spec without it.**
+
+**(h) Two classes the code already has, placed in the order of 3.3** (as amended on 2026-12-04 (b), 2026-12-06 (e) and 2026-12-07 (f)):
+- **`COLLECTOR`**, after `OBJ0` and before `HT`: the collector's own state (OD316). One instance (exception 2 of (e): a background kernel thread's own state). Taken by the collector's thread, and by a creating call only when it is short of room. Before the handle tables and the objects, because a pass takes them under it. Never two.
+- **`SLOTGROW`**, after `IOMMU` and before `FRAME`: the object slot table's growth (OD316, OD323). One instance (exception 1 of (e): taken once per chunk by a refill of a hart's slot cache that finds the shared list empty), from wherever a creating call stands. Under it only the memory leaves (`FRAME`, `HEAP`, `PALLOC`) and `SLOTLIST`. The chunk's charge is made before it is taken. Never two.

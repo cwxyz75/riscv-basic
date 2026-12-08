@@ -1,40 +1,58 @@
 ---
 id: TTB0
 kind: slice
-title: "The thread-tables epic (umbrella): thread records found with no lock; switch, reap and wake without Tt; priority donation with per-thread locks"
+title: "The thread-tables epic (umbrella): one thread table read under the epoch; the user thread records in it under a per-thread lock; priority donation with a lock per thread; TT and PI off every hot path"
 area: sched
 horizon: long
 complexity: H
 change_risk: H
 epic: thread-tables
-blocked_by: [MLK0]
-refs: [OD312, OD314, OD315, SCHED-SMP-SPEC, DN1, PF1, DC1, TR1, PK1, docs/prompts/sync-scale.md]
+blocked_by: [OMM0]
+refs: [OD312, OD314, OD315, OD326, SCHED-SMP-SPEC, LA6, LA7, DN1, PF1, DC1, TR1, PK1, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/sync-scale.md, docs/prompts/lock-audit.md]
 ---
 
-**Purpose.** OD312, OD314 and OD315 (8); SCHED-SMP-SPEC's amendment of 2026-12-06 (e). Read `docs/prompts/sync-scale.md`.
+**Purpose.** OD312, OD314, OD315 (8), OD326 (3) and (7); SCHED-SMP-SPEC's amendment of 2026-12-06 (e). Read `docs/prompts/sync-scale.md` and
+`docs/prompts/lock-audit.md`.
 
-Every context switch takes the kernel thread table (`Tt` 0) twice: `pick_next` and `reap_if_dead` (`kernel/src/thread.rs` about
-lines 1133 and 1201). Every wake takes the scheduler's table (`Tt` 1) in `home_of` (`kcore/src/sched_smp.rs` about line 1499).
-Every `channel_call` and PI futex operation takes the one donation lock `PI` (`thread.rs` about line 1834; `kcore/src/donate.rs`).
-This epic makes thread records findable with no lock and gives donation a lock per thread.
+- `TT` (two instances: the kernel's thread table and the scheduler's) is taken **four times on every full-path call** (census gap G2; the four
+  sites are three reads of `thread::user_binding` on the return and one on the entry's AB8 check, pinned in TTB1), on every switch (`pick_next`,
+  `reap_if_dead`) and every wake (`home_of`): 166 allow-list rows.
+- `UserState::threads` (suspend state, pending register writes, interrupt flags, `parked`, the exception state) is under `OBJ0`, and three global
+  counts with lock-free mirrors make one thread's pending write or suspend send every thread's return or futex wait the slow way.
+- `PI` (one lock) is taken twice per `channel_call` and per PI futex operation: 39 rows.
 
-It starts when `mem-locks` has landed.
+It starts when the `OBJ0` area epics (registry, devices, memory) have landed (OD326 (7)); its own blocker in the queue is `mem-locks` (MLK0).
 
 ## The children, in order
 
 | # | Item | What | Size (lines of diff) | Review | Blocked by |
 |---|---|---|---|---|---|
-| 1 | TTB1 | Thread records under an epoch; the home hart an atomic in the record; switch, reap, wake and user binding without `Tt` | 1200-1800 | **Fable**; **smoke by hand after it** | none (the epic starts after MLK0) |
-| 2 | TTB2 | Donation with per-thread locks and a hand-over-hand chain walk; `PI` deleted | 1200-1800 | **Fable** | TTB1 |
+| 1 | TTB1 | One table (`klock::ttab`) read under the epoch, written under per-shard `Tt`; the binding in the thread's own record; switch, reap, wake and the four per-call takes without `Tt`; the test-only queues deleted | 1300-1900 | **Fable**; **smoke by hand after it** | none (the epic starts after MLK0) |
+| 2 | TTB3 | The user thread records into the table; the new per-thread lock `THREAD`; the three global counts and mirrors deleted | 1200-1700 | **Fable** | TTB1 |
+| 3 | TTB2 | Donation nodes in the records, a `PI` lock per thread, edges in ascending id, chains walked one lock at a time; the single `PI` deleted | 1200-1800 | **Fable** | TTB3 |
+
+**Riskiest slice: TTB1** (it changes the switch, the reap and the wake on every hart). The epic's one smoke started by hand is after TTB1 merges
+(`gh workflow run ci.yml --ref epic/thread-tables`); the epic gate at the end is the other.
 
 ## How each is checked
 
 | Item | Host | Suite | QEMU only |
 |---|---|---|---|
-| TTB1 | `sched2_kernel_walk` and `sched2_smp_model` with lock-free lookups; a loom model of lookup against reap | `switches_and_wakes_take_no_global_lock` | the checkpoint smoke |
-| TTB2 | `donate_model` against today's graph as reference; loom chain walk against edge removal | `a_call_takes_no_global_lock`; the PI futex suites | none |
+| TTB1 | `ttab_model`, `ttab_concurrency` (loom, negative control: free without the epoch); `sched2_kernel_walk`, `sched2_smp_model` on the lock-free `home` | `full_path_calls_take_no_thread_table_lock` (`object_signals`, `handle_duplicate`, an unassigned number: zero `TT` per call); `switches_and_wakes_take_no_global_lock` | the checkpoint smoke |
+| TTB3 | `suspend_model` with the per-thread flags; `thread_flags_concurrency` (loom) | `a_pending_register_write_slows_only_its_own_thread`; `an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart`; `thread_calls_take_no_global_lock` | none |
+| TTB2 | `donate_model` (today's graph as reference); `donate_concurrency` (loom, shuttle) | `a_call_takes_no_global_lock`; the PI futex and fence suites | none |
+
+## The epic's acceptance (the census when it closes)
+
+- **`TT`**: the class keeps only the rows of the paths that insert or remove a record, allowed by OD315 (8): `THREAD_SPAWN`, `PROCESS_START`,
+  `switch_reap`, `boot`, `other_kernel_thread`, `path_200`, `path_201`. Every other `TT` row (159) is gone.
+- **`PI`**: out of the covered classes; its 39 rows and Sites row gone.
+- **`OBJ0`**: the rows `THREAD_INTERRUPT`, `THREAD_SUSPEND`, `THREAD_RESUME` gone (TTB3).
+- The epic gate's census check passes with that list (a take on a removed row fails a boot).
 
 ## Done
 
-Every child merged with its review, the checkpoint smoke after TTB1 green, and the epic gate green. The manager closes the children
-and this item, and removes it from FZ1's `blocked_by`.
+Every child merged with its review, the checkpoint smoke after TTB1 green, and the epic gate green. The manager closes the children and this item,
+and removes it from FZ1's `blocked_by`.
+
+(blocks: OLF0, IPF0, IPF1, FZ1)

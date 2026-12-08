@@ -1,7 +1,7 @@
 # The IPC and synchronisation program: an addendum for its managers and engineers
 
-Read this **in addition to** `docs/prompts/manager.md` or `docs/prompts/engineer.md`, after them. It applies to the eight epics
-of the IPC and synchronisation program (eleven since 2026-12-06, twelve with `lock-audit` since 2026-12-07) and to nothing else:
+Read this **in addition to** `docs/prompts/manager.md` or `docs/prompts/engineer.md`, after them. It applies to the epics
+of the IPC and synchronisation program (eleven since 2026-12-06, twelve with `lock-audit` since 2026-12-07, seventeen with the fix plan's five since 2026-12-08) and to nothing else:
 
 | Epic (branch `epic/<name>`) | Umbrella | Kind | Starts when |
 |---|---|---|---|
@@ -12,8 +12,13 @@ of the IPC and synchronisation program (eleven since 2026-12-06, twelve with `lo
 | `lock-audit` | `work/LA0.md` | kernel | `obj-split` has landed (OD326; read `docs/prompts/lock-audit.md` too) |
 | `ledger-scale` | `work/LGS0.md` | kernel | `lock-audit` has landed and its census record (LA7) is on `main` |
 | `mem-locks` | `work/MLK0.md` | kernel | `ledger-scale` has landed |
-| `thread-tables` | `work/TTB0.md` | kernel | `mem-locks` has landed |
-| `ipc-fast` | `work/IPF0.md` | kernel | `thread-tables` has landed |
+| `obj0-registry` | `work/ORG0.md` | kernel | `mem-locks` has landed (OD330, OD331; its first child is the deferred-work worker, ODV1) |
+| `obj0-devices` | `work/ODV0.md` | kernel | `obj0-registry` has landed (OD332) |
+| `obj0-memory` | `work/OMM0.md` | kernel | `obj0-devices` has landed (OD333) |
+| `thread-tables` | `work/TTB0.md` | kernel | `obj0-memory` has landed (OD334) |
+| `obj0-lifecycle` | `work/OLF0.md` | kernel | `thread-tables` has landed (OD334) |
+| `ipc-fast` | `work/IPF0.md` | kernel | `obj0-lifecycle` has landed |
+| `obj0-delete` | `work/ODL0.md` | kernel | `ipc-fast` has landed (OD326 (7): `OBJ0` deleted, the allow-list holds only exceptions) |
 | `libc-scale` | `work/LSC0.md` | userspace | now, beside the kernel epics |
 | `epoll` | `work/EPL0.md` | userspace | `libc-scale` has landed (its EPOLLET child also waits for `wake-observers`) |
 | `server-io` | `work/SIO0.md` | userspace | now (its file-path child waits for `libc-scale`) |
@@ -68,8 +73,8 @@ there are only 64" is a defect here.
   - donation with per-thread locks and Linux's chain walk (OD314);
   - frames, the VMO store, large allocations, stack slots, entropy and thread tables off the hot paths (OD315).
 
-  Each epic's tests count only the classes it removes; IPF4 checks the whole rule at the end.
-- **Freeze (OD275, OD312).** All eight kernel epics land before FZ1.
+  Each epic's tests count only the classes it removes; ODL3 checks the whole rule at the end, on the census (IPF4 folded into it, OD330).
+- **Freeze (OD275, OD312).** Every kernel epic in the table lands before FZ1.
 - **Acceptance is structural (OD275).** Suite tests read the per-class lock-take counters (KSC1) and the T192 cost-growth
   harness. They assert that a hot call takes no global lock and that its cost does not grow with unrelated objects, waiters,
   processes or harts. Scaling ratios from QEMU's emulator are printed and recorded in `bench/scaling.tsv`, **never gated**.

@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: H
 epic: ledger-scale
-blocked_by: [OSP0]
-refs: [OD326, OD312, OD313, OD135, KERNEL-V1-SPEC, SCHED-SMP-SPEC, J1, docs/prompts/sync-scale.md]
+blocked_by: []
+refs: [OD326, OD330, OD312, OD313, OD135, KERNEL-V1-SPEC, SCHED-SMP-SPEC, J1, docs/prompts/sync-scale.md]
 ---
 
 **Purpose.** OD312 and OD313; KERNEL-V1-SPEC's amendment of 2026-12-06 item 1; SCHED-SMP-SPEC's amendment of 2026-12-06 (e). Read

@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: ipc-fast
-blocked_by: [TTB0]
+blocked_by: [OLF0]
 refs: [IPF0, OD278, DC1, L24, KW1, R4, docs/prompts/sync-scale.md]
 ---
 
@@ -29,6 +29,8 @@ refs: [IPF0, OD278, DC1, L24, KW1, R4, docs/prompts/sync-scale.md]
    - ABI bump; SYSCALLS.md; `abi_conformance.rs`; `syscall-tests.tsv`; `rt::sys`.
 3. **`rt::service::run`** (`rt/src/service.rs`, about line 672) replies through the new call and takes batches through
    `port_wait_many` (up to 16 packets) instead of one packet per call.
+
+After the registry epic (ORG4) `channel_call`'s full path takes no `OBJ0` (call ids atomic, no `UThread::call`, ORG4's wait protocol); its two sections are the call's own `OBJ` takes.
 
 **Acceptance, written first.**
 - Suite `channel_call_takes_two_sections`: KSC1's counters around a `channel_call` round trip with a server blocked in the new
