@@ -107,6 +107,11 @@ other calls' destructions (`HANDLE_CLOSE` mixed, `PORT_UNBIND`, `PROCESS_EXIT`, 
 `return_tail`: LA7 2.3) become the closer's own: the rows of calls that close nothing (`PORT_UNBIND`, `PROCESS_SELF`, `OBJECT_GET_INFO`, `CHANNEL_READ`,
 `return_tail`) must show no take after this ticket and leave the list in this PR (5 `AIA`/`IOMMU` row pairs, each checked against the PR's gate census).
 
+**Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes; each is part of this ticket.
+- **The burial rows.** The `AIA` and `IOMMU` takes of `cleanup_dead`'s `bury` arms (census 2.3) are on 16 paths each: `CHANNEL_READ`, `HANDLE_CLOSE`, `HANDLE_DUPLICATE`, `JOB_KILL`, `OBJECT_GET_INFO`, `OBJECT_SIGNALS`, `PORT_CREATE`, `PORT_UNBIND`, `PORT_WAIT_MANY`, `PROCESS_EXIT`, `PROCESS_KILL`, `PROCESS_MAP`, `PROCESS_SELF`, `collector`, `page_fault_full`, `return_tail`. The arms are queued to the device worker (ODV1, earlier in this epic), so every such row of a call that closes nothing goes in this PR; `HANDLE_CLOSE`'s rows stay only for a close of a domain's or an interrupt's last handle, relabelled `to go: ODV3`. This supersedes ORG0's earlier "5 rows".
+- **For the lifecycle epic**: `request_kill` called from `user::destroyed` always defers, and the outermost payer runs the deferred teardowns (OLF3 replaces that with the worker); a teardown keeps its own dying list.
+- **For the memory epic**: `reap_closed_channels` (`ksys/src/pager.rs:677`) becomes a counter-gated scan of the pagers, and the `Pager` arm of `user::destroyed` runs `pager_destroyed` in the closer's context (OMM1 moves it to `PAGER_DEATHS`).
+
 **Acceptance, written first.**
 - Host, `kcore/tests/dying_list_concurrency.rs` (loom and shuttle): two callers each close the last handle of one end of a pair of channels whose
   queues hold handles to each other and to a third object, and release on two threads; every object is destroyed exactly once, no reference is lost or

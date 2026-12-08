@@ -89,6 +89,9 @@ its `THREAD` (T241 part 2's mixed read is no longer possible: the thread cannot 
 `FUTEX_LOCK_PI`, `FUTEX_UNLOCK_PI`, `FUTEX_REQUEUE` change from `to go: OD326` to `to go: IPF3` (their remaining take is the SHARED key's).
 The `OBJ0` Sites count falls by the lines removed.
 
+**Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes; each is part of this ticket.
+- **The memory epic's leftover row**: `page_fault_full` (`raise_fault`'s exception delivery, M32) is relabelled `to go: OLF2` by OMM4 and goes here.
+
 **Acceptance, written first.**
 - Host: `kcore/tests/fp_model.rs` (new, or the existing FP claim tests extended): the per-thread records and the per-hart claim under random first
   uses, saves on other harts, writes to a parked thread and thread ends; no state is lost or loaded stale. Loom: a save into a claimed thread's buffer

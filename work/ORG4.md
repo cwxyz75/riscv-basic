@@ -128,6 +128,11 @@ belongs to another epic's state): `HANDLE_CLOSE` (the cleanup arms of an excepti
 `OBJECT_GET_INFO` (PROCESS and THREAD topics: `to go: lifecycle`), `VMO_CREATE` (LARGE: `to go: lifecycle`), `DEBUG_STAT` (other areas' selectors: `to go:
 last epic`). If the gate census shows one of the 26 still taking `OBJ0`, the PR is not done.
 
+**Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes; each is part of this ticket.
+- **What later epics use from here** (state each as an interface in the PR): the typed resolvers over `&dyn SlotCells<KObj>` and the `ipc_hot` creation pattern (OMM3 adds `pager_object_create` and `swap_object_create` beside `vmo_object_create`); the kernel table as `HtCell` 0 with an accessor that takes no `OBJ0` (OMM1's pager create and destroy, ODV3); `notify`'s cleanup off `OBJ0`; `object_call`'s one `OBJ0` section gone (OLF4's `job_create`, `job_set_limits` and `system_set_placement` rows need it).
+- **The wait protocol** (`wait_deadline_registered`) must let `suspend_blocks` take the waiting thread's own `THREAD` and sleep there (OLF4), and is what `park_while_stopped` uses. `pager_wait` and `fence::wait` stay on `wait_deadline_registered_held` until the memory epic (OMM1, OMM2) moves them; the lifecycle epic moves `lifecycle.rs`'s callers; ODL2 deletes `_held` with `bkl`.
+- **ORG3 relies on** the teardown dropping a process body (and its `HtCell`) only after the grace period it already waits for the address space (PT2). OLF3 keeps that order.
+
 **Acceptance, written first.**
 - Suite `registry_calls_take_no_global_lock` (`init/src/bin/suite.rs`, beside `lock_census_counts_by_path`): with `debug_stat` 351 read before and after,
   100 rounds on two harts of `handle_duplicate`, `handle_replace`, `object_signals`, `object_set_name`, `object_get_info` (HANDLE_BASIC topic), a

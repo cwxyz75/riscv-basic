@@ -93,6 +93,11 @@ a try-lock of its `THREAD` (a record whose lock is held is printed as "busy"): t
 `HART_SET_ONLINE`, `HART_INFO`, `SYSTEM_SUSPEND`, `PROCESS_EXCEPTION_CHANNEL`, `JOB_EXCEPTION_CHANNEL`, `EXCEPTION_RESUME` (12). `AIA` keeps its
 `HART_SET_ONLINE` row (exception 4, OD328). The `OBJ0` Sites count falls by the lines removed.
 
+**Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes; each is part of this ticket.
+- **`hart_change`**: after ODV2 its `bkl::section` covers only the scheduler half (`offline_refused`, `begin_offline`); `aia::evacuate_locked` is called with `AIA` held. This ticket removes the section: the thread pin against `hart_set_online` is held by `RQ[v]` (`begin_offline`, LA6 Q7).
+- **`idle`**: if OMM4 relabelled `idle`'s `OBJ0` row `to go: OLF4` (`hart_idle_step`), it goes here.
+- **`object_call`**'s `OBJ0` section is gone since ORG4; this ticket's job and placement rows need nothing else from the registry.
+
 **Acceptance, written first.**
 - Host: `kcore/tests/suspend_model.rs` with the strict oracle: SUSPENDED is up exactly while the model thread is parked or stopped in its call,
   under random suspends, resumes, wakes and returns. Negative control: the old rule (raise for a blocked thread) fails on a wake between the look and

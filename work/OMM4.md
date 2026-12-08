@@ -103,6 +103,13 @@ the gate run); the row leaves if LA6's `hart_idle_step` takes none by then, else
 leaves with the path itself in whichever of this PR and the devices epic's `iommu::drain` PR lands second. Sites: the entry point
 `reclaim_section` leaves the `OBJ0` list; the count drops by M33 to M36, M38, M39, M43, M46 to M48 (the PR states the number).
 
+## Requirements from other epics (fix plan, 2026-12-08)
+
+Collected from the planners' cross-epic notes; each is part of this ticket.
+- **`call_tail_drain`**: when `DRAIN_WORK` and `NOTICE_WORK` are on the worker, `census::path::CALL_TAIL_DRAIN` is deleted with its remaining rows (`OBJ0`, `VMOSTORE`, `FRAME`, `PALLOC`, `HEAP`, `TT`).
+- **Residues for ODL1**: the boot sites of X5 (`kobjects.rs:write_with_vmo`, `ktable_readonly_vmo`, `trap.rs:retain_dtb`); the `assert!(!bkl::holds())` lines in `reclaim_pass`, `swap_pass` and `swap_make_room` go with `bkl` (ODL2); `bkl::released` has no memory caller after OMM3.
+- **Rows for the lifecycle epic**: `page_fault_full` (`trap.rs:raise_fault`'s exception delivery, M32) relabelled `to go: OLF2`; `idle`, if `hart_idle_step` still takes `OBJ0`, relabelled `to go: OLF4`.
+
 ## Acceptance, written first
 
 - **Suite** `refused_commit_helps_the_drain`: a job at its quota closes a 32 MiB VMO and at once creates another of 32 MiB: the create

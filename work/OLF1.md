@@ -107,6 +107,11 @@ the bump); P12 (cursor, OLF4); P19 (6, the install in OLF3); P32 (4).
 `PROCESS_RESUME`, `THREAD_SPAWN` (7). `ENTROPY` on `PROCESS_CREATE` is MLK4's. The `OBJ0` Sites count falls by the lines removed (the PR
 states it).
 
+**Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes; each is part of this ticket.
+- **`AsCell::ending`** (OMM1) is written wherever `Process::killed` or `exit_code` is set (today `kernel/src/user/wake.rs:508`, `:523`, `kernel/src/user/lifecycle.rs:827`, `:833`, `:850`), before the attention bump; or the record's field becomes `ending` itself.
+- **`UserState::procs` and `TableLocks::hold` (LA6 P32)** are this ticket's: the registry epic reads the process index under the epoch and does not move them.
+- **`Pagers::reserve_room`**: OMM1 replaced the shared room (waiters live on their own stacks), so the spawn does not call it.
+
 **Acceptance, written first.**
 - Host: `kcore/tests/backstop_model.rs`: random reserves and releases over N simulated harts against an exact counter: no reservation the exact
   counter refuses is granted; a refusal happens only when the exact count is at the limit after the drain. Negative control: refuse without

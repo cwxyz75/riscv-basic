@@ -83,6 +83,10 @@ the deferral now a push); P20 (2); P36 (4); P33 (`CLEANUP_HINT`): its teardown p
 which OD326 (7) lands first. The `OBJ0` Sites count falls by the lines removed (C1's `bkl::lock`, the 3 `with_state` lines; C3's re-take; C4's
 holds; D2's `run_deferred_teardowns` 3 and the cleaning guards; D4's second `any_state`; E1's 2, E2's 1, E3's 1).
 
+**Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes; each is part of this ticket.
+- **The device worker** (ODV1) takes this ticket's teardown as an intrusive work item (`ProcBody::teardown_work`) with no allocation. `teardown` no longer calls `iommu::drain` (ODV1).
+- **The grace period**: a process body and its `HtCell` are dropped only after the grace period the teardown waits for its address space (PT2), which ORG3's collector relies on.
+
 **Acceptance, written first.**
 - Host: `kcore/tests/proc_state_model.rs` (OLF1's) extended with the teardown pushed to a worker: a killed Created process is torn down exactly
   once whoever wins (the killer's push, a racing start's loss, two killers). Negative control: push on both the killer's and the start's side.

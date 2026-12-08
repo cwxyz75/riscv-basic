@@ -193,6 +193,12 @@ the other's pages as not yet taken, and together pass the cap.
 - `TT` on these paths (the dispatcher's four per call, census 2.2) is `thread-tables`'.
 - **Sites:** `OBJ0` loses `with_caller` and `with_caller_opt` in `iommu.rs`, and the S11 section's share. Count in the PR.
 
+## Requirements from other epics (fix plan, 2026-12-08)
+
+Collected from the planners' cross-epic notes; each is part of this ticket.
+- **The DMA backstop (P18)** is this ticket's: `kcore/src/aspace.rs` `dma_begin`/`dma_abort` and `kernel/src/vmofam.rs` `open_cell`/`publish`. The memory epic does not touch them.
+- Needs the registry epic's creation path with no `OBJ0` (ORG2) and the kernel table's accessor (ORG4); both are on `main` before this epic starts (ODV0 is blocked by ORG0).
+
 ## Acceptance, written first
 
 - **Host, `kcore/tests/irqown_claim.rs` (loom).** Two creators (claim, take, set, enable; `take` and `release` model `AIA` as a mutex over

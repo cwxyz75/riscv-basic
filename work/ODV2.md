@@ -267,6 +267,11 @@ in its `Replaced` arm. `hart_change` keeps calling it inside its `bkl::section` 
 - **Sites:** `AIA` loses the take sites in `act`'s caller, `vector_notice`, `first_wait_vector`, the ack and the old scan. The PR lowers
   the number to the count `lock_census.py sites --list` gives.
 
+## Requirements from other epics (fix plan, 2026-12-08)
+
+Collected from the planners' cross-epic notes; each is part of this ticket.
+- **`aia::evacuate_locked`** must be callable with `AIA` already held by `thread.rs:hart_change` (OLF4). After this ticket `hart_change`'s `bkl::section` covers only the scheduler half (`offline_refused`, `begin_offline`); routes need no `OBJ0` (LA4 Q2).
+
 ## Acceptance, written first
 
 - **Host, `kcore/tests/iovec_notice_loom.rs` (loom and shuttle; the model that answers LA4 Q1).**

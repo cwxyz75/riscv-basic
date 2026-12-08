@@ -55,7 +55,7 @@ And these stay, **re-labelled from `to go: OD326` to the epic that owns the rema
 inventory): `HANDLE_CLOSE` (the cleanup arm of an exception's, pager's, interrupt's or domain's last close: devices / memory / lifecycle),
 `OBJECT_WAIT`, `PORT_WAIT_MANY`, `CHANNEL_CALL` (the exact kill and interrupt check after a disturbed wait: lifecycle), `OBJECT_GET_INFO` (PROCESS and
 THREAD topics: lifecycle), `VMO_CREATE` (LARGE: lifecycle), `DEBUG_STAT` (other areas' selectors: the last epic). `FUTEX_WAKE` and `THREAD_YIELD` are
-LA6's (lifecycle). The 5 `AIA`/`IOMMU` rows of calls that close nothing go in ORG1 (named there).
+LA6's (lifecycle). The `AIA`/`IOMMU` burial rows of calls that close nothing (16 paths each) go in ORG1 (named there).
 
 Beyond rows: `Registry` has no field guarded by `OBJ0` and no `&mut self` method a call reaches; `UserState` has no `objs`, `room_waits`,
 `kernel_cleaning` or `next_call`; `CLEANUP_HINT` and the graveyard do not exist; `wait_deadline_registered` takes no lock.

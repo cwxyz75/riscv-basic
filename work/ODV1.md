@@ -195,6 +195,13 @@ The spec text this needs (IOMMU-SPEC 4.1 the new signal, 4.5 and 6.3 last paragr
 - Allow-list rows on `IODOMAIN_CREATE`, `IODOMAIN_DESTROY` and `IODOMAIN_GRANT_VECTOR` stay (their own takes). Their per-entry rates drop:
   the shared settle tails leave them (census 2.3).
 
+## Requirements from other epics (fix plan, 2026-12-08)
+
+Collected from the planners' cross-epic notes; each is part of this ticket.
+- **The work-item interface** (OMM1, OMM4, OLF3, ORG1 depend on it): an item is a **static or intrusive node with an atomic "queued" flag**, embedded in the object or a static (OLF3's `ProcBody::teardown_work`, OMM4's `DRAIN_WORK` and `NOTICE_WORK`, OMM1's `PAGER_DEATHS`). Queuing takes no lock, allocates nothing, never fails, and is legal from any context with interrupts off and any lock held (OMM1 queues from under a channel's `OBJ`). A second queue of an item already queued is a no-op.
+- **The census path**: the worker runs under a path of its own (`device_worker`, and one per kind the other epics add). A call refused for want of room that helps a pending drain first (OMM4, exception 2) enters the worker's path for the help (`census::enter_off`), so the allow-list needs no row on the call.
+- **ORG1's burials**: ORG1 calls the device arms of `user::destroyed` (`iommu::closed`, `iommu::vector_closed`, the wired interrupt's release) in the closer's context with no lock held. ORG1 comes after this ticket in the same epic: it queues each arm to the device worker built here (step 1, the quarantine, stays at once). `lifecycle.rs:teardown` stops calling `iommu::drain`.
+
 ## Acceptance, written first
 
 - **Host, `kcore/tests/deferred_model.rs` (loom and shuttle).** Two producers each write a work item (an atomic counter standing for the
