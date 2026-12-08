@@ -50,7 +50,11 @@ fn the_atomic_account_keeps_the_locked_ones_books() {
                 }
                 2 => {
                     let p = a.pay_promised(n);
-                    assert_eq!(p, r.pay_promised(n), "seed {seed} step {step}: pay_promised {n}");
+                    assert_eq!(
+                        p,
+                        r.pay_promised(n),
+                        "seed {seed} step {step}: pay_promised {n}"
+                    );
                     if rng.chance(20) {
                         a.unpay(n, p);
                         r.unpay(n, p);
@@ -79,7 +83,11 @@ fn the_atomic_account_keeps_the_locked_ones_books() {
                 }
                 9 => {
                     let t = rng.below(30);
-                    assert_eq!(a.surplus(t), r.surplus(t), "seed {seed} step {step}: surplus {t}");
+                    assert_eq!(
+                        a.surplus(t),
+                        r.surplus(t),
+                        "seed {seed} step {step}: surplus {t}"
+                    );
                 }
                 10 => {
                     // a partial take is the reference's surplus above what stays

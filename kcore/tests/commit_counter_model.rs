@@ -64,7 +64,10 @@ fn run(seed: u64, harts: usize, batch: u64, ops: usize) {
             0..=4 => {
                 // near the limit half the time: the charge that matters
                 let n = if r.chance(50) && x.room() != UNLIMITED {
-                    x.room().saturating_sub(r.below(3)).max(1).min(n.max(x.room()))
+                    x.room()
+                        .saturating_sub(r.below(3))
+                        .max(1)
+                        .min(n.max(x.room()))
                 } else {
                     n
                 };
@@ -113,7 +116,10 @@ fn run(seed: u64, harts: usize, batch: u64, ops: usize) {
             x.committed,
             "seed {seed} step {step}: the exact report"
         );
-        assert!(c.charged() >= x.committed, "seed {seed}: the estimate is below the count");
+        assert!(
+            c.charged() >= x.committed,
+            "seed {seed}: the estimate is below the count"
+        );
         let stock = c.stock();
         assert!(
             stock <= harts as u64 * 3 * batch,
@@ -127,7 +133,12 @@ fn run(seed: u64, harts: usize, batch: u64, ops: usize) {
         }
         let (room, _) = c.input_room(|| 0).expect("no move under way");
         if std::env::var("TRACE").is_ok() {
-            eprintln!("step {step} hart {hart} n {n}: x {}/{} charged {} stock {stock} room {room}", x.committed, x.limit, c.charged());
+            eprintln!(
+                "step {step} hart {hart} n {n}: x {}/{} charged {} stock {stock} room {room}",
+                x.committed,
+                x.limit,
+                c.charged()
+            );
         }
         // (the input counts each cell's stock as at its last fill, flush or drain: a merged credit is counted at the cell's next one, a
         // stocked charge at its next one: so the input is off the exact room by at most what the cells hold)
@@ -176,7 +187,10 @@ fn a_lowered_limit_takes_the_stock_back() {
     c.remove_swap(100);
     c.set_ram(1);
     assert_eq!(c.stock(), 0, "the lowering drained the cells");
-    assert!(c.charge_on(0, 1).is_err(), "no stock serves a charge past the limit");
+    assert!(
+        c.charge_on(0, 1).is_err(),
+        "no stock serves a charge past the limit"
+    );
     assert_eq!(c.committed(), 1);
 }
 

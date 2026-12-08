@@ -23,12 +23,17 @@
 //! machine's commit as the kernel's own charge (`kcore::job::Own::Heap`), as NT charges its non-paged pool. Every frame is paid for before it is
 //! taken (`kcore::heapacct`): with a unit of **charged headroom**, `Own::Heap` charged ahead of use, or, for an allocation that must not fail
 //! (class N) with neither headroom nor room in the commit, from the **class-N reserve**, frames the leaf keeps below its floor outside the
-//! commit (OD223), counted as drawn until a free or a safe point pays them back. A safe point (`service`, which takes `JOBS`) charges what was
-//! drawn as far as the commit allows and keeps the headroom between [`HEADROOM_LOW`] and [`HEADROOM_HIGH`], topping it up to
-//! [`HEADROOM_TARGET`]; so does every take of `JOBS` while the headroom is below its low mark ([`at_jobs`], OD227), so a long call that holds
-//! memory locks section after section finds it topped up. An allocation that finds too little headroom charges what it lacks itself when this
-//! hart may take `JOBS` (it holds no lock at or after `JOBS` in the order: the allocation is then made at a place where a call may take it;
-//! OD227), and otherwise goes without.
+//! commit (OD223), counted as drawn until a free or a safe point pays them back. A safe point (`service`) charges what was drawn as far as the
+//! commit allows and keeps the headroom between [`HEADROOM_LOW`] and [`HEADROOM_HIGH`], topping it up to [`HEADROOM_TARGET`]; so does every
+//! take of `JOBS` while the headroom is below its low mark ([`at_jobs`], OD227), so a long call that holds memory locks section after section
+//! finds it topped up. An allocation that finds too little headroom charges what it lacks itself, wherever it is made.
+//!
+//! **The account takes no lock (LGS2, OD313, OD341).** The account is the machine's (`kcore::machine::Machine::heap`, an
+//! `AtomicHeapAccount`) and so is the commit (`kcore::commit`, a per-hart batched counter): a slab's inline payment is one compare-and-swap
+//! under `HEAP` (which stays for the slabs and runs), and every transfer between the account and the commit (a top-up, a surplus, a repay, the
+//! grant's hand-over) is one move of the machine's, which the pressure input and the frame ledger's audit wait out. So no account path (the
+//! safe point's settling, `at_jobs`, a section's end) takes `HEAP` or a ledger lock: only `PALLOC`, for the leaf's floor; a take of `HEAP`
+//! inside one is counted (`debug_stat` 354). One hart settles at a time.
 //! A class-R allocation (one a call can be refused) that cannot be paid for is refused (NO_MEMORY at the gate); nothing is taken. The frame
 //! ledger's audit holds the charge to the heap's frames exactly (J6 L7: `Own::Heap == heap frames + headroom - drawn`); L4 holds because
 //! headroom is commit with a free frame behind it, and the leaf's floor is the reserve less what was drawn, so a take the commit promised is
@@ -36,8 +41,8 @@
 //!
 //! **Promised headroom (OD228).** A VMO's page index is paid for when the VMO is made (its leaves as kernel bytes, J1), and a touch that
 //! builds a leaf later charges nothing and must not fail. So the same call charges the commit for the heap's frames of those leaves
-//! (`kcore::pagemap::PROMISE_LEAF_BYTES` a leaf, `Jobs::charge_heap_grant`), and the end of its memory section (`at_section_end`, with
-//! `JOBS` still held) moves the grant into `Own::Heap` as headroom only a **promised build** may take: an allocation made inside
+//! (`kcore::pagemap::PROMISE_LEAF_BYTES` a leaf, `Jobs::charge_heap_grant`), and the end of its memory section (`at_section_end`) moves the
+//! grant into `Own::Heap` as headroom only a **promised build** may take: an allocation made inside
 //! `kcore::pagemap::promised_build` on the hart that holds `JOBS`. The promised part is reset at every section's end to what the machine's
 //! VMOs are promised and have not built (the families' totals, `vmofam::promised_bytes`), so what touches built or VMOs gave back becomes
 //! ordinary headroom, which the marks and the surplus are about. A promised build's small objects come from a **slab pool of their own**

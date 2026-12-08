@@ -30,6 +30,10 @@ BOOT = {
     ("kernel/src/kmem.rs", "init"),
     # T343: the one ledger, made in `kmem::init` at boot
     ("kcore/src/job.rs", "new"),
+    # LGS2: the same ledger on the machine's state (`Jobs::new` and the kernel's `kmem::init` call it)
+    ("kcore/src/job.rs", "with_machine"),
+    # LGS2: the machine's state, made once in `kmem::init` (and by `Jobs::new` for the host tests)
+    ("kcore/src/machine.rs", "new"),
     ("kernel/src/vmofam.rs", "init"),
     ("kernel/src/thread.rs", "init"),
     ("kernel/src/thread.rs", "timer_report"),

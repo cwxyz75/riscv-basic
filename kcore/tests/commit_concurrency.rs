@@ -68,7 +68,10 @@ fn fill_against_a_lowering() {
     // under either limit the one page fits: admitted, and the machine is full
     assert!(a);
     assert_eq!(c.committed(), 1);
-    assert!(c.charge_on(0, 1).is_err(), "a stock filled under the old limit passed the new one");
+    assert!(
+        c.charge_on(0, 1).is_err(),
+        "a stock filled under the old limit passed the new one"
+    );
 }
 
 fn input_against_moves() {
@@ -84,7 +87,10 @@ fn input_against_moves() {
     // the exact room is 10 or 9 (or 10 again); a merged credit is counted at the cell's next count, so no reading is below 9
     for _ in 0..2 {
         if let Some((room, _)) = c.input_room(|| 0) {
-            assert!((9..=10).contains(&room), "the input read a move half done: {room}");
+            assert!(
+                (9..=10).contains(&room),
+                "the input read a move half done: {room}"
+            );
         }
     }
     h.join().unwrap();

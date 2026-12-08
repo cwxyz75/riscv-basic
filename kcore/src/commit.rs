@@ -116,6 +116,10 @@ const fn word(amount: u64, counted: u64) -> u64 {
     counted << 32 | amount
 }
 
+/// A charge the machine has no room for (the exact count's refusal: `NoCommit` to the ledger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused;
+
 /// How a charge was served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charged {
@@ -201,7 +205,9 @@ impl Commit {
     pub fn stock(&self) -> u64 {
         (0..self.harts.count())
             .filter_map(|i| self.harts.cell(i))
-            .fold(0u64, |s, c| s.saturating_add(amount(c.load(Ordering::SeqCst))))
+            .fold(0u64, |s, c| {
+                s.saturating_add(amount(c.load(Ordering::SeqCst)))
+            })
     }
 
     /// What is committed: `charged` less every cell's stock (exact when nothing runs at the same time).
@@ -223,13 +229,13 @@ impl Commit {
     }
 
     /// Charge `n` pages on the calling hart: `Ok` if the machine has room (see the module comment), `Err` with nothing changed if not.
-    pub fn charge(&self, n: u64) -> Result<Charged, ()> {
+    pub fn charge(&self, n: u64) -> Result<Charged, Refused> {
         self.charge_on(self.harts.here(), n)
     }
 
     /// [`Commit::charge`] as hart `hart` (the models name the hart).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: an amount is below 2^32 and at least `n` where it is subtracted
-    pub fn charge_on(&self, hart: usize, n: u64) -> Result<Charged, ()> {
+    pub fn charge_on(&self, hart: usize, n: u64) -> Result<Charged, Refused> {
         if n == 0 {
             return Ok(Charged::Stock);
         }
@@ -262,12 +268,12 @@ impl Commit {
     }
 
     /// Add `n` to `charged` if the sum is at most `limit`: one compare-and-swap that refuses to pass it (a sum past `u64::MAX` is refused).
-    fn add(&self, n: u64, limit: u64) -> Result<(), ()> {
+    fn add(&self, n: u64, limit: u64) -> Result<(), Refused> {
         let mut c = self.charged.load(Ordering::SeqCst);
         loop {
-            let sum = c.checked_add(n).ok_or(())?;
+            let sum = c.checked_add(n).ok_or(Refused)?;
             if limit != UNLIMITED && sum > limit {
-                return Err(());
+                return Err(Refused);
             }
             #[cfg(feature = "fault-commit-check-then-add")]
             {
@@ -288,14 +294,14 @@ impl Commit {
     }
 
     /// `n` charged to `charged` for itself alone against the limit; refused, the per-hart parts summed (every cell drained) and tried again.
-    fn exact(&self, n: u64) -> Result<(), ()> {
+    fn exact(&self, n: u64) -> Result<(), Refused> {
         if self.add(n, self.limit()).is_ok() {
             return Ok(());
         }
         #[cfg(feature = "fault-commit-no-sum")]
         {
             // (the negative control: compared without summing the per-hart parts: a stock on another hart refuses a charge the exact count admits)
-            return Err(());
+            return Err(Refused);
         }
         #[cfg(not(feature = "fault-commit-no-sum"))]
         {
@@ -306,7 +312,7 @@ impl Commit {
                     break Ok(());
                 }
                 if self.settled() {
-                    break Err(());
+                    break Err(Refused);
                 }
                 crate::sync::spin_loop();
             };
@@ -374,7 +380,10 @@ impl Commit {
     /// Past the limit, the stock is drained (as a lowered limit drains it): a stock is room that was free when it was filled, and a forced
     /// charge may have taken that room since, so a stocked charge would otherwise pass a limit the exact count is over.
     pub fn force(&self, n: u64) {
-        let c = self.charged.fetch_add(n, Ordering::SeqCst).saturating_add(n);
+        let c = self
+            .charged
+            .fetch_add(n, Ordering::SeqCst)
+            .saturating_add(n);
         let lim = self.limit();
         if lim != UNLIMITED && c > lim {
             fence(Ordering::SeqCst);
@@ -450,9 +459,11 @@ impl Commit {
     /// `stocked` follows a cell whose counted stock went from `was` to `now`.
     fn restock(&self, was: u64, now: u64) {
         if now >= was {
-            self.stocked.fetch_add(now.saturating_sub(was), Ordering::SeqCst);
+            self.stocked
+                .fetch_add(now.saturating_sub(was), Ordering::SeqCst);
         } else {
-            self.stocked.fetch_sub(was.saturating_sub(now), Ordering::SeqCst);
+            self.stocked
+                .fetch_sub(was.saturating_sub(now), Ordering::SeqCst);
         }
     }
 
@@ -552,10 +563,12 @@ impl Commit {
     pub fn remove_swap(&self, n: u64) {
         let was = self.limit();
         let mut s = self.swap.load(Ordering::SeqCst);
-        while let Err(now) =
-            self.swap
-                .compare_exchange_weak(s, s.saturating_sub(n), Ordering::SeqCst, Ordering::SeqCst)
-        {
+        while let Err(now) = self.swap.compare_exchange_weak(
+            s,
+            s.saturating_sub(n),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
             s = now;
         }
         self.lowered(was);

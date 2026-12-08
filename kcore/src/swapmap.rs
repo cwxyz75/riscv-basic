@@ -182,11 +182,16 @@ impl SwapMap {
     fn take_use(p: &Place, mut w: u64, live: bool) -> Option<u64> {
         let (id, gen) = (id_of(w), gen_of(w));
         loop {
-            if !present(w) || id_of(w) != id || gen_of(w) != gen || live && !alive(w) || uses(w) == USES
+            if !present(w)
+                || id_of(w) != id
+                || gen_of(w) != gen
+                || live && !alive(w)
+                || uses(w) == USES
             {
                 return None;
             }
-            #[allow(clippy::arithmetic_side_effects)] // INVARIANT: uses < USES (checked), so the add stays in its field
+            #[allow(clippy::arithmetic_side_effects)]
+            // INVARIANT: uses < USES (checked), so the add stays in its field
             let next = w + 1;
             match p
                 .state
@@ -200,7 +205,8 @@ impl SwapMap {
 
     /// Give back `n` uses of the area at place `i`; the one who takes them to 0 on a dead area frees its bitmap and empties the place.
     fn drop_uses(&self, i: usize, p: &Place, n: u64) {
-        #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the caller holds the `n` uses it gives back, so `uses >= n`
+        #[allow(clippy::arithmetic_side_effects)]
+        // INVARIANT: the caller holds the `n` uses it gives back, so `uses >= n`
         let now = p.state.fetch_sub(n, Ordering::AcqRel) - n;
         if uses(now) == 0 && !alive(now) {
             self.empty(i, p, now);
@@ -442,7 +448,10 @@ impl SwapMap {
                 .iter()
                 .map(|x| u64::from(x.load(Ordering::Acquire).count_ones()))
                 .sum();
-            let (used, total) = (p.used.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed));
+            let (used, total) = (
+                p.used.load(Ordering::Relaxed),
+                p.total.load(Ordering::Relaxed),
+            );
             self.drop_uses(i, p, 1);
             if set != used || used > total {
                 return Err(alloc::format!(

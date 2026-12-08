@@ -42,6 +42,7 @@ pub struct Machine {
 impl Machine {
     /// A machine with nothing committed and no limit: the cells `harts` gives, stock taken `batch` pages at a time, the swap bitmaps in
     /// `store`, and the pressure noted in `pressure` (if any).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the one machine is made once, at boot)
     pub fn new(
         harts: alloc::boxed::Box<dyn Harts>,
         batch: u64,
@@ -68,20 +69,14 @@ impl Machine {
         let store: alloc::boxed::Box<dyn SwapStore> =
             alloc::boxed::Box::new(crate::swapmap::HostStore::default());
         #[cfg(not(feature = "std-cells"))]
-        let store: alloc::boxed::Box<dyn SwapStore> = alloc::boxed::Box::new(crate::swapmap::NoStore);
+        let store: alloc::boxed::Box<dyn SwapStore> =
+            alloc::boxed::Box::new(crate::swapmap::NoStore);
         Machine::new(
             alloc::boxed::Box::new(crate::commit::HostHarts::new(1)),
             crate::commit::BATCH,
             store,
             None,
         )
-    }
-
-    /// The same machine with the pressure noted in `cell` (and noted now).
-    pub fn with_pressure(mut self, cell: &'static PressureCell) -> Machine {
-        self.pressure = Some(cell);
-        self.note();
-        self
     }
 
     /// The commit counter.
@@ -133,7 +128,7 @@ impl Machine {
                 self.note();
                 Ok(())
             }
-            Err(()) => Err(JobError::NoCommit),
+            Err(crate::commit::Refused) => Err(JobError::NoCommit),
         }
     }
 

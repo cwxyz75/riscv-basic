@@ -912,8 +912,9 @@ impl kcore::swapmap::SwapStore for KernelStore {
         }
         v.extend((0..words).map(|_| AtomicU64::new(0)));
         let block = alloc::boxed::Box::into_raw(v.into_boxed_slice());
-        let old = b.swap(block.cast::<AtomicU64>(), Ordering::AcqRel);
+        // (the length before the pointer: a reader that sees the block sees its length; the swap map publishes the area after both)
         l.store(words, Ordering::Release);
+        let old = b.swap(block.cast::<AtomicU64>(), Ordering::AcqRel);
         debug_assert!(old.is_null(), "a swap place made twice");
         true
     }

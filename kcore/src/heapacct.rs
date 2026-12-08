@@ -37,7 +37,7 @@ pub const PROMISE_POOL: u32 = 1;
 pub const PROMISE_SLACK: u64 = 3 * crate::slab::CLASSES as u64;
 
 /// Frames of charged ordinary headroom the heap keeps at rest (a safe point tops it up to this and credits what is above it back): the level of
-/// the pressure input's commit term (OD308, `Jobs::set_heap_float`). The kernel's `heap::HEADROOM_TARGET` is this.
+/// the pressure input's commit term (OD308, `crate::machine::Machine::pressure_input`). The kernel's `heap::HEADROOM_TARGET` is this.
 pub const HEADROOM_TARGET: u64 = 1024;
 
 /// How a take was paid for (to undo it when the frames are not there after all).
@@ -352,7 +352,11 @@ impl AtomicHeapAccount {
         let paid = self.update(|o, p| {
             (o.saturating_add(p) >= n).then(|| {
                 let k = p.min(n);
-                (o.saturating_sub(n.saturating_sub(k)), p.saturating_sub(k), k)
+                (
+                    o.saturating_sub(n.saturating_sub(k)),
+                    p.saturating_sub(k),
+                    k,
+                )
             })
         });
         match paid {
