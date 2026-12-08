@@ -6,7 +6,6 @@ area: sched
 horizon: long
 complexity: M
 change_risk: L
-blocked_by: [LA2]
 refs: [LA0, LA1, LA2, OD326, OD312, LGS0, MLK0, TTB0, IPF0, docs/prompts/lock-audit.md]
 ---
 
