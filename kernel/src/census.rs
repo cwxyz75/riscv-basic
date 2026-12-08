@@ -9,7 +9,7 @@
 //! the kinds of kernel thread ([`path`]). The trap handler sets the trap's id on entry and puts the interrupted code's tag back before it returns, so an
 //! interrupt over kernel code counts as the interrupt and leaves the interrupted path's tag as it was; `user::return_tail` does the same for its own;
 //! `thread::reschedule` carries the tag with the thread across a switch (a local on the thread's own stack: it is back when the thread runs again, on
-//! whichever hart); a new thread's first instruction sets its own id (`thread_bootstrap`, the id in a saved register of its first context).
+//! whichever hart), and `thread::switch_done` and `thread::reap_prev` count the switch's work after it (the thread table, the free of a dead thread) as [`path::SWITCH_REAP`], and `iommu::drain` (the tail of a call) counts its work as [`path::CALL_TAIL_DRAIN`], each putting the tag it found back; a new thread's first instruction sets its own id (`thread_bootstrap`, the id in a saved register of its first context).
 use crate::percpu;
 use core::fmt;
 use core::sync::atomic::Ordering;
@@ -40,10 +40,17 @@ pub mod path {
     pub const COLLECTOR: u16 = SYSCALLS + 9;
     /// The thread that carries the interactive console's bytes (`BootKthread::SerialBridge`).
     pub const SERIAL_BRIDGE: u16 = SYSCALLS + 10;
+    /// The switch's own work after it: `thread::switch_done` (the thread table's note that the switch ended) and `thread::reap_prev`, the free of the detached thread the hart replaced (its kernel stack and record). It is the work of the
+    /// switch and of no thread, so it is not charged to the path of the thread that resumed (run 47968164690: a reap counted as a take of `process_create`).
+    pub const SWITCH_REAP: u16 = SYSCALLS + 11;
+    /// The deferred work at the tail of a call or a fault (`calls::cow_sync`): the device-domain drain (`iommu::drain`: the destructions a close began, the moves of a hart's
+    /// evacuation, the charges of freed vectors), the dying VMOs' pages (`drain_dying`) and the pagers' dirty notices (`send_notices`), completed on whichever call is current.
+    /// It is the work of other calls, so it is not charged to the path of the call it runs on.
+    pub const CALL_TAIL_DRAIN: u16 = SYSCALLS + 12;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
 }
-const _: () = assert!(path::SERIAL_BRIDGE < path::OTHER_THREAD);
+const _: () = assert!(path::CALL_TAIL_DRAIN < path::OTHER_THREAD);
 
 /// The path id of the kernel thread `name` (the label `thread::spawn` and its siblings were given).
 pub fn kthread_path(name: &str) -> u16 {
@@ -78,6 +85,17 @@ pub fn enter(id: u16) -> u16 {
 #[inline(always)]
 pub fn set_path(id: u16) {
     percpu::this().path.store(id, Ordering::Relaxed);
+}
+
+/// [`enter`] with interrupts off for the read-and-write of the tag: for the code that may run with them on (a teardown on a kernel thread, the tail of a call), where a
+/// tick between the hart's record and the store would move the thread to another hart and tag the wrong one.
+pub fn enter_off(id: u16) -> u16 {
+    crate::irq::off(|| enter(id))
+}
+
+/// [`set_path`] with interrupts off (see [`enter_off`]).
+pub fn set_path_off(id: u16) {
+    crate::irq::off(|| set_path(id));
 }
 
 /// A per-hart cache of this hart is about to take its shared lock to refill or drain (interrupts off): the takes until [`refill_end`] are in the refill column.
@@ -170,6 +188,8 @@ impl fmt::Display for PathName {
             path::IDLE => "idle",
             path::COLLECTOR => "collector",
             path::SERIAL_BRIDGE => "serial_bridge",
+            path::SWITCH_REAP => "switch_reap",
+            path::CALL_TAIL_DRAIN => "call_tail_drain",
             path::OTHER_THREAD => "other_kernel_thread",
             _ => return write!(f, "path_{n}"),
         })

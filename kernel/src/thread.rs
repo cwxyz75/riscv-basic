@@ -967,6 +967,18 @@ pub fn spawn_on(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, ha
     spawn_with_affinity(name, prio, entry, arg, false, Some(hart))
 }
 
+/// (self-test) Create a detached thread that runs only on hart `hart`.
+#[cfg(not(feature = "release"))]
+pub fn spawn_detached_on(
+    name: &'static str,
+    prio: Prio,
+    entry: fn(usize),
+    arg: usize,
+    hart: usize,
+) -> Tid {
+    spawn_with_affinity(name, prio, entry, arg, true, Some(hart))
+}
+
 fn spawn_with(name: &'static str, prio: Prio, entry: fn(usize), arg: usize, detached: bool) -> Tid {
     spawn_with_affinity(name, prio, entry, arg, detached, default_affinity())
 }
@@ -1200,7 +1212,10 @@ fn finish_switch() {
 /// lock but the scheduler's own (interrupts off), so the resumed thread runs it before it waits for the big kernel lock.
 fn switch_done() {
     let h = hart();
+    // (LA1: the switch's own take of the thread table, `home_of`, is the switch's, not the resumed thread's call's)
+    let was = crate::census::enter(crate::census::path::SWITCH_REAP);
     sched().switched(h);
+    crate::census::set_path(was);
     send_pokes(h);
     program_timer();
     // a mark that is still set (a wake that came after this hart's last settle) must not be left without its flag
@@ -1219,7 +1234,11 @@ fn switch_done() {
 fn reap_prev() {
     let prev = crate::percpu::this().prev.swap(0, Ordering::Relaxed);
     if prev != 0 {
+        // (LA1: the free of a dead thread is the switch's work, not the resumed thread's: its takes are counted under their own path, and the tag found here
+        // is put back, whichever of the three callers this is)
+        let was = crate::census::enter(crate::census::path::SWITCH_REAP);
         reap_if_dead(prev);
+        crate::census::set_path(was);
     }
 }
 
