@@ -2200,6 +2200,13 @@ impl<T: Object> Registry<T> {
             .is_some_and(|w| core::mem::take(&mut w.overflow))
     }
 
+    /// The tests: the log of `kind` as if it had lost an entry (its owner's fallback scan runs at its next look). The entries it holds stay.
+    pub fn closed_overflow_mark(&mut self, kind: usize) {
+        if let Some(w) = self.closed.get_mut(kind) {
+            w.overflow = true;
+        }
+    }
+
     /// Watches of `kind` armed now (the tests).
     pub fn close_armed(&self, kind: usize) -> usize {
         self.closed.get(kind).map_or(0, |w| w.armed)

@@ -438,7 +438,9 @@ pub fn cleanup_keep(w: &mut World) {
                 KObj::Vmo(id) => {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
                 }
-                KObj::Job(j) => ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j),
+                KObj::Job(j) => {
+                    let _ = ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j);
+                }
                 KObj::IoDomain(d) => w.io_dead.push(d),
                 KObj::Interrupt(i) => {
                     if let Some(v) = i.vector {

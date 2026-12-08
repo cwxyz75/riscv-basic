@@ -834,9 +834,9 @@ fn dump_state_header(s: &UserState) {
     let _ = writeln!(
         crate::console::Console,
         "##SCHED user: job exception channels {:?}, suspends {:?}, parked {:?}",
-        kmem::jobs()
-            .jobs()
-            .exc_channels()
+        // (JBO2: the jobs whose head has a channel, each end read through its object, a job at a time)
+        ksys::exception::job_channels(s, &mut kmem::lazy_jobs())
+            .into_iter()
             .map(|(j, _)| j)
             .collect::<alloc::vec::Vec<_>>(),
         s.threads

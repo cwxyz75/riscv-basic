@@ -153,7 +153,7 @@ fn no_processes_is_kept_on_the_one_object_through_the_heads() {
     }
     for dead in reg.drain_dead() {
         if let ipc::KObj::Job(dj) = dead {
-            ipc::job_object_gone(&mut reg, &mut jobs, &dj);
+            let _ = ipc::job_object_gone(&mut reg, &mut jobs, &dj);
         }
     }
     assert!(!reg.is_alive(o));

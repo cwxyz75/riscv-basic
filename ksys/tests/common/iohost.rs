@@ -372,7 +372,7 @@ impl<'m> Host<'m> {
                         let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);
                     }
                     KObj::Job(j) => {
-                        kcore::ipc::job_object_gone(&mut self.w.objs, &mut self.w.jobs, &j)
+                        let _ = kcore::ipc::job_object_gone(&mut self.w.objs, &mut self.w.jobs, &j);
                     }
                     KObj::IoDomain(d) => {
                         kio::iodomain_closed(&mut self.store, self.io, &mut self.sim, d.domain);

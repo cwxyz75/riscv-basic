@@ -372,9 +372,10 @@ fn bury(obj: ipc::KObj) {
 fn bury_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
     any_state(|s| match obj {
         // (JBO1: its head names nothing and its use of the record goes, then its parent's count; a parent's object that loses its structure reference
-        // is buried in turn, for this cleanup's next round)
+        // is buried in turn, for this cleanup's next round. JBO2: its exception channel end goes with it, closed last; what that close leaves owed is
+        // the collector's and the next close loop's, as a parent's released structure reference is)
         ipc::KObj::Job(ref j) => {
-            ipc::job_object_gone(&mut s.objs, &mut kmem::lazy_jobs(), j);
+            ksys::job_object_destroyed(s, &mut kmem::lazy_jobs(), j);
             None
         }
         // the last handle to an exception was closed without a decision: it is NEXT (EX2). The next level's delivery allocates nothing (the

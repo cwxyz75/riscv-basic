@@ -7,6 +7,7 @@
 //! | `obj` | set when the job's object is made, cleared at its destruction, both under the ledger lock (`Jobs::object_made`, `Jobs::object_gone`) | with no lock by a holder that keeps the object alive; under the ledger lock by a scan that holds nothing |
 //! | `parent` | `Jobs::create`, under the ledger lock, before the record is reachable | with no lock by any holder of a use of the record or of a descendant's |
 //! | `direct` | [`JobHeads::up`] and [`JobHeads::down`] | with no lock |
+//! | `exc_state` (JBO2) | under the job object's `OBJ`, in the take that changes its exception channel end (`ipc::JobObj::exc`), or by the object's destroyer, which owns the dead body | with no lock |
 //!
 //! A head is reset when its record is freed (`Jobs::release`, under the ledger lock). **The reader rule:** a lock-free reader of `obj` holds the object
 //! alive at the time of the read: a resolved handle to it (under the table's `HT`), a process in the job or below it (in a `direct` on the line), or a
@@ -16,10 +17,15 @@
 //! its last handle and its last kernel reference are gone). The 0 -> 1 step takes a counted reference first, from something that keeps the object alive
 //! (the caller's handle, under its table's `HT`, or a reference the kernel holds for good), and only then adds; so a 1 -> 0 that releases the old
 //! structure reference meanwhile cannot take the count of references to zero (the counts are counts: their order does not matter).
+//!
+//! **The exception channel mirror (JBO2, Q-JOBEXC (b)).** The kernel's end of a job's exception channel is the job object's (`ipc::JobObj::exc`, under
+//! its `OBJ`); `exc_state` bit 0 says the job has one, so a spawn counts the levels that cover its thread and a fault skips a level with none with no lock
+//! at all. Bits 1 to 63 are reserved (OLF4's install serial). [`JobHeads::with_channel`] counts the jobs with bit 0 set (the fault path's "no job has a
+//! channel" test): it is raised before a bit is set and lowered after one is cleared, so it is never below the number of bits set.
 
 use crate::job::{JobId, MAX_JOBS};
 use crate::object::ObjId;
-use crate::sync::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::vec::Vec;
 
 /// One job's head (see the module comment).
@@ -32,7 +38,12 @@ pub struct JobHead {
     parent: AtomicU32,
     /// The job's own processes (from their admission to the end of their teardown) and its live child job objects.
     direct: AtomicU64,
+    /// JBO2: bit 0, the job's object holds an exception channel end (`EXC_CHANNEL`); bits 1 to 63 reserved (OLF4).
+    exc_state: AtomicU64,
 }
+
+/// `exc_state`'s bit 0: the job's object holds the kernel's end of an exception channel.
+const EXC_CHANNEL: u64 = 1;
 
 impl JobHead {
     fn new() -> JobHead {
@@ -41,6 +52,7 @@ impl JobHead {
             obj_gen: AtomicU64::new(0),
             parent: AtomicU32::new(0),
             direct: AtomicU64::new(0),
+            exc_state: AtomicU64::new(0),
         }
     }
 }
@@ -60,6 +72,8 @@ pub enum Held {
 /// The table of heads, one per ledger slot.
 pub struct JobHeads {
     heads: Vec<JobHead>,
+    /// JBO2: how many jobs have `exc_state` bit 0 set (never fewer: see the module comment).
+    with_channel: AtomicUsize,
 }
 
 impl Default for JobHeads {
@@ -75,7 +89,10 @@ impl JobHeads {
         for _ in 0..MAX_JOBS {
             heads.push(JobHead::new());
         }
-        JobHeads { heads }
+        JobHeads {
+            heads,
+            with_channel: AtomicUsize::new(0),
+        }
     }
 
     fn head(&self, id: JobId) -> Option<&JobHead> {
@@ -144,10 +161,65 @@ impl JobHeads {
                 0,
                 "a freed job still has its object"
             );
+            debug_assert_eq!(
+                h.exc_state.load(Ordering::Acquire) & EXC_CHANNEL,
+                0,
+                "a freed job still has an exception channel (its object held it)"
+            );
             h.obj_index.store(0, Ordering::Release);
             h.parent.store(0, Ordering::Release);
             h.direct.store(0, Ordering::Release);
+            h.exc_state.store(0, Ordering::Release);
         }
+    }
+
+    /// JBO2: does the job's object hold an exception channel end? With no lock (a hint for a reader that holds no `OBJ`: a spawn's count of the levels
+    /// that cover its thread, a fault's skip of a level with none; the end itself is read under the object's `OBJ`).
+    pub fn has_channel(&self, id: JobId) -> bool {
+        self.head(id)
+            .is_some_and(|h| h.exc_state.load(Ordering::Acquire) & EXC_CHANNEL != 0)
+    }
+
+    /// JBO2: does any job have an exception channel? (0: a fault and a spawn skip the walk of the job levels.)
+    pub fn any_channel(&self) -> bool {
+        self.with_channel.load(Ordering::Acquire) > 0
+    }
+
+    /// JBO2: how many jobs have an exception channel (no lock; the debug report's and the tests').
+    pub fn channel_count(&self) -> usize {
+        self.with_channel.load(Ordering::Acquire)
+    }
+
+    /// JBO2: the job's object took (`true`) or let go of (`false`) its exception channel end. Only under the job object's `OBJ`, in the take that
+    /// changed `JobObj::exc` (or by the destroyer of the dead object, which owns it): so the writers of one head are serialised. The count is raised
+    /// before the bit is set and lowered after it is cleared (never below the bits set).
+    pub(crate) fn set_channel(&self, id: JobId, on: bool) {
+        let Some(h) = self.head(id) else { return };
+        let was = h.exc_state.load(Ordering::Acquire) & EXC_CHANNEL != 0;
+        match (was, on) {
+            (false, true) => {
+                self.with_channel.fetch_add(1, Ordering::AcqRel);
+                h.exc_state.fetch_or(EXC_CHANNEL, Ordering::AcqRel);
+            }
+            (true, false) => {
+                h.exc_state.fetch_and(!EXC_CHANNEL, Ordering::AcqRel);
+                self.with_channel.fetch_sub(1, Ordering::AcqRel);
+            }
+            _ => {}
+        }
+    }
+
+    /// JBO2: the jobs whose head says they have an exception channel, lowest slot first, read with no lock (a scan's list of candidates: each is
+    /// then looked at through its object, under the ledger lock and the object's `OBJ`). None at all when no job has one.
+    pub fn with_channels(&self) -> impl Iterator<Item = JobId> + '_ {
+        let n = if self.any_channel() {
+            MAX_JOBS as u32
+        } else {
+            0
+        };
+        (0..n)
+            .map(JobId::from_index)
+            .filter(move |&id| self.has_channel(id))
     }
 
     /// The jobs whose object holds its structure reference (`direct > 0` and an object), lowest slot first: roots of a whole-graph sweep, which a

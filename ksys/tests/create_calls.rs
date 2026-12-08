@@ -486,6 +486,8 @@ mod payer {
             };
             let b = jobs.create(above_b, lim(deny_b)).unwrap();
             let mut us = UserState::new();
+            // (the state's job heads are the ledger's, as the kernel shares them, JBO2)
+            us.job_heads = jobs.heads_shared().clone();
             ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, a, 1));
             ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, b, 2));
             let mut p3 = process(&mut mm, &kernel, b, 3);

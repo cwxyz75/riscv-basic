@@ -268,7 +268,11 @@ fn close_job_and_make_another(
         }
         for dead in r.drain_dead() {
             if let KObj::Job(j) = dead {
-                kcore::ipc::job_object_gone(&mut r, &mut Ledger(jobs.clone(), heads.clone()), &j);
+                let _ = kcore::ipc::job_object_gone(
+                    &mut r,
+                    &mut Ledger(jobs.clone(), heads.clone()),
+                    &j,
+                );
             }
         }
         kcore::ipc::settle(&mut r, &mut Ledger(jobs.clone(), heads.clone()));

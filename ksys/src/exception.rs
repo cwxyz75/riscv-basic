@@ -37,16 +37,17 @@ pub enum Resolved {
     Kill { pid: u64, code: i32 },
 }
 
-/// The level after `l`: a process's channel is followed by its job's, a job's by its parent's.
-pub fn next_level(
-    us: &UserState,
-    jobs: &mut dyn JobsAt,
-    pid: u64,
-    l: ExcLevel,
-) -> Option<ExcLevel> {
+/// The level after `l`: a process's channel is followed by its job's, a job's by its parent's; none of the job levels when no job has a channel. JBO2:
+/// the parent is the job's head's (no lock, and no ledger: there is no `JobsAt` here): process `pid`, while it is in the table, is counted in its
+/// job's `direct`, so its job's object lives, and each job object keeps its parent's (JBO1's reader rule).
+pub fn next_level(us: &UserState, pid: u64, l: ExcLevel) -> Option<ExcLevel> {
+    let p = us.procs.get(&pid)?;
+    if !us.job_heads.any_channel() {
+        return None;
+    }
     match l {
-        ExcLevel::Process => us.procs.get(&pid).map(|p| ExcLevel::Job(p.job)),
-        ExcLevel::Job(j) => jobs.at(|l| l.parent(j)).map(ExcLevel::Job),
+        ExcLevel::Process => Some(ExcLevel::Job(p.job)),
+        ExcLevel::Job(j) => us.job_heads.parent(j).map(ExcLevel::Job),
     }
 }
 
@@ -63,29 +64,29 @@ pub fn deliver(
 ) -> bool {
     let mut level = match from {
         None => Some(ExcLevel::Process),
-        Some(l) => next_level(us, jobs, pid, l),
+        Some(l) => next_level(us, pid, l),
     };
     while let Some(l) = level {
         if offer(us, jobs, pid, tid, f, l) {
             return true;
         }
-        level = next_level(us, jobs, pid, l);
+        level = next_level(us, pid, l);
     }
     false
 }
 
-/// The channel a level's handler reads, if there is one and its reader is still there (a frame of its own: KT13). A job's is the job's own state, read
-/// under the job's lock (OSP5 item 4) and let go before the channel's object is looked at (`OBJ` comes before `JOBS`).
+/// The channel a level's handler reads, if there is one and its reader is still there (a frame of its own: KT13). A job's is its object's (JBO2): a
+/// level whose head says it has none is skipped with no lock; otherwise the object (the head's, alive while process `pid` is: `next_level`) is taken
+/// once to copy the end out and let go before the channel's object is looked at (one object's lock at a time, never two; no ledger lock).
 #[inline(never)]
-fn level_channel(
-    us: &UserState,
-    jobs: &mut dyn JobsAt,
-    pid: u64,
-    l: ExcLevel,
-) -> Option<abi::Handle> {
+fn level_channel(us: &UserState, pid: u64, l: ExcLevel) -> Option<abi::Handle> {
+    let p = us.procs.get(&pid)?;
     let chan = match l {
-        ExcLevel::Process => us.procs.get(&pid).and_then(|p| p.exc_channel),
-        ExcLevel::Job(j) => jobs.at(|x| x.exc_channel(j)),
+        ExcLevel::Process => p.exc_channel,
+        ExcLevel::Job(j) if us.job_heads.has_channel(j) => {
+            ipc::job_exc(&us.objs, us.job_heads.obj(j)?)
+        }
+        ExcLevel::Job(_) => None,
     }?;
     if ipc::channel_peer_closed(&us.objs, &us.ktable, chan) {
         return None; // (nobody reads it any more)
@@ -104,7 +105,7 @@ fn offer(
     f: &Fault,
     l: ExcLevel,
 ) -> bool {
-    let Some(chan) = level_channel(us, jobs, pid, l) else {
+    let Some(chan) = level_channel(us, pid, l) else {
         return false;
     };
     if !room_ready(us, tid) && !(room_ensure(us, jobs, tid) && room_refill(us, jobs, tid)) {
@@ -251,36 +252,29 @@ fn slot_new() -> Result<Slot, Status> {
 
 /// Is a thread of process `pid` covered by an exception channel (its process's, or its job's or an ancestor's)? A channel whose user end has closed
 /// still counts until it is replaced or reaped.
-pub fn covered(us: &UserState, jobs: &mut dyn JobsAt, pid: u64) -> bool {
-    levels(us, jobs, pid, None) > 0
+pub fn covered(us: &UserState, pid: u64) -> bool {
+    levels(us, pid, None) > 0
 }
 
 /// How many levels cover a thread of process `pid`: its process's channel, its job's and each ancestor's, counting a channel about to be made on
-/// `adding` (a process, or a job) as there. A channel whose user end has closed still counts until it is replaced or reaped.
-fn levels(
-    us: &UserState,
-    jobs: &mut dyn JobsAt,
-    pid: u64,
-    adding: Option<Result<u64, JobId>>,
-) -> u32 {
+/// `adding` (a process, or a job) as there. A channel whose user end has closed still counts until it is replaced or reaped. JBO2: the job levels are
+/// read from the heads' mirror bits and parents with no lock at all (no job object's `OBJ`, no ledger: a spawn in a covered process takes neither).
+fn levels(us: &UserState, pid: u64, adding: Option<Result<u64, JobId>>) -> u32 {
     let Some(p) = us.procs.get(&pid) else {
         return 0;
     };
     let mut n = u32::from(p.exc_channel.is_some() || adding == Some(Ok(pid)));
-    let job = p.job;
-    // (the job's channels are the jobs' own state: one take of the ledger for the walk, OSP5 item 4)
-    jobs.at(|l| {
-        if !l.any_exc_channel() && !matches!(adding, Some(Err(_))) {
-            return;
+    let heads = &*us.job_heads;
+    if !heads.any_channel() && !matches!(adding, Some(Err(_))) {
+        return n;
+    }
+    let mut j = Some(p.job);
+    while let Some(x) = j {
+        if heads.has_channel(x) || adding == Some(Err(x)) {
+            n = n.saturating_add(1);
         }
-        let mut j = Some(job);
-        while let Some(x) = j {
-            if l.exc_channel(x).is_some() || adding == Some(Err(x)) {
-                n = n.saturating_add(1);
-            }
-            j = l.parent(x);
-        }
-    });
+        j = heads.parent(x);
+    }
     n
 }
 
@@ -304,7 +298,7 @@ pub fn room_make(
     pid: u64,
     with_object: bool,
 ) -> Result<FBox<ExcRoom>, Status> {
-    let depth = levels(us, jobs, pid, None).max(1);
+    let depth = levels(us, pid, None).max(1);
     room_new(us, jobs, (pid, depth), with_object)
 }
 
@@ -611,7 +605,7 @@ fn cover_one(
         t.obj.filter(|&o| us.objs.is_alive(o)),
         t.exc_room.is_some(),
     );
-    let want = levels(us, jobs, pid, Some(target)).max(1);
+    let want = levels(us, pid, Some(target)).max(1);
     if !has {
         let room = room_new(us, jobs, (pid, want), obj.is_none())?;
         room_install(us, tid, room, obj);
@@ -862,37 +856,31 @@ pub fn exception_channel(
     me: u64,
     target: Target,
 ) -> Result<u64, Status> {
-    let (existing, job, pid_or_job) = exc_target(us, jobs, me, target)?;
+    let (existing, job, serves) = exc_target(us, me, target)?;
     // (AC4: the channel's job may forbid channels: ACCESS_DENIED before any room is charged, so nothing is charged and undone; the channel is charged to the
     // payer it gives, T329)
     let payer = jobs
         .at(|j| j.admit(job, abi::deny::CHANNEL))
         .map_err(crate::job_status)?;
     // (every thread the channel covers holds the room for its exception from now on: made first, undone if the channel cannot be made, T257)
-    let made = cover(us, jobs, pid_or_job)?;
-    exc_make(us, jobs, me, (existing, payer, pid_or_job))
+    let made = cover(us, jobs, serves.map_err(|(j, _)| j))?;
+    exc_make(us, jobs, me, (existing, payer, serves))
         .inspect_err(|_| uncover(us, jobs, made.iter()))
 }
 
+/// What an exception channel serves: a process (`Ok`), or a job and its one object (`Err`, JBO2: the job's end is the object's).
+type Serves = Result<u64, (kcore::job::JobId, ObjId)>;
+
 /// What an exception channel is made for: the target's current channel (whose user end must have closed), the job the channel is charged to,
-/// and the process (`Ok`) or the job (`Err`) it serves; with room made for the caller's handle first, so that the insert of `exc_make` cannot fail
-/// and strand the user end (T248; a job's end is a field of the job's record, which needs no room). A frame of its own (KT13).
-#[allow(clippy::type_complexity)]
+/// and the process or the job it serves; with room made for the caller's handle first, so that the insert of `exc_make` cannot fail and strand the
+/// user end (T248; a job's end is a field of the job's object, which needs no room). A frame of its own (KT13).
 #[inline(never)]
 fn exc_target(
     us: &mut UserState,
-    jobs: &mut dyn JobsAt,
     me: u64,
     target: Target,
-) -> Result<
-    (
-        Option<Handle>,
-        kcore::job::JobId,
-        Result<u64, kcore::job::JobId>,
-    ),
-    Status,
-> {
-    let (existing, job, pid_or_job) = exc_of(us, jobs, me, target)?;
+) -> Result<(Option<Handle>, kcore::job::JobId, Serves), Status> {
+    let (existing, job, serves) = exc_of(us, me, target)?;
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
     if caller.handles.held_ref().room() < 1 {
         return Err(Status::Quota);
@@ -910,57 +898,63 @@ fn exc_target(
         .held_mut()
         .reserve(1)
         .map_err(|_| Status::NoMemory)?;
-    Ok((existing, job, pid_or_job))
+    Ok((existing, job, serves))
 }
 
 /// The target of an exception channel call (a process with EXCEPTION or a job with MANAGE; a process that is ending is BAD_STATE): its current channel, its job,
-/// and the process (`Ok`) or the job (`Err`).
-#[allow(clippy::type_complexity)]
-#[inline(never)]
+/// and the process (`Ok`) or the job and its object (`Err`): a job's end is read under its object's `OBJ` in the take that resolves the handle (JBO2).
 fn exc_of(
     us: &UserState,
-    jobs: &mut dyn JobsAt,
     me: u64,
     target: Target,
-) -> Result<
-    (
-        Option<Handle>,
-        kcore::job::JobId,
-        Result<u64, kcore::job::JobId>,
-    ),
-    Status,
-> {
-    let caller = us.procs.get(&me).ok_or(Status::BadState)?;
+) -> Result<(Option<Handle>, kcore::job::JobId, Serves), Status> {
     match target {
-        Target::Process(h) => {
-            let (_, tpid, terminated, _) = ipc::process_of(
-                &us.objs,
-                &caller.handles,
-                Handle(h),
-                ProcessRights::EXCEPTION,
-            )?;
-            let p = us.procs.get(&tpid).ok_or(Status::BadState)?;
-            if terminated || p.exit_code.is_some() || p.killed.is_some() {
-                return Err(Status::BadState);
-            }
-            Ok((p.exc_channel, p.job, Ok(tpid)))
-        }
-        Target::Job(h) => {
-            let job = ipc::job_of(&us.objs, &caller.handles, Handle(h), Rights::MANAGE)?;
-            Ok((jobs.at(|l| l.exc_channel(job)), job, Err(job)))
-        }
+        Target::Process(h) => exc_of_process(us, me, h),
+        Target::Job(h) => exc_of_job(us, me, h),
     }
+}
+
+/// `exc_of` for a process (a frame of its own: KT13).
+#[inline(never)]
+fn exc_of_process(
+    us: &UserState,
+    me: u64,
+    h: u64,
+) -> Result<(Option<Handle>, kcore::job::JobId, Serves), Status> {
+    let caller = us.procs.get(&me).ok_or(Status::BadState)?;
+    let (_, tpid, terminated, _) = ipc::process_of(
+        &us.objs,
+        &caller.handles,
+        Handle(h),
+        ProcessRights::EXCEPTION,
+    )?;
+    let p = us.procs.get(&tpid).ok_or(Status::BadState)?;
+    if terminated || p.exit_code.is_some() || p.killed.is_some() {
+        return Err(Status::BadState);
+    }
+    Ok((p.exc_channel, p.job, Ok(tpid)))
+}
+
+/// `exc_of` for a job: its end read under its object's `OBJ` in the take that resolves the handle (a frame of its own: KT13).
+#[inline(never)]
+fn exc_of_job(
+    us: &UserState,
+    me: u64,
+    h: u64,
+) -> Result<(Option<Handle>, kcore::job::JobId, Serves), Status> {
+    let caller = us.procs.get(&me).ok_or(Status::BadState)?;
+    let (job, obj, exc) = ipc::job_exc_of(&us.objs, &caller.handles, Handle(h), Rights::MANAGE)?;
+    Ok((exc, job, Err((job, obj))))
 }
 
 /// The exception channel, made: the caller gets its user end (a new handle, returned), the old channel's kernel end goes, and the target takes the
 /// new one. A frame of its own (KT13).
-#[allow(clippy::type_complexity)]
 #[inline(never)]
 fn exc_make(
     us: &mut UserState,
     jobs: &mut dyn JobsAt,
     me: u64,
-    (existing, payer, pid_or_job): (Option<Handle>, Payer, Result<u64, kcore::job::JobId>),
+    (existing, payer, serves): (Option<Handle>, Payer, Serves),
 ) -> Result<u64, Status> {
     let UserState {
         objs,
@@ -969,26 +963,43 @@ fn exc_make(
         ..
     } = us;
     let (kernel_end, user_end) = exc_pair(objs, ktable, jobs, payer)?;
-    if let Err(job) = pid_or_job {
+    if let Err((job, _)) = serves {
         watch_job_end(objs, ktable, (kernel_end, user_end), job)?;
     }
     let handle = exc_user_end(objs, ktable, procs, me, (kernel_end, user_end))?;
-    // (the old channel's kernel end goes now that the new one is in place)
-    if let Some(old) = existing {
+    let old = match serves {
+        Ok(tpid) => match procs.get_mut(&tpid) {
+            Some(p) => p.exc_channel.replace(kernel_end),
+            None => existing,
+        },
+        Err((_, obj)) => job_install(objs, ktable, procs, jobs, (me, handle), (obj, kernel_end))?,
+    };
+    // (the old channel's kernel end goes now that the new one is in place, after the target's lock is let go)
+    if let Some(old) = old {
         let _ = ktable.close(objs, old);
     }
-    match pid_or_job {
-        Ok(tpid) => {
-            if let Some(p) = procs.get_mut(&tpid) {
-                p.exc_channel = Some(kernel_end);
-            }
-        }
-        Err(j) => {
-            // (the job's own state, under the job's lock: a field of its record, so nothing is allocated; the end it had is `existing`, closed above)
-            let _ = jobs.at(|l| l.set_exc_channel(j, Some(kernel_end)));
-        }
-    }
     Ok(handle.0)
+}
+
+/// `exc_make`'s install on a job (JBO2): the job's end is its object's, the old one read and the new one stored in one take of the object's `OBJ`, the
+/// head's bit with it (a field, so nothing is allocated); the old end returned, for the caller to close once that lock is let go. An object gone since
+/// the handle was resolved (not reached: the call's section holds the caller's handle) undoes the channel: the kernel's end and the caller's new handle
+/// go. A frame of its own (KT13).
+#[inline(never)]
+fn job_install(
+    objs: &mut Kobjs,
+    ktable: &mut HandleTable,
+    procs: &mut crate::ProcTable,
+    jobs: &mut dyn JobsAt,
+    (me, handle): (u64, Handle),
+    (obj, kernel_end): (ObjId, Handle),
+) -> Result<Option<Handle>, Status> {
+    ipc::job_set_exc(objs, jobs.heads(), obj, Some(kernel_end)).inspect_err(|_| {
+        let _ = ktable.close(objs, kernel_end);
+        if let Some(p) = procs.get_mut(&me) {
+            let _ = p.handles.held_mut().close(objs, handle);
+        }
+    })
 }
 
 /// `exc_make`'s user end moved into the caller's table: its handle. The kernel's end goes on a refusal. A frame of its own (KT13).
@@ -1069,8 +1080,7 @@ pub fn is_exception(us: &UserState, obj: ObjId) -> bool {
 /// index `reap_closed_job_channels` takes them from replaced this look at every job; it stays as the oracle of the tests, and as the fallback should the log
 /// have lost an entry).
 pub fn closed_job_channels_scan(us: &UserState, jobs: &mut dyn JobsAt) -> Vec<kcore::job::JobId> {
-    let all = job_channels(jobs);
-    let mut v: Vec<kcore::job::JobId> = all
+    let mut v: Vec<kcore::job::JobId> = job_channels(us, jobs)
         .into_iter()
         .filter(|(_, h)| ipc::channel_peer_closed(&us.objs, &us.ktable, *h))
         .map(|(j, _)| j)
@@ -1079,19 +1089,33 @@ pub fn closed_job_channels_scan(us: &UserState, jobs: &mut dyn JobsAt) -> Vec<kc
     v
 }
 
-/// Every job's exception channel, read under the ledger and let go (the scan's list; the channels are looked at after, `OBJ` coming before `JOBS`).
-fn job_channels(jobs: &mut dyn JobsAt) -> Vec<(kcore::job::JobId, Handle)> {
-    jobs.at(|l| l.exc_channels().collect())
+/// Every job's exception channel (the scan's list and the stall report's), a job at a time through [`job_end`]; the jobs whose head has no channel are
+/// not looked at, and none at all when no job has one.
+pub fn job_channels(us: &UserState, jobs: &mut dyn JobsAt) -> Vec<(kcore::job::JobId, Handle)> {
+    let ids: Vec<kcore::job::JobId> = jobs.heads().with_channels().collect();
+    ids.into_iter()
+        .filter_map(|j| job_end(us, jobs, j).map(|(_, h)| (j, h)))
+        .collect()
 }
 
-/// The job's channel's kernel end, if its reader is gone (read under the job's lock, looked at after it).
+/// Job `j`'s object and its exception channel end (JBO2), for a caller that holds nothing that keeps the object alive (the reap, the scans): the object
+/// read from the head under the ledger's lock (JBO1's scan rule) and let go, then the end under the object's `OBJ` (a dead or reused slot answers
+/// nothing). One lock at a time.
+fn job_end(us: &UserState, jobs: &mut dyn JobsAt, j: kcore::job::JobId) -> Option<(ObjId, Handle)> {
+    if !jobs.heads().has_channel(j) {
+        return None;
+    }
+    let obj = jobs.at(|l| l.heads().obj(j))?;
+    Some((obj, ipc::job_exc(&us.objs, obj)?))
+}
+
+/// The job's object and its channel's kernel end, if its reader is gone (read through [`job_end`], the channel looked at after).
 fn closed_channel_of(
     us: &UserState,
     jobs: &mut dyn JobsAt,
     j: kcore::job::JobId,
-) -> Option<Handle> {
-    jobs.at(|l| l.exc_channel(j))
-        .filter(|h| ipc::channel_peer_closed(&us.objs, &us.ktable, *h))
+) -> Option<(ObjId, Handle)> {
+    job_end(us, jobs, j).filter(|(_, h)| ipc::channel_peer_closed(&us.objs, &us.ktable, *h))
 }
 
 /// The jobs the index names (the registry's log of destroyed exception-channel peers), as `reap_closed_job_channels` would take them, kept only where the
@@ -1112,33 +1136,30 @@ pub fn closed_job_channels_indexed(
     v
 }
 
-/// The next job whose exception channel the index says has lost its reader (`scan`: the log lost an entry, so look at every job). A stale entry (the job's
-/// channel was replaced, or the job is gone) is skipped.
+/// The next job whose exception channel the index says has lost its reader, with its object and that end (`scan`: the log lost an entry, so look at
+/// every job with a channel, after `after`). A stale entry (the job's channel was replaced, or the job or its object is gone) is skipped.
 fn next_closed_job(
     us: &mut UserState,
     jobs: &mut dyn JobsAt,
-    scan: bool,
-) -> Option<kcore::job::JobId> {
-    if scan {
-        // (the log lost an entry, a defect: one look at every job, a job at a time so that no list is made where nothing may be refused)
-        let mut after: Option<kcore::job::JobId> = None;
+    scan: Option<&mut Option<kcore::job::JobId>>,
+) -> Option<(ObjId, Handle)> {
+    if let Some(after) = scan {
+        // (the log lost an entry, a defect: one look at every job with a channel, a job at a time so that no list is made where nothing may be refused)
         loop {
-            let next = jobs.at(|l| {
-                l.exc_channels()
-                    .find(|(j, _)| after.is_none_or(|a| j.index() > a.index()))
-            })?;
-            if ipc::channel_peer_closed(&us.objs, &us.ktable, next.1) {
-                return Some(next.0);
+            let from = after.map_or(0, |a| a.index().saturating_add(1));
+            let j = jobs.heads().with_channels().find(|j| j.index() >= from)?;
+            *after = Some(j);
+            if let Some(found) = closed_channel_of(us, jobs, j) {
+                return Some(found);
             }
-            after = Some(next.0);
         }
     }
     while let Some((_, tag)) = us.objs.closed_take(kcore::object::CLOSE_JOB_EXC) {
         let Some(j) = u32::try_from(tag).ok().map(kcore::job::JobId::from_index) else {
             continue;
         };
-        if closed_channel_of(us, jobs, j).is_some() {
-            return Some(j);
+        if let Some(found) = closed_channel_of(us, jobs, j) {
+            return Some(found);
         }
     }
     None
@@ -1149,12 +1170,17 @@ fn next_closed_job(
 /// `release_step` loop (KW1). KSC4: the channels come from the registry's log of destroyed peers, so a close costs what the channels that closed cost,
 /// not a look at every job's.
 pub fn reap_closed_job_channels(us: &mut UserState, jobs: &mut dyn JobsAt) {
-    let scan = us.objs.closed_overflow_take(kcore::object::CLOSE_JOB_EXC);
+    let mut after = None;
+    let mut scan = us
+        .objs
+        .closed_overflow_take(kcore::object::CLOSE_JOB_EXC)
+        .then_some(&mut after);
     // (one at a time, so that no list is made: this runs where nothing may be refused)
-    while let Some(j) = next_closed_job(us, jobs, scan) {
+    while let Some((obj, h)) = next_closed_job(us, jobs, scan.as_deref_mut()) {
         let UserState { objs, ktable, .. } = us;
-        // (the job's end taken out under its lock, closed after it is let go: the close credits the job, `OBJ` before `JOBS`)
-        if let Some(h) = jobs.at(|l| l.set_exc_channel(j, None)) {
+        // (JBO2: the end taken out of the job's object under its `OBJ` only if it is still the end whose peer closed (a replaced end is left), the head's
+        // bit with it; closed after that lock is let go: the close takes the channel's own and credits the job)
+        if ipc::job_take_exc(objs, jobs.heads(), obj, h) {
             // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays with `release_step` and a window
             // between: the call's own close loop or a teardown's)
             let _ = ktable.close_bounded(objs, h);
