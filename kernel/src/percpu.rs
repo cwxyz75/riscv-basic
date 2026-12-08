@@ -336,6 +336,13 @@ pub struct PerHart {
     /// frame is taken as class N (below the leaf's floor, which `heap::settle` lowers for the draw after it), as the reserve was drawn for it.
     /// Touched with interrupts off, under `HEAP`.
     pub promise_draw: AtomicBool,
+    /// This hart's cell of the machine's commit counter (LGS2, OD341, `kcore::commit`): its stock of commit in the low half, the stock as last
+    /// counted in the high half. Changed by one compare-and-swap or swap, mostly by this hart; another hart's drain takes it whole.
+    pub commit_stock: AtomicU64,
+    /// How deep this hart is inside an account path of the heap (LGS2: `heap::at_jobs`, `at_section_end`, `at_section_end_unledgered`, the
+    /// rebalance), which take no `HEAP`: a take of `HEAP` inside one is counted (`heap::acct_takes`, `debug_stat` 354). Touched with
+    /// interrupts off.
+    pub acct_path: AtomicU32,
     /// How deep this hart is inside `heap::transient` (OD227 point 7: a run above the stated order is allowed there only; a debug kernel checks
     /// it). Touched with interrupts off.
     pub transient_depth: AtomicU32,
@@ -542,6 +549,8 @@ impl PerHart {
             promise_build: AtomicU32::new(0),
             nofail_depth: AtomicU32::new(0),
             promise_draw: AtomicBool::new(false),
+            commit_stock: AtomicU64::new(0),
+            acct_path: AtomicU32::new(0),
             transient_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),
             run_fp_bufs: [AtomicUsize::new(0), AtomicUsize::new(0)],

@@ -65,7 +65,7 @@ use core::ptr::addr_of_mut;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use kcore::arena::Arena;
 use kcore::frame::PAGE_SIZE;
-use kcore::heapacct::{HeapAccount, Paid};
+use kcore::heapacct::{AtomicHeapAccount, Paid};
 use kcore::palloc::Class;
 use kcore::slab::{self, FrameSource, Slab, SlabMem};
 
@@ -95,8 +95,6 @@ struct Heaps {
     /// The pool of promised builds' small objects (OD229, `heapacct::PROMISE_POOL`): reached only under the lock, never through a
     /// magazine.
     promise: Slab,
-    /// Who paid for the heap's frames: its headroom and what it drew from the class-N reserve.
-    acct: HeapAccount,
     /// Frames the heap's runs hold.
     run_frames: usize,
 }
@@ -136,12 +134,36 @@ fn in_arena(addr: usize) -> bool {
 /// before it, the early-boot arena.
 static READY: AtomicBool = AtomicBool::new(false);
 
-/// Mirrors of the account's headroom and drawn frames, stored under `HEAP` as they change: read without the lock as hints (does a safe point
-/// have work; is a charge worth trying before the lock is taken), and by the diagnostics.
-static HEADROOM_HINT: AtomicUsize = AtomicUsize::new(0);
-static DRAWN_HINT: AtomicUsize = AtomicUsize::new(0);
-/// The promised part of the headroom (OD228), as the hints above (`debug_stat` 258).
-static PROMISED_HINT: AtomicUsize = AtomicUsize::new(0);
+/// Who paid for the heap's frames (LGS2, OD341): its headroom and what it drew from the class-N reserve, the machine's account
+/// (`kcore::machine::Machine::heap`), atomics read and changed with no lock. Only once [`READY`] is set (the machine is made in `kmem::init`).
+fn acct() -> &'static AtomicHeapAccount {
+    crate::kmem::machine().heap()
+}
+
+/// The ordinary headroom in frames (the account's own word: no mirror, LGS2).
+fn ordinary() -> usize {
+    usize::try_from(acct().ordinary()).unwrap_or(usize::MAX)
+}
+
+/// Takes of `HEAP` made inside an account path (`at_jobs`, `at_section_end`, `at_section_end_unledgered`, the rebalance), since boot, over
+/// every hart (LGS2, `debug_stat` 354): none, since those paths change the account's atomics and the commit with no lock.
+static HEAP_ACCT_TAKES: AtomicU64 = AtomicU64::new(0);
+
+/// An account path runs `f` on this hart (counted by [`with_heaps`] if it takes `HEAP`). Interrupts are off for `f`.
+fn acct_path<R>(f: impl FnOnce() -> R) -> R {
+    irq::off(|| {
+        let me = crate::percpu::this();
+        me.acct_path.fetch_add(1, Ordering::Relaxed);
+        let r = f();
+        me.acct_path.fetch_sub(1, Ordering::Relaxed);
+        r
+    })
+}
+
+/// The takes of `HEAP` inside an account path since boot (`debug_stat` 354): 0 in a correct kernel.
+pub fn acct_takes() -> u64 {
+    HEAP_ACCT_TAKES.load(Ordering::Relaxed)
+}
 /// Frames taken for promised builds since boot (OD228, `debug_stat` 261: the pool's slab frames and runs taken while a promised build was under
 /// way on the hart), and of those the ones not paid from the promise (262: paid as an ordinary take, which a full machine would refuse, or
 /// drawn from the class-N reserve). Beside the bytes the builds were promised (260, `kcore::pagemap::promised_bytes_built`), a test sees the
@@ -204,18 +226,11 @@ fn note_take(n: u64, build: bool, paid: Paid) {
 static INLINE_REFILLS: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 
-/// What the heap's account changed under its lock is published: the hints, and the leaf's floor when what was drawn from the class-N
-/// reserve moved (`kmem::set_heap_drawn`, one take of `PALLOC`, after `HEAP`).
-fn settle(h: &Heaps, drawn_before: u64) {
-    HEADROOM_HINT.store(
-        usize::try_from(h.acct.ordinary()).unwrap_or(usize::MAX),
-        Ordering::Relaxed,
-    );
-    PROMISED_HINT.store(
-        usize::try_from(h.acct.promised()).unwrap_or(usize::MAX),
-        Ordering::Relaxed,
-    );
-    let drawn = h.acct.drawn();
+/// What the account's change did to the class-N reserve is published: the leaf's floor, when what was drawn moved (`kmem::set_heap_drawn`,
+/// one take of `PALLOC`, after `HEAP` where that is held; it reads the drawn frames itself under `PALLOC`, so the last of two settles on two
+/// harts sets the floor from the account as it is).
+fn settle(drawn_before: u64) {
+    let drawn = acct().drawn();
     // (class N cannot be refused, so a draw past the reserve would take frames the commit promised: L4 at the next audit; a debug kernel stops
     // at the draw itself)
     debug_assert!(
@@ -223,36 +238,32 @@ fn settle(h: &Heaps, drawn_before: u64) {
         "class N drew {drawn} frames, past its reserve of {}",
         crate::kmem::class_n_reserve()
     );
-    DRAWN_HINT.store(
-        usize::try_from(drawn).unwrap_or(usize::MAX),
-        Ordering::Relaxed,
-    );
     if drawn != drawn_before {
-        crate::kmem::set_heap_drawn(drawn);
+        crate::kmem::set_heap_drawn();
     }
 }
 
 /// The slabs' frames, taken and given back inline under the `HEAP` lock (T271): each paid for (a unit of headroom, or the class-N reserve for
 /// class N) and then taken from this hart's frame cache (which refills from the leaf under `PALLOC`, after `HEAP`).
-struct Inline<'a> {
-    acct: &'a mut HeapAccount,
+struct Inline {
     class: Class,
     /// A promised build (OD228): paid from the headroom kept for promises.
     promised: bool,
     /// A promised build is under way on this hart (`note_take`).
     build: bool,
-    /// The frames are the promise pool's: one it gives back is promised headroom again (`HeapAccount::give_back_promised`).
+    /// The frames are the promise pool's: one it gives back is promised headroom again (`AtomicHeapAccount::give_back_promised`).
     pool: bool,
 }
 
-impl FrameSource for Inline<'_> {
+impl FrameSource for Inline {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a frame number is below 2^52, so its address in the direct map (a kernel virtual address) does not overflow
     fn alloc_frame(&mut self) -> Option<u64> {
         let paid = if self.promised {
             PROMISE_MOVED.store(true, Ordering::Relaxed);
-            self.acct.pay_promised(1)
+            acct().pay_promised(1)
         } else {
-            self.acct.pay(1, self.class)?
+            // (one compare-and-swap on the account's word, LGS2)
+            acct().pay(1, self.class)?
         };
         match promise_take(paid, crate::kmem::frame_alloc) {
             Some(pfn) => {
@@ -262,7 +273,7 @@ impl FrameSource for Inline<'_> {
             }
             None => {
                 // (no frame: what paid for it goes back as it was)
-                self.acct.unpay(1, paid);
+                acct().unpay(1, paid);
                 None
             }
         }
@@ -274,9 +285,9 @@ impl FrameSource for Inline<'_> {
         // the promise pool's is promised headroom, which the next section end sets again)
         if self.pool {
             PROMISE_MOVED.store(true, Ordering::Relaxed);
-            self.acct.give_back_promised(1);
+            acct().give_back_promised(1);
         } else {
-            self.acct.give_back(1);
+            acct().give_back(1);
         }
     }
 }
@@ -296,12 +307,15 @@ static HEAPS: klock::Spin<Heaps, crate::bkl::Machine> = klock::Spin::new(
         arena: Arena::new(ARENA_BYTES),
         slab: Slab::new(),
         promise: Slab::pool(kcore::heapacct::PROMISE_POOL),
-        acct: HeapAccount::new(),
         run_frames: 0,
     },
 );
 
 fn with_heaps<R>(f: impl FnOnce(&mut Heaps) -> R) -> R {
+    // (LGS2: an account path takes no `HEAP`; a take inside one is counted, `debug_stat` 354)
+    if crate::percpu::this().acct_path.load(Ordering::Relaxed) != 0 {
+        HEAP_ACCT_TAKES.fetch_add(1, Ordering::Relaxed);
+    }
     f(&mut HEAPS.lock())
 }
 
@@ -339,15 +353,6 @@ fn class_here() -> Class {
     }
 }
 
-/// May this hart take `JOBS` now (it holds no lock at or after `JOBS` in the order, K5)? Then an allocation that lacks headroom may charge
-/// the commit itself (OD227). Not inside `irq::window()`: a trap nested there never services the heap on the syscall's stack (T206, KT13).
-/// Interrupts are off.
-fn may_take_jobs() -> bool {
-    let me = crate::percpu::this();
-    !me.syscall_window.load(Ordering::Relaxed)
-        && me.held.with(|h| h.check(klock::Class::Jobs, 0).is_ok())
-}
-
 /// The heap's charges the commit refused at an allocation (`debug_stat` 234), and the headroom top-ups it cut short (235).
 static CHARGES_REFUSED: AtomicU64 = AtomicU64::new(0);
 static HEADROOM_REFUSED: AtomicU64 = AtomicU64::new(0);
@@ -374,13 +379,10 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
         got = promise_alloc(class);
     } else if got.is_none() {
         let paying = class_here();
-        // (a refill needs a frame or two: with the headroom below its low mark, it is topped up now if this hart may take `JOBS` (waiting for
-        // it while another hart holds it), so a hart that holds `JOBS`, or a lock after it, finds the low mark less what such holds take
-        // themselves, not what the harts that could have charged took meanwhile; OD227 point 7)
-        if HEADROOM_HINT.load(Ordering::Relaxed) < HEADROOM_LOW
-            && !headroom_backing_off()
-            && may_take_jobs()
-        {
+        // (a refill needs a frame or two: with the headroom below its low mark, it is topped up now; LGS2, OD341: the commit and the account
+        // are atomics, so any hart may charge, whatever it holds, and no lock is taken but `PALLOC` for the leaf's floor, which comes after
+        // every lock an allocation may be made under)
+        if ordinary() < HEADROOM_LOW && !headroom_backing_off() {
             rebalance_headroom();
         }
         // refill: a batch from the slabs under the lock (the first object is for the caller)
@@ -388,10 +390,9 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
         // (LA1: the refill of this hart's magazine, whose takes the lock census counts in its refill column: not the headroom top-up above)
         crate::census::refill_begin();
         with_heaps(|h| {
-            let drawn = h.acct.drawn();
-            let Heaps { slab, acct, .. } = h;
+            let drawn = acct().drawn();
+            let Heaps { slab, .. } = h;
             let mut frames = Inline {
-                acct,
                 class: paying,
                 promised: false,
                 // (never a promised build here, in a correct kernel; `building_here` reads the build apart from `promised_here`, so a take
@@ -414,7 +415,7 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
                     }
                 }
             }
-            settle(h, drawn);
+            settle(drawn);
         });
         got = first;
         crate::census::refill_end();
@@ -427,17 +428,16 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
 /// paid from the promise. Interrupts are off.
 fn promise_alloc(class: usize) -> Option<usize> {
     with_heaps(|h| {
-        let drawn = h.acct.drawn();
-        let Heaps { promise, acct, .. } = h;
+        let drawn = acct().drawn();
+        let Heaps { promise, .. } = h;
         let mut frames = Inline {
-            acct,
             class: class_here(),
             promised: true,
             build: true,
             pool: true,
         };
         let got = promise.alloc(&mut DirectMem, &mut frames, class);
-        settle(h, drawn);
+        settle(drawn);
         got.map(|a| a as usize)
     })
 }
@@ -445,10 +445,9 @@ fn promise_alloc(class: usize) -> Option<usize> {
 /// Give an object back to the promise's pool (it was one: its slab's header says so), whoever frees it. Interrupts are off.
 fn promise_free(addr: usize) {
     with_heaps(|h| {
-        let drawn = h.acct.drawn();
-        let Heaps { promise, acct, .. } = h;
+        let drawn = acct().drawn();
+        let Heaps { promise, .. } = h;
         let mut frames = Inline {
-            acct,
             class: Class::R,
             promised: false,
             build: false,
@@ -460,7 +459,7 @@ fn promise_free(addr: usize) {
         {
             SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
         }
-        settle(h, drawn);
+        settle(drawn);
     });
 }
 
@@ -471,10 +470,9 @@ pub fn return_magazines() {
     let mag = &crate::percpu::this().magazines;
     crate::census::refill_begin(); // (LA1: a drain of this hart's magazines)
     with_heaps(|h| {
-        let drawn = h.acct.drawn();
-        let Heaps { slab, acct, .. } = h;
+        let drawn = acct().drawn();
+        let Heaps { slab, .. } = h;
         let mut frames = Inline {
-            acct,
             class: Class::R,
             promised: false,
             build: false,
@@ -488,7 +486,7 @@ pub fn return_magazines() {
                 }
             }
         }
-        settle(h, drawn);
+        settle(drawn);
     });
     crate::census::refill_end();
     irq::restore(was);
@@ -518,10 +516,9 @@ fn small_free(addr: usize) {
     if !unsafe { mag.push(class, addr) } {
         crate::census::refill_begin(); // (LA1: a drain of this hart's magazine)
         with_heaps(|h| {
-            let drawn = h.acct.drawn();
-            let Heaps { slab, acct, .. } = h;
+            let drawn = acct().drawn();
+            let Heaps { slab, .. } = h;
             let mut frames = Inline {
-                acct,
                 class: Class::R,
                 promised: false,
                 build: false,
@@ -540,7 +537,7 @@ fn small_free(addr: usize) {
             if slab.free(&mut DirectMem, &mut frames, addr as u64).is_err() {
                 SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
             }
-            settle(h, drawn);
+            settle(drawn);
         });
         crate::census::refill_end();
     }
@@ -552,19 +549,19 @@ fn small_free(addr: usize) {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: order <= MAX_ORDER, so 2^order frames fit a usize; run_frames counts frames the heap holds
 fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option<u64> {
     let n = 1u64 << order;
-    let drawn = h.acct.drawn();
+    let drawn = acct().drawn();
     let paid = if promised {
         PROMISE_MOVED.store(true, Ordering::Relaxed);
-        Some(h.acct.pay_promised(n))
+        Some(acct().pay_promised(n))
     } else {
-        h.acct.pay(n, class)
+        acct().pay(n, class)
     };
     let got = paid.and_then(|paid| {
         let p = promise_take(paid, || {
             crate::kmem::run_take(order, class_for(paid, class))
         });
         if p.is_none() {
-            h.acct.unpay(n, paid);
+            acct().unpay(n, paid);
         } else {
             note_take(n, building_here(), paid);
         }
@@ -573,7 +570,7 @@ fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option
     if got.is_some() {
         h.run_frames += 1usize << order;
     }
-    settle(h, drawn);
+    settle(drawn);
     got
 }
 
@@ -603,45 +600,34 @@ fn large_alloc(layout: Layout) -> *mut u8 {
     );
     #[cfg(debug_assertions)]
     run_rules(order, layout.size());
-    let hint = HEADROOM_HINT.load(Ordering::Relaxed) as u64;
     let low = HEADROOM_LOW as u64;
-    let pfn = if (hint < n || (hint < n + low && !headroom_backing_off())) && may_take_jobs() {
-        // (too little headroom for the run with the low mark left after it, and this hart may take `JOBS`: what is lacking, up to the
-        // target after the run, is charged in the same section as the take, so the frame ledger's audit, which holds `JOBS` and `HEAP`, sees
-        // both or neither; as far as the commit allows, so a refusal is the commit's; and the low mark is left for the holds of `JOBS` and
-        // the locks after it, which cannot charge, OD227 point 7)
-        let mut jobs_g = crate::kmem::jobs();
-        let jobs = jobs_g.jobs();
-        let p = with_heaps(|h| {
-            let want = h.acct.shortfall(n + HEADROOM_TARGET as u64);
+    // (too little headroom for the run with the low mark left after it: what is lacking, up to the target after the run, is charged in the
+    // same section of `HEAP` as the take, so no other take of headroom comes between the two; as far as the commit allows, so a refusal is the
+    // commit's. LGS2, OD341: the charge is the machine's, with no lock, so any hart may make it, whatever it holds (OD227's low mark for the
+    // holds of `JOBS` is no longer needed), and it is one move, which the frame ledger's audit waits out)
+    let pfn = with_heaps(|h| {
+        let have = acct().ordinary();
+        if have < n || (have < n + low && !headroom_backing_off()) {
+            let want = acct().shortfall(n + HEADROOM_TARGET as u64);
             if want > 0 {
+                let drawn = acct().drawn();
                 let paid = if CHARGED {
-                    jobs.charge_heap_upto(h.acct.ordinary(), want)
+                    crate::kmem::machine().heap_top_up(want)
                 } else {
+                    acct().top_up(want);
                     want
                 };
-                let drawn = h.acct.drawn();
-                h.acct.top_up(paid);
-                settle(h, drawn);
+                settle(drawn);
                 if paid < want {
                     HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
                 }
-                if h.acct.ordinary() < n {
+                if acct().ordinary() < n {
                     CHARGES_REFUSED.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            let p = take_run(h, order, class, promised);
-            // (the run took headroom: the float follows, under the same hold)
-            if CHARGED {
-                jobs.set_heap_float(h.acct.ordinary());
-            }
-            p
-        });
-        drop(jobs_g);
-        p
-    } else {
-        with_heaps(|h| take_run(h, order, class, promised))
-    };
+        }
+        take_run(h, order, class, promised)
+    });
     irq::restore(was);
     let Some(pfn) = pfn else {
         return core::ptr::null_mut();
@@ -667,10 +653,10 @@ fn large_free(ptr: *mut u8, layout: Layout) {
     crate::bkl::check_use(klock::Class::Heap);
     with_heaps(|h| {
         if crate::kmem::run_give(pfn, order) {
-            let drawn = h.acct.drawn();
+            let drawn = acct().drawn();
             h.run_frames -= 1usize << order;
-            h.acct.give_back(1u64 << order);
-            settle(h, drawn);
+            acct().give_back(1u64 << order);
+            settle(drawn);
         } else {
             SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
         }
@@ -891,7 +877,8 @@ fn run_rules(order: usize, size: usize) {
         .transient_depth
         .load(Ordering::Relaxed)
         != 0;
-    match run_rule(order, transient, class_here() == Class::R, may_take_jobs(), HEADROOM_LOW) {
+    // (LGS2: every hart may charge the commit, so no class-R run is paid from the headroom alone: the rule's third case cannot arise)
+    match run_rule(order, transient, class_here() == Class::R, true, HEADROOM_LOW) {
         Ok(()) => {}
         Err(RunBreak::AboveOrder) => panic!(
             "a heap run of order {order} ({size} bytes) outside heap::transient: a table that grows as one block past the stated order (OD227 point 7) {}",
@@ -928,8 +915,8 @@ pub fn locked<R>(f: impl FnOnce(Held) -> R) -> R {
     with_heaps(|h| {
         f(Held {
             run_frames: h.run_frames,
-            headroom: usize::try_from(h.acct.headroom()).unwrap_or(usize::MAX),
-            drawn: usize::try_from(h.acct.drawn()).unwrap_or(usize::MAX),
+            headroom: usize::try_from(acct().headroom()).unwrap_or(usize::MAX),
+            drawn: usize::try_from(acct().drawn()).unwrap_or(usize::MAX),
             frames_held: h.slab.frames() + h.promise.frames() + h.run_frames,
         })
     })
@@ -959,14 +946,22 @@ pub fn inline_stats() -> (u64, u64) {
     )
 }
 
-/// Frames of ordinary charged headroom now (a hint: read without the lock).
+/// Frames of ordinary charged headroom now (the account's word, read with no lock; 0 before the heap is ready).
 pub fn headroom() -> usize {
-    HEADROOM_HINT.load(Ordering::Relaxed)
+    if READY.load(Ordering::Acquire) {
+        ordinary()
+    } else {
+        0
+    }
 }
 
-/// Frames of headroom kept for promised index leaves now (OD228; a hint: read without the lock).
+/// Frames of headroom kept for promised index leaves now (OD228; the account's word, read with no lock).
 pub fn promised() -> usize {
-    PROMISED_HINT.load(Ordering::Relaxed)
+    if READY.load(Ordering::Acquire) {
+        usize::try_from(acct().promised()).unwrap_or(usize::MAX)
+    } else {
+        0
+    }
 }
 
 /// Frames taken for promised builds since boot, and those of them not paid from the promise (OD229, `debug_stat` 261, 262).
@@ -979,7 +974,10 @@ pub fn promise_takes() -> (u64, u64) {
 
 /// Frames drawn from the class-N reserve now, and the most ever drawn at once (`debug_stat` 253, 254).
 pub fn drawn() -> (u64, u64) {
-    with_heaps(|h| (h.acct.drawn(), h.acct.drawn_most()))
+    if !READY.load(Ordering::Acquire) {
+        return (0, 0);
+    }
+    (acct().drawn(), acct().drawn_most())
 }
 
 /// The frames the heap holds (slabs and runs), read under its lock (`debug_stat` 239).
@@ -1031,8 +1029,8 @@ fn headroom_wants_service() -> bool {
     if !READY.load(Ordering::Relaxed) {
         return false;
     }
-    let h = HEADROOM_HINT.load(Ordering::Relaxed);
-    let owed = h < HEADROOM_LOW || DRAWN_HINT.load(Ordering::Relaxed) != 0;
+    let h = ordinary();
+    let owed = h < HEADROOM_LOW || acct().drawn() != 0;
     (owed && !headroom_backing_off()) || h > HEADROOM_HIGH
 }
 
@@ -1050,151 +1048,168 @@ pub fn service() {
 
 /// Settle the heap's charge (OD223, OD225): what was drawn from the class-N reserve is charged to `Own::Heap` as far as the commit allows (it
 /// is then no longer the reserve's), and the headroom is brought to [`HEADROOM_TARGET`]: what is missing charged, as far as the commit allows,
-/// or what is above the target credited. Under `JOBS` and then `HEAP`, with the charge or credit and the account's change in the same section,
-/// so the frame ledger's audit (which holds both) sees both or neither.
+/// or what is above the target credited. With no lock (LGS2, OD341): each transfer between the commit and the account is one move of the
+/// machine's (`kcore::machine::Machine::heap_top_up` and its kin), which the frame ledger's audit waits out; one hart settles at a time (a
+/// hart that finds another settling leaves it to that one).
 fn rebalance_headroom() {
-    let mut jobs_g = crate::kmem::jobs();
-    let jobs = jobs_g.jobs();
-    with_heaps(|h| rebalance(h, jobs));
-    drop(jobs_g);
+    rebalance(false);
 }
 
-/// OD227: `JOBS` was just taken on this hart (`kmem::jobs`, or a memory session's tail, before anything after it): a headroom below its low
-/// mark or a draw on the class-N reserve is settled here, with that hold, as a safe point would settle it. So a long call that holds memory
-/// locks section after section (a program's load, a large write) finds its headroom topped up at each, where an allocation under `JOBS`
-/// could not charge what it lacks itself. `HEAP` comes after `JOBS` in the order; nothing after `JOBS` is held yet.
-pub fn at_jobs(jobs: &mut kcore::job::Jobs) {
+/// One hart settles at a time (`rebalance`): set while one does.
+static REBALANCING: AtomicBool = AtomicBool::new(false);
+
+/// OD227: `JOBS` was just taken on this hart (`kmem::jobs`, or a memory session's tail): a headroom below its low mark or a draw on the
+/// class-N reserve is settled here, as a safe point would settle it, so a long call that holds memory locks section after section finds its
+/// headroom topped up at each. No lock is taken (LGS2): the account and the commit are the machine's atomics.
+pub fn at_jobs() {
     if !READY.load(Ordering::Relaxed) {
         return;
     }
-    let h = HEADROOM_HINT.load(Ordering::Relaxed);
-    // (OD308: the pressure input's float is the headroom as of this take: the heap used it without `JOBS` since the last one)
-    if CHARGED {
-        jobs.set_heap_float(h as u64);
-    }
-    let owed = h < HEADROOM_LOW || DRAWN_HINT.load(Ordering::Relaxed) != 0;
-    // (a surplus, a large run just freed, is credited here too, so a commit later in the same call is not refused for it)
-    // (OD308, review: the input counts the headroom at its target, so a commit that is short of room must be able to take the surplus above the target back
-    // as commit, or CRITICAL is unreachable while the heap rests between its target and its high mark; the credit moves no level)
-    let short = CHARGED
-        && h > HEADROOM_TARGET
-        && jobs.commit_room() < h.saturating_sub(HEADROOM_TARGET) as u64;
-    if (owed && !headroom_backing_off()) || h > HEADROOM_HIGH || short {
-        with_heaps(|h| rebalance(h, jobs));
-    }
-}
-
-/// The end of a memory section that holds `JOBS` (`vmofam`, nothing after it held but `FRAME`; OD228): the commit the section charged for
-/// promised index leaves (`Jobs::take_heap_grant`) becomes the heap's promised headroom, the promised part is set to what the machine's VMOs
-/// are now promised (`vmofam::promised_bytes`, the families' totals: what touches built or calls gave back is ordinary headroom again), and the
-/// headroom is settled as `at_jobs` would settle it.
-pub fn at_section_end(jobs: &mut kcore::job::Jobs) {
-    if !READY.load(Ordering::Relaxed) {
-        return;
-    }
-    let was = irq::save_and_disable();
-    with_heaps(|h| {
-        let drawn = h.acct.drawn();
-        h.acct.grant(jobs.take_heap_grant());
-        set_promised_in(h);
-        settle(h, drawn);
+    acct_path(|| {
+        let h = ordinary();
+        let owed = h < HEADROOM_LOW || acct().drawn() != 0;
+        // (a surplus, a large run just freed, is credited here too, so a commit later in the same call is not refused for it)
+        // (OD308, review: the input counts the headroom at its target, so a commit that is short of room must be able to take the surplus above
+        // the target back as commit, or CRITICAL is unreachable while the heap rests between its target and its high mark; the credit moves no
+        // level. The room is the counter's estimate, below the exact room by the harts' stock: a credit made a little early)
+        let short = CHARGED && h > HEADROOM_TARGET && {
+            let c = crate::kmem::machine().commit();
+            c.limit().saturating_sub(c.charged()) < h.saturating_sub(HEADROOM_TARGET) as u64
+        };
+        if (owed && !headroom_backing_off()) || h > HEADROOM_HIGH || short {
+            rebalance(false);
+        }
     });
-    at_jobs(jobs);
-    irq::restore(was);
+}
+
+/// The end of a memory section that holds `JOBS` (`vmofam`; OD228): the commit the section charged for promised index leaves (the machine's
+/// grant, `Jobs::charge_heap_grant`) becomes the heap's promised headroom, the promised part is set to what the machine's VMOs are now promised
+/// (`vmofam::promised_bytes`, the families' totals: what touches built or calls gave back is ordinary headroom again), and the headroom is
+/// settled as `at_jobs` would settle it. No lock is taken (LGS2).
+pub fn at_section_end() {
+    if !READY.load(Ordering::Relaxed) {
+        return;
+    }
+    acct_path(|| {
+        let drawn = acct().drawn();
+        if crate::kmem::machine().take_heap_grant() != 0 {
+            PROMISE_MOVED.store(true, Ordering::Relaxed);
+        }
+        set_promised();
+        settle(drawn);
+    });
+    at_jobs();
 }
 
 /// The end of a memory section that did not take `JOBS` but whose promises moved (a fault built a promised leaf, T311): the promised part set
-/// as `at_section_end` sets it, under `HEAP` alone (a section without `JOBS` charged no grant).
+/// as `at_section_end` sets it, with no lock (a section without `JOBS` charged no grant).
 pub fn at_section_end_unledgered() {
     if !READY.load(Ordering::Relaxed) {
         return;
     }
-    let was = irq::save_and_disable();
-    with_heaps(|h| {
-        let drawn = h.acct.drawn();
-        set_promised_in(h);
-        settle(h, drawn);
-    });
-    irq::restore(was);
+    acct_path(set_promised);
 }
 
-/// The promised part set from the families' promises (`vmofam::promised_bytes`), read here under `HEAP`: sections of unrelated families end
-/// at once (T311), and the last to set it reads every change published before (each section publishes its family's promise before it sets
-/// the part), so the part never ends below what the promises need. A setting that reads a promise not yet lowered by a build under way keeps
-/// that build's share once more, until its own section's end: more promised headroom, never less.
-fn set_promised_in(h: &mut Heaps) {
-    h.acct.set_promised(
+/// The promised part set from the families' promises (`vmofam::promised_bytes`): sections of unrelated families end at once (T311), so each
+/// setting reads the promises again after it and sets the part again if they moved meanwhile; a section publishes its family's promise
+/// before it sets the part, so the last setting of all is made from a reading taken after every publication, and the part never ends below
+/// what the promises need. A setting that reads a promise not yet lowered by a build under way keeps that build's share once more, until its
+/// own section's end: more promised headroom, never less.
+fn set_promised() {
+    let want = || {
         kcore::pagemap::promise_frames(crate::vmofam::promised_bytes())
-            .saturating_add(kcore::heapacct::PROMISE_SLACK),
-    );
+            .saturating_add(kcore::heapacct::PROMISE_SLACK)
+    };
     PROMISE_MOVED.store(false, Ordering::Relaxed);
+    let mut units = want();
+    loop {
+        acct().set_promised(units);
+        let again = want();
+        if again == units {
+            break;
+        }
+        units = again;
+    }
 }
 
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `paid <= want`
-fn rebalance(h: &mut Heaps, jobs: &mut kcore::job::Jobs) {
-    let drawn = h.acct.drawn();
-    // (a grant for promised index leaves not yet handed over is the heap's now: OD228; the next section end sets the promised part from it)
-    let grant = jobs.take_heap_grant();
-    if grant != 0 {
-        h.acct.grant(grant);
-        PROMISE_MOVED.store(true, Ordering::Relaxed);
-    }
-    let mut short = false;
-    let target = HEADROOM_TARGET as u64;
-    // (a surplus is credited first: the commit it gives back pays for the repay of what was drawn, which a full commit would otherwise refuse, T343 review)
-    let over = h.acct.ordinary();
-    if over > target {
-        let given = h.acct.surplus(target);
-        if CHARGED && given > 0 {
-            jobs.credit_heap(over, given);
+/// The settling itself (see [`rebalance_headroom`]). `wait`: wait for another hart's to end and settle after it (a self-test that needs the
+/// headroom at its target); else leave it to that hart.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: `paid <= want`, `have < target` where subtracted
+fn rebalance(wait: bool) {
+    while REBALANCING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        if !wait {
+            return;
         }
+        core::hint::spin_loop();
     }
-    if drawn > 0 {
-        let paid = if CHARGED {
-            jobs.charge_own_upto(kcore::job::Own::Heap, drawn)
-        } else {
-            drawn
-        };
-        h.acct.repay(paid);
-        short |= paid < drawn;
-    }
-    let have = h.acct.ordinary();
-    if have < target {
-        let want = target - have;
-        let paid = if CHARGED {
-            jobs.charge_heap_upto(have, want)
-        } else {
-            want
-        };
-        h.acct.top_up(paid);
-        if paid < want {
-            HEADROOM_REFUSED.fetch_add(1, Ordering::Relaxed);
-            short = true;
+    acct_path(|| {
+        let m = crate::kmem::machine();
+        let a = m.heap();
+        let drawn = a.drawn();
+        // (a grant for promised index leaves not yet handed over is the heap's now: OD228; the next section end sets the promised part from it)
+        if m.take_heap_grant() != 0 {
+            PROMISE_MOVED.store(true, Ordering::Relaxed);
         }
-    } else if CHARGED {
-        // (nothing to move: the float is the headroom as it stands, for a safe point that took `JOBS` itself, OD308)
-        jobs.set_heap_float(have);
-    }
-    if short {
-        HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
-    } else {
-        // (a charge that went through, or a credit: a reason to try again)
-        HEADROOM_REFUSED_AT.store(0, Ordering::Relaxed);
-    }
-    settle(h, drawn);
+        let mut short = false;
+        let target = HEADROOM_TARGET as u64;
+        // (a surplus is credited first: the commit it gives back pays for the repay of what was drawn, which a full commit would otherwise
+        // refuse, T343 review)
+        if a.ordinary() > target {
+            if CHARGED {
+                m.heap_surplus(target);
+            } else {
+                a.surplus(target);
+            }
+        }
+        let owe = a.drawn();
+        if owe > 0 {
+            let paid = if CHARGED {
+                m.heap_repay(owe)
+            } else {
+                a.repay(owe);
+                owe
+            };
+            short |= paid < owe;
+        }
+        let have = a.ordinary();
+        if have < target {
+            let want = target - have;
+            let paid = if CHARGED {
+                m.heap_top_up(want)
+            } else {
+                a.top_up(want);
+                want
+            };
+            if paid < want {
+                HEADROOM_REFUSED.fetch_add(1, Ordering::Relaxed);
+                short = true;
+            }
+        }
+        if short {
+            HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
+        } else {
+            // (a charge that went through, or a credit: a reason to try again)
+            HEADROOM_REFUSED_AT.store(0, Ordering::Relaxed);
+        }
+        settle(drawn);
+    });
+    REBALANCING.store(false, Ordering::Release);
 }
 
 /// Top the headroom up to its target now, whatever its low mark says (the boot self-test `slabs_refill_inline_without_a_pool`, which needs the
-/// units for its burst to be there rather than left by the tests before it). Takes `JOBS`; the caller holds no memory lock.
+/// units for its burst to be there rather than left by the tests before it). Takes no lock but `PALLOC` (LGS2).
 pub fn top_up_headroom() {
-    crate::bkl::section(rebalance_headroom);
+    rebalance(true);
 }
 
 /// The frame allocator and the job ledger exist (`kmem::init`): the heap's first headroom is charged and from here every allocation is a slab
 /// object or a run; the early-boot arena serves no more.
 pub fn init_frames() {
     crate::bkl::section(|| {
-        rebalance_headroom(); // (the slabs' first frames are paid for)
+        rebalance(true); // (the slabs' first frames are paid for)
         READY.store(true, Ordering::Release);
     });
 }

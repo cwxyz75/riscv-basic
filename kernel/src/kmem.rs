@@ -150,8 +150,8 @@ fn class_for(l: &Leaf, n: usize) -> Class {
 }
 
 /// The class-N reserve in frames (OD223, T271 PR B; `kcore::limits::class_n_reserve_frames`), set once by the frame ledger's `init` (0 until
-/// then: nothing is refused at the leaf before the commit limit exists), and the frames the heap has drawn from it (`heap`'s account, set under
-/// `HEAP` as it changes). The leaf's floor is the first less the second, so a class-R take a commit promised is never refused for a frame class
+/// then: nothing is refused at the leaf before the commit limit exists), and the frames the heap has drawn from it (the machine's heap account,
+/// read under `PALLOC` by [`set_heap_drawn`] after each change of it). The leaf's floor is the first less the second, so a class-R take a commit promised is never refused for a frame class
 /// N took (J6 L4).
 static CLASS_N_RESERVE: AtomicU64 = AtomicU64::new(0);
 static HEAP_DRAWN: AtomicU64 = AtomicU64::new(0);
@@ -176,10 +176,14 @@ pub fn class_n_reserve() -> u64 {
     CLASS_N_RESERVE.load(Ordering::Acquire)
 }
 
-/// The heap drew from the class-N reserve or paid it back: `drawn` frames are out (called under `HEAP`, `PALLOC` after it).
-pub fn set_heap_drawn(drawn: u64) {
-    HEAP_DRAWN.store(drawn, Ordering::Release);
-    with_leaf(apply_floor);
+/// The heap drew from the class-N reserve or paid it back (`PALLOC` after `HEAP` where that is held): the drawn frames are read from the
+/// machine's heap account **under `PALLOC`** (LGS2: the account changes with no lock, on any hart), so the last of two calls sets the floor
+/// from the account as it stands after both changes.
+pub fn set_heap_drawn() {
+    with_leaf(|l| {
+        HEAP_DRAWN.store(machine().heap().drawn(), Ordering::Release);
+        apply_floor(l);
+    });
 }
 
 /// A run of `2^order` frames for the kernel heap (`palloc::RunLeaf`, one take of `PALLOC`): every frame held by the heap, the first frame's
@@ -798,6 +802,10 @@ impl kcore::job::JobsAt for LazyJobs {
         job_heads()
     }
 
+    fn machine(&self) -> &kcore::machine::Machine {
+        machine()
+    }
+
     fn with(&mut self, f: &mut dyn FnMut(&mut kcore::job::Jobs)) {
         match self.held.as_mut() {
             Some(g) => f(g.jobs()),
@@ -845,6 +853,100 @@ pub fn job_heads_shared() -> alloc::sync::Arc<kcore::jobhead::JobHeads> {
     }
 }
 
+/// The machine's state (LGS2, OD341, `kcore::machine`): the commit counter, the heap's account, the swap maps, the kernel's own charges, read
+/// and changed with no lock. A share of the ledger's, kept for good when the ledger is made at boot (`init`), as the job heads are.
+static MACHINE: core::sync::atomic::AtomicPtr<kcore::machine::Machine> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The machine's state, with no lock: made in `init`, before the heap leaves its early-boot arena and before anything charges.
+#[allow(clippy::expect_used)] // INVARIANT: `init` stores the pointer before anything that reaches the machine's state runs
+pub fn machine() -> &'static kcore::machine::Machine {
+    let p = MACHINE.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is null or points into an `Arc` of which `init` leaked one share, so the state is never freed; it is only read
+    // through `&` (its fields are atomics).
+    unsafe { p.as_ref() }.expect("the machine's state is made with the ledger at boot")
+}
+
+/// The commit counter's cells (`kcore::commit::Harts`): each hart's `PerHart::commit_stock`, the hart's dense index its place.
+struct KernelHarts;
+
+impl kcore::commit::Harts for KernelHarts {
+    fn here(&self) -> usize {
+        crate::percpu::this().index.load(Ordering::Relaxed)
+    }
+    fn cell(&self, i: usize) -> Option<&AtomicU64> {
+        (i < crate::percpu::count()).then(|| &crate::percpu::hart(i).commit_stock)
+    }
+    fn count(&self) -> usize {
+        crate::percpu::count()
+    }
+}
+
+/// The swap areas' bitmaps (`kcore::swapmap::SwapStore`): a block of words on the heap for each place, its address and length kept in
+/// atomics. `kcore::swapmap` makes a place's block at an attach (serialised with deaths by the job ledger's lock), reads it only while it
+/// holds a use of the area there, and frees it only from the holder of the area's last use, so a block is never freed while it is read.
+struct KernelStore {
+    blocks: [core::sync::atomic::AtomicPtr<AtomicU64>; kcore::swapmap::SWAP_AREAS_MAX],
+    lens: [AtomicUsize; kcore::swapmap::SWAP_AREAS_MAX],
+}
+
+impl KernelStore {
+    const fn new() -> KernelStore {
+        KernelStore {
+            blocks: [const { core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()) };
+                kcore::swapmap::SWAP_AREAS_MAX],
+            lens: [const { AtomicUsize::new(0) }; kcore::swapmap::SWAP_AREAS_MAX],
+        }
+    }
+}
+
+impl kcore::swapmap::SwapStore for KernelStore {
+    fn make(&self, i: usize, words: usize) -> bool {
+        let (Some(b), Some(l)) = (self.blocks.get(i), self.lens.get(i)) else {
+            return false;
+        };
+        let mut v: alloc::vec::Vec<AtomicU64> = alloc::vec::Vec::new();
+        // (an area's map is as large as its slots ask: a refusal is the attach's NO_MEMORY)
+        if v.try_reserve_exact(words).is_err() {
+            return false;
+        }
+        v.extend((0..words).map(|_| AtomicU64::new(0)));
+        let block = alloc::boxed::Box::into_raw(v.into_boxed_slice());
+        let old = b.swap(block.cast::<AtomicU64>(), Ordering::AcqRel);
+        l.store(words, Ordering::Release);
+        debug_assert!(old.is_null(), "a swap place made twice");
+        true
+    }
+
+    fn words(&self, i: usize) -> &[AtomicU64] {
+        let (Some(b), Some(l)) = (self.blocks.get(i), self.lens.get(i)) else {
+            return &[];
+        };
+        let p = b.load(Ordering::Acquire);
+        if p.is_null() {
+            return &[];
+        }
+        // SAFETY: `p` is the block `make` leaked for place `i`, of `lens[i]` words (stored before the swap map published the area, which the
+        // caller's use of the area was taken from), and the caller holds a use of the area, so `free` has not run and cannot run until the use is
+        // dropped: the words are live for the borrow, and are only reached through `&` (atomics).
+        unsafe { core::slice::from_raw_parts(p, l.load(Ordering::Acquire)) }
+    }
+
+    fn free(&self, i: usize) {
+        let (Some(b), Some(l)) = (self.blocks.get(i), self.lens.get(i)) else {
+            return;
+        };
+        let p = b.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if p.is_null() {
+            return;
+        }
+        let len = l.swap(0, Ordering::AcqRel);
+        // SAFETY: `p` and `len` are the block `make` leaked as a boxed slice of `len` words; the swap above took it out of the store, and the
+        // caller took the area's last use (or found none at its death), so no reference into it is live.
+        drop(unsafe { alloc::boxed::Box::from_raw(core::ptr::slice_from_raw_parts_mut(p, len)) });
+    }
+}
+
 /// A lazy ledger (`LazyJobs`): `JOBS` taken at each charge or credit, not now.
 pub fn lazy_jobs() -> LazyJobs {
     LazyJobs::new()
@@ -855,7 +957,8 @@ pub fn lazy_jobs() -> LazyJobs {
 pub fn jobs() -> JobsRef {
     let mut g = jobs_lock(false);
     if let Some(j) = g.as_mut() {
-        crate::heap::at_jobs(j); // (OD227: the heap's headroom settled with this hold, if it is low)
+        let _ = j;
+        crate::heap::at_jobs(); // (OD227: the heap's headroom settled at this take, if it is low; LGS2: with no lock of its own)
     }
     // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
     // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
@@ -1188,7 +1291,19 @@ pub fn init() {
         kcore::kwindow::user_slots((memory_frames as u64).saturating_mul(PAGE_SIZE)) as usize,
     )
     .dma_total_pages;
-    let ledger = kcore::job::Jobs::new();
+    // (LGS2, OD341: the machine's state, one share kept for good for the paths that take no ledger lock, `machine`; the pressure input is
+    // noted in the frame ledger's cell from here, as UNLIMITED until the limit is set at the end of boot)
+    let machine = alloc::sync::Arc::new(kcore::machine::Machine::new(
+        alloc::boxed::Box::new(KernelHarts),
+        kcore::commit::BATCH,
+        alloc::boxed::Box::new(KernelStore::new()),
+        Some(&crate::ledger::PRESSURE),
+    ));
+    MACHINE.store(
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&machine)).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+    let ledger = kcore::job::Jobs::with_machine(machine);
     // (JBO1: the job heads, one share kept for good, read with no lock: `job_heads`)
     JOB_HEADS.store(
         alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(ledger.heads_shared())).cast_mut(),

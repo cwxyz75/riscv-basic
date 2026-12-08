@@ -849,6 +849,8 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         295 => kcore::swap::counts().3,
         296 => crate::kmem::jobs().jobs().swap_used(),
         297 => crate::ledger::swap_pages(),
+        // (LGS2) the takes of `HEAP` inside the heap's account paths since boot, over every hart: 0
+        354 => crate::heap::acct_takes(),
         _ => return None,
     })
 }
