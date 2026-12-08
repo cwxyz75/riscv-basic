@@ -21,6 +21,9 @@ refs: [MLK0, OD315, OD276, OD213, T305, T317, KERNEL-V1-SPEC, docs/prompts/sync-
     (review M8): until OMM4 the dying queue and the notice queue are consumed by `calls::cow_sync`'s `drain_dying` and `send_notices` on the call
     tails (path `call_tail_drain`), and from OMM4 by ODV1's memory worker (path `memory_worker`; the drain is also popped by its helpers, ODV1 1.4); the
     reclaim and swap queues by the passes: the idle loop's (path `idle`) and those a refused call runs (`retry_after_reclaim`, `swap_make_room`).
+    And one more consumer of the dying queue: **a teardown's own `drain_dying()`** (`kernel/src/user/lifecycle.rs:493`), which this PR wraps in
+    `census::enter_off(CALL_TAIL_DRAIN)` as `cow_sync` wraps its own, so its takes are on `call_tail_drain` (not on the teardown's path); OMM4 replaces
+    the call with a queue of `DRAIN_WORK`.
   - Family tags come from a per-hart cache, refilled in batches.
   - `VMOSTORE` remains only for those consumers and for tag refills.
 - **The pager-need slots** (one per thread, `kcore::pager::NeedSlots`) are per-thread state and need no store lock.
@@ -33,7 +36,11 @@ call short of room helping the background reclaim).
 
 **Allow-list (review M7).** Every `VMOSTORE` row labelled `to go: MLK3` (64) leaves in this PR, **except** the consumers' paths:
 `VMOSTORE call_tail_drain` relabelled `to go: OMM4` (the drain and notices move to the memory worker there, and the row becomes `memory_worker`,
-exception 2), `VMOSTORE idle` relabelled `exception 2` (the idle loop's background passes), and `VMOSTORE reclaim_pass` added (exception 2, above).
+exception 2), `VMOSTORE idle` relabelled `exception 2` (the idle loop's background passes), `VMOSTORE collector` (`exception 2`) and `VMOSTORE DEBUG_STAT`
+(`exception 4`), and `VMOSTORE reclaim_pass` added (exception 2, above). **The background and administrative rows kept** (re-review major 3; the same rule in MLK1 to MLK4): the class's rows on `idle` and `collector` are
+relabelled `exception 2` (background kernel threads: the idle loop's passes, trims and debug audit, the collector's sweep) and its `DEBUG_STAT` row
+`exception 4` (`debug_stat` is administrative, OD330 (2); its statistics readers are not made atomic). Any of them the gate never shows is pruned by
+ODL3, not here.
 `VMOSTORE boot` and `other_kernel_thread` keep `OD328`; tag refills are in the refill column. A `VMOSTORE` take the gate shows on any other path is a
 consumer on the wrong path: the PR moves it to one of these paths (with `census::enter_off`), it does not keep a row on a call.
 
@@ -45,7 +52,7 @@ consumer on the wrong path: the PR moves it to one of these paths (with `census:
   and `process_map` then `process_unmap` on two harts show zero `VMOSTORE` takes, apart from tag refills (at most one per batch).
 - The pager, swap, reclaim and copy-on-write suites stay green.
 - **The census is the check** for the class: the epic gate's census shows `VMOSTORE` outside the refill column only on `call_tail_drain`, `idle`,
-  `reclaim_pass`, `boot` and `other_kernel_thread`.
+  `collector`, `DEBUG_STAT`, `reclaim_pass`, `boot` and `other_kernel_thread`.
 - Kernel test `census_reclaim_pass_has_its_own_path` (beside `census_reap_has_its_own_path`): a refused commit's pass on `path_200` lands its takes on
   `reclaim_pass`, none on `path_200`.
 

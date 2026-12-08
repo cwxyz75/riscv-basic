@@ -83,14 +83,25 @@ section with `dispatch` and `dispatch_in`. `system_set_placement` (A13):
 **5. `hart_set_online` (A15, C5; P34, P35; LA6 Q7 answered).** **Q7: the pin is held by the hart's run-queue lock `RQ[v]`**, not by `OBJ0`:
 `Sched2::begin_offline` (`kcore/src/sched_smp.rs:427`) decides "a thread is pinned to `v`" under `RQ[v]`, which every creation of a thread pinned
 to `v` also takes (SFU3), and refuses then. `OBJ0` in `hart_change` (`kernel/src/thread.rs:832`) only orders the route evacuation against route
-placement. New: the `bkl::section` becomes a hold of **`AIA`** (SCHED-SMP-SPEC amendment 2026-12-08 (l), OD337 (3): `AIA` also orders a hart's going
-offline against route changes, on this administrative call), in this order (review minor 6): `begin_offline(v)` first (`RQ[v]` inside: `AIA` before
-`RQ`, legal); **only if it succeeded**, `aia::evacuate(v)` (ODV2's name; it asserts `AIA` is held). A refusal (a thread pinned to `v`, which a pin made
-after any earlier look can cause, since pins take `RQ[v]` and not `AIA`) therefore changes nothing, as `thread.rs:826` says; `offline_refused(v)` is no
-longer a separate look. Every route placement takes `AIA`, so none lands between `begin_offline` and the evacuation. **P34 closed by (a).**
-`CHANGING` stays. **P35** (`hart_idle_step`, `evacuate`, `forget_hart`: the draining hart's idle step against the call): the hart's state word is
-moved by the call under `AIA` before the evacuation, and the idle step reads it (`Acquire`) before it evacuates threads and forgets the hart, so the
-idle step's work starts only after the routes are gone (b). `forget_hart` (C5) walks the process table with ORG3's `next_at_or_after` under a pin,
+placement. New (re-review major 2): **`begin_offline` is split into a reserve and a commit** (with a cancel) in `kcore::sched_smp`, and the `bkl::section` becomes a hold of **`AIA`**
+(SCHED-SMP-SPEC amendment 2026-12-08 (l), OD337 (3): `AIA` also orders a hart's going offline against route changes, on this administrative call):
+1. **`offline_reserve(v)`**, under `RQ[v]` (inside the `AIA` hold: `AIA` before `RQ`, legal): refuse if a thread is pinned to `v` (today's check); else
+   set `leaving[v]` (a per-hart flag read under `RQ[v]`), which makes every later creation or move of a thread pinned to `v` refuse as it refuses for
+   an offline hart (SFU3's check, under the same `RQ[v]`). Nothing else changes: `v` stays online in the scheduler.
+2. **`aia::evacuate(v)`** (ODV2's name; it asserts `AIA` is held): the routes move off `v` **first**, as IOMMU-SPEC 8.5 says. If it answers
+   `NoMemory` ("with nothing changed, when the other harts have too few free identities", `aia.rs:810-816`): **`offline_cancel(v)`** clears
+   `leaving[v]` under `RQ[v]`, `AIA` is let go, and the call answers NO_MEMORY with nothing changed (`thread.rs:827`'s rule holds).
+3. **`offline_commit(v)`**, under `RQ[v]`: today's `begin_offline` state change (`online_count`, the `online` mask, `set_offline(true)`,
+   `online[v] = false`). It cannot refuse: no pin could be made since step 1.
+A pin made between today's `offline_refused` look and `begin_offline` can no longer slip in (step 1 is the one look, and it closes the door under the
+lock pins take), and a refusal at any step changes nothing. Every route placement takes `AIA`, so none lands between the evacuation and the commit.
+**P34 closed by (a).** `CHANGING` stays.
+
+**P35** (`hart_idle_step`, `evacuate`, `forget_hart`: the draining hart's idle step against the call). The idle step's work starts when the scheduler
+says `v` is offline (`!is_scheduler_online(hart())`, `thread.rs:740-758`), which is step 3, **after** the routes moved in step 2, all within the call's
+`AIA` hold; the idle step then evacuates threads and timers and runs `forget_hart`, none of which touches a route. So the idle step never runs while
+`v` still has routes, and a cancelled offline (step 2's NoMemory) never starts it: (a), by the order of the three steps under `AIA`.
+`forget_hart` (C5) walks the process table with ORG3's `next_at_or_after` under a pin,
 128 spaces per step, clearing `ran_on` bits (atomics): no `OBJ0`, so `OBJ0 idle` leaves (OMM4 relabelled it here).
 
 **6. The thread reports (H2).** `report_stall`, `stall_threads`, `dump_state` walk TTB1's table under a pin and read each record's user part with
@@ -103,7 +114,7 @@ a try-lock of its `THREAD` (a record whose lock is held is printed as "busy"): t
 
 **Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes and the review; each is part of this ticket.
 - **`hart_change`**: after ODV2 its `bkl::section` covers only the scheduler half; this ticket replaces it with the `AIA` hold of section 5 and calls
-  `aia::evacuate` (ODV2's name) after `begin_offline` succeeded.
+  `aia::evacuate` (ODV2's name) between `offline_reserve` and `offline_commit`, cancelling on its NoMemory.
 - **`idle`**: OMM4 relabelled `OBJ0 idle` `to go: OLF4`; it goes here (section 5).
 - **`object_call`**: ORG4 left its section for the arms of ODV2, ODV3, OMM3 and this ticket; this ticket's are the last, and it deletes the section
   (section 4).
@@ -124,6 +135,11 @@ a try-lock of its `THREAD` (a record whose lock is held is printed as "busy"): t
   exception object: zero `OBJ0` on those paths and on `object_cleanup` (census cells).
 - Suite: a `hart_set_online(v, false)` racing the creation of a thread pinned to `v`: either the offline is refused and every route is where it
   was, or it succeeds and the pinned creation is refused (review minor 6). 200 rounds at four harts.
+- Suite `a_hart_offline_short_of_identities_changes_nothing` (re-review major 2): with the other harts' interrupt identities used up (granted
+  vectors until `NoMemory`), `hart_set_online(v, false)` answers NO_MEMORY; then `hart_info` says `v` is online, a thread pinned to `v` can be made
+  and runs there, every route of `v` (`debug_stat` 148) is where it was, and a vector routed to `v` still fires there.
+- Host: `kcore/tests/sched2_smp_model.rs` gains reserve, cancel and commit against the old `begin_offline` as reference: a pin and a reserve race
+  so that exactly one wins; a cancel leaves the state as before the reserve. Negative control: a commit with no reserve (the pin slips in).
 - The suspend, exception, job, scheduling, hart-offline and `smp_tests` suites stay green.
 
 **Review.** **Fable**, in this PR. **PR.** One PR into `epic/obj0-lifecycle`.

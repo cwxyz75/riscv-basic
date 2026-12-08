@@ -37,7 +37,10 @@ refs: [MLK0, OD315, FC1, T255, T271, OD224, OD226, KERNEL-V1-SPEC, docs/prompts/
       `VMO_CREATE` keeps no `PALLOC` row), and a heap run above order 4 (none after MLK4).
 
 **Allow-list (review M7).** Every `PALLOC` row labelled `to go: MLK2` (65) leaves in this PR, **except** `PALLOC IODOMAIN_CREATE`, relabelled
-`exception 4` (a domain's contiguous root, owner answer 8). `PALLOC boot` and `other_kernel_thread` keep `OD328`. The frames of a drain or a free go
+`exception 4` (a domain's contiguous root, owner answer 8), and `PALLOC idle`, `collector` (`exception 2`) and `DEBUG_STAT` (`exception 4`). **The background and administrative rows kept** (re-review major 3; the same rule in MLK1 to MLK4): the class's rows on `idle` and `collector` are
+relabelled `exception 2` (background kernel threads: the idle loop's passes, trims and debug audit, the collector's sweep) and its `DEBUG_STAT` row
+`exception 4` (`debug_stat` is administrative, OD330 (2); its statistics readers are not made atomic). Any of them the gate never shows is pruned by
+ODL3, not here. `PALLOC boot` and `other_kernel_thread` keep `OD328`. The frames of a drain or a free go
 to the hart's cache (the refill column). A `PALLOC` take the gate shows on any other path means this PR is not done.
 
 **Acceptance, written first.**
@@ -49,6 +52,6 @@ to the hart's cache (the refill column). A `PALLOC` take the gate shows on any o
   once per refill batch.
 - The memory, swap, reclaim and pressure tests stay green.
 - **The census is the check** for the class: the epic gate's census shows `PALLOC` outside the refill column only on `IODOMAIN_CREATE`, `boot` and
-  `other_kernel_thread`.
+  `other_kernel_thread`, `idle`, `collector` and `DEBUG_STAT`.
 
 **Review.** **Fable**, in this PR. **PR.** One PR into `epic/mem-locks`.

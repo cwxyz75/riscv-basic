@@ -69,8 +69,9 @@ read under the family's lock only.
 
 ## Allow-list
 
-**`OBJ0 memory_wait`** (ORG5's path for a wait reached from inside a call) **leaves in this PR**: OMM1 took the pager waits off it and this ticket the
-fence. `fence_restart` runs under `memory_wait` too, so this PR also takes its sections out: `vmofam::take_need`/`put_need` with no section (MLK3's
+**The copying calls' rows leave in this PR** (10, which ORG4 relabelled `to go: OMM2`: `CHANNEL_WRITE`, `CHANNEL_READ`, `CHANNEL_READ_TXID`,
+`CHANNEL_CALL`, `SOCKET_WRITE`, `SOCKET_READ`, `PORT_QUEUE`, `PORT_WAIT_MANY`, `DEBUG_WRITE`, `OBJECT_SET_NAME`): OMM1 took their pager waits off
+`OBJ0` and this ticket the fence. `fence_restart` is on the same paths, so this PR also takes its sections out: `vmofam::take_need`/`put_need` with no section (MLK3's
 per-thread slots) and `bkl::section(killed_now)` as the lock-free `killed_now()` (ORG4). No call row leaves by itself (the fault path's full trap and the calls still
 hold `OBJ0` around these; OMM3). Sites:
 the entry point `enter@kernel/src/user/fence.rs` leaves the `OBJ0` entry-point list (it no longer takes the lock), and the `OBJ0`

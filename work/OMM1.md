@@ -113,8 +113,11 @@ LGS2's (atomic, on `main` since `ledger-scale`).
   (`pager_supply_finish`, `:289`). A waiter that looked before the move is linked before the ender's scan; one that looked after
   finds the page and does not link. The sleep is ODV1's `thread::wait_prepared(ready, register, deadline)` (the plan's one prepare-first sleep;
   no second is added): `register` is the link under the pager's `OBJ` above; `ready = node.result != 0 || own_cell.ending() & 1 != 0 ||
-  (in_call && thread::interrupt_pending_own())`: atomics only, no `TT`, no `OBJ0`. The 10 ms retry of an unsent request (`waits.rs:740`) stays;
-  its look at the claim is under the pager's `OBJ`, and it also looks for the pager's death (section 3).
+  (in_call && thread::interrupt_pending_own())`: atomics only, no `TT`, no `OBJ0`. **Every pager wait has a 10 ms deadline** (re-review major 4:
+  today only a wait with an unsent request has one, `waits.rs:738-746`, the rest wait to `u64::MAX`): each tick re-tries an unsent request (under the
+  pager's `OBJ`, as today) and looks for the pager's death (section 3). It costs one wake per waiting fault per 10 ms, which is little next to the
+  pager's own round trip. Chosen over a lift of the memory worker because it needs no new lift registration per waiting fault and answers the
+  waiter whatever the worker's priority and whoever else is running.
 - **P15 (a dead pager).** `alive = false` under the pager's `OBJ` before anything else of the death; a waiter, flusher or notice that
   finds it false answers `PEER_CLOSED` or drops the request. `end_obj` is never written after the `ktable` close: the claim reads
   `alive` under the lock, and destruction clears it before it closes the handle.
@@ -137,8 +140,8 @@ pagers through `next_closed_pager` (the pager table this ticket deletes).
   unpinned; the ledger's credits are LGS3's atomics; frames through the caches); then the `AREA_*` slot cleared. A peer that dies during the walk bumps
   the counter again and queues the item again (no loss). Cost: a walk of the pagers only after a pager's reader died, as ORG1's scan. **No `OBJ0`.**
   `notify()`'s `reap_closed_channels` is deleted (nothing runs on another call's tail).
-- **The waiters do not wait for the worker** (review M3: the memory worker runs at priority 8 with no lift for them): `pager_wait`'s 10 ms retry
-  tick also reads the end's PEER_CLOSED (`end_obj`, one `OBJ` take of the end after the pager's is let go); if it is set, the waiter ends its pager's
+- **The waiters do not wait for the worker** (review M3: the memory worker runs at priority 8 with no lift for them): `pager_wait`'s 10 ms tick
+  (every waiter has one, section 2 P7) reads the end's PEER_CLOSED (`end_obj`, one `OBJ` take of the end after the pager's is let go); if it is set, the waiter ends its pager's
   waits itself as above (`alive = false` under the pager's `OBJ`, the others woken) and queues `PAGER_DEATHS` for the area's I/O. A waiter or flusher
   whose own write finds the peer closed does the same. So a dead pager's waiter is answered within 10 ms of the death whatever the worker's priority.
 - **Its last handle went** (`user::destroyed`'s `Pager` arm, ORG1; M45): `ksys::pager::pager_destroyed` takes the body by value, does the above,
@@ -158,8 +161,8 @@ pagers through `next_closed_pager` (the pager table this ticket deletes).
 
 ## 5. Allow-list
 
-The calls' handle sections stay until OMM3, so no call row leaves here. **The pager waits leave ORG5's `memory_wait` path's `OBJ0`**: `pager_wait`
-and `pager_after_call` take none after this ticket; the row `OBJ0 memory_wait` stays for the fence (`to go: OMM2`). `notify`'s pager reap leaves
+The calls' handle sections stay until OMM3, so no call row leaves here. **The pager waits take no `OBJ0` after this ticket** (`pager_wait`,
+`pager_after_call`); the copying calls' rows that ORG4 relabelled `to go: OMM2` stay for their fence waits until OMM2. `notify`'s pager reap leaves
 `object_cleanup`. The `OBJ0` **Sites** count drops by the takes deleted, about 16, stated exactly in the PR: `wake_pager_waiters` (1), the pager reap
 (1), `user::destroyed`'s pager arm (1), `pager_wait`'s eight `any_state` and one `bkl::ensure` (9), `swap_make_room`'s swap reads (2).
 
@@ -175,8 +178,9 @@ and `pager_after_call` take none after this ticket; the row `OBJ0 memory_wait` s
   node as soon as its owner sees `result != 0`, and Miri finds no use after free.
 - **Suite** `pager_request_once_per_page_on_four_harts`: four threads on four harts fault the same absent page of a user pager's VMO;
   the pager reads exactly one request; all four resume. **Suite** `pager_death_runs_off_the_call_tail`: a pager's channel reader
-  closes while a thread on another hart waits; the waiter takes the PAGER exception within 100 ms (its 10 ms tick, whatever the worker's
-  priority: a hog thread at priority 20 runs on every hart meanwhile), and the census cells (`OBJ0`, `CHANNEL_READ`) and (`OBJ0`, `object_cleanup`)
+  closes while a thread on another hart waits **with its request already sent**; the waiter takes the PAGER exception within 100 ms (its 10 ms tick,
+  whatever the worker's priority: a hog thread at priority 20 runs on every hart meanwhile, and the waiting thread runs at priority 30, above the
+  hog, so that it, not the worker, is what the test measures), and the census cells (`OBJ0`, `CHANNEL_READ`) and (`OBJ0`, `object_cleanup`)
   do not move for a third, unrelated thread's 1,000 reads made meanwhile.
 - **Host model** `kcore/tests/dead_pager_scan.rs` (shuttle): pagers created and destroyed in two jobs while their ends die and the scan runs; every
   dead pager is found by the run that follows its bump, or by a waiter's tick; none is found twice. Negative control: the counter stored instead of

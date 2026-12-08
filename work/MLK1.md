@@ -29,9 +29,14 @@ refs: [MLK0, OD315, FC1, M1, M3, T271, KERNEL-V1-SPEC, docs/prompts/sync-scale.m
 - `publish`'s section-end take of `FRAME` (about line 719) goes; totals are per-hart counters summed on read.
 - `kcore/src/usercopy.rs`'s `resolve` then holds nothing global (it calls `mem.mm()` at about line 26).
 
-**Allow-list (review M7).** Every `FRAME` row labelled `to go: MLK1` (71) leaves in this PR, **except** `FRAME DEBUG_STAT`, relabelled `exception 4`
-(the audit and the leak oracle are `debug_stat` selectors; `debug_stat` is administrative, OD330 (2)). `FRAME boot` and `FRAME other_kernel_thread`
-keep `OD328`. A `FRAME` take the gate shows on any other path means this PR is not done. The Sites row's count falls by the sites removed (the PR
+**Allow-list (review M7).** Every `FRAME` row labelled `to go: MLK1` (71) leaves in this PR, **except** `FRAME DEBUG_STAT` (`exception 4`: the audit
+and the leak oracle are `debug_stat` selectors), `FRAME idle` (`exception 2`: the debug build's frame-ledger audit, which the idle loop runs when every
+sixteenth teardown asks, `kernel/src/thread.rs:641-648`, `ledger::debug_audit_if_asked`; it pauses the harts and takes `FRAME` once, as section 1 says;
+the gate's boots are debug builds, so the take is real; kept by design as the idle thread's background check, not removed) and `FRAME collector`
+(`exception 2`). `FRAME boot` and `FRAME other_kernel_thread` keep `OD328`. **The background and administrative rows kept** (re-review major 3; the same rule in MLK1 to MLK4): the class's rows on `idle` and `collector` are
+relabelled `exception 2` (background kernel threads: the idle loop's passes, trims and debug audit, the collector's sweep) and its `DEBUG_STAT` row
+`exception 4` (`debug_stat` is administrative, OD330 (2); its statistics readers are not made atomic). Any of them the gate never shows is pruned by
+ODL3, not here. A `FRAME` take the gate shows on any other path means this PR is not done. The Sites row's count falls by the sites removed (the PR
 states it).
 
 **Acceptance, written first.**
@@ -41,6 +46,6 @@ states it).
   `futex_wait` timeouts and 1,000 `vmo_read` calls of present pages show zero `FRAME` takes. Today there is one take per copy.
 - The leak oracle and the ledger audit (`kernel/src/ledger.rs`) still pass in the suite's end-of-run checks.
 - **The census is the check** for the class (the suite test is the fast signal): the epic gate's census shows `FRAME` only on `DEBUG_STAT`, `boot`
-  and `other_kernel_thread`.
+  and `other_kernel_thread`, `idle` and `collector`.
 
 **Review.** **Fable**, in this PR. **PR.** One PR into `epic/mem-locks`.

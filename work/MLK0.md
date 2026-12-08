@@ -46,8 +46,10 @@ It starts when `ledger-scale` has landed, so `JOBS` is already gone from the mem
 ## The epic's acceptance (the census when it closes)
 
 Every row labelled `to go: MLK1`, `MLK2`, `MLK3` or `MLK4` has left `docs/reference/LOCK-ALLOW.md`, except the named ones each child keeps with its
-label: `FRAME DEBUG_STAT` (exception 4, MLK1); `PALLOC IODOMAIN_CREATE` (exception 4, MLK2); `VMOSTORE call_tail_drain` (to go: OMM4),
-`VMOSTORE idle` (exception 2), `VMOSTORE reclaim_pass` and `OBJ0 reclaim_pass` (added by MLK3: exception 2 and to go: OMM4). The epic gate's census
+label: for each of `FRAME`, `PALLOC`, `VMOSTORE`, `HEAP` and `KSTACK`, its `idle` and `collector` rows (exception 2: background threads; `FRAME idle`
+is the debug ledger audit, `KSTACK idle` the trim) and its `DEBUG_STAT` row (exception 4); `PALLOC IODOMAIN_CREATE` (exception 4, MLK2);
+`VMOSTORE call_tail_drain` (to go: OMM4); `VMOSTORE reclaim_pass` and `OBJ0 reclaim_pass` (added by MLK3: exception 2 and to go: OMM4). ODL3 prunes
+any kept row the gate never shows. The epic gate's census
 passes with that list.
 
 ## Done

@@ -26,8 +26,9 @@ memory call's row (the five `VMO_*` rows included).
 
 - **The caller is ORG4's `CallCx`** (review M8: the plan's one caller with no `OBJ0`; no `user::Caller` is written): its `pid` (`own_pid()`, TTB1, no
   lock), its `AsCell` and `HtCell` (the own record's binding, no lookup) and its job (`proc_head(pid, &pin).job()`, `kernel/src/user/mod.rs:116`). It is
-  valid for the call: the process outlives its running thread (`hot.rs`'s module comment). The memory calls join `free_of_obj0` and run through
-  `dispatch_view`. `caller_pid(s)` (`calls.rs:1701`) and the `procs.get(&me)` of every memory function go. Below, "the caller" is `CallCx`'s.
+  valid for the call: the process outlives its running thread (`hot.rs`'s module comment). The memory calls keep their routes (`syscall_special` to
+  `process_call`, `direct_call` for `vmo_read`, `vmo_write`, `vmo_commit`; re-review minor 3) and use the `CallCx` `dispatch_call` passes them; only
+  `pager_create_vmo` and `job_set_nonpaged`, which reach `object_call`, join `free_of_obj0`. `caller_pid(s)` (`calls.rs:1701`) and the `procs.get(&me)` of every memory function go. Below, "the caller" is `CallCx`'s.
 - **Handles.** The typed resolvers `ipc::vmo_of`, `vmo_and_rights` (`ksys`), `process_of`, `pager_of`, `swap_of`, `job_of`,
   `resource_of`, `payer_of` take `(&dyn SlotCells<KObj>, &dyn Lookup, ...)` instead of `(&Kobjs, &dyn Lookup, ...)`, as
   `channel_write_checks` already does (`kcore/src/ipc.rs:1949`), and are called inside one `klock::kdomain::pin()` with
@@ -55,6 +56,8 @@ memory call's row (the five `VMO_*` rows included).
   `walks::walk_next_in`, `walk_end_in`, `snapshot_walk_begin`, `copy_next_in` (`ksys/src/walks.rs:212`, `:227`, `:243`, `:265`)
   take a `MemCtx`. `range_section` and `copy_section` are deleted (their names leave the `OBJ0` entry-point list). `me` comes from
   `CallCx` where `must` is true; `must == false` sections use none.
+- **`process_map`'s small path** (`calls.rs:982`, `Attempt::Small` -> `process_table_call`; ORG4 names it this ticket's): it runs as the other
+  begin sections below, with no `process_table_call` section.
 - **The begin sections** (M01, M02, M03's three memory calls, M04 to M11, M15 to M22, X2) become: `CallCx`, the pinned resolve, the
   `HT`/`AS` locks named above, the session. The memory calls' `ksys` functions that resolve take a new `ksys::CallCtx { cells: &dyn
   SlotCells<KObj>, pid, job, spaces, mem, machine }` (the `ksys` side of `CallCx`, built from it by `dispatch_view`) in place of `ksys::PCtx`
@@ -62,7 +65,7 @@ memory call's row (the five `VMO_*` rows included).
 - **A LARGE `vmo_create`** (`syscall_special`, `vmo_create_large_call`, `large_section_asking`, `calls.rs:884-960`; review M1: ORG4 relabelled its row
   `to go: OMM3`): each 2 MiB block's section becomes a memory-only section (`mem_section`, section 2) over `CallCx`, with the object made by
   `vmo_object_create` under the caller's `HT`; the block's `PALLOC` take is in the refill column (MLK2, amendment (k)). `large_section_asking` leaves the
-  `OBJ0` Sites list. The call joins `free_of_obj0`.
+  `OBJ0` Sites list. The call keeps its `syscall_special` route and uses the `CallCx` it is passed.
 - **The checks of a target (P3).** `ready_target`, `process_unmap_step`, `process_protect_step`, `process_sync_icache`
   (`ksys/src/proc.rs:912` and its callers) read `target.ending() != 0` (BAD_STATE, as today); a caller whose own `ending()` has bit 0
   stops the steps and the end still runs (as `caller_pid(s)?` did).
@@ -73,7 +76,7 @@ memory call's row (the five `VMO_*` rows included).
   bytes), and copied to the caller after the section, under the caller's `AS` alone.
 - **M28, M29, X4's need slot.** `vmofam::take_need` and `put_need` (`kernel/src/vmofam.rs:1070`, `:1080`) are called directly (MLK3:
   the per-thread need slots need no store lock), and `fence_restart`'s `killed_now` (`trap.rs:2025`) is ORG4's lock-free read: OMM2 made both so
-  (they run under ORG5's `memory_wait` path), as OMM1 did for `pager_after_call`.
+  as OMM1 did for `pager_after_call`.
 
 ## 3. The fault path (M30, M31, M37, M40, M42)
 
@@ -110,7 +113,7 @@ memory call's row (the five `VMO_*` rows included).
 `PROCESS_UNMAP`, `PROCESS_PROTECT`, `PROCESS_MAP_INFO`, `PROCESS_CLONE_REGION`, `PROCESS_SYNC_ICACHE`, `PAGER_CREATE`, `PAGER_CREATE_VMO`,
 `PAGER_SUPPLY`, `PAGER_FAIL`, `PAGER_QUERY_DIRTY`, `PAGER_WRITEBACK_BEGIN`, `PAGER_WRITEBACK_DONE`, `SWAP_ATTACH`, `SWAP_DONE`, `RESOURCE_SWAP`,
 `JOB_SET_NONPAGED`, `page_fault_quiet`. The NO_MEMORY retries' reclaim and swap passes are on MLK3's `reclaim_pass` path (`OBJ0 reclaim_pass`: to go:
-OMM4) and the pager and fence waits on ORG5's `memory_wait` (gone in OMM2), so none of these rows keeps a take. `OBJ0 page_fault_full` is relabelled
+OMM4) and the pager and fence waits take no `OBJ0` since OMM1 and OMM2, so none of these rows keeps a take. `OBJ0 page_fault_full` is relabelled
 `to go: OLF2`: its one remaining take is `trap.rs:raise_fault`'s exception delivery (M32). A row of the 26 that the checkpoint smoke still shows means
 this PR is not done (no relabel). Sites: the entry points `range_section`, `copy_section`, `large_section_asking` leave the `OBJ0` list; the count
 drops by every `locked_state`/`any_state` of M01 to M22, M28, M29, M41, the LARGE create's sections and the trap's `bkl::lock` for faults (the PR

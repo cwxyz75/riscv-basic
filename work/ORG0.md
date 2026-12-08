@@ -58,14 +58,15 @@ epic runs ORG5's `census_noise()` in its window):
 - **ORG5:** `OBJ0` rows `THREAD_YIELD`, `THREAD_INTERRUPT`, `THREAD_SUSPEND`, `THREAD_RESUME` gone; the 16 burial rows of `AIA` and the 16 of `IOMMU` gone
   (`CHANNEL_READ`, `HANDLE_CLOSE`, `HANDLE_DUPLICATE`, `JOB_KILL`, `OBJECT_GET_INFO`, `OBJECT_SIGNALS`, `PORT_CREATE`, `PORT_UNBIND`, `PORT_WAIT_MANY`,
   `PROCESS_EXIT`, `PROCESS_KILL`, `PROCESS_MAP`, `PROCESS_SELF`, `collector`, `page_fault_full`, `return_tail`). Added under (j): `OBJ0 fp_slow` (to go:
-  OLF2), `OBJ0 thread_end` (to go: OLF3), `OBJ0 object_cleanup` (to go: OLF4), `OBJ0 memory_wait` (to go: OMM2), and `AIA object_cleanup`, `IOMMU
+  OLF2), `OBJ0 thread_end` (to go: OLF3), `OBJ0 object_cleanup` (to go: OLF4), and `AIA object_cleanup`, `IOMMU
   object_cleanup` (`exception 3, OD337`: the quarantine, kept for good).
 - **ODV1:** `AIA call_tail_drain` and `IOMMU call_tail_drain` gone; `AIA device_worker`, `IOMMU device_worker` added (exception 3).
-- **ORG4:** these `OBJ0` rows gone: `HANDLE_DUPLICATE`, `HANDLE_REPLACE`, `HANDLE_CLOSE`, `OBJECT_SIGNALS`, `OBJECT_SET_NAME`, `OBJECT_WAIT`,
-  `TIMER_CANCEL`, `TIMER_TAKE`, `TIMER_CREATE`, `TIMER_SET`, `SOCKET_CREATE`, `SOCKET_WRITE`, `SOCKET_READ`, `SOCKET_SHUTDOWN`, `CHANNEL_CREATE`,
-  `CHANNEL_WRITE`, `CHANNEL_READ`, `CHANNEL_READ_TXID`, `CHANNEL_CALL`, `EVENT_CREATE`, `EVENT_SIGNAL`, `PORT_CREATE`, `PORT_BIND`, `PORT_UNBIND`,
-  `PORT_REARM`, `PORT_QUEUE`, `PORT_WAIT_MANY`, `MEMORY_PRESSURE_CREATE`, `DEBUG_WRITE`, `collector` (30), and the 51 `SYSCALL_n` rows (an unassigned
-  number answers `BadSyscall` with no section).
+- **ORG4:** these `OBJ0` rows gone: `HANDLE_DUPLICATE`, `HANDLE_REPLACE`, `HANDLE_CLOSE`, `OBJECT_SIGNALS`, `OBJECT_WAIT`, `TIMER_CANCEL`,
+  `TIMER_TAKE`, `TIMER_CREATE`, `TIMER_SET`, `SOCKET_CREATE`, `SOCKET_SHUTDOWN`, `CHANNEL_CREATE`, `EVENT_CREATE`, `EVENT_SIGNAL`, `PORT_CREATE`,
+  `PORT_BIND`, `PORT_UNBIND`, `PORT_REARM`, `MEMORY_PRESSURE_CREATE`, `collector` (20), and the 51 `SYSCALL_n` rows (an unassigned number answers
+  `BadSyscall` with no section). The copying calls' rows (`CHANNEL_WRITE`, `CHANNEL_READ`, `CHANNEL_READ_TXID`, `CHANNEL_CALL`, `SOCKET_WRITE`,
+  `SOCKET_READ`, `PORT_QUEUE`, `PORT_WAIT_MANY`, `DEBUG_WRITE`, `OBJECT_SET_NAME`) are relabelled `to go: OMM2`: their own pager and fence waits keep
+  `OBJ0` until OMM1 and OMM2.
 - **Relabelled from `to go: OD326` to the ticket that removes the remaining take** (ORG4, each checked against the census and the inventory):
   `OBJ0 VMO_CREATE` -> `to go: OMM3` (a LARGE `vmo_create`'s `large_section_asking`); `OBJ0 OBJECT_GET_INFO` -> `to go: OLF1` (the PROCESS and THREAD
   topics); `OBJ0 DEBUG_STAT` -> `to go: ODL1` (other areas' selectors); `OBJ0 FUTEX_WAKE` -> `to go: IPF3` (the SHARED key). Every other `OBJ0` row of a

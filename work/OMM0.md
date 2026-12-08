@@ -24,7 +24,7 @@ records, frames from the caches, the store's epoch lookup and atomic pins, per-t
 `reclaim_pass` census path); TTB1 and TTB3 (the own record through `running_rec`, the per-thread interrupt flag, no `TT` per call; the fence fields in
 `UserState::fence_links`); ORG4 (`CallCx`, `free_of_obj0`, the typed lookups over the shared slot cells, the `ipc_hot` creation pattern, the kernel
 table's accessor, `AsCell::killed`/`exit_code`/`ending()` and the lock-free `killed_now`); ORG1 (the dead-peer counters reported by `Dying::step`);
-ORG5 (the `memory_wait` path); ODV1 (`deferred::MEMORY`, its items and help contract, `thread::wait_prepared`).
+ORG5 (its census paths); ODV1 (`deferred::MEMORY`, its items and help contract, `thread::wait_prepared`).
 
 **No new lock class.** A pager's state, and a swap area's, are under the pager object's own `OBJ` (amendment 2026-12-06 (e):
 "pagers ... under their own objects' locks"; owner answer 4); the fence's state is under the fenced VMO's family `VMO`. Waiters of both
@@ -60,7 +60,9 @@ At the epic gate's census (`scripts/lock_census.py check` on every smoke boot; e
   `PAGER_CREATE_VMO`, `PAGER_SUPPLY`, `PAGER_FAIL`, `PAGER_QUERY_DIRTY`, `PAGER_WRITEBACK_BEGIN`, `PAGER_WRITEBACK_DONE`, `SWAP_ATTACH`, `SWAP_DONE`,
   `RESOURCE_SWAP`, `JOB_SET_NONPAGED`, `page_fault_quiet`. (The reclaim and swap passes a refused call runs are on MLK3's `reclaim_pass` path, so they
   no longer keep the `VMO_*` rows.)
-- **OMM2**: `OBJ0 memory_wait` (ORG5's path: the pager waits leave it in OMM1, the fence in OMM2).
+- **OMM2** (10 `OBJ0` rows ORG4 relabelled `to go: OMM2`): the copying calls `CHANNEL_WRITE`, `CHANNEL_READ`, `CHANNEL_READ_TXID`, `CHANNEL_CALL`,
+  `SOCKET_WRITE`, `SOCKET_READ`, `PORT_QUEUE`, `PORT_WAIT_MANY`, `DEBUG_WRITE`, `OBJECT_SET_NAME`, whose own pager waits leave `OBJ0` in OMM1 and fence
+  waits in OMM2.
 - **OMM4**: `OBJ0 reclaim_pass`, and `call_tail_drain` with every class's row (the path is deleted).
 - **Relabelled**, each naming its one remaining site and ticket: `OBJ0 page_fault_full` -> `to go: OLF2` (`trap.rs:raise_fault`'s exception delivery,
   M32; OMM3); `OBJ0 idle` -> `to go: OLF4` (`hart_idle_step`'s `forget_hart`; OMM4, once the passes take none).

@@ -64,7 +64,7 @@ until ODL1, which gives it its design (a kernel page fault on the interrupted co
 `interrupted_now` and `take_interrupt` (the own record's flag, TTB3), `stopped_now` (OLF1's `stopped`), `suspended_now` read atomics and the own record
 with no lock; `suspend_blocks` takes the own `THREAD` only when `stop_owed` is set. The wrappers ORG4 (`room_restart`, the object waits), OMM1
 (`pager_wait`) and OMM2 (`fence_restart`, `fence::wait`) left are already gone; this ticket removes the rest, the `bkl::section` and `bkl::ensure`
-wrappers on LA6's own paths (`park_while_stopped`, `suspend_blocks`, the futex waits' `ready`, `exception`'s waits).
+wrappers on LA6's own paths (`park_while_stopped`, the futex waits' `ready`, `exception`'s waits; `suspend_blocks`'s went in TTB3).
 
 **5. The private futex calls (B1 to B4, B7a; LA6 Q10).**
 - `futex_wait` (`waits.rs:264`): the caller by `own_pid()` (no lock), its `AsCell` by the own binding (or `own_space(pid)`, as

@@ -99,8 +99,15 @@ released after. `room_release` likewise runs after `THREAD` is let go.
 **Allow-list.** The calls' own `OBJ0` takes (A6 and A7) go; handle lookups take no lock since OD276. Their three rows, `THREAD_INTERRUPT`,
 `THREAD_SUSPEND`, `THREAD_RESUME`, are **relabelled `to go: ORG5`, not removed**: until ORG5 the slow return, the FP slow save and a killed thread's end
 still run on whatever call path is current (review B1), and a gate boot with a kill or a pending register write could show them. ORG5 removes them. The Sites count of `OBJ0` falls by the lines removed: A6, A7 (2), `quiet_sleep`'s
-`bkl::lock` (B6), `apply_pending_regs`'s `any_state` (F2), and the `with_state` lines of `take_interrupt`, `interrupted_now`, `suspended_now` (C6); the PR
-states the number.
+`bkl::lock` (B6), `apply_pending_regs`'s `any_state` (F2), and the `with_state` lines of `take_interrupt`, `interrupted_now`, `suspended_now` and
+**`suspend_blocks`** (C6; `kernel/src/user/lifecycle.rs:1037-1051`); the PR states the number.
+
+**`suspend_blocks` with no `OBJ0`** (re-review major 1: it is step 1 of every wait, `wait_prepared` included, so a thread suspended while it waits
+would take `OBJ0` on `OBJECT_WAIT`, `PORT_WAIT_MANY` or `CHANNEL_CALL` when woken). It reads the own `stop_owed` (no lock); only when it is set, it
+takes the own `THREAD`, records "stopped in its call" (`ksys::thread_blocks`' state change, rewritten over the user part), reads the thread object
+(`obj`, under `THREAD`) and raises SUSPENDED in one take of that object's `OBJ` (`THREAD` before `OBJ`: legal), through `wake::with_irq_view`'s view so
+the observers' wakes are delivered after the take, with `THREAD` let go first; then it sleeps as today. No `with_state`. OLF4 later makes the rule
+strict (who raises SUSPENDED); this ticket keeps today's rule, only off `OBJ0`.
 
 **Acceptance, written first.**
 - Host: `kcore/tests/suspend_model.rs` extended: the per-thread `stop_owed` flag equals `suspend.is_some()` after every step, against the model.
@@ -109,6 +116,9 @@ states the number.
 - Suite `a_pending_register_write_slows_only_its_own_thread`: while one parked thread has a pending write, 1,000 returns of a thread of another
   process stay quiet (`debug_stat` 344 does not move for them). Fails today (`PENDING_REGS` sends them slow).
 - Suite `an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart`: the sleeper returns INTERRUPTED within the test's deadline.
+- Suite `a_suspended_waiter_takes_no_global_lock`: 200 rounds of a thread blocked in `object_wait` (and in `port_wait_many`), suspended, its object
+  signalled, then resumed: SUSPENDED is observed each round, and `debug_stat`'s count of `OBJ0` takes made inside `suspend_blocks` (a test-build
+  counter, the next free selector; the calls' own sections still take `OBJ0` until ORG4, so the census cell cannot tell) stays 0. Fails today.
 - Suite `thread_calls_take_no_global_lock`: 200 rounds of `thread_suspend`, `thread_resume` and `thread_interrupt` on a thread of another process
   take zero `OBJ0` (census cells, `debug_stat` 351 to 353). Fails today (one each). It runs nothing else in its window (ORG5 adds its noise).
 - Host: `ksys/tests/fence_lend.rs` (the fence's existing tests) runs over the `fence_links` map with no change of result.

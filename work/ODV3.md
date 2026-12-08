@@ -37,8 +37,7 @@ from the slot cache, ORG4's kernel-table accessor.
 IoObj { v: &mut View<'_, KObj>, ht: &HtCell, job: JobId, mem: &mut dyn MemAccess<M>, room: Option<&mut CreateRoom> }
 ```
 - It is built from ORG4's `CallCx` (review M8: the plan's one caller with no `OBJ0`): `own_pid` → `proc_head` (the call's epoch pin) → its `HtCell` and
-  job; a `View` of `obj_shared()`; the call's answer and dying list, delivered by `call_end`. `device_domain_call` builds the `CallCx` as
-  `trap::syscall` does; no `with_caller_view` is written.
+  job; a `View` of `obj_shared()`; the call's answer and dying list, delivered by `call_end`. `device_domain_call` receives the call's one `CallCx` from `dispatch_call` as a parameter (ORG4); no `with_caller_view` is written.
 - A lookup takes no lock (`ipc::resolve_entry`, OD276).
 - An insert takes the caller's `HT`, through the cell, after every `OBJ` of the section is let go (`HT` is never taken under `OBJ`). This is
   the hot creations' sequence in `kcore::ipc_hot::create_one`.

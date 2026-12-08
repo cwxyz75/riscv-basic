@@ -66,6 +66,9 @@ memory worker under its census path `memory_worker`):
   `ksys::pager::pager_send_notices` (`ksys/src/pager.rs:832`) rewritten over OMM1's state: pop a notice (`VMOSTORE` consumer, the
   family's `VMO`), end the section, the pager's `OBJ` (`alive`, the claim), the write by `end_obj` (the channel's two `OBJ`s,
   `PORTQ` if a port is bound, the message's charge), `notice_undelivered` on a failure (the family). No `OBJ0`. Not helpable; nobody waits for it.
+- **Teardown's own drain** (`kernel/src/user/lifecycle.rs:493`, `calls::drain_dying()` after `teardown_vmos`; re-review minor 2): replaced by a queue
+  of `DRAIN_WORK` (`queue_and_kick`); the teardown does not drain on its own path, so `thread_end` and `teardown_worker` show no `VMOSTORE`. A
+  teardown's pages come back when the memory worker has drained them, as a close's do.
 - **Deleted with them:** `NOTICE_PENDING` (the item's flag is the only signal; its readers in `page_fault_quiet`, `trap.rs:1325`, and
   `hot.rs:enter` go), `cowsync::Owed`'s drain duty (`owe_drain`, `drain_owed`, `take_drain`, `put_back_drain`, HOT1) and
   `drain_dying`'s "caller holding the BKL" branch. The quiet fault and the hot calls no longer fall back for a notice or a drain.
@@ -121,7 +124,8 @@ Collected from the planners' cross-epic notes; each is part of this ticket.
 
 - **Suite** `refused_commit_helps_the_drain`: a job at its quota closes a 32 MiB VMO and at once creates another of 32 MiB: the create
   succeeds (the help). Negative control: a kernel built with `fault-omm4-no-help` answers QUOTA. And the review's M3 case: the same with a
-  hog at priority 20 on every hart (the memory worker at 8 never runs): the create still succeeds within 2 s (the helper ran the units itself). And `close_returns_before_the_drain`:
+  hog at priority 20 on every hart (the memory worker at 8 never runs) and the creating thread at priority 30, above the hog: the create still
+  succeeds within 2 s (the helper ran the units itself). And `close_returns_before_the_drain`:
   the close of a 256 MiB VMO returns with `DRAIN_PENDING` still up (a `debug_stat` reading of it, the next free number), and within one
   second the job's charge has fallen by the VMO's pages.
 - **Suite** `notices_run_off_the_call_tail`: 1,000 first stores to clean pages of a user pager's VMO; the pager receives the

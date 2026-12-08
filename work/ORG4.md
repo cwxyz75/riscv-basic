@@ -26,8 +26,22 @@ hot calls run without `bkl::section`, and gives the waits, the kernel's own tabl
   (ORG1), `short: bool` (K25) and `room: RoomWait` (U5). `call_end(cx)` (new, `wake.rs`): end the bindings of `ans.gone`, pay the dying list to empty (no
   lock held, a window between slices; a `StepOut::dead_peer` is passed on as ORG1 says), deliver `ans`'s wakes, `deferred::kick_owed()` (ODV1 1.2), kick
   the collector if asked or if `PRESSURE.moved()`, run `epoch_safe_point` (LA3 O7, below), give the answer back. **This is the plan's one "caller with no
-  `OBJ0`" (review M8)**: ODV2 and ODV3 (the device calls) and OMM3 (the memory calls) run on `CallCx` and `dispatch_view`, adding fields to it where they
-  need them (OMM3: the `AsCell` share of a target), and build no caller context of their own.
+  `OBJ0`" (review M8)**, and **there is one `CallCx` per system call** (it owns the hart's `cold_ans` for the call): `trap::syscall` makes it and
+  `dispatch_call` passes `&mut CallCx` to every route a call takes, `object_call` (and `dispatch_view`), `direct_call`, `syscall_special`'s
+  `device_domain_call` and `process_call`, so no route makes a second one (re-review minor 3). ODV2 and ODV3 (the device calls, through
+  `device_domain_call` and `dispatch_view`) and OMM3 (the memory calls, through `process_call` and `direct_call`, where `syscall_special` routes them)
+  use the `CallCx` they are passed, adding fields to it where they need them (OMM3: the `AsCell` share of a target), and build no caller context of
+  their own.
+- **The thread's own copy sync with no `OBJ0`** (re-review major 1). `cow_sync`'s `copy_sync` (`kernel/src/user/calls.rs:1544`) runs at the tail of every
+  full and hot call, in `thread::block` and in every wait loop (`wait_prepared`'s step 1), and its `copy_section` (`:1616`, `:1627`, `:1641`, defined at
+  `:1680`) is `any_state`: an `OBJ0` take on whatever call owes a sync (a copy that made a page visible in a VMO other mappings reach, MM8). It is the
+  thread's own work (LOCK-ALLOW's note: it "stays on the call's path"), so it is not moved to a census path; **this ticket converts it**, rather than
+  relabelling every call that may owe a sync, because the conversion is small and the set of such calls is every call that writes user memory:
+  `copy_section` becomes `mem_section`, a section over `ksys::MemCtx { spaces: AsLocks::none(), me: own_pid(), mem: Session::local(), machine }` with
+  no `objs` and no `procs` (built here; OMM3 reuses it for the other memory-only sections, OMM3 section 2), and `ksys::walks::copy_next_in`,
+  `walk_next_in` and `walk_end_in` take a `MemCtx` (their other callers, the range walks, build one from their `PCtx` until OMM3). What it reads is
+  the thread's own owed list (per hart), the family under its `VMO` and the visited spaces under their `AS` (`visit_section`, already without an object
+  lock). `copy_sync_point`'s `bkl::released` branch stays for callers that still hold `OBJ0`.
 - **A process's end, readable with no lock** (moved here from OMM1 so that this ticket's exact kill check takes no lock; review B2, minor 4):
   `klock::aslock::AsCell` (`klock/src/aslock.rs:134`) gains the two words OLF1's table names, with OLF1's encoding, so the plan publishes a process's end
   once: `killed: AtomicU64` and `exit_code: AtomicU64` (0 none; else bit 63 set and the code in the low 32 bits; reset by `arm`, which reuses pooled
@@ -46,12 +60,14 @@ hot calls run without `bkl::section`, and gives the waits, the kernel's own tabl
   `port_rearm`, `port_queue`, `port_wait_many`, `memory_pressure_create`, `vmo_create` (not LARGE), `debug_write`, `debug_stat` (the handle check and
   the registry's and collector's selectors). Each runs `dispatch_view(cx, n, a)`: the same `ksys` entry points (`obj_call`, `ledger_call`, `ipc_call`,
   `vmo_call`) over `ObjCtx`/`JobCtx`/`Ctx` whose `objs` is `&Kobjs` plus `&mut cx.ans` and `&mut cx.dying`, with `handles` from the header. Every
-  other call keeps its section until the ticket named here takes it out (review M1; each ticket adds its calls to `free_of_obj0`):
+  other call keeps its section until the ticket named here takes it out (review M1; each ticket adds its calls to `free_of_obj0`, or, for a call
+  `syscall_special` or `direct_call` routes, removes the section in its own function):
   - `object_call`'s `bkl::section` (`trap.rs:2258`) still serves: `interrupt_ack` and `interrupt_deliver_here` on a wired source (ODV2);
     `interrupt_create`, `resource_dtb`, `vmo_create_physical` (ODV3); `pager_create_vmo`, `job_set_nonpaged` (OMM3); `job_create`,
     `job_set_limits`, `system_set_placement` (OLF4, the last: **OLF4 deletes `object_call`'s section, `dispatch` and `dispatch_in`**).
   - `process_table_call`'s `locked_state` (`calls.rs:1404`): this ticket takes out `memory_pressure_create`, `object_set_name` and `object_get_info`'s
-    other topics; OMM3 `resource_swap`, `process_sync_icache`, `vmo_create_child`; **OLF1** `process_self`, `process_clone_handles` and
+    other topics; OMM3 `resource_swap`, `process_sync_icache`, `vmo_create_child` and `process_map`'s small path (`calls.rs:982`,
+    `Attempt::Small`); **OLF1** `process_self`, `process_clone_handles` and
     `object_get_info`'s PROCESS and THREAD topics, the last: OLF1 deletes the section.
   - Every other `process_call` arm (`calls.rs:18-70`) has its own section and is its area ticket's (OMM3, OLF1 to OLF4, TTB3).
   - `object_get_info`'s PROCESS and THREAD topics read the process body (`live_tids`, the ended threads' CPU total: LA6's state): those two topics keep
@@ -139,13 +155,19 @@ takes per-instance locks inside `irq::off` as the hot waits already do. Nothing 
 
 **Allow-list rows removed** (`OBJ0`, by path; each confirmed absent in the PR's gate census, with ORG5's `census_noise()` in the test's window):
 `HANDLE_DUPLICATE`, `HANDLE_REPLACE`, `HANDLE_CLOSE` (its cleanup arms run under ORG5's `object_cleanup`), `OBJECT_SIGNALS`, `OBJECT_SET_NAME`,
-`OBJECT_WAIT`, `TIMER_CANCEL`, `TIMER_TAKE`, `TIMER_CREATE`, `TIMER_SET`, `SOCKET_CREATE`, `SOCKET_WRITE`, `SOCKET_READ`, `SOCKET_SHUTDOWN`,
-`CHANNEL_CREATE`, `CHANNEL_WRITE`, `CHANNEL_READ`, `CHANNEL_READ_TXID`, `CHANNEL_CALL`, `EVENT_CREATE`, `EVENT_SIGNAL`, `PORT_CREATE`, `PORT_BIND`,
-`PORT_UNBIND`, `PORT_REARM`, `PORT_QUEUE`, `PORT_WAIT_MANY`, `MEMORY_PRESSURE_CREATE`, `DEBUG_WRITE`, `collector` (ORG3): **30 rows**, and the **51
-`SYSCALL_n` rows** (81 in all). The exact kill and interrupt checks take no lock (section 3), so the three wait rows go here. Re-labelled, not removed (a
-take remains that belongs to another ticket's state): `VMO_CREATE` -> `to go: OMM3` (LARGE), `OBJECT_GET_INFO` -> `to go: OLF1` (PROCESS and THREAD
+`OBJECT_WAIT`, `TIMER_CANCEL`, `TIMER_TAKE`, `TIMER_CREATE`, `TIMER_SET`, `SOCKET_CREATE`, `SOCKET_SHUTDOWN`, `CHANNEL_CREATE`, `EVENT_CREATE`,
+`EVENT_SIGNAL`, `PORT_CREATE`, `PORT_BIND`, `PORT_UNBIND`, `PORT_REARM`, `MEMORY_PRESSURE_CREATE`, `collector` (ORG3): **20 rows**, and the **51
+`SYSCALL_n` rows** (71 in all). The exact kill and interrupt checks take no lock (section 3), `suspend_blocks` is lock-free since TTB3 and `copy_sync`
+since this ticket, so the wait rows go here. Re-labelled, not removed (a take remains that belongs to another ticket's state):
+- **The calls that copy to or from user memory**, `to go: OMM2` (re-review major 1, C (a)): `CHANNEL_WRITE`, `CHANNEL_READ`, `CHANNEL_READ_TXID`,
+  `CHANNEL_CALL`, `SOCKET_WRITE`, `SOCKET_READ`, `PORT_QUEUE`, `PORT_WAIT_MANY`, `DEBUG_WRITE`, `OBJECT_SET_NAME` (10). Their own copy may touch a page
+  a pager has not supplied or a walk's fence holds, and the call then waits for it in its own path (`pager_after_call` and `pager_wait`, OMM1;
+  `fence_restart` and `fence::wait`, OMM2), under `OBJ0` until those tickets. That is the call's own wait, not shared work, so it stays on the call's
+  path and the row stays until OMM2 (the later of the two) removes it. This ticket's suite test still asserts zero `OBJ0` on them with buffers that no
+  pager or walk holds, so the call's own sections are checked here.
+- `VMO_CREATE` -> `to go: OMM3` (LARGE), `OBJECT_GET_INFO` -> `to go: OLF1` (PROCESS and THREAD
 topics), `DEBUG_STAT` -> `to go: ODL1` (other areas' selectors), `FUTEX_WAKE` -> `to go: IPF3` (the SHARED key), and each row of a call named in section 1's
-list of remaining sections -> `to go:` the ticket named there. If the gate census shows one of the 81 still taking `OBJ0`, the PR is not done.
+list of remaining sections -> `to go:` the ticket named there. If the gate census shows one of the 71 still taking `OBJ0`, the PR is not done.
 
 **Requirements from other epics (fix plan, 2026-12-08).** Collected from the planners' cross-epic notes; each is part of this ticket.
 - **What later epics use from here** (state each as an interface in the PR): `CallCx`, `dispatch_view`, `free_of_obj0` and `call_end` (ODV2, ODV3, OMM3,
@@ -172,6 +194,8 @@ list of remaining sections -> `to go:` the ticket named there. If the gate censu
   **another** thread's interrupt flag is set and the attention word bumped while the waiter waits for its predicate: the waiter sleeps (the model
   counts its loop rounds: at most one per wake by id). Negative control: `ready` returning true on a machine-wide interrupt count or a moved attention
   word with no refresh of `seen` (the model's round count passes its bound: the spin).
+- Host: `ksys/tests` walk tests (the copy log's, `copy_next_in`, `walk_next_in`, `walk_end_in`) run over a `MemCtx` with no `objs` and no `procs`,
+  with unchanged results.
 - Host test `klock/tests/aslock.rs` (moved here from OMM1): `killed` and `exit_code` reset by `arm`; the first code wins; set-then-bump order (a
   reader that sees the new attention value sees the word; negative control: bump first, the model's `fault-attention-bump-first` pattern).
 - Suite: the wait, `channel_call`, kill-during-wait, `thread_interrupt`, pager, exception and serial-bridge tests stay green; `wait-audit` debug boot green.

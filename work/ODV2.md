@@ -133,7 +133,7 @@ Where each runs today: a wired source's `interrupt_ack` and `interrupt_deliver_h
 `wide_sections`' arms at `:2545`); a vector's reach `device_domain_call` and its `Kenv::irq` sections (S8, `with_caller_opt` = `OBJ0`); `object_wait` is
 a direct call that ORG4 already runs with no section, so only its first wait's `AIA` take (`iommu::first_wait`) is this ticket's. After this ticket
 they run on **ORG4's caller with no `OBJ0`** (review M8: one design, ORG4's, not a second one here): the wired arms join ORG4's `free_of_obj0` and run
-through `dispatch_view` with the call's `CallCx`; the vector arms get the same `CallCx` from `device_domain_call` (it builds one as `trap::syscall` does).
+through `dispatch_view` with the call's `CallCx`; the vector arms use the call's one `CallCx`, which `dispatch_call` passes to `device_domain_call` as a parameter (ORG4: one per call; no second one is made).
 - The caller is `CallCx`'s: `own_pid()`, `proc_head(pid, &pin)` (its `HtCell` and job), in the call's epoch read section.
 - A handle is resolved with `ipc::resolve_entry(ht, h, rights)`, as `hot.rs:object_wait_hot` does (line 919).
 - The object step runs over a `kcore::observe::View` of `obj_shared()` with `CallCx`'s answer; the wakes are delivered and the owed kicks made by
@@ -228,7 +228,8 @@ The routes need no `OBJ0`:
 
 This slice renames `aia::evacuate_locked` to **`aia::evacuate`**, whose doc now says "the caller holds `AIA`" (in place of "the caller holds the object
 lock"; it asserts it), and takes `IRQSRC(s)` in its `Replaced` arm. `hart_change` keeps calling it inside its `bkl::section` until OLF4 replaces that
-section with a hold of `AIA` (OLF4 calls it `aia::evacuate`, with `AIA` held, after `begin_offline` succeeded).
+section with a hold of `AIA` (OLF4 calls it `aia::evacuate`, with `AIA` held, between its `offline_reserve` and `offline_commit`; a NoMemory from it changes nothing, as
+today).
 
 ## 8. Two-step pairs touched
 

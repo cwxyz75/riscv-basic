@@ -65,8 +65,9 @@ pub struct Queue { head: AtomicPtr<Item> }                                      
 
 - The worker sleeps in `thread::wait_prepared` (1.5) with `ready = !queue.is_empty()`. A producer queues, then **kicks** (`thread::wake(worker tid)`)
   when `queue` returned true.
-- A wake may not be made under an object lock or in IRQ context (`thread::wake`'s `debug_assert_no_object_lock`), so `queue_and_kick(&Item)`:
-  - with no lock held and not in IRQ context (`klock::held_count() == 0 && !irq::in_handler()`): it wakes the worker at once;
+- A wake may not be made under an object lock (`thread::wake`'s `debug_assert_no_object_lock`). A wake in IRQ context is legal once the IRQ's locks
+  are let go (`wake::deliver_irq_wakes`, `wake.rs:79-94`, makes such wakes), but not from inside them. So `queue_and_kick(&Item)`:
+  - with no lock held (`klock::held_count() == 0`), in a thread or in IRQ context: it wakes the worker at once;
   - otherwise it sets the kind's bit in a per-hart word, `PerHart::kicks: AtomicU8`, and `deferred::kick_owed()` makes the wake later, with no lock
     held. `kick_owed` (one load of the per-hart word when nothing is owed) is called at **every** point where the hart is known to hold no lock:
     `call_end` (ORG4), `hot::deliver`, `wake::with_irq_view` and `wake::deliver_irq_wakes` (after the IRQ's wakes), `user::deliver_wakes` (the legacy
@@ -123,7 +124,9 @@ Exception 2 of amendment (e) lets a creating call short of room help a backgroun
 
 `thread::wait_prepared(ready: impl FnMut() -> bool, register: impl FnMut() -> Registered, deadline: u64) -> bool`, new in `kernel/src/thread.rs`:
 1. Interrupts on, nothing held: for a user thread, `suspend_blocks()` and `cow_sync()` (each one atomic load when nothing is pending; they may block or
-   take their owners' locks here, never inside the window). A kernel thread skips both.
+   take their owners' locks here, never inside the window). A kernel thread skips both. Neither takes `OBJ0` when this is built: `suspend_blocks` is
+   lock-free since TTB3; `cow_sync`'s shared parts are on `call_tail_drain` and its `copy_sync` loses its section in ORG4 (until then a sync a thread owes
+   takes `OBJ0` on its own path, which the registry's rows still allow).
 2. `irq::off`: `sched().prepare_block_on(hart())` **first**.
 3. `ready()`; if true: `cancel_block_on`, return true. Then the deadline: if passed, `cancel_block_on`, return false.
 4. `register()`: `Registered::None` (nothing to register) or `Yes` sleeps to the deadline; `Poll` sleeps at most 1 ms; `Met` cancels and loops (the

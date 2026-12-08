@@ -29,8 +29,12 @@ refs: [MLK0, OD315, OD293, OD294, HD1, KERNEL-V1-SPEC, docs/prompts/sync-scale.m
     the ordinary magazines are; an object of the pool never goes to an ordinary magazine (as today).
 2. **Kernel-stack slots.** A per-hart cache of free slots.
    - Today `thread_spawn` takes `KSTACK` 0 twice (`kernel/src/kstack.rs` about lines 456 and 481).
-   - `KSTACK` 0 is taken only on refill and drain; the kernel page table's lock (`KPT`) only when a slot is mapped anew, which happens only inside a
-     refill (the batch's slots are mapped under `census::refill_begin`/`refill_end`), so it is in the refill column too.
+   - `KSTACK` 0 is taken on a call's path only on refill and drain; the kernel page table's lock (`KPT`) on a call's path only when a slot is mapped
+     anew, inside a refill (the batch's slots are mapped under `census::refill_begin`/`refill_end`). **Off the calls' paths, two takes stay**
+     (re-review major 3): the idle loop's `kstack::trim` (`kernel/src/thread.rs:637`, `kstack.rs:530-545`) takes the slot lock and `KPT` to unmap a
+     batch of free slots past the mark (background work, exception 2: `KSTACK idle` kept), and `debug_stat`'s slot statistics (`free_slots`,
+     `refused`, `trimmed` and the formula readers, `kstack.rs:674-762`) read `slots()` (administrative, exception 4: `KSTACK DEBUG_STAT` kept; not
+     made atomic).
    - The window's sizing (OD293, OD294) is unchanged.
 3. **Entropy.** Each hart has its own generator, keyed from the pool and rekeyed after a bounded output (the engineer states the
    bound with its reason, as Linux's per-CPU CRNG does). `ENTROPY` is taken only to rekey, inside `census::refill_begin`/`refill_end` (a rekey is a
@@ -45,11 +49,15 @@ refs: [MLK0, OD315, OD293, OD294, HD1, KERNEL-V1-SPEC, docs/prompts/sync-scale.m
    `page_fault_full` lose the kernel faults' share (the user faults' takes stay). `KASPACE` keeps its lock.
 5. **The 21 stale `KSTACK` rows** of the allow-list (LA7 2.4: `CHANNEL_CALL` ... `timer_interrupt`, all `to go: MLK4`, written when the reap was charged to the resumed thread's path; the reap is on `switch_reap` since #913) are removed in this PR's first commit: the take is gone, not rare.
 
-**Allow-list (review M7).** In this PR, **every** row labelled `to go: MLK4` leaves: the 67 `HEAP` rows (LGS2 removed none: its account takes were
-counted by its own kernel counter, because the census cannot tell an account take from a run take on one path), the 27 `KSTACK` rows (the 21 stale
-ones first, item 5; `page_fault_full`, item 4; `switch_reap` and the rest, item 2) and the 3 `ENTROPY` rows. `HEAP`, `KSTACK` and `ENTROPY` keep only
-`boot` and `other_kernel_thread` (`OD328`); every other take is in the refill column. A take of one of the three on any other path means this PR is not
-done.
+**Allow-list (review M7).** In this PR every row labelled `to go: MLK4` leaves, **except** the background and administrative ones: of the 67 `HEAP`
+rows (LGS2 removed none: its account takes were counted by its own kernel counter, because the census cannot tell an account take from a run take on one
+path) all leave but `HEAP idle`, `HEAP collector` (`exception 2`) and `HEAP DEBUG_STAT` (`exception 4`); of the 27 `KSTACK` rows (the 21 stale ones first,
+item 5; `page_fault_full`, item 4; `switch_reap` and the rest, item 2) all leave but `KSTACK idle` (`exception 2`: the trim), `KSTACK collector`
+(`exception 2`) and `KSTACK DEBUG_STAT` (`exception 4`: the slot statistics); the 3 `ENTROPY` rows all leave. `boot` and `other_kernel_thread` keep
+`OD328`. **The background and administrative rows kept** (re-review major 3; the same rule in MLK1 to MLK4): the class's rows on `idle` and `collector` are
+relabelled `exception 2` (background kernel threads: the idle loop's passes, trims and debug audit, the collector's sweep) and its `DEBUG_STAT` row
+`exception 4` (`debug_stat` is administrative, OD330 (2); its statistics readers are not made atomic). Any of them the gate never shows is pruned by
+ODL3, not here. A take of one of the three classes on any other path means this PR is not done.
 
 **Acceptance, written first.**
 - Host models of the run cache and the slot cache: no double hand-out, drains under tight mode.
@@ -62,8 +70,8 @@ done.
   PROCESS_MAP` leaves the list.
 - Suite `copies_take_heap_only_per_batch` (G1): 1,000 `vmo_read` and 1,000 `vmo_write` of 16 KiB on two harts take `HEAP` and `PALLOC`
   at most once per batch; 1,000 `vmo_decommit` of pages of a VMO with built promised leaves take `HEAP` only in refills.
-- **The census is the check** for the three classes: the epic gate's census shows them outside the refill column only on `boot` and
-  `other_kernel_thread`.
+- **The census is the check** for the three classes: the epic gate's census shows them outside the refill column only on `boot`,
+  `other_kernel_thread`, `idle`, `collector` and `DEBUG_STAT` (`ENTROPY` on none of the last three).
 - Kernel test `kernel_fault_keeps_its_path` (G3): a self-test's lazy kernel region faulted from a kernel thread adds no entry to
   `page_fault_full` and its `KSTACK` take is on `other_kernel_thread`. Negative control: the old `trap_path`.
 
