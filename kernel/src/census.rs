@@ -179,32 +179,44 @@ impl fmt::Display for PathName {
 static DUMPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Print the whole table, summed over the harts, on the way to the exit device (`finisher::exit`: every run ends there, a panic too): one line per non-zero
-/// cell, `LOCKCENSUS path=<name> class=<name> takes=<n> refill=<n>`, one per path with entries, `LOCKCENSUS path=<name> entries=<n>`, then `LOCKCENSUS end`.
+/// cell, `LOCKCENSUS path=<name> class=<name> takes=<n> refill=<n>`, one per path with entries, `LOCKCENSUS path=<name> entries=<n>`, then `LOCKCENSUS end lines=<n>` (n: the lines before it, so a harness sees a garbled or lost one).
 /// Does nothing when the census is off. Written without the console's lock (the run is over; a panic may have broken it already).
 pub fn dump() {
     if !on() || DUMPED.swap(true, Ordering::SeqCst) {
         return;
     }
     use core::fmt::Write;
-    let mut out = crate::console::PanicConsole::new();
+    let mut out = alloc::boxed::Box::new(crate::console::PanicConsole::new());
+    let mut lines = 0u64;
     for p in 0..klock::census::PATHS {
-        for &class in &klock::Class::ALL {
-            let (t, r) = (
-                takes(p, class as usize, false),
-                takes(p, class as usize, true),
+        lines += dump_path(&mut out, p);
+    }
+    let _ = writeln!(out, "LOCKCENSUS end lines={lines}");
+}
+
+/// One path's lines (a frame of its own, KT13): the number printed.
+#[inline(never)]
+fn dump_path(out: &mut crate::console::PanicConsole, p: usize) -> u64 {
+    use core::fmt::Write;
+    let mut lines = 0;
+    for &class in &klock::Class::ALL {
+        let (t, r) = (
+            takes(p, class as usize, false),
+            takes(p, class as usize, true),
+        );
+        if t != 0 || r != 0 {
+            let _ = writeln!(
+                out,
+                "LOCKCENSUS path={} class={class:?} takes={t} refill={r}",
+                PathName(p)
             );
-            if t != 0 || r != 0 {
-                let _ = writeln!(
-                    out,
-                    "LOCKCENSUS path={} class={class:?} takes={t} refill={r}",
-                    PathName(p)
-                );
-            }
-        }
-        let e = entries(p);
-        if e != 0 {
-            let _ = writeln!(out, "LOCKCENSUS path={} entries={e}", PathName(p));
+            lines += 1;
         }
     }
-    let _ = writeln!(out, "LOCKCENSUS end");
+    let e = entries(p);
+    if e != 0 {
+        let _ = writeln!(out, "LOCKCENSUS path={} entries={e}", PathName(p));
+        lines += 1;
+    }
+    lines
 }

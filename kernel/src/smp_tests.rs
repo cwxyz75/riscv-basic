@@ -508,8 +508,8 @@ fn census_path_survives_a_switch() -> Result<(), String> {
     let before = crate::irq::off(crate::census::path_now);
     let (a, b) = crate::bkl::section(|| {
         (
-            thread::spawn_free("census_a", 20, census_path_thread, 0),
-            thread::spawn_free("census_b", 20, census_path_thread, 1),
+            thread::spawn_on("census_a", 20, census_path_thread, 0, 0),
+            thread::spawn_on("census_b", 20, census_path_thread, 1, 0),
         )
     });
     thread::join(a);

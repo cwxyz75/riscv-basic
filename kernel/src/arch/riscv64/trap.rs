@@ -509,7 +509,11 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     // (LA1: the trap's id in the lock census, set first, before anything takes a lock: a system call's is its number, read from the frame; the tag of the
     // code the trap interrupted is put back before the return, so an interrupt over kernel code counts as the interrupt and leaves that path's tag as it was)
     let interrupted = crate::census::enter(trap_path(frame));
+    let refilling = crate::percpu::this().refilling.swap(0, Ordering::Relaxed);
     trap_handler_inner(frame);
+    crate::percpu::this()
+        .refilling
+        .store(refilling, Ordering::Relaxed);
     crate::census::set_path(interrupted);
     crate::latency::off_end(span, core::panic::Location::caller());
 }

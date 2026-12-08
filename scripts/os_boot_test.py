@@ -1347,9 +1347,16 @@ def keep_census(text: str, label: str) -> list:
         with open(out, "a") as f:
             f.write(f"# boot: {label} shard={SHARD or '-'} harts={os.environ.get('OS_SMP', '1')}\n")
             f.write("\n".join(lines) + "\n")
-    if census_on() and lines and lines[-1] != "LOCKCENSUS end":
-        return ["the lock census was cut short: its last line is not 'LOCKCENSUS end'"]
-    return []
+    problems_found = []
+    if census_on() and "lock_census_counts_by_path: skipped, the census is off" in text:
+        problems_found.append("the census is on on the kernel line but the kernel says it is off")
+    if census_on() and lines:
+        m = re.fullmatch(r"LOCKCENSUS end lines=(\d+)", lines[-1])
+        if not m:
+            problems_found.append("the lock census was cut short: its last line is not 'LOCKCENSUS end lines=<n>'")
+        elif int(m[1]) != len(lines) - 1:
+            problems_found.append(f"the lock census lost or garbled lines: it says {m[1]}, {len(lines) - 1} came through")
+    return problems_found
 
 
 def run(kernel: str, extra=()):

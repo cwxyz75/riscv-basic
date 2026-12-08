@@ -373,8 +373,6 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
         // (a promised build takes an object the magazine has, which costs its promise nothing; else the promise's pool serves it, OD229)
         got = promise_alloc(class);
     } else if got.is_none() {
-        // (LA1: the refill of this hart's magazine, whose takes the lock census counts in its refill column)
-        crate::census::refill_begin();
         let paying = class_here();
         // (a refill needs a frame or two: with the headroom below its low mark, it is topped up now if this hart may take `JOBS` (waiting for
         // it while another hart holds it), so a hart that holds `JOBS`, or a lock after it, finds the low mark less what such holds take
@@ -387,6 +385,8 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
         }
         // refill: a batch from the slabs under the lock (the first object is for the caller)
         let mut first = None;
+        // (LA1: the refill of this hart's magazine, whose takes the lock census counts in its refill column: not the headroom top-up above)
+        crate::census::refill_begin();
         with_heaps(|h| {
             let drawn = h.acct.drawn();
             let Heaps { slab, acct, .. } = h;
