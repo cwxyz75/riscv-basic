@@ -1356,6 +1356,10 @@ def keep_census(text: str, label: str) -> list:
             problems_found.append("the lock census was cut short: its last line is not 'LOCKCENSUS end lines=<n>'")
         elif int(m[1]) != len(lines) - 1:
             problems_found.append(f"the lock census lost or garbled lines: it says {m[1]}, {len(lines) - 1} came through")
+    if census_on() and lines and not problems_found:
+        # LA2 (OD326 (3)): every take of a covered class is on a path `docs/reference/LOCK-ALLOW.md` names (the epic gate's boots and `make epic-bisect` all come here)
+        import lock_census
+        problems_found += lock_census.problems("\n".join(lines), label)
     return problems_found
 
 
