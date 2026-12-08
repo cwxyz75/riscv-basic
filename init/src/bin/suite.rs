@@ -7936,9 +7936,20 @@ fn a_store_and_a_copy_during_a_snapshot_walk_wait_for_it() -> Outcome {
     let mut children = Vec::new();
     let mut result = Ok(());
     for _ in 0..50 {
-        let r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+        // (a SNAPSHOT whose source changed between its prepare and its attach, here by the writer's or the reader's first copy into the
+        // page, answers RETRY and changes nothing: SYSCALLS.md `vmo_create_child`. The caller asks again; bounded, so a RETRY that never
+        // ends still fails the test.)
+        let mut r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+        let mut retries = 0;
+        while r.status == rt::abi::status::Status::Retry.code() && retries < 1000 {
+            retries += 1;
+            r = sys::vmo_create_child(v, 0, 4096, 0, rt::abi::child_flags::SNAPSHOT);
+        }
         if r.status != 0 {
-            result = Err(detail(&format!("a SNAPSHOT answered {}", r.status)));
+            result = Err(detail(&format!(
+                "a SNAPSHOT answered {} (after {retries} RETRY answers)",
+                r.status
+            )));
             break;
         }
         let after = FENCE_STORES.load(Ordering::SeqCst);

@@ -89,7 +89,8 @@ pub fn set_path(id: u16) {
 
 /// [`enter`] with interrupts off for the read-and-write of the tag: for the code that may run with them on (a teardown on a kernel thread, the tail of a call), where a
 /// tick between the hart's record and the store would move the thread to another hart and tag the wrong one. Interrupts are saved and restored by hand, not with
-/// `irq::off`: that one ends in a preemption point, and the census must add no switch point to the paths it measures (a measurement changes no behaviour).
+/// `irq::off`: that one ends in a preemption point when interrupts were on (a kernel thread's teardown or `block`; a call's tail runs with them off), and
+/// the census must add no switch point to the paths it measures (a measurement changes no behaviour).
 pub fn enter_off(id: u16) -> u16 {
     let was = crate::irq::save_and_disable();
     let r = enter(id);
