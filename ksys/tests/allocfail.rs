@@ -666,7 +666,12 @@ fn pworld() -> PW {
         procs,
         mm,
         vmos: kcore::aspace::Vmos::new(),
-        jobs: kcore::job::Jobs::new(),
+        jobs: {
+            // (the heads made in setup: no call under test may be the one that allocates them)
+            let j = kcore::job::Jobs::new();
+            let _ = j.heads_shared();
+            j
+        },
     }
 }
 

@@ -94,6 +94,8 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
     let mut aspace = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
+    // (the heads made now, in setup: the ledger makes them at the first reach, and no call under test may be the one that allocates them)
+    let _ = jobs.heads_shared();
     let rw = vmos.create(&mut jobs, 16);
     aspace
         .map_region(&mut vmos, BASE, 16, rw, 0, Perms::RW.user())

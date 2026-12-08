@@ -456,8 +456,11 @@ pub struct Jobs {
     swap_lost: u64,
     /// The job heads (JBO1, OD336 (3), `crate::jobhead`): made with the ledger, outside it and outside any lock. The ledger writes a head's `parent` and
     /// `obj` under its own lock (`create`, `object_made`, `object_gone`) and resets it when the record is freed (`release`); every other reader and writer
-    /// reaches the heads with no lock (`JobsAt::heads`; the kernel keeps a share for good, `kmem::job_heads`).
-    heads: alloc::sync::Arc<crate::jobhead::JobHeads>,
+    /// reaches the heads with no lock (`JobsAt::heads`; the kernel keeps a share for good, `kmem::job_heads`). Made at the first reach (`heads_shared`),
+    /// not by `new`: a scratch ledger that never names a job's object (the pure tests' convenience calls, one per call, under loom too) makes none of the
+    /// `MAX_JOBS` heads. The kernel takes its share at boot, and every host world that uses the heads takes them in its setup, so no head is made
+    /// where an allocation may not be refused.
+    heads: core::cell::OnceCell<alloc::sync::Arc<crate::jobhead::JobHeads>>,
 }
 
 /// The most swap areas attached at once.
@@ -523,7 +526,7 @@ impl JobsAt for Jobs {
     }
 
     fn heads(&self) -> &crate::jobhead::JobHeads {
-        &self.heads
+        self.heads_shared()
     }
 
     fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
@@ -613,18 +616,19 @@ impl Jobs {
             swap: Vec::new(),
             swap_commit: 0,
             swap_lost: 0,
-            heads: alloc::sync::Arc::new(crate::jobhead::JobHeads::new()),
+            heads: core::cell::OnceCell::new(),
         }
     }
 
     /// The job heads (JBO1): the share the kernel keeps for good at boot (`kmem::job_heads`) and the host tests' `UserState` holds for its sweep's roots.
     pub fn heads_shared(&self) -> &alloc::sync::Arc<crate::jobhead::JobHeads> {
-        &self.heads
+        self.heads
+            .get_or_init(|| alloc::sync::Arc::new(crate::jobhead::JobHeads::new()))
     }
 
     /// The job heads (JBO1), as `JobsAt::heads` gives them.
     pub fn heads(&self) -> &crate::jobhead::JobHeads {
-        &self.heads
+        self.heads_shared()
     }
 
     /// Job `id`'s one object was made (JBO1, OD336 (1)): its head names it from now on, before the object's first handle exists. A job has one object:
@@ -635,15 +639,16 @@ impl Jobs {
     /// from the object's first moment.
     #[must_use = "true: the caller takes the object's structure reference"]
     pub fn object_made(&mut self, id: JobId, obj: crate::object::ObjId) -> bool {
-        debug_assert!(self.heads.obj(id).is_none(), "a job has one object (JBO1)");
-        self.heads.set_obj(id, Some(obj));
-        self.heads.direct(id) > 0
+        let heads = self.heads();
+        debug_assert!(heads.obj(id).is_none(), "a job has one object (JBO1)");
+        heads.set_obj(id, Some(obj));
+        heads.direct(id) > 0
     }
 
     /// Job `id`'s object was destroyed (JBO1, the destruction's step (b)): its head names no object, and the use of the record the object held goes
     /// (the record is freed here if that was the last, and its head reset).
     pub fn object_gone(&mut self, id: JobId) {
-        self.heads.set_obj(id, None);
+        self.heads().set_obj(id, None);
         self.release(id);
     }
 
@@ -1116,7 +1121,7 @@ impl Jobs {
     fn created(&mut self, slot: usize, parent: JobId) -> JobId {
         let id = JobId(slot as u32);
         // (JBO1: the head's parent, written before the record is reachable: the caller holds its only use)
-        self.heads.set_parent(id, Some(parent));
+        self.heads().set_parent(id, Some(parent));
         self.live += 1;
         self.rec_mut(parent).expect("checked").uses += 1;
         id
@@ -1170,7 +1175,10 @@ impl Jobs {
                     "a freed job still has processes"
                 );
                 // (JBO1: the head of a freed record is empty: its object went first, since it held a use)
-                self.heads.reset(id);
+                // (no heads made yet: nothing to reset)
+                if let Some(h) = self.heads.get() {
+                    h.reset(id);
+                }
                 self.free.push(id.0);
                 self.live -= 1;
                 if let Some(parent) = cur {
