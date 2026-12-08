@@ -6,8 +6,8 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 
 ## What it is checked against
 
-- **`scripts/lock_census.py check`** runs on every boot that has `census=on`: `scripts/os_boot_test.py` calls it on each boot's `LOCKCENSUS` lines
-  (`keep_census`), so every smoke job that boots user code runs it, the epic gate's and `make epic-bisect`'s included, and it can also be run by hand on a
+- **`scripts/lock_census.py check`** runs on every boot that has `census=on`: `scripts/os_boot_test.py` calls it on the `LOCKCENSUS` lines of each boot of its main run
+  (`keep_census`; not the `--neg` and expect-panic boots: kernels built with a mechanism off or to fail, whose census means nothing), so every smoke job that boots user code runs it, the epic gate's and `make epic-bisect`'s included, and it can also be run by hand on a
   census artifact (`scripts/lock_census.py check census.txt`). A (class, path) pair of a covered class with `takes > 0` that the Allowed table does not name
   fails the boot, and the failure names the pair, its takes and the path's entries. A census with no `LOCKCENSUS end` line fails too. Takes in the census's
   `refill` column (exception 1: a per-hart cache's refill or drain) are not checked.
@@ -41,6 +41,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   parenthesis in it is taken literally; `@suffix` limits it to the files whose path ends with the suffix (a name that is common elsewhere, a lock static of
   one file). They are the lock statics' own `.lock(` and `.try_lock(`, and every function that returns a guard or runs a closure under the lock. A function
   that is handed on as a value (`get_or_insert_with(jobs)`) is its own entry.
+- SLOTGROW, SLOTLIST (exception 1) and COLLECTOR (exception 2) also have rows for every creating call that the code already lets reach them, whether or not the checkpoint run did (`is_creating` in `trap.rs` for the collector's help; every call that allocates a slot for the others).
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
   tests at one, two and four harts) after LA1; its census artifacts, summed with `merge`, gave the pairs below.
 
@@ -212,6 +213,10 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `timer_interrupt` | to go: OD326 |
 | COLLECTOR | `CHANNEL_CREATE` | exception 2 |
 | COLLECTOR | `EVENT_CREATE` | exception 2 |
+| COLLECTOR | `INTERRUPT_CREATE` | exception 2 |
+| COLLECTOR | `PORT_CREATE` | exception 2 |
+| COLLECTOR | `SOCKET_CREATE` | exception 2 |
+| COLLECTOR | `TIMER_CREATE` | exception 2 |
 | COLLECTOR | `collector` | exception 2 |
 | AIA | `CHANNEL_READ` | to go: OD326 |
 | AIA | `DEBUG_STAT` | exception 4 |
@@ -651,11 +656,22 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | IOMMU | `return_tail` | to go: OD326 |
 | SLOTGROW | `CHANNEL_CREATE` | exception 1 |
 | SLOTGROW | `EVENT_CREATE` | exception 1 |
+| SLOTGROW | `INTERRUPT_CREATE` | exception 1 |
+| SLOTGROW | `IODOMAIN_CREATE` | exception 1 |
+| SLOTGROW | `JOB_CREATE` | exception 1 |
+| SLOTGROW | `MEMORY_PRESSURE_CREATE` | exception 1 |
+| SLOTGROW | `PAGER_CREATE` | exception 1 |
+| SLOTGROW | `PAGER_CREATE_VMO` | exception 1 |
+| SLOTGROW | `PORT_CREATE` | exception 1 |
 | SLOTGROW | `PROCESS_CREATE` | exception 1 |
 | SLOTGROW | `PROCESS_SELF` | exception 1 |
+| SLOTGROW | `SOCKET_CREATE` | exception 1 |
 | SLOTGROW | `THREAD_SPAWN` | exception 1 |
 | SLOTGROW | `TIMER_CREATE` | exception 1 |
 | SLOTGROW | `VMO_CREATE` | exception 1 |
+| SLOTGROW | `VMO_CREATE_CHILD` | exception 1 |
+| SLOTGROW | `VMO_CREATE_DMA_IN` | exception 1 |
+| SLOTGROW | `VMO_CREATE_PHYSICAL` | exception 1 |
 | SLOTGROW | `boot` | exception 1 |
 | FRAME | `CHANNEL_CALL` | to go: MLK1 |
 | FRAME | `CHANNEL_CREATE` | to go: MLK1 |
@@ -870,29 +886,40 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | UART | `idle` | exception 3 |
 | SLOTLIST | `CHANNEL_CREATE` | exception 1 |
 | SLOTLIST | `EVENT_CREATE` | exception 1 |
+| SLOTLIST | `INTERRUPT_CREATE` | exception 1 |
+| SLOTLIST | `IODOMAIN_CREATE` | exception 1 |
+| SLOTLIST | `JOB_CREATE` | exception 1 |
+| SLOTLIST | `MEMORY_PRESSURE_CREATE` | exception 1 |
+| SLOTLIST | `PAGER_CREATE` | exception 1 |
+| SLOTLIST | `PAGER_CREATE_VMO` | exception 1 |
+| SLOTLIST | `PORT_CREATE` | exception 1 |
 | SLOTLIST | `PROCESS_CREATE` | exception 1 |
 | SLOTLIST | `PROCESS_SELF` | exception 1 |
+| SLOTLIST | `SOCKET_CREATE` | exception 1 |
 | SLOTLIST | `THREAD_SPAWN` | exception 1 |
 | SLOTLIST | `TIMER_CREATE` | exception 1 |
 | SLOTLIST | `VMO_CREATE` | exception 1 |
+| SLOTLIST | `VMO_CREATE_CHILD` | exception 1 |
+| SLOTLIST | `VMO_CREATE_DMA_IN` | exception 1 |
+| SLOTLIST | `VMO_CREATE_PHYSICAL` | exception 1 |
 | SLOTLIST | `boot` | exception 1 |
 
 ## Take sites
 
 | Class | Entry points | Sites |
 |---|---|---|
-| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `with_caller`, `with_caller_opt` | 292 |
+| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `with_caller`, `with_caller_opt`, `range_section`, `reclaim_section`, `large_section_asking`, `copy_section`, `in_process`, `in_process_mem`, `in_process_mem_no_table`, `enter@kernel/src/user/fence.rs`, `.obj@ksys/src/iodomain.rs`, `.obj_iommu@ksys/src/iodomain.rs` | 327 |
 | COLLECTOR | `PASS.lock@kernel/src/user/collector.rs`, `with_pass` | 4 |
-| AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs` | 16 |
-| VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs` | 19 |
-| JOBS | `JOBS.lock@kernel/src/kmem.rs`, `JOBS.try_lock@kernel/src/kmem.rs`, `jobs_lock`, `kmem::jobs`, `jobs@kernel/src/kmem.rs`, `get_or_insert_with(jobs)`, `lazy_jobs` | 87 |
-| PI | `PI.lock@kernel/src/thread.rs`, `PI.try_lock@kernel/src/thread.rs` | 7 |
-| TT | `KERNEL.lock@kernel/src/thread.rs`, `KERNEL.try_lock@kernel/src/thread.rs`, `kernel@kernel/src/thread.rs`, `self.table.lock@kernel/src/thread.rs`, `.table@kcore/src/sched_smp.rs` | 41 |
+| AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 20 |
+| VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 22 |
+| JOBS | `JOBS.lock@kernel/src/kmem.rs`, `JOBS.try_lock@kernel/src/kmem.rs`, `jobs_lock`, `kmem::jobs`, `jobs@kernel/src/kmem.rs`, `get_or_insert_with(jobs)`, `lazy_jobs` | 83 |
+| PI | `PI.lock@kernel/src/thread.rs`, `PI.try_lock@kernel/src/thread.rs`, `pi_op@kernel/src/thread.rs`, `thread::pi_op`, `pi_op_changes` | 18 |
+| TT | `KERNEL.lock@kernel/src/thread.rs`, `KERNEL.try_lock@kernel/src/thread.rs`, `kernel@kernel/src/thread.rs`, `self.table.lock@kernel/src/thread.rs`, `.table@kcore/src/sched_smp.rs`, `thread::wait_until`, `wait_until@kernel/src/thread.rs` | 44 |
 | KSTACK | `SLOTS.lock@kernel/src/kstack.rs`, `slots@kernel/src/kstack.rs`, `KPT.lock`, `KASPACE.lock` | 26 |
-| IOMMU | `STATE.lock@riscv64/iommu.rs`, `STATE.try_lock@riscv64/iommu.rs` | 15 |
+| IOMMU | `STATE.lock@riscv64/iommu.rs`, `STATE.try_lock@riscv64/iommu.rs`, `locked@riscv64/iommu.rs`, `self.get@riscv64/iommu.rs`, `.obj_iommu@ksys/src/iodomain.rs`, `.frame@ksys/src/iodomain.rs`, `.iommu@ksys/src/iodomain.rs` | 37 |
 | SLOTGROW | `self.grow.lock@klock/src/slotpool.rs` | 1 |
-| FRAME | `FRAMES.lock@kernel/src/kmem.rs`, `FRAMES.try_lock@kernel/src/kmem.rs`, `FrameHeld::take_counted`, `kmem::frames`, `frames@kernel/src/kmem.rs` | 39 |
-| HEAP | `HEAPS.lock@kernel/src/heap.rs`, `with_heaps@kernel/src/heap.rs` | 20 |
+| FRAME | `FRAMES.lock@kernel/src/kmem.rs`, `FRAMES.try_lock@kernel/src/kmem.rs`, `FrameHeld::take_counted`, `kmem::frames`, `frames@kernel/src/kmem.rs`, `.frame@ksys/src/iodomain.rs` | 41 |
+| HEAP | `HEAPS.lock@kernel/src/heap.rs`, `with_heaps@kernel/src/heap.rs`, `heap::locked`, `locked@kernel/src/heap.rs` | 25 |
 | PALLOC | `PALLOC.lock@kernel/src/kmem.rs`, `with_leaf@kernel/src/kmem.rs` | 17 |
 | ENTROPY | `POOL.lock@kernel/src/entropy.rs` | 3 |
 | UART | `with_uart@kernel/src/console.rs` | 4 |

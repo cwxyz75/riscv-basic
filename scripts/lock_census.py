@@ -160,12 +160,20 @@ def read_allow(root):
 # check
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
+# The classes the census has that the list does not cover (one instance per object, process, hart, bucket, family).
+PER_INSTANCE = ("HT", "OBJ", "PORTQ", "TIMERQ", "AS", "FUTEX", "VMO", "RQ")
+
+
 def unlisted(boots, allowed):
     """The covered (class, path) pairs with takes > 0 that `allowed` does not name, over the boots of one log: `{(class, path): [takes, entries of the path]}`."""
     bad = {}
     for cells, entries in boots:
         for (cls, path), (takes, _refill) in cells.items():
-            if cls in COVERED and takes > 0 and (cls, path) not in allowed:
+            if cls not in COVERED and cls not in PER_INSTANCE and takes > 0:
+                d = bad.setdefault((cls + " (a class this script does not know: add it to COVERED or PER_INSTANCE)", path), [0, 0])
+                d[0] += takes
+                d[1] += entries.get(path, 0)
+            elif cls in COVERED and takes > 0 and (cls, path) not in allowed:
                 d = bad.setdefault((cls, path), [0, 0])
                 d[0] += takes
                 d[1] += entries.get(path, 0)
@@ -241,7 +249,7 @@ def entry_regex(ep):
     name = name.strip()
     pat = re.escape(name) if "(" in name else re.escape(name) + r"\s*(?:::<[^()]*>)?\("
     if re.match(r"\w", name):
-        pat = r"\b" + pat
+        pat = r"(?<![\w.])" + pat  # (not the tail of a longer name, and not a method of the same name: `.jobs()` is an accessor)
     return re.compile(pat), (suffix.strip() or None), name
 
 
@@ -398,6 +406,8 @@ def self_test():
         expect("an uncovered class in the table fails", isinstance(run(check, [good], allow.replace("| TT |", "| RQ |", 1))[0], str))
         expect("a duplicate row fails", isinstance(run(check, [good], allow.replace("| TT | `idle` | exception 2 |", "| OBJ0 | `DEBUG_WRITE` | OD326 |"))[0], str))
 
+        r, out = run(check, [write("newclass.log", ST_GOOD.replace("class=Obj takes", "class=Brandnew takes"))], allow)
+        expect("a class the script does not know fails", r == 1 and "does not know" in out)
         r, out = run(merge, [good, good])
         expect("merge sums takes, refill and entries", r == 0 and "OBJ0\tDEBUG_WRITE\t8\t0\t6" in out and "JOBS\tboot\t0\t10\t0" in out)
 

@@ -43,7 +43,7 @@ Indices and policies that change in place with the code, in the same PR.
 | `reference/TESTING.md` | The testing policy: branches, the gates and their budgets, what is not run, where a new test goes. |
 | `reference/TEST-TOOLS.md` | Every check: what it is, how to run it, how to replay a failure. |
 | `reference/REQUEST-IDS.md` | Every request of every protocol, and how it is made safe to repeat after a timeout (idempotent, or an id the server remembers); the table's bound and charge. |
-| `reference/LOCK-ALLOW.md` | The lock allow-list (OD326 (3)): for each class with one instance or a fixed handful, the paths that may take it, and the number of take sites in the source. Checked by `scripts/lock_census.py` on every boot and in the docs check. |
+| `reference/LOCK-ALLOW.md` | The lock allow-list (OD326 (3)): for each class with one instance or a fixed handful, the paths that may take it, and the number of take sites in the source. Checked by `scripts/lock_census.py` on every boot of the harness's main run and in the docs check. |
 | `reference/FILE-STATUS.md` | Every status of the file protocol: number, name, meaning, the errno libc gives, and which servers return it (S4-SPEC section 7, OD206). |
 
 ## records/: what happened
