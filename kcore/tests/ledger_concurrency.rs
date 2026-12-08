@@ -18,6 +18,8 @@
 //!   a marked job back within against a second lowering: no stock is left below a job above its limit, and a charge is refused. Negative controls
 //!   (shuttle): `fault-ledger-no-recheck` (a fill that does not look again) and `fault-ledger-clear-unversioned` (a clear that ignores a marking
 //!   since its look).
+//! - **A charge against a lowering** that looks at usage before the charge lands: the job, above its new limit, stays marked. Negative control
+//!   `fault-ledger-charge-no-remark` (shuttle).
 //! - **A credit's merge against a drain**, and **an eviction against the evicted job's death**: nothing lost or doubled, no credit to a freed record.
 #![cfg(any(loom, shuttle))]
 
@@ -192,6 +194,32 @@ fn clear_against_lowering() {
     over_and_unstocked(&l, j);
 }
 
+/// A charge to the counters (hart 0, a batch: exact) against a lowering of the job's limit (hart 1) that reads usage 2 within the new limit 3: if
+/// the charge lands, the job is above its limit and stays marked, so a later credit is not stocked and a charge is refused. Negative control
+/// `fault-ledger-charge-no-remark`.
+fn charge_against_lowering() {
+    let l = Arc::new(Ledger::new(2, small(2)));
+    let j = JobId::from_index(1);
+    l.create(0, j, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    l.charge(0, j, O, 2).unwrap();
+    let a = {
+        let l = l.clone();
+        thread::spawn(move || l.charge(0, j, O, 2))
+    };
+    let b = {
+        let l = l.clone();
+        thread::spawn(move || l.set_limits(1, j, &objects(3)).unwrap())
+    };
+    let charged = a.join().unwrap();
+    b.join().unwrap();
+    if charged.is_ok() {
+        assert_eq!(l.counted(j, O), 4);
+        over_and_unstocked(&l, j);
+    } else {
+        assert_eq!(l.counted(j, O), 2);
+    }
+}
+
 /// A charge, a credit into the hart's cell (a merge) and a charge from it (hart 0) against a drain of the job (hart 1): nothing lost or doubled.
 fn credit_against_drain() {
     let l = Arc::new(Ledger::new(2, small(1)));
@@ -256,6 +284,18 @@ fn loom_chargers_and_a_drainer() {
 #[test]
 fn loom_death_against_a_refusal() {
     bounded().check(death_against_a_refusal);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_charge_against_lowering() {
+    bounded().check(charge_against_lowering);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_charge_against_lowering() {
+    shuttle::check_pct(charge_against_lowering, 20000, 3);
 }
 
 #[cfg(loom)]

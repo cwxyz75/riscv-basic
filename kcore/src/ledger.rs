@@ -448,33 +448,54 @@ impl Ledger {
             #[cfg(not(feature = "fault-ledger-check-then-add"))]
             {
                 let mut v = used.load(load);
-                loop {
+                let added = loop {
                     let lim = limit.load(load);
                     let Some(s) = v.checked_add(n).filter(|&s| lim == UNLIMITED || s <= lim) else {
                         self.undo(i, c, k, n);
                         return Err(c);
                     };
                     match used.compare_exchange(v, s, rmw, load) {
-                        Ok(_) => break,
+                        Ok(_) => break s,
                         Err(now) => v = now,
                     }
-                }
+                };
+                self.remark(c, k, limit, added);
             }
             cur = next;
         }
         Ok(())
     }
 
-    /// Take `n` back from counter `k` of `i` and its ancestors below `stop` (a refused `chain_charge`'s rollback).
+    /// After a charge raised stocked counter `k` of `c` to `s`: if a lowering of its limit raced the charge (the charge read the old limit), mark the
+    /// record, so the lowering's clear, which may have looked before the charge landed, does not leave the counter above its limit unmarked (the
+    /// charge's add, a fence, the look at the limit; the lowering's limit, its fence, its clear's look at the counter: a store-load pair).
+    fn remark(&self, c: u32, k: usize, limit: &AtomicU64, s: u64) {
+        if cfg!(feature = "fault-ledger-charge-no-remark")
+            || !(0..STOCKED).any(|x| stock_counter(x) == k)
+        {
+            return; // (the negative control: an in-flight charge passes a new limit unmarked)
+        }
+        fence(Ordering::SeqCst);
+        let lim = limit.load(Ordering::SeqCst);
+        if lim != UNLIMITED && s > lim {
+            self.mark(c);
+        }
+    }
+
+    /// Take `n` back from counter `k` of `i` and its ancestors below `stop` (a refused `chain_charge`'s rollback), and clear the marks of levels the
+    /// rollback brought back within their limits.
     fn undo(&self, i: u32, stop: u32, k: usize, n: u64) {
         let mut cur = Some(i);
         while let Some(c) = cur {
             if c == stop {
-                return;
+                break;
             }
             let next = self.parent_of(c);
             self.sub(c, k, n);
             cur = next;
+        }
+        if self.over.load(Ordering::SeqCst) > 0 {
+            self.clear_over(i);
         }
     }
 

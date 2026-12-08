@@ -126,6 +126,9 @@ fault-ledger-take-no-busy = []
 # mark that ignores a marking since its look (the mark lost); `ledger_concurrency` must fail with each under shuttle.
 fault-ledger-no-recheck = []
 fault-ledger-clear-unversioned = []
+# LGS1's re-review: a charge that read a limit before a lowering and adds past the new one after the lowering's clear, with no mark of its own (the
+# counter left above its limit unmarked, so a later credit is stocked); `ledger_concurrency` must fail with it under shuttle.
+fault-ledger-charge-no-remark = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")
