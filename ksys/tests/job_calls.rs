@@ -796,13 +796,15 @@ fn job_handle_of(w: &mut common::procs::ProcWorld, job: JobId) -> u64 {
     )
 }
 
-/// Process 1 closes `h`, and the objects that destroyed are cleaned up as the kernel's `bury` does.
+/// Process 1 closes `h` (0: none), and the objects destroyed are cleaned up as the kernel's `bury` does.
 fn close_in(w: &mut common::procs::ProcWorld, h: u64) {
-    let p = w.us.procs.get_mut(&1).unwrap();
-    p.handles
-        .held_mut()
-        .close(&mut w.us.objs, abi::Handle(h))
-        .unwrap();
+    if h != 0 {
+        let p = w.us.procs.get_mut(&1).unwrap();
+        p.handles
+            .held_mut()
+            .close(&mut w.us.objs, abi::Handle(h))
+            .unwrap();
+    }
     for dead in w.us.objs.drain_dead() {
         if let kcore::ipc::KObj::Job(j) = dead {
             ipc::job_object_gone(&mut w.us.objs, &mut w.jobs, &j);
@@ -859,7 +861,7 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
         let p = w.us.procs.get(&1).unwrap();
         p.handles.held_ref().get(abi::Handle(h)).unwrap().obj
     };
-    create_in(&mut w, h).unwrap();
+    let ph = create_in(&mut w, h).unwrap();
     assert_eq!(
         w.jobs.heads().direct(id),
         1,
@@ -873,4 +875,123 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
         "on its structure reference alone"
     );
     assert_eq!(w.jobs.usage(id).unwrap().processes, 1);
+    // the process ends (the host's teardown: its record and object go, its charges come back, then `process_left_job` as `teardown_end`): the job's
+    // object goes with it, and nothing is left
+    let pid = koid_in(&w, ph);
+    drop(w.us.procs.remove(&pid).expect("the new process"));
+    close_in(&mut w, ph);
+    ipc::settle(&mut w.us.objs, &mut w.jobs);
+    w.jobs.remove_member(id, pid);
+    w.jobs.credit_frames(id, 1);
+    w.jobs
+        .credit(id, Resource::KernelBytes, kcore::job::PROCESS_RECORD_BYTES);
+    ksys::process_left_job(&mut w.us.objs, &mut w.jobs, id, |_| {});
+    close_in(&mut w, 0);
+    assert!(
+        !w.us.objs.is_alive(o),
+        "the job's object went with its process"
+    );
+    assert_eq!(w.jobs.heads().direct(id), 0);
+    assert_eq!(w.jobs.heads().obj(id), None);
+    assert!(
+        w.jobs.usage(id).is_none(),
+        "and its record with its last use"
+    );
+}
+
+/// The koid of what process 1's handle `h` names (its process id, for a process).
+fn koid_in(w: &common::procs::ProcWorld, h: u64) -> u64 {
+    let p = w.us.procs.get(&1).unwrap();
+    let o = p.handles.held_ref().get(abi::Handle(h)).unwrap().obj;
+    w.us.objs.koid(o).unwrap()
+}
+
+/// JBO1 (3): every refusal of `process_create` after its admission gives the job's count back, through each give-back arm: the charges refused
+/// (`charge_create`), the build refused (`process_create_unbuilt`), the publish refused (`undo_publish`); and the count of a job whose structure
+/// reference already exists is left as it was. Run with the count at 0 (a missing give-back leaves 1 and a reference) and at 1 (a doubled one drops
+/// it to 0 and the structure reference with it).
+#[test]
+fn every_refusal_after_the_process_admission_gives_the_count_back() {
+    for counted in [false, true] {
+        for arm in ["charge", "publish", "build"] {
+            let mut w = common::procs::world(400);
+            let bytes = match arm {
+                // room for the record, a byte short of the root table's frame: the admission's charges refuse
+                "charge" => kcore::job::PROCESS_RECORD_BYTES + 4095,
+                // room for the record and the root table, not the object body: the publish refuses
+                "publish" => kcore::job::PROCESS_RECORD_BYTES + 4096,
+                _ => u64::MAX,
+            };
+            let id = w
+                .jobs
+                .create(
+                    JobId::ROOT,
+                    Limits {
+                        kernel_bytes: bytes,
+                        ..Limits::UNLIMITED
+                    },
+                )
+                .unwrap();
+            let h = job_handle_of(&mut w, id);
+            let o = {
+                let p = w.us.procs.get(&1).unwrap();
+                p.handles.held_ref().get(abi::Handle(h)).unwrap().obj
+            };
+            if counted {
+                // (a process already counted, as a stand-in: the structure reference exists)
+                ipc::job_direct_up(&mut w.us.objs, w.jobs.heads(), id).unwrap();
+            }
+            if arm == "build" {
+                // (no frame for the page table: the build refuses after the charges)
+                while w.mm.db.alloc().is_some() {}
+            }
+            let before = (w.jobs.heads().direct(id), w.us.objs.refs(o));
+            let want = if arm == "build" {
+                Status::NoMemory
+            } else {
+                Status::Quota
+            };
+            assert_eq!(create_in(&mut w, h), Err(want), "{arm}");
+            assert_eq!(
+                (w.jobs.heads().direct(id), w.us.objs.refs(o)),
+                before,
+                "{arm} (counted {counted}): the count and the references are as they were"
+            );
+            assert_eq!(w.jobs.usage(id).unwrap().processes, 0, "{arm}");
+        }
+    }
+}
+
+/// JBO1 (3): every refusal of `job_create` after its admission (the limits record refused, the parent's policy, the parent's quota of jobs) gives the
+/// parent's count back, with the count at 0 and at 1.
+#[test]
+fn every_refusal_after_the_job_admission_gives_the_count_back() {
+    for counted in [false, true] {
+        let mut w = world();
+        let root = root_handle(&mut w, Rights::JOB);
+        w.poke(BASE, &limits_policy(0, 0, 0, 0, abi::deny::JOB));
+        let denying = w.ok(nr::JOB_CREATE, [root, BASE, FULL, 0, 0, 0]).0.unwrap();
+        // no room for a job below
+        w.poke(BASE, &limits([NONE, NONE, NONE, 0, NONE, NONE]));
+        let full = w.ok(nr::JOB_CREATE, [root, BASE, 64, 0, 0, 0]).0.unwrap();
+        let plain = child_of(&mut w, root);
+        for (parent, size, want) in [
+            (plain, 7, Status::InvalidArgs),
+            (denying, 64, Status::AccessDenied),
+            (full, 64, Status::Quota),
+        ] {
+            let (id, o) = (job_id(&w, parent), obj_of(&w, parent));
+            if counted && w.jobs.heads().direct(id) == 0 {
+                process_in(&mut w, id);
+            }
+            let before = (w.jobs.heads().direct(id), w.objs.refs(o));
+            w.poke(BASE, &limits([NONE; 6]));
+            assert_eq!(w.err(nr::JOB_CREATE, [parent, BASE, size, 0, 0, 0]), want);
+            assert_eq!(
+                (w.jobs.heads().direct(id), w.objs.refs(o)),
+                before,
+                "{want:?} (counted {counted}): the parent's count and references are as they were"
+            );
+        }
+    }
 }

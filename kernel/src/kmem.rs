@@ -829,6 +829,22 @@ pub fn job_heads() -> &'static kcore::jobhead::JobHeads {
     unsafe { p.as_ref() }.expect("the job heads are made with the ledger at boot")
 }
 
+/// A share of the job heads (JBO1: the user state's, for the sweep's roots), with no lock.
+#[allow(clippy::expect_used)] // INVARIANT: `init` stores the pointer before anything that reaches a job runs
+pub fn job_heads_shared() -> alloc::sync::Arc<kcore::jobhead::JobHeads> {
+    let p = JOB_HEADS.load(core::sync::atomic::Ordering::Acquire);
+    assert!(
+        !p.is_null(),
+        "the job heads are made with the ledger at boot"
+    );
+    // SAFETY: `p` came from `Arc::into_raw` in `init`, whose share is never given back, so the allocation is live and its count at least 1: one more
+    // share is counted before `from_raw` makes it, and the share kept by `init` stays.
+    unsafe {
+        alloc::sync::Arc::increment_strong_count(p);
+        alloc::sync::Arc::from_raw(p)
+    }
+}
+
 /// A lazy ledger (`LazyJobs`): `JOBS` taken at each charge or credit, not now.
 pub fn lazy_jobs() -> LazyJobs {
     LazyJobs::new()

@@ -230,7 +230,7 @@ pub(super) fn teardown(pid: u64) -> i32 {
 
 /// The process is over (T308, `SYSCALLS.md`: "TERMINATED only after the last of its threads has gone and its memory is freed"): every credit of its
 /// teardown is done (`teardown_credits`, the dying-VMO drain before it, the cleanup of the objects its handles held before that), so its object
-/// raises TERMINATED now, the job objects of its job and its ancestors bring NO_PROCESSES up to date, and the kernel's waiter for teardowns (the
+/// raises TERMINATED now, the objects of its job and its ancestors bring NO_PROCESSES up to date, and the kernel's waiter for teardowns (the
 /// boot thread after init) is woken. The big lock is held.
 /// The process's own count is credited here, last, with the release of its use of the job, then the signals of the job's line are synced, TERMINATED
 /// raised, and the process's count in its job's `direct` let go (JBO1, `ksys::process_left_job`): the job's object holds a use of its record while the

@@ -50,8 +50,8 @@ impl JobHead {
 pub enum Held {
     /// A counted reference was taken: it becomes the structure reference, or is given back through `release` when another creation made one first.
     Retained,
-    /// The job has no object (a host world's job made with no object; never a job of the running kernel, whose root object is made before its first
-    /// process and every other job's object with the job): `direct` counts with no reference to keep.
+    /// The job has no object (a host world's job made with no object; never a job of the running kernel, whose root object is made in `fresh_state`,
+    /// before its first process, and every other job's object with the job): `direct` counts with no reference to keep.
     NoObject,
     /// The object could not be retained (the name the caller resolved is gone): nothing is counted, the creation is refused.
     Gone,
@@ -152,7 +152,10 @@ impl JobHeads {
 
     /// The jobs whose object holds its structure reference (`direct > 0` and an object), lowest slot first: roots of a whole-graph sweep, which a
     /// structure reference is (the in-flight pass sees it as a reference from outside by itself). Read with no lock: a job whose `direct` rises after
-    /// the read was made live by a creation through a handle, which the sweep's table walk or its insert barrier shaded.
+    /// the read was made live by a creation through a handle, which the sweep's table walk or its insert barrier shaded. **The one exception to the
+    /// reader rule:** it holds nothing, so a name may be stale or, if the head is cleared and set again between the two words' loads, mixed; its result
+    /// may only be shaded (an extra mark, or an id the registry finds dead and skips), never retained, locked or acted on. A scan that acts on what it
+    /// finds reads under the ledger's lock.
     pub fn held_objects(&self) -> impl Iterator<Item = ObjId> + '_ {
         (0..MAX_JOBS as u32).filter_map(move |i| {
             let id = JobId::from_index(i);

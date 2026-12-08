@@ -312,18 +312,8 @@ impl Roots {
         locked_state(|s| {
             // (the ledger lazily: `JOBS` for each charge alone, OBJ before it)
             let mut jobs_l = kmem::lazy_jobs();
-            // (JBO1, OD336 (1), OD338 (2)) the root job's one object, made by the first start (the boot's, of `init`) with a reference the kernel keeps
-            // for good, and the job heads the sweep reads the kernel-held job objects from, the ledger's own; every later start reuses both
-            let root = match s.root_job {
-                Some(r) => r,
-                None => {
-                    s.job_heads = (&mut jobs_l as &mut dyn kcore::job::JobsAt)
-                        .at(|j| j.heads_shared().clone());
-                    let r = ksys::roots::make_root_job(&mut s.objs, &mut jobs_l)?;
-                    s.root_job = Some(r);
-                    r
-                }
-            };
+            // (JBO1, OD336 (1): the root job's one object, made in `fresh_state`)
+            let root = s.root_job.ok_or(Status::BadState)?;
             let mut q = ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT));
             // (a new handle to the root job's one object; nothing is made or charged for it)
             let job = ksys::roots::give_root_job(

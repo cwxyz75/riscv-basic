@@ -158,6 +158,11 @@ pub fn process_left_job(
     job: kcore::job::JobId,
     terminated: impl FnOnce(&mut ipc::Kobjs),
 ) {
+    // (the record's use goes before the sync: the job's object holds another while the process is counted, so the walk reads a live record and head)
+    debug_assert!(
+        job == kcore::job::JobId::ROOT || jobs.heads().obj(job).is_some(),
+        "a job with a process has its object"
+    );
     jobs.at(|j| {
         j.credit(job, kcore::job::Resource::Processes, 1);
         j.release(job);

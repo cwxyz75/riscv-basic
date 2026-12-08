@@ -451,6 +451,16 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     hot::init();
     // (the kernel's own table holds one end per process and job: bounded by the object backstop, like the rest)
     s.ktable = kcore::handle::HandleTable::new(b.objects);
+    // (JBO1, OD336 (1)) the job heads the sweep reads the kernel-held job objects from (the ledger's own), and the root job's one object, made once
+    // with a reference the kernel keeps for good, before any process counts in the root; every program the kernel starts gets a new handle to it
+    // (`Roots::make`)
+    s.job_heads = kmem::job_heads_shared();
+    match with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
+        ksys::roots::make_root_job_in(&mut s.objs, q)
+    }) {
+        Ok(root) => s.root_job = Some(root),
+        Err(_) => panic!("no memory for the root job's object at boot"),
+    }
     // the ASID field the harts implement (L18): the allocator hands out ASIDs from it and turns the generation when they are used up
     s.asids = kcore::asid::Asids::new(if cfg!(feature = "fault-asid-reuse-no-flush") {
         1

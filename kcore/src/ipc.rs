@@ -4541,11 +4541,11 @@ pub fn job_handle_to(
     id: JobId,
     rights: Rights,
 ) -> Result<Handle, Status> {
+    let obj = heads.obj(id).ok_or(Status::BadState)?;
     if table.room() < 1 {
         return Err(Status::Quota);
     }
     table.reserve(1).map_err(|_| Status::NoMemory)?;
-    let obj = heads.obj(id).ok_or(Status::BadState)?;
     if !reg.retain(obj) {
         return Err(Status::BadState);
     }
@@ -4568,17 +4568,21 @@ pub fn job_direct_up(
     heads: &crate::jobhead::JobHeads,
     job: JobId,
 ) -> Result<(), Status> {
-    let obj = heads.obj(job);
     let reg = core::cell::RefCell::new(reg);
+    // (the name is read when the slow step asks for it, not before the fast step: an object made in between is the one retained)
+    let taken = core::cell::Cell::new(None);
     let up = heads.up(
         job,
-        &mut || match obj {
+        &mut || match heads.obj(job) {
             None => crate::jobhead::Held::NoObject,
-            Some(o) if reg.borrow_mut().retain(o) => crate::jobhead::Held::Retained,
+            Some(o) if reg.borrow_mut().retain(o) => {
+                taken.set(Some(o));
+                crate::jobhead::Held::Retained
+            }
             Some(_) => crate::jobhead::Held::Gone,
         },
         &mut || {
-            if let Some(o) = obj {
+            if let Some(o) = taken.get() {
                 reg.borrow_mut().release(o);
             }
         },

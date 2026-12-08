@@ -302,8 +302,12 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     let tid = with_state(|s| {
         let (entry, arg) = (process.entry, process.arg);
         // (JBO1: the process counts in the root job's `direct`; the kernel's permanent reference keeps the root's object for the structure reference)
+        debug_assert!(
+            kmem::job_heads().obj(JobId::ROOT).is_some(),
+            "the root job's object is made in `fresh_state`"
+        );
         kcore::ipc::job_direct_up(&mut s.objs, kmem::job_heads(), JobId::ROOT)
-            .expect("the root job's object is made at boot");
+            .expect("the root job's object is the kernel's for good");
         ksys::put_process(&mut s.procs, pid, process);
         // (the root job has a process now: its object's NO_PROCESSES falls, T308)
         kcore::ipc::sync_job_signals(&mut s.objs, &mut kmem::lazy_jobs(), JobId::ROOT);

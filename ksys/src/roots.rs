@@ -14,11 +14,17 @@ use kcore::object::ObjId;
 /// nothing the kernel makes for itself), named by the root's head, and held by the reference this returns, which the caller keeps for good. A second
 /// call is refused (BAD_STATE: the root job has its object).
 pub fn make_root_job(objs: &mut Kobjs, jobs: &mut dyn JobsAt) -> Result<ObjId, Status> {
-    ipc::job_object_make(
-        objs,
-        JobId::ROOT,
-        &mut Quota::new(jobs, Payer::unpoliced(JobId::ROOT)),
-    )
+    make_root_job_in(objs, &mut Quota::new(jobs, Payer::unpoliced(JobId::ROOT)))
+}
+
+/// [`make_root_job`] with the caller's quota, which must charge the root job unpoliced (`Payer::unpoliced(JobId::ROOT)`: the kernel's `with_quota`).
+pub fn make_root_job_in(objs: &mut Kobjs, q: &mut Quota) -> Result<ObjId, Status> {
+    debug_assert_eq!(
+        q.job(),
+        Some(JobId::ROOT),
+        "the root's object is the root's own"
+    );
+    ipc::job_object_make(objs, JobId::ROOT, q)
 }
 
 /// A new handle in `table` (the kernel's own, for a program's startup message) to the root job's object `root`, carrying `rights` (the kernel gives
