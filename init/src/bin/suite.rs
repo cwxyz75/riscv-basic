@@ -1060,6 +1060,80 @@ fn object_create_and_close_take_no_global_lock() -> Outcome {
     slot_table_growth()
 }
 
+/// LGS2 (OD313, OD341): the heap's account paths take no `HEAP`. This thread makes and closes 1,000 one-page VMOs (each create charges the
+/// commit for its index's promised leaves, so its memory section ends with the heap's account path, `heap::at_section_end`, and every take of
+/// `JOBS` runs `heap::at_jobs`), while a second thread does the same on another hart (on one hart: this thread alone). The takes of `HEAP`
+/// made inside an account path, machine-wide (`debug_stat` 354), do not move. The churner's errors fail the test, and with two harts or more
+/// its pairs must have advanced while the counted ones ran. Fails before LGS2: the section's end and the rebalance moved the grant and the
+/// headroom under `HEAP`.
+fn section_ends_take_no_heap() -> Outcome {
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static PAIRS: AtomicU32 = AtomicU32::new(0);
+    static ERR: AtomicU32 = AtomicU32::new(0);
+    extern "C" fn churn(_arg: usize) -> ! {
+        while STOP.load(Ordering::SeqCst) == 0 {
+            let r = sys::vmo_create(1);
+            if r.status != 0 {
+                ERR.store(r.status as u32, Ordering::SeqCst);
+                sys::thread_exit(1)
+            }
+            sys::handle_close(r.a1 as u64);
+            PAIRS.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::thread_exit(0)
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    STOP.store(0, Ordering::SeqCst);
+    PAIRS.store(0, Ordering::SeqCst);
+    ERR.store(0, Ordering::SeqCst);
+    let helper = if harts >= 2 {
+        let t = new_thread(churn, 0)?;
+        let until = sys::clock_get() + 5_000;
+        while PAIRS.load(Ordering::SeqCst) == 0
+            && ERR.load(Ordering::SeqCst) == 0
+            && sys::clock_get() < until
+        {
+            sys::thread_yield();
+        }
+        Some(t)
+    } else {
+        None
+    };
+    let takes_before = sys::debug_stat(354);
+    let pairs_before = PAIRS.load(Ordering::SeqCst);
+    let r = (|| -> Outcome {
+        for _ in 0..1000 {
+            let v = ok(sys::vmo_create(1), "vmo_create")?.a1 as u64;
+            sys::handle_close(v);
+        }
+        Ok(())
+    })();
+    let takes = sys::debug_stat(354).wrapping_sub(takes_before);
+    let pairs = PAIRS.load(Ordering::SeqCst).wrapping_sub(pairs_before);
+    STOP.store(1, Ordering::SeqCst);
+    if let Some(t) = helper {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        sys::handle_close(t);
+    }
+    r?;
+    let err = ERR.load(Ordering::SeqCst);
+    ensure!(err == 0, "the churner's vmo_create failed: {err}");
+    if harts >= 2 {
+        ensure!(
+            pairs >= 1,
+            "the churner made no pair during the counted ones: nothing ran beside them"
+        );
+    }
+    ensure_eq!(
+        takes,
+        0,
+        "HEAP taken inside the heap's account paths over 1,000 creates and closes (and {pairs} on another hart)"
+    );
+    Ok(())
+}
+
 /// The kinds `object_create_and_close_take_no_global_lock` makes: channel, port, event, timer, VMO.
 const CREATE_KINDS: usize = 5;
 /// Creates and closes of one kind per bracketed round.
@@ -42950,6 +43024,7 @@ pub fn app_main() -> i32 {
             "object_create_and_close_take_no_global_lock",
             object_create_and_close_take_no_global_lock,
         ),
+        ("section_ends_take_no_heap", section_ends_take_no_heap),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
             a_handle_closed_by_a_sibling_mid_call_is_bad_handle,

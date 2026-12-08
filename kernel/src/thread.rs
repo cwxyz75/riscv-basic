@@ -751,6 +751,8 @@ fn hart_idle_step() -> bool {
             // (the magazines first: an emptied slab's frame goes to this hart's frame cache since T271, so the cache is flushed after them, FC1)
             crate::heap::return_magazines();
             crate::kmem::flush_frame_cache();
+            // (LGS2: this hart's stock of commit goes back to the counter; a refusal would sum it anyway, but an offline hart keeps none)
+            crate::kmem::machine().drain_hart(crate::percpu::this().index.load(Ordering::Relaxed));
             crate::arch::tlb_flush_all();
             // (KERNEL-V1-SPEC 5.3: this hart is out of every address space's `ran_on` before it is out of `online`: it has no translation of any, and a hart
             // that returns flushes again before it installs one, so a shootdown that skips it in between loses nothing)

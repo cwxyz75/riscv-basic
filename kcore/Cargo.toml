@@ -129,6 +129,32 @@ fault-ledger-clear-unversioned = []
 # LGS1's re-review: a charge that read a limit before a lowering and adds past the new one after the lowering's clear, with no mark of its own (the
 # counter left above its limit unmarked, so a later credit is stocked); `ledger_concurrency` must fail with it under shuttle.
 fault-ledger-charge-no-remark = []
+# LGS2's negative controls (OD341). `commit_counter_model` must fail with `fault-commit-no-sum` (a charge compared against the estimate without summing the
+# per-hart parts: a stock on another hart refuses a charge the exact count admits) and with `fault-commit-lower-no-drain` (a lowered limit that leaves the stock
+# in place: a charge from stock is admitted past it). `commit_concurrency` (loom) must fail with `fault-commit-check-then-add` (the counter looked at, then
+# added: two charges pass the limit together) and `fault-commit-take-store` (a take from stock that stores what it read less the request: a drain between the
+# two is undone and its stock counted twice), and (shuttle) with `fault-commit-no-recheck` (a fill that does not look at the limit again after it: a stock left
+# under a limit lowered meanwhile). `heapacct_concurrency` (loom) must fail with `fault-heapacct-load-store` (the heap account's word read, then stored: a
+# payment between the two is lost). The Fable review's (OD341): `commit_concurrency` (shuttle) must fail with `fault-commit-settle-after-add` (a summing
+# refusal that looks for stock after its failed add, not before: stock there at the add is taken meanwhile and the refusal is not the exact count's),
+# `fault-commit-merge-unmarked` (a credit's merge outside `filling`: stock made behind the summer's look), `fault-commit-flush-outside-move` (a flush whose
+# move begins after the cell's counted half is published: the pressure input reads `stocked` below zero) and `fault-machine-note-gives-up` (a note that
+# meets a move gives up: a move whose end does not note leaves the pressure cell stale), and `swapmap_concurrency` (shuttle) with
+# `fault-swapmap-sub-then-empty` (an area's last use given back, or its death, then the place emptied in a second step: a use taken between reads a freed
+# bitmap). The Opus re-review's: `commit_concurrency` (shuttle) must fail with `fault-commit-drain-unmarked` (a drain that takes a cell unmarked: a summer
+# that reads the cell empty before its stock is back in `charged` refuses a charge the exact count admits).
+fault-commit-no-sum = []
+fault-commit-lower-no-drain = []
+fault-commit-check-then-add = []
+fault-commit-take-store = []
+fault-commit-no-recheck = []
+fault-heapacct-load-store = []
+fault-commit-settle-after-add = []
+fault-commit-merge-unmarked = []
+fault-commit-flush-outside-move = []
+fault-machine-note-gives-up = []
+fault-swapmap-sub-then-empty = []
+fault-commit-drain-unmarked = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

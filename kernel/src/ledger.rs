@@ -324,15 +324,18 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
 /// the frames twice or not at all). `None`: one was under way or finished meanwhile.
 pub fn read() -> Option<Terms> {
     let before = kmem::cache_flushes();
+    // (LGS2, OD341: the heap's transfers between its account and the commit take no lock; each is one move of the machine's, and a reading made
+    // while one was under way, or across one, could see the commit and `Own::Heap` with the headroom before or after it)
+    let moves = kmem::machine().commit().moves();
     // (T324: a write-out between its begin and its stage holds a frame its page may have left: no term counts that frame, so the books are not read now)
-    if before.0 != 0 || kcore::swap::staging() != 0 {
+    if before.0 != 0 || moves.0 != 0 || kcore::swap::staging() != 0 {
         return None;
     }
     let mut t = Terms::ZERO;
     user::any_state(|s| {
         read_books(&mut t, s);
     });
-    (kmem::cache_flushes() == before).then_some(t)
+    (kmem::cache_flushes() == before && kmem::machine().commit().moves() == moves).then_some(t)
 }
 
 /// Take the baselines: what boot left that no term counts. Called once, on the boot hart, after the kernel's own tests and before the first
@@ -368,11 +371,8 @@ fn set_commit_limit(t: &Terms) {
     // frames in it at every change of its count (`kmem::with_leaf`), above the reserve set just below
     RESERVE.store(reserve, Ordering::Relaxed);
     PRESSURE.set_thresholds(kcore::pressure::Thresholds::for_ram(total));
-    {
-        let mut j = kmem::jobs();
-        j.jobs().set_pressure(&PRESSURE);
-        j.jobs().set_commit_limit(t.committed + room);
-    }
+    // (the machine notes its input in the cell since it was made, `kmem::init`: UNLIMITED until now)
+    kmem::machine().set_commit_limit(t.committed + room);
     kmem::set_tight_marks(reserve, harts);
     kmem::set_class_n_reserve(kcore::limits::class_n_reserve_frames(slots));
 }
@@ -594,7 +594,7 @@ fn report_l3(t: &Terms) {
 
 /// Audit: read the books and check the identities; 0 when they balance, else the number of the one that does not (the reading goes
 /// to the console). Exact: a reading is taken under the object lock, the memory locks and the heap's lock with the processes on their way out
-/// among its terms, and kept only if no hart's frame cache was flushed meanwhile (a move whose mirror lags the leaf, and that the reading waits
+/// among its terms, and kept only if no hart's frame cache was flushed and no move of the machine's ran meanwhile (a move whose mirror lags the leaf, or a heap transfer made with no lock, LGS2, that the reading waits
 /// out rather than averages away). Takes the object lock (or has it already), so it is not called inside an open `with_state` closure.
 pub fn audit() -> Result<(), u64> {
     let mut tries = 0u32;

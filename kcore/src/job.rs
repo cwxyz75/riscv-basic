@@ -417,43 +417,15 @@ pub struct Jobs {
     members: crate::chunkvec::ChunkVec<crate::fmap::FSet<u64>>,
     free: crate::chunkvec::ChunkVec<u32>,
     live: usize,
-    /// The machine's commit limit in pages (OD192): the most the root job's page usage may be, RAM frames less the kernel's own reserve (`UNLIMITED` until
-    /// the kernel sets it from the frame database at boot). Every page charge, to any job, is also checked against it, and so is every frame a job
-    /// pays for in kernel bytes (`charge_frames`).
-    commit_limit: u64,
-    /// The frames of kernel memory jobs pay for in kernel bytes (kernel stacks and page tables, OD152): kernel bytes to the job, and frames of the
-    /// machine's commit, as the pages of a VMO are (KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30: every frame in use is inside the commit). The
-    /// ledger's own account: it is no job's usage, and `committed` adds it to the root job's pages.
-    kernel_frames: u64,
-    /// Of `kernel_frames`, the frames of the IOMMU's structures jobs pay for (a domain's root and MSI table, its page tables: `charge_io_frames`).
-    io_frames: u64,
-    /// The kernel's own charges against the commit (KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3); OD216), as NT charges its non-paged pool
-    /// to the system commit: accounts of the ledger that are no job's usage and have no limit but the commit limit. See [`Own`].
-    own: [u64; OWN_ACCOUNTS],
-    /// The frames the kernel-stack slots hold (`set_stack_frames`): what the user threads do not pay for (a free slot's frames, a kernel thread's
-    /// stack) is the kernel's own charge (`stack_own`).
-    stack_frames: u64,
-    /// Commit charged for index leaves promised to a VMO when it was made (OD228, `charge_heap_grant`) and not yet handed to the heap: the kernel
-    /// takes it into `Own::Heap` and the heap's promised headroom (`take_heap_grant`) before it lets `JOBS` go.
-    heap_grant: u64,
-    /// The heap's ordinary charged headroom as the ledger last heard it (OD308, T343), the float of the pressure input: commit charged to `Own::Heap`
-    /// with no frames behind it yet, which moves in and out of the free commit as the heap rebalances. Written only under `JOBS`, by
-    /// `charge_heap_upto`, `credit_heap` and `set_heap_float`; starts at the heap's target, so a ledger with no heap is read as it is.
-    heap_float: u64,
+    /// What belongs to the machine and not to a job (LGS2, `crate::machine`): the commit and its limit, the frames of kernel memory jobs pay for,
+    /// the kernel's own accounts, the stack slots' frames, the heap's account and grant, the swap areas' slot maps and the pressure cell. All
+    /// atomics, shared: the kernel keeps a share for good (`kmem::machine`), so the heap and the swap paths reach it with no lock. The ledger
+    /// charges the root job's pages, the kernel frames and the stack part through it, under its own lock as before; the room a charge needs is the
+    /// machine's commit, checked after the jobs' limits.
+    machine: alloc::sync::Arc<crate::machine::Machine>,
     /// Charges made since the ledger was made (`charge`, `charge_frames`, `charge_heap_grant`): a count only, so a holder can say whether a stretch
     /// of its work charged anything (T311: a fault never charges, KERNEL-V1-SPEC 4.7 as amended 2026-11-30 and OD224 (2)).
     charges: u64,
-    /// Where the free commit is noted for the memory-pressure level (T320): a store of one word at every change of what is committed or of the
-    /// limit, under the lock the change was made under. `None` until the kernel sets it (and in the host tests that do not look at pressure).
-    pressure: Option<&'static crate::pressure::PressureCell>,
-    /// The swap areas attached (T324, OD254): each one's slot map. The machine's commit limit is `commit_limit` plus the slots of the areas that are alive
-    /// (`swap_commit`). The slot map is under this ledger's lock (`JOBS`), which every site that drops a slot with its page already holds, so swap adds no lock class.
-    swap: Vec<SwapArea>,
-    /// The slots of the areas that are alive: what the commit limit counts beyond RAM (KERNEL-V1-SPEC 4.7 as amended 2026-12-01).
-    swap_commit: u64,
-    /// The slots of the areas that died, in all (T324): the commit they backed may stand above the limit for ever (a later charge is refused), so the ledger's
-    /// L4 allows that much unbacked commit.
-    swap_lost: u64,
     /// The job heads (JBO1, OD336 (3), `crate::jobhead`): made with the ledger, outside it and outside any lock. The ledger writes a head's `parent` and
     /// `obj` under its own lock (`create`, `object_made`, `object_gone`) and resets it when the record is freed (`release`); every other reader and writer
     /// reaches the heads with no lock (`JobsAt::heads`; the kernel keeps a share for good, `kmem::job_heads`). Made at the first reach (`heads_shared`),
@@ -463,29 +435,12 @@ pub struct Jobs {
     heads: core::cell::OnceCell<alloc::sync::Arc<crate::jobhead::JobHeads>>,
 }
 
-/// The most swap areas attached at once.
-pub const SWAP_AREAS_MAX: usize = 8;
+pub use crate::swapmap::SWAP_AREAS_MAX;
 /// A swap slot's number is `area << SWAP_AREA_SHIFT | local`, where `area` is the number the swap pager's pager has (never 0): the page index holds one word
 /// (`pagemap::SWAP_SLOT_MAX`), and a fault on a page whose slot names an area that is gone is a pager's death.
 pub const SWAP_AREA_SHIFT: u32 = 40;
-/// The most slots one area has (a 16 GiB device): its bitmap is 512 KiB.
+/// The most slots one swap area has.
 pub const SWAP_SLOTS_MAX: u64 = 1 << 22;
-
-/// One swap area's slot map.
-#[derive(Debug)]
-struct SwapArea {
-    id: u64,
-    /// Bit `i` set: slot `i` is in use (holds a page, or is reserved for a write in flight).
-    bits: Vec<u64>,
-    total: u64,
-    used: u64,
-    /// Where the next search starts (a word index).
-    hint: usize,
-    /// False once the swap pager died: no slot is handed out, the commit no longer counts the area, and the slots in use are given back as their pages go.
-    alive: bool,
-    /// The job whose pages (and those of the jobs below it) the area takes, `None` for every job's (the job is retained while the area lives).
-    scope: Option<JobId>,
-}
 
 /// What a swap area's slot map answers (`Jobs::swap_attach`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -512,6 +467,9 @@ pub trait JobsAt {
     /// The job heads (JBO1), reached with no lock: the ledger's own (a `Jobs`), or the kernel's share of them (`kmem::job_heads`). Never takes the
     /// ledger's lock.
     fn heads(&self) -> &crate::jobhead::JobHeads;
+    /// The machine's state (LGS2, `crate::machine`: the commit, the heap's account, the swap slot maps), reached with no lock: the ledger's own, or
+    /// the kernel's share (`kmem::machine`). Never takes the ledger's lock.
+    fn machine(&self) -> &crate::machine::Machine;
     /// Run `f`, the build of an index leaf a VMO's job paid for ahead (OD228, `Vmo::put`): what it allocates is paid for by the promise. The
     /// ledger's own marks it in `crate::pagemap::PROMISED_BUILDS` (its holder holds the ledger, so only one build is under way); the kernel's
     /// session marks the hart instead, since builds of unrelated families run at once without the ledger.
@@ -527,6 +485,10 @@ impl JobsAt for Jobs {
 
     fn heads(&self) -> &crate::jobhead::JobHeads {
         self.heads_shared()
+    }
+
+    fn machine(&self) -> &crate::machine::Machine {
+        &self.machine
     }
 
     fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
@@ -565,17 +527,6 @@ pub enum Own {
     Io,
 }
 
-const OWN_ACCOUNTS: usize = 2;
-
-impl Own {
-    const fn index(self) -> usize {
-        match self {
-            Own::Heap => 0,
-            Own::Io => 1,
-        }
-    }
-}
-
 impl Default for Jobs {
     fn default() -> Self {
         Jobs::new()
@@ -583,9 +534,14 @@ impl Default for Jobs {
 }
 
 impl Jobs {
-    /// A ledger with only the root job (held by the kernel).
-    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the one ledger is made once, at boot)
+    /// A ledger with only the root job (held by the kernel), on a machine of its own (`Machine::host`).
     pub fn new() -> Jobs {
+        Jobs::with_machine(alloc::sync::Arc::new(crate::machine::Machine::host()))
+    }
+
+    /// A ledger with only the root job, charging the machine `machine` (the kernel's, whose share it keeps for good).
+    #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the one ledger is made once, at boot)
+    pub fn with_machine(machine: alloc::sync::Arc<crate::machine::Machine>) -> Jobs {
         let mut recs = crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS);
         recs.push(Some(Rec {
             parent: None,
@@ -604,20 +560,20 @@ impl Jobs {
             // (a release never allocates: the free list can hold every record there can be, KT9)
             free: crate::chunkvec::ChunkVec::with_capacity(MAX_JOBS),
             live: 1,
-            commit_limit: UNLIMITED,
-            kernel_frames: 0,
-            io_frames: 0,
-            own: [0; OWN_ACCOUNTS],
-            stack_frames: 0,
-            heap_grant: 0,
-            heap_float: crate::heapacct::HEADROOM_TARGET,
+            machine,
             charges: 0,
-            pressure: None,
-            swap: Vec::new(),
-            swap_commit: 0,
-            swap_lost: 0,
             heads: core::cell::OnceCell::new(),
         }
+    }
+
+    /// The machine's state (LGS2).
+    pub fn machine(&self) -> &crate::machine::Machine {
+        &self.machine
+    }
+
+    /// A share of the machine's state (the kernel keeps one for good at boot).
+    pub fn machine_shared(&self) -> &alloc::sync::Arc<crate::machine::Machine> {
+        &self.machine
     }
 
     /// The job heads (JBO1): the share the kernel keeps for good at boot (`kmem::job_heads`) and the host tests' `UserState` holds for its sweep's roots.
@@ -653,35 +609,23 @@ impl Jobs {
     }
 
     /// Attach swap area `area` with `slots` slots (T324): its slot map is made (all free) and the commit limit rises by `slots`. The map's memory is
-    /// reserved first, so nothing changes on a refusal.
+    /// made first, so nothing changes on a refusal. Attaches and deaths are made under this ledger's lock (the slot map serialises them no other way);
+    /// claims and frees of slots take no lock (`crate::swapmap`).
     pub fn swap_attach(&mut self, area: u64, slots: u64, scope: Option<JobId>) -> SwapAttach {
         if area == 0 || area >= 1 << 20 || slots == 0 || slots > SWAP_SLOTS_MAX {
             return SwapAttach::Invalid;
         }
-        if self.swap.len() >= SWAP_AREAS_MAX || self.swap.iter().any(|a| a.id == area) {
-            return SwapAttach::Exists;
+        match self.machine.swap().attach(area, slots, scope) {
+            crate::swapmap::Attached::Ok => {}
+            crate::swapmap::Attached::Exists => return SwapAttach::Exists,
+            crate::swapmap::Attached::NoMemory => return SwapAttach::NoMemory,
         }
-        let words = slots.div_ceil(64) as usize;
-        let mut bits: Vec<u64> = Vec::new();
-        if bits.try_reserve_exact(words).is_err() || self.swap.try_reserve(1).is_err() {
-            return SwapAttach::NoMemory;
-        }
-        bits.resize(words, 0);
-        self.swap.push(SwapArea {
-            id: area,
-            bits,
-            total: slots,
-            used: 0,
-            hint: 0,
-            alive: true,
-            scope,
-        });
         if let Some(j) = scope {
             self.retain(j);
         }
-        self.swap_commit = self.swap_commit.saturating_add(slots);
+        self.machine.commit().add_swap(slots);
         crate::swap::set_on();
-        self.note_pressure();
+        self.machine.note();
         SwapAttach::Ok
     }
 
@@ -689,223 +633,131 @@ impl Jobs {
     /// limit falls by its slots. What is committed stays (a commit that no longer fits is refused from now on); the slots in use are given back, one by one, as
     /// their pages go. Returns the slots the area had; 0 for an area that is unknown or died before.
     pub fn swap_kill(&mut self, area: u64) -> u64 {
-        let Some(a) = self.swap.iter_mut().find(|a| a.id == area && a.alive) else {
+        let Some((n, scope)) = self.machine.swap().kill(area) else {
             return 0;
         };
-        a.alive = false;
-        let n = a.total;
-        let scope = a.scope.take();
-        // (a dead area with no slot in use is gone: the table has room for the next, and what is left of one is its pages')
-        if a.used == 0 {
-            self.swap.retain(|a| a.id != area);
-        }
-        self.swap_commit = self.swap_commit.saturating_sub(n);
-        self.swap_lost = self.swap_lost.saturating_add(n);
+        self.machine.commit().remove_swap(n);
         if let Some(j) = scope {
             self.release(j);
         }
-        self.note_pressure();
+        self.machine.note();
         n
     }
 
-    /// A free slot of `area` (a global slot number), now in use; `None` when the area is full, dead or unknown. Never allocates.
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: `hint` and the word index are below `bits.len()`; a slot is below `total` (the tail bits of the last word are never handed out)
+    /// A free slot of `area` (a global slot number), now in use; `None` when the area is full, dead or unknown. Never allocates; takes no lock
+    /// (`crate::swapmap`: the swap paths reach it through `JobsAt::machine`).
     pub fn swap_alloc(&mut self, area: u64) -> Option<u64> {
-        let a = self.swap.iter_mut().find(|a| a.id == area && a.alive)?;
-        let n = a.bits.len();
-        for k in 0..n {
-            let w = (a.hint + k) % n;
-            let free = !a.bits[w];
-            if free == 0 {
-                continue;
-            }
-            let bit = u64::from(free.trailing_zeros());
-            let local = (w as u64) * 64 + bit;
-            if local >= a.total {
-                continue;
-            }
-            a.bits[w] |= 1 << bit;
-            a.used += 1;
-            a.hint = w;
-            return Some(area << SWAP_AREA_SHIFT | local);
-        }
-        None
+        self.machine.swap().alloc(area)
     }
 
     /// Give back a slot (a global number) that is in use: its page went, or the write that reserved it was given up. Accepted for a dead area too. A slot that
     /// is not in use is a bug of the caller (`false`; nothing changes).
-    #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: the word index is checked against `bits.len()` first; `used` is at least 1 when a bit is set
     pub fn swap_free(&mut self, slot: u64) -> bool {
-        let (area, local) = (slot >> SWAP_AREA_SHIFT, slot & ((1 << SWAP_AREA_SHIFT) - 1));
-        let Some(a) = self.swap.iter_mut().find(|a| a.id == area) else {
-            return false;
-        };
-        let w = (local / 64) as usize;
-        if local >= a.total || a.bits.get(w).is_none_or(|b| b >> (local % 64) & 1 == 0) {
-            return false;
-        }
-        a.bits[w] &= !(1 << (local % 64));
-        a.used -= 1;
-        if a.used == 0 && !a.alive {
-            self.swap.retain(|a| a.id != area);
-        }
-        true
+        self.machine.swap().free(slot)
     }
 
     /// Is `slot` (a global number) in use?
     pub fn swap_in_use(&self, slot: u64) -> bool {
-        let (area, local) = (slot >> SWAP_AREA_SHIFT, slot & ((1 << SWAP_AREA_SHIFT) - 1));
-        self.swap.iter().find(|a| a.id == area).is_some_and(|a| {
-            local < a.total
-                && a.bits
-                    .get((local / 64) as usize)
-                    .is_some_and(|b| b >> (local % 64) & 1 != 0)
-        })
+        self.machine.swap().in_use(slot)
     }
 
     /// The slots in use in all areas, dead ones too (the audit: pages on swap plus writes in flight, J6).
     pub fn swap_used(&self) -> u64 {
-        self.swap.iter().map(|a| a.used).sum()
+        self.machine.swap().used()
     }
 
     /// The slots the commit counts: those of the areas that are alive.
     pub fn swap_slots(&self) -> u64 {
-        self.swap_commit
+        self.machine.commit().swap_limit()
     }
 
     /// Does the area exist and live?
     pub fn swap_alive(&self, area: u64) -> bool {
-        self.swap.iter().any(|a| a.id == area && a.alive)
+        self.machine.swap().alive(area)
     }
 
     /// Does the live area `area` take pages charged to `job`: it has no scope, or the job is the scope or below it.
     pub fn swap_covers(&self, area: u64, job: JobId) -> bool {
-        self.swap
-            .iter()
-            .any(|a| a.id == area && a.alive && a.scope.is_none_or(|s| self.is_within(job, s)))
+        self.machine
+            .swap()
+            .live_scopes()
+            .any(|(a, s)| a == area && s.is_none_or(|s| self.is_within(job, s)))
     }
 
     /// Does any live area take pages charged to `job`? (A page of a job no area covers is never chosen for swap.)
     pub fn swap_any_covers(&self, job: JobId) -> bool {
-        self.swap
-            .iter()
-            .any(|a| a.alive && a.scope.is_none_or(|s| self.is_within(job, s)))
+        self.machine
+            .swap()
+            .live_scopes()
+            .any(|(_, s)| s.is_none_or(|s| self.is_within(job, s)))
     }
 
     /// The slots of the areas that died, in all.
     pub fn swap_lost(&self) -> u64 {
-        self.swap_lost
+        self.machine.swap().lost()
     }
 
     /// The free slots of the areas that are alive (they back committed pages not yet touched: the ledger's L4).
     pub fn swap_free_slots(&self) -> u64 {
-        self.swap
-            .iter()
-            .filter(|a| a.alive)
-            .map(|a| a.total.saturating_sub(a.used))
-            .sum()
+        self.machine.swap().free_slots()
     }
 
     /// Does the live area `area` have a free slot?
     pub fn swap_has_room(&self, area: u64) -> bool {
-        self.swap
-            .iter()
-            .any(|a| a.id == area && a.alive && a.used < a.total)
+        self.machine.swap().has_room(area)
     }
 
     /// Is `area` a swap area (alive, or dead with pages still on it)?
     pub fn swap_is_area(&self, area: u64) -> bool {
-        self.swap.iter().any(|a| a.id == area)
+        self.machine.swap().is_area(area)
     }
 
     /// Is any swap area alive?
     pub fn swap_any_alive(&self) -> bool {
-        self.swap.iter().any(|a| a.alive)
+        self.machine.swap().any_alive()
     }
 
     /// The bits of an area's map agree with its count (the audit).
     pub fn swap_audit(&self) -> Result<(), alloc::string::String> {
-        for a in &self.swap {
-            let set: u64 = a.bits.iter().map(|w| u64::from(w.count_ones())).sum();
-            if set != a.used || a.used > a.total {
-                return Err(alloc::format!(
-                    "swap area {}: {} slots counted in use, {} bits set, {} slots",
-                    a.id,
-                    a.used,
-                    set,
-                    a.total
-                ));
-            }
-        }
-        Ok(())
+        self.machine.swap().audit()
     }
 
-    /// Note the free commit in the pressure cell (T320). Called at the end of every change of what is committed or of the limit; one store, and no lock
-    /// beyond the one the change holds.
-    fn note_pressure(&self) {
-        if let Some(c) = self.pressure {
-            c.note_room(self.commit_room(), self.pressure_commit());
-        }
-    }
-
-    /// The commit term of the pressure input (OD308): the free commit as it would stand with the heap's headroom at its target, `room + float -
-    /// target` (saturating). A transfer between the heap's headroom and the free commit leaves it unchanged, so only memory entering or leaving use
-    /// moves the level. No limit set (`UNLIMITED`) stays unlimited. Promised headroom (OD228) is not in the float.
+    /// The commit term of the pressure input (OD308): the free commit as it would stand with the heap's headroom at its target, `room + ordinary -
+    /// target` (saturating), the heap's ordinary headroom read from its account (`crate::machine`). No limit set (`UNLIMITED`) stays unlimited.
     pub fn pressure_commit(&self) -> u64 {
         match self.commit_room() {
             UNLIMITED => UNLIMITED,
             room => room
-                .saturating_add(self.heap_float)
+                .saturating_add(self.machine.heap().ordinary())
                 .saturating_sub(crate::heapacct::HEADROOM_TARGET),
         }
     }
 
-    /// The heap's ordinary headroom is `ordinary` now (the kernel, on each take of `JOBS`, from the heap's hint: the heap uses headroom without
-    /// `JOBS`, so between takes the float is stale and the input overstates by at most what was used, real use the frames term already sees).
-    pub fn set_heap_float(&mut self, ordinary: u64) {
-        if self.heap_float != ordinary {
-            self.heap_float = ordinary;
-            self.note_pressure();
-        }
-    }
-
-    /// The heap's ordinary headroom, `ordinary` before this call, is topped up by as much of `frames` as the commit allows (`charge_own_upto` on
-    /// `Own::Heap`); returns it. The float is set to `ordinary + paid` **before** the charge, so the charge's note carries both changes to one
-    /// settle: no transient spike or dip (a dip into CRITICAL would make memd kill).
-    pub fn charge_heap_upto(&mut self, ordinary: u64, frames: u64) -> u64 {
-        let n = frames.min(self.commit_room());
-        self.heap_float = ordinary.saturating_add(n);
-        let _ = self.charge_own(Own::Heap, n);
-        n
-    }
-
-    /// The heap's ordinary headroom, `ordinary` before this call, gives back `frames` (`credit_own` on `Own::Heap`); the float first, as for
-    /// `charge_heap_upto`.
-    pub fn credit_heap(&mut self, ordinary: u64, frames: u64) {
-        self.heap_float = ordinary.saturating_sub(frames);
-        self.credit_own(Own::Heap, frames);
-    }
-
-    /// The heap's ordinary headroom as the ledger last heard it.
+    /// The heap's ordinary headroom (the pressure input's float, OD308: the heap's account itself, read with no lock).
     pub fn heap_float(&self) -> u64 {
-        self.heap_float
+        self.machine.heap().ordinary()
     }
 
-    /// Give the ledger the cell its free commit is noted in (the kernel, once, at the end of boot), and note it now.
+    /// Give the ledger the cell its free commit is noted in, and note it now (a host test's ledger, whose machine no one else holds yet; the
+    /// kernel makes its machine with the cell, `kmem::init`).
     pub fn set_pressure(&mut self, cell: &'static crate::pressure::PressureCell) {
-        self.pressure = Some(cell);
-        self.note_pressure();
+        match alloc::sync::Arc::get_mut(&mut self.machine) {
+            Some(m) => m.set_pressure(cell),
+            None => debug_assert!(false, "set_pressure on a shared machine"),
+        }
     }
 
     /// The level the pressure objects show (a new object starts at it: `kcore::pressure::PressureCell::shown`).
     pub fn pressure_shown(&self) -> crate::pressure::Level {
-        self.pressure
+        self.machine
+            .pressure()
             .map_or(crate::pressure::Level::Normal, |c| c.shown())
     }
 
     /// The level of memory pressure now (`Normal` where no cell is set).
     pub fn pressure_level(&self) -> crate::pressure::Level {
-        self.pressure
+        self.machine
+            .pressure()
             .map_or(crate::pressure::Level::Normal, |c| c.level())
     }
 
@@ -916,118 +768,88 @@ impl Jobs {
 
     /// The machine's commit limit in pages: RAM less the kernel's reserve, plus the slots of the swap areas attached and alive (T324).
     pub fn commit_limit(&self) -> u64 {
-        self.commit_limit.saturating_add(self.swap_commit)
+        self.machine.commit_limit()
     }
 
     /// Set the machine's commit limit (at boot: RAM frames less the kernel's reserve). Usage above a new limit is not an error: later charges fail
     /// until usage is back under it.
     pub fn set_commit_limit(&mut self, pages: u64) {
-        self.commit_limit = pages;
-        self.note_pressure();
+        self.machine.set_commit_limit(pages);
     }
 
     /// Pages committed machine-wide: the root job's page usage, which holds every job's (J1), the frames of kernel stacks, page tables and IOMMU
-    /// structures jobs pay for in kernel bytes (`kernel_frames`), and the kernel's own charges: its heap and its IOMMU frames ([`Own`]) and the
-    /// stack slots' frames no thread pays for (`stack_own`).
+    /// structures jobs pay for in kernel bytes (`kernel_frames`), the kernel's own charges: its heap and its IOMMU frames ([`Own`]), the stack
+    /// slots' frames no thread pays for (`stack_own`) and the heap's grant: the commit counter's exact count (LGS2: `crate::commit`, its
+    /// harts' stock not counted).
     pub fn committed(&self) -> u64 {
-        self.rec(JobId::ROOT)
-            .map_or(0, |r| r.usage.pages)
-            .saturating_add(self.kernel_frames)
-            .saturating_add(self.own_total())
-            .saturating_add(self.stack_own())
-            .saturating_add(self.heap_grant)
+        self.machine.committed()
     }
 
     /// Charge `frames` of commit for the heap's frames of index leaves promised to a VMO (OD228: a VMO is charged its index when it is made, and a
     /// page touched later builds a leaf with no charge, so the heap's frames for it are committed here): `NoCommit` (nothing changes) when the
-    /// machine would pass its limit. Held as a grant until the kernel hands it to the heap (`take_heap_grant`).
+    /// machine would pass its limit. Held as a grant until the kernel hands it to the heap (`Machine::take_heap_grant`).
     pub fn charge_heap_grant(&mut self, frames: u64) -> Result<(), JobError> {
-        if frames > self.commit_room() {
-            return Err(JobError::NoCommit);
-        }
-        self.heap_grant = self.heap_grant.saturating_add(frames);
+        self.machine.charge_heap_grant(frames)?;
         self.charges = self.charges.wrapping_add(1);
-        self.note_pressure();
         Ok(())
     }
 
-    /// The grant `charge_heap_grant` made, moved into `Own::Heap`: the caller adds it to the heap's promised headroom in the same hold (J6 L7).
+    /// The grant `charge_heap_grant` made, moved into `Own::Heap` alone: the caller adds it to its own model of the heap's promised headroom (the host
+    /// tests; the kernel moves it into the machine's heap account in one move, `Machine::take_heap_grant`).
     pub fn take_heap_grant(&mut self) -> u64 {
-        let n = core::mem::take(&mut self.heap_grant);
-        if let Some(slot) = self.own.get_mut(Own::Heap.index()) {
-            *slot = slot.saturating_add(n);
-        }
-        n
+        self.machine.take_heap_grant_own()
     }
 
     /// The grant not yet handed to the heap.
     pub fn heap_grant(&self) -> u64 {
-        self.heap_grant
+        self.machine.heap_grant()
     }
 
     /// The kernel's own charge in account `a`.
     pub fn own(&self, a: Own) -> u64 {
-        self.own.get(a.index()).copied().unwrap_or(0)
-    }
-
-    fn own_total(&self) -> u64 {
-        self.own.iter().fold(0u64, |s, &n| s.saturating_add(n))
+        self.machine.own(a)
     }
 
     /// Charge `frames` to the kernel's own account `a` against the commit limit: `NoCommit` (nothing changes) when the machine would pass it. A heap
     /// growth or a frame of the IOMMU's own takes its commit here, so a commit and a growth can never both be promised the same frame (OD216).
     pub fn charge_own(&mut self, a: Own, frames: u64) -> Result<(), JobError> {
-        if frames > self.commit_room() {
-            return Err(JobError::NoCommit);
-        }
-        if let Some(slot) = self.own.get_mut(a.index()) {
-            *slot = slot.saturating_add(frames);
-        }
-        self.note_pressure();
-        Ok(())
+        self.machine.charge_own(a, frames)
     }
 
     /// As much of `frames` as the commit has room for, charged to account `a` (the heap's headroom, topped up as far as the commit allows); returns it.
     pub fn charge_own_upto(&mut self, a: Own, frames: u64) -> u64 {
-        let n = frames.min(self.commit_room());
-        let _ = self.charge_own(a, n);
-        n
+        self.machine.charge_own_upto(a, frames)
     }
 
     /// Give back what `charge_own` took (J2: once, when the frames are freed).
     pub fn credit_own(&mut self, a: Own, frames: u64) {
-        if let Some(slot) = self.own.get_mut(a.index()) {
-            debug_assert!(
-                *slot >= frames,
-                "credit of more of the kernel's own charge than was taken"
-            );
-            *slot = slot.saturating_sub(frames);
-        }
-        self.note_pressure();
+        self.machine.credit_own(a, frames);
     }
 
     /// The frames the kernel-stack slots hold now (set by the stack allocator as it makes or returns a slot, under `JOBS`).
     pub fn set_stack_frames(&mut self, frames: u64) {
-        self.stack_frames = frames;
-        self.note_pressure();
+        self.machine.set_stack(frames, self.stack_paid());
+    }
+
+    /// The stack frames the charged threads pay for: `STACK_FRAMES` a thread.
+    fn stack_paid(&self) -> u64 {
+        self.rec(JobId::ROOT)
+            .map_or(0, |r| r.usage.threads)
+            .saturating_mul(STACK_FRAMES)
     }
 
     /// [`Jobs::set_stack_frames`].
     pub fn stack_frames(&self) -> u64 {
-        self.stack_frames
+        self.machine.stack_frames()
     }
 
     /// The stack frames no user thread pays for (free slots and kernel threads' stacks): the kernel's own charge. The threads pay for theirs from the
-    /// moment they are charged (`charge_thread`, before or after their slot is taken), so the stack part of the commit is the larger of the slots'
-    /// frames and the charged threads' (`max(stack_frames, STACK_FRAMES * threads)`): a slot's frames are counted once whoever holds it. A thread
-    /// is charged its `Threads` before its frames (`ksys::charge_thread`), so one that takes a free slot moves the slot's frames from this charge to
-    /// its job's and needs no room in the commit.
+    /// moment they are charged (`charge_thread`, or `charge` of `Threads` before `charge_frames`), so the stack part of the commit is the larger of the
+    /// slots' frames and the charged threads' (`max(stack_frames, STACK_FRAMES * threads)`): a slot's frames are counted once whoever holds it.
+    /// A thread charged with [`Jobs::charge_thread`] moves a free slot's frames from this charge to its job's in one step of the commit, so it needs no
+    /// room in the commit for them.
     pub fn stack_own(&self) -> u64 {
-        let paid = self
-            .rec(JobId::ROOT)
-            .map_or(0, |r| r.usage.threads)
-            .saturating_mul(STACK_FRAMES);
-        self.stack_frames.saturating_sub(paid)
+        self.machine.stack_own()
     }
 
     /// Would `frames` more fit the commit limit (a stack slot about to be made for a thread not yet charged)?
@@ -1038,15 +860,12 @@ impl Jobs {
     /// The frames of kernel stacks and page tables charged with `charge_frames` and not yet credited (J6: the ledger's L6 holds them to the
     /// stacks of the user threads and the tables of the processes).
     pub fn kernel_frames(&self) -> u64 {
-        self.kernel_frames
+        self.machine.kernel_frames()
     }
 
     /// How many more pages the machine can commit (the commit limit less what is committed; `UNLIMITED` with no limit set).
     pub fn commit_room(&self) -> u64 {
-        match self.commit_limit() {
-            UNLIMITED => UNLIMITED,
-            l => l.saturating_sub(self.committed()),
-        }
+        self.machine.commit_room()
     }
 
     fn rec(&self, id: JobId) -> Option<&Rec> {
@@ -1430,72 +1249,101 @@ impl Jobs {
     pub fn charge(&mut self, id: JobId, r: Resource, n: u64) -> Result<(), JobError> {
         self.check(id, r, n)?;
         // (the machine's own limit, after the jobs': a caller that sees QUOTA can free its own memory, one that sees NO_MEMORY can only back off)
-        if r == Resource::Pages && n > self.commit_room() {
-            return Err(JobError::NoCommit);
+        if r == Resource::Pages {
+            self.machine.charge(n)?;
         }
         self.apply(id, r, n);
         self.charges = self.charges.wrapping_add(1);
-        if matches!(r, Resource::Pages | Resource::Threads) {
-            self.note_pressure();
+        if r == Resource::Threads {
+            self.restack();
         }
         Ok(())
+    }
+
+    /// The charged threads changed: the part of the stack slots' frames no thread pays for, and the commit, follow (`Machine::set_stack`).
+    fn restack(&mut self) {
+        self.machine
+            .set_stack(self.machine.stack_frames(), self.stack_paid());
     }
 
     /// Charge `frames` frames of kernel memory a job holds (its threads' kernel stacks, its processes' page tables: OD152) to `id`: their bytes
     /// (`FRAME_BYTES` each) as `KernelBytes` to the job and every ancestor, and the frames to the machine's commit (`kernel_frames`), all or
     /// nothing (J1). `Exceeded` (QUOTA) when a job would pass its kernel-bytes limit, `NoCommit` (NO_MEMORY) when the machine would pass its commit
     /// limit; nothing changes on `Err`.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: kernel_frames + frames <= commit_limit (checked) or the limit is UNLIMITED and the frames are bounded by RAM
     pub fn charge_frames(&mut self, id: JobId, frames: u64) -> Result<(), JobError> {
+        self.charge_kernel_frames(id, frames, false)
+    }
+
+    fn charge_kernel_frames(&mut self, id: JobId, frames: u64, io: bool) -> Result<(), JobError> {
         let bytes = frames.saturating_mul(FRAME_BYTES);
         self.check(id, Resource::KernelBytes, bytes)?;
-        if frames > self.commit_room() {
-            return Err(JobError::NoCommit);
-        }
+        self.machine.charge_kernel_frames(frames, io)?;
         self.apply(id, Resource::KernelBytes, bytes);
-        self.kernel_frames += frames;
         self.charges = self.charges.wrapping_add(1);
-        self.note_pressure();
         Ok(())
     }
 
     /// Give back what `charge_frames` took (J2: once, by the caller's bookkeeping).
     pub fn credit_frames(&mut self, id: JobId, frames: u64) {
-        debug_assert!(
-            self.kernel_frames >= frames,
-            "credit of more kernel frames than were charged"
-        );
-        self.kernel_frames = self.kernel_frames.saturating_sub(frames);
+        self.machine.credit_kernel_frames(frames, false);
         self.credit(
             id,
             Resource::KernelBytes,
             frames.saturating_mul(FRAME_BYTES),
         );
-        self.note_pressure();
     }
 
     /// `charge_frames` for the frames of the IOMMU's structures a job pays for (a domain's root and MSI table, its page tables, IOMMU-SPEC 5.3):
     /// the same charge, counted apart (`io_frames`) so the ledger can hold the rest of `kernel_frames` to the stacks and tables (J6 L6).
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: io_frames <= kernel_frames, bounded as charge_frames says
     pub fn charge_io_frames(&mut self, id: JobId, frames: u64) -> Result<(), JobError> {
-        self.charge_frames(id, frames)?;
-        self.io_frames += frames;
-        Ok(())
+        self.charge_kernel_frames(id, frames, true)
     }
 
     /// Give back what `charge_io_frames` took.
     pub fn credit_io_frames(&mut self, id: JobId, frames: u64) {
-        debug_assert!(
-            self.io_frames >= frames,
-            "credit of more IOMMU frames than were charged"
+        self.machine.credit_kernel_frames(frames, true);
+        self.credit(
+            id,
+            Resource::KernelBytes,
+            frames.saturating_mul(FRAME_BYTES),
         );
-        self.io_frames = self.io_frames.saturating_sub(frames);
-        self.credit_frames(id, frames);
     }
 
     /// The IOMMU frames jobs pay for (`charge_io_frames`), a part of `kernel_frames`.
     pub fn io_frames(&self) -> u64 {
-        self.io_frames
+        self.machine.io_frames()
+    }
+
+    /// Charge a new thread to `id` (`ksys::charge_thread`): one `Threads`, `record` kernel bytes for its record, and `frames` frames of kernel stack
+    /// (kernel bytes to the job, frames of the commit), all or nothing. The thread takes its stack's frames from the kernel's own charge for the
+    /// slots no thread pays for (`stack_own`) as far as it has them, and the commit moves by the difference in one step (LGS2: the heap charges the
+    /// commit with no lock, so a credit of the slot's frames followed by a charge of the thread's could lose the room to it in between).
+    /// `Exceeded` (QUOTA) when a job would pass a limit, `NoCommit` when the machine has no room for what is left; nothing changes on `Err`.
+    pub fn charge_thread(&mut self, id: JobId, record: u64, frames: u64) -> Result<(), JobError> {
+        let bytes = frames.saturating_mul(FRAME_BYTES).saturating_add(record);
+        self.check(id, Resource::Threads, 1)?;
+        self.check(id, Resource::KernelBytes, bytes)?;
+        let own = self
+            .machine
+            .stack_frames()
+            .saturating_sub(self.stack_paid().saturating_add(STACK_FRAMES));
+        self.machine.thread_stack(frames, own, true)?;
+        self.apply(id, Resource::Threads, 1);
+        self.apply(id, Resource::KernelBytes, bytes);
+        self.charges = self.charges.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Give back what `charge_thread` took (J2: once, when the thread ends), the commit moved in one step as for the charge.
+    pub fn credit_thread(&mut self, id: JobId, record: u64, frames: u64) {
+        let bytes = frames.saturating_mul(FRAME_BYTES).saturating_add(record);
+        self.uncount(id, Resource::Threads, 1);
+        self.uncount(id, Resource::KernelBytes, bytes);
+        let own = self
+            .machine
+            .stack_frames()
+            .saturating_sub(self.stack_paid());
+        let _ = self.machine.thread_stack(frames, own, false);
     }
 
     /// Would `n` more of `r` fit every limit along `id`'s chain? (`Exceeded`, `NoSuchJob`.)
@@ -1623,6 +1471,17 @@ impl Jobs {
 
     /// Give back what `charge` took.
     pub fn credit(&mut self, id: JobId, r: Resource, n: u64) {
+        self.uncount(id, r, n);
+        if r == Resource::Pages {
+            self.machine.credit(n);
+        }
+        if r == Resource::Threads {
+            self.restack();
+        }
+    }
+
+    /// Take `n` of `r` off `id`'s chain (the jobs' side of a credit).
+    fn uncount(&mut self, id: JobId, r: Resource, n: u64) {
         let mut cur = Some(id);
         while let Some(c) = cur {
             let Some(rec) = self.rec_mut(c) else { return };
@@ -1630,9 +1489,6 @@ impl Jobs {
             debug_assert!(*slot >= n, "credit of more than was charged");
             *slot = slot.saturating_sub(n);
             cur = rec.parent;
-        }
-        if matches!(r, Resource::Pages | Resource::Threads) {
-            self.note_pressure();
         }
     }
 }

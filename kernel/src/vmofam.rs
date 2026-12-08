@@ -385,7 +385,7 @@ impl Ledger {
         }
         let mut g = crate::kmem::jobs_lock(self.fault);
         if let Some(j) = g.as_mut() {
-            crate::heap::at_jobs(j);
+            crate::heap::at_jobs();
             self.charges_at = j.charges();
         }
         if self.fault {
@@ -421,6 +421,10 @@ impl JobsAt for Ledger {
 
     fn heads(&self) -> &kcore::jobhead::JobHeads {
         crate::kmem::job_heads()
+    }
+
+    fn machine(&self) -> &kcore::machine::Machine {
+        crate::kmem::machine()
     }
 
     /// `JOBS` around `f` alone when the section does not keep it (OSP4 part 2: what takes objects between its charges reaches the ledger here).
@@ -765,7 +769,7 @@ impl Session {
         match self.jobs.jobs() {
             Some(jobs) => {
                 if promised != was || jobs.heap_grant() != 0 || crate::heap::promise_moved() {
-                    crate::heap::at_section_end(jobs);
+                    crate::heap::at_section_end();
                 }
             }
             None => {

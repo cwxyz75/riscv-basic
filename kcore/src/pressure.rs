@@ -9,11 +9,11 @@
 //! **The invariant of the input (OD308, T343): it is unchanged by any transfer between the heap's charged headroom and the free commit; only memory
 //! entering or leaving use moves it.** The kernel heap keeps 512 to 2048 frames of ordinary headroom charged to the commit with no frames behind
 //! it, and its rebalancing moves up to about a thousand frames between that headroom and the free commit in one step, which is no change of memory.
-//! So the commit term is `room + ordinary_headroom - HEADROOM_TARGET` (saturating; `Jobs::pressure_commit`): the free commit as it would stand with
-//! the heap at its target. The ledger writes the headroom (`Jobs::charge_heap_upto`, `credit_heap`, `set_heap_float`, all under `JOBS`) before the
-//! charge or credit that moves the commit, so one note carries both and the level never sees a spike or a dip. The headroom is stale while the heap
-//! uses it without `JOBS` (refreshed on each take of `JOBS`): the term then overstates by at most what was used since, which is real use (the
-//! frames term sees it too), and understates by what was freed to the headroom since (harmless: no note fires, the next take raises it). Promised headroom (OD228) is not in it.
+//! So the commit term is `room + ordinary_headroom - HEADROOM_TARGET` (saturating; `crate::machine::Machine::pressure_input`): the free commit as it
+//! would stand with the heap at its target. Since LGS2 (OD341) the room and the headroom are the machine's atomics, read at one instant: each
+//! transfer between them (and each move of a hart's stock of commit) is one move of the machine's, and the input is read only when no move ran
+//! while it was read, so the level never sees a spike or a dip; a note stores its reading and reads again until two agree. The room lags real use
+//! by at most each hart's stock (a take from stock is noted at its cell's next count). Promised headroom (OD228) is not in it.
 //!
 //! **The thresholds** are derived from the machine's RAM and nothing else (2.5: no tuned constant per machine): the level is LOW below a sixteenth
 //! of the RAM and CRITICAL below a sixty-fourth of it (NT's low-memory mark is a fixed fraction of RAM, too). **Hysteresis**: a level is left only
@@ -229,7 +229,7 @@ impl PressureCell {
         }
     }
 
-    /// The ledger's free commit changed: `free_commit` is the commit room, `input` the commit term of the input (`Jobs::pressure_commit`); two stores
+    /// The ledger's free commit changed: `free_commit` is the commit room, `input` the commit term of the input (`Machine::pressure_input`); two stores
     /// (the room first: only `input` is read by `available`), then the level is settled once.
     pub fn note_room(&self, free_commit: u64, input: u64) {
         if self.room.load(Ordering::Relaxed) != free_commit

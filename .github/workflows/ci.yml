@@ -219,6 +219,22 @@ jobs:
       - name: LGS1's job ledger model, under loom and shuttle, and its negative controls
         run: make os-models-ledger
 
+  # LGS2's machine state (OD341): the commit counter, the heap's account and the swap maps against their references and under loom and shuttle,
+  # with their negative controls (apart from `models (ledger)`, whose 10 minutes could not hold both sets of rebuilds).
+  models-machine:
+    name: models (machine)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: LGS2's machine state, under loom and shuttle, and its negative controls
+        run: make os-models-machine
+
   # OF4's negative controls of the futex table, apart from `models` (eleven rebuilds of kcore: its 10 minutes cannot hold them), in two jobs
   # since 2026-12-07 (25 rebuilds in one job met its 10 minutes on a slow runner).
   models-futex-model:
