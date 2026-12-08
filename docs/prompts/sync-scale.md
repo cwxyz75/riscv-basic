@@ -1,7 +1,7 @@
 # The IPC and synchronisation program: an addendum for its managers and engineers
 
 Read this **in addition to** `docs/prompts/manager.md` or `docs/prompts/engineer.md`, after them. It applies to the eight epics
-of the IPC and synchronisation program (eleven since 2026-12-06) and to nothing else:
+of the IPC and synchronisation program (eleven since 2026-12-06, twelve with `lock-audit` since 2026-12-07) and to nothing else:
 
 | Epic (branch `epic/<name>`) | Umbrella | Kind | Starts when |
 |---|---|---|---|
@@ -9,7 +9,8 @@ of the IPC and synchronisation program (eleven since 2026-12-06) and to nothing 
 | `kernel-scans` | `work/KSC0.md` | kernel | `as-scale` has landed on `main` |
 | `wake-observers` | `work/WOB0.md` | kernel | `kernel-scans` has landed |
 | `obj-split` | `work/OSP0.md` | kernel | `wake-observers` has landed |
-| `ledger-scale` | `work/LGS0.md` | kernel | `obj-split` has landed |
+| `lock-audit` | `work/LA0.md` | kernel | `obj-split` has landed (OD326; read `docs/prompts/lock-audit.md` too) |
+| `ledger-scale` | `work/LGS0.md` | kernel | `lock-audit` has landed and its census record (LA7) is on `main` |
 | `mem-locks` | `work/MLK0.md` | kernel | `ledger-scale` has landed |
 | `thread-tables` | `work/TTB0.md` | kernel | `mem-locks` has landed |
 | `ipc-fast` | `work/IPF0.md` | kernel | `thread-tables` has landed |

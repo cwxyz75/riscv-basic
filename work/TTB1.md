@@ -8,7 +8,7 @@ complexity: H
 change_risk: H
 epic: thread-tables
 blocked_by: [MLK0]
-refs: [TTB0, OD315, OD276, CNT1, TR1, PK1, PK2, GP1, X3, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
+refs: [TTB0, OD326, LA6, OD315, OD276, CNT1, TR1, PK1, PK2, GP1, X3, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 ---
 
 **What.** OD315 (8).
@@ -27,6 +27,11 @@ refs: [TTB0, OD315, OD276, CNT1, TR1, PK1, PK2, GP1, X3, SCHED-SMP-SPEC, docs/pr
 - **Insert at spawn, remove at reap** take a per-shard or per-hart lock in `Tt`'s place in the order. A reaped record is retired
   through the epoch.
 - **TR1** (a thread switched away from is not run elsewhere until its context is saved) and **PK1 and PK2** hold.
+
+**The user thread records too (OD326 (3), D3 of 2026-12-07).** `UserState::threads` (suspend counts, pending register writes,
+interrupt flags, `parked`, the exception state) leaves `OBJ0` in this epic, into the per-thread record this item builds. The fix plan
+rewrites this item with that design from LA6's inventory and LA7's census (OD326 (5)) before `thread-tables` starts; do not start it
+from this text alone.
 
 **Acceptance, written first.**
 - `kcore/tests/sched2_kernel_walk.rs` and `sched2_smp_model.rs` run with the lock-free lookup; the audits are unchanged.
