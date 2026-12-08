@@ -37,6 +37,12 @@ use shuttle::sync::Mutex;
 use shuttle::thread;
 use std::sync::Arc;
 
+/// The job heads and the machine, each a share read before the threads start (LGS2: the ledger charges through the machine).
+type Shares = (
+    Arc<kcore::jobhead::JobHeads>,
+    std::sync::Arc<kcore::machine::Machine>,
+);
+
 /// The ledger behind the checker's mutex: taken around each use (`JobsAt::with`), as the kernel's `JOBS` is.
 struct Ledger(
     Arc<Mutex<Jobs>>,
@@ -219,12 +225,12 @@ fn hot_create_payer(
     shared: &Shared<KObj>,
     table: &Mutex<HandleTable>,
     jobs: &Arc<Mutex<Jobs>>,
-    heads: &Arc<kcore::jobhead::JobHeads>,
+    heads: &Shares,
     hj: Handle,
 ) -> Result<Option<JobId>, abi::status::Status> {
     let timers = TimerSet::new();
     // (the heads passed in, not read under the ledger's lock: the model's schedule has no take the kernel's does not)
-    let mut ledger = Ledger(jobs.clone(), heads.clone());
+    let mut ledger = Ledger(jobs.clone(), heads.0.clone(), heads.1.clone());
     let payer = {
         let t = table.lock().unwrap();
         hot::payer_take(
@@ -258,7 +264,7 @@ fn close_job_and_make_another(
     reg: &Mutex<Kobjs>,
     table: &Mutex<HandleTable>,
     jobs: &Arc<Mutex<Jobs>>,
-    heads: &Arc<kcore::jobhead::JobHeads>,
+    heads: &Shares,
     hj: Handle,
 ) -> JobId {
     let shared = reg.lock().unwrap().shared().clone();
@@ -281,14 +287,17 @@ fn close_job_and_make_another(
                 assert!(
                     kcore::ipc::job_object_gone(
                     &mut r,
-                    &mut Ledger(jobs.clone(), heads.clone()),
+                    &mut Ledger(jobs.clone(), heads.0.clone(), heads.1.clone()),
                     &j,
                 ).is_none(),
                     "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
                 );
             }
         }
-        kcore::ipc::settle(&mut r, &mut Ledger(jobs.clone(), heads.clone()));
+        kcore::ipc::settle(
+            &mut r,
+            &mut Ledger(jobs.clone(), heads.0.clone(), heads.1.clone()),
+        );
     }
     jobs.lock()
         .unwrap()
@@ -314,7 +323,7 @@ fn payer_model() {
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
     let table = Arc::new(Mutex::new(t));
-    let heads = jobs.heads_shared().clone();
+    let heads: Shares = (jobs.heads_shared().clone(), jobs.machine_shared().clone());
     let jobs = Arc::new(Mutex::new(jobs));
     let maker = {
         let (s, t, j, h) = (shared.clone(), table.clone(), jobs.clone(), heads.clone());
