@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-lifecycle
-blocked_by: [TTB0, Q-LOCKORDER]
+blocked_by: [TTB0]
 refs: [OLF0, OD326, OD313, OD316, OD276, LA6, LA7, CNT1, KT9, K6, J2, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/lock-audit.md]
 ---
 

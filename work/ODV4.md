@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-devices
-blocked_by: [ODV3, Q-LOCKORDER]
+blocked_by: [ODV3]
 refs: [ODV0, ODV1, ODV2, ODV3, OD166, OD168, OD170, OD326, OD329, T274, IOMMU-SPEC, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-devices.md]
 ---
 

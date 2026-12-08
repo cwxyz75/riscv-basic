@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: thread-tables
-blocked_by: [TTB1, Q-LOCKORDER]
+blocked_by: [TTB1]
 refs: [TTB0, TTB1, OD326, OD315, LA6, LA7, EX1, EX2, KT9, KT13, K6, PK1, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/prompts/lock-audit.md]
 ---
 

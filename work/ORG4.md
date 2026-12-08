@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-registry
-blocked_by: [ORG3, Q-LOCKORDER]
+blocked_by: [ORG3]
 refs: [ORG0, OD326, OD276, OD275, PT2, SW1, DC1, L22, KSC2, KSC6, T206, LA3, LA6, LA7, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-registry.md, docs/records/notes/2026-12-08-lock-census.md]
 ---
 
