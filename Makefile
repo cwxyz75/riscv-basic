@@ -250,7 +250,7 @@ os-models-objects-inflight:
 # LGS1 (OD340): the job ledger's counters and per-hart stock, a CI job of its own (`models (ledger)`: every other models job is near its 10
 # minutes). The model against today's ledger runs with the host tests; here its two host controls (a refusal that does not drain, a report that forgets the stock); the
 # concurrency models under loom and shuttle and their controls (a charge that looks then adds, a stock take that stores, a drain that empties before
-# it credits).
+# it credits, a fill that does not look again after a lowering, a clear of the over mark that ignores a marking since its look).
 os-models-ledger:
 	@scripts/neg_control.sh 'fault-ledger-no-drain was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-no-drain --test ledger_model --target-dir target/neg-ledger
 	@scripts/neg_control.sh 'fault-ledger-report-no-stock was not caught by ledger_model' cargo test -p kcore --release --features fault-ledger-report-no-stock --test ledger_model --target-dir target/neg-ledger
@@ -260,6 +260,8 @@ os-models-ledger:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-take-store was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-take-store --test ledger_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ledger-take-no-busy was not caught by ledger_concurrency (loom)' cargo test -p kcore --release --features fault-ledger-take-no-busy --test ledger_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-take-no-busy was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-take-no-busy --test ledger_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-no-recheck was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-no-recheck --test ledger_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ledger-clear-unversioned was not caught by ledger_concurrency (shuttle)' cargo test -p kcore --release --features fault-ledger-clear-unversioned --test ledger_concurrency --target-dir target/neg-shuttle
 
 # `os-models-shuttle` is two CI jobs since 2026-12-07 (`models (shuttle, controls)`: os-models-shuttle-controls; `models (shuttle, runs)`:
 # os-models-shuttle-runs): one job ran 7.5 to 8.5 minutes and met its 10 on slow runners (epic gate 47882776391). The union is the same set.

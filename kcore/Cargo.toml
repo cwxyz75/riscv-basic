@@ -122,6 +122,10 @@ fault-ledger-report-no-stock = []
 fault-ledger-check-then-add = []
 fault-ledger-take-store = []
 fault-ledger-take-no-busy = []
+# LGS1's review: a fill of a cell that does not look again after it (`recheck`: a credit stocked under a lowering racing it) and a clear of a lowered limit's
+# mark that ignores a marking since its look (the mark lost); `ledger_concurrency` must fail with each under shuttle.
+fault-ledger-no-recheck = []
+fault-ledger-clear-unversioned = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

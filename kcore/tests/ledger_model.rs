@@ -5,7 +5,8 @@
 //! - the reported usage of every live job (`Ledger::usage`) equals the reference's, device usage too;
 //! - no counter is above its limit unless no stock is held below it (a limit lowered below usage).
 //!
-//! Twice: with the kernel's batches and cells, and with small batches and three cells per hart (so cells are evicted and refusals drain often).
+//! Twice: with the kernel's batches and cells, and with small batches and three cells per hart (so cells are evicted and refusals drain often). Both
+//! charge a batch to three batches now and then (the exact path), and amounts below a batch otherwise.
 //! Negative controls (`make os-models-ledger`): `fault-ledger-no-drain` (a refusal of the counters answered without draining the stock: a false QUOTA)
 //! and `fault-ledger-report-no-stock` (a report that forgets the stock) must each fail this file.
 //!
@@ -128,6 +129,11 @@ impl World {
     fn amount(&mut self, r: Resource) -> u64 {
         let u = unit(&self.config, r);
         match stock_index(r) {
+            // now and then a batch to three batches, which is charged exactly and takes more than a cell holds
+            Some(s) if self.rng.chance(5) => {
+                let b = self.config.batch[s];
+                b + self.rng.below(2 * b + 1)
+            }
             Some(_) => (1 + self.rng.below(40)) * u,
             None => 1 + self.rng.below(3),
         }
@@ -431,6 +437,39 @@ fn a_lowered_limit_refuses_charges_the_stock_would_cover() {
         l.stocked(j, Resource::Pages) > 0,
         "within the limit, credits are stocked again"
     );
+}
+
+/// A credit evicts nothing: with the hart's one cell another job's, it goes to the counters and the other job's stock stays.
+#[test]
+fn a_credit_evicts_no_other_jobs_cell() {
+    let l = Ledger::new(
+        1,
+        Config {
+            jobs: 3,
+            cells: 1,
+            batch: [4; 4],
+        },
+    );
+    let (a, b) = (JobId::from_index(1), JobId::from_index(2));
+    l.create(0, a, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    l.create(0, b, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    // a batch of B is charged exactly: no cell
+    l.charge(0, b, Resource::Objects, 4).unwrap();
+    assert_eq!(l.stocked(b, Resource::Objects), 0);
+    // A's miss takes the cell, and A's credit merges into it
+    l.charge(0, a, Resource::Objects, 1).unwrap();
+    l.credit(0, a, Resource::Objects, 1);
+    assert_eq!(l.stocked(a, Resource::Objects), 5);
+    let before = l.touches(0);
+    l.credit(0, b, Resource::Objects, 1);
+    assert_eq!(
+        l.stocked(a, Resource::Objects),
+        5,
+        "B's credit evicted A's cell"
+    );
+    assert_eq!(l.stocked(b, Resource::Objects), 0);
+    assert_eq!(l.counted(b, Resource::Objects), 3);
+    assert_eq!(l.touches(0) - before, 1, "one walk of the counters, B's");
 }
 
 /// A job's death empties its cells on every hart, credits its parent's jobs and resets its head (JBO1) in the same step.

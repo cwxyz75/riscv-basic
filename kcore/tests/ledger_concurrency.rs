@@ -14,6 +14,11 @@
 //!   frees A (its last use is gone); hart 1 charges B one object, which the counters refuse until A's stock is drained by one or the other. The
 //!   charge succeeds (exact), and no credit reaches A's record after it is freed. Negative control: `fault-ledger-take-no-busy` (a drain that
 //!   empties the cell before it credits the amount: the death sees no cell, and frees a record that still counts the stock) must fail it.
+//! - **A lowering against a credit.** A credit being stocked against the first lowering of the job's limit below its usage, and a credit that brings
+//!   a marked job back within against a second lowering: no stock is left below a job above its limit, and a charge is refused. Negative controls
+//!   (shuttle): `fault-ledger-no-recheck` (a fill that does not look again) and `fault-ledger-clear-unversioned` (a clear that ignores a marking
+//!   since its look).
+//! - **A credit's merge against a drain**, and **an eviction against the evicted job's death**: nothing lost or doubled, no credit to a freed record.
 #![cfg(any(loom, shuttle))]
 
 use kcore::job::{JobError, JobId, Limits, Resource};
@@ -120,6 +125,119 @@ fn death_against_a_refusal() {
     assert_eq!(l.counted(JobId::ROOT, Resource::Objects), 1);
 }
 
+const O: Resource = Resource::Objects;
+
+/// A job of usage 6 with no stock (three charges of a batch: exact).
+fn job_of_six(l: &Ledger) -> JobId {
+    let j = JobId::from_index(1);
+    l.create(0, j, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    for _ in 0..3 {
+        l.charge(0, j, O, 2).unwrap();
+    }
+    assert_eq!((l.counted(j, O), l.stocked(j, O)), (6, 0));
+    j
+}
+
+/// After the race: the job's usage is above its limit, so no stock is held below it and a charge is refused.
+fn over_and_unstocked(l: &Ledger, j: JobId) {
+    l.credit(0, j, O, 1);
+    assert_eq!(
+        l.stocked(j, O),
+        0,
+        "a credit was stocked under a job above its limit"
+    );
+    assert_eq!(l.charge(0, j, O, 1), Err(JobError::Exceeded));
+}
+
+/// A credit being stocked (hart 0) against the first lowering of the job's limit below its usage (hart 1): the fill's look again or the lowering's
+/// drain catches it. Negative control `fault-ledger-no-recheck`.
+fn credit_against_lowering() {
+    let l = Arc::new(Ledger::new(2, small(2)));
+    let j = job_of_six(&l);
+    let a = {
+        let l = l.clone();
+        thread::spawn(move || l.credit(0, j, O, 1))
+    };
+    let b = {
+        let l = l.clone();
+        thread::spawn(move || l.set_limits(1, j, &objects(3)).unwrap())
+    };
+    a.join().unwrap();
+    b.join().unwrap();
+    assert_eq!(
+        l.stocked(j, O),
+        0,
+        "a credit was stocked under a job above its limit"
+    );
+    assert_eq!(l.counted(j, O), 5);
+    over_and_unstocked(&l, j);
+}
+
+/// A credit that brings a marked job back within its limit (hart 0, which clears the mark) against a lowering below its usage again (hart 1): the
+/// mark is not lost. Negative control `fault-ledger-clear-unversioned`.
+fn clear_against_lowering() {
+    let l = Arc::new(Ledger::new(2, small(2)));
+    let j = job_of_six(&l);
+    l.set_limits(0, j, &objects(5)).unwrap();
+    let a = {
+        let l = l.clone();
+        thread::spawn(move || l.credit(0, j, O, 1))
+    };
+    let b = {
+        let l = l.clone();
+        thread::spawn(move || l.set_limits(1, j, &objects(3)).unwrap())
+    };
+    a.join().unwrap();
+    b.join().unwrap();
+    over_and_unstocked(&l, j);
+}
+
+/// A charge, a credit into the hart's cell (a merge) and a charge from it (hart 0) against a drain of the job (hart 1): nothing lost or doubled.
+fn credit_against_drain() {
+    let l = Arc::new(Ledger::new(2, small(1)));
+    let a = {
+        let l = l.clone();
+        thread::spawn(move || {
+            l.charge(0, JobId::ROOT, O, 1).unwrap();
+            l.credit(0, JobId::ROOT, O, 1);
+            l.charge(0, JobId::ROOT, O, 1).unwrap();
+        })
+    };
+    let b = {
+        let l = l.clone();
+        thread::spawn(move || l.drain_job(1, JobId::ROOT))
+    };
+    a.join().unwrap();
+    b.join().unwrap();
+    assert_eq!(l.usage(JobId::ROOT).unwrap().objects, 1);
+    l.drain_job(0, JobId::ROOT);
+    assert_eq!(l.counted(JobId::ROOT, O), 1, "no charge lost or doubled");
+}
+
+/// A miss of job B on hart 0 that evicts job A's cell (one cell a hart) against A's death on hart 1: no credit reaches A's freed record.
+fn eviction_against_death() {
+    let l = Arc::new(Ledger::new(2, small(3)));
+    let (a, b) = (JobId::from_index(1), JobId::from_index(2));
+    l.create(0, a, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    l.create(0, b, JobId::ROOT, &Limits::UNLIMITED).unwrap();
+    l.charge(0, a, O, 1).unwrap();
+    l.credit(0, a, O, 1);
+    let x = {
+        let l = l.clone();
+        thread::spawn(move || l.charge(0, b, O, 1).unwrap())
+    };
+    let y = {
+        let l = l.clone();
+        thread::spawn(move || l.free(1, a, None))
+    };
+    x.join().unwrap();
+    y.join().unwrap();
+    assert!(!l.exists(a));
+    assert_eq!(l.usage(JobId::ROOT).unwrap().objects, 1);
+    l.drain_job(0, JobId::ROOT);
+    assert_eq!(l.counted(JobId::ROOT, O), 1);
+}
+
 /// Bounded preemptions keep each model inside the models job's budget (the controls' races need two).
 #[cfg(loom)]
 fn bounded() -> loom::model::Builder {
@@ -138,6 +256,54 @@ fn loom_chargers_and_a_drainer() {
 #[test]
 fn loom_death_against_a_refusal() {
     bounded().check(death_against_a_refusal);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_credit_against_lowering() {
+    bounded().check(credit_against_lowering);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_credit_against_lowering() {
+    shuttle::check_pct(credit_against_lowering, 20000, 3);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_clear_against_lowering() {
+    bounded().check(clear_against_lowering);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_clear_against_lowering() {
+    shuttle::check_pct(clear_against_lowering, 20000, 3);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_credit_against_drain() {
+    bounded().check(credit_against_drain);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_credit_against_drain() {
+    shuttle::check_pct(credit_against_drain, 20000, 3);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_eviction_against_death() {
+    bounded().check(eviction_against_death);
+}
+
+#[cfg(shuttle)]
+#[test]
+fn shuttle_eviction_against_death() {
+    shuttle::check_pct(eviction_against_death, 20000, 3);
 }
 
 #[cfg(shuttle)]
