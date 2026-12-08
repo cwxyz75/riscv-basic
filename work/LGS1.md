@@ -20,13 +20,16 @@ refs: [LGS0, OD313, J1, CNT1, docs/prompts/sync-scale.md]
   cell. A miss charges a batch (the request plus the resource's batch) to the counters and keeps the remainder. Credits go back to
   the cell up to a cap, and the rest to the counters.
   - Stocked resources: IPC bytes, objects, kernel bytes, pages. Charged exactly (rare): processes, threads, jobs.
+  - `processes` is never stocked and every charge and credit of it is `SeqCst`: LGS3's lock-free
+NO_PROCESSES check reads it against the head's `np_shown` bit (a store-load pair on both sides). The job heads (JBO1, `kcore::jobhead`) are outside the
+ledger and are not modelled; a record's slot index stays its `JobId` index, which keys its head.
   - The batch sizes and the cell count are the engineer's, recorded in an OD entry (Linux's `MEMCG_CHARGE_BATCH` is 64 pages).
 - **Exact refusal.** When the counters refuse, every hart's cells for that job (and for its ancestors, since their limits are what
   refused) are taken back by an atomic swap. That is possible from any hart, with no IPI. The charge is then tried once more, and
   QUOTA is answered only if it still fails.
 - **Exact report.** Usage for the JOB topic is the counter minus the sum of the stock cells held for the job and its descendants
   (a walk of the per-hart cells; the info call is not a hot path).
-- **Job death.** Its stocks are drained and its counters credited to its ancestors, as today.
+- **Job death.** Its stocks are drained and its counters credited to its ancestors, as today. A freed record resets its head (JBO1) in the same step.
 - **CNT1.** No counter wraps; they are 64-bit with saturating checks as today.
 
 **Acceptance, written first.**

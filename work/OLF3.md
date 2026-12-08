@@ -62,10 +62,12 @@ takes what it uses:
   epoch is the generation) and `request_pass_after(mark)` as the registry epic left them; `reap_closed_job_channels` (OLF4's job channels);
   `U.line` is gone (OLF1).
 - `teardown_memory`: the cell back to `as_pool`'s lock-free stack (OLF1), after `wait_walkers` as today.
-- `teardown_end` (P36, (a)): the job object's `OBJ` held across the job's process credit, `job.release` (the use count) and the NO_PROCESSES signal
-  (`sync_job_signals`), with the job's ledger lock inside it (`OBJ` before the ledger: legal) and let go before the `OBJ`; then the process object's
-  TERMINATED under its own `OBJ`. "A count of 0 is never seen while a job record a process held lives on" holds: the count and the use are changed in
-  one hold of the job's lock, the signal before the job object's lock is let go.
+- `teardown_end` (P36, (b)): credit the process count (LGS1's exact counter); release the
+process's use of the job's record (the record lives: the job object holds a use while the job's `direct` count is above 0, JBO1); sync NO_PROCESSES
+for the job and its ancestors (LGS3's lock-free check: one job object's `OBJ` per level whose flag changes, none otherwise); then the job's `direct`
+down (JBO1: at 1 -> 0 the structure reference is released, which may destroy the job object through the dying list); then the process object's
+TERMINATED under its own `OBJ`. No lock is held across steps: the facts a reader can see appear in that order (the counts back, the use gone, then
+the signal), which is what "a count of 0 is never seen while a job record a process held lives on" asks.
 
 **5. The CPU-clock timer lists: the registry epic's (ORG2).** ORG2 split `TimerSet::cpu` into 64 buckets under the class `CPUTIMERS`
 (after `TIMERQ`, before `AS`, taken in the timer interrupt) and deleted E1's fallback arm and E3's `bkl::ensure`. This ticket only moves the

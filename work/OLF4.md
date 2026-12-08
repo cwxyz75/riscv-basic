@@ -7,8 +7,8 @@ horizon: long
 complexity: H
 change_risk: M
 epic: obj0-lifecycle
-blocked_by: [OLF3, Q-JOBEXC]
-refs: [OLF0, OLF1, TTB1, TTB2, TTB3, OD326, OD329, OD155, OD185, SFU3, EX1, EX2, J2, LA6, LA7, KERNEL-V1-SPEC, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/prompts/lock-audit.md]
+blocked_by: [OLF3]
+refs: [OLF0, OLF1, TTB1, TTB2, TTB3, OD326, OD329, OD155, OD185, SFU3, EX1, EX2, J2, LA6, LA7, KERNEL-V1-SPEC, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/prompts/lock-audit.md, JBO2, OD336]
 ---
 
 **What.** Owner answers 10 (SUSPENDED rises only once the thread has actually stopped, as Zircon) and 2 (administrative, exception 4:
@@ -51,17 +51,15 @@ New rule: **the suspender never raises SUSPENDED for a thread that is not parked
   ("nothing changed", as SYSCALLS.md says). A spawn reads the levels that cover it under its process's `PROC` (OLF1's spawn hold) and builds its room
   before; if the levels it finds under `PROC` are more than it built for, it lets go, builds, and repeats. **P25 closed:** the channel is stored and
   the spawn reads it under the same `PROC`, so a thread is either covered by the walk or sees the channel.
-- **`job_exception_channel`** (the job and every process below it). Per-job state under the job's lock (LGS3's per-job lock, parent before child):
-  `exc_channel` and a new `exc_installing: u64` (the serial of an install in progress, 0 none; a second install while one runs is BAD_STATE).
-  (1) Under the job's lock set `exc_installing`. (2) Walk the subtree's processes (each job's member index under that job's lock, parent before
-  child, a cursor by process id; one process at a time) and cover each process's threads as above. A spawn anywhere below reads, for each ancestor job,
-  `exc_channel` and `exc_installing` (each under that job's lock, one at a time) and covers its thread for both. (3) Under the job's lock store
-  `exc_channel` and clear `exc_installing`. On a refusal in (2): walk again shrinking that level from every thread that has it for this serial
+- **`job_exception_channel`** (the job and every process below it). The job's channel state is in its object (JBO2): `exc` under the job object's `OBJ`, mirrored in the head's `exc_state` (bit 0 a channel; bits 1-63
+the serial of an install in progress, 0 none; a second install while one runs is BAD_STATE). (1) Under the job object's `OBJ` set the serial in
+`exc_state`. (2) Walk the subtree's processes (LGS3's cursor) and cover each process's threads as above. A spawn anywhere below reads each ancestor's
+`exc_state` with no lock (`Acquire`, under its own process's `PROC`) and covers its thread for a channel or an install in progress. (3) Under the job
+object's `OBJ` store `exc` and set bit 0, clear the serial. On a refusal in (2): walk again shrinking that level from every thread that has it for this serial
   (`room_shrink`, the spawns' included), clear `exc_installing`, answer QUOTA or NO_MEMORY: nothing changed.
 - **`exception_resume`** (P27 is TTB3's) and `act_on_resolution` take no `OBJ0`: `exit_code`/`killed` are atomics (OLF1), `exc_pending` and the suspend
   are under the thread's `THREAD`, the kill is OLF1's. The exception object's last handle (`bury`'s Exception arm, `exception_gone`, run by the
-  registry's cleanup on the deferred-work thread) does the same with no `OBJ0`. `reap_closed_job_channels` reads the job's `exc_channel` under the
-  job's lock.
+  registry's cleanup on the deferred-work thread) does the same with no `OBJ0`. `reap_closed_job_channels` reads the job's end under its object's `OBJ` (JBO2).
 
 **3. Scheduling limits (A9, A10; P28).** The job's `max_prio` gains a generation, `sched_gen`, both under the job's lock (LGS3).
 - `thread_set_sched`: under the job's lock read `(max_prio, sched_gen)` and check the request; let go; set the base priority (TTB2's walk);
