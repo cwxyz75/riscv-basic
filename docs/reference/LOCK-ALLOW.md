@@ -43,6 +43,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   that is handed on as a value (`get_or_insert_with(jobs)`) is its own entry.
 - SLOTGROW, SLOTLIST (exception 1) and COLLECTOR (exception 2) also have rows for every creating call that the code already lets reach them, whether or not the checkpoint run did (`is_creating` in `trap.rs` for the collector's help; every call that allocates a slot for the others).
 - **`switch_reap`** (a path of its own, `census::path::SWITCH_REAP`): the work a context switch does after it, on whichever thread resumed: `thread::switch_done` (the thread table's second instance, `home_of`) and `thread::reap_prev`, which frees the detached thread the hart replaced (`reap_if_dead`, `drop_reaped`, the drop of its `KThread`). Run 47968164690 of the epic PR #910 charged the reap to the path of the resumed thread (`KSTACK` on `PROCESS_CREATE`, `PROCESS_UNMAP` and `PROCESS_EXIT` in three jobs), so a take of the switch looked like a take of a system call. Its takes, by reading the code: `TT` (`kernel()` and the scheduler's table) and `KSTACK` (`Drop for KStack`: the slot lock). The blocks it frees are small (a thread's table node and context are under the heap's 2048-byte slab limit, `slab::MAX_SMALL`: `KERNEL_THREAD_BYTES` is 1024 for both), so they go to the hart's magazine and `HEAP` and `PALLOC` are taken only in a drain, which is the refill column. Both rows go with the ticket that deletes the class's lock (`TTB1`, `MLK4`).
+- **`call_tail_drain`** (a path of its own, `census::path::CALL_TAIL_DRAIN`): `iommu::drain` (`kernel/src/arch/riscv64/iommu.rs`), which `calls::cow_sync` runs at the tail of every call and fault and teardown runs at its end, completes the destructions a close began (possibly another call's), the moves of a hart's evacuation and the charges of freed vectors, on whichever call is current, so it is not that call's work. Run 47968164690 (the epic PR #910) found its takes on call paths (`IOMMU` and `AIA` on `VMO_READ`, `VMOSTORE` on `IODOMAIN_GRANT_VECTOR` and `JOB_CREATE`). The rows are the classes the drain takes outside a refill, by reading the code, each by `Kenv`'s methods and the drain's own last take: `OBJ0` (`Kenv::obj`, `obj_iommu`, `irq`, `irq_iommu`: `user::with_caller` and `with_caller_opt`), `AIA` (`Kenv::irq`, `irq_iommu`: `aia::with_irq`), `IOMMU` (`Kenv::locked`, `LazyIommu`, the `STATE.lock()` that ends `drain`), `JOBS` (`Kenv::irq`, `irq_iommu`: `kmem::lazy_jobs`), `VMOSTORE` and `FRAME` (`Kenv::obj` and `mem`: `vmofam::Session::call`; `Kenv::frame` and `iommu`: `kmem::frames`). No row for `HEAP` or `PALLOC`: no take of them outside a refill is pointed at in the drain. The other end-of-call steps in `cow_sync` stay on the call's path: `drain_dying` and `send_notices` are deferred work too, but their rows are not derived here (LA7). They go with OD326 (the drain under `OBJ0`) or the class's item. The take pre-dates the epic (IOMMU6, IOMMU7).
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
   tests at one, two and four harts) after LA1; its census artifacts, summed with `merge`, gave the pairs below.
 
@@ -202,6 +203,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `VMO_SET_SIZE` | to go: OD326 |
 | OBJ0 | `VMO_WRITE` | to go: OD326 |
 | OBJ0 | `boot` | to go: OD326 |
+| OBJ0 | `call_tail_drain` | to go: OD326 |
 | OBJ0 | `collector` | to go: OD326 |
 | OBJ0 | `device_interrupt` | to go: OD326 |
 | OBJ0 | `fp_trap` | to go: OD326 |
@@ -241,6 +243,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | AIA | `PROCESS_MAP` | to go: OD326 |
 | AIA | `PROCESS_SELF` | to go: OD326 |
 | AIA | `boot` | OD328 |
+| AIA | `call_tail_drain` | to go: OD326 |
 | AIA | `collector` | to go: OD326 |
 | AIA | `device_interrupt` | to go: OD326 |
 | AIA | `page_fault_full` | to go: OD326 |
@@ -301,6 +304,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | VMOSTORE | `VMO_SET_SIZE` | to go: MLK3 |
 | VMOSTORE | `VMO_WRITE` | to go: MLK3 |
 | VMOSTORE | `boot` | OD328 |
+| VMOSTORE | `call_tail_drain` | to go: MLK3 |
 | VMOSTORE | `collector` | to go: MLK3 |
 | VMOSTORE | `fp_trap` | to go: MLK3 |
 | VMOSTORE | `idle` | to go: MLK3 |
@@ -390,6 +394,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | JOBS | `VMO_SET_SIZE` | to go: LGS3 |
 | JOBS | `VMO_WRITE` | to go: LGS3 |
 | JOBS | `boot` | to go: LGS3 |
+| JOBS | `call_tail_drain` | to go: LGS3 |
 | JOBS | `collector` | to go: LGS3 |
 | JOBS | `fp_trap` | to go: LGS3 |
 | JOBS | `idle` | to go: LGS3 |
@@ -653,6 +658,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | IOMMU | `PROCESS_MAP` | to go: OD326 |
 | IOMMU | `PROCESS_SELF` | to go: OD326 |
 | IOMMU | `boot` | OD328 |
+| IOMMU | `call_tail_drain` | to go: OD326 |
 | IOMMU | `collector` | to go: OD326 |
 | IOMMU | `device_interrupt` | exception 3 |
 | IOMMU | `page_fault_full` | to go: OD326 |
@@ -741,6 +747,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | FRAME | `VMO_SET_SIZE` | to go: MLK1 |
 | FRAME | `VMO_WRITE` | to go: MLK1 |
 | FRAME | `boot` | OD328 |
+| FRAME | `call_tail_drain` | to go: MLK1 |
 | FRAME | `collector` | to go: MLK1 |
 | FRAME | `fp_trap` | to go: MLK1 |
 | FRAME | `idle` | to go: MLK1 |

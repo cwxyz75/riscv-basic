@@ -581,7 +581,47 @@ fn census_reap_has_its_own_path() -> Result<(), String> {
     Ok(())
 }
 
+/// LA1: the device-domain drain at the tail of a call (`iommu::drain`) is counted under its own path, `call_tail_drain`, not under the path of the call it runs on.
+/// This thread takes the tag 200 (a call's stand-in), asks for a drain with `VECTORS_DUE` (the work a drain does when a vector's identity is free), and calls it with no
+/// lock held: its takes of the `IOMMU` lock (the drain ends with one) are on `call_tail_drain` and none is on 200; the tag is back after.
+fn census_call_tail_drain_has_its_own_path() -> Result<(), String> {
+    if !crate::census::on() {
+        return Ok(());
+    }
+    let iommu = klock::Class::Iommu as usize;
+    let drain = usize::from(crate::census::path::CALL_TAIL_DRAIN);
+    let t = |p: usize| crate::census::takes(p, iommu, false);
+    let (d0, o0) = (t(drain), t(200));
+    let before = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(200));
+    crate::aia::VECTORS_DUE.store(true, Ordering::SeqCst);
+    crate::iommu::drain();
+    let during = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(before));
+    if during != 200 {
+        return Err(format!(
+            "the drain left the tag {during}, not the call's 200"
+        ));
+    }
+    let (drained, charged) = (t(drain).wrapping_sub(d0), t(200).wrapping_sub(o0));
+    if drained == 0 {
+        return Err(String::from(
+            "the drain took no IOMMU lock under the path call_tail_drain",
+        ));
+    }
+    if charged != 0 {
+        return Err(format!(
+            "{charged} takes of IOMMU by the drain were counted under the call's path"
+        ));
+    }
+    Ok(())
+}
+
 pub const TESTS: &[Test] = &[
+    (
+        "census_call_tail_drain_has_its_own_path",
+        census_call_tail_drain_has_its_own_path,
+    ),
     ("census_reap_has_its_own_path", census_reap_has_its_own_path),
     (
         "census_path_survives_a_switch",
