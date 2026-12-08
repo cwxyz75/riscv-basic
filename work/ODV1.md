@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-registry
-blocked_by: [MLK0, Q-LOCKORDER]
+blocked_by: [MLK0]
 refs: [ODV0, OD312, OD326, OD329, Q-TAILDRAIN, IOMMU-SPEC, SCHED-SMP-SPEC, T274, docs/records/notes/2026-12-08-obj0-inventory-devices.md, docs/records/notes/2026-12-08-lock-census.md]
 ---
 

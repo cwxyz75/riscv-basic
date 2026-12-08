@@ -1780,3 +1780,35 @@ The check is structural (OD275, OD312): per-class lock-take counters show zero t
 **(h) Two classes the code already has, placed in the order of 3.3** (as amended on 2026-12-04 (b), 2026-12-06 (e) and 2026-12-07 (f)):
 - **`COLLECTOR`**, after `OBJ0` and before `HT`: the collector's own state (OD316). One instance (exception 2 of (e): a background kernel thread's own state). Taken by the collector's thread, and by a creating call only when it is short of room. Before the handle tables and the objects, because a pass takes them under it. Never two.
 - **`SLOTGROW`**, after `IOMMU` and before `FRAME`: the object slot table's growth (OD316, OD323). One instance (exception 1 of (e): taken once per chunk by a refill of a hart's slot cache that finds the shared list empty), from wherever a creating call stands. Under it only the memory leaves (`FRAME`, `HEAP`, `PALLOC`) and `SLOTLIST`. The chunk's charge is made before it is taken. Never two.
+
+## Amendment 2026-12-08: the fix plan's lock classes (OD331 to OD334; Q-LOCKORDER) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-08: the approval of every part of `Q-LOCKORDER`); an agent may not amend a spec without it.**
+
+**(i) The order of 3.3** (as amended on 2026-12-04 (b), 2026-12-06 (e), 2026-12-07 (f) and 2026-12-08 (h)) gains six classes, none with one instance. The classes between them keep their relative order:
+
+`OBJ0 < COLLECTOR < HT < PROC < THREAD < AIA < IRQSRC < OBJ < PORTQ < TIMERQ < CPUTIMERS < AS < PROCS < FUTEX < VMO < VMOSTORE < (the per-job lock, in JOBS's place) < PI < TT < RQ < KSTACK < IODOM < IOMMU < SLOTGROW < FRAME < HEAP < PALLOC < ENTROPY < UART < SLOTLIST`
+
+| Class | Instances | Protects | IRQ | Two at once |
+|---|---|---|---|---|
+| `PROC` | per process | the process record's body: its live threads, stacks and stack hint, exception channel, kernel end and VMOs | no | no |
+| `THREAD` | per user thread | its user part: suspend state, parking, pending exception, initial and pending registers, exception room, the FP and vector records | no | no |
+| `IRQSRC` | per interrupt source | the source's route word, and its aim, unmask and mask at the interrupt controller as one step | yes | no |
+| `CPUTIMERS` | 64 buckets, by a hash of the subject (a thread or a process) | the CPU-clock timer list | yes (timer) | no |
+| `PROCS` | per shard of the process table | insert and remove; lookups read the table under the epoch | no | no |
+| `IODOM` | per device domain | its page table, I/O address allocator, mapping lists, fault ring, state, vector slots and MSI table | yes (its fault) | no |
+
+Why each sits where it does: `HT` before `PROC` (a channel's kernel end and a room's handle go into a table before the record is taken); `PROC` before `THREAD` (a spawn, a room's install and an exit hold the process, then one thread); `THREAD` before `AIA` and `OBJ` (SUSPENDED and the thread object's state are raised under it); `IRQSRC` after `AIA` (a writer takes the table, then the source); `CPUTIMERS` after `TIMERQ` (a timer's arming lets its `OBJ` go, then takes the bucket; under it only the scheduler's alarm, `TT`/`RQ`); `PROCS` after `AS` (nothing is taken under it); `IODOM` before `IOMMU` (a domain's steps submit commands to its unit and take table frames).
+
+Rows that change:
+- **`HT`** also covers the kernel's own handle table, as instance 0, taken first when taken with a process's.
+- **`AIA`** is the writers' lock of the route table only: a device interrupt, a notice, an acknowledgement and a first wait read the route words with no lock. In (f), "under it a vector's grant and notice reach their objects' `OBJ`" becomes "under it a vector's grant reaches its object's `OBJ`".
+- **`IOMMU`** is one instance per IOMMU unit and protects the unit only: the device directory, the command and fault queues, the soft-context ids and the domain slot directory. A domain's state is under its `IODOM`. A fence is waited for with no lock, and `IOMMU` is never taken per fence poll or per page.
+- **`TT`** is one instance per shard of the thread table, never two; **`PI`** is one per thread, two at once in ascending thread id (as (e) says in words).
+- **`PROCS`**: this row supersedes the base table's one-instance row and the 2026-12-04 (b) table's "unused".
+- **The 2026-12-04 (b) table's row 1** (what was under `OBJ0`) is withdrawn; (e) superseded it.
+- **The page-fault path** is one of the paths that take no object lock. The 2026-11-22 amendment's Part c, where a refused fault "repeats the fault under the big lock", is superseded.
+
+**(j) The census rule (g), for moved work.** Shared work that the code already does, moved to a census path of its own (as the reap after a switch and the call-tail drain were), keeps its rows on the new path. Each row is labelled with its exception: 2 for a background thread's work, 3 for a route change. This is not a new take.
+
+**(k) A LARGE VMO's blocks.** A LARGE `vmo_create` that commits a 2 MiB block takes the leaf frame allocator's lock once per block. That is a batch under exception 1 of (e).

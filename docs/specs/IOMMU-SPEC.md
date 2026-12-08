@@ -1241,3 +1241,18 @@ needs INSPECT). `job_info` is gone (no stub; its number is free; SYSCALLS.md, `o
      supervisor set".
 
    Section 6.4's "NO_MEMORY to a map" (line ~472), for a fence that did not complete, stands: that is the machine, not a limit.
+
+## Amendment 2026-12-08: deferred destruction, TERMINATED, placement by the worker, and the lock rules (OD330, OD332; Q-LOCKORDER) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-08: the approval of every part of `Q-LOCKORDER`); an agent may not amend a spec without it.**
+
+1. **6.3, a destruction that another call began.** The last paragraph's "completes steps 2 to 4 before the call returns to user mode or the teardown step ends" is replaced. Steps 2 to 4 of a destruction that a handle close or a teardown began are completed by the kernel's **device worker**, a background kernel thread, which the close wakes. The close returns after step 1, the quarantine of the device. `iodomain_destroy` completes steps 2 to 4 for its own domain before it returns. The retirement of its vectors' identities, the freeing of their files and their credit (10.6 step 4) follow in the worker. No part of a destruction runs on the tail of an unrelated call.
+2. **4.1, a domain's signals,** gain **TERMINATED (bit 3)**, level: the destruction has completed. The device is quarantined, every mapping released, every vector's identity retired and every charge credited. **4.5** gains: a destroyed domain's TERMINATED rises when 6.3 and 10.6 have completed.
+3. **8.5, placement.** The first `object_wait` or `interrupt_ack` on a vector asks for it to be placed on the calling hart. The device worker places it after the call returns. A placement that fails is asked again by the next wait or acknowledgement after the vector's next fire. A fire, in interrupt context on the vector's current hart, cannot know the waiter's hart. `interrupt_deliver_here` stays synchronous. A wired acknowledgement's move to the acknowledging hart is the worker's too; the unmask stays on the call.
+4. **11.1 and 11.2, locking.**
+   - **Route words.** The interrupt identities' route words are read with no lock: by a device interrupt, a notice, an acknowledgement and a first wait. `AIA` is the writers' lock of the route table.
+   - **`IRQSRC`**: one lock per interrupt source. It makes the source's aim, unmask and mask one step.
+   - **`IODOM`**: one lock per device domain. It covers the domain's page table, allocator, mappings, fault ring, state and vector slots.
+   - **`IOMMU`**: one lock per unit. It covers the device directory, the command and fault queues and the domain slot directory, and it is taken only to submit commands and for faults.
+   - **Fences.** A fence is waited for with no lock: a read of the command queue's head against a published count of pushes.
+   - **Superseded.** These rules replace "interrupt identities and routes under `OBJ`" and a single `IOMMU` instance over the domain store. 11.2's last sentence asked for this.
