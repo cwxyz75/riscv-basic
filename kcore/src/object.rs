@@ -258,9 +258,9 @@ pub trait Object: Send + 'static {
     fn record_bytes(&self) -> u64 {
         0
     }
-    /// The key under which this object is listed while it lives, if its signals are kept by its owner from state outside the registry (a job
-    /// object's NO_PROCESSES, keyed by its job, T308): the owner finds the objects of one key ([`Registry::tracked_next`]) when that state
-    /// changes, without a walk of every object.
+    /// The key under which this object is listed while it lives, if its signals are kept by its owner from state outside the registry (a pressure
+    /// object's level; a job object is not listed since JBO1: its job's head names it): the owner finds the objects of one key
+    /// ([`Registry::tracked_next`]) when that state changes, without a walk of every object.
     fn track_key(&self) -> Option<u64> {
         None
     }

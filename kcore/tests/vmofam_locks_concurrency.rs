@@ -149,6 +149,8 @@ struct Sys {
     spaces: Vec<Mutex<AddressSpace>>,
     fams: Vec<Mutex<Vmos>>,
     jobs: Mutex<Ledger>,
+    /// The ledger's job heads, outside its lock (as the kernel's `kmem::job_heads`).
+    heads: std::sync::Arc<kcore::jobhead::JobHeads>,
     frame: FrameLock,
     /// Each family's frames as its frame operations and its sections' ends published them, with `FRAME` held.
     published: [AtomicU64; FAMS],
@@ -260,6 +262,9 @@ impl JobsAt for Lazy {
             self.open.fetch_or(JOBS, Ordering::Relaxed);
         }
         &mut self.held.as_mut().unwrap().jobs
+    }
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        &self.sys.heads
     }
 }
 
@@ -671,6 +676,7 @@ fn run(mutant: u8) {
         roots: [0, 1, 2].map(|i| spaces[i].table().root()),
         spaces: spaces.into_iter().map(Mutex::new).collect(),
         fams: fams.into_iter().map(Mutex::new).collect(),
+        heads: jobs.heads_shared().clone(),
         jobs: Mutex::new(Ledger { jobs, charged }),
         frame: FrameLock {
             busy: AtomicBool::new(false),

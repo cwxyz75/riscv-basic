@@ -10,79 +10,8 @@ use kcore::Mm;
 use ksys::{ProcState, UserState};
 
 mod common;
+use common::procs::{world, ProcWorld as W};
 use common::FakeMem;
-
-struct W {
-    us: UserState,
-    jobs: kcore::job::Jobs,
-    mm: Mm<FakeMem>,
-    kernel: PageTable,
-}
-
-/// Process 1 is the creator; the "kernel" has one page table.
-fn world(frames: usize) -> W {
-    let mut mm = Mm {
-        db: FrameDb::new(3000, frames),
-        mem: FakeMem::default(),
-    };
-    let kernel = PageTable::new(&mut mm).unwrap();
-    let mut us = UserState::new();
-    let mut vmos = Vmos::new();
-    let mut jobs = kcore::job::Jobs::new();
-    let _ = &mut vmos;
-    let first = ksys::process_create(&mut us, &mut mm, &mut jobs, &kernel, true, 0, 0, [0; 6]);
-    // (no creator yet: process 0 does not exist)
-    assert_eq!(first, Err(Status::BadState));
-    // (the creator is process 1 and has its object, as every process does: its id is that object's koid, the first the registry issues)
-    let mut creator = blank(&mut mm, &kernel, JobId::ROOT);
-    let (_, obj, pid) = ipc::process_object_create_own_in(
-        &mut us.objs,
-        creator.handles.held_mut(),
-        false,
-        &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
-    )
-    .unwrap();
-    assert_eq!(pid, 1);
-    creator.obj = Some(obj);
-    ksys::put_process(&mut us.procs, pid, creator);
-    W {
-        us,
-        jobs,
-        mm,
-        kernel,
-    }
-}
-
-fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Process {
-    ksys::Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
-            1,
-            kcore::aspace::AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
-        )),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
-}
 
 impl W {
     fn create(&mut self, ok: bool, a: [u64; 6]) -> Result<u64, Status> {
@@ -102,16 +31,13 @@ impl W {
     }
     fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
-
-        ipc::job_object_create(
+        common::job_handle_in(
             &mut self.us.objs,
             p.handles.held_mut(),
+            &mut self.jobs,
             job,
             rights,
-            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
-        .unwrap()
-        .0
     }
 }
 
@@ -663,17 +589,14 @@ mod payer {
         }
 
         fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
-            self.jobs.retain(job);
             let p = self.us.procs.get_mut(&1).unwrap();
-            ipc::job_object_create(
+            super::common::job_handle_in(
                 &mut self.us.objs,
                 p.handles.held_mut(),
+                &mut self.jobs,
                 job,
                 rights,
-                &mut q(&mut self.jobs, JobId::ROOT),
             )
-            .unwrap()
-            .0
         }
 
         /// A MANAGE handle to the root job (setup only: the kernel gives one to `init`).
@@ -1437,9 +1360,11 @@ fn every_unpoliced_charge_is_a_listed_one() {
             ("kcore/src/job.rs", 1), // (the definition)
             ("kernel/src/user/kobjects.rs", 4),
             ("kernel/src/user/loader.rs", 3),
+            ("kernel/src/user/mod.rs", 1), // (JBO1: `fresh_state` charges the root job's one object to the root, `ksys::roots::make_root_job_in`)
             ("kernel/src/user/timers.rs", 1), // (the boot self-test's timer in the kernel's own table: `probe::make`, charged to the root; `timer_create` itself is policed)
             ("ksys/src/exception.rs", 2),
             ("ksys/src/proc.rs", 2),
+            ("ksys/src/roots.rs", 1), // (JBO1: the root job's one object, made once at boot, the kernel's own, charged to the root)
         ]),
         "the unpoliced charges of the kernel's code"
     );
@@ -1524,6 +1449,10 @@ impl kcore::job::JobsAt for KeptJobs<'_> {
     fn ledger(&mut self) -> &mut kcore::job::Jobs {
         self.jobs
     }
+
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        self.jobs.heads()
+    }
 }
 
 /// OSP4 part 2 (charge-then-publish): `process_create` as the kernel ran it, with its memory section's ledger and frames held across the whole
@@ -1561,7 +1490,7 @@ fn process_create_takes_its_objects_with_no_memory_lock_held() {
     );
     // (the kernel's shape: the charge and the publish reach the ledger a use at a time, the build holds the section)
     let mut w = world(400);
-    let payer = ksys::process_create_charge(&w.us, &mut w.jobs, true, 1, [0; 6]).unwrap();
+    let payer = ksys::process_create_charge(&mut w.us, &mut w.jobs, true, 1, [0; 6]).unwrap();
     let built = {
         let _frame = kcore::order::hold(kcore::order::After::Frame);
         let mut jobs = KeptJobs {

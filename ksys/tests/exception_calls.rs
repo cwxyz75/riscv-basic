@@ -93,6 +93,8 @@ fn world() -> W {
     )
     .unwrap()
     .0;
+    // (JBO1: the child job's object counts in its parent's `direct`, as `job_create`'s admission counts it)
+    ipc::job_direct_up(&mut us.objs, jobs.heads(), JobId::ROOT).unwrap();
     let jh = ipc::job_object_create(
         &mut us.objs,
         p1.handles.held_mut(),
@@ -401,14 +403,14 @@ fn a_job_s_exception_channel_end_is_the_job_s_own_state() {
         w.jobs.exc_channels().collect::<Vec<_>>(),
         vec![(w.child, end)]
     );
-    // (a second object of the same job: the channel is the job's, so it is there, and a second channel is refused while the first is read)
+    // (a second handle to the job's one object (JBO1): the channel is the job's, so it is there, and a second channel is refused while the first is read)
     let p1 = w.us.procs.get_mut(&1).unwrap();
-    let jh2 = ipc::job_object_create(
+    let jh2 = ipc::job_handle_to(
         &mut w.us.objs,
         p1.handles.held_mut(),
+        w.jobs.heads(),
         w.child,
         Rights::JOB,
-        &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
     .unwrap()
     .0;
@@ -765,6 +767,7 @@ fn the_index_of_dead_job_channels_equals_the_scan_after_random_operations() {
         match (seed >> 33) % 5 {
             0 if jobs_h.len() < 12 => {
                 let j = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+                ipc::job_direct_up(&mut w.us.objs, w.jobs.heads(), JobId::ROOT).unwrap();
                 let p1 = w.us.procs.get_mut(&1).unwrap();
                 let h = ipc::job_object_create(
                     &mut w.us.objs,

@@ -364,8 +364,13 @@ fn dispatch(w: &mut World, n: usize, a: [u64; 6]) -> Reply {
 fn armed_cleanup(w: &mut World) {
     // (T177: the sweep of what nothing can reach runs here too, under the failing allocator: it must give up without freeing anything reachable)
     let mut roots: Vec<kcore::object::ObjId> = Vec::new();
-    if roots.try_reserve(w.handles.len()).is_ok() {
+    if roots
+        .try_reserve(w.handles.len() + kcore::job::MAX_JOBS)
+        .is_ok()
+    {
         roots.extend(w.handles.objects());
+        // (JBO1: a job object held by its structure reference is a root)
+        roots.extend(w.jobs.heads().held_objects());
         w.objs.sweep(&roots);
     }
     let mut dead = w.objs.drain_dead();
@@ -374,7 +379,7 @@ fn armed_cleanup(w: &mut World) {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
             }
-            kcore::ipc::KObj::Job(j) => w.jobs.release(j.id),
+            kcore::ipc::KObj::Job(j) => kcore::ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j),
             _ => {}
         }
     }
@@ -713,7 +718,9 @@ impl PW {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
                     }
-                    kcore::ipc::KObj::Job(j) => self.jobs.release(j.id),
+                    kcore::ipc::KObj::Job(j) => {
+                        kcore::ipc::job_object_gone(&mut self.objs, &mut self.jobs, &j)
+                    }
                     _ => {}
                 }
             }
@@ -1034,7 +1041,9 @@ impl UW {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
                     }
-                    kcore::ipc::KObj::Job(j) => self.jobs.release(j.id),
+                    kcore::ipc::KObj::Job(j) => {
+                        kcore::ipc::job_object_gone(&mut self.us.objs, &mut self.jobs, &j)
+                    }
                     _ => {}
                 }
             }
@@ -1760,7 +1769,9 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
             }
-            kcore::ipc::KObj::Job(j) => w.jobs.release(j.id),
+            kcore::ipc::KObj::Job(j) => {
+                kcore::ipc::job_object_gone(&mut w.us.objs, &mut w.jobs, &j)
+            }
             _ => {}
         }
     }

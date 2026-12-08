@@ -183,17 +183,14 @@ impl W {
     }
     /// A handle in process 1 to the root job, as the kernel makes it for `init`'s startup message (AC1: no call makes one).
     fn root_job(&mut self) -> u64 {
-        self.jobs.retain(JobId::ROOT);
         let p = self.procs.get_mut(&1).unwrap();
-        ipc::job_object_create(
+        common::job_handle_in(
             &mut self.objs,
             p.handles.held_mut(),
+            &mut self.jobs,
             JobId::ROOT,
             Rights::JOB,
-            &mut Self::q(&mut self.jobs),
         )
-        .unwrap()
-        .0
     }
     /// A handle in process 1 to the root resource, as the kernel makes it for the startup message.
     fn root_resource(&mut self) -> u64 {
@@ -876,16 +873,13 @@ fn narrow(w: &mut W, h: u64, r: Rights) -> abi::Handle {
 
 fn job_handle(w: &mut W, job: JobId) -> u64 {
     let p = w.procs.get_mut(&1).unwrap();
-
-    ipc::job_object_create(
+    common::job_handle_in(
         &mut w.objs,
         p.handles.held_mut(),
+        &mut w.jobs,
         job,
         Rights::JOB,
-        &mut W::q(&mut w.jobs),
     )
-    .unwrap()
-    .0
 }
 
 #[test]
@@ -2230,16 +2224,13 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
     // a job handle other than the source's job: a SNAPSHOT is refused, a PRIVATE child may be charged elsewhere
     let jh = {
         let p = w.procs.get_mut(&1).unwrap();
-        let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
-            id: other,
-            no_processes: false,
-            name: Default::default(),
-        }));
-        p.handles
-            .held_mut()
-            .insert(&mut w.objs, obj, Rights::ALL)
-            .unwrap()
-            .0
+        common::job_handle_in(
+            &mut w.objs,
+            p.handles.held_mut(),
+            &mut w.jobs,
+            other,
+            Rights::ALL,
+        )
     };
     assert_eq!(
         w.err(nr::VMO_CREATE_CHILD, [v, 0, 4096, jh, snap, 0]),
@@ -2268,15 +2259,14 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
         let p = w.procs.get_mut(&1).unwrap();
         let mut n = 0;
         while p.handles.held_ref().room() > 0 {
-            let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
-                id: JobId::ROOT,
-                no_processes: false,
-                name: Default::default(),
-            }));
-            p.handles
-                .held_mut()
-                .insert(&mut w.objs, obj, Rights::ALL)
-                .unwrap();
+            // (handles to the root job's one object fill the table)
+            common::job_handle_in(
+                &mut w.objs,
+                p.handles.held_mut(),
+                &mut w.jobs,
+                JobId::ROOT,
+                Rights::ALL,
+            );
             n += 1;
         }
         n

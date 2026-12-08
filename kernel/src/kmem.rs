@@ -794,6 +794,10 @@ impl kcore::job::JobsAt for LazyJobs {
         self.held.get_or_insert_with(jobs).jobs()
     }
 
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        job_heads()
+    }
+
     fn with(&mut self, f: &mut dyn FnMut(&mut kcore::job::Jobs)) {
         match self.held.as_mut() {
             Some(g) => f(g.jobs()),
@@ -809,6 +813,35 @@ impl kcore::job::JobsAt for LazyJobs {
         f();
         me.promise_build
             .fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The job heads (JBO1, `kcore::jobhead`): a share of the ledger's, kept for good when the ledger is made at boot (`init`).
+static JOB_HEADS: core::sync::atomic::AtomicPtr<kcore::jobhead::JobHeads> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The job heads, with no lock (JBO1): made with the ledger, before any job, process or user call exists.
+#[allow(clippy::expect_used)] // INVARIANT: `init` stores the pointer before anything that reaches a job runs
+pub fn job_heads() -> &'static kcore::jobhead::JobHeads {
+    let p = JOB_HEADS.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is null or points into an `Arc` of which `init` leaked one share, so the heads are never freed; they are only read through
+    // `&` (their fields are atomics).
+    unsafe { p.as_ref() }.expect("the job heads are made with the ledger at boot")
+}
+
+/// A share of the job heads (JBO1: the user state's, for the sweep's roots), with no lock.
+#[allow(clippy::expect_used)] // INVARIANT: `init` stores the pointer before anything that reaches a job runs
+pub fn job_heads_shared() -> alloc::sync::Arc<kcore::jobhead::JobHeads> {
+    let p = JOB_HEADS.load(core::sync::atomic::Ordering::Acquire);
+    assert!(
+        !p.is_null(),
+        "the job heads are made with the ledger at boot"
+    );
+    // SAFETY: `p` came from `Arc::into_raw` in `init`, whose share is never given back, so the allocation is live and its count at least 1: one more
+    // share is counted before `from_raw` makes it, and the share kept by `init` stays.
+    unsafe {
+        alloc::sync::Arc::increment_strong_count(p);
+        alloc::sync::Arc::from_raw(p)
     }
 }
 
@@ -1155,7 +1188,13 @@ pub fn init() {
         kcore::kwindow::user_slots((memory_frames as u64).saturating_mul(PAGE_SIZE)) as usize,
     )
     .dma_total_pages;
-    *JOBS.lock() = Some(kcore::job::Jobs::new());
+    let ledger = kcore::job::Jobs::new();
+    // (JBO1: the job heads, one share kept for good, read with no lock: `job_heads`)
+    JOB_HEADS.store(
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(ledger.heads_shared())).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+    *JOBS.lock() = Some(ledger);
     // (the boot hart's view; the other harts' are made by `size_for` once the device tree's hart count is known)
     for slot in SECTION_MM.iter() {
         // SAFETY: boot, one hart, before any session: nothing reaches the slots yet (`MmSlot`).

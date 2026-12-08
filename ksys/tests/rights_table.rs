@@ -160,17 +160,14 @@ impl PW {
         .0
     }
     fn job_handle(&mut self, rights: Rights) -> u64 {
-        self.jobs.retain(JobId::ROOT);
         let p = self.us.procs.get_mut(&1).unwrap();
-        ipc::job_object_create(
+        common::job_handle_in(
             &mut self.us.objs,
             p.handles.held_mut(),
+            &mut self.jobs,
             JobId::ROOT,
             rights,
-            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
-        .unwrap()
-        .0
     }
     fn proc_call(&mut self, n: usize, a: [u64; 6]) -> Status {
         let mut c = PCtx {

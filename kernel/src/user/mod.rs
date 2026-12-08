@@ -469,6 +469,16 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     if let Some(n) = crate::dtb::ff_value("handlegen") {
         s.first_handle_gen = n;
     }
+    // (JBO1, OD336 (1)) the job heads the sweep reads the kernel-held job objects from (the ledger's own), and the root job's one object, made once
+    // with a reference the kernel keeps for good, before any process counts in the root and after the `ff=` counters (so its koid and slot generation are theirs); every program the kernel starts gets a new handle to it
+    // (`Roots::make`)
+    s.job_heads = kmem::job_heads_shared();
+    match with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
+        ksys::roots::make_root_job_in(&mut s.objs, q)
+    }) {
+        Ok(root) => s.root_job = Some(root),
+        Err(_) => panic!("no memory for the root job's object at boot"),
+    }
     timers::init(&mut s.objs);
     USER_READY.store(true, Ordering::Release);
     slot.insert(s)
@@ -498,6 +508,12 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
         crate::vmofam::each_family(|v| {
             index = index.saturating_add(v.index_bytes_of_job(JobId::ROOT))
         });
+        // (JBO1: the root job's one object is the kernel's for good, charged to the root at boot: not a leak, so not counted)
+        let (root_objects, root_bytes) = if s.root_job.is_some() {
+            (1, ipc::OBJECT_BYTES)
+        } else {
+            (0, 0)
+        };
         let mut jobs_g = kmem::jobs();
         let jobs = jobs_g.jobs();
         let u = jobs.usage(JobId::ROOT).unwrap_or_default();
@@ -505,9 +521,11 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
             jobs.live(),
             u.processes,
             u.threads,
-            u.objects,
+            u.objects.saturating_sub(root_objects),
             u.ipc_bytes,
-            u.kernel_bytes.saturating_sub(index),
+            u.kernel_bytes
+                .saturating_sub(index)
+                .saturating_sub(root_bytes),
         )
     })
 }
@@ -732,9 +750,14 @@ pub fn pager_leftovers() -> usize {
     })
 }
 
-/// The number of live kernel objects (for leak checks).
+/// The number of live kernel objects (for leak checks), less the root job's one object, which is the kernel's for good (JBO1: not a leak, as
+/// `job_ledger` leaves out its charge).
 pub fn live_objects() -> usize {
-    locked_state(|s| s.objs.live())
+    locked_state(|s| {
+        s.objs
+            .live()
+            .saturating_sub(usize::from(s.root_job.is_some()))
+    })
 }
 
 /// Why a program could not be started (the detail is shown through `Debug` in test failures).
