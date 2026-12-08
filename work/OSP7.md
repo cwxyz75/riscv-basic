@@ -7,9 +7,13 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj-split
-blocked_by: [Q-OBJ0]
-refs: [OSP0, OD276, OD312, OD316, T70, T267, K1, K5, K6, G1, X3, X7, KERNEL-V1-SPEC, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
+blocked_by: [LA0]
+refs: [OSP0, OD326, OD276, OD312, OD316, T70, T267, K1, K5, K6, G1, X3, X7, KERNEL-V1-SPEC, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 ---
+
+**2026-12-07 (OD326).** What OSP7 built is on `main` (OD325). Its unfinished part, deleting `OBJ0`, `user::state()`, `with_state`
+and `any_state`, is answered by OD326 (Q-OBJ0 question 1: the end state stands). It moves to the last epic of the fix plan written
+from the `lock-audit` program (LA0), which takes this item over and closes it. Until then this item stays open, blocked by LA0.
 
 **What.** OD316's last part. The audit of 2026-12-06 (OD312) found the old global `OBJ` taken outside system calls. Remove each
 use:

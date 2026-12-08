@@ -1758,3 +1758,17 @@ The changes to the order of 3.3 as amended on 2026-12-04 (b):
 - **`FRAME` is taken by no hot path (OD315 (1)):** frame records are atomic. **`PALLOC`, `HEAP` and `KSTACK` 0** are taken only by a refill or drain of a per-hart cache (OD315 (2), (5), (6)). **`VMOSTORE`** is taken only by its background consumers (OD315 (4)). **`ENTROPY`** is taken only to rekey a per-hart generator (OD315 (7)).
 
 The check is structural (OD275, OD312): per-class lock-take counters show zero takes of these classes on the hot operations, and at most one take per batch for refills.
+
+## Amendment 2026-12-07: `AIA` and `SLOTLIST` in the order; the census and the allow-list (OD326; Q-OBJ0 2, Q-SLOTLIST) — **user-approved**
+
+**This amendment was made with the project owner's explicit approval (given in conversation on 2026-12-07: the lock-audit plan's D1 and D5); an agent may not amend a spec without it.**
+
+**(f) Two classes in the order of 3.3** (as amended on 2026-12-04 (b) and 2026-12-06 (e)):
+- **`AIA`**, after `HT` and before `OBJ`: the interrupt controller's route table. One instance, the controller's (exception 3 of (e): a lock per hardware unit). Under it a vector's grant and notice reach their objects' `OBJ`; it comes after `HT` because the device-domain calls hold the caller's table around it. Never two.
+- **`SLOTLIST`**, a leaf after `UART`: the shared free list of object slots, which the per-hart slot caches refill from and drain to a batch at a time (exception 1 of (e)). Nothing is taken and nothing is allocated under it, so it may be taken under any lock. Never two.
+
+**(g) The census and the allow-list.** The check of (e) covers the whole system, not a chosen list of operations:
+- Every lock take is counted by its class and by the **path** that made it. A path is a system call (by number), a trap kind (timer, device interrupt, page fault, FP trap, the return to user mode) or a background kernel thread. A take made by the refill or drain of a per-hart cache (exception 1) is counted apart.
+- The suite runs with the counting on, and its table is the census.
+- An **allow-list** in `docs/reference/` names, for each class with one instance or a fixed handful, the paths that may take it outside a refill, each with the exception of (e) or the OD that allows it. It names no hot path. A take on a path the list does not name fails the epic gate. A row leaves the list when its take goes; a row is added only for a take that the code already made and a run had not yet reached, never for a new one.
+- The number of places in the source that take such a lock may not grow. The feature gate counts them.

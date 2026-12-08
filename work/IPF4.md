@@ -8,7 +8,7 @@ complexity: M
 change_risk: L
 epic: ipc-fast
 blocked_by: [IPF3]
-refs: [IPF0, OD312, OD275, KSC1, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
+refs: [IPF0, OD326, LA2, OD312, OD275, KSC1, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 ---
 
 **What.** The closing check of the program: OD312's rule, tested over the whole system at once.
@@ -28,6 +28,10 @@ refs: [IPF0, OD312, OD275, KSC1, SCHED-SMP-SPEC, docs/prompts/sync-scale.md]
 - **INVARIANTS.** The lock-order section is rewritten as the order in force: the old "planned" table folds in, and retired classes
   go.
 - **Scaling recorded, not gated.** `pair_scaling_*` printed and recorded in `bench/scaling.tsv` from the epic gate's log.
+
+**2026-12-07 (OD326 (7)).** LA2's census and allow-list check every path of every smoke boot, which covers this matrix's purpose.
+The fix plan folds this item into the last epic of the `OBJ0` program (the allow-list emptied of `OBJ0` and fatal) and rewrites
+or closes it then; the INVARIANTS rewrite and the scaling record stay with whichever item it lands in.
 
 **Acceptance.** The test is the acceptance, written as soon as `ipc-fast` starts, and watched to fail on what is left until IPF3
 lands. Mutation check: putting `PALLOC` back on a fault, or a global lock in `channel_call`, fails it.
