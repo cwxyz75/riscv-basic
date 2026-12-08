@@ -209,10 +209,12 @@ fn hot_create_payer(
     shared: &Shared<KObj>,
     table: &Mutex<HandleTable>,
     jobs: &Arc<Mutex<Jobs>>,
+    heads: &Arc<kcore::jobhead::JobHeads>,
     hj: Handle,
 ) -> Result<Option<JobId>, abi::status::Status> {
     let timers = TimerSet::new();
-    let mut ledger = Ledger::of(jobs.clone());
+    // (the heads passed in, not read under the ledger's lock: the model's schedule has no take the kernel's does not)
+    let mut ledger = Ledger(jobs.clone(), heads.clone());
     let payer = {
         let t = table.lock().unwrap();
         hot::payer_take(
@@ -223,8 +225,12 @@ fn hot_create_payer(
         )?
         .expect("the policy admits channels")
     };
-    // (the window the review found: the handle may be closed and the job's slot reused here)
-    thread::yield_now();
+    // (the window the review found: the handle may be closed and the job's slot reused here; held open for many steps, since the close, the job
+    // object's destruction (JBO1: its head cleared, its parent's count down) and the new job are many scheduling points, each of which the random
+    // scheduler could give back to this thread, and the negative control needs the whole of them inside the window)
+    for _ in 0..64 {
+        thread::yield_now();
+    }
     let made = {
         let mut room = CreateRoom::channel(shared).unwrap();
         let mut ans = Answer::new();
@@ -242,6 +248,7 @@ fn close_job_and_make_another(
     reg: &Mutex<Kobjs>,
     table: &Mutex<HandleTable>,
     jobs: &Arc<Mutex<Jobs>>,
+    heads: &Arc<kcore::jobhead::JobHeads>,
     hj: Handle,
 ) -> JobId {
     let shared = reg.lock().unwrap().shared().clone();
@@ -261,10 +268,10 @@ fn close_job_and_make_another(
         }
         for dead in r.drain_dead() {
             if let KObj::Job(j) = dead {
-                kcore::ipc::job_object_gone(&mut r, &mut Ledger::of(jobs.clone()), &j);
+                kcore::ipc::job_object_gone(&mut r, &mut Ledger(jobs.clone(), heads.clone()), &j);
             }
         }
-        kcore::ipc::settle(&mut r, &mut Ledger::of(jobs.clone()));
+        kcore::ipc::settle(&mut r, &mut Ledger(jobs.clone(), heads.clone()));
     }
     jobs.lock()
         .unwrap()
@@ -290,14 +297,15 @@ fn payer_model() {
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
     let table = Arc::new(Mutex::new(t));
+    let heads = jobs.heads_shared().clone();
     let jobs = Arc::new(Mutex::new(jobs));
     let maker = {
-        let (s, t, j) = (shared.clone(), table.clone(), jobs.clone());
-        thread::spawn(move || hot_create_payer(&s, &t, &j, hj))
+        let (s, t, j, h) = (shared.clone(), table.clone(), jobs.clone(), heads.clone());
+        thread::spawn(move || hot_create_payer(&s, &t, &j, &h, hj))
     };
     let closer = {
-        let (r, t, j) = (reg.clone(), table.clone(), jobs.clone());
-        thread::spawn(move || close_job_and_make_another(&r, &t, &j, hj))
+        let (r, t, j, h) = (reg.clone(), table.clone(), jobs.clone(), heads.clone());
+        thread::spawn(move || close_job_and_make_another(&r, &t, &j, &h, hj))
     };
     let made = maker.join().unwrap();
     let other = closer.join().unwrap();
