@@ -234,7 +234,14 @@ impl Record {
                 return Err(FrameError::NotAllocated);
             }
             // (T323: a reference a pin holds is the pin's to drop: a holder that drops one more than it had would free the frame under it)
-            if self.pins() >= n {
+            // (a pin takes a reference too, so a pin that lands between the two loads changes the count: read again, as the decision is on a count the pins were read against)
+            let p = self.pins();
+            let now = self.refs();
+            if now != n {
+                n = now;
+                continue;
+            }
+            if p >= n {
                 return Err(FrameError::Pinned);
             }
             match self.swap_refs(n, n.saturating_sub(1)) {
@@ -261,7 +268,13 @@ impl Record {
                 _ => {}
             }
             // (T323: as `dec`; `Ok(false)` sends the caller to `dec`, which reports it)
-            if self.pins() >= n {
+            let p = self.pins();
+            let now = self.refs();
+            if now != n {
+                n = now;
+                continue;
+            }
+            if p >= n {
                 return Ok(false);
             }
             match self.swap_refs(n, n.saturating_sub(1)) {

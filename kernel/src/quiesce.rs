@@ -68,6 +68,11 @@ pub struct Stopped {
 /// The caller holds no lock.
 #[allow(clippy::panic)] // INVARIANT: a stop inside a stop on one hart is a kernel bug (the hart would wait for itself)
 pub fn stop_others() -> Stopped {
+    // (a hart that waits for a lock with interrupts off never takes the stop: the caller holds none, or the audit would wait for that hart for ever)
+    debug_assert!(
+        !crate::bkl::holds() && !crate::kmem::in_ledger(),
+        "the other harts are stopped by a hart that holds the object lock or the ledger's gate"
+    );
     let was = crate::irq::save_and_disable();
     let h = me();
     assert!(
@@ -82,8 +87,9 @@ pub fn stop_others() -> Stopped {
         park();
         core::hint::spin_loop();
     }
-    let generation = GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    // (the hold before the generation: a hart that reads the new generation is already held, so it cannot acknowledge it and go on)
     HOLD.store(true, Ordering::SeqCst);
+    let generation = GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
     fence(Ordering::SeqCst);
     let started = crate::smp::started();
     for i in (0..started).filter(|&i| i != h && percpu::hart(i).online.load(Ordering::SeqCst)) {
