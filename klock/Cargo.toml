@@ -7,6 +7,7 @@ description = "OS track: the kernel spinlock type and the lock-order checker (SC
 [dependencies]
 abi = { path = "../abi" }
 kcore = { path = "../kcore" }
+rngcore = { path = "../rngcore" }
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"

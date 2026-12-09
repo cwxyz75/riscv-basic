@@ -4,7 +4,7 @@
 //! the frames held are the mapped slots' (in use or free), and the formula of the window agrees; no frame is given back before a flush that
 //! came after its unmap (TLB2); and a free or a trim allocates nothing (KT9).
 
-use kcore::kslots::{Kind, Mapped, Refused, SlotPages, SlotSet, KEEP_MIN, TRIM_BATCH};
+use kcore::kslots::{Admission, Kind, Mapped, Refused, SlotPages, SlotSet, KEEP_MIN, TRIM_BATCH};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeSet;
 
@@ -333,13 +333,14 @@ fn mock(n: usize) -> Mock {
 }
 
 /// A stack for `kind` as the kernel takes it: admitted, then a free slot or a mapped one.
-fn take(set: &mut SlotSet, m: &mut Mock, kind: Kind) -> Option<u32> {
-    take_with(set, m, kind, true)
+fn take(adm: &Admission, set: &mut SlotSet, m: &mut Mock, kind: Kind) -> Option<u32> {
+    take_with(Some(adm), set, m, kind)
 }
 
 /// `take`, with or without the admission (without: the window as it was, one pool).
-fn take_with(set: &mut SlotSet, m: &mut Mock, kind: Kind, admission: bool) -> Option<u32> {
-    if admission && !set.admit(kind) {
+fn take_with(adm: Option<&Admission>, set: &mut SlotSet, m: &mut Mock, kind: Kind) -> Option<u32> {
+    let admission = adm.is_some();
+    if adm.is_some_and(|a| !a.admit(kind)) {
         return None;
     }
     let got = match set.take_free() {
@@ -361,19 +362,20 @@ fn ended_unreaped_user_threads_at_the_backstop_leave_the_kernel_its_slots() {
     const USER: u32 = 200;
     const KERNEL: u32 = 6;
     let mut set = SlotSet::with_caps(USER, KERNEL);
+    let adm = Admission::with_caps(USER, KERNEL);
     let mut m = mock((USER + KERNEL) as usize);
     let mut users = Vec::new();
-    while let Some(s) = take(&mut set, &mut m, Kind::User) {
+    while let Some(s) = take(&adm, &mut set, &mut m, Kind::User) {
         users.push(s);
     }
     assert_eq!(users.len() as u32, USER, "the user part is the backstop");
-    assert_eq!(set.out(Kind::User), USER);
+    assert_eq!(adm.out(Kind::User), USER);
     // (every user thread has ended and none is reaped: the stacks are all still out)
-    assert!(take(&mut set, &mut m, Kind::User).is_none());
+    assert!(take(&adm, &mut set, &mut m, Kind::User).is_none());
     let kernel: Vec<u32> = (0..KERNEL)
-        .map(|_| take(&mut set, &mut m, Kind::Kernel).expect("a kernel thread's slot"))
+        .map(|_| take(&adm, &mut set, &mut m, Kind::Kernel).expect("a kernel thread's slot"))
         .collect();
-    assert!(take(&mut set, &mut m, Kind::Kernel).is_none());
+    assert!(take(&adm, &mut set, &mut m, Kind::Kernel).is_none());
     let mut all: Vec<u32> = users.iter().chain(&kernel).copied().collect();
     all.sort_unstable();
     all.dedup();
@@ -381,14 +383,14 @@ fn ended_unreaped_user_threads_at_the_backstop_leave_the_kernel_its_slots() {
     // a reap frees one user stack: a user thread can be made again, a kernel one still cannot
     let s = users.pop().unwrap();
     set.free(s, 0);
-    set.release(Kind::User);
-    assert!(take(&mut set, &mut m, Kind::Kernel).is_none());
-    assert_eq!(take(&mut set, &mut m, Kind::User), Some(s));
+    adm.release(Kind::User);
+    assert!(take(&adm, &mut set, &mut m, Kind::Kernel).is_none());
+    assert_eq!(take(&adm, &mut set, &mut m, Kind::User), Some(s));
     // and a kernel thread that ends gives its own back
     let k = kernel[0];
     set.free(k, 0);
-    set.release(Kind::Kernel);
-    assert_eq!(take(&mut set, &mut m, Kind::Kernel), Some(k));
+    adm.release(Kind::Kernel);
+    assert_eq!(take(&adm, &mut set, &mut m, Kind::Kernel), Some(k));
 }
 
 /// The negative control: the same walk on the window as it was, one pool for both (no admission): the user threads that never end take every slot, and the
@@ -400,7 +402,7 @@ fn the_old_shared_pool_loses_the_kernel_its_slot() {
     let mut set = SlotSet::new(USER + KERNEL);
     let mut m = mock((USER + KERNEL) as usize);
     let mut users = 0;
-    while take_with(&mut set, &mut m, Kind::User, false).is_some() {
+    while take_with(None, &mut set, &mut m, Kind::User).is_some() {
         users += 1;
     }
     assert!(
@@ -408,6 +410,6 @@ fn the_old_shared_pool_loses_the_kernel_its_slot() {
         "with no admission the users pass the backstop ({users})"
     );
     assert_eq!(users, USER + KERNEL, "and take every slot of the window");
-    assert_eq!(take_with(&mut set, &mut m, Kind::Kernel, false), None);
+    assert_eq!(take_with(None, &mut set, &mut m, Kind::Kernel), None);
     assert_eq!(set.take_mapped(&mut m), Err(Refused::Full));
 }

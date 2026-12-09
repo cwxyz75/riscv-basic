@@ -72,6 +72,7 @@ use kcore::arena::Arena;
 use kcore::frame::PAGE_SIZE;
 use kcore::heapacct::{AtomicHeapAccount, Paid};
 use kcore::palloc::Class;
+use kcore::runcache::{RunShared, ORDERS as CACHED_ORDERS};
 use kcore::slab::{self, FrameSource, Slab, SlabMem};
 
 /// The early-boot arena's size: what boot allocates before frames exist, measured (`debug_stat` 257: 370,024 bytes on the kernel-only boot at
@@ -153,6 +154,9 @@ fn ordinary() -> usize {
 /// Takes of `HEAP` made inside an account path (`at_jobs`, `at_section_end`, `at_section_end_unledgered`, the rebalance), since boot, over
 /// every hart (LGS2, `debug_stat` 354): none, since those paths change the account's atomics and the commit with no lock.
 static HEAP_ACCT_TAKES: AtomicU64 = AtomicU64::new(0);
+
+/// Frees of early-boot arena blocks (counted, never reused) since boot (MLK4: an atomic, so a free of a block boot made takes no `HEAP`).
+static ARENA_FREES: AtomicUsize = AtomicUsize::new(0);
 
 /// An account path runs `f` on this hart (counted by [`with_heaps`] if it takes `HEAP`). Interrupts are off for `f`.
 fn acct_path<R>(f: impl FnOnce() -> R) -> R {
@@ -436,9 +440,16 @@ fn small_alloc(class: usize) -> Option<*mut u8> {
     got.map(|a| a as *mut u8)
 }
 
-/// A small object for a promised build (OD229): from the promise's pool under the lock, one object, no magazine; a new slab's frame is
-/// paid from the promise. Interrupts are off.
+/// A small object for a promised build (OD229): from this hart's magazine of the promise's pool (MLK4), refilled a batch at a time from the pool under `HEAP`
+/// (a new slab's frame is paid from the promise). Interrupts are off.
 fn promise_alloc(class: usize) -> Option<usize> {
+    let mag = &crate::percpu::this().promise_mags;
+    // SAFETY: this hart's own magazines, interrupts off.
+    if let Some(a) = unsafe { mag.pop(class) } {
+        return Some(a);
+    }
+    let mut first = None;
+    crate::census::refill_begin(); // (MLK4: the refill of this hart's magazine of the pool, whose takes the lock census counts in its refill column)
     with_heaps(|h| {
         let moves = acct().drawn_moves();
         let Heaps { promise, .. } = h;
@@ -448,14 +459,41 @@ fn promise_alloc(class: usize) -> Option<usize> {
             build: true,
             pool: true,
         };
-        let got = promise.alloc(&mut DirectMem, &mut frames, class);
+        for i in 0..promise_batch(class) {
+            let Some(a) = promise.alloc(&mut DirectMem, &mut frames, class) else {
+                break;
+            };
+            if i == 0 {
+                first = Some(a as usize);
+            // SAFETY: as above.
+            } else if !unsafe { mag.push(class, a as usize) } {
+                // (cannot happen: the magazine was empty) give it back rather than lose it
+                let _ = promise.free(&mut DirectMem, &mut frames, a);
+                break;
+            }
+        }
         settle(moves);
-        got.map(|a| a as usize)
-    })
+    });
+    crate::census::refill_end();
+    first
 }
 
-/// Give an object back to the promise's pool (it was one: its slab's header says so), whoever frees it. Interrupts are off.
-fn promise_free(addr: usize) {
+/// Objects a magazine of the promise's pool moves to or from the pool at a time: half of what it holds.
+fn promise_batch(class: usize) -> usize {
+    (crate::percpu::magazine_limit(class, crate::percpu::PROMISE_MAGAZINE_SIZE) / 2)
+        .max(1)
+        .min(slab::objects_per_slab(class))
+}
+
+/// Give an object back to the promise's pool (it was one: its slab's header says so), whoever frees it: into this hart's magazine of the pool, a batch drained to
+/// the pool under `HEAP` when it is full. Interrupts are off.
+fn promise_free(addr: usize, class: usize) {
+    let mag = &crate::percpu::this().promise_mags;
+    // SAFETY: this hart's own magazines, interrupts off.
+    if unsafe { mag.push(class, addr) } {
+        return;
+    }
+    crate::census::refill_begin(); // (MLK4: a drain of this hart's magazine of the pool)
     with_heaps(|h| {
         let moves = acct().drawn_moves();
         let Heaps { promise, .. } = h;
@@ -465,6 +503,15 @@ fn promise_free(addr: usize) {
             build: false,
             pool: true,
         };
+        for _ in 0..promise_batch(class) {
+            // SAFETY: as above.
+            let Some(a) = (unsafe { mag.pop(class) }) else {
+                break;
+            };
+            if promise.free(&mut DirectMem, &mut frames, a as u64).is_err() {
+                SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         if promise
             .free(&mut DirectMem, &mut frames, addr as u64)
             .is_err()
@@ -473,6 +520,7 @@ fn promise_free(addr: usize) {
         }
         settle(moves);
     });
+    crate::census::refill_end();
 }
 
 /// Give every object in this hart's magazines back to the slabs (a hart going offline, PM1).
@@ -480,10 +528,11 @@ pub fn return_magazines() {
     let was = irq::save_and_disable();
     crate::bkl::check_use(klock::Class::Heap);
     let mag = &crate::percpu::this().magazines;
+    let promise_mag = &crate::percpu::this().promise_mags;
     crate::census::refill_begin(); // (LA1: a drain of this hart's magazines)
     with_heaps(|h| {
         let moves = acct().drawn_moves();
-        let Heaps { slab, .. } = h;
+        let Heaps { slab, promise, .. } = h;
         let mut frames = Inline {
             class: Class::R,
             promised: false,
@@ -494,6 +543,24 @@ pub fn return_magazines() {
             // SAFETY: this hart's own magazines, interrupts off.
             while let Some(a) = unsafe { mag.pop(class) } {
                 if slab.free(&mut DirectMem, &mut frames, a as u64).is_err() {
+                    SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+        // (the promise pool's own magazines too: the objects go back to the pool, whose frames are promised headroom again when they are empty)
+        let mut pool_frames = Inline {
+            class: Class::R,
+            promised: false,
+            build: false,
+            pool: true,
+        };
+        for class in 0..slab::CLASSES {
+            // SAFETY: this hart's own magazines, interrupts off.
+            while let Some(a) = unsafe { promise_mag.pop(class) } {
+                if promise
+                    .free(&mut DirectMem, &mut pool_frames, a as u64)
+                    .is_err()
+                {
                     SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
                 }
             }
@@ -520,7 +587,7 @@ fn small_free(addr: usize) {
     };
     if pool == kcore::heapacct::PROMISE_POOL {
         // (the promise's object goes back to its pool, never to a magazine an ordinary allocation could take it from)
-        promise_free(addr);
+        promise_free(addr, class);
         irq::restore(was);
         return;
     }
@@ -586,8 +653,171 @@ fn take_run(h: &mut Heaps, order: usize, class: Class, promised: bool) -> Option
     got
 }
 
+/// The shared side of a hart's cache of runs (`kcore::runcache`, MLK4): the heap's lock and the leaf's, a batch a take, bracketed as the census's refill column
+/// (exception 1: a per-hart cache's refill or drain). `class` is the class of the allocation that asked: class N takes one run a refill, as it takes one frame.
+struct RunSide {
+    class: Class,
+}
+
+/// Run `f` under `HEAP` as a batch of the census's refill column (exception 1): the one place the heap's runs take the lock (a cache's refill, drain and release, and
+/// the run too large to cache).
+fn bracketed<R>(f: impl FnOnce(&mut Heaps) -> R) -> R {
+    crate::census::refill_begin();
+    let r = with_heaps(f);
+    crate::census::refill_end();
+    r
+}
+
+impl RunShared for RunSide {
+    fn refill(&mut self, order: usize, out: &mut [u64]) -> usize {
+        bracketed(|h| refill_runs(h, order, self.class, out))
+    }
+    fn drain(&mut self, order: usize, runs: &[u64]) {
+        bracketed(|h| give_runs(h, order, runs, true));
+    }
+    fn release(&mut self, order: usize, run: u64) {
+        bracketed(|h| give_runs(h, order, &[run], false)); // (a run too large to cache, or freed while frames are tight, is a batch of one)
+    }
+}
+
+/// Charge what the heap's headroom lacks for a run of `n` frames, up to the target after the run, as far as the commit allows (under `HEAP`, in the same section
+/// as the take, so no other take of headroom comes between the two; LGS2, OD341: the charge is the machine's, with no lock, so any hart may make it, whatever it
+/// holds, and it is one move, which the frame ledger's audit waits out).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: n is at most 2^MAX_ORDER frames, the marks and the target are small
+#[inline(never)]
+fn top_up_for_run(n: u64) {
+    let low = HEADROOM_LOW as u64;
+    let have = acct().ordinary();
+    if have < n || (have < n + low && !headroom_backing_off()) {
+        let want = acct().shortfall(n + HEADROOM_TARGET as u64);
+        if want > 0 {
+            let moves = acct().drawn_moves();
+            let paid = if CHARGED {
+                crate::kmem::machine().heap_top_up(want)
+            } else {
+                acct().top_up(want);
+                want
+            };
+            settle(moves);
+            if paid < want {
+                HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
+            }
+            if acct().ordinary() < n {
+                CHARGES_REFUSED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// A batch of runs of `order` for a hart's cache, under `HEAP`: the first as the request is paid (headroom, or the class-N reserve), the others only from
+/// headroom that stays above the low mark after them, all taken from the leaf in one take of `PALLOC`; what paid for a run that was not there goes back. Every run
+/// comes marked as cached (the caller loses the mark of the one it hands out). Returns how many.
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: order < CACHED_ORDERS, so 2^order frames fit; run_frames counts frames the heap holds
+fn refill_runs(h: &mut Heaps, order: usize, class: Class, out: &mut [u64]) -> usize {
+    let n = 1u64 << order;
+    top_up_for_run(n);
+    let want = if class == Class::N { 1 } else { out.len() };
+    let moves = acct().drawn_moves();
+    // (the first run's payment, which may be the class-N reserve's, and how many more were paid from headroom)
+    let mut first_paid = None;
+    let mut k = 0;
+    while k < want {
+        if k > 0 && acct().ordinary() < n + HEADROOM_LOW as u64 {
+            break; // (a run beyond the first is not worth the headroom's low mark)
+        }
+        let Some(p) = acct().pay(n, class) else {
+            break;
+        };
+        if k == 0 {
+            first_paid = Some(p);
+        }
+        k += 1;
+    }
+    let got = match first_paid {
+        Some(first) if k > 0 => crate::kmem::run_take_many(
+            order,
+            class_for(first, class),
+            out.get_mut(..k).unwrap_or(&mut []),
+        ),
+        _ => 0,
+    };
+    // (what paid for a run that was not there goes back: the first payment as it was made, the rest were headroom)
+    for i in got..k {
+        match (i, first_paid) {
+            (0, Some(p)) => acct().unpay(n, p),
+            _ => acct().unpay(n, Paid::Headroom),
+        }
+    }
+    h.run_frames += got << order;
+    mark_cached(order, out.get(..got).unwrap_or(&[]));
+    settle(moves);
+    got
+}
+
+/// Mark runs taken for a cache as cached (each was just taken from the leaf, a live run of `order`).
+#[inline(never)]
+fn mark_cached(order: usize, runs: &[u64]) {
+    for &p in runs {
+        let marked = crate::kmem::record_of(p).is_some_and(|r| r.cache_run(order));
+        debug_assert!(marked, "a run taken for a cache has no record or is marked");
+    }
+}
+
+/// Give runs of `order` back to the leaf under `HEAP` and credit them (the frames are no longer the heap's: headroom, with the reserve paid back first). `cached`:
+/// the runs come from a cache and carry its mark, which goes before the leaf takes them (a run freed straight through must not carry it: the leaf refuses a cached
+/// run, so a double free of one is counted and changes nothing).
+#[allow(clippy::arithmetic_side_effects)] // INVARIANT: order <= MAX_ORDER, so 2^order frames fit; the count is at most the slice's length
+fn give_runs(h: &mut Heaps, order: usize, runs: &[u64], cached: bool) {
+    let moves = acct().drawn_moves();
+    if cached {
+        for &p in runs {
+            let ok = crate::kmem::record_of(p).is_some_and(|r| r.uncache_run(order));
+            debug_assert!(ok, "a drained run is not marked cached");
+        }
+    }
+    let gave = crate::kmem::run_give_many(order, runs);
+    if gave < runs.len() {
+        SLAB_VIOLATIONS.fetch_add(runs.len() - gave, Ordering::Relaxed);
+    }
+    h.run_frames -= gave << order;
+    acct().give_back((gave as u64) << order);
+    settle(moves);
+}
+
+/// A run of `order` taken straight from the leaf, as one batch of one under `HEAP` (exception 1: a run too large to cache, SCHED-SMP-SPEC (k), or a promised
+/// build's, which is paid from its promise and whose pool is not the caches').
+fn direct_run(order: usize, class: Class, promised: bool) -> Option<u64> {
+    bracketed(|h| {
+        top_up_for_run(1u64 << order);
+        take_run(h, order, class, promised)
+    })
+}
+
+/// A run of `order` (below [`CACHED_ORDERS`]) from this hart's cache, refilled in batches; straight from the leaf while frames are tight (the cache emptied
+/// first). Interrupts are off.
+fn cached_run(order: usize, class: Class) -> Option<u64> {
+    let mut side = RunSide { class };
+    let tight = crate::kmem::frames_tight();
+    // SAFETY: this hart's own cache, interrupts off (the caller's), and nothing under `with` re-enters it.
+    let pfn = unsafe {
+        crate::percpu::this().run_cache.with(|c| {
+            if tight {
+                c.alloc_direct(order, &mut side)
+            } else {
+                c.alloc(order, &mut side)
+            }
+        })
+    }?;
+    // (a run the cache holds, or the first of a refill, carries the cached mark: it goes as the run is handed out)
+    let ours = crate::kmem::record_of(pfn).is_some_and(|r| r.uncache_run(order));
+    debug_assert!(ours, "a run handed out of a cache is not marked cached");
+    Some(pfn)
+}
+
 /// A request above the slabs' largest class: a run of frames, paid for and zeroed (OD226). Null if it cannot be paid for or no block that
-/// large is free.
+/// large is free. **Up to 64 KiB (orders 0 to 4) the run comes from this hart's cache** (MLK4, OD315 (5)): a cached run is already paid for and held by the heap,
+/// so a hit takes no lock and changes no account; `HEAP` and `PALLOC` are taken to refill or drain the cache, a batch a take. A promised build's run, and a run above
+/// order 4, go straight to the leaf as a batch of one.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: order <= MAX_ORDER (checked), so 2^order frames and their bytes fit a usize; a frame number is below 2^52
 fn large_alloc(layout: Layout) -> *mut u8 {
     let Some(order) =
@@ -612,46 +842,25 @@ fn large_alloc(layout: Layout) -> *mut u8 {
     );
     #[cfg(debug_assertions)]
     run_rules(order, layout.size());
-    let low = HEADROOM_LOW as u64;
-    // (too little headroom for the run with the low mark left after it: what is lacking, up to the target after the run, is charged in the
-    // same section of `HEAP` as the take, so no other take of headroom comes between the two; as far as the commit allows, so a refusal is the
-    // commit's. LGS2, OD341: the charge is the machine's, with no lock, so any hart may make it, whatever it holds (OD227's low mark for the
-    // holds of `JOBS` was no longer needed), and it is one move, which the frame ledger's audit waits out)
-    let pfn = with_heaps(|h| {
-        let have = acct().ordinary();
-        if have < n || (have < n + low && !headroom_backing_off()) {
-            let want = acct().shortfall(n + HEADROOM_TARGET as u64);
-            if want > 0 {
-                let moves = acct().drawn_moves();
-                let paid = if CHARGED {
-                    crate::kmem::machine().heap_top_up(want)
-                } else {
-                    acct().top_up(want);
-                    want
-                };
-                settle(moves);
-                if paid < want {
-                    HEADROOM_REFUSED_AT.store(crate::thread::now_ns().max(1), Ordering::Relaxed);
-                }
-                if acct().ordinary() < n {
-                    CHARGES_REFUSED.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        take_run(h, order, class, promised)
-    });
+    let pfn = if order < CACHED_ORDERS && !promised {
+        cached_run(order, class)
+    } else {
+        direct_run(order, class, promised)
+    };
     irq::restore(was);
     let Some(pfn) = pfn else {
         return core::ptr::null_mut();
     };
     let ptr = (crate::kmem::direct_base() + (pfn << 12)) as *mut u8;
     // SAFETY: the run's 2^order frames were just taken for the heap (reference count 1 each, the heap's alone), in direct-mapped RAM, and
-    // nothing else reads or writes them until this allocation returns.
+    // nothing else reads or writes them until this allocation returns (a cached run was handed to no one else: its mark said it was in one cache).
     unsafe { core::ptr::write_bytes(ptr, 0, (n as usize) << 12) };
     ptr
 }
 
-/// Give a run back (`large_alloc`'s): its record must say it starts a run of the order the layout gives, else the free is refused and counted.
+/// Give a run back (`large_alloc`'s): into this hart's cache (a batch drained when it is full), after its record says it is a live run of the order the layout
+/// gives and marks it cached (else the free is refused and counted: a double free, a stray address, a run of another size). Straight to the leaf while frames
+/// are tight and for a run too large to cache.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a direct-map address less the base is a physical address; order <= MAX_ORDER
 fn large_free(ptr: *mut u8, layout: Layout) {
     let order = slab::run_order(layout.size(), layout.align());
@@ -663,17 +872,50 @@ fn large_free(ptr: *mut u8, layout: Layout) {
     let pfn = (addr as u64 - crate::kmem::direct_base()) >> 12;
     let was = irq::save_and_disable();
     crate::bkl::check_use(klock::Class::Heap);
-    with_heaps(|h| {
-        if crate::kmem::run_give(pfn, order) {
-            let moves = acct().drawn_moves();
-            h.run_frames -= 1usize << order;
-            acct().give_back(1u64 << order);
-            settle(moves);
-        } else {
-            SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
-        }
-    });
+    let mut side = RunSide { class: Class::R };
+    if order >= CACHED_ORDERS {
+        side.release(order, pfn);
+    } else if crate::kmem::frames_tight() || acct().drawn() != 0 {
+        // (the class-N reserve is drawn: a run paid from it goes back at once, as before the cache, so the reserve is repaid and not held by a hart's cache)
+        // SAFETY: this hart's own cache, interrupts off.
+        unsafe {
+            crate::percpu::this()
+                .run_cache
+                .with(|c| c.free_direct(order, pfn, &mut side))
+        };
+    } else if crate::kmem::record_of(pfn).is_some_and(|r| r.cache_run(order)) {
+        // SAFETY: as above.
+        unsafe {
+            crate::percpu::this().run_cache.with(|c| {
+                c.free(order, pfn, &mut side);
+            })
+        };
+    } else {
+        SLAB_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
+    }
     irq::restore(was);
+}
+
+/// Give every run in this hart's cache back to the leaf (frames are tight, a hart going idle for long while they are, or offline).
+pub fn flush_run_cache() {
+    let was = irq::save_and_disable();
+    crate::bkl::check_use(klock::Class::Heap);
+    let mut side = RunSide { class: Class::R };
+    // SAFETY: this hart's own cache, interrupts off.
+    unsafe { crate::percpu::this().run_cache.with(|c| c.flush(&mut side)) };
+    irq::restore(was);
+}
+
+/// Frames the harts' run caches hold (the heap's, counted in its runs).
+pub fn cached_run_frames() -> usize {
+    (0..crate::percpu::count())
+        .map(|i| crate::percpu::hart(i).run_cache.mirror())
+        .sum()
+}
+
+/// Does this hart hold runs while frames are tight (its next safe point gives them back)?
+pub fn runs_want_flush() -> bool {
+    crate::kmem::frames_tight() && crate::percpu::this().run_cache.mirror() != 0
 }
 
 /// A block of the early-boot arena (before [`init_frames`]).
@@ -746,8 +988,8 @@ unsafe impl GlobalAlloc for IrqSafeHeap {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         if in_arena(ptr as usize) {
-            // (counted, never reused)
-            with_heaps(|h| h.arena.give(layout.size()));
+            // (counted, never reused; atomics, so a free of a block boot made takes no `HEAP`)
+            ARENA_FREES.fetch_add(1, Ordering::Relaxed);
             return;
         }
         if slab::class_for(layout.size(), layout.align()).is_some() {
@@ -1015,7 +1257,7 @@ pub fn arena_stats() -> (usize, usize, usize, usize) {
         (
             h.arena.used(),
             h.arena.cap(),
-            h.arena.frees().0,
+            ARENA_FREES.load(Ordering::Relaxed),
             h.arena.refused(),
         )
     })
@@ -1033,7 +1275,10 @@ fn headroom_backing_off() -> bool {
 
 /// Does the heap want a safe point? A lock-free check, so an idle hart can look without taking the big kernel lock for nothing.
 pub fn needs_service() -> bool {
-    headroom_wants_service() || crate::kmem::cache_wants_flush()
+    headroom_wants_service()
+        || crate::kmem::cache_wants_flush()
+        || runs_want_flush()
+        || crate::kstack::cache_wants_flush()
 }
 
 /// Is the headroom outside its marks (below the low one, or frames drawn from the reserve, and not backing off; or above the high one)?
@@ -1052,6 +1297,13 @@ pub fn service() {
     // (T255, FC1: frames are tight, so this hart's cache goes back to the leaf here, where no memory lock is held)
     if crate::kmem::cache_wants_flush() {
         crate::kmem::flush_frame_cache();
+    }
+    // (MLK4: and the runs it holds, which are the heap's frames and which the leaf needs back as much as the frames in its cache)
+    if runs_want_flush() {
+        flush_run_cache();
+    }
+    if crate::kstack::cache_wants_flush() {
+        crate::kstack::flush_cache();
     }
     if headroom_wants_service() {
         rebalance_headroom();
@@ -1122,6 +1374,18 @@ pub fn at_section_end_unledgered() {
     acct_path(set_promised);
 }
 
+/// The frames of headroom the promised part keeps above the promises (OD229): `PROMISE_SLACK` for the pool's rounding to whole frames, and for every hart the
+/// frames its magazines of the pool can strand (MLK4): the spare objects a hart caches cannot serve a promised build on another, so the pool may need frames
+/// the promises did not count. A magazine holds at most `PROMISE_MAGAZINE_SIZE` objects of a class (half as many of the biggest two), 10,176 bytes a hart
+/// at most (2.5 frames), a frame of rounding for each of the eight classes beside it, and one more for the second object of the biggest class (a slab of it holds one): 10 frames a hart.
+pub fn promise_slack() -> u64 {
+    kcore::heapacct::PROMISE_SLACK
+        .saturating_add((crate::percpu::count() as u64).saturating_mul(PROMISE_SLACK_PER_HART))
+}
+
+/// The frames a hart's magazines of the promise pool add to the promised part's slack (see [`promise_slack`]).
+pub const PROMISE_SLACK_PER_HART: u64 = slab::CLASSES as u64 + 2;
+
 /// The promised part set from the families' promises (`vmofam::promised_bytes`): sections of unrelated families end at once (T311), so each
 /// setting reads the promises again after it and sets the part again if they moved meanwhile; a section publishes its family's promise
 /// before it sets the part, so the last setting of all is made from a reading taken after every publication, and the part never ends below
@@ -1130,7 +1394,7 @@ pub fn at_section_end_unledgered() {
 fn set_promised() {
     let want = || {
         kcore::pagemap::promise_frames(crate::vmofam::promised_bytes())
-            .saturating_add(kcore::heapacct::PROMISE_SLACK)
+            .saturating_add(promise_slack())
     };
     PROMISE_MOVED.store(false, Ordering::Relaxed);
     let mut units = want();
@@ -1233,12 +1497,17 @@ pub fn init_frames() {
 #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)] // INVARIANT: class < CLASSES; the sums are bounded by the memory the heap holds, and the arithmetic that could wrap is wrapping on purpose
 pub fn leak_oracle() -> usize {
     with_heaps(|h| {
-        let mut used = h.run_frames * PAGE_SIZE as usize;
+        // (the runs the harts' caches hold are the heap's and not in use, as the objects in the magazines are)
+        let mut used = h.run_frames.saturating_sub(cached_run_frames()) * PAGE_SIZE as usize;
         for class in 0..slab::CLASSES {
             let cached: usize = (0..crate::percpu::count())
                 .map(|i| crate::percpu::hart(i).magazines.len(class))
                 .sum();
-            used += (h.slab.objects_of(class).saturating_sub(cached) + h.promise.objects_of(class))
+            let promise_cached: usize = (0..crate::percpu::count())
+                .map(|i| crate::percpu::hart(i).promise_mags.len(class))
+                .sum();
+            used += (h.slab.objects_of(class).saturating_sub(cached)
+                + h.promise.objects_of(class).saturating_sub(promise_cached))
                 * slab::CLASS_SIZES[class];
         }
         0usize.wrapping_sub(used)

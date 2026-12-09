@@ -71,6 +71,9 @@ pub struct Record {
     run: AtomicU32,
 }
 
+/// The bit of a record's run mark that says the run is in a hart's cache (`Record::cache_run`, MLK4); the order plus one is below it.
+const RUN_CACHED: u32 = 1 << 16;
+
 /// Bytes of a record per frame (the boot carve-out reads it).
 pub const RECORD_BYTES: usize = core::mem::size_of::<Record>();
 
@@ -90,13 +93,38 @@ impl Record {
         }
     }
 
-    /// The order of the heap run that starts at this frame, if one does.
-    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a non-zero mark is an order plus one
+    /// The order of the heap run that starts at this frame, if one does (cached or not).
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a non-zero mark (below the cached bit) is an order plus one
     pub fn run_order(&self) -> Option<usize> {
-        match self.run.load(Ordering::Acquire) {
+        match self.run.load(Ordering::Acquire) & !RUN_CACHED {
             0 => None,
             k => Some(k as usize - 1),
         }
+    }
+
+    /// Is the run that starts at this frame in a hart's cache (MLK4)?
+    pub fn run_cached(&self) -> bool {
+        self.run.load(Ordering::Acquire) & RUN_CACHED != 0
+    }
+
+    /// A heap run of `order` that starts here goes into a hart's cache (MLK4, `crate::runcache`): its mark gains the cached bit, by one compare-and-swap, so a
+    /// second free of the same run (or the free of a run of another order) fails here, where it is made, and no run is ever in two caches. `false` (nothing
+    /// changed) if the frame is not the first of a live run of `order`.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `mark_run`
+    pub fn cache_run(&self, order: usize) -> bool {
+        let live = order as u32 + 1;
+        self.run
+            .compare_exchange(live, live | RUN_CACHED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// A cached run of `order` is handed out, or drained to the leaf (which unmarks it): the cached bit goes. `false` if it was not cached as such.
+    #[allow(clippy::arithmetic_side_effects)] // INVARIANT: as `mark_run`
+    pub fn uncache_run(&self, order: usize) -> bool {
+        let live = order as u32 + 1;
+        self.run
+            .compare_exchange(live | RUN_CACHED, live, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Mark this frame as the first of a heap run of `order` (0 becomes `order + 1`); `false` (nothing changed) if it was marked.
@@ -450,6 +478,35 @@ fn record_in<'r>(spans: &Spans, records: &'r Records, pfn: Pfn) -> Result<&'r Re
         }
     }
     Err(FrameError::NotManaged)
+}
+
+/// A lookup of a frame's record with no lock and no allocator (MLK4): the ranges and the records of one database, shared for the life of the machine, so
+/// the heap's run caches can set and test a run's mark (`Record::cache_run`) where they are touched, with interrupts off, without the leaf's lock.
+#[derive(Clone, Copy, Debug)]
+pub struct RecordIndex {
+    spans: &'static [(Pfn, usize, usize)],
+    records: &'static [Record],
+}
+
+impl RecordIndex {
+    /// The index of `records`, laid out over `ranges` as the database lays them out (the spans are made once and kept).
+    pub fn new(ranges: &[(Pfn, usize)], records: &'static [Record]) -> RecordIndex {
+        RecordIndex {
+            spans: Box::leak(spans_of(ranges).into_boxed_slice()),
+            records,
+        }
+    }
+
+    /// The record of `pfn`, if it is a managed frame.
+    pub fn get(&self, pfn: Pfn) -> Option<&'static Record> {
+        let records: &'static [Record] = self.records;
+        for &(base, count, off) in self.spans {
+            if let Some(i) = pfn.checked_sub(base).filter(|&i| i < count as u64) {
+                return records.get(off.checked_add(usize::try_from(i).ok()?)?);
+            }
+        }
+        None
+    }
 }
 
 impl FrameDb {

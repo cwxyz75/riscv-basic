@@ -185,37 +185,71 @@ pub fn class_n_reserve() -> u64 {
 /// machine's heap account **under `PALLOC`** (LGS2: the account changes with no lock, on any hart), so the last of two calls sets the floor
 /// from the account as it stands after both changes.
 pub fn set_heap_drawn() {
+    // (MLK4: the class-N reserve's floor moves only when the heap's drawn frames did, a draw or its repayment: a batch of one, in the refill column)
+    crate::census::refill_begin();
     with_leaf(|l| {
         HEAP_DRAWN.store(machine().heap().drawn(), Ordering::Release);
         apply_floor(l);
     });
+    crate::census::refill_end();
 }
 
 /// A run of `2^order` frames for the kernel heap (`palloc::RunLeaf`, one take of `PALLOC`): every frame held by the heap, the first frame's
 /// record keeping the order. Not zeroed (the heap zeroes it outside its lock). Callable under any lock but `PALLOC` itself.
 pub fn run_take(order: usize, class: Class) -> Option<Pfn> {
-    crate::bkl::check_use(klock::Class::Palloc);
-    with_leaf(|l| {
-        RunLeaf {
-            palloc: &mut l.palloc,
-            records: l.records,
-        }
-        .take(order, class)
-    })
-    .flatten()
+    let mut one = [0; 1];
+    (run_take_many(order, class, &mut one) == 1).then(|| one[0])
 }
 
-/// Give a heap run back; `false` (nothing changed) if `pfn` does not start a heap run of `order` (`palloc::RunLeaf::give`).
-pub fn run_give(pfn: Pfn, order: usize) -> bool {
+/// Up to `out.len()` runs of `2^order` frames for the heap in **one** take of `PALLOC` (the heap's run caches' refill, MLK4): each as [`run_take`] makes it.
+/// Returns how many; the rest of `out` is untouched. A refusal (class R at the floor, no block) ends the batch.
+#[inline(never)]
+pub fn run_take_many(order: usize, class: Class, out: &mut [Pfn]) -> usize {
     crate::bkl::check_use(klock::Class::Palloc);
     with_leaf(|l| {
-        RunLeaf {
+        let mut run = RunLeaf {
             palloc: &mut l.palloc,
             records: l.records,
+        };
+        let mut n: usize = 0;
+        for slot in out.iter_mut() {
+            match run.take(order, class) {
+                Some(p) => {
+                    *slot = p;
+                    n = n.saturating_add(1);
+                }
+                None => break,
+            }
         }
-        .give(pfn, order)
+        n
     })
-    .unwrap_or(false)
+    .unwrap_or(0)
+}
+
+/// Give heap runs of `order` back in one take of `PALLOC` (the run caches' drain, and a run too large to cache); returns how many the leaf took back. A run the leaf
+/// refuses (not a run of that order, a stray or double free) is left out and not counted.
+#[inline(never)]
+pub fn run_give_many(order: usize, runs: &[Pfn]) -> usize {
+    crate::bkl::check_use(klock::Class::Palloc);
+    with_leaf(|l| {
+        let mut run = RunLeaf {
+            palloc: &mut l.palloc,
+            records: l.records,
+        };
+        runs.iter().filter(|&&p| run.give(p, order)).count()
+    })
+    .unwrap_or(0)
+}
+
+/// The record of a managed frame, with no lock (MLK4: the heap's run caches set and test a run's cached mark where they are touched, with interrupts off).
+static RECORD_INDEX: core::sync::atomic::AtomicPtr<kcore::frame::RecordIndex> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The record of frame `pfn`, if it is managed (and the database is made).
+pub fn record_of(pfn: Pfn) -> Option<&'static Record> {
+    let p = RECORD_INDEX.load(Ordering::Acquire);
+    // SAFETY: the pointer is null or the address of the index `init` leaked (a box that is never freed), written once before any hart but the boot hart is started.
+    unsafe { p.as_ref() }.and_then(|i| i.get(pfn))
 }
 
 /// The order of the heap run that starts at `pfn`, if one does (its record: the self-tests).
@@ -1485,6 +1519,13 @@ pub fn init() {
         records,
     });
     with_leaf(|_| ()); // (the free count's first store)
+    RECORD_INDEX.store(
+        alloc::boxed::Box::into_raw(alloc::boxed::Box::new(kcore::frame::RecordIndex::new(
+            &managed_ranges,
+            records,
+        ))),
+        Ordering::Release,
+    );
     let mut mm = Mm {
         db: FrameDb::over(&managed_ranges, records, alloc::boxed::Box::new(KernelLeaf))
             .expect("room for the frame records"),

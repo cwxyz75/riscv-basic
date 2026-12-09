@@ -426,7 +426,24 @@ pub struct PerHart {
     pub bound_tag: AtomicU64,
     /// This hart's cache of free frames (L16): touched only by this hart with interrupts off.
     pub frame_cache: FrameCacheCell,
+    /// This hart's magazines of free objects of the promised builds' slab pool (MLK4, OD315 (5), OD229): small, and apart from `magazines`, which an object of
+    /// the pool never enters.
+    pub promise_mags: Magazines<PROMISE_MAGAZINE_SIZE>,
+    /// This hart's cache of the heap's runs of orders 0 to 4 (MLK4, OD315 (5)): touched only by this hart with interrupts off; the length (in frames) is mirrored for
+    /// the leak oracle, which counts a cached run as the heap's and not in use.
+    pub run_cache: RunCacheCell,
+    /// This hart's cache of free kernel-stack slots (MLK4, OD315 (6)); the length is mirrored for `debug_stat` 220.
+    pub slot_cache: SlotCacheCell,
+    /// This hart's generator (MLK4, OD315 (7)): keyed from the entropy pool and rekeyed after a bounded output (`rngcore::hart`).
+    pub rng: RngCell,
 }
+
+/// One hart's cache of heap runs (`kcore::runcache`), its frames mirrored.
+pub type RunCacheCell = klock::OwnerCell<kcore::runcache::RunCache>;
+/// One hart's cache of free kernel-stack slots (`kcore::slotcache`), its length mirrored.
+pub type SlotCacheCell = klock::OwnerCell<kcore::slotcache::SlotCache>;
+/// One hart's generator (`rngcore::hart`), the bytes since its last rekey mirrored.
+pub type RngCell = klock::OwnerCell<rngcore::hart::HartRng>;
 
 /// One hart's frame cache (`kcore::fcache`, L16): touched by the owning hart alone with interrupts off, its length mirrored in an atomic so the leak
 /// oracle and the frame ledger on another hart can count the frames it holds (`klock::OwnerCell`, host-tested under Miri, T255).
@@ -434,35 +451,38 @@ pub type FrameCacheCell = klock::OwnerCell<kcore::fcache::FrameCache>;
 
 /// Free objects a hart keeps per size class (MM4): the common allocation and free take no shared lock.
 pub const MAGAZINE_SIZE: usize = 32;
+/// Objects of the promise pool's slab a hart keeps per class (MLK4): few, because the spare objects a promise counted on are cached on one hart and cannot serve
+/// a promised build on another (`heap::promise_slack` adds the frames that costs, for every hart, to the promised part).
+pub const PROMISE_MAGAZINE_SIZE: usize = 4;
 /// Size classes of the slab (`kcore::slab::CLASSES`).
 const MAGAZINE_CLASSES: usize = kcore::slab::CLASSES;
 
-/// Objects a magazine of `class` holds at most: 32, but only 4 for the big classes (1024 and 2048 bytes), whose objects take a quarter to a whole
-/// frame each, so an idle hart does not pin dozens of frames.
-pub fn magazine_limit(class: usize) -> usize {
+/// Objects a magazine of `class` holds at most, of at most `n` (the array's size): `n`, but only 4 (at most half of `n`) for the big classes (1024 and 2048 bytes),
+/// whose objects take a quarter to a whole frame each, so an idle hart does not pin dozens of frames.
+pub fn magazine_limit(class: usize, n: usize) -> usize {
     if class >= 6 {
-        4
+        (n / 2).clamp(1, 4)
     } else {
-        MAGAZINE_SIZE
+        n
     }
 }
 
 /// One hart's magazines. The object addresses are touched by the owning hart alone, with interrupts off (so a timer interrupt cannot
 /// re-enter); the counts are atomics so a leak check on another hart can read them.
-pub struct Magazines {
-    objects: core::cell::UnsafeCell<[[usize; MAGAZINE_SIZE]; MAGAZINE_CLASSES]>,
+pub struct Magazines<const N: usize = MAGAZINE_SIZE> {
+    objects: core::cell::UnsafeCell<[[usize; N]; MAGAZINE_CLASSES]>,
     len: [AtomicU8; MAGAZINE_CLASSES],
 }
 
 // SAFETY: `objects` is accessed only through the `unsafe` methods below, whose contract is that the owning hart calls them with interrupts
 // off; `len` is atomic.
-unsafe impl Sync for Magazines {}
+unsafe impl<const N: usize> Sync for Magazines<N> {}
 
-impl Magazines {
+impl<const N: usize> Magazines<N> {
     #[allow(clippy::large_stack_frames)] // KT13: a const fn that builds a static at compile time; no run-time frame
-    const fn new() -> Magazines {
+    const fn new() -> Magazines<N> {
         Magazines {
-            objects: core::cell::UnsafeCell::new([[0; MAGAZINE_SIZE]; MAGAZINE_CLASSES]),
+            objects: core::cell::UnsafeCell::new([[0; N]; MAGAZINE_CLASSES]),
             len: [const { AtomicU8::new(0) }; MAGAZINE_CLASSES],
         }
     }
@@ -493,7 +513,7 @@ impl Magazines {
     /// As for [`Magazines::pop`].
     pub unsafe fn push(&self, class: usize, object: usize) -> bool {
         let n = self.len(class);
-        if n >= magazine_limit(class) {
+        if n >= magazine_limit(class, N) {
             return false;
         }
         // SAFETY: as in `pop`.
@@ -598,6 +618,10 @@ impl PerHart {
             bound_tid: AtomicU64::new(u64::MAX),
             bound_tag: AtomicU64::new(0),
             frame_cache: klock::OwnerCell::new(kcore::fcache::FrameCache::new(), 0),
+            promise_mags: Magazines::new(),
+            run_cache: klock::OwnerCell::new(kcore::runcache::RunCache::new(), 0),
+            slot_cache: klock::OwnerCell::new(kcore::slotcache::SlotCache::new(), 0),
+            rng: klock::OwnerCell::new(rngcore::hart::HartRng::new(), 0),
         }
     }
 }

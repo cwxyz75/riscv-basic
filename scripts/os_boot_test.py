@@ -56,7 +56,7 @@ REQUIRED = [
     "paging_enabled", "runs_in_the_upper_half", "low_half_is_empty",
     "kernel_mappings_are_w_xor_x", "kernel_sections_have_the_right_permissions",
     "direct_map_does_not_alias_the_image", "ram_matches_the_machine", "the_console_is_where_the_boot_line_says", "the_image_is_where_the_loader_put_it", "kaslr_choice_follows_the_seed", "the_entropy_pool_is_seeded_as_the_tree_says", "heap_works", "frame_database_is_sane", "kernel_windows_hold_what_their_formulas_say",
-    "lazy_commit_on_read", "lazy_commit_on_write", "unmapped_region_is_gone",
+    "lazy_commit_on_read", "kernel_fault_keeps_its_path", "lazy_commit_on_write", "unmapped_region_is_gone",
     "fault_outside_region_is_refused", "write_to_read_only_region_is_refused",
     "shared_vmo_is_one_memory", "churn_does_not_leak",
     # S2: threads, timer, scheduler

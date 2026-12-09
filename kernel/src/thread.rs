@@ -724,6 +724,17 @@ fn idle_main(_: usize) {
         let long = ev.is_none_or(|e| e > idle_from.saturating_add(SUSPEND_AFTER));
         // (a hart about to halt for a long idle, in a suspend or a `wfi`, gives its frame cache back first, tight or not: frames cached on a
         // sleeping hart are free to the ledger and to no one else, FC1, T255; a hart going offline gives it back in `hart_idle_step`)
+        // (MLK4: its runs and kernel-stack slots too, but only while frames are tight: a hart that sleeps between two calls would otherwise give them back and
+        // take them again at every call, the take per call the caches are there to avoid; they are bounded, 128 frames and 8 slots, and given back at the next
+        // safe point when frames are tight and when the hart goes offline)
+        if long && crate::kmem::frames_tight() {
+            if me.run_cache.mirror() != 0 {
+                crate::heap::flush_run_cache();
+            }
+            if me.slot_cache.mirror() != 0 {
+                crate::kstack::flush_cache();
+            }
+        }
         if long && me.frame_cache.mirror() != 0 {
             crate::kmem::flush_frame_cache();
         }
@@ -762,6 +773,8 @@ fn hart_idle_step() -> bool {
             }
             // (the magazines first: an emptied slab's frame goes to this hart's frame cache since T271, so the cache is flushed after them, FC1)
             crate::heap::return_magazines();
+            crate::heap::flush_run_cache();
+            crate::kstack::flush_cache();
             crate::kmem::flush_frame_cache();
             // (LGS2: this hart's stock of commit goes back to the counter; a refusal would sum it anyway, but an offline hart keeps none)
             crate::kmem::machine().drain_hart(crate::percpu::this().index.load(Ordering::Relaxed));

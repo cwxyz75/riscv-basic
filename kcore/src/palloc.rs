@@ -330,7 +330,8 @@ impl Shared for CacheLeaf<'_> {
 /// a block of `2^order` frames (`slab::run_order` of the request, the size `job::charged_bytes` charges), so it is aligned to its own size;
 /// every frame of it gets reference count 1 in its record, held by the heap, and the first frame's record keeps the run's order
 /// (`Record::run_order`), which the free checks: a free that names a frame that does not start a run of that order changes nothing. As the
-/// caches' moves (OD225), the records are written under the leaf lock: no holder of a frame record can name a frame that is free or a
+/// caches' moves (OD225), the records are written under the leaf lock, except a run's cached mark (MLK4), which the heap's caches set and clear with a
+/// compare-and-swap on the hart that holds the run: no holder of a frame record can name a frame that is free or a
 /// heap run's.
 pub struct RunLeaf<'a> {
     pub palloc: &'a mut Palloc,
@@ -367,15 +368,19 @@ impl RunLeaf<'_> {
         };
         if recs.iter().any(|r| r.refs() != 1)
             || recs.first().and_then(Record::run_order) != Some(order)
+            || recs.first().is_some_and(Record::run_cached)
         {
             return false;
         }
-        let unmarked = recs.first().is_some_and(|r| r.unmark_run(order));
+        // (MLK4: the run's mark is written by the heap's caches with no lock, so the compare-and-swap that clears it is the gate: of two frees of one run, the
+        // one that does not clear it changes nothing)
+        if !recs.first().is_some_and(|r| r.unmark_run(order)) {
+            return false;
+        }
         for r in recs {
             let sole = r.release_sole();
             debug_assert!(sole, "a heap run's frame lost its count while it was freed");
         }
-        debug_assert!(unmarked, "a heap run's mark changed while it was freed");
         self.palloc.free(pfn, order);
         true
     }

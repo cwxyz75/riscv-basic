@@ -812,7 +812,7 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         260 => kcore::pagemap::promised_bytes_built(),
         261 => crate::heap::promise_takes().0,
         262 => crate::heap::promise_takes().1,
-        263 => kcore::heapacct::PROMISE_SLACK,
+        263 => crate::heap::promise_slack(),
         264 => crate::vmofam::fault_ledger_stats().0,
         265 => crate::vmofam::fault_ledger_stats().1,
         266 => kmem::lock_waits().0,

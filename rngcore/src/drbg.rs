@@ -27,7 +27,7 @@ pub struct Drbg {
 
 impl Drbg {
     /// An unseeded generator: it refuses to produce output until at least 32 bytes of entropy were mixed in.
-    pub fn new() -> Drbg {
+    pub const fn new() -> Drbg {
         Drbg {
             key: [0; 32],
             mixed: 0,

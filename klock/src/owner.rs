@@ -20,6 +20,27 @@ impl Mirrored for kcore::fcache::FrameCache {
     }
 }
 
+impl Mirrored for kcore::runcache::RunCache {
+    /// The frames the cached runs hold (the heap's: charged and counted in its runs, not free).
+    fn mirror(&self) -> usize {
+        self.frames()
+    }
+}
+
+impl Mirrored for kcore::slotcache::SlotCache {
+    /// The slots the cache holds (free and mapped, on no list of the slot set).
+    fn mirror(&self) -> usize {
+        self.len()
+    }
+}
+
+impl Mirrored for rngcore::hart::HartRng {
+    /// The bytes given since the last rekey.
+    fn mirror(&self) -> usize {
+        usize::try_from(self.since_rekey()).unwrap_or(usize::MAX)
+    }
+}
+
 /// See the module comment.
 pub struct OwnerCell<T> {
     value: UnsafeCell<T>,
