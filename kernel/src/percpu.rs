@@ -434,6 +434,9 @@ pub struct PerHart {
     pub run_cache: RunCacheCell,
     /// This hart's cache of free kernel-stack slots (MLK4, OD315 (6)); the length is mirrored for `debug_stat` 220.
     pub slot_cache: SlotCacheCell,
+    /// Another hart wants this hart's kernel-stack slots back (a hart that found none free and the window short, or the trim): set by it, cleared by this hart at its
+    /// next safe point (`kstack::flush_cache`).
+    pub slot_flush: core::sync::atomic::AtomicBool,
     /// This hart's generator (MLK4, OD315 (7)): keyed from the entropy pool and rekeyed after a bounded output (`rngcore::hart`).
     pub rng: RngCell,
 }
@@ -621,6 +624,7 @@ impl PerHart {
             promise_mags: Magazines::new(),
             run_cache: klock::OwnerCell::new(kcore::runcache::RunCache::new(), 0),
             slot_cache: klock::OwnerCell::new(kcore::slotcache::SlotCache::new(), 0),
+            slot_flush: core::sync::atomic::AtomicBool::new(false),
             rng: klock::OwnerCell::new(rngcore::hart::HartRng::new(), 0),
         }
     }

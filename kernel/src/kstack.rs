@@ -190,6 +190,9 @@ fn cache_slot(slot: Slot) {
 /// Give every slot in this hart's cache back to the set (frames are tight, the hart idles for long while they are, or goes offline): the set trims the ones free longest as before.
 pub fn flush_cache() {
     let was = crate::irq::save_and_disable();
+    crate::percpu::this()
+        .slot_flush
+        .store(false, Ordering::Relaxed);
     // SAFETY: as in `cached_slot`.
     unsafe {
         crate::percpu::this()
@@ -201,7 +204,41 @@ pub fn flush_cache() {
 
 /// Does this hart hold slots while frames are tight (its next safe point gives them back)?
 pub fn cache_wants_flush() -> bool {
-    crate::kmem::frames_tight() && crate::percpu::this().slot_cache.mirror() != 0
+    let me = crate::percpu::this();
+    me.slot_cache.mirror() != 0
+        && (crate::kmem::frames_tight() || me.slot_flush.load(Ordering::Relaxed))
+}
+
+/// Ask every other hart that holds slots to give them back at its next safe point (a hart that found no free slot and a window short of room, the idle trim: the
+/// slots a hart caches are free, and no other hart can reach them).
+fn request_flush_all() {
+    let me = crate::percpu::this().index.load(Ordering::Relaxed);
+    let mut asked = false;
+    for i in 0..crate::percpu::count() {
+        let h = crate::percpu::hart(i);
+        if i != me && h.slot_cache.mirror() != 0 {
+            h.slot_flush.store(true, Ordering::Relaxed);
+            asked = true;
+        }
+    }
+    if asked {
+        crate::smp::kick_others();
+    }
+}
+
+/// One step of the idle trim (the idle loop, interrupts off, no lock held): this hart's own cached slots go back to the set first (the cached slots are free
+/// slots, counted with the set's against the mark), else a batch of the free slots past the mark is trimmed, else the other harts are asked for theirs. True if
+/// something was done and the loop should look again.
+pub fn trim_step() -> bool {
+    if crate::percpu::this().slot_cache.mirror() != 0 {
+        flush_cache();
+        return true;
+    }
+    if trim() > 0 {
+        return true;
+    }
+    request_flush_all();
+    false
 }
 
 /// The slots the harts' caches hold (free and mapped, on no list of the set).
@@ -222,7 +259,8 @@ static MAPPED: AtomicU32 = AtomicU32::new(0);
 /// true), the other harts of the scheduler are told to look at their run state (`smp::kick_others`: a message each, no lock), so a hart idling
 /// in `wfi` or the firmware's suspend wakes, passes through its idle loop and trims, even while the hart whose free crossed the mark stays busy.
 fn note(s: &Slots) {
-    let want = s.set.wants_trim();
+    // (the slots the harts cache are free too: they count against the mark with the set's)
+    let want = s.set.wants_trim() || s.set.free_len().saturating_add(cached_slots()) > s.set.keep();
     if TRIM_WANTED.swap(want, Ordering::Relaxed) != want && want {
         crate::smp::kick_others();
     }
@@ -596,6 +634,8 @@ fn alloc_slot(metered: bool) -> Option<(u32, u32)> {
 
 /// The slow path of [`alloc_slot`]: no slot was free in the cache or the set when this hart looked.
 fn map_slot_anew(metered: bool) -> Option<(u32, u32)> {
+    // (no free slot here or in the set: what other harts hold goes back, so the next stack made finds it; this one is made fresh)
+    request_flush_all();
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.parts();
     let mut s = slots();
@@ -812,6 +852,9 @@ pub fn slots_trimmed() -> u64 {
 pub fn free_written(stack: KStack, word: usize, value: u64) {
     let (slot, bottom, kind) = (stack.slot, stack.bottom(), stack.kind);
     core::mem::forget(stack); // (freed here, by hand)
+                              // (this hart's cache is emptied first, so the slot goes on top of the set's list and the next allocation here refills from it: the slot comes first and its
+                              // poison is found)
+    flush_cache();
     let poisoned = poison(bottom);
     if word < (KSTACK_BYTES / 8) as usize {
         // SAFETY: the slot's stack pages are mapped read-write (a slot is unmapped only from the free list, and this one is not on it), `word`
