@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: obj0-registry
-blocked_by: [TTB0]
+blocked_by: []
 refs: [OD326, OD312, OD316, OD329, OD331, OD335, OD337, LA3, LA7, Q-TAILDRAIN, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-registry.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/lock-audit.md, docs/prompts/sync-scale.md]
 ---
 

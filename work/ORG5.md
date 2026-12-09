@@ -7,7 +7,7 @@ horizon: long
 complexity: M
 change_risk: M
 epic: obj0-registry
-blocked_by: [TTB0]
+blocked_by: []
 refs: [ORG0, OD326, OD329, OD330, OD335, OD337, LA3, LA6, LA7, SCHED-SMP-SPEC, IOMMU-SPEC, docs/records/notes/2026-12-08-fix-plan-review.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/lock-audit.md]
 ---
 
