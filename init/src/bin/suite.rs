@@ -15996,8 +15996,14 @@ extern "C" fn intr_worker(arg: usize) -> ! {
         10 => {
             // (a thread's first blocking call is the full path's, which makes the thread known to the observers (`waits::admit_caller`); only the calls after
             // it sleep on the quiet path, so this one, which times out, comes first and the wait that the interrupt ends is the second)
-            let _ = sys::object_wait(h, 1 << 24, sys::clock_get() + 30);
-            (sys::object_wait(h, 1 << 24, u64::MAX).status as u32, 0, 0)
+            let first = sys::object_wait(h, 1 << 24, sys::clock_get() + 30).status as u32;
+            INTR_R2.store(first, Ordering::SeqCst);
+            INTR_WORD.store(1, Ordering::SeqCst); // (admitted: the interrupt may come now)
+            (
+                sys::object_wait(h, 1 << 24, u64::MAX).status as u32,
+                first,
+                0,
+            )
         }
         _ => (
             sys::object_wait(h, 1 << 24, u64::MAX).status as u32,
@@ -16035,6 +16041,17 @@ fn intr_run_with(kind: usize, interrupt_first: bool, churn: usize) -> Result<u32
         INTR_GO.store(1, Ordering::SeqCst);
     } else {
         INTR_GO.store(1, Ordering::SeqCst);
+        if kind == 10 {
+            // (the worker's first, timed wait is over before anything is done: an interrupt that ended that wait would leave the second one blocked for ever)
+            let t0 = sys::clock_get();
+            while INTR_WORD.load(Ordering::SeqCst) == 0 {
+                ensure!(
+                    sys::clock_get() < t0 + 2000,
+                    "the worker's first wait ended"
+                );
+                sys::thread_yield();
+            }
+        }
         nap_ticks(15); // (let it reach its wait)
         for _ in 0..churn {
             let (p, mine) = launch(8)?;
