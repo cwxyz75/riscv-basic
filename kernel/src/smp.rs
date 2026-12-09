@@ -68,7 +68,7 @@ extern "C" fn secondary_main(hart_id: usize, index: usize) -> ! {
     crate::fp::check_hart(); // (PL2: the same vector register length as the boot hart)
     crate::fp::enable_cache_block_ops_or_stop(); // (PL3)
     crate::aia::init_hart(); // (the inter-hart interrupt is a message in this hart's IMSIC file)
-    percpu::this().online.store(true, Ordering::Release);
+    percpu::this().online.store(true, Ordering::SeqCst);
     crate::quiesce::park_if_held(); // (MLK1: the audit may have read the online flags before this one was set)
     crate::user::publish_harts_online(); // (HT1: a hart that comes up after the data page was made counts in it too; no lock, no allocation)
     percpu::this()

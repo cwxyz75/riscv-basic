@@ -220,6 +220,8 @@ os-models-loom-core:
 	# MLK1 (OD315 (1)): the frame records' compare-and-swaps under loom (the last drops, a pin against drops, pins, an allocation against a drop), and the control
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test frame_concurrency --target-dir target/loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-frame-plain-store was not caught by frame_concurrency (loom)' cargo test -p kcore --release --features fault-frame-plain-store --test frame_concurrency --target-dir target/neg-loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test quiesce_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-quiesce-no-wait was not caught by quiesce_concurrency (loom)' cargo test -p kcore --release --features fault-quiesce-no-wait --test quiesce_concurrency --target-dir target/neg-loom
 
 # `models (loom, waits)`: the ticket lock, the futex table, the user-space sync words, park, the FP claim, ran-on and the CPU clocks (about 5 minutes
 # on CI: ticket about 1, usync about 1, park 1.3 to 1.7)
@@ -309,6 +311,10 @@ os-models-shuttle: os-models-shuttle-controls os-models-shuttle-runs
 
 # The negative controls of OSP4's timer, OSP3's sweep, the scheduler, KSC5's hart set, OF2's CPU clocks and OF3's port (about 4 minutes on CI)
 os-models-shuttle-controls:
+	# MLK1 (OD315 (1), OD344): the frame records' and the stop protocol's negative controls (their runs are in `os-models-shuttle-runs`)
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-frame-plain-store was not caught by frame_concurrency (shuttle)' cargo test -p kcore --release --features fault-frame-plain-store --test frame_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-quiesce-no-wait was not caught by quiesce_concurrency (shuttle)' cargo test -p kcore --release --features fault-quiesce-no-wait --test quiesce_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-quiesce-generation-first was not caught by quiesce_concurrency (shuttle)' cargo test -p kcore --release --features fault-quiesce-generation-first --test quiesce_concurrency --target-dir target/neg-shuttle
 	# OSP4's timer negative control: an expiry that raises under its hart's TIMERQ deadlocks against a set's OBJ then TIMERQ (shuttle)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-timer-raise-under-timerq was not caught by timer_concurrency (shuttle)' cargo test -p kcore --release --features fault-timer-raise-under-timerq --test timer_concurrency --target-dir target/neg-shuttle
 	# OSP3's negative control: a handle table's insert that does not shade its object (the sweep's write barrier) must fail the sweep's slice tests, the one with an insert under another hart's slice included
@@ -360,7 +366,7 @@ os-models-shuttle-runs:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test job_head_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-jobhead-unretained was not caught by job_head_concurrency (shuttle)' cargo test -p kcore --release --features fault-jobhead-unretained --test job_head_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test frame_concurrency --target-dir target/shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-frame-plain-store was not caught by frame_concurrency (shuttle)' cargo test -p kcore --release --features fault-frame-plain-store --test frame_concurrency --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test quiesce_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test ticket_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --test sched_offline_concurrency --target-dir target/shuttle

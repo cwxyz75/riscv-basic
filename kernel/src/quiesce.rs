@@ -16,17 +16,11 @@
 //! flags after it announces the hold (both sides `SeqCst`), so a hart is either asked or stops itself.
 
 use crate::percpu::{self, Table};
-use core::sync::atomic::{fence, AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
+use kcore::quiesce::Gate;
 
-/// No hart.
-const NONE: usize = usize::MAX;
-
-/// The hart that is stopping the others (one at a time), or `NONE`.
-static OWNER: AtomicUsize = AtomicUsize::new(NONE);
-/// The others are to stay stopped.
-static HOLD: AtomicBool = AtomicBool::new(false);
-/// Stops begun (the generation a hart's acknowledgement names).
-static GEN: AtomicU64 = AtomicU64::new(0);
+/// The protocol (`kcore::quiesce`, modelled under loom and shuttle in `kcore/tests/quiesce_concurrency.rs`).
+static GATE: Gate = Gate::new();
 /// The generation each hart last stopped in.
 static ACKS: Table<AtomicU64> = Table::new(AtomicU64::new(0), || AtomicU64::new(0));
 
@@ -42,20 +36,21 @@ fn me() -> usize {
 /// Stop this hart where it is until the hold ends, saying so (the IPI handler's work, and the inline stop of a hart that waits for the right to stop the others):
 /// a hart that is not asked finds no hold and returns. A stale message (the hold ended before it was taken) does the same.
 pub fn park() {
-    let h = me();
-    // (no watchdog here: a hart that waits as long as the audit reads is doing what it was asked; the audit's own wait for the acknowledgements has one)
-    while HOLD.load(Ordering::SeqCst) {
-        if let Some(a) = ACKS.try_get(h) {
-            a.store(GEN.load(Ordering::SeqCst), Ordering::SeqCst);
+    if let Some(mine) = ACKS.try_get(me()) {
+        if GATE.park(mine) {
+            // (T284: the stretch was the kernel's, not the host's: what fell due meanwhile is not lateness the pause detector may count)
+            crate::pause::stop_ended();
         }
-        core::hint::spin_loop();
     }
 }
 
-/// A hart that has just set its online flag: stop if the others are being held (the audit may have read the flags before it was set).
+/// A hart that has just set its online flag: stop if the others are being held (the audit may have read the flags before this one was set).
 pub fn park_if_held() {
-    fence(Ordering::SeqCst);
-    park();
+    if let Some(mine) = ACKS.try_get(me()) {
+        if GATE.park_if_held(mine) {
+            crate::pause::stop_ended();
+        }
+    }
 }
 
 /// The others stopped (see the module's text); they go on when this goes.
@@ -65,54 +60,35 @@ pub struct Stopped {
 }
 
 /// Stop every other online hart where it is (interrupts on there), and keep them stopped until the guard goes. Interrupts are off on this hart until then.
-/// The caller holds no lock.
-#[allow(clippy::panic)] // INVARIANT: a stop inside a stop on one hart is a kernel bug (the hart would wait for itself)
+/// **The caller holds no lock** (the rule: a hart waiting for a lock has interrupts off and never takes the stop, so a stopper holding a lock it waits for
+/// would wait for ever; INVARIANTS K5).
 pub fn stop_others() -> Stopped {
-    let was = crate::irq::save_and_disable();
-    let h = me();
-    assert!(
-        OWNER.load(Ordering::Relaxed) != h,
-        "a hart stopping the others, stopping them again"
+    // (a hart that waits for a lock with interrupts off never takes the stop: the caller holds none, or the audit would wait for that hart for ever)
+    debug_assert!(
+        !crate::bkl::holds() && !crate::kmem::in_ledger(),
+        "the other harts are stopped by a hart that holds the object lock or the ledger's gate"
     );
-    // (the right to stop them: one hart at a time; a hart that waits for it stops itself for the one that has it)
-    while OWNER
-        .compare_exchange(NONE, h, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        park();
-        core::hint::spin_loop();
-    }
-    let generation = GEN.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    HOLD.store(true, Ordering::SeqCst);
-    fence(Ordering::SeqCst);
-    let started = crate::smp::started();
-    for i in (0..started).filter(|&i| i != h && percpu::hart(i).online.load(Ordering::SeqCst)) {
-        crate::smp::send_ipi(i, percpu::IPI_PAUSE);
-    }
-    for i in (0..started).filter(|&i| i != h && percpu::hart(i).online.load(Ordering::SeqCst)) {
-        let mut spins = 0u64;
-        while ACKS
-            .try_get(i)
-            .is_some_and(|a| a.load(Ordering::SeqCst) != generation)
-        {
-            // (an offline hart that went offline after the first look is no longer waited for)
-            if !percpu::hart(i).online.load(Ordering::SeqCst) {
-                break;
-            }
-            core::hint::spin_loop();
-            crate::bkl::gate_watchdog(
-                &mut spins,
-                "a hart asked to stop for the frame ledger's audit",
-            );
-        }
-    }
+    let was = crate::irq::save_and_disable();
+    debug_assert!(
+        percpu::this().held.with(|h| h.is_empty()),
+        "the other harts are stopped by a hart that holds a lock"
+    );
+    let h = me();
+    GATE.begin(
+        h,
+        crate::smp::started(),
+        &|i| ACKS.get(i),
+        &|i| percpu::hart(i).online.load(Ordering::SeqCst),
+        &|i| crate::smp::send_ipi(i, percpu::IPI_PAUSE),
+        &|spins, what| crate::bkl::gate_watchdog(spins, what),
+    );
     Stopped { was }
 }
 
 impl Drop for Stopped {
     fn drop(&mut self) {
-        HOLD.store(false, Ordering::SeqCst);
-        OWNER.store(NONE, Ordering::SeqCst);
+        GATE.end();
+        crate::pause::stop_ended();
         crate::irq::restore(self.was);
     }
 }

@@ -629,7 +629,7 @@ fn teardown_finish(
     let mut batch = aspace.take_batch();
     batch.note_tables();
     aspace.finish_destroy_user(f_g.mm());
-    crate::ledger::dying_tables_freed(pid); // (in this section, `FRAME` held: the audit reads under it)
+    crate::ledger::dying_tables_freed(pid); // (in this section, interrupts off: the audit stops the other harts where they take interrupts, so it never reads between the frames and this count)
     crate::smp::flush_gone_space(ran, asids, &batch);
 }
 

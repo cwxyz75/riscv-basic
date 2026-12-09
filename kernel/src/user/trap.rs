@@ -932,7 +932,7 @@ fn family_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
 /// `debug_stat` 220, 221 and 244 to 246 (T160, T303; test kernels and the release-suite kernel; a release kernel answers 0): 220 and 221 as above;
 /// 244 the frames the kernel-stack window holds (`kstack::frames_held`: the mapped slots' pages and the tables of every slot made); 245 the slots trimmed since boot; 246 the
 /// stack window's walk oracle (T227's, with holes since T303: 0 when the frames the kernel's table holds under the window are what the formula says, else 1, with both
-/// printed). `None` for any other selector. A frame of its own (KT13). The slot lock, `KPT` and `FRAME` after the object lock, as the memory
+/// printed). `None` for any other selector. A frame of its own (KT13). The slot lock, `KPT` and the hart's frame guard (no lock) after the object lock, as the memory
 /// locks are taken after it.
 #[inline(never)]
 fn kstack_stat(which: u64) -> Option<u64> {
@@ -1263,7 +1263,7 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
             return Ok((Some(u64::MAX), None));
         }
         let _as = klock::aslock::AsCell::hold(&aspace);
-        let mut k = kmem::frame_ops(); // (a walk of the table reads frames: `FRAME` alone, after `AS`)
+        let mut k = kmem::frame_ops(); // (a walk of the table reads frames: the hart's frame guard, no lock, after `AS`)
         let at = aspace
             .held_ref()
             .table()
@@ -1288,7 +1288,7 @@ pub fn unknown_calls() -> u64 {
 const SWEEP_SLICE_BUDGET: usize = super::collector::SLICE_BUDGET;
 
 /// A user page fault resolved with **no big kernel lock** (L17 part c, KERNEL-V1-SPEC 4.5): the faulting hart takes its process's `AS` lock,
-/// then the memory locks (`VMO`, the ledger's gate, `FRAME`), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
+/// then the memory locks (`VMO`, the ledger's gate) and a frame operation (no lock), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
 /// False: nothing was changed that the full path would not do again (a bad address, a region that is not there, a page a pager has not
 /// supplied, no memory), and the trap takes the full path, which finds the same answer under the big lock and acts on it (a kill, a pager wait).
 ///

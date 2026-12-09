@@ -327,6 +327,10 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
 pub fn read() -> Option<Terms> {
     // (MLK1, OD315 (1): no lock covers a frame operation any more, so the reading stops every other hart where it takes an interrupt (outside every section, frame operation
     // and entry of the ledger's gate) before it takes a lock, and lets them go when it is done. A reading that is not still (below) is made again after they have run)
+    // (the cheap refusals first, so a wait for a write-out or a flush does not stop every hart on each turn)
+    if kmem::cache_flushes().0 != 0 || kcore::swap::staging() != 0 {
+        return None;
+    }
     let _stopped = crate::quiesce::stop_others();
     let before = kmem::cache_flushes();
     // (LGS2, OD341: the heap's transfers between its account and the commit take no lock; each is one move of the machine's, and a reading made
@@ -600,7 +604,7 @@ fn report_l3(t: &Terms) {
 /// Audit: read the books and check the identities; 0 when they balance, else the number of the one that does not (the reading goes
 /// to the console). Exact: a reading is taken under the object lock, the memory locks and the heap's lock with the processes on their way out
 /// among its terms, and kept only if no hart's frame cache was flushed and no move of the machine's ran meanwhile (a move whose mirror lags the leaf, or a heap transfer made with no lock, LGS2, that the reading waits
-/// out rather than averages away). Takes the object lock (or has it already), so it is not called inside an open `with_state` closure.
+/// out rather than averages away). Takes the object lock and stops the other harts first (`quiesce`), so it is called with no lock held and not inside a `with_state` closure.
 pub fn audit() -> Result<(), u64> {
     let mut tries = 0u32;
     let t = loop {
