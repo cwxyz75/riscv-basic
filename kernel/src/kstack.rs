@@ -33,7 +33,7 @@
 
 use abi::layout::{KSTACK_BYTES, KSTACK_SLOT_BYTES};
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kcore::frame::PAGE_SIZE;
 use kcore::kslots::{Admission, Kind, Mapped, Refused, SlotPages, SlotSet, TRIM_BATCH};
 use kcore::kwindow::Window;
@@ -213,16 +213,12 @@ pub fn cache_wants_flush() -> bool {
 /// slots a hart caches are free, and no other hart can reach them).
 fn request_flush_all() {
     let me = crate::percpu::this().index.load(Ordering::Relaxed);
-    let mut asked = false;
     for i in 0..crate::percpu::count() {
         let h = crate::percpu::hart(i);
-        if i != me && h.slot_cache.mirror() != 0 {
-            h.slot_flush.store(true, Ordering::Relaxed);
-            asked = true;
+        // (only a hart newly asked is told: an open request is not repeated, and a hart with nothing cached is left alone)
+        if i != me && h.slot_cache.mirror() != 0 && !h.slot_flush.swap(true, Ordering::Relaxed) {
+            crate::smp::send_ipi(i, crate::percpu::IPI_RESCHED);
         }
-    }
-    if asked {
-        crate::smp::kick_others();
     }
 }
 
@@ -251,6 +247,10 @@ fn cached_slots() -> usize {
 /// More slots are free than the set keeps (`SlotSet::wants_trim`), mirrored under the slot lock so an idle hart can look with no lock.
 static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
 
+/// The set's free slots and its mark, as of the last change (`note`), for a lock-free look that counts the slots the harts cache with them.
+static FREE_LEN: AtomicUsize = AtomicUsize::new(0);
+static KEEP: AtomicUsize = AtomicUsize::new(0);
+
 /// The slots that hold frames (`SlotSet::mapped`), mirrored for the frame ledger's audit, which reads it under `KPT`: it changes only with `KPT`
 /// held, in the same section as the frames it counts are mapped or freed.
 static MAPPED: AtomicU32 = AtomicU32::new(0);
@@ -259,8 +259,10 @@ static MAPPED: AtomicU32 = AtomicU32::new(0);
 /// true), the other harts of the scheduler are told to look at their run state (`smp::kick_others`: a message each, no lock), so a hart idling
 /// in `wfi` or the firmware's suspend wakes, passes through its idle loop and trims, even while the hart whose free crossed the mark stays busy.
 fn note(s: &Slots) {
-    // (the slots the harts cache are free too: they count against the mark with the set's)
-    let want = s.set.wants_trim() || s.set.free_len().saturating_add(cached_slots()) > s.set.keep();
+    let want = s.set.wants_trim();
+    // (mirrored with the flag, so the idle loop can add the slots the harts cache, which are free too, without the lock: `needs_trim`)
+    FREE_LEN.store(s.set.free_len(), Ordering::Relaxed);
+    KEEP.store(s.set.keep(), Ordering::Relaxed);
     if TRIM_WANTED.swap(want, Ordering::Relaxed) != want && want {
         crate::smp::kick_others();
     }
@@ -677,7 +679,12 @@ fn map_slot_anew(metered: bool) -> Option<(u32, u32)> {
 
 /// Are more slots free than the set keeps? A lock-free look for the idle loop.
 pub fn needs_trim() -> bool {
+    // (the slots the harts cache are free too: they count against the mark with the set's, and the idle harts ask for them back, `trim_step`)
     TRIM_WANTED.load(Ordering::Relaxed)
+        || FREE_LEN
+            .load(Ordering::Relaxed)
+            .saturating_add(cached_slots())
+            > KEEP.load(Ordering::Relaxed)
 }
 
 /// One trim (OD210; SCHED-SMP-SPEC 3.10 as amended on 2026-11-30): at most `TRIM_BATCH` free slots past the mark are unmapped under `KPT`, every

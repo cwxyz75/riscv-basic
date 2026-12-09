@@ -1,7 +1,8 @@
 //! MLK4: the payment side of a refill of the heap's run cache (`runcache::pay_batch`, `unpay_untaken`; the kernel's `heap::refill_runs` calls them under `HEAP`).
 //! The first run is paid as a request is; the others only from headroom that stays above the low mark; what paid for runs the leaf did not give goes back as it
-//! was paid (a class-N draw is undrawn, headroom is topped up), so the account balances whatever the leaf gave. Negative controls: a mutant that gives every
-//! shortfall back as headroom strands a class-N draw, and one that pays the extra runs past the low mark goes below it.
+//! was paid (a class-N draw is undrawn, headroom is topped up), so the account balances whatever the leaf gave. Mutation-checked by hand on the real functions (the
+//! low-mark test removed from `pay_batch`; the first payment unpaid as headroom in `unpay_untaken`: two tests fail on each); the `control_` tests show what
+//! the mutants do to the account.
 
 use kcore::heapacct::{AtomicHeapAccount, Paid};
 use kcore::palloc::Class;
@@ -87,7 +88,7 @@ fn a_class_n_first_run_that_is_not_given_is_undrawn_even_with_extra_headroom_run
 }
 
 /// Negative control: giving the first run's payment back as headroom, whatever it was, strands a class-N draw (the reserve stays drawn) and credits headroom
-/// that was never paid. The test above fails on it.
+/// that was never paid. Run by hand on the real function, with `unpay_untaken` changed to unpay the first run as headroom, `a_class_n_first_run...` and `class_n_draws...` fail.
 #[test]
 fn control_a_mutant_that_unpays_everything_as_headroom_strands_the_reserve() {
     let a = account(0);

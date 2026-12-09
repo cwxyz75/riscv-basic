@@ -1790,8 +1790,10 @@ fn spawn_rounds() -> Outcome {
                 "thread_on_stack",
             )?
             .a1 as u64;
-            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+            let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
             sys::handle_close(t);
+            // (the next thread starts on the same stack: this one must be gone)
+            ensure!(ended.status == 0, "a thread did not end in 20 s");
         }
         Ok(())
     })();
@@ -1801,8 +1803,8 @@ fn spawn_rounds() -> Outcome {
 
 /// MLK4 (OD315 (5), (6)): a heap run of up to 64 KiB comes from the hart's cache of runs and a kernel stack's slot from the hart's cache of slots, so `HEAP`,
 /// `PALLOC` and `KSTACK` are taken once per batch and not once per run or stack. 1,000 64 KiB messages written and read (500 on each of two harts, each thread its own
-/// channel) take `HEAP` and `PALLOC` at most 1,000 divided by 8 and 16 more (before MLK4 each message took each twice: over 2,000 takes); 500 threads made and ended
-/// take `KSTACK` and `PALLOC` at most 500 divided by 4 and 16 more (before, 1,000 takes of `KSTACK`). The threads' own records are slab objects whose magazines
+/// channel) take `HEAP` and `PALLOC` at most 1,000 divided by 8 and 16 more (before MLK4 each message took each twice: over 2,000 takes); 500 threads on each of two harts made and ended
+/// take `KSTACK` and `PALLOC` at most 1,000 divided by 4 and 16 more (before, 1,000 takes of `KSTACK`). The threads' own records are slab objects whose magazines
 /// move two at a time between harts, so `HEAP` is not bounded for the threads here (it is MM4's, and a take for each pair of objects).
 fn large_messages_and_spawns_take_pools_only_per_batch() -> Outcome {
     let bound = 1000 / 8 + 16;
@@ -1816,7 +1818,7 @@ fn large_messages_and_spawns_take_pools_only_per_batch() -> Outcome {
         palloc <= bound,
         "PALLOC was taken {palloc} times, more than {bound}: a take a run"
     );
-    let bound = 500 / 4 + 16;
+    let bound = 1000 / 4 + 16; // (500 threads on each of two harts)
     let [kstack, palloc] = takes_on_two_harts([KSTACK_LOCK, PALLOC_LOCK], bound, spawn_rounds)?;
     println!("large_messages_and_spawns_take_pools_only_per_batch: KSTACK {kstack}, PALLOC {palloc} takes over 500 threads made and ended, at most {bound}");
     ensure!(
