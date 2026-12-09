@@ -25,7 +25,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - `Allowed by` is one of `exception 1` to `exception 4` (SCHED-SMP-SPEC (e): 1 a per-hart cache's refill or drain from a shared pool, 2 a background thread's
   own state, 3 a lock per hardware unit, 4 an administrative call), an OD number, or `to go: <item>` for a take that a planned ticket removes. Every
   row has one; an empty cell fails the check. The `to go` rows are the work: `OBJ0` (`to go: OD326`, until the fix plan names its tickets),
-  `FRAME` (`MLK1`), `PALLOC` (`MLK2`), `VMOSTORE` (`MLK3`), `HEAP`, `KSTACK` and `ENTROPY` (`MLK4`), `TT` (`TTB1`) and `PI` (`TTB2`); `AIA` and
+  `PALLOC` (`MLK2`), `VMOSTORE` (`MLK3`), `HEAP`, `KSTACK` and `ENTROPY` (`MLK4`), `TT` (`TTB1`) and `PI` (`TTB2`); `AIA` and
   `IOMMU` on paths that are not a route change or an I/O domain's own call are `to go: OD326`, as the fix plan names them (LA4's record).
 - The rows' class and path are the census's: a class in upper case, a path as the kernel prints it (`DEBUG_WRITE`, `timer_interrupt`, `SYSCALL_n` for a
   call number with no name, `path_200` and `path_201` for the kernel test `census_path_survives_a_switch`, which `census_reap_has_its_own_path` uses too).
@@ -45,12 +45,13 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   that is handed on as a value (`get_or_insert_with(jobs)`) is its own entry.
 - SLOTGROW, SLOTLIST (exception 1) and COLLECTOR (exception 2) also have rows for every creating call that the code already lets reach them, whether or not the checkpoint run did (`is_creating` in `trap.rs` for the collector's help; every call that allocates a slot for the others).
 - **`switch_reap`** (a path of its own, `census::path::SWITCH_REAP`): the work a context switch does after it, on whichever thread resumed: `thread::switch_done` (the thread table's second instance, `home_of`) and `thread::reap_prev`, which frees the detached thread the hart replaced (`reap_if_dead`, `drop_reaped`, the drop of its `KThread`). Run 47968164690 of the epic PR #910 charged the reap to the path of the resumed thread (`KSTACK` on `PROCESS_CREATE`, `PROCESS_UNMAP` and `PROCESS_EXIT` in three jobs), so a take of the switch looked like a take of a system call. Its takes, by reading the code: `TT` (`kernel()` and the scheduler's table) and `KSTACK` (`Drop for KStack`: the slot lock). The blocks it frees are small (a thread's table node and context are under the heap's 2048-byte slab limit, `slab::MAX_SMALL`: `KERNEL_THREAD_BYTES` is 1024 for both), so they go to the hart's magazine and `HEAP` and `PALLOC` are taken only in a drain, which is the refill column. Both rows go with the ticket that deletes the class's lock (`TTB1`, `MLK4`).
-- **`call_tail_drain`** (a path of its own, `census::path::CALL_TAIL_DRAIN`): the deferred work at the tail of a call or fault, which is other calls' work run on whichever call is current: `iommu::drain` (`kernel/src/arch/riscv64/iommu.rs`: the destructions a close began, the moves of a hart's evacuation, the charges of freed vectors; also run at the end of a teardown), and in `calls::cow_sync` `drain_dying` (the pages of VMOs that other calls closed, `vmofam::drain_step`) and `send_notices` (the pagers' dirty hints). `copy_sync` is the thread's own copies and stays on the call's path. Run 47968164690 (the epic PR #910) found these takes on call paths (`IOMMU` and `AIA` on `VMO_READ`, `VMOSTORE` on `JOB_CREATE`; the `VMOSTORE` takes on `IODOMAIN_GRANT_VECTOR` are the call's own, below). Rows by class, with the site: `OBJ0` (`Kenv::obj`, `obj_iommu`, `irq`, `irq_iommu` in `iommu.rs`: `user::with_caller` and `with_caller_opt`), `AIA` (`Kenv::irq`, `irq_iommu`: `aia::with_irq`), `IOMMU` (`Kenv::locked`, `LazyIommu`, the `STATE.lock()` that ends `drain`), `VMOSTORE` (`Kenv::obj`, `mem`: `vmofam::Session::call`; `vmofam::drain_step`'s `STORE.lock()`), `FRAME` (`Kenv::frame`, `iommu`: `kmem::frames`; the sessions' tails), `HEAP` (`heap::at_jobs` under every `kmem::jobs` and `heap::at_section_end` at a session's end: since LGS2, OD341, neither takes `HEAP`, `debug_stat` 354; the rows stay for `MLK4`, which removes them on its census), `PALLOC` (the frames those and the drain give back: `kmem::set_heap_drawn`, `frame_free_sole`), and `TT` (`thread::pick_next`: a switch inside the drain, at the end of the outermost `bkl::section` of `with_caller_opt` or at `Kenv::relax`'s `irq::window`). `HEAP`, `PALLOC` and `TT` were seen by a local one-hart kernel-only boot of this change (150, 625 and 46 takes on 237 entries) before the rows were written; the rest are from reading the code, as the epic's first list was not (so they are the first to prune in LA7). They go with OD326 (the drain under `OBJ0`) or the class's item. The take pre-dates the epic (IOMMU6, IOMMU7).
+- **`call_tail_drain`** (a path of its own, `census::path::CALL_TAIL_DRAIN`): the deferred work at the tail of a call or fault, which is other calls' work run on whichever call is current: `iommu::drain` (`kernel/src/arch/riscv64/iommu.rs`: the destructions a close began, the moves of a hart's evacuation, the charges of freed vectors; also run at the end of a teardown), and in `calls::cow_sync` `drain_dying` (the pages of VMOs that other calls closed, `vmofam::drain_step`) and `send_notices` (the pagers' dirty hints). `copy_sync` is the thread's own copies and stays on the call's path. Run 47968164690 (the epic PR #910) found these takes on call paths (`IOMMU` and `AIA` on `VMO_READ`, `VMOSTORE` on `JOB_CREATE`; the `VMOSTORE` takes on `IODOMAIN_GRANT_VECTOR` are the call's own, below). Rows by class, with the site: `OBJ0` (`Kenv::obj`, `obj_iommu`, `irq`, `irq_iommu` in `iommu.rs`: `user::with_caller` and `with_caller_opt`), `AIA` (`Kenv::irq`, `irq_iommu`: `aia::with_irq`), `IOMMU` (`Kenv::locked`, `LazyIommu`, the `STATE.lock()` that ends `drain`), `VMOSTORE` (`Kenv::obj`, `mem`: `vmofam::Session::call`; `vmofam::drain_step`'s `STORE.lock()`), `FRAME` (`Kenv::frame`, `iommu`, the sessions' tails: its rows went with MLK1, which made the frame operations a lock-free view, `kmem::frame_ops`), `HEAP` (`heap::at_jobs` under every `kmem::jobs` and `heap::at_section_end` at a session's end: since LGS2, OD341, neither takes `HEAP`, `debug_stat` 354; the rows stay for `MLK4`, which removes them on its census), `PALLOC` (the frames those and the drain give back: `kmem::set_heap_drawn`, `frame_free_sole`), and `TT` (`thread::pick_next`: a switch inside the drain, at the end of the outermost `bkl::section` of `with_caller_opt` or at `Kenv::relax`'s `irq::window`). `HEAP`, `PALLOC` and `TT` were seen by a local one-hart kernel-only boot of this change (150, 625 and 46 takes on 237 entries) before the rows were written; the rest are from reading the code, as the epic's first list was not (so they are the first to prune in LA7). They go with OD326 (the drain under `OBJ0`) or the class's item. The take pre-dates the epic (IOMMU6, IOMMU7).
 - **`VMOSTORE` on `IODOMAIN_GRANT_VECTOR`** is on the call's own path, not `call_tail_drain`'s: the call ends in `settle_vectors`, which runs `drain_destructions`, `finish_destroy` and `e.mem` (`vmofam::Session::call`, which can take `STORE`) inside the call (`ksys/src/iodomain.rs`; `move_vector_here`'s `settle_moves` likewise). That is other calls' deferred work done in this call, outside the drain's tag: LA7 should weigh giving it the drain's path. The epic gate's run 47975120325 (smoke a, PR #910 at 17496747) found it, 6 takes in 177 entries, with `call_tail_drain` already in place. It pre-dates the epic (IOMMU6).
 - **`PI` on `PROCESS_MAP`**: the same run's `ktest release` job found 2 takes in 29722 entries. **The site is not pinned.** `PI` already has rows on many calls that do not donate (`EVENT_CREATE`, `HANDLE_CLOSE`, `PORT_CREATE`), so this is likely shared work run inside the current call rather than the call's own. The candidates from the code are a pager wait during the call's user copy (`user::fence::wait`, a donating wait) and a thread's removal from the donation graph in a section's end-of-section cleanup (`thread::pi_op_changes` with `remove_thread`). LA7 attributes it from the census. The take pre-dates the epic.
 - **The device-domain calls' memory session** (epic gate run 47978350237 on PR #910: `VMOSTORE` on `IODOMAIN_CREATE`, 6 takes in 128 entries; `HEAP` on `IODOMAIN_UNMAP`, 1 in 21). In `kernel/src/arch/riscv64/iommu.rs`, `Kenv::obj` and `Kenv::mem` open a memory session (`vmofam::Session::call`, which can take `STORE`; `HEAP` at the session's end), and `Kenv::irq` and `irq_iommu` take the lazy ledger (`kmem::lazy_jobs`; `HEAP` through `heap::at_jobs`, which takes none since LGS2: the rows stay for `MLK4`'s census). Rows for the calls whose code (`ksys/src/iodomain.rs`) uses those: `VMOSTORE` on `IODOMAIN_CREATE` (`e.obj`, `e.mem`); `HEAP` on `IODOMAIN_MAP` (`e.obj`, `e.mem`), `IODOMAIN_UNMAP` (`e.obj`; `e.mem` through `unmap_in`, `settle_pending`, `release`) and `IODOMAIN_GRANT_VECTOR` (`e.irq_iommu`, `e.irq`). Calls that use only `obj_iommu` (`iodomain_fault_read`) or only `e.irq` with no charge are not given rows on this reading. The takes pre-date the epic (IOMMU6, IOMMU7).
 - **`PI` on `VMO_CREATE`** (the same run, `ktest`: 2 takes in 18801 entries): as `PI` on `PROCESS_MAP` above, the site is not pinned; `vmo_create` makes no donation of its own.
 - **`IOMMU` on `PROCESS_UNMAP`** (the `ledger-scale` epic gate's run 48221022707 at d18f9ee1, `ktest`'s second boot (two harts, the `ff=` counters near wrap): 1 take in 5180 entries; the same job of run 48195420102 at 60f13e0c had 5180 entries and none). **The site**: `cleanup_dead` (`kernel/src/user/wake.rs`) runs at the tail of the call, in `syscall_special`'s `notify()` after `process_call` (`kernel/src/user/trap.rs`; `notify_with`, `notify_held`), when the last section's end (`collect_wakes`) left `CLEANUP_HINT` set; it buried a device domain whose last handle another thread or a teardown (`run_deferred_teardowns`, `lifecycle.rs`'s `teardown_objects`) let go, and `bury`'s `IoDomain` arm calls `iommu::closed` (`STATE.lock()`, 6.3 step 1). It is the vector-less arm: the same boot has no `AIA` take on the path, which `iommu::vector_closed` would make (`aia::with_irq`). It is the mechanism of the rows of a handful of takes on calls that close nothing (`PROCESS_SELF`, `PORT_UNBIND`, `return_tail`: the lock census record's `AIA` and `IOMMU` row; `OBJECT_WAIT` and `PORT_WAIT_MANY` in its per-path table; LA4's S13), a two-hart race that no run had reached on this call. **It pre-dates the epic**: `bury`'s `IoDomain` arm, `cleanup_dead`, `CLEANUP_HINT`, `notify`, `syscall_special`'s call arm, `iommu::closed` and `process_unmap_call` are the same on `main` (the epic's diff from `main` changes none of them; `bury`'s job, exception and interrupt arms moved into `bury_in_state`, this one did not). It goes with ODV1 (OD330 (1): `bury`'s device arms queued to a kernel thread), as `to go: OD326`.
+- **`FRAME` since MLK1** (OD315 (1)): a frame record is changed by compare-and-swap and a frame operation is a stretch with interrupts off, so no call, fault, wake, switch or interrupt takes `FRAME`: the 68 rows of the calls and tails are gone, and the Sites row went from 41 to 6 (the lock's own `lock` and `try_lock` in `kmem.rs`, boot's `init` and `size_for`, and the audit's `kmem::audit_frames`). **What is kept**: `DEBUG_STAT` (exception 4: the frame ledger's audit, `debug_stat` 230, stops the other harts (`quiesce`) and takes `FRAME` once; the leak oracle (`kmem::free_frames_accounted`) takes none, its terms being under the slot lock and `HEAP`), `idle` (exception 2: the debug build's audit that the idle loop runs when every sixteenth teardown asks, `ledger::debug_audit_if_asked`, `thread.rs`; the gate's boots are debug builds, so the take is real), `collector` (exception 2: a background thread's sweep may end in a frame operation under the audit's wait; ODL3 prunes it if the gate never shows it), and `boot` and `other_kernel_thread` (OD328). A take of `FRAME` on any other path is a defect of MLK1.
 - **`HEAP` on `device_interrupt` and `timer_interrupt`**: the trap's tail runs `heap::service` (`trap.rs`: `external_trap`, `ipi_trap`, the timer's kernel-code branch), which calls `heap::rebalance_headroom` (`kernel/src/heap.rs`) when the headroom wants it: it took `JOBS` once (`kmem::jobs`; the class is gone since LGS3, OD342) and `HEAP` twice (`at_jobs` inside it and `with_heaps`). Run 47968164690 saw it on `device_interrupt` (`JOBS` 1, `HEAP` 2); `timer_interrupt` is the same call. Since LGS2 (OD341) the rebalance takes neither (the account and the commit are the machine's atomics; only `PALLOC`, for the leaf's floor). The `HEAP` rows go with `MLK4`, on its census.
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
   tests at one, two and four harts) after LA1; its census artifacts, summed with `merge`, gave the pairs below.
@@ -606,79 +607,11 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | SLOTGROW | `VMO_CREATE_DMA_IN` | exception 1 |
 | SLOTGROW | `VMO_CREATE_PHYSICAL` | exception 1 |
 | SLOTGROW | `boot` | exception 1 |
-| FRAME | `CHANNEL_CALL` | to go: MLK1 |
-| FRAME | `CHANNEL_CREATE` | to go: MLK1 |
-| FRAME | `CHANNEL_READ` | to go: MLK1 |
-| FRAME | `CHANNEL_READ_TXID` | to go: MLK1 |
-| FRAME | `CHANNEL_WRITE` | to go: MLK1 |
-| FRAME | `DEBUG_STAT` | to go: MLK1 |
-| FRAME | `DEBUG_WRITE` | to go: MLK1 |
-| FRAME | `EVENT_CREATE` | to go: MLK1 |
-| FRAME | `FUTEX_LOCK_PI` | to go: MLK1 |
-| FRAME | `FUTEX_REQUEUE` | to go: MLK1 |
-| FRAME | `FUTEX_UNLOCK_PI` | to go: MLK1 |
-| FRAME | `FUTEX_WAIT` | to go: MLK1 |
-| FRAME | `HANDLE_CLOSE` | to go: MLK1 |
-| FRAME | `HANDLE_DUPLICATE` | to go: MLK1 |
-| FRAME | `HART_SET_ONLINE` | to go: MLK1 |
-| FRAME | `INTERRUPT_ACK` | to go: MLK1 |
-| FRAME | `INTERRUPT_DELIVER_HERE` | to go: MLK1 |
-| FRAME | `IODOMAIN_CREATE` | to go: MLK1 |
-| FRAME | `IODOMAIN_DESTROY` | to go: MLK1 |
-| FRAME | `IODOMAIN_FAULT_READ` | to go: MLK1 |
-| FRAME | `IODOMAIN_GRANT_VECTOR` | to go: MLK1 |
-| FRAME | `IODOMAIN_MAP` | to go: MLK1 |
-| FRAME | `IODOMAIN_UNMAP` | to go: MLK1 |
-| FRAME | `JOB_CREATE` | to go: MLK1 |
-| FRAME | `JOB_KILL` | to go: MLK1 |
-| FRAME | `JOB_SET_LIMITS` | to go: MLK1 |
-| FRAME | `OBJECT_GET_INFO` | to go: MLK1 |
-| FRAME | `OBJECT_SET_NAME` | to go: MLK1 |
-| FRAME | `OBJECT_SIGNALS` | to go: MLK1 |
-| FRAME | `OBJECT_WAIT` | to go: MLK1 |
-| FRAME | `PAGER_QUERY_DIRTY` | to go: MLK1 |
-| FRAME | `PAGER_SUPPLY` | to go: MLK1 |
-| FRAME | `PORT_BIND` | to go: MLK1 |
-| FRAME | `PORT_CREATE` | to go: MLK1 |
-| FRAME | `PORT_UNBIND` | to go: MLK1 |
-| FRAME | `PORT_WAIT_MANY` | to go: MLK1 |
-| FRAME | `PROCESS_CLONE_REGION` | to go: MLK1 |
-| FRAME | `PROCESS_CREATE` | to go: MLK1 |
-| FRAME | `PROCESS_EXIT` | to go: MLK1 |
-| FRAME | `PROCESS_KILL` | to go: MLK1 |
-| FRAME | `PROCESS_MAP` | to go: MLK1 |
-| FRAME | `PROCESS_MAP_INFO` | to go: MLK1 |
-| FRAME | `PROCESS_PROTECT` | to go: MLK1 |
-| FRAME | `PROCESS_SELF` | to go: MLK1 |
-| FRAME | `PROCESS_START` | to go: MLK1 |
-| FRAME | `PROCESS_UNMAP` | to go: MLK1 |
-| FRAME | `SOCKET_CREATE` | to go: MLK1 |
-| FRAME | `SOCKET_READ` | to go: MLK1 |
-| FRAME | `SOCKET_WRITE` | to go: MLK1 |
-| FRAME | `SWAP_ATTACH` | to go: MLK1 |
-| FRAME | `SWAP_DONE` | to go: MLK1 |
-| FRAME | `THREAD_EXIT` | to go: MLK1 |
-| FRAME | `THREAD_READ_STATE` | to go: MLK1 |
-| FRAME | `THREAD_SPAWN` | to go: MLK1 |
-| FRAME | `THREAD_WRITE_STATE` | to go: MLK1 |
-| FRAME | `THREAD_YIELD` | to go: MLK1 |
-| FRAME | `TIMER_SET` | to go: MLK1 |
-| FRAME | `VMO_COMMIT` | to go: MLK1 |
-| FRAME | `VMO_CREATE` | to go: MLK1 |
-| FRAME | `VMO_CREATE_DMA_IN` | to go: MLK1 |
-| FRAME | `VMO_DECOMMIT` | to go: MLK1 |
-| FRAME | `VMO_READ` | to go: MLK1 |
-| FRAME | `VMO_SET_SIZE` | to go: MLK1 |
-| FRAME | `VMO_WRITE` | to go: MLK1 |
+| FRAME | `DEBUG_STAT` | exception 4 |
 | FRAME | `boot` | OD328 |
-| FRAME | `call_tail_drain` | to go: MLK1 |
-| FRAME | `collector` | to go: MLK1 |
-| FRAME | `fp_trap` | to go: MLK1 |
-| FRAME | `idle` | to go: MLK1 |
+| FRAME | `collector` | exception 2 |
+| FRAME | `idle` | exception 2 |
 | FRAME | `other_kernel_thread` | OD328 |
-| FRAME | `page_fault_full` | to go: MLK1 |
-| FRAME | `page_fault_quiet` | to go: MLK1 |
-| FRAME | `return_tail` | to go: MLK1 |
 | HEAP | `CHANNEL_CALL` | to go: MLK4 |
 | HEAP | `CHANNEL_CREATE` | to go: MLK4 |
 | HEAP | `CHANNEL_READ` | to go: MLK4 |
@@ -858,7 +791,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | KSTACK | `SLOTS.lock@kernel/src/kstack.rs`, `slots@kernel/src/kstack.rs`, `KPT.lock`, `KASPACE.lock` | 26 |
 | IOMMU | `STATE.lock@riscv64/iommu.rs`, `STATE.try_lock@riscv64/iommu.rs`, `locked@riscv64/iommu.rs`, `self.get@riscv64/iommu.rs`, `.obj_iommu@ksys/src/iodomain.rs`, `.frame@ksys/src/iodomain.rs`, `.iommu@ksys/src/iodomain.rs` | 37 |
 | SLOTGROW | `self.grow.lock@klock/src/slotpool.rs` | 1 |
-| FRAME | `FRAMES.lock@kernel/src/kmem.rs`, `FRAMES.try_lock@kernel/src/kmem.rs`, `FrameHeld::take_counted`, `kmem::frames`, `frames@kernel/src/kmem.rs`, `.frame@ksys/src/iodomain.rs` | 41 |
+| FRAME | `FRAMES.lock@kernel/src/kmem.rs`, `FRAMES.try_lock@kernel/src/kmem.rs`, `FrameHeld::take_counted`, `kmem::audit_frames` | 6 |
 | HEAP | `HEAPS.lock@kernel/src/heap.rs`, `with_heaps@kernel/src/heap.rs`, `heap::locked`, `locked@kernel/src/heap.rs` | 19 |
 | PALLOC | `PALLOC.lock@kernel/src/kmem.rs`, `with_leaf@kernel/src/kmem.rs` | 17 |
 | ENTROPY | `POOL.lock@kernel/src/entropy.rs` | 3 |

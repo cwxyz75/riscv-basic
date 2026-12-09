@@ -769,6 +769,7 @@ fn hart_idle_step() -> bool {
             crate::arch::icache_flush_local(); // (code may have changed while this hart was out of the `fence.i` set)
             sched().finish_online(hart(), now_ns());
             me.online.store(true, Ordering::SeqCst);
+            crate::quiesce::park_if_held(); // (MLK1: the frame ledger's audit may have read the online flags before this one was set)
             crate::user::publish_harts_online(); // (T236: as above, before the caller sees Online)
             me.hart_state.store(HART_ONLINE, Ordering::Release);
             false

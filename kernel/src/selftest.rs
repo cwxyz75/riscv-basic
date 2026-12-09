@@ -41,7 +41,7 @@ fn balanced(body: impl FnOnce() -> Outcome) -> Outcome {
         before,
         "free frames after the test (leak if smaller)",
     )?;
-    kmem::frames()
+    kmem::frame_ops()
         .mm()
         .db
         .audit()
@@ -417,7 +417,7 @@ fn the_image_is_where_the_loader_put_it() -> Outcome {
 }
 
 fn k_total_frames() -> u64 {
-    crate::bkl::section(|| kmem::frames().mm().db.total() as u64)
+    crate::bkl::section(|| kmem::frame_ops().mm().db.total() as u64)
 }
 
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
@@ -440,7 +440,7 @@ fn heap_works() -> Outcome {
 }
 
 fn frame_database_is_sane() -> Outcome {
-    let mut g = kmem::frames();
+    let mut g = kmem::frame_ops();
     let db = &g.mm().db;
     ensure(db.free_count() > 20_000, "plenty of free frames at boot")?;
     db.audit().map_err(|e| format!("audit: {e}"))
@@ -665,7 +665,7 @@ fn a_large_allocation_is_a_frame_run_that_comes_back_exactly() -> Outcome {
         crate::heap::headroom() < FRAMES,
         "the run is more than the headroom, so it charges itself",
     )?;
-    let leaf_free = || crate::bkl::section(|| kmem::frames().mm().db.free_count());
+    let leaf_free = || crate::bkl::section(|| kmem::frame_ops().mm().db.free_count());
     let runs = || crate::heap::locked(|h| h.run_frames);
     let charge = || kmem::jobs().jobs().own(kcore::job::Own::Heap);
     let (free0, runs0, refused0) = (leaf_free(), runs(), crate::heap::refusals().0);
@@ -749,7 +749,7 @@ fn frame_cache_serves_and_accounts() -> Outcome {
     use alloc::vec::Vec;
     irq_service();
     let accounted = kmem::free_frames_accounted();
-    let db_free = || kmem::frames().mm().db.free_count();
+    let db_free = || kmem::frame_ops().mm().db.free_count();
     let db_before = db_free();
     let mut got: Vec<u64> = Vec::new();
     for _ in 0..40 {
@@ -770,7 +770,7 @@ fn frame_cache_serves_and_accounts() -> Outcome {
         "the database was asked in batches",
     )?;
     {
-        let mut k = kmem::frames();
+        let mut k = kmem::frame_ops();
         for &p in &got {
             ensure_eq(k.mm().db.refs(p), Some(1), "one reference each")?;
         }
@@ -787,7 +787,7 @@ fn frame_cache_serves_and_accounts() -> Outcome {
         kmem::cached_frames() > 0,
         "the cache keeps frames for the next allocation",
     )?;
-    kmem::frames()
+    kmem::frame_ops()
         .mm()
         .db
         .audit()
@@ -877,7 +877,7 @@ fn a_frame_is_taken_under_the_memory_locks_and_the_heap() -> Outcome {
     balanced(|| {
         let mut j = kmem::jobs();
         let _ = j.jobs();
-        let mut f = kmem::frames();
+        let mut f = kmem::frame_ops();
         let _ = f.mm();
         let got = crate::heap::locked(|_| {
             let p = kmem::frame_alloc();
@@ -978,7 +978,7 @@ fn kernel_frames_come_zeroed() -> Outcome {
 fn a_heap_run_takes_zeroed_frames() -> Outcome {
     let base = kmem::direct_base();
     let dirtied: Vec<u64> = {
-        let mut f = kmem::frames();
+        let mut f = kmem::frame_ops();
         let mm = f.mm();
         let mut got = Vec::with_capacity(64);
         for _ in 0..64 {

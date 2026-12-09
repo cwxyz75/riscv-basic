@@ -4472,20 +4472,33 @@ pub fn job_object_create(
     q: &mut Quota,
 ) -> Result<Handle, Status> {
     create_room(reg, table, 1)?;
-    let obj = job_object_body(reg, id, q)?;
+    let obj = job_object_body(reg, id, q, crate::name::DisplayName::EMPTY)?;
     Ok(table.insert(reg, obj, rights).expect("room was checked"))
 }
 
 /// Job `id`'s one object with no handle: its creating reference is the caller's (the root job's object, made once at boot, whose reference the kernel
 /// keeps for good: `ksys::roots::make_root_job`). As [`job_object_create`] otherwise.
-pub fn job_object_make(reg: &mut Kobjs, id: JobId, q: &mut Quota) -> Result<ObjId, Status> {
+pub fn job_object_make(
+    reg: &mut Kobjs,
+    id: JobId,
+    q: &mut Quota,
+    name: crate::name::DisplayName,
+) -> Result<ObjId, Status> {
     reg.admit(1)?;
-    job_object_body(reg, id, q)
+    job_object_body(reg, id, q, name)
 }
 
 /// The object of [`job_object_create`] and [`job_object_make`]: charged, made, and named by its job's head (`Jobs::object_made`, a take of the ledger
 /// of its own after the object is made and before its first handle exists).
-fn job_object_body(reg: &mut Kobjs, id: JobId, q: &mut Quota) -> Result<ObjId, Status> {
+///
+/// The object starts with `name` (T347: the root job's is `abinitio`), set as the object is made, under the registry's hold on it (`OBJ`, as `object_set_name` takes it, NM1), before
+/// any handle to it exists.
+fn job_object_body(
+    reg: &mut Kobjs,
+    id: JobId,
+    q: &mut Quota,
+    name: crate::name::DisplayName,
+) -> Result<ObjId, Status> {
     if q.jobs.heads().obj(id).is_some() {
         // (a job has one object, JBO1: a second is refused before anything is taken)
         return Err(Status::BadState);
@@ -4497,7 +4510,7 @@ fn job_object_body(reg: &mut Kobjs, id: JobId, q: &mut Quota) -> Result<ObjId, S
             id,
             no_processes,
             exc: None,
-            name: crate::name::DisplayName::EMPTY,
+            name,
         }),
         q.job(),
     );

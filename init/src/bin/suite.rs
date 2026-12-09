@@ -1257,6 +1257,114 @@ fn ledger_charges_take_no_global_lock() -> Outcome {
     Ok(())
 }
 
+/// The takes of `FRAME` on the calling hart (`debug_stat` 243, the hart's own cell: `mem_takes_here`), over up to eight attempts that stayed on one hart,
+/// the least (another thread's take on the same hart only adds). `None` when no attempt stayed on one hart.
+fn frame_takes_of(f: &mut dyn FnMut() -> Outcome) -> Result<u64, Detail> {
+    let d = mem_takes_of(f, |d| d[2] == 0)?;
+    Ok(d[2])
+}
+
+/// MLK1 (OD312, OD315 (1) and (3)): a user copy, a translation and a fault take no `FRAME`. This thread makes 1,000 `channel_write` and
+/// `channel_read` pairs (each copies in and out of the caller's memory), 1,000 quiet `futex_wait` timeouts (each reads the word through a translation)
+/// and 1,000 `vmo_read` calls of a present page (each copies out), and KSC1's counter of `FRAME` on this hart (`debug_stat` 243: the lock's own acquire
+/// hook) shows no take across each stretch (the least of up to eight attempts: other work only adds). The positive control: the frame ledger's audit
+/// (`debug_stat` 230), which pauses the other harts and takes `FRAME` once, is seen on the same counter, so the zeros are not a counter that never moves.
+/// Fails before MLK1: every copy held `FRAME` from its translation to its end.
+fn user_copies_take_no_global_lock() -> Outcome {
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    // (a first round of each outside the count: the handle table, the message queue and the page's frame are made once)
+    let (a, b) = channel()?;
+    let msg = [9u8; 64];
+    let mut back = [0u8; 64];
+    let one = |a: u64, b: u64, back: &mut [u8; 64]| -> Outcome {
+        let w = sys::channel_write(a, msg.as_ptr(), msg.len(), core::ptr::null(), 0);
+        ensure_eq!(w.status, 0, "channel_write");
+        let r = sys::channel_read(b, back.as_mut_ptr(), back.len(), core::ptr::null_mut(), 0);
+        ensure_eq!(r.status, 0, "channel_read");
+        Ok(())
+    };
+    one(a, b, &mut back)?;
+    let v = vmo(1)?;
+    let data = [3u8; 64];
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, data.as_ptr(), data.len())),
+        Some(S::Ok),
+        "the page is made"
+    );
+    let mut copy = [0u8; 64];
+    ensure_eq!(
+        st(sys::vmo_read(v, 0, copy.as_mut_ptr(), copy.len())),
+        Some(S::Ok),
+        "a first read"
+    );
+    let timed_out = st(sys::futex_wait(WORD.as_ptr(), 0, 0));
+    ensure_eq!(timed_out, Some(S::TimedOut), "a quiet futex_wait times out");
+    let r = (|| -> Outcome {
+        let pairs = frame_takes_of(&mut || {
+            for _ in 0..1000 {
+                one(a, b, &mut back)?;
+            }
+            Ok(())
+        })?;
+        let waits = frame_takes_of(&mut || {
+            for _ in 0..1000 {
+                ensure_eq!(
+                    st(sys::futex_wait(WORD.as_ptr(), 0, 0)),
+                    Some(S::TimedOut),
+                    "a quiet futex_wait"
+                );
+            }
+            Ok(())
+        })?;
+        let reads = frame_takes_of(&mut || {
+            for _ in 0..1000 {
+                ensure_eq!(
+                    st(sys::vmo_read(v, 0, copy.as_mut_ptr(), copy.len())),
+                    Some(S::Ok),
+                    "vmo_read"
+                );
+            }
+            Ok(())
+        })?;
+        let audit = mem_takes_of(
+            || {
+                ensure_eq!(sys::debug_stat(230), 0, "the audit");
+                Ok(())
+            },
+            |d| d[2] >= 1,
+        )?;
+        println!(
+            "user_copies_take_no_global_lock: FRAME takes: {pairs} over 1,000 channel_write/read pairs, {waits} over 1,000 futex_wait timeouts, {reads} over 1,000 vmo_read; the audit {}",
+            audit[2]
+        );
+        ensure!(
+            audit[2] >= 1,
+            "the frame ledger's audit took no FRAME: the counter does not count ({audit:?})"
+        );
+        ensure_eq!(
+            pairs,
+            0,
+            "takes of FRAME by 1,000 channel_write and channel_read pairs"
+        );
+        ensure_eq!(
+            waits,
+            0,
+            "takes of FRAME by 1,000 quiet futex_wait timeouts"
+        );
+        ensure_eq!(
+            reads,
+            0,
+            "takes of FRAME by 1,000 vmo_read calls of a present page"
+        );
+        ensure_eq!(copy, data, "the page reads what was written");
+        Ok(())
+    })();
+    sys::handle_close(v);
+    sys::handle_close(a);
+    sys::handle_close(b);
+    r
+}
+
 /// The helpers of [`with_stock_elsewhere`]: told to stop, ready (their messages queued), and their first error.
 static STOCK_STOP: AtomicU32 = AtomicU32::new(0);
 static STOCK_READY: AtomicU32 = AtomicU32::new(0);
@@ -2638,11 +2746,13 @@ fn handle_calls_take_no_memory_lock() -> Outcome {
             }
             Ok(())
         },
-        |d| d.iter().all(|&t| t > 0),
+        |d| d[0] > 0 && d[1] > 0,
     )?;
+    // (MLK1: a frame is made and freed with no take of `FRAME`, which only the frame ledger's audit takes; the control for that counter is
+    // `user_copies_take_no_global_lock`'s audit)
     ensure!(
-        control.iter().all(|&t| t >= 10),
-        "10 vmo_create, vmo_write and close took VMO, JOBS, FRAME {:?} times, not at least 10 each",
+        control[0] >= 10 && control[1] >= 10 && control[2] == 0,
+        "10 vmo_create, vmo_write and close took VMO, JOBS, FRAME {:?} times, not at least 10 of the first two and none of FRAME",
         control
     );
     let handles = mem_takes_of(
@@ -2938,7 +3048,7 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
     sys::handle_close(v);
     r?;
     // a first touch of committed memory: the VMO is charged its whole size when made (OD192), so a write fault on a page it has no frame for
-    // takes FRAME for the frame (and builds its index leaf from the promise, OD228) but charges nothing, so takes no JOBS
+    // takes a frame (and builds its index leaf from the promise, OD228) but charges nothing, so takes no JOBS and, since MLK1, no FRAME
     let fresh = vmo(WINDOW * WINDOWS)?;
     let at = map_anywhere(
         me,
@@ -2958,7 +3068,7 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
                 unsafe { core::ptr::write_volatile(va as *mut u8, 4) };
                 Ok(())
             },
-            |d| d[1] == 0 && d[2] >= 1 && d[0] > 0,
+            |d| d[1] == 0 && d[2] == 0 && d[0] > 0,
         )?;
         println!("first touch of committed memory: takes of VMO, JOBS, FRAME {d:?}");
         ensure_eq!(
@@ -2966,9 +3076,11 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
             0,
             "takes of JOBS by a first touch of committed memory"
         );
-        ensure!(
-            d[2] >= 1,
-            "a first touch took no FRAME: no frame was made ({d:?})"
+        // (MLK1: the frame record is changed by compare-and-swap, so a first touch takes no `FRAME` either)
+        ensure_eq!(
+            d[2],
+            0,
+            "takes of FRAME by a first touch of committed memory"
         );
         let _ = sys::process_unmap(me, at);
         Ok(())
@@ -3729,6 +3841,12 @@ fn setn(h: u64, name: &str) -> Outcome {
 /// does not name the object it was made with (the other end of a channel).
 fn names_are_set_and_read() -> Outcome {
     let root = root_job()?;
+    // T347: the kernel names the root job's object as it makes it
+    ensure_eq!(
+        name_of(root)?,
+        b"abinitio".to_vec(),
+        "the root job's name is set at boot"
+    );
     let (c0, c1) = channel()?;
     let objects = [
         ("vmo", vmo(1)?),
@@ -43714,6 +43832,7 @@ pub fn app_main() -> i32 {
         ("job_usage_is_exact", job_usage_is_exact),
         ("process_churn_takes_no_ancestor_job_lock", process_churn_takes_no_ancestor_job_lock),
         ("ledger_paths_take_no_job_lock", ledger_paths_take_no_job_lock),
+        ("user_copies_take_no_global_lock", user_copies_take_no_global_lock),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
             a_handle_closed_by_a_sibling_mid_call_is_bad_handle,

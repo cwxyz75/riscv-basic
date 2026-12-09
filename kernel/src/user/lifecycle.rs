@@ -611,7 +611,7 @@ fn teardown_tables_chunk(
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) -> bool {
-    let mut f_g = kmem::frames();
+    let mut f_g = kmem::frame_ops();
     let done = aspace.destroy_tables_chunk(f_g.mm(), TEARDOWN_TABLES);
     crate::smp::flush_gone_space(ran, asids, &aspace.take_batch());
     done
@@ -625,7 +625,7 @@ fn teardown_finish(
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
-    let mut f_g = kmem::frames();
+    let mut f_g = kmem::frame_ops();
     let mut batch = aspace.take_batch();
     batch.note_tables();
     aspace.finish_destroy_user(f_g.mm());

@@ -12,7 +12,7 @@
 //! **The per-hart caches** (`crate::fcache`, SCHED-SMP-SPEC 3.10) refill and drain through [`CacheLeaf`], under the same lock. A cached
 //! frame is allocated with reference count 1, held by the cache (the amendment of 2026-11-21, which the amendment of 2026-11-30 keeps): so
 //! the refill and the drain set and clear the frame's record (`crate::frame::Record`) as the frame leaves and enters the free lists. That
-//! write is made under the leaf lock, not `FRAME`, and is safe because no holder of `FRAME` can name such a frame: it is free, or held by
+//! write is made under the leaf lock, and is safe because no holder of a frame record can name such a frame (MLK1: records change by compare-and-swap): it is free, or held by
 //! the cache alone, and a record is atomic, so the two locks never write one word through two references (OD225).
 
 use crate::buddy::{AuditError, Buddy, Link};
@@ -330,7 +330,7 @@ impl Shared for CacheLeaf<'_> {
 /// a block of `2^order` frames (`slab::run_order` of the request, the size `job::charged_bytes` charges), so it is aligned to its own size;
 /// every frame of it gets reference count 1 in its record, held by the heap, and the first frame's record keeps the run's order
 /// (`Record::run_order`), which the free checks: a free that names a frame that does not start a run of that order changes nothing. As the
-/// caches' moves (OD225), the records are written under the leaf lock, not `FRAME`: no holder of `FRAME` can name a frame that is free or a
+/// caches' moves (OD225), the records are written under the leaf lock: no holder of a frame record can name a frame that is free or a
 /// heap run's.
 pub struct RunLeaf<'a> {
     pub palloc: &'a mut Palloc,
