@@ -185,10 +185,13 @@ pub fn class_n_reserve() -> u64 {
 /// machine's heap account **under `PALLOC`** (LGS2: the account changes with no lock, on any hart), so the last of two calls sets the floor
 /// from the account as it stands after both changes.
 pub fn set_heap_drawn() {
+    // (MLK4: the class-N reserve's floor moves only when the heap's drawn frames did, a draw or its repayment: a batch of one, in the refill column)
+    crate::census::refill_begin();
     with_leaf(|l| {
         HEAP_DRAWN.store(machine().heap().drawn(), Ordering::Release);
         apply_floor(l);
     });
+    crate::census::refill_end();
 }
 
 /// A run of `2^order` frames for the kernel heap (`palloc::RunLeaf`, one take of `PALLOC`): every frame held by the heap, the first frame's

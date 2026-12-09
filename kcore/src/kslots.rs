@@ -185,6 +185,13 @@ impl SlotSet {
         self.max = user.saturating_add(kernel);
     }
 
+    /// Slots the window holds beyond what can be admitted (MLK4): the free slots the harts' caches hold, which no other hart can reach, never leave an
+    /// admitted stack without a slot.
+    pub fn add_spare(&mut self, n: u32) {
+        debug_assert!(self.next == 0, "the window is sized before its first slot");
+        self.max = self.max.saturating_add(n);
+    }
+
     /// The slots ever made (the tables under the window cover slots `0..next`, and stay).
     pub fn next(&self) -> u32 {
         self.next

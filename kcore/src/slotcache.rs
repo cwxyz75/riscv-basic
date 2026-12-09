@@ -5,7 +5,7 @@
 //!
 //! A cached slot is **free and mapped** like one on the set's free list (its frames stay mapped, so a thread made from it costs no frame traffic and no
 //! shootdown), but the set counts it as in use: it is on no list, so no trim takes it and no other hart is handed it. The kernel counts the slots the caches
-//! hold with the free ones (`debug_stat` 220) and gives them back to the set when frames are tight and when a hart goes idle for long or offline
+//! hold with the free ones (`debug_stat` 220) and gives them back to the set when frames are tight and when a hart goes offline or idles for long while frames are tight
 //! ([`SlotCache::flush`]), so the slots free longest are trimmed from the set as before.
 //!
 //! The cache is plain data: the kernel keeps one per hart and touches it with interrupts off (`klock::OwnerCell`).
@@ -108,7 +108,7 @@ impl SlotCache {
         shared.drain(&[slot]);
     }
 
-    /// Return every cached slot to the shared side (frames are tight, a hart going idle for long or offline, a test's end).
+    /// Return every cached slot to the shared side (frames are tight, a hart going idle for long while tight, or offline, a test's end).
     pub fn flush(&mut self, shared: &mut impl SlotShared) {
         if let Some(out) = self.slots.get(..self.len) {
             if !out.is_empty() {

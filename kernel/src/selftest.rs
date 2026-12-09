@@ -520,12 +520,26 @@ fn kernel_fault_keeps_its_path() -> Outcome {
         let vmo = region(LAZY_TEST_BASE, 4, Perms::RW);
         let before = crate::irq::off(crate::census::path_now);
         let e0 = entries();
+        let on_200 = || -> u64 {
+            (0..32)
+                .map(|c| {
+                    crate::census::takes(200, c, false)
+                        .wrapping_add(crate::census::takes(200, c, true))
+                })
+                .fold(0, u64::wrapping_add)
+        };
+        let t0 = on_200();
         crate::irq::off(|| crate::census::set_path(200));
         let got = read(LAZY_TEST_BASE + 8);
         let during = crate::irq::off(crate::census::path_now);
         crate::irq::off(|| crate::census::set_path(before));
         let e1 = entries();
+        let t1 = on_200();
         teardown(vmo, &[LAZY_TEST_BASE]);
+        ensure(
+            t1 != t0,
+            "the fault's own takes are counted under the code's path",
+        )?;
         ensure_eq(got, 0, "the page reads as zero")?;
         ensure_eq(during, 200, "the tag after the fault is the code's own")?;
         ensure_eq(

@@ -875,7 +875,8 @@ fn large_free(ptr: *mut u8, layout: Layout) {
     let mut side = RunSide { class: Class::R };
     if order >= CACHED_ORDERS {
         side.release(order, pfn);
-    } else if crate::kmem::frames_tight() {
+    } else if crate::kmem::frames_tight() || acct().drawn() != 0 {
+        // (the class-N reserve is drawn: a run paid from it goes back at once, as before the cache, so the reserve is repaid and not held by a hart's cache)
         // SAFETY: this hart's own cache, interrupts off.
         unsafe {
             crate::percpu::this()
@@ -895,7 +896,7 @@ fn large_free(ptr: *mut u8, layout: Layout) {
     irq::restore(was);
 }
 
-/// Give every run in this hart's cache back to the leaf (frames are tight, a hart going idle for long or offline).
+/// Give every run in this hart's cache back to the leaf (frames are tight, a hart going idle for long while they are, or offline).
 pub fn flush_run_cache() {
     let was = irq::save_and_disable();
     crate::bkl::check_use(klock::Class::Heap);
@@ -1274,7 +1275,10 @@ fn headroom_backing_off() -> bool {
 
 /// Does the heap want a safe point? A lock-free check, so an idle hart can look without taking the big kernel lock for nothing.
 pub fn needs_service() -> bool {
-    headroom_wants_service() || crate::kmem::cache_wants_flush() || runs_want_flush()
+    headroom_wants_service()
+        || crate::kmem::cache_wants_flush()
+        || runs_want_flush()
+        || crate::kstack::cache_wants_flush()
 }
 
 /// Is the headroom outside its marks (below the low one, or frames drawn from the reserve, and not backing off; or above the high one)?
@@ -1373,14 +1377,14 @@ pub fn at_section_end_unledgered() {
 /// The frames of headroom the promised part keeps above the promises (OD229): `PROMISE_SLACK` for the pool's rounding to whole frames, and for every hart the
 /// frames its magazines of the pool can strand (MLK4): the spare objects a hart caches cannot serve a promised build on another, so the pool may need frames
 /// the promises did not count. A magazine holds at most `PROMISE_MAGAZINE_SIZE` objects of a class (half as many of the biggest two), 10,176 bytes a hart
-/// at most (2.5 frames), and a frame of rounding for each of the eight classes beside it: 8 frames a hart, whatever the number of harts.
+/// at most (2.5 frames), a frame of rounding for each of the eight classes beside it, and one more for the second object of the biggest class (a slab of it holds one): 10 frames a hart.
 pub fn promise_slack() -> u64 {
     kcore::heapacct::PROMISE_SLACK
         .saturating_add((crate::percpu::count() as u64).saturating_mul(PROMISE_SLACK_PER_HART))
 }
 
 /// The frames a hart's magazines of the promise pool add to the promised part's slack (see [`promise_slack`]).
-pub const PROMISE_SLACK_PER_HART: u64 = slab::CLASSES as u64;
+pub const PROMISE_SLACK_PER_HART: u64 = slab::CLASSES as u64 + 2;
 
 /// The promised part set from the families' promises (`vmofam::promised_bytes`): sections of unrelated families end at once (T311), so each
 /// setting reads the promises again after it and sets the part again if they moved meanwhile; a section publishes its family's promise

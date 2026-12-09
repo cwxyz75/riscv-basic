@@ -56,7 +56,18 @@ pub fn window() -> Window {
 
 /// How many slots the window holds: a slot for every user thread the backstop allows and a part of its own for the kernel's own threads (`kcore::kwindow::kernel_slots`, OD294).
 pub fn max_slots() -> u32 {
-    u32::try_from(WINDOW_SLOTS.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
+    u32::try_from(
+        WINDOW_SLOTS
+            .load(Ordering::Relaxed)
+            .saturating_sub(spare_slots()),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// The slots the window holds beyond the stacks that can be admitted (MLK4): every hart's cache can hold `slotcache::CACHE_MAX` free slots that no other hart can
+/// reach, so a stack that was admitted still finds a slot (OD294) only if the window has these in hand.
+fn spare_slots() -> u64 {
+    (crate::percpu::count() as u64).saturating_mul(kcore::slotcache::CACHE_MAX as u64)
 }
 
 struct Slots {
@@ -176,7 +187,7 @@ fn cache_slot(slot: Slot) {
     crate::irq::restore(was);
 }
 
-/// Give every slot in this hart's cache back to the set (frames are tight, the hart idles for long or goes offline): the set trims the ones free longest as before.
+/// Give every slot in this hart's cache back to the set (frames are tight, the hart idles for long while they are, or goes offline): the set trims the ones free longest as before.
 pub fn flush_cache() {
     let was = crate::irq::save_and_disable();
     // SAFETY: as in `cached_slot`.
@@ -692,7 +703,7 @@ impl KStack {
 /// under `kaslr=off`, with no seed or under `aslr=off`). The trap entry is told its bounds.
 #[allow(clippy::panic)] // INVARIANT: boot code: a machine whose window does not fit the region (RAM above the 64 GiB the direct map reaches, which the memory map refuses) cannot run
 fn plan(ram: u64) -> Window {
-    let slots = kcore::kwindow::slots_for_ram(ram, !crate::RELEASE);
+    let slots = kcore::kwindow::slots_for_ram(ram, !crate::RELEASE).saturating_add(spare_slots());
     let off = !crate::RELEASE // (a release kernel carries no `kaslr=off`, KA1)
         && crate::dtb::boot_arg_value("kaslr=").as_deref() == Some("off");
     let positions = kcore::kwindow::positions(slots);
@@ -758,6 +769,8 @@ pub fn init() {
         u32::try_from(kcore::kwindow::kernel_slots(!crate::RELEASE)).unwrap_or(u32::MAX),
     );
     s.set.set_caps(user, kernel);
+    s.set
+        .add_spare(u32::try_from(spare_slots()).unwrap_or(u32::MAX));
     ADMISSION.set_caps(user, kernel);
     let slot = match s.set.take_mapped(&mut Map) {
         Ok(slot) => slot,
