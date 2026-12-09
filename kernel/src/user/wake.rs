@@ -595,7 +595,10 @@ fn request_kill_held(pid: u64, code: i32) -> bool {
         return false;
     }
     if direct {
+        // (ORG5: the end of a process that never started is `thread_end`'s work, not the kill call's)
+        let was = crate::census::enter_off(crate::census::path::THREAD_END);
         teardown(pid);
+        crate::census::set_path_off(was);
         return false;
     }
     true

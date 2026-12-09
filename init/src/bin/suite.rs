@@ -757,7 +757,10 @@ fn incidental_work_has_its_own_paths() -> Outcome {
             end_takes(),
         );
         let noise = census_noise()?;
-        for _ in 0..ROUNDS {
+        // (at least ROUNDS rounds, and more until the noise has made a whole round, so that the calls overlap it; at most 50 times as many)
+        let mut done = 0usize;
+        while done < ROUNDS || (NOISE_ROUNDS.load(Ordering::SeqCst) == 0 && done < 50 * ROUNDS) {
+            done += 1;
             sys::thread_yield();
             ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "thread_suspend");
             ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "thread_resume");
@@ -769,12 +772,9 @@ fn incidental_work_has_its_own_paths() -> Outcome {
             ensure_eq!(st(sys::object_signals(p)), Some(S::Ok), "object_signals");
         }
         let rounds = noise.finished()?;
-        let (takes, entries1, slow1, end1) = (
-            read(),
-            entries(),
-            sys::debug_stat(343).wrapping_add(sys::debug_stat(338)),
-            end_takes(),
-        );
+        // (the counters first: a slow save counts before it enters its path, so entries read after them cannot fall behind)
+        let slow1 = sys::debug_stat(343).wrapping_add(sys::debug_stat(338));
+        let (takes, entries1, end1) = (read(), entries(), end_takes());
         ensure!(
             !takes.contains(&u64::MAX) && !entries1.contains(&u64::MAX),
             "the census went off during the test"
@@ -17242,7 +17242,7 @@ fn thread_calls_take_no_global_lock() -> Outcome {
     ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "kill the child");
     wait_ended(p, 500)?;
     for i in 0..3 {
-        // (a few rounds may meet a take that is not the call's: an ASID generation turning)
+        // (a few rounds may meet a take that is not the call's: a slow return of this thread after a switch, an ASID generation turning)
         ensure!(
             taken[i] <= ROUNDS / 20,
             "{} took the object lock in {} of {ROUNDS} rounds",
