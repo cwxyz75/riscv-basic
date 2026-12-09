@@ -5572,13 +5572,46 @@ pub fn thread_set_tid(reg: &mut Kobjs, obj: ObjId, tid: u64) {
 }
 
 pub fn thread_set_suspended(reg: &mut Kobjs, obj: ObjId, suspended: bool) {
-    obj_settled(reg, obj, |o| match o {
-        KObj::Thread(t) => {
+    thread_set_suspended_in(&mut reg.view(), obj, suspended);
+}
+
+/// [`thread_set_suspended`] over a view (the registry's own, or a lock-free call's: `hot::thread_set_suspended`, TTB3): the thread object's word stored and
+/// its observers told in one take of its lock.
+pub(crate) fn thread_set_suspended_in(reg: &mut View<'_, KObj>, obj: ObjId, suspended: bool) {
+    reg.with_pair_settled(obj, None, |_, s, _| match s.obj.as_mut() {
+        Some(KObj::Thread(t)) => {
             t.suspended = suspended && !t.terminated;
-            Some(((), 0))
+            Settled {
+                out: (),
+                changed: true,
+                asserted: 0,
+                arrived: None,
+            }
         }
-        _ => None,
+        _ => refused(()),
     });
+}
+
+/// The process and kernel thread a thread handle that carries `need` names, over the slot cells alone (a lock-free call's, `hot::thread_of`): the
+/// handle's entry, and the object's `pid` and `tid` (`None`: the thread has not started or has ended).
+pub(crate) fn thread_of_in(
+    cells: &dyn SlotCells<KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<(u64, Option<crate::sched::Tid>), Status> {
+    let (_, found) = resolve_in(
+        cells,
+        table,
+        h,
+        Some(abi::info::kind::THREAD),
+        need,
+        |o, _| match o {
+            KObj::Thread(t) => Some((t.pid, t.tid)),
+            _ => None,
+        },
+    )?;
+    found.ok_or(Status::WrongType)
 }
 
 /// An exception object, with a handle in `table` (the kernel's own table, from which the handle travels in the message), charged to `q`.

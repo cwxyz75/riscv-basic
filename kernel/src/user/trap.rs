@@ -38,18 +38,12 @@ pub(super) fn install_token_of(asids: &mut kcore::asid::Asids, p: &mut Process) 
 /// Register writes (`thread_write_state`) that were left for this thread while it was parked: applied here, by the thread to its own frame (the
 /// `&mut` this function was given, so no one else ever writes it). Only a frame from user mode.
 fn apply_pending_regs(frame: &mut crate::trap::TrapFrame) {
-    // (OSP7: one load when no thread has writes left for it, as the lock-free return reads it)
-    if super::lifecycle::PENDING_REGS.load(Ordering::Acquire) == 0 {
+    // (OSP7, TTB3: one load of the thread's **own** flag, as the lock-free return reads it: no other thread's pending write slows this return, and the take is
+    // under the thread's own lock, no object lock)
+    if !thread::regs_owed_own() {
         return;
     }
-    let pending = any_state(|s| {
-        if s.n_pending_regs == 0 {
-            return None;
-        }
-        let p = s.take_pending_regs(thread::current());
-        super::lifecycle::sync_suspends(s);
-        p
-    });
+    let pending = thread::own_part().and_then(|p| p.lock().take_pending_regs());
     let Some(p) = pending else {
         return;
     };
@@ -195,7 +189,7 @@ pub static SLOW_RETURNS: AtomicU64 = AtomicU64::new(0);
 /// that value, which this thread's own last return read (a value of its process, read after its publication: the hot tail's `cx.seen` rule).
 fn activate_quick(before: (u64, u64)) -> bool {
     let me = crate::percpu::this();
-    if super::lifecycle::PENDING_REGS.load(Ordering::Acquire) != 0 {
+    if thread::regs_owed_own() {
         return false;
     }
     let pid = me.cur_pid.load(Ordering::Relaxed);
@@ -238,13 +232,8 @@ fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
     debug_assert!(crate::bkl::holds());
     {
         let token = with_state(|s| {
-            let UserState {
-                asids,
-                procs,
-                threads,
-                ..
-            } = s;
-            let pid = threads.get(&thread::current()).map_or(0, |t| t.pid);
+            let pid = s.pid_of(thread::current()).unwrap_or(0);
+            let UserState { asids, procs, .. } = s;
             let p = procs.get_mut(&pid);
             let (ls, le) = p
                 .as_ref()
@@ -850,8 +839,15 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         354 => crate::heap::acct_takes(),
         // (LGS3, OD342) the takes of job `a2`'s own lock (class `JOB`, instance the job's index; the root job is 0) since boot
         355 => kmem::job_lock_takes(usize::try_from(a2).unwrap_or(usize::MAX)),
+        // (TTB3) the takes of the object lock made inside `suspend_blocks` since boot, over every hart (every build): 0
+        357 => suspend_blocks_obj0(),
         _ => return None,
     })
+}
+
+/// The takes of the object lock made inside `suspend_blocks` since boot (`debug_stat` 357): none, since it reads the thread's own flag and takes its own lock.
+fn suspend_blocks_obj0() -> u64 {
+    super::lifecycle::SUSPEND_BLOCKS_OBJ0.load(Ordering::Relaxed)
 }
 
 /// `debug_stat`'s counter (the handle was checked): the families' (`family_stat`), else the rest (`debug_stat_value`). A frame of its own (KT13).
@@ -1414,7 +1410,7 @@ fn quiet_sleep(
     thread::wait_deadline_futex_quiet(
         || {
             word.load() != seen
-                || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
+                || thread::interrupt_pending_own()
                 || !futex_table().still_queued(key, mark, who)
         },
         deadline,
@@ -1423,10 +1419,8 @@ fn quiet_sleep(
         kcore::futex::Left::Home => None,
         kcore::futex::Left::Gone => Some(Status::Ok),
         kcore::futex::Left::Moved => {
-            // (rare: the big lock for the thread's interrupt state, as the full path's report takes it)
-            crate::bkl::lock();
-            let interrupted = super::lifecycle::take_interrupt();
-            crate::bkl::unlock();
+            // (rare: the thread's own interrupt flag, no lock, TTB3)
+            let interrupted = thread::take_interrupt_own();
             Some(if interrupted {
                 Status::Interrupted
             } else if thread::now_ns() >= deadline {
@@ -1472,8 +1466,8 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         return false;
     }
     if cell.is_null()
-        || SUSPEND_STATES.load(Ordering::Acquire) != 0
-        || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
+        || thread::stop_owed_own()
+        || thread::interrupt_pending_own()
         || crate::percpu::owed(|_, o| o.is_pending())
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
     {
@@ -1943,12 +1937,13 @@ fn raise_fault(f: ksys::exception::Fault) {
         let Some(pid) = s.pid_of(tid) else {
             return false;
         };
+        // (P26, TTB3: the thread is stopped **before** the message is sent, so a handler that reads it and resolves it at once always finds the stop; a fault
+        // nobody takes lets the stop go again)
+        ksys::exception::stop_thread(s, tid);
         if !ksys::exception::deliver(s, &mut kmem::lazy_jobs(), pid, tid, &f, None) {
+            ksys::exception::unstop_thread(s, tid);
             return false;
         }
-        // (the thread is stopped before anyone can read the message: the big lock is held throughout)
-        ksys::exception::stop_thread(s, tid);
-        sync_suspends(s);
         true
     });
     if delivered {

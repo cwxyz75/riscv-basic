@@ -1,6 +1,7 @@
 //! The state of user mode (TS3): the kernel objects, the processes, the threads' starts, the wait tables, and the kernel's own handles. The
 //! syscall functions that act on it take `&mut UserState` and what the machine provides, so they run on the host.
 
+use crate::part::{PartDir, UThread, UserPart};
 use crate::proc::SpawnStack;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -28,60 +29,26 @@ pub struct ThreadStart {
     pub a2: u64,
 }
 
-/// Everything the kernel keeps about one user thread (KT9, T177). Made by the spawner (a reserved insert), dropped when the thread ends.
-#[derive(Default)]
-pub struct UThread {
-    pub pid: u64,
-    /// The thread's object (none for a detached thread), to mark it TERMINATED when it ends.
-    pub obj: Option<kcore::object::ObjId>,
-    /// The `channel_call` the thread is waiting in, by call number (L22): set when the request is sent, cleared when the call ends. A server that
-    /// reads a request is lent the caller's priority only while this still says the caller waits in **that** call.
-    pub call: Option<u64>,
-    /// Scheduling flags (bit 0: round robin) set by `thread_set_sched`.
-    pub sched_flags: u8,
-    /// The suspend state (EX1): present exactly while the thread is suspended or stopped by it.
-    pub suspend: Option<kcore::suspend::Suspend>,
-    /// The GENERAL register image (`abi::thread_state`) of a thread that has not entered user mode yet (EX1): `thread_read_state` and
-    /// `thread_write_state` act on it, and the thread starts from it. Made by the spawner.
-    pub initial_regs: Option<kcore::fbox::FBox<[u64; 32]>>,
-    /// Register writes for a thread parked at the return to user mode, applied by the thread itself to its own frame when it wakes (EX1).
-    pub pending_regs: Option<kcore::fbox::FBox<PendingRegs>>,
-    /// The exception serial the thread waits for, if it is stopped for one (EX2).
-    pub exc_pending: Option<u64>,
-    /// Asleep in the park at the return to user mode, so that a suspend that finds it there knows it is not blocked in a call.
-    pub parked: bool,
-    /// A pending `thread_interrupt`: the next blocking wait that would sleep returns INTERRUPTED and takes the flag.
-    pub interrupt: bool,
-    /// Inside `cleanup_dead` (a per-thread recursion guard, T63).
-    pub cleaning: bool,
-    /// The VMO whose walk (over its mappings) the thread is asleep on, held off by its fence (T335 C, OD284): set while the thread is on that walk's
-    /// list of sleepers (`fence_prev`/`fence_next`, intrusive: nothing is allocated) or woken and not yet left, lending its effective priority to the
-    /// walker (`crate::fence`).
+/// What a thread asleep on a walk's fence keeps (T335 C, OD284), moved out of the thread's record by TTB3 (OMM2 deletes it with the fence): `ksys::fence` links
+/// sleepers through **other threads'** entries, which under the thread locks would need two at once, so the links stay here, under `OBJ0`, in
+/// `UserState::fence_links`, an entry made by `register_thread` (inside its `OBJ0` section, so a join allocates nothing) and removed when the thread ends.
+#[derive(Default, Clone, Copy)]
+pub struct FenceLink {
+    /// The VMO whose walk (over its mappings) the thread is asleep on, held off by its fence: set while the thread is on that walk's list of sleepers
+    /// (`prev`/`next`, intrusive: nothing is allocated) or woken and not yet left, lending its effective priority to the walker (`crate::fence`).
     pub fence: Option<u64>,
     /// The walk's end has taken the thread off the list and woken it; it leaves its wait (`fence_leave`) as it runs again.
-    pub fence_woken: bool,
+    pub woken: bool,
     /// The thread's neighbours on its walk's list of sleepers.
-    pub fence_prev: Option<Tid>,
-    pub fence_next: Option<Tid>,
+    pub prev: Option<Tid>,
+    pub next: Option<Tid>,
     /// The thread lent when it joined (the graph did not refuse). Asleep, its only edge in the donation graph is that lend, to the walker it joined
-    /// under, so its leave takes back its edge, whichever walk's end woke it: a second walk of the same VMO can take the record over before the first
-    /// walk's end has woken its sleepers (`crate::fence::register`). (A flag, not the walker's id: the record is at the frame budget, KT13.)
-    pub fence_lent: bool,
-    /// What the thread holds, while an exception channel covers it, so that its fault is delivered with nothing allocated (OD155 (4), T257):
-    /// given back when the thread's record goes (`unregister_thread`).
-    pub exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
+    /// under, so its leave takes back its edge, whichever walk's end woke it.
+    pub lent: bool,
 }
 
-/// What `thread_write_state` leaves for a parked thread to apply to its own frame when it wakes.
-#[derive(Default, Clone, Copy)]
-pub struct PendingRegs {
-    /// A new GENERAL image.
-    pub general: Option<[u64; 32]>,
-    /// FP state was written: the frame's FS says Initial so the return loads it.
-    pub fp: bool,
-    /// Vector state was written.
-    pub vec: bool,
-}
+/// The fence links of the user threads, by thread.
+pub type FenceLinks = kcore::fmap::FMap<Tid, FenceLink>;
 
 /// Everything the syscall layer keeps about user mode: the kernel objects, the processes and threads, the wait tables, and the kernel's own handles.
 pub struct UserState {
@@ -163,9 +130,12 @@ pub struct UserState {
     /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
     /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
     pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
-    /// One record per user thread, from the moment its spawner registers it until it ends (KT9, T177: everything a thread's later life
-    /// writes is a field here, so nothing after the spawn can fail for want of memory).
-    pub threads: kcore::fmap::FMap<Tid, UThread>,
+    /// Where the user threads' records are (TTB3): each thread's user part lives in its own record in the kernel's thread table, found through this
+    /// directory (the kernel installs its own at boot; the host tests' is a map of their own). Everything a thread's later life writes is a field of its
+    /// part, so nothing after the spawn can fail for want of memory (KT9, T177).
+    pub parts: &'static dyn PartDir,
+    /// The fence links of the user threads (T335 C): one entry per registered thread, under `OBJ0` until OMM2 deletes the fences.
+    pub fence_links: FenceLinks,
     /// Thread starts waiting for their thread to run, by token.
     pub starts: kcore::fmap::FMap<usize, ThreadStart>,
     /// The kernel threads (no record in `threads`) that are inside `cleanup_dead`.
@@ -179,10 +149,6 @@ pub struct UserState {
     /// step and adds a pid and finishes without letting it go in between, and a teardown is taken once (`teardown_take`), so whichever runner
     /// takes a pid, it is torn down once; until then the process is `Created` with its code set and no handle names it.
     pub deferred_runners: kcore::fmap::FSet<Tid>,
-    /// How many threads have `suspend`, `interrupt` and `pending_regs` set (the lock-free probes read these counts).
-    pub n_suspended: usize,
-    pub n_interrupts: usize,
-    pub n_pending_regs: usize,
     // ======== domain OUTPUT ========
     // The boot self-test's output and tally (no lock of its own: boot and tests).
     /// Output of user programs, assembled into lines.
@@ -472,14 +438,12 @@ impl UserState {
             swap: kcore::swap::Swap::new(),
             next_exc: 1,
             starts: kcore::fmap::FMap::new(),
-            threads: kcore::fmap::FMap::new(),
+            parts: alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::part::HostParts::new())),
+            fence_links: kcore::fmap::FMap::new(),
             walkers: kcore::fmap::FMap::new(),
             kernel_cleaning: kcore::fmap::FSet::new(),
             deferred_teardowns: Vec::new(),
             deferred_runners: kcore::fmap::FSet::new(),
-            n_suspended: 0,
-            n_interrupts: 0,
-            n_pending_regs: 0,
             next_token: 1,
             // (one end of each process's and job's exception channel lives here, and the creators' ends of bootstrap channels: bounded by the
             // object cap, whose charges the objects themselves carry)
@@ -600,114 +564,87 @@ impl UserState {
 }
 
 impl UserState {
-    /// The process a user thread belongs to (none: not a registered user thread).
+    /// The process a user thread belongs to (none: not a registered user thread). No lock: the pid is immutable from the record's insert.
     pub fn pid_of(&self, tid: Tid) -> Option<u64> {
-        self.threads.get(&tid).map(|t| t.pid)
+        crate::part::with_part(self.parts, tid, |p| p.pid())
     }
 
-    /// The record of a registered user thread.
-    pub fn thread(&self, tid: Tid) -> Option<&UThread> {
-        self.threads.get(&tid)
+    /// Run `f` on the user part of the live user thread `tid`, with no lock (`None`: a kernel thread, an unknown id or an ended thread).
+    pub fn with_part<R>(&self, tid: Tid, f: impl FnOnce(&UserPart) -> R) -> Option<R> {
+        crate::part::with_part(self.parts, tid, f)
     }
 
-    pub fn thread_mut(&mut self, tid: Tid) -> Option<&mut UThread> {
-        self.threads.get_mut(&tid)
+    /// Run `f` on the live user thread `tid` with its `THREAD` lock held. Nothing before `THREAD` in the order may be taken inside `f` (`HT`, the collector,
+    /// another thread's lock); the caller may hold `OBJ0`.
+    pub fn with_thread<R>(
+        &self,
+        tid: Tid,
+        f: impl FnOnce(&mut crate::part::Locked<'_>) -> R,
+    ) -> Option<R> {
+        crate::part::with_thread(self.parts, tid, f)
     }
 
-    /// The thread's suspend state, if it has one.
-    pub fn suspend_of(&self, tid: Tid) -> Option<&kcore::suspend::Suspend> {
-        self.threads.get(&tid).and_then(|t| t.suspend.as_ref())
-    }
-
-    pub fn suspend_of_mut(&mut self, tid: Tid) -> Option<&mut kcore::suspend::Suspend> {
-        self.threads.get_mut(&tid).and_then(|t| t.suspend.as_mut())
-    }
-
-    /// The thread's suspend state, made if it has none (the thread must be registered: false otherwise).
-    pub fn suspend_entry(&mut self, tid: Tid) -> Option<&mut kcore::suspend::Suspend> {
-        let t = self.threads.get_mut(&tid)?;
-        if t.suspend.is_none() {
-            self.n_suspended = self.n_suspended.saturating_add(1);
-        }
-        Some(t.suspend.get_or_insert_with(Default::default))
+    /// The thread's suspend state, if it has one, as `f` sees it.
+    pub fn with_suspend<R>(
+        &self,
+        tid: Tid,
+        f: impl FnOnce(&mut kcore::suspend::Suspend) -> R,
+    ) -> Option<R> {
+        self.with_thread(tid, |t| t.suspend_mut().map(f)).flatten()
     }
 
     /// The thread begins `cleanup_dead`: false if it is already inside one (the guard against recursing into itself, T63). A kernel thread has no
     /// record, so its flag is a set entry; if that cannot be made the cleanup runs unguarded (it only guards a recursion).
     pub fn begin_cleaning(&mut self, tid: Tid) -> bool {
-        if let Some(t) = self.threads.get_mut(&tid) {
-            return !core::mem::replace(&mut t.cleaning, true);
+        if let Some(r) = self.with_thread(tid, |t| !core::mem::replace(&mut t.cleaning, true)) {
+            return r;
         }
         self.kernel_cleaning.try_insert(tid).unwrap_or(true)
     }
 
     /// Is the thread inside `cleanup_dead` (between `begin_cleaning` and `end_cleaning`)?
     pub fn is_cleaning(&self, tid: Tid) -> bool {
-        match self.threads.get(&tid) {
-            Some(t) => t.cleaning,
+        match self.with_thread(tid, |t| t.cleaning) {
+            Some(c) => c,
             None => self.kernel_cleaning.contains(&tid),
         }
     }
 
     pub fn end_cleaning(&mut self, tid: Tid) {
-        if let Some(t) = self.threads.get_mut(&tid) {
-            t.cleaning = false;
-        } else {
+        if self.with_thread(tid, |t| t.cleaning = false).is_none() {
             self.kernel_cleaning.remove(&tid);
         }
     }
 
-    /// Drop the thread's suspend state.
-    pub fn suspend_remove(&mut self, tid: Tid) {
-        if let Some(t) = self.threads.get_mut(&tid) {
-            if t.suspend.take().is_some() {
-                self.n_suspended = self.n_suspended.saturating_sub(1);
-            }
-        }
-    }
-
-    /// Set or clear the thread's pending-interrupt flag; true if it was set.
-    pub fn set_interrupt(&mut self, tid: Tid, on: bool) -> bool {
-        set_interrupt_in(&mut self.threads, &mut self.n_interrupts, tid, on)
+    /// Set or clear the thread's pending-interrupt flag (its own atomic: no lock); true if it was set. The interrupter wakes the thread by id **after**
+    /// storing (PK1: the sleeper prepared its park before it looked at the flag).
+    pub fn set_interrupt(&self, tid: Tid, on: bool) -> bool {
+        self.with_part(tid, |p| {
+            p.interrupt.swap(on, core::sync::atomic::Ordering::SeqCst)
+        })
+        .unwrap_or(false)
     }
 
     pub fn interrupt_pending(&self, tid: Tid) -> bool {
-        self.threads.get(&tid).is_some_and(|t| t.interrupt)
+        self.with_part(tid, |p| p.interrupt_pending())
+            .unwrap_or(false)
     }
 
-    /// Take the thread's pending register writes.
-    pub fn take_pending_regs(&mut self, tid: Tid) -> Option<PendingRegs> {
-        let t = self.threads.get_mut(&tid)?;
-        let p = t.pending_regs.take()?;
-        self.n_pending_regs = self.n_pending_regs.saturating_sub(1);
-        Some(p.into_inner())
-    }
-
-    /// The thread's pending register writes, made if it has none (an allocation: an R point, NO_MEMORY when it fails).
-    pub fn pending_regs_entry(
+    /// Register a thread: its part is in the directory (the kernel handed it to the record at the spawn; the host's takes it here), its fence link goes
+    /// in with the room `reserve_thread` made, and it joins its process's set.
+    #[inline(never)]
+    pub fn register_thread(
         &mut self,
         tid: Tid,
-    ) -> Result<&mut PendingRegs, abi::status::Status> {
-        let t = self
-            .threads
-            .get_mut(&tid)
-            .ok_or(abi::status::Status::BadState)?;
-        if t.pending_regs.is_none() {
-            let b = kcore::fbox::FBox::try_new(PendingRegs::default())
-                .map_err(|_| abi::status::Status::NoMemory)?;
-            t.pending_regs = Some(b);
-            self.n_pending_regs = self.n_pending_regs.saturating_add(1);
+        pid: u64,
+        part: Option<kcore::fbox::FBox<UserPart>>,
+        stack: Option<SpawnStack>,
+    ) {
+        if let Some(mut part) = part {
+            part.published(tid); // (the kernel's spawner did this in the insert, before the thread could run)
+            self.parts.adopt(tid, part);
         }
-        t.pending_regs
-            .as_deref_mut()
-            .ok_or(abi::status::Status::BadState)
-    }
-
-    /// Register a thread: its record goes in with the room `reserve_thread` made. The record of a tid already there is replaced.
-    #[inline(never)]
-    pub fn register_thread(&mut self, tid: Tid, t: UThread, stack: Option<SpawnStack>) {
-        let pid = t.pid;
-        self.threads.insert_reserved(tid, t);
+        self.fence_links.insert_reserved(tid, FenceLink::default());
         if let Some(p) = self.procs.get_mut(&pid) {
             p.live_tids.insert_reserved(tid);
             if let Some(st) = stack {
@@ -723,36 +660,63 @@ impl UserState {
         pid: u64,
         obj: Option<kcore::object::ObjId>,
     ) -> Result<(), abi::status::Status> {
-        self.reserve_thread(pid)?;
-        self.register_thread(
-            tid,
-            UThread {
-                pid,
-                obj,
-                ..Default::default()
-            },
-            None,
-        );
+        let room = self.reserve_thread(pid)?;
+        let part = room.fill_with(|| UserPart::new(pid, 0, false, UThread::new(obj, None)));
+        self.register_thread(tid, pid, Some(part), None);
         if let Some(o) = obj {
             kcore::ipc::thread_set_tid(&mut self.objs, o, tid);
         }
         Ok(())
     }
 
-    /// Drop a thread's record (it ended), keeping the counts. The thread leaves its process's set (`live_tids`) in the same step, so the set and the
-    /// records cannot disagree (T191); a process already out of the table (a teardown walks its own set) has no set to keep.
+    /// A thread ends (its `leave`): its part is marked `ended` under its lock (so nothing finds it after), its register images and its room come out,
+    /// and its fence link goes, so a sleeper on a walk leaves the list whole. The thread leaves its process's set (`live_tids`) in the same step, so the
+    /// set and the records cannot disagree (T191); a process already out of the table (a teardown walks its own set) has no set to keep. The record
+    /// itself is freed by the reap (TTB1). The room is released **after** the thread's lock is let go (`room_release` takes `HT` and `OBJ`, which are
+    /// before `THREAD`). Returns what the thread had (for the kernel's own accounts), or `None` if it was no user thread or had ended already.
     #[inline(never)]
     pub fn unregister_thread(
         &mut self,
         tid: Tid,
         jobs: &mut dyn kcore::job::JobsAt,
-    ) -> Option<UThread> {
+    ) -> Option<Left> {
         self.drop_room_wait(tid);
-        let mut t = self.threads.remove(&tid);
-        if let Some(rec) = t.as_mut() {
-            self.unregister_rest(tid, rec, jobs);
+        let left = self.mark_ended(tid)?;
+        self.unregister_rest(tid, left.pid, jobs);
+        let mut left = left;
+        // (the room for its exceptions goes with the thread, J2: once)
+        if let Some(room) = left.exc_room.take() {
+            crate::exception::room_release(&mut self.objs, &mut self.ktable, jobs, room);
         }
-        t
+        self.parts.forget(tid);
+        Some(left)
+    }
+
+    /// `unregister_thread`'s step under the thread's lock: `ended` set, the images taken out.
+    #[inline(never)]
+    fn mark_ended(&mut self, tid: Tid) -> Option<Left> {
+        let dir = self.parts;
+        let mut out = None;
+        dir.with(tid, &mut |p| {
+            let mut g = p.lock();
+            if p.ended.swap(true, core::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            let had_suspend = g.suspend().is_some();
+            let exc_room = g.exc_room.take();
+            let initial_regs = g.initial_regs.take();
+            let pending = g.take_pending_regs();
+            g.suspend_remove();
+            out = Some(Left {
+                pid: p.pid(),
+                exc_room,
+                had_initial_regs: initial_regs.is_some(),
+                had_pending_regs: pending.is_some(),
+                had_suspend,
+                obj: g.obj,
+            });
+        });
+        out
     }
 
     /// A thread's wait for room goes with it (a frame of its own: KT13).
@@ -761,53 +725,49 @@ impl UserState {
         self.room_waits.remove(&tid);
     }
 
-    /// `unregister_thread`'s accounts of the record taken out (a frame of its own: KT13, the record is large).
+    /// `unregister_thread`'s accounts of the thread that ended (a frame of its own: KT13).
     #[inline(never)]
-    fn unregister_rest(&mut self, tid: Tid, t: &mut UThread, jobs: &mut dyn kcore::job::JobsAt) {
+    fn unregister_rest(&mut self, tid: Tid, pid: u64, _jobs: &mut dyn kcore::job::JobsAt) {
         // (a thread that ends asleep on a walk leaves its list of sleepers whole, OD284)
-        crate::fence::forget((&mut self.threads, &mut self.walkers), t);
-        if let Some(p) = self.procs.get_mut(&t.pid) {
+        crate::fence::forget((&mut self.fence_links, &mut self.walkers), tid);
+        if let Some(p) = self.procs.get_mut(&pid) {
             p.live_tids.remove(&tid);
-        }
-        // (the room for its exceptions goes with the thread, J2: once)
-        if let Some(room) = t.exc_room.take() {
-            crate::exception::room_release(&mut self.objs, &mut self.ktable, jobs, room);
-        }
-        if t.suspend.is_some() {
-            self.n_suspended = self.n_suspended.saturating_sub(1);
-        }
-        if t.interrupt {
-            self.n_interrupts = self.n_interrupts.saturating_sub(1);
-        }
-        if t.pending_regs.is_some() {
-            self.n_pending_regs = self.n_pending_regs.saturating_sub(1);
         }
     }
 
-    /// Room, before a call changes anything, for one more thread record, one more `live_tids` entry of `pid` and one more start.
-    pub fn reserve_thread(&mut self, pid: u64) -> Result<(), abi::status::Status> {
-        self.threads
-            .reserve(1)
-            .map_err(|_| abi::status::Status::NoMemory)?;
-        self.starts
-            .reserve(1)
-            .map_err(|_| abi::status::Status::NoMemory)?;
+    /// Room, before a call changes anything, for one more thread: its part (the room is returned: the spawner fills it, allocating nothing), one more
+    /// fence link, one more `live_tids` entry of `pid`, one more start, and the directory's own room (the host's).
+    pub fn reserve_thread(
+        &mut self,
+        pid: u64,
+    ) -> Result<kcore::fbox::Room<UserPart>, abi::status::Status> {
+        use abi::status::Status::NoMemory;
+        let room = kcore::fbox::FBox::<UserPart>::room().ok_or(NoMemory)?;
+        if !self.parts.reserve() {
+            return Err(NoMemory);
+        }
+        self.fence_links.reserve(1).map_err(|_| NoMemory)?;
+        self.starts.reserve(1).map_err(|_| NoMemory)?;
         // (room for the new thread to wait for a page: T248)
         self.pagers
-            .reserve_room(self.threads.len().saturating_add(1))
-            .map_err(|_| abi::status::Status::NoMemory)?;
-        match self.procs.get_mut(&pid) {
-            Some(p) => {
-                p.live_tids
-                    .reserve(1)
-                    .map_err(|_| abi::status::Status::NoMemory)?;
-                p.stacks
-                    .reserve(1)
-                    .map_err(|_| abi::status::Status::NoMemory)
-            }
-            None => Ok(()),
+            .reserve_room(self.parts.count().saturating_add(1))
+            .map_err(|_| NoMemory)?;
+        if let Some(p) = self.procs.get_mut(&pid) {
+            p.live_tids.reserve(1).map_err(|_| NoMemory)?;
+            p.stacks.reserve(1).map_err(|_| NoMemory)?;
         }
+        Ok(room)
     }
+}
+
+/// What a thread that ended took with it (`UserState::unregister_thread`).
+pub struct Left {
+    pub pid: u64,
+    pub obj: Option<kcore::object::ObjId>,
+    pub exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
+    pub had_initial_regs: bool,
+    pub had_pending_regs: bool,
+    pub had_suspend: bool,
 }
 
 /// The host's store of object slots (OSP4): `klock::objcells::SpinCells` over the hook machine, the store the kernel's is built like (a take
@@ -830,31 +790,6 @@ impl Default for UserState {
     fn default() -> Self {
         UserState::new()
     }
-}
-
-/// The per-thread records.
-pub type Threads = kcore::fmap::FMap<Tid, UThread>;
-
-/// `UserState::set_interrupt` on the two fields it touches, for a caller that holds them by name while the rest of the state is borrowed (KT14: a callback that
-/// opened the whole state again aliased the `&mut` the caller held).
-pub fn set_interrupt_in(
-    threads: &mut Threads,
-    n_interrupts: &mut usize,
-    tid: Tid,
-    on: bool,
-) -> bool {
-    let Some(t) = threads.get_mut(&tid) else {
-        return false;
-    };
-    let had = core::mem::replace(&mut t.interrupt, on);
-    if had != on {
-        if on {
-            *n_interrupts = n_interrupts.saturating_add(1);
-        } else {
-            *n_interrupts = n_interrupts.saturating_sub(1);
-        }
-    }
-    had
 }
 
 /// What one unit of the collector's work did (`UserState::collect_unit`, `help_unit`).

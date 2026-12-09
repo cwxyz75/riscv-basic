@@ -235,7 +235,11 @@ fn sched_of(s: &UserState, tid: kcore::sched::Tid) -> Option<ksys::SchedReading>
     Some(ksys::SchedReading {
         base,
         effective: thread::effective_priority_of(tid).unwrap_or(base),
-        flags: s.thread(tid).map_or(0, |t| t.sched_flags),
+        flags: s
+            .with_part(tid, |p| {
+                p.sched_flags.load(core::sync::atomic::Ordering::Relaxed)
+            })
+            .unwrap_or(0),
     })
 }
 
@@ -1866,8 +1870,11 @@ fn start_and_spawn(
     pin: Option<usize>,
 ) -> Result<(), Status> {
     // (the memory locks are let go before the spawn: a kernel stack comes from the frames, and the object lock comes before them)
-    let started = start_in(s, (me, held), rec)?;
-    spawn_registered(s, prepared, started, pin);
+    let mut started = start_in(s, (me, held), rec)?;
+    // (TTB3: no address-space lock is held across the registration, which takes the thread table's shard and the thread's own lock, both after it in the
+    // order: the start has let go of the target's already, and this makes it so whatever the start did)
+    held.release();
+    spawn_registered(s, prepared, &mut started, pin);
     Ok(())
 }
 
@@ -1938,10 +1945,12 @@ pub(super) fn process_stop(a: [u64; 6], stop: bool) -> Reply {
 fn spawn_registered(
     s: &mut UserState,
     prepared: thread::PreparedThread,
-    mut spawn: ksys::Spawn,
+    spawn: &mut ksys::Spawn,
     pin: Option<usize>,
 ) -> Tid {
     let clock = s.procs.get(&spawn.pid).map_or(0, |p| p.clock);
+    // (TTB3: the user part goes into the record at the insert, complete: the record is in the table with it before the thread can run, P6)
+    let part = spawn.take_part();
     let tid = thread::spawn_prepared(
         prepared,
         "user",
@@ -1949,14 +1958,11 @@ fn spawn_registered(
         user_thread_main,
         spawn.token,
         pin,
-        clock,
+        (clock, part),
     );
     s.clocks.thread_started(clock); // (OF2: how many threads can run the process's clock at once, for its alarm's arming)
-    ksys::thread_registered_by_spawner(s, tid, &mut spawn);
+    ksys::thread_registered_by_spawner(s, tid, spawn);
     thread::pi_register(tid); // (the donation graph, L23: its room was reserved by `prepare_user_thread`)
-    if spawn.suspended {
-        sync_suspends(s);
-    }
     tid
 }
 
@@ -2037,9 +2043,11 @@ fn spawn_and_register(
     prepared: thread::PreparedThread,
     pin: Option<usize>,
 ) -> Result<(u64, Tid), Status> {
-    let spawn = spawn_in(s, (me, held), creator, a, rec)?;
+    let mut spawn = spawn_in(s, (me, held), creator, a, rec)?;
     let handle = spawn.handle;
-    Ok((handle, spawn_registered(s, prepared, spawn, pin)))
+    // (TTB3: no address-space lock is held across the registration, which takes the thread table's shard and the thread's own lock, both after it in the order)
+    held.release();
+    Ok((handle, spawn_registered(s, prepared, &mut spawn, pin)))
 }
 
 /// `ksys::thread_spawn` over this machine's memory (the memory locks are held only in this frame).
@@ -2061,14 +2069,14 @@ fn spawn_in(
 /// Needs MANAGE on a thread handle; a thread that has ended is BAD_STATE.
 #[inline(never)] // (a frame of its own, not folded into `process_call`: KT13, T172)
 pub(super) fn thread_interrupt(a: [u64; 6]) -> Reply {
+    // (the full path of a call the quiet path declined: `hot::thread_interrupt_hot` is the call with no object lock)
     let tid = locked_state(|s| -> Result<Tid, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let (tid, _) = thread_target(s, me, a[0], Rights::MANAGE)?;
         s.set_interrupt(tid, true);
-        sync_interrupts(s);
         Ok(tid)
     })?;
-    // (after the state closure has ended: a wake can switch threads)
+    // (after the state closure has ended: a wake can switch threads; the flag is stored first, PK1)
     super::wake::wake_id(tid);
     Ok((None, None))
 }
@@ -2267,7 +2275,6 @@ pub(super) fn act_on_resolution(r: Option<ksys::exception::Resolved>) {
     use ksys::exception::Resolved;
     match r {
         Some(Resolved::Retry { tid, wake }) => {
-            locked_state(|s| sync_suspends(s));
             if wake {
                 super::wake::wake_id(tid);
             }
@@ -2297,7 +2304,6 @@ pub(super) fn thread_suspend_call(a: [u64; 6]) -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let (tid, _) = ksys::thread_suspend(s, me, thread::current(), a[0], thread::is_blocked)
             .map_err(|e| (e, None, None))?;
-        sync_suspends(s);
         // (KSC2: the suspend's marks are made; the word of the thread's process moves, and the harts that run a thread of it are kicked)
         if let Some(pid) = s.pid_of(tid) {
             if let Some(p) = s.procs.get(&pid) {
@@ -2313,9 +2319,7 @@ pub(super) fn thread_suspend_call(a: [u64; 6]) -> Reply {
 pub(super) fn thread_resume_call(a: [u64; 6]) -> Reply {
     let (tid, wake) = locked_state(|s| -> Result<(Tid, bool), ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
-        let r = ksys::thread_resume(s, me, thread::current(), a[0]).map_err(|e| (e, None, None));
-        sync_suspends(s);
-        r
+        ksys::thread_resume(s, me, thread::current(), a[0]).map_err(|e| (e, None, None))
     })?;
     if wake {
         super::wake::wake_id(tid);
@@ -2332,17 +2336,21 @@ fn general_into(
     frame: Option<*mut crate::trap::TrapFrame>,
     out: &mut [u64; 32],
 ) -> bool {
-    if let Some(image) = s.thread(tid).and_then(|t| t.initial_regs.as_deref()) {
-        *out = *image;
-        return true;
-    }
-    // (a write the thread has not applied yet is what it will have)
-    if let Some(g) = s
-        .thread(tid)
-        .and_then(|t| t.pending_regs.as_deref())
-        .and_then(|p| p.general.as_ref())
-    {
-        *out = *g;
+    // (the starting image, or a write the thread has not applied yet, which is what it will have: read under the thread's lock)
+    let had = s
+        .with_thread(tid, |t| {
+            if let Some(image) = t.initial_regs.as_deref() {
+                *out = *image;
+                return true;
+            }
+            if let Some(g) = t.pending_regs().and_then(|p| p.general.as_ref()) {
+                *out = *g;
+                return true;
+            }
+            false
+        })
+        .unwrap_or(false);
+    if had {
         return true;
     }
     let Some(frame) = frame else {
@@ -2383,10 +2391,7 @@ pub(super) fn thread_state_call(a: [u64; 6], write: bool) -> Reply {
         // (before the memory locks: the frame lookup takes the big lock, which must not be taken under a later lock)
         let frame_ptr = thread::user_frame_ptr(tid);
         if write {
-            let r = state_write(s, me, tid, kind, buf, len as usize, frame_ptr);
-            // (OSP7: the count of threads with pending writes, which the lock-free return reads)
-            super::lifecycle::sync_suspends(s);
-            r
+            state_write(s, me, tid, kind, buf, len as usize, frame_ptr)
         } else {
             state_read(s, me, tid, kind, buf, frame_ptr)
         }
@@ -2441,11 +2446,13 @@ fn state_write(
     // (the two fixed layouts become words; the vector layout is written as bytes: it can be large and its allocation was the copy's)
     // A thread that has not run is written through its starting image. One that has is parked at the return to user mode holding a `&mut` to its
     // own frame, so nobody else writes the frame: the write is left for it (`pending_regs`) and it applies it itself when it wakes.
-    let ran = !s.thread(tid).is_some_and(|t| t.initial_regs.is_some());
+    // (P16, TTB3: the check that the thread is stopped and parked, the write, and the flag are one hold of the target's lock: `thread_resume` and the thread's own
+    // unpark take the same lock, so the thread cannot run between them. The job that pays for FP and vector state is looked up before, with the object lock)
+    let job = job_of(s, tid);
     let r = match kind {
         ts::GENERAL => write_general(s, tid, &data),
-        ts::FP => write_fp_state(s, tid, ran, &data),
-        _ => write_vec_state(s, tid, ran, &data),
+        ts::FP => write_fp_state(s, tid, job, &data),
+        _ => write_vec_state(s, tid, job, &data),
     };
     match r {
         Ok(()) => Ok((None, None)),
@@ -2469,10 +2476,19 @@ fn copy_state_in(
     kcore::usercopy::copy_from_user_in(&mut *own, &mut mem, buf, len)
 }
 
+/// The write's check (P16): the target is stopped and parked at the return to user mode, under its lock.
+fn writable(t: &ksys::Locked<'_>) -> Result<(), Status> {
+    if t.suspend().is_some_and(|s| s.stopped() && s.parked()) {
+        Ok(())
+    } else {
+        Err(Status::BadState)
+    }
+}
+
 /// A GENERAL write: into the starting image of a thread that has not run, else left for the thread to apply (`pending_regs`).
 /// (the words are decoded where they go, not into a copy on the stack first: KT13)
 #[inline(never)]
-fn write_general(s: &mut UserState, tid: Tid, data: &[u8]) -> Result<(), Status> {
+fn write_general(s: &UserState, tid: Tid, data: &[u8]) -> Result<(), Status> {
     // the pc (word 31) is a user address, on a 2-byte boundary
     let pc = data
         .get(31 * 8..32 * 8)
@@ -2481,52 +2497,73 @@ fn write_general(s: &mut UserState, tid: Tid, data: &[u8]) -> Result<(), Status>
     if !(abi::user::BASE..abi::user::TOP).contains(&pc) || pc & 1 != 0 {
         return Err(Status::InvalidArgs);
     }
-    if let Some(image) = s
-        .thread_mut(tid)
-        .and_then(|t| t.initial_regs.as_deref_mut())
-    {
-        le_into(data, image);
-    } else {
-        // (the record is made at an R point: no room is NO_MEMORY, with nothing written)
-        let p = s.pending_regs_entry(tid)?;
-        le_into(data, p.general.insert([0; 32]));
-    }
-    Ok(())
+    s.with_thread(tid, |t| {
+        writable(t)?;
+        if let Some(image) = t.initial_regs.as_deref_mut() {
+            le_into(data, image);
+        } else {
+            // (the record is made at an R point: no room is NO_MEMORY, with nothing written)
+            let p = t.pending_regs_entry()?;
+            le_into(data, p.general.insert([0; 32]));
+        }
+        Ok(())
+    })
+    .unwrap_or(Err(Status::BadState))
 }
 
-/// An FP write (the record of a thread that ran is made first, at an R point).
+/// An FP write (the record of a thread that ran is made first, at an R point). `FP.*` keeps the object lock until OLF2, taken before the thread's lock.
 #[inline(never)]
-fn write_fp_state(s: &mut UserState, tid: Tid, ran: bool, data: &[u8]) -> Result<(), Status> {
+fn write_fp_state(
+    s: &UserState,
+    tid: Tid,
+    job: Option<kcore::job::JobId>,
+    data: &[u8],
+) -> Result<(), Status> {
     let g: [u64; 33] = le_array(data);
-    if ran {
-        s.pending_regs_entry(tid)?;
-    }
-    if !crate::fp::write_fp(tid, job_of(s, tid), &g) {
-        return Err(Status::Quota);
-    }
-    if ran {
-        if let Ok(p) = s.pending_regs_entry(tid) {
-            p.fp = true;
+    s.with_thread(tid, |t| {
+        writable(t)?;
+        let ran = t.initial_regs.is_none();
+        if ran {
+            t.pending_regs_entry()?;
         }
-    }
-    Ok(())
+        if !crate::fp::write_fp(tid, job, &g) {
+            return Err(Status::Quota);
+        }
+        if ran {
+            if let Ok(p) = t.pending_regs_entry() {
+                p.fp = true;
+            }
+        }
+        Ok(())
+    })
+    .unwrap_or(Err(Status::BadState))
 }
 
 /// A VECTOR write (as `write_fp_state`).
 #[inline(never)]
-fn write_vec_state(s: &mut UserState, tid: Tid, ran: bool, data: &[u8]) -> Result<(), Status> {
-    if ran {
-        s.pending_regs_entry(tid)?;
-    }
-    if !crate::fp::write_vec(tid, job_of(s, tid), data) {
-        return Err(Status::Quota);
-    }
-    if ran {
-        if let Ok(p) = s.pending_regs_entry(tid) {
-            p.vec = true;
+fn write_vec_state(
+    s: &UserState,
+    tid: Tid,
+    job: Option<kcore::job::JobId>,
+    data: &[u8],
+) -> Result<(), Status> {
+    s.with_thread(tid, |t| {
+        writable(t)?;
+        let ran = t.initial_regs.is_none();
+        if ran {
+            t.pending_regs_entry()?;
         }
-    }
-    Ok(())
+        if !crate::fp::write_vec(tid, job, data) {
+            return Err(Status::Quota);
+        }
+        if ran {
+            if let Ok(p) = t.pending_regs_entry() {
+                p.vec = true;
+            }
+        }
+        Ok(())
+    })
+    .unwrap_or(Err(Status::BadState))
 }
 
 #[inline(never)]
@@ -2589,7 +2626,7 @@ fn copy_state_out(s: &mut UserState, me: u64, buf: u64, bytes: &[u8]) -> Reply {
 /// the default (10).
 pub(super) fn creator_prio(s: &UserState) -> u8 {
     let me = thread::current();
-    if s.threads.contains_key(&me) {
+    if s.pid_of(me).is_some() {
         thread::priority_of(me).unwrap_or(10)
     } else {
         10
@@ -2603,7 +2640,7 @@ pub(super) fn thread_target(
     h: u64,
     need: Rights,
 ) -> Result<(Tid, u64), ReplyErr> {
-    ksys::thread_target(&s.objs, &s.procs, me, thread::current(), h, need)
+    ksys::thread_target(&s.objs, &s.procs, s.parts, me, thread::current(), h, need)
         .map_err(|e| (e, None, None))
 }
 
@@ -2619,13 +2656,16 @@ pub(super) fn thread_set_sched(a: [u64; 6]) -> Reply {
             &s.procs,
             &mut kmem::lazy_jobs(),
             me,
+            s.parts,
             thread::current(),
             a,
         )
         .map_err(|e| (e, None, None))?;
-        if let Some(t) = s.thread_mut(tid) {
-            t.sched_flags = flags;
-        }
+        // (an atomic of the thread's own part: no lock)
+        s.with_part(tid, |p| {
+            p.sched_flags
+                .store(flags, core::sync::atomic::Ordering::Relaxed)
+        });
         thread::set_priority(tid, prio);
         Ok((None, None))
     })
@@ -2662,24 +2702,23 @@ fn job_set_limits_in(s: &UserState, me: u64, a: [u64; 6]) -> Result<kcore::job::
 /// critical section: nothing is collected, so the call cannot fail for want of memory (T248).
 #[inline(never)]
 fn cap_priorities(s: &UserState, job: kcore::job::JobId) {
-    let mut after = 0u64;
-    while let Some((&tid, t)) = s.threads.range(after.saturating_add(1)..).next() {
-        after = tid;
+    // (a walk of the thread table's shards under a pin, TTB3: a thread's pid is immutable, so no thread lock is taken)
+    s.parts.each(&mut |tid, p| {
         let max = {
             let mut jobs_g = kmem::jobs();
             let jobs = jobs_g.parts();
-            let Some(pj) = s.procs.get(&t.pid).map(|p| p.job) else {
-                continue;
+            let Some(pj) = s.procs.get(&p.pid()).map(|p| p.job) else {
+                return;
             };
             match jobs.jobs.sched(pj) {
                 Some(l) if jobs.jobs.is_within(pj, job) => l.max_prio,
-                _ => continue,
+                _ => return,
             }
         };
         if thread::priority_of(tid).is_some_and(|now| now > max) {
             thread::set_priorities(&[(tid, max)]);
         }
-    }
+    });
 }
 
 /// `job_kill(job, code)`: end every process in the job and its descendants with exit code

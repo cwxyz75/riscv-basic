@@ -929,7 +929,7 @@ pub fn channel_call_send<M: PhysMem>(
     me: u64,
     caller: u64,
     a: [u64; 6],
-    take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
+    take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
     channel_call_send_staged(us, (space, mem), me, caller, a, None, take_interrupt)
 }
@@ -944,7 +944,7 @@ pub fn channel_call_send_staged<M: PhysMem>(
     caller: u64,
     a: [u64; 6],
     staged: Option<crate::Staged>,
-    take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
+    take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
     if !us.procs.contains_key(&me) {
         return Err(Status::BadState);
@@ -968,37 +968,28 @@ fn call_send_record<M: PhysMem>(
     (me, caller): (u64, u64),
     (a, r): ([u64; 6], &CallRecord),
     staged: Option<crate::Staged>,
-    take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
+    take_interrupt: impl FnOnce() -> bool,
 ) -> Result<Call, Status> {
     let ch = Handle(a[0]);
     let UserState {
         objs,
         procs,
-        threads,
         next_call,
-        n_interrupts,
         ..
     } = us;
     let p = procs.get_mut(&me).ok_or(Status::BadState)?;
     // An interrupt already pending ends the call before anything is sent (a retry then sends one request, not two).
-    if r.deadline != 0 && take_interrupt(threads, n_interrupts) {
+    if r.deadline != 0 && take_interrupt() {
         return Err(Status::Interrupted);
     }
-    call_send(
-        (objs, threads, next_call),
-        (p, space),
-        mem,
-        (ch, caller),
-        r,
-        staged,
-    )
+    call_send((objs, next_call), (p, space), mem, (ch, caller), r, staged)
 }
 
 /// Send `channel_call`'s request (after the record and the interrupt check): the rights, the bytes and handle words, the call's id, and the
 /// write; then the caller is marked in a call. A frame of its own (KT13).
 #[inline(never)]
 fn call_send<M: PhysMem>(
-    (objs, threads, next_call): (&mut ipc::Kobjs, &mut crate::state::Threads, &mut u64),
+    (objs, next_call): (&mut ipc::Kobjs, &mut u64),
     (p, space): (&mut crate::Process, &mut dyn kcore::usercopy::SpaceAt),
     mem: &mut dyn MemAccess<M>,
     (ch, caller): (Handle, u64),
@@ -1006,11 +997,8 @@ fn call_send<M: PhysMem>(
     staged: Option<crate::Staged>,
 ) -> Result<Call, Status> {
     call_rights(objs, &p.handles, ch)?;
-    let (call, txid) = call_write(objs, (p, space), mem, (ch, caller), r, staged, next_call)?;
-    // (from here until the call ends, a server that reads the request lends it the caller's priority: L22)
-    if let Some(t) = threads.get_mut(&caller) {
-        t.call = Some(call);
-    }
+    let (_call, txid) = call_write(objs, (p, space), mem, (ch, caller), r, staged, next_call)?;
+    // (from here until the call ends, a server that reads the request lends it the caller's priority: L22, by the donation graph's own call record)
     Ok(call_of(ch, txid, r))
 }
 
@@ -1218,7 +1206,7 @@ pub fn channel_call_reply<M: PhysMem>(
     (space, mem): (&mut dyn kcore::usercopy::SpaceAt, &mut dyn MemAccess<M>),
     me: u64,
     c: &Call,
-    take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
+    take_interrupt: impl FnOnce() -> bool,
 ) -> Reply {
     channel_call_reply_deferred(us, (space, mem), me, c, &mut None, false, take_interrupt)
 }
@@ -1234,21 +1222,15 @@ pub fn channel_call_reply_deferred<M: PhysMem>(
     c: &Call,
     deferred: &mut Option<crate::Deferred>,
     defer_out: bool,
-    take_interrupt: impl FnOnce(&mut crate::state::Threads, &mut usize) -> bool,
+    take_interrupt: impl FnOnce() -> bool,
 ) -> Reply {
-    let UserState {
-        objs,
-        procs,
-        threads,
-        n_interrupts,
-        ..
-    } = us;
+    let UserState { objs, procs, .. } = us;
     let Some(p) = procs.get_mut(&me) else {
         return fail(Status::BadState);
     };
     let out = call_reply_read(objs, (p, space), mem, c, deferred, defer_out);
     match out {
-        Err((Status::TimedOut, ..)) if c.deadline != 0 && take_interrupt(threads, n_interrupts) => {
+        Err((Status::TimedOut, ..)) if c.deadline != 0 && take_interrupt() => {
             fail(Status::Interrupted)
         }
         other => other,

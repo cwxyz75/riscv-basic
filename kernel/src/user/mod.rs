@@ -392,6 +392,8 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // (OSP5: a cache of free slots for each hart the kernel was sized for)
     let cells = alloc::sync::Arc::new(ObjCells::with_harts(crate::percpu::count()));
     let mut s = UserState::with_cells(cells, crate::aia::slots());
+    // (TTB3: the user threads' parts are in their records in the thread table)
+    s.parts = &thread::KERNEL_PARTS;
     // (OSP5 item 3: the process table sharded for the harts there are, `ksys::PROC_SHARDS_PER_HART` each, before any process is in it; one share of its
     // index kept for good, `proc_head`)
     s.procs = ksys::ProcTable::for_harts(crate::percpu::count());
@@ -721,19 +723,33 @@ pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
 /// `report_stall`'s lines for the user threads that are parked, suspended, interrupted or stopped for an exception (a frame of its own, KT13).
 #[inline(never)]
 fn stall_threads(s: &UserState, v: &mut alloc::vec::Vec<alloc::string::String>) {
-    for (tid, t) in s.threads.iter() {
-        if t.parked || t.suspend.is_some() || t.interrupt || t.exc_pending.is_some() {
-            v.push(alloc::format!(
-                "thread {tid} named {:?} of process {} named {:?}: parked {} suspended {} interrupt {} exc_pending {:?}",
-                thread::user_name(*tid).unwrap_or_default(),
-                t.pid,
-                process_name(s, t.pid),
-                t.parked,
-                t.suspend.is_some(),
-                t.interrupt,
-                t.exc_pending
-            ));
-        }
+    // (H2: a diagnostic: a thread whose lock is busy is skipped, never waited for)
+    s.parts.each(&mut |tid, p| stall_line(s, tid, p, v));
+}
+
+/// One thread's line of `stall_threads` (a frame of its own, KT13).
+#[inline(never)]
+fn stall_line(
+    s: &UserState,
+    tid: kcore::sched::Tid,
+    p: &ksys::UserPart,
+    v: &mut alloc::vec::Vec<alloc::string::String>,
+) {
+    let Some(t) = p.try_lock() else {
+        return;
+    };
+    let interrupt = p.interrupt_pending();
+    if t.parked || t.suspend().is_some() || interrupt || t.exc_pending.is_some() {
+        v.push(alloc::format!(
+            "thread {tid} named {:?} of process {} named {:?}: parked {} suspended {} interrupt {} exc_pending {:?}",
+            thread::user_name(tid).unwrap_or_default(),
+            p.pid(),
+            process_name(s, p.pid()),
+            t.parked,
+            t.suspend().is_some(),
+            interrupt,
+            t.exc_pending
+        ));
     }
 }
 
@@ -849,17 +865,21 @@ fn dump_state_header(s: &UserState) {
             .into_iter()
             .map(|(j, _)| j)
             .collect::<alloc::vec::Vec<_>>(),
-        s.threads
-            .iter()
-            .filter(|(_, t)| t.suspend.is_some())
-            .map(|(tid, _)| *tid)
-            .collect::<alloc::vec::Vec<_>>(),
-        s.threads
-            .iter()
-            .filter(|(_, t)| t.parked)
-            .map(|(tid, _)| *tid)
-            .collect::<alloc::vec::Vec<_>>()
+        dump_threads(s, |t| t.suspend().is_some()),
+        dump_threads(s, |t| t.parked)
     );
+}
+
+/// The user threads whose guarded fields `f` says yes to, for `dump_state` (a diagnostic: a thread whose lock is busy is skipped).
+#[cfg(debug_assertions)]
+fn dump_threads(s: &UserState, f: impl Fn(&ksys::UThread) -> bool) -> alloc::vec::Vec<Tid> {
+    let mut out = alloc::vec::Vec::new();
+    s.parts.each(&mut |tid, p| {
+        if p.try_lock().is_some_and(|t| f(&t)) {
+            out.push(tid);
+        }
+    });
+    out
 }
 
 /// `dump_state`'s line for one process that is not finished.

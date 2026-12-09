@@ -1,7 +1,7 @@
 //! Thread creation (TS3c, AB5): `thread_spawn` over the user-mode state, with what the machine decides (the creating thread's priority) passed in
 //! and what the machine does (spawning the kernel thread) left to the caller, which gets back a [`Spawn`].
 
-use crate::UserState;
+use crate::{PartDir, UserState};
 use abi::rights::{ProcessRights, Rights};
 use abi::status::Status;
 use abi::Handle;
@@ -18,7 +18,6 @@ use kcore::vmofam::MemAccess;
 pub const KSTACK_PAGES: u64 = abi::layout::KSTACK_BYTES / 4096;
 
 /// What the caller does after `thread_spawn`: spawn the kernel thread `token` names, at priority `prio`, and return `handle`.
-#[derive(PartialEq, Eq)]
 pub struct Spawn {
     pub token: usize,
     pub handle: u64,
@@ -34,10 +33,32 @@ pub struct Spawn {
     /// Does `a1` carry the tid (a spawned thread) or 0 (a process's first thread)?
     pub spawned: bool,
     pub image: Option<kcore::fbox::FBox<[u64; 32]>>,
+    /// The room for the thread's user part (`UserState::reserve_thread`, made with the rest before anything changed): [`Spawn::take_part`] builds the part in it.
+    pub room: Option<kcore::fbox::Room<crate::part::UserPart>>,
     /// The room for the thread's exceptions, made by the call when an exception channel covers its process (OD155 (4), T257): the spawner installs
     /// it with the record. A spawner that cannot register the thread gives it back (`exception::room_release`).
     pub exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
 }
+
+// (by hand: the room for the part is compared by whether it is there)
+impl PartialEq for Spawn {
+    #[inline(never)]
+    fn eq(&self, o: &Spawn) -> bool {
+        self.token == o.token
+            && self.handle == o.handle
+            && self.prio == o.prio
+            && self.suspended == o.suspended
+            && self.pid == o.pid
+            && self.obj == o.obj
+            && self.stack == o.stack
+            && self.rr == o.rr
+            && self.spawned == o.spawned
+            && self.image == o.image
+            && self.room.is_some() == o.room.is_some()
+            && self.exc_room == o.exc_room
+    }
+}
+impl Eq for Spawn {}
 
 // (by hand, not derived: the derived `fmt` builds arrays of every field's name and value, over KT13's 1 KiB frame in an unoptimised build)
 impl core::fmt::Debug for Spawn {
@@ -67,6 +88,7 @@ fn debug_spawn_1(s: &Spawn, d: &mut core::fmt::DebugStruct<'_, '_>) {
     d.field("rr", &s.rr);
     d.field("spawned", &s.spawned);
     d.field("image", &s.image);
+    d.field("room", &s.room.is_some());
     d.field("exc_room", &s.exc_room.is_some());
 }
 
@@ -84,7 +106,7 @@ pub fn initial_general(entry: u64, sp: u64, arg: u64, tp: u64, a1: u64) -> [u64;
 /// User threads alive in the whole system: the registry's own count (`UserState::register_thread` and `unregister_thread` are the only ways in and out, and
 /// each keeps its process's `live_tids` in the same step), so a spawn or a start asks in O(1) however many processes there are (T335 F).
 pub fn total_threads(us: &UserState) -> usize {
-    us.threads.len()
+    us.parts.count()
 }
 
 /// What one more thread costs a job (slice T, T1, OD152): a thread slot, the frames of its kernel stack as kernel bytes that also take the
@@ -250,8 +272,7 @@ fn spawn_rest<M: PhysMem>(
         .map_err(crate::job_status)?;
     // (KT9: every allocation the registration needs is made here, before anything is charged or changed: the thread's record, its start, its
     // place in the process, and its register image)
-    let image = new_image()?;
-    us.reserve_thread(args.tpid)?;
+    let image = new_thread_image(us, args.tpid)?;
     charge_thread(mem.ledger(), payer).map_err(crate::job_status)?;
     let made = spawn_object(us, mem.ledger(), (me, payer), args)?;
     spawn_tail(us, spaces, mem, (me, args), made, image)
@@ -267,7 +288,7 @@ fn spawn_tail<M: PhysMem>(
     mem: &mut dyn MemAccess<M>,
     (me, args): (u64, &SpawnArgs),
     made: Option<(Handle, ObjId)>,
-    image: kcore::fbox::FBox<[u64; 32]>,
+    image: NewImage,
 ) -> Result<Spawn, Status> {
     let (stack, room) = spawn_stack_or_back(us, spaces, mem, (me, args), made)?;
     // (the stack's section and the target's space end before the registration takes the thread's object: OBJ comes first)
@@ -361,6 +382,52 @@ struct SpawnArgs {
     /// The guard the stack keeps clear below and above it (a page when the record says 0).
     guard_len: u64,
     prio: u8,
+}
+
+/// A new thread's register image and the room for its user part, both made before anything changes (KT9).
+pub(crate) struct NewImage {
+    regs: kcore::fbox::FBox<[u64; 32]>,
+    room: kcore::fbox::Room<crate::part::UserPart>,
+}
+
+impl core::ops::Deref for NewImage {
+    type Target = [u64; 32];
+    fn deref(&self) -> &[u64; 32] {
+        &self.regs
+    }
+}
+
+impl core::ops::DerefMut for NewImage {
+    fn deref_mut(&mut self) -> &mut [u64; 32] {
+        &mut self.regs
+    }
+}
+
+/// The image and the part's room (and every other room a thread's registration needs) for a new thread of process `pid`. NO_MEMORY with nothing changed.
+#[inline(never)]
+pub(crate) fn new_thread_image(us: &mut UserState, pid: u64) -> Result<NewImage, Status> {
+    let regs = new_image()?;
+    let room = us.reserve_thread(pid)?;
+    Ok(NewImage { regs, room })
+}
+
+impl Spawn {
+    /// Build the thread's user part from what the spawner recorded (its process, object, round robin, register image and a SUSPENDED spawn's stop), in the
+    /// room made before (allocating nothing). The kernel calls this **before** the spawn and hands the part to the record, so the record is in the table
+    /// complete before the thread can run (P6); the host's registration (`thread_registered_by_spawner`) takes whatever is left. `None` once taken.
+    #[inline(never)]
+    pub fn take_part(&mut self) -> Option<kcore::fbox::FBox<crate::part::UserPart>> {
+        let room = self.room.take()?;
+        let mut t = crate::part::UThread::new(self.obj, self.image.take());
+        if self.suspended {
+            let mut s = Suspend::new();
+            let _ = s.suspend(true);
+            let _ = s.return_to_user();
+            t.set_initial_suspend(s); // ([`UserPart::new`] sets `stop_owed` from it)
+        }
+        let (pid, flags, spawned) = (self.pid, u8::from(self.rr), self.spawned);
+        Some(room.fill_with(move || crate::part::UserPart::new(pid, flags, spawned, t)))
+    }
 }
 
 /// A new thread's register image, in its box (zeroed: `initial_general` fills it). NO_MEMORY without memory. A frame of its own (KT13).
@@ -791,7 +858,7 @@ fn spawn_register(
     us: &mut UserState,
     args: &SpawnArgs,
     (made, stack): (Option<(Handle, ObjId)>, Option<crate::SpawnStack>),
-    mut image: kcore::fbox::FBox<[u64; 32]>,
+    mut image: NewImage,
     exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
 ) -> Spawn {
     use abi::spawn as sp;
@@ -808,7 +875,8 @@ fn spawn_register(
         stack,
         rr: flags & sp::ROUND_ROBIN != 0,
         spawned: true,
-        image: Some(image),
+        image: Some(image.regs),
+        room: Some(image.room),
         exc_room,
     }
 }
@@ -924,9 +992,31 @@ fn start_checked<M: PhysMem>(
     (me, tpid): (u64, u64),
     a: &[u64; 6],
 ) -> Result<Spawn, Status> {
-    // (KT9: the first thread's record, start and register image are made before anything changes)
-    let image = new_image()?;
-    us.reserve_thread(tpid)?;
+    let (tjob, pieces) = start_pieces(us, spaces, mem, tpid, a)?;
+    start_rest(us, spaces, mem, map, (me, tpid, tjob), a, pieces)
+}
+
+/// `start_checked`'s first half: the first thread's record, start and register image are made before anything changes (KT9), its charge is made, and the
+/// room for its exceptions. A frame of its own (KT13).
+#[inline(never)]
+#[allow(clippy::type_complexity)] // (the pieces the rest of the call takes)
+fn start_pieces<M: PhysMem>(
+    us: &mut UserState,
+    spaces: &mut crate::Spaces,
+    mem: &mut dyn MemAccess<M>,
+    tpid: u64,
+    a: &[u64; 6],
+) -> Result<
+    (
+        JobId,
+        (
+            NewImage,
+            Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
+        ),
+    ),
+    Status,
+> {
+    let image = new_thread_image(us, tpid)?;
     let tjob = start_entry(us, spaces, tpid, a)?;
     // (AC4: the process's job may forbid threads, and the first thread is one: ACCESS_DENIED, with the process still Created and the caller's handle with the caller)
     let payer = mem
@@ -944,7 +1034,7 @@ fn start_checked<M: PhysMem>(
             return Err(e);
         }
     };
-    start_rest(us, spaces, mem, map, (me, tpid, tjob), a, (image, room))
+    Ok((tjob, (image, room)))
 }
 
 /// `process_start` once the thread is charged: the library (`start_lib`), the commit (`start_commit`) and the first thread's start.
@@ -958,7 +1048,7 @@ fn start_rest<M: PhysMem>(
     (me, tpid, tjob): (u64, u64, JobId),
     a: &[u64; 6],
     (image, room): (
-        kcore::fbox::FBox<[u64; 32]>,
+        NewImage,
         Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
     ),
 ) -> Result<Spawn, Status> {
@@ -970,20 +1060,19 @@ fn start_rest<M: PhysMem>(
             return Err(e);
         }
     };
+    start_main_stack(us, spaces, tpid, a[2]);
+    start_register(us, mem.ledger(), (tpid, tjob), a, (lib, image), room)
+}
+
+/// `start_rest`'s note of the main stack. A frame of its own (KT13).
+#[inline(never)]
+fn start_main_stack(us: &UserState, spaces: &mut crate::Spaces, tpid: u64, sp: u64) {
     // (T208: the region the first thread's stack pointer ends is the main stack; ANYWHERE keeps its gap from it, whichever arena the spawner put it in)
     if us.procs.contains_key(&tpid) {
-        spaces.get_mut(tpid).note_main_stack(a[2]);
+        spaces.get_mut(tpid).note_main_stack(sp);
         // (and let go again: the registration takes the thread's object, and OBJ comes before AS, OSP4 part 2)
         spaces.release();
     }
-    Ok(start_register(
-        us,
-        mem.ledger(),
-        (tpid, tjob),
-        a,
-        (lib, image),
-        room,
-    ))
 }
 
 /// `start_rest`'s library (`start_lib`) and commit (`start_commit`). A frame of its own (KT13).
@@ -1244,9 +1333,9 @@ fn start_register(
     jobs: &mut dyn JobsAt,
     (tpid, tjob): (u64, JobId),
     a: &[u64; 6],
-    (lib, mut image): (crate::LibRange, kcore::fbox::FBox<[u64; 32]>),
+    (lib, mut image): (crate::LibRange, NewImage),
     exc_room: Option<kcore::fbox::FBox<crate::exception::ExcRoom>>,
-) -> Spawn {
+) -> Result<Spawn, Status> {
     let (entry, sp, arg) = (a[1], a[2], a[4]);
     let prio = clamp_prio(jobs, tjob, 10);
     let token = new_start(us, tpid, entry, sp, arg, None);
@@ -1254,7 +1343,7 @@ fn start_register(
         t.a2 = lib.base;
     }
     fill_image(&mut image, (entry, sp, arg, 0, 0), lib.base);
-    Spawn {
+    Ok(Spawn {
         token,
         handle: 0,
         prio,
@@ -1264,23 +1353,15 @@ fn start_register(
         stack: None,
         rr: false,
         spawned: false,
-        image: Some(image),
+        image: Some(image.regs),
+        room: Some(image.room),
         exc_room,
-    }
+    })
 }
 
 // ---- EX1: thread_suspend, thread_resume, thread state ----
 
 use kcore::suspend::{AtReturn, Resumed, Suspend};
-
-/// The thread object of a live thread of `tid`, or `BadState`.
-fn thread_obj(us: &UserState, pid: u64, tid: kcore::sched::Tid) -> Result<ObjId, Status> {
-    us.threads
-        .get(&tid)
-        .filter(|t| t.pid == pid)
-        .and_then(|t| t.obj)
-        .ok_or(Status::BadState)
-}
 
 /// `thread_suspend(thread)`: MANAGE; the thread's suspend count goes up. `blocked` says whether the thread is blocked in a call right now (it has
 /// stopped where it is). Returns the thread and whether SUSPENDED rose; the caller makes the thread stop at its next return to user mode (a
@@ -1292,23 +1373,49 @@ pub fn thread_suspend(
     h: u64,
     blocked: impl FnOnce(kcore::sched::Tid) -> bool,
 ) -> Result<(kcore::sched::Tid, bool), Status> {
-    let (tid, pid) = crate::thread_target(&us.objs, &us.procs, me, current, h, Rights::MANAGE)?;
-    let obj = thread_obj(us, pid, tid)?;
+    let (tid, pid) = crate::thread_target(
+        &us.objs,
+        &us.procs,
+        us.parts,
+        me,
+        current,
+        h,
+        Rights::MANAGE,
+    )?;
     let blocked = blocked(tid);
-    let parked = us.threads.get(&tid).is_some_and(|t| t.parked);
-    let entry = us.suspend_entry(tid).ok_or(Status::BadState)?;
-    let mut raise = entry.suspend(blocked).ok_or(Status::NoMemory)?;
-    if parked {
-        // asleep in the park at the return to user mode (a stopped process, or a thread that was resumed and has not run yet to leave it): it is
-        // parked, not blocked in a call, and SUSPENDED rises now if it was not up
-        if let AtReturn::Park { raise: r } = entry.return_to_user() {
-            raise |= r;
-        }
-    }
+    let (obj, raise) = part_suspend(us.parts, tid, pid, blocked)?;
     if raise {
         ipc::thread_set_suspended(&mut us.objs, obj, true);
     }
     Ok((tid, raise))
+}
+
+/// `thread_suspend`'s change of the target's own part, under its `THREAD` lock and nothing else (so the kernel's lock-free call makes it too): the stop count
+/// goes up. The thread's object and whether SUSPENDED is to rise (the caller raises it **after** the lock is let go, through the object's own lock).
+pub fn part_suspend(
+    dir: &dyn PartDir,
+    tid: kcore::sched::Tid,
+    pid: u64,
+    blocked: bool,
+) -> Result<(ObjId, bool), Status> {
+    let r = crate::part::with_thread(dir, tid, |t| {
+        if t.part().pid() != pid {
+            return Err(Status::BadState);
+        }
+        let obj = t.obj.ok_or(Status::BadState)?;
+        let parked = t.parked;
+        let entry = t.suspend_entry();
+        let mut raise = entry.suspend(blocked).ok_or(Status::NoMemory)?;
+        if parked {
+            // asleep in the park at the return to user mode (a stopped process, or a thread that was resumed and has not run yet to leave it): it is
+            // parked, not blocked in a call, and SUSPENDED rises now if it was not up
+            if let AtReturn::Park { raise: r } = entry.return_to_user() {
+                raise |= r;
+            }
+        }
+        Ok((obj, raise))
+    });
+    r.ok_or(Status::BadState)?
 }
 
 /// `thread_resume(thread)`: MANAGE; the count goes down; at 0 SUSPENDED falls. Returns the thread and whether a parked thread is to be woken.
@@ -1319,14 +1426,19 @@ pub fn thread_resume(
     current: kcore::sched::Tid,
     h: u64,
 ) -> Result<(kcore::sched::Tid, bool), Status> {
-    let (tid, pid) = crate::thread_target(&us.objs, &us.procs, me, current, h, Rights::MANAGE)?;
-    let obj = thread_obj(us, pid, tid)?;
-    let entry = us.suspend_of_mut(tid).ok_or(Status::BadState)?;
-    let r = entry.resume().ok_or(Status::BadState)?;
+    let (tid, pid) = crate::thread_target(
+        &us.objs,
+        &us.procs,
+        us.parts,
+        me,
+        current,
+        h,
+        Rights::MANAGE,
+    )?;
+    let (obj, r) = part_resume(us.parts, tid, pid)?;
     match r {
         Resumed::Still => Ok((tid, false)),
         Resumed::Running { clear, wake } => {
-            us.suspend_remove(tid);
             if clear {
                 ipc::thread_set_suspended(&mut us.objs, obj, false);
             }
@@ -1335,14 +1447,44 @@ pub fn thread_resume(
     }
 }
 
+/// `thread_resume`'s change of the target's own part, under its `THREAD` lock and nothing else: the count goes down, and the suspend state goes at 0. The
+/// thread's object and what the resume came to; the caller lowers SUSPENDED and wakes after the lock is let go.
+pub fn part_resume(
+    dir: &dyn PartDir,
+    tid: kcore::sched::Tid,
+    pid: u64,
+) -> Result<(ObjId, Resumed), Status> {
+    let r = crate::part::with_thread(dir, tid, |t| {
+        if t.part().pid() != pid {
+            return Err(Status::BadState);
+        }
+        let obj = t.obj.ok_or(Status::BadState)?;
+        let r = t
+            .suspend_mut()
+            .ok_or(Status::BadState)?
+            .resume()
+            .ok_or(Status::BadState)?;
+        if let Resumed::Running { .. } = r {
+            t.suspend_remove();
+        }
+        Ok((obj, r))
+    });
+    r.ok_or(Status::BadState)?
+}
+
 /// The thread `tid` of `pid` reached the return to user mode: does it park (and has SUSPENDED risen)? Called by the thread itself.
 pub fn thread_at_return(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> AtReturn {
-    let Some(entry) = us.suspend_of_mut(tid) else {
+    let r = us
+        .with_thread(tid, |t| {
+            let r = t.suspend_mut()?.return_to_user();
+            Some((r, t.obj.filter(|_| t.part().pid() == pid)))
+        })
+        .flatten();
+    let Some((r, obj)) = r else {
         return AtReturn::Run;
     };
-    let r = entry.return_to_user();
     if let AtReturn::Park { raise: true } = r {
-        if let Ok(obj) = thread_obj(us, pid, tid) {
+        if let Some(obj) = obj {
             ipc::thread_set_suspended(&mut us.objs, obj, true);
         }
     }
@@ -1351,12 +1493,17 @@ pub fn thread_at_return(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) ->
 
 /// The thread is about to block in a call with a suspend pending and SUSPENDED not yet up: it has stopped where it is.
 pub fn thread_blocks(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> bool {
-    let Some(entry) = us.suspend_of_mut(tid) else {
+    let r = us
+        .with_thread(tid, |t| {
+            let raise = t.suspend_mut()?.blocks();
+            Some((raise, t.obj.filter(|_| t.part().pid() == pid)))
+        })
+        .flatten();
+    let Some((raise, obj)) = r else {
         return false;
     };
-    let raise = entry.blocks();
     if raise {
-        if let Ok(obj) = thread_obj(us, pid, tid) {
+        if let Some(obj) = obj {
             ipc::thread_set_suspended(&mut us.objs, obj, true);
         }
     }
@@ -1365,21 +1512,19 @@ pub fn thread_blocks(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> bo
 
 /// Is the thread suspended (its count is above 0)?
 pub fn thread_is_suspended(us: &UserState, tid: kcore::sched::Tid) -> bool {
-    us.suspend_of(tid).is_some_and(|s| s.active())
+    us.with_suspend(tid, |s| s.active()).unwrap_or(false)
 }
 
 /// Is the thread suspended with SUSPENDED not up (a resume and a new suspend came before the woken thread ran)? A parked thread that finds this
 /// leaves its sleep and parks again, which raises the signal.
 pub fn thread_stop_pending(us: &UserState, tid: kcore::sched::Tid) -> bool {
-    us.suspend_of(tid)
-        .is_some_and(|s| s.active() && !s.stopped())
+    us.with_suspend(tid, |s| s.active() && !s.stopped())
+        .unwrap_or(false)
 }
 
 /// A thread that was parked leaves the return to user mode (woken with a count of 0, or killed).
 pub fn thread_unparked(us: &mut UserState, tid: kcore::sched::Tid) {
-    if let Some(s) = us.suspend_of_mut(tid) {
-        s.unparked();
-    }
+    us.with_suspend(tid, |s| s.unparked());
 }
 
 /// What `thread_read_state` and `thread_write_state` may act on: the thread (MANAGE) that has stopped: suspended and parked at the return to
@@ -1395,12 +1540,19 @@ pub fn thread_state_target(
         // (a thread cannot read its own registers: it is running)
         return Err(Status::BadState);
     }
-    let (tid, pid) = crate::thread_target(&us.objs, &us.procs, me, current, h, Rights::MANAGE)?;
-    let s = us.suspend_of(tid).ok_or(Status::BadState)?;
-    if !s.stopped() {
-        return Err(Status::BadState);
-    }
-    if write && !s.parked() {
+    let (tid, pid) = crate::thread_target(
+        &us.objs,
+        &us.procs,
+        us.parts,
+        me,
+        current,
+        h,
+        Rights::MANAGE,
+    )?;
+    let ok = us
+        .with_suspend(tid, |s| s.stopped() && !(write && !s.parked()))
+        .ok_or(Status::BadState)?;
+    if !ok {
         return Err(Status::BadState);
     }
     Ok((tid, pid))
@@ -1418,28 +1570,9 @@ pub fn thread_suspend_forget(us: &mut UserState, jobs: &mut dyn JobsAt, tid: kco
 /// return to user mode is).
 #[inline(never)]
 pub fn thread_registered_by_spawner(us: &mut UserState, tid: kcore::sched::Tid, sp: &mut Spawn) {
-    let mut rec = crate::UThread {
-        pid: sp.pid,
-        obj: sp.obj,
-        sched_flags: u8::from(sp.rr),
-        ..Default::default()
-    };
-    if let Some(mut image) = sp.image.take() {
-        if sp.spawned {
-            if let Some(w) = image.get_mut(10) {
-                *w = tid; // (`a1` is the tid for a spawned thread)
-            }
-        }
-        rec.initial_regs = Some(image);
-    }
-    if sp.suspended {
-        let mut s = Suspend::new();
-        let _ = s.suspend(true);
-        let _ = s.return_to_user();
-        rec.suspend = Some(s);
-        us.n_suspended = us.n_suspended.saturating_add(1);
-    }
-    us.register_thread(tid, rec, sp.stack);
+    // (the kernel handed the part to the record at the spawn, `Spawn::take_part`; the host's directory takes it here)
+    let part = sp.take_part();
+    us.register_thread(tid, sp.pid, part, sp.stack);
     // (the room for its exceptions, with the kernel's handle to its object, or an object made now: T257)
     if let Some(room) = sp.exc_room.take() {
         crate::exception::room_install(us, tid, room, sp.obj);

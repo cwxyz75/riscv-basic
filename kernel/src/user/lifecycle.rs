@@ -127,10 +127,8 @@ fn entry_frame_of(ts: &ksys::ThreadStart) -> *const crate::trap::TrapFrame {
     // again only by this hart's own `enter_user_frame` (T242), so this is the one reference to it while it lives. (Written in place, not built on the
     // stack and copied: KT13.)
     let slot = unsafe { &mut *ENTRY_FRAMES.get(hart).0.get() };
-    let written = with_state(|s| {
-        s.thread_mut(thread::current())
-            .and_then(|t| t.initial_regs.take())
-    });
+    // (the thread's own part, its own lock: no object lock, TTB3)
+    let written = thread::own_part().and_then(|p| p.lock().initial_regs.take());
     let made;
     let image: &[u64; 32] = match &written {
         Some(image) => image,
@@ -861,28 +859,17 @@ fn retire_thread(s: &mut UserState, tid: Tid) -> Option<(u64, Option<kcore::obje
     thread::set_obs_rec(tid, None);
     s.objs.obs_retire(tid);
     let rec = s.unregister_thread(tid, &mut kmem::lazy_jobs()); // (its exception room goes back to its job: T257)
-    sync_interrupts(s);
-    sync_suspends(s);
     rec.map(|r| (r.pid, r.obj))
 }
 
-/// Whether the calling thread has a pending `thread_interrupt` (for wait conditions; interrupts are off or the lock is held).
+/// Whether the calling thread has a pending `thread_interrupt` (for wait conditions): its own flag, no lock (TTB3).
 pub(super) fn interrupted_now() -> bool {
-    with_state(|s| s.interrupt_pending(thread::current()))
+    thread::interrupt_pending_own()
 }
 
-/// `interrupted_now` for a caller that has the state open already.
-pub(super) fn interrupted_in(s: &UserState) -> bool {
-    s.interrupt_pending(thread::current())
-}
-
-/// Take the calling thread's pending interrupt, if any: the blocking call that reports INTERRUPTED does this.
+/// Take the calling thread's pending interrupt, if any: the blocking call that reports INTERRUPTED does this (`swap(false, Acquire)` on its own flag).
 pub(super) fn take_interrupt() -> bool {
-    any_state(|s| {
-        let had = s.set_interrupt(thread::current(), false);
-        sync_interrupts(s);
-        had
-    })
+    thread::take_interrupt_own()
 }
 
 /// The job the user thread `tid` belongs to (`None` for a kernel thread): who pays for the register state the kernel keeps for it (MM5).
@@ -924,14 +911,6 @@ pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
     });
 }
 
-/// `take_interrupt` for `ksys`'s two channel-call functions, which hold the user state's fields by name (`threads`, `n_interrupts`) while they call it: it
-/// works on those two and opens nothing (KT14: the old version opened `with_state` again under the caller's live `&mut UserState`).
-pub(super) fn take_interrupt_in(threads: &mut ksys::Threads, n_interrupts: &mut usize) -> bool {
-    let had = ksys::set_interrupt_in(threads, n_interrupts, thread::current(), false);
-    INTERRUPT_FLAGS.store(*n_interrupts, Ordering::Release);
-    had
-}
-
 /// The exit code the calling thread's process was told to die with (`process_kill`), if any.
 pub(super) fn killed_now() -> Option<i32> {
     with_state(|s| killed_in(s))
@@ -949,8 +928,8 @@ pub(super) fn killed_in(s: &UserState) -> Option<i32> {
 /// Nothing is held across the sleep but the big lock, which follows the thread as it does in every blocking call.
 pub(super) fn park_while_stopped() {
     loop {
-        // (one lookup of the process for all three questions: this runs on every return to user mode)
-        let (killed, stopped, suspended) = any_state(|s| {
+        // (one lookup of the process for both questions: this runs on every slow return to user mode)
+        let (killed, stopped) = any_state(|s| {
             let tid = thread::current();
             let pid = s.pid_of(tid);
             let p = pid.and_then(|pid| s.procs.get(&pid));
@@ -958,12 +937,9 @@ pub(super) fn park_while_stopped() {
             // this is told to this hart by its kick, or moves the word this hart will find moved at its next trap. A pass after a sleep, perhaps on another
             // hart, publishes there)
             super::trap::publish_running(pid.unwrap_or(0), p.map(|p| (&p.aspace, &*p.handles)));
-            (
-                p.and_then(|p| p.killed),
-                p.is_some_and(|p| p.stopped),
-                s.n_suspended != 0 && ksys::thread_is_suspended(s, tid),
-            )
+            (p.and_then(|p| p.killed), p.is_some_and(|p| p.stopped))
         });
+        let suspended = suspended_now();
         if let Some(code) = killed {
             exit_process(code);
         }
@@ -979,75 +955,82 @@ pub(super) fn park_while_stopped() {
             });
         }
         crate::bkl::flush_wakes(); // (wakes this trap made are made before this thread sleeps, as at every blocking site)
-        any_state(|s| {
-            if let Some(t) = s.thread_mut(thread::current()) {
-                t.parked = true;
-            }
-        });
+        set_parked(true);
         thread::wait_deadline_private(
             || {
                 killed_now().is_some()
                 || (!stopped_now() && !suspended_now())
                 // (resumed and suspended again before this thread ran: it parks afresh, which raises SUSPENDED)
-                || (suspended_now() && with_state(|s| ksys::thread_stop_pending(s, thread::current())))
+                || (suspended_now() && stop_pending_own())
             },
             u64::MAX,
         );
-        any_state(|s| {
-            if let Some(t) = s.thread_mut(thread::current()) {
-                t.parked = false;
-            }
-        });
+        set_parked(false);
     }
 }
 
-/// Is the calling thread suspended (`thread_suspend`: its count is above 0)? One comparison when nothing is.
+/// The calling thread's own part, with its lock held for `f` (a kernel thread has none: `None`).
+fn with_own<R>(f: impl FnOnce(&mut ksys::Locked<'_>) -> R) -> Option<R> {
+    let p = thread::own_part()?;
+    Some(f(&mut p.lock()))
+}
+
+/// The calling thread is asleep in the park at the return to user mode, or has left it (its own part, under its own lock: P18).
+fn set_parked(on: bool) {
+    with_own(|t| t.parked = on);
+}
+
+/// Is the calling thread suspended with SUSPENDED not up (a resume and a new suspend came before it ran: `ksys::thread_stop_pending` on its own part)?
+fn stop_pending_own() -> bool {
+    thread::stop_owed_own()
+        && with_own(|t| t.suspend().is_some_and(|s| s.active() && !s.stopped())).unwrap_or(false)
+}
+
+/// Is the calling thread suspended (`thread_suspend`: its count is above 0)? Its own flag first: one load when nothing is, no lock.
 pub(super) fn suspended_now() -> bool {
-    with_state(|s| s.n_suspended != 0 && ksys::thread_is_suspended(s, thread::current()))
+    thread::stop_owed_own()
+        && with_own(|t| t.suspend().is_some_and(|s| s.active())).unwrap_or(false)
 }
 
-/// How many threads have suspend state (a copy of `UserState::suspends.len()`, kept by `sync_suspends`): `thread::block` looks here, with no lock,
-/// so that the common case costs one load and takes no lock (a kernel thread may block holding a lock the big lock must not be taken under).
-pub(super) static SUSPEND_STATES: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
+/// The takes of the object lock made inside `suspend_blocks` (`debug_stat` 357), which must be none (TTB3).
+pub(super) static SUSPEND_BLOCKS_OBJ0: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
 
-/// How many threads have a pending interrupt flag (`thread_interrupt`): a copy of `UserState::interrupts.len()`, kept by `sync_interrupts`, read with no
-/// lock by the quiet `futex_wait` (L19): a call that would take the flag must take the full path.
-pub(super) static INTERRUPT_FLAGS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Record the size of the interrupt set after a change (under the big lock).
-pub(super) fn sync_interrupts(s: &UserState) {
-    INTERRUPT_FLAGS.store(s.n_interrupts, Ordering::Release);
-}
-
-/// How many threads have register writes left for them (`thread_write_state` on a parked thread): a copy of `UserState::n_pending_regs`, kept by
-/// `sync_suspends`, read with no lock by the return to user mode (`trap::activate_current`, OSP7): a return that may have writes to apply takes the
-/// slow way.
-pub(super) static PENDING_REGS: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-
-/// Record the size of the suspend table, and the count of threads with pending register writes, after a change (under the big lock).
-pub(super) fn sync_suspends(s: &UserState) {
-    SUSPEND_STATES.store(s.n_suspended, Ordering::Release);
-    PENDING_REGS.store(s.n_pending_regs, Ordering::Release);
-}
-
-/// Called before a thread blocks in a call: a thread that was suspended after it entered the call has stopped where it is (SUSPENDED rises).
+/// Called before a thread blocks in a call: a thread that was suspended after it entered the call has stopped where it is (SUSPENDED rises). **No object
+/// lock** (TTB3, re-review major 1: it is step 1 of every wait): it reads its own `stop_owed` flag; only when that is set it takes its own `THREAD` to record
+/// "stopped in its call" and to read its object, lets it go, and raises SUSPENDED in one take of that object's lock through the interrupt view, whose
+/// observers' wakes are delivered after (`THREAD` before `OBJ`: legal).
 pub(crate) fn suspend_blocks() {
-    if SUSPEND_STATES.load(Ordering::Acquire) == 0 {
+    let Some(p) = thread::own_part() else {
+        return;
+    };
+    if !p.stop_owed() {
         return;
     }
-    with_state(|s| {
-        if s.n_suspended == 0 {
-            return;
-        }
-        let tid = thread::current();
-        let Some(pid) = s.pid_of(tid) else {
-            return;
+    irq::off(|| {
+        // (with interrupts off the thread is neither switched nor moved: the hart's count of object-lock takes is this code's alone)
+        let takes0 = crate::percpu::this()
+            .bkl_takes
+            .load(core::sync::atomic::Ordering::Relaxed);
+        let raised = {
+            let mut g = p.lock();
+            let obj = g.obj;
+            g.suspend_mut()
+                .is_some_and(|s| s.blocks())
+                .then_some(obj)
+                .flatten()
         };
-        // (the SUSPENDED it raises is settled: its observers are woken as the section ends)
-        let _ = ksys::thread_blocks(s, pid, tid);
+        if let Some(obj) = raised {
+            // (the SUSPENDED it raises is settled: its observers are woken after the take, with no object lock held)
+            let _ = super::wake::with_irq_view(|v| ipc::hot::thread_set_suspended(v, obj, true));
+        }
+        SUSPEND_BLOCKS_OBJ0.fetch_add(
+            crate::percpu::this()
+                .bkl_takes
+                .load(core::sync::atomic::Ordering::Relaxed)
+                .saturating_sub(takes0),
+            core::sync::atomic::Ordering::Relaxed,
+        );
     });
 }
 
