@@ -385,7 +385,8 @@ pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
 
 /// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the big lock): in its record, and on this hart if the thread is the one it runs.
 /// The callers are the thread itself (its first use, its slow save or load, `thread_gone`) or a parked thread (`write_fp`, `write_vec` of `thread_write_state`,
-/// which require the target stopped and parked): a parked thread runs nowhere, and the switch that runs it next loads the record's copy (`pick_next`, `Acquire`).
+/// which require the target stopped and parked: a flag, so the thread may already be switched in on another hart, waiting for the big lock). The switch that runs it loads the record's copy
+/// (`pick_next`, `Acquire`), and a thread that was written for reloads its hart's copy before it uses it (`refresh_running_fp_bufs`, from `fp::apply_written` and `fp::mark_present`).
 /// P23 of LA6: the claim names the thread, and the box is freed only by the thread's own `thread_gone`, after it cleared the pointer here.
 pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
     let was = irq::save_and_disable();
@@ -398,6 +399,22 @@ pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
         publish_run_fp_bufs(crate::percpu::this(), bufs);
     }
     irq::restore(was);
+}
+
+/// Reload this hart's copy of where the running thread's saved FP and vector copies are from its record (`fp`, where a write made for a thread that was already
+/// switched in elsewhere, waiting for the big lock, has replaced them: its own hart's copy named the old boxes). Interrupts off, called by the thread itself.
+pub fn refresh_running_fp_bufs() {
+    irq::off(|| {
+        if let Some(r) = running_rec_opt() {
+            publish_run_fp_bufs(
+                crate::percpu::this(),
+                [
+                    r.fp_bufs[0].load(Ordering::Acquire),
+                    r.fp_bufs[1].load(Ordering::Acquire),
+                ],
+            );
+        }
+    });
 }
 
 /// Hart `h`'s copy of where its running thread's saved FP and vector copies are (`PerHart::run_fp_bufs`). A frame of its own (KT13).
@@ -1228,7 +1245,11 @@ fn register_kthread_inner(
                         }
                     },
                     |tid| {
-                        if let Some((d, ())) = table.remove_with(tid, |_| Some(())) {
+                        if let Some((d, stack)) = table.remove_with(tid, |r| {
+                            // SAFETY: inside `remove_with`, the shard's lock is held, and the thread never ran: nothing else takes the stack.
+                            Some(unsafe { r.take_stack() })
+                        }) {
+                            drop(stack); // (after the shard's lock, as the reap does)
                             table.retire(d);
                         }
                     },
@@ -1458,8 +1479,12 @@ fn reap_if_dead(tid: Tid) {
         && !sched().is_in_transit(tid);
     if dead {
         let reaped = reap_thread(tid, true);
-        // (it cannot fail: a failure would leak the thread's stack, so it is loud in a debug build)
-        debug_assert!(reaped, "reap of exited thread {tid} failed");
+        // (a failure would leak the thread's stack, so it is loud in a debug build; the one allowed miss: another hart that switched away from the same thread reaped it
+        // first, so the record is gone)
+        debug_assert!(
+            reaped || with_rec(tid, |_| ()).is_none(),
+            "reap of exited thread {tid} failed"
+        );
     }
 }
 
@@ -1468,6 +1493,10 @@ fn reap_if_dead(tid: Tid) {
 /// before it is let go; then, with no lock, the stack use is noted, the stack freed and the record retired through the epoch (a reader that holds it ends its section
 /// first). `false`: it was not there, was not dead, or someone else reaped it first (two joiners, a joiner and the hart that switched away).
 fn reap_thread(tid: Tid, only_detached: bool) -> bool {
+    debug_assert!(
+        klock::kdomain::domain().is_some(),
+        "a record is retired before the epoch domain exists"
+    );
     let table = tab();
     let taken = table.remove_with(tid, |r| {
         if only_detached && !r.detached {
