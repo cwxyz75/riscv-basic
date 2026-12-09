@@ -406,17 +406,28 @@ impl PiFutexes {
         }
         donate::revoke(d, first, sink);
         // (each waiter's lend moves from the old owner to the new one: its edge ends and is made again, the key with it; a waiter that does not lend to the old
-        // owner is left as it is. The new owner lends to nobody and is not running (it is woken after the hand-over), so the new edges cannot be refused)
-        for t in rec.waiters.iter().copied() {
+        // owner is left as it is. The new owner lends to nobody, but the new edge can still be refused: between the end of the old edge and the making of the new
+        // one a maker below the waiter may have made a chain that is now too long, or the waiter is leaving. Such a waiter has no donation to the owner, which PF1
+        // does not allow of a queued waiter, so it leaves the queue and is woken with `Died` (BAD_STATE), as a waiter whose edge is refused at its lock is)
+        let mut i = 0;
+        while let Some(t) = rec.waiters.get(i).copied() {
             if t == first {
+                i = i.saturating_add(1);
                 continue;
             }
             let ended =
                 donate::revoke_edge(d, t, |o| o.to == old && matches!(o.kind, Kind::Pi(_)), sink);
             if let Some(out) = ended {
-                let made = donate::donate(d, (t, first), out.kind, sink);
-                debug_assert!(made.is_ok(), "a hand-over's edge was refused");
+                if donate::donate(d, (t, first), out.kind, sink).is_err() {
+                    rec.waiters.remove(i);
+                    if let Some(w) = self.waiting.get_mut(&t) {
+                        w.outcome = Some(Outcome::Died);
+                    }
+                    self.to_wake.push(t);
+                    continue;
+                }
             }
+            i = i.saturating_add(1);
         }
         if more {
             rec.owner = first;

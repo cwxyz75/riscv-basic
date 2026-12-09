@@ -735,6 +735,7 @@ pub fn init(boot_prio: Prio) {
             |tid| {
                 if let Some(mut n) = boot_rec.take() {
                     n.value_mut().tid = tid;
+                    pi_reset(&mut n.value_mut().pi, tid, boot_prio);
                     table.insert(tid, n);
                 }
             },
@@ -752,6 +753,7 @@ pub fn init(boot_prio: Prio) {
     }
     let mut idle_node = NodeBox::new(idle_thread);
     idle_node.value_mut().tid = idle0;
+    pi_reset(&mut idle_node.value_mut().pi, idle0, 0);
     table.insert(idle0, idle_node);
     // SAFETY: the one write (see `sched`): `init` runs once, with interrupts off on the boot hart, and no other hart reads `SCHED` until `SCHEDULER_READY` is set.
     unsafe { *addr_of_mut!(SCHED) = Some(sched) };
@@ -819,6 +821,7 @@ pub fn join_scheduler() -> ! {
         }
         let mut node = NodeBox::new(idle);
         node.value_mut().tid = tid;
+        pi_reset(&mut node.value_mut().pi, tid, 0);
         tab().insert(tid, node);
         set_running(tid);
         publish_running_rec(tid);

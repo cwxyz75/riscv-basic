@@ -853,7 +853,7 @@ pub fn donate<G: Graph>(
 }
 
 /// `from` lends to `to` only if it is still in call `call` (DC1: the reader of a request lends from its caller while that call lasts). Nothing changes for a
-/// call that has ended (or a thread that is gone): `Ok`.
+/// call that has ended: `Ok` (a thread that is gone: `NoThread`).
 pub fn donate_for_call<G: Graph>(
     g: &G,
     (from, call): (Tid, u64),
