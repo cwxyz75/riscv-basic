@@ -47,10 +47,14 @@ pub mod path {
     /// evacuation, the charges of freed vectors), the dying VMOs' pages (`drain_dying`) and the pagers' dirty notices (`send_notices`), completed on whichever call is current.
     /// It is the work of other calls, so it is not charged to the path of the call it runs on.
     pub const CALL_TAIL_DRAIN: u16 = SYSCALLS + 12;
+    /// A reclaim or swap-out pass run by a thread that met memory pressure (`calls::reclaim_pass` and `calls::swap_pass`, from `retry_after_reclaim`, a fault's retry,
+    /// `swap_make_room` and the swap wait): the sweep goes over every family's queue and works on other VMOs' pages, so it is not charged to the call's path. The idle
+    /// loop's own passes keep the path `idle`.
+    pub const RECLAIM_PASS: u16 = SYSCALLS + 13;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
 }
-const _: () = assert!(path::CALL_TAIL_DRAIN < path::OTHER_THREAD);
+const _: () = assert!(path::RECLAIM_PASS < path::OTHER_THREAD);
 
 /// The path id of the kernel thread `name` (the label `thread::spawn` and its siblings were given).
 pub fn kthread_path(name: &str) -> u16 {
@@ -197,6 +201,7 @@ impl fmt::Display for PathName {
             path::SERIAL_BRIDGE => "serial_bridge",
             path::SWITCH_REAP => "switch_reap",
             path::CALL_TAIL_DRAIN => "call_tail_drain",
+            path::RECLAIM_PASS => "reclaim_pass",
             path::OTHER_THREAD => "other_kernel_thread",
             _ => return write!(f, "path_{n}"),
         })

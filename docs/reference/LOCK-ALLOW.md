@@ -25,7 +25,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - `Allowed by` is one of `exception 1` to `exception 4` (SCHED-SMP-SPEC (e): 1 a per-hart cache's refill or drain from a shared pool, 2 a background thread's
   own state, 3 a lock per hardware unit, 4 an administrative call), an OD number, or `to go: <item>` for a take that a planned ticket removes. Every
   row has one; an empty cell fails the check. The `to go` rows are the work: `OBJ0` (`to go: OD326`, until the fix plan names its tickets),
-  `VMOSTORE` (`MLK3`), `HEAP`, `KSTACK` and `ENTROPY` (`MLK4`), `TT` (`TTB1`) and `PI` (`TTB2`); `AIA` and
+  `VMOSTORE` (`OMM4`), `HEAP`, `KSTACK` and `ENTROPY` (`MLK4`), `TT` (`TTB1`) and `PI` (`TTB2`); `AIA` and
   `IOMMU` on paths that are not a route change or an I/O domain's own call are `to go: OD326`, as the fix plan names them (LA4's record).
 - The rows' class and path are the census's: a class in upper case, a path as the kernel prints it (`DEBUG_WRITE`, `timer_interrupt`, `SYSCALL_n` for a
   call number with no name, `path_200` and `path_201` for the kernel test `census_path_survives_a_switch`, which `census_reap_has_its_own_path` uses too).
@@ -52,6 +52,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **`PI` on `VMO_CREATE`** (the same run, `ktest`: 2 takes in 18801 entries): as `PI` on `PROCESS_MAP` above, the site is not pinned; `vmo_create` makes no donation of its own.
 - **`IOMMU` on `PROCESS_UNMAP`** (the `ledger-scale` epic gate's run 48221022707 at d18f9ee1, `ktest`'s second boot (two harts, the `ff=` counters near wrap): 1 take in 5180 entries; the same job of run 48195420102 at 60f13e0c had 5180 entries and none). **The site**: `cleanup_dead` (`kernel/src/user/wake.rs`) runs at the tail of the call, in `syscall_special`'s `notify()` after `process_call` (`kernel/src/user/trap.rs`; `notify_with`, `notify_held`), when the last section's end (`collect_wakes`) left `CLEANUP_HINT` set; it buried a device domain whose last handle another thread or a teardown (`run_deferred_teardowns`, `lifecycle.rs`'s `teardown_objects`) let go, and `bury`'s `IoDomain` arm calls `iommu::closed` (`STATE.lock()`, 6.3 step 1). It is the vector-less arm: the same boot has no `AIA` take on the path, which `iommu::vector_closed` would make (`aia::with_irq`). It is the mechanism of the rows of a handful of takes on calls that close nothing (`PROCESS_SELF`, `PORT_UNBIND`, `return_tail`: the lock census record's `AIA` and `IOMMU` row; `OBJECT_WAIT` and `PORT_WAIT_MANY` in its per-path table; LA4's S13), a two-hart race that no run had reached on this call. **It pre-dates the epic**: `bury`'s `IoDomain` arm, `cleanup_dead`, `CLEANUP_HINT`, `notify`, `syscall_special`'s call arm, `iommu::closed` and `process_unmap_call` are the same on `main` (the epic's diff from `main` changes none of them; `bury`'s job, exception and interrupt arms moved into `bury_in_state`, this one did not). It goes with ODV1 (OD330 (1): `bury`'s device arms queued to a kernel thread), as `to go: OD326`.
 - **`FRAME` since MLK1** (OD315 (1)): a frame record is changed by compare-and-swap and a frame operation is a stretch with interrupts off, so no call, fault, wake, switch or interrupt takes `FRAME`: the 68 rows of the calls and tails are gone, and the Sites row went from 41 to 6 (the lock's own `lock` and `try_lock` in `kmem.rs`, boot's `init` and `size_for`, and the audit's `kmem::audit_frames`). **What is kept**: `DEBUG_STAT` (exception 4: the frame ledger's audit, `debug_stat` 230, stops the other harts (`quiesce`) and takes `FRAME` once; the leak oracle (`kmem::free_frames_accounted`) takes none, its terms being under the slot lock and `HEAP`), `idle` (exception 2: the debug build's audit that the idle loop runs when every sixteenth teardown asks, `ledger::debug_audit_if_asked`, `thread.rs`; the gate's boots are debug builds, so the take is real), `collector` (exception 2: a background thread's sweep may end in a frame operation under the audit's wait; ODL3 prunes it if the gate never shows it), and `boot` and `other_kernel_thread` (OD328). A take of `FRAME` on any other path is a defect of MLK1.
+- **`VMOSTORE` since MLK3** (OD315 (4), OD347): the families are in a table read under the epoch, a tag comes from the hart's cache (its refill takes `SLOTLIST`), a pin is an atomic count, and a section's end queues a family for the drain, the notices, the reclaim or the swap sweep by a lock-free push; the 60 rows of calls, faults and tails are gone, and the Sites row went from 22 to 7. **What is kept**: `call_tail_drain` (`to go: OMM4`: the drain and the notices pop the queues under `STORE` until the memory worker takes them), `reclaim_pass` (exception 2: `calls::reclaim_pass` and `swap_pass` of a thread that met memory pressure (`retry_after_reclaim`, a fault's retry, `swap_make_room`, the swap wait), a path of their own, `census::path::RECLAIM_PASS`, so that other VMOs' work is not charged to the call; its `OBJ0` takes are `to go: OMM4`), `idle` and `collector` (exception 2: the idle loop's passes and the collector's sweeps pop the queues), `DEBUG_STAT` (exception 4: the audit and `each_family` are administrative), and `boot` and `other_kernel_thread` (OD328). The teardown's own `drain_dying` runs under `call_tail_drain`, as `cow_sync`'s does. A take of `VMOSTORE` on any other path is a defect of MLK3.
 - **`PALLOC` since MLK2** (OD315 (2), OD346): user pages, page-table frames, the I/O page tables' frames and a DMA VMO's frames (the frame database's order-0 path, `kmem::KernelLeaf`) go through the hart's frame cache, so the leaf's lock is taken only to refill or drain it, which is the refill column; the 61 rows of calls, faults and tails are gone. **What is kept**: `IODOMAIN_CREATE` (exception 4: a domain's second-stage root is one `alloc_contiguous(4)`, `ksys/src/iodomain.rs`, a driver's DMA setup, owner answer 8), `DEBUG_STAT` (exception 4: `debug_stat` is administrative, OD330 (2)), `idle` and `collector` (exception 2: the idle loop's passes, trims and debug audit, and the collector's sweep; ODL3 prunes either if the gate never shows it), and `boot` and `other_kernel_thread` (OD328). A LARGE VMO's 2 MiB block (`kmem::KernelLeaf::alloc_contiguous` of 512 frames, bracketed by `census::refill_begin` and `refill_end`) is a batch under exception 1 (SCHED-SMP-SPEC (k)), so `VMO_CREATE` keeps no row. A heap run above order 4 and the class-N floor's settings (`kmem::run_take`, `set_heap_drawn`) are the heap's (`MLK4`). While frames are tight (T255) the frames go straight to or from the leaf, and a take of `PALLOC` outside a refill is seen on any path: a gate that shows one outside `exhaust` is a defect of MLK2.
 - **`HEAP` on `device_interrupt` and `timer_interrupt`**: the trap's tail runs `heap::service` (`trap.rs`: `external_trap`, `ipi_trap`, the timer's kernel-code branch), which calls `heap::rebalance_headroom` (`kernel/src/heap.rs`) when the headroom wants it: it took `JOBS` once (`kmem::jobs`; the class is gone since LGS3, OD342) and `HEAP` twice (`at_jobs` inside it and `with_heaps`). Run 47968164690 saw it on `device_interrupt` (`JOBS` 1, `HEAP` 2); `timer_interrupt` is the same call. Since LGS2 (OD341) the rebalance takes neither (the account and the commit are the machine's atomics; only `PALLOC`, for the leaf's floor). The `HEAP` rows go with `MLK4`, on its census.
 - The first list was made from the checkpoint smoke of `epic/lock-audit` (run 47959426214: eleven kernel jobs, twelve boots of the suite and the kernel-only
@@ -222,6 +223,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `other_kernel_thread` | to go: OD326 |
 | OBJ0 | `page_fault_full` | to go: OD326 |
 | OBJ0 | `page_fault_quiet` | to go: OD326 |
+| OBJ0 | `reclaim_pass` | to go: OMM4 |
 | OBJ0 | `return_tail` | to go: OD326 |
 | OBJ0 | `timer_interrupt` | to go: OD326 |
 | COLLECTOR | `CHANNEL_CREATE` | exception 2 |
@@ -258,72 +260,13 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | AIA | `device_interrupt` | to go: OD326 |
 | AIA | `page_fault_full` | to go: OD326 |
 | AIA | `return_tail` | to go: OD326 |
-| VMOSTORE | `CHANNEL_CREATE` | to go: MLK3 |
-| VMOSTORE | `CHANNEL_READ` | to go: MLK3 |
-| VMOSTORE | `CHANNEL_WRITE` | to go: MLK3 |
-| VMOSTORE | `DEBUG_STAT` | to go: MLK3 |
-| VMOSTORE | `DEBUG_WRITE` | to go: MLK3 |
-| VMOSTORE | `EVENT_CREATE` | to go: MLK3 |
-| VMOSTORE | `FUTEX_WAIT` | to go: MLK3 |
-| VMOSTORE | `HANDLE_CLOSE` | to go: MLK3 |
-| VMOSTORE | `HANDLE_DUPLICATE` | to go: MLK3 |
-| VMOSTORE | `IODOMAIN_DESTROY` | to go: MLK3 |
-| VMOSTORE | `IODOMAIN_MAP` | to go: MLK3 |
-| VMOSTORE | `IODOMAIN_UNMAP` | to go: MLK3 |
-| VMOSTORE | `JOB_KILL` | to go: MLK3 |
-| VMOSTORE | `OBJECT_GET_INFO` | to go: MLK3 |
-| VMOSTORE | `OBJECT_SET_NAME` | to go: MLK3 |
-| VMOSTORE | `OBJECT_SIGNALS` | to go: MLK3 |
-| VMOSTORE | `OBJECT_WAIT` | to go: MLK3 |
-| VMOSTORE | `PAGER_CREATE_VMO` | to go: MLK3 |
-| VMOSTORE | `PAGER_FAIL` | to go: MLK3 |
-| VMOSTORE | `PAGER_QUERY_DIRTY` | to go: MLK3 |
-| VMOSTORE | `PAGER_SUPPLY` | to go: MLK3 |
-| VMOSTORE | `PAGER_WRITEBACK_BEGIN` | to go: MLK3 |
-| VMOSTORE | `PAGER_WRITEBACK_DONE` | to go: MLK3 |
-| VMOSTORE | `PORT_BIND` | to go: MLK3 |
-| VMOSTORE | `PORT_CREATE` | to go: MLK3 |
-| VMOSTORE | `PORT_UNBIND` | to go: MLK3 |
-| VMOSTORE | `PORT_WAIT_MANY` | to go: MLK3 |
-| VMOSTORE | `PROCESS_CLONE_REGION` | to go: MLK3 |
-| VMOSTORE | `PROCESS_CREATE` | to go: MLK3 |
-| VMOSTORE | `PROCESS_EXIT` | to go: MLK3 |
-| VMOSTORE | `PROCESS_KILL` | to go: MLK3 |
-| VMOSTORE | `PROCESS_MAP` | to go: MLK3 |
-| VMOSTORE | `PROCESS_MAP_INFO` | to go: MLK3 |
-| VMOSTORE | `PROCESS_PROTECT` | to go: MLK3 |
-| VMOSTORE | `PROCESS_SELF` | to go: MLK3 |
-| VMOSTORE | `PROCESS_START` | to go: MLK3 |
-| VMOSTORE | `PROCESS_UNMAP` | to go: MLK3 |
-| VMOSTORE | `RESOURCE_DTB` | to go: MLK3 |
-| VMOSTORE | `SOCKET_CREATE` | to go: MLK3 |
-| VMOSTORE | `SOCKET_READ` | to go: MLK3 |
-| VMOSTORE | `SOCKET_WRITE` | to go: MLK3 |
-| VMOSTORE | `SWAP_ATTACH` | to go: MLK3 |
-| VMOSTORE | `SWAP_DONE` | to go: MLK3 |
-| VMOSTORE | `THREAD_EXIT` | to go: MLK3 |
-| VMOSTORE | `THREAD_SPAWN` | to go: MLK3 |
-| VMOSTORE | `THREAD_YIELD` | to go: MLK3 |
-| VMOSTORE | `VMO_COMMIT` | to go: MLK3 |
-| VMOSTORE | `VMO_CREATE` | to go: MLK3 |
-| VMOSTORE | `VMO_CREATE_CHILD` | to go: MLK3 |
-| VMOSTORE | `VMO_CREATE_DMA_IN` | to go: MLK3 |
-| VMOSTORE | `VMO_CREATE_PHYSICAL` | to go: MLK3 |
-| VMOSTORE | `VMO_DECOMMIT` | to go: MLK3 |
-| VMOSTORE | `VMO_READ` | to go: MLK3 |
-| VMOSTORE | `VMO_SET_SIZE` | to go: MLK3 |
-| VMOSTORE | `VMO_WRITE` | to go: MLK3 |
+| VMOSTORE | `DEBUG_STAT` | exception 4 |
 | VMOSTORE | `boot` | OD328 |
-| VMOSTORE | `call_tail_drain` | to go: MLK3 |
-| VMOSTORE | `collector` | to go: MLK3 |
-| VMOSTORE | `fp_trap` | to go: MLK3 |
-| VMOSTORE | `idle` | to go: MLK3 |
+| VMOSTORE | `call_tail_drain` | to go: OMM4 |
+| VMOSTORE | `collector` | exception 2 |
+| VMOSTORE | `idle` | exception 2 |
 | VMOSTORE | `other_kernel_thread` | OD328 |
-| VMOSTORE | `page_fault_full` | to go: MLK3 |
-| VMOSTORE | `page_fault_quiet` | to go: MLK3 |
-| VMOSTORE | `return_tail` | to go: MLK3 |
-| VMOSTORE | `IODOMAIN_GRANT_VECTOR` | to go: MLK3 |
-| VMOSTORE | `IODOMAIN_CREATE` | to go: MLK3 |
+| VMOSTORE | `reclaim_pass` | exception 2 |
 | PI | `CHANNEL_CALL` | to go: TTB2 |
 | PI | `CHANNEL_READ` | to go: TTB2 |
 | PI | `CHANNEL_WRITE` | to go: TTB2 |
@@ -725,7 +668,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `with_caller`, `with_caller_opt`, `range_section`, `reclaim_section`, `large_section_asking`, `copy_section`, `in_process`, `in_process_mem`, `in_process_mem_no_table`, `enter@kernel/src/user/fence.rs`, `.obj@ksys/src/iodomain.rs`, `.obj_iommu@ksys/src/iodomain.rs` | 324 |
 | COLLECTOR | `PASS.lock@kernel/src/user/collector.rs`, `with_pass` | 4 |
 | AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 20 |
-| VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 22 |
+| VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 7 |
 | PI | `PI.lock@kernel/src/thread.rs`, `PI.try_lock@kernel/src/thread.rs`, `pi_op@kernel/src/thread.rs`, `thread::pi_op`, `pi_op_changes` | 18 |
 | TT | `KERNEL.lock@kernel/src/thread.rs`, `KERNEL.try_lock@kernel/src/thread.rs`, `kernel@kernel/src/thread.rs`, `self.table.lock@kernel/src/thread.rs`, `.table@kcore/src/sched_smp.rs`, `thread::wait_until`, `wait_until@kernel/src/thread.rs` | 44 |
 | KSTACK | `SLOTS.lock@kernel/src/kstack.rs`, `slots@kernel/src/kstack.rs`, `KPT.lock`, `KASPACE.lock` | 26 |

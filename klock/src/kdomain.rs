@@ -172,6 +172,13 @@ pub(crate) fn retire_erased(e: crate::ptab::Erased) {
     ));
 }
 
+/// Retire a block of any type by its address and the function that frees it (MLK3: a VMO family's cell): freed when no reader can hold it (at once with
+/// no domain installed). As [`retire_block`]; `drop` is called once, with `ptr`, from a safe point or a refused retire's reclaim.
+#[track_caller]
+pub fn retire_raw(ptr: usize, drop: unsafe fn(usize)) {
+    retire_erased(crate::ptab::Erased::new(ptr, drop));
+}
+
 /// Retire an object slot whose object was destroyed (it is published not live and its generation moved on): it reaches the slot sink on the hart that
 /// reclaims it, two epochs later. `false` (nothing retired: the caller gives the slot back at once) when no domain or no sink is installed.
 #[track_caller]

@@ -2154,6 +2154,10 @@ pub fn exit() -> ! {
     // (and its record goes here, with any room it kept: the stack `reschedule` would carry it on is never resumed, OD285 (11))
     let owed = crate::percpu::owed(|_, o| core::mem::take(o));
     debug_assert!(!owed.is_pending(), "a thread ends owing a copy sync");
+    // (a pager need it left and never took goes with it: the count of needs held goes down)
+    if owed.has_need() {
+        crate::vmofam::need_dropped();
+    }
     // (a wait for a drain may still be owed here, by a thread that left a VMO dying and could not finish the drain, a caller holding the big lock: it
     // goes with the record, and the VMO is not lost: it stays on the drains list under `DRAIN_PENDING`, which the next full-path `cow_sync` drains)
     drop(owed);
