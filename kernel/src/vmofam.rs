@@ -825,6 +825,11 @@ fn tell_store(at: CellPtr, wants: [bool; QUEUES], empty: bool, to_slot: Option<P
         // the family has gone: its tag is never valid again (CNT1)
         table().remove_family(cell);
         FAMILIES.fetch_sub(1, Ordering::Relaxed);
+        if (Q_NOTICE..=Q_SWAP).any(|q| cell.hdr.queued(q)) {
+            // (its places on the queues are given back by the next drain step)
+            DEAD_QUEUED.store(true, Ordering::Release);
+            hint(Q_DRAIN).store(true, Ordering::SeqCst);
+        }
         return true;
     }
     false
@@ -857,6 +862,33 @@ fn pop_queue(q: usize, st: &mut Store) -> Option<CellPtr> {
         h.store(true, Ordering::SeqCst);
     }
     None
+}
+
+/// Families that went (their cells are dead) while on a queue: their places are given back by the next `drain_step`, which finds nothing to drain.
+static DEAD_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Give back the places dead families hold on the notice, reclaim and swap queues (`VMOSTORE` held): each queue's families are taken once, a dead one's
+/// pin goes (the cell is freed through the epoch when it was the last), a live one is queued again, at the back.
+fn scrub_dead(st: &mut Store) {
+    for q in [Q_NOTICE, Q_RECLAIM, Q_SWAP] {
+        let Some(queue) = QUEUE.get(q) else {
+            continue;
+        };
+        let mut first = true;
+        // (a batch is what the first pop takes off the stack; the families put back go to the stack and are the next batch's)
+        while first || st.private.get(q).is_some_and(|p| !p.is_empty()) {
+            first = false;
+            let Some(c) = pop_one(q, st) else {
+                break;
+            };
+            // SAFETY: popped from a queue: its pin is ours.
+            let cell = unsafe { c.cell() };
+            if !cell.hdr.is_dead() {
+                let _ = queue.push(cell, q);
+            }
+            unpin(c);
+        }
+    }
 }
 
 /// The next family of queue `q`, with no hint touched (`pop_queue`, `drain_step`).
@@ -989,6 +1021,11 @@ pub fn drain_step(budget: usize) -> bool {
                 // count: the flag stays up, and the caller looks again, until it is done)
                 if DRAINS_IN_FLIGHT.load(Ordering::Acquire) != 0 {
                     return true;
+                }
+                // (the families that went while they were on a queue give their places back: a sweep that never comes, with no memory pressure, must not
+                // keep their cells)
+                if DEAD_QUEUED.swap(false, Ordering::AcqRel) {
+                    scrub_dead(st);
                 }
                 // (lowered, then the queue looked at again: a family pushed meanwhile raises it again, or is seen here)
                 kcore::aspace::DRAIN_PENDING.store(false, Ordering::SeqCst);

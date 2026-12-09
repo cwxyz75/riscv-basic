@@ -393,3 +393,4 @@ kernel/src/vmofam.rs	00b14a395cac	ok	MLK3 sum: the frame ledger's audit stopped 
 kernel/src/vmofam.rs	9a4d44b85076	ok	MLK3 vmo_count: the cell is pinned by Famtab::each for the closure's length
 kernel/src/vmofam.rs	0e3c0e451800	ok	MLK3 each_family: the cell is pinned by Famtab::each for the closure's length; its lock is then taken like any section's
 kernel/src/vmofam.rs	86447c9c4f3c	ok	MLK3 swap_mark_all_due: the cell is pinned by Famtab::each for the closure's length
+kernel/src/vmofam.rs	23f4da236bf9	ok	MLK3 scrub_dead: the cell was popped from a queue, whose pin is the caller's until its unpin; reads the header only
