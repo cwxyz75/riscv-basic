@@ -39706,7 +39706,7 @@ fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
         image_footprint(&image)? + extra_pages
     };
     let j = job(root, u64::MAX, u64::MAX, pages)?;
-    let (_fsd, mut fsroot, _bi) = start_memfsd()?;
+    let (fsd, mut fsroot, _bi) = start_memfsd()?;
     let slash = fsroot.clone_conn(RO_DIR).map_err(|e| msg_e(e, line!()))?;
     let dot = fsroot
         .open(b"tmp", pfl::DIRECTORY, RW_DIR)
@@ -39729,6 +39729,13 @@ fn ctest_fork_case(which: &[u8], extra_pages: u64) -> Result<i64, Detail> {
     job_settled(j, R::Processes, 0)?;
     job_is(j, R::Threads, 0)?;
     job_is(j, R::Pages, 0)?;
+    // (the connections the program opened to the file server (`rt::fs::open`: a channel it made, so charged to this job) have their server end in the
+    // server, which lets it go when it sees the program's end close, on its own hart and in its own time: a charge the job is credited for when the server
+    // lets go, not when the program ends. So the server is ended and its TERMINATED waited for, the event after which every end it held is credited, and the
+    // job's kernel bytes are read then: still exactly 0, no waiting loop; 512 read here before was one such end, `fork_shares_file_offsets`, the one case
+    // that opens a file)
+    sys::process_kill(fsd, 0);
+    wait_ended(fsd, 20_000)?;
     job_is(j, R::KernelBytes, 0)?;
     sys::handle_close(j);
     sys::handle_close(root);
