@@ -46,11 +46,12 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - SLOTGROW, SLOTLIST (exception 1) and COLLECTOR (exception 2) also have rows for every creating call that the code already lets reach them, whether or not the checkpoint run did (`is_creating` in `trap.rs` for the collector's help; every call that allocates a slot for the others).
 - **`switch_reap`** (a path of its own, `census::path::SWITCH_REAP`): the work a context switch does after it, on whichever thread resumed: `thread::switch_done` (the scheduler's home lookup, `home_of`, a lock-free read since TTB1) and `thread::reap_prev`, which frees the detached thread the hart replaced (`reap_if_dead`, `drop_reaped`, the drop of its `KThread`). Run 47968164690 of the epic PR #910 charged the reap to the path of the resumed thread (`KSTACK` on `PROCESS_CREATE`, `PROCESS_UNMAP` and `PROCESS_EXIT` in three jobs), so a take of the switch looked like a take of a system call. Its takes, by reading the code: `TT`, one shard's lock, only where a detached thread that has exited is removed (`reap_thread`: the check that asks whether there is one is an epoch read of the thread's record and takes none, TTB1, OD315 (8)); since MLK4 `Drop for KStack` gives the slot to the hart's cache and takes no `KSTACK` (a drain of a full cache is the refill column). The blocks it frees are small (a thread's table node and context are under the heap's 2048-byte slab limit, `slab::MAX_SMALL`: `KERNEL_THREAD_BYTES` is 1024 for both), so they go to the hart's magazine and `HEAP` and `PALLOC` are taken only in a drain, which is the refill column. The `TT` row stays as the reap's own take (OD315 (8)); the `KSTACK` row went with `MLK4`.
 - **`call_tail_drain`** (a path of its own, `census::path::CALL_TAIL_DRAIN`): the deferred work at the tail of a call or fault, which is other calls' work run on whichever call is current: `iommu::drain` (`kernel/src/arch/riscv64/iommu.rs`: the destructions a close began, the moves of a hart's evacuation, the charges of freed vectors; also run at the end of a teardown), and in `calls::cow_sync` `drain_dying` (the pages of VMOs that other calls closed, `vmofam::drain_step`) and `send_notices` (the pagers' dirty hints). `copy_sync` is the thread's own copies and stays on the call's path. Run 47968164690 (the epic PR #910) found these takes on call paths (`IOMMU` and `AIA` on `VMO_READ`, `VMOSTORE` on `JOB_CREATE`; the `VMOSTORE` takes on `IODOMAIN_GRANT_VECTOR` are the call's own, below). Rows by class, with the site: `OBJ0` (`Kenv::obj`, `obj_iommu`, `irq`, `irq_iommu` in `iommu.rs`: `user::with_caller` and `with_caller_opt`), `AIA` (`Kenv::irq`, `irq_iommu`: `aia::with_irq`), `IOMMU` (`Kenv::locked`, `LazyIommu`, the `STATE.lock()` that ends `drain`), `VMOSTORE` (`Kenv::obj`, `mem`: `vmofam::Session::call`; `vmofam::drain_step`'s `STORE.lock()`), `FRAME` (`Kenv::frame`, `iommu`, the sessions' tails: its rows went with MLK1, which made the frame operations a lock-free view, `kmem::frame_ops`), `HEAP` (`heap::at_jobs` under every `kmem::jobs` and `heap::at_section_end` at a session's end: since LGS2, OD341, neither takes `HEAP`, `debug_stat` 354; the rows went with `MLK4`), `PALLOC` (the frames those and the drain give back: `kmem::set_heap_drawn`, `frame_free_sole`), and `TT` (`thread::pick_next`: a switch inside the drain, at the end of the outermost `bkl::section` of `with_caller_opt` or at `Kenv::relax`'s `irq::window`). `HEAP`, `PALLOC` and `TT` were seen by a local one-hart kernel-only boot of this change (150, 625 and 46 takes on 237 entries) before the rows were written; the rest are from reading the code, as the epic's first list was not (so they are the first to prune in LA7). They go with OD326 (the drain under `OBJ0`) or the class's item. The take pre-dates the epic (IOMMU6, IOMMU7).
+- **The shared work every call can run, since ORG5** (obj0-registry, OD337 (2); amendments (g) and (j)): four census paths, entered with `census::enter_off` and left with `census::set_path_off` (no lock, take or behaviour changes; no preemption point is added). **Trap paths of (g)**: `fp_slow` (`census::path::FP_SLOW`: `fp::entry_save`'s and `return_to_user_with`'s `bkl::lock` branches, the save of another thread's state from the unit and the claim of the thread's own) and `return_tail` (the slow return, `activate_current_slow`, wherever it runs: at the end of every full-path call and fault, not only from `user::return_tail`; the quick way takes no lock and stays on the caller's path). **Shared work under (j)**: `thread_end` (`THREAD_END`: `lifecycle::leave`, with the teardown of its process, and `wake::run_deferred_teardowns`: the end of a thread and of a process a kill made, not the work of the call the thread was in; a call's own prefix, `process_exit`'s and `process_kill`'s marks, stays on the call's path) and `object_cleanup` (`OBJECT_CLEANUP`: `wake::notify_cleaning`, which runs `notify_held` (`cleanup_dead`, the pager reap) and `cleanup_dead` under `bkl::ensure`, so `OBJ0`'s acquisition is on the path, and every arm of `bury`, which runs only inside them; the burial's `iommu::closed`, `iommu::vector_closed` and `aia::release` are its `IOMMU` and `AIA` takes). `notify_held`'s takes were on `call_tail_drain` before; they are on `object_cleanup` now. **The rows moved with the work**: `OBJ0` on `fp_slow` (`to go: OLF2`), `thread_end` (`to go: OLF3`) and `object_cleanup` (`to go: OLF4`: the last arm owner, the exception arm; ODV3, OMM1 and OLF3 take their arms' sections out before it); `AIA` and `IOMMU` on `object_cleanup` are **OD337's quarantine** (`exception 3, OD337`: the destroyer's step 1 of IOMMU-SPEC 6.3 for a device domain, a vector and a wired interrupt, run at once on the destroyer's path), kept for good, and they replace the 32 rows of those two classes on `CHANNEL_READ`, `HANDLE_CLOSE`, `HANDLE_DUPLICATE`, `JOB_KILL`, `OBJECT_GET_INFO`, `OBJECT_SIGNALS`, `PORT_CREATE`, `PORT_UNBIND`, `PORT_WAIT_MANY`, `PROCESS_EXIT`, `PROCESS_KILL`, `PROCESS_MAP`, `PROCESS_SELF`, `collector`, `page_fault_full` and `return_tail`. The four `OBJ0` rows of `THREAD_YIELD`, `THREAD_INTERRUPT`, `THREAD_RESUME` and `THREAD_SUSPEND` went the same way. What is **not** moved is the call's own: a wait for the page its own copy needs, a walk's fence and the thread's own copy sync stay on the call's path (ORG4 and the memory epics). The suite's `incidental_work_has_its_own_paths` (with `census_noise()`) and the kernel test `census_paths_restore_the_tag` check it.
 - **`VMOSTORE` on `IODOMAIN_GRANT_VECTOR`** is on the call's own path, not `call_tail_drain`'s: the call ends in `settle_vectors`, which runs `drain_destructions`, `finish_destroy` and `e.mem` (`vmofam::Session::call`, which can take `STORE`) inside the call (`ksys/src/iodomain.rs`; `move_vector_here`'s `settle_moves` likewise). That is other calls' deferred work done in this call, outside the drain's tag: LA7 should weigh giving it the drain's path. The epic gate's run 47975120325 (smoke a, PR #910 at 17496747) found it, 6 takes in 177 entries, with `call_tail_drain` already in place. It pre-dates the epic (IOMMU6).
 - **`UART` on `other_kernel_thread`** (the `thread-tables` epic's hand-started smoke, run 48346991268, job `kernel (smoke b)`, four harts: 1 take in 513 entries; the previous smoke b, run 48336487894, had none, and shows no `##PAUSE` line). **The site**: the kernel timing probe (`kernel/src/sched_tests.rs`, `realtime_thread_stays_responsive_under_load`) runs on a self-test kernel thread and prints `##PAUSE <test> hart <h> late <us> us` through `pause::report` (`kernel/src/pause.rs`, `console::Console`, so `with_uart`) when a pause of the host covered one of its windows; the failing run's serial output has exactly one such line (`##PAUSE realtime_thread_stays_responsive_under_load hart 0 late 12005 us`), the only kernel-thread print in it that the previous run lacks. A host stall on the CI runner, so it comes or not by the runner's load. **It pre-dates the epic**: `pause::report` and the probe are untouched by TTB1 (the epic's diff adds no print on a kernel thread's path), and a self-test's own kernel thread is the `OD328` class above. The row is `OD328`, not an exception 3 row (the UART is a hardware unit's lock, exception 3, on the paths that are the console's own).
 - **The device-domain calls' memory session** (epic gate run 47978350237 on PR #910: `VMOSTORE` on `IODOMAIN_CREATE`, 6 takes in 128 entries; `HEAP` on `IODOMAIN_UNMAP`, 1 in 21). In `kernel/src/arch/riscv64/iommu.rs`, `Kenv::obj` and `Kenv::mem` open a memory session (`vmofam::Session::call`, which can take `STORE`; `HEAP` at the session's end), and `Kenv::irq` and `irq_iommu` take the lazy ledger (`kmem::lazy_jobs`; `HEAP` through `heap::at_jobs`, which takes none since LGS2: the rows stay for `MLK4`'s census). Rows for the calls whose code (`ksys/src/iodomain.rs`) uses those: `VMOSTORE` on `IODOMAIN_CREATE` (`e.obj`, `e.mem`); `HEAP` on `IODOMAIN_MAP` (`e.obj`, `e.mem`), `IODOMAIN_UNMAP` (`e.obj`; `e.mem` through `unmap_in`, `settle_pending`, `release`) and `IODOMAIN_GRANT_VECTOR` (`e.irq_iommu`, `e.irq`). Calls that use only `obj_iommu` (`iodomain_fault_read`) or only `e.irq` with no charge are not given rows on this reading. The takes pre-date the epic (IOMMU6, IOMMU7).
 - **`IOMMU` on `PROCESS_UNMAP`** (the `ledger-scale` epic gate's run 48221022707 at d18f9ee1, `ktest`'s second boot (two harts, the `ff=` counters near wrap): 1 take in 5180 entries; the same job of run 48195420102 at 60f13e0c had 5180 entries and none). **The site**: `cleanup_dead` (`kernel/src/user/wake.rs`) runs at the tail of the call, in `syscall_special`'s `notify()` after `process_call` (`kernel/src/user/trap.rs`; `notify_with`, `notify_held`), when the last section's end (`collect_wakes`) left `CLEANUP_HINT` set; it buried a device domain whose last handle another thread or a teardown (`run_deferred_teardowns`, `lifecycle.rs`'s `teardown_objects`) let go, and `bury`'s `IoDomain` arm calls `iommu::closed` (`STATE.lock()`, 6.3 step 1). It is the vector-less arm: the same boot has no `AIA` take on the path, which `iommu::vector_closed` would make (`aia::with_irq`). It is the mechanism of the rows of a handful of takes on calls that close nothing (`PROCESS_SELF`, `PORT_UNBIND`, `return_tail`: the lock census record's `AIA` and `IOMMU` row; `OBJECT_WAIT` and `PORT_WAIT_MANY` in its per-path table; LA4's S13), a two-hart race that no run had reached on this call. **It pre-dates the epic**: `bury`'s `IoDomain` arm, `cleanup_dead`, `CLEANUP_HINT`, `notify`, `syscall_special`'s call arm, `iommu::closed` and `process_unmap_call` are the same on `main` (the epic's diff from `main` changes none of them; `bury`'s job, exception and interrupt arms moved into `bury_in_state`, this one did not). It goes with ODV1 (OD330 (1): `bury`'s device arms queued to a kernel thread), as `to go: OD326`.
-- **`THREAD_INTERRUPT`, `THREAD_RESUME` and `THREAD_SUSPEND` since TTB3** (OD351): the three calls are hot calls (`kernel/src/user/hot.rs`: `thread_suspend_hot`, `thread_resume_hot`, `thread_interrupt_hot`) and take no `OBJ0`; the full-path versions (`calls.rs`) remain for the fall-back and still take it, so their three rows are relabelled `to go: ORG5` and **not removed**: until ORG5 the slow return, the FP slow save and a killed thread's end still run on whatever call is current and a gate boot with a kill or a pending register write can show them. The Sites row of `OBJ0` fell from 323 to 312: `thread_interrupt`'s and the suspend and resume calls' sections, `quiet_sleep`'s `bkl::lock`, `apply_pending_regs`'s `any_state`, and the `with_state` of `take_interrupt`, `interrupted_now`, `suspended_now` and `suspend_blocks`. `THREAD` is the thread's own lock (`klock::Class::Thread`, instance the thread id): one per thread, so it is in the census's per-instance group.
+- **`THREAD_INTERRUPT`, `THREAD_RESUME` and `THREAD_SUSPEND` since TTB3** (OD351): the three calls are hot calls (`kernel/src/user/hot.rs`: `thread_suspend_hot`, `thread_resume_hot`, `thread_interrupt_hot`) and take no `OBJ0`; the full-path versions (`calls.rs`) remain for the fall-back and still take it, so their three rows are relabelled `to go: ORG5` and **not removed**: until ORG5 the slow return, the FP slow save and a killed thread's end still run on whatever call is current and a gate boot with a kill or a pending register write can show them. The Sites row of `OBJ0` fell from 323 to 312: `thread_interrupt`'s and the suspend and resume calls' sections, `quiet_sleep`'s `bkl::lock`, `apply_pending_regs`'s `any_state`, and the `with_state` of `take_interrupt`, `interrupted_now`, `suspended_now` and `suspend_blocks`. `THREAD` is the thread's own lock (`klock::Class::Thread`, instance the thread id): one per thread, so it is in the census's per-instance group. **Since ORG5 (OD337) their rows are gone**, with `THREAD_YIELD`'s: the work that landed on these calls' paths has paths of its own (the next bullet).
 - **`FRAME` since MLK1** (OD315 (1)): a frame record is changed by compare-and-swap and a frame operation is a stretch with interrupts off, so no call, fault, wake, switch or interrupt takes `FRAME`: the 68 rows of the calls and tails are gone, and the Sites row went from 41 to 6 (the lock's own `lock` and `try_lock` in `kmem.rs`, boot's `init` and `size_for`, and the audit's `kmem::audit_frames`). **What is kept**: `DEBUG_STAT` (exception 4: the frame ledger's audit, `debug_stat` 230, stops the other harts (`quiesce`) and takes `FRAME` once; the leak oracle (`kmem::free_frames_accounted`) takes none, its terms being under the slot lock and `HEAP`), `idle` (exception 2: the debug build's audit that the idle loop runs when every sixteenth teardown asks, `ledger::debug_audit_if_asked`, `thread.rs`; the gate's boots are debug builds, so the take is real), `collector` (exception 2: a background thread's sweep may end in a frame operation under the audit's wait; ODL3 prunes it if the gate never shows it), and `boot` and `other_kernel_thread` (OD328). A take of `FRAME` on any other path is a defect of MLK1.
 - **`VMOSTORE` since MLK3** (OD315 (4), OD347): the families are in a table read under the epoch, a tag comes from the hart's cache (its refill takes `SLOTLIST`), a pin is an atomic count, and a section's end queues a family for the drain, the notices, the reclaim or the swap sweep by a lock-free push; the 60 rows of calls, faults and tails are gone, and the Sites row went from 22 to 7. **What is kept**: `call_tail_drain` (`to go: OMM4`: the drain and the notices pop the queues under `STORE` until the memory worker takes them), `reclaim_pass` (exception 2: `calls::reclaim_pass` and `swap_pass` of a thread that met memory pressure (`retry_after_reclaim`, a fault's retry, `swap_make_room`, the swap wait), a path of their own, `census::path::RECLAIM_PASS`, so that other VMOs' work is not charged to the call; its `OBJ0` takes are `to go: OMM4`), `idle` and `collector` (exception 2: the idle loop's passes and the collector's sweeps pop the queues), `DEBUG_STAT` (exception 4: the audit and `each_family` are administrative), and `boot` and `other_kernel_thread` (OD328). The teardown's own `drain_dying` runs under `call_tail_drain`, as `cow_sync`'s does. A take of `VMOSTORE` on any other path is a defect of MLK3.
 - **`PALLOC` since MLK2** (OD315 (2), OD346): user pages, page-table frames, the I/O page tables' frames and a DMA VMO's frames (the frame database's order-0 path, `kmem::KernelLeaf`) go through the hart's frame cache, so the leaf's lock is taken only to refill or drain it, which is the refill column; the rows of the user-memory calls, faults and tails that took it per frame are gone; the rows that stayed `to go: MLK4` were the heap's takes, which went with MLK4 (the bullet below). **What is kept**: `IODOMAIN_CREATE` (exception 4: a domain's second-stage root is one `alloc_contiguous(4)`, `ksys/src/iodomain.rs`, a driver's DMA setup, owner answer 8), `DEBUG_STAT` (exception 4: `debug_stat` is administrative, OD330 (2)), `idle` and `collector` (exception 2: the idle loop's passes, trims and debug audit, and the collector's sweep; ODL3 prunes either if the gate never shows it), and `boot` and `other_kernel_thread` (OD328). A LARGE VMO's 2 MiB block (`kmem::KernelLeaf::alloc_contiguous` of 512 frames, bracketed by `census::refill_begin` and `refill_end`) is a batch under exception 1 (SCHED-SMP-SPEC (k)), so `VMO_CREATE` keeps no row. A heap run above order 4 and the class-N floor's settings (`kmem::run_take`, `run_give`, `set_heap_drawn`) are the heap's (`MLK4`): the kernel allocations over 2 KiB that ran under `HEAP` on a path take `PALLOC` on the same path, so every call, fault and tail path with a `HEAP` row has a `PALLOC` row `to go: MLK4`, put back by the red smoke of run 48254978816 (MLK2 had removed them with the per-frame rows, and the heap's runs were not yet gone). MLK4 removed them with the `HEAP` rows (the heap's runs of orders 0 to 4 come from the hart's cache, and a run above order 4 is a batch of one in the refill column). While frames are tight (T255) the frames go straight to or from the leaf, the cache emptied first: the cache's refill at its smallest, a batch of one, so those takes are in the refill column (exception 1; `kmem::SharedFrames`, as the heap's runs and the slots' are), and not tight frames alone make a take on a call's own path (smoke run 48283487358 showed 36,866 takes on `SWAP_DONE` and 37,258 on `VMO_WRITE` in the swap tests, which run with frames tight, on paths whose `PALLOC` rows MLK4 had removed). A hart that halts for a long idle gives its frame cache back only while frames are tight, as it does its runs and slots (it gave it back every time, so a child thread running on a sleeping hart took `PALLOC` twice: smoke run 48283487358, `large_messages_and_spawns_take_pools_only_per_batch`, 332 to 397 takes over 500 threads).
@@ -193,14 +194,10 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `SYSTEM_SET_PLACEMENT` | to go: OD326 |
 | OBJ0 | `SYSTEM_SUSPEND` | to go: OD326 |
 | OBJ0 | `THREAD_EXIT` | to go: OD326 |
-| OBJ0 | `THREAD_INTERRUPT` | to go: ORG5 |
 | OBJ0 | `THREAD_READ_STATE` | to go: OD326 |
-| OBJ0 | `THREAD_RESUME` | to go: ORG5 |
 | OBJ0 | `THREAD_SET_SCHED` | to go: OD326 |
 | OBJ0 | `THREAD_SPAWN` | to go: OD326 |
-| OBJ0 | `THREAD_SUSPEND` | to go: ORG5 |
 | OBJ0 | `THREAD_WRITE_STATE` | to go: OD326 |
-| OBJ0 | `THREAD_YIELD` | to go: OD326 |
 | OBJ0 | `TIMER_CANCEL` | to go: OD326 |
 | OBJ0 | `TIMER_CREATE` | to go: OD326 |
 | OBJ0 | `TIMER_SET` | to go: OD326 |
@@ -218,14 +215,17 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | OBJ0 | `call_tail_drain` | to go: OD326 |
 | OBJ0 | `collector` | to go: OD326 |
 | OBJ0 | `device_interrupt` | to go: OD326 |
+| OBJ0 | `fp_slow` | to go: OLF2 |
 | OBJ0 | `fp_trap` | to go: OD326 |
 | OBJ0 | `idle` | to go: OD326 |
+| OBJ0 | `object_cleanup` | to go: OLF4 |
 | OBJ0 | `other_exception` | to go: OD326 |
 | OBJ0 | `other_kernel_thread` | to go: OD326 |
 | OBJ0 | `page_fault_full` | to go: OD326 |
 | OBJ0 | `page_fault_quiet` | to go: OD326 |
 | OBJ0 | `reclaim_pass` | to go: OMM4 |
 | OBJ0 | `return_tail` | to go: OD326 |
+| OBJ0 | `thread_end` | to go: OLF3 |
 | OBJ0 | `timer_interrupt` | to go: OD326 |
 | COLLECTOR | `CHANNEL_CREATE` | exception 2 |
 | COLLECTOR | `EVENT_CREATE` | exception 2 |
@@ -234,33 +234,18 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | COLLECTOR | `SOCKET_CREATE` | exception 2 |
 | COLLECTOR | `TIMER_CREATE` | exception 2 |
 | COLLECTOR | `collector` | exception 2 |
-| AIA | `CHANNEL_READ` | to go: OD326 |
 | AIA | `DEBUG_STAT` | exception 4 |
-| AIA | `HANDLE_CLOSE` | to go: OD326 |
-| AIA | `HANDLE_DUPLICATE` | to go: OD326 |
 | AIA | `HART_SET_ONLINE` | exception 4 |
 | AIA | `INTERRUPT_ACK` | to go: OD326 |
 | AIA | `INTERRUPT_CREATE` | exception 4 |
 | AIA | `INTERRUPT_DELIVER_HERE` | exception 4 |
 | AIA | `IODOMAIN_DESTROY` | exception 4 |
 | AIA | `IODOMAIN_GRANT_VECTOR` | exception 4 |
-| AIA | `JOB_KILL` | to go: OD326 |
-| AIA | `OBJECT_GET_INFO` | to go: OD326 |
-| AIA | `OBJECT_SIGNALS` | to go: OD326 |
 | AIA | `OBJECT_WAIT` | to go: OD326 |
-| AIA | `PORT_CREATE` | to go: OD326 |
-| AIA | `PORT_UNBIND` | to go: OD326 |
-| AIA | `PORT_WAIT_MANY` | to go: OD326 |
-| AIA | `PROCESS_EXIT` | to go: OD326 |
-| AIA | `PROCESS_KILL` | to go: OD326 |
-| AIA | `PROCESS_MAP` | to go: OD326 |
-| AIA | `PROCESS_SELF` | to go: OD326 |
 | AIA | `boot` | OD328 |
 | AIA | `call_tail_drain` | to go: OD326 |
-| AIA | `collector` | to go: OD326 |
 | AIA | `device_interrupt` | to go: OD326 |
-| AIA | `page_fault_full` | to go: OD326 |
-| AIA | `return_tail` | to go: OD326 |
+| AIA | `object_cleanup` | exception 3, OD337 |
 | VMOSTORE | `DEBUG_STAT` | exception 4 |
 | VMOSTORE | `boot` | OD328 |
 | VMOSTORE | `call_tail_drain` | to go: OMM4 |
@@ -280,10 +265,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | KSTACK | `collector` | exception 2 |
 | KSTACK | `idle` | exception 2 |
 | KSTACK | `other_kernel_thread` | OD328 |
-| IOMMU | `CHANNEL_READ` | to go: OD326 |
 | IOMMU | `DEBUG_STAT` | to go: OD326 |
-| IOMMU | `HANDLE_CLOSE` | to go: OD326 |
-| IOMMU | `HANDLE_DUPLICATE` | to go: OD326 |
 | IOMMU | `HART_SET_ONLINE` | to go: OD326 |
 | IOMMU | `INTERRUPT_ACK` | to go: OD326 |
 | IOMMU | `INTERRUPT_DELIVER_HERE` | to go: OD326 |
@@ -293,24 +275,12 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | IOMMU | `IODOMAIN_GRANT_VECTOR` | exception 3 |
 | IOMMU | `IODOMAIN_MAP` | exception 3 |
 | IOMMU | `IODOMAIN_UNMAP` | exception 3 |
-| IOMMU | `JOB_KILL` | to go: OD326 |
-| IOMMU | `OBJECT_GET_INFO` | to go: OD326 |
-| IOMMU | `OBJECT_SIGNALS` | to go: OD326 |
 | IOMMU | `OBJECT_WAIT` | to go: OD326 |
-| IOMMU | `PORT_CREATE` | to go: OD326 |
-| IOMMU | `PORT_UNBIND` | to go: OD326 |
-| IOMMU | `PORT_WAIT_MANY` | to go: OD326 |
-| IOMMU | `PROCESS_EXIT` | to go: OD326 |
-| IOMMU | `PROCESS_KILL` | to go: OD326 |
-| IOMMU | `PROCESS_MAP` | to go: OD326 |
-| IOMMU | `PROCESS_SELF` | to go: OD326 |
 | IOMMU | `PROCESS_UNMAP` | to go: OD326 |
 | IOMMU | `boot` | OD328 |
 | IOMMU | `call_tail_drain` | to go: OD326 |
-| IOMMU | `collector` | to go: OD326 |
 | IOMMU | `device_interrupt` | exception 3 |
-| IOMMU | `page_fault_full` | to go: OD326 |
-| IOMMU | `return_tail` | to go: OD326 |
+| IOMMU | `object_cleanup` | exception 3, OD337 |
 | SLOTGROW | `CHANNEL_CREATE` | exception 1 |
 | SLOTGROW | `EVENT_CREATE` | exception 1 |
 | SLOTGROW | `INTERRUPT_CREATE` | exception 1 |

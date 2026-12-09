@@ -394,6 +394,440 @@ fn lock_census_counts_by_path() -> Outcome {
     Ok(())
 }
 
+// --- ORG5: the census paths of the shared work every call can run, and the noise that exercises them -----------------------------------------------------
+
+/// The census paths ORG5 added (`kernel/src/census.rs`: `abi::syscall::LIMIT` plus 14, 15, 16).
+const CENSUS_FP_SLOW: usize = rt::abi::syscall::LIMIT + 14;
+const CENSUS_THREAD_END: usize = rt::abi::syscall::LIMIT + 15;
+const CENSUS_OBJECT_CLEANUP: usize = rt::abi::syscall::LIMIT + 16;
+/// The lock classes' census numbers (`klock::Class`): `OBJ0`, `AIA` and `IOMMU`.
+const CLASS_OBJ0: usize = 1;
+const CLASS_AIA: usize = 5;
+const CLASS_IOMMU: usize = 18;
+
+static NOISE_STOP: AtomicU32 = AtomicU32::new(0);
+/// The rounds the noise thread has finished (each does every kind below once).
+static NOISE_ROUNDS: AtomicU32 = AtomicU32::new(0);
+/// The most rounds one noise thread makes (a bound on the loop, and on the stacks and handles it uses).
+const NOISE_MAX_ROUNDS: u32 = 40;
+
+/// A victim blocked in `object_wait` on the event `arg` (ends when it is signalled, or after three seconds).
+extern "C" fn noise_event_victim(arg: usize) -> ! {
+    sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + 3_000);
+    sys::thread_exit(0)
+}
+
+/// A victim blocked in `port_wait_many` on the port `arg`.
+extern "C" fn noise_port_victim(arg: usize) -> ! {
+    let mut pk = [rt::PortPacket::default(); 1];
+    sys::port_wait_many(arg as u64, &mut pk, sys::clock_get() + 3_000);
+    sys::thread_exit(0)
+}
+
+/// A victim blocked in `channel_call` on the channel end `arg` (its peer never answers: the call ends when the peer end is closed).
+extern "C" fn noise_call_victim(arg: usize) -> ! {
+    let req = [0u8; 8];
+    let mut reply = [0u8; 8];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 8,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 8,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 3_000,
+    };
+    sys::channel_call(arg as u64, &args);
+    sys::thread_exit(0)
+}
+
+/// A reader of a page of a pager's VMO that nobody supplies: blocked on the pager until the pager is gone.
+extern "C" fn noise_pager_victim(arg: usize) -> ! {
+    let mut b = [0u8; 8];
+    for _ in 0..4 {
+        if sys::vmo_read(arg as u64, 5 * 4096, b.as_mut_ptr(), 8).status == 0 {
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+
+fn noise_end(t: u64) {
+    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 3_000);
+    sys::handle_close(t);
+}
+
+/// (a) A process whose thread loops `thread_yield` is killed: its thread ends on whichever call it is in.
+fn noise_kill_a_yielder() -> Outcome {
+    let (p, mine) = launch(81)?;
+    nap_ticks(2);
+    sys::process_kill(p, 9);
+    let ended = wait_ended(p, 1_000);
+    sys::handle_close(p);
+    sys::handle_close(mine);
+    ended
+}
+
+/// (b) A pending register write on a suspended thread (applied when it next returns to user mode, on the slow return), then the resume.
+fn noise_write_state() -> Outcome {
+    let (t, _) = ex1_spawn(ex1_spin_a1, 0)?;
+    ex1_pause(2)?;
+    ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
+    ensure_eq!(
+        sys::object_wait(t, sig::SUSPENDED, sys::clock_get() + 1_000).status,
+        0,
+        "stopped"
+    );
+    let mut g = ex1_read(t)?;
+    ensure_eq!(ex1_write(t, &g), Some(S::Ok), "write the registers back");
+    g[10] = EX1_MAGIC;
+    ensure_eq!(ex1_write(t, &g), Some(S::Ok), "set a1");
+    ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "resume");
+    noise_end(t);
+    Ok(())
+}
+
+/// (c) First uses of the floating-point and the vector unit, in processes that are preempted and move between harts, and are then killed.
+fn noise_fp_and_vector() -> Outcome {
+    let (fp, m1) = launch(60 | (1 << 8) | (1 << 16))?;
+    let (vec, m2) = launch(92 | (1 << 8) | (1 << 16))?;
+    let (first, m3) = launch(61)?;
+    let (vfirst, m4) = launch(93)?;
+    let a = wait_ended(first, 3_000);
+    let b = wait_ended(vfirst, 3_000);
+    nap_ticks(4);
+    for p in [fp, vec] {
+        sys::process_kill(p, 9);
+    }
+    let c = wait_ended(fp, 3_000);
+    let d = wait_ended(vec, 3_000);
+    for h in [fp, vec, first, vfirst, m1, m2, m3, m4] {
+        sys::handle_close(h);
+    }
+    a?;
+    b?;
+    c?;
+    d
+}
+
+/// (d) The last handles of a pager and of its request channel close while a thread waits on one of its pages.
+fn noise_pager() -> Outcome {
+    let (pager, ch, v) = pager_vmo()?;
+    let t = new_thread(noise_pager_victim, v as usize)?;
+    nap_ticks(2);
+    sys::handle_close(ch);
+    sys::handle_close(pager);
+    noise_end(t);
+    sys::handle_close(v);
+    Ok(())
+}
+
+/// (e) A device domain and a granted vector are closed (IOMMU-SPEC 6.3 step 1 on the destroyer's path).
+fn noise_device(res: u64) -> Outcome {
+    let sup = ok(
+        sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+        "iodomain_create",
+    )?
+    .a1 as u64;
+    let gv = sys::iodomain_grant_vector(sup, 0);
+    if gv.status == 0 {
+        sys::handle_close(gv.a1 as u64);
+    }
+    sys::handle_close(sup);
+    nap_ticks(1);
+    Ok(())
+}
+
+/// (f) A victim of this process blocked in `object_wait`, `port_wait_many` and `channel_call` in turn is suspended, its wait's object signalled, and resumed.
+fn noise_suspended_waiters() -> Outcome {
+    for kind in 0..3u32 {
+        let ev = event()?;
+        let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+        let (ca, cb) = channel()?;
+        let t = match kind {
+            0 => new_thread(noise_event_victim, ev as usize)?,
+            1 => new_thread(noise_port_victim, port as usize)?,
+            _ => new_thread(noise_call_victim, ca as usize)?,
+        };
+        nap_ticks(2);
+        ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
+        ensure_eq!(
+            sys::object_wait(t, sig::SUSPENDED, sys::clock_get() + 1_000).status,
+            0,
+            "SUSPENDED"
+        );
+        match kind {
+            0 => {
+                sys::event_signal(ev, 0, 1 << 24);
+            }
+            1 => {
+                sys::port_queue(port, 5, [0; 4]);
+            }
+            _ => {
+                sys::handle_close(cb);
+            }
+        }
+        nap_ticks(1);
+        ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "resume");
+        noise_end(t);
+        for h in [ev, port, ca] {
+            sys::handle_close(h);
+        }
+        if kind != 2 {
+            sys::handle_close(cb);
+        }
+    }
+    Ok(())
+}
+
+/// (g) `channel_read`, `socket_read` and `port_wait_many` into a buffer mapped in two processes: the thread's copy sync runs on those paths.
+fn noise_shared_copies() -> Outcome {
+    let (child, m) = launch(16)?;
+    let r = (|| {
+        let v = vmo(1)?;
+        let base = next_fixed(0x1_0000)?;
+        map_here(v, base, 1, PF_R | PF_W)?;
+        ensure_eq!(
+            st(sys::process_map(child, v, base, 0, 4096, PF_R | PF_W)),
+            Some(S::Ok),
+            "map the buffer in the child"
+        );
+        let (a, b) = channel()?;
+        sys::channel_write(a, b"copy".as_ptr(), 4, core::ptr::null(), 0);
+        sys::channel_read(b, base as *mut u8, 64, core::ptr::null_mut(), 0);
+        let s = ok(sys::socket_create(), "socket_create")?;
+        let (sa, sb) = (s.a1 as u64, s.a2 as u64);
+        sys::socket_write(sa, b"copy".as_ptr(), 4);
+        sys::socket_read(sb, (base + 64) as *mut u8, 64);
+        let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+        sys::port_queue(port, 1, [0; 4]);
+        // SAFETY: `base + 256` is inside the page this thread mapped just above, 8-aligned, and nothing else of this process touches it.
+        let pk = unsafe { core::slice::from_raw_parts_mut((base + 256) as *mut rt::PortPacket, 1) };
+        sys::port_wait_many(port, pk, sys::clock_get() + 1_000);
+        for h in [a, b, sa, sb, port, v] {
+            sys::handle_close(h);
+        }
+        Ok(())
+    })();
+    sys::process_kill(child, 9);
+    let ended = wait_ended(child, 1_000);
+    sys::handle_close(child);
+    sys::handle_close(m);
+    r?;
+    ended
+}
+
+fn noise_rounds(device: Option<u64>) {
+    while NOISE_STOP.load(Ordering::SeqCst) == 0
+        && NOISE_ROUNDS.load(Ordering::SeqCst) < NOISE_MAX_ROUNDS
+    {
+        // (errors are not the noise's business: the tests that run it check that it ran, by the census's entries)
+        let _ = noise_kill_a_yielder();
+        let _ = noise_write_state();
+        if NOISE_STOP.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        let _ = noise_fp_and_vector();
+        let _ = noise_pager();
+        if let Some(res) = device {
+            let _ = noise_device(res);
+        }
+        let _ = noise_suspended_waiters();
+        let _ = noise_shared_copies();
+        NOISE_ROUNDS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+extern "C" fn noise_main(_arg: usize) -> ! {
+    match pci_disks_present() {
+        Ok(true) => {
+            let _ = with_test_function(|res, _, _| {
+                noise_rounds(Some(res));
+                Ok(())
+            });
+        }
+        _ => {
+            println!("census_noise: no device-domain test function on this machine: its device noise is skipped");
+            noise_rounds(None);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// ORG5 section 3: the shared noise of the "takes no global lock" tests. A thread of this process makes rounds of the work that lands on whichever call is current:
+/// (a) the kill of a process whose thread loops `thread_yield`; (b) a register write to a suspended thread, then its resume; (c) first uses of the FP and vector units in
+/// processes that migrate between harts; (d) the close of a pager and its channel under a thread waiting for one of its pages; (e) the close of a device domain and a granted
+/// vector (only where the machine has the test function); (f) a thread suspended while it blocks in `object_wait`, `port_wait_many` and `channel_call`, its wait signalled, then
+/// resumed; (g) copies into a buffer mapped in two processes. A test starts it inside its measured window and drops it (or calls `finished`) after; at most
+/// [`NOISE_MAX_ROUNDS`] rounds. It does nothing in the measuring thread.
+struct Noise {
+    thread: u64,
+}
+
+impl Noise {
+    /// Wait (bounded) for a whole round to have been made, so that every kind ran at least once, and stop the thread.
+    fn finished(self) -> Result<u32, Detail> {
+        let until = sys::clock_get() + 60_000;
+        while NOISE_ROUNDS.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
+            nap_ticks(5);
+        }
+        let rounds = NOISE_ROUNDS.load(Ordering::SeqCst);
+        drop(self);
+        ensure!(rounds > 0, "the noise made no whole round in 60 seconds");
+        Ok(rounds)
+    }
+}
+
+impl Drop for Noise {
+    fn drop(&mut self) {
+        NOISE_STOP.store(1, Ordering::SeqCst);
+        sys::object_wait(self.thread, sig::TERMINATED, sys::clock_get() + 60_000);
+        sys::handle_close(self.thread);
+    }
+}
+
+fn census_noise() -> Result<Noise, Detail> {
+    NOISE_STOP.store(0, Ordering::SeqCst);
+    NOISE_ROUNDS.store(0, Ordering::SeqCst);
+    Ok(Noise {
+        thread: new_thread(noise_main, 0)?,
+    })
+}
+
+/// ORG5: the work that lands on whichever call is current (a kill, a pending register write, another call's destruction, the FP slow save, the slow return) has census paths of
+/// its own (`fp_slow`, `return_tail`, `thread_end`, `object_cleanup`), so a call that takes no `OBJ0` of its own shows none on its path. 200 rounds of `thread_yield`,
+/// `thread_suspend`, `thread_resume` and `thread_interrupt` (a thread of another process) and `object_signals`, with `census_noise()` running beside them: the takes of `OBJ0` on
+/// the four thread calls and of `AIA` and `IOMMU` on `object_signals` do not rise (the least of up to three windows, as `ledger_paths_take_no_job_lock`: a window may meet a
+/// take that is the call's own fall-back), while the entries of `thread_end` and `object_cleanup` do (the noise ran), those of `fp_slow` by at least the slow saves the kernel counted
+/// (`debug_stat` 343 and 338), and the takes of `OBJ0` on `thread_end` reach one per process the noise ended. Skipped, with a line, on a kernel whose census is off. Negative control: the
+/// kernel feature `fault-census-no-thread-end` leaves `leave` on the path it found: the end of a thread killed at its return to user mode runs inside the slow return (the path
+/// `return_tail`, whose `OBJ0` row stays), so what shows the missing wrap is `thread_end`'s takes, which fall below one per ended process.
+fn incidental_work_has_its_own_paths() -> Outcome {
+    const ROUNDS: usize = 200;
+    const WINDOWS: u32 = 3;
+    let sc = rt::abi::syscall::THREAD_YIELD;
+    if census_cell(353, sc, 0) == u64::MAX {
+        println!("incidental_work_has_its_own_paths: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let watched: [(&str, usize, usize); 6] = [
+        ("THREAD_YIELD OBJ0", sc, CLASS_OBJ0),
+        (
+            "THREAD_SUSPEND OBJ0",
+            rt::abi::syscall::THREAD_SUSPEND,
+            CLASS_OBJ0,
+        ),
+        (
+            "THREAD_RESUME OBJ0",
+            rt::abi::syscall::THREAD_RESUME,
+            CLASS_OBJ0,
+        ),
+        (
+            "THREAD_INTERRUPT OBJ0",
+            rt::abi::syscall::THREAD_INTERRUPT,
+            CLASS_OBJ0,
+        ),
+        (
+            "OBJECT_SIGNALS AIA",
+            rt::abi::syscall::OBJECT_SIGNALS,
+            CLASS_AIA,
+        ),
+        (
+            "OBJECT_SIGNALS IOMMU",
+            rt::abi::syscall::OBJECT_SIGNALS,
+            CLASS_IOMMU,
+        ),
+    ];
+    let read = || watched.map(|(_, path, class)| census_cell(351, path, class));
+    let entries = || {
+        [CENSUS_THREAD_END, CENSUS_OBJECT_CLEANUP, CENSUS_FP_SLOW].map(|p| census_cell(353, p, 0))
+    };
+    let (p, mine) = launch(71)?;
+    let t = child_thread(p, 0, 71)?;
+    ensure!(reports_arrive(mine, 500), "the child counts");
+    let mut least = [u64::MAX; 6];
+    for window in 1..=WINDOWS {
+        let end_takes = || census_cell(351, CENSUS_THREAD_END, CLASS_OBJ0);
+        let (takes0, entries0, slow0, end0) = (
+            read(),
+            entries(),
+            sys::debug_stat(343).wrapping_add(sys::debug_stat(338)),
+            end_takes(),
+        );
+        let noise = census_noise()?;
+        for _ in 0..ROUNDS {
+            sys::thread_yield();
+            ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "thread_suspend");
+            ensure_eq!(st(sys::thread_resume(t)), Some(S::Ok), "thread_resume");
+            ensure_eq!(
+                st(sys::thread_interrupt(t)),
+                Some(S::Ok),
+                "thread_interrupt"
+            );
+            ensure_eq!(st(sys::object_signals(p)), Some(S::Ok), "object_signals");
+        }
+        let rounds = noise.finished()?;
+        let (takes, entries1, slow1, end1) = (
+            read(),
+            entries(),
+            sys::debug_stat(343).wrapping_add(sys::debug_stat(338)),
+            end_takes(),
+        );
+        ensure!(
+            !takes.contains(&u64::MAX) && !entries1.contains(&u64::MAX),
+            "the census went off during the test"
+        );
+        let rose = |a: u64, b: u64| a.wrapping_sub(b);
+        let ended = rose(entries1[0], entries0[0]);
+        let cleaned = rose(entries1[1], entries0[1]);
+        let fp = rose(entries1[2], entries0[2]);
+        let slow = rose(slow1, slow0);
+        let end_took = rose(end1, end0);
+        println!("incidental_work_has_its_own_paths: window {window}: {rounds} noise rounds: thread_end {ended} entries and {end_took} OBJ0 takes, object_cleanup {cleaned}, fp_slow {fp} (the kernel counted {slow} slow saves and locked returns)");
+        ensure!(
+            ended > 0,
+            "no entry of thread_end in a window with {rounds} rounds of noise: the end of a thread is not on its path"
+        );
+        // (each round of the noise ends at least four processes, and an end takes the object lock at least once: `leave`'s record, on `thread_end`. The entries alone
+        // do not show the wrap of `leave` (the deferred teardowns of a cleanup enter `thread_end` too); the takes do)
+        ensure!(
+            end_took >= 4 * u64::from(rounds),
+            "{end_took} takes of OBJ0 on thread_end for {rounds} rounds of noise that ended four processes each: the end of a thread is on another path"
+        );
+        ensure!(
+            cleaned > 0,
+            "no entry of object_cleanup in a window with {rounds} rounds of noise"
+        );
+        ensure!(
+            fp >= slow,
+            "fp_slow had {fp} entries for {slow} slow FP saves and locked returns: the slow save is not on its path"
+        );
+        for (i, (&a, &b)) in takes.iter().zip(takes0.iter()).enumerate() {
+            let r = rose(a, b);
+            println!(
+                "incidental_work_has_its_own_paths: window {window}: {} rose by {r}",
+                watched[i].0
+            );
+            least[i] = least[i].min(r);
+        }
+        if least.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+    ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "kill the child");
+    wait_ended(p, 500)?;
+    for (i, (name, _, _)) in watched.iter().enumerate() {
+        ensure_eq!(
+            least[i],
+            0,
+            "takes of {name} (the least of {WINDOWS} windows): work that other calls made landed on this call's path"
+        );
+    }
+    Ok(())
+}
+
 /// KSC1: the lock-take counters count per class, exactly. On one hart, a `handle_duplicate` and a `handle_close` of an event take `OBJ` exactly as
 /// many times as the code makes sections, and never `AS`.
 ///
@@ -16776,6 +17210,9 @@ fn thread_calls_take_no_global_lock() -> Outcome {
     ensure!(watch(0), "the watch is emptied");
     let _unwatch = Unwatch;
     ensure!(watch(1), "this thread is watched");
+    // (ORG5: the work that other calls' kills, register writes, destructions and FP saves make lands on whichever call is current: the noise runs beside the rounds, and
+    // each such take is on a path of its own, not on the call's)
+    let noise = census_noise()?;
     // (the calls, each bracketed: the rounds that took the lock, per call)
     let mut call = [
         sys::thread_suspend as fn(u64) -> rt::Ret,
@@ -16801,10 +17238,11 @@ fn thread_calls_take_no_global_lock() -> Outcome {
         }
     }
     drop(_unwatch);
+    noise.finished()?;
     ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "kill the child");
     wait_ended(p, 500)?;
     for i in 0..3 {
-        // (a few rounds may meet a take that is not the call's: a slow return of this thread after a switch, an ASID generation turning)
+        // (a few rounds may meet a take that is not the call's: an ASID generation turning)
         ensure!(
             taken[i] <= ROUNDS / 20,
             "{} took the object lock in {} of {ROUNDS} rounds",
@@ -46683,6 +47121,10 @@ pub fn app_main() -> i32 {
         (
             "thread_calls_take_no_global_lock",
             thread_calls_take_no_global_lock,
+        ),
+        (
+            "incidental_work_has_its_own_paths",
+            incidental_work_has_its_own_paths,
         ),
         (
             "thread_priority_is_bounded_by_the_job",

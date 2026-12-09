@@ -51,10 +51,19 @@ pub mod path {
     /// `swap_make_room` and the swap wait): the sweep goes over every family's queue and works on other VMOs' pages, so it is not charged to the call's path. The idle
     /// loop's own passes keep the path `idle`.
     pub const RECLAIM_PASS: u16 = SYSCALLS + 13;
+    /// The FP and vector slow ways at a trap's entry and return (`fp::entry_save`'s and `return_to_user_with`'s lock branches: the save of another thread's state from the unit
+    /// and the claim of the thread's own). It is the trap's work on the units, not the call's (ORG5, SCHED-SMP-SPEC (g)'s "FP trap").
+    pub const FP_SLOW: u16 = SYSCALLS + 14;
+    /// A thread's end and a process's teardown, wherever they run (`lifecycle::leave`, `wake::run_deferred_teardowns`): the work of ending the process, not of the call
+    /// the thread was in (ORG5, (j)).
+    pub const THREAD_END: u16 = SYSCALLS + 15;
+    /// The cleaning and reaps of other calls' destructions (`wake::notify_with`'s `notify_held` and `cleanup_dead`, with the burials and the pager and channel reaps), the
+    /// object lock's acquisition for them included (ORG5, (j); OD337's quarantine rows `AIA` and `IOMMU` are on it).
+    pub const OBJECT_CLEANUP: u16 = SYSCALLS + 16;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
 }
-const _: () = assert!(path::RECLAIM_PASS < path::OTHER_THREAD);
+const _: () = assert!(path::OBJECT_CLEANUP < path::OTHER_THREAD);
 
 /// The path id of the kernel thread `name` (the label `thread::spawn` and its siblings were given).
 pub fn kthread_path(name: &str) -> u16 {
@@ -202,6 +211,9 @@ impl fmt::Display for PathName {
             path::SWITCH_REAP => "switch_reap",
             path::CALL_TAIL_DRAIN => "call_tail_drain",
             path::RECLAIM_PASS => "reclaim_pass",
+            path::FP_SLOW => "fp_slow",
+            path::THREAD_END => "thread_end",
+            path::OBJECT_CLEANUP => "object_cleanup",
             path::OTHER_THREAD => "other_kernel_thread",
             _ => return write!(f, "path_{n}"),
         })
