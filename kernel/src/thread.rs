@@ -723,21 +723,22 @@ fn idle_main(_: usize) {
         // one, or firmware without it, uses `wfi` (PM2, KERNEL-V1-SPEC 5.5). Both return when an interrupt is pending, with interrupts
         // off, which is the point of the protocol above (the architecture resumes on any pending and individually enabled interrupt).
         let long = ev.is_none_or(|e| e > idle_from.saturating_add(SUSPEND_AFTER));
-        // (a hart about to halt for a long idle, in a suspend or a `wfi`, gives its frame cache back first, tight or not: frames cached on a
-        // sleeping hart are free to the ledger and to no one else, FC1, T255; a hart going offline gives it back in `hart_idle_step`)
-        // (MLK4: its runs and kernel-stack slots too, but only while frames are tight: a hart that sleeps between two calls would otherwise give them back and
-        // take them again at every call, the take per call the caches are there to avoid; they are bounded, 128 frames and 8 slots, and given back at the next
-        // safe point when frames are tight and when the hart goes offline)
+        // (a hart about to halt for a long idle, in a suspend or a `wfi`, gives its frame cache, its runs and its kernel-stack slots back first, but only while frames
+        // are tight (FC1, T255, MLK4): a hart that sleeps between two calls would otherwise give them back and take them again at every call, the take per call
+        // the caches are there to avoid (smoke run 48283487358: 500 threads made and ended on four harts took `PALLOC` 332 to 397 times, nearly all on `idle`, as each child
+        // ran on a sleeping hart that flushed its frames when the child ended and refilled them for the next). They are bounded (the frames' mark leaves room for
+        // every hart's cache, `fcache::tight_marks`), counted as free by the ledger, and given back at the next safe point when frames become tight and when
+        // the hart goes offline in `hart_idle_step`)
         if long && crate::kmem::frames_tight() {
+            if me.frame_cache.mirror() != 0 {
+                crate::kmem::flush_frame_cache();
+            }
             if me.run_cache.mirror() != 0 {
                 crate::heap::flush_run_cache();
             }
             if me.slot_cache.mirror() != 0 {
                 crate::kstack::flush_cache();
             }
-        }
-        if long && me.frame_cache.mirror() != 0 {
-            crate::kmem::flush_frame_cache();
         }
         crate::stalldiag::before_halt(hart(), idle_from, ev);
         if idle_mode() == 0 && long && crate::smp::suspend_retentive() {

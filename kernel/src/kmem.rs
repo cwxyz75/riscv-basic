@@ -272,6 +272,9 @@ pub fn run_order_of(pfn: Pfn) -> Option<usize> {
 /// frame). Larger blocks (`alloc_contiguous`: a device domain's root, the block of a LARGE VMO) stay on the leaf.
 struct KernelLeaf;
 
+/// The order of a LARGE VMO's block (`kcore::aspace::BLOCK_PAGES` frames).
+const BLOCK_ORDER: usize = kcore::aspace::BLOCK_PAGES.trailing_zeros() as usize;
+
 impl FrameSource for KernelLeaf {
     fn alloc(&mut self, order: usize) -> Option<Pfn> {
         // (an order past the largest is refused by the leaf; it is not shifted here)
@@ -318,7 +321,15 @@ impl FrameSource for KernelLeaf {
             cache_give(pfn);
             return;
         }
+        // (a LARGE VMO's block going back is the mirror of its take, a batch under exception 1; a device domain's root is an administrative call's)
+        let block = order == BLOCK_ORDER;
+        if block {
+            crate::census::refill_begin();
+        }
         with_leaf(|l| l.palloc.free(pfn, order));
+        if block {
+            crate::census::refill_end();
+        }
     }
     fn total(&self) -> usize {
         with_leaf(|l| l.palloc.total()).unwrap_or(0)
@@ -790,11 +801,10 @@ impl kcore::fcache::Shared for SharedFrames {
     fn refill(&mut self, out: &mut [u64]) -> usize {
         self.open();
         let class = class_now();
-        // (LA1: the takes of the leaf's lock (and what it takes) are the cache's refill, the lock census's refill column)
-        let batch = !frames_tight(); // (the tight path moves one frame a call: not a batch)
-        if batch {
-            crate::census::refill_begin();
-        }
+        // (LA1: the takes of the leaf's lock (and what it takes) are the cache's refill, the lock census's refill column. While frames are tight (T255) the cache is
+        // emptied and a frame goes straight to or from the leaf: the cache's refill at its smallest, a batch of one, which is not a take on the call's own account
+        // (OD312's rule is for the steady state; MLK4's acceptance: no take of `PALLOC` outside the refill column, tight frames included)
+        crate::census::refill_begin();
         let got = with_leaf(|l| {
             CacheLeaf {
                 palloc: &mut l.palloc,
@@ -804,17 +814,12 @@ impl kcore::fcache::Shared for SharedFrames {
             .refill(out)
         })
         .unwrap_or(0);
-        if batch {
-            crate::census::refill_end();
-        }
+        crate::census::refill_end();
         got
     }
     fn drain(&mut self, frames_back: &[u64]) {
         self.open();
-        let batch = !frames_tight();
-        if batch {
-            crate::census::refill_begin();
-        }
+        crate::census::refill_begin();
         with_leaf(|l| {
             CacheLeaf {
                 palloc: &mut l.palloc,
@@ -823,9 +828,7 @@ impl kcore::fcache::Shared for SharedFrames {
             }
             .drain(frames_back)
         });
-        if batch {
-            crate::census::refill_end();
-        }
+        crate::census::refill_end();
     }
 }
 
