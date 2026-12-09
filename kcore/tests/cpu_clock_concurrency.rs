@@ -361,7 +361,11 @@ mod sched {
         // (`fault-cpu-alarm-no-retry`)
         known_schedules(
             || model(true, false),
-            &[10175745360685257398, 12712957678085806152],
+            &[
+                12058957631532105674,
+                12203135304308433625,
+                11350902253896402055,
+            ],
         );
         shuttle::check_random(|| model(true, false), 3000);
     }
