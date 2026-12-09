@@ -42,10 +42,26 @@ fn ensure_eq<T: PartialEq + core::fmt::Debug>(got: T, want: T, what: &str) -> Ou
     }
 }
 
+/// The heap's free bytes once the records the epoch holds are back (see `clean`): at most 200 ms of waiting for them.
+#[inline(never)]
+fn heap_after_reclaim(before: usize) -> usize {
+    let mut after = thread::heap_free();
+    for _ in 0..200 {
+        if after + SLACK >= before {
+            break;
+        }
+        crate::irq::off(klock::kdomain::reclaim_slots);
+        thread::sleep_ns(MS);
+        after = thread::heap_free();
+    }
+    after
+}
+
 /// Run `body`, then require that the heap got everything back (threads and their
 /// stacks included) and no stack overflowed. The kernel's own containers (the thread
 /// table, the timer set, wait queues) grow lazily and keep a node or two, so the
 /// comparison allows a little; a leaked thread costs its 16 KiB stack.
+#[inline(never)]
 fn clean(body: impl FnOnce() -> Outcome) -> Outcome {
     let before = thread::heap_free();
     let threads = (thread::thread_count(), thread::sched_thread_count());
@@ -61,7 +77,9 @@ fn clean(body: impl FnOnce() -> Outcome) -> Outcome {
         threads.1,
         "scheduler-core thread records after the test (a missing reap)",
     )?;
-    let after = thread::heap_free();
+    // (TTB1: a reaped thread's record is freed through the epoch, two epochs after the reap, so the heap gets it back a little later: reclaim what is due, over at most
+    // 200 ms, until the heap is whole. A record that is never freed still fails.)
+    let after = heap_after_reclaim(before);
     ensure(
         after + SLACK >= before,
         &format!("heap bytes free fell from {before} to {after}: leak"),
