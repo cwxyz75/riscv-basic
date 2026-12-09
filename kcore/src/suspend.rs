@@ -158,3 +158,25 @@ impl Suspend {
         self.parked = false;
     }
 }
+
+/// The thread's suspend state, made if it has none, with its **`stop_owed` flag** (TTB3) set in the same step: the flag is `slot.is_some()`, written with
+/// `Release` by the holder of the thread's lock whenever the slot changes, and read with no lock by the thread itself (its return to user mode and its waits, in
+/// place of the global count of suspended threads).
+pub fn owed_entry<'a>(
+    slot: &'a mut Option<Suspend>,
+    owed: &crate::sync::AtomicBool,
+) -> &'a mut Suspend {
+    if slot.is_none() {
+        owed.store(true, crate::sync::Ordering::Release);
+    }
+    slot.get_or_insert_with(Suspend::new)
+}
+
+/// Drop the thread's suspend state and clear its `stop_owed` flag in the same step (`Release`); the state that was there.
+pub fn owed_remove(slot: &mut Option<Suspend>, owed: &crate::sync::AtomicBool) -> Option<Suspend> {
+    let had = slot.take();
+    if had.is_some() {
+        owed.store(false, crate::sync::Ordering::Release);
+    }
+    had
+}
