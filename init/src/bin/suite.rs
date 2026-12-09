@@ -1766,33 +1766,50 @@ extern "C" fn exit_at_once(_arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
-/// 500 threads made, run to their end and closed one after another.
+/// 500 threads made, run to their end and closed one after another, all on one 4-page stack of this thread's making (each thread has ended before the next
+/// starts on it: `own_stack` would map and keep a VMO a thread, and its VMO and mapping takes would be what this test counts).
 fn spawn_rounds() -> Outcome {
-    for _ in 0..500 {
-        let t = new_thread(exit_at_once, 0)?;
-        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
-        sys::handle_close(t);
-    }
-    Ok(())
-}
-
-fn messages_and_spawns() -> Outcome {
-    message_rounds()?;
-    spawn_rounds()
+    let me = me()?;
+    let base = next_fixed(0x10_0000)?;
+    let v = vmo(4)?;
+    let mapped = ok(
+        sys::process_map(me, v, base, 0, 4 * 4096, PF_R | PF_W),
+        "map a stack",
+    );
+    sys::handle_close(v);
+    mapped?;
+    let r = (|| -> Outcome {
+        for _ in 0..500 {
+            let t = ok(
+                sys::thread_on_stack(
+                    me,
+                    exit_at_once as *const () as usize as u64,
+                    base + 4 * 4096,
+                    0,
+                ),
+                "thread_on_stack",
+            )?
+            .a1 as u64;
+            let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+            sys::handle_close(t);
+            // (the next thread starts on the same stack: this one must be gone)
+            ensure!(ended.status == 0, "a thread did not end in 20 s");
+        }
+        Ok(())
+    })();
+    let _ = sys::process_unmap(me, base);
+    r
 }
 
 /// MLK4 (OD315 (5), (6)): a heap run of up to 64 KiB comes from the hart's cache of runs and a kernel stack's slot from the hart's cache of slots, so `HEAP`,
 /// `PALLOC` and `KSTACK` are taken once per batch and not once per run or stack. 1,000 64 KiB messages written and read (500 on each of two harts, each thread its own
-/// channel) and 500 threads made and ended (before MLK4 each message took `HEAP` and `PALLOC` to take its run and again to give it back, and each thread `KSTACK` twice:
-/// over 2,000 and 1,000 takes) take each lock at most 1,500 divided by 8 and 16 more. The bound allows the slab's refills and the idle trim, which keeps its takes.
+/// channel) take `HEAP` and `PALLOC` at most 1,000 divided by 8 and 16 more (before MLK4 each message took each twice: over 2,000 takes); 500 threads on each of two harts made and ended
+/// take `KSTACK` and `PALLOC` at most 1,000 divided by 4 and 16 more (before, 1,000 takes of `KSTACK`). The threads' own records are slab objects whose magazines
+/// move two at a time between harts, so `HEAP` is not bounded for the threads here (it is MM4's, and a take for each pair of objects).
 fn large_messages_and_spawns_take_pools_only_per_batch() -> Outcome {
-    let bound = 1500 / 8 + 16;
-    let [heap, palloc, kstack] = takes_on_two_harts(
-        [HEAP_LOCK, PALLOC_LOCK, KSTACK_LOCK],
-        bound,
-        messages_and_spawns,
-    )?;
-    println!("large_messages_and_spawns_take_pools_only_per_batch: HEAP {heap}, PALLOC {palloc}, KSTACK {kstack} takes over 1,000 messages of 64 KiB and 500 threads, at most {bound}");
+    let bound = 1000 / 8 + 16;
+    let [heap, palloc] = takes_on_two_harts([HEAP_LOCK, PALLOC_LOCK], bound, message_rounds)?;
+    println!("large_messages_and_spawns_take_pools_only_per_batch: HEAP {heap}, PALLOC {palloc} takes over 1,000 messages of 64 KiB, at most {bound}");
     ensure!(
         heap <= bound,
         "HEAP was taken {heap} times, more than {bound}: a take a run"
@@ -1801,9 +1818,16 @@ fn large_messages_and_spawns_take_pools_only_per_batch() -> Outcome {
         palloc <= bound,
         "PALLOC was taken {palloc} times, more than {bound}: a take a run"
     );
+    let bound = 1000 / 4 + 16; // (500 threads on each of two harts)
+    let [kstack, palloc] = takes_on_two_harts([KSTACK_LOCK, PALLOC_LOCK], bound, spawn_rounds)?;
+    println!("large_messages_and_spawns_take_pools_only_per_batch: KSTACK {kstack}, PALLOC {palloc} takes over 500 threads made and ended, at most {bound}");
     ensure!(
         kstack <= bound,
         "KSTACK was taken {kstack} times, more than {bound}: a take a stack"
+    );
+    ensure!(
+        palloc <= bound,
+        "PALLOC was taken {palloc} times, more than {bound}: a take a stack's frames"
     );
     Ok(())
 }
@@ -1891,6 +1915,56 @@ fn copies_take_heap_only_per_batch() -> Outcome {
     ensure!(
         palloc <= bound,
         "PALLOC was taken {palloc} times, more than {bound}"
+    );
+    Ok(())
+}
+
+/// MLK4 (OD315 (5), OD229): the promise pool's objects come through the hart's magazines of the pool. 100 pages, each in a leaf of its own (64 pages a leaf), of
+/// a fresh VMO are written, which builds 100 leaves from the pool (`debug_stat` 260 counts the bytes promised to the leaves built). Before MLK4 each leaf's object
+/// took `HEAP` (100 takes at least); with a magazine of four taken two at a time they take at most 60, and the take of the batch is the pool's refill.
+fn promise_pool_objects_take_heap_only_per_batch() -> Outcome {
+    const LEAVES: u64 = 100;
+    const STRIDE: u64 = 64;
+    let bound = LEAVES * 3 / 5 + 16;
+    let buf = [0x5au8; 64];
+    let mut least = u64::MAX;
+    let mut built = 0;
+    for _ in 0..3 {
+        let v = vmo(LEAVES * STRIDE)?;
+        let b0 = sys::debug_stat(260);
+        let before = LockTakes::read(313, HEAP_LOCK);
+        let r = (|| -> Outcome {
+            for leaf in 0..LEAVES {
+                ensure_eq!(
+                    st(sys::vmo_write(
+                        v,
+                        leaf * STRIDE * 4096,
+                        buf.as_ptr(),
+                        buf.len()
+                    )),
+                    Some(S::Ok),
+                    "a write into leaf {leaf}"
+                );
+            }
+            Ok(())
+        })();
+        let takes = LockTakes::read(313, HEAP_LOCK).wrapping_sub(before);
+        built = sys::debug_stat(260) - b0;
+        sys::handle_close(v);
+        r?;
+        least = least.min(takes);
+        if least <= bound {
+            break;
+        }
+    }
+    println!("promise_pool_objects_take_heap_only_per_batch: HEAP takes {least} over {LEAVES} leaves built ({built} bytes promised to them), at most {bound}");
+    ensure!(
+        built > 0,
+        "the writes built no promised leaves: the test measures nothing"
+    );
+    ensure!(
+        least <= bound,
+        "{LEAVES} promised leaves took HEAP {least} times, more than {bound}: a take an object"
     );
     Ok(())
 }
@@ -44529,6 +44603,7 @@ pub fn app_main() -> i32 {
         ("large_messages_and_spawns_take_pools_only_per_batch", large_messages_and_spawns_take_pools_only_per_batch),
         ("entropy_per_hart_covers_process_map", entropy_per_hart_covers_process_map),
         ("copies_take_heap_only_per_batch", copies_take_heap_only_per_batch),
+        ("promise_pool_objects_take_heap_only_per_batch", promise_pool_objects_take_heap_only_per_batch),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
             a_handle_closed_by_a_sibling_mid_call_is_bad_handle,

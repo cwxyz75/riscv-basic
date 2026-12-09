@@ -718,21 +718,7 @@ fn refill_runs(h: &mut Heaps, order: usize, class: Class, out: &mut [u64]) -> us
     top_up_for_run(n);
     let want = if class == Class::N { 1 } else { out.len() };
     let moves = acct().drawn_moves();
-    // (the first run's payment, which may be the class-N reserve's, and how many more were paid from headroom)
-    let mut first_paid = None;
-    let mut k = 0;
-    while k < want {
-        if k > 0 && acct().ordinary() < n + HEADROOM_LOW as u64 {
-            break; // (a run beyond the first is not worth the headroom's low mark)
-        }
-        let Some(p) = acct().pay(n, class) else {
-            break;
-        };
-        if k == 0 {
-            first_paid = Some(p);
-        }
-        k += 1;
-    }
+    let (k, first_paid) = kcore::runcache::pay_batch(acct(), n, class, want, HEADROOM_LOW as u64);
     let got = match first_paid {
         Some(first) if k > 0 => crate::kmem::run_take_many(
             order,
@@ -741,13 +727,7 @@ fn refill_runs(h: &mut Heaps, order: usize, class: Class, out: &mut [u64]) -> us
         ),
         _ => 0,
     };
-    // (what paid for a run that was not there goes back: the first payment as it was made, the rest were headroom)
-    for i in got..k {
-        match (i, first_paid) {
-            (0, Some(p)) => acct().unpay(n, p),
-            _ => acct().unpay(n, Paid::Headroom),
-        }
-    }
+    kcore::runcache::unpay_untaken(acct(), n, first_paid, k, got);
     h.run_frames += got << order;
     mark_cached(order, out.get(..got).unwrap_or(&[]));
     settle(moves);

@@ -33,7 +33,7 @@
 
 use abi::layout::{KSTACK_BYTES, KSTACK_SLOT_BYTES};
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kcore::frame::PAGE_SIZE;
 use kcore::kslots::{Admission, Kind, Mapped, Refused, SlotPages, SlotSet, TRIM_BATCH};
 use kcore::kwindow::Window;
@@ -190,6 +190,9 @@ fn cache_slot(slot: Slot) {
 /// Give every slot in this hart's cache back to the set (frames are tight, the hart idles for long while they are, or goes offline): the set trims the ones free longest as before.
 pub fn flush_cache() {
     let was = crate::irq::save_and_disable();
+    crate::percpu::this()
+        .slot_flush
+        .store(false, Ordering::Relaxed);
     // SAFETY: as in `cached_slot`.
     unsafe {
         crate::percpu::this()
@@ -201,7 +204,37 @@ pub fn flush_cache() {
 
 /// Does this hart hold slots while frames are tight (its next safe point gives them back)?
 pub fn cache_wants_flush() -> bool {
-    crate::kmem::frames_tight() && crate::percpu::this().slot_cache.mirror() != 0
+    let me = crate::percpu::this();
+    me.slot_cache.mirror() != 0
+        && (crate::kmem::frames_tight() || me.slot_flush.load(Ordering::Relaxed))
+}
+
+/// Ask every other hart that holds slots to give them back at its next safe point (a hart that found no free slot and a window short of room, the idle trim: the
+/// slots a hart caches are free, and no other hart can reach them).
+fn request_flush_all() {
+    let me = crate::percpu::this().index.load(Ordering::Relaxed);
+    for i in 0..crate::percpu::count() {
+        let h = crate::percpu::hart(i);
+        // (only a hart newly asked is told: an open request is not repeated, and a hart with nothing cached is left alone)
+        if i != me && h.slot_cache.mirror() != 0 && !h.slot_flush.swap(true, Ordering::Relaxed) {
+            crate::smp::send_ipi(i, crate::percpu::IPI_RESCHED);
+        }
+    }
+}
+
+/// One step of the idle trim (the idle loop, interrupts off, no lock held): this hart's own cached slots go back to the set first (the cached slots are free
+/// slots, counted with the set's against the mark), else a batch of the free slots past the mark is trimmed, else the other harts are asked for theirs. True if
+/// something was done and the loop should look again.
+pub fn trim_step() -> bool {
+    if crate::percpu::this().slot_cache.mirror() != 0 {
+        flush_cache();
+        return true;
+    }
+    if trim() > 0 {
+        return true;
+    }
+    request_flush_all();
+    false
 }
 
 /// The slots the harts' caches hold (free and mapped, on no list of the set).
@@ -214,6 +247,10 @@ fn cached_slots() -> usize {
 /// More slots are free than the set keeps (`SlotSet::wants_trim`), mirrored under the slot lock so an idle hart can look with no lock.
 static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
 
+/// The set's free slots and its mark, as of the last change (`note`), for a lock-free look that counts the slots the harts cache with them.
+static FREE_LEN: AtomicUsize = AtomicUsize::new(0);
+static KEEP: AtomicUsize = AtomicUsize::new(0);
+
 /// The slots that hold frames (`SlotSet::mapped`), mirrored for the frame ledger's audit, which reads it under `KPT`: it changes only with `KPT`
 /// held, in the same section as the frames it counts are mapped or freed.
 static MAPPED: AtomicU32 = AtomicU32::new(0);
@@ -223,6 +260,9 @@ static MAPPED: AtomicU32 = AtomicU32::new(0);
 /// in `wfi` or the firmware's suspend wakes, passes through its idle loop and trims, even while the hart whose free crossed the mark stays busy.
 fn note(s: &Slots) {
     let want = s.set.wants_trim();
+    // (mirrored with the flag, so the idle loop can add the slots the harts cache, which are free too, without the lock: `needs_trim`)
+    FREE_LEN.store(s.set.free_len(), Ordering::Relaxed);
+    KEEP.store(s.set.keep(), Ordering::Relaxed);
     if TRIM_WANTED.swap(want, Ordering::Relaxed) != want && want {
         crate::smp::kick_others();
     }
@@ -596,6 +636,8 @@ fn alloc_slot(metered: bool) -> Option<(u32, u32)> {
 
 /// The slow path of [`alloc_slot`]: no slot was free in the cache or the set when this hart looked.
 fn map_slot_anew(metered: bool) -> Option<(u32, u32)> {
+    // (no free slot here or in the set: what other harts hold goes back, so the next stack made finds it; this one is made fresh)
+    request_flush_all();
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.parts();
     let mut s = slots();
@@ -637,7 +679,12 @@ fn map_slot_anew(metered: bool) -> Option<(u32, u32)> {
 
 /// Are more slots free than the set keeps? A lock-free look for the idle loop.
 pub fn needs_trim() -> bool {
+    // (the slots the harts cache are free too: they count against the mark with the set's, and the idle harts ask for them back, `trim_step`)
     TRIM_WANTED.load(Ordering::Relaxed)
+        || FREE_LEN
+            .load(Ordering::Relaxed)
+            .saturating_add(cached_slots())
+            > KEEP.load(Ordering::Relaxed)
 }
 
 /// One trim (OD210; SCHED-SMP-SPEC 3.10 as amended on 2026-11-30): at most `TRIM_BATCH` free slots past the mark are unmapped under `KPT`, every
@@ -812,6 +859,9 @@ pub fn slots_trimmed() -> u64 {
 pub fn free_written(stack: KStack, word: usize, value: u64) {
     let (slot, bottom, kind) = (stack.slot, stack.bottom(), stack.kind);
     core::mem::forget(stack); // (freed here, by hand)
+                              // (this hart's cache is emptied first, so the slot goes on top of the set's list and the next allocation here refills from it: the slot comes first and its
+                              // poison is found)
+    flush_cache();
     let poisoned = poison(bottom);
     if word < (KSTACK_BYTES / 8) as usize {
         // SAFETY: the slot's stack pages are mapped read-write (a slot is unmapped only from the free list, and this one is not on it), `word`

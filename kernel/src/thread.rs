@@ -630,11 +630,12 @@ fn idle_main(_: usize) {
         }
         // (T303, OD210: free kernel-stack slots past the mark are trimmed at this safe point, with no lock held: one batch, a shootdown each,
         // then a fresh look, so that work which arrived meanwhile runs before the next batch)
+        // (nothing more this hart can do for the trim: the slots past the mark are cached on other harts, asked for them: go on to the halt)
         if crate::kstack::needs_trim()
             && crate::percpu::this().hart_state.load(Ordering::Acquire)
                 == crate::percpu::HART_ONLINE
+            && irq::off(crate::kstack::trim_step)
         {
-            irq::off(crate::kstack::trim);
             irq::restore(was);
             continue;
         }
