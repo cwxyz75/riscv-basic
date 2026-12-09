@@ -503,6 +503,40 @@ fn lazy_commit_on_read() -> Outcome {
     })
 }
 
+/// MLK4 (census G3): a page fault taken from supervisor mode keeps the path of the code it interrupted and counts no entry of a fault path. This thread tags itself
+/// 200 (a call's stand-in) and reads a lazy kernel page: the fault's work is on 200, the tag is 200 after, and neither fault path has an entry.
+fn kernel_fault_keeps_its_path() -> Outcome {
+    if !crate::census::on() {
+        return Ok(()); // (a boot with `census=on` checks it)
+    }
+    let entries = || {
+        [
+            crate::census::path::FAULT_QUIET,
+            crate::census::path::FAULT_FULL,
+        ]
+        .map(|p| crate::census::entries(usize::from(p)))
+    };
+    balanced(|| {
+        let vmo = region(LAZY_TEST_BASE, 4, Perms::RW);
+        let before = crate::irq::off(crate::census::path_now);
+        let e0 = entries();
+        crate::irq::off(|| crate::census::set_path(200));
+        let got = read(LAZY_TEST_BASE + 8);
+        let during = crate::irq::off(crate::census::path_now);
+        crate::irq::off(|| crate::census::set_path(before));
+        let e1 = entries();
+        teardown(vmo, &[LAZY_TEST_BASE]);
+        ensure_eq(got, 0, "the page reads as zero")?;
+        ensure_eq(during, 200, "the tag after the fault is the code's own")?;
+        ensure_eq(
+            e1,
+            e0,
+            "a kernel page fault counts no entry of a fault path",
+        )?;
+        Ok(())
+    })
+}
+
 fn lazy_commit_on_write() -> Outcome {
     balanced(|| {
         let vmo = region(LAZY_TEST_BASE, 4, Perms::RW);
@@ -976,6 +1010,7 @@ fn kernel_frames_come_zeroed() -> Outcome {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: offsets inside one direct-mapped frame
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn a_heap_run_takes_zeroed_frames() -> Outcome {
+    crate::heap::flush_run_cache(); // (MLK4: a run this hart's cache holds is not one of the frames dirtied below; the refill takes from the leaf)
     let base = kmem::direct_base();
     let dirtied: Vec<u64> = {
         let mut f = kmem::frame_ops();
@@ -1178,6 +1213,7 @@ pub const TESTS: &[Test] = &[
         crate::user_tests::windows_hold_what_their_formulas_say,
     ),
     ("lazy_commit_on_read", lazy_commit_on_read),
+    ("kernel_fault_keeps_its_path", kernel_fault_keeps_its_path),
     ("lazy_commit_on_write", lazy_commit_on_write),
     ("unmapped_region_is_gone", unmapped_region_is_gone),
     (

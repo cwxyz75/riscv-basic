@@ -353,6 +353,7 @@ dependencies = [
  "abi",
  "kcore",
  "loom",
+ "rngcore",
  "shuttle",
 ]
 

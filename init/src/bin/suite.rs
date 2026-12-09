@@ -1645,6 +1645,127 @@ fn faults_take_palloc_only_per_batch() -> Outcome {
     Ok(())
 }
 
+/// The heap's lock (`klock::Class::Heap`, 20, less one), the slot lock (`Kstack`, 16) and the entropy pool's (`Entropy`, 22), as `LockTakes::read` indexes them.
+const HEAP_LOCK: usize = 19;
+const KSTACK_LOCK: usize = 15;
+const ENTROPY_LOCK: usize = 21;
+
+/// The least over three attempts of the takes of lock `class` over every hart across `f` (another thread's work only adds takes), stopping early once it is at most
+/// `bound`.
+fn least_takes(class: usize, bound: u64, f: &mut dyn FnMut() -> Outcome) -> Result<u64, Detail> {
+    let mut least = u64::MAX;
+    for _ in 0..3 {
+        let before = LockTakes::read(313, class);
+        f()?;
+        least = least.min(LockTakes::read(313, class).wrapping_sub(before));
+        if least <= bound {
+            break;
+        }
+    }
+    Ok(least)
+}
+
+/// MLK4 (OD315 (5)): a run of the heap of up to 64 KiB comes from the hart's cache of runs, so the heap's lock is taken once per batch and not once per run. A
+/// message of 8 KiB (a run of two frames in the kernel) is written into a channel and read back 1,000 times; before MLK4 each round took `HEAP` to take the run and to
+/// give it back (2,000 takes), now the same run goes round the cache. The bound allows the slab's own refills and the other threads' work.
+fn large_messages_take_heap_only_per_batch() -> Outcome {
+    const ROUNDS: u64 = 1000;
+    let r = ok(sys::channel_create(), "channel_create")?;
+    let (a, b) = (r.a1 as u64, r.a2 as u64);
+    let msg = [3u8; 8192];
+    let mut back = [0u8; 8192];
+    let bound = ROUNDS / 8 + 16;
+    let least = least_takes(HEAP_LOCK, bound, &mut || {
+        for _ in 0..ROUNDS {
+            ensure_eq!(
+                st(sys::channel_write(
+                    a,
+                    msg.as_ptr(),
+                    msg.len(),
+                    core::ptr::null(),
+                    0
+                )),
+                Some(S::Ok),
+                "an 8 KiB write"
+            );
+            ensure_eq!(
+                st(sys::channel_read(
+                    b,
+                    back.as_mut_ptr(),
+                    back.len(),
+                    core::ptr::null_mut(),
+                    0
+                )),
+                Some(S::Ok),
+                "an 8 KiB read"
+            );
+        }
+        Ok(())
+    });
+    sys::handle_close(a);
+    sys::handle_close(b);
+    let least = least?;
+    println!("large_messages_take_heap_only_per_batch: HEAP takes {least} over {ROUNDS} write-and-read rounds of 8 KiB, at most {bound}");
+    ensure!(
+        least <= bound,
+        "{ROUNDS} rounds of an 8 KiB message took HEAP {least} times, more than {bound}: a take a run"
+    );
+    Ok(())
+}
+
+extern "C" fn exit_at_once(_arg: usize) -> ! {
+    sys::thread_exit(0)
+}
+
+/// MLK4 (OD315 (6)): a kernel stack's slot comes from the hart's cache of slots, so the slot lock is taken once per batch. 400 threads are made, run to their end and
+/// closed one after another; before MLK4 each took `KSTACK` to take a slot and to give it back (800 takes), now the slot goes round the cache. The bound allows the
+/// idle trim, which keeps its takes.
+fn spawns_take_kstack_only_per_batch() -> Outcome {
+    const THREADS: u64 = 400;
+    let bound = THREADS / 4 + 16;
+    let least = least_takes(KSTACK_LOCK, bound, &mut || {
+        for _ in 0..THREADS {
+            let t = new_thread(exit_at_once, 0)?;
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+            sys::handle_close(t);
+        }
+        Ok(())
+    })?;
+    println!("spawns_take_kstack_only_per_batch: KSTACK takes {least} over {THREADS} threads made and ended, at most {bound}");
+    ensure!(
+        least <= bound,
+        "{THREADS} threads took KSTACK {least} times, more than {bound}: a take a stack"
+    );
+    Ok(())
+}
+
+/// MLK4 (OD315 (7)): placement draws from the hart's own generator, which takes the pool's lock only to rekey (every 16 KiB of output, 2,048 placements). 2,000
+/// mappings at an address of the kernel's choice are made and unmapped; before MLK4 each took `ENTROPY` (2,000 takes), now one take a hart and rekey.
+fn placement_takes_entropy_only_per_rekey() -> Outcome {
+    const ROUNDS: u64 = 2000;
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    let me = me()?;
+    let v = vmo(1)?;
+    let bound = ROUNDS / 2048 + harts.max(1) + 8;
+    let least = least_takes(ENTROPY_LOCK, bound, &mut || {
+        for _ in 0..ROUNDS {
+            let at = map_anywhere(me, v, 4096, PF_R | PF_W, "a page")?;
+            let _ = sys::process_unmap(me, at);
+        }
+        Ok(())
+    });
+    sys::handle_close(v);
+    let least = least?;
+    println!("placement_takes_entropy_only_per_rekey: ENTROPY takes {least} over {ROUNDS} placements on {harts} hart(s), at most {bound}");
+    ensure!(
+        least <= bound,
+        "{ROUNDS} placements took ENTROPY {least} times, more than {bound}: a take a placement"
+    );
+    Ok(())
+}
+
 /// The helpers of [`with_stock_elsewhere`]: told to stop, ready (their messages queued), and their first error.
 static STOCK_STOP: AtomicU32 = AtomicU32::new(0);
 static STOCK_READY: AtomicU32 = AtomicU32::new(0);
@@ -44276,6 +44397,9 @@ pub fn app_main() -> i32 {
         ("user_copies_take_no_global_lock", user_copies_take_no_global_lock),
         ("vmo_calls_take_no_global_lock", vmo_calls_take_no_global_lock),
         ("faults_take_palloc_only_per_batch", faults_take_palloc_only_per_batch),
+        ("large_messages_take_heap_only_per_batch", large_messages_take_heap_only_per_batch),
+        ("spawns_take_kstack_only_per_batch", spawns_take_kstack_only_per_batch),
+        ("placement_takes_entropy_only_per_rekey", placement_takes_entropy_only_per_rekey),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
             a_handle_closed_by_a_sibling_mid_call_is_bad_handle,

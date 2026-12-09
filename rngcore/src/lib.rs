@@ -7,6 +7,7 @@
 
 pub mod chacha;
 pub mod drbg;
+pub mod hart;
 pub mod pool;
 pub mod sha256;
 

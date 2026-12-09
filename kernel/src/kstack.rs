@@ -35,9 +35,10 @@ use abi::layout::{KSTACK_BYTES, KSTACK_SLOT_BYTES};
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kcore::frame::PAGE_SIZE;
-use kcore::kslots::{Kind, Mapped, Refused, SlotPages, SlotSet, TRIM_BATCH};
+use kcore::kslots::{Admission, Kind, Mapped, Refused, SlotPages, SlotSet, TRIM_BATCH};
 use kcore::kwindow::Window;
 use kcore::pagetable::Perms;
+use kcore::slotcache::{Slot, SlotShared};
 
 const PAGES: u64 = KSTACK_BYTES / PAGE_SIZE;
 /// The window's first address and its slot count: boot-time values (OD293), set once by [`init`] on the boot hart before any slot is made and read
@@ -99,6 +100,104 @@ static SLOTS: klock::Spin<Slots, crate::bkl::Machine> = klock::Spin::new(
 /// The slot state.
 fn slots() -> klock::Guard<'static, Slots, crate::bkl::Machine> {
     SLOTS.lock()
+}
+
+/// The admission of stacks (OD294): how many are out for user threads and for kernel threads and the most of each, atomics so that a thread's creation and the
+/// reap of its stack take no lock (MLK4).
+static ADMISSION: Admission = Admission::new();
+
+/// The slot set as a hart's cache of slots sees it (`kcore::slotcache`, MLK4): the slot lock, a batch a take, bracketed as the census's refill column (exception 1).
+struct SetSide;
+
+impl SlotShared for SetSide {
+    fn refill(&mut self, out: &mut [Slot]) -> usize {
+        crate::census::refill_begin();
+        let mut s = slots();
+        let mut n: usize = 0;
+        for slot in out.iter_mut() {
+            match s.set.take_free() {
+                Some(x) => {
+                    *slot = x;
+                    n = n.saturating_add(1);
+                }
+                None => break,
+            }
+        }
+        note(&s);
+        drop(s);
+        crate::census::refill_end();
+        n
+    }
+    fn drain(&mut self, back: &[Slot]) {
+        crate::census::refill_begin();
+        let mut s = slots();
+        for &(slot, poisoned) in back {
+            s.set.free(slot, poisoned);
+        }
+        note(&s);
+        drop(s);
+        crate::census::refill_end();
+    }
+}
+
+/// A free slot from this hart's cache (refilled a batch at a time from the set; straight from it while frames are tight, the cache emptied first). Interrupts are
+/// off for the cache and back as they were.
+fn cached_slot() -> Option<Slot> {
+    let tight = crate::kmem::frames_tight();
+    let was = crate::irq::save_and_disable();
+    // SAFETY: this hart's own cache, interrupts off, and nothing under `with` re-enters it.
+    let got = unsafe {
+        crate::percpu::this().slot_cache.with(|c| {
+            if tight {
+                c.alloc_direct(&mut SetSide)
+            } else {
+                c.alloc(&mut SetSide)
+            }
+        })
+    };
+    crate::irq::restore(was);
+    got
+}
+
+/// A freed stack's slot, to this hart's cache (a batch drained to the set when it is full; straight to it while frames are tight).
+fn cache_slot(slot: Slot) {
+    let tight = crate::kmem::frames_tight();
+    let was = crate::irq::save_and_disable();
+    // SAFETY: as in `cached_slot`.
+    unsafe {
+        crate::percpu::this().slot_cache.with(|c| {
+            if tight {
+                c.free_direct(slot, &mut SetSide)
+            } else {
+                c.free(slot, &mut SetSide)
+            }
+        })
+    };
+    crate::irq::restore(was);
+}
+
+/// Give every slot in this hart's cache back to the set (frames are tight, the hart idles for long or goes offline): the set trims the ones free longest as before.
+pub fn flush_cache() {
+    let was = crate::irq::save_and_disable();
+    // SAFETY: as in `cached_slot`.
+    unsafe {
+        crate::percpu::this()
+            .slot_cache
+            .with(|c| c.flush(&mut SetSide))
+    };
+    crate::irq::restore(was);
+}
+
+/// Does this hart hold slots while frames are tight (its next safe point gives them back)?
+pub fn cache_wants_flush() -> bool {
+    crate::kmem::frames_tight() && crate::percpu::this().slot_cache.mirror() != 0
+}
+
+/// The slots the harts' caches hold (free and mapped, on no list of the set).
+fn cached_slots() -> usize {
+    (0..crate::percpu::count())
+        .map(|i| crate::percpu::hart(i).slot_cache.mirror())
+        .sum()
 }
 
 /// More slots are free than the set keeps (`SlotSet::wants_trim`), mirrored under the slot lock so an idle hart can look with no lock.
@@ -178,11 +277,10 @@ impl Drop for KStack {
         let slot = self.slot;
         let poisoned = poison(self.bottom());
         LIVE.fetch_sub(1, Ordering::Relaxed);
-        // (no allocation: the set keeps the list's room at the slot count, `SlotSet::free`; a trim is left to a safe point, `trim`)
-        let mut s = slots();
-        s.set.free(slot, poisoned);
-        s.set.release(self.kind);
-        note(&s);
+        // (MLK4: no lock: the slot goes to this hart's cache, which drains a batch to the set only when it is full; no allocation either, the set keeps the list's
+        // room at the slot count, `SlotSet::free`; a trim is left to a safe point, `trim`)
+        cache_slot((slot, poisoned));
+        ADMISSION.release(self.kind);
     }
 }
 
@@ -451,7 +549,7 @@ fn alloc_in(metered: bool, kind: Kind) -> Option<KStack> {
     // (OD294: the window has a part for user threads' stacks, as many as the thread backstop allows, which count until the stack is freed at the reap, and a
     // part for kernel threads', as many as the kernel's creators need: a stack is admitted against its own part first, so a user pattern cannot take a
     // kernel thread's slot, and a slot exists for every admitted stack)
-    if !slots().set.admit(kind) {
+    if !ADMISSION.admit(kind) {
         debug_assert!(
             kind == Kind::User,
             "more kernel threads' stacks than the window has slots for them (`kcore::kwindow::kernel_slots`)"
@@ -467,63 +565,63 @@ fn alloc_in(metered: bool, kind: Kind) -> Option<KStack> {
             Some(stack)
         }
         None => {
-            slots().set.release(kind);
+            ADMISSION.release(kind);
             None
         }
     }
 }
 
-/// A slot for an admitted stack: a free one, else a mapped one (an unmapped slot first, else a new one); `None` for want of memory (the stack is not made).
+/// A slot for an admitted stack: from this hart's cache (MLK4: no lock but for a refill, a batch of the set's free slots a take), else a mapped one (an unmapped
+/// slot first, else a new one: the ledger's gate, the slot lock and `KPT` inside a refill's bracket, one slot a take); `None` for want of memory (the stack is not made).
 fn alloc_slot(metered: bool) -> Option<(u32, u32)> {
-    let reused = {
-        let mut s = slots();
-        let r = s.set.take_free();
-        note(&s);
-        r
-    };
-    let (slot, poisoned) = match reused {
-        Some(x) => x,
-        None => {
-            let mut jobs_g = crate::kmem::jobs();
-            let jobs = jobs_g.parts();
-            let mut s = slots();
-            match s.set.take_free() {
-                Some(x) => {
-                    note(&s);
-                    x
-                }
-                None => {
-                    let past = !jobs.jobs.commit_fits(PAGES);
-                    if past && metered {
-                        s.refused = s.refused.saturating_add(1);
-                        return None;
-                    }
-                    let slot = match s.set.take_mapped(&mut Map) {
-                        Ok(slot) => slot,
-                        Err(Refused::Full) => {
-                            debug_assert!(false, "a slot for an admitted stack (OD294)");
-                            return None;
-                        }
-                        Err(Refused::NoMemory) => {
-                            s.refused = s.refused.saturating_add(1);
-                            return None;
-                        }
-                    };
-                    if past {
-                        s.over_commit = s.over_commit.saturating_add(1);
-                        debug_assert!(
-                            s.over_commit <= kcore::limits::RESERVE_KERNEL_THREADS,
-                            "more kernel threads' stacks made past the commit than the kernel's reserve has room for"
-                        );
-                    }
-                    jobs.jobs
-                        .set_stack_frames(u64::from(s.set.mapped()).saturating_mul(PAGES));
-                    (slot, 0)
-                }
-            }
+    if let Some(x) = cached_slot() {
+        return Some(x);
+    }
+    crate::census::refill_begin(); // (a slot mapped anew is the cache's refill from the unmapped and the never-made slots, a batch of one)
+    let got = map_slot_anew(metered);
+    crate::census::refill_end();
+    got
+}
+
+/// The slow path of [`alloc_slot`]: no slot was free in the cache or the set when this hart looked.
+fn map_slot_anew(metered: bool) -> Option<(u32, u32)> {
+    let mut jobs_g = crate::kmem::jobs();
+    let jobs = jobs_g.parts();
+    let mut s = slots();
+    match s.set.take_free() {
+        Some(x) => {
+            note(&s);
+            Some(x)
         }
-    };
-    Some((slot, poisoned))
+        None => {
+            let past = !jobs.jobs.commit_fits(PAGES);
+            if past && metered {
+                s.refused = s.refused.saturating_add(1);
+                return None;
+            }
+            let slot = match s.set.take_mapped(&mut Map) {
+                Ok(slot) => slot,
+                Err(Refused::Full) => {
+                    debug_assert!(false, "a slot for an admitted stack (OD294)");
+                    return None;
+                }
+                Err(Refused::NoMemory) => {
+                    s.refused = s.refused.saturating_add(1);
+                    return None;
+                }
+            };
+            if past {
+                s.over_commit = s.over_commit.saturating_add(1);
+                debug_assert!(
+                    s.over_commit <= kcore::limits::RESERVE_KERNEL_THREADS,
+                    "more kernel threads' stacks made past the commit than the kernel's reserve has room for"
+                );
+            }
+            jobs.jobs
+                .set_stack_frames(u64::from(s.set.mapped()).saturating_mul(PAGES));
+            Some((slot, 0))
+        }
+    }
 }
 
 /// Are more slots free than the set keeps? A lock-free look for the idle loop.
@@ -567,7 +665,7 @@ pub fn free_and_trim(stack: KStack) {
     let poisoned = poison(bottom);
     LIVE.fetch_sub(1, Ordering::Relaxed);
     s.set.free(slot, poisoned);
-    s.set.release(kind);
+    ADMISSION.release(kind);
     let own = jobs.jobs.stack_own();
     let done = s.set.trim_slot_parked(&mut Trim::new(jobs.jobs), slot);
     debug_assert!(done, "the slot just freed is free");
@@ -655,10 +753,12 @@ pub fn init() {
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.parts();
     let mut s = slots();
-    s.set.set_caps(
+    let (user, kernel) = (
         u32::try_from(kcore::kwindow::user_slots(ram)).unwrap_or(u32::MAX),
         u32::try_from(kcore::kwindow::kernel_slots(!crate::RELEASE)).unwrap_or(u32::MAX),
     );
+    s.set.set_caps(user, kernel);
+    ADMISSION.set_caps(user, kernel);
     let slot = match s.set.take_mapped(&mut Map) {
         Ok(slot) => slot,
         Err(e) => panic!("memory for the first kernel stack slot: {e:?}"),
@@ -671,13 +771,13 @@ pub fn init() {
 
 /// The kernel threads' stacks in use (SFU2): the boot's kernel threads (`kcore::kwindow::BootKthread`) and, in a test kernel, the self-tests'.
 pub fn kernel_in_use() -> u64 {
-    u64::from(slots().set.out(Kind::Kernel))
+    u64::from(ADMISSION.out(Kind::Kernel))
 }
 
 /// The slots whose stacks are free, with their frames (`debug_stat` 220, T160).
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub fn free_slots() -> usize {
-    slots().set.free_len()
+    slots().set.free_len().saturating_add(cached_slots())
 }
 
 /// How many times a slot could not be made for want of memory (`debug_stat` 221, T160).
@@ -709,7 +809,7 @@ pub fn free_written(stack: KStack, word: usize, value: u64) {
     LIVE.fetch_sub(1, Ordering::Relaxed);
     let mut s = slots();
     s.set.free(slot, poisoned);
-    s.set.release(kind);
+    ADMISSION.release(kind);
     note(&s);
 }
 

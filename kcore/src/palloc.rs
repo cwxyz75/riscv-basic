@@ -367,6 +367,7 @@ impl RunLeaf<'_> {
         };
         if recs.iter().any(|r| r.refs() != 1)
             || recs.first().and_then(Record::run_order) != Some(order)
+            || recs.first().is_some_and(Record::run_cached)
         {
             return false;
         }

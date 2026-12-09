@@ -476,9 +476,15 @@ pub fn flush_tlb() {
     unsafe { core::arch::asm!("sfence.vma zero, zero") };
 }
 
-/// The path of a trap, from its frame: read before anything takes a lock.
+/// The path of a trap, from its frame: read before anything takes a lock. **A page fault taken from supervisor mode keeps the path of the code it interrupted**
+/// (MLK4, census G3): the kernel's own handler for it (a self-test's lazy kernel region, an expected fault) is that code's work, not a user fault's, so its takes
+/// (`KASPACE`, a frame, the heap) land on the path of the kernel thread (`other_kernel_thread`, `boot`) and no entry of a fault path is counted; the trap's path is
+/// chosen by cause, so this is where the mode is looked at.
 fn trap_path(frame: &TrapFrame) -> u16 {
     let cause = frame.scause;
+    if kernel_fault(frame) {
+        return crate::census::path_now();
+    }
     if cause >> 63 != 0 {
         return match cause & !(1 << 63) {
             5 => crate::census::path::TIMER,
@@ -501,6 +507,20 @@ fn trap_path(frame: &TrapFrame) -> u16 {
     }
 }
 
+/// Is the trap a page fault taken from supervisor mode (`sstatus.SPP` set)?
+fn kernel_fault(frame: &TrapFrame) -> bool {
+    matches!(frame.scause, 12 | 13 | 15) && frame.sstatus & (1 << 8) != 0
+}
+
+/// Tag the hart with the trap's path and return the tag it replaced. A page fault from supervisor mode keeps the interrupted code's tag and counts no entry
+/// ([`trap_path`]).
+fn enter_trap_path(frame: &TrapFrame) -> u16 {
+    if kernel_fault(frame) {
+        return crate::census::path_now();
+    }
+    crate::census::enter(trap_path(frame))
+}
+
 #[no_mangle]
 extern "C" fn trap_handler(frame: &mut TrapFrame) {
     // (a trap runs with interrupts off from entry to return, except where a thread sleeps inside it: the latency
@@ -508,7 +528,7 @@ extern "C" fn trap_handler(frame: &mut TrapFrame) {
     let span = crate::latency::off_begin(true);
     // (LA1: the trap's id in the lock census, set first, before anything takes a lock: a system call's is its number, read from the frame; the tag of the
     // code the trap interrupted is put back before the return, so an interrupt over kernel code counts as the interrupt and leaves that path's tag as it was)
-    let interrupted = crate::census::enter(trap_path(frame));
+    let interrupted = enter_trap_path(frame);
     let refilling = crate::percpu::this().refilling.swap(0, Ordering::Relaxed);
     trap_handler_inner(frame);
     crate::percpu::this()
@@ -675,8 +695,8 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
             crate::user::return_tail(frame);
         }
     } else {
-        if matches!(cause, 12 | 13 | 15) {
-            // (LA1: the quiet way was tried and refused: the full way's page fault)
+        if from_user && matches!(cause, 12 | 13 | 15) {
+            // (LA1: the quiet way was tried and refused: the full way's page fault; MLK4: a fault from supervisor mode keeps its code's path)
             let _ = crate::census::enter(crate::census::path::FAULT_FULL);
         }
         crate::bkl::lock();

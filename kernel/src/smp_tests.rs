@@ -532,8 +532,8 @@ fn census_path_survives_a_switch() -> Result<(), String> {
 }
 
 /// LA1, run 47968164690: the reap after a switch (`thread::reap_prev`) is counted under its own path, `switch_reap`, and not under the path of the thread that
-/// resumed. A thread tagged 200 (a listed path of the kernel tests) yields in a loop on hart 0; a detached thread on the same hart exits, and the switch to the yielder frees its stack (a take of
-/// `KSTACK`): the take is on `switch_reap` and none is on the yielder's tag.
+/// resumed. A thread tagged 200 (a listed path of the kernel tests) yields in a loop on hart 0; a detached thread on the same hart exits, and the switch to the yielder frees it (a take of
+/// the thread table, `TT`, which MLK4 left the reap, its stack's slot going to the hart's cache with no `KSTACK` take): the take is on `switch_reap` and none is on the yielder's tag.
 static CENSUS_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static CENSUS_DEAD_RAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -552,9 +552,9 @@ fn census_reap_has_its_own_path() -> Result<(), String> {
     if !crate::census::on() {
         return Ok(()); // (a boot with `census=on` checks it; the kernel line of a local run may leave it off)
     }
-    let kstack = klock::Class::Kstack as usize;
+    let tt = klock::Class::Tt as usize;
     let reap = usize::from(crate::census::path::SWITCH_REAP);
-    let t = |p: usize| crate::census::takes(p, kstack, false);
+    let t = |p: usize| crate::census::takes(p, tt, false);
     CENSUS_STOP.store(false, Ordering::SeqCst);
     CENSUS_DEAD_RAN.store(false, Ordering::SeqCst);
     let (reap0, own0) = (t(reap), t(200));
@@ -572,11 +572,11 @@ fn census_reap_has_its_own_path() -> Result<(), String> {
     let (reaped, charged) = (t(reap).wrapping_sub(reap0), t(200).wrapping_sub(own0));
     if reaped == 0 {
         return Err(String::from(
-            "the reap of an exited detached thread took no KSTACK lock under the path switch_reap",
+            "the reap of an exited detached thread took no TT lock under the path switch_reap",
         ));
     }
     if charged != 0 {
-        return Err(format!("{charged} takes of KSTACK by a reap were counted under the path of the thread that resumed"));
+        return Err(format!("{charged} takes of TT by a reap were counted under the path of the thread that resumed"));
     }
     Ok(())
 }
