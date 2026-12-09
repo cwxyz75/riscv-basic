@@ -173,3 +173,46 @@ impl RunCache {
             .unwrap_or(&[])
     }
 }
+
+/// The payment side of a refill of `want` runs of `n` frames each (MLK4; the kernel's `heap::refill_runs`, under `HEAP`): the first run is paid as a request
+/// is (headroom, or the class-N reserve for class N), each further one only from ordinary headroom that stays at `low` or more after it. Returns how many runs
+/// were paid for and how the first was paid.
+pub fn pay_batch(
+    acct: &crate::heapacct::AtomicHeapAccount,
+    n: u64,
+    class: crate::palloc::Class,
+    want: usize,
+    low: u64,
+) -> (usize, Option<crate::heapacct::Paid>) {
+    let mut first = None;
+    let mut k = 0usize;
+    while k < want {
+        if k > 0 && acct.ordinary() < n.saturating_add(low) {
+            break; // (a run beyond the first is not worth the headroom's low mark)
+        }
+        let Some(p) = acct.pay(n, class) else {
+            break;
+        };
+        if k == 0 {
+            first = Some(p);
+        }
+        k = k.saturating_add(1);
+    }
+    (k, first)
+}
+
+/// What `pay_batch` paid for the runs the leaf did not give (`paid` runs paid, `got` taken): the first payment as it was made, the rest were headroom.
+pub fn unpay_untaken(
+    acct: &crate::heapacct::AtomicHeapAccount,
+    n: u64,
+    first: Option<crate::heapacct::Paid>,
+    paid: usize,
+    got: usize,
+) {
+    for i in got..paid {
+        match (i, first) {
+            (0, Some(p)) => acct.unpay(n, p),
+            _ => acct.unpay(n, crate::heapacct::Paid::Headroom),
+        }
+    }
+}

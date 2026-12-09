@@ -1895,6 +1895,56 @@ fn copies_take_heap_only_per_batch() -> Outcome {
     Ok(())
 }
 
+/// MLK4 (OD315 (5), OD229): the promise pool's objects come through the hart's magazines of the pool. 100 pages, each in a leaf of its own (64 pages a leaf), of
+/// a fresh VMO are written, which builds 100 leaves from the pool (`debug_stat` 260 counts the bytes promised to the leaves built). Before MLK4 each leaf's object
+/// took `HEAP` (100 takes at least); with a magazine of four taken two at a time they take at most 60, and the take of the batch is the pool's refill.
+fn promise_pool_objects_take_heap_only_per_batch() -> Outcome {
+    const LEAVES: u64 = 100;
+    const STRIDE: u64 = 64;
+    let bound = LEAVES * 3 / 5 + 16;
+    let buf = [0x5au8; 64];
+    let mut least = u64::MAX;
+    let mut built = 0;
+    for _ in 0..3 {
+        let v = vmo(LEAVES * STRIDE)?;
+        let b0 = sys::debug_stat(260);
+        let before = LockTakes::read(313, HEAP_LOCK);
+        let r = (|| -> Outcome {
+            for leaf in 0..LEAVES {
+                ensure_eq!(
+                    st(sys::vmo_write(
+                        v,
+                        leaf * STRIDE * 4096,
+                        buf.as_ptr(),
+                        buf.len()
+                    )),
+                    Some(S::Ok),
+                    "a write into leaf {leaf}"
+                );
+            }
+            Ok(())
+        })();
+        let takes = LockTakes::read(313, HEAP_LOCK).wrapping_sub(before);
+        built = sys::debug_stat(260) - b0;
+        sys::handle_close(v);
+        r?;
+        least = least.min(takes);
+        if least <= bound {
+            break;
+        }
+    }
+    println!("promise_pool_objects_take_heap_only_per_batch: HEAP takes {least} over {LEAVES} leaves built ({built} bytes promised to them), at most {bound}");
+    ensure!(
+        built > 0,
+        "the writes built no promised leaves: the test measures nothing"
+    );
+    ensure!(
+        least <= bound,
+        "{LEAVES} promised leaves took HEAP {least} times, more than {bound}: a take an object"
+    );
+    Ok(())
+}
+
 /// The helpers of [`with_stock_elsewhere`]: told to stop, ready (their messages queued), and their first error.
 static STOCK_STOP: AtomicU32 = AtomicU32::new(0);
 static STOCK_READY: AtomicU32 = AtomicU32::new(0);
@@ -44529,6 +44579,7 @@ pub fn app_main() -> i32 {
         ("large_messages_and_spawns_take_pools_only_per_batch", large_messages_and_spawns_take_pools_only_per_batch),
         ("entropy_per_hart_covers_process_map", entropy_per_hart_covers_process_map),
         ("copies_take_heap_only_per_batch", copies_take_heap_only_per_batch),
+        ("promise_pool_objects_take_heap_only_per_batch", promise_pool_objects_take_heap_only_per_batch),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
             a_handle_closed_by_a_sibling_mid_call_is_bad_handle,
