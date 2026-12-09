@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-shuttle-runs os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -187,8 +187,8 @@ os-models-futex-requeue:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-shuttle
 
 # The loom and shuttle model checkers alone. CI runs them as jobs side by side, `models`, `models (loom, waits)` and `models (loom, observers)`
-# (os-models-loom, in three parts) and `models (shuttle, controls)` and `models (shuttle, runs)` (os-models-shuttle: the negative controls of the
-# model checkers and the shuttle runs), because together they took over the 10 minutes of a job (TESTING.md, "Budgets").
+# (os-models-loom, in three parts) and `models (shuttle, controls)`, `models (host, controls)` and `models (shuttle, runs)` (os-models-shuttle: the negative
+# controls of the model checkers (the host ones in `os-models-host-controls`) and the shuttle runs), because together they took over the 10 minutes of a job (TESTING.md, "Budgets").
 os-models: os-models-loom os-models-shuttle os-models-objects os-models-ledger os-models-machine
 
 # The loom runs, in three CI jobs since the ledger-scale fix (OD343): as one job they ran 6 to 9.5 minutes and met its 10 on the epic's smoke.
@@ -315,10 +315,12 @@ os-models-machine:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-swapmap-sub-then-empty was not caught by swapmap_concurrency (shuttle)' cargo test -p kcore --release --features fault-swapmap-sub-then-empty --test swapmap_concurrency --target-dir target/neg-shuttle
 
 # `os-models-shuttle` is two CI jobs since 2026-12-07 (`models (shuttle, controls)`: os-models-shuttle-controls; `models (shuttle, runs)`:
-# os-models-shuttle-runs): one job ran 7.5 to 8.5 minutes and met its 10 on slow runners (epic gate 47882776391). The union is the same set.
-os-models-shuttle: os-models-shuttle-controls os-models-shuttle-runs
+# os-models-shuttle-runs): one job ran 7.5 to 8.5 minutes and met its 10 on slow runners (epic gate 47882776391). The controls job grew with TTB2 and met its 10
+# on the thread-tables epic gate (48388744066), so its host-only controls are a third job since 2026-12-09 (`models (host, controls)`: os-models-host-controls).
+# The union is the same set.
+os-models-shuttle: os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs
 
-# The negative controls of OSP4's timer, OSP3's sweep, the scheduler, KSC5's hart set, OF2's CPU clocks and OF3's port (about 4 minutes on CI)
+# The negative controls under loom and shuttle of the frame records, the stop protocol, TTB2's donation graph, OSP4's timer, OF2's CPU clocks and OF3's port (about 5 minutes of make on CI)
 os-models-shuttle-controls:
 	# MLK1 (OD315 (1), OD344): the frame records' and the stop protocol's negative controls (their runs are in `os-models-shuttle-runs`)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-frame-plain-store was not caught by frame_concurrency (shuttle)' cargo test -p kcore --release --features fault-frame-plain-store --test frame_concurrency --target-dir target/neg-shuttle
@@ -333,6 +335,17 @@ os-models-shuttle-controls:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-donate-pair-unordered was not caught by donate_concurrency (shuttle)' cargo test -p kcore --release --features fault-donate-pair-unordered --test donate_concurrency --target-dir target/neg-shuttle
 	# OSP4's timer negative control: an expiry that raises under its hart's TIMERQ deadlocks against a set's OBJ then TIMERQ (shuttle)
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-timer-raise-under-timerq was not caught by timer_concurrency (shuttle)' cargo test -p kcore --release --features fault-timer-raise-under-timerq --test timer_concurrency --target-dir target/neg-shuttle
+	# OF2's negative controls: the process CPU clocks with relaxed orderings (loom) and `set_cpu_alarm` that does not look for a thread that moved (shuttle)
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-cpuclock-relaxed was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-cpuclock-relaxed --test cpu_clock_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-alarm-no-retry was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-cpu-alarm-no-retry --test cpu_clock_concurrency --target-dir target/neg-shuttle
+	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-credit was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-binder-wake was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle
+
+# The negative controls that run on the host (no model checker) with the scheduler, sweep, hart set and port models: OSP3's sweep, the scheduler, SC2, KSC5's hart set and OF3's port and channel models (about 3.5 minutes of make on CI).
+# Split from `os-models-shuttle-controls` on 2026-12-09 (its job ran into its 10 minutes after TTB2 added six controls): the CI job `models (host, controls)`.
+os-models-host-controls:
 	# OSP3's negative control: a handle table's insert that does not shade its object (the sweep's write barrier) must fail the sweep's slice tests, the one with an insert under another hart's slice included
 	@scripts/neg_control.sh 'fault-insert-no-shade was not caught by sweep_slices' cargo test -p kcore --features fault-insert-no-shade --test sweep_slices --target-dir target/neg-noshade
 	@scripts/neg_control.sh 'fault-offline-skip-blocked was not caught by sched_offline' cargo test -p kcore --features fault-offline-skip-blocked --test sched_offline --target-dir target/neg-offline
@@ -344,17 +357,11 @@ os-models-shuttle-controls:
 	@scripts/neg_control.sh 'fault-home-none-moving was not caught by sched2_smp_model' cargo test -p kcore --features fault-home-none-moving --test sched2_smp_model --target-dir target/neg-hartset
 	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by hartset' cargo test -p kcore --features fault-hartset-low-word --test hartset --target-dir target/neg-hartset
 	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by asid_model' cargo test -p kcore --features fault-hartset-low-word --test asid_model --target-dir target/neg-hartset
-	# OF2's negative controls: the process CPU clocks with relaxed orderings (loom) and `set_cpu_alarm` that does not look for a thread that moved (shuttle)
-	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-cpuclock-relaxed was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-cpuclock-relaxed --test cpu_clock_concurrency --target-dir target/neg-loom
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-cpu-alarm-no-retry was not caught by cpu_clock_concurrency' cargo test -p kcore --release --features fault-cpu-alarm-no-retry --test cpu_clock_concurrency --target-dir target/neg-shuttle
 	# OF3's negative controls: a taken user packet that stays queued, one that is not credited, a binding that is not moved behind the others, a touch of a bound object that wakes no port waiter, and WRITABLE for some room
 	@scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_model' cargo test -p kcore --features fault-port-packet-twice --test port_model --target-dir target/neg-port
 	@scripts/neg_control.sh 'fault-port-no-credit was not caught by port_model' cargo test -p kcore --features fault-port-no-credit --test port_model --target-dir target/neg-port
 	@scripts/neg_control.sh 'fault-port-binding-starves was not caught by port_model' cargo test -p kcore --features fault-port-binding-starves --test port_model --target-dir target/neg-port
 	@scripts/neg_control.sh 'fault-writable-some-room was not caught by channel_model' cargo test -p kcore --features fault-writable-some-room --test channel_model --target-dir target/neg-port
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-packet-twice was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-packet-twice --test port_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-credit was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-credit --test port_concurrency --target-dir target/neg-shuttle
-	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-port-no-binder-wake was not caught by port_concurrency' cargo test -p kcore --release --features fault-port-no-binder-wake --test port_concurrency --target-dir target/neg-shuttle
 
 # The shuttle runs, with the controls of IOMMU7, OSP2's epoch scheme, OSP5's slot pool, process table and hot creation and OSP3's handle table (about 4 minutes on CI)
 os-models-shuttle-runs:
@@ -921,7 +928,7 @@ epic-bisect:
 # Tier 0, the feature gate (OD144, TESTING.md): what a pull request into an epic branch must pass. Format, the docs check, clippy,
 # the host tests, the model checkers, and a build of everything for the target. Nothing here starts QEMU (the docs check refuses it).
 # CI runs it (the `host`, `models` and `build` jobs); it is not a local routine.
-FEATURE_TARGETS := fmt-check docs-check lint test os-models-loom-core os-models-loom-waits os-models-loom-observers os-models-shuttle-controls os-models-shuttle-runs os-models-futex-model os-models-futex-requeue os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-ledger os-models-machine os-aarch64-check build os-release
+FEATURE_TARGETS := fmt-check docs-check lint test os-models-loom-core os-models-loom-waits os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-futex-model os-models-futex-requeue os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-ledger os-models-machine os-aarch64-check build os-release
 feature: $(FEATURE_TARGETS)
 
 # Tier 1, the epic gate (OD144, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, then the
