@@ -5443,10 +5443,12 @@ pub fn process_object_create_own_in(
     q.objects(reg, 1, abi::deny::PROCESS)?;
     // (the object is built from the koid it is given: a read of the counter before the creation would race the lock-free creations, which take koids
     // beside this one, OD343)
+    let mut pid = 0;
     let obj = reg.create_charged_with(
-        |pid| {
+        |koid| {
+            pid = koid;
             KObj::Process(ProcessObj {
-                pid,
+                pid: koid,
                 terminated: false,
                 stopped: false,
                 exit_code: 0,
@@ -5459,7 +5461,6 @@ pub fn process_object_create_own_in(
         },
         q.job(),
     );
-    let pid = reg.koid(obj).expect("the object just made is live");
     Ok((
         table
             .insert(reg, obj, Rights::PROCESS)

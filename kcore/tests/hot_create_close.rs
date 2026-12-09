@@ -649,7 +649,8 @@ fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
     let (given, other) = (given.unwrap(), other.unwrap());
     assert_eq!(w.reg.koid(obj), Some(given));
     assert_ne!(w.reg.koid(other), Some(given));
-    // and the process object's id is its koid, by the same construction
+    // (and the process object's id is its koid, by the same construction: a sanity check of the caller, which has no window to interleave a
+    // creation in; the race itself is pinned on `create_charged_with` above)
     let mut jobs = w.jobs.clone();
     let (_, pobj, pid) = process_object_create_own_in(
         &mut w.reg,

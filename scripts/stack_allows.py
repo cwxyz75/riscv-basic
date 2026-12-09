@@ -196,7 +196,7 @@ def opt_problem(crate, cargo_toml):
     m = re.search(rf'^\[profile\.dev\.package\."?{re.escape(crate)}"?\]\s*\n((?:[^\[\n].*\n?)*)', cargo_toml, re.M)
     if m and re.search(r"^opt-level\s*=\s*[23]\s*$", m.group(1), re.M):
         return None
-    return (f"Cargo.toml: no `[profile.dev.package.{crate}]` with `opt-level = 2` (KT13, OD343: the boots run the dev build, and an "
+    return (f"Cargo.toml: no `[profile.dev.package.{crate}]` with `opt-level = 2` or 3 (KT13, OD343: the boots run the dev build, and an "
             f"unoptimised crate's frames on a kernel stack are several times its optimised ones)")
 
 

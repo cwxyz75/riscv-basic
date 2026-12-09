@@ -1839,7 +1839,7 @@ impl<T: Object> Registry<T> {
 
     /// `create_charged` for an object that holds its own koid (a process object's id is its koid, KERNEL-V1-SPEC 3.3): the koid is taken first and
     /// `make` builds the object from it. Reading `next_koid` and then creating is a race, since lock-free creations (`Shared::create`) take koids
-    /// beside this one with no lock in common (the ledger-scale fix, OD343).
+    /// beside this one with no lock in common (the ledger-scale fix, OD343). `make` must not panic: the koid and the live count are taken by then.
     #[allow(clippy::expect_used)] // INVARIANT: as `create_charged`'s
     pub fn create_charged_with(
         &mut self,
