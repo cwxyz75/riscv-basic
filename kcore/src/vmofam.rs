@@ -6,7 +6,7 @@
 //! the DMA total, the frames in transit between two families) is the holder's, under the leaf class `VMOSTORE`.
 //!
 //! Code that works on VMOs reaches them through [`MemAccess`]: a **section** ([`Sec`]) is one family's store with the job ledger and the frame
-//! database, and asking for another family ends the section before (in the kernel: the family's lock is let go after `JOBS` and `FRAME`, which
+//! database, and asking for another family ends the section before (in the kernel: the family's lock is let go after the ledger's gate and `FRAME`, which
 //! come after it in the order, so a section is always taken family first). Nothing that borrowed a section outlives it (the borrow checker
 //! holds that).
 //!
@@ -29,7 +29,7 @@ use abi::status::Status;
 pub struct Sec<'a, M: PhysMem> {
     pub mm: &'a mut Mm<M>,
     pub vmos: &'a mut Vmos,
-    /// The ledger, reached at a charge or credit (`JobsAt::ledger`): the kernel's section takes `JOBS` only then (T311).
+    /// The ledger, reached at a charge or credit (`JobsAt::ledger`): the kernel's section enters the ledger's gate only then (T311).
     pub jobs: &'a mut dyn JobsAt,
 }
 
@@ -43,10 +43,10 @@ pub trait MemAccess<M: PhysMem> {
     /// A section of a new family, for a VMO about to be made (`create`, `create_in`, `create_pager_in`, ...). The family exists from now on: a
     /// later `fam` of the id made finds it. One that is still empty when its section ends goes again. `NoMemory` when there is no room for it.
     fn fresh(&mut self) -> Result<Sec<'_, M>, Status>;
-    /// The job ledger (`JOBS`), with the family held now if there is one. **Held to the section's end** (the kernel's session keeps `JOBS` once it took
+    /// The job ledger (inside its gate in the kernel), with the family held now if there is one. **Held to the section's end** (the kernel's session stays inside the ledger's gate once it took
     /// it): code that takes an object's lock after it ends the section first (`end`), or reaches the ledger through `ledger` instead.
-    fn jobs(&mut self) -> &mut Jobs;
-    /// The ledger reached a use at a time (OSP4 part 2): `JobsAt::with` takes `JOBS` around its closure alone when the section does not hold it, so
+    fn jobs(&mut self) -> &Jobs;
+    /// The ledger reached a use at a time (OSP4 part 2): `JobsAt::with` enters the ledger's gate around its closure alone when the section does not hold it, so
     /// code that takes objects between its charges passes this (`kcore::ipc`'s calls take a `&mut dyn JobsAt`).
     fn ledger(&mut self) -> &mut dyn JobsAt;
     /// End the open section: its family, the ledger and the frame database are let go (OSP4 part 2: before an object's lock is taken, which comes
@@ -55,7 +55,7 @@ pub trait MemAccess<M: PhysMem> {
     /// The frame database (`FRAME`), with what is held now.
     fn mm(&mut self) -> &mut Mm<M>;
     /// Both.
-    fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>);
+    fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>);
     /// Frames in transit between two families (`pager_supply`'s phases): `delta` frames left a family (positive) or reached one (negative). The
     /// ledger's audit counts them (J6): called with the frame database held, in the section that moved them.
     fn transit(&mut self, delta: i64);
@@ -83,7 +83,7 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     fn fresh(&mut self) -> Result<Sec<'_, M>, Status> {
         (**self).fresh()
     }
-    fn jobs(&mut self) -> &mut Jobs {
+    fn jobs(&mut self) -> &Jobs {
         (**self).jobs()
     }
     fn ledger(&mut self) -> &mut dyn JobsAt {
@@ -95,7 +95,7 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     fn mm(&mut self) -> &mut Mm<M> {
         (**self).mm()
     }
-    fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
+    fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>) {
         (**self).jobs_mm()
     }
     fn transit(&mut self, delta: i64) {
@@ -112,8 +112,17 @@ impl<M: PhysMem, T: MemAccess<M> + ?Sized> MemAccess<M> for &mut T {
     }
 }
 
-/// A host section's ledger (OSP4 part 2): it stands for the kernel's session's, which takes `JOBS` at the first `ledger` and keeps it to the section's
-/// end, and takes it around a closure alone (`with`) when it is not kept. It marks those holds for the host's order oracle (`crate::order`).
+/// The section's tail is taken (the host's order oracle): the ledger's gate, then `FRAME`, as the kernel's session takes them (`Session::take_tail`
+/// enters the gate before `FRAME`, where `JOBS` was taken: the audit shuts the gate, then takes `FRAME`), each to the section's end.
+fn tail_hold() {
+    crate::order::check_gate();
+    crate::order::section_hold(crate::order::After::Job);
+    crate::order::section_hold(crate::order::After::Frame);
+}
+
+/// A host section's ledger (OSP4 part 2; LGS3): it stands for the kernel's session's, which enters the ledger's gate (no lock, but `JOB`'s place in
+/// the order) at the first `ledger` and stays inside to the section's end, and enters it around a closure alone (`with`) when it is not kept. It
+/// marks those for the host's order oracle (`crate::order`), as `JOBS` was marked before LGS3.
 pub struct SecJobs<'a> {
     inner: &'a mut dyn JobsAt,
 }
@@ -125,13 +134,29 @@ impl<'a> SecJobs<'a> {
 }
 
 impl JobsAt for SecJobs<'_> {
-    fn ledger(&mut self) -> &mut Jobs {
-        crate::order::section_hold(crate::order::After::Jobs);
+    fn ledger(&mut self) -> &Jobs {
+        // (the kernel's session enters the ledger's gate at its first reach and stays to the section's end: `JOB`'s place in the order)
+        crate::order::check_gate();
+        crate::order::section_hold(crate::order::After::Job);
         self.inner.ledger()
     }
 
-    fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
-        let _h = crate::order::hold(crate::order::After::Jobs);
+    fn heads(&self) -> &crate::jobhead::JobHeads {
+        self.inner.heads()
+    }
+
+    fn machine(&self) -> &crate::machine::Machine {
+        self.inner.machine()
+    }
+
+    fn processes(&self, id: crate::job::JobId) -> u64 {
+        self.inner.processes(id)
+    }
+
+    fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
+        // (the order check and the gate's mark here, not the inner handle's `with`: the section's gate is the kernel's one entry)
+        crate::order::check_gate();
+        let _h = crate::order::hold(crate::order::After::Job);
         f(self.inner.ledger())
     }
 
@@ -190,7 +215,7 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
     fn fresh(&mut self) -> Result<Sec<'_, M>, Status> {
         Ok(self.fam_keyed(0, 0))
     }
-    fn jobs(&mut self) -> &mut Jobs {
+    fn jobs(&mut self) -> &Jobs {
         self.jobs.ledger()
     }
     fn ledger(&mut self) -> &mut dyn JobsAt {
@@ -200,12 +225,12 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
         crate::order::section_end();
     }
     fn mm(&mut self) -> &mut Mm<M> {
-        crate::order::section_hold(crate::order::After::Frame);
+        tail_hold();
         &mut *self.mm
     }
-    fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
-        crate::order::section_hold(crate::order::After::Frame);
-        (self.jobs.ledger(), &mut *self.mm)
+    fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>) {
+        tail_hold();
+        (&mut self.jobs, &mut *self.mm)
     }
     fn transit(&mut self, delta: i64) {
         self.transit = self.transit.saturating_add(delta);
@@ -594,7 +619,7 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
         })
     }
 
-    fn jobs(&mut self) -> &mut Jobs {
+    fn jobs(&mut self) -> &Jobs {
         self.jobs.ledger()
     }
 
@@ -607,13 +632,13 @@ impl<M: PhysMem> MemAccess<M> for FamAccess<'_, M> {
     }
 
     fn mm(&mut self) -> &mut Mm<M> {
-        crate::order::section_hold(crate::order::After::Frame);
+        tail_hold();
         &mut *self.mm
     }
 
-    fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<M>) {
-        crate::order::section_hold(crate::order::After::Frame);
-        (self.jobs.ledger(), &mut *self.mm)
+    fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<M>) {
+        tail_hold();
+        (&mut self.jobs, &mut *self.mm)
     }
 
     fn transit(&mut self, delta: i64) {

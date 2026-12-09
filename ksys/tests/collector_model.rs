@@ -1168,6 +1168,8 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
         )
         .unwrap();
     w.job = job;
+    // (JBO1: the job's object counts in its parent's `direct`, as `job_create`'s admission counts it)
+    kcore::ipc::job_direct_up(&mut w.objs, w.jobs.heads(), JobId::ROOT).unwrap();
     let job_h = {
         let mut q = kcore::ipc::Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
         kcore::ipc::job_object_create(

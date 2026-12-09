@@ -2,9 +2,9 @@
 //! `iodomain_unmap`, `iodomain_destroy`, `iodomain_fault_read` and `vmo_create_dma_in`, over the machine's locks (`IoEnv`).
 //!
 //! Each call is a sequence of critical sections in the order 11.2 fixes, never one held across a wait: `OBJ` (the handles, with the
-//! memory locks `VMO`, `JOBS` and `FRAME` inside it for the hold and the charge), then `IOMMU` (with `FRAME` inside it for table frames),
+//! memory locks `VMO`, the ledger's gate and `FRAME` inside it for the hold and the charge), then `IOMMU` (with `FRAME` inside it for table frames),
 //! once per `RANGE_STEP` pages of work (OD168), then the fence waited for with **no lock held**, then `IOMMU` again (complete), then the
-//! memory locks for the release (the hold dropped, the record's frames and charge settled). `IOMMU` is never held when `VMO`, `JOBS` or
+//! memory locks for the release (the hold dropped, the record's frames and charge settled). `IOMMU` is never held when `VMO`, the ledger's gate or
 //! `OBJ` is taken. The kernel and the host tests (`ksys/tests/iodomain_calls.rs`, with the simulated IOMMU) run the same code.
 
 use crate::Reply;
@@ -42,7 +42,7 @@ pub struct IoObj<'a, M: PhysMem> {
 }
 
 /// What the interrupt side of a call sees under `OBJ` (IOMMU7, IOMMU-SPEC 11.1 and 11.2): the objects, the caller's handles and job
-/// (`None` when the caller's process is gone, or for the kernel's own drain), the job ledger (`JOBS` inside `OBJ`, as object quotas
+/// (`None` when the caller's process is gone, or for the kernel's own drain), the job ledger (reached inside `OBJ`, as object quotas
 /// are), the interrupt identities and the vector routes, and the harts' interrupt files.
 pub struct IrqCtx<'a> {
     pub objs: &'a mut Kobjs,
@@ -61,7 +61,7 @@ pub trait IoEnv {
     type P: PhysMem64;
     /// The IOMMU's registers.
     type R: Regs;
-    /// `OBJ`, then `VMO`, `JOBS` and `FRAME` inside it. `None` (and `f` not run) if the caller's process is gone (BAD_STATE).
+    /// `OBJ`, then `VMO`, the ledger's gate and `FRAME` inside it. `None` (and `f` not run) if the caller's process is gone (BAD_STATE).
     fn obj<T>(&mut self, f: impl FnOnce(IoObj<'_, Self::M>) -> T) -> Option<T>;
     /// `OBJ`, with `IOMMU` taken at the first reach of `f`'s [`IommuAt`] (no memory lock: the fault signal is changed in the same section as the ring,
     /// 7.4). An object is taken before `IOMMU` or after it is let go (OSP4 part 2: the object locks come before it). `None` as `obj`.
@@ -69,7 +69,7 @@ pub trait IoEnv {
         &mut self,
         f: impl FnOnce(&mut Kobjs, &HandleTable, &Self::P, &mut dyn IommuAt<Self::R>) -> T,
     ) -> Option<T>;
-    /// The memory locks (a VMO family's, `JOBS` and `FRAME`, as `f` reaches them: T305 B).
+    /// The memory locks (a VMO family's, the ledger's gate and `FRAME`, as `f` reaches them: T305 B).
     fn mem<T>(&mut self, f: impl FnOnce(&mut dyn MemAccess<Self::M>, &Self::P) -> T) -> T;
     /// `FRAME` only.
     fn frame<T>(&mut self, f: impl FnOnce(&mut FrameDb, &mut Self::M, &Self::P) -> T) -> T;
@@ -87,11 +87,11 @@ pub trait IoEnv {
     fn relax(&mut self);
     /// A fence did not complete within the bound or the queue failed: count it and say so (6.4), naming the device.
     fn fence_timeout(&mut self, device: Option<u32>);
-    /// `OBJ` with the interrupt side, and `JOBS` around each charge or credit (`IrqCtx::jobs`, IOMMU7). `None` (and `f` not run) on a machine
+    /// `OBJ` with the interrupt side, and the ledger's gate around each charge or credit (`IrqCtx::jobs`, IOMMU7). `None` (and `f` not run) on a machine
     /// without interrupt identities.
     fn irq<T>(&mut self, f: impl FnOnce(IrqCtx<'_>, &Self::P) -> T) -> Option<T>;
     /// `irq`, with `IOMMU` and `FRAME` inside it (an interrupt file's frame) taken at the first reach of `f`'s [`IommuAt`]. An object or a charge is taken
-    /// before `IOMMU` or after it is let go (OSP4 part 2: `OBJ` and `JOBS` come before `IOMMU`).
+    /// before `IOMMU` or after it is let go (OSP4 part 2: `OBJ` and the ledger's gate come before `IOMMU`).
     fn irq_iommu<T>(
         &mut self,
         f: impl FnOnce(IrqCtx<'_>, &Self::P, &mut dyn IommuAt<Self::R>) -> T,
@@ -99,7 +99,7 @@ pub trait IoEnv {
 }
 
 /// The IOMMU's state for a section of [`IoEnv::obj_iommu`] or [`IoEnv::irq_iommu`]: `IOMMU`, then `FRAME` inside it, taken at the first [`IommuAt::get`] and
-/// let go by [`IommuAt::let_go`] (a later reach takes them again) or at the section's end. An object lock or `JOBS` is never taken while they are held.
+/// let go by [`IommuAt::let_go`] (a later reach takes them again) or at the section's end. An object lock or the ledger's gate is never taken while they are held.
 pub trait IommuAt<R: Regs> {
     /// The domain store, the registers and the frame database, taken if they are not held.
     fn get(&mut self) -> (&mut IoDomains, &mut R, &mut FrameDb);
@@ -180,8 +180,8 @@ impl<P: PhysMem64> IoFrames for DbFrames<'_, P> {
 
 /// The IOMMU's own frames (T255, OD216): the device directory's pages and the domains' interrupt files are charged to the kernel's own account
 /// against the commit (`kcore::job::Own::Io`), as NT charges the pool it takes them from. The store takes and frees them inside the locks
-/// that hold no `JOBS` (`IOMMU`, `FRAME`), so the calls that may take them count the single frames the store took and gave back through this
-/// wrapper and settle the charge under `JOBS`: a create prepays the directory pages a write can link ([`DIR_PREPAY`]) and keeps what it took; a
+/// under which no job is charged (`IOMMU`, `FRAME`), so the calls that may take them count the single frames the store took and gave back through this
+/// wrapper and settle the charge inside the ledger's gate: a create prepays the directory pages a write can link ([`DIR_PREPAY`]) and keeps what it took; a
 /// grant takes a file frame only when the commit has room for one (`budget`, else the store's own NO_MEMORY); a revoke credits what it freed.
 /// Roots (`alloc_root`) are a domain's, paid by its job, and not counted.
 struct Counted<'f, 'a, P: PhysMem64> {
@@ -232,9 +232,9 @@ impl<P: PhysMem64> IoFrames for Counted<'_, '_, P> {
 const DIR_PREPAY: u64 = 2;
 
 /// Settle the kernel's own IOMMU charge after a call whose store work took `net` single frames more than it gave back, `prepaid` of which were
-/// charged before (`JOBS` held by the caller). A positive balance is within what was prepaid (a grant's file frame, a create's directory pages) or,
+/// charged before (the caller inside the ledger's gate). A positive balance is within what was prepaid (a grant's file frame, a create's directory pages) or,
 /// for a create, its store work's own; a negative one is frames freed.
-fn settle_own_io(jobs: &mut Jobs, prepaid: u64, net: i64) {
+fn settle_own_io(jobs: &Jobs, prepaid: u64, net: i64) {
     let kept = u64::try_from(net).unwrap_or(0);
     let freed = u64::try_from(net.saturating_neg()).unwrap_or(0);
     if kept > prepaid {
@@ -459,6 +459,7 @@ fn finish_destroy<E: IoEnv>(e: &mut E, x: Destroying) {
     }
     let strays = e.mem(|m, p| {
         let (jobs, mm) = m.jobs_mm();
+        let jobs = jobs.ledger();
         let (strays, files) = det.finish_counted(
             p,
             &mut DbFrames {
@@ -692,7 +693,7 @@ fn map_window(vmos: &Vmos, vmo: u64, a: &[u64; 6]) -> Result<(u64, u64), Status>
 /// handle may be closed by another thread while the map runs). Nothing is kept on `Err`.
 #[inline(never)]
 fn map_hold(
-    jobs: &mut Jobs,
+    jobs: &Jobs,
     vmos: &mut Vmos,
     job: JobId,
     (vmo, first, pages): (u64, u64, u64),
@@ -1219,7 +1220,7 @@ fn wait_until<E: IoEnv>(e: &mut E, mut ready: impl FnMut(&mut E) -> bool) -> boo
 }
 
 /// `iodomain_grant_vector(domain, index) -> (interrupt, msi_address)` (8.3; the MSI-X data word is always `abi::iodomain::MSI_DATA`,
-/// 1). The order of 11.2: under `OBJ` (with `IOMMU` inside for the index's state) the handle, the charge (`JOBS` under `OBJ`) and an
+/// 1). The order of 11.2: under `OBJ` (with `IOMMU` inside for the index's state) the handle, the charge (the ledger under `OBJ`) and an
 /// identity; its hart opens it; under `OBJ` then `IOMMU` the entry; the fence waited for with no lock held; under `OBJ` the object.
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
@@ -1234,7 +1235,7 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
                 .ok_or(Status::InvalidArgs)?;
             let dom = DomainId::from_raw(d.domain);
             let free = io.get().0.vector_state(dom, k) == Some(iod::VectorState::Free);
-            io.let_go(); // (the charge's `JOBS` comes before `IOMMU`)
+            io.let_go(); // (the charge's gate comes before `IOMMU`)
             if d.destroyed || !free {
                 return Err(Status::BadState);
             }
@@ -1325,7 +1326,7 @@ fn grant_written<E: IoEnv>(
 ) -> bool {
     wait_until(e, |e| {
         let w = e.irq_iommu(|c, mem, io| {
-            // (a file frame, the first grant of its group of eight, only if the commit has room for it: T255. It is **prepaid** here, `JOBS` before
+            // (a file frame, the first grant of its group of eight, only if the commit has room for it: T255. It is **prepaid** here, the ledger's gate before
             // `IOMMU`, and settled after: the ledger is let go between the two, and another hart's fault could take the last commit meanwhile,
             // OSP4 part 2 review M2)
             let room = u64::from(c.jobs.at(|j| j.charge_own(Own::Io, 1).is_ok()));
@@ -1423,7 +1424,7 @@ pub fn settle_vectors<E: IoEnv>(e: &mut E) {
             let mut k = Counted::new(&mut f, 0);
             let r = c.vecs.revoke_end(c.ids, c.harts, s, mem, &mut k, v);
             let net = k.net;
-            io.let_go(); // (the credit's `JOBS` comes before `IOMMU`)
+            io.let_go(); // (the credit's gate comes before `IOMMU`)
             c.jobs.at(|j| settle_own_io(j, 0, net));
             r
         });

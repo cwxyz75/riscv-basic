@@ -222,6 +222,10 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
                 11102492361636621194,
                 10407082793478373859,
                 13253303149411875409,
+                // (LGS3 moved the schedules: `fault-takeout-no-shade`'s failing seeds over the immediate credits)
+                5127459472599674118,
+                13242797632617959229,
+                6773961719840609081,
             ],
         );
         shuttle::check_random(move || f(), 1000);

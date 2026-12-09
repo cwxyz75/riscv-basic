@@ -705,7 +705,6 @@ fn a_spawn_takes_kernel_bytes_not_pages_and_a_refusal_changes_nothing() {
 
     let snapshot = |w: &mut W, j: JobId| {
         // (AC4: the thread's object is charged to the process's job, so the credit of the one a refused spawn made and closed is applied here, as the next charge or reading would)
-        ipc::settle(&mut w.us.objs, &mut w.jobs);
         (
             w.jobs.usage(j).unwrap(),
             w.jobs.kernel_frames(),

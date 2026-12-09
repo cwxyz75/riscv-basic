@@ -10,79 +10,8 @@ use kcore::Mm;
 use ksys::{ProcState, UserState};
 
 mod common;
+use common::procs::{world, ProcWorld as W};
 use common::FakeMem;
-
-struct W {
-    us: UserState,
-    jobs: kcore::job::Jobs,
-    mm: Mm<FakeMem>,
-    kernel: PageTable,
-}
-
-/// Process 1 is the creator; the "kernel" has one page table.
-fn world(frames: usize) -> W {
-    let mut mm = Mm {
-        db: FrameDb::new(3000, frames),
-        mem: FakeMem::default(),
-    };
-    let kernel = PageTable::new(&mut mm).unwrap();
-    let mut us = UserState::new();
-    let mut vmos = Vmos::new();
-    let mut jobs = kcore::job::Jobs::new();
-    let _ = &mut vmos;
-    let first = ksys::process_create(&mut us, &mut mm, &mut jobs, &kernel, true, 0, 0, [0; 6]);
-    // (no creator yet: process 0 does not exist)
-    assert_eq!(first, Err(Status::BadState));
-    // (the creator is process 1 and has its object, as every process does: its id is that object's koid, the first the registry issues)
-    let mut creator = blank(&mut mm, &kernel, JobId::ROOT);
-    let (_, obj, pid) = ipc::process_object_create_own_in(
-        &mut us.objs,
-        creator.handles.held_mut(),
-        false,
-        &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
-    )
-    .unwrap();
-    assert_eq!(pid, 1);
-    creator.obj = Some(obj);
-    ksys::put_process(&mut us.procs, pid, creator);
-    W {
-        us,
-        jobs,
-        mm,
-        kernel,
-    }
-}
-
-fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Process {
-    ksys::Process {
-        live_tids: Default::default(),
-        aspace: std::sync::Arc::new(klock::aslock::AsCell::new(
-            1,
-            kcore::aspace::AddressSpace::new(PageTable::new_with_kernel_half(mm, kernel).unwrap()),
-        )),
-        handles: kcore::fbox::FBox::try_new(klock::htcell::HtCell::standalone(0, 64))
-            .ok()
-            .expect("a handle table"),
-        tag: kcore::asid::AsTag { asid: 1, gen: 1 },
-        vmos: Vec::new(),
-        entry: 0,
-        arg: 0,
-        exit_code: None,
-        kernel_end: None,
-        exc_channel: None,
-        start_sp: 0,
-        obj: None,
-        state: ProcState::Running,
-        detached: false,
-        killed: None,
-        stopped: false,
-        job,
-        stacks: Default::default(),
-        stack_hint: 0,
-        libsys: Default::default(),
-        clock: 0,
-    }
-}
 
 impl W {
     fn create(&mut self, ok: bool, a: [u64; 6]) -> Result<u64, Status> {
@@ -102,16 +31,13 @@ impl W {
     }
     fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
-
-        ipc::job_object_create(
+        common::job_handle_in(
             &mut self.us.objs,
             p.handles.held_mut(),
+            &mut self.jobs,
             job,
             rights,
-            &mut Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
-        .unwrap()
-        .0
     }
 }
 
@@ -560,6 +486,8 @@ mod payer {
             };
             let b = jobs.create(above_b, lim(deny_b)).unwrap();
             let mut us = UserState::new();
+            // (the state's job heads are the ledger's, as the kernel shares them, JBO2)
+            us.job_heads = jobs.heads_shared().clone();
             ksys::put_process(&mut us.procs, 1, process(&mut mm, &kernel, a, 1));
             ksys::put_process(&mut us.procs, 2, process(&mut mm, &kernel, b, 2));
             let mut p3 = process(&mut mm, &kernel, b, 3);
@@ -663,17 +591,14 @@ mod payer {
         }
 
         fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
-            self.jobs.retain(job);
             let p = self.us.procs.get_mut(&1).unwrap();
-            ipc::job_object_create(
+            super::common::job_handle_in(
                 &mut self.us.objs,
                 p.handles.held_mut(),
+                &mut self.jobs,
                 job,
                 rights,
-                &mut q(&mut self.jobs, JobId::ROOT),
             )
-            .unwrap()
-            .0
         }
 
         /// A MANAGE handle to the root job (setup only: the kernel gives one to `init`).
@@ -1437,9 +1362,11 @@ fn every_unpoliced_charge_is_a_listed_one() {
             ("kcore/src/job.rs", 1), // (the definition)
             ("kernel/src/user/kobjects.rs", 4),
             ("kernel/src/user/loader.rs", 3),
+            ("kernel/src/user/mod.rs", 1), // (JBO1: `fresh_state` charges the root job's one object to the root, `ksys::roots::make_root_job_in`)
             ("kernel/src/user/timers.rs", 1), // (the boot self-test's timer in the kernel's own table: `probe::make`, charged to the root; `timer_create` itself is policed)
             ("ksys/src/exception.rs", 2),
             ("ksys/src/proc.rs", 2),
+            ("ksys/src/roots.rs", 1), // (JBO1: the root job's one object, made once at boot, the kernel's own, charged to the root)
         ]),
         "the unpoliced charges of the kernel's code"
     );
@@ -1480,12 +1407,15 @@ fn no_object_thread_or_process_is_charged_around_a_payer() {
         count(&files, |l| l.contains("charge(")
             && (l.contains("Resource::Threads")
                 || l.contains("Resource::Processes"))),
-        listed(&[
-            ("kernel/src/user/loader.rs", 1),
-            ("ksys/src/create.rs", 1),
-            ("ksys/src/thread.rs", 1),
-        ]),
+        listed(&[("kernel/src/user/loader.rs", 1), ("ksys/src/create.rs", 1)]),
         "a thread or process count charged around its payer"
+    );
+    // (LGS2: the thread count is charged with the thread's record and stack in one step, kcore's `Jobs::charge_thread`, which only
+    // `ksys::charge_thread` calls, behind its payer)
+    assert_eq!(
+        count(&files, |l| l.contains(".charge_thread(")),
+        listed(&[("ksys/src/thread.rs", 1)]),
+        "a thread charged around ksys::charge_thread"
     );
 }
 
@@ -1513,21 +1443,32 @@ fn the_thread_charge_asks_the_policy_again() {
     assert_eq!((jobs.usage(j).unwrap(), jobs.kernel_frames()), before);
 }
 
-/// The ledger as the kernel's memory section holds it once reached (`Session::jobs_mm`): `JOBS` kept from the first use to the end, so every
-/// object taken while it lives is taken under `JOBS` (the host's order oracle, `kcore::order`, panics at such a take).
+/// The ledger as the kernel's memory section holds it once reached (`Session::jobs_mm`): inside the ledger's gate from the first use to the end
+/// (LGS3: no lock; the section's `FRAME`, held beside it, is what the host's order oracle, `kcore::order`, panics at an object's take under).
 struct KeptJobs<'a> {
-    jobs: &'a mut kcore::job::Jobs,
-    _held: kcore::order::Hold,
+    jobs: &'a kcore::job::Jobs,
 }
 
 impl kcore::job::JobsAt for KeptJobs<'_> {
-    fn ledger(&mut self) -> &mut kcore::job::Jobs {
+    fn ledger(&mut self) -> &kcore::job::Jobs {
         self.jobs
+    }
+
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        self.jobs.heads()
+    }
+
+    fn machine(&self) -> &kcore::machine::Machine {
+        self.jobs.machine()
+    }
+
+    fn processes(&self, id: kcore::job::JobId) -> u64 {
+        self.jobs.processes(id)
     }
 }
 
 /// OSP4 part 2 (charge-then-publish): `process_create` as the kernel ran it, with its memory section's ledger and frames held across the whole
-/// call, takes the payer's handle and the new process's object under `JOBS` and `FRAME`, and the order oracle panics; the kernel's three steps,
+/// call, takes the payer's handle and the new process's object under `FRAME` (and inside the ledger's gate), and the order oracle panics; the kernel's three steps,
 /// the memory locks held for the build alone, pass and make the process.
 #[test]
 fn process_create_takes_its_objects_with_no_memory_lock_held() {
@@ -1535,10 +1476,7 @@ fn process_create_takes_its_objects_with_no_memory_lock_held() {
     let before = w.us.procs.len();
     let bad = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _frame = kcore::order::hold(kcore::order::After::Frame);
-        let mut jobs = KeptJobs {
-            jobs: &mut w.jobs,
-            _held: kcore::order::hold(kcore::order::After::Jobs),
-        };
+        let mut jobs = KeptJobs { jobs: &w.jobs };
         ksys::process_create(
             &mut w.us,
             &mut w.mm,
@@ -1555,19 +1493,18 @@ fn process_create_takes_its_objects_with_no_memory_lock_held() {
         .and_then(|e| e.downcast::<String>().ok())
         .map(|m| *m)
         .unwrap_or_default();
+    // (LGS3: the job's lock, which the charge step takes for the room in the job's index, is the first take under `FRAME` now; an object's
+    // slot lock follows it. Either is the oracle's report of the shape)
     assert!(
-        msg.contains("slot lock"),
-        "an object taken under the section's JOBS and FRAME panics with the oracle's report: {msg:?}"
+        msg.contains("slot lock") || msg.contains("Job taken while this thread holds Frame"),
+        "an object or a job's lock taken under the section's FRAME panics with the oracle's report: {msg:?}"
     );
     // (the kernel's shape: the charge and the publish reach the ledger a use at a time, the build holds the section)
     let mut w = world(400);
-    let payer = ksys::process_create_charge(&w.us, &mut w.jobs, true, 1, [0; 6]).unwrap();
+    let payer = ksys::process_create_charge(&mut w.us, &mut w.jobs, true, 1, [0; 6]).unwrap();
     let built = {
         let _frame = kcore::order::hold(kcore::order::After::Frame);
-        let mut jobs = KeptJobs {
-            jobs: &mut w.jobs,
-            _held: kcore::order::hold(kcore::order::After::Jobs),
-        };
+        let mut jobs = KeptJobs { jobs: &w.jobs };
         ksys::process_create_build(
             &mut w.us,
             &mut w.mm,

@@ -58,7 +58,7 @@ impl Harts for HState {
     }
 }
 
-/// The state under the object lock (with `JOBS` inside it, as object quotas are).
+/// The state under the object lock (with the ledger reached inside it, as object quotas are).
 struct Obj {
     objs: Kobjs,
     table: HandleTable,
@@ -480,7 +480,7 @@ fn move_to(k: &Kernel, s: &Setup, to: u16, early: bool) {
 }
 
 /// 10.6: the destruction's fence waited for with no lock, then the routes ended (OBJ) before the store hands the files back (IOMMU),
-/// and the release (FRAME, JOBS).
+/// and the release (FRAME, the ledger).
 fn destroy(k: &Kernel, s: &Setup) {
     let x = {
         let mut g = k.iommu.lock().unwrap();

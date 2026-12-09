@@ -22,7 +22,7 @@ use klock::aslock::AsCell;
 ///
 /// The three steps in one, for a caller that holds nothing across them (the host tests). The kernel runs them apart ([`process_create_charge`],
 /// [`process_create_build`], [`process_create_publish`]), holding its memory locks for the build alone: the charge and the publish take objects, and
-/// an object lock comes before `JOBS` and `FRAME` (OSP4 part 2, charge-then-publish).
+/// an object lock comes before the ledger's gate and `FRAME` (OSP4 part 2, charge-then-publish).
 #[allow(clippy::too_many_arguments)] // (the machine's parts, as the other calls take them)
 #[inline(never)]
 pub fn process_create<M: PhysMem>(
@@ -36,7 +36,13 @@ pub fn process_create<M: PhysMem>(
     a: [u64; 6],
 ) -> Result<u64, Status> {
     let payer = process_create_charge(us, jobs, kernel_half_ok, me, a)?;
-    let built = process_create_build(us, mm, jobs, kernel, payer, stack_hint)?;
+    let built = match process_create_build(us, mm, jobs, kernel, payer, stack_hint) {
+        Ok(b) => b,
+        Err(e) => {
+            process_create_unbuilt(us, jobs.heads(), payer);
+            return Err(e);
+        }
+    };
     process_create_publish(us, jobs, &mut |t| PageTable::destroy_user(t, mm), me, built)
 }
 
@@ -49,10 +55,11 @@ pub struct CreateBuilt {
 }
 
 /// `process_create`'s first step: the backstops, then the payer named by `a[0]` (its handle is looked up: objects are taken) charged a process, its
-/// record and its root table's frame. The ledger is reached through `jobs` charge by charge (OSP4 part 2: hold no `JOBS` across it).
+/// record and its root table's frame, and the process counted in its job's `direct` (JBO1: in the section that resolved the handle, under the caller's
+/// `HT`). The ledger is reached through `jobs` charge by charge (OSP4 part 2: stay outside the ledger's gate across it).
 #[inline(never)]
 pub fn process_create_charge(
-    us: &UserState,
+    us: &mut UserState,
     jobs: &mut dyn JobsAt,
     kernel_half_ok: bool,
     me: u64,
@@ -64,8 +71,9 @@ pub fn process_create_charge(
     charge_create(us, jobs, me, a[0])
 }
 
-/// `process_create`'s second step, under the memory locks and taking no object: the page table, room in the job's index, and the record. On `Err`
-/// what [`process_create_charge`] charged goes back.
+/// `process_create`'s second step, under the memory locks and taking no object or job lock: the page table and the record. On `Err`
+/// what [`process_create_charge`] charged to the ledger goes back; the caller then gives back the job's count with [`process_create_unbuilt`], after
+/// the memory locks (it may release the job object's structure reference: an object comes before the ledger's gate and `FRAME`).
 #[inline(never)]
 pub fn process_create_build<M: PhysMem>(
     us: &mut UserState,
@@ -80,12 +88,6 @@ pub fn process_create_build<M: PhysMem>(
         give_back(jobs, job);
         return Err(Status::NoMemory);
     };
-    // (room in the index of the job's processes, for the job and every job above it: the insert in `publish` allocates nothing, T335 F)
-    if jobs.at(|jl| jl.reserve_member(job)).is_err() {
-        PageTable::destroy_user(table, mm);
-        give_back(jobs, job);
-        return Err(Status::NoMemory);
-    }
     // (KT9, T177: everything that can fail for want of memory comes first, before the object exists; what follows allocates nothing. The cell comes from the
     // pool, the record and its handle table are fallible boxes, the table has room)
     let tag = us.asid_allocator().alloc();
@@ -121,10 +123,12 @@ pub fn process_create_publish(
 }
 
 /// The job the new process is charged to (`process_create`): the one named by the handle in `a0` (MANAGE), or the caller's own when `a0` is 0;
-/// charged a process, its record and the root page table's frame, and retained. Nothing is charged on `Err`. A frame of its own (KT13).
+/// counted in the job's `direct` (JBO1: at the admission, in the section that resolved the handle, so a racing close of the job's last handle cannot
+/// strand the creation), then charged a process, its record and the root page table's frame, and retained. Nothing is charged or counted on `Err`. A
+/// frame of its own (KT13).
 #[inline(never)]
 fn charge_create(
-    us: &UserState,
+    us: &mut UserState,
     jobs: &mut dyn JobsAt,
     me: u64,
     a0: u64,
@@ -139,6 +143,24 @@ fn charge_create(
         (a0, abi::deny::PROCESS),
     )?;
     let job = payer.job();
+    // (JBO1: the process counts in its job from here; the caller's `HT` holds the handle, or the caller's own process holds its own job)
+    ipc::job_direct_up(&mut us.objs, jobs.heads(), job)?;
+    if let Err(e) = charge_process(jobs, job) {
+        ipc::job_direct_down(&mut us.objs, jobs.heads(), job);
+        return Err(e);
+    }
+    // (room in the index of the job's own processes, under the job's lock alone and before the memory locks (LGS3: `JOB` comes before `FRAME`):
+    // the insert in `publish` allocates nothing, T335 F. Room left over by a creation refused later is room for the next)
+    if jobs.at(|jl| jl.reserve_member(job)).is_err() {
+        give_back(jobs, job);
+        ipc::job_direct_down(&mut us.objs, jobs.heads(), job);
+        return Err(Status::NoMemory);
+    }
+    Ok(payer)
+}
+
+/// `charge_create`'s charges: a process, its record and its root table's frame, and a use of the job, all or nothing.
+fn charge_process(jobs: &mut dyn JobsAt, job: kcore::job::JobId) -> Result<(), Status> {
     // (the three charges and their rollback in one take of the ledger: all or nothing against another hart's charges, J1)
     jobs.at(|jl| {
         jl.charge(job, Resource::Processes, 1)?;
@@ -156,8 +178,17 @@ fn charge_create(
         jl.retain(job);
         Ok(())
     })
-    .map_err(crate::job_status)?;
-    Ok(payer)
+    .map_err(crate::job_status)
+}
+
+/// `process_create`'s build refused (`process_create_build`'s `Err`, which gave the ledger's charges back): the process's count in its job goes back
+/// (JBO1), holding no memory lock. It may release the job object's structure reference (the object lives on while a handle names it).
+pub fn process_create_unbuilt(
+    us: &mut UserState,
+    heads: &kcore::jobhead::JobHeads,
+    payer: kcore::job::Payer,
+) {
+    ipc::job_direct_down(&mut us.objs, heads, payer.job());
 }
 
 /// What `charge_create` charged, given back.
@@ -187,6 +218,8 @@ fn undo_publish(
     us.as_pool.push(cell);
     drop_table(table);
     give_back(jobs, job);
+    // (JBO1: and its count in the job, holding no memory lock)
+    ipc::job_direct_down(&mut us.objs, jobs.heads(), job);
 }
 
 /// The end of `process_create`: the process's object and the creator's handle to it, then the record armed with its address space and put in the

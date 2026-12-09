@@ -841,7 +841,6 @@ fn creation_is_charged_and_destruction_credits_it() {
         kcore::ipc::OBJECT_BYTES + kcore::timer::record_bytes()
     );
     t.close(&mut reg, h).unwrap();
-    settle(&mut reg, &mut jobs);
     assert_eq!(
         jobs.usage(root)
             .unwrap()

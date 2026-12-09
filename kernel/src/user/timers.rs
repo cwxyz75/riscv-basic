@@ -6,7 +6,7 @@
 use super::*;
 
 /// One hart's timer queue under its `TIMERQ` (class `Timerq`, instance = hart), seen by the order checker (`crate::bkl::Machine`): after a timer's `OBJ`,
-/// before `JOBS` (a timer's room in the queues is reserved before its charge, and its object taken after it: OSP4 part 2).
+/// before the ledger's gate (a timer's room in the queues is reserved before its charge, and its object taken after it: OSP4 part 2).
 type KQueue = klock::Spin<kcore::timer::HartQueue, crate::bkl::Machine>;
 
 /// The machine's timer queues, one per started hart.

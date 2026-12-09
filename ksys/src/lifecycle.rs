@@ -47,52 +47,53 @@ pub fn stop_target(
     Ok(tpid)
 }
 
-/// `job_kill`, the first step: forbid new processes and threads in the job (their limits become 0). Returns the job and whether the caller is inside
-/// it (and so ends last). The victims are then taken one at a time with `job_kill_next`: nothing is collected, so the call cannot fail for want of
-/// memory (T248).
+/// `job_kill`, the first step: forbid new processes and threads in the job (their limits become 0, in one take of the job's lock). Returns a walk of
+/// the job's subtree (`kcore::job::Walk`, holding a use of the job it stands on) and whether the caller is inside it (and so ends last). The victims
+/// are then taken one at a time with `job_kill_next`: nothing is collected, so the call cannot fail for want of memory (T248).
 pub fn job_kill_begin(
     objs: &Kobjs,
     procs: &crate::ProcTable,
     jobs: &mut dyn JobsAt,
     me: u64,
     jh: Handle,
-) -> Result<(JobId, bool), Status> {
+) -> Result<(kcore::job::Walk, bool), Status> {
     let caller = procs.get(&me).ok_or(Status::BadState)?;
     let job = ipc::job_of(objs, &caller.handles, jh, JobRights::KILL)?;
-    // (the ledger after the handle: OBJ comes before JOBS)
+    // (the job's lock after the handle's: OBJ comes before JOB)
     jobs.at(|jl| {
-        let mut limits = jl.limits(job).ok_or(Status::BadState)?;
-        limits.processes = 0;
-        limits.threads = 0;
-        let _ = jl.set_limits(job, limits);
+        jl.forbid_new(job).map_err(|_| Status::BadState)?;
         let me_inside = procs.get(&me).is_some_and(|p| jl.is_within(p.job, job));
-        Ok((job, me_inside))
+        Ok((jl.walk(job), me_inside))
     })
 }
 
-/// The next process inside `job` (and below it) other than `me`, after process id `after` (ids are never reused: a cursor by id survives the
-/// teardown each kill may start), from the job's index of its processes (`Jobs::next_member`, T335 F). `None` when there is none, **or when `jh` no longer names `job` with KILL for the caller** (job ids are reused
-/// once a job is gone, so the loop must not outlive the caller's authority).
+/// The next process inside the walk's job (and below it) other than `me`, by the walk's cursor (the job and the process id: ids are never reused, so
+/// the cursor survives the teardown each kill may start; `Jobs::walk_next`, LGS3): a step costs the same however many other processes exist. `None`
+/// at the walk's end, **or when `jh` no longer names the job with KILL for the caller** (job ids are reused once a job is gone, so the loop must not
+/// outlive the caller's authority); either way the walk has given its use back.
 pub fn job_kill_next(
     objs: &Kobjs,
     procs: &crate::ProcTable,
     jobs: &mut dyn JobsAt,
     me: u64,
     jh: Handle,
-    job: JobId,
-    after: u64,
+    walk: &mut kcore::job::Walk,
 ) -> Option<u64> {
-    let caller = procs.get(&me)?;
-    if ipc::job_of(objs, &caller.handles, jh, JobRights::KILL).ok() != Some(job) {
-        return None;
-    }
-    // (the job's index of its processes: a search from the cursor, and at most one step past the caller's own id, whatever the number of processes)
+    let job = walk.target();
+    let authority = procs.get(&me).is_some_and(|caller| {
+        ipc::job_of(objs, &caller.handles, jh, JobRights::KILL).ok() == Some(job)
+    });
     jobs.at(|jl| {
-        let next = jl.next_member(job, after)?;
+        if !authority {
+            jl.walk_end(walk);
+            return None;
+        }
+        // (one job's lock per step: at most one step past the caller's own id)
+        let next = jl.walk_next(walk)?;
         if next != me {
             return Some(next);
         }
-        jl.next_member(job, next)
+        jl.walk_next(walk)
     })
 }
 

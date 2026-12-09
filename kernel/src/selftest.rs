@@ -870,7 +870,7 @@ fn slab_serves_small_objects_and_everything_comes_back() -> Outcome {
     Ok(())
 }
 
-/// T271 (OD224): a frame is taken and freed with `JOBS`, `FRAME` and `HEAP` all held, as the heap's inline refill and a commit under the memory
+/// T271 (OD224): a frame is taken and freed inside the ledger's gate with `FRAME` and `HEAP` held, as the heap's inline refill and a commit under the memory
 /// locks do; the leaf's lock, `PALLOC`, ranks after all three. The lock-order checker is the oracle (a take out of order panics), and the
 /// frame comes back.
 fn a_frame_is_taken_under_the_memory_locks_and_the_heap() -> Outcome {
@@ -888,7 +888,10 @@ fn a_frame_is_taken_under_the_memory_locks_and_the_heap() -> Outcome {
         });
         drop(f);
         drop(j);
-        ensure(got.is_some(), "a frame under JOBS, FRAME and HEAP")
+        ensure(
+            got.is_some(),
+            "a frame inside the ledger's gate under FRAME and HEAP",
+        )
     })
 }
 

@@ -77,7 +77,7 @@ impl KernelEnd {
         let r = locked_state(|s| {
             // (charged to the root job whole, now: a machine with no commit left refuses it)
             let id = crate::vmofam::vmo_with_bytes(image, JobId::ROOT)?;
-            // (the ledger lazily: `JOBS` for each charge alone, OBJ before it)
+            // (the ledger lazily: its gate for each charge alone, OBJ before it)
             let mut jobs_l = kmem::lazy_jobs();
             let h = match ipc::vmo_object_create_in(
                 &mut s.objs,
@@ -296,7 +296,8 @@ impl KernelSocket {
 
 /// The root authority, as three handles in the kernel's table (AC1, P2, INVARIANTS H5): the root job (the rights `Rights::JOB`: every job and process is
 /// below it), the root resource (`Rights::RESOURCE`: device memory, DMA, interrupts, the harts) and a debug resource (`Rights::DEBUG`: `debug_write` and
-/// `debug_stat`). Each is an object the kernel makes here, once for each program it starts (there is no other maker); no system call makes one, and no process is "privileged": the kernel sends them in the startup
+/// `debug_stat`). The two resources are objects the kernel makes here, once for each program it starts (there is no other maker); the root job is a new
+/// handle to the root job's one object, made once at boot (JBO1, `ksys::roots`); no system call makes one, and no process is "privileged": the kernel sends them in the startup
 /// message of the processes it starts itself (`init`, the test harness's `suite` and the `crash` starts that need them), and everything else holds only
 /// what one of those gave it.
 pub struct Roots {
@@ -306,26 +307,22 @@ pub struct Roots {
 }
 
 impl Roots {
-    /// Make the three objects. Charged to the root job (they are its own).
+    /// The three handles: the two resource objects made, charged to the root job (they are its own), and a new handle to the root job's object.
     pub fn make() -> Result<Roots, Status> {
         locked_state(|s| {
-            // (the ledger lazily: `JOBS` for each charge alone, OBJ before it)
+            // (the ledger lazily: its gate for each charge alone, OBJ before it)
             let mut jobs_l = kmem::lazy_jobs();
+            // (JBO1, OD336 (1): the root job's one object, made in `fresh_state`)
+            let root = s.root_job.ok_or(Status::BadState)?;
             let mut q = ipc::Quota::new(&mut jobs_l, kcore::job::Payer::unpoliced(JobId::ROOT));
-            q.jobs().at(|j| j.retain(JobId::ROOT));
-            let job = match ipc::job_object_create(
+            // (a new handle to the root job's one object; nothing is made or charged for it)
+            let job = ksys::roots::give_root_job(
                 &mut s.objs,
                 &mut s.ktable,
-                JobId::ROOT,
+                kmem::job_heads(),
+                root,
                 Rights::JOB,
-                &mut q,
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    q.jobs().at(|j| j.release(JobId::ROOT));
-                    return Err(e);
-                }
-            };
+            )?;
             let resource = match ipc::resource_object_create_in(&mut s.objs, &mut s.ktable, &mut q)
             {
                 Ok(h) => h,

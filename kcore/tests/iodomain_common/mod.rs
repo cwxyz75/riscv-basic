@@ -291,7 +291,7 @@ impl<'m> World<'m> {
 
     /// The kernel's `iodomain_create`: charge, create, (the caller waits).
     pub fn create(&mut self, did: u32, job: JobId) -> Result<(DomainId, Ticket), IoError> {
-        charge_create(&mut self.jobs, job).map_err(|_| IoError::NoMemory)?;
+        charge_create(&self.jobs, job).map_err(|_| IoError::NoMemory)?;
         let World {
             mem,
             sim,
@@ -314,7 +314,7 @@ impl<'m> World<'m> {
         r
     }
 
-    /// The kernel's `iodomain_map` up to the wait: the hold and frame list (VMO), the charge (JOBS), the record (no lock), the store.
+    /// The kernel's `iodomain_map` up to the wait: the hold and frame list (VMO), the charge (the ledger), the record (no lock), the store.
     pub fn map(
         &mut self,
         d: DomainId,
@@ -331,7 +331,7 @@ impl<'m> World<'m> {
         self.vmos
             .retain_for_io(vmo, first, pages, &mut pfns)
             .unwrap();
-        let charge = match charge_map(&mut self.jobs, job, pages) {
+        let charge = match charge_map(&self.jobs, job, pages) {
             Ok(c) => c,
             Err(_) => {
                 self.vmos
@@ -358,11 +358,11 @@ impl<'m> World<'m> {
         };
         match store.map(*mem, sim, &mut f, d, rec, &pfns) {
             Ok(m) => {
-                charge.settle(&mut self.jobs, m.tables);
+                charge.settle(&self.jobs, m.tables);
                 MapStart::Wait(m)
             }
             Err(MapFailed::Refused(e, rec)) => {
-                charge.refund(&mut self.jobs);
+                charge.refund(&self.jobs);
                 self.vmos
                     .release(&mut self.mm, &mut self.jobs, rec.vmo())
                     .unwrap();
@@ -371,7 +371,7 @@ impl<'m> World<'m> {
             Err(MapFailed::RolledBack {
                 pending, tables, ..
             }) => {
-                charge.settle(&mut self.jobs, tables);
+                charge.settle(&self.jobs, tables);
                 MapStart::RolledBack(pending)
             }
             Err(e) => panic!("a map in one call meets no destruction: {e:?}"),
@@ -386,7 +386,7 @@ impl<'m> World<'m> {
         self.store.destroy(self.mem, &mut self.sim, d)
     }
 
-    /// 6.1 step 4: drop the hold (VMO), free the tables and credit (FRAME, JOBS).
+    /// 6.1 step 4: drop the hold (VMO), free the tables and credit (FRAME, the ledger).
     pub fn settle(&mut self, r: Released) {
         let vmo = r.vmo();
         self.vmos

@@ -1,6 +1,6 @@
 //! T308: a job object's NO_PROCESSES (`kcore::ipc::sync_job_signals`): up exactly while the job and every job below it have no process, kept on
-//! every job object of the job and of its ancestors, touched (so its waiters are looked at) only when it changes, never on a job beside the line
-//! synced, and the list of job objects follows their lives.
+//! the one object of the job and of each of its ancestors (JBO1: found through the job heads, no list of job objects), touched (so its waiters are
+//! looked at) only when it changes, never on a job beside the line synced.
 use abi::rights::Rights;
 use abi::signals::NO_PROCESSES;
 use kcore::handle::HandleTable;
@@ -8,7 +8,11 @@ use kcore::ipc::{self, Kobjs, Quota};
 use kcore::job::{JobId, Jobs, Limits, Resource};
 use kcore::object::ObjId;
 
+/// The one object of `id` (JBO1), a live child job object of its parent: one in the parent's `direct`, as `job_create` takes it.
 fn job_object(reg: &mut Kobjs, table: &mut HandleTable, jobs: &mut Jobs, id: JobId) -> ObjId {
+    if let Some(p) = jobs.heads().parent(id) {
+        ipc::job_direct_up(reg, jobs.heads(), p).unwrap();
+    }
     jobs.retain(id);
     let h = ipc::job_object_create(
         reg,
@@ -57,23 +61,21 @@ fn no_processes_follows_the_count_of_the_job_and_everything_below_it() {
     let child = jobs.create(parent, Limits::UNLIMITED).unwrap();
     let sibling = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let p = job_object(&mut reg, &mut table, &mut jobs, parent);
-    let p2 = job_object(&mut reg, &mut table, &mut jobs, parent); // (two objects of one job)
     let c = job_object(&mut reg, &mut table, &mut jobs, child);
     let s = job_object(&mut reg, &mut table, &mut jobs, sibling);
-    assert_eq!(reg.tracked().count(), 4, "every job object is listed");
     // a new job object of an empty job has the signal from its creation
-    for o in [p, p2, c, s] {
+    for o in [p, c, s] {
         assert!(quiet(&reg, o), "an empty job has no process");
     }
     let _ = touched(&mut reg);
     // a process below: the child and its ancestors fall, the sibling does not, and only what changed is touched
     jobs.charge(child, Resource::Processes, 1).unwrap();
     ipc::sync_job_signals(&mut reg, &mut jobs, child);
-    assert!(!quiet(&reg, p) && !quiet(&reg, p2) && !quiet(&reg, c));
+    assert!(!quiet(&reg, p) && !quiet(&reg, c));
     assert!(quiet(&reg, s), "a job beside it is not affected");
     let mut t = touched(&mut reg);
     t.sort();
-    let mut want = vec![p, p2, c];
+    let mut want = vec![p, c];
     want.sort();
     assert_eq!(
         t, want,
@@ -88,55 +90,86 @@ fn no_processes_follows_the_count_of_the_job_and_everything_below_it() {
     ipc::sync_job_signals(&mut reg, &mut jobs, parent);
     ipc::sync_job_signals(&mut reg, &mut jobs, child);
     assert!(quiet(&reg, c), "the child job is empty again");
-    assert!(
-        !quiet(&reg, p) && !quiet(&reg, p2),
-        "the parent still has a process"
-    );
+    assert!(!quiet(&reg, p), "the parent still has a process");
     jobs.credit(parent, Resource::Processes, 1);
     ipc::sync_job_signals(&mut reg, &mut jobs, parent);
-    assert!(quiet(&reg, p) && quiet(&reg, p2));
+    assert!(quiet(&reg, p));
 }
 
+/// JBO1 (OD336): a job has one object, named by its head, and the signal is kept on it with no list of job objects: the registry tracks no job object,
+/// a second object for the job is refused, every handle to the job names the one object, and the head forgets it when it goes.
 #[test]
-fn the_list_of_job_objects_follows_their_lives() {
+fn no_processes_is_kept_on_the_one_object_through_the_heads() {
     let mut reg = Kobjs::new();
     let mut table = HandleTable::new(100);
     let mut jobs = Jobs::new();
     let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    let mut handles = vec![];
-    for _ in 0..5 {
-        jobs.retain(j);
-        let h = ipc::job_object_create(
+    ipc::job_direct_up(&mut reg, jobs.heads(), JobId::ROOT).unwrap();
+    let h1 = ipc::job_object_create(
+        &mut reg,
+        &mut table,
+        j,
+        Rights::JOB,
+        &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
+    )
+    .unwrap();
+    let o = table.get(h1).unwrap().obj;
+    assert_eq!(
+        jobs.heads().obj(j),
+        Some(o),
+        "the head names the job's object"
+    );
+    assert_eq!(reg.tracked().count(), 0, "no job object is tracked");
+    // a second object of the job is refused, and takes nothing
+    let live = reg.live_ids().len();
+    jobs.retain(j);
+    assert_eq!(
+        ipc::job_object_create(
             &mut reg,
             &mut table,
             j,
             Rights::JOB,
             &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
-        .unwrap();
-        handles.push(h);
-    }
-    // an event is not listed
-    ipc::event_create(&mut reg, &mut table).unwrap();
-    assert_eq!(reg.tracked().count(), 5);
-    for h in handles.drain(..3) {
-        table.close(&mut reg, h).unwrap();
-    }
-    assert_eq!(
-        reg.tracked().count(),
-        2,
-        "a destroyed job object leaves the list"
+        .err(),
+        Some(abi::status::Status::BadState),
+        "a job has one object"
     );
-    for o in reg.tracked() {
-        assert!(reg.is_alive(o));
-    }
-    // the signal of the ones left is still kept
+    jobs.release(j);
+    assert_eq!(reg.live_ids().len(), live);
+    // a second handle names the one object
+    let h2 = ipc::job_handle_to(&mut reg, &mut table, jobs.heads(), j, Rights::JOB).unwrap();
+    assert_eq!(table.get(h2).unwrap().obj, o);
+    // the signal follows the count, on the one object
     jobs.charge(j, Resource::Processes, 1).unwrap();
     ipc::sync_job_signals(&mut reg, &mut jobs, j);
-    let listed: Vec<_> = reg.tracked().collect();
-    for o in listed {
-        assert!(!quiet(&reg, o));
+    assert!(!quiet(&reg, o));
+    jobs.credit(j, Resource::Processes, 1);
+    ipc::sync_job_signals(&mut reg, &mut jobs, j);
+    assert!(quiet(&reg, o));
+    // the object goes with its last handle: the head names nothing, and a sync of the job is a no-op
+    for h in [h1, h2] {
+        table.close(&mut reg, h).unwrap();
     }
+    for dead in reg.drain_dead() {
+        if let ipc::KObj::Job(dj) = dead {
+            assert!(
+                    ipc::job_object_gone(&mut reg, &mut jobs, &dj).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
+        }
+    }
+    assert!(!reg.is_alive(o));
+    assert_eq!(jobs.heads().obj(j), None, "the head forgets the object");
+    assert!(
+        jobs.usage(j).is_none(),
+        "and the job's record went with its last use"
+    );
+    assert_eq!(
+        jobs.heads().direct(JobId::ROOT),
+        0,
+        "the root's count is back"
+    );
 }
 
 #[test]
@@ -159,4 +192,28 @@ fn a_sync_looks_only_at_the_line_of_the_job_named() {
     assert_eq!(touched(&mut reg), vec![root]);
     ipc::sync_job_signals(&mut reg, &mut jobs, b);
     assert!(!quiet(&reg, ob));
+}
+
+/// LGS3 (the Fable review): a job that counted a process before its object was made (a host world's order; `Jobs::object_made`) shows the
+/// object's flag in its head from the object's first moment, so the end of that process raises NO_PROCESSES: with the head left showing the
+/// default (no processes) the last end's level was skipped and the flag stuck down.
+#[test]
+fn no_processes_rises_on_an_object_made_after_its_job_had_a_process() {
+    let mut reg = Kobjs::new();
+    let mut table = HandleTable::new(100);
+    let mut jobs = Jobs::new();
+    let j = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    // a process first, synced with no object to show it on
+    jobs.charge(j, Resource::Processes, 1).unwrap();
+    ipc::sync_job_signals(&mut reg, &mut jobs, j);
+    let o = job_object(&mut reg, &mut table, &mut jobs, j);
+    assert!(!quiet(&reg, o), "the job has a process");
+    assert!(
+        !jobs.heads().np_shown(j),
+        "the head shows what the object shows"
+    );
+    // the process ends: the level is not skipped
+    jobs.credit(j, Resource::Processes, 1);
+    ipc::sync_job_signals(&mut reg, &mut jobs, j);
+    assert!(quiet(&reg, o), "the last process's end raises NO_PROCESSES");
 }

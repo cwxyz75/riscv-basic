@@ -50,7 +50,7 @@ const ORDER: [Class; 24] = [
     Class::Futex,
     Class::Vmo,
     Class::VmoStore,
-    Class::Jobs,
+    Class::Job,
     Class::Pi,
     Class::Tt,
     Class::Rq,
@@ -244,12 +244,12 @@ fn releasing_a_lock_that_is_not_held_is_a_bug() {
 
 #[test]
 fn a_chain_is_checked_against_everything_held() {
-    // the nestings of 3.3: LEGACY, OBJ, JOBS, RQ, HEAP, UART
+    // the nestings of 3.3: LEGACY, OBJ, JOB, RQ, HEAP, UART
     let mut h = Held::new();
     for &c in &[
         Class::Obj0,
         Class::As,
-        Class::Jobs,
+        Class::Job,
         Class::Rq,
         Class::Heap,
         Class::Uart,
@@ -310,7 +310,7 @@ fn more_than_eight_locks_is_a_bug() {
 
 #[test]
 fn the_class_numbers_are_the_documented_ones() {
-    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 24 (OSP5: `SlotList` 24, the leaf after every other; OSP2, 2026-12-06: the old global `OBJ` is `Obj0`, class 1; `Collector`, `Ht`, the per-object `Obj`, `Portq`, `Timerq` and `SlotGrow` are new), since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before JOBS: T305 B) and its allocator-leaf amendment (PALLOC after HEAP, before ENTROPY: T271); the kernel's masks and the INVARIANTS table rely on it
+    // SCHED-SMP-SPEC 3.3 numbers them in order, 1 to 24 (OSP5: `SlotList` 24, the leaf after every other; OSP2, 2026-12-06: the old global `OBJ` is `Obj0`, class 1; `Collector`, `Ht`, the per-object `Obj`, `Portq`, `Timerq` and `SlotGrow` are new), since the amendment of 2026-11-23 (the object lock, OBJ, is class 1 and the old LEGACY slot is gone), IOMMU-SPEC 11.1 (IOMMU between KSTACK and FRAME, IOMMU5) and the amendment of 2026-11-30 (VMOSTORE after VMO, before the ledger's gate: T305 B) and its allocator-leaf amendment (PALLOC after HEAP, before ENTROPY: T271); the kernel's masks and the INVARIANTS table rely on it
     for (i, &c) in Class::ALL.iter().enumerate() {
         assert_eq!(c as usize, i + 1, "{c:?}");
     }
@@ -354,7 +354,7 @@ fn address_spaces_may_be_taken_ascending_two_at_a_time() {
 #[test]
 fn the_iommu_lock_sits_between_the_kernel_stacks_and_the_frames() {
     // IOMMU-SPEC 11.1: the fault interrupt holds OBJ and takes IOMMU; a map takes table frames (FRAME, HEAP) under it; nothing
-    // under it takes VMO, JOBS, an AS lock or OBJ; never two
+    // under it takes VMO, JOB, an AS lock or OBJ; never two
     let h = held_with(&[(Class::Obj0, 0), (Class::Iommu, 0)]);
     for c in [Class::Frame, Class::Heap, Class::Entropy, Class::Uart] {
         assert!(h.check(c, 0).is_ok(), "{c:?} under IOMMU");
@@ -362,7 +362,7 @@ fn the_iommu_lock_sits_between_the_kernel_stacks_and_the_frames() {
     for c in [
         Class::As,
         Class::Vmo,
-        Class::Jobs,
+        Class::Job,
         Class::Tt,
         Class::Rq,
         Class::Kstack,
@@ -370,7 +370,7 @@ fn the_iommu_lock_sits_between_the_kernel_stacks_and_the_frames() {
         assert!(h.check(c, 0).is_err(), "{c:?} under IOMMU");
     }
     assert!(h.check(Class::Iommu, 1).is_err(), "never two");
-    let h = held_with(&[(Class::Vmo, 0), (Class::Jobs, 0), (Class::Kstack, 0)]);
+    let h = held_with(&[(Class::Vmo, 0), (Class::Job, 0), (Class::Kstack, 0)]);
     assert!(h.check(Class::Iommu, 0).is_ok());
     let h = held_with(&[(Class::Frame, 0)]);
     assert!(h.check(Class::Iommu, 0).is_err(), "FRAME then IOMMU");
@@ -397,8 +397,8 @@ fn two_vmo_families_are_never_held_at_once() {
 
 #[test]
 fn the_store_lock_is_after_a_family_and_before_the_ledger() {
-    // VMOSTORE: alone, or inside a family's lock; never a family inside it, never after JOBS or FRAME
-    assert!(Class::Vmo < Class::VmoStore && Class::VmoStore < Class::Jobs);
+    // VMOSTORE: alone, or inside a family's lock; never a family inside it, never after the ledger's gate or FRAME
+    assert!(Class::Vmo < Class::VmoStore && Class::VmoStore < Class::Job);
     assert!(held_with(&[]).check(Class::VmoStore, 0).is_ok());
     assert!(held_with(&[(Class::Vmo, 3)])
         .check(Class::VmoStore, 0)
@@ -409,7 +409,7 @@ fn the_store_lock_is_after_a_family_and_before_the_ledger() {
     assert!(held_with(&[(Class::VmoStore, 0)])
         .check(Class::VmoStore, 0)
         .is_err());
-    assert!(held_with(&[(Class::Jobs, 0)])
+    assert!(held_with(&[(Class::Job, 0)])
         .check(Class::VmoStore, 0)
         .is_err());
     assert!(held_with(&[(Class::Frame, 0)])
@@ -419,11 +419,11 @@ fn the_store_lock_is_after_a_family_and_before_the_ledger() {
     let mut h = held_with(&[
         (Class::As, 1),
         (Class::Vmo, 9),
-        (Class::Jobs, 0),
+        (Class::Job, 0),
         (Class::Frame, 0),
     ]);
     h.pop(Class::Frame, 0);
-    h.pop(Class::Jobs, 0);
+    h.pop(Class::Job, 0);
     assert!(h.check(Class::VmoStore, 0).is_ok());
 }
 
@@ -568,7 +568,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
     // global one; the collector's pass takes the tables and the objects under it. The slot table's growth lock is taken by a refill of
     // a per-hart cache from anywhere a creating call may stand (under any object or table lock), and under it only the memory leaves
     let h = held_with(&[(Class::Collector, 0)]);
-    for c in [Class::Ht, Class::Obj, Class::Portq, Class::As, Class::Jobs] {
+    for c in [Class::Ht, Class::Obj, Class::Portq, Class::As, Class::Job] {
         assert!(h.check(c, 1).is_ok(), "{c:?} under the collector's lock");
     }
     assert!(h.check(Class::Collector, 0).is_err(), "never two");
@@ -583,7 +583,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
         (Class::Ht, 2),
         (Class::Obj, 3),
         (Class::Portq, 1),
-        (Class::Jobs, 0),
+        (Class::Job, 0),
     ]);
     assert!(h.check(Class::SlotGrow, 0).is_ok());
     let g = held_with(&[(Class::SlotGrow, 0)]);
@@ -594,7 +594,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
     for c in [
         Class::Obj,
         Class::Ht,
-        Class::Jobs,
+        Class::Job,
         Class::Iommu,
         Class::Kstack,
     ] {
@@ -710,7 +710,7 @@ fn the_route_table_lock_is_after_the_tables_and_before_the_objects() {
     let r = held_with(&[(Class::Aia, 0)]);
     for c in [
         Class::Obj,
-        Class::Jobs,
+        Class::Job,
         Class::Iommu,
         Class::Frame,
         Class::Heap,
@@ -718,7 +718,7 @@ fn the_route_table_lock_is_after_the_tables_and_before_the_objects() {
         assert!(r.check(c, 1).is_ok(), "{c:?} under the route table");
     }
     assert!(r.check(Class::Aia, 0).is_err(), "never two");
-    for c in [Class::Obj, Class::Portq, Class::Timerq, Class::Jobs] {
+    for c in [Class::Obj, Class::Portq, Class::Timerq, Class::Job] {
         assert!(
             held_with(&[(c, 1)]).check(Class::Aia, 0).is_err(),
             "the route table under {c:?}"

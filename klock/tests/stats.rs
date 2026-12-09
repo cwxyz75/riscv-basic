@@ -48,7 +48,7 @@ fn mine(class: Class) -> Counts {
 
 #[test]
 fn takes_are_counted_exactly_per_class() {
-    let a: Spin<(), Host> = Spin::new(Class::Jobs, 0, ());
+    let a: Spin<(), Host> = Spin::new(Class::Job, 0, ());
     let b: Spin<(), Host> = Spin::new(Class::Rq, 3, ());
     let b2: Spin<(), Host> = Spin::new(Class::Rq, 4, ());
     for _ in 0..3 {
@@ -64,7 +64,7 @@ fn takes_are_counted_exactly_per_class() {
         let _y = b2.lock(); // (two of the class at once, ascending: two takes, instances do not split the count)
     }
     assert_eq!(
-        mine(Class::Jobs),
+        mine(Class::Job),
         Counts {
             takes: 4,
             contended: 0,
@@ -80,7 +80,7 @@ fn takes_are_counted_exactly_per_class() {
         }
     );
     for c in Class::ALL {
-        if c != Class::Jobs && c != Class::Rq {
+        if c != Class::Job && c != Class::Rq {
             assert_eq!(mine(c), Counts::default(), "{c:?} was never taken");
         }
     }
@@ -93,7 +93,7 @@ fn a_take_that_waits_is_contended_and_timed() {
     let before = SPINS.load(Ordering::SeqCst);
     let waiter = std::thread::spawn(|| {
         drop(L.lock()); // (waits for the main thread's guard)
-        (mine(Class::Pi), mine(Class::Jobs))
+        (mine(Class::Pi), mine(Class::Job))
     });
     // the waiter has looked at the held lock at least once
     while SPINS.load(Ordering::SeqCst) == before {

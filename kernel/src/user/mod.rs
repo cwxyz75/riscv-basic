@@ -55,10 +55,10 @@ pub static KFUZZ_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kfuzz.el
 pub static HELLO_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hello.elf"));
 
 /// Run `f` with the quota to charge new objects to: `payer` (the creating call's, admitted by its job's policy, or an unpoliced payer of the root for the
-/// kernel's own objects), over the ledger reached lazily: `JOBS` around each charge or credit alone (OSP4 part 2: `f` takes objects, which come first).
+/// kernel's own objects), over the ledger reached lazily: its gate around each charge or credit alone (OSP4 part 2: `f` takes objects, which come first).
 #[track_caller]
 fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -> R) -> R {
-    // (the ledger lazily, OSP4 part 2: `f` takes objects, and OBJ comes before JOBS, so `JOBS` is taken for each charge or credit alone)
+    // (the ledger lazily, OSP4 part 2: `f` takes objects, and OBJ comes before the ledger's gate, so the gate is entered for each charge or credit alone)
     let mut jobs = kmem::lazy_jobs();
     f(&mut ipc::Quota::new(&mut jobs, payer))
 }
@@ -66,7 +66,7 @@ fn with_quota<R>(payer: kcore::job::Payer, f: impl FnOnce(&mut ipc::Quota<'_>) -
 static mut USER: Option<UserState> = None;
 
 /// The kernel's store of object slots (OSP4): each slot in a cell of its own behind its own lock (`klock::objcells`), seen by the order checker
-/// (`crate::bkl::Machine`): a slot is taken before `AS`, the memory locks, `JOBS` and `IOMMU`, never under them (OSP4 part 2).
+/// (`crate::bkl::Machine`): a slot is taken before `AS`, the memory locks, `JOB` and `IOMMU`, never under them (OSP4 part 2).
 pub(crate) type ObjCells = klock::objcells::SpinCells<kcore::ipc::KObj, crate::bkl::Machine>;
 
 // (who pays for a chunk of cells, KERNEL-V1-SPEC 4.7 and the amendment of 2026-11-30 (3): a cell that holds an object is the object's body, charged to its
@@ -469,6 +469,23 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     if let Some(n) = crate::dtb::ff_value("handlegen") {
         s.first_handle_gen = n;
     }
+    // (JBO1, OD336 (1)) the job heads the sweep reads the kernel-held job objects from (the ledger's own), and the root job's one object, made once
+    // with a reference the kernel keeps for good, before any process counts in the root and after the `ff=` counters (so its koid and slot generation are theirs); every program the kernel starts gets a new handle to it
+    // (`Roots::make`)
+    s.job_heads = kmem::job_heads_shared();
+    // (LGS3, OD342: a destroyed object's charges go back to the kernel's ledger at once, from wherever its last reference went)
+    s.objs.bind_ledger(kmem::ledger());
+    // (a destruction's credit inside the ledger's gate, as every charge and credit: the frame ledger's audit reads between none of its steps)
+    s.objs.bind_ledger_bracket(|f| {
+        let _gate = kmem::ledger_gate(false);
+        f();
+    });
+    match with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
+        ksys::roots::make_root_job_in(&mut s.objs, q)
+    }) {
+        Ok(root) => s.root_job = Some(root),
+        Err(_) => panic!("no memory for the root job's object at boot"),
+    }
     timers::init(&mut s.objs);
     USER_READY.store(true, Ordering::Release);
     slot.insert(s)
@@ -487,17 +504,22 @@ pub fn reported() -> (u32, u32) {
 /// How many processes exist right now (a leak counter for tests).
 /// (jobs alive including the root, and the root job's live processes, threads, objects, queued
 /// IPC bytes and kernel bytes): `(1, 0, 0, 0, 0, 0)` when nothing is left (a leak oracle for the ledger, INVARIANTS
-/// J2). Applies the credits of destroyed objects first. The kernel bytes exclude the page-index leaves of the VMOs that are alive (T249: each VMO's
+/// J2). A destroyed object's credits are already in (LGS3: credited at once). The kernel bytes exclude the page-index leaves of the VMOs that are alive (T249: each VMO's
 /// index is charged to its job while it lives; the tests count the surviving VMOs themselves), so a leaf charge that outlives its VMO shows.
 pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
     // (`any_state`: as `process_count`)
     any_state(|s| {
-        ipc::settle(&mut s.objs, &mut kmem::lazy_jobs());
         // (the memory locks before the job ledger's: the lock order)
         let mut index = 0u64;
         crate::vmofam::each_family(|v| {
             index = index.saturating_add(v.index_bytes_of_job(JobId::ROOT))
         });
+        // (JBO1: the root job's one object is the kernel's for good, charged to the root at boot: not a leak, so not counted)
+        let (root_objects, root_bytes) = if s.root_job.is_some() {
+            (1, ipc::OBJECT_BYTES)
+        } else {
+            (0, 0)
+        };
         let mut jobs_g = kmem::jobs();
         let jobs = jobs_g.jobs();
         let u = jobs.usage(JobId::ROOT).unwrap_or_default();
@@ -505,9 +527,11 @@ pub fn job_ledger() -> (usize, u64, u64, u64, u64, u64) {
             jobs.live(),
             u.processes,
             u.threads,
-            u.objects,
+            u.objects.saturating_sub(root_objects),
             u.ipc_bytes,
-            u.kernel_bytes.saturating_sub(index),
+            u.kernel_bytes
+                .saturating_sub(index)
+                .saturating_sub(root_bytes),
         )
     })
 }
@@ -674,7 +698,11 @@ pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
     // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when this hart holds no lock at all)
     let was = irq::save_and_disable();
     // (interrupts off for the reads: the hart's lock record is read by its own hart with interrupts off alone)
-    if crate::bkl::holds() || !crate::percpu::this().held.with(|h| h.is_empty()) {
+    // (nor inside the job ledger's gate: the object lock is never taken there, `bkl::lock`'s assertion)
+    if crate::bkl::holds()
+        || crate::kmem::in_ledger()
+        || !crate::percpu::this().held.with(|h| h.is_empty())
+    {
         irq::restore(was);
         return None;
     }
@@ -732,9 +760,14 @@ pub fn pager_leftovers() -> usize {
     })
 }
 
-/// The number of live kernel objects (for leak checks).
+/// The number of live kernel objects (for leak checks), less the root job's one object, which is the kernel's for good (JBO1: not a leak, as
+/// `job_ledger` leaves out its charge).
 pub fn live_objects() -> usize {
-    locked_state(|s| s.objs.live())
+    locked_state(|s| {
+        s.objs
+            .live()
+            .saturating_sub(usize::from(s.root_job.is_some()))
+    })
 }
 
 /// Why a program could not be started (the detail is shown through `Debug` in test failures).
@@ -811,9 +844,9 @@ fn dump_state_header(s: &UserState) {
     let _ = writeln!(
         crate::console::Console,
         "##SCHED user: job exception channels {:?}, suspends {:?}, parked {:?}",
-        kmem::jobs()
-            .jobs()
-            .exc_channels()
+        // (JBO2: the jobs whose head has a channel, each end read through its object, a job at a time)
+        ksys::exception::job_channels(s, &mut kmem::lazy_jobs())
+            .into_iter()
             .map(|(j, _)| j)
             .collect::<alloc::vec::Vec<_>>(),
         s.threads

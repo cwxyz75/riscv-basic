@@ -131,6 +131,15 @@ fn world() -> (W, u64) {
 
 /// `world`, with `frames` frames of memory.
 fn world_with(frames: usize) -> (W, u64) {
+    world_full(frames, None)
+}
+
+/// `world`, its ledger given the pressure cell `cell` before anything shares it (a charged creation binds the registry to the ledger, LGS3).
+fn world_pressured(cell: &'static kcore::pressure::PressureCell) -> (W, u64) {
+    world_full(400, Some(cell))
+}
+
+fn world_full(frames: usize, cell: Option<&'static kcore::pressure::PressureCell>) -> (W, u64) {
     let mut mm = Mm {
         db: FrameDb::new(3000, frames),
         mem: FakeMem::default(),
@@ -147,6 +156,9 @@ fn world_with(frames: usize) -> (W, u64) {
         jobs: kcore::job::Jobs::new(),
         tlb: Tlb::default(),
     };
+    if let Some(c) = cell {
+        w.jobs.set_pressure(c);
+    }
     for pid in [1, 2] {
         w.jobs.reserve_member(JobId::ROOT).unwrap();
         w.jobs.add_member(JobId::ROOT, pid);
@@ -183,17 +195,14 @@ impl W {
     }
     /// A handle in process 1 to the root job, as the kernel makes it for `init`'s startup message (AC1: no call makes one).
     fn root_job(&mut self) -> u64 {
-        self.jobs.retain(JobId::ROOT);
         let p = self.procs.get_mut(&1).unwrap();
-        ipc::job_object_create(
+        common::job_handle_in(
             &mut self.objs,
             p.handles.held_mut(),
+            &mut self.jobs,
             JobId::ROOT,
             Rights::JOB,
-            &mut Self::q(&mut self.jobs),
         )
-        .unwrap()
-        .0
     }
     /// A handle in process 1 to the root resource, as the kernel makes it for the startup message.
     fn root_resource(&mut self) -> u64 {
@@ -685,10 +694,13 @@ fn resource_swap_needs_the_root_resource_and_makes_a_narrower_one() {
 fn memory_pressure_create_needs_the_resource_and_the_object_shows_the_level() {
     use kcore::pressure::{Level, PressureCell, Thresholds};
     let cell: &'static PressureCell = Box::leak(Box::new(PressureCell::new()));
-    let (mut w, ph) = world();
     cell.set_thresholds(Thresholds::for_ram(1000));
-    w.jobs.set_pressure(cell);
-    w.jobs.set_commit_limit(1000);
+    let (mut w, ph) = world_pressured(cell);
+    // (LGS2, OD341: the input counts the heap's live headroom, so the heap is topped up to its target first, and the limit has room for it
+    // beside the 1,000 pages the thresholds are made for: the input starts at 1,000)
+    let target = kcore::heapacct::HEADROOM_TARGET;
+    w.jobs.set_commit_limit(1000 + target);
+    assert_eq!(w.jobs.machine().heap_top_up(target), target);
     // no handle: BAD_HANDLE; a handle of another kind: WRONG_TYPE; nothing was made
     let objects = w.objs.live();
     assert_eq!(
@@ -876,16 +888,13 @@ fn narrow(w: &mut W, h: u64, r: Rights) -> abi::Handle {
 
 fn job_handle(w: &mut W, job: JobId) -> u64 {
     let p = w.procs.get_mut(&1).unwrap();
-
-    ipc::job_object_create(
+    common::job_handle_in(
         &mut w.objs,
         p.handles.held_mut(),
+        &mut w.jobs,
         job,
         Rights::JOB,
-        &mut W::q(&mut w.jobs),
     )
-    .unwrap()
-    .0
 }
 
 #[test]
@@ -945,14 +954,14 @@ fn kill_and_stop_name_their_target_and_refuse_the_ended() {
     );
 }
 
-/// `job_kill` as the kernel runs it: the begin step, then the victims one at a time by process id.
+/// `job_kill` as the kernel runs it: the begin step, then the victims one at a time by the walk's cursor (job, process id).
 fn job_kill_victims(w: &mut W, me: u64, jh: abi::Handle) -> Result<(Vec<u64>, bool), Status> {
-    let (job, inside) = ksys::job_kill_begin(&w.objs, &w.procs, &mut w.jobs, me, jh)?;
-    let (mut v, mut after) = (Vec::new(), 0);
-    while let Some(p) = ksys::job_kill_next(&w.objs, &w.procs, &mut w.jobs, me, jh, job, after) {
+    let (mut walk, inside) = ksys::job_kill_begin(&w.objs, &w.procs, &mut w.jobs, me, jh)?;
+    let mut v = Vec::new();
+    while let Some(p) = ksys::job_kill_next(&w.objs, &w.procs, &mut w.jobs, me, jh, &mut walk) {
         v.push(p);
-        after = p;
     }
+    assert!(walk.ended(), "the walk gave its use back at its end");
     Ok((v, inside))
 }
 
@@ -2230,16 +2239,13 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
     // a job handle other than the source's job: a SNAPSHOT is refused, a PRIVATE child may be charged elsewhere
     let jh = {
         let p = w.procs.get_mut(&1).unwrap();
-        let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
-            id: other,
-            no_processes: false,
-            name: Default::default(),
-        }));
-        p.handles
-            .held_mut()
-            .insert(&mut w.objs, obj, Rights::ALL)
-            .unwrap()
-            .0
+        common::job_handle_in(
+            &mut w.objs,
+            p.handles.held_mut(),
+            &mut w.jobs,
+            other,
+            Rights::ALL,
+        )
     };
     assert_eq!(
         w.err(nr::VMO_CREATE_CHILD, [v, 0, 4096, jh, snap, 0]),
@@ -2268,15 +2274,14 @@ fn a_child_is_refused_when_it_would_break_a_rule() {
         let p = w.procs.get_mut(&1).unwrap();
         let mut n = 0;
         while p.handles.held_ref().room() > 0 {
-            let obj = w.objs.create(ipc::KObj::Job(ipc::JobObj {
-                id: JobId::ROOT,
-                no_processes: false,
-                name: Default::default(),
-            }));
-            p.handles
-                .held_mut()
-                .insert(&mut w.objs, obj, Rights::ALL)
-                .unwrap();
+            // (handles to the root job's one object fill the table)
+            common::job_handle_in(
+                &mut w.objs,
+                p.handles.held_mut(),
+                &mut w.jobs,
+                JobId::ROOT,
+                Rights::ALL,
+            );
             n += 1;
         }
         n
@@ -4974,7 +4979,7 @@ fn a_snapshot_clone_holds_its_pair_then_walks_the_mappers_one_at_a_time() {
 }
 
 /// OSP4 part 2: `process_unmap` the kernel's way, each step a section of its own with a fresh lazy hold of the target's space (`Spaces::one`) and a
-/// fresh memory session: the step that frees the tables takes the target's space before the ledger and the frames (`AS` before `JOBS` and `FRAME`;
+/// fresh memory session: the step that frees the tables takes the target's space before the ledger and the frames (`AS` before the ledger's gate and `FRAME`;
 /// the boot's checker caught it the other way round). The host's order oracle panics at a space taken under a memory section.
 #[test]
 fn process_unmap_steps_take_the_space_before_the_memory_locks() {

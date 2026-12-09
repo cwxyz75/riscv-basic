@@ -252,7 +252,7 @@ fn families_agree_with_the_reference_through_every_path_and_no_translation_goes_
             mem: FakeMem::default(),
         };
         let total = mm.db.free_count();
-        let mut jobs = Jobs::new();
+        let jobs = Jobs::new();
         // (job 1 has a page limit, so that its address spaces prepay from it)
         let mut limited = Limits::UNLIMITED;
         limited.pages = 100_000;

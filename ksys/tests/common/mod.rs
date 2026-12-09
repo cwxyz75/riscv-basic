@@ -17,6 +17,7 @@ use ksys::{ipc_call, job_call, obj_call, vmo_call, Ctx, Faults, JobCtx, ObjCtx, 
 use std::collections::HashMap;
 
 pub mod iohost;
+pub mod procs;
 
 /// Physical memory as a map from frame number to 512 words, created on demand (the kernel's direct map, on the host).
 #[derive(Default)]
@@ -93,6 +94,8 @@ pub fn world_with_frames(handles: usize, frames: usize) -> World {
     let mut aspace = AddressSpace::new(PageTable::new_with_kernel_half(&mut mm, &kernel).unwrap());
     let mut vmos = Vmos::new();
     let mut jobs = kcore::job::Jobs::new();
+    // (the heads made now, in setup: the ledger makes them at the first reach, and no call under test may be the one that allocates them)
+    let _ = jobs.heads_shared();
     let rw = vmos.create(&mut jobs, 16);
     aspace
         .map_region(&mut vmos, BASE, 16, rw, 0, Perms::RW.user())
@@ -437,7 +440,12 @@ pub fn cleanup_keep(w: &mut World) {
                 KObj::Vmo(id) => {
                     let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
                 }
-                KObj::Job(j) => w.jobs.release(j.id),
+                KObj::Job(j) => {
+                    assert!(
+                    ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
+                }
                 KObj::IoDomain(d) => w.io_dead.push(d),
                 KObj::Interrupt(i) => {
                     if let Some(v) = i.vector {
@@ -449,7 +457,12 @@ pub fn cleanup_keep(w: &mut World) {
         }
         w.objs.recycle(dead);
         if round == 0 && w.objs.needs_sweep() {
-            let roots: Vec<ObjId> = w.handles.objects().collect();
+            // (JBO1: a job object held by its structure reference is a root, as the kernel's sweep counts it)
+            let roots: Vec<ObjId> = w
+                .handles
+                .objects()
+                .chain(w.jobs.heads().held_objects())
+                .collect();
             w.objs.sweep(&roots);
         }
     }
@@ -479,6 +492,10 @@ pub fn audit(w: &mut World) -> Result<(), String> {
         }
     };
     for o in w.handles.objects() {
+        bump(&mut counts, o);
+    }
+    // (JBO1: a job object's structure reference on itself, held while its job has a process or a live child job object)
+    for o in w.jobs.heads().held_objects() {
         bump(&mut counts, o);
     }
     for &id in &ids {
@@ -513,9 +530,8 @@ pub fn audit(w: &mut World) -> Result<(), String> {
             ));
         }
     }
-    // the ledger: a job's usage, less the credits of destroyed objects that are still owed (the audit does not apply them: a call that forgot to settle must not pass),
-    // is exactly what live objects charged to it or below hold
-    let owed: Vec<(JobId, usize, u64)> = w.objs.pending_credits().copied().collect();
+    // the ledger: a job's usage is exactly what live objects charged to it or below hold (LGS3: a destroyed object's credit is made at once, so
+    // nothing is owed)
     let mut charged: Vec<(JobId, usize)> = Vec::new();
     let mut jobs = vec![JobId::ROOT, w.job];
     for &id in &ids {
@@ -545,13 +561,6 @@ pub fn audit(w: &mut World) -> Result<(), String> {
         let (used, used_bytes) = u.map_or((0, 0), |u| {
             (u.get(Resource::Objects), u.get(Resource::IpcBytes))
         });
-        let owing = owed.iter().filter(|c| w.jobs.is_within(c.0, j));
-        let (owed_objects, owed_bytes) =
-            owing.fold((0u64, 0u64), |a, c| (a.0 + 1, a.1 + c.1 as u64));
-        let (used, used_bytes) = (
-            used.saturating_sub(owed_objects),
-            used_bytes.saturating_sub(owed_bytes),
-        );
         if used != held {
             return Err(format!("job {j:?}: the ledger says {used} objects, {held} are alive and charged to it or below"));
         }
@@ -603,7 +612,6 @@ pub fn baseline(w: &mut World) -> Result<(), String> {
     cleanup(w);
     w.objs.sweep(&[]);
     cleanup(w);
-    ipc::settle(&mut w.objs, &mut w.jobs);
     if w.objs.live() != 0 {
         return Err(format!(
             "{} objects alive after every handle was closed and the sweep ran",
@@ -625,4 +633,35 @@ pub fn baseline(w: &mut World) -> Result<(), String> {
         ));
     }
     frame_accounting(w)
+}
+
+/// A handle in `table` carrying `rights` to job `job`'s one object (JBO1: a job has one object, and every handle names it): the object is made the first
+/// time, taking a use of the job's record, and for a job below the root counted in its parent's `direct` (as `job_create`'s admission counts it, so its
+/// destruction's count down balances); after that, a new handle to the same object.
+#[allow(dead_code)]
+pub fn job_handle_in(
+    objs: &mut Kobjs,
+    table: &mut HandleTable,
+    jobs: &mut kcore::job::Jobs,
+    job: JobId,
+    rights: Rights,
+) -> u64 {
+    if jobs.heads().obj(job).is_some() {
+        return ipc::job_handle_to(objs, table, jobs.heads(), job, rights)
+            .unwrap()
+            .0;
+    }
+    if let Some(parent) = jobs.heads().parent(job) {
+        ipc::job_direct_up(objs, jobs.heads(), parent).unwrap();
+    }
+    jobs.retain(job);
+    ipc::job_object_create(
+        objs,
+        table,
+        job,
+        rights,
+        &mut ipc::Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
+    )
+    .unwrap()
+    .0
 }

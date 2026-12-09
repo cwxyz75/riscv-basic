@@ -371,7 +371,12 @@ impl<'m> Host<'m> {
                     KObj::Vmo(id) => {
                         let _ = self.w.vmos.release(&mut self.w.mm, &mut self.w.jobs, id);
                     }
-                    KObj::Job(j) => self.w.jobs.release(j.id),
+                    KObj::Job(j) => {
+                        assert!(
+                    kcore::ipc::job_object_gone(&mut self.w.objs, &mut self.w.jobs, &j).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
+                    }
                     KObj::IoDomain(d) => {
                         kio::iodomain_closed(&mut self.store, self.io, &mut self.sim, d.domain);
                         self.w.jobs.release(d.job);
@@ -539,17 +544,16 @@ impl<'m> Host<'m> {
         .unwrap()
         .0
     }
+    /// A handle to the root job's one object (JBO1: made the first time).
     pub fn root_job(&mut self, rights: Rights) -> u64 {
         let w = &mut self.w;
-        ipc::job_object_create(
+        super::job_handle_in(
             &mut w.objs,
             &mut w.handles,
+            &mut w.jobs,
             JobId::ROOT,
             rights,
-            &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
-        .unwrap()
-        .0
     }
     /// A child of the root job with the six limits (`UNLIMITED` for none).
     pub fn child_job(&mut self, l: [u64; 6]) -> u64 {
@@ -659,7 +663,6 @@ impl<'m> Host<'m> {
     /// The kernel bytes `job` holds once the credits of objects that died are applied (AC4: an object is charged to the job its call named, so a dead one's credit,
     /// which the ledger takes at the next charge or reading, is part of what the job holds until then).
     pub fn kernel_bytes(&mut self, job: JobId) -> u64 {
-        ipc::settle(&mut self.w.objs, &mut self.w.jobs);
         self.w.jobs.usage(job).unwrap().get(Resource::KernelBytes)
     }
 }

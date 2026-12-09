@@ -266,7 +266,6 @@ fn run_once() {
         let _ = dom.table.close(&mut dom.reg, e);
     }
     dom.table.close(&mut dom.reg, dom.port).unwrap();
-    ipc::settle(&mut dom.reg, &mut dom.jobs);
     assert_eq!(dom.reg.meter(), 0, "the meter after everything closed");
     let used = dom.jobs.usage(job).unwrap().get(Resource::IpcBytes);
     assert_eq!(used, 0, "the queued-data charge after everything closed");

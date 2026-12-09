@@ -785,8 +785,8 @@ fn collector_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
 /// the bytes of the early-boot arena used (its high-water mark). 258 (OD228): the heap's headroom kept for promised index leaves, in frames (238 is
 /// the rest, the ordinary headroom); 259: the bytes of index promised to the VMOs and not yet built; 260 and 261: the frames taken for promised
 /// builds and those of them paid as such.
-/// 264 to 269 (T311): the takes of `JOBS` by page faults' sections since boot (264) and the charges they made (265: none, OD224 Q2(a)); the waits
-/// for `JOBS` by the memory sections and `kmem::jobs` (266) and those in faults' sections (267); the waits for `FRAME` by the memory sections'
+/// 264 to 269 (T311): the entries of the ledger's gate by page faults' sections since boot (264) and the charges they made (265: none, OD224 Q2(a)); the waits
+/// at the ledger's gate by the memory sections and `kmem::jobs` (266) and those in faults' sections (267); the waits for `FRAME` by the memory sections'
 /// frame operations and holds (268) and those in faults' sections (269). A frame of its own (KT13). Memory locks after the object lock, as every
 /// call takes them.
 #[inline(never)]
@@ -849,6 +849,10 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         295 => kcore::swap::counts().3,
         296 => crate::kmem::jobs().jobs().swap_used(),
         297 => crate::ledger::swap_pages(),
+        // (LGS2) the takes of `HEAP` inside the heap's account paths since boot, over every hart: 0
+        354 => crate::heap::acct_takes(),
+        // (LGS3, OD342) the takes of job `a2`'s own lock (class `JOB`, instance the job's index; the root job is 0) since boot
+        355 => kmem::job_lock_takes(usize::try_from(a2).unwrap_or(usize::MAX)),
         _ => return None,
     })
 }
@@ -1071,7 +1075,7 @@ fn attention_stat(which: u64, hart: u64) -> u64 {
 }
 
 /// `debug_stat` 241 to 243 (T304; test kernels and the release-suite kernel, like 219; a release kernel answers 0): the takes of `VMO` (241),
-/// `JOBS` (242) and `FRAME` (243) on the calling hart since boot (`PerHart::mem_takes`), as (hart << 48) | takes, so a test can say how many
+/// the outermost entries of the job ledger's gate (242, `JOBS`'s takes until LGS3) and `FRAME` (243) on the calling hart since boot (`PerHart::mem_takes`), as (hart << 48) | takes, so a test can say how many
 /// memory-lock takes a stretch of its calls cost on the hart it ran on, and see that it did not move. `None` for any other selector. A frame
 /// of its own (KT13).
 #[inline(never)]
@@ -1284,7 +1288,7 @@ pub fn unknown_calls() -> u64 {
 const SWEEP_SLICE_BUDGET: usize = super::collector::SLICE_BUDGET;
 
 /// A user page fault resolved with **no big kernel lock** (L17 part c, KERNEL-V1-SPEC 4.5): the faulting hart takes its process's `AS` lock,
-/// then the memory locks (`VMO`, `JOBS`, `FRAME`), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
+/// then the memory locks (`VMO`, the ledger's gate, `FRAME`), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
 /// False: nothing was changed that the full path would not do again (a bad address, a region that is not there, a page a pager has not
 /// supplied, no memory), and the trap takes the full path, which finds the same answer under the big lock and acts on it (a kill, a pager wait).
 ///
@@ -2505,7 +2509,7 @@ fn dispatch_in(
     if let Some(status) = ksys::wide_argument_error(n, &a) {
         return fail(status);
     }
-    // (the tables the call changes, before anything that comes after `HT` in the order: `AS`, `JOBS`, the memory locks; a lookup takes none. Nearly every
+    // (the tables the call changes, before anything that comes after `HT` in the order: `AS`, `JOB`, the memory locks; a lookup takes none. Nearly every
     // call changes the caller's table alone, which is taken through the record found below, not looked up again)
     let mut _ht = super::htlocks::TableLocks::of_call_or_mine(s, pid, n, &a);
     let UserState {
@@ -2559,7 +2563,7 @@ fn ksys_faults() -> ksys::Faults {
 }
 
 /// The calls that touch no memory (T304): first the calls over the handles alone (`ObjCtx` has no ledger and no memory), then the ledger's calls
-/// under `JOBS` alone (`JobCtx` has no memory; a staged write is one of them). `None`: any other call, for the section over memory. A frame of
+/// inside the ledger's gate alone (`JobCtx` has no memory; a staged write is one of them). `None`: any other call, for the section over memory. A frame of
 /// its own (KT13).
 #[inline(never)]
 fn narrow_sections(
@@ -2576,7 +2580,7 @@ fn narrow_sections(
     Some(ledger_section(objs, p, call, n, a))
 }
 
-/// The calls over the caller's handles alone (T304): no memory lock, no `JOBS`, no address space. `None` for any other call.
+/// The calls over the caller's handles alone (T304): no memory lock, no entry of the ledger's gate, no address space. `None` for any other call.
 #[inline(never)]
 fn obj_section(
     objs: &mut ipc::Kobjs,
@@ -2597,7 +2601,7 @@ fn obj_section(
     )
 }
 
-/// The ledger's calls (T304): under `JOBS` alone, after the object lock (the order: `OBJ` before `JOBS`), with no address space and neither
+/// The ledger's calls (T304): inside the ledger's gate alone, after the object lock (the order: `OBJ` before the ledger's gate), with no address space and neither
 /// `VMO` nor `FRAME`.
 #[inline(never)]
 fn ledger_section(
@@ -2607,7 +2611,7 @@ fn ledger_section(
     n: usize,
     a: [u64; 6],
 ) -> Reply {
-    // (the ledger lazily, OSP4 part 2: the call resolves its handles first, and OBJ comes before JOBS)
+    // (the ledger lazily, OSP4 part 2: the call resolves its handles first, and OBJ comes before the ledger's gate)
     let mut jobs = kmem::lazy_jobs();
     let mut ctx = ksys::JobCtx {
         o: ksys::ObjCtx {

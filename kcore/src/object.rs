@@ -258,9 +258,9 @@ pub trait Object: Send + 'static {
     fn record_bytes(&self) -> u64 {
         0
     }
-    /// The key under which this object is listed while it lives, if its signals are kept by its owner from state outside the registry (a job
-    /// object's NO_PROCESSES, keyed by its job, T308): the owner finds the objects of one key ([`Registry::tracked_next`]) when that state
-    /// changes, without a walk of every object.
+    /// The key under which this object is listed while it lives, if its signals are kept by its owner from state outside the registry (a pressure
+    /// object's level; a job object is not listed since JBO1: its job's head names it): the owner finds the objects of one key
+    /// ([`Registry::tracked_next`]) when that state changes, without a walk of every object.
     fn track_key(&self) -> Option<u64> {
         None
     }
@@ -287,7 +287,7 @@ pub struct Slot<T> {
     refs: u32,
     pub(crate) obj: Option<T>,
     /// The job this object is charged to (S4.5c), if it is charged at all. When the object is
-    /// destroyed, one object and the bytes it still held are queued as credits for that job.
+    /// destroyed, one object and the bytes it still held are credited to that job at once (LGS3: `Registry::credit_now`).
     job: Option<JobId>,
     /// How many port bindings name this object (L21c): a handle removed to an object that no port binds needs no look at the ports. It can run
     /// high (a port that died with its bindings does not hand them back), never low.
@@ -583,9 +583,12 @@ pub struct Registry<T: Object> {
     threshold: usize,
     /// Destroyed objects that `needs_cleanup`, waiting for the owner.
     graveyard: ChunkVec<T>,
-    /// Credits for charged objects that were destroyed since the last `take_credits`:
-    /// (job, bytes the object still held). One object per entry.
-    credits: ChunkVec<(JobId, usize, u64)>,
+    /// The job ledger a destroyed charged object's credit goes to at once (LGS3, OD342: no credit is owed): bound by the kernel when it makes its state,
+    /// and by a host world's first charged creation (`Registry::bind_ledger`). A handle of the ledger, which takes no lock for a credit.
+    ledger: Option<crate::job::Jobs>,
+    /// Where a destruction's credit is made (`bind_ledger_bracket`): the kernel's runs it inside the job ledger's gate, so the frame ledger's audit
+    /// never reads a credit half made (a dead job's stock drained, its chain not yet credited); `None`, as the host worlds have it: in place.
+    bracket: Option<fn(&mut dyn FnMut())>,
     /// Adds to an object's bindings that found no room made (a defect: `bound_reserve` comes first).
     short_binds: u32,
     /// Handles removed since the last `take_gone` (L21c): the object, the identity of the table and the handle's value. Bindings of a port made through
@@ -729,9 +732,9 @@ pub struct Shared<T: Object> {
     pub(crate) recs: crate::obsrec::RecArena,
     /// The observers' counts (`kcore::observe::ObsCounters`, OSP4 part 3).
     obs: crate::observe::ObsCounters,
-    /// Credits owed for destroyed charged objects not yet applied to their jobs (the registry's `credits`, mirrored: a hot call that a job's quota
-    /// refuses while some are owed goes to the full path, which applies them first).
-    credits_owed: AtomicUsize,
+    /// Is a ledger bound to the registry (`Registry::bind_ledger`, LGS3)? A hot creation of a charged object needs one (its destruction credits it at
+    /// once); before, the full path binds it (`ipc::Full::Unbound`).
+    bound: AtomicBool,
     /// The live objects (OSP5: an atomic, moved by the full path under `OBJ0` and by lock-free creations, [`Shared::create`], and destructions,
     /// [`Shared::release_slot`]).
     live: AtomicUsize,
@@ -744,7 +747,7 @@ pub struct Shared<T: Object> {
     /// The koid the next object gets (a counter from 1, CNT1; test builds start it high, `Registry::fast_forward_koid`).
     next_koid: AtomicU64,
     /// KT9 for the lock-free creations (OSP5): the objects every list a destruction or a pass pushes to has room for (the least capacity of the
-    /// registry's `credits`, `work`, `mark_work`, `graveyard` and `spare`), stored by the full path where it grows them (`Registry::reserve_tables`,
+    /// registry's `work`, `mark_work`, `graveyard` and `spare`), stored by the full path where it grows them (`Registry::reserve_tables`,
     /// `prealloc`). [`Shared::create`] admits only below it less the promised objects and [`CREATE_SLACK`], as below the cap, so the full path's
     /// destruction of an object made with no `OBJ0` still allocates nothing.
     list_room: AtomicUsize,
@@ -821,7 +824,7 @@ impl<T: Object> Shared<T> {
             greys: AtomicUsize::new(0),
             recs: crate::obsrec::RecArena::new(OBS_RECS_FIRST),
             obs: crate::observe::ObsCounters::default(),
-            credits_owed: AtomicUsize::new(0),
+            bound: AtomicBool::new(false),
             live: AtomicUsize::new(0),
             promised: AtomicUsize::new(0),
             cap: AtomicUsize::new(abi::limits::MAX_OBJECTS),
@@ -852,7 +855,7 @@ impl<T: Object> Shared<T> {
             greys: AtomicUsize::new(self.greys()),
             recs: self.recs.grown(cap),
             obs: self.obs.copy(),
-            credits_owed: AtomicUsize::new(self.credits_owed.load(SeqCst)),
+            bound: AtomicBool::new(self.bound.load(SeqCst)),
             live: AtomicUsize::new(self.live()),
             promised: AtomicUsize::new(self.promised.load(SeqCst)),
             cap: AtomicUsize::new(self.cap.load(SeqCst)),
@@ -1255,9 +1258,9 @@ impl<T: Object> Shared<T> {
         &self.obs
     }
 
-    /// Are credits owed (destroyed charged objects not yet applied to their jobs)?
-    pub fn credits_owed(&self) -> bool {
-        self.credits_owed.load(SeqCst) != 0
+    /// Is a ledger bound to the registry (LGS3: `Registry::bind_ledger`)?
+    pub fn ledger_bound(&self) -> bool {
+        self.bound.load(SeqCst)
     }
 
     /// The threads whose wakes found no room in a caller's answer (`kcore::observe::Answer::owed`): each flagged record's flag is taken and its
@@ -1553,7 +1556,8 @@ impl<T: Object> Registry<T> {
             stash: ChunkVec::new(),
             threshold: SWEEP_MIN,
             graveyard: ChunkVec::new(),
-            credits: ChunkVec::new(),
+            ledger: None,
+            bracket: None,
             short_binds: 0,
             gone: ChunkVec::new(),
             work: ChunkVec::new(),
@@ -1589,7 +1593,7 @@ impl<T: Object> Registry<T> {
         r
     }
 
-    /// The tables' first room (a frame of its own: KT13): the credits and the two work lists sized for `PREALLOC_SLOTS` objects, as before the
+    /// The tables' first room (a frame of its own: KT13): the two work lists sized for `PREALLOC_SLOTS` objects, as before the
     /// tables were chunked (the slots themselves are made a chunk at a time as creations need them, OSP5); the graveyard and its twin start with `LIST_SLACK` places (each element is an object,
     /// so room for `PREALLOC_SLOTS` at boot would be megabytes nothing uses; the slack is what lets the first lock-free creations in, OSP5) and `reserve_for` grows every table, those two included, to the live count before
     /// an object is made, a block of the stated order at a time (OD227 point 7), so destroying an object never allocates (KT9). A failure
@@ -1597,8 +1601,7 @@ impl<T: Object> Registry<T> {
     #[inline(never)]
     #[allow(clippy::panic)] // INVARIANT: boot and the tests make the registry; out of memory there nothing can run
     fn prealloc(&mut self) {
-        let ok = reserve_to(&mut self.credits, PREALLOC_SLOTS).is_ok()
-            && reserve_to(&mut self.work, PREALLOC_SLOTS).is_ok()
+        let ok = reserve_to(&mut self.work, PREALLOC_SLOTS).is_ok()
             && reserve_to(&mut self.mark_work, PREALLOC_SLOTS).is_ok()
             // (OSP5: the graveyard and its twin start with the room a full path's `reserve_tables` adds over the live count, so the first lock-free
             // creations have list room before any full-path creation grew the lists)
@@ -1612,12 +1615,11 @@ impl<T: Object> Registry<T> {
         self.note_list_room();
     }
 
-    /// Store the lists' room for objects (`Shared::list_room`, KT9, OSP5): the least capacity of the five lists a destruction or a pass pushes to.
+    /// Store the lists' room for objects (`Shared::list_room`, KT9, OSP5): the least capacity of the four lists a destruction or a pass pushes to.
     fn note_list_room(&mut self) {
         let room = self
-            .credits
+            .work
             .capacity()
-            .min(self.work.capacity())
             .min(self.mark_work.capacity())
             .min(self.graveyard.capacity())
             .min(self.spare.capacity());
@@ -1824,7 +1826,7 @@ impl<T: Object> Registry<T> {
     }
 
     /// Like `create`, for an object the caller has charged to `job` (one object): destroying it
-    /// queues the credit (`take_credits`).
+    /// credits it at once (to the ledger bound, `bind_ledger`).
     pub fn create_in(&mut self, obj: T, job: JobId) -> ObjId {
         self.create_charged(obj, Some(job))
     }
@@ -1832,6 +1834,18 @@ impl<T: Object> Registry<T> {
     /// `create` / `create_in` with the job as an option.
     #[allow(clippy::expect_used)] // INVARIANT: `reserve_for`, which every kernel creating call passes first, stashed a slot for it; a host test that skips it takes one from the store, which grows (an allocation; out of memory there nothing runs)
     pub fn create_charged(&mut self, obj: T, job: Option<JobId>) -> ObjId {
+        self.create_charged_with(|_| obj, job)
+    }
+
+    /// `create_charged` for an object that holds its own koid (a process object's id is its koid, KERNEL-V1-SPEC 3.3): the koid is taken first and
+    /// `make` builds the object from it. Reading `next_koid` and then creating is a race, since lock-free creations (`Shared::create`) take koids
+    /// beside this one with no lock in common (the ledger-scale fix, OD343). `make` must not panic: the koid and the live count are taken by then.
+    #[allow(clippy::expect_used)] // INVARIANT: as `create_charged`'s
+    pub fn create_charged_with(
+        &mut self,
+        make: impl FnOnce(u64) -> T,
+        job: Option<JobId>,
+    ) -> ObjId {
         self.shared.live.fetch_add(1, SeqCst);
         // (a u64 counter from 1 that never repeats, CNT1: `admit`, which every creating call passes first, refuses the creation that would need
         // the last value, u64::MAX, so it is never issued and the counter never stops on a value it has handed out; an atomic, because lock-free
@@ -1842,6 +1856,7 @@ impl<T: Object> Registry<T> {
             koid < u64::MAX,
             "an object made past the koid admission (CNT1)"
         );
+        let obj = make(koid);
         let key = obj.track_key();
         let index = self
             .stash
@@ -1974,20 +1989,27 @@ impl<T: Object> Registry<T> {
         self.with_slot(id, |s| s.job).flatten()
     }
 
-    /// The credits still owed, without applying them (an audit reads them: a job's usage minus these is what live objects hold).
-    pub fn pending_credits(&self) -> impl Iterator<Item = &(JobId, usize, u64)> + '_ {
-        self.credits.iter()
+    /// Bind the job ledger destroyed charged objects are credited to (LGS3, OD342): the kernel's at boot; a host world's at its first charged creation
+    /// (`ipc::Quota`). A registry has one ledger: a second bind of another is a caller's bug (debug-asserted; the first stays).
+    pub fn bind_ledger(&mut self, jobs: &crate::job::Jobs) {
+        match &self.ledger {
+            Some(l) => debug_assert!(l.same(jobs), "a registry charges one ledger"),
+            None => {
+                self.ledger = Some(jobs.clone());
+                self.shared.bound.store(true, SeqCst);
+            }
+        }
     }
 
-    /// How many credits are owed (none: a charging call need not take the ledger to apply them).
-    pub fn owed_credits(&self) -> usize {
-        self.credits.len()
+    /// Run every destruction's credit through `bracket` (LGS3, the Fable review: the kernel's enters the job ledger's gate around it, as every other
+    /// charge and credit does, so the audit's reading of the ledger never falls between a credit's steps, whichever lock the destruction holds).
+    pub fn bind_ledger_bracket(&mut self, bracket: fn(&mut dyn FnMut())) {
+        self.bracket = Some(bracket);
     }
 
-    /// The same credits, drained in place: the vector keeps its capacity, so the next destruction of a charged object does not allocate.
-    pub fn drain_credits(&mut self) -> crate::chunkvec::Drain<'_, (JobId, usize, u64)> {
-        self.shared.credits_owed.store(0, SeqCst);
-        self.credits.drain_all()
+    /// The ledger bound (`bind_ledger`).
+    pub fn ledger(&self) -> Option<&crate::job::Jobs> {
+        self.ledger.as_ref()
     }
 
     /// The most objects that may be live.
@@ -2074,11 +2096,17 @@ impl<T: Object> Registry<T> {
         self.slices_paid
     }
 
-    /// A destroyed charged object's credit, owed until the next `settle` (and counted in `Shared::credits_owed`). A frame of its own (KT13).
+    /// A destroyed charged object's credit, given to its job at once (LGS3, OD342: the ledger takes no lock for it, so a destruction under a slot's
+    /// lock or none credits in place). A charged object is made only with a ledger bound (`bind_ledger`). A frame of its own (KT13).
     #[inline(never)]
-    fn push_credit(&mut self, job: JobId, bytes: usize, record: u64) {
-        self.shared.credits_owed.fetch_add(1, SeqCst);
-        self.credits.push((job, bytes, record));
+    fn credit_now(&mut self, job: JobId, bytes: usize, record: u64) {
+        // (the host's order oracle: the kernel's bracket enters the ledger's gate here, which no later class may be held at)
+        crate::order::check_gate();
+        match (&self.ledger, self.bracket) {
+            (Some(l), Some(b)) => b(&mut || crate::ipc::credit_one(l, (job, bytes, record))),
+            (Some(l), None) => crate::ipc::credit_one(l, (job, bytes, record)),
+            (None, _) => debug_assert!(false, "a charged object destroyed with no ledger bound"),
+        }
     }
 
     /// References owed by earlier bounded releases.
@@ -2125,7 +2153,7 @@ impl<T: Object> Registry<T> {
                 self.obs_port_gone();
             }
             if let Some(job) = charged {
-                self.push_credit(
+                self.credit_now(
                     job,
                     obj.charged_bytes().saturating_add(q_charged),
                     obj.record_bytes(),
@@ -2198,6 +2226,14 @@ impl<T: Object> Registry<T> {
         self.closed
             .get_mut(kind)
             .is_some_and(|w| core::mem::take(&mut w.overflow))
+    }
+
+    #[doc(hidden)]
+    /// The tests: the log of `kind` as if it had lost an entry (its owner's fallback scan runs at its next look). The entries it holds stay.
+    pub fn closed_overflow_mark(&mut self, kind: usize) {
+        if let Some(w) = self.closed.get_mut(kind) {
+            w.overflow = true;
+        }
     }
 
     /// Watches of `kind` armed now (the tests).
@@ -2348,7 +2384,6 @@ impl<T: Object> Registry<T> {
         // (OSP5: twice the slack over what this creation needs, so the lock-free creations that `Shared::create` admits below `list_room` less the
         // slack have room too, and a creation of the full path buys at least `CREATE_SLACK` lock-free ones before the next one must grow the lists)
         let want = want.saturating_add(LIST_SLACK);
-        reserve_to(&mut self.credits, want)?;
         reserve_to(&mut self.work, want)?;
         reserve_to(&mut self.mark_work, want)?;
         reserve_to(&mut self.graveyard, want)?;
@@ -2924,7 +2959,7 @@ impl<T: Object> Registry<T> {
         self.untrack(&obj, id);
         self.watch_ended(&obj);
         if let Some(job) = job {
-            self.push_credit(
+            self.credit_now(
                 job,
                 obj.charged_bytes().saturating_add(q_charged),
                 obj.record_bytes(),
@@ -3156,7 +3191,7 @@ impl<T: Object> Registry<T> {
         self.untrack(&obj, id);
         self.watch_ended(&obj);
         if let Some(job) = job {
-            self.push_credit(
+            self.credit_now(
                 job,
                 obj.charged_bytes().saturating_add(q_charged),
                 obj.record_bytes(),
@@ -3345,8 +3380,8 @@ pub enum HotRelease {
 }
 
 /// An object [`release_hot`] destroyed: its body and what it kept under its second lock, to be dropped by the caller **after its locks** (a body's
-/// queue, a port's slab: freeing is not done under a lock, K6), and the credit its job is owed (`(job, bytes, record)`, as `Registry::credits` holds
-/// one), which the caller applies to the ledger after its locks (`ipc::apply_credit`), not left owed.
+/// queue, a port's slab: freeing is not done under a lock, K6), and the credit its job is owed (`(job, bytes, record)`, as `Registry::credit_now`
+/// takes it), which the caller applies to the ledger after its locks (`ipc::apply_credit`), not left owed.
 pub struct Destroyed<T: Object> {
     pub id: ObjId,
     pub body: T,

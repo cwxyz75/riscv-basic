@@ -20,10 +20,13 @@ struct World {
 }
 
 fn world() -> World {
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    // (LGS3: a destroyed charged object is credited at once to the registry's ledger, which the kernel binds at boot)
+    let mut reg = Kobjs::new();
+    reg.bind_ledger(&jobs);
     World {
-        reg: Kobjs::new(),
+        reg,
         t: HandleTable::new(kcore::handle::MAX_SLOTS),
         jobs,
         job,
@@ -68,8 +71,6 @@ fn close_hot(w: &mut World, h: Handle) -> Result<hot::Closed, HotError> {
     for &o in ans.release().iter() {
         w.reg.release(o);
     }
-    // (what the full path's release left owed is applied by its next charge; the test applies it now)
-    settle(&mut w.reg, &mut w.jobs);
     r
 }
 
@@ -254,7 +255,6 @@ fn a_hot_close_credits_the_job_back_exactly() {
     );
     assert_eq!(usage(&w), before, "everything comes back, with no settle");
     assert_eq!(w.reg.live(), 0);
-    assert_eq!(w.reg.owed_credits(), 0, "nothing was left owed");
     assert_eq!(w.reg.timers.live(), 0);
     assert_eq!(w.reg.meter(), 0, "the queued bytes left the meter");
     // a close of a handle that is gone changes nothing
@@ -441,7 +441,6 @@ fn a_channel_end_with_queued_handles_goes_to_the_full_path() {
         !w.reg.is_alive(eo),
         "the queued event went with its message"
     );
-    settle(&mut w.reg, &mut w.jobs);
     // a survivor watched for its peer's close (KSC4) makes the close the full path's too
     let (x, y) = hot_channel(&mut w).unwrap();
     channel_watch_peer_close(&mut w.reg, &w.t, y, kcore::object::CLOSE_JOB_EXC, 1).unwrap();
@@ -532,15 +531,29 @@ fn refusals_change_nothing() {
         );
     }
     assert_eq!(w.reg.live(), live);
-    // credits owed (a destruction of the full path's): the full path applies them first
+    // a destruction of the full path's credits at once (LGS3: no credit is owed), so the next hot creation is admitted
     let e = hot_event(&mut w).unwrap();
     w.t.close(&mut w.reg, e).unwrap();
-    assert!(w.reg.owed_credits() > 0);
     assert_eq!(
-        hot_event(&mut w).err(),
-        Some(HotError::Full(Full::CreditsOwed))
+        usage(&w).0,
+        0,
+        "the full path's destruction credited at once"
     );
-    settle(&mut w.reg, &mut w.jobs);
+    let e = hot_event(&mut w).unwrap();
+    w.t.close(&mut w.reg, e).unwrap();
+    // a registry with no ledger bound: a hot charged creation is the full path's, which binds it
+    {
+        let fresh = Kobjs::new();
+        let mut t = HandleTable::new(kcore::handle::MAX_SLOTS);
+        let p = payer(&w, abi::deny::EVENT);
+        let mut room = CreateRoom::one(fresh.shared()).unwrap();
+        let mut ans = Answer::new();
+        let mut v = view(&fresh, &mut ans);
+        assert_eq!(
+            hot::event_create(&mut v, &mut t, &mut room, p, &mut w.jobs).err(),
+            Some(HotError::Full(Full::Unbound))
+        );
+    }
     assert_eq!(usage(&w).0, 0);
     w.t = HandleTable::new(kcore::handle::MAX_SLOTS);
     // the lists' room (KT9): a registry whose lists were last grown at boot admits up to their room less the slack, then the full path grows them
@@ -614,4 +627,37 @@ fn live_objects_alone_ask_for_no_pass() {
     for h in made {
         close_hot(&mut w, h).unwrap();
     }
+}
+
+/// OD343: an object that holds its own koid (a process object's id is its koid) is built from the koid its creation took, so a lock-free
+/// creation on another hart between a read of the counter and the creation cannot give it a koid that is not its own. The other hart's
+/// creation is made inside `make`, the widest window there is; the boot found it as `a process id is its object's koid` after LGS3.
+#[test]
+fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
+    let mut w = world();
+    let shared = w.reg.shared().clone();
+    let mut given = None;
+    let mut other = None;
+    let obj = w.reg.create_charged_with(
+        |koid| {
+            given = Some(koid);
+            other = Some(shared.create(KObj::Vmo(1), None).unwrap());
+            KObj::Vmo(koid)
+        },
+        None,
+    );
+    let (given, other) = (given.unwrap(), other.unwrap());
+    assert_eq!(w.reg.koid(obj), Some(given));
+    assert_ne!(w.reg.koid(other), Some(given));
+    // (and the process object's id is its koid, by the same construction: a sanity check of the caller, which has no window to interleave a
+    // creation in; the race itself is pinned on `create_charged_with` above)
+    let mut jobs = w.jobs.clone();
+    let (_, pobj, pid) = process_object_create_own_in(
+        &mut w.reg,
+        &mut w.t,
+        false,
+        &mut Quota::uncharged(&mut jobs),
+    )
+    .unwrap();
+    assert_eq!(w.reg.koid(pobj), Some(pid));
 }

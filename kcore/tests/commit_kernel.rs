@@ -1,6 +1,6 @@
 //! T255 (OD216; KERNEL-V1-SPEC 4.7, the amendment of 2026-11-30 (3)), T271 PR B (OD223, OD225): the machine's commit with the kernel's own
 //! charge. The kernel heap pays for every frame it takes before it takes it (`kcore::heapacct`): with a unit of **headroom** (`Own::Heap`
-//! charged ahead, at a safe point or by the allocation itself when it may take `JOBS`), or, for an allocation that must not fail (class N)
+//! charged ahead, at a safe point or by the allocation itself when it may enter the ledger's gate), or, for an allocation that must not fail (class N)
 //! with neither, from the **class-N reserve** the leaf allocator keeps below its floor, outside the commit; a class-R allocation with neither
 //! is refused. Jobs commit pages that a later touch takes a frame for. A random sequence of commits, touches, releases, heap takes of both
 //! classes (one frame, as a slab's refill, or a run), heap frees, safe points (repaying the reserve, topping the headroom up, crediting what is
@@ -71,7 +71,7 @@ struct World {
 
 impl World {
     fn new(m: Mutation) -> World {
-        let mut jobs = Jobs::new();
+        let jobs = Jobs::new();
         jobs.set_commit_limit(LIMIT);
         let mut leaf = Palloc::new(0, FRAMES);
         leaf.set_floor(CLASS_N as usize);
@@ -94,7 +94,7 @@ impl World {
     }
 
     /// A heap take of `n` frames of `class` (`heap::large_alloc`, or a slab's refill for one): charge the shortfall first when the take may
-    /// take `JOBS`, then pay (headroom, or the reserve for class N), then take the frames; a class-R take with no payment takes nothing.
+    /// enter the ledger's gate, then pay (headroom, or the reserve for class N), then take the frames; a class-R take with no payment takes nothing.
     fn heap_take(&mut self, n: u64, class: Class, may_charge: bool) -> Result<(), String> {
         let short = self.acct.shortfall(n);
         if may_charge && short > 0 {
@@ -203,7 +203,7 @@ impl World {
         self.section_end();
     }
 
-    /// A touch builds a promised leaf (one frame, under `JOBS`): it must be paid from the promise.
+    /// A touch builds a promised leaf (one frame, inside the ledger's gate): it must be paid from the promise.
     fn build(&mut self) -> Result<(), String> {
         if self.promises == 0 {
             return Ok(());
@@ -358,10 +358,10 @@ fn run(seed: u64, m: Mutation) -> Result<(), String> {
                 w.release(n);
                 Ok(())
             }
-            // a slab's refill (one frame) or a run (up to 16), class R, with or without the right to take JOBS
+            // a slab's refill (one frame) or a run (up to 16), class R, with or without the right to enter the ledger's gate
             5 => w.heap_take(1, Class::R, rng.chance(50)),
             6 => w.heap_take(1 << rng.below(5), Class::R, rng.chance(50)),
-            // class N: from under a scheduler lock (no JOBS) or inside `nofail` (JOBS may be taken)
+            // class N: from under a scheduler lock (no entry of the ledger's gate) or inside `nofail` (the ledger's gate may be entered)
             7 => w.heap_take(1 << rng.below(3), Class::N, rng.chance(30)),
             8 => {
                 w.heap_give(n.min(16));

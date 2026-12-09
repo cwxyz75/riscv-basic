@@ -36,7 +36,7 @@ struct World {
 impl World {
     fn new() -> World {
         let frames = LIMIT as usize + 12; // (a few over the limit: the kernel's own reserve)
-        let mut jobs = Jobs::new();
+        let jobs = Jobs::new();
         jobs.set_commit_limit(LIMIT);
         let job_ids = [0, 1].map(|i| {
             jobs.create(

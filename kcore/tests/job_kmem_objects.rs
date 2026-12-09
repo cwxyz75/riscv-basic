@@ -51,7 +51,6 @@ fn object_bodies_are_charged_refused_at_the_derived_limit_and_credited_back() {
         table.close(&mut reg, a).unwrap();
         table.close(&mut reg, b).unwrap();
     }
-    ipc::settle(&mut reg, &mut jobs);
     assert_eq!(used(&jobs, j), 0, "everything comes back");
     assert_eq!(used(&jobs, JobId::ROOT), 0);
 }
@@ -86,7 +85,6 @@ fn an_ancestors_limit_refuses_the_object_and_a_job_record_outlives_its_credit() 
         table.close(&mut reg, a).unwrap();
         table.close(&mut reg, b).unwrap();
     }
-    ipc::settle(&mut reg, &mut jobs);
     assert!(!jobs.exists(child), "the last credit released the job");
     assert_eq!(used(&jobs, parent), 0);
 }

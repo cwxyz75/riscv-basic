@@ -165,6 +165,12 @@ pub fn lock() {
         !LOCK.held_by(me),
         "the object lock taken by a hart that holds it (L20)"
     );
+    // (LGS3: never a fresh take inside the job ledger's gate: the frame ledger's audit holds this lock while it shuts the gate and waits for the
+    // harts inside it to leave, so a hart inside that waits here waits for the audit forever)
+    debug_assert!(
+        !crate::kmem::in_ledger(),
+        "the object lock taken inside the job ledger's gate (LGS3, OD342)"
+    );
     // the order check: a path that holds a later lock (HEAP, UART, ...) and then takes this one is taking it in the wrong order
     note_acquire(Class::Obj0, 0);
     #[cfg(feature = "latency-trace")]
@@ -262,6 +268,11 @@ pub fn try_lock() -> bool {
     let reentrant = LOCK.held_by(me);
     if LOCK.try_lock(me, &percpu::this().bkl_depth) {
         if !reentrant {
+            // (LGS3: as `lock`: a fresh take is never made inside the ledger's gate)
+            debug_assert!(
+                !crate::kmem::in_ledger(),
+                "the object lock taken inside the job ledger's gate (LGS3, OD342)"
+            );
             note_acquire(Class::Obj0, 0);
         }
         OWNER.store(me as usize + 1, Ordering::Relaxed);
@@ -376,6 +387,12 @@ fn spin_watchdog(spins: &mut u64, what: &str, big: bool) {
             spin_report(what, big);
         }
     }
+}
+
+/// The deadlock detector for a wait that is no lock's (LGS3: the job ledger's gate and its audit, `kmem::ledger_gate`, `audit_gate`): every
+/// 30 million turns the hart reports `what` as a spin lock's wait does, so a gate that never opens is a line on the console, not a silent hang.
+pub(crate) fn gate_watchdog(spins: &mut u64, what: &str) {
+    spin_watchdog(spins, what, false);
 }
 
 /// Hart `owner - 1`'s outermost takes of the big lock (`owner` as `OWNER` holds it: hart + 1, 0 none; 0 for none or a hart not started).
@@ -562,14 +579,15 @@ fn obj_hold_end() {
     }
 }
 
-/// Count a take of one of the three memory locks on this hart (T304, `PerHart::mem_takes`): what the suite's lock-narrowing tests read.
+/// Count a take of one of the memory locks on this hart (T304, `PerHart::mem_takes`): what the suite's lock-narrowing tests read. The middle
+/// column, `JOBS`'s until LGS3, counts the outermost entries of the job ledger's gate (`kmem::ledger_gate`, [`count_ledger_entry`]): where the
+/// ledger is reached as `JOBS` was taken. A per-job lock (`JOB`) is not a memory lock and is not counted here (KSC1's counters count it).
 #[inline(always)]
 fn count_mem_take(class: Class) {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     {
         let i = match class {
             Class::Vmo | Class::VmoStore => 0,
-            Class::Jobs => 1,
             Class::Frame => 2,
             _ => return,
         };
@@ -579,6 +597,15 @@ fn count_mem_take(class: Class) {
     }
     #[cfg(all(feature = "release", not(feature = "release-suite")))]
     let _ = class;
+}
+
+/// Count an outermost entry of the job ledger's gate on this hart (`debug_stat` 242, LGS3; [`count_mem_take`]).
+#[inline(always)]
+pub fn count_ledger_entry() {
+    #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
+    if let Some(c) = percpu::this().mem_takes.get(1) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl klock::Machine for Machine {
@@ -606,6 +633,12 @@ impl klock::Machine for Machine {
         percpu::this().spins.store(0, Ordering::Relaxed);
         note_acquire(class, instance);
         count_mem_take(class);
+        // (LGS3, OD342: the job ledger's gate stands where `JOBS` stood in the order, so nothing before it is taken inside it: the frame ledger's
+        // audit holds `VMOSTORE` while it waits for the gate to empty)
+        #[cfg(debug_assertions)]
+        if class < Class::Job && class != Class::Obj0 && crate::kmem::in_ledger() {
+            panic!("{class:?} {instance} taken inside the job ledger's gate (it stands where JOBS stood: after VMOSTORE)");
+        }
         if class == Class::Obj {
             obj_hold_begin();
         }

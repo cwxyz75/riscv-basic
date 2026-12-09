@@ -8,7 +8,7 @@ use abi::Handle;
 use kcore::ipc::{self, Quota};
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
-use kcore::job::{JobError, JobId, Jobs, Payer, Resource, THREAD_RECORD_BYTES};
+use kcore::job::{JobError, JobId, Jobs, Payer, THREAD_RECORD_BYTES};
 use kcore::object::ObjId;
 use kcore::pagetable::{Perms, PhysMem};
 use kcore::usercopy::read_versioned_in;
@@ -96,27 +96,14 @@ pub fn charge_thread(jobs: &mut dyn JobsAt, payer: Payer) -> Result<(), JobError
     jobs.at(|jobs| {
         let job = payer.job();
         jobs.policy(job, payer.kinds())?;
-        jobs.charge(job, Resource::Threads, 1)?;
-        if let Err(e) = jobs.charge(job, Resource::KernelBytes, THREAD_RECORD_BYTES) {
-            jobs.credit(job, Resource::Threads, 1);
-            return Err(e);
-        }
-        if let Err(e) = jobs.charge_frames(job, KSTACK_PAGES) {
-            jobs.credit(job, Resource::Threads, 1);
-            jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
-            return Err(e);
-        }
-        Ok(())
+        // (one charge of the three, the commit moved once: LGS2, `Jobs::charge_thread`)
+        jobs.charge_thread(job, THREAD_RECORD_BYTES, KSTACK_PAGES)
     })
 }
 
 /// Give back what `charge_thread` took (J2: once, when the thread ends).
 pub fn credit_thread(jobs: &mut dyn JobsAt, job: JobId) {
-    jobs.at(|jobs| {
-        jobs.credit(job, Resource::Threads, 1);
-        jobs.credit_frames(job, KSTACK_PAGES);
-        jobs.credit(job, Resource::KernelBytes, THREAD_RECORD_BYTES);
-    })
+    jobs.at(|jobs| jobs.credit_thread(job, THREAD_RECORD_BYTES, KSTACK_PAGES))
 }
 
 /// The base priority a new thread starts at (SCHED-SMP-SPEC 4.9): `want`, clamped to the job's `max_prio`. Every job's maximum is 1 to 63 (OD185:
@@ -342,7 +329,7 @@ fn spawn_room(
     pid: u64,
     with_object: bool,
 ) -> Result<Option<kcore::fbox::FBox<crate::exception::ExcRoom>>, Status> {
-    if !crate::exception::covered(us, jobs, pid) {
+    if !crate::exception::covered(us, pid) {
         return Ok(None);
     }
     crate::exception::room_make(us, jobs, pid, with_object).map(Some)

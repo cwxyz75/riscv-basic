@@ -23,7 +23,7 @@ fn begin(w: &mut World, d: DomainId, v: u64, first: u64, pages: u64) -> Begun {
     let job = w.store.job_of(d).unwrap();
     let mut pfns = vec![];
     w.vmos.retain_for_io(v, first, pages, &mut pfns).unwrap();
-    let charge = charge_map(&mut w.jobs, job, pages).unwrap();
+    let charge = charge_map(&w.jobs, job, pages).unwrap();
     let rec = Record::new(v, first, pages, Access::ReadWrite).unwrap();
     let cur = w.store.map_begin(d, rec).unwrap();
     Begun {
@@ -108,7 +108,7 @@ fn a_big_map_takes_a_hold_per_step_and_other_work_runs_between() {
     };
     assert_eq!(steps, n.div_ceil(RANGE_STEP));
     assert_eq!(m.iova, iova);
-    b.charge.settle(&mut w.jobs, m.tables);
+    b.charge.settle(&w.jobs, m.tables);
     wait(&mut w, m.ticket);
     for i in 0..n {
         assert_eq!(w.sim.read(4, iova + i * PAGE), Ok(b.pfns[i as usize] << 12));
@@ -169,7 +169,7 @@ fn a_destruction_begun_during_a_map_makes_it_roll_back_with_bad_state() {
         }
     };
     assert_eq!(error, IoError::BadState);
-    b.charge.settle(&mut w.jobs, tables);
+    b.charge.settle(&w.jobs, tables);
     for i in 0..n {
         assert!(
             w.sim.read(4, iova + i * PAGE).is_err(),
@@ -242,7 +242,7 @@ fn a_destruction_completed_during_a_map_hands_the_record_back() {
     );
     match step(&mut w, b.cur, b.first, &b.pfns) {
         MapStep::Failed(MapFailed::Dropped { released, tables }) => {
-            b.charge.settle(&mut w.jobs, tables);
+            b.charge.settle(&w.jobs, tables);
             assert_eq!((released.vmo(), released.pages()), (v, n));
             w.settle(released);
         }

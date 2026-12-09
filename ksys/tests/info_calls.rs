@@ -192,17 +192,14 @@ impl W {
         .0
     }
     fn job_handle(&mut self, id: JobId) -> u64 {
-        self.jobs.retain(id);
         let p = self.procs.get_mut(&1).unwrap();
-        ipc::job_object_create(
+        common::job_handle_in(
             &mut self.objs,
             p.handles.held_mut(),
+            &mut self.jobs,
             id,
             Rights::JOB,
-            &mut Self::q(&mut self.jobs),
         )
-        .unwrap()
-        .0
     }
     /// A thread of process `pid`, live as `tid` (registered and among its process's live threads).
     fn thread(&mut self, pid: u64, tid: Tid) -> (u64, kcore::object::ObjId) {
@@ -819,7 +816,6 @@ fn reading_charges_nothing_and_settles_first() {
         w.record(h, info::HANDLE_BASIC);
     }
     w.record(0, info::THREAD);
-    ipc::settle(&mut w.objs, &mut w.jobs);
     for r in [
         Resource::Objects,
         Resource::Pages,

@@ -223,7 +223,7 @@ fn the_effective_mask_is_the_union_along_the_ancestors_and_only_grows() {
 
 #[test]
 fn a_denied_kind_is_refused_before_a_quota_charge_and_leaves_the_ledger_alone() {
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let sandbox = jobs
         .create(JobId::ROOT, limits(abi::deny::CHANNEL | abi::deny::PROCESS))
         .unwrap();

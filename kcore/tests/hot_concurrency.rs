@@ -841,9 +841,42 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
     shuttle::check_random(f, 3000);
 }
 
-/// The variant is caught for the reason claimed: the panic's message has `why` in it.
-fn is_caught(f: impl Fn() + Send + Sync + 'static, why: &str) -> bool {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || explore(f))) {
+/// The schedules of shuttle's random scheduler (the "failing seed" a run that caught the fault printed, replayed with
+/// `check_random_with_seed(.., seed, 1)`) on which `race_model`'s planted faults are caught, so their controls are caught on every run, not on most
+/// (LGS3's ledger moved the race model's schedules: a random search of 3,000 then missed `PrepareAfterTheRegistration` about one run in four).
+/// Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
+/// the model runs moves them, run the control with `--nocapture` and take the new "failing seed" lines from its output.
+const RACE_SEEDS: &[u64] = &[
+    14004013531136530706,
+    133492004461795050,
+    17939730561532806505,
+    1223927461744193013,
+    11702825759972826212,
+];
+
+/// [`explore`] with the schedules in `seeds` first (shuttle; under loom the seeds mean nothing).
+fn explore_known(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
+    #[cfg(shuttle)]
+    {
+        let f = Arc::new(f);
+        for &seed in seeds {
+            let f = f.clone();
+            shuttle::check_random_with_seed(move || f(), seed, 1);
+        }
+        explore(move || f());
+    }
+    #[cfg(loom)]
+    {
+        let _ = seeds;
+        explore(f);
+    }
+}
+
+/// The variant is caught for the reason claimed: the panic's message has `why` in it. `seeds`: known schedules to try first ([`explore_known`]).
+fn is_caught(f: impl Fn() + Send + Sync + 'static, why: &str, seeds: &'static [u64]) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        explore_known(f, seeds)
+    })) {
         Ok(()) => false,
         Err(payload) => {
             let msg = payload
@@ -863,24 +896,29 @@ fn two_pairs_on_two_harts_never_contend() {
 
 #[test]
 fn a_shared_answer_is_caught() {
-    assert!(is_caught(|| pairs_model(Pairs::SharedAnswer), "contend"));
+    assert!(is_caught(
+        || pairs_model(Pairs::SharedAnswer),
+        "contend",
+        &[]
+    ));
 }
 
 #[test]
 fn a_registry_wide_lock_is_caught() {
-    assert!(is_caught(|| pairs_model(Pairs::OneLock), "contend"));
+    assert!(is_caught(|| pairs_model(Pairs::OneLock), "contend", &[]));
 }
 
 #[test]
 fn a_write_races_a_peer_close_with_no_lost_wake() {
-    explore(|| race_model(Race::Right));
+    explore_known(|| race_model(Race::Right), RACE_SEEDS);
 }
 
 #[test]
 fn preparing_after_the_registration_is_caught() {
     assert!(is_caught(
         || race_model(Race::PrepareAfterTheRegistration),
-        "PK1"
+        "PK1",
+        RACE_SEEDS
     ));
 }
 
@@ -888,7 +926,8 @@ fn preparing_after_the_registration_is_caught() {
 fn waking_from_the_lists_after_the_section_is_caught() {
     assert!(is_caught(
         || race_model(Race::WakeFromTheListsAfterTheSection),
-        "PK1"
+        "PK1",
+        RACE_SEEDS
     ));
 }
 

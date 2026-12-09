@@ -304,9 +304,10 @@ pub struct PerHart {
     pub obj_hold_depth: AtomicU32,
     /// Times this hart took the big kernel lock from free (outermost takes): the measure of how often a hart needs it.
     pub bkl_takes: AtomicU64,
-    /// Takes of the three memory locks on this hart (T304): `VMO`, `JOBS`, `FRAME`, in that order (`debug_stat` 241 to 243). Counted by the
-    /// lock's own acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen; a release kernel
-    /// without the suite counts nothing.
+    /// Takes of the memory locks on this hart (T304): `VMO`, the outermost entries of the job ledger's gate (LGS3: `JOBS`'s takes until then; a job's
+    /// own lock, `JOB`, is not counted here) and `FRAME`, in that order (`debug_stat` 241 to 243). The locks' takes are counted by the lock's own
+    /// acquire hook (`bkl::Machine::acquired`), so a path that reaches a memory lock any way at all is seen, and the gate's by `kmem::ledger_gate`
+    /// (`bkl::count_ledger_entry`); a release kernel without the suite counts nothing.
     pub mem_takes: [AtomicU64; 3],
     /// The lock-take counters of this hart, per class (KSC1: takes, contended takes and the time they waited; `debug_stat` 310 to 315). Written
     /// by this hart only, in every build.
@@ -328,7 +329,7 @@ pub struct PerHart {
     /// The open section is a page fault's (`vmofam::Session::fault`): its waits and takes are counted apart (`debug_stat` 264 to 269).
     pub mem_fault: AtomicBool,
     /// How deep this hart is inside the build of a promised index leaf for a memory session (OD228, T311: `vmofam`'s ledger slot marks the
-    /// hart, since builds of unrelated families run at once without `JOBS`). Touched with the family's lock held (interrupts off).
+    /// hart, since builds of unrelated families run at once). Touched with the family's lock held (interrupts off).
     pub promise_build: AtomicU32,
     /// How deep this hart is inside `heap::nofail` (class N: the class-N reserve of frames may be used, KT9, OD223). Touched with interrupts off.
     pub nofail_depth: AtomicU32,
@@ -336,6 +337,22 @@ pub struct PerHart {
     /// frame is taken as class N (below the leaf's floor, which `heap::settle` lowers for the draw after it), as the reserve was drawn for it.
     /// Touched with interrupts off, under `HEAP`.
     pub promise_draw: AtomicBool,
+    /// This hart's cell of the machine's commit counter (LGS2, OD341, `kcore::commit`): its stock of commit in the low half, the stock as last
+    /// counted in the high half. Changed by one compare-and-swap or swap, mostly by this hart; another hart's drain takes it whole.
+    pub commit_stock: AtomicU64,
+    /// Credits merging into this hart's cell now (LGS2, the Opus re-review: `kcore::commit`'s merge marks it, then looks for a summing refusal;
+    /// the summer reads every hart's). Beside the cell, so a credit writes only this hart's line.
+    pub commit_merging: AtomicU64,
+    /// This hart's stock of the job ledger (LGS3, OD340, OD342, `kcore::ledger::Stock`): charges and credits of this hart taken from and put into it
+    /// with no lock. Changed by this hart with interrupts off (`commit::Harts::pinned`), and drained whole by another hart's refusal or a job's death.
+    pub ledger_stock: kcore::ledger::Stock,
+    /// How deep this hart is inside the job ledger's gate (LGS3, OD342, `kmem::ledger_gate`): the frame ledger's audit waits for every hart's to be 0
+    /// before it reads the books, as it took `JOBS` before. Changed by this hart with interrupts off; read by the auditor.
+    pub ledger_open: AtomicU32,
+    /// How deep this hart is inside an account path of the heap (LGS2: `heap::at_jobs`, `at_section_end`, `at_section_end_unledgered`, the
+    /// rebalance), which take no `HEAP`: a take of `HEAP` inside one is counted (`heap::acct_takes`, `debug_stat` 354). Touched with
+    /// interrupts off.
+    pub acct_path: AtomicU32,
     /// How deep this hart is inside `heap::transient` (OD227 point 7: a run above the stated order is allowed there only; a debug kernel checks
     /// it). Touched with interrupts off.
     pub transient_depth: AtomicU32,
@@ -542,6 +559,11 @@ impl PerHart {
             promise_build: AtomicU32::new(0),
             nofail_depth: AtomicU32::new(0),
             promise_draw: AtomicBool::new(false),
+            commit_stock: AtomicU64::new(0),
+            commit_merging: AtomicU64::new(0),
+            ledger_stock: kcore::ledger::Stock::new(),
+            ledger_open: AtomicU32::new(0),
+            acct_path: AtomicU32::new(0),
             transient_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),
             run_fp_bufs: [AtomicUsize::new(0), AtomicUsize::new(0)],

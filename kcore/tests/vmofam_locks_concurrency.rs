@@ -1,8 +1,9 @@
-//! T305 B (KERNEL-V1-SPEC 4.3, OD213 (7)) and T311 (OD231): one lock per VMO family, and `JOBS` and `FRAME` as short locks after it, under
-//! shuttle. Each family's store is behind a lock of its own; the ledger (`JOBS`) and the frame operations (`FRAME`) are two more, taken after
-//! it, as the kernel's `vmofam::Session` takes them: a section is one family; it takes `JOBS` only at its first charge or credit (held to the
+//! T305 B (KERNEL-V1-SPEC 4.3, OD213 (7)) and T311 (OD231): one lock per VMO family, and the ledger's gate and `FRAME` after it, under
+//! shuttle. Each family's store is behind a lock of its own; the ledger (behind its gate, LGS3: `JOBS` before it; shared by the sections, shut by
+//! the audit) and the frame operations (`FRAME`) are two more, taken after it, as the kernel's `vmofam::Session` takes them: a section is one
+//! family; it enters the gate only at its first charge or credit (held to the
 //! section's end), and `FRAME` only for a frame operation (a frame leaving the leaf for its first holder or its last holder giving it back),
-//! which publishes what it moved as the family's frames before it lets `FRAME` go; the section's end publishes the family's charge (with `JOBS`,
+//! which publishes what it moved as the family's frames before it lets `FRAME` go; the section's end publishes the family's charge (inside the gate,
 //! if it took it) and, only if they moved otherwise, its frames and the frames in transit (with `FRAME`). The frame records and the leaf
 //! (`PALLOC`) and the physical memory are shared by every section, as the kernel's are. Four model threads (harts) race:
 //!
@@ -15,7 +16,7 @@
 //!   (`drain_dying`), each batch a section of its own; their frames are counted as the family's DMA pages, not its frames, until they go back
 //!   (J6 L1);
 //!
-//! and a sixth is the frame ledger's audit (J6), which takes `JOBS` and `FRAME` and no family's lock, as the kernel's does: the frames the leaf
+//! and a sixth is the frame ledger's audit (J6), which shuts the gate and takes `FRAME` and no family's lock, as the kernel's does: the frames the leaf
 //! has handed out are exactly the families' published frames and DMA pages, the frames in transit, the page tables and the zero frame (summed
 //! saturating, as the kernel's `vmofam::sum`), and the ledger's charge for pages is exactly the families' published charges and DMA pages
 //! (L2), whatever the sections are doing. It audits over and over until the other threads are done.
@@ -27,11 +28,11 @@
 //! The mutants, which the audit must catch: a frame operation that publishes after it lets `FRAME` go
 //! (`a_frame_published_after_frame_is_let_go_is_caught`), and a section's end that stores its family's frames and the frames in transit without
 //! `FRAME` (`a_section_end_that_publishes_without_frame_is_caught`). Each mutant holds its window (the frames moved but not yet published, or
-//! published but the frames in transit not yet counted) open until two more audits have finished (`Sys::await_audit`), holding neither `JOBS`
+//! published but the frames in transit not yet counted) open until two more audits have finished (`Sys::await_audit`), holding neither the gate
 //! nor `FRAME` while it waits, so the audit looks into the window on every schedule, not only on the schedules that happen to run it there:
 //! the controls are deterministic (T311's first form yielded once in the window; one mutant escaped 300 random schedules about one run in
-//! fifteen). That rests on this workload: every schedule has a window no other can offset (family A's `JOBS`-free allocations, all +1 and
-//! from one thread; the supply's two section ends, one at a time); a second thread with `JOBS`-free frees could cancel a window. The audit reads under its locks and compares after letting them go, so a caught mutant poisons no lock and the panic reported is
+//! fifteen). That rests on this workload: every schedule has a window no other can offset (family A's gate-free allocations, all +1 and
+//! from one thread; the supply's two section ends, one at a time); a second thread with gate-free frees could cancel a window. The audit reads under its locks and compares after letting them go, so a caught mutant poisons no lock and the panic reported is
 //! the audit's.
 //!
 //! Run by `make os-test` with `RUSTFLAGS="--cfg shuttle"`; without the cfg this file is empty.
@@ -48,7 +49,7 @@ use kcore::palloc::Palloc;
 use kcore::vmofam::{MemAccess, Sec};
 use kcore::Mm;
 use shuttle::sync::atomic::AtomicBool;
-use shuttle::sync::{Mutex, MutexGuard};
+use shuttle::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use shuttle::thread;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -90,10 +91,12 @@ impl PhysMem for SharedMem {
     }
 }
 
-/// `JOBS`: the ledger, and the charges the families published with it held.
+/// The ledger behind its gate (LGS3, the kernel's `kmem::ledger_gate`; `JOBS` before it): the ledger, and the charges the families published
+/// inside the gate. The gate is a reader-writer lock here: a section enters it shared (any number at once, each charging the ledger's atomics and
+/// publishing its own family's charge), and the audit shuts it (exclusive), as the kernel's `audit_gate` waits for every hart to be out.
 struct Ledger {
     jobs: Jobs,
-    charged: [u64; FAMS],
+    charged: [AtomicU64; FAMS],
 }
 
 /// `FRAME`: the frames in transit between two families (the families' published frames are atomics written with it held, `Sys::published`).
@@ -148,7 +151,13 @@ struct Sys {
     m: &'static Machine,
     spaces: Vec<Mutex<AddressSpace>>,
     fams: Vec<Mutex<Vmos>>,
-    jobs: Mutex<Ledger>,
+    jobs: RwLock<Ledger>,
+    /// The ledger's job heads, outside its lock (as the kernel's `kmem::job_heads`).
+    heads: std::sync::Arc<kcore::jobhead::JobHeads>,
+    /// The machine's state, outside the ledger's lock (as the kernel's `kmem::machine`).
+    machine: std::sync::Arc<kcore::machine::Machine>,
+    /// The ledger's handle outside its gate, for the loads that need none (`JobsAt::processes`, as the kernel's `kmem::ledger`).
+    counts: Jobs,
     frame: FrameLock,
     /// Each family's frames as its frame operations and its sections' ends published them, with `FRAME` held.
     published: [AtomicU64; FAMS],
@@ -209,7 +218,7 @@ impl FrameSource for OpLeaf {
         }
         if self.sys.mutant == PUBLISH_AFTER_FRAME {
             self.held = None;
-            if delta != 0 && self.open.load(Ordering::Relaxed) & JOBS == 0 {
+            if delta != 0 && self.open.load(Ordering::Relaxed) & GATE == 0 {
                 self.sys.await_audit(); // (the window, held open until the audit has looked into it)
             }
         }
@@ -229,12 +238,12 @@ impl FrameSource for OpLeaf {
 
 /// The open-family cell's mark of a section that holds `FRAME` for its whole run.
 const EAGER: usize = 1 << 62;
-/// The open-family cell's mark of a section that holds `JOBS`.
-const JOBS: usize = 1 << 61;
+/// The open-family cell's mark of a section inside the ledger's gate.
+const GATE: usize = 1 << 61;
 /// The open-family cell's marks.
-const MARKS: usize = EAGER | JOBS;
+const MARKS: usize = EAGER | GATE;
 
-/// One family at a time; `JOBS` at the first charge or credit, `FRAME` per frame operation: the kernel's `Session`, over the model's locks.
+/// One family at a time; the ledger's gate at the first charge or credit, `FRAME` per frame operation: the kernel's `Session`, over the model's locks.
 struct Acc {
     sys: &'static Sys,
     mm: Mm<SharedMem>,
@@ -246,20 +255,29 @@ struct Acc {
     transit: i64,
 }
 
-/// The section's ledger: `JOBS` taken at the first reach.
+/// The section's ledger: the gate entered (shared) at the first reach, held to the section's end.
 struct Lazy {
     sys: &'static Sys,
     open: std::sync::Arc<AtomicUsize>,
-    held: Option<MutexGuard<'static, Ledger>>,
+    held: Option<RwLockReadGuard<'static, Ledger>>,
 }
 
 impl JobsAt for Lazy {
-    fn ledger(&mut self) -> &mut Jobs {
+    fn ledger(&mut self) -> &Jobs {
         if self.held.is_none() {
-            self.held = Some(self.sys.jobs.lock().unwrap());
-            self.open.fetch_or(JOBS, Ordering::Relaxed);
+            self.held = Some(self.sys.jobs.read().unwrap());
+            self.open.fetch_or(GATE, Ordering::Relaxed);
         }
-        &mut self.held.as_mut().unwrap().jobs
+        &self.held.as_ref().unwrap().jobs
+    }
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        &self.sys.heads
+    }
+    fn machine(&self) -> &kcore::machine::Machine {
+        &self.sys.machine
+    }
+    fn processes(&self, id: JobId) -> u64 {
+        self.sys.counts.processes(id)
     }
 }
 
@@ -286,13 +304,13 @@ impl Acc {
         }
     }
 
-    /// End the section: the family's charge published with `JOBS` (if it took it), its frames and the frames in transit with `FRAME` if they
+    /// End the section: the family's charge published inside the gate (if it entered it), its frames and the frames in transit with `FRAME` if they
     /// moved other than by its frame operations; then the locks let go, the family's last.
     fn close(&mut self) {
         if let Some((i, mut g)) = self.fam.take() {
             let t = g.totals();
-            match self.ledger.held.as_mut() {
-                Some(l) => l.charged[i] = t.charged,
+            match self.ledger.held.as_ref() {
+                Some(l) => l.charged[i].store(t.charged, Ordering::Relaxed),
                 None => {}
             }
             let p = &self.sys.published[i];
@@ -304,10 +322,10 @@ impl Acc {
                     p.store(t.frames, Ordering::Relaxed);
                     pd.store(t.dma, Ordering::Relaxed);
                     if self.transit != 0 {
-                        // (the window: the frames in transit are not yet counted; `JOBS` is let go, the charge being published, and the
+                        // (the window: the frames in transit are not yet counted; the gate is left, the charge being published, and the
                         // window held open until the audit has looked into it)
                         self.ledger.held = None;
-                        self.open.fetch_and(!JOBS, Ordering::Relaxed);
+                        self.open.fetch_and(!GATE, Ordering::Relaxed);
                         self.sys.await_audit();
                     }
                     self.sys
@@ -348,7 +366,7 @@ impl Acc {
         }
     }
 
-    /// Hold `JOBS` and `FRAME` to the section's end (what asks for the frame database or the ledger outright).
+    /// Hold the gate and `FRAME` to the section's end (what asks for the frame database or the ledger outright).
     fn tail(&mut self) {
         if self.frame.is_none() {
             let _ = self.ledger.ledger();
@@ -383,7 +401,7 @@ impl MemAccess<SharedMem> for Acc {
     fn fresh(&mut self) -> Result<Sec<'_, SharedMem>, abi::status::Status> {
         Err(abi::status::Status::NoMemory) // (the families are made before the threads start)
     }
-    fn jobs(&mut self) -> &mut Jobs {
+    fn jobs(&mut self) -> &Jobs {
         self.ledger.ledger()
     }
     fn ledger(&mut self) -> &mut dyn JobsAt {
@@ -396,9 +414,9 @@ impl MemAccess<SharedMem> for Acc {
         self.tail();
         &mut self.mm
     }
-    fn jobs_mm(&mut self) -> (&mut Jobs, &mut Mm<SharedMem>) {
+    fn jobs_mm(&mut self) -> (&mut dyn JobsAt, &mut Mm<SharedMem>) {
         self.tail();
-        (&mut self.ledger.held.as_mut().unwrap().jobs, &mut self.mm)
+        (&mut self.ledger, &mut self.mm)
     }
     fn transit(&mut self, delta: i64) {
         self.transit += delta;
@@ -459,7 +477,7 @@ impl Machine {
 
 impl Sys {
     /// A mutant's window held open until two more audits have finished: the second began after the window opened and looked into it (the
-    /// auditing thread runs until every working thread is done, and a section in a window holds neither `JOBS` nor `FRAME`, which is all
+    /// auditing thread runs until every working thread is done, and a section in a window holds neither the gate nor `FRAME`, which is all
     /// the audit takes, so it does finish).
     fn await_audit(&self) {
         let n = self.audits.load(Ordering::Relaxed);
@@ -481,13 +499,13 @@ impl Sys {
             .sum()
     }
 
-    /// The frame ledger's audit (J6), as the kernel's: `JOBS`, then `FRAME`, no family's lock. The frames in use are the families' published
+    /// The frame ledger's audit (J6), as the kernel's: the gate shut, then `FRAME`, no family's lock. The frames in use are the families' published
     /// frames, the frames in transit, the tables and the zero frame; the ledger's pages are the families' published charges.
     fn audit(&'static self, job: JobId) {
-        // (what the audit reads, read under `JOBS` and `FRAME`, and compared after they are let go: a failed audit poisons no lock, so
+        // (what the audit reads, read with the gate shut and `FRAME` held, and compared after they are let go: a failed audit poisons no lock, so
         // the threads it stops unwind cleanly and the failure reported is the audit's)
         let (frames, pages) = {
-            let l = self.jobs.lock().unwrap();
+            let l = self.jobs.write().unwrap();
             let f = self.frame.lock();
             let transit = f.state().transit;
             let published: u64 = self
@@ -506,7 +524,11 @@ impl Sys {
                 ),
                 (
                     l.jobs.usage(job).unwrap().get(Resource::Pages),
-                    l.charged.iter().sum::<u64>() + dma,
+                    l.charged
+                        .iter()
+                        .map(|c| c.load(Ordering::Relaxed))
+                        .sum::<u64>()
+                        + dma,
                 ),
             )
         };
@@ -520,13 +542,13 @@ impl Sys {
         );
     }
 
-    /// Every lock, in the order (spaces, families, `JOBS`, `FRAME`): the frames in use are the families' totals, the frames in transit, the
+    /// Every lock, in the order (spaces, families, the gate shut, `FRAME`): the frames in use are the families' totals, the frames in transit, the
     /// tables and the zero frame (J6), every family's published totals are its totals, and every translation of A shows what its writer wrote
     /// (COW1).
     fn check(&'static self) {
         let spaces: Vec<_> = self.spaces.iter().map(|s| s.lock().unwrap()).collect();
         let mut fams: Vec<_> = self.fams.iter().map(|f| f.lock().unwrap()).collect();
-        let l = self.jobs.lock().unwrap();
+        let l = self.jobs.write().unwrap();
         let f = self.frame.lock();
         let expect = self.expect.lock().unwrap();
         let mut t = VmoTotals::default();
@@ -542,7 +564,11 @@ impl Sys {
                 ft.dma,
                 "family {i}'s published DMA pages"
             );
-            assert_eq!(l.charged[i], ft.charged, "family {i}'s published charge");
+            assert_eq!(
+                l.charged[i].load(Ordering::Relaxed),
+                ft.charged,
+                "family {i}'s published charge"
+            );
             t += ft;
         }
         assert_eq!(
@@ -657,21 +683,24 @@ fn run(mutant: u8) {
         .unwrap();
     drop(mm);
     // (what the setup made is published, as the sections' ends would have published it)
-    let mut charged = [0; FAMS];
+    let charged = [const { AtomicU64::new(0) }; FAMS];
     let published = [const { AtomicU64::new(0) }; FAMS];
     let published_dma = [const { AtomicU64::new(0) }; FAMS];
     for (i, f) in fams.iter_mut().enumerate() {
         let t = f.totals();
         published[i].store(t.frames, Ordering::Relaxed);
         published_dma[i].store(t.dma, Ordering::Relaxed);
-        charged[i] = t.charged;
+        charged[i].store(t.charged, Ordering::Relaxed);
     }
     let sys: &'static Sys = Box::leak(Box::new(Sys {
         m: machine,
         roots: [0, 1, 2].map(|i| spaces[i].table().root()),
         spaces: spaces.into_iter().map(Mutex::new).collect(),
         fams: fams.into_iter().map(Mutex::new).collect(),
-        jobs: Mutex::new(Ledger { jobs, charged }),
+        heads: jobs.heads_shared().clone(),
+        machine: jobs.machine_shared().clone(),
+        counts: jobs.clone(),
+        jobs: RwLock::new(Ledger { jobs, charged }),
         frame: FrameLock {
             busy: AtomicBool::new(false),
             state: std::sync::Mutex::new(Frame { transit: 0 }),
@@ -820,7 +849,7 @@ fn run(mutant: u8) {
     // everything goes: no frame and no charge is left
     let mut mm = machine.view(Plain(machine));
     let mut fams: Vec<MutexGuard<'_, Vmos>> = sys.fams.iter().map(|f| f.lock().unwrap()).collect();
-    let mut l = sys.jobs.lock().unwrap();
+    let mut l = sys.jobs.write().unwrap();
     assert_eq!(
         sys.frame.lock().state().transit,
         0,

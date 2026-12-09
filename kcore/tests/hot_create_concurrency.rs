@@ -37,17 +37,47 @@ use shuttle::sync::Mutex;
 use shuttle::thread;
 use std::sync::Arc;
 
-/// The ledger behind the checker's mutex: taken around each use (`JobsAt::with`), as the kernel's `JOBS` is.
-struct Ledger(Arc<Mutex<Jobs>>);
+/// The job heads and the machine, each a share read before the threads start (LGS2: the ledger charges through the machine).
+type Shares = (
+    Arc<kcore::jobhead::JobHeads>,
+    std::sync::Arc<kcore::machine::Machine>,
+);
+
+/// The ledger behind the checker's mutex: taken around each use (`JobsAt::with`), as the kernel's ledger gate is entered (LGS3). A destroyed
+/// object's credit goes to the ledger the registry is bound to (`Registry::bind_ledger`) at once, with no mutex: the ledger's counters are atomics.
+struct Ledger(
+    Arc<Mutex<Jobs>>,
+    Arc<kcore::jobhead::JobHeads>,
+    std::sync::Arc<kcore::machine::Machine>,
+);
+
+impl Ledger {
+    fn of(jobs: Arc<Mutex<Jobs>>) -> Ledger {
+        let (heads, machine) = {
+            let j = jobs.lock().unwrap();
+            (j.heads_shared().clone(), j.machine_shared().clone())
+        };
+        Ledger(jobs, heads, machine)
+    }
+}
 
 impl JobsAt for Ledger {
     #[allow(clippy::panic)] // INVARIANT: the hot calls reach the ledger only through `with`
-    fn ledger(&mut self) -> &mut Jobs {
+    fn ledger(&mut self) -> &Jobs {
         panic!("the model's ledger is reached through `with`")
     }
-    fn with(&mut self, f: &mut dyn FnMut(&mut Jobs)) {
-        let mut g = self.0.lock().unwrap();
-        f(&mut g);
+    fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
+        let g = self.0.lock().unwrap();
+        f(&g);
+    }
+    fn heads(&self) -> &kcore::jobhead::JobHeads {
+        &self.1
+    }
+    fn machine(&self) -> &kcore::machine::Machine {
+        &self.2
+    }
+    fn processes(&self, id: JobId) -> u64 {
+        self.0.lock().unwrap().processes(id)
     }
 }
 
@@ -67,7 +97,7 @@ fn view<'a>(shared: &'a Shared<KObj>, timers: &'a TimerSet, ans: &'a mut Answer)
 fn maker(shared: Arc<Shared<KObj>>, jobs: Arc<Mutex<Jobs>>, (cp, ep): (Payer, Payer)) -> Made {
     let timers = TimerSet::new();
     let table = Mutex::new(HandleTable::new(64));
-    let mut ledger = Ledger(jobs);
+    let mut ledger = Ledger::of(jobs);
     let mut ans = Answer::new();
     let mut ids = Vec::new();
     for _ in 0..ROUNDS {
@@ -136,10 +166,12 @@ fn looker(shared: Arc<Shared<KObj>>, table: HandleTable, ev: Handle) {
 
 fn model() {
     let mut reg = Kobjs::new();
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let cp = jobs.admit(job, abi::deny::CHANNEL).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
+    // (LGS3: the registry's ledger, which a hot creation needs and a destruction credits at once)
+    reg.bind_ledger(&jobs);
     let mut lt = HandleTable::new(8);
     let ev = event_create(&mut reg, &mut lt).unwrap();
     let base = reg.live();
@@ -199,10 +231,12 @@ fn hot_create_payer(
     shared: &Shared<KObj>,
     table: &Mutex<HandleTable>,
     jobs: &Arc<Mutex<Jobs>>,
+    heads: &Shares,
     hj: Handle,
 ) -> Result<Option<JobId>, abi::status::Status> {
     let timers = TimerSet::new();
-    let mut ledger = Ledger(jobs.clone());
+    // (the heads passed in, not read under the ledger's lock: the model's schedule has no take the kernel's does not)
+    let mut ledger = Ledger(jobs.clone(), heads.0.clone(), heads.1.clone());
     let payer = {
         let t = table.lock().unwrap();
         hot::payer_take(
@@ -213,8 +247,12 @@ fn hot_create_payer(
         )?
         .expect("the policy admits channels")
     };
-    // (the window the review found: the handle may be closed and the job's slot reused here)
-    thread::yield_now();
+    // (the window the review found: the handle may be closed and the job's slot reused here; held open for many steps, since the close, the job
+    // object's destruction (JBO1: its head cleared, its parent's count down) and the new job are many scheduling points, each of which the random
+    // scheduler could give back to this thread, and the negative control needs the whole of them inside the window)
+    for _ in 0..64 {
+        thread::yield_now();
+    }
     let made = {
         let mut room = CreateRoom::channel(shared).unwrap();
         let mut ans = Answer::new();
@@ -232,6 +270,7 @@ fn close_job_and_make_another(
     reg: &Mutex<Kobjs>,
     table: &Mutex<HandleTable>,
     jobs: &Arc<Mutex<Jobs>>,
+    heads: &Shares,
     hj: Handle,
 ) -> JobId {
     let shared = reg.lock().unwrap().shared().clone();
@@ -251,10 +290,16 @@ fn close_job_and_make_another(
         }
         for dead in r.drain_dead() {
             if let KObj::Job(j) = dead {
-                jobs.lock().unwrap().release(j.id);
+                assert!(
+                    kcore::ipc::job_object_gone(
+                    &mut r,
+                    &mut Ledger(jobs.clone(), heads.0.clone(), heads.1.clone()),
+                    &j,
+                ).is_none(),
+                    "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
+                );
             }
         }
-        kcore::ipc::settle(&mut r, &mut Ledger(jobs.clone()));
     }
     jobs.lock()
         .unwrap()
@@ -266,7 +311,10 @@ fn payer_model() {
     let mut reg = Kobjs::new();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
+    reg.bind_ledger(&jobs);
     let mut t = HandleTable::new(16);
+    // (the new job's object is a live child job object of the root: one in the root's `direct`, JBO1)
+    kcore::ipc::job_direct_up(&mut reg, jobs.heads(), JobId::ROOT).unwrap();
     let hj = kcore::ipc::job_object_create(
         &mut reg,
         &mut t,
@@ -278,14 +326,15 @@ fn payer_model() {
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
     let table = Arc::new(Mutex::new(t));
+    let heads: Shares = (jobs.heads_shared().clone(), jobs.machine_shared().clone());
     let jobs = Arc::new(Mutex::new(jobs));
     let maker = {
-        let (s, t, j) = (shared.clone(), table.clone(), jobs.clone());
-        thread::spawn(move || hot_create_payer(&s, &t, &j, hj))
+        let (s, t, j, h) = (shared.clone(), table.clone(), jobs.clone(), heads.clone());
+        thread::spawn(move || hot_create_payer(&s, &t, &j, &h, hj))
     };
     let closer = {
-        let (r, t, j) = (reg.clone(), table.clone(), jobs.clone());
-        thread::spawn(move || close_job_and_make_another(&r, &t, &j, hj))
+        let (r, t, j, h) = (reg.clone(), table.clone(), jobs.clone(), heads.clone());
+        thread::spawn(move || close_job_and_make_another(&r, &t, &j, &h, hj))
     };
     let made = maker.join().unwrap();
     let other = closer.join().unwrap();
@@ -387,7 +436,7 @@ fn full_creator(reg: Arc<Mutex<Kobjs>>) -> Vec<u64> {
 fn hot_maker(shared: Arc<Shared<KObj>>, jobs: Arc<Mutex<Jobs>>, ep: Payer) -> Vec<u64> {
     let timers = TimerSet::new();
     let table = Mutex::new(HandleTable::new(8));
-    let mut ledger = Ledger(jobs);
+    let mut ledger = Ledger::of(jobs);
     let mut ans = Answer::new();
     let mut hs = Vec::new();
     let mut koids = Vec::new();
@@ -416,9 +465,10 @@ fn hot_maker(shared: Arc<Shared<KObj>>, jobs: Arc<Mutex<Jobs>>, ep: Payer) -> Ve
 
 fn admission_model() {
     let mut reg = Kobjs::new();
-    let mut jobs = Jobs::new();
+    let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
+    reg.bind_ledger(&jobs);
     let mut lt = HandleTable::new(16);
     // (twelve objects made first: with the cap a few above them the collector's overdue mark, half as much again as the threshold the cap sets,
     // stays above the cap, so no creation is sent to the full path for a pass, under the negative control too)
@@ -515,11 +565,12 @@ fn collector(reg: Arc<Mutex<Kobjs>>, table: Arc<Mutex<HandleTable>>) {
 }
 
 fn sweep_model() {
-    let reg = Kobjs::new();
-    let mut jobs = Jobs::new();
+    let mut reg = Kobjs::new();
+    let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
     let cp = jobs.admit(job, abi::deny::CHANNEL).unwrap();
+    reg.bind_ledger(&jobs);
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
     let table = Arc::new(Mutex::new(HandleTable::new(16)));
@@ -530,7 +581,7 @@ fn sweep_model() {
     };
     {
         let timers = TimerSet::new();
-        let mut ledger = Ledger(jobs.clone());
+        let mut ledger = Ledger::of(jobs.clone());
         let mut ans = Answer::new();
         for i in 0..2 {
             let mut t = table.lock().unwrap();

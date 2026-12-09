@@ -1,9 +1,9 @@
 //! The host tests' lock-order oracle for the object locks (OSP4 part 2, SCHED-SMP-SPEC 3.3): `OBJ` and `PORTQ` come before the address space (`AS`), the
-//! VMO families (`VMO`), the job ledger (`JOBS`), the IOMMU (`IOMMU`) and the frame database (`FRAME`), so no slot lock may be taken while one of those is
+//! VMO families (`VMO`), a job's own lock (`JOB`), the IOMMU (`IOMMU`) and the frame database (`FRAME`), so no slot lock may be taken while one of those is
 //! held; and each of those comes before the next ([`check_take`]).
 //!
 //! The kernel's order checker sees every take (`klock`'s `Machine::acquired`), but only in a boot. On the host the code that stands for those locks
-//! marks them here (`hold`, `section_hold`): the ledger's closures (`JobsAt::with`), a memory section's family, ledger and frame database
+//! marks them here (`hold`, `section_hold`): a job's lock (`kcore::stdcells::StdJobLocks`), a memory section's family and frame database
 //! (`kcore::vmofam::Single`, `Families`) and a call's address space (`ksys`). The host stores of slots (`kcore::stdcells`, and `klock`'s store with no
 //! machine hooks) ask [`check_slot`] at every take, which panics if this thread holds any of them: the host suites find a slot taken under a lock
 //! that comes after it, as the boot's checker would.
@@ -15,7 +15,8 @@
 pub enum After {
     As = 0,
     Vmo = 1,
-    Jobs = 2,
+    /// A job's own lock (`JOB`, LGS3: one instance per job, never two held).
+    Job = 2,
     /// The IOMMU's store and registers (`ksys::iodomain::IommuAt`).
     Iommu = 3,
     Frame = 4,
@@ -70,7 +71,7 @@ mod imp {
         let all = [
             After::As,
             After::Vmo,
-            After::Jobs,
+            After::Job,
             After::Iommu,
             After::Frame,
         ];
@@ -82,11 +83,16 @@ mod imp {
             })
     }
 
+    pub(super) fn holds(c: After) -> bool {
+        HELD.with(|h| h.get(c as usize).is_some_and(|x| x.get() > 0))
+            || SECTION.with(|s| s.get(c as usize).is_some_and(Cell::get))
+    }
+
     pub(super) fn held() -> Option<After> {
         let all = [
             After::As,
             After::Vmo,
-            After::Jobs,
+            After::Job,
             After::Iommu,
             After::Frame,
         ];
@@ -106,6 +112,9 @@ mod imp {
     }
     pub(super) fn add(_c: After, _up: bool) {}
     pub(super) fn section(_c: After, _on: bool) {}
+    pub(super) fn holds(_c: After) -> bool {
+        false
+    }
     pub(super) fn held() -> Option<After> {
         None
     }
@@ -136,15 +145,15 @@ pub fn holding<R>(c: After, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// The open memory section holds `c` (the kernel's session keeps a family, the ledger and the frame database to its end): until `section_end`.
+/// The open memory section holds `c` (the kernel's session keeps a family and the frame database to its end): until `section_end`.
 pub fn section_hold(c: After) {
     imp::section(c, true);
 }
 
-/// The open memory section ends: its family, ledger and frame database are let go. An address space is not the section's (`AS` comes before the
+/// The open memory section ends: its family and frame database are let go. An address space is not the section's (`AS` comes before the
 /// memory locks and is let go by its own holder: `section_clear`).
 pub fn section_end() {
-    for c in [After::Vmo, After::Jobs, After::Frame] {
+    for c in [After::Vmo, After::Job, After::Frame] {
         imp::section(c, false);
     }
 }
@@ -170,7 +179,17 @@ pub fn held() -> Option<After> {
 #[allow(clippy::panic)] // INVARIANT: host tests only: a lock taken under a later class is the order violation the panic reports
 pub fn check_take(c: After) {
     if let Some(h) = imp::held_after(c) {
-        panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2: AS, VMO, JOBS, IOMMU, FRAME)");
+        panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2: AS, VMO, JOB, IOMMU, FRAME)");
+    }
+}
+
+/// The job ledger's gate is about to be entered (it has `JOB`'s place in the order): panics, as [`check_take`], when this thread holds a class after
+/// it, unless it is inside the gate (or holds a job's lock) already. The kernel's gate nests and checks the order at its outermost entry alone
+/// (`kmem::ledger_gate`): an entry inside an open one is no take, as a memory section's later reaches of the ledger with `FRAME` held since the first.
+#[track_caller]
+pub fn check_gate() {
+    if !imp::holds(After::Job) {
+        check_take(After::Job);
     }
 }
 
@@ -181,6 +200,6 @@ pub fn check_take(c: After) {
 pub fn check_slot() {
     imp::count_slot();
     if let Some(c) = imp::held() {
-        panic!("a slot lock (OBJ) taken while this thread holds {c:?}, which comes after it (OSP4 part 2: OBJ before AS, VMO, JOBS and FRAME)");
+        panic!("a slot lock (OBJ) taken while this thread holds {c:?}, which comes after it (OSP4 part 2: OBJ before AS, VMO, JOB and FRAME)");
     }
 }

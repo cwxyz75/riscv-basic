@@ -270,7 +270,7 @@ pub fn swap_died<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>, pag
     if us.swap.is_area(pager) {
         let _ = ks::die(mem, &mut us.swap, pager);
         // (the section `die` opened ends here: every caller goes on to take objects (the pager's channel, the next pager's), and OBJ comes before
-        // the family, `JOBS` and `FRAME`, OSP4 part 2)
+        // the family, the ledger's gate and `FRAME`, OSP4 part 2)
         mem.end();
         // (the writes it had in flight will never be answered: the threads that waited for one look again, and fail if there is none left)
         wake_room(us);

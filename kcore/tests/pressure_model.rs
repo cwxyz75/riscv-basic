@@ -240,11 +240,13 @@ fn the_ledger_notes_every_change_of_the_commit() {
     let mut jobs = Jobs::new();
     jobs.set_pressure(cell);
     jobs.set_commit_limit(ram);
+    // the heap at its target (LGS2: the input reads the machine's heap account; a heap short of its target is commit still to come)
+    assert_eq!(jobs.machine().heap_top_up(TARGET), TARGET);
     assert_eq!(jobs.pressure_level(), Level::Normal);
-    assert_eq!(cell.available(), ram);
+    assert_eq!(cell.available(), ram - TARGET);
     let job = JobId::ROOT;
     // committed pages at which the room equals the LOW mark: still NORMAL; one page more is LOW
-    let lowest_normal = ram - t.low_enter;
+    let lowest_normal = ram - TARGET - t.low_enter;
     jobs.charge(job, Resource::Pages, lowest_normal).unwrap();
     assert_eq!(
         jobs.pressure_level(),
@@ -294,7 +296,7 @@ fn the_ledger_notes_every_change_of_the_commit() {
     assert_eq!(Jobs::new().pressure_level(), Level::Normal);
 }
 
-/// Two writers (the ledger under `JOBS`, the leaf under `PALLOC`) on real threads: at quiescence the level is what the function says of the inputs
+/// Two writers (the ledger inside the ledger's gate, the leaf under `PALLOC`) on real threads: at quiescence the level is what the function says of the inputs
 /// (the review's interleaving: a settle that read old inputs must not leave a stale level behind).
 #[test]
 fn two_writers_leave_the_level_the_function_says() {
@@ -329,26 +331,27 @@ fn two_writers_leave_the_level_the_function_says() {
 
 // ---- T343 (OD308): the heap's own transfers do not move the input ----
 
-/// The heap as the kernel drives the ledger: `ordinary` is its charged headroom, `rebalance` is `heap::rebalance` (top up to the target, credit the
-/// surplus), `consume` is a take of headroom without `JOBS` (real use, the ledger hears of it at the next take), `refresh` is `at_jobs`.
-struct Heap {
-    ordinary: u64,
-}
+/// The heap as the kernel drives it (LGS2: its account is the machine's, `kcore::machine`, and the pressure input reads its ordinary headroom
+/// itself): `rebalance` is `heap::rebalance` (top up to the target, credit the surplus, each one move of the commit and the account),
+/// `consume` is a take of headroom under `HEAP` (real use, which the input sees at its next note), `refresh` is a note (`at_jobs` before LGS2).
+struct Heap;
 
 const TARGET: u64 = kcore::heapacct::HEADROOM_TARGET;
 
 impl Heap {
+    fn ordinary(jobs: &Jobs) -> u64 {
+        jobs.machine().heap().ordinary()
+    }
     fn refresh(&self, jobs: &mut Jobs) {
-        jobs.set_heap_float(self.ordinary);
+        jobs.machine().note();
     }
     fn rebalance(&mut self, jobs: &mut Jobs) {
         self.refresh(jobs);
-        if self.ordinary < TARGET {
-            self.ordinary += jobs.charge_heap_upto(self.ordinary, TARGET - self.ordinary);
-        } else if self.ordinary > TARGET {
-            let given = self.ordinary - TARGET;
-            jobs.credit_heap(self.ordinary, given);
-            self.ordinary = TARGET;
+        let o = Heap::ordinary(jobs);
+        if o < TARGET {
+            jobs.machine().heap_top_up(TARGET - o);
+        } else if o > TARGET {
+            jobs.machine().heap_surplus(TARGET);
         }
     }
 }
@@ -367,7 +370,7 @@ fn a_rebalance_never_moves_the_available_memory() {
         let mut jobs = Jobs::new();
         jobs.set_pressure(cell);
         jobs.set_commit_limit(ram);
-        let mut heap = Heap { ordinary: 0 };
+        let mut heap = Heap;
         heap.rebalance(&mut jobs);
         let mut committed = 0u64;
         for _ in 0..400 {
@@ -384,16 +387,17 @@ fn a_rebalance_never_moves_the_available_memory() {
                     committed -= n;
                 }
                 2 => {
-                    // the heap uses headroom (no `JOBS`): the ledger's float is stale until the next take
-                    heap.ordinary -= r.below(heap.ordinary + 1);
+                    // the heap uses headroom (under `HEAP`, with no note): the input sees it at the next note
+                    let k = r.below(Heap::ordinary(&jobs) + 1);
+                    let _ = jobs.machine().heap().pay(k, kcore::palloc::Class::R);
                 }
                 3 => {
                     // frames the heap gave back become headroom again (a large run freed: above the high mark)
                     let n = r.below(2 * TARGET);
                     if jobs.charge_own(Own::Heap, n).is_ok() {
-                        heap.ordinary += n;
+                        jobs.machine().heap().give_back(n);
                     }
-                    // (the model charges them here; in the kernel they were charged as frames all along, and the float is stale until the next take)
+                    // (the model charges them here; in the kernel they were charged as frames all along, and the input sees them at the next note)
                 }
                 _ => {
                     heap.refresh(&mut jobs);
@@ -429,9 +433,9 @@ fn a_rebalance_does_not_lift_critical() {
     let mut jobs = Jobs::new();
     jobs.set_pressure(cell);
     jobs.set_commit_limit(ram);
-    let mut heap = Heap { ordinary: 0 };
-    heap.ordinary += jobs.charge_heap_upto(0, 2046);
-    assert_eq!(heap.ordinary, 2046);
+    let mut heap = Heap;
+    jobs.machine().heap_top_up(2046);
+    assert_eq!(Heap::ordinary(&jobs), 2046);
     // commit until the input is one under the CRITICAL mark: room + 2046 - 1024 = critical_enter - 1
     let room = t.critical_enter - 1 + TARGET - 2046;
     jobs.charge(JobId::ROOT, Resource::Pages, jobs.commit_room() - room)
@@ -440,7 +444,7 @@ fn a_rebalance_does_not_lift_critical() {
     assert_eq!(jobs.pressure_level(), Level::Critical);
     let changes = cell.changes();
     heap.rebalance(&mut jobs);
-    assert_eq!(heap.ordinary, TARGET);
+    assert_eq!(Heap::ordinary(&jobs), TARGET);
     assert_eq!(
         jobs.commit_room(),
         room + 2046 - TARGET,
@@ -463,8 +467,8 @@ fn a_top_up_does_not_dip_into_critical() {
     let mut jobs = Jobs::new();
     jobs.set_pressure(cell);
     jobs.set_commit_limit(ram);
-    let mut heap = Heap { ordinary: 0 };
-    heap.ordinary += jobs.charge_heap_upto(0, 600);
+    let mut heap = Heap;
+    jobs.machine().heap_top_up(600);
     // input = room + 600 - 1024 = critical_enter + 5 (NORMAL or LOW, not CRITICAL)
     let room = t.critical_enter + 5 + TARGET - 600;
     jobs.charge(JobId::ROOT, Resource::Pages, jobs.commit_room() - room)
@@ -472,7 +476,7 @@ fn a_top_up_does_not_dip_into_critical() {
     assert_ne!(jobs.pressure_level(), Level::Critical);
     let changes = cell.changes();
     heap.rebalance(&mut jobs);
-    assert_eq!(heap.ordinary, TARGET);
+    assert_eq!(Heap::ordinary(&jobs), TARGET);
     assert_eq!(cell.available(), t.critical_enter + 5);
     assert_eq!(cell.changes(), changes, "no dip, no level change");
 }
@@ -489,17 +493,17 @@ fn a_surplus_credit_moves_no_level_and_critical_stays_reachable() {
         let mut jobs = Jobs::new();
         jobs.set_pressure(cell);
         jobs.set_commit_limit(ram);
-        let mut heap = Heap { ordinary: 0 };
-        heap.ordinary += jobs.charge_heap_upto(0, 2046);
+        let mut heap = Heap;
+        jobs.machine().heap_top_up(2046);
         // the commit used up
         jobs.charge(JobId::ROOT, Resource::Pages, jobs.commit_room())
             .unwrap();
         let level = jobs.pressure_level();
         let changes = cell.changes();
         // `at_jobs`: short of room for the surplus above the target, so rebalance
-        assert!(jobs.commit_room() < heap.ordinary - TARGET);
+        assert!(jobs.commit_room() < Heap::ordinary(&jobs) - TARGET);
         heap.rebalance(&mut jobs);
-        assert_eq!(heap.ordinary, TARGET);
+        assert_eq!(Heap::ordinary(&jobs), TARGET);
         assert_eq!(
             jobs.commit_room(),
             2046 - TARGET,

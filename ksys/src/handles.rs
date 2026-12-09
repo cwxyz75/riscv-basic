@@ -1,7 +1,7 @@
 //! The handle table of the calling process, as a call sees it (OSP3, OD276, OD319).
 //!
 //! Looking a handle up takes no lock (`kcore::hview::Lookup`: the cells of the table, inside an epoch read section). Changing the table needs the process's
-//! `HT` lock, which the **kernel takes before the call** and before the locks that come after it in the order (`AS`, `JOBS`, the memory locks), for every call
+//! `HT` lock, which the **kernel takes before the call** and before the locks that come after it in the order (`AS`, `JOB`, the memory locks), for every call
 //! that can change the caller's table, and for a call that moves handles into a second process's table, both, the lower process id first
 //! ([`call_tables`]): the call reaches the table it holds through [`Handles::table`], which panics if this hart does not hold the lock (the first run of a
 //! call that is not classified right finds it, as for the address spaces).
