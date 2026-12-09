@@ -92,6 +92,9 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.klock]
 opt-level = 2
+# (the syscall layer is kernel code like the rest: unoptimised, its frames put a thread spawn's deepest path over the stack budget, OD343)
+[profile.dev.package.ksys]
+opt-level = 2
 [profile.dev.package.netwire]
 opt-level = 2
 [profile.dev.package.netcore]
