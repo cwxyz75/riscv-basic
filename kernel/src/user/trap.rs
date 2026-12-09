@@ -2027,9 +2027,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
 /// meanwhile). Any other need is put back for `pager_after_call`. A frame of its own (KT13).
 #[inline(never)]
 fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
-    if frame.arg(10) as i64 != i64::from(Status::Retry.code())
-        || !kcore::aspace::PAGER_NEED_PENDING.load(Ordering::Acquire)
-    {
+    if frame.arg(10) as i64 != i64::from(Status::Retry.code()) || !crate::vmofam::need_pending() {
         return false;
     }
     let Some(need) = crate::bkl::section(crate::vmofam::take_need) else {

@@ -39,3 +39,7 @@ fault-ptab-publish-relaxed = []
 # (OSP5 item 3, PT2: `tests/ptab_concurrency.rs` must FAIL with it) a teardown takes a process's cell back without waiting for the walkers that
 # found its header (`ptab::wait_walkers` returns at once)
 fault-ptab-vacate-no-wait = []
+# (MLK3, OD347: `tests/famtab_concurrency.rs` must FAIL with each) the last unpin of a dead family's cell frees it at once, not through the epoch; a family
+# pushed on a queue without its flag
+fault-famtab-free-early = []
+fault-famtab-queue-no-flag = []

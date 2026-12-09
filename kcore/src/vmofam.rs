@@ -259,17 +259,17 @@ impl<M: PhysMem> MemAccess<M> for Single<'_, M> {
 }
 
 /// The kernel heap one family holds beyond its VMOs' own records, at most (T305 B): the kernel's cell (the family's store, its lock, the counts it
-/// publishes and its pins), as the heap's size class charges it, and its entries in the store's tables, each with room for every family at up to
-/// twice its count (five lists of cells, the tag table's generation and free-list entries). `kernel/src/vmofam.rs` asserts its cell and those
+/// publishes, its pins and queue flags), as the heap's size class charges it, and its slot in the families' table (`klock::famtab`: a cell address, a
+/// generation and a link, with room for every family at up to twice its count). `kernel/src/vmofam.rs` asserts its cell and those
 /// fit. A VMO made is a family made, so `job::VMO_RECORD_BYTES` pays for it (`kcore/tests/record_bytes.rs`).
 pub const FAMILY_CELL_BYTES: usize = 640;
 
 /// Bits of a tag that name the slot (`index + 1`); the rest are the slot's generation.
-const TAG_INDEX_BITS: u32 = 20;
+pub const TAG_INDEX_BITS: u32 = 20;
 /// The most families at once.
 pub const MAX_FAMILIES: usize = (1 << TAG_INDEX_BITS) - 1;
 /// The last generation of a family slot: it is retired after it (CNT1).
-const TAG_GEN_MAX: u32 = (1 << (32 - TAG_INDEX_BITS)) - 1;
+pub const TAG_GEN_MAX: u32 = (1 << (32 - TAG_INDEX_BITS)) - 1;
 
 /// The families' tags: a slot per family alive, a generation per slot so that a tag (and every id it is the high half of) is never valid again
 /// once its family has gone, and a slot whose generation is exhausted retired, never reused (CNT1). The free slots are a list threaded through a

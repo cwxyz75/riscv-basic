@@ -36,6 +36,9 @@ pub struct Owed {
     /// gives back every dying VMO's pages, its own among them) before it is back in user mode. Not part of [`Owed::is_pending`], which is the copy
     /// sync's: the return's tail asks [`Owed::drain_owed`] as well.
     drain: bool,
+    /// The page a pager must supply that this thread's last call found absent (MM9), kept for the thread's own `pager_after_call` (MLK3, OD315 (4): the pager-need
+    /// slots are per-thread state; no other thread can take it). The kernel counts the needs held (`vmofam::need_pending`), a hint for the one load after every call.
+    need: Option<crate::aspace::PagerNeed>,
 }
 
 impl Owed {
@@ -47,7 +50,23 @@ impl Owed {
             more: Vec::new(),
             own: false,
             drain: false,
+            need: None,
         }
+    }
+
+    /// This thread's call found a page absent that a pager must supply: kept for its `pager_after_call`. True when it replaced an earlier one.
+    pub fn put_need(&mut self, need: crate::aspace::PagerNeed) -> bool {
+        self.need.replace(need).is_some()
+    }
+
+    /// This thread's pager need, taken (the kernel keeps it for no other thread).
+    pub fn take_need(&mut self) -> Option<crate::aspace::PagerNeed> {
+        self.need.take()
+    }
+
+    /// Does the thread hold a pager need?
+    pub fn has_need(&self) -> bool {
+        self.need.is_some()
     }
 
     /// A section of the thread's left a VMO dying: the thread owes a wait for the drain (`drain`).

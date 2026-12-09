@@ -464,9 +464,9 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
     crate::bkl::section(|| crate::vmofam::put_need(need));
     let t = thread::spawn("need_thief", 20, need_thief, 0);
     thread::join(t);
-    let flag_after_thief = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
+    let flag_after_thief = crate::vmofam::need_pending();
     let mine = crate::bkl::section(crate::vmofam::take_need);
-    let flag_after_mine = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
+    let flag_after_mine = crate::vmofam::need_pending();
     if mine != Some(need) {
         return Err(format!(
             "another thread's take left this thread's need as {mine:?}"
@@ -581,6 +581,40 @@ fn census_reap_has_its_own_path() -> Result<(), String> {
     Ok(())
 }
 
+/// MLK3: a reclaim pass run by a thread under memory pressure is counted under its own path, `reclaim_pass`, not under the path of the call it runs on. This thread
+/// takes the tag 200 (a call's stand-in) and runs a pass: its take of `VMOSTORE` (the pop of the queue) is on `reclaim_pass` and none is on 200; the tag is back after.
+fn census_reclaim_pass_has_its_own_path() -> Result<(), String> {
+    if !crate::census::on() {
+        return Ok(());
+    }
+    let store = klock::Class::VmoStore as usize;
+    let pass = usize::from(crate::census::path::RECLAIM_PASS);
+    let t = |p: usize| crate::census::takes(p, store, false);
+    let (p0, o0) = (t(pass), t(200));
+    let before = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(200));
+    let _ = crate::user::reclaim_pass(1, 1, crate::user::Between::Nothing);
+    let during = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(before));
+    if during != 200 {
+        return Err(format!(
+            "the pass left the tag {during}, not the call's 200"
+        ));
+    }
+    let (passed, charged) = (t(pass).wrapping_sub(p0), t(200).wrapping_sub(o0));
+    if passed == 0 {
+        return Err(String::from(
+            "the pass took no VMOSTORE lock under the path reclaim_pass",
+        ));
+    }
+    if charged != 0 {
+        return Err(format!(
+            "{charged} takes of VMOSTORE by the pass were counted under the call's path"
+        ));
+    }
+    Ok(())
+}
+
 /// LA1: the device-domain drain at the tail of a call (`iommu::drain`) is counted under its own path, `call_tail_drain`, not under the path of the call it runs on.
 /// This thread takes the tag 200 (a call's stand-in), asks for a drain with `VECTORS_DUE` (the work a drain does when a vector's identity is free), and calls it with no
 /// lock held: its takes of the `IOMMU` lock (the drain ends with one) are on `call_tail_drain` and none is on 200; the tag is back after.
@@ -623,6 +657,10 @@ pub const TESTS: &[Test] = &[
         census_call_tail_drain_has_its_own_path,
     ),
     ("census_reap_has_its_own_path", census_reap_has_its_own_path),
+    (
+        "census_reclaim_pass_has_its_own_path",
+        census_reclaim_pass_has_its_own_path,
+    ),
     (
         "census_path_survives_a_switch",
         census_path_survives_a_switch,

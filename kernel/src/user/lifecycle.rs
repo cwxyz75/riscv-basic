@@ -487,7 +487,10 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     }
     teardown_vmos(&mut process);
     // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
+    // (other calls' deferred work, counted as the call tails' are: `call_tail_drain`, not on the teardown's path)
+    let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
     super::calls::drain_dying();
+    crate::census::set_path_off(was);
     // 3. what the process was charged
     crate::chaos::point(crate::chaos::Point::Teardown);
     teardown_credits(pid, &process);

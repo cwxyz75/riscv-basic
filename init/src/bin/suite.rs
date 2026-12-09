@@ -1257,6 +1257,195 @@ fn ledger_charges_take_no_global_lock() -> Outcome {
     Ok(())
 }
 
+/// MLK3 (OD315 (4), OD347): the VMO store is off the hot paths. 1,000 each of `vmo_read` and `vmo_write` (of a present page), `vmo_create` then close, and
+/// `process_map` then `process_unmap`, on this hart while a second thread does the same on another (on one hart: this thread alone), and the lock census's takes of
+/// `VMOSTORE` (class 11, outside refills: the tags come from the hart's cache and a refill takes `SLOTLIST`) on the paths of those calls (`vmo_read`, `vmo_write`,
+/// `vmo_create`, `handle_close`, `process_map`, `process_unmap`) show none: the least over three attempts (another process's call only adds). The pages a closed
+/// VMO gives back are drained on the call tail (`call_tail_drain`, where `VMOSTORE` stays until the memory worker, OMM4), which is why the count is by path and not
+/// the class's total. The positive control: a debug audit (`debug_stat` 230) takes `VMOSTORE` and is seen on the class's total. Skipped, with a line, on a kernel
+/// whose census is off. Fails before MLK3: every call looked its family up and pinned it under `VMOSTORE`.
+fn vmo_calls_take_no_global_lock() -> Outcome {
+    use rt::abi::syscall as nr;
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static ROUNDS: AtomicU32 = AtomicU32::new(0);
+    static ERR: AtomicU32 = AtomicU32::new(0);
+    const VMOSTORE: usize = 11;
+    fn cell(which: u64, path: usize, class: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [
+                rt::debug::handle() as usize,
+                which as usize,
+                path,
+                class,
+                0,
+                0,
+            ],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    let paths = [
+        nr::VMO_READ,
+        nr::VMO_WRITE,
+        nr::VMO_CREATE,
+        nr::HANDLE_CLOSE,
+        nr::PROCESS_MAP,
+        nr::PROCESS_UNMAP,
+    ];
+    if cell(353, nr::VMO_READ, 0) == u64::MAX {
+        println!("vmo_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let counted = || -> u64 {
+        paths
+            .iter()
+            .map(|&p| cell(351, p, VMOSTORE))
+            .fold(0u64, |a, v| a.wrapping_add(v))
+    };
+    // (one round: a read and a write of a present page, a VMO made and closed, a VMO mapped and unmapped)
+    let round = |v: u64, me: u64, buf: &mut [u8; 64]| -> Result<(), i64> {
+        let w = sys::vmo_write(v, 0, buf.as_ptr(), buf.len());
+        if w.status != 0 {
+            return Err(w.status as i64);
+        }
+        let r = sys::vmo_read(v, 0, buf.as_mut_ptr(), buf.len());
+        if r.status != 0 {
+            return Err(r.status as i64);
+        }
+        let c = sys::vmo_create(1);
+        if c.status != 0 {
+            return Err(c.status as i64);
+        }
+        sys::handle_close(c.a1 as u64);
+        let m = sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W);
+        if m.status != 0 {
+            return Err(m.status as i64);
+        }
+        let u = sys::process_unmap(me, m.a1 as u64);
+        if u.status != 0 {
+            return Err(u.status as i64);
+        }
+        Ok(())
+    };
+    extern "C" fn churn(_arg: usize) -> ! {
+        let (Ok(v), Ok(me)) = (vmo(1), me()) else {
+            ERR.store(1, Ordering::SeqCst);
+            sys::thread_exit(1)
+        };
+        let mut buf = [4u8; 64];
+        let mut busy = || -> Result<(), i64> {
+            let w = sys::vmo_write(v, 0, buf.as_ptr(), buf.len());
+            if w.status != 0 {
+                return Err(w.status as i64);
+            }
+            let r = sys::vmo_read(v, 0, buf.as_mut_ptr(), buf.len());
+            if r.status != 0 {
+                return Err(r.status as i64);
+            }
+            let c = sys::vmo_create(1);
+            if c.status != 0 {
+                return Err(c.status as i64);
+            }
+            sys::handle_close(c.a1 as u64);
+            let m = sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W);
+            if m.status != 0 {
+                return Err(m.status as i64);
+            }
+            let u = sys::process_unmap(me, m.a1 as u64);
+            if u.status != 0 {
+                return Err(u.status as i64);
+            }
+            Ok(())
+        };
+        while STOP.load(Ordering::SeqCst) == 0 {
+            if busy().is_err() {
+                ERR.store(2, Ordering::SeqCst);
+                sys::thread_exit(1)
+            }
+            ROUNDS.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::handle_close(v);
+        sys::thread_exit(0)
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    let me = me()?;
+    let v = vmo(1)?;
+    let mut buf = [6u8; 64];
+    // (a first round outside the count: the page, the handle table and the caches are made once)
+    round(v, me, &mut buf).map_err(|e| detail(&format!("a first round failed: {e}")))?;
+    STOP.store(0, Ordering::SeqCst);
+    ROUNDS.store(0, Ordering::SeqCst);
+    ERR.store(0, Ordering::SeqCst);
+    let helper = if harts >= 2 {
+        let t = new_thread(churn, 0)?;
+        let until = sys::clock_get() + 5_000;
+        while ROUNDS.load(Ordering::SeqCst) == 0
+            && ERR.load(Ordering::SeqCst) == 0
+            && sys::clock_get() < until
+        {
+            sys::thread_yield();
+        }
+        Some(t)
+    } else {
+        None
+    };
+    let mut least = u64::MAX;
+    let mut beside = 0u32;
+    let r = (|| -> Outcome {
+        for _ in 0..3 {
+            let before = counted();
+            let rounds = ROUNDS.load(Ordering::SeqCst);
+            for _ in 0..1000 {
+                round(v, me, &mut buf)
+                    .map_err(|e| detail(&format!("a counted round failed: {e}")))?;
+            }
+            least = least.min(counted().wrapping_sub(before));
+            beside = beside.max(ROUNDS.load(Ordering::SeqCst).wrapping_sub(rounds));
+            if least == 0 {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    STOP.store(1, Ordering::SeqCst);
+    if let Some(t) = helper {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        sys::handle_close(t);
+    }
+    // (the positive control: the audit takes VMOSTORE once, and the class's total sees it)
+    let total0 = LockTakes::read(313, VMOSTORE - 1);
+    let audit = sys::debug_stat(230);
+    let total1 = LockTakes::read(313, VMOSTORE - 1);
+    sys::handle_close(v);
+    r?;
+    let err = ERR.load(Ordering::SeqCst);
+    ensure!(err == 0, "the churner failed ({err})");
+    if harts >= 2 {
+        ensure!(
+            beside >= 1,
+            "the churner made no round while the counted ones ran: nothing ran beside them"
+        );
+    }
+    println!("vmo_calls_take_no_global_lock: VMOSTORE takes on the calls' paths {least} over 1,000 rounds here and {beside} rounds on another hart; the audit {audit}, the class's total {total0} to {total1}");
+    ensure_eq!(audit, 0, "the audit");
+    ensure!(
+        total1 > total0,
+        "the audit took no VMOSTORE: the counter does not count"
+    );
+    ensure_eq!(
+        least,
+        0,
+        "takes of VMOSTORE on the paths of 1,000 rounds of vmo_write, vmo_read, vmo_create and close, process_map and process_unmap, and the churner's"
+    );
+    Ok(())
+}
+
 /// The takes of `FRAME` on the calling hart (`debug_stat` 243, the hart's own cell: `mem_takes_here`), over up to eight attempts that stayed on one hart,
 /// the least (another thread's take on the same hart only adds). `None` when no attempt stayed on one hart.
 fn frame_takes_of(f: &mut dyn FnMut() -> Outcome) -> Result<u64, Detail> {
@@ -44085,6 +44274,7 @@ pub fn app_main() -> i32 {
         ("process_churn_takes_no_ancestor_job_lock", process_churn_takes_no_ancestor_job_lock),
         ("ledger_paths_take_no_job_lock", ledger_paths_take_no_job_lock),
         ("user_copies_take_no_global_lock", user_copies_take_no_global_lock),
+        ("vmo_calls_take_no_global_lock", vmo_calls_take_no_global_lock),
         ("faults_take_palloc_only_per_batch", faults_take_palloc_only_per_batch),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",

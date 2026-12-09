@@ -28,6 +28,7 @@ extern crate alloc;
 pub mod aslock;
 pub mod census;
 pub mod epoch;
+pub mod famtab;
 pub mod htcell;
 pub mod htdir;
 pub mod kdomain;
@@ -78,8 +79,8 @@ pub enum Class {
     /// One instance per VMO family (KERNEL-V1-SPEC 4.3, the amendment of 2026-11-30): never two held (`allows_two` is false), so no edge between two
     /// families exists; the instance is the family's tag.
     Vmo = 10,
-    /// The VMO store's own state, which belongs to no family (T305 B, OD213 (7)): which tags are in use, each family's cell and pins, the
-    /// families owed a drain or a copy sync, the pager-need slot. Taken alone or inside a family's lock; under it only the heap (the room of its
+    /// The VMO store's consumers' state (MLK3, OD347; T305 B, OD213 (7) before): the private lists of families taken off the drain, notice, reclaim and swap queues
+    /// (the producers push with no lock, `famtab`), and the frame ledger's audit. Taken alone or inside a family's lock; under it only the heap (the room of its
     /// lists; an allocation short of headroom may charge it, T271 PR B, OD227) and, in the frame ledger's audit alone,
     /// the kernel table's lock and `FRAME` (LGS3: the audit closes the ledger's gate, `kmem::audit_gate`, after it).
     VmoStore = 11,

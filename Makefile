@@ -247,6 +247,10 @@ os-models-objects-slots:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-reuse-no-epoch was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-reuse-no-epoch --test slot_pool_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-list-unlocked was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-list-unlocked --test slot_pool_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-slot-drain-unlocked was not caught by slot_pool_concurrency' cargo test -p klock --release --features fault-slot-drain-unlocked --test slot_pool_concurrency --target-dir target/neg-loom
+	# MLK3 (OD347): the VMO store's table of families (a lookup against the family's death and the last unpin, the queues' flag), and its two negative controls (the last unpin frees the cell at once, a push without the flag)
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test famtab_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-free-early was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-free-early --test famtab_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-queue-no-flag was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-queue-no-flag --test famtab_concurrency --target-dir target/neg-loom
 
 os-models-objects-ptab:
 	# OSP5 item 3: the process table's lookup with no lock against an exit (the record retired, the epoch moved on, reclaimed) and an insert, and a walk's share of the owner's cell against the teardown's wait (PT2); and its negative controls (a removed record freed at once, a record published with a relaxed store, a cell vacated without the wait)
@@ -353,6 +357,10 @@ os-models-shuttle-runs:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-reuse-no-epoch was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-reuse-no-epoch --test slot_pool_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-list-unlocked was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-list-unlocked --test slot_pool_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-slot-drain-unlocked was not caught by slot_pool_concurrency (shuttle)' cargo test -p klock --release --features fault-slot-drain-unlocked --test slot_pool_concurrency --target-dir target/neg-shuttle
+	# MLK3 (OD347): the VMO store's table of families under shuttle, and its two negative controls
+	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test famtab_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-famtab-free-early was not caught by famtab_concurrency (shuttle)' cargo test -p klock --release --features fault-famtab-free-early --test famtab_concurrency --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-famtab-queue-no-flag was not caught by famtab_concurrency (shuttle)' cargo test -p klock --release --features fault-famtab-queue-no-flag --test famtab_concurrency --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ptab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-vacate-no-wait was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-vacate-no-wait --test ptab_concurrency --target-dir target/neg-shuttle

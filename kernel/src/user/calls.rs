@@ -706,6 +706,16 @@ impl Between {
     }
 }
 
+/// A pass's lock census path (MLK3): the passes a thread runs under memory pressure (`retry_after_reclaim`, a fault's retry, `swap_make_room`) are other VMOs' work,
+/// counted as `reclaim_pass` and not on the call's path. The idle loop's passes keep `idle`. Returns the tag to put back.
+fn enter_pass_path() -> u16 {
+    let now = crate::irq::off(crate::census::path_now);
+    if now == crate::census::path::IDLE {
+        return now;
+    }
+    crate::census::enter_off(crate::census::path::RECLAIM_PASS)
+}
+
 /// One reclaim pass (T321, OD251): steps of the sweep until `want` pages were dropped, `max_steps` steps were taken, or no family is due. `between`: what
 /// comes between two steps (a system call's pass has a preemption point, a page fault's a switch point, the idle loop's nothing). Returns the pages
 /// dropped. Call with no lock held.
@@ -717,6 +727,7 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
     );
     let (mut dropped, mut steps) = (0u64, 0u64);
     kcore::reclaim::note_pass();
+    let was = enter_pass_path();
     while dropped < want && steps < max_steps {
         steps = steps.saturating_add(1);
         match reclaim_step(between) {
@@ -727,6 +738,7 @@ pub(crate) fn reclaim_pass(want: u64, max_steps: u64, between: Between) -> u64 {
             between.point();
         }
     }
+    crate::census::set_path_off(was);
     dropped
 }
 
@@ -809,6 +821,7 @@ pub(crate) fn swap_pass(want: u64, max_steps: u64, between: Between) -> u64 {
         "swap_pass entered with the big lock held"
     );
     let (mut staged, mut steps) = (0u64, 0u64);
+    let was = enter_pass_path();
     while staged < want && steps < max_steps {
         steps = steps.saturating_add(1);
         match swap_step(between) {
@@ -819,6 +832,7 @@ pub(crate) fn swap_pass(want: u64, max_steps: u64, between: Between) -> u64 {
             between.point();
         }
     }
+    crate::census::set_path_off(was);
     staged
 }
 
