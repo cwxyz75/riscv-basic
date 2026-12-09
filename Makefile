@@ -10,7 +10,7 @@ DISK_FLAGS    := -global virtio-mmio.force-legacy=false -drive file=$(DISK),if=n
 
 
 .PHONY: os-boot-test-sbi-console os-boot-test-entropy os-boot-test-loadaddr os-latency os-bench os-boot-test-overflow fetch-third-party libc-gap
-.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
+.PHONY: os-models-loom-core os-models-loom-waits os-models-loom-observers os-count-neg os-models-ledger os-models-machine os-models-objects os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-ktest-window-neg os-ktest-big-threads soak-piece overnight-piece lint-host os-aarch64-check os-models os-models-loom os-models-shuttle os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex os-models-futex-model os-models-futex-requeue feature build lint-target hooks epic-bisect os-allocfail os-fuzz-host os-coverage os-mutants os-chaos smoke soak check-all overnight-repeat-smp os-boot-test-checked os-kchecked-build kernel-main lint-kernel os-repeat os-boot-test-fail-run os-ktest os-ktest-small os-ktest-4 os-ktest-4-swap os-ktest-release os-ktest-release-content os-ktest-shuffle os-ktest-entry-neg os-ktest-exhaust os-ktest-exhaust-neg os-ktest-counters-end kquick os-boot-test-smoke os-boot-test-smoke-a os-boot-test-smoke-b os-boot-test-smoke-c docs-check os-boot-test-smp-neg help disk os-user kernel os-test os-miri os-miri-1 os-miri-2 os-miri-3 os-miri-4 os-miri-5 os-miri-6 os-boot-test os-boot-test-main os-boot-test-fail-demo os-boot-test-rr os-boot-test-release os-boot-test-smp os-boot-test-smp-neg os-boot-test-sched-neg os-boot-test-nodisk os-boot-test-aia os-boot-test-cpu-neg os-boot-test-iommu-neg os-boot-test-iommu-bare os-boot-test-iommu-inval os-boot-test-iommu-msi os-interactive os-run os-release os-release-run os-release-smoke os-serial-test os-auth-test test fmt fmt-check lint home-kernel home-run home-run-logo home-debug home-boot-test check
 
 help:
 	@echo "make test       host tests for the home-computer crates (no QEMU needed)"
@@ -187,7 +187,7 @@ os-models-futex-requeue:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-futex-pass-on-any-requeue was not caught by futex_requeue_concurrency (shuttle)' cargo test -p kcore --release --features fault-futex-pass-on-any-requeue --test futex_requeue_concurrency --target-dir target/neg-shuttle
 
 # The loom and shuttle model checkers alone. CI runs them as jobs side by side, `models`, `models (loom, waits)` and `models (loom, observers)`
-# (os-models-loom, in three parts) and `models (shuttle, controls)`, `models (host, controls)` and `models (shuttle, runs)` (os-models-shuttle: the negative
+# (os-models-loom, in three parts) and `models (shuttle, controls)`, `models (host, controls)`, `models (shuttle, runs)` and `models (shuttle, runs, hot)` (os-models-shuttle: the negative
 # controls of the model checkers (the host ones in `os-models-host-controls`) and the shuttle runs), because together they took over the 10 minutes of a job (TESTING.md, "Budgets").
 os-models: os-models-loom os-models-shuttle os-models-objects os-models-ledger os-models-machine
 
@@ -318,7 +318,7 @@ os-models-machine:
 # os-models-shuttle-runs): one job ran 7.5 to 8.5 minutes and met its 10 on slow runners (epic gate 47882776391). The controls job grew with TTB2 and met its 10
 # on the thread-tables epic gate (48388744066), so its host-only controls are a third job since 2026-12-09 (`models (host, controls)`: os-models-host-controls).
 # The union is the same set.
-os-models-shuttle: os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs
+os-models-shuttle: os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot
 
 # The negative controls under loom and shuttle of the frame records, the stop protocol, TTB2's donation graph, OSP4's timer, OF2's CPU clocks and OF3's port (about 5 minutes of make on CI)
 os-models-shuttle-controls:
@@ -363,7 +363,7 @@ os-models-host-controls:
 	@scripts/neg_control.sh 'fault-port-binding-starves was not caught by port_model' cargo test -p kcore --features fault-port-binding-starves --test port_model --target-dir target/neg-port
 	@scripts/neg_control.sh 'fault-writable-some-room was not caught by channel_model' cargo test -p kcore --features fault-writable-some-room --test channel_model --target-dir target/neg-port
 
-# The shuttle runs, with the controls of IOMMU7, OSP2's epoch scheme, OSP5's slot pool, process table and hot creation and OSP3's handle table (about 4 minutes on CI)
+# The first part of the shuttle runs, with the controls of IOMMU7, OSP2's epoch scheme, OSP5's slot pool and process table and OSP3's handle table (about 4 minutes on CI)
 os-models-shuttle-runs:
 	# IOMMU7's negative control on the host: basic-translate MSI entries (the device's data word reaches the hart) must fail the vector model
 	@scripts/neg_control.sh 'fault-iommu-msi-basic was not caught by iodomain_vectors_model' cargo test -p kcore --features fault-iommu-msi-basic --test iodomain_vectors_model --target-dir target/neg-msi
@@ -403,6 +403,10 @@ os-models-shuttle-runs:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test futex_concurrency --test futex_requeue_concurrency --test pifutex_concurrency --test donate_concurrency --test fp_claim_concurrency --test usync_concurrency --test timer_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test idle_concurrency --test charge_migrate_concurrency --test sched_offline_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test rq_concurrency --target-dir target/shuttle
+
+# The second part of the shuttle runs (OF2's CPU clocks onward: the page, VMO and IOMMU models, OF3's port, the hot lists and OSP5's creation, with their controls),
+# split from `os-models-shuttle-runs` on 2026-12-09 (it ran 9 minutes 13 seconds on the pull request gate of #957): the CI job `models (shuttle, runs, hot)`.
+os-models-shuttle-runs-hot:
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test fcache_concurrency --test ran_on_concurrency --test cpu_clock_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test read_commit_concurrency --target-dir target/shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test vmofamily_concurrency --test vmofam_locks_concurrency --test cow_sync_concurrency --target-dir target/shuttle
@@ -928,7 +932,7 @@ epic-bisect:
 # Tier 0, the feature gate (OD144, TESTING.md): what a pull request into an epic branch must pass. Format, the docs check, clippy,
 # the host tests, the model checkers, and a build of everything for the target. Nothing here starts QEMU (the docs check refuses it).
 # CI runs it (the `host`, `models` and `build` jobs); it is not a local routine.
-FEATURE_TARGETS := fmt-check docs-check lint test os-models-loom-core os-models-loom-waits os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-futex-model os-models-futex-requeue os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-ledger os-models-machine os-aarch64-check build os-release
+FEATURE_TARGETS := fmt-check docs-check lint test os-models-loom-core os-models-loom-waits os-models-loom-observers os-models-shuttle-controls os-models-host-controls os-models-shuttle-runs os-models-shuttle-runs-hot os-models-futex-model os-models-futex-requeue os-models-objects-slots os-models-objects-ptab os-models-objects-inflight os-models-ledger os-models-machine os-aarch64-check build os-release
 feature: $(FEATURE_TARGETS)
 
 # Tier 1, the epic gate (OD144, TESTING.md): what an epic branch must pass before it merges into main. The feature gate, then the
