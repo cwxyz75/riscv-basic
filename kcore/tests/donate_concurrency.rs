@@ -1,5 +1,5 @@
 //! TTB2: the donation graph with a lock per thread under loom and shuttle. Edges are made under two node locks, chains walked one lock at a time, so the
-//! interleavings that matter are: makers of a ring (publish, then check: no ring survives), makers in opposite directions (two locks, ascending: no
+//! interleavings that matter are: makers of a ring and of a chain over eight (publish, then check: none survives), makers in opposite directions (two locks, ascending: no
 //! deadlock), and a walk that crosses an edge that ends meanwhile (the generation it saw: no contribution that no edge owns). At the end of each the audit
 //! (DN1 to DN3, from scratch) holds. Run with
 //!   RUSTFLAGS="--cfg loom"    cargo test -p kcore --release --features std-cells --test donate_concurrency
@@ -38,6 +38,22 @@ fn ring_makers() {
         .filter(|&m| m)
         .count();
     assert!(made <= 2, "a ring of three edges stands");
+    g.audit().unwrap();
+}
+
+/// A chain of seven edges stands (eight threads), and two makers race to lengthen it at its two ends: each edge alone makes a chain of eight, both make nine. Whatever
+/// the order, no chain over eight stands (the audit), and at most one of the two edges does.
+fn chain_makers_over_eight() {
+    let g = graph(&[10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+    for t in 1..8u64 {
+        donate::donate(&g, (t, t + 1), Kind::Call, &mut |_| {}).unwrap();
+    }
+    let g = Arc::new(g);
+    let (g1, g2) = (g.clone(), g.clone());
+    let a = thread::spawn(move || donate::donate(&*g1, (9, 1), Kind::Call, &mut |_| {}).is_ok());
+    let b = thread::spawn(move || donate::donate(&*g2, (8, 10), Kind::Call, &mut |_| {}).is_ok());
+    let (a, b) = (a.join().unwrap(), b.join().unwrap());
+    assert!(!(a && b), "a chain of nine edges stands");
     g.audit().unwrap();
 }
 
@@ -105,6 +121,11 @@ fn loom_ring_makers() {
 }
 #[cfg(loom)]
 #[test]
+fn loom_chain_makers_over_eight() {
+    model(chain_makers_over_eight);
+}
+#[cfg(loom)]
+#[test]
 fn loom_opposite_makers() {
     model(opposite_makers);
 }
@@ -122,6 +143,11 @@ fn loom_a_thread_leaves_while_edges_are_made() {
 #[test]
 fn shuttle_ring_makers() {
     shuttle::check_random(ring_makers, 5000);
+}
+#[cfg(shuttle)]
+#[test]
+fn shuttle_chain_makers_over_eight() {
+    shuttle::check_random(chain_makers_over_eight, 5000);
 }
 #[cfg(shuttle)]
 #[test]
