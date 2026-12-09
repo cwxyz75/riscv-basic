@@ -1,6 +1,6 @@
 //! The PI futex against an independent reference (L23, PF1, PF2): random lock, unlock, give-up and owner-death steps over a few threads and
 //! futexes; the reference keeps the owner and the queue of each futex as plain lists and **recomputes every effective priority from the
-//! blocked-on edges** after each step, and the real structure (`PiFutexes` over `Donations`) must agree.
+//! blocked-on edges** after each step, and the real structure (`PiFutexes` over the donation graph, `kcore::donate`) must agree.
 mod common;
 use common::{Rng, SEEDS, STEPS};
 use kcore::donate::{self, host::HostGraph};

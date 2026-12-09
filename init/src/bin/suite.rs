@@ -37118,10 +37118,10 @@ fn act_call(a: u64) -> Result<(), i64> {
 /// an edge). 1,000 `channel_call` round trips to a server whose base priority is below the caller's (so each call's donation changes something: the server runs
 /// at the caller's priority from its read of the request to its reply) show, on the call, read, write and wait paths, zero takes of the classes with a single
 /// instance that no row of the allow-list lets these paths take (`COLLECTOR`, `VMOSTORE`, `KSTACK`); the positive control: the census moves for a class these
-/// paths do take (`OBJ0` on `channel_call`). Before TTB2 the census showed 2.09 `PI` takes per call, and `PI` was in this list. The least of up to eight
+/// paths do take (`OBJ`, the channel's own lock, on `channel_call`). Before TTB2 the census showed 2.09 `PI` takes per call, and `PI` was in this list. The least of up to eight
 /// attempts (another thread's work only adds). Skipped, with a line saying so, on a kernel whose census is off.
 fn a_call_takes_no_global_lock() -> Outcome {
-    const OBJ0: usize = 1;
+    const OBJ: usize = 6; // (a channel's own lock: one per object, taken by every call)
     const GLOBAL: [usize; 3] = [2, 12, 17]; // COLLECTOR, VMOSTORE, KSTACK
     const CALLS: usize = 1000;
     let paths = [
@@ -37155,12 +37155,12 @@ fn a_call_takes_no_global_lock() -> Outcome {
     let (mut least, mut obj0) = (u64::MAX, 0u64);
     let r = (|| -> Outcome {
         for _ in 0..8 {
-            let (before, o0) = (global(), census_takes(paths[0], OBJ0));
+            let (before, o0) = (global(), census_takes(paths[0], OBJ));
             for _ in 0..CALLS {
                 act_call(a).map_err(|e| detail(&format!("a counted call failed: {e}")))?;
             }
             least = least.min(global().wrapping_sub(before));
-            obj0 = obj0.max(census_takes(paths[0], OBJ0).wrapping_sub(o0));
+            obj0 = obj0.max(census_takes(paths[0], OBJ).wrapping_sub(o0));
             if least == 0 {
                 break;
             }
@@ -37177,10 +37177,10 @@ fn a_call_takes_no_global_lock() -> Outcome {
         ACT_SERVED.load(Ordering::SeqCst) as usize >= CALLS,
         "the server answered fewer calls than were made"
     );
-    println!("a_call_takes_no_global_lock: takes of COLLECTOR, VMOSTORE and KSTACK over {CALLS} calls: {least}; OBJ0 takes of the calls: {obj0}");
+    println!("a_call_takes_no_global_lock: takes of COLLECTOR, VMOSTORE and KSTACK over {CALLS} calls: {least}; OBJ takes of the calls: {obj0}");
     ensure!(
         obj0 > 0,
-        "the census did not move for a class the call takes (OBJ0): the zero below is not a count"
+        "the census did not move for a class the call takes (OBJ): the zero below is not a count"
     );
     ensure_eq!(
         least,
