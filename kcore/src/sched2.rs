@@ -1789,14 +1789,17 @@ impl<N: Class> HartRq<N> {
         state: State,
         affinity: Option<u16>,
         last_hart: u16,
+        home: alloc::sync::Arc<Home>,
     ) -> Result<(), Error> {
         if attr.prio > PRIO_MAX {
             return Err(Error::BadPriority);
         }
+        // (the cell is the caller's, shared with its own record of the thread (TTB1): it says where the record is from now on)
+        home.set(usize::from(last_hart));
         self.threads.insert(
             tid,
             ThreadSched {
-                home: alloc::sync::Arc::new(Home::new(usize::from(last_hart))),
+                home,
                 tid,
                 base: attr,
                 eff: attr.prio,
@@ -1825,13 +1828,14 @@ impl<N: Class> HartRq<N> {
 
     /// This hart's idle thread, with a caller-chosen id.
     #[allow(clippy::expect_used)] // INVARIANT: the priority 0 record is always valid
-    pub(crate) fn adopt_idle_as(&mut self, tid: Tid, hart: u16) {
+    pub(crate) fn adopt_idle_as(&mut self, tid: Tid, hart: u16, home: alloc::sync::Arc<Home>) {
         self.fresh_as(
             tid,
             SchedAttr { prio: 0, rr: false },
             State::Running,
             Some(hart),
             hart,
+            home,
         )
         .expect("priority 0 is valid");
         self.idle = Some(tid);
@@ -1845,11 +1849,12 @@ impl<N: Class> HartRq<N> {
         attr: SchedAttr,
         affinity: Option<u16>,
         hart: u16,
+        home: alloc::sync::Arc<Home>,
     ) -> Result<(), Error> {
         if self.cur.is_some_and(|c| Some(c) != self.idle) {
             return Err(Error::NoCurrent);
         }
-        self.fresh_as(tid, attr, State::Running, affinity, hart)?;
+        self.fresh_as(tid, attr, State::Running, affinity, hart, home)?;
         self.cur = Some(tid);
         Ok(())
     }

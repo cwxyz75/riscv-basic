@@ -24,14 +24,17 @@
 use crate::arch::Context;
 use crate::{heap, irq};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::UnsafeCell;
 use core::ptr::addr_of_mut;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kcore::kwindow::BootKthread;
 use kcore::sched::{Prio, State, Tid};
-use kcore::sched2::{HartRq, SchedAttr, MS};
-use kcore::sched_smp::{Rqs, Sched2, Table, Waiters2};
+use kcore::sched2::{HartRq, Home, SchedAttr, MS};
+use kcore::sched_smp::{Rqs, Sched2};
+use klock::ptab::KernelRetire;
+use klock::ttab::{NodeBox, Table};
 
 #[cfg(not(feature = "sched-round-robin"))]
 pub type Class = kcore::sched2::FixedPrio;
@@ -41,16 +44,19 @@ pub type Class = kcore::sched2::RoundRobin;
 /// The scheduler: one run queue per hart, placement, push and pull (`kcore::sched_smp`, SCHED-SMP-SPEC 4.4).
 type KSched = Sched2<Class, KRqs>;
 
-/// The per-hart run queues, each behind its own lock of class `RQ` (instance: the hart), and the thread table behind one of class
-/// `TT` (L11b). `Sched2` takes at most two `RQ` locks, in ascending hart order, and never the table while it holds one.
+/// The per-hart run queues, each behind its own lock of class `RQ` (instance: the hart), and the thread table (`klock::ttab`, TTB1): read under the epoch with
+/// no lock, written under a lock per shard of class `TT` by the code that inserts a thread (`register_kthread_inner`, `init`, `join_scheduler`) or removes one
+/// (`reap_thread`). `Sched2` takes at most two `RQ` locks, in ascending hart order, and never a table lock: a switch, a wake and a lookup take none.
 struct KRqs {
     rq: Vec<klock::Spin<HartRq<Class>, crate::bkl::Machine>>,
-    table: klock::Spin<Table, crate::bkl::Machine>,
+    tab: &'static ThreadTable,
 }
+
+/// The kernel's thread table (class `TT`, one instance per shard).
+type ThreadTable = Table<ThreadRec, crate::bkl::Machine, KernelRetire>;
 
 impl Rqs<Class> for KRqs {
     type Guard<'a> = klock::Guard<'a, HartRq<Class>, crate::bkl::Machine>;
-    type TableGuard<'a> = klock::Guard<'a, Table, crate::bkl::Machine>;
     fn len(&self) -> usize {
         self.rq.len()
     }
@@ -58,8 +64,26 @@ impl Rqs<Class> for KRqs {
     fn lock(&self, x: usize) -> Self::Guard<'_> {
         self.rq[x].lock()
     }
-    fn table(&self) -> Self::TableGuard<'_> {
-        self.table.lock()
+    fn home(&self, tid: Tid) -> Option<usize> {
+        // (an epoch read, no lock: the section is this lookup alone, with interrupts off so that the hart does not move or switch inside it)
+        let was = irq::save_and_disable();
+        let pin = klock::kdomain::pin();
+        let h = self.tab.get(tid, &pin).map(|r| r.home.get());
+        drop(pin);
+        irq::restore(was);
+        h
+    }
+    fn count(&self) -> usize {
+        self.tab.count()
+    }
+    fn tids(&self) -> Vec<Tid> {
+        let was = irq::save_and_disable();
+        let pin = klock::kdomain::pin();
+        let mut v = Vec::new();
+        self.tab.for_each(&pin, |t, _| v.push(t));
+        drop(pin);
+        irq::restore(was);
+        v
     }
 }
 
@@ -79,6 +103,25 @@ const GUARD_WORDS: usize = 8;
 /// stack, outside anything the compiler can see, and a check it could fold away or hoist would be no check.
 fn guard_intact(stack: &[u64]) -> bool {
     (0..GUARD_WORDS.min(stack.len())).all(|i| word(stack, i) == CANARY)
+}
+
+/// `guard_intact` of the stack whose lowest address is `bottom` (the switch reads a record's bounds, not its `KStack`, so it never touches the cell the reap takes the
+/// stack out of): the guard words are read volatile, the same words.
+/// Panic if the stack guard of `r`'s thread was damaged (its own frame: the message's formatting stays out of `pick_next`'s).
+#[inline(never)]
+fn check_guard(r: &ThreadRec, what: &str) {
+    if r.stack_bottom != 0 {
+        assert!(guard_intact_at(r.stack_bottom), "{what} {}", r.name);
+    }
+}
+
+fn guard_intact_at(bottom: usize) -> bool {
+    (0..GUARD_WORDS).all(|i| {
+        // SAFETY: `bottom` is the lowest address of a kernel stack that exists (the thread is alive: the running thread's own, or one that is runnable), whose
+        // pages are mapped read-write while it does, and `i` is below the guard's words, inside the stack; the word is read volatile (it may be written by whatever
+        // overran the stack).
+        unsafe { core::ptr::read_volatile((bottom as *const u64).add(i)) == CANARY }
+    })
 }
 
 /// Word `i` of a stack, read volatile (the stack may be written by a thread running on it, on this hart or another: T242, T253).
@@ -104,60 +147,177 @@ pub struct UserBinding {
     pub lib: (u64, u64),
 }
 
-struct KThread {
-    /// `None` until the thread first returns to user mode (and for kernel threads).
-    user: Option<UserBinding>,
-    /// The thread's observer record (`Registry::obs_rec_of`), cached when the full path admits it and cleared when it is retired (OSP4 part 3: a hot
-    /// call registers a wait by it with no look in the registry's map, `user::hot`). `u32::MAX`: not admitted.
-    obs_rec: u32,
-    /// The addresses of the thread's saved FP and vector copies (0: none), published by the locked paths of `fp` that make, replace or drop them, for the
-    /// lock-free return that loads one (OSP4 part 3, `kcore::fp::claim_quiet`).
-    fp_bufs: [usize; 2],
-    ctx: Box<Context>,
-    /// `None` for the boot thread, which runs on the boot stack.
-    stack: Option<crate::kstack::KStack>,
+/// A thread's record in the thread table (TTB1, OD315 (8)): one per thread, kernel and user, boxed, found by `klock::ttab` under the epoch. **Shared by every
+/// reader** (`&ThreadRec`), so each field is one of: immutable from the insert; an atomic; or a cell with its own rule, said where it is. Invariant **TT1** (INVARIANTS):
+/// a record is reachable from the table from its insert until its reap; a reader inside an epoch section never sees a freed record; only the record's own
+/// thread writes its binding.
+pub struct ThreadRec {
+    /// The thread's id (set when the record is published, before it is visible).
+    tid: Tid,
     name: &'static str,
     /// Nobody will `join` this thread: when it exits, the hart that switches away from it frees it (`finish_switch`).
     detached: bool,
-    /// The display name of a user thread (OF6, NM1: **for display only**): set by `object_set_name`, printed by the dumps, never decided by. Empty for a kernel
-    /// thread (`name` is its label) and until a program sets one.
-    user_name: kcore::name::DisplayName,
+    /// The thread's saved context (`arch::switch` writes it for the thread it switches away from and reads it for the one it switches to; nobody else switches
+    /// either, TR1).
+    ctx: Box<UnsafeCell<Context>>,
+    /// The kernel stack (`None` for the boot thread, which runs on the boot stack, and for a thread that was reaped). Taken only by the reap, **under the
+    /// shard's lock** (`reap_thread`), and read by the walks that hold it (`Table::for_each_locked`) and by the thread's own `exit` (`fault-early-reap`).
+    stack: UnsafeCell<Option<crate::kstack::KStack>>,
+    /// The stack's bounds (0: none), fixed when the record is made: the switch checks the guard words with them, and a trap from user mode starts at `stack_top`.
+    stack_bottom: usize,
+    stack_top: usize,
+    /// The scheduler's cell for this thread (where its record is held, `Sched2`): the same `Arc` the run queue's record holds, so a lookup reads which hart holds
+    /// the thread with no lock (`KRqs::home`) and a migration or pull updates it under the run-queue locks it already holds.
+    home: Arc<Home>,
+    /// What the thread's return to user mode needs (`bind_user`). **Written and read only by the thread itself** (its one writer is
+    /// `activate_current_slow_held` for `thread::current()`, and every reader asks for it, through `PerHart::running_rec`), so a plain field, no lock, no atomics:
+    /// the switch (which takes `RQ`) orders a write on one hart before a read on the next.
+    user: UnsafeCell<Option<UserBinding>>,
+    /// The process of `user`, mirrored for the one reader that is another hart's, the panic report (display only: it may see the old pid). 0: none.
+    user_pid: AtomicU64,
+    /// The thread's observer record (`Registry::obs_rec_of`), cached when the full path admits it and cleared when it is retired (OSP4 part 3: a hot call registers a
+    /// wait by it with no look in the registry's map, `user::hot`). `u32::MAX`: not admitted. `Relaxed`: the value is the thread's own, and the retire writes it
+    /// after the thread can make no call.
+    obs_rec: AtomicU32,
+    /// The addresses of the thread's saved FP and vector copies (0: none), published by the locked paths of `fp` that make, replace or drop them, for the
+    /// lock-free return that loads one (OSP4 part 3, `kcore::fp::claim_quiet`). Stored with `Release` by `set_fp_bufs`, loaded with `Acquire` by the switch that
+    /// runs the thread.
+    fp_bufs: [AtomicUsize; 2],
+    /// The display name of a user thread (OF6, NM1: **for display only**): set by `object_set_name`, printed by the dumps, never decided by (the 32 bytes of a
+    /// `kcore::name::DisplayName`, word by word, `Relaxed`). **A reader may see a name torn between an old one and a new one**: allowed, it is display only. Empty for a
+    /// kernel thread (`name` is its label) and until a program sets one.
+    user_name: [AtomicU64; 4],
+    /// The thread that is waiting to `join` this one (0: none; a thread is joined once): set by `join` before it looks at the state, read by `exit` after it set
+    /// it (`SeqCst` both, with a fence between: one of the two sees the other).
+    joiner: AtomicU64,
 }
 
-// T254: what a thread's entry in `Kernel::threads` and its boxed context hold of the heap, as the allocator charges it, is paid by the thread's
+// SAFETY: every field is immutable from the insert, an atomic, or a cell whose rule is stated on it: `ctx` is touched only by the switch of its own thread (TR1),
+// `user` only by the thread itself, `stack` only under the shard's lock (or by the thread's own exit in a negative-control kernel).
+unsafe impl Sync for ThreadRec {}
+// SAFETY: as above; the record is made on one hart and freed on any (the epoch frees it).
+unsafe impl Send for ThreadRec {}
+
+impl ThreadRec {
+    /// A record for a thread with this kernel stack (or none) and first context; it is made before the thread has an id (`register_kthread_inner` sets it).
+    fn new(
+        name: &'static str,
+        detached: bool,
+        ctx: Box<Context>,
+        stack: Option<crate::kstack::KStack>,
+    ) -> ThreadRec {
+        let (stack_bottom, stack_top) = stack.as_ref().map_or((0, 0), |s| (s.bottom(), s.top()));
+        // SAFETY: `UnsafeCell<T>` is `repr(transparent)` over `T`, so a `Box<Context>` is a `Box<UnsafeCell<Context>>`.
+        let ctx = unsafe { Box::from_raw(Box::into_raw(ctx) as *mut UnsafeCell<Context>) };
+        ThreadRec {
+            tid: 0,
+            name,
+            detached,
+            ctx,
+            stack: UnsafeCell::new(stack),
+            stack_bottom,
+            stack_top,
+            home: Arc::new(Home::new(0)),
+            user: UnsafeCell::new(None),
+            user_pid: AtomicU64::new(0),
+            obs_rec: AtomicU32::new(u32::MAX),
+            fp_bufs: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            user_name: [
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+                AtomicU64::new(0),
+            ],
+            joiner: AtomicU64::new(0),
+        }
+    }
+
+    /// The context to switch to or from (the switch writes through it: TR1).
+    fn ctx_ptr(&self) -> *mut Context {
+        self.ctx.get()
+    }
+
+    /// The stack, for a reader that holds the shard's lock (or whose thread cannot be reaped: itself).
+    ///
+    /// # Safety
+    /// No reap can take the stack meanwhile: the caller holds the shard's lock, or this is the running thread's own record.
+    unsafe fn stack_ref(&self) -> Option<&crate::kstack::KStack> {
+        // SAFETY: the caller's contract.
+        unsafe { (*self.stack.get()).as_ref() }
+    }
+
+    /// Take the stack (the reap, under the shard's lock).
+    ///
+    /// # Safety
+    /// The caller holds the shard's lock of this record.
+    unsafe fn take_stack(&self) -> Option<crate::kstack::KStack> {
+        // SAFETY: the caller's contract: no other reader or writer of the cell.
+        unsafe { (*self.stack.get()).take() }
+    }
+}
+
+// T254: what a thread's record in the thread table and its boxed context hold of the heap, as the allocator charges it, is paid by the thread's
 // record (`kcore::job::KERNEL_THREAD_BYTES`, part of `THREAD_RECORD_BYTES`; the host measures the rest).
 const _: () = assert!(
-    kcore::job::btree_entry_bytes(core::mem::size_of::<Tid>(), core::mem::size_of::<KThread>())
+    kcore::job::charged_bytes(klock::ttab::node_bytes::<ThreadRec>() as u64)
         + kcore::job::charged_bytes(core::mem::size_of::<Context>() as u64)
+        + kcore::job::charged_bytes(
+            (core::mem::size_of::<Home>() + 2 * core::mem::size_of::<usize>()) as u64
+        )
         <= kcore::job::KERNEL_THREAD_BYTES
 );
 
-struct Kernel {
-    threads: BTreeMap<Tid, KThread>,
-    exits: Waiters2,
-    queues: Vec<Waiters2>,
+/// The thread table, set once by `init` (a leaked box: the table lives for good).
+static TAB: core::sync::atomic::AtomicPtr<ThreadTable> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The thread table.
+#[allow(clippy::expect_used)] // INVARIANT: set by `init` before the first use (boot order)
+fn tab() -> &'static ThreadTable {
+    // SAFETY: the pointer is null or came from a leaked `Box<ThreadTable>` in `init`, which is never freed.
+    unsafe { TAB.load(Ordering::Acquire).as_ref() }.expect("thread::init was not called")
 }
 
-/// The kernel's thread table (class `TT`, instance 0; the scheduler's own table is instance 1, taken after it: SCHED-SMP-SPEC 3.3).
-static KERNEL: klock::Spin<Option<Kernel>, crate::bkl::Machine> =
-    klock::Spin::new(klock::Class::Tt, 0, None);
-
-/// The kernel's thread table, locked (`TT`).
-struct KernelRef(klock::Guard<'static, Option<Kernel>, crate::bkl::Machine>);
-
-impl core::ops::Deref for KernelRef {
-    type Target = Kernel;
-    #[allow(clippy::expect_used)] // INVARIANT: set by `init` before the first use (boot order)
-    fn deref(&self) -> &Kernel {
-        self.0.as_ref().expect("thread::init was not called")
-    }
+/// The record of the thread this hart is running, with no lookup and no lock (`PerHart::running_rec`). Interrupts off.
+///
+/// The reference is as long as the thread runs here: the record is removed only by the reap of an exited thread that has been switched away from
+/// (`reap_thread` checks both), and this hart runs the thread.
+#[allow(clippy::expect_used)] // INVARIANT: a hart that runs a thread of the scheduler has published its record (`init`, `join_scheduler`, `pick_next`)
+fn running_rec() -> &'static ThreadRec {
+    running_rec_opt().expect("the hart runs no thread record")
 }
 
-impl core::ops::DerefMut for KernelRef {
-    #[allow(clippy::expect_used)] // INVARIANT: set by `init` before the first use (boot order)
-    fn deref_mut(&mut self) -> &mut Kernel {
-        self.0.as_mut().expect("thread::init was not called")
-    }
+fn running_rec_opt() -> Option<&'static ThreadRec> {
+    let p = crate::percpu::this().running_rec.load(Ordering::Relaxed);
+    // SAFETY: a non-zero value was stored by `publish_running_rec` or `pick_next` from a record of the table that stays whole while this hart runs its thread (see above).
+    unsafe { (p as *const ThreadRec).as_ref() }
+}
+
+/// Publish the record of the thread `tid`, which this hart is about to run, as this hart's own (boot and the secondary harts' idle threads; `pick_next` does its own).
+#[allow(clippy::expect_used)] // INVARIANT: the record was just inserted by the caller
+fn publish_running_rec(tid: Tid) {
+    let pin = klock::kdomain::pin();
+    let r = tab().get(tid, &pin).expect("the record was just inserted");
+    crate::percpu::this()
+        .running_rec
+        .store(r as *const ThreadRec as usize, Ordering::Relaxed);
+    drop(pin);
+}
+
+/// Run `f` on thread `tid`'s record under the epoch, with no lock (`None`: no such thread). The thread itself (the common case) is found through the hart's
+/// own pointer. `f` must not wait or switch (it runs inside a read section).
+fn with_rec<T>(tid: Tid, f: impl FnOnce(&ThreadRec) -> T) -> Option<T> {
+    let was = irq::save_and_disable();
+    let r = if tid == running_here() {
+        running_rec_opt().map(f)
+    } else {
+        let pin = klock::kdomain::pin();
+        let r = tab().get(tid, &pin).map(f);
+        drop(pin);
+        r
+    };
+    irq::restore(was);
+    r
 }
 
 /// The scheduler core: its run queues are behind their own per-hart locks (class `RQ`, SCHED-SMP-SPEC task 11), so it is shared by
@@ -167,74 +327,97 @@ static mut SCHED: Option<KSched> = None;
 /// What each job's threads have run (SCHED-SMP-SPEC 4.10): charged by the scheduler's run queues, read by `object_get_info`'s JOB topic. Set once, by `init`.
 static mut JOB_SCHED: Option<alloc::sync::Arc<kcore::jobsched::JobSchedTable>> = None;
 
-/// Record what thread `tid`'s return to user mode needs (the full path, under the big lock).
-pub fn bind_user(tid: Tid, b: UserBinding) {
-    if let Some(t) = kernel().threads.get_mut(&tid) {
-        t.user = Some(b);
-    }
-}
-
-/// The display name of thread `tid` (OF6, a `TT` lock; `None`: no such thread). **For display only (NM1).**
-pub fn user_name(tid: Tid) -> Option<kcore::name::DisplayName> {
-    kernel().threads.get(&tid).map(|t| t.user_name)
-}
-
-/// Replace the display name of thread `tid` whole (OF6, a `TT` lock; `false`: no such thread). Allocates nothing.
-pub fn set_user_name(tid: Tid, name: kcore::name::DisplayName) -> bool {
-    match kernel().threads.get_mut(&tid) {
-        Some(t) => {
-            t.user_name = name;
-            true
-        }
-        None => false,
-    }
-}
-
-/// A user thread's display name and its process id, for a report that may be written while this hart or another holds the thread table (a panic): `None` when the
-/// table is taken, has no such thread or the thread is a kernel thread (it has no process); never waits.
-pub fn try_user_label(tid: Tid) -> Option<(kcore::name::DisplayName, u64)> {
-    // (a try-lock runs the lock-order checker, which would panic again inside the panic handler: only when taking `TT` is legal now)
-    // (interrupts off for the read: the hart's lock record is read by its own hart with interrupts off alone)
+/// Record what the calling thread's return to user mode needs (the full path). **Only the thread itself writes its binding** (TTB1, TT1): its own record, found through
+/// the hart, no lock.
+pub fn bind_user(b: UserBinding) {
     let was = irq::save_and_disable();
-    let illegal = crate::percpu::this()
-        .held
-        .with(|h| h.check(klock::Class::Tt, 0).is_err());
+    if let Some(r) = running_rec_opt() {
+        // SAFETY: only the thread itself writes its binding and reads it, and this is that thread, running here with interrupts off (see `ThreadRec::user`).
+        unsafe { *r.user.get() = Some(b) };
+        r.user_pid.store(b.pid, Ordering::Relaxed);
+    }
     irq::restore(was);
-    if illegal {
-        return None;
-    }
-    let g = KERNEL.try_lock()?;
-    let t = g.as_ref()?.threads.get(&tid)?;
-    Some((t.user_name, t.user?.pid))
 }
 
-/// Cache (or clear: `None`) thread `tid`'s observer record (OSP4 part 3; a `TT` lock): set by the full path where it admits the thread, cleared where it
-/// retires it.
-pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
-    if let Some(t) = kernel().threads.get_mut(&tid) {
-        t.obs_rec = rec.unwrap_or(u32::MAX);
-    }
+/// The display name of thread `tid` (OF6, an epoch read, no lock; `None`: no such thread). **For display only (NM1)**; a name being replaced may be read torn.
+pub fn user_name(tid: Tid) -> Option<kcore::name::DisplayName> {
+    with_rec(tid, |r| {
+        kcore::name::DisplayName::from_words(core::array::from_fn(|i| {
+            r.user_name.get(i).map_or(0, |w| w.load(Ordering::Relaxed))
+        }))
+    })
 }
 
-/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the big lock; a `TT` lock): in its record, and on the hart that runs it if
-/// one does (`PerHart::run_fp_bufs`; `pick_next` writes `running` under the same lock, so the hart found here runs the thread until this returns).
-pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
-    let mut k = kernel();
-    if let Some(t) = k.threads.get_mut(&tid) {
-        t.fp_bufs = bufs;
-    }
-    // (a Relaxed store to another hart's cell is enough: that hart runs `tid` parked, and its resume goes through a lock, which orders the store and the
-    // box's contents before its next return to user mode)
-    for y in 0..crate::smp::started() {
-        let h = crate::percpu::hart(y);
-        if h.running.load(Ordering::Relaxed) == tid {
-            publish_run_fp_bufs(h, bufs);
+/// Replace the display name of thread `tid` (OF6, an epoch read, no lock; `false`: no such thread). Allocates nothing. Word by word: a reader may see the
+/// old name and the new one mixed, which is allowed for a display name.
+pub fn set_user_name(tid: Tid, name: kcore::name::DisplayName) -> bool {
+    let words = name.to_words();
+    with_rec(tid, |r| {
+        for (cell, w) in r.user_name.iter().zip(words) {
+            cell.store(w, Ordering::Relaxed);
         }
-    }
-    drop(k);
+    })
+    .is_some()
 }
 
-/// Hart `h`'s copy of where its running thread's saved FP and vector copies are (`PerHart::run_fp_bufs`; under `TT`). A frame of its own (KT13).
+/// The panicking hart's thread, if it is a user thread: its display name and its process id, for a report written by the panic handler. **No lock, no look at the
+/// table, no check** (TTB1): the hart's own record and its mirrored pid; a name or pid may be stale or torn (display only). `None` for a kernel thread (no process).
+pub fn try_user_label() -> Option<(kcore::name::DisplayName, u64)> {
+    let r = running_rec_opt()?;
+    let pid = r.user_pid.load(Ordering::Relaxed);
+    (pid != 0).then(|| {
+        (
+            kcore::name::DisplayName::from_words(core::array::from_fn(|i| {
+                r.user_name.get(i).map_or(0, |w| w.load(Ordering::Relaxed))
+            })),
+            pid,
+        )
+    })
+}
+
+/// Cache (or clear: `None`) thread `tid`'s observer record (OSP4 part 3; no lock): set by the full path where it admits the thread (for itself), cleared where it
+/// retires it (the thread can make no call by then).
+pub fn set_obs_rec(tid: Tid, rec: Option<u32>) {
+    let _ = with_rec(tid, |r| {
+        r.obs_rec.store(rec.unwrap_or(u32::MAX), Ordering::Relaxed);
+    });
+}
+
+/// Publish where thread `tid`'s saved FP and vector copies are (`fp`, under the big lock): in its record, and on this hart if the thread is the one it runs.
+/// The callers are the thread itself (its first use, its slow save or load, `thread_gone`) or a parked thread (`write_fp`, `write_vec` of `thread_write_state`,
+/// which require the target stopped and parked: a flag, so the thread may already be switched in on another hart, waiting for the big lock). The switch that runs it loads the record's copy
+/// (`pick_next`, `Acquire`), and a thread that was written for reloads its hart's copy before it uses it (`refresh_running_fp_bufs`, from `fp::apply_written` and `fp::mark_present`).
+/// P23 of LA6: the claim names the thread, and the box is freed only by the thread's own `thread_gone`, after it cleared the pointer here.
+pub fn set_fp_bufs(tid: Tid, bufs: [usize; 2]) {
+    let was = irq::save_and_disable();
+    let _ = with_rec(tid, |r| {
+        for (cell, &b) in r.fp_bufs.iter().zip(bufs.iter()) {
+            cell.store(b, Ordering::Release);
+        }
+    });
+    if tid == running_here() {
+        publish_run_fp_bufs(crate::percpu::this(), bufs);
+    }
+    irq::restore(was);
+}
+
+/// Reload this hart's copy of where the running thread's saved FP and vector copies are from its record (`fp`, where a write made for a thread that was already
+/// switched in elsewhere, waiting for the big lock, has replaced them: its own hart's copy named the old boxes). Interrupts off, called by the thread itself.
+pub fn refresh_running_fp_bufs() {
+    irq::off(|| {
+        if let Some(r) = running_rec_opt() {
+            publish_run_fp_bufs(
+                crate::percpu::this(),
+                [
+                    r.fp_bufs[0].load(Ordering::Acquire),
+                    r.fp_bufs[1].load(Ordering::Acquire),
+                ],
+            );
+        }
+    });
+}
+
+/// Hart `h`'s copy of where its running thread's saved FP and vector copies are (`PerHart::run_fp_bufs`). A frame of its own (KT13).
 #[inline(never)]
 fn publish_run_fp_bufs(h: &crate::percpu::PerHart, bufs: [usize; 2]) {
     for (cell, &b) in h.run_fp_bufs.iter().zip(bufs.iter()) {
@@ -252,18 +435,19 @@ pub fn running_fp_bufs() -> [usize; 2] {
     ]
 }
 
-/// Thread `tid`'s cached observer record (`None`: not admitted; a `TT` lock, no big lock).
+/// Thread `tid`'s cached observer record (`None`: not admitted; no lock).
 pub fn obs_rec(tid: Tid) -> Option<u32> {
-    kernel()
-        .threads
-        .get(&tid)
-        .map(|t| t.obs_rec)
-        .filter(|&r| r != u32::MAX)
+    with_rec(tid, |r| r.obs_rec.load(Ordering::Relaxed)).filter(|&r| r != u32::MAX)
 }
 
-/// What thread `tid`'s return to user mode needs, if the full path has recorded it (a `TT` lock, no big lock).
-pub fn user_binding(tid: Tid) -> Option<UserBinding> {
-    kernel().threads.get(&tid).and_then(|t| t.user)
+/// What the calling thread's return to user mode needs, if the full path has recorded it: its own record, found through the hart, **no lookup and no lock**
+/// (TTB1: the four takes of every full-path call of census gap G2 were this read).
+pub fn user_binding() -> Option<UserBinding> {
+    let was = irq::save_and_disable();
+    // SAFETY: only the thread itself writes its binding and reads it, and this is that thread, running here with interrupts off (see `ThreadRec::user`).
+    let b = running_rec_opt().and_then(|r| unsafe { *r.user.get() });
+    irq::restore(was);
+    b
 }
 
 /// The job accounting table.
@@ -349,14 +533,6 @@ fn set_running(tid: Tid) {
 /// Counts iterations of the idle loop (so a test can see that idle ran).
 pub static IDLE_SPINS: AtomicU64 = AtomicU64::new(0);
 
-/// The kernel's thread table, locked: the lock is `TT` (it is taken inside the big lock, before the scheduler's run queues). Do not keep the guard
-/// across a context switch.
-#[track_caller]
-fn kernel() -> KernelRef {
-    // (L19: the table is its own lock; the quiet paths of the trap handler read and switch with no big lock)
-    KernelRef(KERNEL.lock())
-}
-
 /// Turn the code that is running (the boot thread) into a thread (its id follows the harts' idle ids) and start the idle
 /// thread. Needs the heap. Interrupts must still be off.
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
@@ -371,11 +547,21 @@ pub fn init(boot_prio: Prio) {
     // SAFETY: boot, before any user thread has run.
     unsafe { crate::arch::lazy_units_off() };
     let harts = crate::smp::started();
+    // (TTB1: four shards per hart, rounded up to a power of two, as the process table's rule; a thread's shard is its id's low bits, so consecutive spawns take
+    // consecutive shards' locks)
+    let table: &'static ThreadTable = Box::leak(Box::new(ThreadTable::new(
+        harts.saturating_mul(4).next_power_of_two(),
+        KernelRetire,
+    )));
+    TAB.store(
+        table as *const ThreadTable as *mut ThreadTable,
+        Ordering::Release,
+    );
     let sched = KSched::over(KRqs {
         rq: (0..harts)
             .map(|h| klock::Spin::new(klock::Class::Rq, h as u32, HartRq::new(new_class())))
             .collect(),
-        table: klock::Spin::new(klock::Class::Tt, 1, Table::new()), // (instance 1: the kernel's own table, `KERNEL`, is instance 0 and comes first)
+        tab: table,
     })
     .with_process_clocks({
         // (T335 F: a clock record for every process the backstop allows, and for the slots a dead process's threads still hold until the scheduler reaps them: at most one for each
@@ -404,46 +590,44 @@ pub fn init(boot_prio: Prio) {
     let now = now_ns();
     INIT_NS.store(now, Ordering::Relaxed);
     sched.set_clock(0, now);
+    // (the boot thread's record is in the table before its scheduler record exists, as every thread's is: `adopt_current_published`)
+    let boot_thread = ThreadRec::new("boot", false, Box::default(), None);
+    let boot_home = boot_thread.home.clone();
+    let mut boot_rec = Some(NodeBox::new(boot_thread));
     let boot = sched
-        .adopt_current_on(
+        .adopt_current_published(
             0,
             SchedAttr {
                 prio: boot_prio,
                 rr: false,
             },
             Some(0),
+            &boot_home,
+            |tid| {
+                if let Some(mut n) = boot_rec.take() {
+                    n.value_mut().tid = tid;
+                    table.insert(tid, n);
+                }
+            },
         )
         .expect("boot thread");
     if let Some(n) = crate::dtb::ff_value("tid") {
         sched.fast_forward_tid(n); // (AB3, test builds)
     }
     let idle0 = sched.idle(0);
-    let mut threads = BTreeMap::new();
-    threads.insert(
-        boot,
-        KThread {
-            user: None,
-            obs_rec: u32::MAX,
-            fp_bufs: [0, 0],
-            ctx: Box::default(),
-            stack: None,
-            name: "boot",
-            detached: false,
-            user_name: kcore::name::DisplayName::EMPTY,
-        },
-    );
-    *KERNEL.lock() = Some(Kernel {
-        threads,
-        exits: Waiters2::new(),
-        queues: Vec::new(),
-    });
+    // hart 0's idle thread (the other harts use their own boot context when they join): the scheduler made its id and its cell, this gives it a stack, a first
+    // instruction and its record in the table
+    let mut idle_thread = new_boot_kthread(BootKthread::BootIdle, "idle", idle_main, 0);
+    if let Some(home) = sched.idle_home(0) {
+        idle_thread.home = home;
+    }
+    let mut idle_node = NodeBox::new(idle_thread);
+    idle_node.value_mut().tid = idle0;
+    table.insert(idle0, idle_node);
     // SAFETY: the one write (see `sched`): `init` runs once, with interrupts off on the boot hart, and no other hart reads `SCHED` until `SCHEDULER_READY` is set.
     unsafe { *addr_of_mut!(SCHED) = Some(sched) };
     set_running(boot);
-    // hart 0's idle thread (the other harts use their own boot context when they join): the scheduler made its id, this
-    // gives it a stack and a first instruction
-    let idle_thread = new_boot_kthread(BootKthread::BootIdle, "idle", idle_main, 0);
-    kernel().threads.insert(idle0, idle_thread);
+    publish_running_rec(boot);
     crate::percpu::this()
         .in_sched
         .store(true, Ordering::Release);
@@ -496,32 +680,25 @@ pub fn joined() -> usize {
 pub fn join_scheduler() -> ! {
     crate::bkl::section(|| {
         let h = hart();
-        let mut k = kernel();
-        // the hart's boot context becomes its idle thread (the scheduler made the id when it was built)
+        // the hart's boot context becomes its idle thread (the scheduler made the id and its cell when it was built)
         let tid = sched().idle(h);
         sched().set_clock(h, now_ns());
         sched().set_online(h, true);
-        k.threads.insert(
-            tid,
-            KThread {
-                user: None,
-                obs_rec: u32::MAX,
-                fp_bufs: [0, 0],
-                ctx: Box::default(),
-                stack: None,
-                name: "idle",
-                detached: false,
-                user_name: kcore::name::DisplayName::EMPTY,
-            },
-        );
+        let mut idle = ThreadRec::new("idle", false, Box::default(), None);
+        if let Some(home) = sched().idle_home(h) {
+            idle.home = home;
+        }
+        let mut node = NodeBox::new(idle);
+        node.value_mut().tid = tid;
+        tab().insert(tid, node);
         set_running(tid);
+        publish_running_rec(tid);
         crate::percpu::this()
             .in_sched
             .store(true, Ordering::Release);
         JOINED.fetch_add(1, Ordering::SeqCst);
-        drop(k); // (not across the switch)
-                 // Anything that became runnable for this hart while it was starting (its poke was forgotten or
-                 // arrived before it was ready) is looked at now, not at the next tick (T65).
+        // Anything that became runnable for this hart while it was starting (its poke was forgotten or
+        // arrived before it was ready) is looked at now, not at the next tick (T65).
         reschedule_this_hart();
     });
     irq::enable();
@@ -1027,7 +1204,7 @@ fn spawn_with_affinity(
 
 #[allow(clippy::expect_used)] // INVARIANT: the priority passed by kernel code is valid (it was chosen in this crate)
 fn register_kthread(
-    thread: KThread,
+    thread: ThreadRec,
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
@@ -1039,18 +1216,45 @@ fn register_kthread(
 
 #[allow(clippy::expect_used)] // INVARIANT: as above
 fn register_kthread_inner(
-    thread: KThread,
+    thread: ThreadRec,
     prio: Prio,
     affinity: Option<usize>,
     clock: kcore::cpuclock::ClockTag,
 ) -> Tid {
     irq::off(|| {
         heap::nofail(|| {
-            let mut k = kernel();
+            // (the record's room is made here, before any lock: nothing is allocated under the shard's lock, KT9; the thread's own cell is the one its record
+            // holds, which the scheduler's record shares)
+            let home = thread.home.clone();
+            let mut node = Some(NodeBox::new(thread));
+            let table = tab();
+            // (P6 of LA6, TTB1: the record goes into the table **before the thread can run**: `spawn_published` calls the first closure after it chose the id and
+            // before it made the scheduler's record and queued it, so a hart that pulls or wakes the new thread finds its record, and the insert moved from the
+            // `TT` hold the spawn used to be made under to the shard's lock)
             let tid = sched()
-                .spawn_on_clocked(hart(), SchedAttr { prio, rr: false }, affinity, clock)
+                .spawn_published(
+                    hart(),
+                    SchedAttr { prio, rr: false },
+                    affinity,
+                    clock,
+                    &home,
+                    |tid| {
+                        if let Some(mut n) = node.take() {
+                            n.value_mut().tid = tid;
+                            table.insert(tid, n);
+                        }
+                    },
+                    |tid| {
+                        if let Some((d, stack)) = table.remove_with(tid, |r| {
+                            // SAFETY: inside `remove_with`, the shard's lock is held, and the thread never ran: nothing else takes the stack.
+                            Some(unsafe { r.take_stack() })
+                        }) {
+                            drop(stack); // (after the shard's lock, as the reap does)
+                            table.retire(d);
+                        }
+                    },
+                )
                 .expect("valid priority");
-            k.threads.insert(tid, thread);
             note_resched();
             tid
         })
@@ -1172,7 +1376,7 @@ pub fn take_spawn_pin() -> Option<usize> {
 /// for the stack's four frames, which these callers have at boot or, in a test kernel, from the kernel's reserve (`limits::RESERVE_KERNEL_THREADS`); a kernel
 /// that has none cannot run, and a debug kernel says which of the two it was.
 #[allow(clippy::panic)] // INVARIANT: see above: not reachable from a program; frames for a kernel thread's stack at boot (or from the reserve): running out is the kernel's own bug
-fn new_kthread(name: &'static str, entry: fn(usize), arg: usize, detached: bool) -> KThread {
+fn new_kthread(name: &'static str, entry: fn(usize), arg: usize, detached: bool) -> ThreadRec {
     let Some(stack) = crate::kstack::alloc() else {
         panic!("no stack for a kernel thread (the window's kernel slots, `kwindow::BOOT_THREADS`, or the memory for its frames, ran out)");
     };
@@ -1186,7 +1390,7 @@ fn new_boot_kthread(
     name: &'static str,
     entry: fn(usize),
     arg: usize,
-) -> KThread {
+) -> ThreadRec {
     new_kthread(name, entry, arg, false)
 }
 
@@ -1215,20 +1419,11 @@ fn kthread_on(
     entry: fn(usize),
     arg: usize,
     detached: bool,
-) -> KThread {
+) -> ThreadRec {
     stack[..GUARD_WORDS].fill(CANARY);
     let top = stack.top();
     let ctx = Context::new(entry, arg, top, crate::census::kthread_path(name));
-    KThread {
-        user: None,
-        obs_rec: u32::MAX,
-        fp_bufs: [0, 0],
-        ctx,
-        stack: Some(stack),
-        name,
-        detached,
-        user_name: kcore::name::DisplayName::EMPTY,
-    }
+    ThreadRec::new(name, detached, ctx, Some(stack))
 }
 
 /// This hart's context switch is complete (the thread it left has been saved), or it decided not to switch: the thread it
@@ -1272,36 +1467,64 @@ fn reap_prev() {
     }
 }
 
-/// Free `tid` if it is an exited detached thread (a joined one is freed by its joiner). The caller has completed the switch away
-/// from it; the object lock is held or not. It takes the thread table's lock itself and frees the record after letting it go.
+/// Free `tid` if it is an exited detached thread (a joined one is freed by its joiner). The caller has completed the switch away from it; the object lock is
+/// held or not. **The look is lock-free** (TTB1: an epoch read of the record, the scheduler's state): every switch asks it of the thread it replaced, and only a
+/// dead detached thread goes on to take its shard's lock (`reap_thread`).
 #[inline(never)]
 fn reap_if_dead(tid: Tid) {
-    let mut k = kernel();
     // (not while it is in transit: `prev` is consumed after the lock is taken again, which can wait, and by then the thread may have
     // resumed on another hart and exited there; the thread that replaces it on that hart reaps it once that switch is done: PR 266 review)
-    let dead = k.threads.get(&tid).is_some_and(|t| t.detached)
+    let dead = with_rec(tid, |r| r.detached) == Some(true)
         && sched().state(tid) == Some(State::Exited)
         && !sched().is_in_transit(tid);
     if dead {
-        let reaped = sched().reap(tid).is_ok();
-        // (it cannot fail under the thread table's lock: a failure would leak the thread's stack, so it is loud in a debug build)
-        debug_assert!(reaped, "reap of exited thread {tid} failed");
-        if reaped {
-            // (the record, and with it the kernel stack, is dropped after the thread table is let go: freeing the stack takes the object lock's
-            // class, which comes before it in the order)
-            let gone = k.threads.remove(&tid);
-            drop(k);
-            drop_reaped(tid, gone);
-        }
+        let reaped = reap_thread(tid, true);
+        // (a failure would leak the thread's stack, so it is loud in a debug build; the one allowed miss: another hart that switched away from the same thread reaped it
+        // first, so the record is gone)
+        debug_assert!(
+            reaped || with_rec(tid, |_| ()).is_none(),
+            "reap of exited thread {tid} failed"
+        );
     }
 }
 
-/// Record the stack use of a reaped thread and free it, in a frame of its own (the stack pages and their tables are released here).
+/// Take `tid` out of the table and the scheduler if it is exited and its switch is done (and, with `only_detached`, nobody will join it): **under its shard's
+/// lock** (class `TT`: the one take of a reap), which the scheduler's record is taken out inside (`TT` before `RQ`, `reap_record`) and the table's record unlinked
+/// before it is let go; then, with no lock, the stack use is noted, the stack freed and the record retired through the epoch (a reader that holds it ends its section
+/// first). `false`: it was not there, was not dead, or someone else reaped it first (two joiners, a joiner and the hart that switched away).
+fn reap_thread(tid: Tid, only_detached: bool) -> bool {
+    debug_assert!(
+        klock::kdomain::domain().is_some(),
+        "a record is retired before the epoch domain exists"
+    );
+    let table = tab();
+    let taken = table.remove_with(tid, |r| {
+        if only_detached && !r.detached {
+            return None;
+        }
+        // (the state is read again under the shard's lock: a joiner and the hart that switched away both reach here, and only one finds the thread whole)
+        if sched().state(tid) != Some(State::Exited) || sched().is_in_transit(tid) {
+            return None;
+        }
+        sched().reap_record(tid).ok()?;
+        // SAFETY: the shard's lock is held (this is inside `remove_with`), and the thread is dead: nothing else takes the stack.
+        Some(unsafe { r.take_stack() })
+    });
+    let Some((gone, stack)) = taken else {
+        return false;
+    };
+    // (the stack is freed after the shard's lock is let go: freeing it takes the frames' and the slots' locks, which come after `TT` in the order, but nothing
+    // here needs to hold the table while it does)
+    drop_reaped(tid, gone.value(), stack);
+    table.retire(gone);
+    true
+}
+
+/// Record the stack use of a reaped thread and free its stack, in a frame of its own (the stack pages and their tables are released here).
 #[inline(never)]
-fn drop_reaped(tid: Tid, gone: Option<KThread>) {
-    if let Some(t) = gone {
-        note_stack_use(tid, &t);
-    }
+fn drop_reaped(tid: Tid, rec: &ThreadRec, stack: Option<crate::kstack::KStack>) {
+    note_stack_use(tid, rec.name, stack.as_deref());
+    drop(stack);
 }
 
 /// A wake (or a priority change, or a new thread) may have designated another thread for this hart: send the pokes it owes, and if
@@ -1338,13 +1561,14 @@ pub fn preempt_point() {
     }
 }
 
-/// The contexts to switch between, or `None` when the scheduler's choice is the thread already running. The thread table is locked inside, and
-/// let go before the caller switches (a frame of its own: the guard and the checks would push `reschedule` over the stack budget).
+/// The contexts to switch between, or `None` when the scheduler's choice is the thread already running. **No lock** (TTB1): the outgoing record is the running
+/// thread's own (through the hart's pointer), the incoming one is read from the table under an epoch section taken and dropped here. The incoming thread's record
+/// outlives the section: it is runnable (the scheduler chose it), and a record is removed only by `reap_thread`, which requires an exited thread that is not in
+/// transit; the running thread's own cannot be reaped while it runs. A frame of its own (the checks would push `reschedule` over the stack budget).
 #[allow(clippy::expect_used)]
-// INVARIANT: the running and the next thread are threads the scheduler knows and the kernel table holds (every scheduler thread has a KThread: the same insert)
+// INVARIANT: the running and the next thread are threads the scheduler knows and the thread table holds (every scheduler thread has a record: the same insert)
 #[inline(never)]
 fn pick_next() -> Option<(*mut Context, *const Context)> {
-    let mut k = kernel();
     let h = hart();
     let next = sched().current_on(h);
     send_pokes(h);
@@ -1358,34 +1582,37 @@ fn pick_next() -> Option<(*mut Context, *const Context)> {
             .all(|y| y == h || crate::percpu::hart(y).running.load(Ordering::Relaxed) != next),
         "thread {next} is already running on another hart"
     );
-    let outgoing = k.threads.get_mut(&running).expect("running thread exists");
-    if let Some(stack) = &outgoing.stack {
-        assert!(
-            guard_intact(stack),
-            "stack overflow in thread {}",
-            outgoing.name
-        );
-    }
-    let old: *mut Context = &mut *outgoing.ctx;
+    let outgoing = running_rec();
+    debug_assert_eq!(
+        outgoing.tid, running,
+        "the hart's record is not its running thread's"
+    );
+    check_guard(outgoing, "stack overflow in thread");
+    let old: *mut Context = outgoing.ctx_ptr();
+    let me = crate::percpu::this();
+    let pin = klock::kdomain::pin();
+    let incoming = tab().get(next, &pin).expect("next thread exists");
     set_running(next);
-    crate::percpu::this().prev.store(running, Ordering::Relaxed);
-    let incoming = k.threads.get(&next).expect("next thread exists");
-    // (the lock-free FP return's copy of where the incoming thread's saved state is, B3)
-    publish_run_fp_bufs(crate::percpu::this(), incoming.fp_bufs);
-    if let Some(stack) = &incoming.stack {
-        assert!(
-            guard_intact(stack),
-            "stack of thread {} was overwritten while it slept",
-            incoming.name
-        );
-    }
-    let new: *const Context = &*incoming.ctx;
+    me.running_rec
+        .store(incoming as *const ThreadRec as usize, Ordering::Relaxed);
+    me.prev.store(running, Ordering::Relaxed);
+    // (the lock-free FP return's copy of where the incoming thread's saved state is, B3: the record's, as `set_fp_bufs` stored it, for a thread that was parked)
+    publish_run_fp_bufs(
+        me,
+        [
+            incoming.fp_bufs[0].load(Ordering::Acquire),
+            incoming.fp_bufs[1].load(Ordering::Acquire),
+        ],
+    );
+    check_guard(incoming, "stack overwritten while it slept, thread");
+    let new: *const Context = incoming.ctx_ptr();
+    drop(pin);
     Some((old, new))
 }
 
 /// Switch to whichever thread the core says should run, if it is not this one.
 /// Interrupts must be off.
-#[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the kernel table holds (every scheduler thread has a KThread: the same insert)
+#[allow(clippy::expect_used)] // INVARIANT: the running and the next thread are threads the scheduler knows and the thread table holds (every scheduler thread has a record: the same insert)
 fn reschedule() {
     crate::bkl::switch_point("schedule");
     // (the work of no thread, `bkl::in_trap_uncharged`, never switches: its depth would follow the hart to the next thread)
@@ -1654,10 +1881,22 @@ pub fn stall_lines(started: usize) -> alloc::vec::Vec<alloc::string::String> {
 /// The names the programs gave their threads, as stall lines, to read the lines above by (OF6; display only). A frame of its own (KT13).
 #[inline(never)]
 fn stall_names(v: &mut alloc::vec::Vec<alloc::string::String>) {
-    for (tid, t) in kernel().threads.iter() {
-        if !t.user_name.as_bytes().is_empty() {
-            v.push(alloc::format!("thread {tid} is named {:?}", t.user_name));
+    // (a walk of the table under an epoch section, no lock: a stall report may be written from an interrupt, and a thread inserted or removed meanwhile may be missed)
+    let was = irq::save_and_disable();
+    let pin = klock::kdomain::pin();
+    let mut named: Vec<(Tid, kcore::name::DisplayName)> = Vec::new();
+    tab().for_each(&pin, |tid, t| {
+        let name = kcore::name::DisplayName::from_words(core::array::from_fn(|i| {
+            t.user_name.get(i).map_or(0, |w| w.load(Ordering::Relaxed))
+        }));
+        if !name.as_bytes().is_empty() {
+            named.push((tid, name));
         }
+    });
+    drop(pin);
+    irq::restore(was);
+    for (tid, name) in named {
+        v.push(alloc::format!("thread {tid} is named {name:?}"));
     }
 }
 
@@ -2191,11 +2430,16 @@ pub fn exit() -> ! {
     irq::off(|| {
         let h = hart();
         {
-            let mut k = kernel();
-            let Kernel { exits, .. } = &mut *k;
             let sc = sched();
             sc.exit_on(h).expect("running thread");
-            exits.wake_all_on(sc, h);
+            // (the joiner, if one has claimed the slot: no lock. The exit is `Exited` under the run-queue lock before this load, and a joiner stored its claim before it
+            // looked at the state, with a fence between each pair, so one of the two sees the other: a joiner that did not see `Exited` is seen here and woken, and its
+            // wake counts whether it has blocked yet or only prepared to)
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let joiner = running_rec().joiner.load(Ordering::SeqCst);
+            if joiner != 0 {
+                let _ = sc.wake_on(h, joiner);
+            }
             // (a thread nobody joins is freed by the hart that switches away from it: `finish_switch`)
             // a joiner just woken on this hart marked it (deferred mode): the hart makes its own designation right before the
             // switch, or the mark would stay set with no flag and no poke owed (PR 263 review)
@@ -2207,9 +2451,9 @@ pub fn exit() -> ! {
         // written after it was freed")
         #[cfg(feature = "fault-early-reap")]
         {
-            let me = running_here();
-            // (taken under the thread table, dropped after it is let go: K5, no thread-table guard is held while a stack is freed)
-            let freed = kernel().threads.get_mut(&me).and_then(|t| t.stack.take());
+            // SAFETY: a negative-control kernel only: the thread takes its own stack out of its own record (nothing reaps it while it runs), which only a diagnostic walk
+            // under the shard's lock could read meanwhile.
+            let freed = unsafe { running_rec().take_stack() };
             drop(freed);
             // (and the thread goes on running kernel code on the freed stack, as one freed early would: a few kilobytes of frames, past
             // the line the free left unpoisoned for its own frames; the switch alone is too shallow to reach it)
@@ -2240,35 +2484,54 @@ fn early_reap_frames(n: u32) -> u64 {
 /// Wait for `tid` to exit, then free its stack and record. Returns false, without
 /// waiting, if there is nothing to join: the thread is the caller itself, unknown, or
 /// already joined by someone else (a thread can be joined once).
-#[allow(clippy::expect_used)] // INVARIANT: the thread being reaped has exited (checked a few lines above) and the caller is a running thread
+///
+/// No thread-table lock is held while waiting (TTB1): the joiner claims the target's `joiner` slot (an atomic of its record), prepares to block, and looks at the
+/// state; `exit` wakes the claimant after it set the state (the pair of fences in the two makes a lost wake impossible). The removal takes the shard's lock.
+#[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread
 pub fn join(tid: Tid) -> bool {
     loop {
         let result = irq::off(|| {
-            let mut k = kernel();
-            if tid == running_here() {
+            let me = running_here();
+            if tid == me {
                 return Some(false);
             }
+            // (claim the slot: a thread is joined once; a second joiner finds it taken. Our own claim from an earlier pass is ours still)
+            let claimed = with_rec(tid, |r| {
+                match r
+                    .joiner
+                    .compare_exchange(0, me, Ordering::SeqCst, Ordering::SeqCst)
+                {
+                    Ok(_) => true,
+                    Err(who) => who == me,
+                }
+            });
+            match claimed {
+                None => return Some(false),        // (unknown, or reaped already)
+                Some(false) => return Some(false), // (someone else is joining it)
+                Some(true) => {}
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            // (prepared before the look, as every wait: a wake that comes after it counts)
+            sched().prepare_block_on(hart()).expect("running thread");
             // (the state is read first: a guard in the scrutinee would live through every arm)
             let state = sched().state(tid);
             match state {
-                None => Some(false),
+                None => {
+                    let _ = sched().cancel_block_on(hart());
+                    Some(false)
+                }
                 // (an exited thread whose switch is not yet complete, G4, is still on its stack: look again)
-                Some(State::Exited) if sched().is_in_transit(tid) => None,
+                Some(State::Exited) if sched().is_in_transit(tid) => {
+                    let _ = sched().cancel_block_on(hart());
+                    None
+                }
                 Some(State::Exited) => {
-                    sched().reap(tid).expect("exited thread");
-                    let gone = k.threads.remove(&tid);
-                    drop(k); // (the stack is freed after the thread table is let go)
-                    if let Some(t) = gone {
-                        note_stack_use(tid, &t);
-                    }
-                    Some(true)
+                    let _ = sched().cancel_block_on(hart());
+                    // (the stack is freed after the shard's lock is let go; two joiners cannot both reap: the second finds nothing)
+                    Some(reap_thread(tid, false))
                 }
                 Some(_) => {
-                    let blocked = {
-                        let sc = sched();
-                        k.exits.wait_on(sc, hart()).expect("running thread")
-                    };
-                    drop(k); // (not across the switch)
+                    let blocked = sched().block_on(hart()).expect("running thread");
                     if blocked {
                         reschedule();
                     }
@@ -2280,16 +2543,6 @@ pub fn join(tid: Tid) -> bool {
             return joined;
         }
     }
-}
-
-/// A wait queue, by id.
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: queues.len() >= 1 after the push just above
-pub fn new_queue() -> usize {
-    irq::off(|| {
-        let mut k = kernel();
-        k.queues.push(Waiters2::new());
-        k.queues.len() - 1
-    })
 }
 
 /// Sleep until `ready()` holds or `deadline` (absolute nanoseconds on `now_ns`'s clock), **not queued anywhere**: only
@@ -2348,7 +2601,7 @@ pub fn wait_deadline_futex(mut ready: impl FnMut() -> bool, deadline: u64) -> bo
     }
 }
 
-/// `wait_deadline_futex` for the quiet path of L19: **no big kernel lock** (the thread table is `TT`, the scheduler has its own locks, the switch
+/// `wait_deadline_futex` for the quiet path of L19: **no big kernel lock** (the thread table is read under the epoch, the scheduler has its own locks, the switch
 /// releases a lock the thread does not hold). Interrupts are off (it runs inside a trap). `ready` must be readable with no lock. The thread
 /// prepares to block before it looks, as the full version does; nothing else of the full version is needed (the caller took the quiet path only
 /// with no suspend state and no copy-on-write sync pending, and `ready` says when something else has happened: the running process's attention word moved).
@@ -2491,63 +2744,6 @@ pub fn wake_many_sync(tids: &[Tid]) {
 /// Is `tid` blocked right now (a test hook)?
 pub fn is_blocked(tid: Tid) -> bool {
     irq::off(|| sched().state(tid) == Some(State::Blocked))
-}
-
-/// Block on queue `q` until `ready()` holds. `ready` is evaluated with interrupts
-/// off, so checking and queueing are one atomic step with respect to wakers: this is
-/// the "no lost wakeup" path.
-#[allow(clippy::expect_used, clippy::indexing_slicing)] // INVARIANT: q is a queue id `new_queue` returned; the caller is a running thread
-pub fn wait_until(q: usize, mut ready: impl FnMut() -> bool) {
-    let mut slept = false;
-    loop {
-        let go = crate::bkl::section(|| {
-            // (the check and the queueing are one step with respect to the wakers, which take the same lock: `ready` is evaluated under the thread table's lock, so it
-            // may read atomics and its own state but must take no lock of an earlier class)
-            let mut k = kernel();
-            if ready() {
-                return true;
-            }
-            count_sleep(&mut slept);
-            let blocked = {
-                let sc = sched();
-                k.queues[q].wait_on(sc, hart()).expect("running thread")
-            };
-            drop(k); // (not across the switch)
-            if blocked {
-                reschedule();
-            }
-            false
-        });
-        if go {
-            return;
-        }
-    }
-}
-
-#[allow(clippy::indexing_slicing)] // INVARIANT: q is a queue id `new_queue` returned
-pub fn wake_one(q: usize) -> bool {
-    irq::off(|| {
-        let mut k = kernel();
-        let woke = {
-            let sc = sched();
-            k.queues[q].wake_one_on(sc, hart()).is_some()
-        };
-        note_resched();
-        woke
-    })
-}
-
-#[allow(clippy::indexing_slicing)] // INVARIANT: q is a queue id `new_queue` returned
-pub fn wake_all(q: usize) {
-    irq::off(|| {
-        let mut k = kernel();
-        let n = {
-            let sc = sched();
-            k.queues[q].wake_all_on(sc, hart())
-        };
-        WAKES.fetch_add(n as u64, core::sync::atomic::Ordering::Relaxed);
-        note_resched();
-    });
 }
 
 // Wake-path counters (slice W step 0): how often a thread blocks, how often it is woken and finds its
@@ -2727,10 +2923,15 @@ fn memory_stat(which: u64) -> u64 {
 /// Every thread's stack guard is intact.
 pub fn stacks_intact() -> bool {
     irq::off(|| {
-        kernel()
-            .threads
-            .values()
-            .all(|t| t.stack.as_ref().is_none_or(|s| guard_intact(s)))
+        // (under each shard's lock: a stack is read, and the reap takes it out under the same lock)
+        let mut all = true;
+        tab().for_each_locked(|_, t| {
+            // SAFETY: the shard's lock is held (`for_each_locked`): no reap takes the stack meanwhile.
+            if let Some(s) = unsafe { t.stack_ref() } {
+                all &= guard_intact(s);
+            }
+        });
+        all
     })
 }
 
@@ -2744,7 +2945,7 @@ pub fn heap_free() -> usize {
 }
 
 pub fn thread_count() -> usize {
-    irq::off(|| kernel().threads.len())
+    irq::off(|| tab().count())
 }
 
 /// Threads that have exited and are still in the table (a detached one not yet reaped by the hart that switched away from it, or a joinable
@@ -2752,17 +2953,23 @@ pub fn thread_count() -> usize {
 #[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests` and the boot self-tests)
 pub fn exited_unreaped() -> usize {
     irq::off(|| {
-        let k = kernel();
-        k.threads
-            .keys()
-            .filter(|&&t| sched().state(t) == Some(State::Exited))
-            .count()
+        let was = irq::save_and_disable();
+        let pin = klock::kdomain::pin();
+        let mut n = 0usize;
+        tab().for_each(&pin, |t, _| {
+            if sched().state(t) == Some(State::Exited) {
+                n = n.saturating_add(1);
+            }
+        });
+        drop(pin);
+        irq::restore(was);
+        n
     })
 }
 
 /// The ids of every thread in the table (a leak test's snapshot, for [`report_threads`]).
 pub fn tids() -> Vec<Tid> {
-    irq::off(|| kernel().threads.keys().copied().collect())
+    irq::off(|| sched().tids())
 }
 
 /// How many words of a stack [`report_threads`] prints that look like kernel return addresses.
@@ -2798,26 +3005,29 @@ pub fn report_threads(skip: &[Tid]) {
     let (text_lo, text_hi) = crate::kmem::sections().text;
     let (reports, more): (Vec<ThreadReport>, usize) = irq::off(|| {
         let sc = sched();
-        let k = kernel();
-        // (read under the thread table: a hart sets its `running` word as it dispatches, under this lock, so the two agree)
+        // (a hart sets its `running` word as it dispatches; a thread dispatched since the look below is read stale, as the report says of every thread it names)
         let running: Vec<Tid> = (0..crate::smp::started())
             .map(|h| crate::percpu::hart(h).running.load(Ordering::Acquire))
             .collect();
         let mut out = Vec::new();
         let mut more = 0usize;
-        for (&tid, t) in k.threads.iter() {
+        // (every shard under its lock: the stacks it reads are the ones a reap takes out under the same lock)
+        tab().for_each_locked(|tid, t| {
             if skip.contains(&tid) {
-                continue;
+                return;
             }
             if out.len() >= REPORT_THREADS {
                 more += 1;
-                continue;
+                return;
             }
             let on_hart = running.contains(&tid);
             let in_transit = sc.is_in_transit(tid);
-            let (ra, sp) = t.ctx.saved();
+            // SAFETY: the context of a thread that is not running or in transit is not being written (the switch writes it for the thread it leaves, before it is available);
+            // one that is, is read as the report says: stale or half written.
+            let (ra, sp) = unsafe { (*t.ctx.get()).saved() };
             let mut text = Vec::new();
-            if let (false, false, Some(stack)) = (on_hart, in_transit, t.stack.as_ref()) {
+            // SAFETY: the shard's lock is held (`for_each_locked`): no reap takes the stack meanwhile.
+            if let (false, false, Some(stack)) = (on_hart, in_transit, unsafe { t.stack_ref() }) {
                 let (bottom, top) = (stack.bottom() as u64, stack.top() as u64);
                 let mut a = sp & !7;
                 if a < bottom {
@@ -2826,7 +3036,7 @@ pub fn report_threads(skip: &[Tid]) {
                 while a < top && text.len() < REPORT_TEXT_WORDS {
                     // SAFETY: `a` is word-aligned and inside `[bottom, top)` of a kernel-stack slot, whose pages are mapped read-write while its
                     // `KStack` exists (a slot is unmapped only from the free list, by a trim, `kstack.rs`), and the stack is the thread record's,
-                    // held under the table lock this loop holds, so the read is valid whatever the thread does. If the
+                    // held under the shard's lock this walk holds, so the read is valid whatever the thread does. If the
                     // thread was dispatched since the checks above, a concurrent write only makes the word stale, which the report prints as it
                     // is; the aliasing caveat of reading a live stack is the one `kstack.rs` records under T242.
                     let w = unsafe { core::ptr::read_volatile(a as *const u64) };
@@ -2839,15 +3049,17 @@ pub fn report_threads(skip: &[Tid]) {
             out.push(ThreadReport {
                 tid,
                 name: t.name,
-                user_name: t.user_name,
-                pid: t.user.map(|u| u.pid),
+                user_name: kcore::name::DisplayName::from_words(core::array::from_fn(|i| {
+                    t.user_name.get(i).map_or(0, |w| w.load(Ordering::Relaxed))
+                })),
+                pid: Some(t.user_pid.load(Ordering::Relaxed)).filter(|&p| p != 0),
                 state: sc.state(tid),
                 ra,
                 on_hart,
                 in_transit,
                 text,
             });
-        }
+        });
         (out, more)
     });
     let slide = crate::arch::slide();
@@ -2885,13 +3097,22 @@ pub fn sched_thread_count() -> usize {
 #[allow(clippy::indexing_slicing)] // INVARIANT: a test hook: the thread's stack has at least one word
 pub fn debug_set_guard(tid: Tid, intact: bool) {
     irq::off(|| {
-        if let Some(stack) = kernel()
-            .threads
-            .get_mut(&tid)
-            .and_then(|t| t.stack.as_mut())
-        {
-            stack[0] = if intact { CANARY } else { 0 };
-        }
+        // (under the shard's lock, as the walks that read the stack: the reap takes it out under the same lock)
+        tab().for_each_locked(|t, rec| {
+            if t == tid {
+                // SAFETY: the shard's lock is held (`for_each_locked`): no reap takes the stack meanwhile.
+                if let Some(stack) = unsafe { rec.stack_ref() } {
+                    // SAFETY: a test hook writes the first guard word of a live stack (mapped read-write while its `KStack` exists); the volatile write is for the
+                    // reader that checks it with volatile reads.
+                    unsafe {
+                        core::ptr::write_volatile(
+                            stack.bottom() as *mut u64,
+                            if intact { CANARY } else { 0 },
+                        )
+                    };
+                }
+            }
+        });
     });
 }
 
@@ -2909,16 +3130,9 @@ pub fn class_name() -> &'static str {
 #[allow(clippy::expect_used)] // INVARIANT: the running thread is in the kernel's table, with a stack unless it is the boot thread
 pub fn current_stack_top() -> u64 {
     irq::off(|| {
-        let k = kernel();
-        let t = k
-            .threads
-            .get(&running_here())
-            .expect("running thread exists");
-        let stack = t
-            .stack
-            .as_ref()
-            .expect("a user thread has its own kernel stack");
-        (stack.top() & !15) as u64
+        let t = running_rec();
+        debug_assert!(t.stack_top != 0, "a user thread has its own kernel stack");
+        (t.stack_top & !15) as u64
     })
 }
 
@@ -2927,11 +3141,12 @@ pub fn current_stack_top() -> u64 {
 /// call, or parked at the return to user mode); the caller holds the big kernel lock, which every other access to it holds too.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a kernel stack is far larger than the 288-byte frame
 pub fn user_frame_ptr(tid: Tid) -> Option<*mut crate::trap::TrapFrame> {
-    irq::off(|| {
-        let k = kernel();
-        let top = (k.threads.get(&tid)?.stack.as_ref()?.top() & !15) as u64;
-        Some((top - crate::trap::FRAME_BYTES) as *mut crate::trap::TrapFrame)
-    })
+    // (the stack's top is fixed when the record is made: an epoch read, no lock)
+    let top = with_rec(tid, |t| t.stack_top)?;
+    if top == 0 {
+        return None;
+    }
+    Some(((top & !15) as u64 - crate::trap::FRAME_BYTES) as *mut crate::trap::TrapFrame)
 }
 
 /// The deepest any kernel stack has been, in bytes (a measurement for slice T: stacks start zeroed, so
@@ -2971,12 +3186,9 @@ pub fn over_budget(used: usize) -> bool {
 /// The use of the calling thread's own stack so far (a test of the budget check reads it).
 pub fn current_stack_use() -> usize {
     irq::off(|| {
-        let me = current();
-        let k = kernel();
-        k.threads
-            .get(&me)
-            .and_then(|t| t.stack.as_ref())
-            .map_or(0, |s| stack_used(s))
+        let t = running_rec();
+        // SAFETY: the running thread's own record: it cannot be reaped while it runs.
+        unsafe { t.stack_ref() }.map_or(0, |s| stack_used(s))
     })
 }
 
@@ -2992,8 +3204,8 @@ static EXEMPT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::ne
 #[allow(clippy::arithmetic_side_effects)]
 // INVARIANT: i is below 16 (take(16)), so i % 8 * 8 is below 64 and the shift cannot overflow; the byte is shifted into its own lane
 #[inline(never)]
-fn note_stack_use(tid: Tid, t: &KThread) {
-    if let Some(stack) = t.stack.as_ref() {
+fn note_stack_use(tid: Tid, name: &'static str, stack: Option<&[u64]>) {
+    if let Some(stack) = stack {
         let used = stack_used(stack);
         if EXEMPT.load(core::sync::atomic::Ordering::SeqCst) == tid.saturating_add(1) {
             return; // (the deliberate deep stack of the budget test: neither the high water nor the check counts it)
@@ -3001,7 +3213,7 @@ fn note_stack_use(tid: Tid, t: &KThread) {
         STACK_HIGH_WATER.fetch_max(used, core::sync::atomic::Ordering::Relaxed);
         if over_budget(used) {
             let mut words = [0u64; 2];
-            for (i, b) in t.name.bytes().take(16).enumerate() {
+            for (i, b) in name.bytes().take(16).enumerate() {
                 if let Some(w) = words.get_mut(i / 8) {
                     *w |= u64::from(b) << ((i % 8) * 8);
                 }

@@ -951,7 +951,9 @@ pub fn write_vec(tid: u64, job: Option<kcore::job::JobId>, bytes: &[u8]) -> bool
 /// A thread's FP or vector state was written while it was parked: its frame says Initial so the return to user mode loads it (the thread does
 /// this to its own frame when it wakes).
 pub fn apply_written(tid: u64, frame: &mut TrapFrame, fp: bool, vec: bool) {
-    let _ = tid;
+    if tid == crate::thread::current() {
+        crate::thread::refresh_running_fp_bufs();
+    }
     if fp {
         frame.sstatus = (frame.sstatus & !FS_MASK) | (1 << 13);
     }
@@ -962,6 +964,9 @@ pub fn apply_written(tid: u64, frame: &mut TrapFrame, fp: bool, vec: bool) {
 
 /// A thread is about to run for the first time from a register image: if state was written for it beforehand, the units are to be loaded.
 pub fn mark_present(tid: u64, frame: &mut TrapFrame) {
+    if tid == crate::thread::current() {
+        crate::thread::refresh_running_fp_bufs();
+    }
     let s = state();
     if s.threads.get(&tid).is_some_and(|t| t.enabled()) {
         frame.sstatus = (frame.sstatus & !FS_MASK) | (1 << 13);

@@ -259,6 +259,10 @@ os-models-objects-ptab:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ptab-publish-relaxed was not caught by ptab_concurrency' cargo test -p klock --release --features fault-ptab-publish-relaxed --test ptab_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ptab-vacate-no-wait was not caught by ptab_concurrency' cargo test -p klock --release --features fault-ptab-vacate-no-wait --test ptab_concurrency --target-dir target/neg-loom
+	# TTB1's thread table: a lookup racing a remove and a retire never reads a freed record; its two controls (a record freed without the epoch, a Relaxed publish)
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test ttab_concurrency --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-ttab-publish-relaxed was not caught by ttab_concurrency' cargo test -p klock --release --features fault-ttab-publish-relaxed --test ttab_concurrency --target-dir target/neg-loom
 
 os-models-objects-inflight:
 	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test inflight_concurrency --target-dir target/loom
@@ -329,6 +333,8 @@ os-models-shuttle-controls:
 	@scripts/neg_control.sh 'fault-skip-overloaded was not caught by sched_masks' cargo test -p kcore --features fault-skip-overloaded --test sched_masks --target-dir target/neg-overloaded
 	# KSC5's negative control (OD279): a hart set that drops the harts from 64 up (the u64 mask of before) must fail the 65 and 128 hart walks of the scheduler and the set's own property tests
 	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by sched2_kernel_walk' cargo test -p kcore --features fault-hartset-low-word --test sched2_kernel_walk --target-dir target/neg-hartset
+	@scripts/neg_control.sh 'fault-home-none-moving was not caught by sched2_kernel_walk' cargo test -p kcore --features fault-home-none-moving --test sched2_kernel_walk --target-dir target/neg-hartset
+	@scripts/neg_control.sh 'fault-home-none-moving was not caught by sched2_smp_model' cargo test -p kcore --features fault-home-none-moving --test sched2_smp_model --target-dir target/neg-hartset
 	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by hartset' cargo test -p kcore --features fault-hartset-low-word --test hartset --target-dir target/neg-hartset
 	@scripts/neg_control.sh 'fault-hartset-low-word was not caught by asid_model' cargo test -p kcore --features fault-hartset-low-word --test asid_model --target-dir target/neg-hartset
 	# OF2's negative controls: the process CPU clocks with relaxed orderings (loom) and `set_cpu_alarm` that does not look for a thread that moved (shuttle)
@@ -366,6 +372,8 @@ os-models-shuttle-runs:
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ptab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-vacate-no-wait was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-vacate-no-wait --test ptab_concurrency --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ttab_concurrency --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ttab-free-early was not caught by ttab_concurrency (shuttle)' cargo test -p klock --release --features fault-ttab-free-early --test ttab_concurrency --target-dir target/neg-shuttle
 	# OSP3: the handle table's published copy under shuttle (a close racing a lookup never yields another occupancy's object or more rights), and the two controls shuttle can see (its memory is sequentially consistent, so the fence is loom's alone)
 	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test hview_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-hview-no-recheck was not caught by hview_concurrency (shuttle)' cargo test -p kcore --release --features fault-hview-no-recheck --test hview_concurrency --target-dir target/neg-shuttle

@@ -42,10 +42,26 @@ fn ensure_eq<T: PartialEq + core::fmt::Debug>(got: T, want: T, what: &str) -> Ou
     }
 }
 
+/// The heap's free bytes once the records the epoch holds are back (see `clean`): at most 200 ms of waiting for them.
+#[inline(never)]
+fn heap_after_reclaim(before: usize) -> usize {
+    let mut after = thread::heap_free();
+    for _ in 0..200 {
+        if after + SLACK >= before {
+            break;
+        }
+        crate::irq::off(klock::kdomain::reclaim_slots);
+        thread::sleep_ns(MS);
+        after = thread::heap_free();
+    }
+    after
+}
+
 /// Run `body`, then require that the heap got everything back (threads and their
 /// stacks included) and no stack overflowed. The kernel's own containers (the thread
 /// table, the timer set, wait queues) grow lazily and keep a node or two, so the
 /// comparison allows a little; a leaked thread costs its 16 KiB stack.
+#[inline(never)]
 fn clean(body: impl FnOnce() -> Outcome) -> Outcome {
     let before = thread::heap_free();
     let threads = (thread::thread_count(), thread::sched_thread_count());
@@ -61,7 +77,9 @@ fn clean(body: impl FnOnce() -> Outcome) -> Outcome {
         threads.1,
         "scheduler-core thread records after the test (a missing reap)",
     )?;
-    let after = thread::heap_free();
+    // (TTB1: a reaped thread's record is freed through the epoch, two epochs after the reap, so the heap gets it back a little later: reclaim what is due, over at most
+    // 200 ms, until the heap is whole. A record that is never freed still fails.)
+    let after = heap_after_reclaim(before);
     ensure(
         after + SLACK >= before,
         &format!("heap bytes free fell from {before} to {after}: leak"),
@@ -419,6 +437,118 @@ fn wbb_a_real_block_is_woken(me: kcore::sched::Tid) -> Outcome {
     )
 }
 
+/// A wait queue for these tests, on the park protocol directly (TTB1: the kernel's own test queues went with the thread table's big lock; a FIFO of thread ids behind a spin
+/// flag taken with interrupts off, so a holder is never preempted). A waiter prepares, queues itself, looks at its condition once more and blocks; a waker pops the
+/// front and wakes it, and a wake that finds the thread not prepared does nothing (the park protocol, PK1): no wake is lost and none is remembered.
+struct TestQueue {
+    flag: AtomicBool,
+    ids: [AtomicU64; 16],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+static TQ: [TestQueue; 3] = [const { TestQueue::new() }; 3];
+static TQ_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+impl TestQueue {
+    const fn new() -> TestQueue {
+        TestQueue {
+            flag: AtomicBool::new(false),
+            ids: [const { AtomicU64::new(0) }; 16],
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    /// Run `f` with interrupts off and the flag taken.
+    fn locked<R>(&self, f: impl FnOnce() -> R) -> R {
+        crate::irq::off(|| {
+            while self
+                .flag
+                .compare_exchange(false, true, SeqCst, SeqCst)
+                .is_err()
+            {
+                core::hint::spin_loop();
+            }
+            let r = f();
+            self.flag.store(false, SeqCst);
+            r
+        })
+    }
+
+    fn push(&self, tid: u64) {
+        self.locked(|| {
+            let t = self.tail.load(SeqCst);
+            self.ids[t % 16].store(tid, SeqCst);
+            self.tail.store(t + 1, SeqCst);
+        });
+    }
+
+    fn pop(&self) -> Option<u64> {
+        self.locked(|| {
+            let h = self.head.load(SeqCst);
+            (h < self.tail.load(SeqCst)).then(|| {
+                self.head.store(h + 1, SeqCst);
+                self.ids[h % 16].load(SeqCst)
+            })
+        })
+    }
+
+    /// Take `tid` out of the queue (it queued itself and then found its condition true): false when a waker took it first.
+    fn remove(&self, tid: u64) -> bool {
+        self.locked(|| {
+            let (h, t) = (self.head.load(SeqCst), self.tail.load(SeqCst));
+            let Some(at) = (h..t).find(|i| self.ids[i % 16].load(SeqCst) == tid) else {
+                return false;
+            };
+            for i in at..t - 1 {
+                self.ids[i % 16].store(self.ids[(i + 1) % 16].load(SeqCst), SeqCst);
+            }
+            self.tail.store(t - 1, SeqCst);
+            true
+        })
+    }
+}
+
+/// A new test queue, by id.
+fn new_queue() -> usize {
+    let q = TQ_NEXT.fetch_add(1, SeqCst) % TQ.len();
+    TQ[q].head.store(0, SeqCst);
+    TQ[q].tail.store(0, SeqCst);
+    q
+}
+
+/// Block on queue `q` until `ready()` holds (the park protocol: prepare, queue, look again, block).
+fn wait_until(q: usize, mut ready: impl FnMut() -> bool) {
+    let me = thread::current();
+    while !ready() {
+        thread::prepare_block();
+        TQ[q].push(me);
+        if ready() {
+            // (taken out again, and the wait ended by a wake of our own that the prepared state keeps; if a waker popped us first, its wake did the same)
+            TQ[q].remove(me);
+            thread::wake(me);
+        }
+        thread::block();
+    }
+}
+
+/// Wake the first waiter of queue `q`: whether there was one. Callable inside a critical section (the switch comes at its end, X7).
+fn wake_one(q: usize) -> bool {
+    match TQ[q].pop() {
+        Some(t) => {
+            crate::irq::off(|| thread::wake_many_quiet(&[t]));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Wake every waiter of queue `q`, in order.
+fn wake_all(q: usize) {
+    while wake_one(q) {}
+}
+
 static ITEMS: AtomicU64 = AtomicU64::new(0);
 static TAKEN: AtomicU64 = AtomicU64::new(0);
 static QUEUE: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -427,7 +557,7 @@ const TOTAL: u64 = 200;
 fn consumer(_: usize) {
     let q = QUEUE.load(SeqCst) as usize;
     while TAKEN.load(SeqCst) < TOTAL {
-        thread::wait_until(q, || ITEMS.load(SeqCst) > TAKEN.load(SeqCst));
+        wait_until(q, || ITEMS.load(SeqCst) > TAKEN.load(SeqCst));
         TAKEN.fetch_add(1, SeqCst);
     }
 }
@@ -436,12 +566,12 @@ fn producer_consumer_loses_no_wakeup() -> Outcome {
     clean(|| {
         ITEMS.store(0, SeqCst);
         TAKEN.store(0, SeqCst);
-        let q = thread::new_queue();
+        let q = new_queue();
         QUEUE.store(q as u64, SeqCst);
         let c = thread::spawn("consumer", NORMAL, consumer, 0);
         for i in 0..TOTAL {
             ITEMS.fetch_add(1, SeqCst);
-            thread::wake_one(q);
+            wake_one(q);
             if i % 7 == 0 {
                 thread::sleep_ns(MS); // let the consumer drain and block again
             }
@@ -457,7 +587,7 @@ static NR_QUEUE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn nr_waiter(_: usize) {
     let q = NR_QUEUE.load(SeqCst) as usize;
-    thread::wait_until(q, || NR_GO.load(SeqCst));
+    wait_until(q, || NR_GO.load(SeqCst));
     NR_RAN.store(true, SeqCst);
 }
 
@@ -468,7 +598,7 @@ fn a_wake_switches_at_the_end_of_the_outermost_section() -> Outcome {
     clean(|| {
         NR_GO.store(false, SeqCst);
         NR_RAN.store(false, SeqCst);
-        let q = thread::new_queue();
+        let q = new_queue();
         NR_QUEUE.store(q as u64, SeqCst);
         let me = crate::percpu::this()
             .index
@@ -480,7 +610,7 @@ fn a_wake_switches_at_the_end_of_the_outermost_section() -> Outcome {
         let mut after_inner = true;
         crate::bkl::section(|| {
             NR_GO.store(true, SeqCst);
-            thread::wake_one(q);
+            wake_one(q);
             early = NR_RAN.load(SeqCst);
             after_inner = NR_RAN.load(SeqCst);
         });
@@ -558,7 +688,7 @@ static FIRST_DONE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn queue_waiter(id: usize) {
     let q = QUEUE.load(SeqCst) as usize;
-    thread::wait_until(q, || RELEASED.load(SeqCst) > 0);
+    wait_until(q, || RELEASED.load(SeqCst) > 0);
     RELEASED.fetch_sub(1, SeqCst);
     let _ = FIRST_DONE.compare_exchange(u64::MAX, id as u64, SeqCst, SeqCst);
     DONE_COUNT.fetch_add(1, SeqCst);
@@ -570,7 +700,7 @@ fn two_waiters_on_one_queue_wake_in_order() -> Outcome {
         RELEASED.store(0, SeqCst);
         DONE_COUNT.store(0, SeqCst);
         FIRST_DONE.store(u64::MAX, SeqCst);
-        let q = thread::new_queue();
+        let q = new_queue();
         QUEUE.store(q as u64, SeqCst);
         let a = thread::spawn("waiter-a", NORMAL, queue_waiter, 0);
         // (T287: each step waits until it has happened, not a fixed nap: a waiter is queued once it is blocked)
@@ -589,7 +719,7 @@ fn two_waiters_on_one_queue_wake_in_order() -> Outcome {
             "a waiter ran before anything was released",
         )?;
         RELEASED.store(1, SeqCst);
-        ensure(thread::wake_one(q), "wake_one found nobody waiting")?;
+        ensure(wake_one(q), "wake_one found nobody waiting")?;
         ensure(
             settles(SETTLE_TICKS, || DONE_COUNT.load(SeqCst) >= 1),
             "the waiter one wake_one released never finished",
@@ -606,7 +736,7 @@ fn two_waiters_on_one_queue_wake_in_order() -> Outcome {
             "which waiter went first (first in, first out)",
         )?;
         RELEASED.store(1, SeqCst);
-        thread::wake_all(q);
+        wake_all(q);
         settles(SETTLE_TICKS, || DONE_COUNT.load(SeqCst) >= 2);
         ensure_eq(
             DONE_COUNT.load(SeqCst),

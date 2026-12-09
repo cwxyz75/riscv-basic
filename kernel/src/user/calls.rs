@@ -87,7 +87,7 @@ pub(super) struct KernelMachine {
     sched: Option<(kcore::sched::Tid, ksys::SchedReading)>,
     /// `read_cpu` found no memory for the list: the call is NO_MEMORY (T150).
     no_memory: bool,
-    /// A thread's display name (OF6), which lives in the scheduler's record under `TT`, a lock ordered before the frame ledger's that a call holds: for the NAME
+    /// A thread's display name (OF6), which lives in the thread's record (atomics, read and written with no lock since TTB1): for the NAME
     /// topic the name of the thread asked about, read with the CPU times (`read_cpu`); for `object_set_name` the name the call gave a thread, written to the record
     /// after the call has dropped the memory locks (`process_table_locked`). **For display only (NM1).**
     ///

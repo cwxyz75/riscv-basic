@@ -1554,6 +1554,191 @@ fn user_copies_take_no_global_lock() -> Outcome {
     r
 }
 
+/// TTB1 (OD315 (8)): the class number of `TT`, the thread table's locks (`klock::Class::Tt`), as the census counts it.
+const TT_CLASS: usize = 14;
+
+/// The census's cell (`debug_stat` 351 outside refills, 352 in refills): the takes of class `class` on `path`, summed over the harts. `u64::MAX`: the census is off.
+fn census_takes(path: usize, class: usize) -> u64 {
+    let one = |which: usize| {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [rt::debug::handle() as usize, which, path, class, 0, 0],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    };
+    let (a, b) = (one(351), one(352));
+    if a == u64::MAX || b == u64::MAX {
+        u64::MAX
+    } else {
+        a.wrapping_add(b)
+    }
+}
+
+/// TTB1 (OD315 (8), LA6 G2): a call of the full path takes **no thread-table lock**: the binding it reads on the way back to user mode is the calling thread's own
+/// record, found through the hart (`PerHart::running_rec`). 1,000 calls each of `object_signals` (a hot call), `handle_duplicate` (a full-path call, whose return read the
+/// binding four times: 4.00 `TT` takes per call before) and `SYSCALL_2` (an unassigned number: it fails on the full path) take zero `TT` on their own census paths (the
+/// least of up to eight attempts: another thread's reap only adds). The positive control: the census moves for a class this path does take (`OBJ0` on
+/// `handle_duplicate`), so the zero is not a counter that never moves. Skipped, with a line saying so, on a kernel whose census is off.
+fn full_path_calls_take_no_thread_table_lock() -> Outcome {
+    const OBJ0: usize = 1;
+    const CALLS: usize = 1000;
+    let dup = rt::abi::syscall::HANDLE_DUPLICATE;
+    let sig = rt::abi::syscall::OBJECT_SIGNALS;
+    let unassigned = 2usize;
+    if census_takes(dup, TT_CLASS) == u64::MAX {
+        println!("full_path_calls_take_no_thread_table_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let e = event()?;
+    // (a first round outside the count: the handle table grows once)
+    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    ok(sys::handle_close(d), "close")?;
+    let mut least = [u64::MAX; 3];
+    let mut obj = 0u64;
+    for _ in 0..8 {
+        let before = [
+            census_takes(sig, TT_CLASS),
+            census_takes(dup, TT_CLASS),
+            census_takes(unassigned, TT_CLASS),
+        ];
+        let obj_before = census_takes(dup, OBJ0);
+        for _ in 0..CALLS {
+            ensure_eq!(sys::object_signals(e).status, 0, "object_signals");
+        }
+        let mid = census_takes(dup, TT_CLASS);
+        let mut made = Vec::new();
+        for _ in 0..CALLS {
+            made.push(ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64);
+        }
+        let after_dup = census_takes(dup, TT_CLASS);
+        obj = census_takes(dup, OBJ0).wrapping_sub(obj_before);
+        for h in made {
+            ok(sys::handle_close(h), "close")?;
+        }
+        let un_before = census_takes(unassigned, TT_CLASS);
+        for _ in 0..CALLS {
+            let _ = rt::syscall(unassigned, [0; 6]);
+        }
+        let un = census_takes(unassigned, TT_CLASS).wrapping_sub(un_before);
+        let took = [
+            census_takes(sig, TT_CLASS).wrapping_sub(before[0]),
+            after_dup.wrapping_sub(mid),
+            un,
+        ];
+        let _ = (mid, before);
+        for (l, t) in least.iter_mut().zip(took) {
+            *l = (*l).min(t);
+        }
+        if least == [0, 0, 0] {
+            break;
+        }
+    }
+    println!(
+        "full_path_calls_take_no_thread_table_lock: TT takes over {CALLS} calls: object_signals {}, handle_duplicate {}, SYSCALL_2 {}; OBJ0 takes of the duplicates {obj}",
+        least[0], least[1], least[2]
+    );
+    ensure!(
+        obj >= CALLS as u64,
+        "OBJ0 takes of {CALLS} handle_duplicate calls: {obj}; the census does not count"
+    );
+    ensure_eq!(least[0], 0, "TT takes of {CALLS} object_signals calls");
+    ensure_eq!(least[1], 0, "TT takes of {CALLS} handle_duplicate calls");
+    ensure_eq!(least[2], 0, "TT takes of {CALLS} SYSCALL_2 calls");
+    sys::handle_close(e);
+    Ok(())
+}
+
+static SW_PING: AtomicU32 = AtomicU32::new(0);
+static SW_PONG: AtomicU32 = AtomicU32::new(0);
+
+/// The partner of `switches_and_wakes_take_no_global_lock`: answers every ping by a pong (waits on `SW_PING`, wakes `SW_PONG`) until the ping is `u32::MAX`.
+extern "C" fn sw_partner(_: usize) -> ! {
+    let mut seen = 0u32;
+    loop {
+        let mut now = SW_PING.load(Ordering::SeqCst);
+        while now == seen {
+            sys::futex_wait(SW_PING.as_ptr(), seen, sys::clock_get() + 20_000);
+            now = SW_PING.load(Ordering::SeqCst);
+        }
+        if now == u32::MAX {
+            break;
+        }
+        seen = now;
+        SW_PONG.store(seen, Ordering::SeqCst);
+        sys::futex_wake(SW_PONG.as_ptr(), 1);
+    }
+    sys::thread_exit(0)
+}
+
+/// TTB1 (OD315 (8), LA6 G3): a switch, a wake and the reap check of the thread switched away from take **no thread-table lock**. 2,000 futex round trips between this thread and
+/// a partner (each is two waits, two wakes and, on two harts, two switches) take zero `TT` on the paths of `futex_wait` and `futex_wake` and the kernel's own (the timer, the
+/// idle loop, the return tail and `switch_reap`: the census's path of the check each switch makes), the least of up to eight attempts (another thread's reap only
+/// adds; the exit of this test's partner is after the count). Fails before TTB1 with at least three takes per round trip. Skipped on a kernel whose census is off.
+fn switches_and_wakes_take_no_global_lock() -> Outcome {
+    const TRIPS: u32 = 2000;
+    let paths = [
+        rt::abi::syscall::FUTEX_WAIT,
+        rt::abi::syscall::FUTEX_WAKE,
+        rt::abi::syscall::LIMIT,      // the timer
+        rt::abi::syscall::LIMIT + 1,  // devices
+        rt::abi::syscall::LIMIT + 6,  // the return tail
+        rt::abi::syscall::LIMIT + 8,  // idle
+        rt::abi::syscall::LIMIT + 11, // switch_reap
+    ];
+    if census_takes(paths[0], TT_CLASS) == u64::MAX {
+        println!("switches_and_wakes_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let sum = || {
+        paths
+            .iter()
+            .map(|&p| census_takes(p, TT_CLASS))
+            .sum::<u64>()
+    };
+    SW_PING.store(0, Ordering::SeqCst);
+    SW_PONG.store(0, Ordering::SeqCst);
+    let t = new_thread(sw_partner, 0)?;
+    nap_ticks(2);
+    let mut base = 0u32;
+    let mut least = u64::MAX;
+    for _ in 0..8 {
+        let before = sum();
+        for i in 1..=TRIPS {
+            let n = base + i;
+            SW_PING.store(n, Ordering::SeqCst);
+            sys::futex_wake(SW_PING.as_ptr(), 1);
+            let mut waited = 0;
+            while SW_PONG.load(Ordering::SeqCst) != n {
+                sys::futex_wait(
+                    SW_PONG.as_ptr(),
+                    SW_PONG.load(Ordering::SeqCst),
+                    sys::clock_get() + 20_000,
+                );
+                waited += 1;
+                ensure!(waited < 100_000, "the partner never answered ping {n}");
+            }
+        }
+        base += TRIPS;
+        least = least.min(sum().wrapping_sub(before));
+        if least == 0 {
+            break;
+        }
+    }
+    SW_PING.store(u32::MAX, Ordering::SeqCst);
+    sys::futex_wake(SW_PING.as_ptr(), 1);
+    nap_ticks(3);
+    sys::handle_close(t);
+    println!(
+        "switches_and_wakes_take_no_global_lock: TT takes over {TRIPS} futex round trips: {least}"
+    );
+    ensure_eq!(least, 0, "TT takes over {TRIPS} futex round trips");
+    Ok(())
+}
+
 /// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 21, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
 /// take of it (`kcore::fcache::BATCH`).
 const PALLOC_LOCK: usize = 20;
@@ -44663,6 +44848,14 @@ pub fn app_main() -> i32 {
         ("process_churn_takes_no_ancestor_job_lock", process_churn_takes_no_ancestor_job_lock),
         ("ledger_paths_take_no_job_lock", ledger_paths_take_no_job_lock),
         ("user_copies_take_no_global_lock", user_copies_take_no_global_lock),
+        (
+            "full_path_calls_take_no_thread_table_lock",
+            full_path_calls_take_no_thread_table_lock,
+        ),
+        (
+            "switches_and_wakes_take_no_global_lock",
+            switches_and_wakes_take_no_global_lock,
+        ),
         ("vmo_calls_take_no_global_lock", vmo_calls_take_no_global_lock),
         ("faults_take_palloc_only_per_batch", faults_take_palloc_only_per_batch),
         ("large_messages_and_spawns_take_pools_only_per_batch", large_messages_and_spawns_take_pools_only_per_batch),

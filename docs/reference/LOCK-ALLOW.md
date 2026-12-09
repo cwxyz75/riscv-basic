@@ -25,7 +25,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - `Allowed by` is one of `exception 1` to `exception 4` (SCHED-SMP-SPEC (e): 1 a per-hart cache's refill or drain from a shared pool, 2 a background thread's
   own state, 3 a lock per hardware unit, 4 an administrative call), an OD number, or `to go: <item>` for a take that a planned ticket removes. Every
   row has one; an empty cell fails the check. The `to go` rows are the work: `OBJ0` (`to go: OD326`, until the fix plan names its tickets),
-  `VMOSTORE` (`OMM4`), `HEAP`, `PALLOC` (the heap's takes only), `KSTACK` and `ENTROPY` (`MLK4`), `TT` (`TTB1`) and `PI` (`TTB2`); `AIA` and
+  `VMOSTORE` (`OMM4`), `HEAP`, `PALLOC` (the heap's takes only), `KSTACK` and `ENTROPY` (`MLK4`) and `PI` (`TTB2`); `TT` is kept only for the paths that insert or remove a thread's record (`OD315 (8)`, TTB1); `AIA` and
   `IOMMU` on paths that are not a route change or an I/O domain's own call are `to go: OD326`, as the fix plan names them (LA4's record).
 - The rows' class and path are the census's: a class in upper case, a path as the kernel prints it (`DEBUG_WRITE`, `timer_interrupt`, `SYSCALL_n` for a
   call number with no name, `path_200` and `path_201` for the kernel test `census_path_survives_a_switch`, which `census_reap_has_its_own_path` uses too).
@@ -35,7 +35,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **`OD328` rows** are the takes of the boot path (one hart, before any user code, not a path a program's steady-state work reaches), of the self-tests' own
   kernel threads (`other_kernel_thread`) and of the kernel test's `path_200` and `path_201`. `OBJ0` and `PI` are deleted, not narrowed, so even their boot
   takes are `to go`.
-- **The classes covered**: `OBJ0`, `COLLECTOR`, `AIA`, `VMOSTORE`, `PI`, `TT` (instances 0 and 1), `KSTACK`, `IOMMU`, `SLOTGROW`, `FRAME`, `HEAP`,
+- **The classes covered**: `OBJ0`, `COLLECTOR`, `AIA`, `VMOSTORE`, `PI`, `TT` (one instance per shard of the thread table since TTB1), `KSTACK`, `IOMMU`, `SLOTGROW`, `FRAME`, `HEAP`,
   `PALLOC`, `ENTROPY`, `UART`, `SLOTLIST`. The per-instance classes (`HT`, `OBJ`, `PORTQ`, `TIMERQ`, `AS`, `FUTEX`, `VMO`, `RQ`, and `JOB`, one per job record since LGS3, OD342) are in the
   census and not here. `JOBS`, the one ledger lock, was deleted by LGS3 (OD342) with its 92 rows and its Sites row: a charge or credit is the ledger's
   atomics (LGS1), and a job's own record is under its own `JOB`.
@@ -44,7 +44,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
   one file). They are the lock statics' own `.lock(` and `.try_lock(`, and every function that returns a guard or runs a closure under the lock. A function
   that is handed on as a value (`get_or_insert_with(jobs)`) is its own entry.
 - SLOTGROW, SLOTLIST (exception 1) and COLLECTOR (exception 2) also have rows for every creating call that the code already lets reach them, whether or not the checkpoint run did (`is_creating` in `trap.rs` for the collector's help; every call that allocates a slot for the others).
-- **`switch_reap`** (a path of its own, `census::path::SWITCH_REAP`): the work a context switch does after it, on whichever thread resumed: `thread::switch_done` (the thread table's second instance, `home_of`) and `thread::reap_prev`, which frees the detached thread the hart replaced (`reap_if_dead`, `drop_reaped`, the drop of its `KThread`). Run 47968164690 of the epic PR #910 charged the reap to the path of the resumed thread (`KSTACK` on `PROCESS_CREATE`, `PROCESS_UNMAP` and `PROCESS_EXIT` in three jobs), so a take of the switch looked like a take of a system call. Its takes, by reading the code: `TT` (`kernel()` and the scheduler's table); since MLK4 `Drop for KStack` gives the slot to the hart's cache and takes no `KSTACK` (a drain of a full cache is the refill column). The blocks it frees are small (a thread's table node and context are under the heap's 2048-byte slab limit, `slab::MAX_SMALL`: `KERNEL_THREAD_BYTES` is 1024 for both), so they go to the hart's magazine and `HEAP` and `PALLOC` are taken only in a drain, which is the refill column. The `TT` row goes with the ticket that deletes the class's lock (`TTB1`); the `KSTACK` row went with `MLK4`.
+- **`switch_reap`** (a path of its own, `census::path::SWITCH_REAP`): the work a context switch does after it, on whichever thread resumed: `thread::switch_done` (the scheduler's home lookup, `home_of`, a lock-free read since TTB1) and `thread::reap_prev`, which frees the detached thread the hart replaced (`reap_if_dead`, `drop_reaped`, the drop of its `KThread`). Run 47968164690 of the epic PR #910 charged the reap to the path of the resumed thread (`KSTACK` on `PROCESS_CREATE`, `PROCESS_UNMAP` and `PROCESS_EXIT` in three jobs), so a take of the switch looked like a take of a system call. Its takes, by reading the code: `TT`, one shard's lock, only where a detached thread that has exited is removed (`reap_thread`: the check that asks whether there is one is an epoch read of the thread's record and takes none, TTB1, OD315 (8)); since MLK4 `Drop for KStack` gives the slot to the hart's cache and takes no `KSTACK` (a drain of a full cache is the refill column). The blocks it frees are small (a thread's table node and context are under the heap's 2048-byte slab limit, `slab::MAX_SMALL`: `KERNEL_THREAD_BYTES` is 1024 for both), so they go to the hart's magazine and `HEAP` and `PALLOC` are taken only in a drain, which is the refill column. The `TT` row stays as the reap's own take (OD315 (8)); the `KSTACK` row went with `MLK4`.
 - **`call_tail_drain`** (a path of its own, `census::path::CALL_TAIL_DRAIN`): the deferred work at the tail of a call or fault, which is other calls' work run on whichever call is current: `iommu::drain` (`kernel/src/arch/riscv64/iommu.rs`: the destructions a close began, the moves of a hart's evacuation, the charges of freed vectors; also run at the end of a teardown), and in `calls::cow_sync` `drain_dying` (the pages of VMOs that other calls closed, `vmofam::drain_step`) and `send_notices` (the pagers' dirty hints). `copy_sync` is the thread's own copies and stays on the call's path. Run 47968164690 (the epic PR #910) found these takes on call paths (`IOMMU` and `AIA` on `VMO_READ`, `VMOSTORE` on `JOB_CREATE`; the `VMOSTORE` takes on `IODOMAIN_GRANT_VECTOR` are the call's own, below). Rows by class, with the site: `OBJ0` (`Kenv::obj`, `obj_iommu`, `irq`, `irq_iommu` in `iommu.rs`: `user::with_caller` and `with_caller_opt`), `AIA` (`Kenv::irq`, `irq_iommu`: `aia::with_irq`), `IOMMU` (`Kenv::locked`, `LazyIommu`, the `STATE.lock()` that ends `drain`), `VMOSTORE` (`Kenv::obj`, `mem`: `vmofam::Session::call`; `vmofam::drain_step`'s `STORE.lock()`), `FRAME` (`Kenv::frame`, `iommu`, the sessions' tails: its rows went with MLK1, which made the frame operations a lock-free view, `kmem::frame_ops`), `HEAP` (`heap::at_jobs` under every `kmem::jobs` and `heap::at_section_end` at a session's end: since LGS2, OD341, neither takes `HEAP`, `debug_stat` 354; the rows went with `MLK4`), `PALLOC` (the frames those and the drain give back: `kmem::set_heap_drawn`, `frame_free_sole`), and `TT` (`thread::pick_next`: a switch inside the drain, at the end of the outermost `bkl::section` of `with_caller_opt` or at `Kenv::relax`'s `irq::window`). `HEAP`, `PALLOC` and `TT` were seen by a local one-hart kernel-only boot of this change (150, 625 and 46 takes on 237 entries) before the rows were written; the rest are from reading the code, as the epic's first list was not (so they are the first to prune in LA7). They go with OD326 (the drain under `OBJ0`) or the class's item. The take pre-dates the epic (IOMMU6, IOMMU7).
 - **`VMOSTORE` on `IODOMAIN_GRANT_VECTOR`** is on the call's own path, not `call_tail_drain`'s: the call ends in `settle_vectors`, which runs `drain_destructions`, `finish_destroy` and `e.mem` (`vmofam::Session::call`, which can take `STORE`) inside the call (`ksys/src/iodomain.rs`; `move_vector_here`'s `settle_moves` likewise). That is other calls' deferred work done in this call, outside the drain's tag: LA7 should weigh giving it the drain's path. The epic gate's run 47975120325 (smoke a, PR #910 at 17496747) found it, 6 takes in 177 entries, with `call_tail_drain` already in place. It pre-dates the epic (IOMMU6).
 - **`PI` on `PROCESS_MAP`**: the same run's `ktest release` job found 2 takes in 29722 entries. **The site is not pinned.** `PI` already has rows on many calls that do not donate (`EVENT_CREATE`, `HANDLE_CLOSE`, `PORT_CREATE`), so this is likely shared work run inside the current call rather than the call's own. The candidates from the code are a pager wait during the call's user copy (`user::fence::wait`, a donating wait) and a thread's removal from the donation graph in a section's end-of-section cleanup (`thread::pi_op_changes` with `remove_thread`). LA7 attributes it from the census. The take pre-dates the epic.
@@ -312,173 +312,13 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | PI | `VMO_CREATE` | to go: TTB2 |
 | PI | `PORT_BIND` | to go: TTB2 |
 | PI | `call_tail_drain` | to go: TTB2 |
-| TT | `CHANNEL_CALL` | to go: TTB1 |
-| TT | `CHANNEL_CREATE` | to go: TTB1 |
-| TT | `CHANNEL_READ` | to go: TTB1 |
-| TT | `CHANNEL_READ_TXID` | to go: TTB1 |
-| TT | `CHANNEL_WRITE` | to go: TTB1 |
-| TT | `DEBUG_STAT` | to go: TTB1 |
-| TT | `DEBUG_WRITE` | to go: TTB1 |
-| TT | `EVENT_CREATE` | to go: TTB1 |
-| TT | `EVENT_SIGNAL` | to go: TTB1 |
-| TT | `EXCEPTION_RESUME` | to go: TTB1 |
-| TT | `FUTEX_LOCK_PI` | to go: TTB1 |
-| TT | `FUTEX_REQUEUE` | to go: TTB1 |
-| TT | `FUTEX_UNLOCK_PI` | to go: TTB1 |
-| TT | `FUTEX_WAIT` | to go: TTB1 |
-| TT | `FUTEX_WAKE` | to go: TTB1 |
-| TT | `HANDLE_CLOSE` | to go: TTB1 |
-| TT | `HANDLE_DUPLICATE` | to go: TTB1 |
-| TT | `HANDLE_REPLACE` | to go: TTB1 |
-| TT | `HART_INFO` | to go: TTB1 |
-| TT | `HART_SET_ONLINE` | to go: TTB1 |
-| TT | `INTERRUPT_ACK` | to go: TTB1 |
-| TT | `INTERRUPT_CREATE` | to go: TTB1 |
-| TT | `INTERRUPT_DELIVER_HERE` | to go: TTB1 |
-| TT | `IODOMAIN_CREATE` | to go: TTB1 |
-| TT | `IODOMAIN_DESTROY` | to go: TTB1 |
-| TT | `IODOMAIN_FAULT_READ` | to go: TTB1 |
-| TT | `IODOMAIN_GRANT_VECTOR` | to go: TTB1 |
-| TT | `IODOMAIN_MAP` | to go: TTB1 |
-| TT | `IODOMAIN_UNMAP` | to go: TTB1 |
-| TT | `JOB_CREATE` | to go: TTB1 |
-| TT | `JOB_EXCEPTION_CHANNEL` | to go: TTB1 |
-| TT | `JOB_KILL` | to go: TTB1 |
-| TT | `JOB_SET_LIMITS` | to go: TTB1 |
-| TT | `JOB_SET_NONPAGED` | to go: TTB1 |
-| TT | `JOB_SET_SCHED` | to go: TTB1 |
-| TT | `MEMORY_PRESSURE_CREATE` | to go: TTB1 |
-| TT | `OBJECT_GET_INFO` | to go: TTB1 |
-| TT | `OBJECT_SET_NAME` | to go: TTB1 |
-| TT | `OBJECT_SIGNALS` | to go: TTB1 |
-| TT | `OBJECT_WAIT` | to go: TTB1 |
-| TT | `PAGER_CREATE` | to go: TTB1 |
-| TT | `PAGER_CREATE_VMO` | to go: TTB1 |
-| TT | `PAGER_FAIL` | to go: TTB1 |
-| TT | `PAGER_QUERY_DIRTY` | to go: TTB1 |
-| TT | `PAGER_SUPPLY` | to go: TTB1 |
-| TT | `PAGER_WRITEBACK_BEGIN` | to go: TTB1 |
-| TT | `PAGER_WRITEBACK_DONE` | to go: TTB1 |
-| TT | `PORT_BIND` | to go: TTB1 |
-| TT | `PORT_CREATE` | to go: TTB1 |
-| TT | `PORT_QUEUE` | to go: TTB1 |
-| TT | `PORT_REARM` | to go: TTB1 |
-| TT | `PORT_UNBIND` | to go: TTB1 |
-| TT | `PORT_WAIT_MANY` | to go: TTB1 |
-| TT | `PROCESS_CLONE_HANDLES` | to go: TTB1 |
-| TT | `PROCESS_CLONE_REGION` | to go: TTB1 |
-| TT | `PROCESS_CREATE` | to go: TTB1 |
-| TT | `PROCESS_EXCEPTION_CHANNEL` | to go: TTB1 |
-| TT | `PROCESS_EXIT` | to go: TTB1 |
-| TT | `PROCESS_KILL` | to go: TTB1 |
-| TT | `PROCESS_MAP` | to go: TTB1 |
-| TT | `PROCESS_MAP_INFO` | to go: TTB1 |
-| TT | `PROCESS_PROTECT` | to go: TTB1 |
-| TT | `PROCESS_RESUME` | to go: TTB1 |
-| TT | `PROCESS_SELF` | to go: TTB1 |
-| TT | `PROCESS_START` | to go: TTB1 |
-| TT | `PROCESS_SUSPEND` | to go: TTB1 |
-| TT | `PROCESS_SYNC_ICACHE` | to go: TTB1 |
-| TT | `PROCESS_UNMAP` | to go: TTB1 |
-| TT | `RESOURCE_DTB` | to go: TTB1 |
-| TT | `RESOURCE_SWAP` | to go: TTB1 |
-| TT | `SOCKET_CREATE` | to go: TTB1 |
-| TT | `SOCKET_READ` | to go: TTB1 |
-| TT | `SOCKET_SHUTDOWN` | to go: TTB1 |
-| TT | `SOCKET_WRITE` | to go: TTB1 |
-| TT | `SWAP_ATTACH` | to go: TTB1 |
-| TT | `SWAP_DONE` | to go: TTB1 |
-| TT | `SYSCALL_101` | to go: TTB1 |
-| TT | `SYSCALL_103` | to go: TTB1 |
-| TT | `SYSCALL_105` | to go: TTB1 |
-| TT | `SYSCALL_11` | to go: TTB1 |
-| TT | `SYSCALL_111` | to go: TTB1 |
-| TT | `SYSCALL_113` | to go: TTB1 |
-| TT | `SYSCALL_115` | to go: TTB1 |
-| TT | `SYSCALL_121` | to go: TTB1 |
-| TT | `SYSCALL_123` | to go: TTB1 |
-| TT | `SYSCALL_124` | to go: TTB1 |
-| TT | `SYSCALL_125` | to go: TTB1 |
-| TT | `SYSCALL_126` | to go: TTB1 |
-| TT | `SYSCALL_13` | to go: TTB1 |
-| TT | `SYSCALL_14` | to go: TTB1 |
-| TT | `SYSCALL_15` | to go: TTB1 |
-| TT | `SYSCALL_16` | to go: TTB1 |
-| TT | `SYSCALL_17` | to go: TTB1 |
-| TT | `SYSCALL_18` | to go: TTB1 |
-| TT | `SYSCALL_19` | to go: TTB1 |
-| TT | `SYSCALL_2` | to go: TTB1 |
-| TT | `SYSCALL_25` | to go: TTB1 |
-| TT | `SYSCALL_26` | to go: TTB1 |
-| TT | `SYSCALL_27` | to go: TTB1 |
-| TT | `SYSCALL_28` | to go: TTB1 |
-| TT | `SYSCALL_29` | to go: TTB1 |
-| TT | `SYSCALL_3` | to go: TTB1 |
-| TT | `SYSCALL_38` | to go: TTB1 |
-| TT | `SYSCALL_40` | to go: TTB1 |
-| TT | `SYSCALL_43` | to go: TTB1 |
-| TT | `SYSCALL_45` | to go: TTB1 |
-| TT | `SYSCALL_46` | to go: TTB1 |
-| TT | `SYSCALL_48` | to go: TTB1 |
-| TT | `SYSCALL_5` | to go: TTB1 |
-| TT | `SYSCALL_50` | to go: TTB1 |
-| TT | `SYSCALL_56` | to go: TTB1 |
-| TT | `SYSCALL_58` | to go: TTB1 |
-| TT | `SYSCALL_6` | to go: TTB1 |
-| TT | `SYSCALL_60` | to go: TTB1 |
-| TT | `SYSCALL_62` | to go: TTB1 |
-| TT | `SYSCALL_63` | to go: TTB1 |
-| TT | `SYSCALL_66` | to go: TTB1 |
-| TT | `SYSCALL_7` | to go: TTB1 |
-| TT | `SYSCALL_78` | to go: TTB1 |
-| TT | `SYSCALL_8` | to go: TTB1 |
-| TT | `SYSCALL_88` | to go: TTB1 |
-| TT | `SYSCALL_9` | to go: TTB1 |
-| TT | `SYSCALL_92` | to go: TTB1 |
-| TT | `SYSCALL_94` | to go: TTB1 |
-| TT | `SYSCALL_95` | to go: TTB1 |
-| TT | `SYSCALL_98` | to go: TTB1 |
-| TT | `SYSCALL_99` | to go: TTB1 |
-| TT | `SYSTEM_SET_PLACEMENT` | to go: TTB1 |
-| TT | `SYSTEM_SUSPEND` | to go: TTB1 |
-| TT | `THREAD_EXIT` | to go: TTB1 |
-| TT | `THREAD_INTERRUPT` | to go: TTB1 |
-| TT | `THREAD_READ_STATE` | to go: TTB1 |
-| TT | `THREAD_RESUME` | to go: TTB1 |
-| TT | `THREAD_SET_SCHED` | to go: TTB1 |
-| TT | `THREAD_SPAWN` | to go: TTB1 |
-| TT | `THREAD_SUSPEND` | to go: TTB1 |
-| TT | `THREAD_WRITE_STATE` | to go: TTB1 |
-| TT | `THREAD_YIELD` | to go: TTB1 |
-| TT | `TIMER_CANCEL` | to go: TTB1 |
-| TT | `TIMER_CREATE` | to go: TTB1 |
-| TT | `TIMER_SET` | to go: TTB1 |
-| TT | `TIMER_TAKE` | to go: TTB1 |
-| TT | `VMO_COMMIT` | to go: TTB1 |
-| TT | `VMO_CREATE` | to go: TTB1 |
-| TT | `VMO_CREATE_CHILD` | to go: TTB1 |
-| TT | `VMO_CREATE_DMA_IN` | to go: TTB1 |
-| TT | `VMO_CREATE_PHYSICAL` | to go: TTB1 |
-| TT | `VMO_DECOMMIT` | to go: TTB1 |
-| TT | `VMO_READ` | to go: TTB1 |
-| TT | `VMO_SET_SIZE` | to go: TTB1 |
-| TT | `VMO_WRITE` | to go: TTB1 |
-| TT | `boot` | OD328 |
-| TT | `call_tail_drain` | to go: TTB1 |
-| TT | `collector` | to go: TTB1 |
-| TT | `device_interrupt` | to go: TTB1 |
-| TT | `fp_trap` | to go: TTB1 |
-| TT | `idle` | to go: TTB1 |
-| TT | `other_exception` | to go: TTB1 |
-| TT | `other_kernel_thread` | OD328 |
-| TT | `page_fault_full` | to go: TTB1 |
-| TT | `page_fault_quiet` | to go: TTB1 |
-| TT | `path_200` | OD328 |
-| TT | `path_201` | OD328 |
-| TT | `return_tail` | to go: TTB1 |
-| TT | `switch_reap` | to go: TTB1 |
-| TT | `timer_interrupt` | to go: TTB1 |
-| TT | `reclaim_pass` | to go: TTB1 |
+| TT | `PROCESS_START` | OD315 (8) |
+| TT | `THREAD_SPAWN` | OD315 (8) |
+| TT | `boot` | OD315 (8) |
+| TT | `other_kernel_thread` | OD315 (8) |
+| TT | `path_200` | OD315 (8) |
+| TT | `path_201` | OD315 (8) |
+| TT | `switch_reap` | OD315 (8) |
 | KSTACK | `DEBUG_STAT` | exception 4 |
 | KSTACK | `boot` | OD328 |
 | KSTACK | `collector` | exception 2 |
@@ -581,12 +421,12 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 
 | Class | Entry points | Sites |
 |---|---|---|
-| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `with_caller`, `with_caller_opt`, `range_section`, `reclaim_section`, `large_section_asking`, `copy_section`, `in_process`, `in_process_mem`, `in_process_mem_no_table`, `enter@kernel/src/user/fence.rs`, `.obj@ksys/src/iodomain.rs`, `.obj_iommu@ksys/src/iodomain.rs` | 324 |
+| OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `with_caller`, `with_caller_opt`, `range_section`, `reclaim_section`, `large_section_asking`, `copy_section`, `in_process`, `in_process_mem`, `in_process_mem_no_table`, `enter@kernel/src/user/fence.rs`, `.obj@ksys/src/iodomain.rs`, `.obj_iommu@ksys/src/iodomain.rs` | 323 |
 | COLLECTOR | `PASS.lock@kernel/src/user/collector.rs`, `with_pass` | 4 |
 | AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 20 |
 | VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 7 |
 | PI | `PI.lock@kernel/src/thread.rs`, `PI.try_lock@kernel/src/thread.rs`, `pi_op@kernel/src/thread.rs`, `thread::pi_op`, `pi_op_changes` | 18 |
-| TT | `KERNEL.lock@kernel/src/thread.rs`, `KERNEL.try_lock@kernel/src/thread.rs`, `kernel@kernel/src/thread.rs`, `self.table.lock@kernel/src/thread.rs`, `.table@kcore/src/sched_smp.rs`, `thread::wait_until`, `wait_until@kernel/src/thread.rs` | 44 |
+| TT | `shard.lock.lock()`, `table.insert@kernel/src/thread.rs`, `tab().insert`, `table.remove_with@kernel/src/thread.rs`, `tab().for_each_locked` | 12 |
 | KSTACK | `SLOTS.lock@kernel/src/kstack.rs`, `slots@kernel/src/kstack.rs`, `KPT.lock`, `KASPACE.lock` | 23 |
 | IOMMU | `STATE.lock@riscv64/iommu.rs`, `STATE.try_lock@riscv64/iommu.rs`, `locked@riscv64/iommu.rs`, `self.get@riscv64/iommu.rs`, `.obj_iommu@ksys/src/iodomain.rs`, `.frame@ksys/src/iodomain.rs`, `.iommu@ksys/src/iodomain.rs` | 37 |
 | SLOTGROW | `self.grow.lock@klock/src/slotpool.rs` | 1 |

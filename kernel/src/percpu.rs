@@ -365,9 +365,13 @@ pub struct PerHart {
     pub transient_depth: AtomicU32,
     /// The thread this hart is running (its context's id). Written only by this hart; read by it without the big lock.
     pub running: AtomicU64,
+    /// The record of the thread this hart is running (`thread::ThreadRec`, as an address; 0 before the hart runs a thread): written by the switch beside `running` (TTB1;
+    /// `thread::pick_next`, interrupts off), so the running thread finds its own record (its binding, its observer record, its stack) with no lookup and no lock. It is valid
+    /// while the thread runs here: a record is removed only by the reap of an exited thread that has been switched away from.
+    pub running_rec: AtomicUsize,
     /// Where the running thread's saved FP and vector copies are (`thread::set_fp_bufs`, 0: none; OSP4 part 3, re-review B3): the lock-free return to
-    /// user mode (`fp::return_to_user_with`) reads them here with no lock. Written with `running` (`thread::pick_next`, under `TT`) and by
-    /// `set_fp_bufs` (under `TT`) for a thread running here; a thread's boxes are freed by the thread itself on its way out (`thread_gone`, after `set_fp_bufs` cleared them; it never returns to user
+    /// user mode (`fp::return_to_user_with`) reads them here with no lock. Written with `running` (`thread::pick_next`, which loads the incoming thread's record's copy) and by
+    /// `set_fp_bufs` for the thread that runs here (it is the thread itself that calls it, or it is parked and runs nowhere); a thread's boxes are freed by the thread itself on its way out (`thread_gone`, after `set_fp_bufs` cleared them; it never returns to user
     /// mode) or replaced for a parked thread (a debugger's write).
     pub run_fp_bufs: [AtomicUsize; 2],
     /// The thread this hart is switching away from (set just before the switch, taken by the `finish_switch` that completes it; 0:
@@ -426,7 +430,7 @@ pub struct PerHart {
     /// space of a newer generation.
     pub asid_seen: AtomicU64,
     /// The thread and the address-space tag (generation and ASID, packed) whose `UserBinding` this hart last wrote (L19): the full path's return writes it
-    /// only when either changes, so a syscall that returns to the same thread under the same tag does not take the thread table.
+    /// only when either changes, so a syscall that returns to the same thread under the same tag reads the thread's own record, no lock.
     pub bound_tid: AtomicU64,
     pub bound_tag: AtomicU64,
     /// This hart's cache of free frames (L16): touched only by this hart with interrupts off.
@@ -597,6 +601,7 @@ impl PerHart {
             acct_path: AtomicU32::new(0),
             transient_depth: AtomicU32::new(0),
             running: AtomicU64::new(0),
+            running_rec: AtomicUsize::new(0),
             run_fp_bufs: [AtomicUsize::new(0), AtomicUsize::new(0)],
             prev: AtomicU64::new(0),
             need_resched: AtomicBool::new(false),
