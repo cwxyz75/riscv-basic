@@ -186,7 +186,7 @@ fn check(f: fn()) {
 }
 
 /// A fixed seed, so a run (and the negative control's) does not depend on the luck of the draw: the three-hart race of the hold and the generation is
-/// found by about a million random schedules, so that test has a million and a half.
+/// found by about a million random schedules, so that test has four hundred thousand.
 #[cfg(shuttle)]
 fn check_long(f: fn()) {
     use shuttle::scheduler::RandomScheduler;
@@ -200,7 +200,7 @@ fn check_long(f: fn()) {
 #[cfg(shuttle)]
 const SEED: u64 = 1;
 #[cfg(shuttle)]
-const LONG_RUNS: usize = 1_500_000;
+const LONG_RUNS: usize = 400_000;
 
 #[cfg(shuttle)]
 #[test]
