@@ -16041,17 +16041,25 @@ fn thread_interrupt_ends_an_object_wait() -> Outcome {
     // (MLK follow-up, smoke run 48292281023: the wait sleeps on the quiet path, the interrupt ends the sleep, and the call is made again from the start on the full
     // path, which must not read the record the hart published for whatever ran on it before the sleep, a process that may be gone: the kernel marks the hart
     // for that call, and `debug_stat` 356 counts the calls it marked)
-    let after_sleep = sys::debug_stat(356);
-    ensure_eq!(
-        intr_run(0, false)?,
-        INTERRUPTED,
-        "an object_wait returns INTERRUPTED"
-    );
+    // (the wait is a hot call only while no gate of the quiet path is up (a thread interrupt pending anywhere, a suspended thread, a notice owed), so a few tries: each
+    // must end INTERRUPTED; a try in which the call fell back to the full path (`debug_stat` 339) must have been counted by 356, since it had slept)
+    let mut fell_any = 0;
+    for _ in 0..10 {
+        let (fell, slept) = (sys::debug_stat(339), sys::debug_stat(356));
+        ensure_eq!(
+            intr_run(0, false)?,
+            INTERRUPTED,
+            "an object_wait returns INTERRUPTED"
+        );
+        let (fell, slept) = (sys::debug_stat(339) - fell, sys::debug_stat(356) - slept);
+        if slept > 0 {
+            return Ok(());
+        }
+        fell_any += fell;
+    }
     ensure!(
-        sys::debug_stat(356) > after_sleep,
-        "the call that began quietly, slept and ended on the full path read no hart record: {} then {}",
-        after_sleep,
-        sys::debug_stat(356)
+        fell_any == 0,
+        "{fell_any} hot calls fell back to the full path in ten tries and none of them was counted as a call that slept first"
     );
     Ok(())
 }

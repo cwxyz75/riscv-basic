@@ -1642,6 +1642,14 @@ pub(super) fn user_trap_inner(frame: &mut crate::trap::TrapFrame) {
 /// A system call instruction from user mode.
 #[inline(never)]
 fn user_syscall(frame: &mut crate::trap::TrapFrame) {
+    // (taken first, on the hart the trap is on, before anything of the call can switch and whatever the checks below say: a hot call that slept and fell back
+    // says so, `quiet_call_moved`)
+    let moved = crate::percpu::this()
+        .quiet_moved
+        .swap(false, Ordering::Relaxed);
+    if moved {
+        QUIET_FALLBACKS_AFTER_SLEEP.fetch_add(1, Ordering::Relaxed);
+    }
     // AB8: the system call instruction is allowed only inside the system library; anywhere else it is an illegal instruction, and the
     // process ends (or its exception port hears of it)
     if !call_from_library_of_thread(frame.pc()) {
@@ -1658,13 +1666,6 @@ fn user_syscall(frame: &mut crate::trap::TrapFrame) {
     crate::percpu::this()
         .call_windows
         .store(0, Ordering::Relaxed);
-    // (taken here, on the hart the trap is on, before anything of the call can switch: a hot call that slept and fell back says so, `quiet_call_moved`)
-    let moved = crate::percpu::this()
-        .quiet_moved
-        .swap(false, Ordering::Relaxed);
-    if moved {
-        QUIET_FALLBACKS_AFTER_SLEEP.fetch_add(1, Ordering::Relaxed);
-    }
     syscall(frame, moved);
     // (MM9) a kernel copy found a page of a pager's VMO missing: wait for it here, with no lock held
     pager_after_call(frame);
