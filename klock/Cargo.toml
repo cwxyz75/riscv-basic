@@ -43,3 +43,5 @@ fault-ptab-vacate-no-wait = []
 # pushed on a queue without its flag
 fault-famtab-free-early = []
 fault-famtab-queue-no-flag = []
+# (MLK3 follow-up: `tests/famtab_concurrency.rs` must FAIL with it) a consumer that looks at its queue and lowers the hint after, not before, and reads the dead count before lowering
+fault-famtab-hint-order = []

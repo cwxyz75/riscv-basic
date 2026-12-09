@@ -15,11 +15,12 @@
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test famtab_concurrency --target-dir target/shuttle
 //! and, for each negative control (each must FAIL; `make os-models-loom`, `make os-models-shuttle`):
 //!   --features fault-famtab-free-early      the last unpin of a dead family's cell frees it at once, not through the epoch
-//!   --features fault-famtab-queue-no-flag   a family is pushed on a queue without its flag, so two pushes of it put it on twice
+//!   --features fault-famtab-queue-no-flag   a family's flag is looked at and set in two steps, so two pushes of it put it on twice
+//!   --features fault-famtab-hint-order      a consumer that found its queue empty looks and reads the dead count before it lowers the hint
 #![cfg(any(loom, shuttle))]
 use kcore::sync::{AtomicBool, AtomicUsize, Ordering};
 use klock::epoch::{Config, Domain};
-use klock::famtab::{Epoch, Fam, Famtab, Hdr, Private, Queue};
+use klock::famtab::{idle_look, note_dead, Epoch, Fam, Famtab, Hdr, Private, Queue};
 use klock::{Class, Machine};
 
 #[cfg(loom)]
@@ -370,7 +371,7 @@ fn scrub_death_model() {
             // SAFETY: only this model's cells are pushed, all as queue 0 of a `Cell`.
             unsafe {
                 p.take_all::<Cell>(&q, 0);
-                p.unlink_dead::<Cell>(0, |got| {
+                p.rotate_dead::<Cell>(0, 1, |got| {
                     w.tab.release::<Cell, _>(&*w, got);
                     n += 1;
                 });
@@ -389,7 +390,7 @@ fn scrub_death_model() {
     // SAFETY: as above.
     unsafe {
         p.take_all::<Cell>(&q, 0);
-        p.unlink_dead::<Cell>(0, |got| {
+        p.rotate_dead::<Cell>(0, 8, |got| {
             w.tab.release::<Cell, _>(&*w, got);
             n += 1;
         });
@@ -401,6 +402,65 @@ fn scrub_death_model() {
     assert_eq!(n, 1, "the dead family's place is given back once");
     finish(w.clone(), &[a]);
     assert_eq!(w.frees.load(Ordering::SeqCst), 1);
+}
+
+/// The hint of a queue (MLK3 follow-up): a push raises it after the push; a consumer that finds the queue empty lowers it and then looks again
+/// (`lower_and_look`). Whatever the interleaving, a family left on the queue unserved leaves the hint up.
+fn hint_model() {
+    let w = world();
+    let q = Arc::new(Queue::new());
+    let hint = Arc::new(AtomicBool::new(true));
+    be(0);
+    let (_tag, a) = make(&w);
+    let consumer = {
+        let (w, q, hint) = (w.clone(), q.clone(), hint.clone());
+        thread::spawn(move || {
+            be(1);
+            let mut p = Private::new();
+            // SAFETY: only this model's cells are pushed, all as queue 0 of a `Cell`.
+            match unsafe { p.pop::<Cell>(&q, 0) } {
+                Some(got) => w.tab.release::<Cell, _>(&*w, got),
+                None => {
+                    idle_look(&hint, &q, &AtomicUsize::new(0));
+                }
+            }
+            p
+        })
+    };
+    assert!(q.push_hinted(cell(a), 0, &hint));
+    let p = consumer.join().unwrap();
+    assert!(
+        q.is_empty() && p.is_empty() || hint.load(Ordering::SeqCst),
+        "a family is left on the queue with the hint down"
+    );
+    // (the family is left queued or served; either way its pins end with the model)
+    let mut p = p;
+    // SAFETY: as above.
+    while let Some(got) = unsafe { p.pop::<Cell>(&q, 0) } {
+        w.tab.release::<Cell, _>(&*w, got);
+    }
+    w.tab.remove_family(cell(a));
+    w.tab.release::<Cell, _>(&*w, a);
+    w.tab.release::<Cell, _>(&*w, a);
+    finish(w.clone(), &[a]);
+}
+
+/// The dead places (MLK3 follow-up): a death while queued counts its places and raises the hint (`note_dead`); the consumer that lowers the hint and then
+/// reads the count (`idle_look`) sees the death or leaves the hint up.
+fn dead_hint_model() {
+    let q = Arc::new(Queue::new());
+    let hint = Arc::new(AtomicBool::new(true));
+    let dead = Arc::new(AtomicUsize::new(0));
+    let consumer = {
+        let (q, hint, dead) = (q.clone(), hint.clone(), dead.clone());
+        thread::spawn(move || idle_look(&hint, &q, &dead))
+    };
+    note_dead(&dead, 1, &hint);
+    let seen = consumer.join().unwrap();
+    assert!(
+        seen == 1 || hint.load(Ordering::SeqCst),
+        "a death was missed by the consumer and the hint is down"
+    );
 }
 
 /// Schedules known to show a planted fault, run before the random search (as `slot_pool_concurrency.rs`'s).
@@ -452,4 +512,14 @@ fn a_family_that_dies_queued_is_freed_after_its_queue_pin() {
 #[test]
 fn a_scrub_racing_a_death_gives_the_place_back_once() {
     explore(scrub_death_model, &[]);
+}
+
+#[test]
+fn a_push_is_never_left_with_the_hint_down() {
+    explore(hint_model, &[]);
+}
+
+#[test]
+fn a_death_is_never_left_with_the_hint_down() {
+    explore(dead_hint_model, &[]);
 }

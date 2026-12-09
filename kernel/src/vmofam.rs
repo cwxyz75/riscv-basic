@@ -37,7 +37,9 @@ use kcore::frame::Pfn;
 use kcore::job::{Jobs, JobsAt};
 use kcore::vmofam::{MemAccess, Sec};
 use kcore::Mm;
-use klock::famtab::{Epoch, Fam, Famtab, Hdr, Private, Queue, QUEUES};
+use klock::famtab::{
+    idle_look, lower_and_look, note_dead, Epoch, Fam, Famtab, Hdr, Private, Queue, QUEUES,
+};
 
 type Lock<T> = klock::Spin<T, crate::bkl::Machine>;
 type Guard<T> = klock::Guard<'static, T, crate::bkl::Machine>;
@@ -138,6 +140,11 @@ impl CellPtr {
 /// consumers (the drain on the call tails, the notices, the reclaim and swap passes) take the lock to pop; **a producer takes none** (`tell_store`).
 struct Store {
     private: [Private; QUEUES],
+    /// Dead places counted (`DEAD_PLACES`) and taken over by the scrub, not yet found by a finished sweep.
+    pending: usize,
+    /// A sweep of the notice, reclaim and swap lists is under way: the cells of each still to look at.
+    sweeping: bool,
+    sweep: [usize; QUEUES],
 }
 
 static STORE: Lock<Option<Store>> = klock::Spin::new(klock::Class::VmoStore, 0, None);
@@ -299,6 +306,9 @@ pub fn init(zero: Option<Pfn>, dma_cap: u64) {
             Private::new(),
             Private::new(),
         ],
+        pending: 0,
+        sweeping: false,
+        sweep: [0; QUEUES],
     });
     let cell = new_family().expect("the kernel's own VMO family");
     KERNEL.store(cell.0 as usize, Ordering::Release); // (its pin from `new_family` is never given back)
@@ -812,9 +822,11 @@ fn tell_store(at: CellPtr, wants: [bool; QUEUES], empty: bool, to_slot: Option<P
     // SAFETY: the caller's open section's cell: pinned, or kept by a live region, or the kernel's.
     let cell = unsafe { at.cell() };
     for (q, &want) in wants.iter().enumerate() {
-        // (a hint raised after the push, and `SeqCst`, with the consumer's clearing and look again: a push is never left with the hint down)
-        if want && QUEUE.get(q).is_some_and(|queue| queue.push(cell, q)) {
-            hint(q).store(true, Ordering::SeqCst);
+        // (the hint raised after the push, the consumer's lowering and look again: a push is never left with the hint down, `famtab::lower_and_look`)
+        if want {
+            if let Some(queue) = QUEUE.get(q) {
+                let _ = queue.push_hinted(cell, q, hint(q));
+            }
         }
     }
     if let Some(n) = to_slot {
@@ -825,10 +837,10 @@ fn tell_store(at: CellPtr, wants: [bool; QUEUES], empty: bool, to_slot: Option<P
         // the family has gone: its tag is never valid again (CNT1)
         table().remove_family(cell);
         FAMILIES.fetch_sub(1, Ordering::Relaxed);
-        if (Q_NOTICE..=Q_SWAP).any(|q| cell.hdr.queued(q)) {
-            // (its places on the queues are given back by the next drain step)
-            DEAD_QUEUED.store(true, Ordering::Release);
-            hint(Q_DRAIN).store(true, Ordering::SeqCst);
+        let places = (Q_NOTICE..=Q_SWAP).filter(|&q| cell.hdr.queued(q)).count();
+        if places != 0 {
+            // (its places on the queues are given back by the next drain steps: counted, then the drain's hint raised)
+            note_dead(&DEAD_PLACES, places, hint(Q_DRAIN));
         }
         return true;
     }
@@ -856,31 +868,105 @@ fn pop_queue(q: usize, st: &mut Store) -> Option<CellPtr> {
     if let Some(c) = pop_one(q, st) {
         return Some(c);
     }
-    let h = hint(q);
-    h.store(false, Ordering::SeqCst);
-    if QUEUE.get(q).is_some_and(|queue| !queue.is_empty()) {
-        h.store(true, Ordering::SeqCst);
+    if let Some(queue) = QUEUE.get(q) {
+        lower_and_look(hint(q), queue);
     }
     None
 }
 
-/// Families that went (their cells are dead) while on a queue: their places are given back by the next `drain_step`, which finds nothing to drain.
-static DEAD_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The places of families that went while on the notice, reclaim or swap queue (their cells are dead and wait there): counted by `tell_store`, taken over by the
+/// next drain step's scrub.
+/// A scrub has work the call tails did not do (a deferred count, a sweep under way): the idle loop finishes it (`scrub_idle`).
+static SCRUB_DUE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Give back the places dead families hold on the notice, reclaim and swap queues (`VMOSTORE` held): each queue is taken whole into its private list, and the
-/// dead cells are unlinked in place, each one's pin going (the cell is freed through the epoch when it was the last). A live family keeps its place and its flag,
-/// so one that dies right after still finds itself queued and raises `DEAD_QUEUED` again. Plain loads of headers: no write to a live family.
-fn scrub_dead(st: &mut Store) {
-    for q in [Q_NOTICE, Q_RECLAIM, Q_SWAP] {
+/// Is a scrub of the dead places waiting for an idle hart?
+pub fn scrub_due() -> bool {
+    SCRUB_DUE.load(Ordering::Acquire)
+}
+
+/// An idle hart's scrub: a drain step (`drain_step_with`) whose sweep goes ahead whatever the count of dead places. True when more is left.
+pub fn scrub_idle() -> bool {
+    drain_step_with(kcore::aspace::RANGE_STEP, true)
+}
+
+static DEAD_PLACES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The most cells one drain step's scrub looks at: the work under `VMOSTORE` with interrupts off is bounded; a sweep goes on over the next steps (the hint stays up).
+const SCRUB_BUDGET: usize = 128;
+/// Lists up to this long (all three together) are swept as soon as a place is dead; longer ones when the dead places counted are at least an eighth of them,
+/// so a sweep, which looks at every cell once, costs at most eight cells per dead place (amortised: not quadratic under create and close churn) and at most
+/// an eighth of a long list's cells are dead ones waiting. (A sweep that does come, a pass under memory pressure, pops them first.)
+const SCRUB_SMALL: usize = 64;
+
+/// Look at up to `SCRUB_BUDGET` cells of the lists under sweep (a frame of its own: KT13).
+#[inline(never)]
+fn sweep_lists(st: &mut Store) {
+    let mut budget = SCRUB_BUDGET;
+    for q in Q_NOTICE..=Q_SWAP {
+        let (Some(private), Some(left)) = (st.private.get_mut(q), st.sweep.get_mut(q)) else {
+            continue;
+        };
+        // (a pass that popped cells meanwhile left fewer than the sweep counted)
+        *left = (*left).min(private.len());
+        while budget > 0 && *left > 0 {
+            // SAFETY: as above.
+            let n = unsafe {
+                private.rotate_dead::<FamCell>(q, budget.min(*left), |a| {
+                    unpin(CellPtr(a as *const FamCell));
+                })
+            };
+            if n == 0 {
+                *left = 0;
+                break;
+            }
+            budget = budget.saturating_sub(n);
+            *left = left.saturating_sub(n);
+        }
+    }
+}
+
+/// One step of the scrub of the dead places (`VMOSTORE` held), `d` new places taken over: gives back the places dead families hold on the notice, reclaim and swap
+/// queues. Each list is taken whole, then up to `SCRUB_BUDGET` cells are looked at (`Private::rotate_dead`): a dead one is taken out and its pin goes (the cell
+/// is freed through the epoch when it was the last), a live one goes to the back with its flag as it was, so one that dies right after still finds itself queued
+/// and counts. Returns whether the sweep is not done.
+fn scrub_step(st: &mut Store, d: usize, force: bool) -> bool {
+    st.pending = st.pending.saturating_add(d);
+    if st.pending == 0 && !st.sweeping {
+        SCRUB_DUE.store(false, Ordering::Release);
+        return false;
+    }
+    let mut total = 0usize;
+    for q in Q_NOTICE..=Q_SWAP {
         let (Some(queue), Some(private)) = (QUEUE.get(q), st.private.get_mut(q)) else {
             continue;
         };
         // SAFETY: only `tell_store` pushes, each cell as queue `q` of a `FamCell`.
-        unsafe {
-            private.take_all::<FamCell>(queue, q);
-            private.unlink_dead::<FamCell>(q, |a| unpin(CellPtr(a as *const FamCell)));
+        unsafe { private.take_all::<FamCell>(queue, q) };
+        total = total.saturating_add(private.len());
+    }
+    if !st.sweeping {
+        if !force && total > SCRUB_SMALL && st.pending.saturating_mul(8) < total {
+            // (deferred: the idle loop's sweep comes, `scrub_idle`, whatever the count)
+            SCRUB_DUE.store(true, Ordering::Release);
+            return false;
+        }
+        st.sweeping = true;
+        // (the places counted from here on are the next sweep's: a family that dies after the sweep passed its cell is not forgotten)
+        st.pending = 0;
+        for q in Q_NOTICE..=Q_SWAP {
+            let n = st.private.get(q).map_or(0, Private::len);
+            if let Some(w) = st.sweep.get_mut(q) {
+                *w = n;
+            }
         }
     }
+    sweep_lists(st);
+    if st.sweep.iter().all(|&n| n == 0) {
+        st.sweeping = false;
+        SCRUB_DUE.store(st.pending != 0, Ordering::Release);
+        return false;
+    }
+    SCRUB_DUE.store(true, Ordering::Release);
+    true
 }
 
 /// The next family of queue `q`, with no hint touched (`pop_queue`, `drain_step`).
@@ -1000,6 +1086,11 @@ static DRAINS_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 /// 47849355044's fix: the empty list seen while another hart had the family popped cleared `DRAIN_PENDING` and let the closer return with its
 /// DMA pages still in the backstop).
 pub fn drain_step(budget: usize) -> bool {
+    drain_step_with(budget, false)
+}
+
+/// [`drain_step`]; with `force`, the scrub of the dead places is not deferred (an idle hart's).
+fn drain_step_with(budget: usize, force: bool) -> bool {
     let next = {
         let mut g = STORE.lock();
         let st = store(&mut g);
@@ -1014,15 +1105,19 @@ pub fn drain_step(budget: usize) -> bool {
                 if DRAINS_IN_FLIGHT.load(Ordering::Acquire) != 0 {
                     return true;
                 }
-                // (the families that went while they were on a queue give their places back: a sweep that never comes, with no memory pressure, must not
-                // keep their cells)
-                // (lowered first, then both looked at: a death or a push meanwhile raises it again, or is seen here)
-                kcore::aspace::DRAIN_PENDING.store(false, Ordering::SeqCst);
-                if DEAD_QUEUED.swap(false, Ordering::AcqRel) {
-                    scrub_dead(st);
+                // (the hint lowered, then the drain queue and the count of dead places looked at: a push or a death meanwhile raises it again, or is seen
+                // here, `famtab::idle_look`. The families that went while they were on a queue give their places back: a sweep that never comes, with no
+                // memory pressure, must not keep their cells)
+                let Some(drain_queue) = QUEUE.get(Q_DRAIN) else {
+                    return false;
+                };
+                let d = idle_look(&kcore::aspace::DRAIN_PENDING, drain_queue, &DEAD_PLACES);
+                DEAD_PLACES.fetch_sub(d, Ordering::SeqCst);
+                if scrub_step(st, d, force) {
+                    // (more to look at: the next call tail goes on)
+                    let _ = kcore::aspace::DRAIN_PENDING.swap(true, Ordering::SeqCst);
                 }
-                if QUEUE.get(Q_DRAIN).is_some_and(|queue| !queue.is_empty()) {
-                    kcore::aspace::DRAIN_PENDING.store(true, Ordering::SeqCst);
+                if !drain_queue.is_empty() {
                     return true;
                 }
                 None
