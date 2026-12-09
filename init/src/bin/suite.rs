@@ -33037,8 +33037,7 @@ fn iodomain_map_takes_windows_in_slices() -> Outcome {
 }
 
 /// MLK2 (OD312, OD315 (2)): the frames of a device domain's I/O page tables and of a DMA VMO come from the per-hart caches. This thread makes 500 `iodomain_map`
-/// and `iodomain_unmap` pairs of one page and a second thread on another hart 500 more (on one hart: this thread 1,000), each map entering an I/O page-table frame
-/// that its unmap gives back; the takes of `PALLOC` over every hart (the least of three attempts) are at most 1,000 divided by the batch and a take a hart. Then 64
+/// and `iodomain_unmap` pairs of one page and a second thread on another hart 500 more (on one hart: this thread 1,000), (a pair reuses its table frame, so this half guards against a take a call, and the frames of larger maps are the DMA creates' and the faults' business); the takes of `PALLOC` over every hart (the least of three attempts) are at most 1,000 divided by the batch and a take a hart. Then 64
 /// `vmo_create_dma_in` of 64 pages, eight alive at a time and closed (4,096 frames taken a frame at a time, `DmaBuild::step`, and given back), take it at most 4,096 divided by
 /// the batch, a take a hart and the VMOs' own index frames (under 4 batches). Before MLK2 each frame was one take.
 fn io_maps_take_palloc_only_per_batch() -> Outcome {

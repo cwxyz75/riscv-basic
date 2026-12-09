@@ -113,6 +113,9 @@ struct Leaf {
 /// nothing takes another lock and nothing allocates, so a frame may be taken under any other lock, `FRAME` and `HEAP` included.
 static PALLOC: Cell<Leaf> = klock::Spin::new(klock::Class::Palloc, 0, None);
 
+/// The leaf's free frames as of the last take of `PALLOC` (stored by [`with_leaf`] under the lock, so it is exact whenever no take is under way).
+static LEAF_FREE: AtomicUsize = AtomicUsize::new(0);
+
 /// Run `f` on the leaf under `PALLOC` (`None` before `init` made it). As the lock is released, `FRAMES_TIGHT` is brought up to date with the
 /// free count (T255, FC1), so the flag changes only under the leaf lock and after every change of the count.
 fn with_leaf<R>(f: impl FnOnce(&mut Leaf) -> R) -> Option<R> {
@@ -120,6 +123,8 @@ fn with_leaf<R>(f: impl FnOnce(&mut Leaf) -> R) -> Option<R> {
     let leaf = g.as_mut()?;
     let r = f(leaf);
     let free = leaf.palloc.free_count();
+    // (MLK2: the count is stored under the lock after every change of it, so `FrameSource::free_count` reads it with no take of `PALLOC`)
+    LEAF_FREE.store(free, Ordering::Release);
     note_tight(free);
     // (T320) the memory-pressure level's second input: the leaf's free frames above the kernel's reserve, a store of one word under `PALLOC`
     crate::ledger::PRESSURE.note_frames((free as u64).saturating_sub(crate::ledger::reserve()));
@@ -285,7 +290,8 @@ impl FrameSource for KernelLeaf {
         with_leaf(|l| l.palloc.total()).unwrap_or(0)
     }
     fn free_count(&self) -> usize {
-        with_leaf(|l| l.palloc.free_count()).unwrap_or(0)
+        // (no take of `PALLOC`: the page-table and commit checks ask on every map and commit)
+        LEAF_FREE.load(Ordering::Acquire)
     }
     fn has_order(&self, order: usize) -> bool {
         with_leaf(|l| l.palloc.has_order(order)).unwrap_or(false)
@@ -1478,6 +1484,7 @@ pub fn init() {
             .expect("room for the allocator's links"),
         records,
     });
+    with_leaf(|_| ()); // (the free count's first store)
     let mut mm = Mm {
         db: FrameDb::over(&managed_ranges, records, alloc::boxed::Box::new(KernelLeaf))
             .expect("room for the frame records"),
