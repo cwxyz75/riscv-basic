@@ -4,7 +4,7 @@
 //!   RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test pifutex_concurrency
 #![cfg(any(loom, shuttle))]
 
-use kcore::donate::Donations;
+use kcore::donate::{self, host::HostGraph};
 use kcore::pifutex::{Lock, Outcome, PiFutexes, Unlock, Word, OWNER_DIED, OWNER_MASK};
 use kcore::sync::{AtomicU64, Ordering};
 
@@ -33,21 +33,21 @@ impl Word for W {
 const KEY: (u64, u64) = (1, 0x1000);
 
 /// One bucket: the table and the graph under one lock (the kernel's bucket lock with the `PI` lock inside it).
-type Bucket = Arc<Mutex<(PiFutexes, Donations)>>;
+type Bucket = Arc<Mutex<(PiFutexes, HostGraph)>>;
 
 fn setup() -> (Bucket, W) {
-    let mut d = Donations::new();
-    d.add_thread(1, 5).unwrap(); // the owner
-    d.add_thread(2, 20).unwrap(); // the waiter
+    let mut d = HostGraph::new();
+    d.add(1, 5); // the owner
+    d.add(2, 20); // the waiter
     let word = Arc::new(AtomicU64::new(0));
     let w = W(word);
     let mut pi = PiFutexes::new();
     assert_eq!(
-        pi.lock(&mut d, &w, KEY, 1, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, KEY, 1, |_| true, true, &mut |_| {}),
         Ok(Lock::Acquired)
     );
     assert!(matches!(
-        pi.lock(&mut d, &w, KEY, 2, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, KEY, 2, |_| true, true, &mut |_| {}),
         Ok(Lock::Blocked)
     ));
     (Arc::new(Mutex::new((pi, d))), w)
@@ -62,7 +62,7 @@ fn timeout_races_unlock() {
         let mut g = b2.lock().unwrap();
         let (pi, d) = &mut *g;
         matches!(
-            pi.unlock(d, &word, KEY, 1, &mut |_| {}),
+            pi.unlock(&*d, &word, KEY, 1, &mut |_| {}),
             Ok(Unlock::Handed { to: 2, .. })
         )
     });
@@ -71,7 +71,7 @@ fn timeout_races_unlock() {
         let mut g = b.lock().unwrap();
         let (pi, d) = &mut *g;
         if pi.still_waiting(2) {
-            pi.cancel(d, 2, Some(&W(w.0.clone())), &mut |_| {});
+            pi.cancel(&*d, 2, Some(&W(w.0.clone())), &mut |_| {});
             None
         } else {
             pi.take_outcome(2)
@@ -89,7 +89,11 @@ fn timeout_races_unlock() {
         assert_eq!(outcome, None);
         assert_eq!(w.0.load(Ordering::SeqCst) & OWNER_MASK, 0);
     }
-    assert_eq!(d.eff(1), Some(5), "the owner is back at its base priority");
+    assert_eq!(
+        donate::eff(&*d, 1),
+        Some(5),
+        "the owner is back at its base priority"
+    );
     assert!(!pi.still_waiting(2));
     d.audit().unwrap();
 }
@@ -104,8 +108,11 @@ fn death_races_timeout() {
         let mut g = b2.lock().unwrap();
         let (pi, d) = &mut *g;
         let mut poison = false;
-        while let Some((donor, key)) = d.pi_donor(1) {
-            poison |= pi.owner_died_one(d, (1, donor), key, None, &mut |_| {});
+        while let Some((donor, key)) = match donate::first_donor(&*d, 1) {
+            Some((x, donate::Kind::Pi(k))) => Some((x, k)),
+            _ => None,
+        } {
+            poison |= pi.owner_died_one(&*d, (1, donor), key, None, &mut |_| {});
         }
         let mut woken = 0;
         pi.drain_wake_into(|w| woken += w.len());
@@ -118,7 +125,7 @@ fn death_races_timeout() {
         let mut g = b.lock().unwrap();
         let (pi, d) = &mut *g;
         let mut n = 0;
-        pi.cancel(d, 2, None::<&W>, &mut |c| n += c.len());
+        pi.cancel(&*d, 2, None::<&W>, &mut |_| n += 1);
         let changed = n != 0;
         changed
     };
@@ -163,7 +170,7 @@ fn giveup_races_user_unlock_and_a_new_lock() {
     let (b, w) = setup();
     {
         let mut g = b.lock().unwrap();
-        g.1.add_thread(3, 30).unwrap(); // the late waiter
+        g.1.add(3, 30); // the late waiter
     }
     let (b2, b3) = (b.clone(), b.clone());
     let (wu, wl) = (W(w.0.clone()), W(w.0.clone()));
@@ -175,7 +182,7 @@ fn giveup_races_user_unlock_and_a_new_lock() {
         // (it fell to the kernel: the unlock call, under the bucket lock)
         let mut g = b2.lock().unwrap();
         let (pi, d) = &mut *g;
-        let _ = pi.unlock(d, &wu, KEY, 1, &mut |_| {});
+        let _ = pi.unlock(&*d, &wu, KEY, 1, &mut |_| {});
         false
     });
     let late = thread::spawn(move || {
@@ -183,14 +190,14 @@ fn giveup_races_user_unlock_and_a_new_lock() {
         let (pi, d) = &mut *g;
         // (the lock call the kernel gets when the fast-path compare-and-swap of 0 to its id fails)
         matches!(
-            pi.lock(d, &wl, KEY, 3, |_| true, true, &mut |_| {}),
+            pi.lock(&*d, &wl, KEY, 3, |_| true, true, &mut |_| {}),
             Ok(Lock::Blocked)
         )
     });
     {
         let mut g = b.lock().unwrap();
         let (pi, d) = &mut *g;
-        pi.cancel(d, 2, Some(&W(w.0.clone())), &mut |_| {});
+        pi.cancel(&*d, 2, Some(&W(w.0.clone())), &mut |_| {});
     }
     let fast = unlocker.join().unwrap();
     let queued = late.join().unwrap();
@@ -213,7 +220,7 @@ fn giveup_races_user_unlock_and_a_new_lock() {
         );
     }
     d.audit().unwrap();
-    pi.audit(d).unwrap();
+    pi.audit(&*d).unwrap();
 }
 
 #[cfg(loom)]

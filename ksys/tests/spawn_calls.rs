@@ -139,7 +139,7 @@ impl W {
     /// (and so in its count of threads).
     fn spawn_registered(&mut self, rec: [u64; 7]) -> Result<ksys::Spawn, Status> {
         let mut s = self.spawn(rec)?;
-        let tid = 1000 + self.us.threads.len() as u64;
+        let tid = 1000 + self.us.parts.count() as u64;
         ksys::thread_registered_by_spawner(&mut self.us, tid, &mut s);
         Ok(s)
     }
@@ -474,12 +474,11 @@ fn a_suspended_thread_is_made_with_its_object_stopped_and_a_register_image() {
     ksys::thread_registered_by_spawner(&mut w.us, 77, &mut s);
     assert!(w
         .us
-        .suspend_of(77)
-        .is_some_and(|x| x.stopped() && x.parked()));
+        .with_suspend(77, |x| x.stopped() && x.parked())
+        .unwrap_or(false));
     assert_eq!(
-        w.us.thread(77)
-            .and_then(|t| t.initial_regs.as_deref())
-            .map(|g| g[10]),
+        w.us.with_thread(77, |t| t.initial_regs.as_deref().map(|g| g[10]))
+            .flatten(),
         Some(77),
         "a1 is the tid"
     );
@@ -509,8 +508,15 @@ fn a_resume_before_a_suspended_thread_first_runs_is_not_lost() {
     assert_eq!((tid, wake), (77, true));
     // the thread's own registration, when it first runs: the image the spawner made says that the stopped state was registered, and a resume
     // has used it up, so the thread does not make it again (the kernel's `user_thread_main` tests this)
-    assert!(w.us.thread(77).is_some_and(|t| t.initial_regs.is_some()));
-    assert!(w.us.suspend_of(77).is_none(), "not suspended again");
+    assert!(w
+        .us
+        .with_thread(77, |t| t.initial_regs.is_some())
+        .unwrap_or(false));
+    assert!(
+        w.us.with_thread(77, |t| t.suspend().is_none())
+            .unwrap_or(false),
+        "not suspended again"
+    );
 }
 
 #[test]
@@ -519,7 +525,7 @@ fn a_thread_asleep_in_the_park_at_the_return_counts_as_parked_not_blocked_in_a_c
     let mut s = w.spawn(w.plain()).unwrap();
     ksys::thread_registered_by_spawner(&mut w.us, 88, &mut s);
     // the thread is asleep in the park of a stopped process (the scheduler says "blocked"): a suspend finds it there
-    w.us.thread_mut(88).unwrap().parked = true;
+    w.us.with_thread(88, |t| t.parked = true).unwrap();
     ksys::thread_suspend(&mut w.us, 1, 5, s.handle, |_| true).unwrap();
     assert!(
         ksys::thread_state_target(&w.us, 1, 5, s.handle, true).is_ok(),
@@ -542,7 +548,7 @@ fn a_suspend_that_finds_a_thread_still_asleep_in_the_park_raises_suspended() {
     let mut w = world();
     let mut s = w.spawn(w.plain()).unwrap();
     ksys::thread_registered_by_spawner(&mut w.us, 90, &mut s);
-    w.us.thread_mut(90).unwrap().parked = true;
+    w.us.with_thread(90, |t| t.parked = true).unwrap();
     let (_, raised) = ksys::thread_suspend(&mut w.us, 1, 5, s.handle, |_| false).unwrap();
     assert!(raised, "parked at the return: stopped, SUSPENDED up");
     let (_, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle).unwrap();

@@ -140,6 +140,14 @@ The shuttle models were split the same way (2026-12-07): `models (shuttle)` (`ma
 negative controls, 15 to 30 s each) ran 7.5 to 8.5 minutes and met its 10 on slow runners (epic gate 47882776391, twice). It is now
 `models (shuttle, controls)` (`make os-models-shuttle-controls`) and `models (shuttle, runs)` (`make os-models-shuttle-runs`), about 4 minutes of
 make each on the green run 47880649327, with the same commands in the same order; `make os-models-shuttle` is their union.
+
+`models (shuttle, controls)` was split again (2026-12-09): TTB2 added six controls (the donation graph's three faults, under loom and shuttle) and the job was
+cancelled at its 10 minutes on the thread-tables epic gate (48388744066); the epic's smoke 48383449903 had it at about 7 minutes and the pull request run
+48386681150 at 8 minutes 5 seconds (27 controls at 16 to 20 s of `kcore` rebuild each, and about 1.5 minutes of set-up). The 12 controls that run on the host with
+no model checker (OSP3's sweep, the scheduler, SC2, KSC5's hart set, OF3's port and channel models) are now `models (host, controls)`
+(`make os-models-host-controls`, about 4 minutes of make); `models (shuttle, controls)` keeps the 15 loom and shuttle controls (about 5). The same commands in
+the same order, none weakened; `make os-models-shuttle` is the union of the three targets. The new job's name is `models (host, controls)` (a required-check
+ruleset needs it). `models (shuttle, runs)` ran 7 minutes 43 seconds in that run and 9 minutes 13 seconds on that split's own pull request gate (#957), so it was split too (2026-12-09): `models (shuttle, runs)` (`make os-models-shuttle-runs`: the `klock` runs and their controls, the handle table's published copy, the doorbell, the latch, the job heads, and the frame, stop, ticket, futex, idle and run-queue models; about 4 minutes of make) and `models (shuttle, runs, hot)` (`make os-models-shuttle-runs-hot`: the CPU clock, page, VMO and swap models, the IOMMU and port models, the hot lists and OSP5's hot creation, with their controls; about 4 minutes of make). The same commands in the same order, none dropped (the split is at the `fcache_concurrency` line); `make os-models-shuttle` is the union of the four targets. The new job's name is `models (shuttle, runs, hot)` (a required-check ruleset needs it).
 `models (futex)` (`make os-models-futex`, 25 rebuilds of `kcore`) was split the same way in the same change: it ran 7.5 to 10 minutes and met its
 10 in that change's own gate (run 47887355924). It is now `models (futex, attention and model)` (`make os-models-futex-model`) and
 `models (futex, requeue)` (`make os-models-futex-requeue`), about 4 and 5 minutes of make on that slow runner; `make os-models-futex` is their union.

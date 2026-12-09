@@ -117,7 +117,7 @@ jobs:
 
   # The loom and shuttle model checkers, apart from the host tests so the jobs run side by side: the loom runs here and in `models (loom, waits)`
   # and `models (loom, observers)` (as one job they ran 6 to 9.5 minutes and met its 10 on the ledger-scale smoke, so three since OD343), the
-  # model checkers' negative controls and the shuttle runs in `models (shuttle, controls)` and `models (shuttle, runs)` (together they took over
+  # model checkers' negative controls and the shuttle runs in `models (shuttle, controls)`, `models (host, controls)`, `models (shuttle, runs)` and `models (shuttle, runs, hot)` (together they took over
   # this job's 10 minutes; one shuttle job ran 7.5 to 8.5 minutes and met its 10 on slow runners, so it is two since 2026-12-07).
   models:
     needs: changes
@@ -171,8 +171,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: The timer, sweep, scheduler, hart set, CPU clock and port negative controls
+      - name: The frame, stop protocol, donation graph, timer, CPU clock and port negative controls under loom and shuttle
         run: make os-models-shuttle-controls
+
+  models-host-controls:
+    name: models (host, controls)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The sweep, scheduler, hart set, port and channel negative controls on the host
+        run: make os-models-host-controls
 
   models-shuttle-runs:
     name: models (shuttle, runs)
@@ -187,6 +201,20 @@ jobs:
         run: rustup toolchain install
       - name: OS crates under the shuttle model checker, and their negative controls
         run: make os-models-shuttle-runs
+
+  models-shuttle-runs-hot:
+    name: models (shuttle, runs, hot)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The CPU clock, page, VMO, IOMMU, port, hot list and hot creation models under the shuttle model checker, and their negative controls
+        run: make os-models-shuttle-runs-hot
 
   # The object split's model checks: OSP5's slot pool and process table (loom), OSP6's in-flight collector (loom, shuttle) and their negative
   # controls (the other model jobs were at their 10 minutes), in three jobs since the OSP7 follow-up (one job met its 10 minutes).

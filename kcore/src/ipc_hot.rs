@@ -685,6 +685,21 @@ pub fn event_signal(
     Ok(event_signal_in(v, table, ev, clear, set)?)
 }
 
+/// The thread object's SUSPENDED word raised or lowered, its observers told (`ipc::thread_set_suspended`'s code over the view).
+pub fn thread_set_suspended(v: &mut View<'_, KObj>, obj: ObjId, suspended: bool) {
+    thread_set_suspended_in(v, obj, suspended);
+}
+
+/// The process and kernel thread a thread handle that carries `need` names (`ksys::thread_target`'s lookup, over the view's cells and the caller's table).
+pub fn thread_of(
+    v: &View<'_, KObj>,
+    table: &dyn Lookup,
+    h: Handle,
+    need: Rights,
+) -> Result<(u64, Option<crate::sched::Tid>), Status> {
+    thread_of_in(v.cells(), table, h, need)
+}
+
 /// `socket_shutdown(h)` (`ipc::socket_shutdown`'s code over the view).
 pub fn socket_shutdown(
     v: &mut View<'_, KObj>,

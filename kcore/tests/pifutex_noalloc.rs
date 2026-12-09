@@ -2,7 +2,7 @@
 //! `NoMemory` with the word, the graph and the tables as they were; once a waiter is queued, hand-over, cancel and the owner's death allocate
 //! nothing (a counting allocator over a random walk).
 
-use kcore::donate::Donations;
+use kcore::donate::{self, host::HostGraph};
 use kcore::pifutex::{Lock, PiError, PiFutexes, Unlock, Word};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -59,27 +59,27 @@ impl Word for W {
 
 #[test]
 fn a_refused_reservation_leaves_the_word_and_the_tables_as_they_were() {
-    let mut d = Donations::new();
+    let mut d = HostGraph::new();
     for t in 1..=3 {
-        d.add_thread(t, 5 + t as u8).unwrap();
+        d.add(t, 5 + t as u8);
     }
     let mut pi = PiFutexes::new();
     let w = W(Cell::new(0));
     let key = (1, 0x1000);
     assert_eq!(
-        pi.lock(&mut d, &w, key, 1, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, key, 1, |_| true, true, &mut |_| {}),
         Ok(Lock::Acquired)
     );
     FAILING.with(|c| c.set(true));
-    let r = pi.lock(&mut d, &w, key, 2, |_| true, true, &mut |_| {});
+    let r = pi.lock(&d, &w, key, 2, |_| true, true, &mut |_| {});
     FAILING.with(|c| c.set(false));
     assert_eq!(r, Err(PiError::NoMemory));
     assert_eq!(w.0.get(), 1, "the WAITERS bit was not set");
-    assert!(pi.is_empty() && d.target(2).is_none());
+    assert!(pi.is_empty() && donate::target(&d, 2).is_none());
     pi.audit(&d).unwrap();
     // (and with memory the same call queues)
     assert_eq!(
-        pi.lock(&mut d, &w, key, 2, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, key, 2, |_| true, true, &mut |_| {}),
         Ok(Lock::Blocked)
     );
 }
@@ -88,9 +88,9 @@ fn a_refused_reservation_leaves_the_word_and_the_tables_as_they_were() {
 fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
     for seed in 0..60 {
         let mut rng = Rng::new(seed);
-        let mut d = Donations::new();
+        let mut d = HostGraph::new();
         for t in 1..=8u64 {
-            d.add_thread(t, (rng.below(40) + 1) as u8).unwrap();
+            d.add(t, (rng.below(40) + 1) as u8);
         }
         let mut pi = PiFutexes::new();
         let words: Vec<W> = (0..3).map(|_| W(Cell::new(0))).collect();
@@ -105,14 +105,14 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
                     if pi.still_waiting(t) {
                         continue;
                     }
-                    let _ = pi.lock(&mut d, &words[k], keys[k], t, |_| true, true, &mut |_| {});
+                    let _ = pi.lock(&d, &words[k], keys[k], t, |_| true, true, &mut |_| {});
                 }
                 2 => {
                     if pi.still_waiting(t) {
                         continue;
                     }
                     let at = allocs();
-                    let r = pi.unlock(&mut d, &words[k], keys[k], t, &mut |_| {});
+                    let r = pi.unlock(&d, &words[k], keys[k], t, &mut |_| {});
                     assert_eq!(allocs() - at, 0, "unlock {r:?}");
                     if let Ok(Unlock::Handed { to }) = r {
                         pi.take_outcome(to);
@@ -127,7 +127,7 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
                     }
                     words[k].0.set(t);
                     let at = allocs();
-                    let r = pi.unlock(&mut d, &words[k], keys[k], t, &mut |_| {});
+                    let r = pi.unlock(&d, &words[k], keys[k], t, &mut |_| {});
                     assert_eq!(allocs() - at, 0, "stale unlock {r:?}");
                     pi.drain_wake_into(|_| {});
                     // (the ended waiters take their outcomes, as the woken threads do)
@@ -140,13 +140,13 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
                     if pi.still_waiting(t) {
                         continue;
                     }
-                    while let Some((donor, key)) = d.pi_donor(t) {
+                    while let Some((donor, key)) = common::pi_donor(&d, t) {
                         let word = keys
                             .iter()
                             .position(|k| *k == key)
                             .map(|i| words[i].0.get());
                         let at = allocs();
-                        let poison = pi.owner_died_one(&mut d, (t, donor), key, word, &mut |_| {});
+                        let poison = pi.owner_died_one(&d, (t, donor), key, word, &mut |_| {});
                         assert_eq!(allocs() - at, 0, "owner_died_one");
                         if poison {
                             if let Some(i) = keys.iter().position(|k| *k == key) {
@@ -163,14 +163,14 @@ fn hand_over_cancel_and_death_allocate_nothing_once_queued() {
                     let at = allocs();
                     // (with the word found, as the kernel's give-up finds it, or without)
                     if rng.below(4) == 0 {
-                        pi.cancel(&mut d, t, None::<&W>, &mut |_| {});
+                        pi.cancel(&d, t, None::<&W>, &mut |_| {});
                     } else {
                         let kk = pi
                             .queued_key(t)
                             .and_then(|q| keys.iter().position(|x| *x == q));
                         match kk {
-                            Some(i) => pi.cancel(&mut d, t, Some(&words[i]), &mut |_| {}),
-                            None => pi.cancel(&mut d, t, None::<&W>, &mut |_| {}),
+                            Some(i) => pi.cancel(&d, t, Some(&words[i]), &mut |_| {}),
+                            None => pi.cancel(&d, t, None::<&W>, &mut |_| {}),
                         }
                     }
                     assert_eq!(allocs() - at, 0, "cancel");

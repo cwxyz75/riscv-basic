@@ -188,7 +188,7 @@ impl W {
             a,
         )?;
         // (the kernel's spawner gives the first thread its tid and registers it in the same section: that puts it in the process's set and its count)
-        let tid = 1000 + self.us.threads.len() as u64;
+        let tid = 1000 + self.us.parts.count() as u64;
         ksys::thread_registered_by_spawner(&mut self.us, tid, &mut s);
         Ok((s.token, s.prio))
     }

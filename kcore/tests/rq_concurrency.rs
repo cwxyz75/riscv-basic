@@ -27,15 +27,29 @@ struct SRqs {
 
 impl Rqs<FixedPrio> for SRqs {
     type Guard<'a> = MutexGuard<'a, HartRq<FixedPrio>>;
-    type TableGuard<'a> = MutexGuard<'a, Table>;
     fn len(&self) -> usize {
         self.rq.len()
     }
     fn lock(&self, x: usize) -> Self::Guard<'_> {
         self.rq[x].lock().unwrap()
     }
-    fn table(&self) -> Self::TableGuard<'_> {
-        self.table.lock().unwrap()
+    fn home(&self, tid: u64) -> Option<usize> {
+        self.table.lock().unwrap().get(&tid).map(|h| h.get())
+    }
+    fn count(&self) -> usize {
+        self.table.lock().unwrap().len()
+    }
+    fn tids(&self) -> Vec<u64> {
+        self.table.lock().unwrap().keys().copied().collect()
+    }
+}
+
+impl kcore::sched_smp::ModelRqs<FixedPrio> for SRqs {
+    fn insert(&self, tid: u64, home: std::sync::Arc<kcore::sched2::Home>) {
+        self.table.lock().unwrap().insert(tid, home);
+    }
+    fn remove(&self, tid: u64) {
+        self.table.lock().unwrap().remove(&tid);
     }
 }
 
@@ -279,7 +293,7 @@ fn model(steps: usize, deferred: bool, g4: bool) {
         table: Mutex::new(Table::new()),
     };
     let w = Arc::new(World {
-        s: Sched2::over(rqs),
+        s: Sched2::over_model(rqs),
         bkl: Mutex::new(()),
         exec: (0..HARTS).map(|_| AtomicU64::new(0)).collect(),
         prev: (0..HARTS).map(|_| AtomicU64::new(0)).collect(),

@@ -101,6 +101,7 @@ pub fn job_kill_next(
 pub fn thread_target(
     objs: &Kobjs,
     procs: &crate::ProcTable,
+    dir: &dyn crate::PartDir,
     me: u64,
     current: Tid,
     h: u64,
@@ -123,8 +124,9 @@ pub fn thread_target(
         },
     )?;
     let (pid, tid) = found.ok_or(Status::WrongType)?;
-    // (live: registered by its spawner and not yet ended)
-    let tid = tid.filter(|t| procs.get(&pid).is_some_and(|p| p.live_tids.contains(t)));
+    // (live: its record is in the table with its user part, made by its spawner, of this process, and it has not ended: an epoch lookup, no lock and no read of
+    // the process's set, TTB3)
+    let tid = tid.filter(|t| crate::part::with_part(dir, *t, |p| p.pid() == pid) == Some(true));
     match tid {
         Some(t) => Ok((t, pid)),
         None => Err(Status::BadState), // the thread has ended (or never started)
@@ -138,6 +140,7 @@ pub fn thread_set_sched_target(
     procs: &crate::ProcTable,
     jobs: &mut dyn JobsAt,
     me: u64,
+    dir: &dyn crate::PartDir,
     current: Tid,
     a: [u64; 6],
 ) -> Result<(Tid, u8, u8), Status> {
@@ -145,7 +148,7 @@ pub fn thread_set_sched_target(
     if !(1..=63).contains(&prio) || flags & !1 != 0 {
         return Err(Status::InvalidArgs);
     }
-    let (tid, pid) = thread_target(objs, procs, me, current, a[0], Rights::MANAGE)?;
+    let (tid, pid) = thread_target(objs, procs, dir, me, current, a[0], Rights::MANAGE)?;
     let job = procs.get(&pid).ok_or(Status::BadState)?.job;
     let max = jobs
         .at(|jl| jl.sched(job).map(|j| j.max_prio))

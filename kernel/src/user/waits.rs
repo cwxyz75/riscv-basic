@@ -601,10 +601,22 @@ fn pi_owner_ended(s: &mut UserState, (tid, pid): (Tid, u64), donor: Tid, key: Ke
 /// BAD_STATE; and it leaves the donation graph. The futexes it owned are found through its donors (a waiter's edge names the futex it waits for), one at
 /// a time and nothing collected; a thread nobody lends to is not looked up at all, and no bucket is visited for it (KSC3, PF1).
 pub(super) fn pi_thread_gone(s: &mut UserState, tid: Tid, pid: u64) {
-    // (T70, hazard 7: each turn takes the donation lock alone and lets it go before `pi_owner_ended` takes the address-space and bucket locks; a donor that
-    // left meanwhile is simply not found next time, and `owner_died_one` revokes one that did not end, so the loop ends)
-    while let Some((donor, key)) = irq::off(|| thread::pi_op(|d, _| d.pi_donor(tid))) {
-        pi_owner_ended(s, (tid, pid), donor, key);
+    // (no edge is made to or from it from here: a waiter that comes to a futex it owned meanwhile is refused, not stranded)
+    thread::pi_leaving(tid);
+    // (T70, hazard 7: each turn looks at the head of the donors' list with the nodes' locks alone and lets them go before `pi_owner_ended` takes the
+    // address-space and bucket locks; a donor that left meanwhile is simply not found next time. A donor of a PI futex is ended by `owner_died_one`, which
+    // revokes one that did not end; any other (a call's, a held-off fault's) is ended here, so the loop ends)
+    while let Some((donor, kind)) =
+        irq::off(|| thread::pi_op(|g, _| kcore::donate::first_donor(g, tid)))
+    {
+        match kind {
+            kcore::donate::Kind::Pi(key) => pi_owner_ended(s, (tid, pid), donor, key),
+            _ => irq::off(|| {
+                thread::pi_op(|g, sink| {
+                    kcore::donate::revoke_to(g, donor, tid, sink);
+                })
+            }),
+        }
     }
     thread::pi_gone(tid);
 }
@@ -755,7 +767,7 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
         let ended = any_state(|s| {
             ksys::pager::pager_wait_done(s, me)
                 || killed_in(s).is_some()
-                || (in_call && interrupted_in(s))
+                || (in_call && interrupted_now())
         });
         if ended {
             break;
@@ -891,9 +903,7 @@ pub(super) fn channel_call(a: [u64; 6]) -> Reply {
     thread::push_owed(); // (the server the request woke for a hand-off is on this hart: if the caller did not block, other harts are offered it, L24)
     locked_state(|s| {
         // (one section with the server's donation, `lend_to_reader`: after it, no donation for this call can be made)
-        if let Some(t) = s.thread_mut(me) {
-            t.call = None;
-        }
+        let _ = &s;
         thread::pi_call_end(me);
     });
     r
@@ -914,18 +924,12 @@ fn channel_call_inner(a: [u64; 6], staged: Option<ksys::Staged>) -> Reply {
             thread::current() as u64,
             a,
             staged,
-            take_interrupt_in,
+            take_interrupt,
         );
         match &sent {
             Ok(_) => {
                 // (the request is queued and this thread blocks next: the server it wakes, at the end of this section, runs on this hart, L24)
                 super::wake::ask_sync_wake();
-                debug_assert!(
-                    s.thread(thread::current())
-                        .and_then(|t| t.call)
-                        .is_some_and(|c| c.wrapping_add(1) == s.next_call),
-                    "the call began under the number its send gave it"
-                );
             }
             Err(_) => thread::pi_call_end(thread::current()),
         }
@@ -993,7 +997,7 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
                 call,
                 &mut deferred,
                 true,
-                take_interrupt_in,
+                take_interrupt,
             );
             let again = ksys::channel_call_waits_again(s, pid, call, &r, thread::now_ns());
             (r, again)
@@ -1013,12 +1017,7 @@ pub(super) fn call_reply(call: &ksys::Call) -> Reply {
             if let Some(need) = crate::bkl::section(crate::vmofam::take_need) {
                 // (the server has replied: its lend from this call ends here, so that the wait below lends to whoever it waits for, a walker, OD284)
                 let me = thread::current();
-                locked_state(|s| {
-                    if let Some(t) = s.thread_mut(me) {
-                        t.call = None;
-                    }
-                    thread::pi_call_end(me);
-                });
+                locked_state(|_| thread::pi_call_end(me));
                 match pager_wait(need, true) {
                     Ok(()) => continue,
                     Err(e) => return Err((e, None, None)),

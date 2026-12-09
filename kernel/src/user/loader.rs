@@ -313,7 +313,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         ksys::put_process(&mut s.procs, pid, process);
         // (the root job has a process now: its object's NO_PROCESSES falls, T308)
         kcore::ipc::sync_job_signals(&mut s.objs, &mut kmem::lazy_jobs(), JobId::ROOT);
-        s.reserve_thread(pid)
+        let room = s
+            .reserve_thread(pid)
             .expect("memory for the first thread's record");
         let token = new_start(s, pid, entry, stack_top, arg, None);
         if let Some(t) = s.starts.get_mut(&token) {
@@ -334,8 +335,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             rr: false,
             spawned: false,
             image: Some(image),
+            room: Some(room),
             exc_room: None, // (nothing covers a process the boot loader makes)
         };
+        let part = spawn.take_part();
         let tid = thread::spawn_boot_clocked(
             kcore::kwindow::BootKthread::FirstUser,
             "user",
@@ -343,10 +346,10 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             user_thread_main,
             token,
             clock,
+            part,
         );
         s.clocks.thread_started(clock);
         ksys::thread_registered_by_spawner(s, tid, &mut spawn);
-        thread::pi_register(tid); // (the donation graph, L23: the boot loader's thread; if no room the thread stays out of the graph)
         tid
     });
     Ok((pid, tid))

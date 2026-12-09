@@ -1,5 +1,5 @@
 //! The priority-inheritance futex (L23, SCHED-SMP-SPEC 4.8, "PI futex"): the lock word's protocol and the queue of waiters, as pure logic over a
-//! `Word` (the 64-bit word in user memory) and the donation graph (`kcore::donate`).
+//! `Word` (the 64-bit word in user memory) and the donation graph (`kcore::donate`: a node and a lock per thread, TTB2).
 //!
 //! The word: 64 bits, 8-byte aligned (OD289); 0 is free; otherwise bits 0 to 61 hold the owner's thread id, bit 62 `OWNER_DIED`, bit 63 `WAITERS`.
 //! User code locks by a compare-and-swap of 0 to its own id and unlocks by a compare-and-swap of its id to 0; either failing enters the kernel,
@@ -12,18 +12,19 @@
 //! enqueue also takes, so a waiter that arrives later sets it again: PF1), so the owner's next user-mode unlock succeeds with no call.
 //!
 //! The kernel owner's death poisons the word (`OWNER_DIED`, owner kept) and wakes every waiter, which reports BAD_STATE (`owner_died_one`, a futex
-//! at a time: the owner's donors name the futexes, `Donations::pi_donor`, so nothing looks in the buckets). The kernel never guesses a recovery.
+//! at a time: the owner's donors name the futexes, `donate::first_donor`, so nothing looks in the buckets). The kernel never guesses a recovery.
 //!
 //! The compare-and-swap loops of `lock` and `unlock` try at most [`SETTLE_TRIES`] times against a word that other harts keep changing, and then
 //! answer [`PiError::Unsettled`] (SHOULD_WAIT) before they have changed anything; `poison` gives up after as many.
 
 use crate::chunkvec::ChunkVec;
-use crate::donate::{Change, DonateError, Donations};
+use crate::donate::{self, Change, Graph, Kind};
 use crate::fmap::FMap;
 use crate::sched::Tid;
 
-/// Where the priority changes of an operation go as it makes them (the kernel applies each list under the graph's lock): nothing is collected.
-pub type Sink<'a> = &'a mut dyn FnMut(&[Change]);
+/// Where the priority changes of an operation go as it makes them (the kernel applies each to the run queues once the changed thread's lock is let go): nothing
+/// is collected.
+pub type Sink<'a> = &'a mut dyn FnMut(Change);
 
 /// The owner's thread id (bits 0 to 61).
 pub const OWNER_MASK: u64 = (1 << 62) - 1;
@@ -192,7 +193,7 @@ impl PiFutexes {
     /// The record of `key` no longer matches the word (user code stored to it outside the protocol: a plain store, a fast-path lock after an
     /// unlock that was not ours): its waiters are ended with `Died`, their donations revoked, and the record dissolved. Nothing is allocated: the
     /// waiters stay in `waiting` with their outcome, and `to_wake` has room for all of them.
-    fn dissolve(&mut self, d: &mut Donations, key: Key, sink: Sink<'_>) {
+    fn dissolve<G: Graph>(&mut self, g: &G, key: Key, sink: Sink<'_>) {
         let Some(rec) = self.recs.remove(&key) else {
             return;
         };
@@ -202,7 +203,7 @@ impl PiFutexes {
                 w.outcome = Some(Outcome::Died);
             }
             self.to_wake.push(t);
-            sink(d.revoke(t).as_slice());
+            donate::revoke(g, t, sink);
         }
     }
 
@@ -211,9 +212,9 @@ impl PiFutexes {
     /// `still_waiting`/`cancel`; the priority changes of a `Blocked` and of a stale record's dissolution go to `sink` (and `drain_wake` names the
     /// waiters that were ended). `NoMemory` is reported before the word or anything else is changed.
     #[allow(clippy::too_many_arguments)] // the word, the graph, the key, the caller, its process's threads, whether to wait, and where the changes go
-    pub fn lock<W: Word, L>(
+    pub fn lock<W: Word, L, G: Graph>(
         &mut self,
-        d: &mut Donations,
+        d: &G,
         w: &W,
         key: impl Into<Key>,
         me: Tid,
@@ -289,9 +290,9 @@ impl PiFutexes {
 
     /// `lock`'s wait: `me` joins the queue of `key` (owned by `owner`; `spare` is the queue made for it if it is the first) and lends its
     /// priority to the owner (a frame of its own: KT13).
-    fn block_on(
+    fn block_on<G: Graph>(
         &mut self,
-        d: &mut Donations,
+        d: &G,
         key: Key,
         me: Tid,
         owner: Tid,
@@ -299,15 +300,10 @@ impl PiFutexes {
         sink: Sink<'_>,
     ) -> Result<Lock, PiError> {
         self.enqueue_waiter(d, key, me, owner, spare, sink);
-        let mut ch = crate::donate::Changes::default();
-        match d.donate_pi_into(me, owner, key, &mut ch) {
-            Ok(()) => {
-                sink(ch.as_slice());
-                Ok(Lock::Blocked)
-            }
-            // (a cycle or a chain too long, a thread the graph does not know, or one already lending: the waiter leaves the queue)
-            Err(DonateError::Cycle | DonateError::TooDeep | DonateError::NoThread)
-            | Err(DonateError::AlreadyDonating) => {
+        match donate::donate(d, (me, owner), Kind::Pi(key), sink) {
+            Ok(()) => Ok(Lock::Blocked),
+            // (a cycle or a chain too long, a thread the graph does not know or that is leaving, or one already lending: the waiter leaves the queue)
+            Err(_) => {
                 self.leave_queue(me);
                 Err(PiError::BadState)
             }
@@ -315,9 +311,9 @@ impl PiFutexes {
     }
 
     /// `block_on`'s queueing of `me` on `key`.
-    fn enqueue_waiter(
+    fn enqueue_waiter<G: Graph>(
         &mut self,
-        d: &mut Donations,
+        d: &G,
         key: Key,
         me: Tid,
         owner: Tid,
@@ -346,9 +342,9 @@ impl PiFutexes {
     }
 
     /// `futex_unlock_pi` by `me`: the lock goes to the head of the queue, or the word becomes 0. Allocates nothing; the changes go to `sink`.
-    pub fn unlock<W: Word>(
+    pub fn unlock<W: Word, G: Graph>(
         &mut self,
-        d: &mut Donations,
+        d: &G,
         w: &W,
         key: impl Into<Key>,
         me: Tid,
@@ -392,10 +388,10 @@ impl PiFutexes {
     }
 
     /// `unlock`'s hand-off of `key` by `old` to `first` (at `at` in its queue; `more`: others still wait): it is granted, its donation goes, and every
-    /// other waiter's donation moves to it, in one step (`Donations::hand_over`: linear in the waiters; a frame of its own: KT13).
-    fn hand_off(
+    /// other waiter's donation moves to it, in one step (each waiter's edge ends and is made again: linear in the waiters; a frame of its own: KT13).
+    fn hand_off<G: Graph>(
         &mut self,
-        d: &mut Donations,
+        d: &G,
         key: Key,
         (old, at, first): (Tid, usize, Tid),
         more: bool,
@@ -408,11 +404,31 @@ impl PiFutexes {
         if let Some(wt) = self.waiting.get_mut(&first) {
             wt.outcome = Some(Outcome::Granted);
         }
-        let mut ch = crate::donate::Changes::default();
-        d.revoke_into(first, &mut ch);
-        sink(ch.as_slice());
-        // (each waiter's lend moves from the old owner to the new one, and the priorities are derived once from each)
-        d.hand_over(old, first, rec.waiters.iter().copied(), &mut |c| sink(c));
+        donate::revoke(d, first, sink);
+        // (each waiter's lend moves from the old owner to the new one: its edge ends and is made again, the key with it; a waiter that does not lend to the old
+        // owner is left as it is. The new owner lends to nobody, but the new edge can still be refused: between the end of the old edge and the making of the new
+        // one a maker below the waiter may have made a chain that is now too long, or the waiter is leaving. Such a waiter has no donation to the owner, which PF1
+        // does not allow of a queued waiter, so it leaves the queue and is woken with `Died` (BAD_STATE), as a waiter whose edge is refused at its lock is)
+        let mut i = 0;
+        while let Some(t) = rec.waiters.get(i).copied() {
+            if t == first {
+                i = i.saturating_add(1);
+                continue;
+            }
+            let ended =
+                donate::revoke_edge(d, t, |o| o.to == old && matches!(o.kind, Kind::Pi(_)), sink);
+            if let Some(out) = ended {
+                if donate::donate(d, (t, first), out.kind, sink).is_err() {
+                    rec.waiters.remove(i);
+                    if let Some(w) = self.waiting.get_mut(&t) {
+                        w.outcome = Some(Outcome::Died);
+                    }
+                    self.to_wake.push(t);
+                    continue;
+                }
+            }
+            i = i.saturating_add(1);
+        }
         if more {
             rec.owner = first;
         } else {
@@ -436,13 +452,7 @@ impl PiFutexes {
     /// bit with one compare-and-swap (T216 (1)): `word` is the word the caller found for the key, translated only (nothing committed), under the
     /// caller's address-space lock; `None` when it could not (the process is gone, the page is not there): the bit stays and the owner's next unlock
     /// falls to the kernel once, which finds no queue and writes 0.
-    pub fn cancel<W: Word>(
-        &mut self,
-        d: &mut Donations,
-        who: Tid,
-        word: Option<&W>,
-        sink: Sink<'_>,
-    ) {
+    pub fn cancel<W: Word, G: Graph>(&mut self, d: &G, who: Tid, word: Option<&W>, sink: Sink<'_>) {
         if !self.still_waiting(who) {
             return;
         }
@@ -450,7 +460,7 @@ impl PiFutexes {
             return;
         };
         if self.leave_queue(who) {
-            sink(d.revoke(who).as_slice());
+            donate::revoke(d, who, sink);
             if let Some(w) = word {
                 self.clear_waiters(w, key);
             }
@@ -465,15 +475,15 @@ impl PiFutexes {
             .map(|w| w.key)
     }
 
-    /// Thread `dead` has gone: the record of `key` (which it owns) ends. `donor` is the waiter of it that named the key (`Donations::pi_donor`). `word` is
+    /// Thread `dead` has gone: the record of `key` (which it owns) ends. `donor` is the waiter of it that named the key (`donate::first_donor`). `word` is
     /// the word's value now (`None` if its page is gone). The waiters end with `Died`, their donations are revoked (to `sink`) and they are in
     /// `drain_wake`. Returns whether the word is to be poisoned (`OWNER_DIED`: the word still names the dead thread or is gone); a word that names
     /// someone else is left alone (the record is dissolved). A `donor` still lending to `dead` afterwards (it left the queue meanwhile, or the record
     /// was not the dead thread's: PF1 says neither happens with the donor's edge in place) is revoked, so the loop that asks for the next donor ends.
     /// Allocates nothing.
-    pub fn owner_died_one(
+    pub fn owner_died_one<G: Graph>(
         &mut self,
-        d: &mut Donations,
+        d: &G,
         (dead, donor): (Tid, Tid),
         key: impl Into<Key>,
         word: Option<u64>,
@@ -482,16 +492,14 @@ impl PiFutexes {
         let key = key.into();
         let poison = self.end_record_of(d, dead, key, word, sink);
         // (a donor whose edge does not name this key is left to its own record: it is not this futex's waiter)
-        if d.target(donor) == Some(dead) && d.pi_key(donor) == Some(key) {
-            sink(d.revoke(donor).as_slice());
-        }
+        donate::revoke_edge(d, donor, |o| o.to == dead && o.kind == Kind::Pi(key), sink);
         poison
     }
 
     /// `owner_died_one`'s end of the record.
-    fn end_record_of(
+    fn end_record_of<G: Graph>(
         &mut self,
-        d: &mut Donations,
+        d: &G,
         dead: Tid,
         key: Key,
         word: Option<u64>,
@@ -513,7 +521,7 @@ impl PiFutexes {
                 w.outcome = Some(Outcome::Died);
             }
             self.to_wake.push(t);
-            sink(d.revoke(t).as_slice());
+            donate::revoke(d, t, sink);
         }
         true
     }
@@ -545,7 +553,7 @@ impl PiFutexes {
     /// The structure's own consistency (PF1 and the indexes), for the model tests: every queued thread is in `waiting` and in one record, no
     /// record is empty, every waiting entry without an outcome is in its record's queue, and the room `lock` keeps is there.
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (an invariant check of the tests)
-    pub fn audit(&self, d: &Donations) -> Result<(), alloc::string::String> {
+    pub fn audit<G: Graph>(&self, d: &G) -> Result<(), alloc::string::String> {
         use alloc::format;
         let mut seen: usize = 0;
         for (key, rec) in self.recs.iter() {
@@ -558,7 +566,7 @@ impl PiFutexes {
                     Some(w) if w.key == *key && w.outcome.is_none() => {}
                     _ => return Err(format!("waiter {t} of {key:?} not in the index")),
                 }
-                if d.target(t) != Some(rec.owner) {
+                if donate::target(d, t) != Some(rec.owner) {
                     return Err(format!(
                         "PF1: waiter {t} of {key:?} does not donate to owner {}",
                         rec.owner
@@ -596,10 +604,10 @@ impl PiFutexes {
 
 /// The waiter with the best effective priority now (donations that reached a waiter while it was queued count), first come among equals,
 /// and its place in the queue (a frame of its own, KT13: the queue's iterator, held by value, counted against `unlock`'s bound).
-fn best_waiter(d: &Donations, waiters: &ChunkVec<Tid>) -> Option<(usize, Tid)> {
+fn best_waiter<G: Graph>(d: &G, waiters: &ChunkVec<Tid>) -> Option<(usize, Tid)> {
     let mut best: Option<(usize, Tid, u8)> = None;
     for (i, &t) in waiters.iter().enumerate() {
-        let e = d.eff(t).unwrap_or(0);
+        let e = donate::eff(d, t).unwrap_or(0);
         if best.is_none_or(|(_, _, be)| e > be) {
             best = Some((i, t, e));
         }

@@ -105,6 +105,7 @@ BOOT = {
     ("kcore/src/observe.rs", "audit_list"),
     ("kcore/src/observe.rs", "obs_audit_waiting"),
     ("kcore/src/donate.rs", "audit"),
+    ("kcore/src/donate.rs", "add"),  # (the host tests' graph, `std-cells`: not in the kernel)
     ("kcore/src/timer.rs", "audit"),
     ("kcore/src/pifutex.rs", "audit"),
     ("kcore/src/sched.rs", "audit"),

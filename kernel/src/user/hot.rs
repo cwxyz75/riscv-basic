@@ -95,6 +95,10 @@ pub fn is_hot(n: usize) -> bool {
             | nr::PORT_QUEUE
             | nr::PORT_WAIT_MANY
             | nr::OBJECT_WAIT
+            // (TTB3: the thread calls, which take no object lock: the target's own part, and the thread object's own lock)
+            | nr::THREAD_SUSPEND
+            | nr::THREAD_RESUME
+            | nr::THREAD_INTERRUPT
             // (OSP7: a timer's arming on the monotonic clock)
             | nr::TIMER_SET
             // (OSP5: creation and the last close with no `OBJ0`)
@@ -130,7 +134,7 @@ struct Ctx {
 impl Ctx {
     /// Has the process been marked (killed, stopped, a thread suspended) since the call began, or a thread interrupted?
     fn disturbed(&self) -> bool {
-        self.aspace.attention().load() != self.seen || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
+        self.aspace.attention().load() != self.seen || thread::interrupt_pending_own()
     }
 }
 
@@ -152,8 +156,8 @@ fn enter() -> Option<Ctx> {
     // (the word this hart last saw, **before** the flags: a kill, stop or suspend marks its state and then moves the word, as `futex_wait_quiet` reads it)
     let seen = me.attention_seen.load(Ordering::SeqCst);
     if aspace.attention().load() != seen
-        || SUSPEND_STATES.load(Ordering::Acquire) != 0
-        || INTERRUPT_FLAGS.load(Ordering::Acquire) != 0
+        || thread::stop_owed_own()
+        || thread::interrupt_pending_own()
         || crate::percpu::owed(|_, o| o.is_pending())
         || kcore::aspace::NOTICE_PENDING.load(Ordering::Acquire)
     {
@@ -286,6 +290,14 @@ fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         nr::PORT_QUEUE => port_queue_hot(cx, ans, a),
         nr::PORT_WAIT_MANY => port_wait_hot(cx, ans, a),
         nr::OBJECT_WAIT => object_wait_hot(cx, ans, a),
+        _ => run_rest(cx, ans, n, a),
+    }
+}
+
+/// `run`'s other calls (a frame of its own, KT13: each arm's answer is a temporary of 64 bytes in the frame).
+#[inline(never)]
+fn run_rest(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
+    match n {
         nr::HANDLE_CLOSE => close_hot(cx, ans, Handle(a[0])),
         nr::TIMER_SET => timer_set_hot(cx, ans, a),
         nr::CHANNEL_CREATE
@@ -293,7 +305,7 @@ fn run(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
         | nr::PORT_CREATE
         | nr::TIMER_CREATE
         | nr::VMO_CREATE => create_hot(cx, ans, n, a),
-        _ => Out::Fallback,
+        _ => thread_hot(cx, ans, n, a),
     }
 }
 
@@ -918,6 +930,115 @@ fn register(
     hot::wait_register(&mut v, cx.ht, h, rec, kind)
 }
 
+/// The thread a thread call names (`ksys::thread_target`'s checks, with no `UserState`): handle 0 is the calling thread; else the handle (kind THREAD, rights
+/// `MANAGE`) resolved in the caller's table with no lock beyond the object's own, and the target live: its record is in the table with a part of the
+/// handle's process that has not ended. `Err` is the call's status. A frame of its own (KT13).
+#[inline(never)]
+fn thread_named(cx: &Ctx, ans: &mut Answer, h: u64) -> Result<(Tid, u64), Status> {
+    if h == 0 {
+        return Ok((thread::current(), cx.pid));
+    }
+    let found = {
+        let _pin = klock::kdomain::pin();
+        let v = View::new(cx.shared, cx.timers, ans);
+        hot::thread_of(&v, cx.ht, Handle(h), Rights::MANAGE)?
+    };
+    let (pid, tid) = found;
+    let tid = tid.ok_or(Status::BadState)?;
+    // (live: its part is in its record, of that process, and has not ended; kernel threads have none)
+    if ksys::part::with_part(&thread::KERNEL_PARTS, tid, |p| p.pid() == pid) == Some(true) {
+        Ok((tid, pid))
+    } else {
+        Err(Status::BadState)
+    }
+}
+
+/// SUSPENDED raised or lowered on the thread's object, in one take of its lock, its observers' wakes made after (the full path's `ipc::thread_set_suspended`).
+#[inline(never)]
+fn set_suspended_hot(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId, on: bool) {
+    // (made inside the target's `THREAD` hold: nothing that needs the full path (`OBJ0`) may be in the answer, which a signal change adds none of)
+    debug_assert!(!ans.needs_full_after(), "a full-path answer under THREAD");
+    {
+        let _pin = klock::kdomain::pin();
+        let mut v = View::new(cx.shared, cx.timers, ans);
+        hot::thread_set_suspended(&mut v, obj, on);
+    }
+    deliver(cx, ans, false);
+}
+
+/// The three thread calls (a frame of its own, KT13: `run`'s is over its limit with each arm).
+#[inline(never)]
+fn thread_hot(cx: &mut Ctx, ans: &mut Answer, n: usize, a: [u64; 6]) -> Out {
+    match n {
+        nr::THREAD_SUSPEND => thread_suspend_hot(cx, ans, a),
+        nr::THREAD_RESUME => thread_resume_hot(cx, ans, a),
+        nr::THREAD_INTERRUPT => thread_interrupt_hot(cx, ans, a),
+        _ => Out::Fallback,
+    }
+}
+
+/// `thread_suspend(thread)` with no object lock (TTB3): the target's own `THREAD` for the count, the thread object's own lock for SUSPENDED, then the
+/// process's attention word moves and the harts that run a thread of it are kicked (KSC2).
+#[inline(never)]
+fn thread_suspend_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+    let (tid, pid) = match thread_named(cx, ans, a[0]) {
+        Ok(t) => t,
+        Err(e) => return Out::Done(fail(e)),
+    };
+    let blocked = thread::is_blocked(tid);
+    let r = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, blocked, &mut |obj, on| {
+        set_suspended_hot(cx, ans, obj, on)
+    });
+    match r {
+        Err(e) => Out::Done(fail(e)),
+        Ok(_) => {
+            // (KSC2: the suspend's marks are made; the word of the thread's process moves, and the harts that run a thread of it are kicked)
+            if let Some(sp) = super::proc_space(pid) {
+                crate::smp::raise_attention(sp.attention(), pid, true, || ());
+            }
+            Out::Done(Ok((None, None)))
+        }
+    }
+}
+
+/// `thread_resume(thread)` with no object lock: the count goes down under the target's `THREAD`; at 0 SUSPENDED falls in the object's own lock and a parked
+/// thread is woken, both after `THREAD` is let go.
+#[inline(never)]
+fn thread_resume_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+    let (tid, pid) = match thread_named(cx, ans, a[0]) {
+        Ok(t) => t,
+        Err(e) => return Out::Done(fail(e)),
+    };
+    let r = ksys::part_resume(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
+        set_suspended_hot(cx, ans, obj, on)
+    });
+    match r {
+        Err(e) => Out::Done(fail(e)),
+        Ok(kcore::suspend::Resumed::Still) => Out::Done(Ok((None, None))),
+        Ok(kcore::suspend::Resumed::Running { wake, .. }) => {
+            if wake {
+                super::wake::wake_id(tid);
+            }
+            Out::Done(Ok((None, None)))
+        }
+    }
+}
+
+/// `thread_interrupt(thread)` with no object lock: the target's own flag is stored, then the thread is woken by id (PK1: the sleeper prepared its park before it
+/// looked at the flag, so it sees the flag or is woken).
+#[inline(never)]
+fn thread_interrupt_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
+    let (tid, _) = match thread_named(cx, ans, a[0]) {
+        Ok(t) => t,
+        Err(e) => return Out::Done(fail(e)),
+    };
+    if thread::interrupt_thread(tid) {
+        Out::Done(Ok((None, None)))
+    } else {
+        Out::Done(fail(Status::BadState))
+    }
+}
+
 /// `object_wait(h, mask, deadline)`: the checks of the full path (the handle and WAIT, then the mask), then the stored word looked at, the wait
 /// registered (the predicate looked at again under the object's lock, PK1), the sleep with no lock, the registration forgotten; the report as
 /// `ksys::object_wait_report` makes it (TIMED_OUT, the signals; INTERRUPTED is the full path's).
@@ -984,7 +1105,7 @@ fn object_wait_loop(
             return Out::Done(Err((Status::TimedOut, Some(u64::from(seen)), None)));
         };
         if thread::now_ns() >= deadline {
-            if INTERRUPT_FLAGS.load(Ordering::Acquire) != 0 {
+            if thread::interrupt_pending_own() {
                 return Out::Fallback;
             }
             return Out::Done(Err((Status::TimedOut, Some(u64::from(seen)), None)));
@@ -1114,7 +1235,7 @@ fn port_wait_loop(
             Err(e) => return reply_of(Err(e)),
         }
         if deadline == 0 || thread::now_ns() >= deadline {
-            if deadline != 0 && INTERRUPT_FLAGS.load(Ordering::Acquire) != 0 {
+            if deadline != 0 && thread::interrupt_pending_own() {
                 return Out::Fallback;
             }
             return Out::Done(fail(Status::TimedOut));
@@ -1208,7 +1329,7 @@ fn channel_call_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         return Out::Fallback;
     };
     // (an interrupt already pending ends the call before anything is sent: the full path takes the flag)
-    if r.call.deadline != 0 && INTERRUPT_FLAGS.load(Ordering::Acquire) != 0 {
+    if r.call.deadline != 0 && thread::interrupt_pending_own() {
         return Out::Fallback;
     }
     let Some(rec) = thread::obs_rec(thread::current()) else {
@@ -1360,7 +1481,7 @@ fn call_wait_reply(
             },
         }
         if thread::now_ns() >= call.deadline {
-            if INTERRUPT_FLAGS.load(Ordering::Acquire) != 0 {
+            if thread::interrupt_pending_own() {
                 return cold();
             }
             return Out::Done(fail(Status::TimedOut));

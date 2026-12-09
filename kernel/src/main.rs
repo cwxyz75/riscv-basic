@@ -383,7 +383,7 @@ impl core::fmt::Display for Who {
         let tid = percpu::this()
             .running
             .load(core::sync::atomic::Ordering::Relaxed);
-        let Some((name, pid)) = thread::try_user_label(tid) else {
+        let Some((name, pid)) = thread::try_user_label() else {
             return Ok(());
         };
         write!(f, " [thread {tid} {name:?} of process {pid}")?;

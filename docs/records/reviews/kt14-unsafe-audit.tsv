@@ -415,3 +415,27 @@ kernel/src/kstack.rs	26ee9d2ab6a9	ok	[MLK4] this hart's slot cache, interrupts o
 kernel/src/percpu.rs	6e706f93c0be	ok	[MLK4] as the Sync impl for the slab magazines it generalises: objects is reached only through unsafe pop and push (owner hart, interrupts off), len is atomic
 kernel/src/percpu.rs	9dc45d8c00e3	ok	[MLK4] as before: the contract is stated in # Safety (owner hart, interrupts off); the only change is the limit, magazine_limit(class, N), which is at most N, so the bounds-checked get_mut still refuses past the array
 kernel/src/heap.rs	2c439abd0d4b	ok	[MLK4] large_free: this hart's run cache, interrupts off; free_direct drains through RunSide (HEAP, PALLOC) and re-enters no cache; taken also while the class-N reserve is drawn, so a reserve-paid run is repaid at once (supersedes the earlier row)
+kernel/src/thread.rs	b2ef3bdfbaa3	ok	[TTB1] reads the guard words at the lowest address of a kernel stack that exists (the running thread's own, or a runnable one's); the pages are mapped while the stack is, and the index is below the guard's words
+kernel/src/thread.rs	9f276a7b2218	ok	[TTB1] every field of a ThreadRec is immutable from the insert, an atomic, or a cell with a stated single-writer rule (ctx: the switch, TR1; user: the thread itself; stack: the shard's lock), so sharing a reference is sound
+kernel/src/thread.rs	743502f22838	ok	[TTB1] the record is made on one hart and freed by the epoch on any; its fields own no thread-bound state
+kernel/src/thread.rs	5c69a50dd08c	ok	[TTB1] UnsafeCell<T> is repr(transparent) over T, so a Box<Context> reinterpreted as a Box<UnsafeCell<Context>> has the same layout and allocation
+kernel/src/thread.rs	847ce3044d3b	ok	[TTB1] contract: the caller holds the shard's lock or reads the running thread's own record, so no reap takes the stack meanwhile
+kernel/src/thread.rs	c5b110eccb53	ok	[TTB1] reads the stack cell under that contract: the only writer (take_stack) holds the shard's lock
+kernel/src/thread.rs	7f300078bb18	ok	[TTB1] contract: the caller holds the shard's lock of the record
+kernel/src/thread.rs	6e75165aeab3	ok	[TTB1] takes the stack out under the shard's lock: no other reader or writer of the cell
+kernel/src/thread.rs	3b5a40d57870	ok	[TTB1] TAB is null or a leaked Box<ThreadTable> stored once by init and never freed
+kernel/src/thread.rs	34b33f55548b	ok	[TTB1] a non-zero running_rec is a record of the table that stays whole while this hart runs its thread (a record is reaped only when its thread has exited and been switched away from)
+kernel/src/thread.rs	61a375b2d65b	ok	[TTB1] only the thread itself writes and reads its binding, and this is that thread, running here with interrupts off
+kernel/src/thread.rs	17f403fedc42	ok	[TTB1] only the thread itself writes and reads its binding, and this is that thread, running here with interrupts off
+kernel/src/thread.rs	b20b9215a551	ok	[TTB1] inside remove_with: the shard's lock is held and the thread is dead, so nothing else takes the stack
+kernel/src/thread.rs	eeb1e7f979ff	ok	[TTB1] a negative-control kernel only: the thread takes its own stack out of its own record, which nothing reaps while it runs
+kernel/src/thread.rs	efed45c6a3e8	ok	[TTB1] for_each_locked holds the shard's lock, so no reap takes the stack meanwhile
+kernel/src/thread.rs	9b3405113cb9	ok	[TTB1] the saved context of a thread that is not running or in transit is not written; of one that is, the report says it may be stale
+kernel/src/thread.rs	b3434624c045	ok	[TTB1] for_each_locked holds the shard's lock, so no reap takes the stack meanwhile
+kernel/src/thread.rs	f7922debb06c	ok	[TTB1] a word-aligned address inside [bottom, top) of a mapped kernel stack read volatile; the stack is the record's, held under the shard's lock; a concurrent write only makes the word stale
+kernel/src/thread.rs	05b11971fdc3	ok	[TTB1] for_each_locked holds the shard's lock, so no reap takes the stack meanwhile
+kernel/src/thread.rs	776fef2ddd81	ok	[TTB1] a test hook writes the first guard word of a live stack (mapped read-write while its KStack exists), read back with volatile reads
+kernel/src/thread.rs	b9d0a5f01431	ok	[TTB1] the running thread's own record: it cannot be reaped while it runs
+kernel/src/thread.rs	b83d70f474bd	ok	[TTB1] inside remove_with: the shard lock is held and the thread never ran, so nothing else takes the stack
+kernel/src/user/calls.rs	b74b696cee62	ok	[TTB3] general_into: the read of a stopped thread saved frame, now made under the target THREAD lock with the stopped state checked again in the same hold (a resume takes that lock), so the frame is alive and mapped; the reply write of a thread whose wait just ended can still mix old and new values, a diagnostic-level race and not corruption (T241).
+kernel/src/thread.rs	4d1bd7a9ded8	ok	[TTB2] pi_slot: `Box::new_uninit` gives room for a `PiSlot`; each of the two fields is written once through `addr_of_mut!` (no reference to uninitialised memory) before `assume_init`, so the box is whole when it is returned

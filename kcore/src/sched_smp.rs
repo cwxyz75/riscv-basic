@@ -31,18 +31,19 @@ use core::ops::{Deref, DerefMut};
 /// The most harts (OD279: the hart sets are sized at boot from the device tree, at most this many).
 pub use crate::harts::MAX_HARTS;
 
-/// The thread table (the spec's `TT`): each thread's `Home`.
+/// The model tests' thread table (the spec's `TT`): each thread's `Home`. The kernel has none of this shape: its table is `klock::ttab`, read under the
+/// epoch with no lock (TTB1).
 pub type Table = BTreeMap<Tid, Arc<Home>>;
 
-/// What `Sched2` needs of the locks around the per-hart run queues (L11b). `lock(x)` takes hart `x`'s run-queue lock (class `RQ`,
-/// instance `x`); the scheduler takes two only in ascending order, and never takes `table` while it holds one. The kernel
-/// implements this with `klock::Spin`; [`Local`] with `RefCell`s, where taking a lock that is already held (a deadlock in the
-/// kernel) panics, so the single-threaded model tests check the lock choreography too.
+/// What `Sched2` needs of the locks around the per-hart run queues and of the thread table (L11b, TTB1). `lock(x)` takes hart `x`'s run-queue lock (class
+/// `RQ`, instance `x`); the scheduler takes two only in ascending order. **The table is read with no lock** (`home`, `count`, `tids`: the kernel reads its
+/// records under the epoch, SCHED-SMP-SPEC amendment of 2026-12-06 (e)): the scheduler never takes a table lock, so a switch, a wake and a reap's look
+/// at a thread take only run-queue locks. Inserting and removing records is the implementor's: the kernel does it under the shard's lock of class `TT`
+/// (`Sched2::spawn_published`, `adopt_current_published` and `reap_record` give it the places to do it in), [`Local`] under a `RefCell`.
+/// The kernel implements this with `klock::Spin`; [`Local`] with `RefCell`s, where taking a lock that is already held (a deadlock in the kernel) panics, so the
+/// single-threaded model tests check the lock choreography too.
 pub trait Rqs<N: Class> {
     type Guard<'a>: DerefMut<Target = HartRq<N>>
-    where
-        Self: 'a;
-    type TableGuard<'a>: DerefMut<Target = Table>
     where
         Self: 'a;
     fn len(&self) -> usize;
@@ -50,7 +51,22 @@ pub trait Rqs<N: Class> {
         self.len() == 0
     }
     fn lock(&self, x: usize) -> Self::Guard<'_>;
-    fn table(&self) -> Self::TableGuard<'_>;
+    /// The hart that holds `tid`'s record, or `None` when the thread is not in the table (never made, or reaped). No lock (an epoch read in the kernel). An
+    /// entry means the thread exists and is moving or being reaped as well as that it is at rest: the caller re-checks under the hart's lock.
+    fn home(&self, tid: Tid) -> Option<usize>;
+    /// How many threads the table holds (a look: diagnostics and the audit, at quiescence, count it).
+    fn count(&self) -> usize;
+    /// The ids of the threads in the table (a walk with no lock: it may miss a thread inserted or removed meanwhile).
+    fn tids(&self) -> Vec<Tid>;
+}
+
+/// A table the model tests write themselves (the kernel's is `klock::ttab`, written under its shards' locks by its own code): the convenience calls
+/// ([`Sched2::over_model`], `spawn_on`, `adopt_current_on`, `reap`) insert into and remove from it.
+pub trait ModelRqs<N: Class>: Rqs<N> {
+    /// Put `tid` in the table with its home cell.
+    fn insert(&self, tid: Tid, home: Arc<Home>);
+    /// Take `tid` out of the table.
+    fn remove(&self, tid: Tid);
 }
 
 /// The run queues of one scheduler value, for the model tests.
@@ -70,13 +86,18 @@ impl<N: Class> Local<N> {
     }
 }
 
+impl<N: Class> ModelRqs<N> for Local<N> {
+    fn insert(&self, tid: Tid, home: Arc<Home>) {
+        self.table.borrow_mut().insert(tid, home);
+    }
+    fn remove(&self, tid: Tid) {
+        self.table.borrow_mut().remove(&tid);
+    }
+}
+
 impl<N: Class> Rqs<N> for Local<N> {
     type Guard<'a>
         = RefMut<'a, HartRq<N>>
-    where
-        Self: 'a;
-    type TableGuard<'a>
-        = RefMut<'a, Table>
     where
         Self: 'a;
     fn len(&self) -> usize {
@@ -86,8 +107,14 @@ impl<N: Class> Rqs<N> for Local<N> {
     fn lock(&self, x: usize) -> Self::Guard<'_> {
         self.rq[x].borrow_mut()
     }
-    fn table(&self) -> Self::TableGuard<'_> {
-        self.table.borrow_mut()
+    fn home(&self, tid: Tid) -> Option<usize> {
+        self.table.borrow().get(&tid).map(|h| h.get())
+    }
+    fn count(&self) -> usize {
+        self.table.borrow().len()
+    }
+    fn tids(&self) -> Vec<Tid> {
+        self.table.borrow().keys().copied().collect()
     }
 }
 
@@ -248,7 +275,66 @@ impl<N: Class> Sched2<N, Local<N>> {
     /// thread running (`idle(h)` gives its id).
     pub fn new(harts: usize, make: impl Fn() -> N) -> Sched2<N, Local<N>> {
         assert!((1..=MAX_HARTS).contains(&harts), "1 to 4096 harts");
-        Sched2::over(Local::new(harts, make))
+        Sched2::over_model(Local::new(harts, make))
+    }
+}
+
+impl<N: Class, R: ModelRqs<N>> Sched2<N, R> {
+    /// The scheduler over run queues and a table of the model's own (`rqs.len()` harts), each hart's idle thread in the table.
+    pub fn over_model(rqs: R) -> Sched2<N, R> {
+        let s = Sched2::over(rqs);
+        s.publish_idles(|_, tid, home| s.rqs.insert(tid, home.clone()));
+        s
+    }
+
+    /// `adopt_current_published` for the model's table.
+    pub fn adopt_current_on(
+        &self,
+        hart: usize,
+        attr: SchedAttr,
+        affinity: Option<usize>,
+    ) -> Result<Tid, Error> {
+        let home = Arc::new(Home::new(hart));
+        self.adopt_current_published(hart, attr, affinity, &home, |tid| {
+            self.rqs.insert(tid, home.clone())
+        })
+    }
+
+    /// A new runnable thread created by code running on `caller`.
+    pub fn spawn_on(
+        &self,
+        caller: usize,
+        attr: SchedAttr,
+        affinity: Option<usize>,
+    ) -> Result<Tid, Error> {
+        self.spawn_on_clocked(caller, attr, affinity, 0)
+    }
+
+    /// `spawn_on`, the thread born with its process's CPU clock (OF2): its first charge is already added to it.
+    pub fn spawn_on_clocked(
+        &self,
+        caller: usize,
+        attr: SchedAttr,
+        affinity: Option<usize>,
+        clock: crate::cpuclock::ClockTag,
+    ) -> Result<Tid, Error> {
+        let home = Arc::new(Home::new(0));
+        self.spawn_published(
+            caller,
+            attr,
+            affinity,
+            clock,
+            &home,
+            |tid| self.rqs.insert(tid, home.clone()),
+            |tid| self.rqs.remove(tid),
+        )
+    }
+
+    /// Reap an exited thread: its record on its hart, then its entry in the model's table (the kernel does the two under a shard's lock, `reap_record`).
+    pub fn reap(&self, tid: Tid) -> Result<(), Error> {
+        self.reap_record(tid)?;
+        self.rqs.remove(tid);
+        Ok(())
     }
 }
 
@@ -286,14 +372,26 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         for h in 0..harts {
             s.lq(h).set_clock_table(s.clocks.clone());
             let tid = s.alloc_tid().expect("a counter that starts at 1");
-            let home = {
-                let mut q = s.lq(h);
-                q.adopt_idle_as(tid, h as u16);
-                q.record(tid).expect("just made").home.clone()
-            };
-            s.rqs.table().insert(tid, home);
+            s.lq(h).adopt_idle_as(tid, h as u16, Arc::new(Home::new(h)));
         }
         s
+    }
+
+    /// Hand every hart's idle thread to `publish` (hart, id, the scheduler's home cell): the implementor of [`Rqs`] puts it in its table (the model's
+    /// `Local::new` does; the kernel's boot hart does for its own and every other hart as it joins, TTB1).
+    pub fn publish_idles(&self, mut publish: impl FnMut(usize, Tid, &Arc<Home>)) {
+        for h in 0..self.harts() {
+            let tid = self.idle(h);
+            if let Some(home) = self.idle_home(h) {
+                publish(h, tid, &home);
+            }
+        }
+    }
+
+    /// The home cell of hart `h`'s idle thread (it never moves).
+    pub fn idle_home(&self, h: usize) -> Option<Arc<Home>> {
+        let tid = self.idle(h);
+        self.lq(h).record(tid).map(|r| r.home.clone())
     }
 
     /// The next thread id (a counter from 1 that never wraps: past `MAX_TID`, 2^62 - 1, the creation is refused, OD289).
@@ -359,8 +457,15 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         p <= PRIO_MAX && self.hint[x].would_run.load(Ordering::SeqCst) & (1 << p) != 0
     }
 
+    /// The hart that holds `tid`'s record, with no lock (`Rqs::home`: an epoch read in the kernel).
     fn home_of(&self, tid: Tid) -> Option<usize> {
-        self.rqs.table().get(&tid).map(|h| h.get())
+        // (the negative control: the table answers "not here" for a thread whose switch is not complete, as a lookup that missed a moving record would;
+        // the wake of it is then lost, which the models' audits must catch)
+        #[cfg(feature = "fault-home-none-moving")]
+        if self.is_in_transit(tid) {
+            return None;
+        }
+        self.rqs.home(tid)
     }
 
     /// How many threads were pulled from another hart (a counter for tests and the kernel's statistics).
@@ -884,10 +989,10 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: offline harts' idle threads are in the table
     pub fn thread_count(&self) -> usize {
         let offline = (0..self.harts()).filter(|&h| !self.is_online(h)).count();
-        self.rqs.table().len() - offline
+        self.rqs.count().saturating_sub(offline)
     }
     pub fn tids(&self) -> Vec<Tid> {
-        self.rqs.table().keys().copied().collect()
+        self.rqs.tids()
     }
 
     #[allow(clippy::indexing_slicing)] // INVARIANT: h is a hart index below the hart count
@@ -1289,43 +1394,43 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
 
     // ---- creating threads
 
-    /// Adopt the code running on `hart` (the boot thread) as a thread.
-    #[allow(clippy::expect_used)] // INVARIANT: the record was just created on this hart
-    pub fn adopt_current_on(
+    /// Adopt the code running on `hart` (the boot thread) as a thread. `home` is the scheduler's cell of the thread (made by the caller, who keeps it in
+    /// its own record of the thread: TTB1); `publish(tid)` makes the thread findable by `Rqs::home` (the kernel inserts its record under a shard's lock)
+    /// and is called once, with no run-queue lock held, before the thread's scheduler record exists.
+    pub fn adopt_current_published(
         &self,
         hart: usize,
         attr: SchedAttr,
         affinity: Option<usize>,
+        home: &Arc<Home>,
+        publish: impl FnOnce(Tid),
     ) -> Result<Tid, Error> {
         let tid = self.alloc_tid()?;
-        let home = {
-            let mut q = self.lq(hart);
-            q.adopt_current_as(tid, attr, affinity.map(|a| a as u16), hart as u16)?;
-            q.record(tid).expect("just made").home.clone()
-        };
-        self.rqs.table().insert(tid, home);
+        publish(tid);
+        self.lq(hart).adopt_current_as(
+            tid,
+            attr,
+            affinity.map(|a| a as u16),
+            hart as u16,
+            home.clone(),
+        )?;
         Ok(tid)
     }
 
-    /// A new runnable thread created by code running on `caller`.
-    #[allow(clippy::expect_used)] // INVARIANT: the record was just created on the target hart
-    pub fn spawn_on(
-        &self,
-        caller: usize,
-        attr: SchedAttr,
-        affinity: Option<usize>,
-    ) -> Result<Tid, Error> {
-        self.spawn_on_clocked(caller, attr, affinity, 0)
-    }
-
-    /// `spawn_on`, the thread born with its process's CPU clock (OF2): its first charge is already added to it.
-    #[allow(clippy::expect_used)] // INVARIANT: the record was just created on the target hart
-    pub fn spawn_on_clocked(
+    /// A new runnable thread created by code running on `caller`, **published before it can run** (TTB1, LA6's P6): `home` is the scheduler's cell of the
+    /// thread, made by the caller (it keeps one in its own record); `publish(tid)` is called once, with no run-queue lock held, after the id is chosen and
+    /// before the scheduler's record exists or is queued, so a hart that pulls or wakes the thread finds its record in the table (the kernel inserts it under
+    /// a shard's lock `TT`, which is ahead of `RQ`); `unpublish(tid)` is called if the spawn fails after that (a thread pinned to an offline hart).
+    #[allow(clippy::too_many_arguments)] // the two publish closures are the point: the table insert and its undo
+    pub fn spawn_published(
         &self,
         caller: usize,
         attr: SchedAttr,
         affinity: Option<usize>,
         clock: crate::cpuclock::ClockTag,
+        home: &Arc<Home>,
+        publish: impl FnOnce(Tid),
+        unpublish: impl FnOnce(Tid),
     ) -> Result<Tid, Error> {
         if attr.prio > PRIO_MAX || attr.prio == 0 {
             return Err(Error::BadPriority); // 0 is the idle priority: idle threads are never queued
@@ -1335,7 +1440,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         }
         let tid = self.alloc_tid()?;
         let probe = ThreadSched {
-            home: Arc::new(Home::new(0)),
+            home: home.clone(),
             tid,
             base: attr,
             eff: attr.prio,
@@ -1358,30 +1463,43 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
             class_words: [0; 4],
             park: crate::park::ParkState::Idle,
         };
-        let (target, home) = loop {
+        publish(tid);
+        let target = loop {
             let target = self.select_hart(&probe);
             let mut q = self.lq(target);
             if q.is_offline() {
                 if affinity.is_some() {
+                    drop(q);
+                    unpublish(tid);
                     return Err(Error::BadState); // (pinned to a hart that is offline)
                 }
                 continue; // (it went offline since `select_hart` looked)
             }
-            q.fresh_as(
-                tid,
-                attr,
-                State::Runnable,
-                affinity.map(|a| a as u16),
-                target as u16,
-            )?;
-            if clock != 0 {
-                q.set_pclock(tid, clock)?;
+            // (the checks above made the record valid: `fresh_as` fails only on a priority past the maximum)
+            let made = q
+                .fresh_as(
+                    tid,
+                    attr,
+                    State::Runnable,
+                    affinity.map(|a| a as u16),
+                    target as u16,
+                    home.clone(),
+                )
+                .and_then(|()| {
+                    if clock != 0 {
+                        q.set_pclock(tid, clock)
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(e) = made {
+                drop(q);
+                unpublish(tid);
+                return Err(e);
             }
             q.enqueue_runnable(tid, Enq::New);
-            break (target, q.record(tid).expect("just made").home.clone());
+            break target;
         };
-        // (the table comes after the run-queue lock: `TT` is ahead of `RQ` in the order)
-        self.rqs.table().insert(tid, home);
         self.after_enqueue(tid, target, caller);
         Ok(tid)
     }
@@ -1679,11 +1797,12 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         Ok(())
     }
 
-    pub fn reap(&self, tid: Tid) -> Result<(), Error> {
+    /// Take an exited thread's scheduler record out of its hart's queue (`NotExited` while it is not; `NoSuchThread` when it is gone). The thread's entry in
+    /// the table is the implementor's to remove: the kernel does it under the shard's lock, with this call inside it (`Tt` before `RQ`, TTB1), so a lookup
+    /// that finds the entry before it goes finds no record and answers that the thread is gone.
+    pub fn reap_record(&self, tid: Tid) -> Result<(), Error> {
         let home = self.home_of(tid).ok_or(Error::NoSuchThread)?;
-        self.lq(home).reap(tid)?;
-        self.rqs.table().remove(&tid);
-        Ok(())
+        self.lq(home).reap(tid)
     }
 
     /// Change a thread's base priority; its hart is marked (or, if it is the caller's, looks at once).
@@ -1833,7 +1952,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                 ));
             }
         }
-        let table = self.rqs.table(); // (`TT` is ahead of `RQ` in the order)
+        // (the audit runs at quiescence: no insert or remove is in flight, so the table's walk is the table)
         let qs: Vec<Hq<'_, N, R>> = (0..n).map(|x| self.lq(x)).collect();
         for (h, rq) in qs.iter().enumerate() {
             rq.audit().map_err(|e| alloc::format!("hart {h}: {e}"))?;
@@ -1842,7 +1961,7 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
         for (h, rq) in qs.iter().enumerate() {
             for t in rq.tids() {
                 seen += 1;
-                if table.get(&t).map(|x| x.get()) != Some(h) {
+                if self.rqs.home(t) != Some(h) {
                     return Err(alloc::format!(
                         "thread {t} is on hart {h} but located elsewhere"
                     ));
@@ -1861,13 +1980,14 @@ impl<N: Class, R: Rqs<N>> Sched2<N, R> {
                 }
             }
         }
-        if seen != table.len() {
-            return Err(alloc::format!("{seen} records, {} located", table.len()));
+        let located = self.rqs.count();
+        if seen != located {
+            return Err(alloc::format!("{seen} records, {located} located"));
         }
         for (h, t) in self.transit.iter().enumerate() {
             let t = t.load(Ordering::Acquire);
             if t != 0
-                && (table.get(&t).map(|x| x.get()) != Some(h)
+                && (self.rqs.home(t) != Some(h)
                     || qs[h].state(t).is_none()
                     || (qs[h].state(t) == Some(State::Runnable) && !qs[h].is_queued(t)))
             {

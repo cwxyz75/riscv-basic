@@ -159,7 +159,7 @@ fn a_fault_goes_to_the_process_channel_and_is_resolved_once() {
     ));
     exception::stop_thread(&mut w.us, 5);
     // (the thread parks as it returns to user mode)
-    let _ = w.us.suspend_of_mut(5).unwrap().return_to_user();
+    let _ = w.us.with_suspend(5, |s| s.return_to_user()).unwrap();
     let (data, handles) = w.read(ch);
     assert_eq!(data.len(), abi::exception::MESSAGE_BYTES);
     let words: Vec<u64> = data
@@ -186,7 +186,11 @@ fn a_fault_goes_to_the_process_channel_and_is_resolved_once() {
         Err(Status::BadState),
         "an exception is resolved once"
     );
-    assert!(w.us.suspend_of(5).is_none(), "the thread is released");
+    assert!(
+        w.us.with_thread(5, |t| t.suspend().is_none())
+            .unwrap_or(true),
+        "the thread is released"
+    );
 }
 
 #[test]
@@ -689,7 +693,7 @@ fn thread_resume_does_not_release_a_thread_stopped_for_an_exception() {
         None
     ));
     exception::stop_thread(&mut w.us, 5);
-    let _ = w.us.suspend_of_mut(5).unwrap().return_to_user();
+    let _ = w.us.with_suspend(5, |s| s.return_to_user()).unwrap();
     let (_, h) = w.read(ch);
     // `thread_resume` from the handler: the thread is not suspended (BAD_STATE) and stays stopped
     assert_eq!(

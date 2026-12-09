@@ -22,6 +22,9 @@ fault-insert-no-shade = []
 # Negative control (L11d): a hart never pulls work from another hart's queue. Off in every real build; the kernel's
 # `fault-skip-pull` turns it on and the test that needs the pull must then fail.
 fault-skip-pull = []
+# TTB1's negative control (`sched2_smp_model`, `sched2_kernel_walk` must FAIL with it): the table's `home` answers `None` for a thread whose record is moving (in transit),
+# so a wake of it is lost
+fault-home-none-moving = []
 # OF2's negative controls: the sequentially consistent pairs of the process CPU clocks made relaxed, and `set_cpu_alarm` not looking for a thread that moved
 # (the concurrency tests must fail with them)
 fault-cpuclock-relaxed = []
@@ -165,6 +168,13 @@ fault-commit-flush-outside-move = []
 fault-machine-note-gives-up = []
 fault-swapmap-sub-then-empty = []
 fault-commit-drain-unmarked = []
+# TTB2's negative controls (OD352). `donate_concurrency` (loom and shuttle) must fail with each: a chain walk that does not look at the generation of the edge it
+# followed (a walk that outlives an edge's end adds a contribution that no edge owns), the check of a new edge made before it is published (three makers of A to
+# B, B to C and C to A each pass and a ring survives), and two node locks taken in the caller's order, not the ascending one (two makers in opposite directions
+# deadlock).
+fault-donate-no-revalidate = []
+fault-donate-check-first = []
+fault-donate-pair-unordered = []
 
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")

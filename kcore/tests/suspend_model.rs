@@ -3,7 +3,8 @@
 //! SUSPENDED is up exactly when the count is above 0 and the thread has stopped (parked, or blocked in a call); a parked thread has a count
 //! above 0; a resume to 0 leaves nothing parked (no lost wake: the machine that acts on the answer wakes the thread); a thread whose count is
 //! 0 runs.
-use kcore::suspend::{AtReturn, Resumed, Suspend, MAX_SUSPEND};
+use kcore::suspend::{owed_entry, owed_remove, AtReturn, Resumed, Suspend, MAX_SUSPEND};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod common;
 use common::Rng;
@@ -173,4 +174,63 @@ fn the_suspend_count_never_loses_a_wake_and_raises_the_signal_exactly_when_stopp
     }
     assert_eq!(s.suspend(false), None, "the count has a limit");
     assert_eq!(s.count(), MAX_SUSPEND);
+}
+
+/// TTB3: the per-thread flag `stop_owed` (what the thread's own return and waits read with no lock, in place of the global count of suspended threads) equals
+/// "the thread has a suspend state" (`suspend.is_some()`) after every step, whatever the sequence of suspends, resumes, exceptions, returns and ends: the flag
+/// is made and cleared by `owed_entry` and `owed_remove` alone, in the same step as the slot it mirrors.
+#[test]
+fn the_stop_owed_flag_is_the_suspend_state_after_every_step() {
+    for seed in 1..=300u64 {
+        let mut rng = Rng::new(seed);
+        let mut slot: Option<Suspend> = None;
+        let owed = AtomicBool::new(false);
+        for step in 0..300 {
+            let ctx = format!("seed {seed} step {step}");
+            match rng.below(8) {
+                0 | 1 => {
+                    // thread_suspend (the state is made if there is none)
+                    let blocked = rng.below(2) == 0;
+                    let _ = owed_entry(&mut slot, &owed).suspend(blocked);
+                }
+                2 | 3 => {
+                    // thread_resume: the state goes when the count falls to 0 and no exception holds it
+                    if let Some(s) = slot.as_mut() {
+                        if let Some(Resumed::Running { .. }) = s.resume() {
+                            assert!(owed_remove(&mut slot, &owed).is_some(), "{ctx}");
+                        }
+                    }
+                }
+                4 => {
+                    // a fault: the thread stops for its exception (state made if none)
+                    let _ = owed_entry(&mut slot, &owed).stop_for_exception(false);
+                }
+                5 => {
+                    // the exception is resolved with RETRY
+                    if let Some(s) = slot.as_mut() {
+                        if let Some(Resumed::Running { .. }) = s.release_exception() {
+                            assert!(owed_remove(&mut slot, &owed).is_some(), "{ctx}");
+                        }
+                    }
+                }
+                6 => {
+                    // the return to user mode, and a block in a call
+                    if let Some(s) = slot.as_mut() {
+                        let _ = s.return_to_user();
+                        let _ = s.blocks();
+                    }
+                }
+                _ => {
+                    // the thread ends (leave): the state goes with it, whatever it was
+                    let _ = owed_remove(&mut slot, &owed);
+                    assert!(slot.is_none(), "{ctx}");
+                }
+            }
+            assert_eq!(
+                owed.load(Ordering::Acquire),
+                slot.is_some(),
+                "{ctx}: stop_owed is suspend.is_some()"
+            );
+        }
+    }
 }

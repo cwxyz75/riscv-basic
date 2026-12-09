@@ -5,8 +5,9 @@
 //! bytes too but are not heap: `Jobs::charge_frames`).
 //!
 //! * A thread (`THREAD_RECORD_BYTES`): what `thread_spawn` and the registration build here, the scheduler's record of it (`Sched2::spawn_on`,
-//!   the same pure core the kernel runs), its node in the donation graph (`Donations`), and the kernel crate's own entry, which the host cannot
-//!   build (`KERNEL_THREAD_BYTES`, held to the kernel's types by a compile-time assertion in `kernel/src/thread.rs`).
+//!   the same pure core the kernel runs), and the kernel crate's own entry, which the host cannot build and which holds the thread's node in the donation
+//!   graph (TTB2: `DonateNode`, with its lock, inside the entry; `KERNEL_THREAD_BYTES`, held to the kernel's types by a compile-time assertion in
+//!   `kernel/src/thread.rs`).
 //! * A process (`PROCESS_RECORD_BYTES`): what `process_create` builds, and the first region of its space (the map of regions' first chunk and
 //!   spare are the process's: `REGION_RECORD_BYTES` pays only for an entry's share).
 //!
@@ -179,13 +180,12 @@ fn a_threads_record_pays_for_what_it_holds() {
     )
     .unwrap();
     let sched = Sched2::new(2, FixedPrio::new);
-    let mut pi = kcore::donate::Donations::new();
     let attr = SchedAttr {
         prio: 10,
         rr: false,
     };
     let mut tid = 1000;
-    // (the first round warms the tables every kernel has from boot: the scheduler's, the donation graph's and the process's first chunks; it
+    // (the first round warms the tables every kernel has from boot: the scheduler's and the process's first chunks; it
     // is not measured)
     for (n, measured) in [
         (2u64, false),
@@ -211,8 +211,7 @@ fn a_threads_record_pays_for_what_it_holds() {
             ksys::thread_registered_by_spawner(&mut us, tid, &mut s);
             // (pinned: the worst case of the run queue's index, `PrioQueues::pinned` and `pins`, T339)
             let t = sched.spawn_on(0, attr, Some(0)).unwrap();
-            pi.reserve_thread().unwrap();
-            pi.add_thread(t, 10).unwrap();
+            let _ = t;
         }
         // (the handle table's growth is settled after the call, as the kernel does: charged to the job that holds it)
         us.procs

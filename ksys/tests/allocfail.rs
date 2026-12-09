@@ -1272,7 +1272,9 @@ fn uscenarios() -> Vec<UScenario> {
             },
             class: Class::R,
             teardown: |w| {
-                let covered = w.us.threads.get(&50).is_some_and(|t| t.exc_room.is_some());
+                let covered =
+                    w.us.with_thread(50, |t| t.exc_room.is_some())
+                        .unwrap_or(false);
                 assert!(covered, "the spawned thread has its room");
                 exc_teardown(w, 50);
             },

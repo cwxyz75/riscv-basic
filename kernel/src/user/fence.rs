@@ -22,14 +22,18 @@ pub(super) fn wait(need: kcore::aspace::PagerNeed) -> bool {
             return r;
         }
         thread::wait_deadline_private(
-            || with_state(|s| !ksys::fence::is_fenced(&s.threads, me) || killed_in(s).is_some()),
+            || {
+                with_state(|s| {
+                    !ksys::fence::is_fenced(&s.fence_links, me) || killed_in(s).is_some()
+                })
+            },
             u64::MAX,
         );
         // (woken by the walk's end, or killed: the thread leaves the walk, and its lend goes if the end has not taken it back already)
         let killed = any_state(|s| {
             irq::off(|| {
                 thread::pi_op(|d, sink| {
-                    ksys::fence::fence_leave((&mut s.threads, &mut s.walkers), d, me, sink)
+                    ksys::fence::fence_leave((&mut s.fence_links, &mut s.walkers), d, me, sink)
                 })
             });
             killed_in(s).is_some()
@@ -56,7 +60,7 @@ fn enter(me: u64, vmo: u64, ended: impl Fn() -> bool) -> Option<bool> {
         }
         let entered = irq::off(|| {
             thread::pi_op(|d, sink| {
-                ksys::fence::fence_enter((&mut s.threads, &mut s.walkers), d, (me, vmo), sink)
+                ksys::fence::fence_enter((&mut s.fence_links, &mut s.walkers), d, (me, vmo), sink)
             })
         });
         match entered {
@@ -93,7 +97,7 @@ pub(super) fn ended(vmos: &[u64]) {
             for &v in vmos {
                 let rest = batch.get_mut(n..).unwrap_or(&mut []);
                 n = n.saturating_add(ksys::fence::fence_wake(
-                    (&mut s.threads, &mut s.walkers),
+                    (&mut s.fence_links, &mut s.walkers),
                     v,
                     rest,
                 ));

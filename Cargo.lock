@@ -366,6 +366,7 @@ dependencies = [
  "kcore",
  "kfuzz-gen",
  "klock",
+ "ksys",
 ]
 
 [[package]]

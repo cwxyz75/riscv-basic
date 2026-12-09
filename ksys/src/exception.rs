@@ -125,18 +125,33 @@ fn send_offer(
     l: ExcLevel,
 ) -> bool {
     let serial = us.next_exc;
-    let UserState {
-        objs,
-        ktable,
-        threads,
-        ..
-    } = us;
-    let Some(t) = threads.get_mut(&tid) else {
+    // (the room is taken out under the thread's lock and the send runs with none held: it takes `HT` and the channel's `OBJ`, which are before `THREAD`)
+    let Some(mut room) = room_out(us, tid) else {
         return false;
     };
-    let Some(room) = t.exc_room.as_deref_mut() else {
-        return false;
-    };
+    // (P26: the pending exception is recorded before the send, so a handler that resolves it the moment it is queued finds it; a refused send takes it back)
+    us.with_thread(tid, |t| t.exc_pending = Some(serial));
+    let sent = send_from_room(us, jobs, chan, (pid, tid), (f, l, serial), &mut room);
+    if sent {
+        us.next_exc = serial.saturating_add(1);
+    } else {
+        us.with_thread(tid, |t| t.exc_pending = None);
+    }
+    room_back_in(us, jobs, tid, room);
+    sent
+}
+
+/// `send_offer`'s send, from the room taken out of the thread (a frame of its own: KT13).
+#[inline(never)]
+fn send_from_room(
+    us: &mut UserState,
+    jobs: &mut dyn JobsAt,
+    chan: abi::Handle,
+    (pid, tid): (u64, Tid),
+    (f, l, serial): (&Fault, ExcLevel, u64),
+    room: &mut ExcRoom,
+) -> bool {
+    let UserState { objs, ktable, .. } = us;
     let Some(th) = room.th else {
         return false;
     };
@@ -177,9 +192,27 @@ fn send_offer(
     // exception is resolved or its object goes, `room_refill`; what is left of it serves a NEXT)
     let _ = room.slots.pop();
     room.paid = room.paid.saturating_sub(1);
-    t.exc_pending = Some(serial);
-    us.next_exc = serial.saturating_add(1);
     true
+}
+
+/// Thread `tid`'s room, taken out of its part under its lock (`None`: a kernel thread, an ended thread, or one with no room). The caller works on it with
+/// **no** thread lock held (a room's work takes `HT` and `OBJ`, which are before `THREAD`) and puts it back with [`room_back_in`]. Everything that
+/// takes a room out runs under `OBJ0` or as the thread itself, so no second taker can find the part without it meanwhile.
+fn room_out(us: &UserState, tid: Tid) -> Option<FBox<ExcRoom>> {
+    us.with_thread(tid, |t| t.exc_room.take()).flatten()
+}
+
+/// Put a room taken out by [`room_out`] back. A thread that ended meanwhile, or that has another room now, does not take it: it is released.
+fn room_back_in(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid, room: FBox<ExcRoom>) {
+    let mut room = Some(room);
+    us.with_thread(tid, |t| {
+        if t.exc_room.is_none() {
+            t.exc_room = room.take();
+        }
+    });
+    if let Some(room) = room {
+        room_release(&mut us.objs, &mut us.ktable, jobs, room);
+    }
 }
 
 /// The exception message's five little-endian words: kind, tid, pc, address, cause (an array: nothing is allocated).
@@ -404,33 +437,42 @@ fn room_shrink(objs: &mut ipc::Kobjs, jobs: &mut dyn JobsAt, room: &mut ExcRoom,
 /// own), or to an object made now in the room promised for it. The thread's record then names that object.
 #[inline(never)]
 pub fn room_install(us: &mut UserState, tid: Tid, mut room: FBox<ExcRoom>, obj: Option<ObjId>) {
-    let UserState {
-        objs,
-        ktable,
-        threads,
-        ..
-    } = us;
-    let Some(t) = threads.get_mut(&tid) else {
+    let Some(pid) = us.pid_of(tid) else {
         // (the callers registered the thread just before, under the same lock: not reached. Were it, the room's charges would stay with its job,
         // which is the lesser fault next to giving back what the thread's end will give back too)
         debug_assert!(false, "a room installed on a thread with no record");
         return;
     };
-    let pid = t.pid;
-    if room.thread_obj {
-        room.thread_obj = false;
-        if let Some((h, o)) = ipc::thread_object_promised(objs, ktable, (pid, tid), Some(room.job))
-        {
-            room.th = Some(h);
-            t.obj = Some(o);
-        }
-    } else if let Some(o) = obj.filter(|&o| objs.retain(o)) {
-        match ktable.insert(objs, o, Rights::THREAD) {
-            Ok(h) => room.th = Some(h),
-            Err(_) => objs.release(o),
+    let mut new_obj = None;
+    // (the handles and the object are made with the thread's lock let go: `HT` and `OBJ` are before it; the part takes the result)
+    {
+        let UserState { objs, ktable, .. } = us;
+        if room.thread_obj {
+            room.thread_obj = false;
+            if let Some((h, o)) =
+                ipc::thread_object_promised(objs, ktable, (pid, tid), Some(room.job))
+            {
+                room.th = Some(h);
+                new_obj = Some(o);
+            }
+        } else if let Some(o) = obj.filter(|&o| objs.retain(o)) {
+            match ktable.insert(objs, o, Rights::THREAD) {
+                Ok(h) => room.th = Some(h),
+                Err(_) => objs.release(o),
+            }
         }
     }
-    t.exc_room = Some(room);
+    let mut room = Some(room);
+    us.with_thread(tid, |t| {
+        if let Some(o) = new_obj {
+            t.obj = Some(o);
+        }
+        // (the callers install only on a thread with no room, under `OBJ0`, as the thread's spawner or its cover: a second room cannot be there)
+        if t.exc_room.is_none() {
+            t.exc_room = room.take();
+        }
+    });
+    debug_assert!(room.is_none(), "a room installed on a thread that has one");
 }
 
 /// Give back everything a room holds (its thread ends, or the call that made it is undone): the promises and the charges of the objects it still
@@ -462,22 +504,22 @@ pub fn room_release(
 /// Is thread `tid`'s room there and ready for a delivery (an object paid for, a slot, the handle to its thread)?
 #[inline(never)]
 fn room_ready(us: &UserState, tid: Tid) -> bool {
-    us.threads
-        .get(&tid)
-        .and_then(|t| t.exc_room.as_deref())
-        .is_some_and(ready)
+    us.with_thread(tid, |t| t.exc_room.as_deref().is_some_and(ready))
+        .unwrap_or(false)
 }
 
 /// Thread `tid` has a room, made now if it had none (best effort: false when it could not be made).
 #[inline(never)]
 fn room_ensure(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid) -> bool {
-    let Some(t) = us.threads.get(&tid) else {
+    let Some((pid, obj, has)) =
+        us.with_thread(tid, |t| (t.part().pid(), t.obj, t.exc_room.is_some()))
+    else {
         return false;
     };
-    if t.exc_room.is_some() {
+    if has {
         return true;
     }
-    let (pid, obj) = (t.pid, t.obj.filter(|&o| us.objs.is_alive(o)));
+    let obj = obj.filter(|&o| us.objs.is_alive(o));
     match room_make(us, jobs, pid, obj.is_none()) {
         Ok(room) => {
             room_install(us, tid, room, obj);
@@ -491,27 +533,28 @@ fn room_ensure(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid) -> bool {
 /// next delivery uses what is left): called when an exception of the thread is resolved and when one's object goes, so the room is ready before
 /// the thread can fault again (T257). Whether it is ready for a delivery.
 pub fn room_refill(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid) -> bool {
-    let UserState {
-        objs,
-        ktable,
-        threads,
-        ..
-    } = us;
-    let Some(t) = threads.get_mut(&tid) else {
+    let Some((pid, mut obj)) = us.with_thread(tid, |t| (t.part().pid(), t.obj)) else {
         return false;
     };
-    let Some(mut room) = t.exc_room.take() else {
+    let Some(mut room) = room_out(us, tid) else {
         return false;
     };
-    refill_slots(&mut room);
-    while room.paid < room.depth && pay_object(objs, jobs, room.job).is_ok() {
-        room.paid = room.paid.saturating_add(1);
-    }
-    if room.th.is_none() {
-        refill_handle(objs, ktable, jobs, (t, tid), &mut room);
+    let had = obj;
+    {
+        let UserState { objs, ktable, .. } = &mut *us;
+        refill_slots(&mut room);
+        while room.paid < room.depth && pay_object(objs, jobs, room.job).is_ok() {
+            room.paid = room.paid.saturating_add(1);
+        }
+        if room.th.is_none() {
+            refill_handle(objs, ktable, jobs, (pid, &mut obj, tid), &mut room);
+        }
     }
     let ok = ready(&room);
-    t.exc_room = Some(room);
+    if obj != had {
+        us.with_thread(tid, |t| t.obj = obj);
+    }
+    room_back_in(us, jobs, tid, room);
     ok
 }
 
@@ -533,10 +576,10 @@ fn refill_handle(
     objs: &mut ipc::Kobjs,
     ktable: &mut kcore::handle::HandleTable,
     jobs: &mut dyn JobsAt,
-    (t, tid): (&mut crate::UThread, Tid),
+    (pid, tobj, tid): (u64, &mut Option<ObjId>, Tid),
     room: &mut ExcRoom,
 ) {
-    match t.obj.filter(|&o| objs.is_alive(o)) {
+    match tobj.filter(|&o| objs.is_alive(o)) {
         // (the thread has an object, made since the room was installed: the kernel's handle is to it, never to a second one)
         Some(o) => {
             if objs.retain(o) {
@@ -551,12 +594,12 @@ fn refill_handle(
             if let Ok((h, o)) = ipc::thread_object_create_in(
                 objs,
                 ktable,
-                t.pid,
+                pid,
                 &mut Quota::new(jobs, Payer::unpoliced(room.job)),
             ) {
                 ipc::thread_set_tid(objs, o, tid);
                 room.th = Some(h);
-                t.obj = Some(o);
+                *tobj = Some(o);
             }
         }
     }
@@ -595,28 +638,25 @@ fn cover_one(
     tid: Tid,
     target: Result<u64, kcore::job::JobId>,
 ) -> Result<(), Status> {
-    let Some(t) = us.threads.get(&tid) else {
+    let Some((pid, obj, has)) =
+        us.with_thread(tid, |t| (t.part().pid(), t.obj, t.exc_room.is_some()))
+    else {
         return Ok(());
     };
-    let (pid, obj, has) = (
-        t.pid,
-        t.obj.filter(|&o| us.objs.is_alive(o)),
-        t.exc_room.is_some(),
-    );
+    let obj = obj.filter(|&o| us.objs.is_alive(o));
     let want = levels(us, pid, Some(target)).max(1);
     if !has {
         let room = room_new(us, jobs, (pid, want), obj.is_none())?;
         room_install(us, tid, room, obj);
         return Ok(());
     }
-    let UserState { objs, threads, .. } = us;
-    match threads
-        .get_mut(&tid)
-        .and_then(|t| t.exc_room.as_deref_mut())
-    {
-        Some(room) => room_grow(objs, jobs, room, want),
-        None => Ok(()),
-    }
+    // (deepening is the room's own work on `objs` and the ledger: taken out of the part and put back)
+    let Some(mut room) = room_out(us, tid) else {
+        return Ok(());
+    };
+    let r = room_grow(&mut us.objs, jobs, &mut room, want);
+    room_back_in(us, jobs, tid, room);
+    r
 }
 
 /// The live threads a new channel on `target` covers, each with its room's depth now (0: none) (a list made with room for every live thread
@@ -634,9 +674,11 @@ fn in_reach(
     let mut cur = Reach::new(jobs, target);
     while let Some((_, p)) = next_reach(us, jobs, &mut cur) {
         for t in p.live_tids.iter() {
-            if let Some(r) = us.threads.get(t) {
+            if let Some(depth) =
+                us.with_thread(*t, |r| r.exc_room.as_deref().map_or(0, |r| r.depth))
+            {
                 if tids.len() < n {
-                    tids.push((*t, r.exc_room.as_deref().map_or(0, |r| r.depth)));
+                    tids.push((*t, depth));
                 }
             }
         }
@@ -700,62 +742,65 @@ fn uncover<'a>(
     jobs: &mut dyn JobsAt,
     tids: impl Iterator<Item = &'a (Tid, u32)>,
 ) {
-    let UserState {
-        objs,
-        ktable,
-        threads,
-        ..
-    } = us;
     for &(tid, before) in tids {
-        let Some(t) = threads.get_mut(&tid) else {
-            continue;
-        };
         if before == 0 {
-            if let Some(room) = t.exc_room.take() {
-                room_release(objs, ktable, jobs, room);
+            if let Some(room) = room_out(us, tid) {
+                room_release(&mut us.objs, &mut us.ktable, jobs, room);
             }
-            if t.obj.is_some_and(|o| !objs.is_alive(o)) {
-                t.obj = None;
-            }
-        } else if let Some(room) = t.exc_room.as_deref_mut() {
-            room_shrink(objs, jobs, room, before);
+            let UserState { objs, .. } = &*us;
+            us.with_thread(tid, |t| {
+                if t.obj.is_some_and(|o| !objs.is_alive(o)) {
+                    t.obj = None;
+                }
+            });
+        } else if let Some(mut room) = room_out(us, tid) {
+            room_shrink(&mut us.objs, jobs, &mut room, before);
+            room_back_in(us, jobs, tid, room);
         }
     }
 }
 
 /// The thread of an exception is stopped (its suspend count goes up and SUSPENDED is raised when it parks): the faulting thread calls this
-/// after `deliver` took the exception.
+/// **before** `deliver` sends the exception (P26).
 pub fn stop_thread(us: &mut UserState, tid: Tid) {
-    if let Some(s) = us.suspend_entry(tid) {
-        let _ = s.stop_for_exception(false);
-    }
+    us.with_thread(tid, |t| {
+        let _ = t.suspend_entry().stop_for_exception(false);
+    });
 }
 
-/// Let the thread of a retried exception go: its suspend count falls; returns whether it is parked and to be woken.
-fn release_thread(us: &mut UserState, pid: u64, tid: Tid) -> bool {
-    if let Some(t) = us.threads.get_mut(&tid) {
-        t.exc_pending = None;
-    }
-    let Some(s) = us.suspend_of_mut(tid) else {
-        return false;
-    };
-    match s.release_exception() {
-        Some(kcore::suspend::Resumed::Running { clear, wake }) => {
-            us.suspend_remove(tid);
-            if clear {
-                if let Some(obj) = us
-                    .threads
-                    .get(&tid)
-                    .filter(|t| t.pid == pid)
-                    .and_then(|t| t.obj)
-                {
-                    ipc::thread_set_suspended(&mut us.objs, obj, false);
-                }
-            }
-            wake
+/// `stop_thread` undone: no handler took the exception (the thread is about to end).
+pub fn unstop_thread(us: &mut UserState, tid: Tid) {
+    us.with_thread(tid, |t| {
+        let released = t.suspend_mut().and_then(|s| s.release_exception());
+        if released.is_some() && !t.suspend().is_some_and(|s| s.active()) {
+            t.suspend_remove();
         }
-        _ => false,
-    }
+    });
+}
+
+/// Let the thread of a retried exception go: its suspend count falls; returns whether it is parked and to be woken. SUSPENDED falls through the thread's
+/// object's own lock inside the same `THREAD` hold (`THREAD` before `OBJ`: legal), so the word and the state change as one.
+fn release_thread(us: &mut UserState, pid: u64, tid: Tid) -> bool {
+    let parts = us.parts;
+    let objs = &mut us.objs;
+    // (SUSPENDED falls inside the thread's own hold, as `part_resume`'s does)
+    let r = crate::part::with_thread(parts, tid, |t| {
+        t.exc_pending = None;
+        let s = t.suspend_mut()?;
+        match s.release_exception() {
+            Some(kcore::suspend::Resumed::Running { clear, wake }) => {
+                t.suspend_remove();
+                if clear {
+                    if let Some(obj) = t.obj.filter(|_| t.part().pid() == pid) {
+                        ipc::thread_set_suspended(objs, obj, false);
+                    }
+                }
+                Some(wake)
+            }
+            _ => None,
+        }
+    });
+    r.flatten().unwrap_or(false)
 }
 
 fn alive(p: Option<&Process>) -> bool {
@@ -765,7 +810,7 @@ fn alive(p: Option<&Process>) -> bool {
 /// Is `e` the exception its thread is stopped for, in a process that lives?
 fn current(us: &UserState, e: &ExceptionObj) -> bool {
     alive(us.procs.get(&e.pid).map(|p| &**p))
-        && us.threads.get(&e.tid).and_then(|t| t.exc_pending) == Some(e.serial)
+        && us.with_thread(e.tid, |t| t.exc_pending).flatten() == Some(e.serial)
 }
 
 /// Act on a decision for exception `e` (not yet resolved, its process alive).

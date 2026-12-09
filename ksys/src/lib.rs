@@ -38,6 +38,7 @@ pub use spaces::{
     call_spaces, clone_source, spawn_target, start_target, Held, Owners, SpaceNeed, Spaces,
 };
 pub mod fence;
+pub mod part;
 mod state;
 pub mod swap;
 mod thread;
@@ -55,6 +56,9 @@ pub use lifecycle::{
     job_kill_begin, job_kill_next, job_set_sched, kill_target, stop_target,
     thread_set_sched_target, thread_target,
 };
+#[cfg(feature = "host")]
+pub use part::HostParts;
+pub use part::{Locked, PartDir, PendingRegs, UThread, UserPart};
 pub use proc::{
     lib_map, lib_unmap, map_info_begin, map_info_count, map_info_finish, place_anywhere, proc_call,
     proc_call_prebuilt, process_protect_begin, process_protect_end, process_protect_step,
@@ -68,13 +72,12 @@ pub use proc::{
     REPLACE_RESTARTS, TABLE_CHUNK_PAGES,
 };
 pub use state::{
-    host_cells, host_kobjs, set_interrupt_in, PendingRegs, ThreadStart, Threads, UThread, Unit,
-    UserState,
+    host_cells, host_kobjs, FenceLink, FenceLinks, Left, ThreadStart, Unit, UserState,
 };
 pub use thread::{
-    charge_thread, clamp_prio, credit_thread, initial_general, new_start, process_start,
-    process_start_record, process_start_sections, thread_at_return, thread_blocks,
-    thread_is_suspended, thread_registered_by_spawner, thread_resume, thread_spawn,
+    charge_thread, clamp_prio, credit_thread, initial_general, new_start, part_resume,
+    part_suspend, process_start, process_start_record, process_start_sections, thread_at_return,
+    thread_blocks, thread_is_suspended, thread_registered_by_spawner, thread_resume, thread_spawn,
     thread_spawn_record, thread_spawn_sections, thread_state_target, thread_stop_pending,
     thread_suspend, thread_suspend_forget, thread_unparked, total_threads, Spawn, SpawnRecord,
     StartRecord, KSTACK_PAGES,
