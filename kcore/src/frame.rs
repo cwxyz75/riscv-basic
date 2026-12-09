@@ -304,7 +304,7 @@ impl Record {
 }
 
 /// Where the database takes its frames from and gives them back to (T271): the leaf allocator. Allocation-free, every call; the kernel's
-/// takes the leaf lock (`PALLOC`) for each.
+/// takes the leaf lock (`PALLOC`) for each block above order 0 and, for order 0, once per batch of a hart's frame cache (MLK2, `order0_counted`).
 pub trait FrameSource: Send {
     /// A block of `2^order` frames (`None`: none free).
     fn alloc(&mut self, order: usize) -> Option<Pfn>;
@@ -333,6 +333,12 @@ pub trait FrameSource: Send {
     /// change in one interrupts-off stretch, which the frame ledger's audit (J6) holds. The default does nothing.
     fn op_end(&mut self, took: bool, delta: i64) {
         let _ = (took, delta);
+    }
+    /// Do the order-0 frames of this source pass through a per-hart cache (MLK2, OD315 (2))? Then `alloc(0)` hands out a frame whose record **already has count 1**
+    /// (the cache holds it so: `crate::palloc::CacheLeaf`), and `free(_, 0)` takes one whose count the database has put back to 1, which the cache keeps. The default
+    /// is a source that lists a frame free with no count (the host's own allocator, `alloc_contiguous`'s blocks, and every order above 0).
+    fn order0_counted(&self) -> bool {
+        false
     }
 }
 
@@ -594,9 +600,17 @@ impl FrameDb {
         let src = source.get_mut();
         // (one frame operation, as `alloc_contiguous`)
         let took = src.op_begin();
+        let counted = src.order0_counted();
         let got = src.alloc(0);
         if let Some(pfn) = got {
-            let held = record_in(spans, records, pfn).is_ok_and(Record::hold_sole);
+            // (a frame from a per-hart cache has its one reference already: the count is the cache's, handed on to the first holder)
+            let held = record_in(spans, records, pfn).is_ok_and(|r| {
+                if counted {
+                    r.refs() == 1
+                } else {
+                    r.hold_sole()
+                }
+            });
             debug_assert!(held, "frame {pfn} came from the allocator with references");
         }
         src.op_end(took, i64::from(got.is_some()));
@@ -628,6 +642,9 @@ impl FrameDb {
         // (the count may have risen since `dec_shared` saw 1: `dec` takes it down by one whatever it is now)
         let freed = r.dec();
         if freed == Ok(true) {
+            // (a source that keeps its frames in a per-hart cache keeps them at count 1: nobody can name this frame, its last holder just let it go)
+            let kept = !src.order0_counted() || r.hold_sole();
+            debug_assert!(kept, "frame {pfn} was named while it was given back");
             src.free(pfn, 0);
         }
         src.op_end(took, if freed == Ok(true) { -1 } else { 0 });
