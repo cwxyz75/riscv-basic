@@ -1001,18 +1001,19 @@ fn job_kill_closes_the_job_and_names_the_victims() {
 fn thread_target_and_set_sched_rows() {
     let (mut w, _) = world();
     let (me_tid, other) = (7u64, 9u64);
+    let dir = ksys::HostParts::new();
     // 0 is the calling thread
     assert_eq!(
-        ksys::thread_target(&w.objs, &w.procs, 1, me_tid, 0, Rights::MANAGE),
+        ksys::thread_target(&w.objs, &w.procs, &dir, 1, me_tid, 0, Rights::MANAGE),
         Ok((me_tid, 1))
     );
     assert_eq!(
-        ksys::thread_target(&w.objs, &w.procs, 1, me_tid, 0x999, Rights::MANAGE),
+        ksys::thread_target(&w.objs, &w.procs, &dir, 1, me_tid, 0x999, Rights::MANAGE),
         Err(Status::BadHandle)
     );
     let v = w.vmo(1, JobId::ROOT);
     assert_eq!(
-        ksys::thread_target(&w.objs, &w.procs, 1, me_tid, v, Rights::MANAGE),
+        ksys::thread_target(&w.objs, &w.procs, &dir, 1, me_tid, v, Rights::MANAGE),
         Err(Status::WrongType)
     );
     // a thread object of process 2 that has a live kernel thread, and one that has ended
@@ -1022,7 +1023,7 @@ fn thread_target_and_set_sched_rows() {
             .unwrap()
     };
     assert_eq!(
-        ksys::thread_target(&w.objs, &w.procs, 1, me_tid, th.0, Rights::MANAGE),
+        ksys::thread_target(&w.objs, &w.procs, &dir, 1, me_tid, th.0, Rights::MANAGE),
         Err(Status::BadState),
         "never started"
     );
@@ -1033,32 +1034,40 @@ fn thread_target_and_set_sched_rows() {
         .try_insert(other)
         .unwrap();
     ipc::thread_set_tid(&mut w.objs, tobj, other);
+    {
+        use ksys::PartDir;
+        assert!(dir.reserve());
+        let part = kcore::fbox::FBox::<ksys::UserPart>::room()
+            .unwrap()
+            .fill_with(|| ksys::UserPart::new(2, 0, false, ksys::UThread::new(None, None)));
+        dir.adopt(other, part);
+    }
     assert_eq!(
-        ksys::thread_target(&w.objs, &w.procs, 1, me_tid, th.0, Rights::MANAGE),
+        ksys::thread_target(&w.objs, &w.procs, &dir, 1, me_tid, th.0, Rights::MANAGE),
         Ok((other, 2))
     );
     let weak = narrow(&mut w, th.0, Rights::INSPECT);
     assert_eq!(
-        ksys::thread_target(&w.objs, &w.procs, 1, me_tid, weak.0, Rights::MANAGE),
+        ksys::thread_target(&w.objs, &w.procs, &dir, 1, me_tid, weak.0, Rights::MANAGE),
         Err(Status::AccessDenied)
     );
     // set_sched: range of the priority and flags, then the job's maximum
     let a = |prio, flags| [th.0, prio, flags, 0, 0, 0];
     let jobs = &mut w.jobs;
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(0, 0)),
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(0, 0)),
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(64, 0)),
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(64, 0)),
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(5, 2)),
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 2)),
         Err(Status::InvalidArgs)
     );
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(5, 1)),
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 1)),
         Ok((other, 5, 1))
     );
     let low = w.jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
@@ -1074,12 +1083,12 @@ fn thread_target_and_set_sched_rows() {
     w.procs.get_mut(&2).unwrap().job = low;
     let jobs = &mut w.jobs;
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(6, 0)),
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(6, 0)),
         Err(Status::AccessDenied),
         "above the job's maximum"
     );
     assert_eq!(
-        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, me_tid, a(5, 0)),
+        ksys::thread_set_sched_target(&w.objs, &w.procs, jobs, 1, &dir, me_tid, a(5, 0)),
         Ok((other, 5, 0))
     );
 }

@@ -29,6 +29,8 @@ pub mod aslock;
 pub mod census;
 pub mod epoch;
 pub mod famtab;
+#[cfg(feature = "host-cell")]
+pub mod hostcell;
 pub mod htcell;
 pub mod htdir;
 pub mod kdomain;
@@ -62,71 +64,78 @@ pub enum Class {
     /// process id, for a call that moves handles between two tables. Never taken under an `Obj` (a handle moved out of a message is taken out of
     /// the channel under its object's lock, which is let go before the reader's table is taken).
     Ht = 3,
+    /// One instance per user thread (TTB3, OD315 (8), OD335, SCHED-SMP-SPEC amendment of 2026-12-08 (i)): the thread's user part in its record of the thread table, which is
+    /// its suspend state, its parking, its pending exception, its initial and pending registers and its exception room (`ksys::part::UserInner`). The instance is the
+    /// thread id. After `HT` (a room's handle is put in a table before the part is taken) and before `AIA` and `OBJ` (SUSPENDED and the thread object's state are raised
+    /// under it). Never two held (`allows_two` is false): no operation acts on two threads' user state at once; a walk takes one, lets go, takes the next. Not taken in
+    /// interrupt context, but for the slow save of the interrupted thread's own FP and vector state at an interrupt from user mode (amendment (l)).
+    Thread = 4,
     /// The interrupt controller's route table (OSP7, OD325): the identities of every interrupt file, each source's route and the vector routes. One
     /// instance, the controller's: a lock per hardware unit (SCHED-SMP-SPEC amendment of 2026-12-06 (e), exception 3). A device interrupt takes it to
     /// look up what an identity routes to and lets it go before it takes the interrupt object's `OBJ`. After `HT` (the device-domain calls hold the
     /// caller's table around it) and before the objects (a vector's grant and notice reach their objects under it), the ledger and the IOMMU. Never two.
-    Aia = 4,
+    Aia = 5,
     /// One instance per object (its `ObjId`): that object's state, its stored signal word and its observers. Two at once, ascending `ObjId` (the two
     /// ends of a pair, an operation on two objects).
-    Obj = 5,
+    Obj = 6,
     /// One instance per port: its ready list, its waiters, its running count and limit. Never two.
-    Portq = 6,
+    Portq = 7,
     /// One instance per hart: that hart's timer queue. Never two.
-    Timerq = 7,
-    As = 8,
+    Timerq = 8,
+    As = 9,
     /// One instance per bucket (its index): two at once only in `futex_requeue`, ascending (`allows_two`).
-    Futex = 9,
+    Futex = 10,
     /// One instance per VMO family (KERNEL-V1-SPEC 4.3, the amendment of 2026-11-30): never two held (`allows_two` is false), so no edge between two
     /// families exists; the instance is the family's tag.
-    Vmo = 10,
+    Vmo = 11,
     /// The VMO store's consumers' state (MLK3, OD347; T305 B, OD213 (7) before): the private lists of families taken off the drain, notice, reclaim and swap queues
     /// (the producers push with no lock, `famtab`), and the frame ledger's audit. Taken alone, never inside a family's lock; under it the epoch's retire (which may
     /// reclaim: the heap and `SLOTLIST`, a leaf) and the heap (the room of its
     /// lists; an allocation short of headroom may charge it, T271 PR B, OD227) and, in the frame ledger's audit alone,
     /// the kernel table's lock and `FRAME` (LGS3: the audit closes the ledger's gate, `kmem::audit_gate`, after it).
-    VmoStore = 11,
+    VmoStore = 12,
     /// One instance per job (its index, LGS3, OD342): the job's structure (its limits as set, its own processes, its child jobs) and the read-mostly
     /// words beside it; a charge or a credit takes none (the ledger's counters are atomics). Never two held (`allows_two` is false): a walk of the
     /// job tree takes one job's lock at a time. Taken under an object's, a family's or the VMO store's lock; under it nothing is taken.
-    Job = 12,
-    Pi = 13,
+    Job = 13,
+    Pi = 14,
     /// One instance per shard of the thread table (TTB1, OD315 (8): `klock::ttab`, the shard's index): the lock of a **writer** of that shard, an insert at a spawn or a
     /// remove at a reap. A lookup, a switch and a wake take none (records are read under the epoch). Never two held (`allows_two` is false). Under it only the run queue's
     /// lock (`RQ`, the reap removes the scheduler's record inside it) is taken; nothing is allocated.
-    Tt = 14,
-    Rq = 15,
-    Kstack = 16,
+    Tt = 15,
+    Rq = 16,
+    Kstack = 17,
     /// The IOMMU (IOMMU-SPEC 11.1): the device directory, the command and fault queues, and (from IOMMU6) the domain store. After
     /// `OBJ` (the fault interrupt arrives holding it) and `VMO`/`JOB`, before `FRAME` (a map takes table frames under it).
-    Iommu = 17,
+    Iommu = 18,
     /// The object slot table's growth (OD316): taken once per chunk by a refill of a hart's cache of slots that finds the shared list empty, from
     /// wherever a creating call stands (under an object's or a table's lock too). Under it only the memory leaves (`FRAME`, `HEAP`, `PALLOC`) and
     /// the shared list ([`Class::SlotList`], to put the new chunk on it: `slotpool`, OSP5); the chunk's charge is made by the caller before it takes
     /// the lock (OSP5: the chunk's cells are the kernel's own heap, which charges no job under it). Never two.
-    SlotGrow = 18,
+    SlotGrow = 19,
     /// The frame database's records (reference counts, the IOMMU marks); the free lists are `Palloc`'s (T271, OD224).
-    Frame = 19,
-    Heap = 20,
+    Frame = 20,
+    Heap = 21,
     /// The leaf frame allocator (T271, OD224; SCHED-SMP-SPEC 3.3 as amended 2026-11-30): the free frame lists and the refill and drain of
     /// the per-hart frame caches. Taken with interrupts off (the heap refills a slab under it from an interrupt handler too); under it
     /// nothing takes another lock and nothing allocates.
-    Palloc = 21,
-    Entropy = 22,
-    Uart = 23,
+    Palloc = 22,
+    Entropy = 23,
+    Uart = 24,
     /// The shared free list of object slots (OSP5): the per-hart caches of free slots refill from it and drain to it a batch at a time
     /// (`klock::slotpool`), and a growth of the slot table puts its new chunk on it. A **leaf**: nothing is taken and nothing is allocated under it
     /// (the list is linked through the slots' own cells, so it never needs room), so it may be taken under any lock, `SlotGrow` and `Uart` included.
     /// Never two.
-    SlotList = 24,
+    SlotList = 25,
 }
 
 impl Class {
     /// Every class, in order.
-    pub const ALL: [Class; 24] = [
+    pub const ALL: [Class; 25] = [
         Class::Obj0,
         Class::Collector,
         Class::Ht,
+        Class::Thread,
         Class::Aia,
         Class::Obj,
         Class::Portq,
@@ -641,7 +650,7 @@ mod proofs {
         ok
     }
 
-    /// The order on the classes is a strict total order, and `ALL` lists them in it, numbered 1 to 17 (the kernel's masks rely on
+    /// The order on the classes is a strict total order, and `ALL` lists them in it, numbered 1 to 25 (the kernel's masks rely on
     /// the numbers).
     #[kani::proof]
     fn the_classes_are_strictly_and_totally_ordered() {

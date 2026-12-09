@@ -37,10 +37,11 @@ const TWO: [Class; 6] = [
 const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
 /// out: the oracle's order, not `Class`'s.
-const ORDER: [Class; 24] = [
+const ORDER: [Class; 25] = [
     Class::Obj0,
     Class::Collector,
     Class::Ht,
+    Class::Thread,
     Class::Aia,
     Class::Obj,
     Class::Portq,
@@ -116,7 +117,7 @@ fn every_ordered_pair_matches_the_table() {
             }
         }
     }
-    assert_eq!(pairs, 24 * 24 * 9);
+    assert_eq!(pairs, 25 * 25 * 9);
     // and the class's own answers are the table's
     for &c in &Class::ALL {
         assert_eq!(c.allows_two(), TWO.contains(&c), "{c:?} allows two");
@@ -606,7 +607,7 @@ fn the_slot_growth_lock_and_the_collectors_lock_are_where_their_users_stand() {
 #[test]
 fn the_slot_list_is_a_leaf_taken_under_anything_and_nothing_under_it() {
     // a cache's refill or drain takes it from wherever a creating or destroying call stands, the growth lock and the memory leaves included
-    assert_eq!(Class::SlotList as usize, 24);
+    assert_eq!(Class::SlotList as usize, 25);
     assert_eq!(
         *Class::ALL.last().unwrap(),
         Class::SlotList,
@@ -724,4 +725,43 @@ fn the_route_table_lock_is_after_the_tables_and_before_the_objects() {
         );
     }
     assert!(!Class::Aia.reentrant() && !Class::Aia.allows_two());
+}
+
+// ---- TTB3 (OD335, SCHED-SMP-SPEC amendment of 2026-12-08 (i)): THREAD, one instance per user thread, after HT and before AIA and OBJ, never two ----
+
+#[test]
+fn the_thread_lock_sits_between_the_handle_tables_and_the_interrupt_routes() {
+    assert!(Class::Ht < Class::Thread && Class::Thread < Class::Aia && Class::Thread < Class::Obj);
+    assert!(!Class::Thread.allows_two() && !Class::Thread.reentrant());
+    // under THREAD: the thread object's OBJ (SUSPENDED), the ledger's job lock, RQ (`is_blocked`), the heap (a freed `FBox`)
+    let h = held_with(&[(Class::Obj0, 0), (Class::Ht, 3), (Class::Thread, 7)]);
+    for c in [
+        Class::Aia,
+        Class::Obj,
+        Class::Job,
+        Class::Rq,
+        Class::Heap,
+        Class::Uart,
+    ] {
+        assert!(h.check(c, 0).is_ok(), "{c:?} under THREAD");
+    }
+    // nothing before it: not HT (a room is built with THREAD let go), not another thread's lock, not itself
+    for (c, i) in [
+        (Class::Ht, 9),
+        (Class::Collector, 0),
+        (Class::Thread, 8),
+        (Class::Thread, 6),
+        (Class::Thread, 7),
+    ] {
+        assert!(h.check(c, i).is_err(), "{c:?} {i} under THREAD");
+    }
+    // and THREAD is taken under none of the classes after it
+    for &c in &Class::ALL {
+        if c > Class::Thread {
+            assert!(
+                held_with(&[(c, 1)]).check(Class::Thread, 1).is_err(),
+                "THREAD under {c:?}"
+            );
+        }
+    }
 }

@@ -190,6 +190,9 @@ pub struct ThreadRec {
     /// The thread that is waiting to `join` this one (0: none; a thread is joined once): set by `join` before it looks at the state, read by `exit` after it set
     /// it (`SeqCst` both, with a fence between: one of the two sees the other).
     joiner: AtomicU64,
+    /// The user part of a user thread's record (TTB3, OD335): what the syscall layer keeps about it, made by its spawner and **immutable from the insert** (the
+    /// part's own fields are atomics and the `THREAD` lock, `ksys::UserPart`). `None` for a kernel thread. Freed with the record at the reap.
+    part: Option<kcore::fbox::FBox<ksys::UserPart>>,
 }
 
 // SAFETY: every field is immutable from the insert, an atomic, or a cell whose rule is stated on it: `ctx` is touched only by the switch of its own thread (TR1),
@@ -229,6 +232,7 @@ impl ThreadRec {
                 AtomicU64::new(0),
             ],
             joiner: AtomicU64::new(0),
+            part: None,
         }
     }
 
@@ -337,6 +341,98 @@ pub fn bind_user(b: UserBinding) {
         r.user_pid.store(b.pid, Ordering::Relaxed);
     }
     irq::restore(was);
+}
+
+/// The user part of the thread this hart is running, with no lookup and no lock (`None`: a kernel thread). The reference lasts as long as the thread runs here
+/// (the record is reaped only after the thread has exited and been switched away from).
+pub fn own_part() -> Option<&'static ksys::UserPart> {
+    let was = irq::save_and_disable();
+    let p = running_rec_opt().and_then(|r| r.part.as_deref());
+    irq::restore(was);
+    p
+}
+
+/// Has a `thread_interrupt` reached the calling thread? Its own flag: no lookup, no lock (TTB3).
+pub fn interrupt_pending_own() -> bool {
+    own_part().is_some_and(|p| p.interrupt_pending())
+}
+
+/// Take the calling thread's interrupt flag (`swap(false, Acquire)`): true if it was set.
+pub fn take_interrupt_own() -> bool {
+    own_part().is_some_and(|p| p.take_interrupt())
+}
+
+/// Does the calling thread owe a stop (its suspend state exists)? Its own flag, no lock.
+pub fn stop_owed_own() -> bool {
+    own_part().is_some_and(|p| p.stop_owed())
+}
+
+/// Has the calling thread register writes to apply to its own frame? Its own flag, no lock.
+pub fn regs_owed_own() -> bool {
+    own_part().is_some_and(|p| p.regs_owed())
+}
+
+/// Set (or clear) thread `tid`'s interrupt flag, then wake it (`wake_id`): in this order, so a sleeper that prepared its park before it looked at the flag
+/// either sees it or is woken (PK1, `kcore/tests/thread_flags_concurrency.rs`). True: the thread exists. The store is `SeqCst`-fenced against the wake's
+/// compare-and-swap of the park word.
+pub fn interrupt_thread(tid: Tid) -> bool {
+    let found = with_rec(tid, |r| {
+        r.part.as_deref().is_some_and(|p| {
+            p.interrupt.store(true, Ordering::Release);
+            true
+        })
+    })
+    .unwrap_or(false);
+    if found {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        wake(tid);
+    }
+    found
+}
+
+/// The kernel's directory of user parts (`ksys::PartDir`): the thread table.
+pub struct KernelParts;
+
+/// How many user threads have a part that has not left (the backstop's count: `UserState::reserve_thread`, `ksys::total_threads`).
+static USER_PARTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The one directory.
+pub static KERNEL_PARTS: KernelParts = KernelParts;
+
+impl ksys::PartDir for KernelParts {
+    fn reserve(&self) -> bool {
+        true
+    }
+    fn with(&self, tid: Tid, f: &mut dyn FnMut(&ksys::UserPart)) -> bool {
+        with_rec(tid, |r| match r.part.as_deref() {
+            Some(p) => {
+                f(p);
+                true
+            }
+            None => false,
+        })
+        .unwrap_or(false)
+    }
+    fn each(&self, f: &mut dyn FnMut(Tid, &ksys::UserPart)) {
+        let was = irq::save_and_disable();
+        let pin = klock::kdomain::pin();
+        tab().for_each(&pin, |tid, r| {
+            if let Some(p) = r.part.as_deref() {
+                f(tid, p);
+            }
+        });
+        drop(pin);
+        irq::restore(was);
+    }
+    fn count(&self) -> usize {
+        USER_PARTS.load(Ordering::Acquire)
+    }
+    fn adopt(&self, _tid: Tid, _part: kcore::fbox::FBox<ksys::UserPart>) {
+        // (the kernel's part went into the record at the spawn, `spawn_prepared`)
+    }
+    fn forget(&self, _tid: Tid) {
+        USER_PARTS.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// The display name of thread `tid` (OF6, an epoch read, no lock; `None`: no such thread). **For display only (NM1)**; a name being replaced may be read torn.
@@ -1144,8 +1240,13 @@ pub fn spawn_boot_clocked(
     entry: fn(usize),
     arg: usize,
     clock: kcore::cpuclock::ClockTag,
+    part: Option<kcore::fbox::FBox<ksys::UserPart>>,
 ) -> Tid {
-    let thread = new_boot_kthread(kind, name, entry, arg);
+    let mut thread = new_boot_kthread(kind, name, entry, arg);
+    if part.is_some() {
+        USER_PARTS.fetch_add(1, Ordering::AcqRel);
+    }
+    thread.part = part;
     register_kthread(thread, prio, None, clock)
 }
 
@@ -1241,6 +1342,9 @@ fn register_kthread_inner(
                     |tid| {
                         if let Some(mut n) = node.take() {
                             n.value_mut().tid = tid;
+                            if let Some(p) = n.value_mut().part.as_deref_mut() {
+                                p.published(tid);
+                            }
                             table.insert(tid, n);
                         }
                     },
@@ -1279,11 +1383,19 @@ pub fn spawn_prepared(
     entry: fn(usize),
     arg: usize,
     pin: Option<usize>,
-    clock: kcore::cpuclock::ClockTag,
+    (clock, part): (
+        kcore::cpuclock::ClockTag,
+        Option<kcore::fbox::FBox<ksys::UserPart>>,
+    ),
 ) -> Tid {
     // (class N from here: the stack was the room that could be refused)
     heap::nofail(|| {
-        let thread = kthread_on(p.0, name, entry, arg, true);
+        let mut thread = kthread_on(p.0, name, entry, arg, true);
+        // (TTB3, P6: the user part goes into the record **before** it is published, complete: the record is in the table with it before the thread can run)
+        if part.is_some() {
+            USER_PARTS.fetch_add(1, Ordering::AcqRel);
+        }
+        thread.part = part;
         register_kthread(thread, prio, pin, clock)
     })
 }

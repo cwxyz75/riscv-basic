@@ -938,7 +938,7 @@ fn call_reply(w: &mut W, call: &ksys::Call, interrupted: bool) -> ksys::Reply {
         ),
         1,
         call,
-        |_, _| interrupted,
+        || interrupted,
     )
 }
 
@@ -953,7 +953,7 @@ fn send(w: &mut W, a: [u64; 6], interrupted: bool) -> Result<ksys::Call, Status>
         1,
         7,
         a,
-        |_, _| interrupted,
+        || interrupted,
     )
 }
 
@@ -1271,7 +1271,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         7,
         a,
         Some(staged),
-        |_, _| false,
+        || false,
     )
     .expect("the staged bytes are used, not the pointer");
     drop(own);
@@ -1306,7 +1306,7 @@ fn a_big_call_takes_its_request_staged_and_leaves_its_reply_to_copy_out() {
         &big,
         &mut deferred,
         true,
-        |_, _| false,
+        || false,
     );
     drop(own);
     assert_eq!(r, Ok((Some(2048), Some(0))));

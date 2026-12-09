@@ -437,3 +437,4 @@ kernel/src/thread.rs	05b11971fdc3	ok	[TTB1] for_each_locked holds the shard's lo
 kernel/src/thread.rs	776fef2ddd81	ok	[TTB1] a test hook writes the first guard word of a live stack (mapped read-write while its KStack exists), read back with volatile reads
 kernel/src/thread.rs	b9d0a5f01431	ok	[TTB1] the running thread's own record: it cannot be reaped while it runs
 kernel/src/thread.rs	b83d70f474bd	ok	[TTB1] inside remove_with: the shard lock is held and the thread never ran, so nothing else takes the stack
+kernel/src/user/calls.rs	b74b696cee62	ok	[TTB3] general_into: the read of a stopped thread saved frame, now made under the target THREAD lock with the stopped state checked again in the same hold (a resume takes that lock), so the frame is alive and mapped; the reply write of a thread whose wait just ended can still mix old and new values, a diagnostic-level race and not corruption (T241).

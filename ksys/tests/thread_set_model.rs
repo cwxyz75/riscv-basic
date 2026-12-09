@@ -63,18 +63,18 @@ fn agree(us: &UserState, reference: &BTreeMap<u64, BTreeSet<u64>>, what: &str) {
         let p = &us.procs[pid];
         let got: BTreeSet<u64> = p.live_tids.iter().copied().collect();
         assert_eq!(&got, want, "{what}: the set of process {pid}");
-        let records: BTreeSet<u64> = us
-            .threads
-            .iter()
-            .filter(|(_, t)| t.pid == *pid)
-            .map(|(tid, _)| *tid)
-            .collect();
+        let mut records: BTreeSet<u64> = BTreeSet::new();
+        us.parts.each(&mut |tid, p| {
+            if p.pid() == *pid {
+                records.insert(tid);
+            }
+        });
         assert_eq!(records, got, "{what}: the records of process {pid}");
         assert_eq!(p.threads_alive(), got.len(), "{what}: the count of {pid}");
         total += got.len();
     }
     assert_eq!(
-        us.threads.len(),
+        us.parts.count(),
         total,
         "{what}: no record of a gone process"
     );

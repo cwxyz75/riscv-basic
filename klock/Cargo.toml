@@ -19,6 +19,8 @@ shuttle = "0.8"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)", "cfg(shuttle)", "cfg(kani)"] }
 
 [features]
+# TTB3: `hostcell::Single`, a `RefCell` made `Sync` for the host tests' one thread of control (`ksys`'s `host` feature turns it on, for its tests only; the kernel never does).
+host-cell = []
 # Negative controls (the model check in `tests/epoch_concurrency.rs` must FAIL with each; `make os-models-loom`, `make os-models-shuttle`).
 fault-epoch-reclaim-early = []
 fault-epoch-no-fence = []

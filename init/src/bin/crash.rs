@@ -872,6 +872,8 @@ pub fn app_main() -> i32 {
         // OSP4 part 3: a `channel_call` client of that test: the first message on the bootstrap channel carries the server's channel; call it until a
         // second message (the stop) arrives, then report the calls made
         154 => return call_client(),
+        // TTB3: on a byte from the parent, 1,000 rounds of a full-path call (an event's handle duplicated and closed), then `d` on the bootstrap channel
+        155 => return full_path_rounds(),
         // OD238: a child started with no bootstrap channel by a parent that cloned its handles into it: the parent's handle value for an event is in the
         // first word of the page at `STACK_ARENA_END`; signal it with a user bit (the parent sees its own handle's object signalled) and end
         147 => return cloned_signaller(),
@@ -3413,5 +3415,32 @@ fn call_client() -> i32 {
             return 2;
         }
         calls += 1;
+    }
+}
+
+/// Mode 155 (TTB3, the suite's `a_pending_register_write_slows_only_its_own_thread`): wait for one byte from the parent, make 1,000 rounds of a full-path
+/// call (each return is one the parent counts with `debug_stat` 344), say `d` and wait to be killed.
+fn full_path_rounds() -> i32 {
+    let ev = rt::sys::event_create();
+    if ev.status != 0 {
+        return 1;
+    }
+    let ev = ev.a1 as u64;
+    rt::sys::object_wait(rt::BOOTSTRAP, rt::abi::signals::READABLE, u64::MAX);
+    let mut b = [0u8; 1];
+    let r = rt::sys::channel_read(rt::BOOTSTRAP, b.as_mut_ptr(), 1, core::ptr::null_mut(), 0);
+    if r.status != 0 {
+        return 2;
+    }
+    for _ in 0..1000 {
+        let d = rt::sys::handle_duplicate(ev, 1u32 << 31);
+        if d.status != 0 {
+            return 3;
+        }
+        rt::sys::handle_close(d.a1 as u64);
+    }
+    rt::sys::channel_write(rt::BOOTSTRAP, b"d".as_ptr(), 1, core::ptr::null(), 0);
+    loop {
+        rt::sys::object_wait(rt::BOOTSTRAP, 1 << 24, u64::MAX);
     }
 }

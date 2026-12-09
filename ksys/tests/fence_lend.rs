@@ -6,18 +6,18 @@ use ksys::fence::{
     fence_enter, fence_leave, fence_unlend, fence_wake, is_fenced, register, unregister, Entered,
     Walkers,
 };
-use ksys::{Threads, UThread};
+use ksys::{FenceLink, FenceLinks};
 
 const WALKER: u64 = 10;
 const MID: u64 = 20;
 const SRC: u64 = 0x100;
 const CHILD: u64 = 0x200;
 
-fn world(sleepers: &[(u64, u8)]) -> (Threads, Walkers, Donations) {
-    let mut threads = Threads::new();
+fn world(sleepers: &[(u64, u8)]) -> (FenceLinks, Walkers, Donations) {
+    let mut threads = FenceLinks::new();
     let mut d = Donations::new();
     for &(t, prio) in [(WALKER, 5u8), (MID, 30)].iter().chain(sleepers) {
-        threads.try_insert(t, UThread::default()).unwrap();
+        threads.try_insert(t, FenceLink::default()).unwrap();
         d.add_thread(t, prio).unwrap();
     }
     let mut walkers = Walkers::new();
@@ -28,7 +28,7 @@ fn world(sleepers: &[(u64, u8)]) -> (Threads, Walkers, Donations) {
 
 /// Every sleeper of `vmos`, woken as the kernel wakes them (16 at a time), with their lends taken back.
 fn end_walk(
-    threads: &mut Threads,
+    threads: &mut FenceLinks,
     walkers: &mut Walkers,
     d: &mut Donations,
     vmos: &[u64],
@@ -120,7 +120,7 @@ fn the_walks_end_wakes_every_sleeper_however_many_and_no_other_donor() {
     // 100 sleepers (no table, no cap), and a thread lending to the walker for another reason (a channel_call client)
     let sleepers: Vec<(u64, u8)> = (100..200).map(|t| (t, 20)).collect();
     let (mut threads, mut walkers, mut d) = world(&sleepers);
-    threads.try_insert(7, UThread::default()).unwrap();
+    threads.try_insert(7, FenceLink::default()).unwrap();
     d.add_thread(7, 33).unwrap();
     d.donate(7, WALKER).unwrap();
     for &(t, _) in &sleepers {
@@ -175,7 +175,7 @@ fn a_thread_whose_lend_is_refused_is_still_woken_and_a_foreign_lend_is_left_alon
     // a chain into 3 as long as the graph allows: its lend is refused (TooDeep)
     let mut prev = 3;
     for t in 1000..1000 + kcore::donate::MAX_DONATION_DEPTH as u64 {
-        threads.try_insert(t, UThread::default()).unwrap();
+        threads.try_insert(t, FenceLink::default()).unwrap();
         d.add_thread(t, 1).unwrap();
         if d.donate(t, prev).is_err() {
             break;
@@ -216,14 +216,14 @@ fn a_sleeper_whose_record_goes_leaves_the_list_whole() {
     let mut us = ksys::UserState::new();
     let mut d = Donations::new();
     for t in [WALKER, 1, 2, 3] {
-        us.threads.try_insert(t, UThread::default()).unwrap();
+        us.add_thread(t, 1, None).unwrap();
         d.add_thread(t, 10).unwrap();
     }
     us.walkers.reserve(1).unwrap();
     register(&mut us.walkers, &[SRC], WALKER);
     for t in [1, 2, 3] {
         fence_enter(
-            (&mut us.threads, &mut us.walkers),
+            (&mut us.fence_links, &mut us.walkers),
             &mut d,
             (t, SRC),
             &mut |_| {},
@@ -233,7 +233,7 @@ fn a_sleeper_whose_record_goes_leaves_the_list_whole() {
     us.unregister_thread(2, &mut kcore::job::Jobs::new());
     let _ = d.remove_thread(2);
     let mut out = [0u64; 16];
-    let n = fence_wake((&mut us.threads, &mut us.walkers), SRC, &mut out);
+    let n = fence_wake((&mut us.fence_links, &mut us.walkers), SRC, &mut out);
     let mut woken = out[..n].to_vec();
     woken.sort();
     assert_eq!(woken, vec![1, 3], "both others are still found");
@@ -241,7 +241,7 @@ fn a_sleeper_whose_record_goes_leaves_the_list_whole() {
 
 /// `end_walk` for a walker other than `WALKER`.
 fn end_walk_by(
-    threads: &mut Threads,
+    threads: &mut FenceLinks,
     walkers: &mut Walkers,
     d: &mut Donations,
     vmos: &[u64],
@@ -268,11 +268,11 @@ fn end_walk_by(
     woken
 }
 
-fn enter(threads: &mut Threads, walkers: &mut Walkers, d: &mut Donations, me: u64) -> Entered {
+fn enter(threads: &mut FenceLinks, walkers: &mut Walkers, d: &mut Donations, me: u64) -> Entered {
     fence_enter((threads, walkers), d, (me, SRC), &mut |_| {})
 }
 
-fn leave(threads: &mut Threads, walkers: &mut Walkers, d: &mut Donations, me: u64) {
+fn leave(threads: &mut FenceLinks, walkers: &mut Walkers, d: &mut Donations, me: u64) {
     fence_leave((threads, walkers), d, me, &mut |_| {});
 }
 
@@ -310,7 +310,7 @@ fn a_second_walk_of_the_vmo_keeps_the_first_walks_sleepers_when_it_ends_first() 
     assert!(walkers.is_empty(), "the records went");
     for t in [1, 2] {
         let r = threads.get(&t).unwrap();
-        assert_eq!((r.fence, r.fence_lent, r.fence_woken), (None, false, false));
+        assert_eq!((r.fence, r.lent, r.woken), (None, false, false));
     }
     d.audit().unwrap();
 }
