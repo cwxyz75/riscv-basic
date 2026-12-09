@@ -7,6 +7,7 @@ description = "OS track: the kernel spinlock type and the lock-order checker (SC
 [dependencies]
 abi = { path = "../abi" }
 kcore = { path = "../kcore" }
+rngcore = { path = "../rngcore" }
 
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7"
@@ -39,3 +40,9 @@ fault-ptab-publish-relaxed = []
 # (OSP5 item 3, PT2: `tests/ptab_concurrency.rs` must FAIL with it) a teardown takes a process's cell back without waiting for the walkers that
 # found its header (`ptab::wait_walkers` returns at once)
 fault-ptab-vacate-no-wait = []
+# (MLK3, OD347: `tests/famtab_concurrency.rs` must FAIL with each) the last unpin of a dead family's cell frees it at once, not through the epoch; a family
+# pushed on a queue without its flag
+fault-famtab-free-early = []
+fault-famtab-queue-no-flag = []
+# (MLK3 follow-up: `tests/famtab_concurrency.rs` must FAIL with it) a consumer that looks at its queue and lowers the hint after, not before, and reads the dead count before lowering
+fault-famtab-hint-order = []

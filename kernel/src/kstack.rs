@@ -33,11 +33,12 @@
 
 use abi::layout::{KSTACK_BYTES, KSTACK_SLOT_BYTES};
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kcore::frame::PAGE_SIZE;
-use kcore::kslots::{Kind, Mapped, Refused, SlotPages, SlotSet, TRIM_BATCH};
+use kcore::kslots::{Admission, Kind, Mapped, Refused, SlotPages, SlotSet, TRIM_BATCH};
 use kcore::kwindow::Window;
 use kcore::pagetable::Perms;
+use kcore::slotcache::{Slot, SlotShared};
 
 const PAGES: u64 = KSTACK_BYTES / PAGE_SIZE;
 /// The window's first address and its slot count: boot-time values (OD293), set once by [`init`] on the boot hart before any slot is made and read
@@ -55,7 +56,18 @@ pub fn window() -> Window {
 
 /// How many slots the window holds: a slot for every user thread the backstop allows and a part of its own for the kernel's own threads (`kcore::kwindow::kernel_slots`, OD294).
 pub fn max_slots() -> u32 {
-    u32::try_from(WINDOW_SLOTS.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
+    u32::try_from(
+        WINDOW_SLOTS
+            .load(Ordering::Relaxed)
+            .saturating_sub(spare_slots()),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+/// The slots the window holds beyond the stacks that can be admitted (MLK4): every hart's cache can hold `slotcache::CACHE_MAX` free slots that no other hart can
+/// reach, so a stack that was admitted still finds a slot (OD294) only if the window has these in hand.
+fn spare_slots() -> u64 {
+    (crate::percpu::count() as u64).saturating_mul(kcore::slotcache::CACHE_MAX as u64)
 }
 
 struct Slots {
@@ -101,8 +113,143 @@ fn slots() -> klock::Guard<'static, Slots, crate::bkl::Machine> {
     SLOTS.lock()
 }
 
+/// The admission of stacks (OD294): how many are out for user threads and for kernel threads and the most of each, atomics so that a thread's creation and the
+/// reap of its stack take no lock (MLK4).
+static ADMISSION: Admission = Admission::new();
+
+/// The slot set as a hart's cache of slots sees it (`kcore::slotcache`, MLK4): the slot lock, a batch a take, bracketed as the census's refill column (exception 1).
+struct SetSide;
+
+impl SlotShared for SetSide {
+    fn refill(&mut self, out: &mut [Slot]) -> usize {
+        crate::census::refill_begin();
+        let mut s = slots();
+        let mut n: usize = 0;
+        for slot in out.iter_mut() {
+            match s.set.take_free() {
+                Some(x) => {
+                    *slot = x;
+                    n = n.saturating_add(1);
+                }
+                None => break,
+            }
+        }
+        note(&s);
+        drop(s);
+        crate::census::refill_end();
+        n
+    }
+    fn drain(&mut self, back: &[Slot]) {
+        crate::census::refill_begin();
+        let mut s = slots();
+        for &(slot, poisoned) in back {
+            s.set.free(slot, poisoned);
+        }
+        note(&s);
+        drop(s);
+        crate::census::refill_end();
+    }
+}
+
+/// A free slot from this hart's cache (refilled a batch at a time from the set; straight from it while frames are tight, the cache emptied first). Interrupts are
+/// off for the cache and back as they were.
+fn cached_slot() -> Option<Slot> {
+    let tight = crate::kmem::frames_tight();
+    let was = crate::irq::save_and_disable();
+    // SAFETY: this hart's own cache, interrupts off, and nothing under `with` re-enters it.
+    let got = unsafe {
+        crate::percpu::this().slot_cache.with(|c| {
+            if tight {
+                c.alloc_direct(&mut SetSide)
+            } else {
+                c.alloc(&mut SetSide)
+            }
+        })
+    };
+    crate::irq::restore(was);
+    got
+}
+
+/// A freed stack's slot, to this hart's cache (a batch drained to the set when it is full; straight to it while frames are tight).
+fn cache_slot(slot: Slot) {
+    let tight = crate::kmem::frames_tight();
+    let was = crate::irq::save_and_disable();
+    // SAFETY: as in `cached_slot`.
+    unsafe {
+        crate::percpu::this().slot_cache.with(|c| {
+            if tight {
+                c.free_direct(slot, &mut SetSide)
+            } else {
+                c.free(slot, &mut SetSide)
+            }
+        })
+    };
+    crate::irq::restore(was);
+}
+
+/// Give every slot in this hart's cache back to the set (frames are tight, the hart idles for long while they are, or goes offline): the set trims the ones free longest as before.
+pub fn flush_cache() {
+    let was = crate::irq::save_and_disable();
+    crate::percpu::this()
+        .slot_flush
+        .store(false, Ordering::Relaxed);
+    // SAFETY: as in `cached_slot`.
+    unsafe {
+        crate::percpu::this()
+            .slot_cache
+            .with(|c| c.flush(&mut SetSide))
+    };
+    crate::irq::restore(was);
+}
+
+/// Does this hart hold slots while frames are tight (its next safe point gives them back)?
+pub fn cache_wants_flush() -> bool {
+    let me = crate::percpu::this();
+    me.slot_cache.mirror() != 0
+        && (crate::kmem::frames_tight() || me.slot_flush.load(Ordering::Relaxed))
+}
+
+/// Ask every other hart that holds slots to give them back at its next safe point (a hart that found no free slot and a window short of room, the idle trim: the
+/// slots a hart caches are free, and no other hart can reach them).
+fn request_flush_all() {
+    let me = crate::percpu::this().index.load(Ordering::Relaxed);
+    for i in 0..crate::percpu::count() {
+        let h = crate::percpu::hart(i);
+        // (only a hart newly asked is told: an open request is not repeated, and a hart with nothing cached is left alone)
+        if i != me && h.slot_cache.mirror() != 0 && !h.slot_flush.swap(true, Ordering::Relaxed) {
+            crate::smp::send_ipi(i, crate::percpu::IPI_RESCHED);
+        }
+    }
+}
+
+/// One step of the idle trim (the idle loop, interrupts off, no lock held): this hart's own cached slots go back to the set first (the cached slots are free
+/// slots, counted with the set's against the mark), else a batch of the free slots past the mark is trimmed, else the other harts are asked for theirs. True if
+/// something was done and the loop should look again.
+pub fn trim_step() -> bool {
+    if crate::percpu::this().slot_cache.mirror() != 0 {
+        flush_cache();
+        return true;
+    }
+    if trim() > 0 {
+        return true;
+    }
+    request_flush_all();
+    false
+}
+
+/// The slots the harts' caches hold (free and mapped, on no list of the set).
+fn cached_slots() -> usize {
+    (0..crate::percpu::count())
+        .map(|i| crate::percpu::hart(i).slot_cache.mirror())
+        .sum()
+}
+
 /// More slots are free than the set keeps (`SlotSet::wants_trim`), mirrored under the slot lock so an idle hart can look with no lock.
 static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
+
+/// The set's free slots and its mark, as of the last change (`note`), for a lock-free look that counts the slots the harts cache with them.
+static FREE_LEN: AtomicUsize = AtomicUsize::new(0);
+static KEEP: AtomicUsize = AtomicUsize::new(0);
 
 /// The slots that hold frames (`SlotSet::mapped`), mirrored for the frame ledger's audit, which reads it under `KPT`: it changes only with `KPT`
 /// held, in the same section as the frames it counts are mapped or freed.
@@ -113,6 +260,9 @@ static MAPPED: AtomicU32 = AtomicU32::new(0);
 /// in `wfi` or the firmware's suspend wakes, passes through its idle loop and trims, even while the hart whose free crossed the mark stays busy.
 fn note(s: &Slots) {
     let want = s.set.wants_trim();
+    // (mirrored with the flag, so the idle loop can add the slots the harts cache, which are free too, without the lock: `needs_trim`)
+    FREE_LEN.store(s.set.free_len(), Ordering::Relaxed);
+    KEEP.store(s.set.keep(), Ordering::Relaxed);
     if TRIM_WANTED.swap(want, Ordering::Relaxed) != want && want {
         crate::smp::kick_others();
     }
@@ -178,11 +328,10 @@ impl Drop for KStack {
         let slot = self.slot;
         let poisoned = poison(self.bottom());
         LIVE.fetch_sub(1, Ordering::Relaxed);
-        // (no allocation: the set keeps the list's room at the slot count, `SlotSet::free`; a trim is left to a safe point, `trim`)
-        let mut s = slots();
-        s.set.free(slot, poisoned);
-        s.set.release(self.kind);
-        note(&s);
+        // (MLK4: no lock: the slot goes to this hart's cache, which drains a batch to the set only when it is full; no allocation either, the set keeps the list's
+        // room at the slot count, `SlotSet::free`; a trim is left to a safe point, `trim`)
+        cache_slot((slot, poisoned));
+        ADMISSION.release(self.kind);
     }
 }
 
@@ -267,7 +416,7 @@ pub fn caught_poison() -> Option<usize> {
 }
 
 /// The machine side of the slot set for a stack being handed out: map fresh frames into a slot (the caller is inside the ledger's gate and holds the slot lock; this
-/// takes `KPT`, then `FRAME` for each step).
+/// takes `KPT`, then the frame guard (no lock) for each step).
 struct Map;
 
 impl SlotPages for Map {
@@ -296,7 +445,7 @@ impl SlotPages for Map {
 /// freed.
 #[inline(never)]
 fn slot_tables(slot: u32) -> bool {
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     crate::kmem::kernel_table()
         .build_tables(k.mm, stack_va(slot), PAGES)
@@ -307,7 +456,7 @@ fn slot_tables(slot: u32) -> bool {
 #[allow(clippy::indexing_slicing)] // INVARIANT: i < frames.len()
 #[inline(never)]
 fn slot_frames(frames: &mut [u64; PAGES as usize]) -> bool {
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     for i in 0..frames.len() {
         match k.mm.db.alloc() {
@@ -328,7 +477,7 @@ fn slot_frames(frames: &mut [u64; PAGES as usize]) -> bool {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the addresses are inside the kernel-stack window
 #[inline(never)]
 fn map_slot(slot: u32, frames: &[u64; PAGES as usize]) -> bool {
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     let mut pt = crate::kmem::kernel_table();
     let low = stack_va(slot);
@@ -350,8 +499,8 @@ fn map_slot(slot: u32, frames: &[u64; PAGES as usize]) -> bool {
 }
 
 /// The machine side of a trim (the caller is inside the ledger's gate and holds the slot lock): unmap a free slot's pages under `KPT`, keeping the frames in hand;
-/// flush this hart and every other online one; then, under `KPT` and `FRAME`, free the frames and tell the job ledger
-/// (`Jobs::set_stack_frames`) in one section, so the frame ledger's audit (which shuts the ledger's gate and holds `KPT` and `FRAME`) reads the frames in hand as
+/// flush this hart and every other online one; then, under `KPT` and the frame guard, free the frames and tell the job ledger
+/// (`Jobs::set_stack_frames`) in one section, so the frame ledger's audit (which stops the other harts, shuts the ledger's gate and holds `KPT` and `FRAME`) reads the frames in hand as
 /// the slots' until they are free.
 struct Trim<'j> {
     jobs: &'j kcore::job::Jobs,
@@ -385,7 +534,7 @@ impl SlotPages for Trim<'_> {
         // (a write after the free is caught here too, before the frames go: the check reads the pages, which are mapped until the lines below)
         check_poison(slot, stack_va(slot) as usize, poisoned);
         let _kpt = crate::kmem::KPT.lock();
-        let mut k_g = crate::kmem::frames();
+        let mut k_g = crate::kmem::frame_ops();
         let k = k_g.parts();
         let mut pt = crate::kmem::kernel_table();
         for i in 0..PAGES {
@@ -414,7 +563,7 @@ impl SlotPages for Trim<'_> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the frames in hand are whole slots' (PAGES each, `unmap`), and at least as many slots hold frames
     fn release(&mut self) {
         let _kpt = crate::kmem::KPT.lock();
-        let mut k_g = crate::kmem::frames();
+        let mut k_g = crate::kmem::frame_ops();
         let k = k_g.parts();
         for &f in self.held.get(..self.n).unwrap_or(&[]) {
             let _ = k.mm.db.dec(f);
@@ -451,7 +600,7 @@ fn alloc_in(metered: bool, kind: Kind) -> Option<KStack> {
     // (OD294: the window has a part for user threads' stacks, as many as the thread backstop allows, which count until the stack is freed at the reap, and a
     // part for kernel threads', as many as the kernel's creators need: a stack is admitted against its own part first, so a user pattern cannot take a
     // kernel thread's slot, and a slot exists for every admitted stack)
-    if !slots().set.admit(kind) {
+    if !ADMISSION.admit(kind) {
         debug_assert!(
             kind == Kind::User,
             "more kernel threads' stacks than the window has slots for them (`kcore::kwindow::kernel_slots`)"
@@ -467,73 +616,80 @@ fn alloc_in(metered: bool, kind: Kind) -> Option<KStack> {
             Some(stack)
         }
         None => {
-            slots().set.release(kind);
+            ADMISSION.release(kind);
             None
         }
     }
 }
 
-/// A slot for an admitted stack: a free one, else a mapped one (an unmapped slot first, else a new one); `None` for want of memory (the stack is not made).
+/// A slot for an admitted stack: from this hart's cache (MLK4: no lock but for a refill, a batch of the set's free slots a take), else a mapped one (an unmapped
+/// slot first, else a new one: the ledger's gate, the slot lock and `KPT` inside a refill's bracket, one slot a take); `None` for want of memory (the stack is not made).
 fn alloc_slot(metered: bool) -> Option<(u32, u32)> {
-    let reused = {
-        let mut s = slots();
-        let r = s.set.take_free();
-        note(&s);
-        r
-    };
-    let (slot, poisoned) = match reused {
-        Some(x) => x,
-        None => {
-            let mut jobs_g = crate::kmem::jobs();
-            let jobs = jobs_g.parts();
-            let mut s = slots();
-            match s.set.take_free() {
-                Some(x) => {
-                    note(&s);
-                    x
-                }
-                None => {
-                    let past = !jobs.jobs.commit_fits(PAGES);
-                    if past && metered {
-                        s.refused = s.refused.saturating_add(1);
-                        return None;
-                    }
-                    let slot = match s.set.take_mapped(&mut Map) {
-                        Ok(slot) => slot,
-                        Err(Refused::Full) => {
-                            debug_assert!(false, "a slot for an admitted stack (OD294)");
-                            return None;
-                        }
-                        Err(Refused::NoMemory) => {
-                            s.refused = s.refused.saturating_add(1);
-                            return None;
-                        }
-                    };
-                    if past {
-                        s.over_commit = s.over_commit.saturating_add(1);
-                        debug_assert!(
-                            s.over_commit <= kcore::limits::RESERVE_KERNEL_THREADS,
-                            "more kernel threads' stacks made past the commit than the kernel's reserve has room for"
-                        );
-                    }
-                    jobs.jobs
-                        .set_stack_frames(u64::from(s.set.mapped()).saturating_mul(PAGES));
-                    (slot, 0)
-                }
-            }
+    if let Some(x) = cached_slot() {
+        return Some(x);
+    }
+    crate::census::refill_begin(); // (a slot mapped anew is the cache's refill from the unmapped and the never-made slots, a batch of one)
+    let got = map_slot_anew(metered);
+    crate::census::refill_end();
+    got
+}
+
+/// The slow path of [`alloc_slot`]: no slot was free in the cache or the set when this hart looked.
+fn map_slot_anew(metered: bool) -> Option<(u32, u32)> {
+    // (no free slot here or in the set: what other harts hold goes back, so the next stack made finds it; this one is made fresh)
+    request_flush_all();
+    let mut jobs_g = crate::kmem::jobs();
+    let jobs = jobs_g.parts();
+    let mut s = slots();
+    match s.set.take_free() {
+        Some(x) => {
+            note(&s);
+            Some(x)
         }
-    };
-    Some((slot, poisoned))
+        None => {
+            let past = !jobs.jobs.commit_fits(PAGES);
+            if past && metered {
+                s.refused = s.refused.saturating_add(1);
+                return None;
+            }
+            let slot = match s.set.take_mapped(&mut Map) {
+                Ok(slot) => slot,
+                Err(Refused::Full) => {
+                    debug_assert!(false, "a slot for an admitted stack (OD294)");
+                    return None;
+                }
+                Err(Refused::NoMemory) => {
+                    s.refused = s.refused.saturating_add(1);
+                    return None;
+                }
+            };
+            if past {
+                s.over_commit = s.over_commit.saturating_add(1);
+                debug_assert!(
+                    s.over_commit <= kcore::limits::RESERVE_KERNEL_THREADS,
+                    "more kernel threads' stacks made past the commit than the kernel's reserve has room for"
+                );
+            }
+            jobs.jobs
+                .set_stack_frames(u64::from(s.set.mapped()).saturating_mul(PAGES));
+            Some((slot, 0))
+        }
+    }
 }
 
 /// Are more slots free than the set keeps? A lock-free look for the idle loop.
 pub fn needs_trim() -> bool {
+    // (the slots the harts cache are free too: they count against the mark with the set's, and the idle harts ask for them back, `trim_step`)
     TRIM_WANTED.load(Ordering::Relaxed)
+        || FREE_LEN
+            .load(Ordering::Relaxed)
+            .saturating_add(cached_slots())
+            > KEEP.load(Ordering::Relaxed)
 }
 
 /// One trim (OD210; SCHED-SMP-SPEC 3.10 as amended on 2026-11-30): at most `TRIM_BATCH` free slots past the mark are unmapped under `KPT`, every
 /// other online hart is flushed, and only then are their frames freed (TLB2). Returns how many. Called at a safe point with no lock held (X3,
-/// X7: the idle loop); enters the ledger's gate and the slot lock for the whole batch, `KPT` and `FRAME` inside them for each step (K5), and never runs
+/// X7: the idle loop); enters the ledger's gate and the slot lock for the whole batch, `KPT` and the frame guard inside them for each step (K5), and never runs
 /// from `KStack::drop` (the reap's tail, with interrupts off: a shootdown waits for the other harts).
 pub fn trim() -> usize {
     let mut jobs_g = crate::kmem::jobs();
@@ -567,7 +723,7 @@ pub fn free_and_trim(stack: KStack) {
     let poisoned = poison(bottom);
     LIVE.fetch_sub(1, Ordering::Relaxed);
     s.set.free(slot, poisoned);
-    s.set.release(kind);
+    ADMISSION.release(kind);
     let own = jobs.jobs.stack_own();
     let done = s.set.trim_slot_parked(&mut Trim::new(jobs.jobs), slot);
     debug_assert!(done, "the slot just freed is free");
@@ -594,7 +750,7 @@ impl KStack {
 /// under `kaslr=off`, with no seed or under `aslr=off`). The trap entry is told its bounds.
 #[allow(clippy::panic)] // INVARIANT: boot code: a machine whose window does not fit the region (RAM above the 64 GiB the direct map reaches, which the memory map refuses) cannot run
 fn plan(ram: u64) -> Window {
-    let slots = kcore::kwindow::slots_for_ram(ram, !crate::RELEASE);
+    let slots = kcore::kwindow::slots_for_ram(ram, !crate::RELEASE).saturating_add(spare_slots());
     let off = !crate::RELEASE // (a release kernel carries no `kaslr=off`, KA1)
         && crate::dtb::boot_arg_value("kaslr=").as_deref() == Some("off");
     let positions = kcore::kwindow::positions(slots);
@@ -627,7 +783,7 @@ fn plan(ram: u64) -> Window {
 #[allow(clippy::panic)] // INVARIANT: boot code: the kernel half needs its window's entries to run threads, and the frames are there at boot
 fn build_window_tables(w: Window) {
     let _kpt = crate::kmem::KPT.lock();
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     // (every 2 MiB slot is "mapped by a block", so no level-0 table is built: the walk stops at the level-1 tables)
     let built = crate::kmem::kernel_table().build_tables_by(
@@ -655,10 +811,14 @@ pub fn init() {
     let mut jobs_g = crate::kmem::jobs();
     let jobs = jobs_g.parts();
     let mut s = slots();
-    s.set.set_caps(
+    let (user, kernel) = (
         u32::try_from(kcore::kwindow::user_slots(ram)).unwrap_or(u32::MAX),
         u32::try_from(kcore::kwindow::kernel_slots(!crate::RELEASE)).unwrap_or(u32::MAX),
     );
+    s.set.set_caps(user, kernel);
+    s.set
+        .add_spare(u32::try_from(spare_slots()).unwrap_or(u32::MAX));
+    ADMISSION.set_caps(user, kernel);
     let slot = match s.set.take_mapped(&mut Map) {
         Ok(slot) => slot,
         Err(e) => panic!("memory for the first kernel stack slot: {e:?}"),
@@ -671,13 +831,13 @@ pub fn init() {
 
 /// The kernel threads' stacks in use (SFU2): the boot's kernel threads (`kcore::kwindow::BootKthread`) and, in a test kernel, the self-tests'.
 pub fn kernel_in_use() -> u64 {
-    u64::from(slots().set.out(Kind::Kernel))
+    u64::from(ADMISSION.out(Kind::Kernel))
 }
 
 /// The slots whose stacks are free, with their frames (`debug_stat` 220, T160).
 #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
 pub fn free_slots() -> usize {
-    slots().set.free_len()
+    slots().set.free_len().saturating_add(cached_slots())
 }
 
 /// How many times a slot could not be made for want of memory (`debug_stat` 221, T160).
@@ -699,6 +859,9 @@ pub fn slots_trimmed() -> u64 {
 pub fn free_written(stack: KStack, word: usize, value: u64) {
     let (slot, bottom, kind) = (stack.slot, stack.bottom(), stack.kind);
     core::mem::forget(stack); // (freed here, by hand)
+                              // (this hart's cache is emptied first, so the slot goes on top of the set's list and the next allocation here refills from it: the slot comes first and its
+                              // poison is found)
+    flush_cache();
     let poisoned = poison(bottom);
     if word < (KSTACK_BYTES / 8) as usize {
         // SAFETY: the slot's stack pages are mapped read-write (a slot is unmapped only from the free list, and this one is not on it), `word`
@@ -709,7 +872,7 @@ pub fn free_written(stack: KStack, word: usize, value: u64) {
     LIVE.fetch_sub(1, Ordering::Relaxed);
     let mut s = slots();
     s.set.free(slot, poisoned);
-    s.set.release(kind);
+    ADMISSION.release(kind);
     note(&s);
 }
 
@@ -725,9 +888,9 @@ pub fn frames_held() -> usize {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a sum of frame counts, each at most the number of frames
 pub fn free_and_held() -> (usize, usize) {
     let s = slots();
-    let mut f = crate::kmem::frames();
+    // (MLK1: no frame lock: the leaf's count is read under the leaf's own lock, and the slot lock and `HEAP` hold what moves frames between the terms)
     let free = crate::heap::locked(|h| {
-        f.mm().db.free_count() + crate::kmem::cached_frames() + h.frames_held
+        crate::kmem::leaf_free_count() + crate::kmem::cached_frames() + h.frames_held
     });
     (free, formula(&s))
 }
@@ -761,7 +924,7 @@ fn formula(s: &Slots) -> usize {
 pub fn frames_walked() -> (usize, usize) {
     let s = slots();
     let _kpt = crate::kmem::KPT.lock();
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     let w = window();
     let walked = crate::kmem::kernel_table()

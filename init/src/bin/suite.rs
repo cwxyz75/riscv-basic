@@ -1257,6 +1257,718 @@ fn ledger_charges_take_no_global_lock() -> Outcome {
     Ok(())
 }
 
+/// MLK3 (OD315 (4), OD347): the VMO store is off the hot paths. 1,000 each of `vmo_read` and `vmo_write` (of a present page), `vmo_create` then close, and
+/// `process_map` then `process_unmap`, on this hart while a second thread does the same on another (on one hart: this thread alone), and the lock census's takes of
+/// `VMOSTORE` (class 11, outside refills: the tags come from the hart's cache and a refill takes `SLOTLIST`) on the paths of those calls (`vmo_read`, `vmo_write`,
+/// `vmo_create`, `handle_close`, `process_map`, `process_unmap`) show none: the least over three attempts (another process's call only adds). The pages a closed
+/// VMO gives back are drained on the call tail (`call_tail_drain`, where `VMOSTORE` stays until the memory worker, OMM4), which is why the count is by path and not
+/// the class's total. The positive control: a debug audit (`debug_stat` 230) takes `VMOSTORE` and is seen on the class's total. Skipped, with a line, on a kernel
+/// whose census is off. Fails before MLK3: every call looked its family up and pinned it under `VMOSTORE`.
+fn vmo_calls_take_no_global_lock() -> Outcome {
+    use rt::abi::syscall as nr;
+    static STOP: AtomicU32 = AtomicU32::new(0);
+    static ROUNDS: AtomicU32 = AtomicU32::new(0);
+    static ERR: AtomicU32 = AtomicU32::new(0);
+    const VMOSTORE: usize = 11;
+    fn cell(which: u64, path: usize, class: usize) -> u64 {
+        let r = rt::syscall(
+            rt::abi::syscall::DEBUG_STAT,
+            [
+                rt::debug::handle() as usize,
+                which as usize,
+                path,
+                class,
+                0,
+                0,
+            ],
+        );
+        if r.status == 0 {
+            r.a1 as u64
+        } else {
+            u64::MAX
+        }
+    }
+    let paths = [
+        nr::VMO_READ,
+        nr::VMO_WRITE,
+        nr::VMO_CREATE,
+        nr::HANDLE_CLOSE,
+        nr::PROCESS_MAP,
+        nr::PROCESS_UNMAP,
+    ];
+    if cell(353, nr::VMO_READ, 0) == u64::MAX {
+        println!("vmo_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let counted = || -> u64 {
+        paths
+            .iter()
+            .map(|&p| cell(351, p, VMOSTORE))
+            .fold(0u64, |a, v| a.wrapping_add(v))
+    };
+    // (one round: a read and a write of a present page, a VMO made and closed, a VMO mapped and unmapped)
+    let round = |v: u64, me: u64, buf: &mut [u8; 64]| -> Result<(), i64> {
+        let w = sys::vmo_write(v, 0, buf.as_ptr(), buf.len());
+        if w.status != 0 {
+            return Err(w.status as i64);
+        }
+        let r = sys::vmo_read(v, 0, buf.as_mut_ptr(), buf.len());
+        if r.status != 0 {
+            return Err(r.status as i64);
+        }
+        let c = sys::vmo_create(1);
+        if c.status != 0 {
+            return Err(c.status as i64);
+        }
+        sys::handle_close(c.a1 as u64);
+        let m = sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W);
+        if m.status != 0 {
+            return Err(m.status as i64);
+        }
+        let u = sys::process_unmap(me, m.a1 as u64);
+        if u.status != 0 {
+            return Err(u.status as i64);
+        }
+        Ok(())
+    };
+    extern "C" fn churn(_arg: usize) -> ! {
+        let (Ok(v), Ok(me)) = (vmo(1), me()) else {
+            ERR.store(1, Ordering::SeqCst);
+            sys::thread_exit(1)
+        };
+        let mut buf = [4u8; 64];
+        let mut busy = || -> Result<(), i64> {
+            let w = sys::vmo_write(v, 0, buf.as_ptr(), buf.len());
+            if w.status != 0 {
+                return Err(w.status as i64);
+            }
+            let r = sys::vmo_read(v, 0, buf.as_mut_ptr(), buf.len());
+            if r.status != 0 {
+                return Err(r.status as i64);
+            }
+            let c = sys::vmo_create(1);
+            if c.status != 0 {
+                return Err(c.status as i64);
+            }
+            sys::handle_close(c.a1 as u64);
+            let m = sys::process_map_anywhere(me, v, 0, 4096, PF_R | PF_W);
+            if m.status != 0 {
+                return Err(m.status as i64);
+            }
+            let u = sys::process_unmap(me, m.a1 as u64);
+            if u.status != 0 {
+                return Err(u.status as i64);
+            }
+            Ok(())
+        };
+        while STOP.load(Ordering::SeqCst) == 0 {
+            if busy().is_err() {
+                ERR.store(2, Ordering::SeqCst);
+                sys::thread_exit(1)
+            }
+            ROUNDS.fetch_add(1, Ordering::SeqCst);
+        }
+        sys::handle_close(v);
+        sys::thread_exit(0)
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    let me = me()?;
+    let v = vmo(1)?;
+    let mut buf = [6u8; 64];
+    // (a first round outside the count: the page, the handle table and the caches are made once)
+    round(v, me, &mut buf).map_err(|e| detail(&format!("a first round failed: {e}")))?;
+    STOP.store(0, Ordering::SeqCst);
+    ROUNDS.store(0, Ordering::SeqCst);
+    ERR.store(0, Ordering::SeqCst);
+    let helper = if harts >= 2 {
+        let t = new_thread(churn, 0)?;
+        let until = sys::clock_get() + 5_000;
+        while ROUNDS.load(Ordering::SeqCst) == 0
+            && ERR.load(Ordering::SeqCst) == 0
+            && sys::clock_get() < until
+        {
+            sys::thread_yield();
+        }
+        Some(t)
+    } else {
+        None
+    };
+    let mut least = u64::MAX;
+    let mut beside = 0u32;
+    let r = (|| -> Outcome {
+        for _ in 0..3 {
+            let before = counted();
+            let rounds = ROUNDS.load(Ordering::SeqCst);
+            for _ in 0..1000 {
+                round(v, me, &mut buf)
+                    .map_err(|e| detail(&format!("a counted round failed: {e}")))?;
+            }
+            least = least.min(counted().wrapping_sub(before));
+            beside = beside.max(ROUNDS.load(Ordering::SeqCst).wrapping_sub(rounds));
+            if least == 0 {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    STOP.store(1, Ordering::SeqCst);
+    if let Some(t) = helper {
+        sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+        sys::handle_close(t);
+    }
+    // (the positive control: the audit takes VMOSTORE once, and the class's total sees it)
+    let total0 = LockTakes::read(313, VMOSTORE - 1);
+    let audit = sys::debug_stat(230);
+    let total1 = LockTakes::read(313, VMOSTORE - 1);
+    sys::handle_close(v);
+    r?;
+    let err = ERR.load(Ordering::SeqCst);
+    ensure!(err == 0, "the churner failed ({err})");
+    if harts >= 2 {
+        ensure!(
+            beside >= 1,
+            "the churner made no round while the counted ones ran: nothing ran beside them"
+        );
+    }
+    println!("vmo_calls_take_no_global_lock: VMOSTORE takes on the calls' paths {least} over 1,000 rounds here and {beside} rounds on another hart; the audit {audit}, the class's total {total0} to {total1}");
+    ensure_eq!(audit, 0, "the audit");
+    ensure!(
+        total1 > total0,
+        "the audit took no VMOSTORE: the counter does not count"
+    );
+    ensure_eq!(
+        least,
+        0,
+        "takes of VMOSTORE on the paths of 1,000 rounds of vmo_write, vmo_read, vmo_create and close, process_map and process_unmap, and the churner's"
+    );
+    Ok(())
+}
+
+/// The takes of `FRAME` on the calling hart (`debug_stat` 243, the hart's own cell: `mem_takes_here`), over up to eight attempts that stayed on one hart,
+/// the least (another thread's take on the same hart only adds). `None` when no attempt stayed on one hart.
+fn frame_takes_of(f: &mut dyn FnMut() -> Outcome) -> Result<u64, Detail> {
+    let d = mem_takes_of(f, |d| d[2] == 0)?;
+    Ok(d[2])
+}
+
+/// MLK1 (OD312, OD315 (1) and (3)): a user copy, a translation and a fault take no `FRAME`. This thread makes 1,000 `channel_write` and
+/// `channel_read` pairs (each copies in and out of the caller's memory), 1,000 quiet `futex_wait` timeouts (each reads the word through a translation)
+/// and 1,000 `vmo_read` calls of a present page (each copies out), and KSC1's counter of `FRAME` on this hart (`debug_stat` 243: the lock's own acquire
+/// hook) shows no take across each stretch (the least of up to eight attempts: other work only adds). The positive control: the frame ledger's audit
+/// (`debug_stat` 230), which pauses the other harts and takes `FRAME` once, is seen on the same counter, so the zeros are not a counter that never moves.
+/// Fails before MLK1: every copy held `FRAME` from its translation to its end.
+fn user_copies_take_no_global_lock() -> Outcome {
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    // (a first round of each outside the count: the handle table, the message queue and the page's frame are made once)
+    let (a, b) = channel()?;
+    let msg = [9u8; 64];
+    let mut back = [0u8; 64];
+    let one = |a: u64, b: u64, back: &mut [u8; 64]| -> Outcome {
+        let w = sys::channel_write(a, msg.as_ptr(), msg.len(), core::ptr::null(), 0);
+        ensure_eq!(w.status, 0, "channel_write");
+        let r = sys::channel_read(b, back.as_mut_ptr(), back.len(), core::ptr::null_mut(), 0);
+        ensure_eq!(r.status, 0, "channel_read");
+        Ok(())
+    };
+    one(a, b, &mut back)?;
+    let v = vmo(1)?;
+    let data = [3u8; 64];
+    ensure_eq!(
+        st(sys::vmo_write(v, 0, data.as_ptr(), data.len())),
+        Some(S::Ok),
+        "the page is made"
+    );
+    let mut copy = [0u8; 64];
+    ensure_eq!(
+        st(sys::vmo_read(v, 0, copy.as_mut_ptr(), copy.len())),
+        Some(S::Ok),
+        "a first read"
+    );
+    let timed_out = st(sys::futex_wait(WORD.as_ptr(), 0, 0));
+    ensure_eq!(timed_out, Some(S::TimedOut), "a quiet futex_wait times out");
+    let r = (|| -> Outcome {
+        let pairs = frame_takes_of(&mut || {
+            for _ in 0..1000 {
+                one(a, b, &mut back)?;
+            }
+            Ok(())
+        })?;
+        let waits = frame_takes_of(&mut || {
+            for _ in 0..1000 {
+                ensure_eq!(
+                    st(sys::futex_wait(WORD.as_ptr(), 0, 0)),
+                    Some(S::TimedOut),
+                    "a quiet futex_wait"
+                );
+            }
+            Ok(())
+        })?;
+        let reads = frame_takes_of(&mut || {
+            for _ in 0..1000 {
+                ensure_eq!(
+                    st(sys::vmo_read(v, 0, copy.as_mut_ptr(), copy.len())),
+                    Some(S::Ok),
+                    "vmo_read"
+                );
+            }
+            Ok(())
+        })?;
+        let audit = mem_takes_of(
+            || {
+                ensure_eq!(sys::debug_stat(230), 0, "the audit");
+                Ok(())
+            },
+            |d| d[2] >= 1,
+        )?;
+        println!(
+            "user_copies_take_no_global_lock: FRAME takes: {pairs} over 1,000 channel_write/read pairs, {waits} over 1,000 futex_wait timeouts, {reads} over 1,000 vmo_read; the audit {}",
+            audit[2]
+        );
+        ensure!(
+            audit[2] >= 1,
+            "the frame ledger's audit took no FRAME: the counter does not count ({audit:?})"
+        );
+        ensure_eq!(
+            pairs,
+            0,
+            "takes of FRAME by 1,000 channel_write and channel_read pairs"
+        );
+        ensure_eq!(
+            waits,
+            0,
+            "takes of FRAME by 1,000 quiet futex_wait timeouts"
+        );
+        ensure_eq!(
+            reads,
+            0,
+            "takes of FRAME by 1,000 vmo_read calls of a present page"
+        );
+        ensure_eq!(copy, data, "the page reads what was written");
+        Ok(())
+    })();
+    sys::handle_close(v);
+    sys::handle_close(a);
+    sys::handle_close(b);
+    r
+}
+
+/// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 21, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
+/// take of it (`kcore::fcache::BATCH`).
+const PALLOC_LOCK: usize = 20;
+const CACHE_BATCH: u64 = 16;
+
+/// The takes of `PALLOC` since boot, over every hart (KSC1, `debug_stat` 313).
+fn palloc_takes_all() -> u64 {
+    LockTakes::read(313, PALLOC_LOCK)
+}
+
+/// MLK2 (OD312, OD315 (2)): user pages come from the per-hart frame caches, so the leaf's lock is taken once per batch of frames and not once per fault. This
+/// thread first-touches 2,048 pages of a fresh 4,096-page VMO and a second thread on another hart the other 2,048 (on one hart: this thread all 4,096), each
+/// fault a zero-fill of a page that has no frame; the takes of `PALLOC` over every hart across the stretch (the least of three attempts: another thread's work only
+/// adds) are at most 4,096 divided by the batch, a take for each hart's last partial batch, and the leaf's frames the faults' own page tables and the VMO's index
+/// draw (about 8 tables of 16 MiB and the index's leaves: under 64 frames, 4 batches). The positive control is the count itself: before MLK2 every fault took
+/// the leaf's lock for its frame, 4,096 takes.
+fn faults_take_palloc_only_per_batch() -> Outcome {
+    const PAGES: u64 = 4096;
+    static GO: AtomicU32 = AtomicU32::new(0);
+    static FINISHED: AtomicU32 = AtomicU32::new(0);
+    static BASE: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn toucher(_arg: usize) -> ! {
+        while GO.load(Ordering::SeqCst) == 0 {
+            sys::thread_yield();
+        }
+        let base = BASE.load(Ordering::SeqCst);
+        for p in PAGES / 2..PAGES {
+            // SAFETY: inside the 4,096-page mapping the test made, writable; the pages are this thread's half.
+            unsafe { core::ptr::write_volatile((base + p * 4096) as *mut u8, 7) };
+        }
+        FINISHED.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    let me = me()?;
+    let mut least = u64::MAX;
+    for _ in 0..3 {
+        let v = vmo(PAGES)?;
+        let at = map_anywhere(me, v, PAGES * 4096, PF_R | PF_W, "the untouched VMO");
+        let r = at.and_then(|at| {
+            GO.store(0, Ordering::SeqCst);
+            FINISHED.store(0, Ordering::SeqCst);
+            BASE.store(at, Ordering::SeqCst);
+            let helper = if harts >= 2 {
+                Some(new_thread(toucher, 0)?)
+            } else {
+                None
+            };
+            let mine = if helper.is_some() { PAGES / 2 } else { PAGES };
+            let before = palloc_takes_all();
+            GO.store(1, Ordering::SeqCst);
+            for p in 0..mine {
+                // SAFETY: inside the mapping just made, writable; the pages of this thread's half.
+                unsafe { core::ptr::write_volatile((at + p * 4096) as *mut u8, 7) };
+            }
+            let until = sys::clock_get() + 60_000;
+            while helper.is_some()
+                && FINISHED.load(Ordering::SeqCst) == 0
+                && sys::clock_get() < until
+            {
+                sys::thread_yield();
+            }
+            let takes = palloc_takes_all().wrapping_sub(before);
+            if let Some(t) = helper {
+                sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+                sys::handle_close(t);
+            }
+            ensure!(
+                helper.is_none() || FINISHED.load(Ordering::SeqCst) == 1,
+                "the second thread did not finish its pages"
+            );
+            let _ = sys::process_unmap(me, at);
+            Ok(takes)
+        });
+        sys::handle_close(v);
+        least = least.min(r?);
+        if least <= PAGES / CACHE_BATCH + harts.max(1) + 4 {
+            break;
+        }
+    }
+    let bound = PAGES / CACHE_BATCH + harts.max(1) + 4;
+    println!("faults_take_palloc_only_per_batch: PALLOC takes {least} over {PAGES} first-touch faults on {harts} hart(s), at most {bound}");
+    ensure!(
+        least <= bound,
+        "{PAGES} zero-fill faults took PALLOC {least} times, more than {bound} (a take a batch of {CACHE_BATCH} frames, a take a hart and the page tables'): a take a fault"
+    );
+    Ok(())
+}
+
+/// The heap's lock (`klock::Class::Heap`, 20, less one), the slot lock (`Kstack`, 16) and the entropy pool's (`Entropy`, 22), as `LockTakes::read` indexes them
+/// (the leaf's is `PALLOC_LOCK`).
+const HEAP_LOCK: usize = 19;
+const KSTACK_LOCK: usize = 15;
+const ENTROPY_LOCK: usize = 21;
+
+/// The work a test of MLK4 runs on two harts at once (the helper thread runs it beside the test's own thread), its helper's end and its first error.
+static WORK_FN: AtomicU64 = AtomicU64::new(0);
+static WORK_GO: AtomicU32 = AtomicU32::new(0);
+static WORK_DONE: AtomicU32 = AtomicU32::new(0);
+static WORK_ERR: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn work_helper(_arg: usize) -> ! {
+    while WORK_GO.load(Ordering::SeqCst) == 0 {
+        sys::thread_yield();
+    }
+    let f = WORK_FN.load(Ordering::SeqCst);
+    // SAFETY: `WORK_FN` holds the address of an `fn() -> Outcome` that `takes_on_two_harts` stored before it started this thread.
+    let f: fn() -> Outcome = unsafe { core::mem::transmute::<usize, fn() -> Outcome>(f as usize) };
+    if f().is_err() {
+        WORK_ERR.store(1, Ordering::SeqCst);
+    }
+    WORK_DONE.store(1, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// The takes of each lock of `classes` (`LockTakes::read` indexes) over every hart across `f` run by this thread and, on two or more harts, by a second thread at the
+/// same time; the least of three attempts for each lock (another thread's work only adds takes), stopping early once every one is at most `bound`.
+fn takes_on_two_harts<const N: usize>(
+    classes: [usize; N],
+    bound: u64,
+    f: fn() -> Outcome,
+) -> Result<[u64; N], Detail> {
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    let mut least = [u64::MAX; N];
+    for _ in 0..3 {
+        WORK_FN.store(f as usize as u64, Ordering::SeqCst);
+        WORK_GO.store(0, Ordering::SeqCst);
+        WORK_DONE.store(0, Ordering::SeqCst);
+        WORK_ERR.store(0, Ordering::SeqCst);
+        let helper = if harts >= 2 {
+            Some(new_thread(work_helper, 0)?)
+        } else {
+            None
+        };
+        let before = classes.map(|c| LockTakes::read(313, c));
+        WORK_GO.store(1, Ordering::SeqCst);
+        let mine = f();
+        let until = sys::clock_get() + 120_000;
+        while helper.is_some() && WORK_DONE.load(Ordering::SeqCst) == 0 && sys::clock_get() < until
+        {
+            sys::thread_yield();
+        }
+        let after = classes.map(|c| LockTakes::read(313, c));
+        if let Some(t) = helper {
+            sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+            sys::handle_close(t);
+            ensure!(
+                WORK_DONE.load(Ordering::SeqCst) == 1,
+                "the second thread did not finish"
+            );
+            ensure!(
+                WORK_ERR.load(Ordering::SeqCst) == 0,
+                "the second thread's work failed"
+            );
+        }
+        mine?;
+        for i in 0..N {
+            least[i] = least[i].min(after[i].wrapping_sub(before[i]));
+        }
+        if least.iter().all(|&l| l <= bound) {
+            break;
+        }
+    }
+    Ok(least)
+}
+
+/// 500 write-and-read rounds of a 64 KiB message (a run of order 4 in the kernel) through a channel of this thread's own.
+fn message_rounds() -> Outcome {
+    let r = ok(sys::channel_create(), "channel_create")?;
+    let (a, b) = (r.a1 as u64, r.a2 as u64);
+    let msg = vec![3u8; 65536];
+    let mut back = vec![0u8; 65536];
+    let r = (|| -> Outcome {
+        for _ in 0..500 {
+            ensure_eq!(
+                st(sys::channel_write(
+                    a,
+                    msg.as_ptr(),
+                    msg.len(),
+                    core::ptr::null(),
+                    0
+                )),
+                Some(S::Ok),
+                "a 64 KiB write"
+            );
+            ensure_eq!(
+                st(sys::channel_read(
+                    b,
+                    back.as_mut_ptr(),
+                    back.len(),
+                    core::ptr::null_mut(),
+                    0
+                )),
+                Some(S::Ok),
+                "a 64 KiB read"
+            );
+        }
+        Ok(())
+    })();
+    sys::handle_close(a);
+    sys::handle_close(b);
+    r
+}
+
+extern "C" fn exit_at_once(_arg: usize) -> ! {
+    sys::thread_exit(0)
+}
+
+/// 500 threads made, run to their end and closed one after another, all on one 4-page stack of this thread's making (each thread has ended before the next
+/// starts on it: `own_stack` would map and keep a VMO a thread, and its VMO and mapping takes would be what this test counts).
+fn spawn_rounds() -> Outcome {
+    let me = me()?;
+    let base = next_fixed(0x10_0000)?;
+    let v = vmo(4)?;
+    let mapped = ok(
+        sys::process_map(me, v, base, 0, 4 * 4096, PF_R | PF_W),
+        "map a stack",
+    );
+    sys::handle_close(v);
+    mapped?;
+    let r = (|| -> Outcome {
+        for _ in 0..500 {
+            let t = ok(
+                sys::thread_on_stack(
+                    me,
+                    exit_at_once as *const () as usize as u64,
+                    base + 4 * 4096,
+                    0,
+                ),
+                "thread_on_stack",
+            )?
+            .a1 as u64;
+            let ended = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+            sys::handle_close(t);
+            // (the next thread starts on the same stack: this one must be gone)
+            ensure!(ended.status == 0, "a thread did not end in 20 s");
+        }
+        Ok(())
+    })();
+    let _ = sys::process_unmap(me, base);
+    r
+}
+
+/// MLK4 (OD315 (5), (6)): a heap run of up to 64 KiB comes from the hart's cache of runs and a kernel stack's slot from the hart's cache of slots, so `HEAP`,
+/// `PALLOC` and `KSTACK` are taken once per batch and not once per run or stack. 1,000 64 KiB messages written and read (500 on each of two harts, each thread its own
+/// channel) take `HEAP` and `PALLOC` at most 1,000 divided by 8 and 16 more (before MLK4 each message took each twice: over 2,000 takes); 500 threads on each of two harts made and ended
+/// take `KSTACK` and `PALLOC` at most 1,000 divided by 4 and 16 more (before, 1,000 takes of `KSTACK`). The threads' own records are slab objects whose magazines
+/// move two at a time between harts, so `HEAP` is not bounded for the threads here (it is MM4's, and a take for each pair of objects).
+fn large_messages_and_spawns_take_pools_only_per_batch() -> Outcome {
+    let bound = 1000 / 8 + 16;
+    let [heap, palloc] = takes_on_two_harts([HEAP_LOCK, PALLOC_LOCK], bound, message_rounds)?;
+    println!("large_messages_and_spawns_take_pools_only_per_batch: HEAP {heap}, PALLOC {palloc} takes over 1,000 messages of 64 KiB, at most {bound}");
+    ensure!(
+        heap <= bound,
+        "HEAP was taken {heap} times, more than {bound}: a take a run"
+    );
+    ensure!(
+        palloc <= bound,
+        "PALLOC was taken {palloc} times, more than {bound}: a take a run"
+    );
+    let bound = 1000 / 4 + 16; // (500 threads on each of two harts)
+    let [kstack, palloc] = takes_on_two_harts([KSTACK_LOCK, PALLOC_LOCK], bound, spawn_rounds)?;
+    println!("large_messages_and_spawns_take_pools_only_per_batch: KSTACK {kstack}, PALLOC {palloc} takes over 500 threads made and ended, at most {bound}");
+    ensure!(
+        kstack <= bound,
+        "KSTACK was taken {kstack} times, more than {bound}: a take a stack"
+    );
+    ensure!(
+        palloc <= bound,
+        "PALLOC was taken {palloc} times, more than {bound}: a take a stack's frames"
+    );
+    Ok(())
+}
+
+/// 1,000 mappings of one page at an address of the kernel's choice, each unmapped, in this process.
+fn placement_rounds() -> Outcome {
+    let me = me()?;
+    let v = vmo(1)?;
+    let r = (|| -> Outcome {
+        for _ in 0..500 {
+            let at = map_anywhere(me, v, 4096, PF_R | PF_W, "a page")?;
+            let _ = sys::process_unmap(me, at);
+        }
+        Ok(())
+    })();
+    sys::handle_close(v);
+    r
+}
+
+/// MLK4 (OD315 (7), census G4): placement draws from the hart's own generator, which takes the pool's lock only to rekey (every 16 KiB of output, 2,048 placements).
+/// 1,000 mappings at an address of the kernel's choice, 500 on each of two harts, take `ENTROPY` at most once per rekey (before MLK4 each took it: 1,000 takes).
+fn entropy_per_hart_covers_process_map() -> Outcome {
+    let bound = 8; // (one rekey of the 1,000 placements, the first key of each of two harts, and the rest of the process's own draws)
+    let [entropy] = takes_on_two_harts([ENTROPY_LOCK], bound, placement_rounds)?;
+    println!("entropy_per_hart_covers_process_map: ENTROPY takes {entropy} over 1,000 placements, at most {bound}");
+    ensure!(
+        entropy <= bound,
+        "1,000 placements took ENTROPY {entropy} times, more than {bound}: a take a placement"
+    );
+    Ok(())
+}
+
+/// 500 `vmo_write` and 500 `vmo_read` of 16 KiB (the kernel's bounce buffer is a run of order 2), then the decommit of 500 single pages of a VMO whose promised
+/// leaves are built (each page written first), the leaves staying built (OD230) so the decommits take the promise pool's objects only through its magazines.
+fn copy_rounds() -> Outcome {
+    let v = vmo(4)?;
+    let big = vmo(1024)?;
+    let r = (|| -> Outcome {
+        let buf = vec![0x5au8; 16384];
+        let mut back = vec![0u8; 16384];
+        for _ in 0..500 {
+            ensure_eq!(
+                st(sys::vmo_write(v, 0, buf.as_ptr(), buf.len())),
+                Some(S::Ok),
+                "a 16 KiB vmo_write"
+            );
+            ensure_eq!(
+                st(sys::vmo_read(v, 0, back.as_mut_ptr(), back.len())),
+                Some(S::Ok),
+                "a 16 KiB vmo_read"
+            );
+        }
+        for page in 0..512u64 {
+            ensure_eq!(
+                st(sys::vmo_write(big, page * 4096, buf.as_ptr(), 4096)),
+                Some(S::Ok),
+                "a page of the big VMO"
+            );
+        }
+        for page in 0..500u64 {
+            ensure_eq!(
+                st(sys::vmo_decommit(big, page * 4096, 4096)),
+                Some(S::Ok),
+                "a one-page decommit"
+            );
+        }
+        Ok(())
+    })();
+    sys::handle_close(v);
+    sys::handle_close(big);
+    r
+}
+
+/// MLK4 (OD315 (5), G1): the kernel's copies for `vmo_read` and `vmo_write` (a run of order 2 each) and the decommits of a VMO with built promised leaves (the
+/// promise pool's objects) take `HEAP` and `PALLOC` once per batch: 1,000 copies of 16 KiB and 1,000 one-page decommits over two harts (each thread its own VMOs)
+/// take each at most the bound. Before MLK4 each copy took them twice.
+fn copies_take_heap_only_per_batch() -> Outcome {
+    let bound = 3000 / 8 + 32;
+    let [heap, palloc] = takes_on_two_harts([HEAP_LOCK, PALLOC_LOCK], bound, copy_rounds)?;
+    println!("copies_take_heap_only_per_batch: HEAP {heap}, PALLOC {palloc} takes over 2,000 copies of 16 KiB and 1,000 decommits, at most {bound}");
+    ensure!(
+        heap <= bound,
+        "HEAP was taken {heap} times, more than {bound}"
+    );
+    ensure!(
+        palloc <= bound,
+        "PALLOC was taken {palloc} times, more than {bound}"
+    );
+    Ok(())
+}
+
+/// MLK4 (OD315 (5), OD229): the promise pool's objects come through the hart's magazines of the pool. 100 pages, each in a leaf of its own (64 pages a leaf), of
+/// a fresh VMO are written, which builds 100 leaves from the pool (`debug_stat` 260 counts the bytes promised to the leaves built). Before MLK4 each leaf's object
+/// took `HEAP` (100 takes at least); with a magazine of four taken two at a time they take at most 60, and the take of the batch is the pool's refill.
+fn promise_pool_objects_take_heap_only_per_batch() -> Outcome {
+    const LEAVES: u64 = 100;
+    const STRIDE: u64 = 64;
+    let bound = LEAVES * 3 / 5 + 16;
+    let buf = [0x5au8; 64];
+    let mut least = u64::MAX;
+    let mut built = 0;
+    for _ in 0..3 {
+        let v = vmo(LEAVES * STRIDE)?;
+        let b0 = sys::debug_stat(260);
+        let before = LockTakes::read(313, HEAP_LOCK);
+        let r = (|| -> Outcome {
+            for leaf in 0..LEAVES {
+                ensure_eq!(
+                    st(sys::vmo_write(
+                        v,
+                        leaf * STRIDE * 4096,
+                        buf.as_ptr(),
+                        buf.len()
+                    )),
+                    Some(S::Ok),
+                    "a write into leaf {leaf}"
+                );
+            }
+            Ok(())
+        })();
+        let takes = LockTakes::read(313, HEAP_LOCK).wrapping_sub(before);
+        built = sys::debug_stat(260) - b0;
+        sys::handle_close(v);
+        r?;
+        least = least.min(takes);
+        if least <= bound {
+            break;
+        }
+    }
+    println!("promise_pool_objects_take_heap_only_per_batch: HEAP takes {least} over {LEAVES} leaves built ({built} bytes promised to them), at most {bound}");
+    ensure!(
+        built > 0,
+        "the writes built no promised leaves: the test measures nothing"
+    );
+    ensure!(
+        least <= bound,
+        "{LEAVES} promised leaves took HEAP {least} times, more than {bound}: a take an object"
+    );
+    Ok(())
+}
+
 /// The helpers of [`with_stock_elsewhere`]: told to stop, ready (their messages queued), and their first error.
 static STOCK_STOP: AtomicU32 = AtomicU32::new(0);
 static STOCK_READY: AtomicU32 = AtomicU32::new(0);
@@ -2638,11 +3350,13 @@ fn handle_calls_take_no_memory_lock() -> Outcome {
             }
             Ok(())
         },
-        |d| d.iter().all(|&t| t > 0),
+        |d| d[0] > 0 && d[1] > 0,
     )?;
+    // (MLK1: a frame is made and freed with no take of `FRAME`, which only the frame ledger's audit takes; the control for that counter is
+    // `user_copies_take_no_global_lock`'s audit)
     ensure!(
-        control.iter().all(|&t| t >= 10),
-        "10 vmo_create, vmo_write and close took VMO, JOBS, FRAME {:?} times, not at least 10 each",
+        control[0] >= 10 && control[1] >= 10 && control[2] == 0,
+        "10 vmo_create, vmo_write and close took VMO, JOBS, FRAME {:?} times, not at least 10 of the first two and none of FRAME",
         control
     );
     let handles = mem_takes_of(
@@ -2938,7 +3652,7 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
     sys::handle_close(v);
     r?;
     // a first touch of committed memory: the VMO is charged its whole size when made (OD192), so a write fault on a page it has no frame for
-    // takes FRAME for the frame (and builds its index leaf from the promise, OD228) but charges nothing, so takes no JOBS
+    // takes a frame (and builds its index leaf from the promise, OD228) but charges nothing, so takes no JOBS and, since MLK1, no FRAME
     let fresh = vmo(WINDOW * WINDOWS)?;
     let at = map_anywhere(
         me,
@@ -2958,7 +3672,7 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
                 unsafe { core::ptr::write_volatile(va as *mut u8, 4) };
                 Ok(())
             },
-            |d| d[1] == 0 && d[2] >= 1 && d[0] > 0,
+            |d| d[1] == 0 && d[2] == 0 && d[0] > 0,
         )?;
         println!("first touch of committed memory: takes of VMO, JOBS, FRAME {d:?}");
         ensure_eq!(
@@ -2966,10 +3680,34 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
             0,
             "takes of JOBS by a first touch of committed memory"
         );
-        ensure!(
-            d[2] >= 1,
-            "a first touch took no FRAME: no frame was made ({d:?})"
+        // (MLK1: the frame record is changed by compare-and-swap, so a first touch takes no `FRAME` either)
+        ensure_eq!(
+            d[2],
+            0,
+            "takes of FRAME by a first touch of committed memory"
         );
+        // (and the touch did make its frames, which a count of takes no longer shows: each window's byte is in the VMO, which holds it only in a frame it was
+        // given, and the frame ledger's audit, which counts the frames the family published, balances)
+        ensure!(next > 0, "the first touch ran at least once");
+        for w in 0..next {
+            let mut back = [0u8; 1];
+            ensure_eq!(
+                st(sys::vmo_read(
+                    fresh,
+                    w * WINDOW * 4096,
+                    back.as_mut_ptr(),
+                    1
+                )),
+                Some(S::Ok),
+                "read back the first touch of window {w}"
+            );
+            ensure_eq!(
+                back[0],
+                4,
+                "the byte written by the first touch of window {w}"
+            );
+        }
+        ensure_eq!(sys::debug_stat(230), 0, "the audit after the first touches");
         let _ = sys::process_unmap(me, at);
         Ok(())
     });
@@ -3729,6 +4467,12 @@ fn setn(h: u64, name: &str) -> Outcome {
 /// does not name the object it was made with (the other end of a channel).
 fn names_are_set_and_read() -> Outcome {
     let root = root_job()?;
+    // T347: the kernel names the root job's object as it makes it
+    ensure_eq!(
+        name_of(root)?,
+        b"abinitio".to_vec(),
+        "the root job's name is set at boot"
+    );
     let (c0, c1) = channel()?;
     let objects = [
         ("vmo", vmo(1)?),
@@ -15249,6 +15993,18 @@ extern "C" fn intr_worker(arg: usize) -> ! {
             sys::port_wait(h, u64::MAX).status as u32,
             0,
         ),
+        10 => {
+            // (a thread's first blocking call is the full path's, which makes the thread known to the observers (`waits::admit_caller`); only the calls after
+            // it sleep on the quiet path, so this one, which times out, comes first and the wait that the interrupt ends is the second)
+            let first = sys::object_wait(h, 1 << 24, sys::clock_get() + 30).status as u32;
+            INTR_R2.store(first, Ordering::SeqCst);
+            INTR_WORD.store(1, Ordering::SeqCst); // (admitted: the interrupt may come now)
+            (
+                sys::object_wait(h, 1 << 24, u64::MAX).status as u32,
+                first,
+                0,
+            )
+        }
         _ => (
             sys::object_wait(h, 1 << 24, u64::MAX).status as u32,
             // the flag was taken once: the next wait blocks, and times out
@@ -15264,6 +16020,12 @@ extern "C" fn intr_worker(arg: usize) -> ! {
 
 /// Start the worker `kind`, wait until it is (about to be) blocked, interrupt it and wait for its end.
 fn intr_run(kind: usize, interrupt_first: bool) -> Result<u32, Detail> {
+    intr_run_with(kind, interrupt_first, 0)
+}
+
+/// `intr_run`, with `churn` child processes started and ended while the worker is blocked (so that this hart, and the others, publish and then tear
+/// down other processes between the worker's sleep and its wake).
+fn intr_run_with(kind: usize, interrupt_first: bool, churn: usize) -> Result<u32, Detail> {
     intr_reset();
     let t = new_thread(intr_worker, kind)?;
     while INTR_STARTED.load(Ordering::SeqCst) == 0 {
@@ -15279,7 +16041,24 @@ fn intr_run(kind: usize, interrupt_first: bool) -> Result<u32, Detail> {
         INTR_GO.store(1, Ordering::SeqCst);
     } else {
         INTR_GO.store(1, Ordering::SeqCst);
+        if kind == 10 {
+            // (the worker's first, timed wait is over before anything is done: an interrupt that ended that wait would leave the second one blocked for ever)
+            let t0 = sys::clock_get();
+            while INTR_WORD.load(Ordering::SeqCst) == 0 {
+                ensure!(
+                    sys::clock_get() < t0 + 2000,
+                    "the worker's first wait ended"
+                );
+                sys::thread_yield();
+            }
+        }
         nap_ticks(15); // (let it reach its wait)
+        for _ in 0..churn {
+            let (p, mine) = launch(8)?;
+            wait_ended(p, 500)?;
+            sys::handle_close(mine);
+            sys::handle_close(p);
+        }
         ensure_eq!(
             st(sys::thread_interrupt(t)),
             Some(S::Ok),
@@ -15298,6 +16077,36 @@ fn thread_interrupt_ends_an_object_wait() -> Outcome {
         intr_run(0, false)?,
         INTERRUPTED,
         "an object_wait returns INTERRUPTED"
+    );
+    Ok(())
+}
+
+/// (MLK follow-up, smoke runs 48292281023 and 48301462377) A wait that sleeps on the quiet path (a hot call: no gate of it up, and the thread already known to
+/// the observers) and is ended by an interrupt is made again from the start on the full path. By then the hart may have run, and torn down, other processes,
+/// and its `cur_as`, `cur_ht` and `attention_seen` are theirs: the full call must read none of them, so the kernel marks the hart for that call
+/// (`PerHart::quiet_moved`), and `debug_stat` 356 counts the calls it marked. Children are started and ended while the worker sleeps, so that the harts publish and
+/// free other processes in between (without the mark, a hart's published record of a freed process was read for its handle table's growth). The wait is hot only while
+/// no gate of the quiet path is up (a thread interrupt pending anywhere, a suspended thread, a notice owed), so the tries are several: each must end INTERRUPTED,
+/// and one of them must have taken the quiet sleep and then the marked full call. The calls of this thread that fall back on entry (its own wait for the
+/// worker, with the interrupt still pending) slept on no quiet path and are not counted by 356, which is why 339 is no measure of it.
+fn thread_interrupt_after_a_quiet_sleep_marks_the_full_call() -> Outcome {
+    INTR_H.store(event()?, Ordering::SeqCst);
+    let mut marked = 0;
+    for _ in 0..10 {
+        let before = sys::debug_stat(356);
+        ensure_eq!(
+            intr_run_with(10, false, 3)?,
+            INTERRUPTED,
+            "an object_wait that slept on the quiet path returns INTERRUPTED"
+        );
+        marked += sys::debug_stat(356) - before;
+        if marked > 0 {
+            return Ok(());
+        }
+    }
+    ensure!(
+        marked > 0,
+        "no wait of ten tries slept on the quiet path and fell back to the full one with the mark"
     );
     Ok(())
 }
@@ -32805,6 +33614,145 @@ fn iodomain_map_takes_windows_in_slices() -> Outcome {
     })
 }
 
+/// MLK2 (OD312, OD315 (2)): the frames of a device domain's I/O page tables and of a DMA VMO come from the per-hart caches. This thread makes 500 `iodomain_map`
+/// and `iodomain_unmap` pairs of one page and a second thread on another hart 500 more (on one hart: this thread 1,000), (a pair reuses its table frame, so this half guards against a take a call, and the frames of larger maps are the DMA creates' and the faults' business); the takes of `PALLOC` over every hart (the least of three attempts) are at most 1,000 divided by the batch and a take a hart. Then 64
+/// `vmo_create_dma_in` of 64 pages, eight alive at a time and closed (4,096 frames taken a frame at a time, `DmaBuild::step`, and given back), take it at most 4,096 divided by
+/// the batch, a take a hart and the VMOs' own index frames (under 4 batches). Before MLK2 each frame was one take.
+fn io_maps_take_palloc_only_per_batch() -> Outcome {
+    const PAIRS: u64 = 1000;
+    static GO: AtomicU32 = AtomicU32::new(0);
+    static FINISHED: AtomicU32 = AtomicU32::new(0);
+    static ERR: AtomicU32 = AtomicU32::new(0);
+    static DRV: AtomicU64 = AtomicU64::new(0);
+    static BUF: AtomicU64 = AtomicU64::new(0);
+    fn pairs(drv: u64, buf: u64, n: u64) -> bool {
+        for _ in 0..n {
+            let r = sys::iodomain_map(drv, buf, 0, 1, 3);
+            if r.status != 0 {
+                return false;
+            }
+            if st(sys::iodomain_unmap(drv, r.a1 as u64, 1)) != Some(S::Ok) {
+                return false;
+            }
+        }
+        true
+    }
+    extern "C" fn mapper(_arg: usize) -> ! {
+        while GO.load(Ordering::SeqCst) == 0 {
+            sys::thread_yield();
+        }
+        if !pairs(
+            DRV.load(Ordering::SeqCst),
+            BUF.load(Ordering::SeqCst),
+            PAIRS / 2,
+        ) {
+            ERR.store(1, Ordering::SeqCst);
+        }
+        FINISHED.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    with_domain(|res, _f, d, _pa| {
+        let harts = hart_count(res);
+        let mine = ok(sys::vmo_create_dma_in(res, 1, 0), "a DMA page")?.a1 as u64;
+        let theirs = ok(
+            sys::vmo_create_dma_in(res, 1, 0),
+            "the second thread's DMA page",
+        )?
+        .a1 as u64;
+        let r = (|| -> Outcome {
+            // (a first pair outside the count: the domain's tables and the caches settle)
+            ensure!(
+                pairs(d.drv, mine, 2) && pairs(d.drv, theirs, 2),
+                "a first map and unmap"
+            );
+            let bound = PAIRS / CACHE_BATCH + harts.max(1) + 4;
+            let mut least = u64::MAX;
+            for _ in 0..3 {
+                GO.store(0, Ordering::SeqCst);
+                FINISHED.store(0, Ordering::SeqCst);
+                ERR.store(0, Ordering::SeqCst);
+                DRV.store(d.drv, Ordering::SeqCst);
+                BUF.store(theirs, Ordering::SeqCst);
+                let helper = if harts >= 2 {
+                    Some(new_thread(mapper, 0)?)
+                } else {
+                    None
+                };
+                let n = if helper.is_some() { PAIRS / 2 } else { PAIRS };
+                let before = palloc_takes_all();
+                GO.store(1, Ordering::SeqCst);
+                let ran = pairs(d.drv, mine, n);
+                let until = sys::clock_get() + 60_000;
+                while helper.is_some()
+                    && FINISHED.load(Ordering::SeqCst) == 0
+                    && sys::clock_get() < until
+                {
+                    sys::thread_yield();
+                }
+                let takes = palloc_takes_all().wrapping_sub(before);
+                if let Some(t) = helper {
+                    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+                    sys::handle_close(t);
+                }
+                ensure!(ran, "an iodomain_map or iodomain_unmap failed here");
+                ensure!(
+                    ERR.load(Ordering::SeqCst) == 0
+                        && (helper.is_none() || FINISHED.load(Ordering::SeqCst) == 1),
+                    "an iodomain_map or iodomain_unmap failed on the second thread"
+                );
+                least = least.min(takes);
+                if least <= bound {
+                    break;
+                }
+            }
+            println!("io_maps_take_palloc_only_per_batch: PALLOC takes {least} over {PAIRS} iodomain_map/unmap pairs on {harts} hart(s), at most {bound}");
+            ensure!(
+                least <= bound,
+                "{PAIRS} iodomain_map and iodomain_unmap pairs took PALLOC {least} times, more than {bound}"
+            );
+            // 64 DMA VMOs of 64 pages, eight alive at a time (a process may hold 1,024 pages of DMA, `MAX_DMA_TOTAL_PAGES`): the frames come a page at a time from the cache
+            let bound = 64 * 64 / CACHE_BATCH + harts.max(1) + 4;
+            let mut best = u64::MAX;
+            for _ in 0..3 {
+                // (the takes of the creates alone are summed: the closes' drains are the cache's other half, and not what is asked)
+                let mut takes = 0u64;
+                for _ in 0..8 {
+                    let mut made = Vec::new();
+                    let before = palloc_takes_all();
+                    for _ in 0..8 {
+                        match ok(sys::vmo_create_dma_in(res, 64, 0), "a DMA VMO of 64 pages") {
+                            Ok(r) => made.push(r.a1 as u64),
+                            Err(e) => {
+                                for h in made.drain(..) {
+                                    sys::handle_close(h);
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                    takes += palloc_takes_all().wrapping_sub(before);
+                    for h in made.drain(..) {
+                        sys::handle_close(h);
+                    }
+                }
+                best = best.min(takes);
+                if best <= bound {
+                    break;
+                }
+            }
+            println!("io_maps_take_palloc_only_per_batch: PALLOC takes {best} over 64 vmo_create_dma_in of 64 pages, at most {bound}");
+            ensure!(
+                best <= bound,
+                "64 vmo_create_dma_in of 64 pages took PALLOC {best} times, more than {bound}"
+            );
+            Ok(())
+        })();
+        sys::handle_close(theirs);
+        sys::handle_close(mine);
+        r
+    })
+}
+
 /// IOMMU-SPEC 4.1 to 4.3, 3.3 and IO3/IO4: through the driver's duplicate (IO_MAP and IO_UNMAP only), the device reaches what was
 /// mapped, at the addresses the kernel chose, with the access granted, and nothing else; a hundred more mappings show that no table of
 /// 64 bounds a domain.
@@ -43714,6 +44662,13 @@ pub fn app_main() -> i32 {
         ("job_usage_is_exact", job_usage_is_exact),
         ("process_churn_takes_no_ancestor_job_lock", process_churn_takes_no_ancestor_job_lock),
         ("ledger_paths_take_no_job_lock", ledger_paths_take_no_job_lock),
+        ("user_copies_take_no_global_lock", user_copies_take_no_global_lock),
+        ("vmo_calls_take_no_global_lock", vmo_calls_take_no_global_lock),
+        ("faults_take_palloc_only_per_batch", faults_take_palloc_only_per_batch),
+        ("large_messages_and_spawns_take_pools_only_per_batch", large_messages_and_spawns_take_pools_only_per_batch),
+        ("entropy_per_hart_covers_process_map", entropy_per_hart_covers_process_map),
+        ("copies_take_heap_only_per_batch", copies_take_heap_only_per_batch),
+        ("promise_pool_objects_take_heap_only_per_batch", promise_pool_objects_take_heap_only_per_batch),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
             a_handle_closed_by_a_sibling_mid_call_is_bad_handle,
@@ -44150,6 +45105,10 @@ pub fn app_main() -> i32 {
         (
             "iodomain_map_takes_windows_in_slices",
             iodomain_map_takes_windows_in_slices,
+        ),
+        (
+            "io_maps_take_palloc_only_per_batch",
+            io_maps_take_palloc_only_per_batch,
         ),
         (
             "the_frame_ledger_balances_with_a_live_iommu_domain",
@@ -44956,6 +45915,10 @@ pub fn app_main() -> i32 {
         (
             "thread_interrupt_ends_an_object_wait",
             thread_interrupt_ends_an_object_wait,
+        ),
+        (
+            "thread_interrupt_after_a_quiet_sleep_marks_the_full_call",
+            thread_interrupt_after_a_quiet_sleep_marks_the_full_call,
         ),
         (
             "thread_interrupt_ends_a_port_wait",

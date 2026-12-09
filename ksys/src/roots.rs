@@ -10,6 +10,9 @@ use kcore::ipc::{self, Kobjs, Quota};
 use kcore::job::{JobId, JobsAt, Payer};
 use kcore::object::ObjId;
 
+/// The display name of the root job's object (T347).
+pub const ROOT_NAME: &[u8] = b"abinitio";
+
 /// Make the root job's object (boot, once; the kernel keeps it in `UserState::root_job`): charged to the root job (it is its own, and its policy covers
 /// nothing the kernel makes for itself), named by the root's head, and held by the reference this returns, which the caller keeps for good. A second
 /// call is refused (BAD_STATE: the root job has its object).
@@ -24,7 +27,9 @@ pub fn make_root_job_in(objs: &mut Kobjs, q: &mut Quota) -> Result<ObjId, Status
         Some(JobId::ROOT),
         "the root's object is the root's own"
     );
-    ipc::job_object_make(objs, JobId::ROOT, q)
+    // (T347: the root job's object is named "abinitio" as it is made, before the kernel gives out a first handle; NM1: for display only)
+    let name = kcore::name::DisplayName::new(ROOT_NAME).map_err(|_| Status::InvalidArgs)?;
+    ipc::job_object_make(objs, JobId::ROOT, q, name)
 }
 
 /// A new handle in `table` (the kernel's own, for a program's startup message) to the root job's object `root`, carrying `rights` (the kernel gives

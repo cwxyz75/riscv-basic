@@ -40,6 +40,11 @@ pub struct Erased {
 }
 
 impl Erased {
+    /// A block at `ptr`, freed by `drop` (made for its type).
+    pub(crate) fn new(ptr: usize, drop: unsafe fn(usize)) -> Erased {
+        Erased { ptr, drop }
+    }
+
     /// The block's address.
     pub fn addr(&self) -> usize {
         self.ptr

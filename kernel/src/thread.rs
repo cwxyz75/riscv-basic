@@ -630,11 +630,12 @@ fn idle_main(_: usize) {
         }
         // (T303, OD210: free kernel-stack slots past the mark are trimmed at this safe point, with no lock held: one batch, a shootdown each,
         // then a fresh look, so that work which arrived meanwhile runs before the next batch)
+        // (nothing more this hart can do for the trim: the slots past the mark are cached on other harts, asked for them: go on to the halt)
         if crate::kstack::needs_trim()
             && crate::percpu::this().hart_state.load(Ordering::Acquire)
                 == crate::percpu::HART_ONLINE
+            && irq::off(crate::kstack::trim_step)
         {
-            irq::off(crate::kstack::trim);
             irq::restore(was);
             continue;
         }
@@ -691,6 +692,18 @@ fn idle_main(_: usize) {
             }
             let _ = irq::save_and_disable();
         }
+        // (MLK3: the places dead families hold on the notice, reclaim and swap queues, which the call tails left for want of enough dead ones to be worth a sweep:
+        // an idle hart takes them back, a bounded step at a time)
+        if crate::vmofam::scrub_due()
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::restore(was);
+            if crate::vmofam::scrub_idle() {
+                continue;
+            }
+            let _ = irq::save_and_disable();
+        }
         // (again, interrupts off to the halt: a tick or IPI taken during a pass above, with interrupts on, may have left a switch to this loop)
         if sched().current_on(hart()) != running_here() {
             irq::restore(was);
@@ -710,10 +723,22 @@ fn idle_main(_: usize) {
         // one, or firmware without it, uses `wfi` (PM2, KERNEL-V1-SPEC 5.5). Both return when an interrupt is pending, with interrupts
         // off, which is the point of the protocol above (the architecture resumes on any pending and individually enabled interrupt).
         let long = ev.is_none_or(|e| e > idle_from.saturating_add(SUSPEND_AFTER));
-        // (a hart about to halt for a long idle, in a suspend or a `wfi`, gives its frame cache back first, tight or not: frames cached on a
-        // sleeping hart are free to the ledger and to no one else, FC1, T255; a hart going offline gives it back in `hart_idle_step`)
-        if long && me.frame_cache.mirror() != 0 {
-            crate::kmem::flush_frame_cache();
+        // (a hart about to halt for a long idle, in a suspend or a `wfi`, gives its frame cache, its runs and its kernel-stack slots back first, but only while frames
+        // are tight (FC1, T255, MLK4): a hart that sleeps between two calls would otherwise give them back and take them again at every call, the take per call
+        // the caches are there to avoid (smoke run 48283487358: 500 threads made and ended on four harts took `PALLOC` 332 to 397 times, nearly all on `idle`, as each child
+        // ran on a sleeping hart that flushed its frames when the child ended and refilled them for the next). They are bounded (the frames' mark leaves room for
+        // every hart's cache, `fcache::tight_marks`), counted as free by the ledger, and given back at the next safe point when frames become tight and when
+        // the hart goes offline in `hart_idle_step`)
+        if long && crate::kmem::frames_tight() {
+            if me.frame_cache.mirror() != 0 {
+                crate::kmem::flush_frame_cache();
+            }
+            if me.run_cache.mirror() != 0 {
+                crate::heap::flush_run_cache();
+            }
+            if me.slot_cache.mirror() != 0 {
+                crate::kstack::flush_cache();
+            }
         }
         crate::stalldiag::before_halt(hart(), idle_from, ev);
         if idle_mode() == 0 && long && crate::smp::suspend_retentive() {
@@ -750,6 +775,8 @@ fn hart_idle_step() -> bool {
             }
             // (the magazines first: an emptied slab's frame goes to this hart's frame cache since T271, so the cache is flushed after them, FC1)
             crate::heap::return_magazines();
+            crate::heap::flush_run_cache();
+            crate::kstack::flush_cache();
             crate::kmem::flush_frame_cache();
             // (LGS2: this hart's stock of commit goes back to the counter; a refusal would sum it anyway, but an offline hart keeps none)
             crate::kmem::machine().drain_hart(crate::percpu::this().index.load(Ordering::Relaxed));
@@ -769,6 +796,7 @@ fn hart_idle_step() -> bool {
             crate::arch::icache_flush_local(); // (code may have changed while this hart was out of the `fence.i` set)
             sched().finish_online(hart(), now_ns());
             me.online.store(true, Ordering::SeqCst);
+            crate::quiesce::park_if_held(); // (MLK1: the frame ledger's audit may have read the online flags before this one was set)
             crate::user::publish_harts_online(); // (T236: as above, before the caller sees Online)
             me.hart_state.store(HART_ONLINE, Ordering::Release);
             false
@@ -2153,6 +2181,10 @@ pub fn exit() -> ! {
     // (and its record goes here, with any room it kept: the stack `reschedule` would carry it on is never resumed, OD285 (11))
     let owed = crate::percpu::owed(|_, o| core::mem::take(o));
     debug_assert!(!owed.is_pending(), "a thread ends owing a copy sync");
+    // (a pager need it left and never took goes with it: the count of needs held goes down)
+    if owed.has_need() {
+        crate::vmofam::need_dropped();
+    }
     // (a wait for a drain may still be owed here, by a thread that left a VMO dying and could not finish the drain, a caller holding the big lock: it
     // goes with the record, and the VMO is not lost: it stays on the drains list under `DRAIN_PENDING`, which the next full-path `cow_sync` drains)
     drop(owed);
@@ -2538,7 +2570,8 @@ fn count_sleep(slept: &mut bool) {
 /// `debug_stat` 337 to 339 and 341 (OSP4 part 3): the lock-free returns that loaded a thread's FP or vector copy, the returns from a lock-free path that
 /// took the big lock for that state, the hot calls that fell back to the full path, and those that ended on the full return; 342 (OSP5): the chunks of
 /// the object slot table made since boot (each one take of `SLOTGROW`); 343 and 344 (OSP7): the trap entries whose FP or vector state could not be saved with
-/// no lock (`fp::entry_save`), and the returns to user mode that took the object lock (`user::activate_current`'s slow way).
+/// no lock (`fp::entry_save`), and the returns to user mode that took the object lock (`user::activate_current`'s slow way); 356 (MLK follow-up): the calls the
+/// full path made again after a hot call slept and fell back.
 #[inline(never)]
 fn lock_path_stat(which: u64) -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
@@ -2552,6 +2585,7 @@ fn lock_path_stat(which: u64) -> u64 {
         344 => crate::user::SLOW_RETURNS.load(Relaxed),
         345 => crate::user::QUIET_NOTIFIES.load(Relaxed),
         346 => crate::user::timers::TICK_RAISES.load(Relaxed),
+        356 => crate::user::QUIET_FALLBACKS_AFTER_SLEEP.load(Relaxed),
         _ => 0,
     }
 }
@@ -2568,7 +2602,7 @@ pub fn wake_stat(which: u64) -> u64 {
         // 337 to 339 and 341: what sends a quiet path to the big lock (OSP4 part 3; a frame of its own, KT13); 342: the slot table's chunks (OSP5)
         // 343 and 344: the trap entries and the returns that took the object lock; 345: the calls' notifies that took none; 346: the timers the tick
         // raised with no object lock (OSP7)
-        337..=339 | 341..=346 => lock_path_stat(which),
+        337..=339 | 341..=346 | 356 => lock_path_stat(which),
         // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages
         120 => crate::user::backstops().objects as u64,
         121 => crate::user::backstops().ipc_bytes as u64,

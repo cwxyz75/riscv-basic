@@ -812,7 +812,7 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         260 => kcore::pagemap::promised_bytes_built(),
         261 => crate::heap::promise_takes().0,
         262 => crate::heap::promise_takes().1,
-        263 => kcore::heapacct::PROMISE_SLACK,
+        263 => crate::heap::promise_slack(),
         264 => crate::vmofam::fault_ledger_stats().0,
         265 => crate::vmofam::fault_ledger_stats().1,
         266 => kmem::lock_waits().0,
@@ -932,7 +932,7 @@ fn family_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
 /// `debug_stat` 220, 221 and 244 to 246 (T160, T303; test kernels and the release-suite kernel; a release kernel answers 0): 220 and 221 as above;
 /// 244 the frames the kernel-stack window holds (`kstack::frames_held`: the mapped slots' pages and the tables of every slot made); 245 the slots trimmed since boot; 246 the
 /// stack window's walk oracle (T227's, with holes since T303: 0 when the frames the kernel's table holds under the window are what the formula says, else 1, with both
-/// printed). `None` for any other selector. A frame of its own (KT13). The slot lock, `KPT` and `FRAME` after the object lock, as the memory
+/// printed). `None` for any other selector. A frame of its own (KT13). The slot lock, `KPT` and the hart's frame guard (no lock) after the object lock, as the memory
 /// locks are taken after it.
 #[inline(never)]
 fn kstack_stat(which: u64) -> Option<u64> {
@@ -1263,7 +1263,7 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
             return Ok((Some(u64::MAX), None));
         }
         let _as = klock::aslock::AsCell::hold(&aspace);
-        let mut k = kmem::frames(); // (a walk of the table reads frames: `FRAME` alone, after `AS`)
+        let mut k = kmem::frame_ops(); // (a walk of the table reads frames: the hart's frame guard, no lock, after `AS`)
         let at = aspace
             .held_ref()
             .table()
@@ -1278,6 +1278,10 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
 /// move it. Counted after the reply, so no call's own path pays for it.
 static UNKNOWN_CALLS: AtomicU64 = AtomicU64::new(0);
 
+/// The calls the full path made again after a hot call slept and fell back (`quiet_call_moved`), since boot: `debug_stat` 356, so a test can see that an
+/// interrupted `object_wait`, which sleeps on the quiet path and ends on the full one, took that way.
+pub static QUIET_FALLBACKS_AFTER_SLEEP: AtomicU64 = AtomicU64::new(0);
+
 /// The calls refused as BAD_SYSCALL since boot (`debug_stat` 131).
 pub fn unknown_calls() -> u64 {
     UNKNOWN_CALLS.load(Ordering::Relaxed)
@@ -1288,7 +1292,7 @@ pub fn unknown_calls() -> u64 {
 const SWEEP_SLICE_BUDGET: usize = super::collector::SLICE_BUDGET;
 
 /// A user page fault resolved with **no big kernel lock** (L17 part c, KERNEL-V1-SPEC 4.5): the faulting hart takes its process's `AS` lock,
-/// then the memory locks (`VMO`, the ledger's gate, `FRAME`), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
+/// then the memory locks (`VMO`, the ledger's gate) and a frame operation (no lock), maps the page, and lets go. True: the page is mapped and the thread retries the instruction.
 /// False: nothing was changed that the full path would not do again (a bad address, a region that is not there, a page a pager has not
 /// supplied, no memory), and the trap takes the full path, which finds the same answer under the big lock and acts on it (a kill, a pager wait).
 ///
@@ -1583,6 +1587,14 @@ pub fn syscall_entry_epoch() -> Option<u64> {
     entry_epoch(true)
 }
 
+/// Did a hot call begin on this hart's quiet path, sleep, and fall back to the full path that is about to make it again? The hart's `cur_as`, `cur_ht`
+/// and `attention_seen` are then whatever the last thread to return to user mode here published, a process that may be gone (smoke run 48292281023: a
+/// killed process's freed cell read for its handle table's growth record), so the full call reads none of them: no entry epoch (its tail takes the full
+/// way) and no growth record (its settle looks under the lock). Read by the trap handler before the call and taken by [`user_syscall`] as the call begins.
+pub fn quiet_call_moved() -> bool {
+    crate::percpu::this().quiet_moved.load(Ordering::Relaxed)
+}
+
 fn entry_epoch(count: bool) -> Option<u64> {
     let (word, seen) = running_word()?;
     if word.load() == seen {
@@ -1630,6 +1642,14 @@ pub(super) fn user_trap_inner(frame: &mut crate::trap::TrapFrame) {
 /// A system call instruction from user mode.
 #[inline(never)]
 fn user_syscall(frame: &mut crate::trap::TrapFrame) {
+    // (taken first, on the hart the trap is on, before anything of the call can switch and whatever the checks below say: a hot call that slept and fell back
+    // says so, `quiet_call_moved`)
+    let moved = crate::percpu::this()
+        .quiet_moved
+        .swap(false, Ordering::Relaxed);
+    if moved {
+        QUIET_FALLBACKS_AFTER_SLEEP.fetch_add(1, Ordering::Relaxed);
+    }
     // AB8: the system call instruction is allowed only inside the system library; anywhere else it is an illegal instruction, and the
     // process ends (or its exception port hears of it)
     if !call_from_library_of_thread(frame.pc()) {
@@ -1646,7 +1666,7 @@ fn user_syscall(frame: &mut crate::trap::TrapFrame) {
     crate::percpu::this()
         .call_windows
         .store(0, Ordering::Relaxed);
-    syscall(frame);
+    syscall(frame, moved);
     // (MM9) a kernel copy found a page of a pager's VMO missing: wait for it here, with no lock held
     pager_after_call(frame);
     // (MM8) a copy-on-write fault inside a kernel copy to or from user memory replaced translations this and other harts may cache
@@ -1973,13 +1993,19 @@ fn device_domain_call(
 
 /// A system call from user mode: the arguments, then the call's own path (each group a frame of its own, so that the largest of them, not
 /// their sum, is on the stack: KT13, T289), then the charge for what it added to the caller's handle table.
-pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
+pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: bool) {
     let began = crate::latency::syscall_begin(frame.arg(17) as usize);
     let n = frame.arg(17) as usize;
     // (KSC4: the record of this process's table, not of every table: a table that grew elsewhere costs this call nothing. A `futex_wait` may have begun on the
-    // quiet path and slept, and `cur_as` is then another thread's (arch trap.rs): it asks for no record, and it inserts no handle, so it settles nothing)
+    // quiet path and slept, and `cur_as` is then another thread's (arch trap.rs): it asks for no record, and it inserts no handle, so it settles nothing. A hot
+    // call that slept and fell back (`after_quiet_sleep`: an `object_wait` or a `port_wait_many` ended by an interrupt or a mark, say) leaves `cur_as` the same way,
+    // possibly a freed process's, and the call made again here reads no record either: its settle looks under the lock, as for a hart with no process)
     let settles = n != abi::syscall::FUTEX_WAIT;
-    let growth = if settles { running_growth() } else { None };
+    let growth = if settles && !after_quiet_sleep {
+        running_growth()
+    } else {
+        None
+    };
     let a = syscall_args(frame);
     dispatch_call(frame, n, a);
     // (T321, OD153: a commit the machine refused is tried once more after one reclaim pass, with nothing held; T324: with swap attached, and the commit
@@ -2027,9 +2053,7 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame) {
 /// meanwhile). Any other need is put back for `pager_after_call`. A frame of its own (KT13).
 #[inline(never)]
 fn fence_restart(frame: &crate::trap::TrapFrame) -> bool {
-    if frame.arg(10) as i64 != i64::from(Status::Retry.code())
-        || !kcore::aspace::PAGER_NEED_PENDING.load(Ordering::Acquire)
-    {
+    if frame.arg(10) as i64 != i64::from(Status::Retry.code()) || !crate::vmofam::need_pending() {
         return false;
     }
     let Some(need) = crate::bkl::section(crate::vmofam::take_need) else {

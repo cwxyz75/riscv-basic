@@ -167,6 +167,18 @@ pub fn overdue_now() -> alloc::vec::Vec<u64> {
         .collect()
 }
 
+/// This hart has just been held with interrupts off by the frame ledger's audit (`quiesce`: the stop of every hart is the kernel's own, a debug and test
+/// path): a timer interrupt that fell due meanwhile is not the host's lateness, and three harts late at once would read as a host pause that covers the
+/// window of a timing test. What was armed and is already past is taken as due now (T284; MLK1). Interrupts are off.
+pub fn stop_ended() {
+    if let Some(a) = ARMED.try_get(hart()) {
+        let armed = a.load(Ordering::Relaxed);
+        if armed != u64::MAX {
+            a.store(armed.max(crate::timer::now()), Ordering::Relaxed);
+        }
+    }
+}
+
 /// This hart is going offline: nothing it armed is waited for any more (the hart takes no wakes), so it is not counted as overdue when it
 /// comes back before it re-arms.
 pub fn forget_armed() {

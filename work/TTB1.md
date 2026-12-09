@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: thread-tables
-blocked_by: [MLK0]
+blocked_by: []
 refs: [TTB0, OD315, OD326, OD276, OD337, LA6, LA7, CNT1, TR1, PK1, PK2, K3, K6, X3, GP1, SCHED-SMP-SPEC, docs/records/notes/2026-12-08-obj0-inventory-lifecycle.md, docs/records/notes/2026-12-08-lock-census.md, docs/prompts/sync-scale.md, docs/prompts/lock-audit.md]
 ---
 

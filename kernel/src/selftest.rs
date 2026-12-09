@@ -41,7 +41,7 @@ fn balanced(body: impl FnOnce() -> Outcome) -> Outcome {
         before,
         "free frames after the test (leak if smaller)",
     )?;
-    kmem::frames()
+    kmem::frame_ops()
         .mm()
         .db
         .audit()
@@ -417,7 +417,7 @@ fn the_image_is_where_the_loader_put_it() -> Outcome {
 }
 
 fn k_total_frames() -> u64 {
-    crate::bkl::section(|| kmem::frames().mm().db.total() as u64)
+    crate::bkl::section(|| kmem::frame_ops().mm().db.total() as u64)
 }
 
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
@@ -440,7 +440,7 @@ fn heap_works() -> Outcome {
 }
 
 fn frame_database_is_sane() -> Outcome {
-    let mut g = kmem::frames();
+    let mut g = kmem::frame_ops();
     let db = &g.mm().db;
     ensure(db.free_count() > 20_000, "plenty of free frames at boot")?;
     db.audit().map_err(|e| format!("audit: {e}"))
@@ -499,6 +499,59 @@ fn lazy_commit_on_read() -> Outcome {
             "the first fault takes one data page and no table",
         )?;
         teardown(vmo, &[LAZY_TEST_BASE]);
+        Ok(())
+    })
+}
+
+/// MLK4 (census G3): a page fault taken from supervisor mode keeps the path of the code it interrupted and counts no entry of a fault path. This thread reads a lazy
+/// kernel page under its own tag (a kernel thread's: `other_kernel_thread`, whose rows the allow-list has for the classes the fault takes; a stand-in tag such as 200 would
+/// need rows of its own for the fault's `OBJ0` and `KSTACK` takes, which the census gate would list): the fault's work is on that tag, the tag is the same after, and
+/// neither fault path has an entry.
+fn kernel_fault_keeps_its_path() -> Outcome {
+    if !crate::census::on() {
+        return Ok(()); // (a boot with `census=on` checks it)
+    }
+    let entries = || {
+        [
+            crate::census::path::FAULT_QUIET,
+            crate::census::path::FAULT_FULL,
+        ]
+        .map(|p| crate::census::entries(usize::from(p)))
+    };
+    balanced(|| {
+        let vmo = region(LAZY_TEST_BASE, 4, Perms::RW);
+        let before = crate::irq::off(crate::census::path_now);
+        let e0 = entries();
+        let own = usize::from(before);
+        let on_own = || -> u64 {
+            (0..32)
+                .map(|c| {
+                    crate::census::takes(own, c, false)
+                        .wrapping_add(crate::census::takes(own, c, true))
+                })
+                .fold(0, u64::wrapping_add)
+        };
+        let t0 = on_own();
+        let got = read(LAZY_TEST_BASE + 8);
+        let during = crate::irq::off(crate::census::path_now);
+        let e1 = entries();
+        let t1 = on_own();
+        teardown(vmo, &[LAZY_TEST_BASE]);
+        ensure(
+            t1 != t0,
+            "the fault's own takes are counted under the code's path",
+        )?;
+        ensure_eq(got, 0, "the page reads as zero")?;
+        ensure_eq(during, before, "the tag after the fault is the code's own")?;
+        ensure(
+            before != crate::census::path::FAULT_FULL && before != crate::census::path::FAULT_QUIET,
+            "the test runs under a tag that is no fault path",
+        )?;
+        ensure_eq(
+            e1,
+            e0,
+            "a kernel page fault counts no entry of a fault path",
+        )?;
         Ok(())
     })
 }
@@ -665,7 +718,7 @@ fn a_large_allocation_is_a_frame_run_that_comes_back_exactly() -> Outcome {
         crate::heap::headroom() < FRAMES,
         "the run is more than the headroom, so it charges itself",
     )?;
-    let leaf_free = || crate::bkl::section(|| kmem::frames().mm().db.free_count());
+    let leaf_free = || crate::bkl::section(|| kmem::frame_ops().mm().db.free_count());
     let runs = || crate::heap::locked(|h| h.run_frames);
     let charge = || kmem::jobs().jobs().own(kcore::job::Own::Heap);
     let (free0, runs0, refused0) = (leaf_free(), runs(), crate::heap::refusals().0);
@@ -749,7 +802,7 @@ fn frame_cache_serves_and_accounts() -> Outcome {
     use alloc::vec::Vec;
     irq_service();
     let accounted = kmem::free_frames_accounted();
-    let db_free = || kmem::frames().mm().db.free_count();
+    let db_free = || kmem::frame_ops().mm().db.free_count();
     let db_before = db_free();
     let mut got: Vec<u64> = Vec::new();
     for _ in 0..40 {
@@ -770,7 +823,7 @@ fn frame_cache_serves_and_accounts() -> Outcome {
         "the database was asked in batches",
     )?;
     {
-        let mut k = kmem::frames();
+        let mut k = kmem::frame_ops();
         for &p in &got {
             ensure_eq(k.mm().db.refs(p), Some(1), "one reference each")?;
         }
@@ -787,7 +840,7 @@ fn frame_cache_serves_and_accounts() -> Outcome {
         kmem::cached_frames() > 0,
         "the cache keeps frames for the next allocation",
     )?;
-    kmem::frames()
+    kmem::frame_ops()
         .mm()
         .db
         .audit()
@@ -877,7 +930,7 @@ fn a_frame_is_taken_under_the_memory_locks_and_the_heap() -> Outcome {
     balanced(|| {
         let mut j = kmem::jobs();
         let _ = j.jobs();
-        let mut f = kmem::frames();
+        let mut f = kmem::frame_ops();
         let _ = f.mm();
         let got = crate::heap::locked(|_| {
             let p = kmem::frame_alloc();
@@ -976,9 +1029,10 @@ fn kernel_frames_come_zeroed() -> Outcome {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: offsets inside one direct-mapped frame
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under
 fn a_heap_run_takes_zeroed_frames() -> Outcome {
+    crate::heap::flush_run_cache(); // (MLK4: a run this hart's cache holds is not one of the frames dirtied below; the refill takes from the leaf)
     let base = kmem::direct_base();
     let dirtied: Vec<u64> = {
-        let mut f = kmem::frames();
+        let mut f = kmem::frame_ops();
         let mm = f.mm();
         let mut got = Vec::with_capacity(64);
         for _ in 0..64 {
@@ -1178,6 +1232,7 @@ pub const TESTS: &[Test] = &[
         crate::user_tests::windows_hold_what_their_formulas_say,
     ),
     ("lazy_commit_on_read", lazy_commit_on_read),
+    ("kernel_fault_keeps_its_path", kernel_fault_keeps_its_path),
     ("lazy_commit_on_write", lazy_commit_on_write),
     ("unmapped_region_is_gone", unmapped_region_is_gone),
     (

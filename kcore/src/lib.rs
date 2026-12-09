@@ -85,12 +85,15 @@ pub mod pause;
 pub mod pifutex;
 pub mod powerseq;
 pub mod pressure;
+pub mod quiesce;
 pub mod ranon;
 pub mod reclaim;
+pub mod runcache;
 pub mod sched;
 pub mod sched2;
 pub mod sched_smp;
 pub mod slab;
+pub mod slotcache;
 pub mod stackwalk;
 #[cfg(feature = "std-cells")]
 pub mod stdcells;

@@ -2,6 +2,11 @@
 //! device tree's seeds (`/chosen/rng-seed`, `/chosen/kaslr-seed`), the `seed` CSR on a hart that has Zkr, and the clock. It serves address
 //! choices inside the kernel only; programs have `rngd`. Without a seed (none in the tree, no Zkr) the pool still produces bytes from the
 //! clock, but `seeded()` is false and the kernel does not randomise (first-fit addresses), says so at boot and in the system data page.
+//!
+//! **A generator per hart (MLK4, OD315 (7)).** The pool's lock is not on any call's path: each hart has its own generator (`rngcore::hart::HartRng`, in its
+//! `PerHart` record), keyed from the pool on its first draw and rekeyed after `rngcore::hart::REKEY_BYTES` of output, so `ENTROPY` is taken once per rekey, inside
+//! the census's refill bracket (a rekey is a per-hart refill from the shared pool, exception 1). The pool itself is keyed at boot as before and serves the harts'
+//! keys, and `init` (boot) and the self-tests' reads of it.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use rngcore::pool::{self, Inputs};
@@ -123,9 +128,22 @@ pub fn seeded() -> bool {
     SEEDED.load(Ordering::Acquire)
 }
 
-/// Fill `out` from the pool (at most 64 KiB; false if the pool is not keyed yet or the request is too long).
+/// 32 bytes of the pool's output to rekey a hart's generator with (one take of `ENTROPY`, in the refill column of the census); false if the pool is not keyed yet.
+fn pool_key(key: &mut [u8; 32]) -> bool {
+    crate::census::refill_begin();
+    let ok = POOL.lock().as_mut().is_some_and(|d| d.fill(key));
+    crate::census::refill_end();
+    ok
+}
+
+/// Fill `out` from this hart's generator (at most 64 KiB; false if the pool is not keyed yet or the request is too long). The hart's own cell, with interrupts off.
 pub fn fill(out: &mut [u8]) -> bool {
-    POOL.lock().as_mut().is_some_and(|d| d.fill(out))
+    let was = crate::irq::save_and_disable();
+    // SAFETY: this hart's own generator, interrupts off until `restore`, and nothing under `with` re-enters it (the rekey takes the pool's lock, which draws nothing
+    // from a hart's generator).
+    let ok = unsafe { crate::percpu::this().rng.with(|g| g.fill(out, pool_key)) };
+    crate::irq::restore(was);
+    ok
 }
 
 /// A number below `n` for the placement of a mapping: 0 (the first fit) when the pool is not seeded or `aslr=off` was given.
@@ -143,9 +161,15 @@ pub fn aslr_off() -> bool {
 
 /// A uniform number below `n` (`None` for 0, or while the pool is not keyed).
 pub fn below(n: u64) -> Option<u64> {
-    let mut pool = POOL.lock();
-    let d = pool.as_mut()?;
-    pool::below(|b| d.fill(b), n)
+    let was = crate::irq::save_and_disable();
+    // SAFETY: as in `fill`.
+    let r = unsafe {
+        crate::percpu::this()
+            .rng
+            .with(|g| pool::below(|b| g.fill(b, pool_key), n))
+    };
+    crate::irq::restore(was);
+    r
 }
 
 /// The first output after keying (test builds only).

@@ -25,7 +25,7 @@ fn free_frames() -> usize {
 /// and fourth read under one take of the heap's lock (a slab's frame moves between a cache and the heap only under it, T271).
 fn frame_terms() -> (usize, usize, usize, usize) {
     let (free, cached, heap) = crate::bkl::section(|| {
-        let mut f = kmem::frames();
+        let mut f = kmem::frame_ops();
         crate::heap::locked(|h| (f.mm().db.free_count(), kmem::cached_frames(), h.frames_held))
     });
     (free, cached, crate::kstack::frames_held(), heap)

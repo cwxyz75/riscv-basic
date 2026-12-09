@@ -800,7 +800,7 @@ pub(super) fn pager_wait(need: kcore::aspace::PagerNeed, in_call: bool) -> Resul
 /// what the wait came to: RETRY (the page is there now: nothing changed, call again; AC6) or the pager's failure status.
 pub(super) fn pager_after_call(frame: &mut crate::trap::TrapFrame) {
     // (one load when no pager page was missing: the common case takes no lock)
-    if !kcore::aspace::PAGER_NEED_PENDING.load(core::sync::atomic::Ordering::Acquire) {
+    if !crate::vmofam::need_pending() {
         return;
     }
     let need = crate::bkl::section(crate::vmofam::take_need);

@@ -1,20 +1,24 @@
 //! The kernel's VMO families (T305 B; KERNEL-V1-SPEC 4.3 and 6 and SCHED-SMP-SPEC 3.3 as amended 2026-11-30; OD213 (7)).
 //!
 //! Every family (a VMO and what `vmo_create_child` made from it) is a store of its own (`Vmos::new_family`) in a heap cell of its own, behind a
-//! lock of its own (class `VMO`, the family's tag the instance; never two held). What belongs to no family is under the leaf lock `VMOSTORE`
-//! ([`STORE`]): which tags are in use and the cell of each, the families owed a drain, the pager-need slot of the calls, the zero
-//! frame and the kernel's own family. Counters that every section brings up to date with `FRAME` held (the DMA total, the frames in transit) are
-//! atomics, so the frame ledger's audit (J6) reads the families' published totals with `FRAME` held and finds them exact.
+//! lock of its own (class `VMO`, the family's tag the instance; never two held). **No lock is taken to find, pin, make or queue a family** (MLK3, OD315 (4),
+//! OD347): the families are in a table read under an epoch (`klock::famtab::Famtab`), a family's tag comes from the hart's own cache of free slots, a cell
+//! is pinned by an atomic count and freed through the epoch, and a section's end queues a family that owes a drain, a notice, a reclaim or a swap by a
+//! lock-free push with a flag in its header. The leaf lock `VMOSTORE` ([`STORE`]) is the consumers' alone: the lists of families taken off those queues
+//! (the drain on the call tails, the notices, the reclaim and swap sweeps) and the frame ledger's audit. The pager need a call leaves is its thread's own
+//! (`cowsync::Owed`). Counters that every section brings up to date with interrupts off (the DMA total, the frames in transit) are
+//! atomics, so the frame ledger's audit (J6), which stops every other hart where it takes an interrupt (`quiesce`), reads the families' published totals and finds them exact.
 //!
 //! Code reaches the families through a [`Session`], `kcore::vmofam::MemAccess` for the kernel: a section is one family's lock, and asking for
 //! another family ends it. After the family's lock a section enters the job ledger's gate (`kmem::ledger_gate`, LGS3: where it took `JOBS`) only to
-//! charge or credit (its first reach of the ledger, kept to the section's end), and `FRAME` only for a frame operation (a frame leaving the leaf for its first holder or its last holder giving it back,
-//! `kmem::SectionLeaf`), which publishes the frames it moved as the family's before it lets `FRAME` go (T311, OD231). A page fault on committed
-//! memory takes neither. A section that asks for the frame database or the ledger outright (`MemAccess::mm`, `jobs_mm`) and the kernel's own
-//! (`kernel_as`, with `KASPACE` between them) are inside the gate and hold `FRAME` from then to the end, as every section once did. A family is found by a region's
-//! key (the cell's address: a fault takes no store lock, the region's reference to the VMO keeping the family alive) or by the tag of a VMO's id
-//! (a call: the cell is looked up and **pinned** under `VMOSTORE`, so it is not freed while the session reaches it). A section that leaves its
-//! family empty takes the tag back under `VMOSTORE`; the cell is freed when the last pin goes, with its lock let go first.
+//! charge or credit (its first reach of the ledger, kept to the section's end), and a frame operation (a frame leaving the leaf for its first holder or its last holder giving it back,
+//! `kmem::SectionLeaf`) is a stretch with interrupts off, no lock (MLK1, OD315): it publishes the frames it moved as the family's before interrupts come back (T311, OD231). A page
+//! fault on committed memory takes neither the gate nor a lock for its frame. A section that asks for the frame database or the ledger outright (`MemAccess::mm`, `jobs_mm`) and the kernel's own
+//! (`kernel_as`, with `KASPACE` between them) are inside the gate and hold the hart's frame operations (`kmem::op_hold`) from then to the end, as every section once held `FRAME`; none of
+//! them takes a lock for it, so a user copy takes the address space's lock and nothing global. A family is found by a region's
+//! key (the cell's address: a fault takes no table, the region's reference to the VMO keeping the family alive) or by the tag of a VMO's id
+//! (a call: the cell is looked up in the table and **pinned**, so it is not freed while the session reaches it). A section that leaves its
+//! family empty takes it out of the table (its tag is never valid again); the cell is freed through the epoch when the last pin goes, with its lock let go first.
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -24,71 +28,83 @@
     clippy::unreachable
 )] // KT3 (KERNEL-V1-SPEC 7.4)
 
-use crate::kmem::{DirectMap, FrameHeld, Held};
+use crate::kmem::{DirectMap, Held};
 use abi::status::Status;
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kcore::aspace::{AddressSpace, PagerNeed, VmoTotals, Vmos};
-use kcore::chunkvec::ChunkVec;
 use kcore::frame::Pfn;
 use kcore::job::{Jobs, JobsAt};
-use kcore::vmofam::{FamSlots, MemAccess, Sec};
+use kcore::vmofam::{MemAccess, Sec};
 use kcore::Mm;
+use klock::famtab::{
+    idle_look, lower_and_look, note_dead, Epoch, Fam, Famtab, Hdr, Private, Queue, QUEUES,
+};
 
 type Lock<T> = klock::Spin<T, crate::bkl::Machine>;
 type Guard<T> = klock::Guard<'static, T, crate::bkl::Machine>;
 
-/// One family: its store under its own lock, what its last section published for the audit, and the bits of it the store keeps.
+/// One family: its store under its own lock, what its last section published for the audit, and the header the table keeps (its tag, its pins and its
+/// places on the queues: `klock::famtab`).
 pub struct FamCell {
+    hdr: Hdr,
     store: Lock<Option<Vmos>>,
-    tag: u32,
     /// Times a hart found this family's lock taken (T305 B's acceptance: unrelated families do not contend).
     spins: AtomicU64,
-    // published by every section with `FRAME` held (`Session::end`)
+    // published by every section with interrupts off, under the family's lock (`Session::end`; a frame operation's own, `frames_moved`)
     frames: AtomicU64,
     charged: AtomicU64,
     dma: AtomicU64,
     live: AtomicU64,
     /// The heap's bytes of index promised to this family's VMOs and not built (OD228), published inside the ledger's gate.
     promised: AtomicU64,
-    // under `VMOSTORE`
-    pins: AtomicU32,
-    queued_drain: AtomicBool,
-    queued_notice: AtomicBool,
-    queued_reclaim: AtomicBool,
-    queued_swap: AtomicBool,
-    dead: AtomicBool,
+}
+
+/// The queues a family can be on: the drain (VMOs dying in batches), the dirty notices owed to a pager (T317), the families a reclaim sweep may find a clean
+/// page of a pager's VMO in (T321) and those the swap-out sweep may find a resident anonymous page in (T324).
+const Q_DRAIN: usize = 0;
+const Q_NOTICE: usize = 1;
+const Q_RECLAIM: usize = 2;
+const Q_SWAP: usize = 3;
+
+impl Fam for FamCell {
+    fn hdr(&self) -> &Hdr {
+        &self.hdr
+    }
 }
 
 // A family's heap beyond its VMOs' records is no more than what a VMO's record pays for it (`kcore::vmofam::FAMILY_CELL_BYTES`,
-// `kcore/tests/record_bytes.rs`): the cell, as the heap's size class charges it, and its entries in the store's tables, each of which keeps room
-// for every family at up to twice its count (the six lists of cells, and the tag table's generation and free-list entries).
+// `kcore/tests/record_bytes.rs`): the cell, as the heap's size class charges it, and its slot in the table (which keeps room for every family at up
+// to twice its count: a chunk of slots is made whole).
 const _: () = assert!(
     kcore::job::charged_bytes(core::mem::size_of::<[FamCell; 1]>() as u64) as usize
-        + 2 * (6 * core::mem::size_of::<CellPtr>()
-            + core::mem::size_of::<(u32, bool)>()
-            + core::mem::size_of::<u32>())
+        + 2 * TABLE_SLOT_BYTES
         <= kcore::vmofam::FAMILY_CELL_BYTES
 );
+/// The bytes of one slot of the table (`klock::famtab`: a cell address, a generation and a link).
+const TABLE_SLOT_BYTES: usize = 16;
+/// Slots in a chunk of the table, and the chunks it may have (`MAX_FAMILIES` in all).
+const TABLE_CHUNK: usize = 256;
+const TABLE_CHUNKS: usize = 4096;
 
 impl FamCell {
     fn new(tag: u32) -> FamCell {
         FamCell {
+            // (one pin: the creator's)
+            hdr: Hdr::new(tag, 1),
             store: klock::Spin::new(klock::Class::Vmo, tag, None),
-            tag,
             spins: AtomicU64::new(0),
             frames: AtomicU64::new(0),
             charged: AtomicU64::new(0),
             dma: AtomicU64::new(0),
             live: AtomicU64::new(0),
             promised: AtomicU64::new(0),
-            pins: AtomicU32::new(0),
-            queued_drain: AtomicBool::new(false),
-            queued_notice: AtomicBool::new(false),
-            queued_reclaim: AtomicBool::new(false),
-            queued_swap: AtomicBool::new(false),
-            dead: AtomicBool::new(false),
         }
+    }
+
+    /// The family's tag.
+    fn tag(&self) -> u32 {
+        self.hdr.tag()
     }
 
     /// Take the family's lock, counting a wait.
@@ -120,30 +136,75 @@ impl CellPtr {
     }
 }
 
-/// What belongs to no family (`VMOSTORE`).
+/// What the queues' consumers hold (`VMOSTORE`): for each queue, the families taken off the stack and not yet served, in the order they were queued. The
+/// consumers (the drain on the call tails, the notices, the reclaim and swap passes) take the lock to pop; **a producer takes none** (`tell_store`).
 struct Store {
-    tags: FamSlots,
-    /// The cell of each tag's slot (`FamSlots::index_of`); `NONE` for a free slot.
-    cells: ChunkVec<CellPtr>,
-    /// The families with VMOs dying in batches: each at most once (the cell's `queued_drain`), and with room for every live family, so a push never
-    /// allocates (KT9).
-    drains: ChunkVec<CellPtr>,
-    /// The families with a dirty notice owed to a pager (T317), each at most once (`queued_notice`).
-    notices: ChunkVec<CellPtr>,
-    /// The families a reclaim sweep may find a clean page of a pager's VMO in (T321, `Vmos::has_reclaim`), each at most once (`queued_reclaim`); the
-    /// sweep pops one and its section's end puts it back at the end, so the sweep goes round them.
-    reclaim: ChunkVec<CellPtr>,
-    /// The families the swap-out sweep may find a resident anonymous page in (T324, `Vmos::has_swap`), each at most once (`queued_swap`), as `reclaim`.
-    swap: ChunkVec<CellPtr>,
-    /// The pages pagers must supply that calls' accesses found absent, one per thread (`pager_after_call` of the thread reads its own: T324 smoke 47061581984,
-    /// where one slot for the machine let another hart's call take a need that was not its).
-    need: kcore::pager::NeedSlots,
-    zero: Option<Pfn>,
-    /// The family of the kernel's own VMOs (the self-tests' lazy regions in its address space): pinned for ever.
-    kernel: CellPtr,
+    private: [Private; QUEUES],
+    /// Dead places counted (`DEAD_PLACES`) and taken over by the scrub, not yet found by a finished sweep.
+    pending: usize,
+    /// A sweep of the notice, reclaim and swap lists is under way: the cells of each still to look at.
+    sweeping: bool,
+    sweep: [usize; QUEUES],
 }
 
 static STORE: Lock<Option<Store>> = klock::Spin::new(klock::Class::VmoStore, 0, None);
+/// The queues' producer sides: a lock-free push each (`klock::famtab::Queue`), drained by the consumers under `STORE`.
+static QUEUE: [Queue; QUEUES] = [Queue::new(), Queue::new(), Queue::new(), Queue::new()];
+/// The families' table (made by `init`, kept for good).
+static TABLE: AtomicPtr<Famtab<crate::bkl::Machine>> = AtomicPtr::new(core::ptr::null_mut());
+/// The zero frame every family shows (`u64::MAX`: none), set once by `init`.
+static ZERO: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The kernel's own family (the self-tests' lazy regions in its address space), pinned for ever: its cell's address, set once by `init`.
+static KERNEL: AtomicUsize = AtomicUsize::new(0);
+/// Families alive (`debug_stat` 249): published and not yet gone.
+static FAMILIES: AtomicU64 = AtomicU64::new(0);
+/// Pager needs held by threads (`put_need`, `take_need`): the one load after every call that says none is, so a call that met no absent page takes nothing.
+static NEEDS_HELD: AtomicU64 = AtomicU64::new(0);
+
+/// The table.
+fn table() -> &'static Famtab<crate::bkl::Machine> {
+    let p = TABLE.load(Ordering::Acquire);
+    // SAFETY: null before `init`, else the address of the leaked table `init` made, which is never freed.
+    let t = unsafe { p.as_ref() };
+    #[allow(clippy::expect_used)] // INVARIANT: `init` makes the table at boot, before any session
+    t.expect("vmofam::init was not called")
+}
+
+/// The epoch the cells are read and freed under: the kernel's domain (`klock::kdomain`), a read section with interrupts off for its length.
+struct KEpoch;
+
+/// Free a family's cell (a leaked one-element box made by `make_cell`).
+///
+/// # Safety
+/// `addr` is such a cell, dead and unpinned, out of the table, and no reader can hold it.
+unsafe fn drop_cell(addr: usize) {
+    // SAFETY: the caller's contract: the cell was made by `new_family` as a leaked one-element box; it is dead (out of the table: no lookup finds it), no pin is
+    // left, and no region names it (a family with a region is not empty, so not dead): nothing else reaches it, and its lock is free.
+    drop(unsafe { Box::from_raw(addr as *mut [FamCell; 1]) });
+    CELLS.fetch_sub(1, Ordering::Relaxed);
+}
+
+impl Epoch for KEpoch {
+    fn read<R>(&self, f: impl FnOnce() -> R) -> R {
+        let was = crate::irq::save_and_disable();
+        let r = {
+            let _read = klock::kdomain::pin();
+            f()
+        };
+        crate::irq::restore(was);
+        r
+    }
+
+    fn retire(&self, addr: usize) {
+        klock::kdomain::retire_raw(addr, drop_cell);
+    }
+
+    fn free_now(&self, addr: usize) {
+        // SAFETY: the contract of `Epoch::free_now`: no reader can hold the cell.
+        unsafe { drop_cell(addr) };
+    }
+}
+
 /// The store a section of an id of no family is over (instance 0 of `VMO`, never a family's tag): always empty, every operation on it finds
 /// nothing. Its tag (`1 << 20`, generation 1 of slot "0") is one `FamSlots` never hands out.
 static VOID: Lock<Option<Vmos>> = klock::Spin::new(klock::Class::Vmo, 0, None);
@@ -155,7 +216,7 @@ static DMA_CAP: AtomicU64 = AtomicU64::new(abi::limits::MAX_DMA_TOTAL_PAGES);
 /// The heap's bytes of index promised to every family's VMOs and not built (OD228: the sum of their published `promised`), changed inside the ledger's gate
 /// held: the heap's promised headroom is set from it at every section's end (`heap::at_section_end`).
 static PROMISED: AtomicU64 = AtomicU64::new(0);
-/// Frames between two families (`pager_supply`'s phases): taken out of one and not yet in the other. Changed with `FRAME` held.
+/// Frames between two families (`pager_supply`'s phases): taken out of one and not yet in the other. Changed with interrupts off (a section's end, under the family's lock).
 static TRANSIT: AtomicI64 = AtomicI64::new(0);
 /// The heap's bytes of index promised to the VMOs of every family and not built (OD228; `debug_stat` 259).
 pub fn promised_bytes() -> u64 {
@@ -177,8 +238,8 @@ pub fn fault_ledger_stats() -> (u64, u64) {
     )
 }
 
-/// A frame operation of this hart's open section moved `delta` frames out of the leaf (negative: back into it), `FRAME` held (`kmem::
-/// SectionLeaf::op_end`, T311): they are its family's, published now, so the ledger's audit, which holds `FRAME`, sees the frames and their
+/// A frame operation of this hart's open section moved `delta` frames out of the leaf (negative: back into it), interrupts off (`kmem::
+/// SectionLeaf::op_end`, T311): they are its family's, published now, so the ledger's audit, which stops the hart only with interrupts on, sees the frames and their
 /// owner change together. The section's end publishes the family's totals again if anything else moved them (`Session::end`).
 pub fn frames_moved(delta: i64) {
     let at = crate::percpu::this().mem_open.load(Ordering::Relaxed);
@@ -195,18 +256,9 @@ pub fn frames_moved(delta: i64) {
     // SAFETY: `mem_open` is the open section's cell (`Session::open_cell` sets it and `end` clears it while the family's lock is held): alive, as
     // that section's cell is (see `end`).
     let cell = unsafe { CellPtr(at as *const FamCell).cell() };
-    // (a frame given back here was counted in the family's published frames, unless the section is inside the ledger's gate or holds `FRAME` to
-    // its end, either of which keeps the audit out until its end stores the totals again (LGS3: it was `JOBS`): a dying DMA VMO's frames, which
-    // are counted as DMA, and a frame in transit go back only so)
-    debug_assert!(
-        delta >= 0
-            || cell.frames.load(Ordering::Relaxed) >= delta.unsigned_abs()
-            || crate::kmem::in_ledger()
-            || crate::percpu::this()
-                .held
-                .with(|h| h.holds(klock::Class::Frame)),
-        "a section gave back frames its family had not published, outside the ledger's gate and FRAME (the audit could see the gap)"
-    );
+    // (a frame given back here was counted in the family's published frames, unless the section is inside the ledger's gate or holds the hart's frame
+    // operations to its end (`Session::take_tail`: no operation of it publishes): a dying DMA VMO's frames, which are counted as DMA, and a frame in transit
+    // go back only so; the audit, which stops the other harts, reads between sections, where the section's end has stored the totals again)
     if delta >= 0 {
         cell.frames
             .fetch_add(delta.unsigned_abs(), Ordering::AcqRel);
@@ -225,75 +277,67 @@ fn store<'a>(g: &'a mut klock::Guard<'_, Option<Store>, crate::bkl::Machine>) ->
     g.as_mut().expect("vmofam::init was not called")
 }
 
-/// Make the store, the void and the kernel's family (boot, one hart; `kmem::init`, which made the zero frame).
+/// Make the table, the store, the void and the kernel's family (boot, one hart; `kmem::init`, which made the zero frame).
 #[allow(clippy::expect_used)] // INVARIANT: boot code: a kernel that cannot hold its first family cannot run
 #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the store, made once)
 pub fn init(zero: Option<Pfn>, dma_cap: u64) {
     DMA_CAP.store(dma_cap, Ordering::Relaxed);
+    ZERO.store(zero.unwrap_or(u64::MAX), Ordering::Relaxed);
     // AB3, T261 (test builds): the generations start near their ends, `ff=vmogen:..` for every family's VMO slots and `ff=vmotag:..` for
     // the families' tags, so the end-of-range boot reaches their retirement in a few creations (CNT1)
     if let Some(n) = crate::dtb::ff_value("vmogen") {
         FIRST_VMO_GEN.store(u32::try_from(n).unwrap_or(u32::MAX), Ordering::Relaxed);
     }
-    let mut tags = FamSlots::new();
+    let tab = Famtab::new(
+        crate::percpu::count(),
+        TABLE_CHUNK,
+        TABLE_CHUNKS,
+        kcore::vmofam::MAX_FAMILIES,
+    );
     if let Some(n) = crate::dtb::ff_value("vmotag") {
-        tags.set_first_generation(u32::try_from(n).unwrap_or(u32::MAX));
+        tab.set_first_generation(u32::try_from(n).unwrap_or(u32::MAX));
     }
+    TABLE.store(Box::into_raw(Box::new(tab)), Ordering::Release);
     *VOID.lock() = Some(Vmos::new_family(VOID_TAG, 0, None));
     *STORE.lock() = Some(Store {
-        tags,
-        cells: ChunkVec::new(),
-        drains: ChunkVec::new(),
-        notices: ChunkVec::new(),
-        reclaim: ChunkVec::new(),
-        swap: ChunkVec::new(),
-        need: kcore::pager::NeedSlots::new(),
-        zero,
-        kernel: CellPtr::NONE,
+        private: [
+            Private::new(),
+            Private::new(),
+            Private::new(),
+            Private::new(),
+        ],
+        pending: 0,
+        sweeping: false,
+        sweep: [0; QUEUES],
     });
     let cell = new_family().expect("the kernel's own VMO family");
-    let mut st = STORE.lock();
-    store(&mut st).kernel = cell; // (its pin from `new_family` is never given back)
+    KERNEL.store(cell.0 as usize, Ordering::Release); // (its pin from `new_family` is never given back)
 }
 
-/// A new family: a tag, a cell (on the heap: its address is its key), its place in the table, and room in the lists; pinned once, for the
-/// caller. `NoMemory` without room (nothing is kept).
-#[allow(clippy::arithmetic_side_effects)] // INVARIANT: live < MAX_FAMILIES, so live + 1 does not overflow
+/// Give the families' table a cache of free tags for every hart (`smp::size_for`, once the device tree's hart count is known): `init` ran at boot, when the
+/// count was 1, and a hart with no cache takes the shared list's lock (`SLOTLIST`) for every tag it takes or gives.
+pub fn size_for(harts: usize) {
+    let p = TABLE.load(Ordering::Acquire);
+    // SAFETY: boot, one hart, before any other hart starts (`smp::size_for`'s contract), so no other reference to the table is in use: `table()`'s
+    // borrows end with each call (none is held across a call into here), and `init` made the table from a `Box` that is never freed.
+    if let Some(t) = unsafe { p.as_mut() } {
+        t.size_for(harts);
+    }
+}
+
+/// A new family: a tag from the hart's own cache of free slots, a cell (on the heap: its address is its key), its place in the table; pinned once, for the
+/// caller. `NoMemory` without room (nothing is kept). No lock is taken but the pool's own, once a batch of tags.
 fn new_family() -> Result<CellPtr, Status> {
-    let (tag, zero) = {
-        let mut g = STORE.lock();
-        let st = store(&mut g);
-        st.tags.reserve()?;
-        let live = st.tags.live() + 1;
-        // (in blocks of at most the stated order, OD227 point 7: the lists grow with the families, up to 2^20)
-        let room = |v: &mut ChunkVec<CellPtr>| v.try_reserve(live.saturating_sub(v.len()));
-        room(&mut st.drains).map_err(|_| Status::NoMemory)?;
-        room(&mut st.notices).map_err(|_| Status::NoMemory)?;
-        room(&mut st.reclaim).map_err(|_| Status::NoMemory)?;
-        room(&mut st.swap).map_err(|_| Status::NoMemory)?;
-        st.cells.try_reserve(1).map_err(|_| Status::NoMemory)?;
-        let tag = st.tags.alloc();
-        // (the tag's place in the table, made in this section with the room just reserved: at most one slot is new, and a second creator's
-        // section cannot take that room first)
-        if let Some(i) = st.tags.index_of(tag) {
-            while st.cells.len() <= i {
-                st.cells.push(CellPtr::NONE);
-            }
-        }
-        (tag, st.zero)
-    };
-    // (the cell, the one allocation that is not room in the store's lists, is made with no lock held)
-    let made = make_cell(tag, zero);
-    let mut g = STORE.lock();
-    let st = store(&mut g);
-    let Some(cell) = made else {
-        st.tags.free(tag);
+    let (slot, tag) = table().reserve().ok_or(Status::NoMemory)?;
+    let zero = ZERO.load(Ordering::Relaxed);
+    // (the cell, the one allocation, is made with no lock held)
+    let Some(cell) = make_cell(tag, (zero != u64::MAX).then_some(zero)) else {
+        table().abort(slot);
         return Err(Status::NoMemory);
     };
-    if let Some(c) = st.tags.index_of(tag).and_then(|i| st.cells.get_mut(i)) {
-        *c = cell;
-    }
+    table().publish(slot, cell.0 as usize);
     CELLS.fetch_add(1, Ordering::Relaxed);
+    FAMILIES.fetch_add(1, Ordering::Relaxed);
     Ok(cell)
 }
 
@@ -304,14 +348,13 @@ fn make_cell(tag: u32, zero: Option<Pfn>) -> Option<CellPtr> {
     let mut b = kcore::fbox::FBox::try_new_with(|| FamCell::new(tag)).ok()?;
     let key = &*b as *const FamCell as u64;
     fill_store(&mut b, key, zero);
-    b.pins.store(1, Ordering::Relaxed);
     Some(CellPtr(Box::into_raw(b.into_box()) as *const FamCell))
 }
 
 /// The family's store, made in its cell (a frame of its own: KT13).
 #[inline(never)]
 fn fill_store(cell: &mut FamCell, key: u64, zero: Option<Pfn>) {
-    *cell.store.get_mut() = Some(Vmos::new_family(cell.tag, key, zero));
+    *cell.store.get_mut() = Some(Vmos::new_family(cell.tag(), key, zero));
     if let Some(v) = cell.store.get_mut().as_mut() {
         v.set_first_generation(FIRST_VMO_GEN.load(Ordering::Relaxed));
     }
@@ -320,43 +363,23 @@ fn fill_store(cell: &mut FamCell, key: u64, zero: Option<Pfn>) {
 /// The generation every family's VMO slots start at (0, except in a test build booted with `ff=vmogen:..`, set once by `init`).
 static FIRST_VMO_GEN: AtomicU32 = AtomicU32::new(0);
 
-/// The cell of the family of `id` (by its tag), pinned; `None` if no family has that tag now.
+/// The cell of the family of `id` (by its tag), pinned; `None` if no family has that tag now. No lock: the table is read under an epoch.
 fn lookup(id: u64) -> Option<CellPtr> {
-    let mut g = STORE.lock();
-    let st = store(&mut g);
-    let i = st.tags.index_of(Vmos::tag_of(id))?;
-    let cell = *st.cells.get(i)?;
-    if cell == CellPtr::NONE {
-        return None;
-    }
-    // SAFETY: found in the table under `VMOSTORE`: alive.
-    unsafe { cell.cell() }.pins.fetch_add(1, Ordering::Relaxed);
-    Some(cell)
+    table()
+        .lookup::<FamCell, _>(&KEpoch, Vmos::tag_of(id))
+        .map(|a| CellPtr(a as *const FamCell))
 }
 
-/// Give a pin back; the cell goes when it is dead and this was the last (its lock was let go before: the caller's section ended).
+/// Give a pin back; the cell goes through the epoch when it is dead and this was the last (its lock was let go before: the caller's section ended).
 fn unpin(cell: CellPtr) {
-    let free = {
-        let _g = STORE.lock();
-        // SAFETY: the caller's pin keeps it alive until here.
-        let c = unsafe { cell.cell() };
-        let left = c.pins.load(Ordering::Relaxed).saturating_sub(1);
-        c.pins.store(left, Ordering::Relaxed);
-        left == 0 && c.dead.load(Ordering::Relaxed)
-    };
-    if free {
-        // SAFETY: the cell was made by `new_family` as a leaked one-element box; it is dead (out of the table: no lookup finds it), no pin is
-        // left, and no region names it (a family with a region is not empty, so not dead): nothing else reaches it, and its lock is free.
-        drop(unsafe { Box::from_raw(cell.0 as *mut [FamCell; 1]) });
-        CELLS.fetch_sub(1, Ordering::Relaxed);
-    }
+    table().release::<FamCell, _>(&KEpoch, cell.0 as usize);
 }
 
 /// A `kernel_as` session's states: the kernel's own family, the frames, the ledger and the kernel's address space.
 pub struct MemAsParts<'g> {
     pub mm: &'g mut Mm<DirectMap>,
     pub vmos: &'g mut Vmos,
-    /// The session's ledger (inside its gate, taken with `FRAME`).
+    /// The session's ledger (inside its gate, taken with the hart's frame operations held).
     pub jobs: &'g mut dyn JobsAt,
     pub aspace: &'g mut AddressSpace,
 }
@@ -455,17 +478,20 @@ pub struct Session {
     open: Option<Open>,
     jobs: Ledger,
     kas: Option<Held<'static, AddressSpace>>,
-    /// `FRAME` held to the section's end (`MemAccess::mm`, `jobs_mm`, a `kernel_as` session); otherwise each frame operation takes it.
-    frame: Option<FrameHeld>,
-    /// This session holds its hart's view of the frame database (`kmem::section_mm_claim`: from a section's open or a whole-run take of `FRAME`
-    /// to its end), through which each frame operation is one under `FRAME`.
+    /// The tail was taken (`take_tail`: the ledger's gate, the kernel's space, the whole-run hold, for `MemAccess::mm`, `jobs_mm` and a `kernel_as` session).
+    whole_run: bool,
+    /// The session holds its hart's frame operations to the section's end (`kmem::op_hold`, MLK1: no lock; interrupts stay off): no frame operation of it publishes
+    /// to the family, the section's end does (otherwise each operation publishes its own).
+    hold: bool,
+    /// This session holds its hart's view of the frame database (`kmem::section_mm_claim`: from a section's open or a whole-run take to its end), through
+    /// which each frame operation is one with interrupts off.
     claimed: Option<crate::kmem::SectionClaim>,
-    /// A call's session: a pager need its sections found goes to the store's slot when the section ends (`pager_after_call` reads it there);
+    /// A call's session: a pager need its sections found goes to the thread's record when the section ends (`pager_after_call` reads it there);
     /// otherwise it stays here for the owner (`take_need`).
     call: bool,
     need: Option<PagerNeed>,
     transit: i64,
-    /// With the kernel's own address space (`KASPACE`), between the ledger's gate and `FRAME`.
+    /// With the kernel's own address space (`KASPACE`), between the ledger's gate and the frame operations.
     with_kas: bool,
 }
 
@@ -497,7 +523,8 @@ impl Session {
                 fault: false,
             },
             kas: None,
-            frame: None,
+            whole_run: false,
+            hold: false,
             claimed: None,
             call,
             need: None,
@@ -510,11 +537,7 @@ impl Session {
     /// `parts_as`.
     pub fn kernel_as() -> Session {
         let mut s = Session::with(false, true);
-        let kernel = {
-            let mut g = STORE.lock();
-            store(&mut g).kernel
-        };
-        s.open_cell(kernel, false);
+        s.open_cell(kernel_cell(), false);
         s
     }
 
@@ -530,27 +553,29 @@ impl Session {
         let open = self.open.as_mut().expect("a kernel_as session");
         MemAsParts {
             vmos: open.guard.as_mut().expect("a family's store"),
-            mm: self.frame.as_mut().expect("FRAME").mm(),
+            mm: crate::kmem::section_mm(self.claimed.as_mut().expect("a claimed view")),
             jobs: &mut self.jobs,
             aspace: self.kas.as_mut().and_then(|g| g.as_mut()).expect("KASPACE"),
         }
     }
 
-    /// Hold the locks after the family (or alone) to the section's end: the ledger's gate, the kernel's space if asked, `FRAME` (what asks for the frame
-    /// database or the ledger outright, and the kernel's own sessions).
+    /// Hold what comes after the family (or alone) to the section's end: the ledger's gate, the kernel's space if asked, and the hart's frame operations (what
+    /// asks for the frame database or the ledger outright, and the kernel's own sessions). MLK1: no `FRAME`; the section's frame operations are counted by its
+    /// end, as they were with `FRAME` held to it.
     fn take_tail(&mut self) {
-        if self.frame.is_none() {
-            // (the ledger's gate before `FRAME`, where `JOBS` was taken: the audit shuts the gate, then takes `FRAME`)
+        if !self.whole_run {
+            // (the ledger's gate first: the audit stops the other harts, so none is inside it, and the order the locks keep is the same)
             self.jobs.take();
             if self.with_kas {
                 self.kas = Some(crate::kmem::KASPACE.lock());
             }
-            self.frame = Some(FrameHeld::take_counted());
+            self.hold = crate::kmem::op_hold();
+            self.whole_run = true;
             self.claim();
         }
     }
 
-    /// Claim this hart's view of the frame database for this session (a family's lock or `FRAME` is held: interrupts are off).
+    /// Claim this hart's view of the frame database for this session (a family's lock or the whole-run hold is on: interrupts are off).
     fn claim(&mut self) {
         if self.claimed.is_none() {
             self.claimed = Some(crate::kmem::section_mm_claim());
@@ -558,17 +583,20 @@ impl Session {
     }
 
     /// The view this session claimed, borrowed from it.
-    #[allow(clippy::expect_used)] // INVARIANT: called after `claim` (an open section or a whole-run take of `FRAME`), before `drop_tail`
+    #[allow(clippy::expect_used)] // INVARIANT: called after `claim` (an open section or a whole-run take), before `drop_tail`
     fn view(&mut self) -> &mut Mm<DirectMap> {
         crate::kmem::section_mm(self.claimed.as_mut().expect("a claimed view"))
     }
 
-    /// Let the locks after the family go (the view given back first): `FRAME`, the kernel's space, the ledger's gate.
+    /// Let what comes after the family go (the view given back first): the hart's frame operations, the kernel's space, the ledger's gate.
     fn drop_tail(&mut self) {
         if let Some(claim) = self.claimed.take() {
             crate::kmem::section_mm_release(claim);
         }
-        self.frame = None;
+        if core::mem::take(&mut self.hold) {
+            crate::kmem::op_release();
+        }
+        self.whole_run = false;
         self.kas = None;
         self.jobs.drop_held();
     }
@@ -580,7 +608,7 @@ impl Session {
         // none, the section refuses a change it would log, as for no room in the log)
         // (the thread and its record read together with interrupts off, on whichever hart it is on then: both are the thread's, wherever it moves)
         // SAFETY: pinned by the caller, or named by a live region's key, or the kernel's family (pinned for ever).
-        let id = (cell != CellPtr::NONE).then(|| u64::from(unsafe { cell.cell() }.tag) << 32);
+        let id = (cell != CellPtr::NONE).then(|| u64::from(unsafe { cell.cell() }.tag()) << 32);
         let (logger, room) =
             crate::percpu::owed(|running, o| (running, id.is_none_or(|id| o.room_for(id).is_ok())));
         let mut guard = if cell == CellPtr::NONE {
@@ -622,8 +650,8 @@ impl Session {
         });
     }
 
-    /// End the open section: the family's totals published (with `FRAME` held), the locks after it let go, then what the store must know
-    /// (under `VMOSTORE`, a leaf: a drain owed, a need for the slot, the family gone; a copy sync owed goes with the thread), then the family's lock; then a pin given
+    /// End the open section: the family's totals published (interrupts off, the family's lock held), the locks after it let go, then what the store must know
+    /// (no lock: the queues pushed with their flags, the need into the thread's record, the family taken out of the table; a copy sync owed goes with the thread), then the family's lock; then a pin given
     /// back (the cell freed with it if it was the last of a dead family).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: DMA counts are page counts far below 2^63; the published total moves by this family's change
     fn end(&mut self) {
@@ -663,7 +691,7 @@ impl Session {
         // thread, which syncs it before it runs on; no list, no global flag)
         let owed = vmos.take_owed();
         if owed != (false, false) {
-            let id = u64::from(cell.tag) << 32;
+            let id = u64::from(cell.tag()) << 32;
             let noted = crate::percpu::owed(|_, o| o.note(id, owed));
             debug_assert!(noted, "room was made for the family as its section opened");
         }
@@ -672,19 +700,23 @@ impl Session {
         if vmos.take_left_dying() {
             crate::percpu::owed(|_, o| o.owe_drain());
         }
-        let dying = vmos.has_dying() && !cell.queued_drain.load(Ordering::Acquire);
-        let notice = vmos.has_notices() && !cell.queued_notice.load(Ordering::Acquire);
-        let reclaim = vmos.has_reclaim() && !cell.queued_reclaim.load(Ordering::Acquire);
-        let swap = vmos.has_swap() && !cell.queued_swap.load(Ordering::Acquire);
-        let empty = vmos.is_empty() && !cell.dead.load(Ordering::Acquire);
+        let wants = [
+            vmos.has_dying() && !cell.hdr.queued(Q_DRAIN),
+            vmos.has_notices() && !cell.hdr.queued(Q_NOTICE),
+            vmos.has_reclaim() && !cell.hdr.queued(Q_RECLAIM),
+            vmos.has_swap() && !cell.hdr.queued(Q_SWAP),
+        ];
+        let empty = vmos.is_empty()
+            && !cell.hdr.is_dead()
+            && open.cell.0 as usize != KERNEL.load(Ordering::Relaxed);
         let to_slot = if self.call { need } else { None };
         if !self.call && need.is_some() {
             self.need = need;
         }
-        // (the family that went is pinned by `tell_store` as well, so its cell outlives its own lock's release: a pin for the session's own,
+        // (the family that went is pinned by the table's removal as well, so its cell outlives its own lock's release: a pin for the session's own,
         // if it had one, and that one, each given back)
-        let gone = (dying || notice || reclaim || swap || empty || to_slot.is_some())
-            && tell_store(open.cell, (dying, notice, reclaim, swap, empty), to_slot);
+        let gone = (wants.contains(&true) || empty || to_slot.is_some())
+            && tell_store(open.cell, wants, empty, to_slot);
         drop(open.guard);
         if open.pinned {
             unpin(open.cell);
@@ -694,14 +726,9 @@ impl Session {
         }
     }
 
-    /// The end of a session's work outside any family's section: frames it moved between families counted (under `FRAME`), the locks let go.
+    /// The end of a session's work outside any family's section: frames it moved between families counted (one atomic add), the tail let go.
     fn end_alone(&mut self) {
         if self.transit != 0 {
-            let _f = if self.frame.is_none() {
-                Some(FrameHeld::take_counted())
-            } else {
-                None
-            };
             TRANSIT.fetch_add(self.transit, Ordering::AcqRel);
             self.transit = 0;
         }
@@ -709,7 +736,7 @@ impl Session {
     }
 
     /// The family's totals published for the ledger's audit (J6, T311). The charge and the promises inside the ledger's gate, if the section took it (a
-    /// section that did not charged and credited nothing); the frames, the DMA pages and the frames in transit with `FRAME` held, taken here only
+    /// section that did not charged and credited nothing); the frames, the DMA pages and the frames in transit with interrupts off (under the family's lock), stored here only
     /// if they moved otherwise than by this section's frame operations, which published their own (`frames_moved`). A frame of its own (KT13).
     #[inline(never)]
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: DMA counts are page counts far below 2^63; the published total moves by this family's change
@@ -730,18 +757,15 @@ impl Session {
             || dma_was != t.dma
             || self.transit != 0;
         // (the frames its operations moved are published already, each as it went, so a section that moved frames only so (a fault's fresh
-        // page, a free of the family's last reference) finds its family as it holds it and takes no `FRAME` here. One that let go of a frame
+        // page, a free of the family's last reference) finds its family as it holds it and stores nothing here. One that let go of a frame
         // something else still holds (a decommit whose mappings a killed caller did not clear, a copy whose old page is mapped elsewhere until
         // the copy log is synced) holds fewer frames than its operations published: it publishes what it holds, as every section's end did
         // before T311, and the operation that frees such a frame later publishes the free, in the same family's section)
         if !moved {
             return;
         }
-        let _f = if self.frame.is_none() {
-            Some(FrameHeld::take_counted())
-        } else {
-            None
-        };
+        // (the family's lock is held, so interrupts are off: the frames, the DMA pages and the frames in transit change in one stretch, which the audit, stopping the
+        // other harts where they take interrupts, never reads half way)
         cell.frames.store(t.frames, Ordering::Release);
         let was = cell.dma.swap(t.dma, Ordering::AcqRel);
         if t.dma >= was {
@@ -749,7 +773,7 @@ impl Session {
         } else {
             DMA_TOTAL.fetch_sub(was - t.dma, Ordering::AcqRel);
         }
-        // (frames between two families are counted while `FRAME` is held, in the section that moved them)
+        // (frames between two families are counted in the section that moved them)
         if self.transit != 0 {
             TRANSIT.fetch_add(self.transit, Ordering::AcqRel);
             self.transit = 0;
@@ -797,80 +821,170 @@ impl Session {
     }
 }
 
-/// What a section's end tells the store (`VMOSTORE`, taken here: the family's lock held, the ledger's gate and `FRAME` let go): the family
-/// has VMOs dying, or is empty; a need for the slot. Whether this took a pin on the cell (the family has gone: the cell must outlive its own lock's
-/// release, and goes with the last pin). A frame of its own (KT13).
+/// What a section's end tells the rest of the system, with **no lock**: the queues the family is to be put on (a lock-free push, once: its flag), the
+/// pager need for the thread's own slot, and whether the family has gone (it is taken out of the table, and its tag is never valid again). Whether the
+/// family has gone, so that its cell is pinned once more for the end of the section, which gives that pin back after the family's lock is let go. A frame of
+/// its own (KT13).
+///
+/// A family that is still on a queue when it goes stays alive there (the queue's place is a pin), and the consumer that pops it opens its section
+/// (the store is in the cell until the cell is freed) and gives the pin back.
 #[inline(never)]
-fn tell_store(
-    at: CellPtr,
-    (dying, notice, reclaim, swap, empty): (bool, bool, bool, bool, bool),
-    to_slot: Option<PagerNeed>,
-) -> bool {
+fn tell_store(at: CellPtr, wants: [bool; QUEUES], empty: bool, to_slot: Option<PagerNeed>) -> bool {
     // SAFETY: the caller's open section's cell: pinned, or kept by a live region, or the kernel's.
     let cell = unsafe { at.cell() };
-    let mut g = STORE.lock();
-    let st = store(&mut g);
-    // (whether a family is on a list is decided here, under the store's lock, where the pops clear it: each list holds a family at most once,
-    // which is the room it keeps)
-    if dying && !cell.queued_drain.load(Ordering::Acquire) {
-        st.drains.push(at);
-        cell.queued_drain.store(true, Ordering::Release);
-        kcore::aspace::DRAIN_PENDING.store(true, Ordering::Release);
-    }
-    if notice && !cell.queued_notice.load(Ordering::Acquire) {
-        st.notices.push(at);
-        cell.queued_notice.store(true, Ordering::Release);
-        kcore::aspace::NOTICE_PENDING.store(true, Ordering::Release);
-    }
-    if reclaim && !cell.queued_reclaim.load(Ordering::Acquire) {
-        st.reclaim.push(at);
-        cell.queued_reclaim.store(true, Ordering::Release);
-        kcore::reclaim::RECLAIM_PENDING.store(true, Ordering::Release);
-    }
-    if swap && !cell.queued_swap.load(Ordering::Acquire) {
-        st.swap.push(at);
-        cell.queued_swap.store(true, Ordering::Release);
-        kcore::swap::SWAP_PENDING.store(true, Ordering::Release);
+    for (q, &want) in wants.iter().enumerate() {
+        // (the hint raised after the push, the consumer's lowering and look again: a push is never left with the hint down, `famtab::lower_and_look`)
+        if want {
+            if let Some(queue) = QUEUE.get(q) {
+                let _ = queue.push_hinted(cell, q, hint(q));
+            }
+        }
     }
     if let Some(n) = to_slot {
         // (a call's session ends in the thread that made the call: the need is that thread's)
-        st.need.put(crate::thread::current(), n);
-        kcore::aspace::PAGER_NEED_PENDING.store(true, Ordering::Release);
+        put_need(n);
     }
-    // A family still on a list is not retired, though it is empty (a pop may have handed it out and its section re-queued it, and another
-    // section emptied it since): the list holds its address, so it stays alive until the pop that takes it off opens a section, whose end
-    // retires it then. So a family on a list is never dead, and a pop never finds a cell that was freed.
-    // (a family with nothing left has nothing to sweep: it leaves the reclaim list here, or its flag would keep it from being retired with no pressure
-    // to pop it)
-    if empty && cell.queued_reclaim.load(Ordering::Acquire) {
-        if let Some(i) = st.reclaim.iter().position(|c| *c == at) {
-            st.reclaim.remove(i);
-        }
-        cell.queued_reclaim.store(false, Ordering::Release);
-    }
-    if empty && cell.queued_swap.load(Ordering::Acquire) {
-        if let Some(i) = st.swap.iter().position(|c| *c == at) {
-            st.swap.remove(i);
-        }
-        cell.queued_swap.store(false, Ordering::Release);
-    }
-    let queued = cell.queued_swap.load(Ordering::Acquire)
-        || cell.queued_drain.load(Ordering::Acquire)
-        || cell.queued_notice.load(Ordering::Acquire)
-        || cell.queued_reclaim.load(Ordering::Acquire);
-    if empty && at != st.kernel && !queued {
+    if empty {
         // the family has gone: its tag is never valid again (CNT1)
-        if let Some(i) = st.tags.index_of(cell.tag) {
-            if let Some(c) = st.cells.get_mut(i) {
-                *c = CellPtr::NONE;
-            }
+        table().remove_family(cell);
+        FAMILIES.fetch_sub(1, Ordering::Relaxed);
+        let places = (Q_NOTICE..=Q_SWAP).filter(|&q| cell.hdr.queued(q)).count();
+        if places != 0 {
+            // (its places on the queues are given back by the next drain steps: counted, then the drain's hint raised)
+            note_dead(&DEAD_PLACES, places, hint(Q_DRAIN));
         }
-        st.tags.free(cell.tag);
-        cell.dead.store(true, Ordering::Release);
-        cell.pins.fetch_add(1, Ordering::Relaxed);
         return true;
     }
     false
+}
+
+/// The kernel's one cell: where a hint that a queue holds a family is kept (`kcore::aspace::DRAIN_PENDING` and the others).
+fn hint(q: usize) -> &'static core::sync::atomic::AtomicBool {
+    match q {
+        Q_DRAIN => &kcore::aspace::DRAIN_PENDING,
+        Q_NOTICE => &kcore::aspace::NOTICE_PENDING,
+        Q_RECLAIM => &kcore::reclaim::RECLAIM_PENDING,
+        _ => &kcore::swap::SWAP_PENDING,
+    }
+}
+
+/// The kernel's own family's cell.
+fn kernel_cell() -> CellPtr {
+    CellPtr(KERNEL.load(Ordering::Acquire) as *const FamCell)
+}
+
+/// The next family of queue `q` (`VMOSTORE`: the consumers take it alone to serve one at a time), its queue pin handed to the caller; `None` with the
+/// queue's hint lowered when none is queued. A hint is lowered and the queue looked at again, so a family pushed meanwhile is not left with the hint down.
+fn pop_queue(q: usize, st: &mut Store) -> Option<CellPtr> {
+    if let Some(c) = pop_one(q, st) {
+        return Some(c);
+    }
+    if let Some(queue) = QUEUE.get(q) {
+        lower_and_look(hint(q), queue);
+    }
+    None
+}
+
+/// The places of families that went while on the notice, reclaim or swap queue (their cells are dead and wait there): counted by `tell_store`, taken over by the
+/// next drain step's scrub.
+/// A scrub has work the call tails did not do (a deferred count, a sweep under way): the idle loop finishes it (`scrub_idle`).
+static SCRUB_DUE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Is a scrub of the dead places waiting for an idle hart?
+pub fn scrub_due() -> bool {
+    SCRUB_DUE.load(Ordering::Acquire)
+}
+
+/// An idle hart's scrub: a drain step (`drain_step_with`) whose sweep goes ahead whatever the count of dead places. True when more is left.
+pub fn scrub_idle() -> bool {
+    drain_step_with(kcore::aspace::RANGE_STEP, true)
+}
+
+static DEAD_PLACES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// The most cells one drain step's scrub looks at: the work under `VMOSTORE` with interrupts off is bounded; a sweep goes on over the next steps (the hint stays up).
+const SCRUB_BUDGET: usize = 128;
+/// Lists up to this long (all three together) are swept as soon as a place is dead; longer ones when the dead places counted are at least an eighth of them,
+/// so a sweep, which looks at every cell once, costs at most eight cells per dead place (amortised: not quadratic under create and close churn) and at most
+/// an eighth of a long list's cells are dead ones waiting. (A sweep that does come, a pass under memory pressure, pops them first.)
+const SCRUB_SMALL: usize = 64;
+
+/// Look at up to `SCRUB_BUDGET` cells of the lists under sweep (a frame of its own: KT13).
+#[inline(never)]
+fn sweep_lists(st: &mut Store) {
+    let mut budget = SCRUB_BUDGET;
+    for q in Q_NOTICE..=Q_SWAP {
+        let (Some(private), Some(left)) = (st.private.get_mut(q), st.sweep.get_mut(q)) else {
+            continue;
+        };
+        // (a pass that popped cells meanwhile left fewer than the sweep counted)
+        *left = (*left).min(private.len());
+        while budget > 0 && *left > 0 {
+            // SAFETY: as above.
+            let n = unsafe {
+                private.rotate_dead::<FamCell>(q, budget.min(*left), |a| {
+                    unpin(CellPtr(a as *const FamCell));
+                })
+            };
+            if n == 0 {
+                *left = 0;
+                break;
+            }
+            budget = budget.saturating_sub(n);
+            *left = left.saturating_sub(n);
+        }
+    }
+}
+
+/// One step of the scrub of the dead places (`VMOSTORE` held), `d` new places taken over: gives back the places dead families hold on the notice, reclaim and swap
+/// queues. Each list is taken whole, then up to `SCRUB_BUDGET` cells are looked at (`Private::rotate_dead`): a dead one is taken out and its pin goes (the cell
+/// is freed through the epoch when it was the last), a live one goes to the back with its flag as it was, so one that dies right after still finds itself queued
+/// and counts. Returns whether the sweep is not done.
+fn scrub_step(st: &mut Store, d: usize, force: bool) -> bool {
+    st.pending = st.pending.saturating_add(d);
+    if st.pending == 0 && !st.sweeping {
+        SCRUB_DUE.store(false, Ordering::Release);
+        return false;
+    }
+    let mut total = 0usize;
+    for q in Q_NOTICE..=Q_SWAP {
+        let (Some(queue), Some(private)) = (QUEUE.get(q), st.private.get_mut(q)) else {
+            continue;
+        };
+        // SAFETY: only `tell_store` pushes, each cell as queue `q` of a `FamCell`.
+        unsafe { private.take_all::<FamCell>(queue, q) };
+        total = total.saturating_add(private.len());
+    }
+    if !st.sweeping {
+        if !force && total > SCRUB_SMALL && st.pending.saturating_mul(8) < total {
+            // (deferred: the idle loop's sweep comes, `scrub_idle`, whatever the count)
+            SCRUB_DUE.store(true, Ordering::Release);
+            return false;
+        }
+        st.sweeping = true;
+        // (the places counted from here on are the next sweep's: a family that dies after the sweep passed its cell is not forgotten)
+        st.pending = 0;
+        for q in Q_NOTICE..=Q_SWAP {
+            let n = st.private.get(q).map_or(0, Private::len);
+            if let Some(w) = st.sweep.get_mut(q) {
+                *w = n;
+            }
+        }
+    }
+    sweep_lists(st);
+    if st.sweep.iter().all(|&n| n == 0) {
+        st.sweeping = false;
+        SCRUB_DUE.store(st.pending != 0, Ordering::Release);
+        return false;
+    }
+    SCRUB_DUE.store(true, Ordering::Release);
+    true
+}
+
+/// The next family of queue `q`, with no hint touched (`pop_queue`, `drain_step`).
+fn pop_one(q: usize, st: &mut Store) -> Option<CellPtr> {
+    // SAFETY: only `tell_store` pushes, each cell as queue `q` of a `FamCell`.
+    let a = unsafe { st.private.get_mut(q)?.pop::<FamCell>(QUEUE.get(q)?, q) }?;
+    Some(CellPtr(a as *const FamCell))
 }
 
 impl Drop for Session {
@@ -887,7 +1001,7 @@ impl MemAccess<DirectMap> for Session {
             } else {
                 o.cell != CellPtr::NONE
                     // SAFETY: the open section's cell is alive (see `end`).
-                    && unsafe { o.cell.cell() }.tag == Vmos::tag_of(id)
+                    && unsafe { o.cell.cell() }.tag() == Vmos::tag_of(id)
             }
         });
         if !same {
@@ -943,84 +1057,27 @@ impl MemAccess<DirectMap> for Session {
     }
 
     fn notices(&mut self) -> Option<Sec<'_, DirectMap>> {
-        self.end();
-        let next = {
-            let mut g = STORE.lock();
-            let st = store(&mut g);
-            match st.notices.pop() {
-                Some(c) => {
-                    // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the
-                    // store's lock.
-                    let cell = unsafe { c.cell() };
-                    cell.queued_notice.store(false, Ordering::Release);
-                    cell.pins.fetch_add(1, Ordering::Relaxed);
-                    Some(c)
-                }
-                None => {
-                    kcore::aspace::NOTICE_PENDING.store(false, Ordering::Release);
-                    None
-                }
-            }
-        };
-        let c = next?;
-        self.open_cell(c, true);
-        Some(self.sec())
+        self.pop_section(Q_NOTICE)
     }
 
     fn reclaimable(&mut self) -> Option<Sec<'_, DirectMap>> {
-        self.end();
-        let next = {
-            let mut g = STORE.lock();
-            let st = store(&mut g);
-            let first = if st.reclaim.is_empty() {
-                None
-            } else {
-                st.reclaim.remove(0)
-            };
-            match first {
-                Some(c) => {
-                    // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the
-                    // store's lock.
-                    let cell = unsafe { c.cell() };
-                    cell.queued_reclaim.store(false, Ordering::Release);
-                    cell.pins.fetch_add(1, Ordering::Relaxed);
-                    Some(c)
-                }
-                None => {
-                    kcore::reclaim::RECLAIM_PENDING.store(false, Ordering::Release);
-                    None
-                }
-            }
-        };
-        let c = next?;
-        self.open_cell(c, true);
-        Some(self.sec())
+        self.pop_section(Q_RECLAIM)
     }
 
     fn swappable(&mut self) -> Option<Sec<'_, DirectMap>> {
+        self.pop_section(Q_SWAP)
+    }
+}
+
+impl Session {
+    /// The section of the next family of queue `q` (`notices`, `reclaimable`, `swappable`): the consumers' take of `VMOSTORE` is the pop alone, and the
+    /// family's section is opened after it is let go. The pop hands over the queue's pin, which the section gives back at its end; a family still due when
+    /// its section ends is queued again (at the back: the sweep goes round them).
+    fn pop_section(&mut self, q: usize) -> Option<Sec<'_, DirectMap>> {
         self.end();
         let next = {
             let mut g = STORE.lock();
-            let st = store(&mut g);
-            let first = if st.swap.is_empty() {
-                None
-            } else {
-                st.swap.remove(0)
-            };
-            match first {
-                Some(c) => {
-                    // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the
-                    // store's lock.
-                    let cell = unsafe { c.cell() };
-                    cell.queued_swap.store(false, Ordering::Release);
-                    cell.pins.fetch_add(1, Ordering::Relaxed);
-                    Some(c)
-                }
-                None => {
-                    kcore::swap::SWAP_PENDING.store(false, Ordering::Release);
-                    None
-                }
-            }
+            pop_queue(q, store(&mut g))
         };
         let c = next?;
         self.open_cell(c, true);
@@ -1040,26 +1097,40 @@ static DRAINS_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 /// 47849355044's fix: the empty list seen while another hart had the family popped cleared `DRAIN_PENDING` and let the closer return with its
 /// DMA pages still in the backstop).
 pub fn drain_step(budget: usize) -> bool {
+    drain_step_with(budget, false)
+}
+
+/// [`drain_step`]; with `force`, the scrub of the dead places is not deferred (an idle hart's).
+fn drain_step_with(budget: usize, force: bool) -> bool {
     let next = {
         let mut g = STORE.lock();
         let st = store(&mut g);
-        match st.drains.pop() {
+        match pop_one(Q_DRAIN, st) {
             Some(c) => {
-                // SAFETY: on the list, so not dead (`tell_store` retires no family while it is queued), so alive; pinned here, under the store's
-                // lock.
-                let cell = unsafe { c.cell() };
-                cell.queued_drain.store(false, Ordering::Release);
-                cell.pins.fetch_add(1, Ordering::Relaxed);
                 DRAINS_IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
                 Some(c)
             }
             None => {
-                // (a batch under way on another hart puts its family back on the list at its end if it has more, and only then leaves the
+                // (a batch under way on another hart puts its family back on the queue at its end if it has more, and only then leaves the
                 // count: the flag stays up, and the caller looks again, until it is done)
                 if DRAINS_IN_FLIGHT.load(Ordering::Acquire) != 0 {
                     return true;
                 }
-                kcore::aspace::DRAIN_PENDING.store(false, Ordering::Release);
+                // (the hint lowered, then the drain queue and the count of dead places looked at: a push or a death meanwhile raises it again, or is seen
+                // here, `famtab::idle_look`. The families that went while they were on a queue give their places back: a sweep that never comes, with no
+                // memory pressure, must not keep their cells)
+                let Some(drain_queue) = QUEUE.get(Q_DRAIN) else {
+                    return false;
+                };
+                let d = idle_look(&kcore::aspace::DRAIN_PENDING, drain_queue, &DEAD_PLACES);
+                DEAD_PLACES.fetch_sub(d, Ordering::SeqCst);
+                if scrub_step(st, d, force) {
+                    // (more to look at: the next call tail goes on)
+                    let _ = kcore::aspace::DRAIN_PENDING.swap(true, Ordering::SeqCst);
+                }
+                if !drain_queue.is_empty() {
+                    return true;
+                }
                 None
             }
         }
@@ -1077,64 +1148,80 @@ pub fn drain_step(budget: usize) -> bool {
     true // (the next step pops the family again, another, or finds the list empty and nothing in flight, and clears the flag)
 }
 
-/// Take the pager need the calling thread's call left (another thread's is never taken: it is that thread's to wait for). The flag that says some need is
-/// held stays up while another thread's is.
+/// Take the pager need the calling thread's call left (another thread's is never taken: it is that thread's to wait for). The need is in the thread's own
+/// record (`cowsync::Owed`, MLK3): no lock and no table.
 pub fn take_need() -> Option<PagerNeed> {
-    let me = crate::thread::current();
-    let mut g = STORE.lock();
-    let st = store(&mut g);
-    let n = st.need.take(me);
-    kcore::aspace::PAGER_NEED_PENDING.store(st.need.any(), Ordering::Release);
+    let n = crate::percpu::owed(|_, o| o.take_need());
+    if n.is_some() {
+        NEEDS_HELD.fetch_sub(1, Ordering::AcqRel);
+    }
     n
 }
 
-/// Put the calling thread's need in its slot (the call that waited for a pager's page: its `pager_after_call` reads it).
+/// Put the calling thread's need in its record (the call that waited for a pager's page: its `pager_after_call` reads it).
 pub fn put_need(need: PagerNeed) {
-    let me = crate::thread::current();
-    let mut g = STORE.lock();
-    store(&mut g).need.put(me, need);
-    kcore::aspace::PAGER_NEED_PENDING.store(true, Ordering::Release);
+    if !crate::percpu::owed(|_, o| o.put_need(need)) {
+        NEEDS_HELD.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
-/// Sum what every family published (under `VMOSTORE`, held by the caller).
-fn sum(st: &Store) -> VmoTotals {
+/// A thread that ends (`thread::exit`) with a need it never took: the count of needs held goes down with it.
+pub fn need_dropped() {
+    NEEDS_HELD.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Does any thread hold a pager need? One load, after every call (a thread's own take decides whether it is its own).
+pub fn need_pending() -> bool {
+    NEEDS_HELD.load(Ordering::Acquire) != 0
+}
+
+/// Sum what every family published, with every other hart stopped (the audit), no pin and no read section.
+fn sum() -> VmoTotals {
     let mut t = VmoTotals::default();
-    for &c in st.cells.iter().filter(|&&c| c != CellPtr::NONE) {
-        // SAFETY: in the table under `VMOSTORE`: alive.
-        let cell = unsafe { c.cell() };
-        #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `VmoTotals`'s sum saturates
-        {
-            t += VmoTotals {
-                live: cell.live.load(Ordering::Acquire),
-                frames: cell.frames.load(Ordering::Acquire),
-                charged: cell.charged.load(Ordering::Acquire),
-                dma: cell.dma.load(Ordering::Acquire),
-                promised: cell.promised.load(Ordering::Acquire),
-            };
-        }
+    // SAFETY: the frame ledger's audit stopped every other hart (`quiesce`): no family is made or goes meanwhile.
+    unsafe {
+        table().each_still::<FamCell>(|cell| {
+            #[allow(clippy::arithmetic_side_effects)] // INVARIANT: `VmoTotals`'s sum saturates
+            {
+                t += VmoTotals {
+                    live: cell.live.load(Ordering::Acquire),
+                    frames: cell.frames.load(Ordering::Acquire),
+                    charged: cell.charged.load(Ordering::Acquire),
+                    dma: cell.dma.load(Ordering::Acquire),
+                    promised: cell.promised.load(Ordering::Acquire),
+                };
+            }
+        });
     }
     t
 }
 
-/// The frame ledger's audit (J6): `f` runs with `VMOSTORE` held (no family is made or freed meanwhile), takes the locks after it that it needs
-/// (the ledger's gate shut, `KPT`, `FRAME`), and calls the reader it is given **with `FRAME` held**: what every family published, summed, and the frames in
-/// transit between two families. Every section publishes with `FRAME` held, so none is half-published while the reader runs.
+/// The frame ledger's audit (J6): `f` runs with `VMOSTORE` held (no consumer pops a family meanwhile), takes the locks after it that it needs
+/// (the ledger's gate shut, `KPT`, `FRAME`), and calls the reader it is given **with `FRAME` held and every other hart stopped** (`quiesce`, so no family is made
+/// or freed meanwhile): what every family published, summed, and the frames in transit between two families. Every section publishes with interrupts off, so none is
+/// half-published while the reader runs.
 pub fn audit<R>(f: impl FnOnce(&dyn Fn() -> (VmoTotals, i64)) -> R) -> R {
-    let mut g = STORE.lock();
-    let st: &Store = store(&mut g);
-    f(&|| (sum(st), TRANSIT.load(Ordering::Acquire)))
+    let _g = STORE.lock();
+    f(&|| (sum(), TRANSIT.load(Ordering::Acquire)))
 }
 
-/// VMOs alive, over every family, as last published (`debug_stat` 204, the leak checks of the tests).
+/// VMOs alive, over every family, as last published (`debug_stat` 204, the leak checks of the tests). No lock: each family pinned in turn.
 pub fn vmo_count() -> u64 {
-    let mut g = STORE.lock();
-    sum(store(&mut g)).live
+    let mut n = 0u64;
+    table().each::<FamCell, _>(&KEpoch, |a| {
+        // SAFETY: pinned by `each`.
+        n = n.saturating_add(
+            unsafe { CellPtr(a as *const FamCell).cell() }
+                .live
+                .load(Ordering::Acquire),
+        );
+    });
+    n
 }
 
 /// Families alive.
 pub fn family_count() -> usize {
-    let mut g = STORE.lock();
-    store(&mut g).tags.live()
+    FAMILIES.load(Ordering::Relaxed) as usize
 }
 
 /// Family cells on the heap (`debug_stat` 250).
@@ -1159,73 +1246,32 @@ pub fn spins_of(id: u64) -> Option<u64> {
 /// For each family in turn, under its lock alone (no entry of the ledger's gate, no `FRAME`): `f` of its store (a debug count; a family made or gone meanwhile may
 /// be missed or seen once, never twice).
 pub fn each_family(mut f: impl FnMut(&Vmos)) {
-    let mut i = 0usize;
-    loop {
-        let c = {
-            let mut g = STORE.lock();
-            let st = store(&mut g);
-            let Some((at, &c)) = st
-                .cells
-                .iter()
-                .enumerate()
-                .skip(i)
-                .find(|&(_, &c)| c != CellPtr::NONE)
-            else {
-                return;
-            };
-            i = at.saturating_add(1);
-            // SAFETY: in the table under `VMOSTORE`: alive; pinned here.
-            unsafe { c.cell() }.pins.fetch_add(1, Ordering::Relaxed);
-            c
-        };
-        {
-            // SAFETY: pinned above. (the lock itself, not `FamCell::lock`: a debug walk is not a wait the acceptance test counts)
-            let g = unsafe { c.cell() }.store.lock();
-            if let Some(v) = g.as_ref() {
-                f(v);
-            }
+    table().each::<FamCell, _>(&KEpoch, |a| {
+        // SAFETY: pinned by `each`. (the lock itself, not `FamCell::lock`: a debug walk is not a wait the acceptance test counts)
+        let g = unsafe { CellPtr(a as *const FamCell).cell() }.store.lock();
+        if let Some(v) = g.as_ref() {
+            f(v);
         }
-        unpin(c);
-    }
+    });
 }
 
 /// A swap area was attached (T324): every family's resident anonymous pages are candidates of the swap-out sweep now, so each family is marked due and put
-/// on the swap list (a family made or gone meanwhile may be missed or seen once: a family made later marks itself when it makes a frame). One family's lock at
+/// on the swap queue (a family made or gone meanwhile may be missed or seen once: a family made later marks itself when it makes a frame). One family's lock at
 /// a time, no entry of the ledger's gate, no `FRAME`.
 pub fn swap_mark_all_due() {
-    let mut i = 0usize;
-    loop {
-        let c = {
-            let mut g = STORE.lock();
-            let st = store(&mut g);
-            let Some((at, &c)) = st
-                .cells
-                .iter()
-                .enumerate()
-                .skip(i)
-                .find(|&(_, &c)| c != CellPtr::NONE)
-            else {
-                return;
-            };
-            i = at.saturating_add(1);
-            // SAFETY: in the table under `VMOSTORE`: alive; pinned here.
-            unsafe { c.cell() }.pins.fetch_add(1, Ordering::Relaxed);
-            c
-        };
-        {
-            // SAFETY: pinned above.
-            let cell = unsafe { c.cell() };
-            let mut g = cell.store.lock();
-            if let Some(v) = g.as_mut() {
-                v.mark_swap_due();
-                if v.has_swap() && !cell.queued_swap.load(Ordering::Acquire) {
-                    // (the family is not empty, so it is not retired by this)
-                    let _ = tell_store(c, (false, false, false, true, false), None);
-                }
+    table().each::<FamCell, _>(&KEpoch, |a| {
+        let c = CellPtr(a as *const FamCell);
+        // SAFETY: pinned by `each`.
+        let cell = unsafe { c.cell() };
+        let mut g = cell.store.lock();
+        if let Some(v) = g.as_mut() {
+            v.mark_swap_due();
+            if v.has_swap() && !cell.hdr.queued(Q_SWAP) {
+                // (the family is not empty, so it is not retired by this)
+                let _ = tell_store(c, [false, false, false, true], false, None);
             }
         }
-        unpin(c);
-    }
+    });
 }
 
 /// A new VMO of a family of its own holding `bytes`, charged to `job` whole (the kernel's images and tables it hands to programs). QUOTA: the

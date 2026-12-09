@@ -1,4 +1,4 @@
-//! Kernel memory: the leaf frame allocator (`PALLOC`), the frame database above it (`FRAME`), the real kernel page table (built with the
+//! Kernel memory: the leaf frame allocator (`PALLOC`), the frame database above it (records changed by compare-and-swap, no lock; `FRAME` only for the audit), the real kernel page table (built with the
 //! same pure `kcore` code the host tests exercise), and the kernel's own address space, whose lazily committed regions the self-tests use.
 #![deny(
     clippy::unwrap_used,
@@ -97,7 +97,7 @@ impl kcore::pifutex::Word for PhysWord {
 }
 
 /// The kernel's memory state in locks of their own (L16, T305 B): the VMO families (`VMO`, one per family, and `VMOSTORE`: `crate::vmofam`), the
-/// job ledger's gate (`ledger_gate`, LGS3: no lock) and the frame database (`FRAME`), nested in that order after the object lock; and the leaf frame allocator (`PALLOC`,
+/// job ledger's gate (`ledger_gate`, LGS3: no lock) and the frame database (no lock since MLK1: `FRAME` is the audit's), nested in that order after the object lock; and the leaf frame allocator (`PALLOC`,
 /// after `HEAP`: T271, OD224).
 type Cell<T> = klock::Spin<Option<T>, crate::bkl::Machine>;
 pub(crate) type Held<'a, T> = klock::Guard<'a, Option<T>, crate::bkl::Machine>;
@@ -113,6 +113,9 @@ struct Leaf {
 /// nothing takes another lock and nothing allocates, so a frame may be taken under any other lock, `FRAME` and `HEAP` included.
 static PALLOC: Cell<Leaf> = klock::Spin::new(klock::Class::Palloc, 0, None);
 
+/// The leaf's free frames as of the last take of `PALLOC` (stored by [`with_leaf`] under the lock, so it is exact whenever no take is under way).
+static LEAF_FREE: AtomicUsize = AtomicUsize::new(0);
+
 /// Run `f` on the leaf under `PALLOC` (`None` before `init` made it). As the lock is released, `FRAMES_TIGHT` is brought up to date with the
 /// free count (T255, FC1), so the flag changes only under the leaf lock and after every change of the count.
 fn with_leaf<R>(f: impl FnOnce(&mut Leaf) -> R) -> Option<R> {
@@ -120,6 +123,8 @@ fn with_leaf<R>(f: impl FnOnce(&mut Leaf) -> R) -> Option<R> {
     let leaf = g.as_mut()?;
     let r = f(leaf);
     let free = leaf.palloc.free_count();
+    // (MLK2: the count is stored under the lock after every change of it, so `FrameSource::free_count` reads it with no take of `PALLOC`)
+    LEAF_FREE.store(free, Ordering::Release);
     note_tight(free);
     // (T320) the memory-pressure level's second input: the leaf's free frames above the kernel's reserve, a store of one word under `PALLOC`
     crate::ledger::PRESSURE.note_frames((free as u64).saturating_sub(crate::ledger::reserve()));
@@ -180,37 +185,71 @@ pub fn class_n_reserve() -> u64 {
 /// machine's heap account **under `PALLOC`** (LGS2: the account changes with no lock, on any hart), so the last of two calls sets the floor
 /// from the account as it stands after both changes.
 pub fn set_heap_drawn() {
+    // (MLK4: the class-N reserve's floor moves only when the heap's drawn frames did, a draw or its repayment: a batch of one, in the refill column)
+    crate::census::refill_begin();
     with_leaf(|l| {
         HEAP_DRAWN.store(machine().heap().drawn(), Ordering::Release);
         apply_floor(l);
     });
+    crate::census::refill_end();
 }
 
 /// A run of `2^order` frames for the kernel heap (`palloc::RunLeaf`, one take of `PALLOC`): every frame held by the heap, the first frame's
 /// record keeping the order. Not zeroed (the heap zeroes it outside its lock). Callable under any lock but `PALLOC` itself.
 pub fn run_take(order: usize, class: Class) -> Option<Pfn> {
-    crate::bkl::check_use(klock::Class::Palloc);
-    with_leaf(|l| {
-        RunLeaf {
-            palloc: &mut l.palloc,
-            records: l.records,
-        }
-        .take(order, class)
-    })
-    .flatten()
+    let mut one = [0; 1];
+    (run_take_many(order, class, &mut one) == 1).then(|| one[0])
 }
 
-/// Give a heap run back; `false` (nothing changed) if `pfn` does not start a heap run of `order` (`palloc::RunLeaf::give`).
-pub fn run_give(pfn: Pfn, order: usize) -> bool {
+/// Up to `out.len()` runs of `2^order` frames for the heap in **one** take of `PALLOC` (the heap's run caches' refill, MLK4): each as [`run_take`] makes it.
+/// Returns how many; the rest of `out` is untouched. A refusal (class R at the floor, no block) ends the batch.
+#[inline(never)]
+pub fn run_take_many(order: usize, class: Class, out: &mut [Pfn]) -> usize {
     crate::bkl::check_use(klock::Class::Palloc);
     with_leaf(|l| {
-        RunLeaf {
+        let mut run = RunLeaf {
             palloc: &mut l.palloc,
             records: l.records,
+        };
+        let mut n: usize = 0;
+        for slot in out.iter_mut() {
+            match run.take(order, class) {
+                Some(p) => {
+                    *slot = p;
+                    n = n.saturating_add(1);
+                }
+                None => break,
+            }
         }
-        .give(pfn, order)
+        n
     })
-    .unwrap_or(false)
+    .unwrap_or(0)
+}
+
+/// Give heap runs of `order` back in one take of `PALLOC` (the run caches' drain, and a run too large to cache); returns how many the leaf took back. A run the leaf
+/// refuses (not a run of that order, a stray or double free) is left out and not counted.
+#[inline(never)]
+pub fn run_give_many(order: usize, runs: &[Pfn]) -> usize {
+    crate::bkl::check_use(klock::Class::Palloc);
+    with_leaf(|l| {
+        let mut run = RunLeaf {
+            palloc: &mut l.palloc,
+            records: l.records,
+        };
+        runs.iter().filter(|&&p| run.give(p, order)).count()
+    })
+    .unwrap_or(0)
+}
+
+/// The record of a managed frame, with no lock (MLK4: the heap's run caches set and test a run's cached mark where they are touched, with interrupts off).
+static RECORD_INDEX: core::sync::atomic::AtomicPtr<kcore::frame::RecordIndex> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The record of frame `pfn`, if it is managed (and the database is made).
+pub fn record_of(pfn: Pfn) -> Option<&'static Record> {
+    let p = RECORD_INDEX.load(Ordering::Acquire);
+    // SAFETY: the pointer is null or the address of the index `init` leaked (a box that is never freed), written once before any hart but the boot hart is started.
+    unsafe { p.as_ref() }.and_then(|i| i.get(pfn))
 }
 
 /// The order of the heap run that starts at `pfn`, if one does (its record: the self-tests).
@@ -224,14 +263,22 @@ pub fn run_order_of(pfn: Pfn) -> Option<usize> {
     .flatten()
 }
 
-/// The frame database's allocator: the leaf, one take of `PALLOC` a call (OD224: the database takes a frame from the allocator and sets its
-/// count under `FRAME`; a count that falls to zero gives the frame back under `FRAME`).
+/// The frame database's allocator (OD224: the database takes a frame from the allocator and sets its count by compare-and-swap; a count that falls to zero
+/// gives the frame back, MLK1: no lock above the leaf's). **Order-0 frames pass through the hart's frame cache** (MLK2, OD315 (2): user pages, page-table
+/// frames and the I/O page tables' frames, as the kernel's own frames do), so the leaf's lock `PALLOC` is taken once per batch, not once per frame; the
+/// cache holds a frame at count 1, so the database leaves the count of a frame it takes as the cache had it and puts a frame it gives back to count 1
+/// first (`FrameSource::order0_counted`). Frames are tight (T255): the cache is emptied and a frame goes straight to or from the leaf, as for a kernel frame.
+/// A frame leaves the cache **not zeroed** (the database's callers zero what they take, as they did from the leaf: OD226; `frame_alloc` zeroes a kernel
+/// frame). Larger blocks (`alloc_contiguous`: a device domain's root, the block of a LARGE VMO) stay on the leaf.
 struct KernelLeaf;
 
 impl FrameSource for KernelLeaf {
     fn alloc(&mut self, order: usize) -> Option<Pfn> {
         // (an order past the largest is refused by the leaf; it is not shifted here)
         let n = 1usize.checked_shl(order as u32)?;
+        if order == 0 {
+            return cache_take();
+        }
         with_leaf(|l| {
             let class = class_for(l, n);
             l.palloc.alloc(order, class)
@@ -239,20 +286,46 @@ impl FrameSource for KernelLeaf {
         .flatten()
     }
     fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
-        with_leaf(|l| {
-            let class = class_for(l, n);
-            l.palloc.alloc_contiguous(n, class)
+        // (a LARGE VMO's block, one take of the leaf's lock a 2 MiB block, is a batch under exception 1, SCHED-SMP-SPEC (k): its take is in the refill column; a device
+        // domain's root (4 frames) is an administrative call and is seen as a take, exception 4)
+        let block = n as u64 == kcore::aspace::BLOCK_PAGES;
+        let take = || {
+            if block {
+                crate::census::refill_begin();
+            }
+            let got = with_leaf(|l| {
+                let class = class_for(l, n);
+                l.palloc.alloc_contiguous(n, class)
+            })
+            .flatten();
+            if block {
+                crate::census::refill_end();
+            }
+            got
+        };
+        take().or_else(|| {
+            // (this hart's cache may hold the frame that breaks the block: its frames go back to the leaf, which joins them with their neighbours, and the take is made once more)
+            if n > 1 && crate::percpu::this().frame_cache.mirror() != 0 {
+                flush_frame_cache();
+                take()
+            } else {
+                None
+            }
         })
-        .flatten()
     }
     fn free(&mut self, pfn: Pfn, order: usize) {
+        if order == 0 {
+            cache_give(pfn);
+            return;
+        }
         with_leaf(|l| l.palloc.free(pfn, order));
     }
     fn total(&self) -> usize {
         with_leaf(|l| l.palloc.total()).unwrap_or(0)
     }
     fn free_count(&self) -> usize {
-        with_leaf(|l| l.palloc.free_count()).unwrap_or(0)
+        // (no take of `PALLOC`: the page-table and commit checks ask on every map and commit)
+        LEAF_FREE.load(Ordering::Acquire)
     }
     fn has_order(&self, order: usize) -> bool {
         with_leaf(|l| l.palloc.has_order(order)).unwrap_or(false)
@@ -262,30 +335,41 @@ impl FrameSource for KernelLeaf {
         with_leaf(|l| l.palloc.audit(held))
             .expect("the leaf allocator is made before the database over it")
     }
+    fn order0_counted(&self) -> bool {
+        true
+    }
 }
 
-/// A memory section's way to the leaf (T311, OD231): the leaf as [`KernelLeaf`] reaches it, and a **frame operation** of its own. A frame that
-/// leaves the leaf for its first holder, or whose last holder gives it back, is one operation under `FRAME` (`FrameSource::op_begin`), which
-/// this source takes for the operation alone unless the hart holds it already (a section that took it for its whole run, `Session::mm`, or a
-/// holder of `kmem::frames()`); and an operation that took it publishes the frames it moved as the open section's family's
-/// (`vmofam::frames_moved`) before it lets `FRAME` go. So the frame ledger's audit, which holds `FRAME`, finds every frame the leaf handed
-/// out owned by a family's published count or by the terms it reads apart (tables, stacks, the heap), whatever the sections are doing.
-/// A reference taken or dropped that is not the first or the last needs no operation (the records are atomics).
+/// A memory section's way to the leaf (T311, OD231; MLK1, OD315 (1)): the leaf as [`KernelLeaf`] reaches it, and a **frame operation** of its own. A
+/// frame that leaves the leaf for its first holder, or whose last holder gives it back, is one operation: the hart's interrupts stay off from its
+/// begin to its end (`FrameSource::op_begin`, no lock), and an operation that is not inside another or inside a whole-run hold publishes the frames
+/// it moved as the open section's family's (`vmofam::frames_moved`) before interrupts come back. So the frame ledger's audit, which pauses the other
+/// harts (they stop only with interrupts on: `quiesce`), finds every frame the leaf handed out owned by a family's published count or by the terms
+/// it reads apart (tables, stacks, the heap), whatever the sections are doing. A reference taken or dropped that is not the first or the last needs
+/// no operation, and the records are changed by compare-and-swap (`kcore::frame::Record`): **no lock covers a frame record or an operation.**
 pub(crate) struct SectionLeaf;
 
-/// The guard of the frame operation under way on each hart (`SectionLeaf::op_begin` to `op_end`). A slot is touched only by its own hart,
-/// with `FRAME` held from the store to the take, so interrupts are off throughout.
-struct OpSlot(core::cell::UnsafeCell<Option<FrameHeld>>);
+/// The frame operation under way on each hart (`SectionLeaf::op_begin` to `op_end`), or the whole-run hold of a section (`op_hold`): `depth` is 1
+/// from the begin to the end, and `was` the interrupt state it saved. A slot is touched only by its own hart, with interrupts off from the store to the
+/// release.
+struct OpSlot {
+    depth: AtomicUsize,
+    was: AtomicBool,
+}
 
-// SAFETY: each slot is used by one hart only (its index), with interrupts off while it holds a guard (above); no two harts reach one slot.
-unsafe impl Sync for OpSlot {}
+impl OpSlot {
+    const fn new() -> OpSlot {
+        OpSlot {
+            depth: AtomicUsize::new(0),
+            was: AtomicBool::new(false),
+        }
+    }
+}
 
 static OP_HELD: crate::percpu::Table<OpSlot> =
-    crate::percpu::Table::new(OpSlot(core::cell::UnsafeCell::new(None)), || {
-        OpSlot(core::cell::UnsafeCell::new(None))
-    });
+    crate::percpu::Table::new(OpSlot::new(), OpSlot::new);
 
-/// This hart's slot in [`OP_HELD`] (a table sized for the machine's harts, `size_for`).
+/// This hart's slot in [`OP_HELD`] (a table sized for the machine's harts, `size_for`). The caller's interrupts are off (the hart is its own).
 fn op_slot() -> &'static OpSlot {
     OP_HELD.get(crate::percpu::this().index.load(Ordering::Relaxed))
 }
@@ -293,6 +377,9 @@ fn op_slot() -> &'static OpSlot {
 impl FrameSource for SectionLeaf {
     fn alloc(&mut self, order: usize) -> Option<Pfn> {
         KernelLeaf.alloc(order)
+    }
+    fn order0_counted(&self) -> bool {
+        true
     }
     fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
         KernelLeaf.alloc_contiguous(n)
@@ -313,14 +400,7 @@ impl FrameSource for SectionLeaf {
         KernelLeaf.audit(held)
     }
     fn op_begin(&mut self) -> bool {
-        if FRAMES.held_by_this_hart() {
-            return false;
-        }
-        let g = FrameHeld::take_counted();
-        // SAFETY: this hart's slot (`OpSlot`), empty (an operation never begins inside another: the hart does not hold `FRAME`, checked above,
-        // and a slot holds a guard only while the hart holds `FRAME`); interrupts are off from here, `FRAME` being held.
-        unsafe { *op_slot().0.get() = Some(g) };
-        true
+        op_hold()
     }
     fn op_end(&mut self, took: bool, delta: i64) {
         if !took {
@@ -329,15 +409,35 @@ impl FrameSource for SectionLeaf {
         if delta != 0 {
             crate::vmofam::frames_moved(delta);
         }
-        // SAFETY: as in `op_begin`: this hart's slot, which holds the guard `op_begin` stored (`took`); interrupts are off until it drops.
-        let g = unsafe { (*op_slot().0.get()).take() };
-        drop(g);
+        op_release();
     }
+}
+
+/// Begin a frame operation or a whole-run hold on this hart: interrupts off (no lock), the hart's slot marked, so an operation inside it is counted by it
+/// (not published on its own). `false` (nothing done) when the hart is inside one already.
+pub(crate) fn op_hold() -> bool {
+    let was = crate::irq::save_and_disable();
+    let slot = op_slot();
+    if slot.depth.load(Ordering::Relaxed) != 0 {
+        crate::irq::restore(was);
+        return false;
+    }
+    slot.was.store(was, Ordering::Relaxed);
+    slot.depth.store(1, Ordering::Relaxed);
+    true
+}
+
+/// End what [`op_hold`] began (it returned `true`): interrupts back as they were.
+pub(crate) fn op_release() {
+    let slot = op_slot();
+    let was = slot.was.load(Ordering::Relaxed);
+    slot.depth.store(0, Ordering::Relaxed);
+    crate::irq::restore(was);
 }
 
 /// The frame database as each hart's memory sections reach it (T311): a view over the same records and leaf with a [`SectionLeaf`], one a hart,
 /// made by `init` (the source is a unit: no allocation), kept here rather than in every session (KT13: a session is a local of many frames).
-/// A slot is claimed by the section that uses it (`section_mm_claim`, with its family's lock or `FRAME` held, so interrupts are off on its hart)
+/// A slot is claimed by the section that uses it (`section_mm_claim`, with its family's lock or the whole-run hold on, so interrupts are off on its hart)
 /// and given back at the section's end.
 struct MmSlot {
     mm: core::cell::UnsafeCell<Option<Mm<DirectMap>>>,
@@ -349,6 +449,12 @@ struct MmSlot {
 unsafe impl Sync for MmSlot {}
 
 static SECTION_MM: crate::percpu::Table<MmSlot> =
+    crate::percpu::Table::new(MmSlot::empty(), MmSlot::empty);
+
+/// The frame database as the kernel's own code reaches it (`frame_ops`; MLK1: it was the one behind `FRAME`): a view over the same records and leaf for
+/// each hart, with the plain `KernelLeaf` as its source (nothing is published to a family). A slot is claimed by the guard that uses it, which keeps the
+/// hart's interrupts off, so no second claim on the hart is made but by a bug (refused with a panic).
+static PLAIN_MM: crate::percpu::Table<MmSlot> =
     crate::percpu::Table::new(MmSlot::empty(), MmSlot::empty);
 
 impl MmSlot {
@@ -365,22 +471,36 @@ fn mm_slot() -> &'static MmSlot {
     SECTION_MM.get(crate::percpu::this().index.load(Ordering::Relaxed))
 }
 
-/// Size the per-hart tables of this module for `harts` harts (OD279, `smp::size_for`: boot, one hart, before any session): the operation slots, and the section views of
-/// every hart but the boot hart's (which `init` made with the frame database).
+/// Size the per-hart tables of this module for `harts` harts (OD279, `smp::size_for`: boot, one hart, before any session): the operation slots, and the section and
+/// frame views of every hart but the boot hart's (which `init` made with the frame database).
 #[allow(clippy::expect_used)] // INVARIANT: boot only; the frame database exists since `init`
 pub fn size_for(harts: usize) {
     OP_HELD.init(harts);
     SECTION_MM.init(harts);
+    PLAIN_MM.init(harts);
     let mut g = FRAMES.lock();
     let mm = g.as_mut().expect("the frame database exists (kmem::init)");
-    for slot in SECTION_MM.iter().skip(1) {
-        // SAFETY: boot, one hart, before any other hart runs: nothing reaches the slots yet (`MmSlot`).
-        unsafe {
-            *slot.mm.get() = mm
-                .db
-                .view(alloc::boxed::Box::new(SectionLeaf))
-                .map(|db| Mm { db, mem: DirectMap })
+    make_views(&SECTION_MM, 1, mm, true);
+    make_views(&PLAIN_MM, 1, mm, false);
+}
+
+/// The views of `table`'s slots from `skip` on, over `mm`'s records and leaf: a memory section's (`section`, with the `SectionLeaf`) or the kernel's own code's (the plain
+/// `KernelLeaf`). A frame of its own (KT13: a view is 100 bytes, and a function that makes two is a large one).
+#[inline(never)]
+fn make_views(
+    table: &crate::percpu::Table<MmSlot>,
+    skip: usize,
+    mm: &Mm<DirectMap>,
+    section: bool,
+) {
+    for slot in table.iter().skip(skip) {
+        let source: alloc::boxed::Box<dyn FrameSource> = if section {
+            alloc::boxed::Box::new(SectionLeaf)
+        } else {
+            alloc::boxed::Box::new(KernelLeaf)
         };
+        // SAFETY: boot, one hart, before any other hart runs: nothing reaches the slots yet (`MmSlot`).
+        unsafe { *slot.mm.get() = mm.db.view(source).map(|db| Mm { db, mem: DirectMap }) };
     }
 }
 
@@ -390,7 +510,7 @@ pub(crate) struct SectionClaim {
     _not_send: core::marker::PhantomData<*const ()>,
 }
 
-/// Claim this hart's section view for a memory section (its family's lock or `FRAME` is held: interrupts are off, so the claim stays on this
+/// Claim this hart's section view for a memory section (its family's lock or the whole-run hold is on: interrupts are off, so the claim stays on this
 /// hart until `section_mm_release`). Two claims at once on one hart would be two mutable views of one value: refused with a panic.
 pub(crate) fn section_mm_claim() -> SectionClaim {
     let was = mm_slot().claimed.swap(true, Ordering::Relaxed);
@@ -416,12 +536,12 @@ pub(crate) fn section_mm(_claim: &mut SectionClaim) -> &mut Mm<DirectMap> {
         "a section's view reached without its claim"
     );
     // SAFETY: this hart's slot, claimed by the caller's section (checked above; a second claim on this hart panics, and the claim is a token
-    // that is neither copied nor sent), with interrupts off while the claim holds (the family's lock or `FRAME` is held), so this is the only
+    // that is neither copied nor sent), with interrupts off while the claim holds (the family's lock or the whole-run hold is on), so this is the only
     // reference; it borrows the claim (`_claim`), which `section_mm_release` consumes only after every borrow of it has ended.
     unsafe { (*slot.mm.get()).as_mut() }.expect("kmem::init made the views")
 }
 
-/// Waits for `FRAME` (T311, `debug_stat` 268) by the frame operations of memory sections and by their whole-run takes, and those of them in a
+/// Waits for `FRAME` (T311, `debug_stat` 268; since MLK1 only the audit's and boot's takes of it) and those of them in a
 /// page fault's section (269).
 static FRAME_WAITS: AtomicU64 = AtomicU64::new(0);
 static FRAME_WAITS_FAULT: AtomicU64 = AtomicU64::new(0);
@@ -556,11 +676,12 @@ impl Drop for AuditGate {
     }
 }
 
-/// The guard of `FRAME`.
+/// The guard of `FRAME`, taken by the frame ledger's audit alone (with the other harts paused: `quiesce`) and by boot (MLK1, OD315 (1)): the lock covers the
+/// primary database, which nothing else reaches. Every other frame operation goes through a hart's own view (`frame_ops`, a memory section's), with no lock.
 pub(crate) struct FrameHeld(Held<'static, Mm<DirectMap>>);
 
 impl FrameHeld {
-    /// Take `FRAME`, counting a wait (`lock_waits`): a memory section's takes.
+    /// Take `FRAME`, counting a wait (`lock_waits`).
     pub(crate) fn take_counted() -> FrameHeld {
         if let Some(g) = FRAMES.try_lock() {
             return FrameHeld(g);
@@ -669,11 +790,10 @@ impl kcore::fcache::Shared for SharedFrames {
     fn refill(&mut self, out: &mut [u64]) -> usize {
         self.open();
         let class = class_now();
-        // (LA1: the takes of the leaf's lock (and what it takes) are the cache's refill, the lock census's refill column)
-        let batch = !frames_tight(); // (the tight path moves one frame a call: not a batch)
-        if batch {
-            crate::census::refill_begin();
-        }
+        // (LA1: the takes of the leaf's lock (and what it takes) are the cache's refill, the lock census's refill column. While frames are tight (T255) the cache is
+        // emptied and a frame goes straight to or from the leaf: the cache's refill at its smallest, a batch of one, which is not a take on the call's own account
+        // (OD312's rule is for the steady state; MLK4's acceptance: no take of `PALLOC` outside the refill column, tight frames included)
+        crate::census::refill_begin();
         let got = with_leaf(|l| {
             CacheLeaf {
                 palloc: &mut l.palloc,
@@ -683,17 +803,12 @@ impl kcore::fcache::Shared for SharedFrames {
             .refill(out)
         })
         .unwrap_or(0);
-        if batch {
-            crate::census::refill_end();
-        }
+        crate::census::refill_end();
         got
     }
     fn drain(&mut self, frames_back: &[u64]) {
         self.open();
-        let batch = !frames_tight();
-        if batch {
-            crate::census::refill_begin();
-        }
+        crate::census::refill_begin();
         with_leaf(|l| {
             CacheLeaf {
                 palloc: &mut l.palloc,
@@ -702,9 +817,7 @@ impl kcore::fcache::Shared for SharedFrames {
             }
             .drain(frames_back)
         });
-        if batch {
-            crate::census::refill_end();
-        }
+        crate::census::refill_end();
     }
 }
 
@@ -718,15 +831,21 @@ impl kcore::fcache::Shared for SharedFrames {
 /// other half lived on, and a scheduler run-queue node on such a frame made every scheduler operation a hundred times slower. Writing the whole
 /// frame retires them all (OD226).
 pub fn frame_alloc() -> Option<u64> {
+    let pfn = cache_take()?;
+    zero_frame_now(pfn);
+    Some(pfn)
+}
+
+/// A frame (reference count 1, **not zeroed**) from this hart's cache: the order-0 path of the frame database ([`KernelLeaf`]) and of [`frame_alloc`]. Callable
+/// under any lock but `PALLOC` itself.
+fn cache_take() -> Option<u64> {
     crate::bkl::check_use(klock::Class::Palloc); // (the order checker sees every call, not only the ones that refill)
-    let pfn = if frames_tight() {
+    if frames_tight() {
         // (straight to the leaf, the cache emptied first: a flush, which the ledger's audit waits out)
         tight_op(|c, s| c.alloc_tight(s))
     } else {
         with_cache(|c, s| c.alloc(s))
-    }?;
-    zero_frame_now(pfn);
-    Some(pfn)
+    }
 }
 
 /// Zero frame `pfn` through the direct map.
@@ -753,10 +872,12 @@ fn with_cache<R>(f: impl FnOnce(&mut kcore::fcache::FrameCache, &mut SharedFrame
             .frame_cache
             .with(|c| f(c, &mut shared))
     };
-    crate::irq::restore(was);
+    // (the bracket closed with interrupts still off, MLK1: the frame ledger's audit pauses harts only where they take interrupts, so a hart it stops is never
+    // between the leaf's move and the mirror)
     if shared.opened {
         flush_end();
     }
+    crate::irq::restore(was);
     r
 }
 
@@ -764,9 +885,11 @@ fn with_cache<R>(f: impl FnOnce(&mut kcore::fcache::FrameCache, &mut SharedFrame
 /// bracket of [`CACHE_FLUSHING`] that the frame ledger's audit and the leak oracle wait out (the mirror of the cache's length is stored after the
 /// leaf has the frames).
 fn tight_op<R>(f: impl FnOnce(&mut kcore::fcache::FrameCache, &mut SharedFrames) -> R) -> R {
+    let was = crate::irq::save_and_disable();
     flush_begin();
     let r = with_cache(f);
     flush_end();
+    crate::irq::restore(was);
     r
 }
 
@@ -797,14 +920,21 @@ pub fn cache_flushes() -> (u64, u64) {
 /// Give every frame in this hart's cache back to the leaf (a hart going offline, PM1).
 pub fn flush_frame_cache() {
     crate::bkl::check_use(klock::Class::Palloc);
+    let was = crate::irq::save_and_disable();
     flush_begin();
     with_cache(|c, s| c.flush(s));
     flush_end();
+    crate::irq::restore(was);
 }
 
 /// Give a frame back to this hart's cache; the caller holds its only reference (a kernel-owned frame: a slab, a stack, an IOMMU structure).
 /// Callable under any lock but `PALLOC` itself, as [`frame_alloc`].
 pub fn frame_free_sole(pfn: u64) {
+    cache_give(pfn);
+}
+
+/// Give a frame at count 1, its only reference the giver's, to this hart's cache ([`frame_free_sole`]; the frame database's order-0 free, [`KernelLeaf`]).
+fn cache_give(pfn: u64) {
     crate::bkl::check_use(klock::Class::Palloc);
     if frames_tight() {
         tight_op(|c, s| c.free_tight(pfn, s));
@@ -820,10 +950,13 @@ pub fn cached_frames() -> usize {
         .sum()
 }
 
-/// The frame database alone (`FRAME`), for the code that needs only frames (the leak oracles, the self-tests).
+/// The frame database alone, for the code that needs only frames (the kernel stacks, the IOMMU's structures, the leak oracles, the self-tests): this hart's
+/// own view of it, with this hart's interrupts off until the guard goes (MLK1, OD315 (1): no lock; the frame ledger's audit pauses the other harts, which
+/// stop only with interrupts on, so it never sees what a holder of this guard has half done). A hart holds at most one.
 pub struct Frames {
     mm: &'static mut Mm<DirectMap>,
-    _frame: FrameHeld,
+    was: bool,
+    _not_send: core::marker::PhantomData<*const ()>,
 }
 
 /// [`Frames`]'s state, borrowed from the guard.
@@ -834,6 +967,19 @@ pub struct FramesParts<'g> {
 /// [`JobsRef`]'s state, borrowed from the guard.
 pub struct JobsParts<'g> {
     pub jobs: &'g kcore::job::Jobs,
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        // (the claim let go before interrupts are back: nothing on this hart can reach the slot while it is still marked)
+        plain_slot().claimed.store(false, Ordering::Relaxed);
+        crate::irq::restore(self.was);
+    }
+}
+
+/// This hart's slot in [`PLAIN_MM`] (a table sized for the machine's harts, `size_for`). Interrupts are off for the caller.
+fn plain_slot() -> &'static MmSlot {
+    PLAIN_MM.get(crate::percpu::this().index.load(Ordering::Relaxed))
 }
 
 impl Frames {
@@ -1121,30 +1267,40 @@ pub fn jobs() -> JobsRef {
     }
 }
 
-/// The value inside a held lock, as a reference that lives as long as the guard does (the owner keeps the guard next to it).
-///
-/// SAFETY (callers): the reference must not outlive the guard it came from; `Kmem` and `Frames` store both and drop the guard last.
-#[allow(clippy::expect_used)] // INVARIANT: `init` fills every cell before anything takes one (boot order)
-unsafe fn inside<T>(g: &mut Held<'static, T>) -> &'static mut T {
-    let p: *mut T = g.as_mut().expect("kmem::init was not called");
-    // SAFETY: the pointer is to the lock's own storage (a static), valid for 'static; the guard held by the caller keeps others out.
-    unsafe { &mut *p }
+/// The frame database alone: this hart's view of it, interrupts off until the guard goes (no lock: `Frames`).
+#[track_caller]
+#[allow(clippy::expect_used, clippy::panic)] // INVARIANT: `init` made the views before anything asks; a second guard on a hart is a kernel bug, refused as a second take of a lock was
+pub fn frame_ops() -> Frames {
+    let was = crate::irq::save_and_disable();
+    let slot = plain_slot();
+    assert!(
+        !slot.claimed.swap(true, Ordering::Relaxed),
+        "two frame guards at once on one hart"
+    );
+    // SAFETY: this hart's slot, claimed by this guard alone (a second claim on this hart panics above), with interrupts off until the guard drops, so this is the only
+    // reference to the view; the guard releases the claim first when it drops, and the field is private, so safe code cannot move the reference out and past it.
+    let mm = unsafe { (*slot.mm.get()).as_mut() }.expect("kmem::init made the views");
+    Frames {
+        mm,
+        was,
+        _not_send: core::marker::PhantomData,
+    }
 }
 
-/// The frame database alone: takes only `FRAME`. No big kernel lock is needed for the lock itself.
-#[track_caller]
-pub fn frames() -> Frames {
-    let mut frame = FRAMES.lock();
-    // SAFETY: every reference points into the storage of the lock whose guard is stored in the same struct, and the guards are fields declared after the
-    // references, so they drop after them. The spin locks are not recursive (a second take on this hart panics) and are held with interrupts off, so no
-    // other `&mut` to the same value exists while this one does. The fields are private and every accessor borrows the guard (T304), so safe code
-    // cannot move a reference out and past the guard's drop.
-    unsafe {
-        Frames {
-            mm: inside(&mut frame),
-            _frame: FrameHeld(frame),
-        }
-    }
+/// This hart is inside a frame operation, a whole-run hold or a frame guard (MLK1: what `FRAME` held was before): the switch-point check (`bkl::switch_point`, which
+/// `irq::window` calls) refuses a switch there: it would leave this hart's slot marked. The caller's interrupts are off (the hart is its own).
+pub(crate) fn frame_ops_held() -> bool {
+    op_slot().depth.load(Ordering::Relaxed) != 0 || plain_slot().claimed.load(Ordering::Relaxed)
+}
+
+/// The frames the leaf has free (under the leaf's own lock).
+pub fn leaf_free_count() -> usize {
+    KernelLeaf.free_count()
+}
+
+/// The primary frame database under `FRAME` (the frame ledger's audit, with every other hart paused: `quiesce::stop_others`).
+pub(crate) fn audit_frames() -> FrameHeld {
+    FrameHeld::take_counted()
 }
 
 extern "C" {
@@ -1354,6 +1510,14 @@ pub fn init() {
             .expect("room for the allocator's links"),
         records,
     });
+    with_leaf(|_| ()); // (the free count's first store)
+    RECORD_INDEX.store(
+        alloc::boxed::Box::into_raw(alloc::boxed::Box::new(kcore::frame::RecordIndex::new(
+            &managed_ranges,
+            records,
+        ))),
+        Ordering::Release,
+    );
     let mut mm = Mm {
         db: FrameDb::over(&managed_ranges, records, alloc::boxed::Box::new(KernelLeaf))
             .expect("room for the frame records"),
@@ -1472,16 +1636,9 @@ pub fn init() {
         alloc::boxed::Box::into_raw(alloc::boxed::Box::new(ledger)),
         core::sync::atomic::Ordering::Release,
     );
-    // (the boot hart's view; the other harts' are made by `size_for` once the device tree's hart count is known)
-    for slot in SECTION_MM.iter() {
-        // SAFETY: boot, one hart, before any session: nothing reaches the slots yet (`MmSlot`).
-        unsafe {
-            *slot.mm.get() = mm
-                .db
-                .view(alloc::boxed::Box::new(SectionLeaf))
-                .map(|db| Mm { db, mem: DirectMap })
-        };
-    }
+    // (the boot hart's views; the other harts' are made by `size_for` once the device tree's hart count is known)
+    make_views(&SECTION_MM, 0, &mm, true);
+    make_views(&PLAIN_MM, 0, &mm, false);
     *FRAMES.lock() = Some(mm);
     // the families' store and the kernel's own family (T305 B), once the ledger and the frames are there
     crate::vmofam::init(zero, dma_cap);
@@ -1622,7 +1779,7 @@ static mut KERNEL_HALF: [u64; 256] = [0; 256];
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: i < 256 slots of the root table plus 256, and the root is a frame of the direct map
 fn kernel_half_entry(i: usize) -> u64 {
     let root = kernel_table().root();
-    let f = frames();
+    let f = frame_ops();
     kcore::pagetable::PhysMem::read_u64(&f.mm.mem, (root << 12) + (256 + i as u64) * 8)
 }
 
@@ -1652,7 +1809,7 @@ pub fn kernel_half_unchanged() -> bool {
 
 /// Free frames (the leaf's and the harts' caches'), plus the frames the heap holds and the frames the kernel-stack window holds (a slot made or
 /// trimmed in between moves frames between them: a leak check that compares before and after must not count it as a leak, nor as frames found).
-/// The free frames, the caches and the heap's frames are read under one take of `HEAP` (inside the slot lock and `FRAME`, T303), so a slab
+/// The free frames, the caches and the heap's frames are read under one take of `HEAP` (inside the slot lock, T303; MLK1: no frame lock), so a slab
 /// refilled or emptied inline, which moves a frame between a cache and the heap under `HEAP` (T271), is never half seen.
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a sum of frame counts, each at most the number of frames
 pub fn free_frames_accounted() -> usize {

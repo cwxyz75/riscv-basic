@@ -68,7 +68,8 @@ extern "C" fn secondary_main(hart_id: usize, index: usize) -> ! {
     crate::fp::check_hart(); // (PL2: the same vector register length as the boot hart)
     crate::fp::enable_cache_block_ops_or_stop(); // (PL3)
     crate::aia::init_hart(); // (the inter-hart interrupt is a message in this hart's IMSIC file)
-    percpu::this().online.store(true, Ordering::Release);
+    percpu::this().online.store(true, Ordering::SeqCst);
+    crate::quiesce::park_if_held(); // (MLK1: the audit may have read the online flags before this one was set)
     crate::user::publish_harts_online(); // (HT1: a hart that comes up after the data page was made counts in it too; no lock, no allocation)
     percpu::this()
         .hart_state
@@ -90,6 +91,10 @@ pub fn ipi_interrupt() -> u32 {
     let me = percpu::this();
     // take the reasons first, then count: whoever sees the count move sees the bits already gone
     let reasons = me.pending.swap(0, Ordering::SeqCst);
+    if reasons & percpu::IPI_PAUSE != 0 {
+        // (MLK1: the frame ledger's audit stops every other hart where it takes an interrupt, which is outside every section and frame operation)
+        crate::quiesce::park();
+    }
     if reasons & percpu::IPI_WORK != 0 {
         do_work(me);
     }
@@ -144,8 +149,10 @@ pub fn size_for(boot_hart_id: usize) -> alloc::vec::Vec<u32> {
     percpu::size_for(count);
     crate::thread::size_for(count);
     crate::kmem::size_for(count);
+    crate::vmofam::size_for(count);
     crate::stalldiag::size_for(count);
     crate::pause::size_for(count);
+    crate::quiesce::size_for(count);
     crate::latency::size_for(count);
     crate::chaos::size_for(count);
     crate::user::size_for(count);

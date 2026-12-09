@@ -487,7 +487,10 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     }
     teardown_vmos(&mut process);
     // (a big VMO's pages go back in batches, with switch points between: no BKL is held here)
+    // (other calls' deferred work, counted as the call tails' are: `call_tail_drain`, not on the teardown's path)
+    let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
     super::calls::drain_dying();
+    crate::census::set_path_off(was);
     // 3. what the process was charged
     crate::chaos::point(crate::chaos::Point::Teardown);
     teardown_credits(pid, &process);
@@ -611,7 +614,7 @@ fn teardown_tables_chunk(
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) -> bool {
-    let mut f_g = kmem::frames();
+    let mut f_g = kmem::frame_ops();
     let done = aspace.destroy_tables_chunk(f_g.mm(), TEARDOWN_TABLES);
     crate::smp::flush_gone_space(ran, asids, &aspace.take_batch());
     done
@@ -625,11 +628,11 @@ fn teardown_finish(
     ran: &dyn Fn(usize) -> bool,
     asids: &kcore::asid::AsidSnapshot,
 ) {
-    let mut f_g = kmem::frames();
+    let mut f_g = kmem::frame_ops();
     let mut batch = aspace.take_batch();
     batch.note_tables();
     aspace.finish_destroy_user(f_g.mm());
-    crate::ledger::dying_tables_freed(pid); // (in this section, `FRAME` held: the audit reads under it)
+    crate::ledger::dying_tables_freed(pid); // (in this section, interrupts off: the audit stops the other harts where they take interrupts, so it never reads between the frames and this count)
     crate::smp::flush_gone_space(ran, asids, &batch);
 }
 

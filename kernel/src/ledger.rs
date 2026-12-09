@@ -19,7 +19,8 @@
 //!
 //! Six identities, each exact (no retry of readings until some agree): a reading is taken under the object lock, the memory locks, the kernel
 //! table's lock and the heap's lock (inside which the leaf's free count and the caches are read: a slab's frame moves between a cache and the
-//! heap only under `HEAP`, T271), a process on its way out (out of the process table, its tables and charges still on the books) is a term of
+//! heap only under `HEAP`, T271), with every other hart stopped (MLK1: `quiesce`; the frame operations and the families' published totals change with interrupts off and
+//! take no lock, so a hart stopped where it takes an interrupt is between them), a process on its way out (out of the process table, its tables and charges still on the books) is a term of
 //! its own (`dying_begin` to `dying_end`, changed in the same sections as the frames and the credit), the IOMMU's frames are counted where they
 //! are taken (`ksys::iodomain::io_frames`), and the one move the locks do not cover, frames between the leaf and a hart's frame cache (a
 //! flush, a refill or a drain, whose cache length is mirrored after `PALLOC` is released), is waited out (`kmem::cache_flushes`):
@@ -268,7 +269,7 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
     // (the ledger's gate shut, where `JOBS` was taken: no hart charges or credits while the books are read, LGS3)
     let _gate = kmem::audit_gate();
     let _kpt = kmem::KPT.lock();
-    let mut f_g = kmem::frames();
+    let mut f_g = kmem::audit_frames();
     let jobs = kmem::ledger();
     let mm = f_g.mm();
     // (the live processes' tables are walked under the memory locks too: a fault builds a table with no big lock, under the memory locks)
@@ -324,6 +325,13 @@ fn read_locked(t: &mut Terms, s: &ksys::UserState, families: &dyn Fn() -> (VmoTo
 /// (`kmem::cache_flushes`: a flush's, refill's or drain's cache length is mirrored after the leaf has changed, so a reading in between counts
 /// the frames twice or not at all). `None`: one was under way or finished meanwhile.
 pub fn read() -> Option<Terms> {
+    // (MLK1, OD315 (1): no lock covers a frame operation any more, so the reading stops every other hart where it takes an interrupt (outside every section, frame operation
+    // and entry of the ledger's gate) before it takes a lock, and lets them go when it is done. A reading that is not still (below) is made again after they have run)
+    // (the cheap refusals first, so a wait for a write-out or a flush does not stop every hart on each turn)
+    if kmem::cache_flushes().0 != 0 || kcore::swap::staging() != 0 {
+        return None;
+    }
+    let _stopped = crate::quiesce::stop_others();
     let before = kmem::cache_flushes();
     // (LGS2, OD341: the heap's transfers between its account and the commit take no lock; each is one move of the machine's, and a reading made
     // while one was under way, or across one, could see the commit and `Own::Heap` with the headroom before or after it)
@@ -596,7 +604,7 @@ fn report_l3(t: &Terms) {
 /// Audit: read the books and check the identities; 0 when they balance, else the number of the one that does not (the reading goes
 /// to the console). Exact: a reading is taken under the object lock, the memory locks and the heap's lock with the processes on their way out
 /// among its terms, and kept only if no hart's frame cache was flushed and no move of the machine's ran meanwhile (a move whose mirror lags the leaf, or a heap transfer made with no lock, LGS2, that the reading waits
-/// out rather than averages away). Takes the object lock (or has it already), so it is not called inside an open `with_state` closure.
+/// out rather than averages away). Takes the object lock and stops the other harts first (`quiesce`), so it is called with no lock held and not inside a `with_state` closure.
 pub fn audit() -> Result<(), u64> {
     let mut tries = 0u32;
     let t = loop {

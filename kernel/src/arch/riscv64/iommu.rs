@@ -13,11 +13,11 @@
 //!   triggered as the tree says. The fault handler runs under the object lock with interrupts off (`aia::deliver`), takes `IOMMU`,
 //!   drains at most 64 records, and prints at most 16 lines a second **after** releasing it (7.1, 7.2). The command queue is polled
 //!   (6.4); its interrupt only acknowledges.
-//! * **Lock** `IOMMU` (class 11, between `KSTACK` and `FRAME`): the device-domain store (`kcore::iodomain`, which owns the directory
+//! * **Lock** `IOMMU` (class 11, between `KSTACK` and `FRAME`; `FRAME` is the audit's alone since MLK1): the device-domain store (`kcore::iodomain`, which owns the directory
 //!   and the command queue), the fault queue and the rate limit. Never held across a wait: a fence is polled with the lock taken only
 //!   for each look.
 //! * **Device domains** (IOMMU6; IOMMU-SPEC 4, 6, 7.4): the calls are `ksys::iodomain`'s, run over this machine (`Kenv`): the caller's
-//!   handles under the object lock, the store under `IOMMU`, the frames under `FRAME`, the waits with no lock held. A destruction begun
+//!   handles under the object lock, the store under `IOMMU`, the frames through the hart's frame guard (no lock), the waits with no lock held. A destruction begun
 //!   by a handle close or a teardown (`closed`, under the object lock) is completed by `drain` with no lock held, at the tail of the
 //!   call or fault that began it and at the end of a teardown.
 
@@ -243,7 +243,7 @@ pub fn init() {
     };
     // the quarantine table (Q-IOMMU-MODEL 6): one empty second-stage table, 16 KiB aligned, that every device a destroyed domain
     // leaves behind translates through; never freed
-    let Some(qpa) = crate::kmem::frames()
+    let Some(qpa) = crate::kmem::frame_ops()
         .mm()
         .db
         .alloc_contiguous(kcore::iodomain::ROOT_FRAMES as usize)
@@ -561,7 +561,7 @@ impl ksys::iodomain::IoEnv for Kenv {
         &mut self,
         f: impl FnOnce(&mut kcore::frame::FrameDb, &mut Self::M, &Direct) -> T,
     ) -> T {
-        let mut k_g = crate::kmem::frames();
+        let mut k_g = crate::kmem::frame_ops();
         let k = k_g.parts();
         let kcore::Mm { db, mem } = k.mm;
         f(db, mem, &Direct)
@@ -571,8 +571,8 @@ impl ksys::iodomain::IoEnv for Kenv {
         f: impl FnOnce(&mut IoDomains, &Direct, &mut Mmio, &mut kcore::frame::FrameDb) -> T,
     ) -> T {
         Kenv::locked(|s, r| {
-            // (`FRAME` inside `IOMMU`: 11.2)
-            let mut k_g = crate::kmem::frames();
+            // (the frame guard inside `IOMMU`: 11.2; no lock)
+            let mut k_g = crate::kmem::frame_ops();
             let k = k_g.parts();
             f(s, &Direct, r, &mut k.mm.db)
         })
@@ -624,7 +624,7 @@ impl ksys::iodomain::IoEnv for Kenv {
         crate::user::with_caller_opt(|objs, caller| {
             let mut jobs = crate::kmem::lazy_jobs();
             crate::aia::with_irq(|ids, vecs, harts| {
-                // (`OBJ`, the ledger's gate, then `IOMMU` and `FRAME` inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
+                // (`OBJ`, the ledger's gate, then `IOMMU` and the frame guard inside it: 11.1; each taken at its first reach, `IOMMU` let go before a later charge: OSP4 part 2)
                 let mut io = LazyIommu { held: None };
                 f(
                     ksys::iodomain::IrqCtx {
@@ -643,7 +643,7 @@ impl ksys::iodomain::IoEnv for Kenv {
     }
 }
 
-/// `IOMMU`, then `FRAME` inside it, for a section of `obj_iommu` or `irq_iommu`: taken at the first reach, let go by `let_go` (a later reach takes them
+/// `IOMMU`, then the frame guard (no lock) inside it, for a section of `obj_iommu` or `irq_iommu`: taken at the first reach, let go by `let_go` (a later reach takes them
 /// again) or when the section ends. The section takes its objects and charges before them or after they are let go (OSP4 part 2).
 struct LazyIommu {
     held: Option<(
@@ -659,15 +659,15 @@ impl ksys::iodomain::IommuAt<Mmio> for LazyIommu {
         let (g, k, r) = self.held.get_or_insert_with(|| {
             let g = STATE.lock();
             let r = Mmio::new().expect("the IOMMU's register page");
-            // (`FRAME` inside `IOMMU`: 11.2)
-            (g, crate::kmem::frames(), r)
+            // (the frame guard inside `IOMMU`: 11.2; no lock)
+            (g, crate::kmem::frame_ops(), r)
         });
         let s = g.as_mut().expect("the IOMMU is up before user mode");
         (&mut s.store, r, &mut k.mm().db)
     }
     fn let_go(&mut self) {
         if let Some((g, k, _)) = self.held.take() {
-            drop(k); // (`FRAME` first: the last taken)
+            drop(k); // (the frame guard first: the last taken)
             drop(g);
         }
     }
@@ -842,13 +842,13 @@ pub fn selftest() -> Result<(), alloc::string::String> {
         return Err("data frames".into());
     };
     let give_back_root = |root: u64| {
-        let mut k_g = crate::kmem::frames();
+        let mut k_g = crate::kmem::frame_ops();
         let k = k_g.parts();
         for i in 0..4 {
             let _ = k.mm.db.dec(root / 4096 + i);
         }
     };
-    let Some(root_pfn) = crate::kmem::frames().mm().db.alloc_contiguous(4) else {
+    let Some(root_pfn) = crate::kmem::frame_ops().mm().db.alloc_contiguous(4) else {
         crate::kmem::frame_free_sole(rw / 4096);
         crate::kmem::frame_free_sole(ro / 4096);
         return Err("frames for the table root".into());

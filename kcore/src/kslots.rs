@@ -65,15 +65,94 @@ pub enum Kind {
     Kernel,
 }
 
+/// The admission of stacks (OD294; MLK4 moved it out of the slot set, which is under a lock, so that a thread's creation and its reap take none): how many stacks of
+/// each [`Kind`] are out and the most of each. A user stack counts from its creation until it is freed, which is the reap of its thread: so the threads that live and
+/// the threads that ended and are not reaped yet together never pass the user part, which is the thread backstop. [`Admission::admit`] counts a stack against its
+/// part when it may (the caller then takes a slot, which exists: the parts add up to the window, and a slot is out only to a counted stack) and
+/// [`Admission::release`] undoes it when the stack is freed or was not made. Each is one compare-and-swap loop on the part's word.
+#[derive(Debug)]
+pub struct Admission {
+    user_out: core::sync::atomic::AtomicU32,
+    user_cap: core::sync::atomic::AtomicU32,
+    kernel_out: core::sync::atomic::AtomicU32,
+    kernel_cap: core::sync::atomic::AtomicU32,
+}
+
+impl Admission {
+    /// Nothing admitted and no room for anything (sized by [`Admission::set_caps`] at boot).
+    pub const fn new() -> Admission {
+        Admission {
+            user_out: core::sync::atomic::AtomicU32::new(0),
+            user_cap: core::sync::atomic::AtomicU32::new(0),
+            kernel_out: core::sync::atomic::AtomicU32::new(0),
+            kernel_cap: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+
+    /// An admission of `user` stacks for user threads and `kernel` for kernel threads.
+    pub const fn with_caps(user: u32, kernel: u32) -> Admission {
+        Admission {
+            user_out: core::sync::atomic::AtomicU32::new(0),
+            user_cap: core::sync::atomic::AtomicU32::new(user),
+            kernel_out: core::sync::atomic::AtomicU32::new(0),
+            kernel_cap: core::sync::atomic::AtomicU32::new(kernel),
+        }
+    }
+
+    /// Size the parts (boot, once, before any stack is admitted).
+    pub fn set_caps(&self, user: u32, kernel: u32) {
+        use core::sync::atomic::Ordering::Relaxed;
+        self.user_cap.store(user, Relaxed);
+        self.kernel_cap.store(kernel, Relaxed);
+    }
+
+    fn part(
+        &self,
+        kind: Kind,
+    ) -> (
+        &core::sync::atomic::AtomicU32,
+        &core::sync::atomic::AtomicU32,
+    ) {
+        match kind {
+            Kind::User => (&self.user_out, &self.user_cap),
+            Kind::Kernel => (&self.kernel_out, &self.kernel_cap),
+        }
+    }
+
+    /// May a stack for `kind` be taken? Counts it against its part when it may.
+    pub fn admit(&self, kind: Kind) -> bool {
+        use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        let (out, cap) = self.part(kind);
+        let cap = cap.load(Relaxed);
+        out.try_update(AcqRel, Acquire, |n| (n < cap).then(|| n.saturating_add(1)))
+            .is_ok()
+    }
+
+    /// A counted stack of `kind` is freed, or was not made.
+    pub fn release(&self, kind: Kind) {
+        use core::sync::atomic::Ordering::{AcqRel, Acquire};
+        let (out, _) = self.part(kind);
+        let was = out.try_update(AcqRel, Acquire, |n| Some(n.saturating_sub(1)));
+        debug_assert!(was != Ok(0), "a stack released that was not admitted");
+    }
+
+    /// The stacks counted out for `kind`.
+    pub fn out(&self, kind: Kind) -> u32 {
+        self.part(kind)
+            .0
+            .load(core::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Default for Admission {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// The slots of the window. See the module comment.
 pub struct SlotSet {
     max: u32,
-    /// The stacks out for user threads (from their creation until their stack is freed, which is the reap of the thread, not its exit) and for
-    /// kernel threads, and the most of each (`admit`).
-    user_out: u32,
-    user_cap: u32,
-    kernel_out: u32,
-    kernel_cap: u32,
     next: u32,
     mapped: u32,
     /// The two lists, in blocks of the stated order (OD227 point 7), grown as slots are made (the window of a 4 GiB machine has 65,602 slots with the self-tests' part).
@@ -92,10 +171,6 @@ impl SlotSet {
     pub const fn with_caps(user: u32, kernel: u32) -> SlotSet {
         SlotSet {
             max: user.saturating_add(kernel),
-            user_out: 0,
-            user_cap: user,
-            kernel_out: 0,
-            kernel_cap: kernel,
             next: 0,
             mapped: 0,
             free: ChunkVec::new(),
@@ -104,46 +179,17 @@ impl SlotSet {
     }
 
     /// Size the window: `user` slots for user threads' stacks and `kernel` for kernel threads' (the kernel sets them once at boot, when it has found the
-    /// memory and placed the window, before any slot is made).
+    /// memory and placed the window, before any slot is made; the admissions are [`Admission`]'s, set from the same two numbers).
     pub fn set_caps(&mut self, user: u32, kernel: u32) {
         debug_assert!(self.next == 0, "the window is sized before its first slot");
-        self.user_cap = user;
-        self.kernel_cap = kernel;
         self.max = user.saturating_add(kernel);
     }
 
-    /// May a stack for `kind` be taken? Counts it against its part of the window when it may: the caller then takes a slot (which exists: the parts add up
-    /// to the window, and a slot is out only to a counted stack) and calls [`SlotSet::release`] when the stack is freed, or when it did not get one. A user stack
-    /// counts from its creation until it is freed, which is the reap of its thread: so the threads that live and the threads that ended and are not reaped yet
-    /// together never pass the user part, which is the thread backstop.
-    pub fn admit(&mut self, kind: Kind) -> bool {
-        let (out, cap) = match kind {
-            Kind::User => (&mut self.user_out, self.user_cap),
-            Kind::Kernel => (&mut self.kernel_out, self.kernel_cap),
-        };
-        if *out >= cap {
-            return false;
-        }
-        *out = out.saturating_add(1);
-        true
-    }
-
-    /// A counted stack of `kind` is freed, or was not made.
-    pub fn release(&mut self, kind: Kind) {
-        let out = match kind {
-            Kind::User => &mut self.user_out,
-            Kind::Kernel => &mut self.kernel_out,
-        };
-        debug_assert!(*out > 0, "a stack released that was not admitted");
-        *out = out.saturating_sub(1);
-    }
-
-    /// The stacks counted out for `kind`.
-    pub fn out(&self, kind: Kind) -> u32 {
-        match kind {
-            Kind::User => self.user_out,
-            Kind::Kernel => self.kernel_out,
-        }
+    /// Slots the window holds beyond what can be admitted (MLK4): the free slots the harts' caches hold, which no other hart can reach, never leave an
+    /// admitted stack without a slot.
+    pub fn add_spare(&mut self, n: u32) {
+        debug_assert!(self.next == 0, "the window is sized before its first slot");
+        self.max = self.max.saturating_add(n);
     }
 
     /// The slots ever made (the tables under the window cover slots `0..next`, and stay).

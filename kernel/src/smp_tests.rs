@@ -464,9 +464,9 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
     crate::bkl::section(|| crate::vmofam::put_need(need));
     let t = thread::spawn("need_thief", 20, need_thief, 0);
     thread::join(t);
-    let flag_after_thief = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
+    let flag_after_thief = crate::vmofam::need_pending();
     let mine = crate::bkl::section(crate::vmofam::take_need);
-    let flag_after_mine = kcore::aspace::PAGER_NEED_PENDING.load(Ordering::SeqCst);
+    let flag_after_mine = crate::vmofam::need_pending();
     if mine != Some(need) {
         return Err(format!(
             "another thread's take left this thread's need as {mine:?}"
@@ -532,10 +532,11 @@ fn census_path_survives_a_switch() -> Result<(), String> {
 }
 
 /// LA1, run 47968164690: the reap after a switch (`thread::reap_prev`) is counted under its own path, `switch_reap`, and not under the path of the thread that
-/// resumed. A thread tagged 200 (a listed path of the kernel tests) yields in a loop on hart 0; a detached thread on the same hart exits, and the switch to the yielder frees its stack (a take of
-/// `KSTACK`): the take is on `switch_reap` and none is on the yielder's tag.
+/// resumed. A thread tagged 200 (a listed path of the kernel tests) yields in a loop on hart 0; twenty detached threads on the same hart wait for a flag and exit
+/// together, and the switch to the yielder frees their stacks: the slots go to the hart's cache (MLK4: no take of `KSTACK`) and the ninth, with the cache full, drains
+/// a batch to the slot set, which is a take of `KSTACK` in the refill column: it is on `switch_reap` and none, in either column, is on the yielder's tag.
 static CENSUS_STOP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static CENSUS_DEAD_RAN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CENSUS_GO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn census_yielder(_: usize) {
     crate::irq::off(|| crate::census::set_path(200));
@@ -545,38 +546,81 @@ fn census_yielder(_: usize) {
 }
 
 fn census_mortal(_: usize) {
-    CENSUS_DEAD_RAN.store(true, Ordering::SeqCst);
+    while !CENSUS_GO.load(Ordering::SeqCst) {
+        thread::yield_now();
+    }
 }
 
 fn census_reap_has_its_own_path() -> Result<(), String> {
     if !crate::census::on() {
         return Ok(()); // (a boot with `census=on` checks it; the kernel line of a local run may leave it off)
     }
+    const MORTALS: usize = 20;
     let kstack = klock::Class::Kstack as usize;
     let reap = usize::from(crate::census::path::SWITCH_REAP);
-    let t = |p: usize| crate::census::takes(p, kstack, false);
+    let t = |p: usize, refilling: bool| crate::census::takes(p, kstack, refilling);
     CENSUS_STOP.store(false, Ordering::SeqCst);
-    CENSUS_DEAD_RAN.store(false, Ordering::SeqCst);
-    let (reap0, own0) = (t(reap), t(200));
+    CENSUS_GO.store(false, Ordering::SeqCst);
+    let (reap0, own0) = (t(reap, true), t(200, true).wrapping_add(t(200, false)));
     let y = thread::spawn_on("census_yield", 20, census_yielder, 0, 0);
     thread::sleep_ns(2 * MS); // (the yielder is the only thread of the hart that is ready)
-    thread::spawn_detached_on("census_mortal", 20, census_mortal, 0, 0);
-    for _ in 0..200 {
-        if CENSUS_DEAD_RAN.load(Ordering::SeqCst) && t(reap) > reap0 {
+    for _ in 0..MORTALS {
+        thread::spawn_detached_on("census_mortal", 20, census_mortal, 0, 0);
+    }
+    CENSUS_GO.store(true, Ordering::SeqCst);
+    for _ in 0..400 {
+        if t(reap, true) > reap0 {
             break;
         }
         thread::sleep_ns(MS);
     }
     CENSUS_STOP.store(true, Ordering::SeqCst);
     thread::join(y);
-    let (reaped, charged) = (t(reap).wrapping_sub(reap0), t(200).wrapping_sub(own0));
+    let (reaped, charged) = (
+        t(reap, true).wrapping_sub(reap0),
+        t(200, true).wrapping_add(t(200, false)).wrapping_sub(own0),
+    );
     if reaped == 0 {
         return Err(String::from(
-            "the reap of an exited detached thread took no KSTACK lock under the path switch_reap",
+            "the reap of twenty exited detached threads took no KSTACK lock under the path switch_reap",
         ));
     }
     if charged != 0 {
         return Err(format!("{charged} takes of KSTACK by a reap were counted under the path of the thread that resumed"));
+    }
+    Ok(())
+}
+
+/// MLK3: a reclaim pass run by a thread under memory pressure is counted under its own path, `reclaim_pass`, not under the path of the call it runs on. This thread
+/// takes the tag 200 (a call's stand-in) and runs a pass: its take of `VMOSTORE` (the pop of the queue) is on `reclaim_pass` and none is on 200; the tag is back after.
+fn census_reclaim_pass_has_its_own_path() -> Result<(), String> {
+    if !crate::census::on() {
+        return Ok(());
+    }
+    let store = klock::Class::VmoStore as usize;
+    let pass = usize::from(crate::census::path::RECLAIM_PASS);
+    let t = |p: usize| crate::census::takes(p, store, false);
+    let (p0, o0) = (t(pass), t(200));
+    let before = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(200));
+    let _ = crate::user::reclaim_pass(1, 1, crate::user::Between::Nothing);
+    let during = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(before));
+    if during != 200 {
+        return Err(format!(
+            "the pass left the tag {during}, not the call's 200"
+        ));
+    }
+    let (passed, charged) = (t(pass).wrapping_sub(p0), t(200).wrapping_sub(o0));
+    if passed == 0 {
+        return Err(String::from(
+            "the pass took no VMOSTORE lock under the path reclaim_pass",
+        ));
+    }
+    if charged != 0 {
+        return Err(format!(
+            "{charged} takes of VMOSTORE by the pass were counted under the call's path"
+        ));
     }
     Ok(())
 }
@@ -623,6 +667,10 @@ pub const TESTS: &[Test] = &[
         census_call_tail_drain_has_its_own_path,
     ),
     ("census_reap_has_its_own_path", census_reap_has_its_own_path),
+    (
+        "census_reclaim_pass_has_its_own_path",
+        census_reclaim_pass_has_its_own_path,
+    ),
     (
         "census_path_survives_a_switch",
         census_path_survives_a_switch,

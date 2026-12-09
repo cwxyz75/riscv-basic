@@ -65,6 +65,10 @@ fault-futex-leave-walks-all = []
 fault-futex-search-no-recheck = []
 fault-futex-pass-on-any-requeue = []
 fault-futex-requeue-two-phase = []
+# MLK1's negative control: the last reference's fall is a plain store, not a compare-and-swap (`frame_concurrency` must fail under loom and shuttle).
+fault-frame-plain-store = []
+fault-quiesce-no-wait = []
+fault-quiesce-generation-first = []
 fault-futex-requeue-no-mask = []
 fault-futex-moved-to-drops = []
 # SC2's negative control: no hart is ever marked overloaded, so none is pulled from, and the model tests that need a pull must fail.
