@@ -115,6 +115,22 @@ impl<M: Machine> SlotPool<M> {
         }
     }
 
+    /// Make caches for `harts` harts in all (at least the ones there are): a table made at boot before the machine's hart count was known (the kernel's
+    /// families', `kmem::init`) is sized here once it is. The caches there are kept as they are, the new ones are empty. `&mut self`: no hart is using the pool.
+    pub fn size_for(&mut self, harts: usize) {
+        let mut v = core::mem::take(&mut self.caches).into_vec();
+        let cache = self.cfg.cache;
+        while v.len() < harts {
+            v.push(HartCache(UnsafeCell::new(Vec::with_capacity(cache))));
+        }
+        self.caches = v.into_boxed_slice();
+    }
+
+    /// The caches there are (one per hart the pool was made or sized for).
+    pub fn harts(&self) -> usize {
+        self.caches.len()
+    }
+
     /// The sizes in force.
     pub fn config(&self) -> PoolConfig {
         self.cfg

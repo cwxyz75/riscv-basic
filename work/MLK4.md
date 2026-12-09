@@ -59,6 +59,8 @@ relabelled `exception 2` (background kernel threads: the idle loop's passes, tri
 `exception 4` (`debug_stat` is administrative, OD330 (2); its statistics readers are not made atomic). Any of them the gate never shows is pruned by
 ODL3, not here. A take of one of the three classes on any other path means this PR is not done.
 
+**`PALLOC` rows (added by the fix of smoke run 48254978816).** MLK2 removed every per-frame `PALLOC` row, but the heap's runs over 2 KiB and the class-N floor's settings (`run_take`, `run_give`, `set_heap_drawn`) still take `PALLOC` on every path that has a `HEAP` row, so those call, fault and tail paths carry a `PALLOC` row labelled `to go: MLK4` (61 rows). They leave in this PR with the `HEAP` rows (`kernel/src/heap.rs` `large_alloc`/`large_free` through the run caches); the kept `PALLOC` rows are MLK0's list (`idle`, `collector`, `DEBUG_STAT`, `IODOMAIN_CREATE`, `boot`, `other_kernel_thread`). A take of `PALLOC` on any other path, tight frames included, means this PR is not done.
+
 **Acceptance, written first.**
 - Host models of the run cache and the slot cache: no double hand-out, drains under tight mode.
 - A host test that a per-hart generator rekeys at its bound and that two harts' streams differ.

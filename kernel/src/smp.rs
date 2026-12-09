@@ -149,6 +149,7 @@ pub fn size_for(boot_hart_id: usize) -> alloc::vec::Vec<u32> {
     percpu::size_for(count);
     crate::thread::size_for(count);
     crate::kmem::size_for(count);
+    crate::vmofam::size_for(count);
     crate::stalldiag::size_for(count);
     crate::pause::size_for(count);
     crate::quiesce::size_for(count);
