@@ -2009,7 +2009,9 @@ fn large_messages_and_spawns_take_pools_only_per_batch() -> Outcome {
     // own, as before MLK4. The release kernel moves the children often (the red epic smoke of run 48336487894 saw 301 and 310, the kernel before TTB1 197 locally), so
     // the bound is the pipeline's, and the per-stack take that this test is for is over it by a factor of two)
     let bound = 2 * (1000 / 4) + 16;
-    let [kstack, palloc] = takes_on_two_harts([KSTACK_LOCK, PALLOC_LOCK], bound, spawn_rounds)?;
+    // (the retries stop once both are under the one bound the helper is given: PALLOC's, the smaller)
+    let [kstack, palloc] =
+        takes_on_two_harts([KSTACK_LOCK, PALLOC_LOCK], 1000 / 4 + 16, spawn_rounds)?;
     println!("large_messages_and_spawns_take_pools_only_per_batch: KSTACK {kstack}, PALLOC {palloc} takes over 500 threads made and ended, at most {bound}");
     ensure!(
         kstack <= bound,
