@@ -272,9 +272,6 @@ pub fn run_order_of(pfn: Pfn) -> Option<usize> {
 /// frame). Larger blocks (`alloc_contiguous`: a device domain's root, the block of a LARGE VMO) stay on the leaf.
 struct KernelLeaf;
 
-/// The order of a LARGE VMO's block (`kcore::aspace::BLOCK_PAGES` frames).
-const BLOCK_ORDER: usize = kcore::aspace::BLOCK_PAGES.trailing_zeros() as usize;
-
 impl FrameSource for KernelLeaf {
     fn alloc(&mut self, order: usize) -> Option<Pfn> {
         // (an order past the largest is refused by the leaf; it is not shifted here)
@@ -321,15 +318,7 @@ impl FrameSource for KernelLeaf {
             cache_give(pfn);
             return;
         }
-        // (a LARGE VMO's block going back is the mirror of its take, a batch under exception 1; a device domain's root is an administrative call's)
-        let block = order == BLOCK_ORDER;
-        if block {
-            crate::census::refill_begin();
-        }
         with_leaf(|l| l.palloc.free(pfn, order));
-        if block {
-            crate::census::refill_end();
-        }
     }
     fn total(&self) -> usize {
         with_leaf(|l| l.palloc.total()).unwrap_or(0)
