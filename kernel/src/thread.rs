@@ -724,13 +724,8 @@ fn idle_main(_: usize) {
         let long = ev.is_none_or(|e| e > idle_from.saturating_add(SUSPEND_AFTER));
         // (a hart about to halt for a long idle, in a suspend or a `wfi`, gives its frame cache back first, tight or not: frames cached on a
         // sleeping hart are free to the ledger and to no one else, FC1, T255; a hart going offline gives it back in `hart_idle_step`)
-        // (MLK4: and its runs and kernel-stack slots, which are the heap's frames and the slot set's: held by a sleeping hart, no other hart can use them)
-        if long && me.run_cache.mirror() != 0 {
-            crate::heap::flush_run_cache();
-        }
-        if long && me.slot_cache.mirror() != 0 {
-            crate::kstack::flush_cache();
-        }
+        // (MLK4: not its runs and kernel-stack slots: a hart that sleeps between two calls would give them back and take them again at every call, which is the take
+        // per call the caches are there to avoid; they are bounded, 128 frames and 8 slots, and given back when frames are tight or the hart goes offline)
         if long && me.frame_cache.mirror() != 0 {
             crate::kmem::flush_frame_cache();
         }
