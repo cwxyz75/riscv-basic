@@ -98,6 +98,10 @@ pub enum Class {
     /// words beside it; a charge or a credit takes none (the ledger's counters are atomics). Never two held (`allows_two` is false): a walk of the
     /// job tree takes one job's lock at a time. Taken under an object's, a family's or the VMO store's lock; under it nothing is taken.
     Job = 13,
+    /// One instance per thread (TTB2, OD352: the thread's id, `kcore::donate`): the thread's node in the donation graph, its base and effective priority, its one
+    /// out-edge and the summary of its donors. An edge is made and ended under two of them, **the lower thread id first** (`allows_two`); a walk along a chain takes
+    /// one, lets go, takes the next. Taken under a futex bucket's lock (a PI futex's lock, unlock and cancel), an object's (a `channel_call`'s read) and the
+    /// fence's; under it nothing is taken but the thread table's and the run queues' (the scheduler's apply of a change is after the lock is let go).
     Pi = 14,
     /// One instance per shard of the thread table (TTB1, OD315 (8): `klock::ttab`, the shard's index): the lock of a **writer** of that shard, an insert at a spawn or a
     /// remove at a reap. A lookup, a switch and a wake take none (records are read under the epoch). Never two held (`allows_two` is false). Under it only the run queue's
@@ -162,12 +166,19 @@ impl Class {
     /// May a hart hold two locks of this class at once (in ascending instance order)? The run queues (migration,
     /// pull), the address spaces (a call that names a target process takes the caller's and the target's, ascending by process id), the handle
     /// tables (a call that moves handles between two processes, ascending by process id), the objects (the two ends of a pair, ascending `ObjId`)
-    /// and the futex buckets (`futex_requeue` moves sleepers from one bucket to another with both locked, the lower index first, OF4); every other
+    /// the futex buckets (`futex_requeue` moves sleepers from one bucket to another with both locked, the lower index first, OF4) and the donation nodes (an edge's two
+    /// threads, the lower id first, TTB2); every other
     /// class "never two" (3.3).
     pub fn allows_two(self) -> bool {
         matches!(
             self,
-            Class::Rq | Class::As | Class::Kstack | Class::Futex | Class::Ht | Class::Obj
+            Class::Rq
+                | Class::As
+                | Class::Kstack
+                | Class::Futex
+                | Class::Ht
+                | Class::Obj
+                | Class::Pi
         )
     }
 
@@ -570,6 +581,21 @@ impl<T, M: Machine> Spin<T, M> {
     /// Is nobody holding or waiting for the lock?
     pub fn is_free(&self) -> bool {
         self.ticket.is_free()
+    }
+}
+
+/// A thread's donation node behind a `PI` lock is what `kcore::donate` locks (TTB2).
+impl<M: Machine> kcore::donate::NodeMutex for Spin<kcore::donate::DonateNode, M> {
+    type Guard<'a>
+        = Guard<'a, kcore::donate::DonateNode, M>
+    where
+        Self: 'a;
+    fn lock(&self) -> Self::Guard<'_> {
+        Spin::lock(self)
+    }
+    fn set_instance(&mut self, tid: u64) {
+        // (the order check compares instances as `u32`: thread ids are handed out in sequence and stay far below 2^32)
+        Spin::set_instance(self, tid as u32);
     }
 }
 

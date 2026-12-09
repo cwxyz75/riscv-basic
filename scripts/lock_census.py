@@ -27,7 +27,7 @@ ALLOW = os.path.join("docs", "reference", "LOCK-ALLOW.md")
 SOURCE_DIRS = ("kernel", "ksys", "klock", "kcore")
 
 # The classes the list covers: OBJ0 and every class with one instance or a fixed handful (the census prints the Rust names; case is ignored).
-COVERED = ("OBJ0", "COLLECTOR", "AIA", "VMOSTORE", "PI", "TT", "KSTACK", "IOMMU", "SLOTGROW", "FRAME", "HEAP", "PALLOC", "ENTROPY", "UART", "SLOTLIST")
+COVERED = ("OBJ0", "COLLECTOR", "AIA", "VMOSTORE", "TT", "KSTACK", "IOMMU", "SLOTGROW", "FRAME", "HEAP", "PALLOC", "ENTROPY", "UART", "SLOTLIST")
 
 ALLOWED_BY = re.compile(r"^(?:(?:exception [1234]|OD\d+)(?:, (?:exception [1234]|OD\d+))*|to go: \S.*)$")
 
@@ -161,7 +161,7 @@ def read_allow(root):
 # ---------------------------------------------------------------------------------------------------------------------------------------------------------
 
 # The classes the census has that the list does not cover (one instance per object, process, hart, bucket, family).
-PER_INSTANCE = ("HT", "OBJ", "PORTQ", "TIMERQ", "AS", "FUTEX", "VMO", "RQ", "JOB")
+PER_INSTANCE = ("HT", "PI", "OBJ", "PORTQ", "TIMERQ", "AS", "FUTEX", "VMO", "RQ", "JOB")
 
 
 def unlisted(boots, allowed):
@@ -327,7 +327,6 @@ ST_ENTRIES = {
     "COLLECTOR": "`PASS.lock@pass.rs`",
     "AIA": "`TABLE.lock@zz.rs`",
     "VMOSTORE": "`STORE.lock@zz.rs`",
-    "PI": "`PI.lock@zz.rs`",
     "TT": "`KERNEL.lock@zz.rs`",
     "KSTACK": "`SLOTS.lock`, `slots_lock`",
     "IOMMU": "`STATE.lock@zz.rs`",

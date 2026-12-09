@@ -3,6 +3,16 @@
 //! failing run can be replayed).
 #![allow(dead_code)]
 
+pub mod donate_ref;
+
+/// The donor of `t` that lends for a PI futex, with the futex (the owner's death takes them one at a time).
+pub fn pi_donor(d: &kcore::donate::host::HostGraph, t: u64) -> Option<(u64, kcore::futex::Key)> {
+    match kcore::donate::first_donor(d, t) {
+        Some((x, kcore::donate::Kind::Pi(k))) => Some((x, k)),
+        _ => None,
+    }
+}
+
 use kcore::frame::Pfn;
 use kcore::pagetable::PhysMem;
 use std::collections::HashMap;

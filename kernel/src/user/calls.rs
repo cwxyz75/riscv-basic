@@ -1962,7 +1962,6 @@ fn spawn_registered(
     );
     s.clocks.thread_started(clock); // (OF2: how many threads can run the process's clock at once, for its alarm's arming)
     ksys::thread_registered_by_spawner(s, tid, spawn);
-    thread::pi_register(tid); // (the donation graph, L23: its room was reserved by `prepare_user_thread`)
     tid
 }
 
