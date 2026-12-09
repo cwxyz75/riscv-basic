@@ -22,6 +22,9 @@ fault-insert-no-shade = []
 # Negative control (L11d): a hart never pulls work from another hart's queue. Off in every real build; the kernel's
 # `fault-skip-pull` turns it on and the test that needs the pull must then fail.
 fault-skip-pull = []
+# TTB1's negative control (`sched2_smp_model`, `sched2_kernel_walk` must FAIL with it): the table's `home` answers `None` for a thread whose record is moving (in transit),
+# so a wake of it is lost
+fault-home-none-moving = []
 # OF2's negative controls: the sequentially consistent pairs of the process CPU clocks made relaxed, and `set_cpu_alarm` not looking for a thread that moved
 # (the concurrency tests must fail with them)
 fault-cpuclock-relaxed = []

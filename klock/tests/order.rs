@@ -26,11 +26,10 @@ fn every_pair_of_classes_follows_the_hierarchy() {
 
 /// The classes of SCHED-SMP-SPEC 3.3 that may be held twice (ascending instance), and the two that are reentrant, written out here
 /// rather than read from `Class`: the table below is the oracle the checker is held to.
-const TWO: [Class; 7] = [
+const TWO: [Class; 6] = [
     Class::Ht,
     Class::Obj,
     Class::As,
-    Class::Tt,
     Class::Rq,
     Class::Kstack,
     Class::Futex,

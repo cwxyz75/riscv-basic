@@ -40,7 +40,7 @@ pub mod path {
     pub const COLLECTOR: u16 = SYSCALLS + 9;
     /// The thread that carries the interactive console's bytes (`BootKthread::SerialBridge`).
     pub const SERIAL_BRIDGE: u16 = SYSCALLS + 10;
-    /// The switch's own work after it: `thread::switch_done` (the thread table's note that the switch ended) and `thread::reap_prev`, the free of the detached thread the hart replaced (its kernel stack and record). It is the work of the
+    /// The switch's own work after it: `thread::switch_done` (the scheduler's note that the switch ended) and `thread::reap_prev`, the free of the detached thread the hart replaced (its kernel stack and record). It is the work of the
     /// switch and of no thread, so it is not charged to the path of the thread that resumed (run 47968164690: a reap counted as a take of `process_create`).
     pub const SWITCH_REAP: u16 = SYSCALLS + 11;
     /// The deferred work at the tail of a call or a fault (`calls::cow_sync`): the device-domain drain (`iommu::drain`: the destructions a close began, the moves of a hart's

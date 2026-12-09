@@ -158,12 +158,12 @@ impl ksys::Owners for Index {
 }
 
 /// The process of the calling thread, with **no lock** (OSP5 item 3): the hart's publication when it answers (`current_pid`), else the thread's own
-/// record (`thread::user_binding`: the process its last return to user mode ran, which never changes for a thread; a `TT` lock, no big lock). `None`:
+/// record (`thread::user_binding`: the process its last return to user mode ran, which never changes for a thread; no lock at all since TTB1: the thread's own record through the hart). `None`:
 /// a kernel thread, or a user thread that has never returned to user mode (it has made no call and taken no fault). Like `current_pid`, it still
 /// names the process after the thread left the thread table (its exit, its process's teardown): a caller that needs the process looks it up and finds
 /// it gone (process ids are never reused).
 pub(crate) fn own_pid() -> Option<u64> {
-    current_pid().or_else(|| thread::user_binding(thread::current()).map(|b| b.pid))
+    current_pid().or_else(|| thread::user_binding().map(|b| b.pid))
 }
 
 /// The process of the thread running on this hart, with **no lock** (OSP5 item 3, `pid_of` for the running thread): the hart's published `cur_pid`. The

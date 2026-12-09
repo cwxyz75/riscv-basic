@@ -94,6 +94,47 @@ impl DisplayName {
         Ok(name)
     }
 
+    /// The name's bytes as four words (little-endian), for a cell that holds a name in atomics (the kernel's thread record, TTB1: a reader may see a name torn
+    /// between an old one and a new one, which is allowed for a display name, NM1).
+    pub fn to_words(&self) -> [u64; 4] {
+        let mut w = [0u64; 4];
+        for (i, word) in w.iter_mut().enumerate() {
+            let mut b = [0u8; 8];
+            if let Some(src) = self
+                .bytes
+                .get(i.saturating_mul(8)..i.saturating_mul(8).saturating_add(8))
+            {
+                b.copy_from_slice(src);
+            }
+            *word = u64::from_le_bytes(b);
+        }
+        w
+    }
+
+    /// The name of [`DisplayName::to_words`]'s words. Words that do not make a valid name (a torn read of two names) make a name that is displayed as it is: the type's
+    /// own invariant (valid UTF-8) is restored by cutting at the first byte that breaks it.
+    pub fn from_words(w: [u64; 4]) -> DisplayName {
+        let mut bytes = [0u8; MAX_BYTES];
+        for (i, word) in w.iter().enumerate() {
+            let b = word.to_le_bytes();
+            if let Some(dst) =
+                bytes.get_mut(i.saturating_mul(8)..i.saturating_mul(8).saturating_add(8))
+            {
+                dst.copy_from_slice(&b);
+            }
+        }
+        // (a name is cut at its first zero; a torn one that is not valid UTF-8 is cut where it stops being)
+        let n = bytes.iter().position(|&b| b == 0).unwrap_or(MAX_BYTES);
+        let valid = match core::str::from_utf8(bytes.get(..n).unwrap_or(&[])) {
+            Ok(_) => n,
+            Err(e) => e.valid_up_to(),
+        };
+        if let Some(rest) = bytes.get_mut(valid..) {
+            rest.fill(0);
+        }
+        DisplayName { bytes }
+    }
+
     /// The name's bytes, for display and for copying out (`object_get_info`'s NAME topic). Never compare them to decide anything (NM1).
     pub fn as_bytes(&self) -> &[u8] {
         let n = self.bytes.iter().position(|&b| b == 0).unwrap_or(MAX_BYTES);

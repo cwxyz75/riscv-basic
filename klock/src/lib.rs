@@ -37,6 +37,7 @@ pub mod owner;
 pub mod ptab;
 pub mod slotpool;
 pub mod stats;
+pub mod ttab;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
@@ -90,6 +91,9 @@ pub enum Class {
     /// job tree takes one job's lock at a time. Taken under an object's, a family's or the VMO store's lock; under it nothing is taken.
     Job = 12,
     Pi = 13,
+    /// One instance per shard of the thread table (TTB1, OD315 (8): `klock::ttab`, the shard's index): the lock of a **writer** of that shard, an insert at a spawn or a
+    /// remove at a reap. A lookup, a switch and a wake take none (records are read under the epoch). Never two held (`allows_two` is false). Under it only the run queue's
+    /// lock (`RQ`, the reap removes the scheduler's record inside it) is taken; nothing is allocated.
     Tt = 14,
     Rq = 15,
     Kstack = 16,
@@ -154,13 +158,7 @@ impl Class {
     pub fn allows_two(self) -> bool {
         matches!(
             self,
-            Class::Rq
-                | Class::As
-                | Class::Tt
-                | Class::Kstack
-                | Class::Futex
-                | Class::Ht
-                | Class::Obj
+            Class::Rq | Class::As | Class::Kstack | Class::Futex | Class::Ht | Class::Obj
         )
     }
 

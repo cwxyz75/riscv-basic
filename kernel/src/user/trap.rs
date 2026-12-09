@@ -209,7 +209,7 @@ fn activate_quick(before: (u64, u64)) -> bool {
     if pid == 0 {
         return false;
     }
-    match thread::user_binding(thread::current()) {
+    match thread::user_binding() {
         Some(b) if b.pid == pid => {}
         _ => return false,
     }
@@ -267,17 +267,14 @@ fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
             if me.bound_tid.load(Ordering::Relaxed) != tid
                 || me.bound_tag.load(Ordering::Relaxed) != key
             {
-                thread::bind_user(
-                    thread::current(),
-                    thread::UserBinding {
-                        pid,
-                        tag: p.tag,
-                        token,
-                        aspace: alloc::sync::Arc::as_ptr(&p.aspace) as usize,
-                        handles: &*p.handles as *const klock::htcell::HtCell as usize,
-                        lib: (p.libsys.text_start, p.libsys.text_end),
-                    },
-                );
+                thread::bind_user(thread::UserBinding {
+                    pid,
+                    tag: p.tag,
+                    token,
+                    aspace: alloc::sync::Arc::as_ptr(&p.aspace) as usize,
+                    handles: &*p.handles as *const klock::htcell::HtCell as usize,
+                    lib: (p.libsys.text_start, p.libsys.text_end),
+                });
                 me.bound_tid.store(tid, Ordering::Relaxed);
                 me.bound_tag.store(key, Ordering::Relaxed);
             }
@@ -306,7 +303,7 @@ fn activate_current_slow_held(frame: &mut crate::trap::TrapFrame) {
 /// does. False: nothing was changed but the hart's published process (harmless: the full path publishes it again), and the caller takes the full path.
 pub fn activate_current_quiet(seen: u64) -> bool {
     let me = crate::percpu::this();
-    let Some(b) = thread::user_binding(thread::current()) else {
+    let Some(b) = thread::user_binding() else {
         return false;
     };
     // SAFETY: `b.aspace` is the address of the `AsCell` of this thread's process, made by the full path under the thread's own process (as `cur_as`
@@ -403,7 +400,7 @@ fn vmo_resolve_rights(h: u64) -> Result<(u64, Rights), ReplyErr> {
 fn current_space() -> Option<&'static klock::aslock::AsCell> {
     // (the calling thread's own record, not the hart's `cur_as`: the thread may have been switched out since it entered the call, and the hart then
     // names whichever process last returned to user mode on it; KT14 found this)
-    let cell = thread::user_binding(thread::current())?.aspace as *const klock::aslock::AsCell;
+    let cell = thread::user_binding()?.aspace as *const klock::aslock::AsCell;
     if cell.is_null() {
         return None;
     }
@@ -1534,7 +1531,7 @@ pub fn call_from_library_of_thread(pc: u64) -> bool {
     if cfg!(feature = "fault-skip-entry-check") {
         return true;
     }
-    match thread::user_binding(thread::current()) {
+    match thread::user_binding() {
         Some(b) => b.lib.1 == 0 || (b.lib.0 <= pc && pc < b.lib.1),
         None => true,
     }
