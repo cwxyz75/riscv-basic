@@ -193,6 +193,37 @@ pub struct ThreadRec {
     /// The user part of a user thread's record (TTB3, OD335): what the syscall layer keeps about it, made by its spawner and **immutable from the insert** (the
     /// part's own fields are atomics and the `THREAD` lock, `ksys::UserPart`). `None` for a kernel thread. Freed with the record at the reap.
     part: Option<kcore::fbox::FBox<ksys::UserPart>>,
+    /// The thread's node in the donation graph and what other threads read of it with no lock (TTB2, OD352: `kcore::donate`; the node's lock is of class `PI`,
+    /// instance the thread id). Made with the record and **reset at the insert** (`register_kthread_inner`), which knows the id and the base priority.
+    pi: Box<PiSlot>,
+}
+
+/// A thread's slot in the donation graph.
+type PiSlot = kcore::donate::Slot<klock::Spin<kcore::donate::DonateNode, crate::bkl::Machine>>;
+
+/// A slot for a thread at base priority `base` whose id is `tid`, made **in place** on the heap, a part at a time (the slot is 416 bytes: built whole by value it
+/// would be on the stack three times over, and a thread record is made on the spawn paths, KT13).
+fn pi_slot(tid: Tid, base: Prio) -> Box<PiSlot> {
+    let mut b = Box::<PiSlot>::new_uninit();
+    let p = b.as_mut_ptr();
+    // SAFETY: `p` points to room for a `PiSlot`; each field is written once, through `addr_of_mut!` (no reference to uninitialised memory), and the box is
+    // initialised when both are.
+    unsafe {
+        core::ptr::addr_of_mut!((*p).node).write(klock::Spin::new(
+            klock::Class::Pi,
+            tid as u32,
+            kcore::donate::DonateNode::new(base),
+        ));
+        core::ptr::addr_of_mut!((*p).side).write(kcore::donate::Side::new(base));
+        b.assume_init()
+    }
+}
+
+/// The record's slot is the thread's own from its insert: its id (the lock's instance) and its base priority, set in place before the record is visible.
+fn pi_reset(pi: &mut PiSlot, tid: Tid, base: Prio) {
+    pi.node.set_instance(tid as u32);
+    *pi.node.get_mut() = kcore::donate::DonateNode::new(base);
+    pi.side = kcore::donate::Side::new(base);
 }
 
 // SAFETY: every field is immutable from the insert, an atomic, or a cell whose rule is stated on it: `ctx` is touched only by the switch of its own thread (TR1),
@@ -233,6 +264,7 @@ impl ThreadRec {
             ],
             joiner: AtomicU64::new(0),
             part: None,
+            pi: pi_slot(0, 1),
         }
     }
 
@@ -265,6 +297,7 @@ impl ThreadRec {
 const _: () = assert!(
     kcore::job::charged_bytes(klock::ttab::node_bytes::<ThreadRec>() as u64)
         + kcore::job::charged_bytes(core::mem::size_of::<Context>() as u64)
+        + kcore::job::charged_bytes(core::mem::size_of::<PiSlot>() as u64)
         + kcore::job::charged_bytes(
             (core::mem::size_of::<Home>() + 2 * core::mem::size_of::<usize>()) as u64
         )
@@ -702,6 +735,7 @@ pub fn init(boot_prio: Prio) {
             |tid| {
                 if let Some(mut n) = boot_rec.take() {
                     n.value_mut().tid = tid;
+                    pi_reset(&mut n.value_mut().pi, tid, boot_prio);
                     table.insert(tid, n);
                 }
             },
@@ -719,6 +753,7 @@ pub fn init(boot_prio: Prio) {
     }
     let mut idle_node = NodeBox::new(idle_thread);
     idle_node.value_mut().tid = idle0;
+    pi_reset(&mut idle_node.value_mut().pi, idle0, 0);
     table.insert(idle0, idle_node);
     // SAFETY: the one write (see `sched`): `init` runs once, with interrupts off on the boot hart, and no other hart reads `SCHED` until `SCHEDULER_READY` is set.
     unsafe { *addr_of_mut!(SCHED) = Some(sched) };
@@ -786,6 +821,7 @@ pub fn join_scheduler() -> ! {
         }
         let mut node = NodeBox::new(idle);
         node.value_mut().tid = tid;
+        pi_reset(&mut node.value_mut().pi, tid, 0);
         tab().insert(tid, node);
         set_running(tid);
         publish_running_rec(tid);
@@ -1342,6 +1378,7 @@ fn register_kthread_inner(
                     |tid| {
                         if let Some(mut n) = node.take() {
                             n.value_mut().tid = tid;
+                            pi_reset(&mut n.value_mut().pi, tid, prio);
                             if let Some(p) = n.value_mut().part.as_deref_mut() {
                                 p.published(tid);
                             }
@@ -1370,8 +1407,6 @@ fn register_kthread_inner(
 pub struct PreparedThread(crate::kstack::KStack);
 
 pub fn prepare_user_thread() -> Option<PreparedThread> {
-    // (the donation graph's room for the thread, made now, where a refusal is NO_MEMORY with nothing done: the registration after the spawn takes it)
-    pi_reserve_thread().ok()?;
     crate::kstack::alloc_for_user().map(PreparedThread)
 }
 
@@ -2348,42 +2383,51 @@ pub fn sleep_ns(ns: u64) {
     }
 }
 
-/// The donation graph (L23, SCHED-SMP-SPEC 4.8), under its own lock of class `PI`: user threads are in it from their registration to their exit; an
-/// edge exists only while the donor waits (a PI futex now; `channel_call` with L22).
-static PI: klock::Spin<kcore::donate::Donations, crate::bkl::Machine> =
-    klock::Spin::new(klock::Class::Pi, 0, kcore::donate::Donations::new());
+/// The donation graph (L23, SCHED-SMP-SPEC 4.8; TTB2, OD352): a node and a lock of class `PI` **per thread**, in the thread's record (`ThreadRec::pi`); every thread
+/// has one from its insert. An edge exists only while the donor waits (a PI futex, a `channel_call`, a held-off fault). This is the graph as `kcore::donate`
+/// sees the records: a lookup under the epoch, no lock. It holds the epoch section, so a record it reached stays whole while it lives; **interrupts are off
+/// while one exists** (the section is the hart's).
+pub struct KGraph {
+    pin: klock::kdomain::Section,
+}
 
-/// Apply what a donation changed to the scheduler (the `PI` lock is held, so two change lists never interleave): each thread's effective
-/// priority, and a reschedule where one is owed. Interrupts off.
-fn pi_apply(changes: &[kcore::donate::Change]) {
-    for c in changes {
-        let _ = sched().set_effective_on(hart(), c.tid, c.eff);
-    }
-    if !changes.is_empty() {
-        note_resched();
+impl KGraph {
+    fn new() -> KGraph {
+        debug_assert!(!irq::enabled(), "the donation graph needs interrupts off");
+        KGraph {
+            pin: klock::kdomain::pin(),
+        }
     }
 }
 
-/// Run `f` on the donation graph with the `PI` lock held; `f` hands each list of priority changes it makes to the sink, which applies it to the
-/// run queues before the lock is let go. Interrupts must be off, and the big lock need not be held (the PI futex calls this with a futex bucket's
-/// lock held: `FUTEX` is before `PI`). Nothing is collected.
-pub fn pi_op<R>(
-    f: impl FnOnce(&mut kcore::donate::Donations, &mut dyn FnMut(&[kcore::donate::Change])) -> R,
-) -> R {
-    debug_assert!(!irq::enabled(), "the donation graph needs interrupts off");
-    let mut d = PI.lock();
-    f(&mut d, &mut |c| pi_apply(c))
+impl kcore::donate::Graph for KGraph {
+    type M = klock::Spin<kcore::donate::DonateNode, crate::bkl::Machine>;
+    fn slot(&self, tid: Tid) -> Option<&PiSlot> {
+        tab().get(tid, &self.pin).map(|r| &*r.pi)
+    }
 }
 
-/// `pi_op` for a graph operation that returns its (fixed-size) change list: applied from the list itself, nothing allocated.
-fn pi_op_changes<R>(
-    f: impl FnOnce(&mut kcore::donate::Donations) -> (R, kcore::donate::Changes),
-) -> R {
-    debug_assert!(!irq::enabled(), "the donation graph needs interrupts off");
-    let mut d = PI.lock();
-    let (r, changes) = f(&mut d);
-    pi_apply(changes.as_slice());
-    r
+/// Apply what a donation changed to the scheduler: the thread's effective priority **as the graph has it now** (the change told a value, but another hart may
+/// have moved it since, and its own apply may come before or after this one: each reads the mirror after it wrote, and goes again if it moved, so the last
+/// write is the current value), and a reschedule where one is owed. Interrupts off; no `PI` lock is held (the walk let go of the node before it told).
+fn pi_apply(g: &KGraph, c: kcore::donate::Change) {
+    let mut eff = c.eff;
+    loop {
+        let _ = sched().set_effective_on(hart(), c.tid, eff);
+        match kcore::donate::eff(g, c.tid) {
+            Some(now) if now != eff => eff = now,
+            _ => break,
+        }
+    }
+    note_resched();
+}
+
+/// Run `f` on the donation graph; `f` hands each priority change it makes to the sink, which applies it to the run queues once the changed thread's lock is let
+/// go. Interrupts must be off, and the big lock need not be held (the PI futex calls this with a futex bucket's lock held: `FUTEX` is before `PI`). Nothing is
+/// collected and nothing allocated.
+pub fn pi_op<R>(f: impl FnOnce(&KGraph, &mut dyn FnMut(kcore::donate::Change)) -> R) -> R {
+    let g = KGraph::new();
+    f(&g, &mut |c| pi_apply(&g, c))
 }
 
 /// Donations the graph refused because a cycle of blocked calls or a chain too long would have followed: the diagnostic of SCHED-SMP-SPEC 4.8 (L22),
@@ -2409,75 +2453,42 @@ pub fn push_owed() {
 }
 
 /// `tid` is in `channel_call` number `call` (DC1, OSP4 part 3): from here until [`pi_call_end`], a reader of its request lends it the priority
-/// ([`pi_donate_for_call`]). The graph's lock alone (`PI`); no big lock.
+/// ([`pi_donate_for_call`]). The thread's own node lock alone (`PI`); no big lock.
 pub fn pi_call_begin(tid: Tid, call: u64) {
-    irq::off(|| PI.lock().call_begin(tid, call));
+    irq::off(|| kcore::donate::call_begin(&KGraph::new(), tid, call));
 }
 
-/// The reader `to` of call `call`'s request, made by `from`, is lent `from`'s priority if that call is still `from`'s (DC1): the check and the edge in one
-/// take of the graph's lock, so a donation cannot outlive the call. Made under the channel's lock (`PI` after `OBJ`) by the read that takes the request.
+/// The reader `to` of call `call`'s request, made by `from`, is lent `from`'s priority if that call is still `from`'s (DC1): the check and the edge under the
+/// two nodes' locks, so a donation cannot outlive the call. Made under the channel's lock (`PI` after `OBJ`) by the read that takes the request.
 pub fn pi_donate_for_call(from: Tid, call: u64, to: Tid) {
     irq::off(|| {
-        pi_op_changes(|d| ((), donate_changes(d, (from, call), to)));
-    });
-}
-
-/// The graph's donation for call `call` from `from` to `to` and the priority changes it makes (none for a refused one, which is counted). A frame of
-/// its own: the change list is a few hundred bytes, and a frame holds it once (KT13).
-#[inline(never)]
-fn donate_changes(
-    d: &mut kcore::donate::Donations,
-    (from, call): (Tid, u64),
-    to: Tid,
-) -> kcore::donate::Changes {
-    match d.donate_for_call(from, call, to) {
-        Ok(c) => c,
-        Err(e) => {
-            // (a cycle or a chain too long is a deadlock of blocked calls, which their deadlines will break: that is what is counted)
-            if matches!(
-                e,
-                kcore::donate::DonateError::Cycle | kcore::donate::DonateError::TooDeep
-            ) {
-                DONATIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
+        pi_op(|g, sink| {
+            if let Err(e) = kcore::donate::donate_for_call(g, (from, call), to, sink) {
+                // (a cycle or a chain too long is a deadlock of blocked calls, which their deadlines will break: that is what is counted)
+                if matches!(
+                    e,
+                    kcore::donate::DonateError::Cycle | kcore::donate::DonateError::TooDeep
+                ) {
+                    DONATIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
+                }
             }
-            kcore::donate::Changes::default()
-        }
-    }
+        });
+    });
 }
 
-/// `tid`'s `channel_call` ended (DC1): it is in no call, and the priority it lent goes back, in one take of `PI`.
+/// `tid`'s `channel_call` ended (DC1): it is in no call, and the priority it lent goes back.
 pub fn pi_call_end(tid: Tid) {
-    irq::off(|| {
-        pi_op_changes(|d| ((), d.call_end(tid)));
-    });
+    irq::off(|| pi_op(|g, sink| kcore::donate::call_end(g, tid, sink)));
 }
 
-/// Room in the donation graph for one user thread: the spawner's reportable step, before it spawns (the `pi_register` that follows takes the room).
-pub fn pi_reserve_thread() -> Result<(), kcore::fmap::NoMem> {
-    irq::off(|| PI.lock().reserve_thread())
+/// A thread is leaving: no edge is made to or from it from now on (the first step of its death, `pi_thread_gone`).
+pub fn pi_leaving(tid: Tid) {
+    irq::off(|| kcore::donate::leaving(&KGraph::new(), tid));
 }
 
-/// A user thread enters the donation graph at its base priority (when it registers, big lock held).
-pub fn pi_register(tid: Tid) {
-    irq::off(|| {
-        let base = sched().priority(tid).unwrap_or(1);
-        let mut d = PI.lock();
-        if d.eff(tid).is_none() {
-            // (the spawner reserved the room, `pi_reserve_thread`; the boot loader's thread finds room in an empty table)
-            let added = d.add_thread(tid, base);
-            debug_assert!(
-                added.is_ok(),
-                "a thread found no room in the donation graph"
-            );
-        }
-    });
-}
-
-/// A user thread leaves the graph (it has exited): the donations it made and received lapse. Big lock held.
+/// A user thread has exited and its PI futexes are settled: the donations it made and received lapse. Big lock held.
 pub fn pi_gone(tid: Tid) {
-    irq::off(|| {
-        pi_op_changes(|d| ((), d.remove_thread(tid)));
-    });
+    irq::off(|| pi_op(|g, sink| kcore::donate::gone(g, tid, sink)));
 }
 
 /// A thread's current priority (its base: nothing donates yet).
@@ -2503,25 +2514,25 @@ pub fn set_priority(tid: Tid, prio: Prio) {
     });
 }
 
-/// A thread's base priority changes (interrupts off, big lock held): the graph first (the effective priority is the larger of the new base and
-/// what is donated to it), then the scheduler, then the effective priorities the graph computed.
+/// A thread's base priority changes (interrupts off, big lock held): the scheduler's record first (it writes the base as the effective priority too), then the
+/// graph (the effective priority is the larger of the new base and what is donated to it), then the effective priority the graph has, in every case: the
+/// graph's change list is empty when the donated priority was already the larger one, and a boosted owner must not fall back to its base.
 fn set_priority_held(tid: Tid, prio: Prio) {
-    let mut d = PI.lock();
-    let changes = d.eff(tid).map(|_| d.set_base(tid, prio));
     let _ = sched().set_priority_on(hart(), tid, prio);
-    if let Some(ch) = changes {
-        pi_apply(ch.as_slice());
-        // (the scheduler wrote the new base as the effective priority too, and the graph's change list is empty when the donated priority was
-        // already the larger one: the effective priority is set from the graph in every case, or a boosted owner would fall back to its base)
-        if let Some(eff) = d.eff(tid) {
-            let _ = sched().set_effective_on(hart(), tid, eff);
+    pi_op(|g, sink| {
+        kcore::donate::set_base(g, tid, prio, sink);
+        if let Some(eff) = kcore::donate::eff(g, tid) {
+            pi_apply(g, kcore::donate::Change { tid, eff });
         }
-    }
+    });
 }
 
-/// A thread's effective priority: its base raised by what is donated to it (the base for a thread that is not in the graph).
+/// A thread's effective priority: its base raised by what is donated to it (the scheduler's priority for a thread that is not in the table).
 pub fn effective_priority_of(tid: Tid) -> Option<Prio> {
-    irq::off(|| PI.lock().eff(tid).or_else(|| sched().priority(tid)))
+    irq::off(|| {
+        let g = KGraph::new();
+        kcore::donate::eff(&g, tid).or_else(|| sched().priority(tid))
+    })
 }
 
 /// End the calling thread. Its stack is freed by whoever `join`s it, or, if it is detached, by the hart that switches away from it

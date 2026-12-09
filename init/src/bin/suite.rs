@@ -37068,6 +37068,128 @@ fn a_call_lends_its_priority_to_the_server() -> Outcome {
     Ok(())
 }
 
+static ACT_B: AtomicU64 = AtomicU64::new(0);
+static ACT_STOP: AtomicU32 = AtomicU32::new(0);
+static ACT_SERVED: AtomicU32 = AtomicU32::new(0);
+
+/// The server of `a_call_takes_no_global_lock`: priority 3, below its caller's, so that each call's donation raises it. Reads a request and answers it, until told to stop.
+extern "C" fn act_server(_: usize) -> ! {
+    sys::thread_set_sched(0, 3, 0);
+    let b = ACT_B.load(Ordering::SeqCst);
+    let mut req = [0u8; 16];
+    while ACT_STOP.load(Ordering::SeqCst) == 0 {
+        let w = sys::object_wait(b, sig::READABLE, sys::clock_get() + 50);
+        if w.status != 0 {
+            continue;
+        }
+        let r = sys::channel_read(b, req.as_mut_ptr(), 16, core::ptr::null_mut(), 0);
+        if r.status == 0 {
+            sys::channel_write(b, req.as_ptr(), 4, core::ptr::null(), 0);
+            ACT_SERVED.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// One `channel_call` of four bytes to the server and its reply. The failing call's status.
+fn act_call(a: u64) -> Result<(), i64> {
+    let req = 1u32.to_le_bytes();
+    let mut reply = [0u8; 16];
+    let args = CallArgs {
+        req_bytes: req.as_ptr() as u64,
+        req_handles: 0,
+        req_nbytes: 4,
+        req_nhandles: 0,
+        rep_bytes: reply.as_mut_ptr() as u64,
+        rep_handles: 0,
+        rep_max_bytes: 16,
+        rep_max_handles: 0,
+        deadline: sys::clock_get() + 5_000,
+    };
+    let r = sys::channel_call(a, &args);
+    if r.status == 0 {
+        Ok(())
+    } else {
+        Err(r.status as i64)
+    }
+}
+
+/// TTB2 (OD314, OD352): a call takes **no lock of which there is one** (the donation graph's lock, `PI`, was one and now is one per thread, two taken to make
+/// an edge). 1,000 `channel_call` round trips to a server whose base priority is below the caller's (so each call's donation changes something: the server runs
+/// at the caller's priority from its read of the request to its reply) show, on the call, read, write and wait paths, zero takes of the classes with a single
+/// instance that no row of the allow-list lets these paths take (`COLLECTOR`, `VMOSTORE`, `KSTACK`); the positive control: the census moves for a class these
+/// paths do take (`OBJ`, the channel's own lock, on `channel_call`). Before TTB2 the census showed 2.09 `PI` takes per call, and `PI` was in this list. The least of up to eight
+/// attempts (another thread's work only adds). Skipped, with a line saying so, on a kernel whose census is off.
+fn a_call_takes_no_global_lock() -> Outcome {
+    const OBJ: usize = 6; // (a channel's own lock: one per object, taken by every call)
+    const GLOBAL: [usize; 3] = [2, 12, 17]; // COLLECTOR, VMOSTORE, KSTACK
+    const CALLS: usize = 1000;
+    let paths = [
+        rt::abi::syscall::CHANNEL_CALL,
+        rt::abi::syscall::CHANNEL_READ,
+        rt::abi::syscall::CHANNEL_WRITE,
+        rt::abi::syscall::OBJECT_WAIT,
+    ];
+    if census_takes(paths[0], GLOBAL[0]) == u64::MAX {
+        println!("a_call_takes_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let global = || {
+        paths
+            .iter()
+            .flat_map(|&p| GLOBAL.iter().map(move |&c| census_takes(p, c)))
+            .sum::<u64>()
+    };
+    let (a, b) = channel()?;
+    ACT_B.store(b, Ordering::SeqCst);
+    ACT_STOP.store(0, Ordering::SeqCst);
+    ACT_SERVED.store(0, Ordering::SeqCst);
+    ok(
+        sys::thread_set_sched(0, 10, 0),
+        "main to its normal priority",
+    )?;
+    let server = new_thread(act_server, 0)?;
+    nap_ticks(5);
+    // (a first call outside the count: the tables and caches grow once)
+    act_call(a).map_err(|e| detail(&format!("the first call failed: {e}")))?;
+    let (mut least, mut obj0) = (u64::MAX, 0u64);
+    let r = (|| -> Outcome {
+        for _ in 0..8 {
+            let (before, o0) = (global(), census_takes(paths[0], OBJ));
+            for _ in 0..CALLS {
+                act_call(a).map_err(|e| detail(&format!("a counted call failed: {e}")))?;
+            }
+            least = least.min(global().wrapping_sub(before));
+            obj0 = obj0.max(census_takes(paths[0], OBJ).wrapping_sub(o0));
+            if least == 0 {
+                break;
+            }
+        }
+        Ok(())
+    })();
+    ACT_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 20_000);
+    sys::handle_close(server);
+    sys::handle_close(a);
+    sys::handle_close(b);
+    r?;
+    ensure!(
+        ACT_SERVED.load(Ordering::SeqCst) as usize >= CALLS,
+        "the server answered fewer calls than were made"
+    );
+    println!("a_call_takes_no_global_lock: takes of COLLECTOR, VMOSTORE and KSTACK over {CALLS} calls: {least}; OBJ takes of the calls: {obj0}");
+    ensure!(
+        obj0 > 0,
+        "the census did not move for a class the call takes (OBJ): the zero below is not a count"
+    );
+    ensure_eq!(
+        least,
+        0,
+        "takes of a class with one instance over {CALLS} channel_call round trips"
+    );
+    Ok(())
+}
+
 /// The classic three-thread inversion: a low-priority thread owns the lock and a hog of middle priority runs on every hart, so the owner gets no CPU
 /// (checked first: the control); a high-priority thread then waits for the lock, and through the donation the owner runs, finishes and unlocks.
 fn pi_futex_bounds_inversion() -> Outcome {
@@ -45612,6 +45734,7 @@ pub fn app_main() -> i32 {
         ("several_waiters_on_one_port_are_woken_in_turn", several_waiters_on_one_port_are_woken_in_turn),
         ("a_binding_ends_with_the_handle_it_was_made_through", a_binding_ends_with_the_handle_it_was_made_through),
         ("a_call_lends_its_priority_to_the_server", a_call_lends_its_priority_to_the_server),
+        ("a_call_takes_no_global_lock", a_call_takes_no_global_lock),
         ("pi_futex_bounds_inversion", pi_futex_bounds_inversion),
         ("pi_futex_owner_death_poisons", pi_futex_owner_death_poisons),
         ("pi_futex_deadlock_is_refused", pi_futex_deadlock_is_refused),

@@ -1,9 +1,9 @@
 //! The PI futex against an independent reference (L23, PF1, PF2): random lock, unlock, give-up and owner-death steps over a few threads and
 //! futexes; the reference keeps the owner and the queue of each futex as plain lists and **recomputes every effective priority from the
-//! blocked-on edges** after each step, and the real structure (`PiFutexes` over `Donations`) must agree.
+//! blocked-on edges** after each step, and the real structure (`PiFutexes` over the donation graph, `kcore::donate`) must agree.
 mod common;
 use common::{Rng, SEEDS, STEPS};
-use kcore::donate::Donations;
+use kcore::donate::{self, host::HostGraph};
 use kcore::pifutex::{
     Lock, Outcome, Owner, PiError, PiFutexes, Unlock, Word, MAX_TID, OWNER_DIED, OWNER_MASK,
     WAITERS,
@@ -89,12 +89,12 @@ impl Reference {
     }
 }
 
-fn apply(d: &Donations, r: &Reference, ctx: &str) {
+fn apply(d: &HostGraph, r: &Reference, ctx: &str) {
     d.audit()
         .unwrap_or_else(|e| panic!("{ctx}: donations: {e}"));
     let want = r.effs();
     for t in 1..=THREADS {
-        assert_eq!(d.eff(t), Some(want[&t]), "{ctx}: thread {t}");
+        assert_eq!(donate::eff(d, t), Some(want[&t]), "{ctx}: thread {t}");
     }
 }
 
@@ -103,7 +103,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
     for seed in 0..SEEDS {
         let mut rng = Rng::new(seed);
         let mut pi = PiFutexes::new();
-        let mut d = Donations::new();
+        let mut d = HostGraph::new();
         let mut r = Reference::default();
         let words: Vec<W> = (0..KEYS).map(|_| W(Cell::new(0))).collect();
         // keys whose `WAITERS` bit the kernel is not responsible for: user code stored to the word outside the protocol, or a give-up that could not
@@ -111,7 +111,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
         let mut loose: BTreeSet<u64> = BTreeSet::new();
         for t in 1..=THREADS {
             let b = rng.below(40) as u8;
-            d.add_thread(t, b).unwrap();
+            d.add(t, b);
             r.base.insert(t, b);
         }
         for step in 0..STEPS {
@@ -123,15 +123,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
             match rng.below(9) {
                 // a runnable thread locks
                 0 | 1 if !blocked => {
-                    let res = pi.lock(
-                        &mut d,
-                        &words[k as usize],
-                        key,
-                        t,
-                        |_| true,
-                        true,
-                        &mut |_| {},
-                    );
+                    let res = pi.lock(&d, &words[k as usize], key, t, |_| true, true, &mut |_| {});
                     let was_dead = r.dead.get(&k).copied().unwrap_or(false);
                     // a stale record is dissolved when a call reaches the queueing step: its waiters are ended
                     let mut ended: Vec<u64> = Vec::new();
@@ -196,7 +188,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                 7 => {
                     let b = 1 + rng.below(40) as u8;
                     r.base.insert(t, b);
-                    let _ = d.set_base(t, b);
+                    donate::set_base(&d, t, b, &mut |_| {});
                 }
                 // a poll: a held lock is not waited for, nothing is queued, nothing donated
                 8 if !blocked
@@ -204,21 +196,13 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                     && !r.dead.get(&k).copied().unwrap_or(false) =>
                 {
                     let before = pi.len();
-                    let res = pi.lock(
-                        &mut d,
-                        &words[k as usize],
-                        key,
-                        t,
-                        |_| true,
-                        false,
-                        &mut |_| {},
-                    );
+                    let res = pi.lock(&d, &words[k as usize], key, t, |_| true, false, &mut |_| {});
                     assert_eq!(res, Ok(Lock::WouldBlock), "{ctx}");
                     assert_eq!(pi.len(), before, "{ctx}: a poll queues nothing");
                 }
                 // the owner unlocks
                 2 | 3 if r.word_owner(k) == Some(t) && !blocked => {
-                    let res = pi.unlock(&mut d, &words[k as usize], key, t, &mut |_| {});
+                    let res = pi.unlock(&d, &words[k as usize], key, t, &mut |_| {});
                     let mut ended: Vec<u64> = Vec::new();
                     if r.stale.remove(&k).is_some() {
                         // the record was stale: its waiters end with `Died` and the unlock frees the word
@@ -271,7 +255,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                 }
                 // a non-owner unlocks: refused
                 2 if r.word_owner(k) != Some(t) && !blocked => {
-                    let res = pi.unlock(&mut d, &words[k as usize], key, t, &mut |_| {});
+                    let res = pi.unlock(&d, &words[k as usize], key, t, &mut |_| {});
                     assert_eq!(res, Err(PiError::NotOwner), "{ctx}");
                 }
                 // a waiter gives up
@@ -280,9 +264,9 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                     let key = (1, 0x1000 + 4 * kk);
                     // (the word is found for the give-up, or not: the process is gone, the page is not there)
                     if rng.chance(85) {
-                        pi.cancel(&mut d, t, Some(&words[kk as usize]), &mut |_| {});
+                        pi.cancel(&d, t, Some(&words[kk as usize]), &mut |_| {});
                     } else {
-                        pi.cancel(&mut d, t, None::<&W>, &mut |_| {});
+                        pi.cancel(&d, t, None::<&W>, &mut |_| {});
                         loose.insert(kk);
                     }
                     let q = r.queue.get_mut(&kk).unwrap();
@@ -296,18 +280,18 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                 5 if !blocked && r.owner.values().any(|&o| o == t) => {
                     // the futexes it owned that have waiters are found through its donors (the kernel's order, T218 (2)): one key at a time
                     assert_eq!(
-                        d.has_donors(t),
+                        donate::first_donor(&d, t).is_some(),
                         r.queue.iter().any(|(k, q)| !q.is_empty() && r.owner[k] == t),
                         "{ctx}: a thread has donors exactly when it owns a futex somebody waits for"
                     );
                     let mut poison_keys: Vec<u64> = Vec::new();
-                    while let Some((donor, key)) = d.pi_donor(t) {
+                    while let Some((donor, key)) = common::pi_donor(&d, t) {
                         let kcore::futex::Key::Private { addr, .. } = key else {
                             panic!("{ctx}: a private key");
                         };
                         let kk = (addr - 0x1000) / 4;
                         let word = Some(words[kk as usize].0.get());
-                        if pi.owner_died_one(&mut d, (t, donor), key, word, &mut |_| {}) {
+                        if pi.owner_died_one(&d, (t, donor), key, word, &mut |_| {}) {
                             poison_keys.push(kk);
                         }
                     }
@@ -354,8 +338,7 @@ fn random_pi_futex_steps_agree_with_the_recompute_everything_reference() {
                         assert_eq!(pi.take_outcome(*w), Some(Outcome::Died), "{ctx}");
                     }
                     // the dead thread leaves the graph and comes back as a new, idle one (ids are not reused in the kernel; here the model does)
-                    let _ = d.remove_thread(t);
-                    d.add_thread(t, r.base[&t]).unwrap();
+                    donate::revoke(&d, t, &mut |_| {});
                     // a poisoned futex becomes usable again when the test says so
                     for kk in 0..KEYS {
                         if r.dead.get(&kk).copied().unwrap_or(false) && rng.below(2) == 0 {
@@ -405,59 +388,59 @@ fn the_word_codec_at_thread_ids_near_2_pow_62() {
     assert_eq!(WAITERS, 1 << 63);
     for base in [MAX_TID - 2, 1 << 32, (1 << 32) - 1, 1 << 61] {
         let (a, b, c) = (base, base + 1, base + 2);
-        let mut d = Donations::new();
+        let mut d = HostGraph::new();
         for (t, p) in [(a, 5), (b, 9), (c, 7)] {
-            d.add_thread(t, p).unwrap();
+            d.add(t, p);
         }
         let mut pi = PiFutexes::new();
         let w = W(Cell::new(0));
         let key = (1, 0x1000);
         assert_eq!(
-            pi.lock(&mut d, &w, key, a, |_| true, true, &mut |_| {}),
+            pi.lock(&d, &w, key, a, |_| true, true, &mut |_| {}),
             Ok(Lock::Acquired)
         );
         assert_eq!(w.0.get(), a, "the word is the owner's id");
         assert_eq!(
-            pi.lock(&mut d, &w, key, b, |_| true, true, &mut |_| {}),
+            pi.lock(&d, &w, key, b, |_| true, true, &mut |_| {}),
             Ok(Lock::Blocked)
         );
         assert_eq!(w.0.get(), a | WAITERS);
         assert_eq!(
-            pi.lock(&mut d, &w, key, c, |_| true, true, &mut |_| {}),
+            pi.lock(&d, &w, key, c, |_| true, true, &mut |_| {}),
             Ok(Lock::Blocked)
         );
         // the best effective priority (b: 9) gets it, and c still waits
         assert_eq!(
-            pi.unlock(&mut d, &w, key, a, &mut |_| {}),
+            pi.unlock(&d, &w, key, a, &mut |_| {}),
             Ok(Unlock::Handed { to: b })
         );
         assert_eq!(w.0.get(), b | WAITERS);
         assert_eq!(pi.take_outcome(b), Some(Outcome::Granted));
         assert_eq!(
-            pi.unlock(&mut d, &w, key, a, &mut |_| {}),
+            pi.unlock(&d, &w, key, a, &mut |_| {}),
             Err(PiError::NotOwner),
             "the old owner no longer owns it"
         );
         // the owner dies with c queued: the word is poisoned, the owner bits are kept
-        let (donor, dkey) = d.pi_donor(b).expect("c lends to b, for this futex");
+        let (donor, dkey) = common::pi_donor(&d, b).expect("c lends to b, for this futex");
         assert_eq!((donor, dkey), (c, key.into()));
-        assert!(pi.owner_died_one(&mut d, (b, donor), dkey, Some(w.0.get()), &mut |_| {}));
-        assert!(!d.has_donors(b), "no donor is left");
+        assert!(pi.owner_died_one(&d, (b, donor), dkey, Some(w.0.get()), &mut |_| {}));
+        assert!(!donate::first_donor(&d, b).is_some(), "no donor is left");
         PiFutexes::poison(&w);
         assert_eq!(w.0.get(), b | OWNER_DIED, "owner kept, no WAITERS");
         assert_eq!(pi.take_outcome(c), Some(Outcome::Died));
         assert_eq!(
-            pi.lock(&mut d, &w, key, a, |_| true, true, &mut |_| {}),
+            pi.lock(&d, &w, key, a, |_| true, true, &mut |_| {}),
             Err(PiError::BadState)
         );
         // a free word: lock and unlock by the last id
         let w2 = W(Cell::new(0));
         assert_eq!(
-            pi.lock(&mut d, &w2, (1, 0x2000), c, |_| true, true, &mut |_| {}),
+            pi.lock(&d, &w2, (1, 0x2000), c, |_| true, true, &mut |_| {}),
             Ok(Lock::Acquired)
         );
         assert_eq!(
-            pi.unlock(&mut d, &w2, (1, 0x2000), c, &mut |_| {}),
+            pi.unlock(&d, &w2, (1, 0x2000), c, &mut |_| {}),
             Ok(Unlock::Free)
         );
         assert_eq!(w2.0.get(), 0);
@@ -467,60 +450,64 @@ fn the_word_codec_at_thread_ids_near_2_pow_62() {
 #[test]
 fn the_classic_inversion_is_bounded() {
     // low owns it, high waits: low runs at high's priority until it unlocks; a mid-priority thread never outranks it meanwhile
-    let mut d = Donations::new();
+    let mut d = HostGraph::new();
     let mut pi = PiFutexes::new();
     let w = W(Cell::new(0));
-    d.add_thread(1, 5).unwrap(); // low
-    d.add_thread(2, 20).unwrap(); // mid
-    d.add_thread(3, 40).unwrap(); // high
+    d.add(1, 5); // low
+    d.add(2, 20); // mid
+    d.add(3, 40); // high
     let key = (1, 0x1000);
     assert_eq!(
-        pi.lock(&mut d, &w, key, 1, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, key, 1, |_| true, true, &mut |_| {}),
         Ok(Lock::Acquired)
     );
     assert!(matches!(
-        pi.lock(&mut d, &w, key, 3, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, key, 3, |_| true, true, &mut |_| {}),
         Ok(Lock::Blocked)
     ));
     assert_eq!(
-        d.eff(1),
+        donate::eff(&d, 1),
         Some(40),
         "the owner runs at the waiter's priority"
     );
     assert!(
-        d.eff(1) > d.eff(2),
+        donate::eff(&d, 1) > donate::eff(&d, 2),
         "so the mid-priority thread cannot hold it off"
     );
     assert!(matches!(
-        pi.unlock(&mut d, &w, key, 1, &mut |_| {}),
+        pi.unlock(&d, &w, key, 1, &mut |_| {}),
         Ok(Unlock::Handed { to: 3, .. })
     ));
-    assert_eq!(d.eff(1), Some(5), "the boost is gone with the hand-over");
+    assert_eq!(
+        donate::eff(&d, 1),
+        Some(5),
+        "the boost is gone with the hand-over"
+    );
 }
 
 #[test]
 fn a_deadlock_is_refused_and_leaves_nothing_queued() {
-    let mut d = Donations::new();
+    let mut d = HostGraph::new();
     let mut pi = PiFutexes::new();
     let (wa, wb) = (W(Cell::new(0)), W(Cell::new(0)));
-    d.add_thread(1, 5).unwrap();
-    d.add_thread(2, 6).unwrap();
+    d.add(1, 5);
+    d.add(2, 6);
     let (ka, kb) = ((1, 0x1000), (1, 0x2000));
     assert_eq!(
-        pi.lock(&mut d, &wa, ka, 1, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &wa, ka, 1, |_| true, true, &mut |_| {}),
         Ok(Lock::Acquired)
     );
     assert_eq!(
-        pi.lock(&mut d, &wb, kb, 2, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &wb, kb, 2, |_| true, true, &mut |_| {}),
         Ok(Lock::Acquired)
     );
     assert!(matches!(
-        pi.lock(&mut d, &wb, kb, 1, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &wb, kb, 1, |_| true, true, &mut |_| {}),
         Ok(Lock::Blocked)
     ));
     // 2 asking for 1's lock would close the cycle: BAD_STATE, no sleep
     assert_eq!(
-        pi.lock(&mut d, &wa, ka, 2, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &wa, ka, 2, |_| true, true, &mut |_| {}),
         Err(PiError::BadState)
     );
     assert!(!pi.still_waiting(2));
@@ -530,19 +517,19 @@ fn a_deadlock_is_refused_and_leaves_nothing_queued() {
 
 #[test]
 fn a_dead_owner_that_no_one_handed_the_lock_on_poisons_it() {
-    let mut d = Donations::new();
+    let mut d = HostGraph::new();
     let mut pi = PiFutexes::new();
     let w = W(Cell::new(0));
-    d.add_thread(1, 5).unwrap();
-    d.add_thread(2, 6).unwrap();
+    d.add(1, 5);
+    d.add(2, 6);
     w.0.set(1); // thread 1 locked it in user mode and exited without a kernel record
     assert_eq!(
-        pi.lock(&mut d, &w, (1, 0), 2, |t| t != 1, true, &mut |_| {}),
+        pi.lock(&d, &w, (1, 0), 2, |t| t != 1, true, &mut |_| {}),
         Err(PiError::BadState)
     );
     assert!(w.0.get() & OWNER_DIED != 0, "the word says the owner died");
     assert_eq!(
-        pi.lock(&mut d, &w, (1, 0), 2, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, (1, 0), 2, |_| true, true, &mut |_| {}),
         Err(PiError::BadState),
         "and stays poisoned"
     );
@@ -553,25 +540,25 @@ fn a_dead_owner_that_no_one_handed_the_lock_on_poisons_it() {
 /// owner to start again with.
 #[test]
 fn an_owner_the_caller_did_not_prepare_for_is_answered_recheck_with_nothing_changed() {
-    let mut d = Donations::new();
+    let mut d = HostGraph::new();
     let mut pi = PiFutexes::new();
     let w = W(Cell::new(0));
     for t in 1..=3 {
-        d.add_thread(t, 5).unwrap();
+        d.add(t, 5);
     }
     // thread 1 holds it with a waiter (thread 2), so there is a record and a donation to keep
     assert_eq!(
-        pi.lock(&mut d, &w, (1, 0), 1, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, (1, 0), 1, |_| true, true, &mut |_| {}),
         Ok(Lock::Acquired)
     );
     assert_eq!(
-        pi.lock(&mut d, &w, (1, 0), 2, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, (1, 0), 2, |_| true, true, &mut |_| {}),
         Ok(Lock::Blocked)
     );
     let word = w.0.get();
     // thread 3's call prepared for owner 7 (another process): the word names 1
     let r = pi.lock(
-        &mut d,
+        &d,
         &w,
         (1, 0),
         3,
@@ -586,52 +573,43 @@ fn an_owner_the_caller_did_not_prepare_for_is_answered_recheck_with_nothing_chan
     pi.audit(&d).unwrap();
     // a poll is answered the same way
     assert_eq!(
-        pi.lock(
-            &mut d,
-            &w,
-            (1, 0),
-            3,
-            |_| Owner::Recheck,
-            false,
-            &mut |_| {}
-        ),
+        pi.lock(&d, &w, (1, 0), 3, |_| Owner::Recheck, false, &mut |_| {}),
         Ok(Lock::Recheck(1))
     );
     // and an owner that is gone is still poisoned, as before
     assert_eq!(
-        pi.lock(&mut d, &w, (1, 0), 3, |_| Owner::Gone, true, &mut |_| {}),
+        pi.lock(&d, &w, (1, 0), 3, |_| Owner::Gone, true, &mut |_| {}),
         Err(PiError::BadState)
     );
     assert!(w.0.get() & OWNER_DIED != 0);
 }
 
-/// T218 (1): an unlock with `n` waiters does work linear in `n`, whatever `n` is (one `retarget` per waiter, each deriving the maximum over the
-/// growing set of donors, is quadratic). A count of the graph's edges and donors visited (`Donations::work`), not a clock.
+/// T218 (1): an unlock with `n` waiters does work linear in `n`, whatever `n` is (a walk of the donors for each waiter would be quadratic). A count of the node locks taken (`HostGraph::takes`), not a clock.
 #[test]
 fn an_unlock_with_n_waiters_does_work_linear_in_n() {
     let mut per_waiter = Vec::new();
     for n in [64u64, 256, 1024] {
-        let mut d = Donations::new();
+        let mut d = HostGraph::new();
         let mut pi = PiFutexes::new();
         let w = W(Cell::new(0));
         let key = (1, 0x1000);
-        d.add_thread(1, 5).unwrap();
+        d.add(1, 5);
         for t in 2..=n + 1 {
-            d.add_thread(t, (t % 40) as u8).unwrap();
+            d.add(t, (t % 40) as u8);
         }
         assert_eq!(
-            pi.lock(&mut d, &w, key, 1, |_| true, true, &mut |_| {}),
+            pi.lock(&d, &w, key, 1, |_| true, true, &mut |_| {}),
             Ok(Lock::Acquired)
         );
         for t in 2..=n + 1 {
             assert!(matches!(
-                pi.lock(&mut d, &w, key, t, |_| true, true, &mut |_| {}),
+                pi.lock(&d, &w, key, t, |_| true, true, &mut |_| {}),
                 Ok(Lock::Blocked)
             ));
         }
-        let before = d.work();
-        let r = pi.unlock(&mut d, &w, key, 1, &mut |_| {});
-        let work = d.work() - before;
+        let before = d.takes();
+        let r = pi.unlock(&d, &w, key, 1, &mut |_| {});
+        let work = d.takes() - before;
         assert!(matches!(r, Ok(Unlock::Handed { .. })));
         d.audit().unwrap();
         pi.audit(&d).unwrap();
@@ -640,7 +618,7 @@ fn an_unlock_with_n_waiters_does_work_linear_in_n() {
     for &(n, work, per) in &per_waiter {
         assert!(
             per <= 8.0,
-            "{n} waiters: {work} edge and donor visits ({per:.1} each): not linear"
+            "{n} waiters: {work} node locks taken ({per:.1} each): not linear"
         );
     }
 }
@@ -675,32 +653,32 @@ impl Word for Churn {
 #[test]
 fn a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed() {
     use kcore::pifutex::SETTLE_TRIES;
-    let mut d = Donations::new();
+    let mut d = HostGraph::new();
     for t in 1..=3 {
-        d.add_thread(t, 5).unwrap();
+        d.add(t, 5);
     }
     let mut pi = PiFutexes::new();
     let key = (1, 0x1000);
     // a free word: the compare-and-swap of 0 to the caller's id never succeeds
     let free = Churn::new(0);
     assert_eq!(
-        pi.lock(&mut d, &free, key, 1, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &free, key, 1, |_| true, true, &mut |_| {}),
         Err(PiError::Unsettled)
     );
     assert_eq!(free.loads.get(), SETTLE_TRIES, "bounded looks");
     // a held word with no WAITERS bit: setting it never succeeds, so nothing is queued
     let held = Churn::new(2);
     assert_eq!(
-        pi.lock(&mut d, &held, key, 1, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &held, key, 1, |_| true, true, &mut |_| {}),
         Err(PiError::Unsettled)
     );
     assert_eq!(held.word.get(), 2, "the word is as it was");
     assert!(!pi.still_waiting(1) && pi.is_empty(), "nothing queued");
-    assert_eq!(d.target(1), None, "nothing donated");
+    assert_eq!(donate::target(&d, 1), None, "nothing donated");
     // the owner's unlock: the word never lets go
     let own = Churn::new(2);
     assert_eq!(
-        pi.unlock(&mut d, &own, key, 2, &mut |_| {}),
+        pi.unlock(&d, &own, key, 2, &mut |_| {}),
         Err(PiError::Unsettled)
     );
     assert!(pi.is_empty());
@@ -708,21 +686,25 @@ fn a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed(
     // and with a waiter queued: nothing is handed over, the queue and the graph are as they were
     let w = W(Cell::new(0));
     assert_eq!(
-        pi.lock(&mut d, &w, key, 2, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, key, 2, |_| true, true, &mut |_| {}),
         Ok(Lock::Acquired)
     );
     assert!(matches!(
-        pi.lock(&mut d, &w, key, 3, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &w, key, 3, |_| true, true, &mut |_| {}),
         Ok(Lock::Blocked)
     ));
     let held_by_2 = Churn::new(2 | WAITERS);
     assert_eq!(
-        pi.unlock(&mut d, &held_by_2, key, 2, &mut |_| {}),
+        pi.unlock(&d, &held_by_2, key, 2, &mut |_| {}),
         Err(PiError::Unsettled)
     );
     assert_eq!(held_by_2.loads.get(), SETTLE_TRIES, "bounded looks");
     assert!(pi.still_waiting(3), "the waiter is still queued");
-    assert_eq!(d.target(3), Some(2), "and still lends to the owner");
+    assert_eq!(
+        donate::target(&d, 3),
+        Some(2),
+        "and still lends to the owner"
+    );
     d.audit().unwrap();
     pi.audit(&d).unwrap();
     // poison returns after its bounded tries
@@ -734,23 +716,23 @@ fn a_word_that_will_not_settle_ends_lock_unlock_and_poison_with_nothing_changed(
 /// T216 (1) on the refusal path: a lock that sets `WAITERS` and is then refused (it would close a cycle) leaves the bit clear when nobody is queued.
 #[test]
 fn a_refused_wait_leaves_no_waiters_bit() {
-    let mut d = Donations::new();
+    let mut d = HostGraph::new();
     let mut pi = PiFutexes::new();
     let (wa, wb) = (W(Cell::new(0)), W(Cell::new(0)));
-    d.add_thread(1, 5).unwrap();
-    d.add_thread(2, 6).unwrap();
+    d.add(1, 5);
+    d.add(2, 6);
     let (ka, kb) = ((1, 0x1000), (1, 0x2000));
-    pi.lock(&mut d, &wa, ka, 1, |_| true, true, &mut |_| {})
+    pi.lock(&d, &wa, ka, 1, |_| true, true, &mut |_| {})
         .unwrap();
-    pi.lock(&mut d, &wb, kb, 2, |_| true, true, &mut |_| {})
+    pi.lock(&d, &wb, kb, 2, |_| true, true, &mut |_| {})
         .unwrap();
     assert!(matches!(
-        pi.lock(&mut d, &wb, kb, 1, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &wb, kb, 1, |_| true, true, &mut |_| {}),
         Ok(Lock::Blocked)
     ));
     // thread 2 asking for 1's lock would close the cycle: refused, and thread 1's lock keeps the bit it had (nobody is queued on it)
     assert_eq!(
-        pi.lock(&mut d, &wa, ka, 2, |_| true, true, &mut |_| {}),
+        pi.lock(&d, &wa, ka, 2, |_| true, true, &mut |_| {}),
         Err(PiError::BadState)
     );
     assert_eq!(wa.0.get(), 1, "no waiter queued on it, no WAITERS bit");

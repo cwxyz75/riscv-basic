@@ -350,7 +350,6 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         );
         s.clocks.thread_started(clock);
         ksys::thread_registered_by_spawner(s, tid, &mut spawn);
-        thread::pi_register(tid); // (the donation graph, L23: the boot loader's thread; if no room the thread stays out of the graph)
         tid
     });
     Ok((pid, tid))
