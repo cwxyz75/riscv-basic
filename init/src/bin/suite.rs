@@ -16528,6 +16528,17 @@ static SW_ENTER: AtomicU32 = AtomicU32::new(0);
 static SW_DONE: AtomicU32 = AtomicU32::new(0);
 static SW_BAD: AtomicU32 = AtomicU32::new(0);
 static SW_STOP: AtomicU32 = AtomicU32::new(0);
+/// The rounds the test has finished with (a waiter does not enter its next wait before the test has cleared the event of the last: a level stays up).
+static SW_GATE: AtomicU32 = AtomicU32::new(0);
+
+/// Hold the waiter until the test is done with the round it just finished.
+fn sw_hold() {
+    while SW_GATE.load(Ordering::SeqCst) < SW_DONE.load(Ordering::SeqCst)
+        && SW_STOP.load(Ordering::SeqCst) == 0
+    {
+        sys::thread_yield();
+    }
+}
 
 /// A thread that blocks in `object_wait` on the event `arg` (user signal 0), over and over: it counts each wait it enters and each that ends.
 extern "C" fn sw_object_waiter(arg: usize) -> ! {
@@ -16537,6 +16548,7 @@ extern "C" fn sw_object_waiter(arg: usize) -> ! {
             SW_BAD.fetch_add(1, Ordering::SeqCst);
         }
         SW_DONE.fetch_add(1, Ordering::SeqCst);
+        sw_hold();
         if SW_STOP.load(Ordering::SeqCst) != 0 {
             sys::thread_exit(0);
         }
@@ -16552,6 +16564,7 @@ extern "C" fn sw_port_waiter(arg: usize) -> ! {
             SW_BAD.fetch_add(1, Ordering::SeqCst);
         }
         SW_DONE.fetch_add(1, Ordering::SeqCst);
+        sw_hold();
         if SW_STOP.load(Ordering::SeqCst) != 0 {
             sys::thread_exit(0);
         }
@@ -16582,6 +16595,7 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
         SW_DONE.store(0, Ordering::SeqCst);
         SW_BAD.store(0, Ordering::SeqCst);
         SW_STOP.store(0, Ordering::SeqCst);
+        SW_GATE.store(0, Ordering::SeqCst);
         let ev = event()?;
         let port = ok(sys::port_create(), "port_create")?.a1 as u64;
         let t = if kind == 0 {
@@ -16652,6 +16666,7 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
             if kind == 0 {
                 ensure_eq!(st(sys::event_signal(ev, 1 << 24, 0)), Some(S::Ok), "clear");
             }
+            SW_GATE.store(round + 1, Ordering::SeqCst);
         }
         ensure_eq!(
             SW_BAD.load(Ordering::SeqCst),
