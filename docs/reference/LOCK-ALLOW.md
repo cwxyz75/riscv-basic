@@ -312,13 +312,13 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | PI | `VMO_CREATE` | to go: TTB2 |
 | PI | `PORT_BIND` | to go: TTB2 |
 | PI | `call_tail_drain` | to go: TTB2 |
-| TT | `PROCESS_START` | OD315 (8) |
-| TT | `THREAD_SPAWN` | OD315 (8) |
-| TT | `boot` | OD315 (8) |
-| TT | `other_kernel_thread` | OD315 (8) |
-| TT | `path_200` | OD315 (8) |
-| TT | `path_201` | OD315 (8) |
-| TT | `switch_reap` | OD315 (8) |
+| TT | `PROCESS_START` | OD315 |
+| TT | `THREAD_SPAWN` | OD315 |
+| TT | `boot` | OD315 |
+| TT | `other_kernel_thread` | OD315 |
+| TT | `path_200` | OD315 |
+| TT | `path_201` | OD315 |
+| TT | `switch_reap` | OD315 |
 | KSTACK | `DEBUG_STAT` | exception 4 |
 | KSTACK | `boot` | OD328 |
 | KSTACK | `collector` | exception 2 |
