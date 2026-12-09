@@ -1989,7 +1989,7 @@ fn spawn_rounds() -> Outcome {
 /// MLK4 (OD315 (5), (6)): a heap run of up to 64 KiB comes from the hart's cache of runs and a kernel stack's slot from the hart's cache of slots, so `HEAP`,
 /// `PALLOC` and `KSTACK` are taken once per batch and not once per run or stack. 1,000 64 KiB messages written and read (500 on each of two harts, each thread its own
 /// channel) take `HEAP` and `PALLOC` at most 1,000 divided by 8 and 16 more (before MLK4 each message took each twice: over 2,000 takes); 500 threads on each of two harts made and ended
-/// take `KSTACK` and `PALLOC` at most 1,000 divided by 4 and 16 more (before, 1,000 takes of `KSTACK`). The threads' own records are slab objects whose magazines
+/// take `KSTACK` at most 1,000 divided by 2 and 16 more (a stack made on one hart and reaped on another takes one refill and one drain in four threads; before, 1,000 takes) and `PALLOC` at most 1,000 divided by 4 and 16 more. The threads' own records are slab objects whose magazines
 /// move two at a time between harts, so `HEAP` is not bounded for the threads here (it is MM4's, and a take for each pair of objects).
 fn large_messages_and_spawns_take_pools_only_per_batch() -> Outcome {
     let bound = 1000 / 8 + 16;
@@ -2003,16 +2003,24 @@ fn large_messages_and_spawns_take_pools_only_per_batch() -> Outcome {
         palloc <= bound,
         "PALLOC was taken {palloc} times, more than {bound}: a take a run"
     );
-    let bound = 1000 / 4 + 16; // (500 threads on each of two harts)
-    let [kstack, palloc] = takes_on_two_harts([KSTACK_LOCK, PALLOC_LOCK], bound, spawn_rounds)?;
+    // (500 threads on each of two harts. A thread is made on the hart of its parent but runs, ends and is reaped wherever the scheduler put it, and a stack's slot is
+    // freed to the cache of the hart that reaps it: when the child ran on another hart, the maker's cache refills a batch of `slotcache::BATCH` (4) slots for every 4
+    // threads and the reaper's drains a batch for every 4 stacks, so the takes are at most 2 for every 4 threads, 500 in all, and 1,000 when each stack is a take of its
+    // own, as before MLK4. The release kernel moves the children often (the red epic smoke of run 48336487894 saw 301 and 310, the kernel before TTB1 197 locally), so
+    // the bound is the pipeline's, and the per-stack take that this test is for is over it by a factor of two)
+    let bound = 2 * (1000 / 4) + 16;
+    // (the retries stop once both are under the one bound the helper is given: PALLOC's, the smaller)
+    let [kstack, palloc] =
+        takes_on_two_harts([KSTACK_LOCK, PALLOC_LOCK], 1000 / 4 + 16, spawn_rounds)?;
     println!("large_messages_and_spawns_take_pools_only_per_batch: KSTACK {kstack}, PALLOC {palloc} takes over 500 threads made and ended, at most {bound}");
     ensure!(
         kstack <= bound,
         "KSTACK was taken {kstack} times, more than {bound}: a take a stack"
     );
     ensure!(
-        palloc <= bound,
-        "PALLOC was taken {palloc} times, more than {bound}: a take a stack's frames"
+        palloc <= 1000 / 4 + 16,
+        "PALLOC was taken {palloc} times, more than {}: a take a stack's frames",
+        1000 / 4 + 16
     );
     Ok(())
 }
