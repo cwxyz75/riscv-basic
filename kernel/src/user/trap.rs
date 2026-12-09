@@ -216,6 +216,14 @@ fn activate_quick(before: (u64, u64)) -> bool {
 
 /// `activate_current`'s slow way: the marks and the process under the object lock.
 fn activate_current_slow(frame: &mut crate::trap::TrapFrame) {
+    // (ORG5: the slow return is the trap's own work, on the census path `return_tail` wherever it runs; the tag is put back at the end)
+    let was = crate::census::enter_off(crate::census::path::RETURN_TAIL);
+    activate_current_slow_in(frame);
+    crate::census::set_path_off(was);
+}
+
+/// `activate_current_slow`'s body, on the path `return_tail`.
+fn activate_current_slow_in(frame: &mut crate::trap::TrapFrame) {
     // (OSP7 review finding 2: the marks, the register writes and the token in one hold of the object lock, taken by hand: the end of an outermost
     // `bkl::section` (each `any_state` of the steps, with no lock held) is a preemption point, and a switch between the publication and the install
     // would return this thread with the hart's published process, table and attention value another thread's)

@@ -466,6 +466,8 @@ pub fn entry_save(frame: &mut TrapFrame) {
     }
     SLOW_SAVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     // (by hand, not `bkl::section`: this is a trap's entry, and the end of an outermost `bkl::section` is a preemption point)
+    // (ORG5: the slow save is the trap's work on the unit, not the call's: its take is on the path `fp_slow`)
+    let was = crate::census::enter_off(crate::census::path::FP_SLOW);
     let held = crate::bkl::holds();
     if !held {
         crate::bkl::lock();
@@ -474,6 +476,7 @@ pub fn entry_save(frame: &mut TrapFrame) {
     if !held {
         crate::bkl::unlock();
     }
+    crate::census::set_path_off(was);
 }
 
 /// The entries whose dirty state could not be saved with no lock (`entry_save`'s slow way), since boot: `debug_stat` 343.
@@ -675,6 +678,8 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
     if fs_ok && vs_ok {
         return;
     }
+    // (ORG5: the slow way's work on the units is the trap's, not the call's: its take is on the path `fp_slow`)
+    let was = crate::census::enter_off(crate::census::path::FP_SLOW);
     if !held {
         LOCKED_RETURNS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         crate::bkl::lock();
@@ -685,6 +690,7 @@ fn return_to_user_with(frame: &mut TrapFrame, held: bool) {
     if !held {
         crate::bkl::unlock();
     }
+    crate::census::set_path_off(was);
     match fs {
         None => {}
         Some(Fs::Off) => frame.sstatus &= !FS_MASK,

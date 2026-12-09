@@ -760,6 +760,10 @@ pub(super) fn exit_process(code: i32) -> ! {
 /// and the process ends when the last thread does. The process is torn down by its last thread
 /// (a process started by `process_start`), or by `finish` (one the kernel started).
 pub(super) fn leave(code: i32, whole: bool) -> ! {
+    // (ORG5: a thread's end and the teardown of its process are not the work of the call the thread was in: the path `thread_end`, kept to the thread's last
+    // switch; the thread never returns, so there is no tag to put back)
+    #[cfg(not(feature = "fault-census-no-thread-end"))]
+    crate::census::enter_off(crate::census::path::THREAD_END);
     if whole {
         LAST_EXIT_CYCLES.store(crate::timer::now(), Ordering::SeqCst);
     }

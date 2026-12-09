@@ -661,7 +661,55 @@ fn census_call_tail_drain_has_its_own_path() -> Result<(), String> {
     Ok(())
 }
 
+/// ORG5: the wrappers of the census paths for the shared work every call can run (`object_cleanup`'s around `notify_held`, `thread_end`'s around the deferred teardowns)
+/// count the take of the object lock on their own path and put the tag back. This thread takes the tag 200 (a call's stand-in) and runs each with nothing to do: after
+/// each, the hart's tag is 200 again, the take is on the wrapper's path, and none is on 200. (`fp_slow`'s and the slow return's wrappers run only at a trap's entry and
+/// return from user mode: the suite's `incidental_work_has_its_own_paths` reaches them; `leave`'s runs to the thread's end and puts nothing back.)
+fn census_paths_restore_the_tag() -> Result<(), String> {
+    if !crate::census::on() {
+        return Ok(());
+    }
+    census_wrapper_restores_the_tag(
+        "object_cleanup",
+        crate::census::path::OBJECT_CLEANUP,
+        crate::user::notify_cleaning,
+    )?;
+    census_wrapper_restores_the_tag(
+        "thread_end",
+        crate::census::path::THREAD_END,
+        crate::user::run_deferred_teardowns,
+    )
+}
+
+/// One wrapper of `census_paths_restore_the_tag`, run on the tag 200 (a frame of its own: KT13).
+#[inline(never)]
+fn census_wrapper_restores_the_tag(name: &str, path: u16, run: fn()) -> Result<(), String> {
+    let obj0 = klock::Class::Obj0 as usize;
+    let t = |p: usize| crate::census::takes(p, obj0, false);
+    let p = usize::from(path);
+    let before = crate::irq::off(crate::census::path_now);
+    let (p0, o0) = (t(p), t(200));
+    crate::irq::off(|| crate::census::set_path(200));
+    run();
+    let after = crate::irq::off(crate::census::path_now);
+    crate::irq::off(|| crate::census::set_path(before));
+    if after != 200 {
+        return Err(format!("{name} left the tag {after}, not the call's 200"));
+    }
+    if t(p).wrapping_sub(p0) == 0 {
+        return Err(format!("{name} took no OBJ0 under its own path"));
+    }
+    let charged = t(200).wrapping_sub(o0);
+    if charged != 0 {
+        return Err(format!(
+            "{charged} takes of OBJ0 by {name} were counted under the call's path"
+        ));
+    }
+    Ok(())
+}
+
 pub const TESTS: &[Test] = &[
+    ("census_paths_restore_the_tag", census_paths_restore_the_tag),
     (
         "census_call_tail_drain_has_its_own_path",
         census_call_tail_drain_has_its_own_path,

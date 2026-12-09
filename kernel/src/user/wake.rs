@@ -253,7 +253,15 @@ fn notify_with() {
         crate::heap::service();
         return;
     }
-    crate::bkl::ensure(notify_held);
+    notify_cleaning();
+}
+
+/// The cleaning and the reaps of other calls' destructions (`notify_held`), under the object lock: the work of those destructions, not of the call that is current, so
+/// it and the lock's acquisition for it are counted on the path `object_cleanup` (ORG5, (j)); the tag it found is put back.
+pub(crate) fn notify_cleaning() {
+    let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
+    crate::bkl::ensure(|| notify_held(was));
+    crate::census::set_path_off(was);
 }
 
 /// Is there anything for `notify` and `cleanup_dead` to do, as the end of the last section of the object lock saw it (OSP7)? The graveyard, a deferred
@@ -274,11 +282,12 @@ fn cleanup_due(s: &UserState) -> bool {
         || s.pagers.has_woken()
 }
 
-fn notify_held() {
+/// `call` is the tag of the call whose tail this is: the heap's safe point at the end stays on it.
+fn notify_held(call: u16) {
     // (LA1, smoke run 48301462377: the cleaning is other calls' deferred work, run on whichever call is current: a process's teardown or kill (`PI` among its takes), a pager's reaping, the wakes of its waiters. It is counted under its own path, as the other tails' drains are, not under the call's:
     // a call of `syscall_special`'s list that made no donation took `PI` on `PORT_BIND` and on `CHANNEL_CREATE`, each a row of its own. The heap's safe point
     // below stays on the call's path)
-    let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
+    // (ORG5: this ran on `call_tail_drain`; it is `object_cleanup` now, entered by `notify_cleaning`, which runs this)
     cleanup_dead();
     // (MM9) a pager whose request channel lost its reader is dead: the waits for its pages fail
     any_state(|s| {
@@ -287,7 +296,7 @@ fn notify_held() {
         ksys::pager::reap_closed_channels(s, &mut mem)
     });
     super::waits::wake_pager_waiters();
-    crate::census::set_path_off(was);
+    crate::census::set_path_off(call);
     // the safe point where the kernel heap may grow (heap.rs)
     crate::heap::service();
 }
@@ -307,7 +316,9 @@ pub(super) fn cleanup_dead() {
         return;
     }
     // (one section when the caller holds none: the steps below take `any_state`, which is this section, and a wake they make lets the lock go for it, `wake_ids`)
+    let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
     crate::bkl::ensure(cleanup_dead_held);
+    crate::census::set_path_off(was);
 }
 
 #[allow(clippy::indexing_slicing)] // INVARIANT: as above
@@ -427,7 +438,15 @@ fn bury_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
 /// a process killed by the cleanup of a teardown run from here is torn down after that teardown's TERMINATED (J8 says so). If the thread's
 /// mark cannot be made (no memory), the list is run here, nested, as a kill did before T308.
 #[inline(never)]
-fn run_deferred_teardowns() {
+pub(crate) fn run_deferred_teardowns() {
+    // (ORG5: a teardown a kill made is the end of a process, not the work of the call that was current: `thread_end`)
+    let was = crate::census::enter_off(crate::census::path::THREAD_END);
+    run_deferred_teardowns_in();
+    crate::census::set_path_off(was);
+}
+
+#[inline(never)]
+fn run_deferred_teardowns_in() {
     let me = thread::current();
     if !any_state(|s| {
         !s.deferred_runners.contains(&me) && s.deferred_runners.try_insert(me).unwrap_or(true)
@@ -576,7 +595,10 @@ fn request_kill_held(pid: u64, code: i32) -> bool {
         return false;
     }
     if direct {
+        // (ORG5: the end of a process that never started is `thread_end`'s work, not the kill call's)
+        let was = crate::census::enter_off(crate::census::path::THREAD_END);
         teardown(pid);
+        crate::census::set_path_off(was);
         return false;
     }
     true
