@@ -475,35 +475,14 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | TT | `switch_reap` | to go: TTB1 |
 | TT | `timer_interrupt` | to go: TTB1 |
 | TT | `reclaim_pass` | to go: TTB1 |
-| KSTACK | `CHANNEL_CALL` | to go: MLK4 |
-| KSTACK | `CHANNEL_WRITE` | to go: MLK4 |
 | KSTACK | `DEBUG_STAT` | to go: MLK4 |
-| KSTACK | `EVENT_CREATE` | to go: MLK4 |
-| KSTACK | `FUTEX_LOCK_PI` | to go: MLK4 |
-| KSTACK | `FUTEX_UNLOCK_PI` | to go: MLK4 |
-| KSTACK | `FUTEX_WAIT` | to go: MLK4 |
-| KSTACK | `HANDLE_CLOSE` | to go: MLK4 |
-| KSTACK | `IODOMAIN_DESTROY` | to go: MLK4 |
-| KSTACK | `JOB_KILL` | to go: MLK4 |
-| KSTACK | `OBJECT_WAIT` | to go: MLK4 |
-| KSTACK | `PORT_WAIT_MANY` | to go: MLK4 |
-| KSTACK | `PROCESS_KILL` | to go: MLK4 |
-| KSTACK | `PROCESS_MAP` | to go: MLK4 |
-| KSTACK | `PROCESS_START` | to go: MLK4 |
-| KSTACK | `THREAD_EXIT` | to go: MLK4 |
-| KSTACK | `THREAD_SET_SCHED` | to go: MLK4 |
 | KSTACK | `THREAD_SPAWN` | to go: MLK4 |
-| KSTACK | `VMO_CREATE_CHILD` | to go: MLK4 |
 | KSTACK | `boot` | OD328 |
 | KSTACK | `collector` | to go: MLK4 |
-| KSTACK | `device_interrupt` | to go: MLK4 |
-| KSTACK | `fp_trap` | to go: MLK4 |
 | KSTACK | `idle` | to go: MLK4 |
 | KSTACK | `other_kernel_thread` | OD328 |
 | KSTACK | `page_fault_full` | to go: MLK4 |
-| KSTACK | `return_tail` | to go: MLK4 |
 | KSTACK | `switch_reap` | to go: MLK4 |
-| KSTACK | `timer_interrupt` | to go: MLK4 |
 | IOMMU | `CHANNEL_READ` | to go: OD326 |
 | IOMMU | `DEBUG_STAT` | to go: OD326 |
 | IOMMU | `HANDLE_CLOSE` | to go: OD326 |
