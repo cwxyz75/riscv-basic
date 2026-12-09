@@ -5441,26 +5441,25 @@ pub fn process_object_create_own_in(
 ) -> Result<(Handle, ObjId, u64), Status> {
     create_room(reg, table, 1)?;
     q.objects(reg, 1, abi::deny::PROCESS)?;
-    // (the object about to be made gets exactly this koid: `create_charged` takes the counter's next value)
-    let pid = reg.next_koid();
-    let obj = reg.create_charged(
-        KObj::Process(ProcessObj {
-            pid,
-            terminated: false,
-            stopped: false,
-            exit_code: 0,
-            cpu_ns: 0,
-            clock: 0,
-            kill_on_close,
-            kernel_hold: None,
-            name: crate::name::DisplayName::EMPTY,
-        }),
+    // (the object is built from the koid it is given: a read of the counter before the creation would race the lock-free creations, which take koids
+    // beside this one, OD343)
+    let mut pid = 0;
+    let obj = reg.create_charged_with(
+        |koid| {
+            pid = koid;
+            KObj::Process(ProcessObj {
+                pid: koid,
+                terminated: false,
+                stopped: false,
+                exit_code: 0,
+                cpu_ns: 0,
+                clock: 0,
+                kill_on_close,
+                kernel_hold: None,
+                name: crate::name::DisplayName::EMPTY,
+            })
+        },
         q.job(),
-    );
-    debug_assert_eq!(
-        reg.koid(obj),
-        Some(pid),
-        "a process id is its object's koid"
     );
     Ok((
         table

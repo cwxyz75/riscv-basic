@@ -9,7 +9,10 @@ else is under it, and says so:
 and a boot-or-test allow only in a test file (`*_tests.rs`, `selftest.rs`) or in a function `BOOT` lists, so that a frame on a path every
 thread can take cannot be relabelled to pass. An allow with no note is refused. `KT13: audited` (the debt marker of T172) is refused in every
 crate: T289 shrank every such frame (the kernel's first, then the 48 of `kcore` and `ksys` it had left), so there is no pin of what is left,
-and a new one fails the check. The check also refuses a crate without its `clippy.toml` threshold or its crate-level `deny`.
+and a new one fails the check. The check also refuses a crate without its `clippy.toml` threshold or its crate-level `deny`, and one that the
+dev profile builds unoptimised (no `[profile.dev.package.<crate>]` with `opt-level = 2` in the workspace's `Cargo.toml`): the boots run the dev
+build, and an unoptimised crate's frames are several times its optimised ones (OD343: `ksys` was left at opt-level 0, and a thread spawn's path
+through it went over the stack budget).
 
 Usage: stack_allows.py [--list] [--self-test]"""
 import os
@@ -188,8 +191,20 @@ def file_problems(rel, text):
     return bad
 
 
+def opt_problem(crate, cargo_toml):
+    """The dev profile's optimisation of `crate` in the workspace's `Cargo.toml` text: a problem, or None when it is `opt-level = 2` (or 3)."""
+    m = re.search(rf'^\[profile\.dev\.package\."?{re.escape(crate)}"?\]\s*\n((?:[^\[\n].*\n?)*)', cargo_toml, re.M)
+    if m and re.search(r"^opt-level\s*=\s*[23]\s*$", m.group(1), re.M):
+        return None
+    return (f"Cargo.toml: no `[profile.dev.package.{crate}]` with `opt-level = 2` or 3 (KT13, OD343: the boots run the dev build, and an "
+            f"unoptimised crate's frames on a kernel stack are several times its optimised ones)")
+
+
 def crate_problems(crate, root=ROOT):
     bad = []
+    opt = opt_problem(crate, open(os.path.join(root, "Cargo.toml")).read())
+    if opt:
+        bad.append(opt)
     toml = os.path.join(root, crate, "clippy.toml")
     if not os.path.exists(toml) or not re.search(rf"^stack-size-threshold\s*=\s*{THRESHOLD}\s*$", open(toml).read(), re.M):
         bad.append(f"{crate}/clippy.toml: no `stack-size-threshold = {THRESHOLD}` (KT13: the crate's frames run on a kernel stack)")
@@ -240,6 +255,12 @@ def self_test():
     planted["a ksys production frame relabelled"] = ("ksys/src/thread.rs", f"#[allow(clippy::large_stack_frames)] // {BOOT_NOTE}\npub fn thread_spawn() {{}}\n")
     for what, (rel, text) in planted.items():
         assert file_problems(rel, text), f"stack_allows self-test: {what} was not refused"
+    # (OD343: a kernel crate the dev profile leaves unoptimised, or at opt-level 0, is refused; one at 2 is not)
+    assert opt_problem("ksys", "[profile.dev.package.kcore]\nopt-level = 2\n"), "stack_allows self-test: an unoptimised ksys was not refused"
+    assert opt_problem("ksys", "[profile.dev.package.ksys]\nopt-level = 0\n"), "stack_allows self-test: ksys at opt-level 0 was not refused"
+    assert opt_problem("ksys", "[profile.dev.package.ksys]\ndebug = 0\n[profile.dev.package.kcore]\nopt-level = 2\n"), (
+        "stack_allows self-test: another crate's opt-level was taken for ksys's")
+    assert not opt_problem("ksys", "[profile.dev.package.ksys]\nopt-level = 2\n"), "stack_allows self-test: ksys at opt-level 2 was refused"
     accepted = {
         "a test file": ("kernel/src/smp_tests.rs", f"#[allow(clippy::large_stack_frames)] // {BOOT_NOTE} (the samples)\nfn harts_come_online() {{}}\n"),
         "a listed boot function": ("kernel/src/main.rs", f"#[allow(clippy::large_stack_frames)]\n// {BOOT_NOTE}\n#[no_mangle]\npub extern \"C\" fn kmain() {{}}\n"),

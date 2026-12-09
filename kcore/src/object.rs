@@ -1834,6 +1834,18 @@ impl<T: Object> Registry<T> {
     /// `create` / `create_in` with the job as an option.
     #[allow(clippy::expect_used)] // INVARIANT: `reserve_for`, which every kernel creating call passes first, stashed a slot for it; a host test that skips it takes one from the store, which grows (an allocation; out of memory there nothing runs)
     pub fn create_charged(&mut self, obj: T, job: Option<JobId>) -> ObjId {
+        self.create_charged_with(|_| obj, job)
+    }
+
+    /// `create_charged` for an object that holds its own koid (a process object's id is its koid, KERNEL-V1-SPEC 3.3): the koid is taken first and
+    /// `make` builds the object from it. Reading `next_koid` and then creating is a race, since lock-free creations (`Shared::create`) take koids
+    /// beside this one with no lock in common (the ledger-scale fix, OD343). `make` must not panic: the koid and the live count are taken by then.
+    #[allow(clippy::expect_used)] // INVARIANT: as `create_charged`'s
+    pub fn create_charged_with(
+        &mut self,
+        make: impl FnOnce(u64) -> T,
+        job: Option<JobId>,
+    ) -> ObjId {
         self.shared.live.fetch_add(1, SeqCst);
         // (a u64 counter from 1 that never repeats, CNT1: `admit`, which every creating call passes first, refuses the creation that would need
         // the last value, u64::MAX, so it is never issued and the counter never stops on a value it has handed out; an atomic, because lock-free
@@ -1844,6 +1856,7 @@ impl<T: Object> Registry<T> {
             koid < u64::MAX,
             "an object made past the koid admission (CNT1)"
         );
+        let obj = make(koid);
         let key = obj.track_key();
         let index = self
             .stash

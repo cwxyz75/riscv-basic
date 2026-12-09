@@ -628,3 +628,36 @@ fn live_objects_alone_ask_for_no_pass() {
         close_hot(&mut w, h).unwrap();
     }
 }
+
+/// OD343: an object that holds its own koid (a process object's id is its koid) is built from the koid its creation took, so a lock-free
+/// creation on another hart between a read of the counter and the creation cannot give it a koid that is not its own. The other hart's
+/// creation is made inside `make`, the widest window there is; the boot found it as `a process id is its object's koid` after LGS3.
+#[test]
+fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
+    let mut w = world();
+    let shared = w.reg.shared().clone();
+    let mut given = None;
+    let mut other = None;
+    let obj = w.reg.create_charged_with(
+        |koid| {
+            given = Some(koid);
+            other = Some(shared.create(KObj::Vmo(1), None).unwrap());
+            KObj::Vmo(koid)
+        },
+        None,
+    );
+    let (given, other) = (given.unwrap(), other.unwrap());
+    assert_eq!(w.reg.koid(obj), Some(given));
+    assert_ne!(w.reg.koid(other), Some(given));
+    // (and the process object's id is its koid, by the same construction: a sanity check of the caller, which has no window to interleave a
+    // creation in; the race itself is pinned on `create_charged_with` above)
+    let mut jobs = w.jobs.clone();
+    let (_, pobj, pid) = process_object_create_own_in(
+        &mut w.reg,
+        &mut w.t,
+        false,
+        &mut Quota::uncharged(&mut jobs),
+    )
+    .unwrap();
+    assert_eq!(w.reg.koid(pobj), Some(pid));
+}

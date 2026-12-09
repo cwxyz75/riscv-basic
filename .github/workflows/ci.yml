@@ -115,7 +115,8 @@ jobs:
       - name: Check the demo pictures against the independent renderer
         run: python3 home/scripts/verify_demo_images.py
 
-  # The loom and shuttle model checkers, apart from the host tests so the jobs run side by side: the loom runs here (about 5 minutes), the
+  # The loom and shuttle model checkers, apart from the host tests so the jobs run side by side: the loom runs here and in `models (loom, waits)`
+  # and `models (loom, observers)` (as one job they ran 6 to 9.5 minutes and met its 10 on the ledger-scale smoke, so three since OD343), the
   # model checkers' negative controls and the shuttle runs in `models (shuttle, controls)` and `models (shuttle, runs)` (together they took over
   # this job's 10 minutes; one shuttle job ran 7.5 to 8.5 minutes and met its 10 on slow runners, so it is two since 2026-12-07).
   models:
@@ -128,8 +129,36 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - name: OS crates under the loom model checker
-        run: make os-models-loom
+      - name: OS crates under the loom model checker (the epoch scheme, the sweep's grace, the handle cell, the doorbell, the latch, the job head)
+        run: make os-models-loom-core
+
+  models-loom-waits:
+    name: models (loom, waits)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The ticket lock, the futex table, the sync words, park, the FP claim, ran-on and the CPU clocks under loom
+        run: make os-models-loom-waits
+
+  models-loom-observers:
+    name: models (loom, observers)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.docs_only != 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: The observer lists, the hot creation and copy-on-write sync under loom
+        run: make os-models-loom-observers
 
   models-shuttle-controls:
     name: models (shuttle, controls)
