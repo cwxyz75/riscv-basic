@@ -211,6 +211,16 @@ impl<M: Machine> Famtab<M> {
         }
     }
 
+    /// A cache of free slots for each of `harts` harts (the table was made before the machine's hart count was known: boot, one hart, `&mut self`).
+    pub fn size_for(&mut self, harts: usize) {
+        self.pool.size_for(harts);
+    }
+
+    /// The harts the free slots have a cache for.
+    pub fn harts(&self) -> usize {
+        self.pool.harts()
+    }
+
     /// Slots made from now on start at generation `gen` (at most the last one): a test build reaches the end of the generations in a few reuses.
     pub fn set_first_generation(&self, gen: u32) {
         self.first_gen

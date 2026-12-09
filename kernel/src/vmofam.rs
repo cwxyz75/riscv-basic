@@ -314,6 +314,17 @@ pub fn init(zero: Option<Pfn>, dma_cap: u64) {
     KERNEL.store(cell.0 as usize, Ordering::Release); // (its pin from `new_family` is never given back)
 }
 
+/// Give the families' table a cache of free tags for every hart (`smp::size_for`, once the device tree's hart count is known): `init` ran at boot, when the
+/// count was 1, and a hart with no cache takes the shared list's lock (`SLOTLIST`) for every tag it takes or gives.
+pub fn size_for(harts: usize) {
+    let p = TABLE.load(Ordering::Acquire);
+    // SAFETY: boot, one hart, before any other hart starts (`smp::size_for`'s contract), so no other reference to the table is in use: `table()`'s
+    // borrows end with each call (none is held across a call into here), and `init` made the table from a `Box` that is never freed.
+    if let Some(t) = unsafe { p.as_mut() } {
+        t.size_for(harts);
+    }
+}
+
 /// A new family: a tag from the hart's own cache of free slots, a cell (on the heap: its address is its key), its place in the table; pinned once, for the
 /// caller. `NoMemory` without room (nothing is kept). No lock is taken but the pool's own, once a batch of tags.
 fn new_family() -> Result<CellPtr, Status> {
