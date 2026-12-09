@@ -691,6 +691,18 @@ fn idle_main(_: usize) {
             }
             let _ = irq::save_and_disable();
         }
+        // (MLK3: the places dead families hold on the notice, reclaim and swap queues, which the call tails left for want of enough dead ones to be worth a sweep:
+        // an idle hart takes them back, a bounded step at a time)
+        if crate::vmofam::scrub_due()
+            && crate::percpu::this().hart_state.load(Ordering::Acquire)
+                == crate::percpu::HART_ONLINE
+        {
+            irq::restore(was);
+            if crate::vmofam::scrub_idle() {
+                continue;
+            }
+            let _ = irq::save_and_disable();
+        }
         // (again, interrupts off to the halt: a tick or IPI taken during a pass above, with interrupts on, may have left a switch to this loop)
         if sched().current_on(hart()) != running_here() {
             irq::restore(was);

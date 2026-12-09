@@ -876,6 +876,19 @@ fn pop_queue(q: usize, st: &mut Store) -> Option<CellPtr> {
 
 /// The places of families that went while on the notice, reclaim or swap queue (their cells are dead and wait there): counted by `tell_store`, taken over by the
 /// next drain step's scrub.
+/// A scrub has work the call tails did not do (a deferred count, a sweep under way): the idle loop finishes it (`scrub_idle`).
+static SCRUB_DUE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Is a scrub of the dead places waiting for an idle hart?
+pub fn scrub_due() -> bool {
+    SCRUB_DUE.load(Ordering::Acquire)
+}
+
+/// An idle hart's scrub: a drain step (`drain_step_with`) whose sweep goes ahead whatever the count of dead places. True when more is left.
+pub fn scrub_idle() -> bool {
+    drain_step_with(kcore::aspace::RANGE_STEP, true)
+}
+
 static DEAD_PLACES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 /// The most cells one drain step's scrub looks at: the work under `VMOSTORE` with interrupts off is bounded; a sweep goes on over the next steps (the hint stays up).
 const SCRUB_BUDGET: usize = 128;
@@ -892,6 +905,8 @@ fn sweep_lists(st: &mut Store) {
         let (Some(private), Some(left)) = (st.private.get_mut(q), st.sweep.get_mut(q)) else {
             continue;
         };
+        // (a pass that popped cells meanwhile left fewer than the sweep counted)
+        *left = (*left).min(private.len());
         while budget > 0 && *left > 0 {
             // SAFETY: as above.
             let n = unsafe {
@@ -913,9 +928,10 @@ fn sweep_lists(st: &mut Store) {
 /// queues. Each list is taken whole, then up to `SCRUB_BUDGET` cells are looked at (`Private::rotate_dead`): a dead one is taken out and its pin goes (the cell
 /// is freed through the epoch when it was the last), a live one goes to the back with its flag as it was, so one that dies right after still finds itself queued
 /// and counts. Returns whether the sweep is not done.
-fn scrub_step(st: &mut Store, d: usize) -> bool {
+fn scrub_step(st: &mut Store, d: usize, force: bool) -> bool {
     st.pending = st.pending.saturating_add(d);
     if st.pending == 0 && !st.sweeping {
+        SCRUB_DUE.store(false, Ordering::Release);
         return false;
     }
     let mut total = 0usize;
@@ -928,10 +944,14 @@ fn scrub_step(st: &mut Store, d: usize) -> bool {
         total = total.saturating_add(private.len());
     }
     if !st.sweeping {
-        if total > SCRUB_SMALL && st.pending.saturating_mul(8) < total {
+        if !force && total > SCRUB_SMALL && st.pending.saturating_mul(8) < total {
+            // (deferred: the idle loop's sweep comes, `scrub_idle`, whatever the count)
+            SCRUB_DUE.store(true, Ordering::Release);
             return false;
         }
         st.sweeping = true;
+        // (the places counted from here on are the next sweep's: a family that dies after the sweep passed its cell is not forgotten)
+        st.pending = 0;
         for q in Q_NOTICE..=Q_SWAP {
             let n = st.private.get(q).map_or(0, Private::len);
             if let Some(w) = st.sweep.get_mut(q) {
@@ -942,9 +962,10 @@ fn scrub_step(st: &mut Store, d: usize) -> bool {
     sweep_lists(st);
     if st.sweep.iter().all(|&n| n == 0) {
         st.sweeping = false;
-        st.pending = 0;
+        SCRUB_DUE.store(st.pending != 0, Ordering::Release);
         return false;
     }
+    SCRUB_DUE.store(true, Ordering::Release);
     true
 }
 
@@ -1065,6 +1086,11 @@ static DRAINS_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 /// 47849355044's fix: the empty list seen while another hart had the family popped cleared `DRAIN_PENDING` and let the closer return with its
 /// DMA pages still in the backstop).
 pub fn drain_step(budget: usize) -> bool {
+    drain_step_with(budget, false)
+}
+
+/// [`drain_step`]; with `force`, the scrub of the dead places is not deferred (an idle hart's).
+fn drain_step_with(budget: usize, force: bool) -> bool {
     let next = {
         let mut g = STORE.lock();
         let st = store(&mut g);
@@ -1087,7 +1113,7 @@ pub fn drain_step(budget: usize) -> bool {
                 };
                 let d = idle_look(&kcore::aspace::DRAIN_PENDING, drain_queue, &DEAD_PLACES);
                 DEAD_PLACES.fetch_sub(d, Ordering::SeqCst);
-                if scrub_step(st, d) {
+                if scrub_step(st, d, force) {
                     // (more to look at: the next call tail goes on)
                     let _ = kcore::aspace::DRAIN_PENDING.swap(true, Ordering::SeqCst);
                 }
