@@ -1012,17 +1012,17 @@ pub(crate) fn suspend_blocks() {
         let takes0 = crate::percpu::this()
             .bkl_takes
             .load(core::sync::atomic::Ordering::Relaxed);
-        let raised = {
+        {
+            // (SUSPENDED rises inside the thread's own hold, as `ksys::part_suspend`'s does: the word and the state change as one)
             let mut g = p.lock();
             let obj = g.obj;
-            g.suspend_mut()
-                .is_some_and(|s| s.blocks())
-                .then_some(obj)
-                .flatten()
-        };
-        if let Some(obj) = raised {
-            // (the SUSPENDED it raises is settled: its observers are woken after the take, with no object lock held)
-            let _ = super::wake::with_irq_view(|v| ipc::hot::thread_set_suspended(v, obj, true));
+            if g.suspend_mut().is_some_and(|s| s.blocks()) {
+                if let Some(obj) = obj {
+                    let _ = super::wake::with_irq_view(|v| {
+                        ipc::hot::thread_set_suspended(v, obj, true)
+                    });
+                }
+            }
         }
         SUSPEND_BLOCKS_OBJ0.fetch_add(
             crate::percpu::this()

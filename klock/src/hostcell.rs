@@ -8,7 +8,7 @@ use core::cell::{Ref, RefCell, RefMut};
 pub struct Single<T>(RefCell<T>);
 
 // SAFETY: used only by the host tests' directory, whose worlds run one thread of control at a time (a test's own thread); the kernel has its own directory and
-// never builds one. The borrow flag is not atomic, so two threads using it at once would be a data race: the type is for that one use.
+// never builds one (`UserState::with_cells` is given its directory, `UserState::new` makes the host's). The borrow flag is not atomic, so two threads using it at once would be a data race: the type is for that one use.
 unsafe impl<T: Send> Sync for Single<T> {}
 
 impl<T> Single<T> {

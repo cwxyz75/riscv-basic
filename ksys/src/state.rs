@@ -406,8 +406,9 @@ impl UserState {
     pub fn with_cells(
         cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
         slots: usize,
+        parts: &'static dyn crate::part::PartDir,
     ) -> UserState {
-        let mut s = UserState::over(cells);
+        let mut s = UserState::over(cells, parts);
         s.irq_owners = alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(slots));
         s
     }
@@ -415,11 +416,17 @@ impl UserState {
     /// A state whose registry's slots are the host's store ([`host_cells`]: the host tests' worlds).
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
     pub fn new() -> UserState {
-        UserState::over(host_cells())
+        UserState::over(
+            host_cells(),
+            alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::part::HostParts::new())),
+        )
     }
 
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
-    fn over(cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>) -> UserState {
+    fn over(
+        cells: alloc::sync::Arc<dyn kcore::object::SlotCells<kcore::ipc::KObj>>,
+        parts: &'static dyn crate::part::PartDir,
+    ) -> UserState {
         let mut s = UserState {
             objs: Kobjs::with_cells(cells),
             procs: crate::ProcTable::new(),
@@ -438,7 +445,7 @@ impl UserState {
             swap: kcore::swap::Swap::new(),
             next_exc: 1,
             starts: kcore::fmap::FMap::new(),
-            parts: alloc::boxed::Box::leak(alloc::boxed::Box::new(crate::part::HostParts::new())),
+            parts,
             fence_links: kcore::fmap::FMap::new(),
             walkers: kcore::fmap::FMap::new(),
             kernel_cleaning: kcore::fmap::FSet::new(),

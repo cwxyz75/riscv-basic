@@ -129,10 +129,13 @@ fn send_offer(
     let Some(mut room) = room_out(us, tid) else {
         return false;
     };
+    // (P26: the pending exception is recorded before the send, so a handler that resolves it the moment it is queued finds it; a refused send takes it back)
+    us.with_thread(tid, |t| t.exc_pending = Some(serial));
     let sent = send_from_room(us, jobs, chan, (pid, tid), (f, l, serial), &mut room);
     if sent {
-        us.with_thread(tid, |t| t.exc_pending = Some(serial));
         us.next_exc = serial.saturating_add(1);
+    } else {
+        us.with_thread(tid, |t| t.exc_pending = None);
     }
     room_back_in(us, jobs, tid, room);
     sent
@@ -778,26 +781,26 @@ pub fn unstop_thread(us: &mut UserState, tid: Tid) {
 /// Let the thread of a retried exception go: its suspend count falls; returns whether it is parked and to be woken. SUSPENDED falls through the thread's
 /// object's own lock, after the thread's is let go (`THREAD` before `OBJ`: legal either way; the signal is raised from what the lock held).
 fn release_thread(us: &mut UserState, pid: u64, tid: Tid) -> bool {
-    let r = us.with_thread(tid, |t| {
+    let parts = us.parts;
+    let objs = &mut us.objs;
+    // (SUSPENDED falls inside the thread's own hold, as `part_resume`'s does)
+    let r = crate::part::with_thread(parts, tid, |t| {
         t.exc_pending = None;
         let s = t.suspend_mut()?;
         match s.release_exception() {
             Some(kcore::suspend::Resumed::Running { clear, wake }) => {
                 t.suspend_remove();
-                Some((clear, wake, t.obj, t.part().pid()))
+                if clear {
+                    if let Some(obj) = t.obj.filter(|_| t.part().pid() == pid) {
+                        ipc::thread_set_suspended(objs, obj, false);
+                    }
+                }
+                Some(wake)
             }
             _ => None,
         }
     });
-    let Some(Some((clear, wake, obj, tpid))) = r else {
-        return false;
-    };
-    if clear {
-        if let Some(obj) = obj.filter(|_| tpid == pid) {
-            ipc::thread_set_suspended(&mut us.objs, obj, false);
-        }
-    }
-    wake
+    r.flatten().unwrap_or(false)
 }
 
 fn alive(p: Option<&Process>) -> bool {

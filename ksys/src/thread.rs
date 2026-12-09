@@ -1383,21 +1383,24 @@ pub fn thread_suspend(
         Rights::MANAGE,
     )?;
     let blocked = blocked(tid);
-    let (obj, raise) = part_suspend(us.parts, tid, pid, blocked)?;
-    if raise {
-        ipc::thread_set_suspended(&mut us.objs, obj, true);
-    }
+    let parts = us.parts;
+    let objs = &mut us.objs;
+    let raise = part_suspend(parts, tid, pid, blocked, &mut |o, on| {
+        ipc::thread_set_suspended(objs, o, on)
+    })?;
     Ok((tid, raise))
 }
 
-/// `thread_suspend`'s change of the target's own part, under its `THREAD` lock and nothing else (so the kernel's lock-free call makes it too): the stop count
-/// goes up. The thread's object and whether SUSPENDED is to rise (the caller raises it **after** the lock is let go, through the object's own lock).
+/// `thread_suspend`'s change of the target's own part, under its `THREAD` lock (so the kernel's lock-free call makes it too): the stop count goes up, and if
+/// SUSPENDED is to rise `set(object, true)` raises it **inside the same hold** (`THREAD` before the thread's own `OBJ`: legal), so that the word and the
+/// state change as one against a racing resume or the thread's own stop (INVARIANTS: SUSPENDED is up exactly while the thread has stopped). Whether it rose.
 pub fn part_suspend(
     dir: &dyn PartDir,
     tid: kcore::sched::Tid,
     pid: u64,
     blocked: bool,
-) -> Result<(ObjId, bool), Status> {
+    set: &mut dyn FnMut(ObjId, bool),
+) -> Result<bool, Status> {
     let r = crate::part::with_thread(dir, tid, |t| {
         if t.part().pid() != pid {
             return Err(Status::BadState);
@@ -1413,7 +1416,10 @@ pub fn part_suspend(
                 raise |= r;
             }
         }
-        Ok((obj, raise))
+        if raise {
+            set(obj, true);
+        }
+        Ok(raise)
     });
     r.ok_or(Status::BadState)?
 }
@@ -1435,25 +1441,25 @@ pub fn thread_resume(
         h,
         Rights::MANAGE,
     )?;
-    let (obj, r) = part_resume(us.parts, tid, pid)?;
+    let parts = us.parts;
+    let objs = &mut us.objs;
+    let r = part_resume(parts, tid, pid, &mut |o, on| {
+        ipc::thread_set_suspended(objs, o, on)
+    })?;
     match r {
         Resumed::Still => Ok((tid, false)),
-        Resumed::Running { clear, wake } => {
-            if clear {
-                ipc::thread_set_suspended(&mut us.objs, obj, false);
-            }
-            Ok((tid, wake))
-        }
+        Resumed::Running { wake, .. } => Ok((tid, wake)),
     }
 }
 
 /// `thread_resume`'s change of the target's own part, under its `THREAD` lock and nothing else: the count goes down, and the suspend state goes at 0. The
-/// thread's object and what the resume came to; the caller lowers SUSPENDED and wakes after the lock is let go.
+/// what the resume came to; SUSPENDED falls through `set(object, false)` inside the same hold (as `part_suspend`), and the caller wakes a parked thread after.
 pub fn part_resume(
     dir: &dyn PartDir,
     tid: kcore::sched::Tid,
     pid: u64,
-) -> Result<(ObjId, Resumed), Status> {
+    set: &mut dyn FnMut(ObjId, bool),
+) -> Result<Resumed, Status> {
     let r = crate::part::with_thread(dir, tid, |t| {
         if t.part().pid() != pid {
             return Err(Status::BadState);
@@ -1464,50 +1470,50 @@ pub fn part_resume(
             .ok_or(Status::BadState)?
             .resume()
             .ok_or(Status::BadState)?;
-        if let Resumed::Running { .. } = r {
+        if let Resumed::Running { clear, .. } = r {
             t.suspend_remove();
+            if clear {
+                set(obj, false);
+            }
         }
-        Ok((obj, r))
+        Ok(r)
     });
     r.ok_or(Status::BadState)?
 }
 
 /// The thread `tid` of `pid` reached the return to user mode: does it park (and has SUSPENDED risen)? Called by the thread itself.
 pub fn thread_at_return(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> AtReturn {
-    let r = us
-        .with_thread(tid, |t| {
-            let r = t.suspend_mut()?.return_to_user();
-            Some((r, t.obj.filter(|_| t.part().pid() == pid)))
-        })
-        .flatten();
-    let Some((r, obj)) = r else {
-        return AtReturn::Run;
-    };
-    if let AtReturn::Park { raise: true } = r {
-        if let Some(obj) = obj {
-            ipc::thread_set_suspended(&mut us.objs, obj, true);
+    let parts = us.parts;
+    let objs = &mut us.objs;
+    // (SUSPENDED rises inside the thread's own hold, as `part_suspend`'s does)
+    crate::part::with_thread(parts, tid, |t| {
+        let r = t.suspend_mut()?.return_to_user();
+        if let AtReturn::Park { raise: true } = r {
+            if let Some(obj) = t.obj.filter(|_| t.part().pid() == pid) {
+                ipc::thread_set_suspended(objs, obj, true);
+            }
         }
-    }
-    r
+        Some(r)
+    })
+    .flatten()
+    .unwrap_or(AtReturn::Run)
 }
 
 /// The thread is about to block in a call with a suspend pending and SUSPENDED not yet up: it has stopped where it is.
 pub fn thread_blocks(us: &mut UserState, pid: u64, tid: kcore::sched::Tid) -> bool {
-    let r = us
-        .with_thread(tid, |t| {
-            let raise = t.suspend_mut()?.blocks();
-            Some((raise, t.obj.filter(|_| t.part().pid() == pid)))
-        })
-        .flatten();
-    let Some((raise, obj)) = r else {
-        return false;
-    };
-    if raise {
-        if let Some(obj) = obj {
-            ipc::thread_set_suspended(&mut us.objs, obj, true);
+    let parts = us.parts;
+    let objs = &mut us.objs;
+    crate::part::with_thread(parts, tid, |t| {
+        let raise = t.suspend_mut()?.blocks();
+        if raise {
+            if let Some(obj) = t.obj.filter(|_| t.part().pid() == pid) {
+                ipc::thread_set_suspended(objs, obj, true);
+            }
         }
-    }
-    raise
+        Some(raise)
+    })
+    .flatten()
+    .unwrap_or(false)
 }
 
 /// Is the thread suspended (its count is above 0)?

@@ -984,12 +984,12 @@ fn thread_suspend_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         Err(e) => return Out::Done(fail(e)),
     };
     let blocked = thread::is_blocked(tid);
-    match ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, blocked) {
+    let r = ksys::part_suspend(&thread::KERNEL_PARTS, tid, pid, blocked, &mut |obj, on| {
+        set_suspended_hot(cx, ans, obj, on)
+    });
+    match r {
         Err(e) => Out::Done(fail(e)),
-        Ok((obj, raise)) => {
-            if raise {
-                set_suspended_hot(cx, ans, obj, true);
-            }
+        Ok(_) => {
             // (KSC2: the suspend's marks are made; the word of the thread's process moves, and the harts that run a thread of it are kicked)
             if let Some(sp) = super::proc_space(pid) {
                 crate::smp::raise_attention(sp.attention(), pid, true, || ());
@@ -1007,13 +1007,13 @@ fn thread_resume_hot(cx: &mut Ctx, ans: &mut Answer, a: [u64; 6]) -> Out {
         Ok(t) => t,
         Err(e) => return Out::Done(fail(e)),
     };
-    match ksys::part_resume(&thread::KERNEL_PARTS, tid, pid) {
+    let r = ksys::part_resume(&thread::KERNEL_PARTS, tid, pid, &mut |obj, on| {
+        set_suspended_hot(cx, ans, obj, on)
+    });
+    match r {
         Err(e) => Out::Done(fail(e)),
-        Ok((_, kcore::suspend::Resumed::Still)) => Out::Done(Ok((None, None))),
-        Ok((obj, kcore::suspend::Resumed::Running { clear, wake })) => {
-            if clear {
-                set_suspended_hot(cx, ans, obj, false);
-            }
+        Ok(kcore::suspend::Resumed::Still) => Out::Done(Ok((None, None))),
+        Ok(kcore::suspend::Resumed::Running { wake, .. }) => {
             if wake {
                 super::wake::wake_id(tid);
             }

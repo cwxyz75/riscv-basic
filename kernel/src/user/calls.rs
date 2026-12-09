@@ -2336,31 +2336,30 @@ fn general_into(
     frame: Option<*mut crate::trap::TrapFrame>,
     out: &mut [u64; 32],
 ) -> bool {
-    // (the starting image, or a write the thread has not applied yet, which is what it will have: read under the thread's lock)
-    let had = s
-        .with_thread(tid, |t| {
-            if let Some(image) = t.initial_regs.as_deref() {
-                *out = *image;
-                return true;
-            }
-            if let Some(g) = t.pending_regs().and_then(|p| p.general.as_ref()) {
-                *out = *g;
-                return true;
-            }
-            false
-        })
-        .unwrap_or(false);
-    if had {
-        return true;
-    }
-    let Some(frame) = frame else {
-        return false;
-    };
-    // SAFETY: the thread is stopped in the kernel after a trap from user mode, so the frame at the top of its kernel stack is its saved registers and is mapped.
-    // The object lock does not order this read against the thread's own writes to the frame: a thread whose wait just ended writes its reply before it parks,
-    // so a read in that window can see old and new register values mixed (T241, part 2: not corruption).
-    *out = unsafe { (*frame).general() };
-    true
+    // (the starting image, or a write the thread has not applied yet, which is what it will have; else the saved frame: all read under the thread's lock,
+    // with "stopped" checked again in the same hold, so a resume (which takes that lock) cannot land between the check and the read, TTB3)
+    s.with_thread(tid, |t| {
+        if let Some(image) = t.initial_regs.as_deref() {
+            *out = *image;
+            return true;
+        }
+        if let Some(g) = t.pending_regs().and_then(|p| p.general.as_ref()) {
+            *out = *g;
+            return true;
+        }
+        let Some(frame) = frame else {
+            return false;
+        };
+        if !t.suspend().is_some_and(|s| s.stopped()) {
+            return false;
+        }
+        // SAFETY: the thread is stopped in the kernel after a trap from user mode (checked above, under its lock), so the frame at the top of its kernel stack
+        // is its saved registers and is mapped. A thread whose wait just ended writes its reply before it parks, so a read in that window can see old and new
+        // register values mixed (T241, part 2: not corruption).
+        *out = unsafe { (*frame).general() };
+        true
+    })
+    .unwrap_or(false)
 }
 
 /// `thread_read_state(thread, kind, buffer, length)` and `thread_write_state(...)` (EX1): the registers of a thread that has stopped. The

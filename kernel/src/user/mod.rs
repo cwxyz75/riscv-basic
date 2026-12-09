@@ -391,9 +391,8 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // them for good)
     // (OSP5: a cache of free slots for each hart the kernel was sized for)
     let cells = alloc::sync::Arc::new(ObjCells::with_harts(crate::percpu::count()));
-    let mut s = UserState::with_cells(cells, crate::aia::slots());
     // (TTB3: the user threads' parts are in their records in the thread table)
-    s.parts = &thread::KERNEL_PARTS;
+    let mut s = UserState::with_cells(cells, crate::aia::slots(), &thread::KERNEL_PARTS);
     // (OSP5 item 3: the process table sharded for the harts there are, `ksys::PROC_SHARDS_PER_HART` each, before any process is in it; one share of its
     // index kept for good, `proc_head`)
     s.procs = ksys::ProcTable::for_harts(crate::percpu::count());
