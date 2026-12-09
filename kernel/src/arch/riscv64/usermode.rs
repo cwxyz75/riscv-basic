@@ -18,7 +18,9 @@ enter_user_frame:                # a0 a TrapFrame to start from, a1 address-spac
     addi  t2, t2, 8
     addi  t0, t0, -1
     bnez  t0, 1b
-    j     trap_epilogue          # restores the registers, sets PerHart.kstack_top from sp, and srets (tp is this hart's PerHart)
+    # `tail`, not `j`: a `j` is a `jal` and reaches only +-1 MiB, and the unoptimised-link builds (the 4 GiB boots' debug build with `latency-trace`) place
+    # this object's code further than that from `trap_epilogue`; `tail` is auipc+jalr (+-2 GiB). t1 is dead here.
+    tail  trap_epilogue          # restores the registers, sets PerHart.kstack_top from sp, and srets (tp is this hart's PerHart)
 "#
 );
 
