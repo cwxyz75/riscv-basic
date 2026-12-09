@@ -296,7 +296,7 @@ impl SlotPages for Map {
 /// freed.
 #[inline(never)]
 fn slot_tables(slot: u32) -> bool {
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     crate::kmem::kernel_table()
         .build_tables(k.mm, stack_va(slot), PAGES)
@@ -307,7 +307,7 @@ fn slot_tables(slot: u32) -> bool {
 #[allow(clippy::indexing_slicing)] // INVARIANT: i < frames.len()
 #[inline(never)]
 fn slot_frames(frames: &mut [u64; PAGES as usize]) -> bool {
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     for i in 0..frames.len() {
         match k.mm.db.alloc() {
@@ -328,7 +328,7 @@ fn slot_frames(frames: &mut [u64; PAGES as usize]) -> bool {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the addresses are inside the kernel-stack window
 #[inline(never)]
 fn map_slot(slot: u32, frames: &[u64; PAGES as usize]) -> bool {
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     let mut pt = crate::kmem::kernel_table();
     let low = stack_va(slot);
@@ -385,7 +385,7 @@ impl SlotPages for Trim<'_> {
         // (a write after the free is caught here too, before the frames go: the check reads the pages, which are mapped until the lines below)
         check_poison(slot, stack_va(slot) as usize, poisoned);
         let _kpt = crate::kmem::KPT.lock();
-        let mut k_g = crate::kmem::frames();
+        let mut k_g = crate::kmem::frame_ops();
         let k = k_g.parts();
         let mut pt = crate::kmem::kernel_table();
         for i in 0..PAGES {
@@ -414,7 +414,7 @@ impl SlotPages for Trim<'_> {
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: the frames in hand are whole slots' (PAGES each, `unmap`), and at least as many slots hold frames
     fn release(&mut self) {
         let _kpt = crate::kmem::KPT.lock();
-        let mut k_g = crate::kmem::frames();
+        let mut k_g = crate::kmem::frame_ops();
         let k = k_g.parts();
         for &f in self.held.get(..self.n).unwrap_or(&[]) {
             let _ = k.mm.db.dec(f);
@@ -627,7 +627,7 @@ fn plan(ram: u64) -> Window {
 #[allow(clippy::panic)] // INVARIANT: boot code: the kernel half needs its window's entries to run threads, and the frames are there at boot
 fn build_window_tables(w: Window) {
     let _kpt = crate::kmem::KPT.lock();
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     // (every 2 MiB slot is "mapped by a block", so no level-0 table is built: the walk stops at the level-1 tables)
     let built = crate::kmem::kernel_table().build_tables_by(
@@ -725,9 +725,9 @@ pub fn frames_held() -> usize {
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a sum of frame counts, each at most the number of frames
 pub fn free_and_held() -> (usize, usize) {
     let s = slots();
-    let mut f = crate::kmem::frames();
+    // (MLK1: no frame lock: the leaf's count is read under the leaf's own lock, and the slot lock and `HEAP` hold what moves frames between the terms)
     let free = crate::heap::locked(|h| {
-        f.mm().db.free_count() + crate::kmem::cached_frames() + h.frames_held
+        crate::kmem::leaf_free_count() + crate::kmem::cached_frames() + h.frames_held
     });
     (free, formula(&s))
 }
@@ -761,7 +761,7 @@ fn formula(s: &Slots) -> usize {
 pub fn frames_walked() -> (usize, usize) {
     let s = slots();
     let _kpt = crate::kmem::KPT.lock();
-    let mut k_g = crate::kmem::frames();
+    let mut k_g = crate::kmem::frame_ops();
     let k = k_g.parts();
     let w = window();
     let walked = crate::kmem::kernel_table()

@@ -243,7 +243,7 @@ pub fn init() {
     };
     // the quarantine table (Q-IOMMU-MODEL 6): one empty second-stage table, 16 KiB aligned, that every device a destroyed domain
     // leaves behind translates through; never freed
-    let Some(qpa) = crate::kmem::frames()
+    let Some(qpa) = crate::kmem::frame_ops()
         .mm()
         .db
         .alloc_contiguous(kcore::iodomain::ROOT_FRAMES as usize)
@@ -561,7 +561,7 @@ impl ksys::iodomain::IoEnv for Kenv {
         &mut self,
         f: impl FnOnce(&mut kcore::frame::FrameDb, &mut Self::M, &Direct) -> T,
     ) -> T {
-        let mut k_g = crate::kmem::frames();
+        let mut k_g = crate::kmem::frame_ops();
         let k = k_g.parts();
         let kcore::Mm { db, mem } = k.mm;
         f(db, mem, &Direct)
@@ -572,7 +572,7 @@ impl ksys::iodomain::IoEnv for Kenv {
     ) -> T {
         Kenv::locked(|s, r| {
             // (`FRAME` inside `IOMMU`: 11.2)
-            let mut k_g = crate::kmem::frames();
+            let mut k_g = crate::kmem::frame_ops();
             let k = k_g.parts();
             f(s, &Direct, r, &mut k.mm.db)
         })
@@ -660,7 +660,7 @@ impl ksys::iodomain::IommuAt<Mmio> for LazyIommu {
             let g = STATE.lock();
             let r = Mmio::new().expect("the IOMMU's register page");
             // (`FRAME` inside `IOMMU`: 11.2)
-            (g, crate::kmem::frames(), r)
+            (g, crate::kmem::frame_ops(), r)
         });
         let s = g.as_mut().expect("the IOMMU is up before user mode");
         (&mut s.store, r, &mut k.mm().db)
@@ -842,13 +842,13 @@ pub fn selftest() -> Result<(), alloc::string::String> {
         return Err("data frames".into());
     };
     let give_back_root = |root: u64| {
-        let mut k_g = crate::kmem::frames();
+        let mut k_g = crate::kmem::frame_ops();
         let k = k_g.parts();
         for i in 0..4 {
             let _ = k.mm.db.dec(root / 4096 + i);
         }
     };
-    let Some(root_pfn) = crate::kmem::frames().mm().db.alloc_contiguous(4) else {
+    let Some(root_pfn) = crate::kmem::frame_ops().mm().db.alloc_contiguous(4) else {
         crate::kmem::frame_free_sole(rw / 4096);
         crate::kmem::frame_free_sole(ro / 4096);
         return Err("frames for the table root".into());

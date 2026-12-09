@@ -31,6 +31,7 @@ mod latency;
 mod ledger;
 mod pause;
 mod percpu;
+mod quiesce;
 mod report;
 #[cfg(not(feature = "release"))]
 mod sched_tests;
@@ -179,7 +180,7 @@ pub extern "C" fn kmain(hart_id: usize, dtb: usize) -> ! {
         let _ = writeln!(
             out,
             "kernel page table active; {} frames free",
-            kmem::frames().mm().db.free_count()
+            kmem::frame_ops().mm().db.free_count()
         );
     }
     // S5a: start the other harts (they only idle and count interrupts until S5c).

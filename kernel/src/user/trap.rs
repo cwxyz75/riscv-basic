@@ -1263,7 +1263,7 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
             return Ok((Some(u64::MAX), None));
         }
         let _as = klock::aslock::AsCell::hold(&aspace);
-        let mut k = kmem::frames(); // (a walk of the table reads frames: `FRAME` alone, after `AS`)
+        let mut k = kmem::frame_ops(); // (a walk of the table reads frames: `FRAME` alone, after `AS`)
         let at = aspace
             .held_ref()
             .table()

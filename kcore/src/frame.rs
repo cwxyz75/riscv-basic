@@ -49,24 +49,28 @@ pub enum FrameError {
 }
 
 /// One frame's record in the database. All-zero is a valid value (a frame with no reference), so boot memory needs no initialisation but
-/// a clear. Its words are atomic: the database writes them under `FRAME`, and the leaf allocator writes the count of a frame passing between
-/// its free lists and a per-hart cache under `PALLOC` (a frame no holder of `FRAME` can name), so no word is ever written through two
-/// references at once.
+/// a clear. Its words are atomic, and **every change of one is a compare-and-swap** (MLK1, OD315 (1)): the database changes the count of a
+/// frame leaving the allocator for its first holder (0 to 1) and of its last holder giving it back (1 to 0), a pin and an unpin, and the
+/// debug IOMMU mark, with no lock, from any hart; the leaf allocator changes the count of a frame passing between its free lists and a per-hart
+/// cache under `PALLOC` the same way. So no word is ever written through two references at once, and no holder of a lock is needed to change a
+/// record: `FRAME` is taken only by the frame ledger's audit, with the other harts paused.
 #[derive(Debug)]
 #[repr(C)]
 pub struct Record {
     /// Holders of the frame; 0 means free.
     refs: AtomicU32,
     /// Device mappings that name the frame (IOMMU6: kept in debug builds only, by `FrameDb::io_mark`; saturating), so that freeing a frame
-    /// a device can still reach is caught at the free.
+    /// a device can still reach is caught at the free. Set and cleared by compare-and-swap (MLK1): the IOMMU's map and unmap paths hold no frame
+    /// lock, so two maps of one frame on two harts each add theirs.
     io: AtomicU32,
     /// The kernel heap's run that starts at this frame (T271 PR B, KERNEL-V1-SPEC 4.2: a request above the slabs' largest class is a
     /// whole block of frames): its order plus one, 0 for any other frame. Written under `PALLOC` as the run leaves and enters the free
     /// lists (`crate::palloc::RunLeaf`), so the heap's free of a run is checked against what was handed out.
     run: AtomicU32,
     /// Pins on the frame (T323): holders that need it to stay where it is, for reclaim and the write-out path (see the module's text). Each pin holds
-    /// one of the references, so `pins <= refs` at every moment (a pin takes its reference first and drops its pin first). Written under `FRAME` (the
-    /// kernel's frame operation, `FrameSource::op_begin`); atomic because the lock-free fall of a shared count (`dec_shared`) and the leaf allocator read it.
+    /// one of the references, so `pins <= refs` at every moment (a pin takes its reference first and drops its pin first). Changed by compare-and-swap
+    /// (`unpin_count`) or a counted add after the reference is held (`pin`), from any hart, with no lock; read by the fall of a shared count
+    /// (`dec_shared`) and the leaf allocator.
     pins: AtomicU32,
 }
 
@@ -209,6 +213,18 @@ impl Record {
         }
     }
 
+    /// The compare-and-swap of a reference count from `from` to `to` that `dec` and `dec_shared` make. The negative control `fault-frame-plain-store` makes it a plain
+    /// store, which two harts dropping the last two references at once both win: the frame is then never given back (the shuttle and loom tests of
+    /// `frame_concurrency` must fail).
+    fn swap_refs(&self, from: u32, to: u32) -> Result<u32, u32> {
+        if cfg!(feature = "fault-frame-plain-store") {
+            self.refs.store(to, Ordering::Release);
+            return Ok(from);
+        }
+        self.refs
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+    }
+
     /// Drop a reference; `Ok(true)` if it was the last (the count is then 0 and the caller gives the frame back to the allocator). A
     /// compare-and-swap, as [`Record::inc`].
     fn dec(&self) -> Result<bool, FrameError> {
@@ -221,12 +237,7 @@ impl Record {
             if self.pins() >= n {
                 return Err(FrameError::Pinned);
             }
-            match self.refs.compare_exchange(
-                n,
-                n.saturating_sub(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self.swap_refs(n, n.saturating_sub(1)) {
                 Ok(_) if n == 1 => {
                     self.clear_io();
                     return Ok(true);
@@ -253,33 +264,48 @@ impl Record {
             if self.pins() >= n {
                 return Ok(false);
             }
-            match self.refs.compare_exchange(
-                n,
-                n.saturating_sub(1),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match self.swap_refs(n, n.saturating_sub(1)) {
                 Ok(_) => return Ok(true),
                 Err(now) => n = now,
             }
         }
     }
 
+    /// One more device mapping names the frame (saturating at `u32::MAX`). A compare-and-swap (MLK1): the IOMMU's map paths do not hold `FRAME`.
     fn io_mark(&self) {
-        let n = self.io.load(Ordering::Acquire);
-        self.io.store(n.saturating_add(1), Ordering::Release);
+        let mut n = self.io.load(Ordering::Acquire);
+        loop {
+            match self.io.compare_exchange(
+                n,
+                n.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(now) => n = now,
+            }
+        }
     }
 
+    /// One device mapping fewer (a saturated count stays saturated: the true count is no longer known). A compare-and-swap, as `io_mark`.
     fn io_unmark(&self) {
-        let n = self.io.load(Ordering::Acquire);
-        if n != u32::MAX {
-            self.io.store(n.saturating_sub(1), Ordering::Release);
+        let mut n = self.io.load(Ordering::Acquire);
+        while n != u32::MAX {
+            match self.io.compare_exchange(
+                n,
+                n.saturating_sub(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(now) => n = now,
+            }
         }
     }
 }
 
 /// Where the database takes its frames from and gives them back to (T271): the leaf allocator. Allocation-free, every call; the kernel's
-/// takes the leaf lock for each.
+/// takes the leaf lock (`PALLOC`) for each.
 pub trait FrameSource: Send {
     /// A block of `2^order` frames (`None`: none free).
     fn alloc(&mut self, order: usize) -> Option<Pfn>;
@@ -296,14 +322,16 @@ pub trait FrameSource: Send {
     /// The allocator's audit against `held` (is the frame in use above it?).
     fn audit(&self, held: &dyn Fn(Pfn) -> bool) -> Result<(), AuditError>;
     /// A frame operation begins: a frame is about to leave the allocator for its first holder, or its last holder is about to give it back
-    /// (T311). The kernel's memory sections take `FRAME` here, for the operation alone, unless the hart holds it already; whether this took it
-    /// (passed to [`FrameSource::op_end`]). The default takes nothing.
+    /// (T311). The kernel's memory sections keep the hart's interrupts off from here to [`FrameSource::op_end`] (MLK1: no lock; the frame ledger's
+    /// audit pauses the other harts, which stop only with interrupts on, so it never sees a frame between the allocator and its owner's count), unless
+    /// the hart is inside such an operation or a whole-run hold already; whether this began one (passed to [`FrameSource::op_end`]). The default begins
+    /// nothing.
     fn op_begin(&mut self) -> bool {
         false
     }
     /// The operation begun by [`FrameSource::op_begin`] ends, having moved `delta` frames out of the allocator (negative: back into it). With
-    /// `took`, the kernel publishes `delta` as its section's family's frames and lets `FRAME` go: the frames and their owner change in one
-    /// critical section, which the frame ledger's audit (J6) holds. The default does nothing.
+    /// `took`, the kernel publishes `delta` as its section's family's frames and lets interrupts go back as they were: the frames and their owner
+    /// change in one interrupts-off stretch, which the frame ledger's audit (J6) holds. The default does nothing.
     fn op_end(&mut self, took: bool, delta: i64) {
         let _ = (took, delta);
     }
@@ -471,8 +499,9 @@ impl FrameDb {
     }
 
     /// Another database over the same records and ranges with its own way to the allocator, `source` (T311: the kernel's memory sessions each
-    /// have one, whose frame operations take `FRAME` for themselves and publish what they move). Every view sees the same counts: the records are
-    /// atomics, and the allocator is the same leaf behind its own lock. `None` for a database that owns its ranges or records (the host's own).
+    /// have one, whose frame operations keep interrupts off and publish what they move; MLK1: every hart has its own views and none takes a lock for
+    /// a record). Every view sees the same counts: the records are atomics changed by compare-and-swap, and the allocator is the same leaf behind its
+    /// own lock. `None` for a database that owns its ranges or records (the host's own).
     pub fn view(&self, source: Box<dyn FrameSource>) -> Option<FrameDb> {
         match (&self.spans, &self.records) {
             (Spans::Shared(spans), Records::Shared(records)) => Some(FrameDb {
@@ -545,7 +574,7 @@ impl FrameDb {
     }
 
     /// Hold the frame operation open across work of the caller's own (T311): the frames it takes and gives back meanwhile, and what it counts
-    /// of them, change in one critical section (the kernel's: `FRAME`, for a section's page tables, built or pruned and counted at once), and
+    /// of them, change in one interrupts-off stretch (the kernel's, for a section's page tables, built or pruned and counted at once), and
     /// none of them is published as a family's. Whether this took it, for [`FrameDb::frames_release`].
     pub fn frames_hold(&mut self) -> bool {
         self.source.get_mut().op_begin()
@@ -626,7 +655,7 @@ impl FrameDb {
     }
 
     /// Pin an allocated frame (T323): it takes a reference and a pin, and the frame stays where it is, allocated, until the matching [`FrameDb::unpin`],
-    /// whatever its other holders do. Under the frame operation (`FRAME` in the kernel). `NotAllocated` for a free frame, `NotManaged` outside the ranges,
+    /// whatever its other holders do. Under the frame operation (interrupts off in the kernel; no lock). `NotAllocated` for a free frame, `NotManaged` outside the ranges,
     /// `Overflow` at 2^32 - 1 references.
     pub fn pin(&mut self, pfn: Pfn) -> Result<(), FrameError> {
         let FrameDb {
@@ -646,7 +675,7 @@ impl FrameDb {
     /// the frame has no pin (the pins must balance), `NotManaged` outside the ranges.
     pub fn unpin(&mut self, pfn: Pfn) -> Result<bool, FrameError> {
         {
-            // (the pin count goes down under the frame operation like every change of a count; the reference it held goes by `dec`, which takes it itself)
+            // (the pin count goes down under the frame operation like every change of a count (a compare-and-swap); the reference it held goes by `dec`, which takes it itself)
             let FrameDb {
                 spans,
                 records,
