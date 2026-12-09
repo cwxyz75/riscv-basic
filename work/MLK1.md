@@ -7,7 +7,7 @@ horizon: long
 complexity: H
 change_risk: H
 epic: mem-locks
-blocked_by: [LGS0]
+blocked_by: []
 refs: [MLK0, OD315, FC1, M1, M3, T271, KERNEL-V1-SPEC, docs/prompts/sync-scale.md]
 ---
 
