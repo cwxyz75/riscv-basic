@@ -292,6 +292,11 @@ pub struct PerHart {
     /// The handle-table cell of that process (null: none; OSP4 part 3): the hot calls with no `OBJ0` (`user::hot`) take the caller's `HT` through it.
     /// Written beside `cur_as` (`publish_running`, `activate_current_quiet`); valid while this hart runs a thread of the process, as `cur_as` is.
     pub cur_ht: core::sync::atomic::AtomicPtr<klock::htcell::HtCell>,
+    /// A hot call began on this hart's quiet path, **slept** (so the thread may have left the hart and come back to this one, or have woken on this one after another
+    /// thread's process was published here and torn down), and fell back to the full path (MLK follow-up, smoke run 48292281023): `cur_as`, `cur_ht` and
+    /// `attention_seen` are then another thread's, or a freed process's, so the full call must not read them (`user::syscall_entry_epoch`, `running_growth`).
+    /// Set by `hot::hot_syscall_inner` as it returns false, read by the trap handler's full path and taken at the start of the call (`user::user_syscall`).
+    pub quiet_moved: AtomicBool,
     /// The answer the hot calls on this hart collect into (OSP4 part 3, `user::hot`): taken out by a call before its locks and put back after (a call
     /// that sleeps keeps it, and the next call here makes another), so a call never shares one.
     pub hot_ans: AnswerCell,
@@ -567,6 +572,7 @@ impl PerHart {
             cur_lib_end: AtomicU64::new(0),
             cur_as: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             cur_ht: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            quiet_moved: AtomicBool::new(false),
             hot_ans: AnswerCell::new(),
             irq_ans: AnswerCell::new(),
             obj_hold_max: AtomicU64::new(0),

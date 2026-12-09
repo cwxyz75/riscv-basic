@@ -678,8 +678,11 @@ fn trap_handler_inner(frame: &mut TrapFrame) {
         // `user::return_tail`)
         crate::fp::entry_save(frame);
         // (KSC2: a `futex_wait` that began on the quiet path may have slept and woken on another hart, whose `cur_as` and `attention_seen` belong to another
-        // thread: its tail takes the full path, which is where the call that did not finish quietly ends anyway)
-        let entry_epoch = if frame.arg(17) as usize == abi::syscall::FUTEX_WAIT {
+        // thread: its tail takes the full path, which is where the call that did not finish quietly ends anyway. So does a hot call that slept and fell back,
+        // `user::quiet_call_moved`: the hart's published process may be gone)
+        let entry_epoch = if frame.arg(17) as usize == abi::syscall::FUTEX_WAIT
+            || crate::user::quiet_call_moved()
+        {
             None
         } else {
             crate::user::syscall_entry_epoch()

@@ -231,6 +231,12 @@ fn hot_syscall_inner(frame: &mut crate::trap::TrapFrame) -> bool {
     let done = match out {
         Out::Fallback => {
             give_answer(ans);
+            // (a call that slept before it fell back, or was switched anywhere in it, leaves this hart's `cur_as`, `cur_ht` and `attention_seen` those of whatever it
+            // published last, a process that may be gone: the full path that makes the call again from the start must not read them, `user::quiet_call_moved`)
+            let me = crate::percpu::this();
+            if cx.moved || me.cur_pid.load(Ordering::Relaxed) != cx.pid {
+                me.quiet_moved.store(true, Ordering::Relaxed);
+            }
             return false;
         }
         Out::Done(r) => r,
