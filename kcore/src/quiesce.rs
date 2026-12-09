@@ -71,7 +71,8 @@ impl Gate {
 
     /// Stop the harts `0..harts` other than `me` that are `online`, sending each `send(i)` (the message that makes it call [`Gate::park`]); on return
     /// every one has acknowledged (or gone offline) and stays stopped until [`Gate::end`]. `ack(i)` is hart `i`'s acknowledgement. The caller holds no
-    /// lock another hart could wait for with its interrupts off, and has its own interrupts off.
+    /// lock another hart could wait for with its interrupts off, and has its own interrupts off. `watch` is called on each turn of a wait (the kernel's deadlock
+    /// detector: it counts the turns and reports a hart that waits too long).
     pub fn begin<'a>(
         &self,
         me: usize,
@@ -79,7 +80,14 @@ impl Gate {
         ack: &dyn Fn(usize) -> &'a AtomicU64,
         online: &dyn Fn(usize) -> bool,
         send: &dyn Fn(usize),
+        watch: &dyn Fn(&mut u64, &str),
     ) {
+        // (a stop inside a stop on one hart would wait for itself for ever: refused loudly)
+        assert!(
+            self.owner.load(Ordering::SeqCst) != me,
+            "a hart stopping the others, stopping them again"
+        );
+        let mut spins = 0u64;
         // (the right to stop them: one hart at a time; a hart that waits for it stops itself for the one that has it)
         while self
             .owner
@@ -88,16 +96,27 @@ impl Gate {
         {
             self.park(ack(me));
             spin_loop();
+            watch(&mut spins, "the right to stop the other harts");
         }
         // (the hold before the generation: a hart that reads the new generation is already held, so it cannot acknowledge it and go on)
-        self.hold.store(true, Ordering::SeqCst);
-        let g = self
-            .generation
-            .fetch_add(1, Ordering::SeqCst)
-            .wrapping_add(1);
-        self.wait(me, harts, g, ack, online, send);
+        // (negative control `fault-quiesce-generation-first`: the order the first version had)
+        let g = if cfg!(feature = "fault-quiesce-generation-first") {
+            let g = self
+                .generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1);
+            self.hold.store(true, Ordering::SeqCst);
+            g
+        } else {
+            self.hold.store(true, Ordering::SeqCst);
+            self.generation
+                .fetch_add(1, Ordering::SeqCst)
+                .wrapping_add(1)
+        };
+        self.wait(me, harts, g, ack, online, send, watch);
     }
 
+    #[allow(clippy::too_many_arguments)] // (the arguments of `begin`, passed on, and the generation)
     fn wait<'a>(
         &self,
         me: usize,
@@ -106,6 +125,7 @@ impl Gate {
         ack: &dyn Fn(usize) -> &'a AtomicU64,
         online: &dyn Fn(usize) -> bool,
         send: &dyn Fn(usize),
+        watch: &dyn Fn(&mut u64, &str),
     ) {
         fence(Ordering::SeqCst);
         for i in (0..harts).filter(|&i| i != me && online(i)) {
@@ -117,8 +137,13 @@ impl Gate {
         }
         for i in (0..harts).filter(|&i| i != me && online(i)) {
             // (a hart that went offline after the first look is no longer waited for)
+            let mut spins = 0u64;
             while ack(i).load(Ordering::SeqCst) != g && online(i) {
                 spin_loop();
+                watch(
+                    &mut spins,
+                    "a hart asked to stop for the frame ledger's audit",
+                );
             }
         }
     }

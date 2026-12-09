@@ -61,6 +61,7 @@ impl World {
             &|i| &self.acks[i],
             &|i| self.online[i].load(Ordering::SeqCst),
             &|i| self.pending[i].store(true, Ordering::SeqCst),
+            &|_, _| {},
         );
         for _ in 0..2 {
             for i in (0..self.harts).filter(|&i| i != h) {
@@ -181,13 +182,30 @@ fn check(f: fn()) {
 
 #[cfg(shuttle)]
 fn check(f: fn()) {
-    shuttle::check_pct(f, 20000, 4);
+    shuttle::check_random(f, 20000);
 }
+
+/// A fixed seed, so a run (and the negative control's) does not depend on the luck of the draw: the three-hart race of the hold and the generation is
+/// found by about a million random schedules, so that test has a million and a half.
+#[cfg(shuttle)]
+fn check_long(f: fn()) {
+    use shuttle::scheduler::RandomScheduler;
+    let runner = shuttle::Runner::new(
+        RandomScheduler::new_from_seed(SEED, LONG_RUNS),
+        shuttle::Config::default(),
+    );
+    runner.run(f);
+}
+
+#[cfg(shuttle)]
+const SEED: u64 = 1;
+#[cfg(shuttle)]
+const LONG_RUNS: usize = 1_500_000;
 
 #[cfg(shuttle)]
 #[test]
 fn two_stoppers_and_a_worker_never_meet_a_hart_in_a_section() {
-    check(two_stoppers_and_a_worker);
+    check_long(two_stoppers_and_a_worker);
 }
 
 #[test]

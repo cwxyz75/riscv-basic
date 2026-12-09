@@ -69,6 +69,10 @@ pub fn stop_others() -> Stopped {
         "the other harts are stopped by a hart that holds the object lock or the ledger's gate"
     );
     let was = crate::irq::save_and_disable();
+    debug_assert!(
+        percpu::this().held.with(|h| h.is_empty()),
+        "the other harts are stopped by a hart that holds a lock"
+    );
     let h = me();
     GATE.begin(
         h,
@@ -76,6 +80,7 @@ pub fn stop_others() -> Stopped {
         &|i| ACKS.get(i),
         &|i| percpu::hart(i).online.load(Ordering::SeqCst),
         &|i| crate::smp::send_ipi(i, percpu::IPI_PAUSE),
+        &|spins, what| crate::bkl::gate_watchdog(spins, what),
     );
     Stopped { was }
 }
