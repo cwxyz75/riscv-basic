@@ -275,6 +275,10 @@ fn cleanup_due(s: &UserState) -> bool {
 }
 
 fn notify_held() {
+    // (LA1, smoke run 48301462377: the cleaning is other calls' deferred work, run on whichever call is current: a process's teardown or kill (`PI` among its takes), a pager's reaping, the wakes of its waiters. It is counted under its own path, as the other tails' drains are, not under the call's:
+    // a call of `syscall_special`'s list that made no donation took `PI` on `PORT_BIND` and on `CHANNEL_CREATE`, each a row of its own. The heap's safe point
+    // below stays on the call's path)
+    let was = crate::census::enter_off(crate::census::path::CALL_TAIL_DRAIN);
     cleanup_dead();
     // (MM9) a pager whose request channel lost its reader is dead: the waits for its pages fail
     any_state(|s| {
@@ -283,6 +287,7 @@ fn notify_held() {
         ksys::pager::reap_closed_channels(s, &mut mem)
     });
     super::waits::wake_pager_waiters();
+    crate::census::set_path_off(was);
     // the safe point where the kernel heap may grow (heap.rs)
     crate::heap::service();
 }

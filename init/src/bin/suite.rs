@@ -15993,6 +15993,18 @@ extern "C" fn intr_worker(arg: usize) -> ! {
             sys::port_wait(h, u64::MAX).status as u32,
             0,
         ),
+        10 => {
+            // (a thread's first blocking call is the full path's, which makes the thread known to the observers (`waits::admit_caller`); only the calls after
+            // it sleep on the quiet path, so this one, which times out, comes first and the wait that the interrupt ends is the second)
+            let first = sys::object_wait(h, 1 << 24, sys::clock_get() + 30).status as u32;
+            INTR_R2.store(first, Ordering::SeqCst);
+            INTR_WORD.store(1, Ordering::SeqCst); // (admitted: the interrupt may come now)
+            (
+                sys::object_wait(h, 1 << 24, u64::MAX).status as u32,
+                first,
+                0,
+            )
+        }
         _ => (
             sys::object_wait(h, 1 << 24, u64::MAX).status as u32,
             // the flag was taken once: the next wait blocks, and times out
@@ -16008,6 +16020,12 @@ extern "C" fn intr_worker(arg: usize) -> ! {
 
 /// Start the worker `kind`, wait until it is (about to be) blocked, interrupt it and wait for its end.
 fn intr_run(kind: usize, interrupt_first: bool) -> Result<u32, Detail> {
+    intr_run_with(kind, interrupt_first, 0)
+}
+
+/// `intr_run`, with `churn` child processes started and ended while the worker is blocked (so that this hart, and the others, publish and then tear
+/// down other processes between the worker's sleep and its wake).
+fn intr_run_with(kind: usize, interrupt_first: bool, churn: usize) -> Result<u32, Detail> {
     intr_reset();
     let t = new_thread(intr_worker, kind)?;
     while INTR_STARTED.load(Ordering::SeqCst) == 0 {
@@ -16023,7 +16041,24 @@ fn intr_run(kind: usize, interrupt_first: bool) -> Result<u32, Detail> {
         INTR_GO.store(1, Ordering::SeqCst);
     } else {
         INTR_GO.store(1, Ordering::SeqCst);
+        if kind == 10 {
+            // (the worker's first, timed wait is over before anything is done: an interrupt that ended that wait would leave the second one blocked for ever)
+            let t0 = sys::clock_get();
+            while INTR_WORD.load(Ordering::SeqCst) == 0 {
+                ensure!(
+                    sys::clock_get() < t0 + 2000,
+                    "the worker's first wait ended"
+                );
+                sys::thread_yield();
+            }
+        }
         nap_ticks(15); // (let it reach its wait)
+        for _ in 0..churn {
+            let (p, mine) = launch(8)?;
+            wait_ended(p, 500)?;
+            sys::handle_close(mine);
+            sys::handle_close(p);
+        }
         ensure_eq!(
             st(sys::thread_interrupt(t)),
             Some(S::Ok),
@@ -16038,28 +16073,40 @@ fn intr_run(kind: usize, interrupt_first: bool) -> Result<u32, Detail> {
 
 fn thread_interrupt_ends_an_object_wait() -> Outcome {
     INTR_H.store(event()?, Ordering::SeqCst);
-    // (MLK follow-up, smoke run 48292281023: the wait sleeps on the quiet path, the interrupt ends the sleep, and the call is made again from the start on the full
-    // path, which must not read the record the hart published for whatever ran on it before the sleep, a process that may be gone: the kernel marks the hart
-    // for that call, and `debug_stat` 356 counts the calls it marked)
-    // (the wait is a hot call only while no gate of the quiet path is up (a thread interrupt pending anywhere, a suspended thread, a notice owed), so a few tries: each
-    // must end INTERRUPTED; a try in which the call fell back to the full path (`debug_stat` 339) must have been counted by 356, since it had slept)
-    let mut fell_any = 0;
+    ensure_eq!(
+        intr_run(0, false)?,
+        INTERRUPTED,
+        "an object_wait returns INTERRUPTED"
+    );
+    Ok(())
+}
+
+/// (MLK follow-up, smoke runs 48292281023 and 48301462377) A wait that sleeps on the quiet path (a hot call: no gate of it up, and the thread already known to
+/// the observers) and is ended by an interrupt is made again from the start on the full path. By then the hart may have run, and torn down, other processes,
+/// and its `cur_as`, `cur_ht` and `attention_seen` are theirs: the full call must read none of them, so the kernel marks the hart for that call
+/// (`PerHart::quiet_moved`), and `debug_stat` 356 counts the calls it marked. Children are started and ended while the worker sleeps, so that the harts publish and
+/// free other processes in between (without the mark, a hart's published record of a freed process was read for its handle table's growth). The wait is hot only while
+/// no gate of the quiet path is up (a thread interrupt pending anywhere, a suspended thread, a notice owed), so the tries are several: each must end INTERRUPTED,
+/// and one of them must have taken the quiet sleep and then the marked full call. The calls of this thread that fall back on entry (its own wait for the
+/// worker, with the interrupt still pending) slept on no quiet path and are not counted by 356, which is why 339 is no measure of it.
+fn thread_interrupt_after_a_quiet_sleep_marks_the_full_call() -> Outcome {
+    INTR_H.store(event()?, Ordering::SeqCst);
+    let mut marked = 0;
     for _ in 0..10 {
-        let (fell, slept) = (sys::debug_stat(339), sys::debug_stat(356));
+        let before = sys::debug_stat(356);
         ensure_eq!(
-            intr_run(0, false)?,
+            intr_run_with(10, false, 3)?,
             INTERRUPTED,
-            "an object_wait returns INTERRUPTED"
+            "an object_wait that slept on the quiet path returns INTERRUPTED"
         );
-        let (fell, slept) = (sys::debug_stat(339) - fell, sys::debug_stat(356) - slept);
-        if slept > 0 {
+        marked += sys::debug_stat(356) - before;
+        if marked > 0 {
             return Ok(());
         }
-        fell_any += fell;
     }
     ensure!(
-        fell_any == 0,
-        "{fell_any} hot calls fell back to the full path in ten tries and none of them was counted as a call that slept first"
+        marked > 0,
+        "no wait of ten tries slept on the quiet path and fell back to the full one with the mark"
     );
     Ok(())
 }
@@ -45868,6 +45915,10 @@ pub fn app_main() -> i32 {
         (
             "thread_interrupt_ends_an_object_wait",
             thread_interrupt_ends_an_object_wait,
+        ),
+        (
+            "thread_interrupt_after_a_quiet_sleep_marks_the_full_call",
+            thread_interrupt_after_a_quiet_sleep_marks_the_full_call,
         ),
         (
             "thread_interrupt_ends_a_port_wait",
