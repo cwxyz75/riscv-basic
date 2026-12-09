@@ -439,6 +439,16 @@ impl Queue {
         self.head.load(Ordering::SeqCst) == 0
     }
 
+    /// [`Queue::push`], and when it queued the family the queue's hint is raised (`SeqCst`, after the push: a consumer that lowers it and then looks at the queue,
+    /// [`lower_and_look`], finds the family or leaves the hint up).
+    pub fn push_hinted<T: Fam>(&self, c: &T, q: usize, hint: &AtomicBool) -> bool {
+        let pushed = self.push(c, q);
+        if pushed {
+            let _ = hint.swap(true, Ordering::SeqCst);
+        }
+        pushed
+    }
+
     /// Queue `c` as queue number `q` unless it is on it already (its flag): true when this call pushed it. The queue's membership is a pin on the cell,
     /// handed to the consumer that pops it. The caller holds a pin on `c` or the family's lock, so the family cannot have gone.
     pub fn push<T: Fam>(&self, c: &T, q: usize) -> bool {
@@ -471,9 +481,48 @@ impl Queue {
     }
 }
 
+/// (The hint's changes are read-modify-writes: they are then ordered with each other on the hint in the model checkers, whose plain `SeqCst` stores are not.)
+///
+/// A consumer that found its queue empty: the hint is lowered and then the queue looked at again, so a family pushed meanwhile (its push, then its raising of the
+/// hint, are both after the look, or the look sees the push) is not left with the hint down. (The negative control `fault-famtab-hint-order` looks first and lowers
+/// after, which loses a push that lands between.)
+pub fn lower_and_look(hint: &AtomicBool, q: &Queue) {
+    if cfg!(feature = "fault-famtab-hint-order") {
+        if q.is_empty() {
+            let _ = hint.swap(false, Ordering::SeqCst);
+        }
+        return;
+    }
+    let _ = hint.swap(false, Ordering::SeqCst);
+    if !q.is_empty() {
+        let _ = hint.swap(true, Ordering::SeqCst);
+    }
+}
+
+/// `places` places of families that went while queued (their cells are dead and wait on a queue): counted, then the hint raised, so the consumer that lowers the
+/// hint and then reads the count ([`idle_look`]) sees them or leaves the hint up.
+pub fn note_dead(dead: &AtomicUsize, places: usize, hint: &AtomicBool) {
+    dead.fetch_add(places, Ordering::SeqCst);
+    let _ = hint.swap(true, Ordering::SeqCst);
+}
+
+/// A consumer with nothing to serve on queue `q`: [`lower_and_look`] at it, and the count of dead places it may then deal with (what [`note_dead`] counted and
+/// no scrub has taken off). A count seen here is the consumer's to act on; a death after the read raises the hint again.
+pub fn idle_look(hint: &AtomicBool, q: &Queue, dead: &AtomicUsize) -> usize {
+    if cfg!(feature = "fault-famtab-hint-order") {
+        let d = dead.load(Ordering::SeqCst);
+        lower_and_look(hint, q);
+        return d;
+    }
+    lower_and_look(hint, q);
+    dead.load(Ordering::SeqCst)
+}
+
 /// A queue's consumer side: the cells taken off the stack and not yet served, first in, first out. Kept under the consumers' own lock.
 pub struct Private {
     head: usize,
+    tail: usize,
+    len: usize,
 }
 
 impl Default for Private {
@@ -485,7 +534,11 @@ impl Default for Private {
 impl Private {
     /// Nothing taken.
     pub const fn new() -> Private {
-        Private { head: 0 }
+        Private {
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
     }
 
     /// Is nothing taken and not yet served?
@@ -493,15 +546,22 @@ impl Private {
         self.head == 0
     }
 
-    /// Take the whole stack now, after what was taken before (first in, first out), without serving any cell: every cell's place is then in the private list.
+    /// How many cells are taken and not yet served.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Take the whole stack of `src` now, behind what was taken before, without serving any cell. Work in the cells newly pushed only.
     ///
     /// # Safety
     /// Every cell on `src` was pushed as queue `q` of a `T`.
     pub unsafe fn take_all<T: Fam>(&mut self, src: &Queue, q: usize) {
         let mut n = src.head.swap(0, Ordering::SeqCst);
         let mut rev = 0usize;
-        let mut steps = 0usize;
-        while n != 0 && steps <= MAX_FAMILIES {
+        let mut last = 0usize;
+        let mut count = 0usize;
+        // (bounded: a chain longer than the most families is a cycle, which only a family queued twice makes)
+        while n != 0 && count <= MAX_FAMILIES {
             // SAFETY: the caller's promise; the cell holds a pin for its place on the queue.
             let c = unsafe { &*(n as *const T) };
             let Some(next) = c.hdr().next.get(q) else {
@@ -509,65 +569,79 @@ impl Private {
             };
             let nx = next.load(Ordering::Relaxed);
             next.store(rev, Ordering::Relaxed);
+            if rev == 0 {
+                last = n;
+            }
             rev = n;
             n = nx;
-            steps = steps.saturating_add(1);
+            count = count.saturating_add(1);
+        }
+        if rev == 0 {
+            return;
         }
         if self.head == 0 {
             self.head = rev;
+        } else {
+            self.link_after_tail::<T>(q, rev);
+        }
+        self.tail = last;
+        self.len = self.len.saturating_add(count);
+    }
+
+    /// Link `val` after the tail cell.
+    fn link_after_tail<T: Fam>(&self, q: usize, val: usize) {
+        if self.tail == 0 {
             return;
         }
-        // (behind the cells already here)
-        let mut t = self.head;
-        for _ in 0..=MAX_FAMILIES {
-            // SAFETY: as above.
-            let c = unsafe { &*(t as *const T) };
-            let Some(next) = c.hdr().next.get(q) else {
-                return;
-            };
-            let nx = next.load(Ordering::Relaxed);
-            if nx == 0 {
-                next.store(rev, Ordering::Relaxed);
-                return;
-            }
-            t = nx;
+        // SAFETY: the tail is a cell of this list, which holds a pin for its place (the callers' promise).
+        let c = unsafe { &*(self.tail as *const T) };
+        if let Some(next) = c.hdr().next.get(q) {
+            next.store(val, Ordering::Relaxed);
         }
     }
 
-    /// Take out of the private list the cells that are dead, handing each one's place (a pin) to `give`. A live cell keeps its place and its flag, so a family
-    /// that dies right after the look still finds itself queued.
+    /// Look at up to `budget` cells from the front of the list: a dead one is taken out and its place (a pin) handed to `give`, a live one goes to the back
+    /// (its flag is not touched, so a family that dies right after still finds itself queued). Never more than the list's length, so a full turn visits each
+    /// cell once; the order is the same after a full turn. Returns the cells looked at.
     ///
     /// # Safety
     /// Every cell here was pushed as queue `q` of a `T`.
-    pub unsafe fn unlink_dead<T: Fam>(&mut self, q: usize, mut give: impl FnMut(usize)) {
-        let mut prev = 0usize;
-        let mut cur = self.head;
-        let mut steps = 0usize;
-        while cur != 0 && steps <= MAX_FAMILIES {
-            steps = steps.saturating_add(1);
+    pub unsafe fn rotate_dead<T: Fam>(
+        &mut self,
+        q: usize,
+        budget: usize,
+        mut give: impl FnMut(usize),
+    ) -> usize {
+        let todo = budget.min(self.len);
+        let mut seen = 0usize;
+        while seen < todo && self.head != 0 {
+            seen = seen.saturating_add(1);
+            let a = self.head;
             // SAFETY: the caller's promise.
-            let c = unsafe { &*(cur as *const T) };
+            let c = unsafe { &*(a as *const T) };
             let Some(next) = c.hdr().next.get(q) else {
-                return;
+                break;
             };
-            let nx = next.load(Ordering::Relaxed);
-            if c.hdr().is_dead() {
-                if prev == 0 {
-                    self.head = nx;
-                } else {
-                    // SAFETY: `prev` is a cell of this list.
-                    let p = unsafe { &*(prev as *const T) };
-                    if let Some(pn) = p.hdr().next.get(q) {
-                        pn.store(nx, Ordering::Relaxed);
-                    }
-                }
-                next.store(0, Ordering::Relaxed);
-                give(cur);
-            } else {
-                prev = cur;
+            self.head = next.load(Ordering::Relaxed);
+            next.store(0, Ordering::Relaxed);
+            if self.head == 0 {
+                self.tail = 0;
             }
-            cur = nx;
+            self.len = self.len.saturating_sub(1);
+            if c.hdr().is_dead() {
+                give(a);
+            } else {
+                // (to the back)
+                if self.head == 0 {
+                    self.head = a;
+                } else {
+                    self.link_after_tail::<T>(q, a);
+                }
+                self.tail = a;
+                self.len = self.len.saturating_add(1);
+            }
         }
+        seen
     }
 
     /// The next cell of queue `q`: from what was taken before, else the whole stack taken at once and turned round. The cell's flag is cleared (it may
@@ -577,21 +651,8 @@ impl Private {
     /// Every cell on `src` was pushed as queue `q` of a `T`.
     pub unsafe fn pop<T: Fam>(&mut self, src: &Queue, q: usize) -> Option<usize> {
         if self.head == 0 {
-            let mut n = src.head.swap(0, Ordering::SeqCst);
-            let mut rev = 0usize;
-            // (bounded: a chain longer than the most families is a cycle, which only a family queued twice makes)
-            let mut steps = 0usize;
-            while n != 0 && steps <= MAX_FAMILIES {
-                // SAFETY: the caller's promise; the cell holds a pin for its place on the queue.
-                let c = unsafe { &*(n as *const T) };
-                let next = c.hdr().next.get(q)?;
-                let nx = next.load(Ordering::Relaxed);
-                next.store(rev, Ordering::Relaxed);
-                rev = n;
-                n = nx;
-                steps = steps.saturating_add(1);
-            }
-            self.head = rev;
+            // SAFETY: the caller's promise.
+            unsafe { self.take_all::<T>(src, q) };
         }
         let a = self.head;
         if a == 0 {
@@ -601,9 +662,63 @@ impl Private {
         let c = unsafe { &*(a as *const T) };
         let next = c.hdr().next.get(q)?;
         self.head = next.load(Ordering::Relaxed);
+        if self.head == 0 {
+            self.tail = 0;
+        }
+        self.len = self.len.saturating_sub(1);
         next.store(0, Ordering::Relaxed);
         // (a read-modify-write, like the pusher's swap, so that the two are ordered on the flag, which a plain store is not in the model checkers)
         c.hdr().queued.get(q)?.swap(false, Ordering::AcqRel);
         Some(a)
+    }
+}
+
+#[cfg(all(test, not(any(loom, shuttle))))]
+mod tests {
+    use super::*;
+
+    struct C(Hdr);
+    impl Fam for C {
+        fn hdr(&self) -> &Hdr {
+            &self.0
+        }
+    }
+
+    /// The sweep of dead places (MLK3 follow-up): a budget bounds each call, a full turn visits each cell once, the dead are taken out, the live keep their
+    /// order and their flags, and the length and the tail stay right (a push after a sweep lands behind the live ones).
+    #[test]
+    fn a_sweep_in_steps_takes_out_the_dead_and_keeps_the_order() {
+        let cells: Vec<Box<C>> = (1..=300u32).map(|t| Box::new(C(Hdr::new(t, 1)))).collect();
+        let q = Queue::new();
+        for c in &cells {
+            assert!(q.push(&**c, 0));
+        }
+        for c in cells.iter().skip(1).step_by(2) {
+            c.hdr().kill();
+        }
+        let mut p = Private::new();
+        // SAFETY: every cell was pushed as queue 0 of a `C`.
+        unsafe { p.take_all::<C>(&q, 0) };
+        assert_eq!(p.len(), 300);
+        let (mut left, mut given, mut calls) = (p.len(), 0usize, 0);
+        while left > 0 {
+            // SAFETY: as above.
+            let n = unsafe { p.rotate_dead::<C>(0, 100, |_| given += 1) };
+            assert!(n <= 100 && n > 0);
+            left -= n;
+            calls += 1;
+        }
+        assert_eq!((calls, given, p.len()), (3, 150, 150));
+        // a push after the sweep goes behind the live ones
+        let extra = Box::new(C(Hdr::new(999, 1)));
+        assert!(q.push(&*extra, 0));
+        let mut order = Vec::new();
+        // SAFETY: as above.
+        while let Some(a) = unsafe { p.pop::<C>(&q, 0) } {
+            // SAFETY: the address of a cell above, alive.
+            order.push(unsafe { &*(a as *const C) }.0.tag());
+        }
+        let want: Vec<u32> = (1..=300u32).step_by(2).chain([999]).collect();
+        assert_eq!(order, want);
     }
 }
