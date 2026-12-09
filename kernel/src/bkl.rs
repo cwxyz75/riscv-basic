@@ -688,5 +688,10 @@ pub fn switch_point(what: &'static str) {
     // runs without the big lock does when it asks `released`, is not inside one, and its record may not be read from a thread that can move)
     if !crate::irq::enabled() {
         percpu::this().held.with(|h| h.switch_point(what));
+        // (MLK1: a frame operation or guard is no lock the held set sees, and is what `FRAME` was: no switch inside it)
+        debug_assert!(
+            !crate::kmem::frame_ops_held(),
+            "a switch point inside a frame operation"
+        );
     }
 }

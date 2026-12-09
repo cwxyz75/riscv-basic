@@ -85,6 +85,7 @@ pub mod pause;
 pub mod pifutex;
 pub mod powerseq;
 pub mod pressure;
+pub mod quiesce;
 pub mod ranon;
 pub mod reclaim;
 pub mod sched;

@@ -3082,6 +3082,28 @@ fn a_fault_on_committed_memory_takes_no_jobs() -> Outcome {
             0,
             "takes of FRAME by a first touch of committed memory"
         );
+        // (and the touch did make its frames, which a count of takes no longer shows: each window's byte is in the VMO, which holds it only in a frame it was
+        // given, and the frame ledger's audit, which counts the frames the family published, balances)
+        ensure!(next > 0, "the first touch ran at least once");
+        for w in 0..next {
+            let mut back = [0u8; 1];
+            ensure_eq!(
+                st(sys::vmo_read(
+                    fresh,
+                    w * WINDOW * 4096,
+                    back.as_mut_ptr(),
+                    1
+                )),
+                Some(S::Ok),
+                "read back the first touch of window {w}"
+            );
+            ensure_eq!(
+                back[0],
+                4,
+                "the byte written by the first touch of window {w}"
+            );
+        }
+        ensure_eq!(sys::debug_stat(230), 0, "the audit after the first touches");
         let _ = sys::process_unmap(me, at);
         Ok(())
     });

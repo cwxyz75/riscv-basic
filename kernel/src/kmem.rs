@@ -1205,6 +1205,12 @@ pub fn frame_ops() -> Frames {
     }
 }
 
+/// This hart is inside a frame operation, a whole-run hold or a frame guard (MLK1: what `FRAME` held was before): the lock-order checks (`bkl::switch_point`,
+/// `irq::window`) refuse a switch or a window there, as they did with `FRAME` held. The caller's interrupts are off (the hart is its own).
+pub(crate) fn frame_ops_held() -> bool {
+    op_slot().depth.load(Ordering::Relaxed) != 0 || plain_slot().claimed.load(Ordering::Relaxed)
+}
+
 /// The frames the leaf has free (under the leaf's own lock).
 pub fn leaf_free_count() -> usize {
     KernelLeaf.free_count()

@@ -83,6 +83,10 @@ pub fn window() {
         crate::bkl::switch_point("irq::window");
         debug_assert!(!crate::bkl::holds(), "irq::window with the big lock held");
         debug_assert!(
+            !crate::kmem::frame_ops_held(),
+            "irq::window inside a frame operation (interrupts must stay off to its end)"
+        );
+        debug_assert!(
             me.held.with(|h| h.is_empty()),
             "irq::window with a lock held"
         );

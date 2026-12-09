@@ -267,7 +267,7 @@ pub fn caught_poison() -> Option<usize> {
 }
 
 /// The machine side of the slot set for a stack being handed out: map fresh frames into a slot (the caller is inside the ledger's gate and holds the slot lock; this
-/// takes `KPT`, then `FRAME` for each step).
+/// takes `KPT`, then the frame guard (no lock) for each step).
 struct Map;
 
 impl SlotPages for Map {
@@ -350,8 +350,8 @@ fn map_slot(slot: u32, frames: &[u64; PAGES as usize]) -> bool {
 }
 
 /// The machine side of a trim (the caller is inside the ledger's gate and holds the slot lock): unmap a free slot's pages under `KPT`, keeping the frames in hand;
-/// flush this hart and every other online one; then, under `KPT` and `FRAME`, free the frames and tell the job ledger
-/// (`Jobs::set_stack_frames`) in one section, so the frame ledger's audit (which shuts the ledger's gate and holds `KPT` and `FRAME`) reads the frames in hand as
+/// flush this hart and every other online one; then, under `KPT` and the frame guard, free the frames and tell the job ledger
+/// (`Jobs::set_stack_frames`) in one section, so the frame ledger's audit (which stops the other harts, shuts the ledger's gate and holds `KPT` and `FRAME`) reads the frames in hand as
 /// the slots' until they are free.
 struct Trim<'j> {
     jobs: &'j kcore::job::Jobs,
@@ -533,7 +533,7 @@ pub fn needs_trim() -> bool {
 
 /// One trim (OD210; SCHED-SMP-SPEC 3.10 as amended on 2026-11-30): at most `TRIM_BATCH` free slots past the mark are unmapped under `KPT`, every
 /// other online hart is flushed, and only then are their frames freed (TLB2). Returns how many. Called at a safe point with no lock held (X3,
-/// X7: the idle loop); enters the ledger's gate and the slot lock for the whole batch, `KPT` and `FRAME` inside them for each step (K5), and never runs
+/// X7: the idle loop); enters the ledger's gate and the slot lock for the whole batch, `KPT` and the frame guard inside them for each step (K5), and never runs
 /// from `KStack::drop` (the reap's tail, with interrupts off: a shootdown waits for the other harts).
 pub fn trim() -> usize {
     let mut jobs_g = crate::kmem::jobs();
