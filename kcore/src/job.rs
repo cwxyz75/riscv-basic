@@ -604,7 +604,7 @@ impl JobsAt for Jobs {
     fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
         // (the host's order oracle: `f` stands inside the kernel's ledger gate, which sits at `JOB`'s place in the order: nothing before it but
         // `OBJ0` is taken inside it, and it is not entered under `IOMMU` or `FRAME`, `crate::order`)
-        crate::order::check_take(crate::order::After::Job);
+        crate::order::check_gate();
         let _h = crate::order::hold(crate::order::After::Job);
         f(self)
     }
@@ -632,7 +632,7 @@ impl JobsAt for &Jobs {
     fn with(&mut self, f: &mut dyn FnMut(&Jobs)) {
         // (the host's order oracle: `f` stands inside the kernel's ledger gate, which sits at `JOB`'s place in the order: nothing before it but
         // `OBJ0` is taken inside it, and it is not entered under `IOMMU` or `FRAME`, `crate::order`)
-        crate::order::check_take(crate::order::After::Job);
+        crate::order::check_gate();
         let _h = crate::order::hold(crate::order::After::Job);
         f(self)
     }

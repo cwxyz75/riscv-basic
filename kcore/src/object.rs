@@ -2088,7 +2088,7 @@ impl<T: Object> Registry<T> {
     #[inline(never)]
     fn credit_now(&mut self, job: JobId, bytes: usize, record: u64) {
         // (the host's order oracle: the kernel's bracket enters the ledger's gate here, which no later class may be held at)
-        crate::order::check_take(crate::order::After::Job);
+        crate::order::check_gate();
         match (&self.ledger, self.bracket) {
             (Some(l), Some(b)) => b(&mut || crate::ipc::credit_one(l, (job, bytes, record))),
             (Some(l), None) => crate::ipc::credit_one(l, (job, bytes, record)),

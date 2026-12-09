@@ -83,6 +83,11 @@ mod imp {
             })
     }
 
+    pub(super) fn holds(c: After) -> bool {
+        HELD.with(|h| h.get(c as usize).is_some_and(|x| x.get() > 0))
+            || SECTION.with(|s| s.get(c as usize).is_some_and(Cell::get))
+    }
+
     pub(super) fn held() -> Option<After> {
         let all = [
             After::As,
@@ -107,6 +112,9 @@ mod imp {
     }
     pub(super) fn add(_c: After, _up: bool) {}
     pub(super) fn section(_c: After, _on: bool) {}
+    pub(super) fn holds(_c: After) -> bool {
+        false
+    }
     pub(super) fn held() -> Option<After> {
         None
     }
@@ -172,6 +180,16 @@ pub fn held() -> Option<After> {
 pub fn check_take(c: After) {
     if let Some(h) = imp::held_after(c) {
         panic!("{c:?} taken while this thread holds {h:?}, which comes after it (OSP4 part 2: AS, VMO, JOB, IOMMU, FRAME)");
+    }
+}
+
+/// The job ledger's gate is about to be entered (it has `JOB`'s place in the order): panics, as [`check_take`], when this thread holds a class after
+/// it, unless it is inside the gate (or holds a job's lock) already. The kernel's gate nests and checks the order at its outermost entry alone
+/// (`kmem::ledger_gate`): an entry inside an open one is no take, as a memory section's later reaches of the ledger with `FRAME` held since the first.
+#[track_caller]
+pub fn check_gate() {
+    if !imp::holds(After::Job) {
+        check_take(After::Job);
     }
 }
 
