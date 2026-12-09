@@ -16,7 +16,7 @@
 //!   out. The pusher needs no lock; the consumers (the drain, the notices, the reclaim and swap sweeps) serialise on theirs.
 //!
 //! The model checks are `klock/tests/famtab_concurrency.rs` (loom and shuttle; negative controls `fault-famtab-free-early`, which frees a cell at its
-//! last unpin instead of retiring it, and `fault-famtab-queue-no-flag`, which pushes without the flag).
+//! last unpin instead of retiring it, and `fault-famtab-queue-no-flag`, which looks at the flag and sets it in two steps).
 
 use crate::slotpool::{Links, PoolConfig, SlotPool, NIL};
 use crate::Machine;
@@ -446,8 +446,11 @@ impl Queue {
         let (Some(flag), Some(next)) = (h.queued.get(q), h.next.get(q)) else {
             return false;
         };
-        // (the negative control: a family on a queue twice, its link pointing at itself or at a cell that is then lost)
+        // (the negative control: the flag looked at and set in two steps, so two pushers can both see it down and queue the family twice)
         if cfg!(feature = "fault-famtab-queue-no-flag") {
+            if flag.load(Ordering::Acquire) {
+                return false;
+            }
             flag.store(true, Ordering::Release);
         } else if flag.swap(true, Ordering::AcqRel) {
             return false;
@@ -488,6 +491,83 @@ impl Private {
     /// Is nothing taken and not yet served?
     pub fn is_empty(&self) -> bool {
         self.head == 0
+    }
+
+    /// Take the whole stack now, after what was taken before (first in, first out), without serving any cell: every cell's place is then in the private list.
+    ///
+    /// # Safety
+    /// Every cell on `src` was pushed as queue `q` of a `T`.
+    pub unsafe fn take_all<T: Fam>(&mut self, src: &Queue, q: usize) {
+        let mut n = src.head.swap(0, Ordering::SeqCst);
+        let mut rev = 0usize;
+        let mut steps = 0usize;
+        while n != 0 && steps <= MAX_FAMILIES {
+            // SAFETY: the caller's promise; the cell holds a pin for its place on the queue.
+            let c = unsafe { &*(n as *const T) };
+            let Some(next) = c.hdr().next.get(q) else {
+                break;
+            };
+            let nx = next.load(Ordering::Relaxed);
+            next.store(rev, Ordering::Relaxed);
+            rev = n;
+            n = nx;
+            steps = steps.saturating_add(1);
+        }
+        if self.head == 0 {
+            self.head = rev;
+            return;
+        }
+        // (behind the cells already here)
+        let mut t = self.head;
+        for _ in 0..=MAX_FAMILIES {
+            // SAFETY: as above.
+            let c = unsafe { &*(t as *const T) };
+            let Some(next) = c.hdr().next.get(q) else {
+                return;
+            };
+            let nx = next.load(Ordering::Relaxed);
+            if nx == 0 {
+                next.store(rev, Ordering::Relaxed);
+                return;
+            }
+            t = nx;
+        }
+    }
+
+    /// Take out of the private list the cells that are dead, handing each one's place (a pin) to `give`. A live cell keeps its place and its flag, so a family
+    /// that dies right after the look still finds itself queued.
+    ///
+    /// # Safety
+    /// Every cell here was pushed as queue `q` of a `T`.
+    pub unsafe fn unlink_dead<T: Fam>(&mut self, q: usize, mut give: impl FnMut(usize)) {
+        let mut prev = 0usize;
+        let mut cur = self.head;
+        let mut steps = 0usize;
+        while cur != 0 && steps <= MAX_FAMILIES {
+            steps = steps.saturating_add(1);
+            // SAFETY: the caller's promise.
+            let c = unsafe { &*(cur as *const T) };
+            let Some(next) = c.hdr().next.get(q) else {
+                return;
+            };
+            let nx = next.load(Ordering::Relaxed);
+            if c.hdr().is_dead() {
+                if prev == 0 {
+                    self.head = nx;
+                } else {
+                    // SAFETY: `prev` is a cell of this list.
+                    let p = unsafe { &*(prev as *const T) };
+                    if let Some(pn) = p.hdr().next.get(q) {
+                        pn.store(nx, Ordering::Relaxed);
+                    }
+                }
+                next.store(0, Ordering::Relaxed);
+                give(cur);
+            } else {
+                prev = cur;
+            }
+            cur = nx;
+        }
     }
 
     /// The next cell of queue `q`: from what was taken before, else the whole stack taken at once and turned round. The cell's flag is cleared (it may

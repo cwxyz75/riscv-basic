@@ -354,6 +354,55 @@ fn queued_death_model() {
     assert_eq!(w.frees.load(Ordering::SeqCst), 1);
 }
 
+/// The scrub of the dead places (MLK3): hart 1 takes the queue whole and unlinks dead cells in place while hart 0 queues the family and kills it. Whatever the
+/// interleaving, a final scrub (the next drain step) leaves the place given back exactly once, by the scrub or by a serve, and the cell is freed once.
+fn scrub_death_model() {
+    let w = world();
+    let q = Arc::new(Queue::new());
+    be(0);
+    let (_tag, a) = make(&w);
+    let scrubber = {
+        let (w, q) = (w.clone(), q.clone());
+        thread::spawn(move || {
+            be(1);
+            let mut p = Private::new();
+            let mut n = 0;
+            // SAFETY: only this model's cells are pushed, all as queue 0 of a `Cell`.
+            unsafe {
+                p.take_all::<Cell>(&q, 0);
+                p.unlink_dead::<Cell>(0, |got| {
+                    w.tab.release::<Cell, _>(&*w, got);
+                    n += 1;
+                });
+            }
+            w.domain.advance();
+            reclaim(&w);
+            (p, n)
+        })
+    };
+    assert!(q.push(cell(a), 0));
+    w.tab.remove_family(cell(a));
+    w.tab.release::<Cell, _>(&*w, a);
+    w.tab.release::<Cell, _>(&*w, a);
+    let (mut p, mut n) = scrubber.join().unwrap();
+    // (the next drain step)
+    // SAFETY: as above.
+    unsafe {
+        p.take_all::<Cell>(&q, 0);
+        p.unlink_dead::<Cell>(0, |got| {
+            w.tab.release::<Cell, _>(&*w, got);
+            n += 1;
+        });
+    }
+    assert!(
+        p.is_empty(),
+        "a dead cell is left on the queue after the final scrub"
+    );
+    assert_eq!(n, 1, "the dead family's place is given back once");
+    finish(w.clone(), &[a]);
+    assert_eq!(w.frees.load(Ordering::SeqCst), 1);
+}
+
 /// Schedules known to show a planted fault, run before the random search (as `slot_pool_concurrency.rs`'s).
 #[cfg(shuttle)]
 fn known_schedules(f: impl Fn() + Send + Sync + 'static, seeds: &[u64]) {
@@ -398,4 +447,9 @@ fn pushes_racing_a_consumer_are_each_served_once() {
 #[test]
 fn a_family_that_dies_queued_is_freed_after_its_queue_pin() {
     explore(queued_death_model, &[]);
+}
+
+#[test]
+fn a_scrub_racing_a_death_gives_the_place_back_once() {
+    explore(scrub_death_model, &[]);
 }

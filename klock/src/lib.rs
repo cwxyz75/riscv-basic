@@ -80,7 +80,8 @@ pub enum Class {
     /// families exists; the instance is the family's tag.
     Vmo = 10,
     /// The VMO store's consumers' state (MLK3, OD347; T305 B, OD213 (7) before): the private lists of families taken off the drain, notice, reclaim and swap queues
-    /// (the producers push with no lock, `famtab`), and the frame ledger's audit. Taken alone or inside a family's lock; under it only the heap (the room of its
+    /// (the producers push with no lock, `famtab`), and the frame ledger's audit. Taken alone, never inside a family's lock; under it the epoch's retire (which may
+    /// reclaim: the heap and `SLOTLIST`, a leaf) and the heap (the room of its
     /// lists; an allocation short of headroom may charge it, T271 PR B, OD227) and, in the frame ledger's audit alone,
     /// the kernel table's lock and `FRAME` (LGS3: the audit closes the ledger's gate, `kmem::audit_gate`, after it).
     VmoStore = 11,

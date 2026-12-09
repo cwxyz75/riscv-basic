@@ -709,7 +709,10 @@ impl Between {
 /// A pass's lock census path (MLK3): the passes a thread runs under memory pressure (`retry_after_reclaim`, a fault's retry, `swap_make_room`) are other VMOs' work,
 /// counted as `reclaim_pass` and not on the call's path. The idle loop's passes keep `idle`. Returns the tag to put back.
 fn enter_pass_path() -> u16 {
-    let now = crate::irq::off(crate::census::path_now);
+    // (no preemption point: the census adds none to what it measures)
+    let was = crate::irq::save_and_disable();
+    let now = crate::census::path_now();
+    crate::irq::restore(was);
     if now == crate::census::path::IDLE {
         return now;
     }

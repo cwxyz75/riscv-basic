@@ -465,7 +465,7 @@ pub struct Session {
     /// This session holds its hart's view of the frame database (`kmem::section_mm_claim`: from a section's open or a whole-run take to its end), through
     /// which each frame operation is one with interrupts off.
     claimed: Option<crate::kmem::SectionClaim>,
-    /// A call's session: a pager need its sections found goes to the store's slot when the section ends (`pager_after_call` reads it there);
+    /// A call's session: a pager need its sections found goes to the thread's record when the section ends (`pager_after_call` reads it there);
     /// otherwise it stays here for the owner (`take_need`).
     call: bool,
     need: Option<PagerNeed>,
@@ -630,7 +630,7 @@ impl Session {
     }
 
     /// End the open section: the family's totals published (interrupts off, the family's lock held), the locks after it let go, then what the store must know
-    /// (under `VMOSTORE`, a leaf: a drain owed, a need for the slot, the family gone; a copy sync owed goes with the thread), then the family's lock; then a pin given
+    /// (no lock: the queues pushed with their flags, the need into the thread's record, the family taken out of the table; a copy sync owed goes with the thread), then the family's lock; then a pin given
     /// back (the cell freed with it if it was the last of a dead family).
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: DMA counts are page counts far below 2^63; the published total moves by this family's change
     fn end(&mut self) {
@@ -867,26 +867,18 @@ fn pop_queue(q: usize, st: &mut Store) -> Option<CellPtr> {
 /// Families that went (their cells are dead) while on a queue: their places are given back by the next `drain_step`, which finds nothing to drain.
 static DEAD_QUEUED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Give back the places dead families hold on the notice, reclaim and swap queues (`VMOSTORE` held): each queue's families are taken once, a dead one's
-/// pin goes (the cell is freed through the epoch when it was the last), a live one is queued again, at the back.
+/// Give back the places dead families hold on the notice, reclaim and swap queues (`VMOSTORE` held): each queue is taken whole into its private list, and the
+/// dead cells are unlinked in place, each one's pin going (the cell is freed through the epoch when it was the last). A live family keeps its place and its flag,
+/// so one that dies right after still finds itself queued and raises `DEAD_QUEUED` again. Plain loads of headers: no write to a live family.
 fn scrub_dead(st: &mut Store) {
     for q in [Q_NOTICE, Q_RECLAIM, Q_SWAP] {
-        let Some(queue) = QUEUE.get(q) else {
+        let (Some(queue), Some(private)) = (QUEUE.get(q), st.private.get_mut(q)) else {
             continue;
         };
-        let mut first = true;
-        // (a batch is what the first pop takes off the stack; the families put back go to the stack and are the next batch's)
-        while first || st.private.get(q).is_some_and(|p| !p.is_empty()) {
-            first = false;
-            let Some(c) = pop_one(q, st) else {
-                break;
-            };
-            // SAFETY: popped from a queue: its pin is ours.
-            let cell = unsafe { c.cell() };
-            if !cell.hdr.is_dead() {
-                let _ = queue.push(cell, q);
-            }
-            unpin(c);
+        // SAFETY: only `tell_store` pushes, each cell as queue `q` of a `FamCell`.
+        unsafe {
+            private.take_all::<FamCell>(queue, q);
+            private.unlink_dead::<FamCell>(q, |a| unpin(CellPtr(a as *const FamCell)));
         }
     }
 }
@@ -1024,11 +1016,11 @@ pub fn drain_step(budget: usize) -> bool {
                 }
                 // (the families that went while they were on a queue give their places back: a sweep that never comes, with no memory pressure, must not
                 // keep their cells)
+                // (lowered first, then both looked at: a death or a push meanwhile raises it again, or is seen here)
+                kcore::aspace::DRAIN_PENDING.store(false, Ordering::SeqCst);
                 if DEAD_QUEUED.swap(false, Ordering::AcqRel) {
                     scrub_dead(st);
                 }
-                // (lowered, then the queue looked at again: a family pushed meanwhile raises it again, or is seen here)
-                kcore::aspace::DRAIN_PENDING.store(false, Ordering::SeqCst);
                 if QUEUE.get(Q_DRAIN).is_some_and(|queue| !queue.is_empty()) {
                     kcore::aspace::DRAIN_PENDING.store(true, Ordering::SeqCst);
                     return true;
