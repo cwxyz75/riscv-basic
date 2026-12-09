@@ -257,3 +257,299 @@ fn a_frame_freed_twice_is_caught_at_the_drain() {
     a.flush(&mut db);
     b.flush(&mut db);
 }
+
+// MLK2 (OD315 (2)): user frames through the per-hart caches. The database's own order-0 frames come from a hart's cache and go back to it
+// (`FrameSource::order0_counted`), as the kernel's `SectionLeaf` and `KernelLeaf` now do.
+mod user_frames {
+    use super::{BTreeSet, Lcg};
+    use kcore::fcache::{tight_next, FrameCache, BATCH, CACHE_MAX};
+    use kcore::frame::{FrameDb, FrameSource, Pfn, Record};
+    use kcore::palloc::{CacheLeaf, Class, Palloc};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// The leaf shared by every hart: the allocator, and the takes of its lock (`PALLOC`) counted.
+    struct Leaf {
+        palloc: Mutex<Palloc>,
+        records: &'static [Record],
+        takes: AtomicUsize,
+        tight: AtomicBool,
+    }
+
+    /// The side of the leaf a cache refills from and drains to (one take of the lock a call, as in the kernel).
+    struct Side<'a>(&'a Leaf);
+    impl kcore::fcache::Shared for Side<'_> {
+        fn refill(&mut self, out: &mut [Pfn]) -> usize {
+            self.0.takes.fetch_add(1, Ordering::Relaxed);
+            let mut p = self.0.palloc.lock().unwrap();
+            CacheLeaf {
+                palloc: &mut p,
+                records: self.0.records,
+                class: Class::R,
+            }
+            .refill(out)
+        }
+        fn drain(&mut self, frames: &[Pfn]) {
+            self.0.takes.fetch_add(1, Ordering::Relaxed);
+            let mut p = self.0.palloc.lock().unwrap();
+            CacheLeaf {
+                palloc: &mut p,
+                records: self.0.records,
+                class: Class::R,
+            }
+            .drain(frames)
+        }
+    }
+
+    /// One hart's way to the leaf: its cache (kept in the test's hand too, for the kernel's own frames), and the tight flag.
+    struct HartSource {
+        leaf: Arc<Leaf>,
+        cache: Arc<Mutex<FrameCache>>,
+    }
+    impl FrameSource for HartSource {
+        fn alloc(&mut self, order: usize) -> Option<Pfn> {
+            assert_eq!(order, 0, "only order 0 is asked of the caches");
+            let mut c = self.cache.lock().unwrap();
+            if self.leaf.tight.load(Ordering::Relaxed) {
+                c.alloc_tight(&mut Side(&self.leaf))
+            } else {
+                c.alloc(&mut Side(&self.leaf))
+            }
+        }
+        fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
+            self.leaf.takes.fetch_add(1, Ordering::Relaxed);
+            self.leaf
+                .palloc
+                .lock()
+                .unwrap()
+                .alloc_contiguous(n, Class::R)
+        }
+        fn free(&mut self, pfn: Pfn, order: usize) {
+            if order != 0 {
+                self.leaf.palloc.lock().unwrap().free(pfn, order);
+                return;
+            }
+            let mut c = self.cache.lock().unwrap();
+            if self.leaf.tight.load(Ordering::Relaxed) {
+                c.free_tight(pfn, &mut Side(&self.leaf));
+            } else {
+                c.free_sole(pfn, &mut Side(&self.leaf));
+            }
+        }
+        fn total(&self) -> usize {
+            self.leaf.palloc.lock().unwrap().total()
+        }
+        fn free_count(&self) -> usize {
+            self.leaf.palloc.lock().unwrap().free_count()
+        }
+        fn has_order(&self, order: usize) -> bool {
+            self.leaf.palloc.lock().unwrap().has_order(order)
+        }
+        fn audit(&self, held: &dyn Fn(Pfn) -> bool) -> Result<(), kcore::buddy::AuditError> {
+            self.leaf.palloc.lock().unwrap().audit(held)
+        }
+        fn order0_counted(&self) -> bool {
+            true
+        }
+    }
+
+    struct World {
+        leaf: Arc<Leaf>,
+        caches: Vec<Arc<Mutex<FrameCache>>>,
+        dbs: Vec<FrameDb>,
+    }
+
+    fn world(total: usize, harts: usize) -> World {
+        let records: &'static [Record] = Box::leak(
+            (0..total)
+                .map(|_| Record::new())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let leaf = Arc::new(Leaf {
+            palloc: Mutex::new(Palloc::new(0, total)),
+            records,
+            takes: AtomicUsize::new(0),
+            tight: AtomicBool::new(false),
+        });
+        let mk = |cache: &Arc<Mutex<FrameCache>>| -> Box<dyn FrameSource> {
+            Box::new(HartSource {
+                leaf: leaf.clone(),
+                cache: cache.clone(),
+            })
+        };
+        let caches: Vec<_> = (0..harts)
+            .map(|_| Arc::new(Mutex::new(FrameCache::new())))
+            .collect();
+        let first = FrameDb::over(&[(0, total)], records, mk(&caches[0])).unwrap();
+        let mut dbs = vec![];
+        for c in &caches[1..] {
+            dbs.push(first.view(mk(c)).unwrap());
+        }
+        dbs.insert(0, first);
+        World { leaf, caches, dbs }
+    }
+
+    /// User frames and kernel frames mixed on three harts, the tight flag computed from the leaf's free count after every step as the kernel does: a frame
+    /// is held by exactly one place (the leaf's lists, a cache, a user's hand with its count), counts add up at every step, nothing is handed out twice, a
+    /// shared frame (a second reference) goes back only with its last, and the audit passes at the end.
+    #[test]
+    fn user_and_kernel_frames_mixed_account_for_every_frame() {
+        for seed in 1..=40u64 {
+            let total = 300usize;
+            let mut w = world(total, 3);
+            let marks = (60, 120);
+            let mut out: Vec<BTreeSet<Pfn>> = vec![BTreeSet::new(); 3]; // (user frames, one reference each at least)
+            let mut kern: Vec<BTreeSet<Pfn>> = vec![BTreeSet::new(); 3];
+            let mut shared: Vec<Pfn> = vec![]; // (user frames with a second reference)
+            let mut rng = Lcg(seed);
+            let (mut saw_tight, mut saw_loose) = (false, false);
+            for step in 0..8000 {
+                let c = (rng.next() % 3) as usize;
+                let take = if (step / 600) % 2 == 0 { 5 } else { 2 };
+                match rng.next() % 9 {
+                    k if k < take => {
+                        // a user frame (the database's)
+                        if let Some(p) = w.dbs[c].alloc() {
+                            assert!(
+                                out.iter().chain(kern.iter()).all(|s| !s.contains(&p)),
+                                "frame {p} handed out twice"
+                            );
+                            assert_eq!(w.dbs[c].refs(p), Some(1));
+                            out[c].insert(p);
+                        }
+                    }
+                    k if k < 6 => {
+                        // a kernel frame (the cache directly, as `frame_alloc`)
+                        let mut ch = w.caches[c].lock().unwrap();
+                        let got = if w.leaf.tight.load(Ordering::Relaxed) {
+                            ch.alloc_tight(&mut Side(&w.leaf))
+                        } else {
+                            ch.alloc(&mut Side(&w.leaf))
+                        };
+                        if let Some(p) = got {
+                            assert!(
+                                out.iter().chain(kern.iter()).all(|s| !s.contains(&p)),
+                                "frame {p} handed out twice"
+                            );
+                            kern[c].insert(p);
+                        }
+                    }
+                    6 => {
+                        // a user frame given back by another hart (the last reference), or shared first
+                        if let Some(&p) = out[c].iter().find(|p| !shared.contains(p)) {
+                            let other = (rng.next() % 3) as usize;
+                            if rng.next().is_multiple_of(3) {
+                                w.dbs[other].inc(p).unwrap();
+                                shared.push(p);
+                            } else {
+                                out[c].remove(&p);
+                                let gone = w.dbs[other].dec(p).unwrap();
+                                assert!(gone, "the last reference frees the frame");
+                            }
+                        }
+                    }
+                    7 => {
+                        if let Some(p) = shared.pop() {
+                            // (the second reference first: the frame stays held, then the first goes)
+                            assert_eq!(w.dbs[c].dec(p), Ok(false));
+                            let owner = (0..3).find(|&i| out[i].contains(&p)).unwrap();
+                            out[owner].remove(&p);
+                            assert_eq!(w.dbs[c].dec(p), Ok(true));
+                        }
+                    }
+                    _ => {
+                        if let Some(&p) = kern[c].iter().next() {
+                            kern[c].remove(&p);
+                            let other = (rng.next() % 3) as usize;
+                            let mut ch = w.caches[other].lock().unwrap();
+                            if w.leaf.tight.load(Ordering::Relaxed) {
+                                ch.free_tight(p, &mut Side(&w.leaf));
+                            } else {
+                                ch.free_sole(p, &mut Side(&w.leaf));
+                            }
+                        }
+                        // (and a safe point: while frames are tight, a hart empties its own cache)
+                        if w.leaf.tight.load(Ordering::Relaxed) {
+                            for ch in &w.caches {
+                                ch.lock().unwrap().flush(&mut Side(&w.leaf));
+                            }
+                        }
+                    }
+                }
+                let free = w.leaf.palloc.lock().unwrap().free_count();
+                let now = tight_next(w.leaf.tight.load(Ordering::Relaxed), free, marks);
+                w.leaf.tight.store(now, Ordering::Relaxed);
+                saw_tight |= now;
+                saw_loose |= !now;
+                let cached: usize = w.caches.iter().map(|k| k.lock().unwrap().len()).sum();
+                let user: usize = out.iter().map(|s| s.len()).sum();
+                let kernel: usize = kern.iter().map(|s| s.len()).sum();
+                assert_eq!(
+                    free + cached + user + kernel,
+                    total,
+                    "seed {seed} step {step}"
+                );
+                assert!(w
+                    .caches
+                    .iter()
+                    .all(|k| k.lock().unwrap().len() <= CACHE_MAX));
+            }
+            assert!(saw_tight && saw_loose, "seed {seed} reached both states");
+            for ch in &w.caches {
+                ch.lock().unwrap().flush(&mut Side(&w.leaf));
+            }
+            for p in shared {
+                assert_eq!(w.dbs[0].dec(p), Ok(false));
+            }
+            for s in &out {
+                for &p in s {
+                    assert_eq!(w.dbs[1].dec(p), Ok(true));
+                }
+            }
+            for s in &kern {
+                for &p in s {
+                    w.caches[2].lock().unwrap().free_sole(p, &mut Side(&w.leaf));
+                }
+            }
+            for ch in &w.caches {
+                ch.lock().unwrap().flush(&mut Side(&w.leaf));
+            }
+            assert_eq!(w.leaf.palloc.lock().unwrap().free_count(), total);
+            w.dbs[0].audit().unwrap();
+        }
+    }
+
+    /// The acceptance of the ticket on the host: 4,096 user frames taken and 4,096 given back through the database's own order-0 path on two harts take the
+    /// leaf's lock once per batch (plus one a hart), where the old path took it once per frame.
+    #[test]
+    fn user_frames_take_the_leaf_once_per_batch() {
+        let total = 9000;
+        let mut w = world(total, 2);
+        let mut held: Vec<Vec<Pfn>> = vec![vec![], vec![]];
+        for i in 0..4096usize {
+            let h = i % 2;
+            held[h].push(w.dbs[h].alloc().unwrap());
+        }
+        let takes = w.leaf.takes.load(Ordering::Relaxed);
+        assert!(
+            takes <= 4096 / BATCH + 2,
+            "4,096 allocations took the leaf {takes} times"
+        );
+        for h in 0..2 {
+            for &p in &held[h] {
+                assert_eq!(w.dbs[h].dec(p), Ok(true));
+            }
+        }
+        let takes = w.leaf.takes.load(Ordering::Relaxed);
+        assert!(
+            takes <= 2 * (4096 / BATCH + 2) + 4,
+            "4,096 allocations and frees took the leaf {takes} times"
+        );
+        for ch in &w.caches {
+            ch.lock().unwrap().flush(&mut Side(&w.leaf));
+        }
+        assert_eq!(w.leaf.palloc.lock().unwrap().free_count(), total);
+        w.dbs[0].audit().unwrap();
+    }
+}

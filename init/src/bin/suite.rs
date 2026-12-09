@@ -1365,6 +1365,97 @@ fn user_copies_take_no_global_lock() -> Outcome {
     r
 }
 
+/// The leaf frame allocator's lock `PALLOC` (`klock::Class::Palloc`, 21, less one: `LockTakes::read`'s index), and how many frames a per-hart cache moves in one
+/// take of it (`kcore::fcache::BATCH`).
+const PALLOC_LOCK: usize = 20;
+const CACHE_BATCH: u64 = 16;
+
+/// The takes of `PALLOC` since boot, over every hart (KSC1, `debug_stat` 313).
+fn palloc_takes_all() -> u64 {
+    LockTakes::read(313, PALLOC_LOCK)
+}
+
+/// MLK2 (OD312, OD315 (2)): user pages come from the per-hart frame caches, so the leaf's lock is taken once per batch of frames and not once per fault. This
+/// thread first-touches 2,048 pages of a fresh 4,096-page VMO and a second thread on another hart the other 2,048 (on one hart: this thread all 4,096), each
+/// fault a zero-fill of a page that has no frame; the takes of `PALLOC` over every hart across the stretch (the least of three attempts: another thread's work only
+/// adds) are at most 4,096 divided by the batch, a take for each hart's last partial batch, and the leaf's frames the faults' own page tables and the VMO's index
+/// draw (about 8 tables of 16 MiB and the index's leaves: under 64 frames, 4 batches). The positive control is the count itself: before MLK2 every fault took
+/// the leaf's lock for its frame, 4,096 takes.
+fn faults_take_palloc_only_per_batch() -> Outcome {
+    const PAGES: u64 = 4096;
+    static GO: AtomicU32 = AtomicU32::new(0);
+    static FINISHED: AtomicU32 = AtomicU32::new(0);
+    static BASE: AtomicU64 = AtomicU64::new(0);
+    extern "C" fn toucher(_arg: usize) -> ! {
+        while GO.load(Ordering::SeqCst) == 0 {
+            sys::thread_yield();
+        }
+        let base = BASE.load(Ordering::SeqCst);
+        for p in PAGES / 2..PAGES {
+            // SAFETY: inside the 4,096-page mapping the test made, writable; the pages are this thread's half.
+            unsafe { core::ptr::write_volatile((base + p * 4096) as *mut u8, 7) };
+        }
+        FINISHED.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let harts = hart_count(res);
+    sys::handle_close(res);
+    let me = me()?;
+    let mut least = u64::MAX;
+    for _ in 0..3 {
+        let v = vmo(PAGES)?;
+        let at = map_anywhere(me, v, PAGES * 4096, PF_R | PF_W, "the untouched VMO");
+        let r = at.and_then(|at| {
+            GO.store(0, Ordering::SeqCst);
+            FINISHED.store(0, Ordering::SeqCst);
+            BASE.store(at, Ordering::SeqCst);
+            let helper = if harts >= 2 {
+                Some(new_thread(toucher, 0)?)
+            } else {
+                None
+            };
+            let mine = if helper.is_some() { PAGES / 2 } else { PAGES };
+            let before = palloc_takes_all();
+            GO.store(1, Ordering::SeqCst);
+            for p in 0..mine {
+                // SAFETY: inside the mapping just made, writable; the pages of this thread's half.
+                unsafe { core::ptr::write_volatile((at + p * 4096) as *mut u8, 7) };
+            }
+            let until = sys::clock_get() + 60_000;
+            while helper.is_some()
+                && FINISHED.load(Ordering::SeqCst) == 0
+                && sys::clock_get() < until
+            {
+                sys::thread_yield();
+            }
+            let takes = palloc_takes_all().wrapping_sub(before);
+            if let Some(t) = helper {
+                sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+                sys::handle_close(t);
+            }
+            ensure!(
+                helper.is_none() || FINISHED.load(Ordering::SeqCst) == 1,
+                "the second thread did not finish its pages"
+            );
+            let _ = sys::process_unmap(me, at);
+            Ok(takes)
+        });
+        sys::handle_close(v);
+        least = least.min(r?);
+        if least <= PAGES / CACHE_BATCH + harts.max(1) + 4 {
+            break;
+        }
+    }
+    let bound = PAGES / CACHE_BATCH + harts.max(1) + 4;
+    println!("faults_take_palloc_only_per_batch: PALLOC takes {least} over {PAGES} first-touch faults on {harts} hart(s), at most {bound}");
+    ensure!(
+        least <= bound,
+        "{PAGES} zero-fill faults took PALLOC {least} times, more than {bound} (a take a batch of {CACHE_BATCH} frames, a take a hart and the page tables'): a take a fault"
+    );
+    Ok(())
+}
+
 /// The helpers of [`with_stock_elsewhere`]: told to stop, ready (their messages queued), and their first error.
 static STOCK_STOP: AtomicU32 = AtomicU32::new(0);
 static STOCK_READY: AtomicU32 = AtomicU32::new(0);
@@ -32945,6 +33036,146 @@ fn iodomain_map_takes_windows_in_slices() -> Outcome {
     })
 }
 
+/// MLK2 (OD312, OD315 (2)): the frames of a device domain's I/O page tables and of a DMA VMO come from the per-hart caches. This thread makes 500 `iodomain_map`
+/// and `iodomain_unmap` pairs of one page and a second thread on another hart 500 more (on one hart: this thread 1,000), each map entering an I/O page-table frame
+/// that its unmap gives back; the takes of `PALLOC` over every hart (the least of three attempts) are at most 1,000 divided by the batch and a take a hart. Then 64
+/// `vmo_create_dma_in` of 64 pages, eight alive at a time and closed (4,096 frames taken a frame at a time, `DmaBuild::step`, and given back), take it at most 4,096 divided by
+/// the batch, a take a hart and the VMOs' own index frames (under 4 batches). Before MLK2 each frame was one take.
+fn io_maps_take_palloc_only_per_batch() -> Outcome {
+    const PAIRS: u64 = 1000;
+    static GO: AtomicU32 = AtomicU32::new(0);
+    static FINISHED: AtomicU32 = AtomicU32::new(0);
+    static ERR: AtomicU32 = AtomicU32::new(0);
+    static DRV: AtomicU64 = AtomicU64::new(0);
+    static BUF: AtomicU64 = AtomicU64::new(0);
+    fn pairs(drv: u64, buf: u64, n: u64) -> bool {
+        for _ in 0..n {
+            let r = sys::iodomain_map(drv, buf, 0, 1, 3);
+            if r.status != 0 {
+                return false;
+            }
+            if st(sys::iodomain_unmap(drv, r.a1 as u64, 1)) != Some(S::Ok) {
+                return false;
+            }
+        }
+        true
+    }
+    extern "C" fn mapper(_arg: usize) -> ! {
+        while GO.load(Ordering::SeqCst) == 0 {
+            sys::thread_yield();
+        }
+        if !pairs(
+            DRV.load(Ordering::SeqCst),
+            BUF.load(Ordering::SeqCst),
+            PAIRS / 2,
+        ) {
+            ERR.store(1, Ordering::SeqCst);
+        }
+        FINISHED.store(1, Ordering::SeqCst);
+        sys::thread_exit(0)
+    }
+    with_domain(|res, _f, d, _pa| {
+        let harts = hart_count(res);
+        let mine = ok(sys::vmo_create_dma_in(res, 1, 0), "a DMA page")?.a1 as u64;
+        let theirs = ok(
+            sys::vmo_create_dma_in(res, 1, 0),
+            "the second thread's DMA page",
+        )?
+        .a1 as u64;
+        let r = (|| -> Outcome {
+            // (a first pair outside the count: the domain's tables and the caches settle)
+            ensure!(
+                pairs(d.drv, mine, 2) && pairs(d.drv, theirs, 2),
+                "a first map and unmap"
+            );
+            let bound = PAIRS / CACHE_BATCH + harts.max(1) + 4;
+            let mut least = u64::MAX;
+            for _ in 0..3 {
+                GO.store(0, Ordering::SeqCst);
+                FINISHED.store(0, Ordering::SeqCst);
+                ERR.store(0, Ordering::SeqCst);
+                DRV.store(d.drv, Ordering::SeqCst);
+                BUF.store(theirs, Ordering::SeqCst);
+                let helper = if harts >= 2 {
+                    Some(new_thread(mapper, 0)?)
+                } else {
+                    None
+                };
+                let n = if helper.is_some() { PAIRS / 2 } else { PAIRS };
+                let before = palloc_takes_all();
+                GO.store(1, Ordering::SeqCst);
+                let ran = pairs(d.drv, mine, n);
+                let until = sys::clock_get() + 60_000;
+                while helper.is_some()
+                    && FINISHED.load(Ordering::SeqCst) == 0
+                    && sys::clock_get() < until
+                {
+                    sys::thread_yield();
+                }
+                let takes = palloc_takes_all().wrapping_sub(before);
+                if let Some(t) = helper {
+                    sys::object_wait(t, sig::TERMINATED, sys::clock_get() + 20_000);
+                    sys::handle_close(t);
+                }
+                ensure!(ran, "an iodomain_map or iodomain_unmap failed here");
+                ensure!(
+                    ERR.load(Ordering::SeqCst) == 0
+                        && (helper.is_none() || FINISHED.load(Ordering::SeqCst) == 1),
+                    "an iodomain_map or iodomain_unmap failed on the second thread"
+                );
+                least = least.min(takes);
+                if least <= bound {
+                    break;
+                }
+            }
+            println!("io_maps_take_palloc_only_per_batch: PALLOC takes {least} over {PAIRS} iodomain_map/unmap pairs on {harts} hart(s), at most {bound}");
+            ensure!(
+                least <= bound,
+                "{PAIRS} iodomain_map and iodomain_unmap pairs took PALLOC {least} times, more than {bound}"
+            );
+            // 64 DMA VMOs of 64 pages, eight alive at a time (a process may hold 1,024 pages of DMA, `MAX_DMA_TOTAL_PAGES`): the frames come a page at a time from the cache
+            let bound = 64 * 64 / CACHE_BATCH + harts.max(1) + 4;
+            let mut best = u64::MAX;
+            for _ in 0..3 {
+                // (the takes of the creates alone are summed: the closes' drains are the cache's other half, and not what is asked)
+                let mut takes = 0u64;
+                for _ in 0..8 {
+                    let mut made = Vec::new();
+                    let before = palloc_takes_all();
+                    for _ in 0..8 {
+                        match ok(sys::vmo_create_dma_in(res, 64, 0), "a DMA VMO of 64 pages") {
+                            Ok(r) => made.push(r.a1 as u64),
+                            Err(e) => {
+                                for h in made.drain(..) {
+                                    sys::handle_close(h);
+                                }
+                                return Err(e);
+                            }
+                        }
+                    }
+                    takes += palloc_takes_all().wrapping_sub(before);
+                    for h in made.drain(..) {
+                        sys::handle_close(h);
+                    }
+                }
+                best = best.min(takes);
+                if best <= bound {
+                    break;
+                }
+            }
+            println!("io_maps_take_palloc_only_per_batch: PALLOC takes {best} over 64 vmo_create_dma_in of 64 pages, at most {bound}");
+            ensure!(
+                best <= bound,
+                "64 vmo_create_dma_in of 64 pages took PALLOC {best} times, more than {bound}"
+            );
+            Ok(())
+        })();
+        sys::handle_close(theirs);
+        sys::handle_close(mine);
+        r
+    })
+}
+
 /// IOMMU-SPEC 4.1 to 4.3, 3.3 and IO3/IO4: through the driver's duplicate (IO_MAP and IO_UNMAP only), the device reaches what was
 /// mapped, at the addresses the kernel chose, with the access granted, and nothing else; a hundred more mappings show that no table of
 /// 64 bounds a domain.
@@ -43855,6 +44086,7 @@ pub fn app_main() -> i32 {
         ("process_churn_takes_no_ancestor_job_lock", process_churn_takes_no_ancestor_job_lock),
         ("ledger_paths_take_no_job_lock", ledger_paths_take_no_job_lock),
         ("user_copies_take_no_global_lock", user_copies_take_no_global_lock),
+        ("faults_take_palloc_only_per_batch", faults_take_palloc_only_per_batch),
         (
             "a_handle_closed_by_a_sibling_mid_call_is_bad_handle",
             a_handle_closed_by_a_sibling_mid_call_is_bad_handle,
@@ -44291,6 +44523,10 @@ pub fn app_main() -> i32 {
         (
             "iodomain_map_takes_windows_in_slices",
             iodomain_map_takes_windows_in_slices,
+        ),
+        (
+            "io_maps_take_palloc_only_per_batch",
+            io_maps_take_palloc_only_per_batch,
         ),
         (
             "the_frame_ledger_balances_with_a_live_iommu_domain",

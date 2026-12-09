@@ -224,14 +224,22 @@ pub fn run_order_of(pfn: Pfn) -> Option<usize> {
     .flatten()
 }
 
-/// The frame database's allocator: the leaf, one take of `PALLOC` a call (OD224: the database takes a frame from the allocator and sets its
-/// count by compare-and-swap; a count that falls to zero gives the frame back, MLK1: no lock above the leaf's).
+/// The frame database's allocator (OD224: the database takes a frame from the allocator and sets its count by compare-and-swap; a count that falls to zero
+/// gives the frame back, MLK1: no lock above the leaf's). **Order-0 frames pass through the hart's frame cache** (MLK2, OD315 (2): user pages, page-table
+/// frames and the I/O page tables' frames, as the kernel's own frames do), so the leaf's lock `PALLOC` is taken once per batch, not once per frame; the
+/// cache holds a frame at count 1, so the database leaves the count of a frame it takes as the cache had it and puts a frame it gives back to count 1
+/// first (`FrameSource::order0_counted`). Frames are tight (T255): the cache is emptied and a frame goes straight to or from the leaf, as for a kernel frame.
+/// A frame leaves the cache **not zeroed** (the database's callers zero what they take, as they did from the leaf: OD226; `frame_alloc` zeroes a kernel
+/// frame). Larger blocks (`alloc_contiguous`: a device domain's root, the block of a LARGE VMO) stay on the leaf.
 struct KernelLeaf;
 
 impl FrameSource for KernelLeaf {
     fn alloc(&mut self, order: usize) -> Option<Pfn> {
         // (an order past the largest is refused by the leaf; it is not shifted here)
         let n = 1usize.checked_shl(order as u32)?;
+        if order == 0 {
+            return cache_take();
+        }
         with_leaf(|l| {
             let class = class_for(l, n);
             l.palloc.alloc(order, class)
@@ -239,13 +247,38 @@ impl FrameSource for KernelLeaf {
         .flatten()
     }
     fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
-        with_leaf(|l| {
-            let class = class_for(l, n);
-            l.palloc.alloc_contiguous(n, class)
+        // (a LARGE VMO's block, one take of the leaf's lock a 2 MiB block, is a batch under exception 1, SCHED-SMP-SPEC (k): its take is in the refill column; a device
+        // domain's root (4 frames) is an administrative call and is seen as a take, exception 4)
+        let block = n as u64 == kcore::aspace::BLOCK_PAGES;
+        let take = || {
+            if block {
+                crate::census::refill_begin();
+            }
+            let got = with_leaf(|l| {
+                let class = class_for(l, n);
+                l.palloc.alloc_contiguous(n, class)
+            })
+            .flatten();
+            if block {
+                crate::census::refill_end();
+            }
+            got
+        };
+        take().or_else(|| {
+            // (this hart's cache may hold the frame that breaks the block: its frames go back to the leaf, which joins them with their neighbours, and the take is made once more)
+            if n > 1 && crate::percpu::this().frame_cache.mirror() != 0 {
+                flush_frame_cache();
+                take()
+            } else {
+                None
+            }
         })
-        .flatten()
     }
     fn free(&mut self, pfn: Pfn, order: usize) {
+        if order == 0 {
+            cache_give(pfn);
+            return;
+        }
         with_leaf(|l| l.palloc.free(pfn, order));
     }
     fn total(&self) -> usize {
@@ -261,6 +294,9 @@ impl FrameSource for KernelLeaf {
     fn audit(&self, held: &dyn Fn(Pfn) -> bool) -> Result<(), kcore::buddy::AuditError> {
         with_leaf(|l| l.palloc.audit(held))
             .expect("the leaf allocator is made before the database over it")
+    }
+    fn order0_counted(&self) -> bool {
+        true
     }
 }
 
@@ -301,6 +337,9 @@ fn op_slot() -> &'static OpSlot {
 impl FrameSource for SectionLeaf {
     fn alloc(&mut self, order: usize) -> Option<Pfn> {
         KernelLeaf.alloc(order)
+    }
+    fn order0_counted(&self) -> bool {
+        true
     }
     fn alloc_contiguous(&mut self, n: usize) -> Option<Pfn> {
         KernelLeaf.alloc_contiguous(n)
@@ -760,15 +799,21 @@ impl kcore::fcache::Shared for SharedFrames {
 /// other half lived on, and a scheduler run-queue node on such a frame made every scheduler operation a hundred times slower. Writing the whole
 /// frame retires them all (OD226).
 pub fn frame_alloc() -> Option<u64> {
+    let pfn = cache_take()?;
+    zero_frame_now(pfn);
+    Some(pfn)
+}
+
+/// A frame (reference count 1, **not zeroed**) from this hart's cache: the order-0 path of the frame database ([`KernelLeaf`]) and of [`frame_alloc`]. Callable
+/// under any lock but `PALLOC` itself.
+fn cache_take() -> Option<u64> {
     crate::bkl::check_use(klock::Class::Palloc); // (the order checker sees every call, not only the ones that refill)
-    let pfn = if frames_tight() {
+    if frames_tight() {
         // (straight to the leaf, the cache emptied first: a flush, which the ledger's audit waits out)
         tight_op(|c, s| c.alloc_tight(s))
     } else {
         with_cache(|c, s| c.alloc(s))
-    }?;
-    zero_frame_now(pfn);
-    Some(pfn)
+    }
 }
 
 /// Zero frame `pfn` through the direct map.
@@ -853,6 +898,11 @@ pub fn flush_frame_cache() {
 /// Give a frame back to this hart's cache; the caller holds its only reference (a kernel-owned frame: a slab, a stack, an IOMMU structure).
 /// Callable under any lock but `PALLOC` itself, as [`frame_alloc`].
 pub fn frame_free_sole(pfn: u64) {
+    cache_give(pfn);
+}
+
+/// Give a frame at count 1, its only reference the giver's, to this hart's cache ([`frame_free_sole`]; the frame database's order-0 free, [`KernelLeaf`]).
+fn cache_give(pfn: u64) {
     crate::bkl::check_use(klock::Class::Palloc);
     if frames_tight() {
         tight_op(|c, s| c.free_tight(pfn, s));
