@@ -1586,7 +1586,15 @@ pub fn thread_registered_by_spawner(us: &mut UserState, tid: kcore::sched::Tid, 
     if let Some(o) = sp.obj {
         ipc::thread_set_tid(&mut us.objs, o, tid);
         if sp.suspended {
-            ipc::thread_set_suspended(&mut us.objs, o, true);
+            // (inside the thread's own hold and only while it is still stopped: a sibling that already resumed it through the handle has lowered the word, and a
+            // late raise would leave SUSPENDED up on a running thread)
+            let parts = us.parts;
+            let objs = &mut us.objs;
+            crate::part::with_thread(parts, tid, |t| {
+                if t.suspend().is_some_and(|s| s.active()) {
+                    ipc::thread_set_suspended(objs, o, true);
+                }
+            });
         }
     }
 }

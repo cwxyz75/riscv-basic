@@ -779,7 +779,7 @@ pub fn unstop_thread(us: &mut UserState, tid: Tid) {
 }
 
 /// Let the thread of a retried exception go: its suspend count falls; returns whether it is parked and to be woken. SUSPENDED falls through the thread's
-/// object's own lock, after the thread's is let go (`THREAD` before `OBJ`: legal either way; the signal is raised from what the lock held).
+/// object's own lock inside the same `THREAD` hold (`THREAD` before `OBJ`: legal), so the word and the state change as one.
 fn release_thread(us: &mut UserState, pid: u64, tid: Tid) -> bool {
     let parts = us.parts;
     let objs = &mut us.objs;

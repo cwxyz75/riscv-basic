@@ -1002,8 +1002,8 @@ pub(super) static SUSPEND_BLOCKS_FLAGGED: core::sync::atomic::AtomicU64 =
 
 /// Called before a thread blocks in a call: a thread that was suspended after it entered the call has stopped where it is (SUSPENDED rises). **No object
 /// lock** (TTB3, re-review major 1: it is step 1 of every wait): it reads its own `stop_owed` flag; only when that is set it takes its own `THREAD` to record
-/// "stopped in its call" and to read its object, lets it go, and raises SUSPENDED in one take of that object's lock through the interrupt view, whose
-/// observers' wakes are delivered after (`THREAD` before `OBJ`: legal).
+/// "stopped in its call" and, inside that same hold, raises SUSPENDED in one take of the object's lock through the interrupt view (`THREAD` before `OBJ`:
+/// legal), so the word and the state change as one.
 pub(crate) fn suspend_blocks() {
     let Some(p) = thread::own_part() else {
         return;

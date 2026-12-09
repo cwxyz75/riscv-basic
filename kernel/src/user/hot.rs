@@ -956,6 +956,8 @@ fn thread_named(cx: &Ctx, ans: &mut Answer, h: u64) -> Result<(Tid, u64), Status
 /// SUSPENDED raised or lowered on the thread's object, in one take of its lock, its observers' wakes made after (the full path's `ipc::thread_set_suspended`).
 #[inline(never)]
 fn set_suspended_hot(cx: &Ctx, ans: &mut Answer, obj: kcore::object::ObjId, on: bool) {
+    // (made inside the target's `THREAD` hold: nothing that needs the full path (`OBJ0`) may be in the answer, which a signal change adds none of)
+    debug_assert!(!ans.needs_full_after(), "a full-path answer under THREAD");
     {
         let _pin = klock::kdomain::pin();
         let mut v = View::new(cx.shared, cx.timers, ans);
