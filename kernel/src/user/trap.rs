@@ -181,6 +181,10 @@ pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce
 /// The returns to user mode that took `activate_current`'s slow way (the object lock), since boot: `debug_stat` 344.
 pub static SLOW_RETURNS: AtomicU64 = AtomicU64::new(0);
 
+/// The `futex_wait`s that slept on the quiet path (`futex_wait_quiet` got as far as the sleep) since boot: `debug_stat` 358 (TTB3: the suite's
+/// `an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart` asserts its sleeper was on it).
+pub static QUIET_FUTEX_SLEEPS: AtomicU64 = AtomicU64::new(0);
+
 /// `activate_current` with no lock: true when the thread is back in its own space and may return (see `activate_current`). Interrupts off (the trap's
 /// return). False: nothing was changed but the hart's published process (the slow way publishes it again).
 ///
@@ -841,6 +845,10 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         355 => kmem::job_lock_takes(usize::try_from(a2).unwrap_or(usize::MAX)),
         // (TTB3) the takes of the object lock made inside `suspend_blocks` since boot, over every hart (every build): 0
         357 => suspend_blocks_obj0(),
+        // (TTB3) the futex waits that slept on the quiet path since boot, over every hart (every build)
+        358 => QUIET_FUTEX_SLEEPS.load(Ordering::Relaxed),
+        // (TTB3) the entries of `suspend_blocks` that found the thread's stop flag set (the positive control of 357)
+        359 => super::lifecycle::SUSPEND_BLOCKS_FLAGGED.load(Ordering::Relaxed),
         _ => return None,
     })
 }
@@ -1485,6 +1493,7 @@ pub fn futex_wait_quiet(frame: &mut crate::trap::TrapFrame) -> bool {
         }
         QuietEnter::Sleep(key, mark, deadline) => (key, mark, deadline),
     };
+    QUIET_FUTEX_SLEEPS.fetch_add(1, Ordering::Relaxed);
     let Some(status) = quiet_sleep(w, cell.attention(), seen, who) else {
         return false;
     };

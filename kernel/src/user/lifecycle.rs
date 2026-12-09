@@ -996,6 +996,10 @@ pub(super) fn suspended_now() -> bool {
 pub(super) static SUSPEND_BLOCKS_OBJ0: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
+/// The entries of `suspend_blocks` that found the thread's `stop_owed` flag set (`debug_stat` 359): the suite's positive control that the path counted by 357 ran.
+pub(super) static SUSPEND_BLOCKS_FLAGGED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
 /// Called before a thread blocks in a call: a thread that was suspended after it entered the call has stopped where it is (SUSPENDED rises). **No object
 /// lock** (TTB3, re-review major 1: it is step 1 of every wait): it reads its own `stop_owed` flag; only when that is set it takes its own `THREAD` to record
 /// "stopped in its call" and to read its object, lets it go, and raises SUSPENDED in one take of that object's lock through the interrupt view, whose
@@ -1007,6 +1011,7 @@ pub(crate) fn suspend_blocks() {
     if !p.stop_owed() {
         return;
     }
+    SUSPEND_BLOCKS_FLAGGED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     irq::off(|| {
         // (with interrupts off the thread is neither switched nor moved: the hart's count of object-lock takes is this code's alone)
         let takes0 = crate::percpu::this()

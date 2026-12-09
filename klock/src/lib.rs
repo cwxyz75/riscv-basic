@@ -29,6 +29,7 @@ pub mod aslock;
 pub mod census;
 pub mod epoch;
 pub mod famtab;
+#[cfg(feature = "host-cell")]
 pub mod hostcell;
 pub mod htcell;
 pub mod htdir;

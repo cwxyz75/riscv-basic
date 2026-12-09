@@ -56,7 +56,9 @@ pub use lifecycle::{
     job_kill_begin, job_kill_next, job_set_sched, kill_target, stop_target,
     thread_set_sched_target, thread_target,
 };
-pub use part::{HostParts, Locked, PartDir, PendingRegs, UThread, UserPart};
+#[cfg(feature = "host")]
+pub use part::HostParts;
+pub use part::{Locked, PartDir, PendingRegs, UThread, UserPart};
 pub use proc::{
     lib_map, lib_unmap, map_info_begin, map_info_count, map_info_finish, place_anywhere, proc_call,
     proc_call_prebuilt, process_protect_begin, process_protect_end, process_protect_step,

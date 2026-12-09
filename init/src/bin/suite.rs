@@ -16432,11 +16432,13 @@ fn thread_interrupt_polls_leave_the_flag_on_every_wait() -> Outcome {
 
 // ---- TTB3: the per-thread state (the suspend, interrupt and register-write flags), and the thread calls ----
 
-/// A thread's pending register write is its own: while one parked thread has a write left for it, the returns to user mode of another thread stay on the
-/// lock-free way (`debug_stat` 344 counts the returns that took the object lock). Before TTB3 one pending write anywhere (`PENDING_REGS`, a copy of the
-/// table's count) sent every thread's return the slow way.
+/// A thread's pending register write is its own: while one parked thread has a write left for it, 1,000 returns to user mode of a thread of **another
+/// process** stay on the lock-free way (`debug_stat` 344 counts the returns that took the object lock). Before TTB3 one pending write anywhere
+/// (`PENDING_REGS`, a copy of the table's count) sent every thread's return the slow way. The other process (`crash` mode 155) makes the 1,000
+/// full-path calls on a byte from here; a few returns may be slow for their own reasons (a switch, an ASID generation turning: at most 5%).
 fn a_pending_register_write_slows_only_its_own_thread() -> Outcome {
-    const CALLS: u64 = 500;
+    const CALLS: u64 = 1000;
+    let (p, mine) = launch(155)?;
     let (t, _) = ex1_spawn(ex1_spin_a1, 0)?;
     ex1_pause(3)?;
     ensure_eq!(st(sys::thread_suspend(t)), Some(S::Ok), "suspend");
@@ -16448,16 +16450,13 @@ fn a_pending_register_write_slows_only_its_own_thread() -> Outcome {
     // (a write to a thread that has run is left for it: `pending_regs`, applied when it next returns to user mode)
     let g = ex1_read(t)?;
     ensure_eq!(ex1_write(t, &g), Some(S::Ok), "write the registers back");
-    let e = event()?;
-    // (a first round outside the count: whatever the handle table grows by is charged once)
-    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
-    ok(sys::handle_close(d), "close")?;
     let before = sys::debug_stat(344);
-    for _ in 0..CALLS {
-        // (a full-path call: its return is the `return_tail` that asks whether a write is pending)
-        let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
-        ok(sys::handle_close(d), "close")?;
-    }
+    ensure_eq!(
+        sys::channel_write(mine, b"g".as_ptr(), 1, core::ptr::null(), 0).status,
+        0,
+        "tell the child to go"
+    );
+    let done = sys::object_wait(mine, sig::READABLE, sys::clock_get() + 2_000).status;
     let slow = sys::debug_stat(344).wrapping_sub(before);
     // (the parked thread goes on to its end whatever the verdict)
     let mut w = g;
@@ -16469,8 +16468,12 @@ fn a_pending_register_write_slows_only_its_own_thread() -> Outcome {
         0,
         "it ends"
     );
+    ensure_eq!(st(sys::process_kill(p, 5)), Some(S::Ok), "kill the child");
+    wait_ended(p, 500)?;
+    ensure_eq!(done, 0, "the child made its {CALLS} calls");
+    // (this thread's own returns in the window are a few: the child's channel write, the wait, the reading)
     ensure!(
-        slow < CALLS / 4,
+        slow < CALLS / 20,
         "{slow} of {CALLS} returns took the object lock while another thread had a register write pending"
     );
     Ok(())
@@ -16479,22 +16482,38 @@ fn a_pending_register_write_slows_only_its_own_thread() -> Outcome {
 static QF_WORD: AtomicU32 = AtomicU32::new(0);
 static QF_ADMITTED: AtomicU32 = AtomicU32::new(0);
 static QF_RESULT: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The hart the sleeper was on when it went to its quiet sleep (`debug_stat` 241's top bits).
+static QF_HART: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The index of the hart the calling thread is on (`debug_stat` 241 is `(hart << 48) | takes`).
+fn this_hart() -> u64 {
+    sys::debug_stat(241) >> 48
+}
 
 /// A sleeper on a quiet `futex_wait`: its first, timed call is the full path's (it is admitted to the observers), the second sleeps on the quiet path.
 extern "C" fn qf_sleeper(_arg: usize) -> ! {
     let _ = sys::futex_wait(QF_WORD.as_ptr(), 0, sys::clock_get() + 5);
     QF_ADMITTED.store(1, Ordering::SeqCst);
+    QF_HART.store(this_hart(), Ordering::SeqCst);
     let r = sys::futex_wait(QF_WORD.as_ptr(), 0, u64::MAX);
     QF_RESULT.store(r.status as u32, Ordering::SeqCst);
     sys::thread_exit(0)
 }
 
 /// `thread_interrupt` reaches a sleeper on the quiet futex path (the thread's own interrupt flag is what its sleep reads, no global count): each of the
-/// rounds ends the sleeper with INTERRUPTED within the deadline. Run at several harts, the sleeper and this thread are on different ones.
+/// rounds ends the sleeper with INTERRUPTED within the deadline. Asserted, not assumed: the sleeper slept on the quiet path (`debug_stat` 358 rose in
+/// every round), and on a machine with more than one hart the sleeper and this thread were on different harts in some round (`debug_stat` 241's hart
+/// index, read by each just before its sleep and its interrupt).
 fn an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart() -> Outcome {
-    for round in 0..40 {
+    const ROUNDS: u32 = 40;
+    let harts = (0..4).fold(0u32, |n, w| n + (sys::debug_stat2(274, w)).count_ones());
+    let mut apart = 0u32;
+    let mut quiet = 0u32;
+    for round in 0..ROUNDS {
         QF_ADMITTED.store(0, Ordering::SeqCst);
         QF_RESULT.store(u32::MAX, Ordering::SeqCst);
+        QF_HART.store(u64::MAX, Ordering::SeqCst);
+        let slept0 = sys::debug_stat(358);
         let t = new_thread(qf_sleeper, 0)?;
         let until = sys::clock_get() + 2_000;
         while QF_ADMITTED.load(Ordering::SeqCst) == 0 && sys::clock_get() < until {
@@ -16506,7 +16525,15 @@ fn an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart() -> Outcome {
             "the sleeper's first wait ended"
         );
         // (a few ticks to the second wait, varied so that the interrupt comes at different points of its sleep)
-        nap_ticks(1 + (round % 4));
+        nap_ticks(1 + u64::from(round % 4));
+        if QF_HART.load(Ordering::SeqCst) != u64::MAX
+            && QF_HART.load(Ordering::SeqCst) != this_hart()
+        {
+            apart += 1;
+        }
+        if sys::debug_stat(358) > slept0 {
+            quiet += 1;
+        }
         ensure_eq!(
             st(sys::thread_interrupt(t)),
             Some(S::Ok),
@@ -16520,6 +16547,17 @@ fn an_interrupt_reaches_a_quiet_futex_sleeper_on_another_hart() -> Outcome {
             "its futex_wait returns INTERRUPTED (round {round})"
         );
         sys::handle_close(t);
+    }
+    ensure_eq!(
+        quiet,
+        ROUNDS,
+        "rounds whose sleeper slept on the quiet path"
+    );
+    if harts > 1 {
+        ensure!(
+            apart > 0,
+            "the sleeper and the interrupter were never on different harts in {ROUNDS} rounds ({harts} harts online)"
+        );
     }
     Ok(())
 }
@@ -16590,6 +16628,7 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
         Ok(r.a1 as u64)
     }
     let start = takes()?;
+    let flagged0 = sys::debug_stat(359);
     for kind in 0..2 {
         SW_ENTER.store(0, Ordering::SeqCst);
         SW_DONE.store(0, Ordering::SeqCst);
@@ -16693,6 +16732,13 @@ fn a_suspended_waiter_takes_no_global_lock() -> Outcome {
         takes()?.wrapping_sub(start),
         0,
         "the takes of the object lock inside suspend_blocks"
+    );
+    // (the positive control: the waiter woken into its stop went through `suspend_blocks` with its flag set, so the zero above is of a path that ran)
+    let flagged = sys::debug_stat(359).wrapping_sub(flagged0);
+    ensure!(
+        flagged >= u64::from(2 * ROUNDS),
+        "suspend_blocks found the stop flag set only {flagged} times in {} rounds",
+        2 * ROUNDS
     );
     Ok(())
 }

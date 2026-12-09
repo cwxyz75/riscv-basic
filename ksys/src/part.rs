@@ -249,11 +249,14 @@ pub trait PartDir: Sync + Send {
     fn forget(&self, tid: Tid);
 }
 
-/// The host tests' directory: a map of the parts (one thread of control: `klock::hostcell::Single`).
+/// The host tests' directory: a map of the parts (one thread of control: `klock::hostcell::Single`). Built only with the `host` feature, which only the crate's own
+/// tests turn on (a dev-dependency on itself), so the kernel's build has neither this nor the cell.
+#[cfg(feature = "host")]
 pub struct HostParts {
     map: klock::hostcell::Single<kcore::fmap::FMap<Tid, FBox<UserPart>>>,
 }
 
+#[cfg(feature = "host")]
 impl HostParts {
     pub fn new() -> HostParts {
         HostParts {
@@ -262,12 +265,14 @@ impl HostParts {
     }
 }
 
+#[cfg(feature = "host")]
 impl Default for HostParts {
     fn default() -> Self {
         HostParts::new()
     }
 }
 
+#[cfg(feature = "host")]
 impl PartDir for HostParts {
     fn reserve(&self) -> bool {
         let mut m = self.map.borrow_mut();

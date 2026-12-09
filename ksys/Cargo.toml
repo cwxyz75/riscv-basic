@@ -12,6 +12,8 @@ iommucore = { path = "../iommucore" }
 klock = { path = "../klock" }
 
 [features]
+# TTB3: the host tests' world (`UserState::new`, `HostParts` over `klock::hostcell`); only this crate's own tests turn it on (the dev-dependency on itself below).
+host = ["klock/host-cell"]
 # KSC6's negative controls (`tests/collector_model.rs` must fail with each): a pass that starts over when the graph changes (kcore's), and a creating call that
 # finishes the pass itself instead of one slice
 fault-collect-restart = ["kcore/fault-collect-restart"]
@@ -20,6 +22,7 @@ fault-collect-help-whole = []
 fault-collect-live-trigger = ["kcore/fault-collect-live-trigger"]
 
 [dev-dependencies]
+ksys = { path = ".", features = ["host"] }
 # OSP4: the tests' own registries (`Kobjs::new()`) over `kcore::stdcells`.
 kcore = { path = "../kcore", features = ["std-cells"] }
 kfuzz-gen = { path = "../kfuzz-gen" }

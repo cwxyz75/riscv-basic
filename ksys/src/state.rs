@@ -393,7 +393,8 @@ impl UserState {
 }
 
 impl UserState {
-    /// A state with room for `slots` interrupt sources (the controller's source count plus one; 0 without a controller).
+    /// A state with room for `slots` interrupt sources (the controller's source count plus one; 0 without a controller). The host's world (`host` feature).
+    #[cfg(feature = "host")]
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
     pub fn with_irq_slots(slots: usize) -> UserState {
         let mut s = UserState::new();
@@ -413,7 +414,8 @@ impl UserState {
         s
     }
 
-    /// A state whose registry's slots are the host's store ([`host_cells`]: the host tests' worlds).
+    /// A state whose registry's slots are the host's store ([`host_cells`]: the host tests' worlds; the `host` feature).
+    #[cfg(feature = "host")]
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
     pub fn new() -> UserState {
         UserState::over(
@@ -792,6 +794,7 @@ pub fn host_kobjs() -> Kobjs {
     Kobjs::with_cells(host_cells())
 }
 
+#[cfg(feature = "host")]
 impl Default for UserState {
     #[allow(clippy::large_stack_frames)] // KT13: boot or test only, on a stack nothing else is under (the user state, built once at boot by `kernel::user::fresh_state`, and by the host tests)
     fn default() -> Self {
