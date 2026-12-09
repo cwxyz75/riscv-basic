@@ -790,11 +790,10 @@ impl kcore::fcache::Shared for SharedFrames {
     fn refill(&mut self, out: &mut [u64]) -> usize {
         self.open();
         let class = class_now();
-        // (LA1: the takes of the leaf's lock (and what it takes) are the cache's refill, the lock census's refill column)
-        let batch = !frames_tight(); // (the tight path moves one frame a call: not a batch)
-        if batch {
-            crate::census::refill_begin();
-        }
+        // (LA1: the takes of the leaf's lock (and what it takes) are the cache's refill, the lock census's refill column. While frames are tight (T255) the cache is
+        // emptied and a frame goes straight to or from the leaf: the cache's refill at its smallest, a batch of one, which is not a take on the call's own account
+        // (OD312's rule is for the steady state; MLK4's acceptance: no take of `PALLOC` outside the refill column, tight frames included)
+        crate::census::refill_begin();
         let got = with_leaf(|l| {
             CacheLeaf {
                 palloc: &mut l.palloc,
@@ -804,17 +803,12 @@ impl kcore::fcache::Shared for SharedFrames {
             .refill(out)
         })
         .unwrap_or(0);
-        if batch {
-            crate::census::refill_end();
-        }
+        crate::census::refill_end();
         got
     }
     fn drain(&mut self, frames_back: &[u64]) {
         self.open();
-        let batch = !frames_tight();
-        if batch {
-            crate::census::refill_begin();
-        }
+        crate::census::refill_begin();
         with_leaf(|l| {
             CacheLeaf {
                 palloc: &mut l.palloc,
@@ -823,9 +817,7 @@ impl kcore::fcache::Shared for SharedFrames {
             }
             .drain(frames_back)
         });
-        if batch {
-            crate::census::refill_end();
-        }
+        crate::census::refill_end();
     }
 }
 

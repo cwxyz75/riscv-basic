@@ -503,8 +503,10 @@ fn lazy_commit_on_read() -> Outcome {
     })
 }
 
-/// MLK4 (census G3): a page fault taken from supervisor mode keeps the path of the code it interrupted and counts no entry of a fault path. This thread tags itself
-/// 200 (a call's stand-in) and reads a lazy kernel page: the fault's work is on 200, the tag is 200 after, and neither fault path has an entry.
+/// MLK4 (census G3): a page fault taken from supervisor mode keeps the path of the code it interrupted and counts no entry of a fault path. This thread reads a lazy
+/// kernel page under its own tag (a kernel thread's: `other_kernel_thread`, whose rows the allow-list has for the classes the fault takes; a stand-in tag such as 200 would
+/// need rows of its own for the fault's `OBJ0` and `KSTACK` takes, which the census gate would list): the fault's work is on that tag, the tag is the same after, and
+/// neither fault path has an entry.
 fn kernel_fault_keeps_its_path() -> Outcome {
     if !crate::census::on() {
         return Ok(()); // (a boot with `census=on` checks it)
@@ -520,28 +522,31 @@ fn kernel_fault_keeps_its_path() -> Outcome {
         let vmo = region(LAZY_TEST_BASE, 4, Perms::RW);
         let before = crate::irq::off(crate::census::path_now);
         let e0 = entries();
-        let on_200 = || -> u64 {
+        let own = usize::from(before);
+        let on_own = || -> u64 {
             (0..32)
                 .map(|c| {
-                    crate::census::takes(200, c, false)
-                        .wrapping_add(crate::census::takes(200, c, true))
+                    crate::census::takes(own, c, false)
+                        .wrapping_add(crate::census::takes(own, c, true))
                 })
                 .fold(0, u64::wrapping_add)
         };
-        let t0 = on_200();
-        crate::irq::off(|| crate::census::set_path(200));
+        let t0 = on_own();
         let got = read(LAZY_TEST_BASE + 8);
         let during = crate::irq::off(crate::census::path_now);
-        crate::irq::off(|| crate::census::set_path(before));
         let e1 = entries();
-        let t1 = on_200();
+        let t1 = on_own();
         teardown(vmo, &[LAZY_TEST_BASE]);
         ensure(
             t1 != t0,
             "the fault's own takes are counted under the code's path",
         )?;
         ensure_eq(got, 0, "the page reads as zero")?;
-        ensure_eq(during, 200, "the tag after the fault is the code's own")?;
+        ensure_eq(during, before, "the tag after the fault is the code's own")?;
+        ensure(
+            before != crate::census::path::FAULT_FULL && before != crate::census::path::FAULT_QUIET,
+            "the test runs under a tag that is no fault path",
+        )?;
         ensure_eq(
             e1,
             e0,
