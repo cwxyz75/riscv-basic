@@ -26,13 +26,14 @@ fn every_pair_of_classes_follows_the_hierarchy() {
 
 /// The classes of SCHED-SMP-SPEC 3.3 that may be held twice (ascending instance), and the two that are reentrant, written out here
 /// rather than read from `Class`: the table below is the oracle the checker is held to.
-const TWO: [Class; 6] = [
+const TWO: [Class; 7] = [
     Class::Ht,
     Class::Obj,
     Class::As,
     Class::Rq,
     Class::Kstack,
     Class::Futex,
+    Class::Pi,
 ];
 const REENTRANT: [Class; 2] = [Class::Obj0, Class::Uart];
 /// The order of SCHED-SMP-SPEC 3.3 as amended (OBJ for the old LEGACY, L20; IOMMU between KSTACK and FRAME, IOMMU-SPEC 11.1; PALLOC after HEAP, T271), written
