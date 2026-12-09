@@ -2570,7 +2570,8 @@ fn count_sleep(slept: &mut bool) {
 /// `debug_stat` 337 to 339 and 341 (OSP4 part 3): the lock-free returns that loaded a thread's FP or vector copy, the returns from a lock-free path that
 /// took the big lock for that state, the hot calls that fell back to the full path, and those that ended on the full return; 342 (OSP5): the chunks of
 /// the object slot table made since boot (each one take of `SLOTGROW`); 343 and 344 (OSP7): the trap entries whose FP or vector state could not be saved with
-/// no lock (`fp::entry_save`), and the returns to user mode that took the object lock (`user::activate_current`'s slow way).
+/// no lock (`fp::entry_save`), and the returns to user mode that took the object lock (`user::activate_current`'s slow way); 356 (MLK follow-up): the calls the
+/// full path made again after a hot call slept and fell back.
 #[inline(never)]
 fn lock_path_stat(which: u64) -> u64 {
     use core::sync::atomic::Ordering::Relaxed;
@@ -2584,6 +2585,7 @@ fn lock_path_stat(which: u64) -> u64 {
         344 => crate::user::SLOW_RETURNS.load(Relaxed),
         345 => crate::user::QUIET_NOTIFIES.load(Relaxed),
         346 => crate::user::timers::TICK_RAISES.load(Relaxed),
+        356 => crate::user::QUIET_FALLBACKS_AFTER_SLEEP.load(Relaxed),
         _ => 0,
     }
 }
@@ -2600,7 +2602,7 @@ pub fn wake_stat(which: u64) -> u64 {
         // 337 to 339 and 341: what sends a quiet path to the big lock (OSP4 part 3; a frame of its own, KT13); 342: the slot table's chunks (OSP5)
         // 343 and 344: the trap entries and the returns that took the object lock; 345: the calls' notifies that took none; 346: the timers the tick
         // raised with no object lock (OSP7)
-        337..=339 | 341..=346 => lock_path_stat(which),
+        337..=339 | 341..=346 | 356 => lock_path_stat(which),
         // 120 to 124: the backstops (PL8): objects, queued IPC bytes, processes, user threads, DMA pages
         120 => crate::user::backstops().objects as u64,
         121 => crate::user::backstops().ipc_bytes as u64,

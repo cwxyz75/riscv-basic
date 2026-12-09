@@ -16038,10 +16038,20 @@ fn intr_run(kind: usize, interrupt_first: bool) -> Result<u32, Detail> {
 
 fn thread_interrupt_ends_an_object_wait() -> Outcome {
     INTR_H.store(event()?, Ordering::SeqCst);
+    // (MLK follow-up, smoke run 48292281023: the wait sleeps on the quiet path, the interrupt ends the sleep, and the call is made again from the start on the full
+    // path, which must not read the record the hart published for whatever ran on it before the sleep, a process that may be gone: the kernel marks the hart
+    // for that call, and `debug_stat` 356 counts the calls it marked)
+    let after_sleep = sys::debug_stat(356);
     ensure_eq!(
         intr_run(0, false)?,
         INTERRUPTED,
         "an object_wait returns INTERRUPTED"
+    );
+    ensure!(
+        sys::debug_stat(356) > after_sleep,
+        "the call that began quietly, slept and ended on the full path read no hart record: {} then {}",
+        after_sleep,
+        sys::debug_stat(356)
     );
     Ok(())
 }
