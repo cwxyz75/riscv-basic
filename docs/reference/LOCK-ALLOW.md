@@ -352,7 +352,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 | Class | Entry points | Sites |
 |---|---|---|
 | OBJ0 | `LOCK.lock@kernel/src/bkl.rs`, `LOCK.try_lock@kernel/src/bkl.rs`, `bkl::lock`, `bkl::try_lock`, `bkl::ensure`, `bkl::in_trap`, `bkl::in_trap_uncharged`, `bkl::reacquire`, `bkl::section`, `with_state`, `any_state`, `locked_state`, `with_caller`, `with_caller_opt`, `range_section`, `reclaim_section`, `large_section_asking`, `copy_section`, `in_process`, `in_process_mem`, `in_process_mem_no_table`, `enter@kernel/src/user/fence.rs`, `.obj@ksys/src/iodomain.rs`, `.obj_iommu@ksys/src/iodomain.rs` | 285 |
-| COLLECTOR | `COLLECTOR.lock@kernel/src/user/collector.rs` | 4 |
+| COLLECTOR | `COLLECTOR.lock@kernel/src/user/collector.rs` | 6 |
 | AIA | `TABLE_LOCK.lock@riscv64/aia.rs`, `with_table@riscv64/aia.rs`, `aia::with_irq`, `with_irq@riscv64/aia.rs` | 19 |
 | VMOSTORE | `STORE.lock@kernel/src/vmofam.rs`, `STORE.try_lock@kernel/src/vmofam.rs`, `vmofam::audit`, `vmofam::each_family`, `audit@kernel/src/vmofam.rs`, `each_family@kernel/src/vmofam.rs` | 7 |
 | TT | `shard.lock.lock()`, `table.insert@kernel/src/thread.rs`, `tab().insert`, `table.remove_with@kernel/src/thread.rs`, `tab().for_each_locked` | 12 |

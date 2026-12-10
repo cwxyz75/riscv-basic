@@ -197,17 +197,25 @@ fn credit_bracket(f: &mut dyn FnMut()) {
     f();
 }
 
-/// The answer a unit collects its wakes in, fitted to the machine's threads and ports (an allocation, and so before the lock's work: `None` when memory is
-/// short, and the unit is left for the next round).
+/// The answer a unit collects its wakes in, fitted to the machine's threads and ports. An allocation, so it is made **before** the collector's lock is
+/// taken (`Answer::fit`: before any lock): the one the last unit gave back is taken out under the lock, fitted with the lock let go, and put in the unit's hands.
+/// `None` when memory is short.
 fn unit_answer(
-    st: &mut State,
     shared: &kcore::object::Shared<ipc::KObj>,
 ) -> Option<kcore::fbox::FBox<kcore::observe::Answer>> {
-    let mut a = match st.ans.take() {
+    let kept = COLLECTOR.lock().ans.take();
+    let mut a = match kept {
         Some(a) => a,
         None => kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).ok()?,
     };
-    a.fit(shared).ok()?;
+    if a.fit(shared).is_err() {
+        // (kept for the next round: nothing is lost by a refusal)
+        let mut g = COLLECTOR.lock();
+        if g.ans.is_none() {
+            g.ans = Some(a);
+        }
+        return None;
+    }
     Some(a)
 }
 
@@ -244,11 +252,16 @@ fn run_unit(role: Role) -> ksys::Unit {
     else {
         return ksys::Unit::Idle;
     };
+    let Some(mut ans) = unit_answer(shared) else {
+        // (no memory for the unit's answer: a creating call that waits for a pass is answered, NO_MEMORY being true, as for a pass that ends unfinished, T177;
+        // the collector thread sleeps a while before it tries again)
+        if role == Role::Helper {
+            shared.pass_unfinished();
+        }
+        return ksys::Unit::Idle;
+    };
     let (unit, ans) = {
         let mut g = COLLECTOR.lock();
-        let Some(mut ans) = unit_answer(&mut g, shared) else {
-            return ksys::Unit::Idle;
-        };
         // (P11: the collector thread alone sets its own priority, and only when it changes; a helper never does: it would set its caller's)
         let level = crate::ledger::PRESSURE.level();
         g.col.boost.apply(role, shared, level, &mut |lift| {
@@ -276,6 +289,14 @@ fn run_unit(role: Role) -> ksys::Unit {
             };
             ksys::collect::unit(&mut g.col, &mut cx, procs, None, role, SLICE_BUDGET)
         };
+        // (P11: the start of the next unit would lower a lift this unit served, but the thread may sleep before it: lower it now, in the same hold)
+        let level = crate::ledger::PRESSURE.level();
+        g.col.boost.apply(role, shared, level, &mut |lift| {
+            thread::set_priority(
+                thread::current(),
+                if lift { BOOST_PRIO } else { COLLECTOR_PRIO },
+            );
+        });
         thread::dying_put(dying);
         (unit, ans)
     };
@@ -310,21 +331,21 @@ fn unit(role: Role) -> ksys::Unit {
 
 /// Bring the pressure objects up to the level the ledger and the frame allocator noted (T320, ORG3: the collector's walk, one walker), if it differs from the
 /// level shown, and note the level shown. The level is a trigger of the pass as well (SFU7, OD306): LOW asks, CRITICAL asks and lifts, once per change.
-fn sync_pressure() {
+fn sync_pressure() -> bool {
     let cell = &crate::ledger::PRESSURE;
     let level = cell.level();
     if level == cell.shown() {
-        return;
+        return true;
     }
     let (Some(shared), Some(timers)) = (obj_shared(), super::hot::hot_timers()) else {
-        return;
+        return false;
     };
     // (the answer of the walk: the wakes of the observers of each pressure object, made after it)
     let Some(mut ans) = kcore::fbox::FBox::try_new_with(kcore::observe::Answer::new).ok() else {
-        return;
+        return false;
     };
     if ans.fit(shared).is_err() {
-        return;
+        return false;
     }
     {
         let mut v = kcore::observe::View::new(shared, timers, &mut ans);
@@ -336,6 +357,7 @@ fn sync_pressure() {
         PRESSURE_ASKS.fetch_add(1, Ordering::Relaxed);
     }
     deliver(shared, ans);
+    true
 }
 
 /// Does the collector thread have work: a pass or a sweep runs or is asked for, or the pressure level moved (atomics: the look of the prepare-first sleep).
@@ -350,7 +372,7 @@ fn main(_: usize) {
         // (P12: the thread prepares to block, **then** looks (`ready`: atomics, no lock), then sleeps; every setter stores first and kicks after its locks, so a
         // request after the look finds the thread prepared and the sleep returns at once)
         thread::wait_prepared(ready, || thread::Registered::Yes, u64::MAX);
-        sync_pressure();
+        let synced = sync_pressure();
         let before = crate::arch::instret();
         let u = unit(Role::Collector);
         INSTRET_BY_COLLECTOR.fetch_add(
@@ -358,6 +380,14 @@ fn main(_: usize) {
             Ordering::Relaxed,
         );
         count(u, false);
+        if !synced || u == ksys::Unit::Idle && ready() {
+            // (no memory for an answer: sleep a while, not a busy loop, and try again; the wait ends early at once for nothing: `ready` is not asked)
+            let _ = thread::wait_prepared(
+                || false,
+                || thread::Registered::Yes,
+                thread::now_ns().saturating_add(10_000_000),
+            );
+        }
         // (ORG1: what the unit destroyed is on the collector's own dying list: its references paid in slices, the cleanups (the pages of a VMO, a process whose
         // last handle was in a cycle) done with no lock held, the reaps of the peers it closed; the answer the observers gave is taken at the end of the section,
         // `bkl::unlock`)

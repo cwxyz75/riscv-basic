@@ -837,7 +837,7 @@ pub struct Shared<T: Object> {
     pending: crate::sync::AtomicUsize,
     /// Negative control (`fault-collect-restart`): the graph changed since the pass began (a note made with no `&mut Registry`), so the pass starts over.
     #[cfg(feature = "fault-collect-restart")]
-    restart_due: core::sync::atomic::AtomicBool,
+    pub(crate) restart_due: core::sync::atomic::AtomicBool,
 }
 
 /// A vacant slot for one object, and the koid it will have (ORG2, K1): taken from the hart's cache of free slots with the admission against the cap
@@ -2686,9 +2686,14 @@ impl<T: Object> Cx<'_, T> {
     /// generation moved), and its peer told.
     pub(crate) fn doom_slot(&mut self, index: u32) {
         let shared = self.reach.shared;
+        let epoch = shared.epoch();
         let Some((id, taken)) = at_in(shared.cells(), index, |slot| {
             // (a body whose count went to 0 meanwhile is a dying object's: its destroyer's)
             if !slot.is_live() {
+                return None;
+            }
+            // (a slot freed by count and made again since it was found white holds an object born marked: not this sweep's to free)
+            if self.reach.shared.reached(index, epoch) {
                 return None;
             }
             let id = ObjId {
@@ -2919,7 +2924,7 @@ impl<T: Object> Shared<T> {
     }
 
     /// A pass ended unfinished (T177): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays true), and it earns no lift.
-    pub(crate) fn pass_unfinished(&self) {
+    pub fn pass_unfinished(&self) {
         self.pass.unfinished_end();
     }
 }

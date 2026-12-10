@@ -188,8 +188,7 @@ impl Words {
     pub(crate) fn ended(&self, freed: usize) {
         self.last_freed.store(freed, Ordering::Release);
         self.unproductive.store(freed == 0, Ordering::Release);
-        self.lift_served
-            .store(self.lift_began.load(Ordering::Acquire), Ordering::Release);
+        self.serve_lifts();
         self.ended_at
             .store(self.began_at.load(Ordering::Acquire), Ordering::Release);
     }
@@ -200,9 +199,22 @@ impl Words {
         self.began_at
             .store(self.ended_at.load(Ordering::Acquire), Ordering::Release);
         self.unproductive.store(true, Ordering::Release);
-        self.lift_served
-            .store(self.lift_began.load(Ordering::Acquire), Ordering::Release);
+        self.serve_lifts();
         self.unfinished.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A pass ended: the lifts asked before it began are served; and when no pass is asked for, so are those asked since (a lift asked while a pass ran with no
+    /// event since it began has no pass to hurry, and left pending it would lift the next, unrelated, pass). An ask that races the end with its pass's request
+    /// not yet stored is served as well: a lift is a hurry, and `overdue` and CRITICAL lift on their own.
+    fn serve_lifts(&self) {
+        let began = self.lift_began.load(Ordering::Acquire);
+        let asks = self.lift_asks.load(Ordering::Acquire);
+        let served = if self.wanted.load(Ordering::SeqCst) {
+            began
+        } else {
+            asks
+        };
+        self.lift_served.store(served, Ordering::Release);
     }
 
     /// Ask for the collector to be lifted (a refusal, CRITICAL memory): one add, no lock. The collector thread reads it ([`Boost`]); nobody else sets its priority.

@@ -55,7 +55,7 @@ fn model() {
                             n += 1;
                             assert!(n < 200, "a pass does not end");
                         }
-                        // (the start of the next unit: a lift served by the pass that just ended is lowered)
+                        // (the end of the unit, in its hold: a lift served by the pass that just ended is lowered before the thread sleeps)
                         boost.apply(Role::Collector, &shared, Level::Normal, &mut |up| {
                             prio.store(if up { LIFTED } else { COLLECTOR_PRIO }, Ordering::SeqCst)
                         });
@@ -109,14 +109,7 @@ fn model() {
         "a helper set its caller's priority"
     );
     assert!(!shared.pass_wanted(), "a request was left unserved");
-    // (a final start of a unit: the lift served is lowered)
-    {
-        let mut g = state.lock().unwrap();
-        let (_o, boost) = &mut *g;
-        boost.apply(Role::Collector, &shared, Level::Normal, &mut |up| {
-            prio.store(if up { LIFTED } else { COLLECTOR_PRIO }, Ordering::SeqCst)
-        });
-    }
+    // (no further unit: the kernel's thread lowers a lift in the hold of the unit that served it, before it sleeps)
     assert_eq!(
         prio.load(Ordering::SeqCst),
         COLLECTOR_PRIO,
@@ -135,3 +128,28 @@ fn three_requesters_and_the_collector_leave_its_priority_at_the_base_and_a_helpe
 
 /// T346 (OD160): schedules known to show the controls, each a "failing seed" a run with the fault printed.
 const KNOWN: &[u64] = &[];
+
+/// A lift asked while a pass runs with no event since it began has no pass to hurry: the pass's end serves it, and it does not lift the next pass.
+#[test]
+fn a_lift_asked_with_nothing_to_hurry_is_not_left_pending() {
+    shuttle::check_random(stale_lift, 1);
+}
+
+fn stale_lift() {
+    let mut o = kcore::ipc::KOwned::new();
+    let shared = o.reg.shared().clone();
+    shared.note_event();
+    assert!(o.pass_begin());
+    // (a refusal now: a pass runs, no event since it began: the ask is made, no pass is asked for)
+    let ask = shared.on_refusal();
+    assert!(ask.lift && !ask.wake);
+    let mut n = 0;
+    while !matches!(o.pass_step(1), SweepStep::Done(_)) {
+        n += 1;
+        assert!(n < 200);
+    }
+    assert!(
+        !shared.lift_wanted(Level::Normal),
+        "a stale lift would boost the next, unrelated pass"
+    );
+}

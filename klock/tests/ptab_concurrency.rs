@@ -226,6 +226,7 @@ fn insert_model() {
 /// pid 65's bucket, 2 is in another shard). The writer puts 65 between 1 and 129 and takes 33 out (which is there at the start); the reader walks the
 /// table in order from 0: the keys it meets strictly increase, it meets 1, 2 and 129, and each key it is given is the least at or above its query among
 /// those always present or the one the writer is changing, never past an always-present one (the walk of an unsorted bucket answers 65 for the query 1).
+#[cfg(shuttle)]
 fn order_model() {
     let (w, mut tab) = world();
     assert!(tab.reserve(5).is_ok());
@@ -488,6 +489,8 @@ fn a_walk_concurrent_with_exit_never_sees_a_vacated_cell() {
     explore(walk_model, &[1441364836849629062, 1639930990146559516]); // (`fault-ptab-vacate-no-wait`)
 }
 
+// (shuttle only: the walk loads every bucket head of every shard at each step, more branches than loom's bound; the control is in the shuttle target)
+#[cfg(shuttle)]
 #[test]
 fn an_ordered_walk_concurrent_with_inserts_and_exits_meets_every_record_in_order() {
     explore(order_model, &[]); // (`fault-ptab-insert-head`)

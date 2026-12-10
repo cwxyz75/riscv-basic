@@ -119,6 +119,7 @@ fn model() {
     let _ = w.park.notify();
     collector.join().unwrap();
     assert!(!w.words.wanted(), "a request was left unserved");
+    assert_eq!(w.asked.load(Ordering::SeqCst), 2);
     let begun = w.begun.load(Ordering::SeqCst);
     assert!(
         (1..=2).contains(&begun),

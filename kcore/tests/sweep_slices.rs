@@ -321,7 +321,7 @@ fn a_close_that_frees_a_chain_is_paid_in_bounded_slices() {
 /// table's `HT`): the sweeper scans one table's roots in a slice, a reader on another hart then reads a message out of a channel into that same
 /// (already scanned) table (`HandleTable::insert`, under that table's lock), and only then does the sweeper go on with the rest of the roots and the
 /// marking. The event the message carried is held by nothing but the handle just inserted: it survives only if the insert shaded it. The readers' view of the
-/// table (`lookup_in`, no lock) finds the handle too. Negative control: `fault-insert-no-shade` (the insert does not shade) loses the event.
+/// table (`lookup_in`, no lock) finds the handle too. (`fault-insert-no-shade` is no longer a control of this test: with the take-out's and the removal's barriers shading the same handle, the insert's shade is the third of three, and no schedule of this test shows its loss alone; ORG3 retired the control from the Makefile.)
 #[test]
 fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
     use kcore::hview::{lookup_in, FixedDir};
@@ -405,4 +405,32 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
             "the event the inserted handle names was freed"
         );
     }
+}
+
+/// SW1, a handle moves from a table the sweep has not scanned to one it
+/// has, **not through a queue**: `remove_for_transfer` (the deletion barrier shades it) then `insert`. Written
+/// with the sweeper's steps and the move in a fixed order on one thread: the interleaving is the test's, not a search's.
+#[test]
+fn a_handle_moved_between_tables_behind_the_scan_is_kept_by_the_inserts_shade() {
+    let mut reg = kcore::ipc::KOwned::new();
+    let mut t0 = HandleTable::new(8);
+    let mut t1 = HandleTable::new(8);
+    let ev = event_create(&mut reg.cx(), &mut t1).unwrap();
+    assert!(reg.sweep_begin_pending());
+    // table 0's roots (none yet), scanned
+    for o in t0.objects_in(0, t0.slot_count()) {
+        reg.cx().shade(o);
+    }
+    // the move, behind the scan of table 0 and ahead of the scan of table 1
+    let e = t1.remove_for_transfer(&mut reg, ev).unwrap();
+    let h = t0.insert(&mut reg, e.obj, e.rights).unwrap();
+    for o in t1.objects_in(0, t1.slot_count()) {
+        reg.cx().shade(o);
+    }
+    reg.sweep_roots_done();
+    while let SweepStep::More = reg.sweep_step(1) {}
+    assert!(
+        reg.cx().is_alive(e.obj),
+        "the event the moved handle names was freed (handle {h:?})"
+    );
 }
