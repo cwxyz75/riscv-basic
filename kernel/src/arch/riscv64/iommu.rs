@@ -613,8 +613,9 @@ impl ksys::iodomain::IoEnv for Kenv {
     fn device_completions(&self) -> u64 {
         crate::deferred::DEVICE.completions()
     }
-    fn wait_device_completion(&mut self, seen: u64) {
-        crate::deferred::DEVICE.wait_completion(seen);
+    fn wait_device_completion(&mut self, seen: u64, within_ns: u64) {
+        crate::deferred::DEVICE
+            .wait_completion_until(seen, crate::thread::now_ns().saturating_add(within_ns));
     }
     fn destruction_ended(&mut self) {
         crate::deferred::DEVICE.note_completion();
@@ -738,8 +739,9 @@ impl ksys::iodomain::IoEnv for WorkEnv {
     fn device_completions(&self) -> u64 {
         crate::deferred::DEVICE.completions()
     }
-    fn wait_device_completion(&mut self, seen: u64) {
-        crate::deferred::DEVICE.wait_completion(seen);
+    fn wait_device_completion(&mut self, seen: u64, within_ns: u64) {
+        crate::deferred::DEVICE
+            .wait_completion_until(seen, crate::thread::now_ns().saturating_add(within_ns));
     }
     fn destruction_ended(&mut self) {
         crate::deferred::DEVICE.note_completion();
@@ -891,11 +893,7 @@ fn store_unfinished() -> bool {
 /// Is device work outstanding that no queued item stands for: a destruction unfinished, or a vector route waiting for a hart's retire or for its charge (`debug_stat` 363)?
 pub fn device_outstanding() -> bool {
     store_unfinished()
-        || ksys::iodomain::IoEnv::irq(&mut WorkEnv, |c, _| {
-            let n = c.vecs.counts();
-            n.dead + n.spent > 0
-        })
-        .unwrap_or(false)
+        || ksys::iodomain::IoEnv::irq(&mut WorkEnv, |c, _| c.vecs.settling() > 0).unwrap_or(false)
 }
 
 /// The device unit run in place on the calling thread's own path (the negative control `fault-deferred-on-tail`: the work that moved to the worker done at the tail of

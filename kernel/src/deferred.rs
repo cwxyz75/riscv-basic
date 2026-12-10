@@ -40,6 +40,10 @@ pub struct Worker {
     queued: AtomicU64,
     ran: AtomicU64,
     waits: AtomicU64,
+    /// When the queue last went from empty to not empty, in `thread::now_ns` time (0: nothing waits unserved); read by the timer tick for the starvation bound.
+    since: AtomicU64,
+    /// The worker is lifted to `BOOST_PRIO` by the starvation bound (one raise of the lift, lowered when it has run a batch).
+    boosted: AtomicBool,
     /// The thread is running a batch (set before it takes the queue, down after it has run it).
     busy: AtomicBool,
     /// Batches the worker has ended and ends of destructions on a call's own path: a counter that only grows, the completion a waiter sleeps for.
@@ -79,6 +83,17 @@ pub fn queue_device_unit() {
     DEVICE.queue(&DEVICE_UNIT);
 }
 
+/// For the kernel test of the kick points: queue the device unit as a producer holding a lock does (the item pushed, the wake only **owed** to this hart), so the
+/// test can see which of the points where no lock is held makes it.
+pub fn queue_device_unit_owed() {
+    let was = crate::irq::save_and_disable();
+    if DEVICE.q.queue_static(&DEVICE_UNIT) {
+        DEVICE.queued.fetch_add(1, Ordering::Relaxed);
+        crate::percpu::this().kicks.owe(DEVICE.kind);
+    }
+    crate::irq::restore(was);
+}
+
 impl Worker {
     const fn new(name: &'static str, kind: u8) -> Worker {
         Worker {
@@ -91,6 +106,8 @@ impl Worker {
             queued: AtomicU64::new(0),
             ran: AtomicU64::new(0),
             waits: AtomicU64::new(0),
+            since: AtomicU64::new(0),
+            boosted: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             completions: AtomicU64::new(0),
         }
@@ -100,6 +117,12 @@ impl Worker {
     pub fn queue(&'static self, item: &'static Item) {
         if self.q.queue_static(item) {
             self.queued.fetch_add(1, Ordering::Relaxed);
+            let _ = self.since.compare_exchange(
+                0,
+                thread::now_ns().max(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
             self.kick();
         }
     }
@@ -154,12 +177,7 @@ impl Worker {
     }
 
     /// Sleep until the worker's completions differ from `seen` (read by the caller before it looked at what it waits for), lending the worker the caller's
-    /// priority. Called with no lock held. A completion that happened already ends the wait at once.
-    pub fn wait_completion(&'static self, seen: u64) {
-        self.wait_completion_until(seen, u64::MAX);
-    }
-
-    /// [`Worker::wait_completion`], but no later than `deadline` (`thread::now_ns` time).
+    /// priority, but no later than `deadline` (`thread::now_ns` time; `u64::MAX`: no bound). Called with no lock held. A completion that happened already ends the wait at once.
     pub fn wait_completion_until(&'static self, seen: u64, deadline: u64) {
         self.waits.fetch_add(1, Ordering::Relaxed);
         let me = thread::current();
@@ -216,6 +234,36 @@ pub fn kick_owed() {
     crate::irq::restore(was);
 }
 
+/// Lifts the starvation bound has made (`debug_stat` 364).
+static BOOSTS: AtomicU64 = AtomicU64::new(0);
+
+/// How long a queued item may wait for the worker before the timer tick lifts the worker over the ordinary threads (the collector's rule: a busy machine cannot starve
+/// a background pass that something waits for, here a destruction's TERMINATED and the charges a dead job still holds).
+const STARVE_NS: u64 = 20_000_000;
+
+/// The timer tick's look (every hart, interrupts off, no lock held): a worker whose queue has waited more than [`STARVE_NS`] unserved is lifted to the top of the
+/// ordinary priorities until it has run its batch. One load per worker when nothing waits. (Negative control `fault-deferred-no-boost`: no lift.)
+pub fn tick() -> bool {
+    let mut lifted = false;
+    if cfg!(feature = "fault-deferred-no-boost") {
+        return false;
+    }
+    let now = thread::now_ns();
+    for w in WORKERS {
+        let since = w.since.load(Ordering::Acquire);
+        if since != 0
+            && now.wrapping_sub(since) > STARVE_NS
+            && !w.boosted.swap(true, Ordering::AcqRel)
+        {
+            w.lift.raise(crate::user::collector::BOOST_PRIO);
+            w.apply_lift();
+            lifted = true;
+            BOOSTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    lifted
+}
+
 /// The worker thread: sleep until its queue has something, run the batch (a window between the items), tell the callers that wait.
 fn worker_main(i: usize) {
     let Some(&w) = WORKERS.get(i) else { return };
@@ -223,6 +271,7 @@ fn worker_main(i: usize) {
         // (prepare first, then look at the queue: a queue made after the look finds the thread prepared)
         thread::wait_prepared(|| !w.q.is_empty(), || Registered::Yes, u64::MAX);
         w.busy.store(true, Ordering::SeqCst);
+        w.since.store(0, Ordering::Release);
         let mut batch = w.q.take_all();
         while batch.run_next().is_some() {
             w.ran.fetch_add(1, Ordering::Relaxed);
@@ -231,6 +280,11 @@ fn worker_main(i: usize) {
             crate::irq::window();
         }
         w.busy.store(false, Ordering::SeqCst);
+        // (the starvation bound's lift ends with the batch it was for)
+        if w.boosted.swap(false, Ordering::AcqRel) {
+            w.lift.lower();
+            w.apply_lift();
+        }
         // (a completion only when the batch did something: a worker that finds nothing to do makes none, so a waiter for a destruction another thread is finishing sleeps on)
         if !core::ptr::eq(w, &DEVICE) || PROGRESS.swap(false, Ordering::SeqCst) {
             w.note_completion();
@@ -256,7 +310,8 @@ pub fn start() {
     }
 }
 
-/// `debug_stat` 360 to 363 (the device worker): items newly queued, items run, completion waits made by `iodomain_create`, and 1 while the queue is not
+/// `debug_stat` 360 to 363 (the device worker), 364 (the starvation lifts) and 365 (a diagnostic word: bit 0 queue not empty, 1 busy, 2 boosted, 3 blocked, 4 outstanding,
+/// 5 `since` set, from bit 8 the thread's effective priority): items newly queued, items run, completion waits made by `iodomain_create`, and 1 while the queue is not
 /// empty or an item is running. `None` for any other selector.
 pub fn stat(which: u64) -> Option<u64> {
     Some(match which {
@@ -264,6 +319,17 @@ pub fn stat(which: u64) -> Option<u64> {
         361 => DEVICE.ran.load(Ordering::Relaxed),
         362 => DEVICE.waits.load(Ordering::Relaxed),
         363 => u64::from(DEVICE.pending() || crate::iommu::device_outstanding()),
+        364 => BOOSTS.load(Ordering::Relaxed),
+        365 => {
+            let tid = DEVICE.tid.load(Ordering::Acquire);
+            u64::from(!DEVICE.q.is_empty())
+                | u64::from(DEVICE.busy.load(Ordering::SeqCst)) << 1
+                | u64::from(DEVICE.boosted.load(Ordering::SeqCst)) << 2
+                | u64::from(thread::is_blocked(tid)) << 3
+                | u64::from(crate::iommu::device_outstanding()) << 4
+                | u64::from(DEVICE.since.load(Ordering::SeqCst) != 0) << 5
+                | thread::effective_priority_of(tid).map_or(0, u64::from) << 8
+        }
         _ => return None,
     })
 }

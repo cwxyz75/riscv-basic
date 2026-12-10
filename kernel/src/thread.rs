@@ -920,6 +920,8 @@ fn idle_main(_: usize) {
             irq::off(reschedule_this_hart);
             continue;
         }
+        // (ODV1: a wake this hart owes a deferred-work worker, made where no lock is held: idle entry is one of the points)
+        crate::deferred::kick_owed();
         if crate::heap::needs_service()
             && crate::percpu::this().hart_state.load(Ordering::Acquire)
                 == crate::percpu::HART_ONLINE
@@ -1590,6 +1592,8 @@ fn switch_done() {
     crate::census::set_path(was);
     send_pokes(h);
     program_timer();
+    // (ODV1: the switch is a point where this hart holds no lock: a wake it owes a deferred-work worker is made here)
+    crate::deferred::kick_owed();
     // a mark that is still set (a wake that came after this hart's last settle) must not be left without its flag
     if sched().resched_pending(h) {
         crate::percpu::this()
@@ -2173,6 +2177,10 @@ pub fn timer_interrupt() -> bool {
     if crate::user::timers::due(h, now) {
         crate::user::timers::tick(h, now);
     }
+    // (ODV1: the deferred-work workers' starvation bound, and a wake this hart still owes one, at every tick on every hart: before the designation below, so a worker
+    // lifted over the running thread is the one it picks)
+    crate::deferred::kick_owed();
+    let _ = crate::deferred::tick();
     // (OF2) a CPU clock at its alarm: `cpu_poll` charges the running thread up to now, and if that, or a switch since the last interrupt, found a thread's or a process's
     // clock at its alarm, the CPU timers are expired the same way (under the object lock, in one batch). A thread with no CPU timer costs this one take of its
     // own hart's queue lock and a flag test.

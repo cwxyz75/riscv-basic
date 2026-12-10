@@ -283,6 +283,25 @@ mod host {
         assert!(give(&f.q, &f.a), "idle again after the run");
     }
 
+    /// A batch dropped with items left (a consumer that stopped part-way) puts them back: none stays QUEUED on no list.
+    #[test]
+    fn a_dropped_batch_puts_its_items_back() {
+        let f = Fixture::new();
+        assert!(give(&f.q, &f.a));
+        assert!(give(&f.q, &f.b));
+        {
+            let mut batch = f.q.take_all();
+            assert!(f.q.is_empty());
+            assert!(batch.run_next().is_some(), "the first runs");
+            // (dropped with the second still in it)
+        }
+        assert!(!f.q.is_empty(), "the rest is back on the queue");
+        assert_eq!(drain(&f.q), 1);
+        assert_eq!(f.a.runs.load(Ordering::Acquire), 1);
+        assert_eq!(f.b.runs.load(Ordering::Acquire), 1);
+        assert!(give(&f.q, &f.b), "idle again: queueable");
+    }
+
     #[test]
     fn a_batch_runs_in_push_order() {
         let f = Fixture::new();

@@ -360,12 +360,12 @@ hart must have and agree on, or the boot stops (OD158 (4)). `harts_online` is li
 | vmo_create | `a0` bytes, `a1` job (0: the caller's), `a2` flags | `a1` handle | capped(objects) + sliced(blocks, 1) |
 | vmo_create_child | `a0` vmo, `a1` offset, `a2` bytes, `a3` job (0: the caller's), `a4` flags | `a1` handle | capped(frames, regions, FAMILY_MAX_VMOS) + sliced(mappings, 1) |
 | vmo_create_dma_in | `a0` resource, `a1` pages, `a2` job (0: the caller's) | `a1` handle | capped(DMA pages) + sliced(pages, 64) |
-| iodomain_create | `a0` resource, `a1` device id, `a2` job (0: the caller's) | `a1` handle | sliced(records, 64) + blocking(the IOMMU's fence) |
+| iodomain_create | `a0` resource, `a1` device id, `a2` job (0: the caller's) | `a1` handle | sliced(records, 64) + blocking(the IOMMU's fence; the device worker's completion when a destruction on the device, or any destruction when memory is short, is unfinished) |
 | iodomain_map | `a0` domain, `a1` vmo, `a2` vmo offset, `a3` pages, `a4` access (1 READ, 2 WRITE) | `a1` I/O address | capped(IO_WINDOW_PAGES) + sliced(pages, 64) + blocking(the IOMMU's fence) |
 | iodomain_unmap | `a0` domain, `a1` I/O address, `a2` pages |  | capped(IO_WINDOW_PAGES) + sliced(pages, 64) + blocking(the IOMMU's fence) |
 | iodomain_destroy | `a0` domain |  | capped(vectors) + sliced(pages, 64) + blocking(the IOMMU's fence) |
 | iodomain_fault_read | `a0` domain | `a1` cause \| direction << 16 \| dropped << 32, `a2` I/O address | const |
-| iodomain_grant_vector | `a0` domain, `a1` vector index | `a1` interrupt handle, `a2` MSI-X address (the data word is `abi::iodomain::MSI_DATA`, 1) | blocking(the IOMMU's fence) |
+| iodomain_grant_vector | `a0` domain, `a1` vector index | `a1` interrupt handle, `a2` MSI-X address (the data word is `abi::iodomain::MSI_DATA`, 1) | blocking(the IOMMU's fence; the device worker's completion when a refusal waits for vectors being given back) |
 | interrupt_deliver_here | `a0` interrupt |  | blocking(the IOMMU's fence) |
 | vmo_create_physical | `a0` resource, `a1` physical address, `a2` bytes, `a3` job (0: the caller's) | `a1` handle | capped(MAX_PHYSICAL_PAGES) |
 | vmo_decommit | `a0` vmo, `a1` offset, `a2` length |  | sliced(pages, 64) + capped(processes, regions, FAMILY_MAX_VMOS) |
@@ -515,7 +515,7 @@ thread's own, reset as each call enters and kept as it ends, and carried across 
 change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths with no big lock) leave it as it was; they make none. The suite's
 `<call>_takes_windows_in_slices` tests read it straight after the call they measure ("Execution model of a syscall").
 
-`which` 360 to 363 (ODV1, admin, device worker): 360 the items newly queued to the device worker (a queue of an item already queued counts nothing), 361 the items it has run, 362 the
+`which` 360 to 364 (ODV1, admin, device worker; 364 the lifts of the starvation bound): 360 the items newly queued to the device worker (a queue of an item already queued counts nothing), 361 the items it has run, 362 the
 completion waits `iodomain_create` has made for it (a create refused for a destruction in progress sleeps until the worker's next completion, lending it the caller's priority), and 363 one
 while its queue is not empty or an item is running, or a destruction is unfinished, or a vector route waits for a hart's retire or for its charge, else 0. A test that reads a charge, the leak oracle or `debug_stat` 141, 146, 159 or 160 right after a close, a destroy or a refused
 grant first waits (bounded, napping between looks: the worker runs below a user thread, so a poll that only yields keeps it off its hart) for 363 to read 0. (The numbers 354 to 357 of the work item were taken by LGS2, LGS3 and TTB3 meanwhile.)
@@ -1007,7 +1007,12 @@ then the domain's tables, root and record are freed after the fence (IOMMU-SPEC 
 BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED. A destroyed domain's destroy is OK and does nothing. The call returns when the device is
 quarantined and the domain's mappings are released (the call finishes that itself); the domain's vectors' identities are retired by
 their harts and their charges credited **in the background** (ODV1, the device worker), and `TERMINATED` rises on the domain object when all of it is
-done (immediately, when the domain has no vector). **Closing the last handle** begins the destruction the same way (and so does the teardown of the last
+done (immediately, when the domain has no vector). **When `TERMINATED` rises, and when it does not:** it rises exactly once, after the destruction's last step on the
+store's side **and** the retire and credit of the last vector, whichever ends last; a destruction whose fence never completes is abandoned (leaked, counted) and raises it all the
+same. A vector's identity is retired by **the hart that holds it**: a route whose hart never answers (parked, or offline without having evacuated) is never retired, its
+charge is never credited, and `TERMINATED` does not rise: a waiter should give `object_wait` a deadline. The worker runs below an ordinary thread, so a machine whose every
+hart is busy with ordinary threads would delay it without bound; a queued unit that has waited 20 ms unserved is therefore lifted by the timer tick to the top of the ordinary
+priorities until it has run (the collector's rule), so `TERMINATED` and the credits come within a few ticks of the retire whatever the load. **Closing the last handle** begins the destruction the same way (and so does the teardown of the last
 process that held one): the device is quarantined at once and the call returns; the device worker ends it in the background (the mappings' holds dropped, the
 soft-context id and the tables freed, the job credited: until then the job's usage still counts it). `iodomain_create` for the same device in the meantime waits for
 the worker and does not fail with BAD_STATE for a destruction in progress. A destroyed domain's other handles stay valid: `iodomain_map`, `iodomain_unmap` and
@@ -1024,7 +1029,7 @@ is a constant of the ABI rather than a returned value. The pair works only for t
 the entry's fence has completed. Charged to the domain's job (the job `iodomain_create` was given; its interrupt object too, and a creation policy that denies interrupts makes the call ACCESS_DENIED with nothing granted): one vector (the job's vector limit, a field of the limits record, hierarchical) and the file's 512 bytes
 of kernel memory, given back when the vector's identities are all free again. Needs IO_GRANT (the supervisor's handle; a driver's
 duplicate with IO_MAP and IO_UNMAP cannot). Errors, in order: BAD_HANDLE; WRONG_TYPE; ACCESS_DENIED; INVALID_ARGS (`index` 256 or
-more); BAD_STATE (the index is granted, or the domain was destroyed); QUOTA (the job's vector limit or kernel bytes, the handle table); NO_MEMORY (no free
+more); BAD_STATE (the index is granted, or the domain was destroyed); QUOTA (the job's vector limit or kernel bytes, the handle table: **not while vectors a close or destroy gave up are still being retired and credited**, ODV1: the call then waits for that, four waits of 50 ms at most, and looks again, so a close followed by a grant at the limit is not refused for the worker's lateness); NO_MEMORY (no free
 identity on any online hart, a fence that did not complete, or the first vector of a group of eight when the machine's commit has no room for its
 file's frame, which is the kernel's own charge, T255): nothing is granted. A refused grant's identity and charge come back in the background (ODV1).
 

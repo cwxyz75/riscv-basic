@@ -287,6 +287,14 @@ impl Vectors {
         current(ids, v.n)
     }
 
+    /// Routes whose give-back is under way: revoking (the fence), dead (the harts' retires) or spent (the charge): what the device worker has yet to finish.
+    pub fn settling(&self) -> u64 {
+        self.routes
+            .iter()
+            .filter(|r| matches!(r.state, RState::Revoking | RState::Dead | RState::Spent))
+            .count() as u64
+    }
+
     /// Routes in use, live vectors, leaked ones, stray bits counted at acknowledgement, vectors not yet placed, routes spent.
     pub fn counts(&self) -> VecCounts {
         let live = self

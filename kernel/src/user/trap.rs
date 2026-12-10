@@ -161,6 +161,8 @@ pub fn return_tail_after(frame: &mut crate::trap::TrapFrame, switch: impl FnOnce
     // (LA1: the tail is a path of its own in the lock census; the tag it replaced comes back at the end)
     let tagged = crate::census::enter(crate::census::path::RETURN_TAIL);
     switch();
+    // (ODV1: the trap's exit to user mode holds no lock: a wake this hart owes a deferred-work worker is made here)
+    crate::deferred::kick_owed();
     thread::preempt_point();
     if !activate_quick(before) {
         // (the slow way's section end delivers its wakes after the preemption point above: a hand-off designated to this hart is taken here, and the
@@ -858,7 +860,7 @@ fn commit_stat(which: u64, a2: u64) -> Option<u64> {
         // (TTB3) the entries of `suspend_blocks` that found the thread's stop flag set (the positive control of 357)
         359 => super::lifecycle::SUSPEND_BLOCKS_FLAGGED.load(Ordering::Relaxed),
         // (ODV1) the device worker: 360 items newly queued, 361 items run, 362 completion waits made by `iodomain_create`, 363 one while its queue is not empty or an item runs
-        360..=363 => crate::deferred::stat(which)?,
+        360..=365 => crate::deferred::stat(which)?,
         _ => return None,
     })
 }

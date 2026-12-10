@@ -106,7 +106,8 @@ pub trait IoEnv {
     fn device_completions(&self) -> u64;
     /// Sleep until [`IoEnv::device_completions`] differs from `seen`, lending the worker the caller's priority (the lift): no refusal and no spin. The
     /// worker is made to look at the store first, so a completion follows.
-    fn wait_device_completion(&mut self, seen: u64);
+    /// `within_ns` bounds it (a wait on the clock's nanoseconds; `u64::MAX`: unbounded, a destruction is finite): a grant that waits for a retire a hart may never make passes one.
+    fn wait_device_completion(&mut self, seen: u64, within_ns: u64);
     /// A destruction ended on a call's own path (a claimed one: `iodomain_destroy`'s): tell the callers waiting for the device worker's completions.
     fn destruction_ended(&mut self);
     /// The domain whose object `tag` names has ended its destruction, its vectors' identities and charges included: raise TERMINATED on the object (an
@@ -623,7 +624,7 @@ pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         }
         // (the worker looks at the store first: a completion follows even when nothing else would queue it)
         e.queue_device_work();
-        e.wait_device_completion(seen);
+        e.wait_device_completion(seen, u64::MAX);
     };
     release_job(e, payer.job());
     r
@@ -1051,6 +1052,9 @@ pub fn iodomain_destroy<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
             }
             // (`IOMMU` after the object's mark, in the same object section)
             let (s, regs, _) = io.get();
+            // (the object's name, set here as `iodomain_create` sets it: a sibling thread that destroys the new handle before the create's own `set_tag` ran must still raise
+            // TERMINATED on this object when the destruction is over)
+            s.set_tag(DomainId::from_raw(d.domain), d.obj.to_words());
             let x = s.destroy(mem, regs, DomainId::from_raw(d.domain));
             // (this call finishes the destruction itself: the device worker's drain leaves it alone, so the mappings are released when the call returns)
             if x.is_some() {
@@ -1337,14 +1341,36 @@ fn grant_begin_in(
     }
 }
 
+/// How many times, and for how long each, a refused grant waits for the retires and credits of vectors already given up before it answers (ODV1).
+const GRANT_RETRIES: u32 = 4;
+const GRANT_WAIT_NS: u64 = 50_000_000;
+
 /// `iodomain_grant_vector(domain, index) -> (interrupt, msi_address)` (8.3; the MSI-X data word is always `abi::iodomain::MSI_DATA`,
 /// 1). The order of 11.2: under `OBJ` (with `IOMMU` inside for the index's state) the handle, the charge (the ledger under `OBJ`) and an
 /// identity; its hart opens it; under `OBJ` then `IOMMU` the entry; the fence waited for with no lock held; under `OBJ` the object.
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let index = a[1];
-    let begun = e.irq_iommu(|c, _, io| grant_begin_in(c, io, a, index));
-    let (v, d, k, payer) = match begun.unwrap_or(Err(Status::NotSupported)) {
+    // (ODV1: a refusal for the job's vector limit or for want of an identity or a route, while the vectors a close or a destroy gave up are still being retired and
+    // credited, is not final: the grant helps that work along (asks the worker to look, lends it its priority) and looks again, a few times and each wait bounded, since a
+    // hart may be slow to retire an identity. So `close` then `grant` at the limit does not fail for the worker's lateness)
+    let mut tries = 0u32;
+    let begun = loop {
+        let seen = e.device_completions();
+        let r = e
+            .irq_iommu(|c, _, io| grant_begin_in(c, io, a, index))
+            .unwrap_or(Err(Status::NotSupported));
+        let retry = matches!(r, Err(Status::Quota | Status::NoMemory))
+            && tries < GRANT_RETRIES
+            && e.irq(|c, _| c.vecs.settling() > 0).unwrap_or(false);
+        if !retry {
+            break r;
+        }
+        tries = tries.saturating_add(1);
+        e.queue_device_work();
+        e.wait_device_completion(seen, GRANT_WAIT_NS);
+    };
+    let (v, d, k, payer) = match begun {
         Ok(x) => x,
         Err(s) => return err(s),
     };
@@ -1498,14 +1524,22 @@ pub fn vector_closed<P: PhysMem64, R: Regs>(
 /// hart's retire**: a route whose identity is still being retired comes back with the item the hart's retire queues (`aia::deliver`). True when any of it made
 /// progress, and whether a part hit its cap, so the caller queues the item again while a destruction is unfinished or a cap was hit (`More`).
 pub fn device_unit<E: IoEnv>(e: &mut E) -> (bool, bool) {
+    device_unit_capped(e, UNIT_CAPS)
+}
+
+/// How much one unit does of each part: destructions, moves, vector revokes.
+pub const UNIT_CAPS: (usize, usize, usize) = (4, 64, 16);
+
+/// [`device_unit`] with its caps given (the host test of the cap rule runs it with small ones: the identity pool of the test machine has fewer than 64 vectors).
+pub fn device_unit_capped<E: IoEnv>(e: &mut E, caps: (usize, usize, usize)) -> (bool, bool) {
     let (d, m, v) = (
-        drain_destructions(e, 4),
-        settle_moves_n(e, 64),
-        settle_vectors_unit(e, 16),
+        drain_destructions(e, caps.0),
+        settle_moves_n(e, caps.1),
+        settle_vectors_unit(e, caps.2),
     );
     // (progress, and whether more is to do: a part stopped at its cap, the kernel adds that a destruction is unfinished: the item is queued again)
     let progress = d.saturating_add(m).saturating_add(v) > 0;
-    (progress, d >= 4 || m >= 64 || v >= 16)
+    (progress, d >= caps.0 || m >= caps.1 || v >= caps.2)
 }
 
 /// The vectors' share of the unit: every revoke whose fence is outstanding (waited for, then its file freed and its identities ended: `revoke_end`), up to
