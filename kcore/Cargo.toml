@@ -105,6 +105,7 @@ fault-copy-no-barrier = []
 # `tests/inflight_concurrency.rs` must fail with it under shuttle
 fault-takeout-no-shade = []
 fault-shade-no-grey = []
+fault-born-white = []
 fault-uncounted-holder = []
 # PM1's negative control: a hart going offline leaves its blocked threads (and their timers) homed there, and the HT1 and HT2 tests must fail.
 fault-offline-skip-blocked = []

@@ -1386,7 +1386,7 @@ impl<T: Object> Shared<T> {
     /// (koid 0) starts at the registry's first generation; a reused one keeps the generation its last destruction moved it to.
     fn place(&self, index: u32, obj: T, job: Option<JobId>, koid: u64) -> ObjId {
         // (an object made while a sweep runs is reachable by definition: the sweep must not free it)
-        let born_mark = if self.phase() == Phase::Idle {
+        let born_mark = if self.phase() == Phase::Idle || cfg!(feature = "fault-born-white") {
             0
         } else {
             self.epoch()
@@ -2921,6 +2921,11 @@ impl<T: Object> Shared<T> {
     /// that ended unfinished for want of memory, T177, covers nothing: it only counts, in `unfinished`.)
     pub fn pass_ended(&self, freed: usize) {
         self.pass.ended(freed);
+    }
+
+    /// A creating call's round could not be made for want of memory (T177): the calls waiting for a pass are answered, and no pass's state is touched.
+    pub fn round_unmade(&self) {
+        self.pass.round_unmade();
     }
 
     /// A pass ended unfinished (T177): it saw nothing through, so the events it began at are not covered (`garbage_possible` stays true), and it earns no lift.
