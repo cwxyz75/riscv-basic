@@ -223,6 +223,10 @@ pub struct Pinned {
     pub pins: u32,
 }
 
+/// The instance of the kernel's own handle table, the last of class `HT` (after every process's): a hart may hold it **besides** the two tables the class allows
+/// (a call that moves handles between two processes and makes an exception room under an address-space section: `process_start`, ORG4).
+pub const KERNEL_HT_INSTANCE: u32 = u32::MAX;
+
 /// The most locks one hart may hold at once: the sum of every class's limit (a bound: most classes allow one, and the order forbids holding more
 /// than the classes in a chain).
 #[cfg(not(kani))]
@@ -234,7 +238,7 @@ pub const MAX_HELD: usize = {
         n += Class::ALL[i].most_at_once();
         i += 1;
     }
-    n
+    n + 1 // (the kernel's handle table, beside the two `HT` the class allows)
 };
 /// (Under Kani the stack is 8 deep: the proofs' sequences hold at most five locks, so the capacity never decides an outcome, and
 /// the smaller array keeps every symbolic index into it small.)
@@ -317,7 +321,9 @@ impl Held {
                     .iter()
                     .filter(|&&(c, _)| c == class)
                     .count()
-                    < class.most_at_once())
+                    < class.most_at_once().saturating_add(usize::from(
+                        class == Class::Ht && instance == KERNEL_HT_INSTANCE,
+                    )))
         {
             Ok(())
         } else {

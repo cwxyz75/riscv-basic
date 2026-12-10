@@ -55,6 +55,16 @@ impl<T: Lookup> Lookup for crate::fbox::FBox<T> {
     }
 }
 
+impl<T: Lookup> Lookup for alloc::sync::Arc<T> {
+    fn get(&self, h: Handle) -> Result<Entry, Status> {
+        (**self).get(h)
+    }
+
+    fn id(&self) -> u64 {
+        (**self).id()
+    }
+}
+
 /// One slot as a reader sees it (see the module comment for the protocol).
 pub struct Cell {
     /// `generation << 1 | occupied`.

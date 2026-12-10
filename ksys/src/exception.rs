@@ -157,7 +157,6 @@ fn send_from_room(
         ktable,
         ..
     } = us;
-    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let Some(th) = room.th else {
         return false;
@@ -187,7 +186,7 @@ fn send_from_room(
         job: Some(job),
         ticket: core::cell::Cell::new(Some(ticket)),
     };
-    if ipc::exception_send(
+    if send_locked(
         objs,
         ktable,
         chan,
@@ -209,6 +208,19 @@ fn send_from_room(
     true
 }
 
+/// `ipc::exception_send` under the kernel's table (its own frame: KT13).
+#[inline(never)]
+fn send_locked(
+    objs: &mut kcore::ipc::Kobjs,
+    ktable: &klock::htcell::HtCell,
+    chan: abi::Handle,
+    m: &ipc::ExceptionMessage<'_>,
+    bufs: (&mut Vec<u8>, &mut Vec<kcore::handle::Entry>),
+    jobs: &mut dyn JobsAt,
+) -> Result<kcore::object::ObjId, Status> {
+    ipc::exception_send(objs, &*ktable.lock(), chan, m, bufs, jobs)
+}
+
 /// Thread `tid`'s room, taken out of its part under its lock (`None`: a kernel thread, an ended thread, or one with no room). The caller works on it with
 /// **no** thread lock held (a room's work takes `HT` and `OBJ`, which are before `THREAD`) and puts it back with [`room_back_in`]. Everything that
 /// takes a room out runs under `OBJ0` or as the thread itself, so no second taker can find the part without it meanwhile.
@@ -227,7 +239,7 @@ fn room_back_in(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid, room: FBox<
     if let Some(room) = room {
         room_release(
             &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
-            us.ktable.owned_table(),
+            &us.ktable,
             jobs,
             room,
         );
@@ -389,7 +401,7 @@ fn room_new(
 ) -> Result<FBox<ExcRoom>, Status> {
     let job = us.procs.get(&pid).ok_or(Status::BadState)?.job;
     // (capacity only: the handle is inserted when the room is installed, and a capacity made and not used is the table's, not a charge)
-    us.ktable.owned_table().reserve(1)?;
+    us.ktable.with_table_mut(|t| t.reserve(1))?;
     let mut room = room_record(job)?;
     jobs.at(|j| j.charge(job, Resource::KernelBytes, ROOM_BYTES))
         .map_err(|e| e.status())?;
@@ -410,7 +422,7 @@ fn room_new(
     ) {
         room_release(
             &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
-            us.ktable.owned_table(),
+            &us.ktable,
             jobs,
             room,
         );
@@ -505,21 +517,23 @@ pub fn room_install(us: &mut UserState, tid: Tid, mut room: FBox<ExcRoom>, obj: 
             ktable,
             ..
         } = us;
-        let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-        if let Some(ticket) = room.thread_obj.take() {
-            if let Some((h, o)) =
-                ipc::thread_object_promised(objs, ktable, (pid, tid), (Some(room.job), ticket))
-            {
-                room.th = Some(h);
-                new_obj = Some(o);
+        // (the kernel's table, held by the spawner when the room was made under an address-space section, or locked here)
+        ktable.with_table_mut(|ktable| {
+            if let Some(ticket) = room.thread_obj.take() {
+                if let Some((h, o)) =
+                    ipc::thread_object_promised(objs, ktable, (pid, tid), (Some(room.job), ticket))
+                {
+                    room.th = Some(h);
+                    new_obj = Some(o);
+                }
+            } else if let Some(o) = obj.filter(|&o| objs.retain(o)) {
+                match ktable.insert(objs, o, Rights::THREAD) {
+                    Ok(h) => room.th = Some(h),
+                    Err(_) => objs.release(o),
+                }
             }
-        } else if let Some(o) = obj.filter(|&o| objs.retain(o)) {
-            match ktable.insert(objs, o, Rights::THREAD) {
-                Ok(h) => room.th = Some(h),
-                Err(_) => objs.release(o),
-            }
-        }
+        });
     }
     let mut room = Some(room);
     us.with_thread(tid, |t| {
@@ -538,7 +552,7 @@ pub fn room_install(us: &mut UserState, tid: Tid, mut room: FBox<ExcRoom>, obj: 
 /// holds (and of a thread object it was to make), its own bytes and its slots', and the kernel's handle to the thread's object.
 pub fn room_release(
     objs: &mut ipc::Kobjs,
-    ktable: &mut kcore::handle::HandleTable,
+    ktable: &klock::htcell::HtCell,
     jobs: &mut dyn JobsAt,
     mut room: FBox<ExcRoom>,
 ) {
@@ -556,7 +570,9 @@ pub fn room_release(
         )
     });
     if let Some(th) = room.th {
-        let _ = ktable.close(objs, th);
+        // (the kernel's table, locked here unless the call holds it: a room with no handle yet, the one a refused spawn undoes, needs none, so the call
+        // that is inside an address-space section takes nothing)
+        let _ = ktable.with_table_mut(|t| t.close(objs, th));
     }
 }
 
@@ -606,7 +622,8 @@ pub fn room_refill(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid) -> bool 
             ktable,
             ..
         } = &mut *us;
-        let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
+        let mut ktable_g = ktable.lock();
+        let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         refill_slots(&mut room);
         while room.paid.len() < room.depth as usize && room.paid.len() < room.paid.capacity() {
@@ -816,7 +833,7 @@ fn uncover<'a>(
             if let Some(room) = room_out(us, tid) {
                 room_release(
                     &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
-                    us.ktable.owned_table(),
+                    &us.ktable,
                     jobs,
                     room,
                 );
@@ -1087,7 +1104,8 @@ fn exc_make(
         procs,
         ..
     } = us;
-    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
+    let mut ktable_g = ktable.lock();
+    let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let (kernel_end, user_end) = exc_pair(objs, ktable, jobs, payer)?;
     if let Err((job, _)) = serves {
@@ -1301,7 +1319,8 @@ pub fn reap_closed_job_channels(us: &mut UserState, jobs: &mut dyn JobsAt) {
             ktable,
             ..
         } = us;
-        let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
+        let mut ktable_g = ktable.lock();
+        let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         // (JBO2: the end taken out of the job's object under its `OBJ` only if it is still the end whose peer closed (a replaced end is left), the head's
         // bit with it; closed after that lock is let go: the close takes the channel's own and credits the job)

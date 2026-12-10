@@ -371,7 +371,7 @@ fn room_back(
     if let Some(r) = room {
         crate::exception::room_release(
             &mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec),
-            us.ktable.owned_table(),
+            &us.ktable,
             jobs,
             r,
         );

@@ -6,7 +6,7 @@
 //! * **Readers** call [`Lookup::get`] on the cell, which takes no lock: it enters an epoch read section ([`crate::kdomain::pin`]; they nest, so a call
 //!   that is already inside one pays a count) and reads the cell the handle names. A reader on one hart and a writer on another are in no order.
 //! * [`HtCell::owned_table`] is the owner's way in (`&mut self`: no other reference exists): building a process before anything can see it, the host tests'
-//!   worlds. The kernel uses it for two tables: a process's first handle, built by the loader before the process can be seen (the lock cannot be taken there: the memory session is inside the ledger's gate), and **the kernel's own table**, whose writers run in a section of `OBJ0` (some inside an address-space section, where `HT` cannot be taken; `Q-KTABLE`): the section is the exclusion, and the table's readers (`Lookup`, a kernel thread's wait) read only the published cells, never the table itself. The kernel's cell is reached through a `&'static` (`user::ktable()`), so this `&mut self` is the section's claim and not the borrow checker's.
+//!   worlds, and a process's first handle, built by the loader before the process can be seen (the lock cannot be taken there: the memory session is inside the ledger's gate). The kernel's own table is **not** reached this way: it is an `HtCell` of the last instance, behind a share kept for good (`user::ktable()`), and every writer takes its lock (a call that makes an exception room inside an address-space section holds it from its start, `with_table_mut` finds it held).
 
 use crate::aslock::HookMachine;
 use crate::{Class, Guard, Spin};

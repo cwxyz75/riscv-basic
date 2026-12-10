@@ -2196,6 +2196,12 @@ impl<T: Object> Registry<T> {
             }
             match self.shared.cap.compare_exchange(old, new, SeqCst, SeqCst) {
                 Ok(_) => {
+                    // (an admission may have slipped in between the look and the swap: the cap goes back at once, and `new` is refused, the one that stands is `old`; the
+                    // transient lowering refuses at worst, and strands nothing: no promise is made against a cap that is below the admitted)
+                    if new < self.shared.admitted() {
+                        let _ = self.shared.cap.compare_exchange(new, old, SeqCst, SeqCst);
+                        return old;
+                    }
                     self.shared.clamp_threshold();
                     return old;
                 }
@@ -2267,6 +2273,15 @@ impl<T: Object> Registry<T> {
     /// payer (ORG1: `HandleTable::close`, a hot call's references the full path gives back).
     pub(crate) fn release_later_with(&self, c: (&mut Answer, &mut crate::dying::Dying), id: ObjId) {
         self.dy(c.0, c.1, |d, e| d.release(e, id));
+    }
+
+    /// Give up the references `ans` holds for the full path to release (`Answer::release`) on `dying`, with no call's section (ORG4: a hot call's end when the call has
+    /// no context to finish in, `finish_without_cx`): each object's destruction begins if the reference was the last, and what it frees waits on the list for its
+    /// payer (the thread's end, or its next call's end). Allocates nothing. The wakes it collects go into `ans`.
+    pub fn release_owed_later(&self, ans: &mut Answer, dying: &mut crate::dying::Dying) {
+        while let Some(id) = ans.pop_release() {
+            self.release_later_with((&mut *ans, &mut *dying), id);
+        }
     }
 
     /// `release`, but pays no more than `budget` units (the reference given up, the references destroying objects frees in turn, and the bodies finished); what

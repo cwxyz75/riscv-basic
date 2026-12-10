@@ -5,7 +5,6 @@ use crate::part::{PartDir, UThread, UserPart};
 use crate::proc::SpawnStack;
 use alloc::string::String;
 use alloc::vec::Vec;
-use kcore::handle::HandleTable;
 use kcore::ipc::Kobjs;
 #[allow(unused_imports)]
 use kcore::job::JobsAt;
@@ -71,7 +70,8 @@ pub struct UserState {
     // The handle tables: one per process (in `procs`, behind `Process::handles`) and the kernel's own. Their future lock: `HT`, one per table, after `OBJ`
     // is replaced by per-object locks and before `AS` (OD276, SCHED-SMP-SPEC amendment (b)). Accessors: `kernel_handles`, `handles_of`.
     /// Handles the kernel itself holds (the creator's ends of bootstrap channels).
-    pub ktable: klock::htcell::HtCell,
+    /// A share of the kernel's table: the cell is kept for good by `user::ktable()` (so no `&mut UserState` ever covers the cell a reader reaches through it).
+    pub ktable: alloc::sync::Arc<klock::htcell::HtCell>,
     // ======== domain OBJ ========
     // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers' waits, swap areas,
     // the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
@@ -331,12 +331,12 @@ impl UserState {
             next_token: 1,
             // (one end of each process's and job's exception channel lives here, and the creators' ends of bootstrap channels: bounded by the
             // object cap, whose charges the objects themselves carry)
-            ktable: klock::htcell::HtCell::new(
-                0,
+            ktable: alloc::sync::Arc::new(klock::htcell::HtCell::new(
+                u64::from(u32::MAX),
                 abi::limits::MAX_OBJECTS,
                 alloc::sync::Arc::new(kcore::handle::Growth::new()),
                 alloc::sync::Arc::new(klock::htdir::Dir::new()),
-            ),
+            )),
             backstops: kcore::limits::Backstops::DEFAULT,
             irq_owners: alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(0)),
             dtb_vmo: None,
@@ -384,11 +384,6 @@ impl UserState {
     /// The kernel's own handle table (future lock: its own `HT` instance, the lowest, as the kernel's table is the last the sweep's cursor reaches).
     pub fn kernel_handles(&self) -> &klock::htcell::HtCell {
         &self.ktable
-    }
-
-    /// The kernel's own handle table, to change (future lock: `HT` held for the change).
-    pub fn kernel_handles_mut(&mut self) -> &mut HandleTable {
-        self.ktable.owned_table()
     }
 
     /// The handle table of process `pid`, behind its `HT` lock: a lookup through it takes none, a change takes it (`HtCell`).
@@ -556,7 +551,7 @@ impl UserState {
         if let Some(room) = left.exc_room.take() {
             crate::exception::room_release(
                 &mut kcore::ipc::Kobjs::new(&self.reg, &mut self.sec),
-                self.ktable.owned_table(),
+                &self.ktable,
                 jobs,
                 room,
             );

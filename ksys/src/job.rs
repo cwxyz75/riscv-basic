@@ -185,7 +185,7 @@ pub fn job_object_destroyed(
     {
         let _ = us
             .ktable
-            .owned_table()
+            .lock()
             .close_bounded(&mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec), end);
     }
 }

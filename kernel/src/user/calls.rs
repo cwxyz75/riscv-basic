@@ -1847,7 +1847,7 @@ fn process_start_steps(
 ) -> Result<(), Status> {
     // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the handle and the record, copied in from
     // the caller's memory holding the caller's space alone; then the target's alone: T335)
-    let _ht = super::htlocks::TableLocks::of_call(s, me, nr::PROCESS_START, &a); // (the caller's and the target's: the bootstrap handle moves between them)
+    let (_ht, _kt) = start_tables(s, me, &a); // (the caller's and the target's: the bootstrap handle moves between them; the kernel's, for the first thread's exception room)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
     let rec = start_record_in(s, me, a)?;
     let mut held = AsLocks::one(s, rec.target());
@@ -2010,6 +2010,34 @@ fn thread_spawn_locked(
     thread_spawn_steps(s, me, a, pin).map_err(|e| (e, None, None))
 }
 
+/// The tables of a `thread_spawn`: the caller's, and the kernel's when the target process is covered by an exception channel (a frame of its own: KT13).
+#[inline(never)]
+fn spawn_tables(
+    s: &UserState,
+    me: u64,
+    a: &[u64; 6],
+) -> (super::htlocks::TableLocks, super::htlocks::KernelHold) {
+    let target = ksys::spawn_target(&s.reg, &s.procs, me, a[0]).unwrap_or(me);
+    (
+        super::htlocks::TableLocks::one(s, me),
+        super::htlocks::KernelHold::if_covered(s, target),
+    )
+}
+
+/// The tables of a `process_start`: the caller's and the target's, and the kernel's when the target is covered (a frame of its own: KT13).
+#[inline(never)]
+fn start_tables(
+    s: &UserState,
+    me: u64,
+    a: &[u64; 6],
+) -> (super::htlocks::TableLocks, super::htlocks::KernelHold) {
+    let target = ksys::start_target(&s.reg, &s.procs, me, a[0]).unwrap_or(me);
+    (
+        super::htlocks::TableLocks::of_call(s, me, nr::PROCESS_START, a),
+        super::htlocks::KernelHold::if_covered(s, target),
+    )
+}
+
 /// `thread_spawn_locked` once the caller is known.
 #[inline(never)]
 fn thread_spawn_steps(
@@ -2019,17 +2047,29 @@ fn thread_spawn_steps(
     pin: Option<usize>,
 ) -> Result<(u64, Tid), Status> {
     let creator = creator_prio(s);
-    let _ht = super::htlocks::TableLocks::one(s, me); // (the thread's handle goes into the caller's table; `HT` before `AS`)
-                                                      // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the record, copied in from the caller's memory
-                                                      // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
+    let (_ht, _kt) = spawn_tables(s, me, &a); // (the thread's handle goes into the caller's table, and its exception room's into the kernel's, made under the address space's section; `HT` before `AS`)
+                                              // (the kernel stack first: NO_MEMORY with nothing changed, before any other error, as it was; then the record, copied in from the caller's memory
+                                              // holding the caller's space alone; then the handle resolved and the target's space alone: T335)
     let prepared = thread::prepare_user_thread().ok_or(Status::NoMemory)?;
     let rec = spawn_record_in(s, me, a)?;
+    spawn_in_target(s, (me, creator, a), &rec, prepared, pin)
+}
+
+/// `thread_spawn_steps`' last part: the target's address space alone, then the spawn (a frame of its own: KT13).
+#[inline(never)]
+fn spawn_in_target(
+    s: &mut UserState,
+    (me, creator, a): (u64, kcore::sched::Prio, [u64; 6]),
+    rec: &ksys::SpawnRecord,
+    prepared: thread::PreparedThread,
+    pin: Option<usize>,
+) -> Result<(u64, Tid), Status> {
     let mut held = match ksys::spawn_target(&s.reg, &s.procs, me, a[0]) {
         Some(t) => AsLocks::one(s, t),
         // (the call refuses the handle with the same lookup, before it reaches a space)
         None => AsLocks::none(),
     };
-    spawn_and_register(s, (me, creator, a), (&mut held, &rec), prepared, pin)
+    spawn_and_register(s, (me, creator, a), (&mut held, rec), prepared, pin)
 }
 
 /// `ksys::thread_spawn_record` under the caller's address-space lock and the memory locks (both let go on return: a frame of its own, KT13).

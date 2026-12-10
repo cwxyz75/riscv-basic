@@ -96,6 +96,9 @@ fn sleep_on_object(
     (h, mask, deadline): (Handle, u32, u64),
 ) -> Result<Option<u32>, ReplyErr> {
     admit_caller(cx)?;
+    // (the negative control of the suite's `registry_calls_take_no_global_lock`: the sleep routed back through the object lock's section)
+    #[cfg(feature = "fault-registry-wait-section")]
+    let _ = super::backstops(); // (any look at the state takes the object lock)
     let me = thread::current();
     let (mut objs, caller) = cx.split();
     let handles = ksys::Handles::new(caller.handles);
@@ -847,6 +850,9 @@ fn port_of(
 #[inline(never)]
 fn port_block(cx: &mut super::call::CallCx, h: Handle, deadline: u64) -> Result<(), ReplyErr> {
     admit_caller(cx)?;
+    // (the negative control, as `sleep_on_object`'s)
+    #[cfg(feature = "fault-registry-wait-section")]
+    let _ = super::backstops(); // (any look at the state takes the object lock)
     let reg = super::registry().ok_or((Status::BadState, None, None))?;
     let me = thread::current();
     let port = port_of(cx, reg, h);

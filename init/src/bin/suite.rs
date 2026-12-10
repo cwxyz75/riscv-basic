@@ -859,6 +859,61 @@ extern "C" fn late_signaller(arg: usize) -> ! {
     sys::thread_exit(0)
 }
 
+/// A thread whose **first** wait is an `object_wait` on `arg` that blocks (a thread not yet known to the observers takes the full path's wait,
+/// `waits::sleep_on_object`, whatever the object).
+extern "C" fn first_object_waiter(arg: usize) -> ! {
+    sys::object_wait(arg as u64, 1 << 24, sys::clock_get() + 10_000);
+    sys::thread_exit(0)
+}
+
+/// A thread whose first wait is an `object_wait` on the timer `arg` until it fires (the full path's sleep, woken by the timer's expiry).
+extern "C" fn first_timer_waiter(arg: usize) -> ! {
+    sys::object_wait(arg as u64, sig::SIGNALED, sys::clock_get() + 10_000);
+    sys::thread_exit(0)
+}
+
+/// A thread whose first wait is a `port_wait_many` on the port `arg` (the full path's `waits::port_block`).
+extern "C" fn first_port_waiter(arg: usize) -> ! {
+    let mut pk = [rt::PortPacket::default(); 1];
+    sys::port_wait_many(arg as u64, &mut pk, sys::clock_get() + 10_000);
+    sys::thread_exit(0)
+}
+
+/// The three full-path sleeps of a registry round, each in a thread of its own whose first wait it is (the wait of a thread the observers do not know yet is
+/// not a hot one: `admit_caller`), woken by another thread's `event_signal`, a timer's expiry and a `port_queue`: no `OBJ0` on the sleeping, the registering,
+/// the waking or the forgetting.
+fn registry_first_waits() -> Outcome {
+    // (an `object_wait` on an event)
+    let w = event()?;
+    let th = new_thread(first_object_waiter, w as usize)?;
+    nap_ticks(2);
+    ok(sys::event_signal(w, 0, 1 << 24), "event_signal")?;
+    sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(th);
+    sys::handle_close(w);
+    // (an `object_wait` on a timer that fires monotonically)
+    let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+    let th = new_thread(first_timer_waiter, t as usize)?;
+    nap_ticks(1);
+    ok(
+        sys::timer_set(t, sys::clock_get() + 1_000, 0, 0),
+        "timer_set",
+    )?;
+    sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000);
+    let _ = sys::timer_take(t);
+    sys::handle_close(th);
+    sys::handle_close(t);
+    // (a `port_wait_many` on a port that a `port_queue` feeds)
+    let p = ok(sys::port_create(), "port_create")?.a1 as u64;
+    let th = new_thread(first_port_waiter, p as usize)?;
+    nap_ticks(2);
+    ok(sys::port_queue(p, 1, [0; 4]), "port_queue")?;
+    sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000);
+    sys::handle_close(th);
+    sys::handle_close(p);
+    Ok(())
+}
+
 /// One round of `registry_calls_take_no_global_lock`: every call that ORG4 takes off `OBJ0` at least once. `waits`: also the blocking `object_wait` and the
 /// `channel_call` that falls back (a reply bigger than a hot call copies out).
 fn registry_round(res: u64, waits: bool, server: u64) -> Outcome {
@@ -918,6 +973,7 @@ fn registry_round(res: u64, waits: bool, server: u64) -> Outcome {
         sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000);
         sys::handle_close(th);
         sys::handle_close(w);
+        registry_first_waits()?;
         // (a channel_call whose reply is bigger than a hot call copies out: the full path's reply half)
         let mut req = [0u8; 8];
         req[..4].copy_from_slice(&1u32.to_le_bytes());
@@ -959,7 +1015,7 @@ extern "C" fn registry_second(arg: usize) -> ! {
 
 /// ORG4 (acceptance): the calls of the registry take **no `OBJ0`** on their own paths, nor does anything of the work the call carries: `handle_duplicate`, `handle_replace`,
 /// `object_signals`, `object_set_name`, `object_get_info` (HANDLE_BASIC), a `port_bind` / `port_rearm` / `port_unbind` triple, `socket_create` and the close of its ends,
-/// `timer_create` / `timer_set` (a CPU clock) / `timer_cancel` / `timer_take`, `memory_pressure_create`, an `object_wait` that blocks and is woken, a `channel_call` whose
+/// `timer_create` / `timer_set` (a CPU clock) / `timer_cancel` / `timer_take`, `memory_pressure_create`, an `object_wait` that blocks and is woken (and, in threads whose first wait it is, the full path's three sleeps: an event, a timer's expiry and a `port_wait_many` fed by a `port_queue`), a `channel_call` whose
 /// reply is bigger than a hot call copies out (the full path's reply half), `debug_stat` 325, an unassigned call number (`SYSCALL_2`, answered BAD_SYSCALL) and the `handle_close`
 /// of the last handle of a pager's channel end. Counted with `debug_stat` 351 read before and after, over 100 rounds, a second thread making the same calls on another hart
 /// and ORG5's `census_noise()` beside them (the work that lands on whichever call is current has paths of its own): the `OBJ0` cell of each of those paths does not rise
@@ -975,7 +1031,7 @@ fn registry_calls_take_no_global_lock() -> Outcome {
         return Ok(());
     }
     let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
-    let paths: [(&str, usize); 19] = [
+    let paths: [(&str, usize); 22] = [
         ("handle_duplicate", nr::HANDLE_DUPLICATE),
         ("handle_replace", nr::HANDLE_REPLACE),
         ("handle_close", nr::HANDLE_CLOSE),
@@ -992,6 +1048,9 @@ fn registry_calls_take_no_global_lock() -> Outcome {
         ("timer_take", nr::TIMER_TAKE),
         ("memory_pressure_create", nr::MEMORY_PRESSURE_CREATE),
         ("object_wait", nr::OBJECT_WAIT),
+        ("port_wait_many", nr::PORT_WAIT_MANY),
+        ("port_queue", nr::PORT_QUEUE),
+        ("event_signal", nr::EVENT_SIGNAL),
         ("channel_call", nr::CHANNEL_CALL),
         ("debug_stat", nr::DEBUG_STAT),
         ("SYSCALL_2", 2),
@@ -1005,7 +1064,7 @@ fn registry_calls_take_no_global_lock() -> Outcome {
     // (a first round outside the count: whatever the handle table and the registry grow by is charged once)
     registry_round(res, true, ca)?;
     let second = new_thread(registry_second, res as usize)?;
-    let mut least = [u64::MAX; 19];
+    let mut least = [u64::MAX; 22];
     let mut result = Ok(());
     for window in 1..=WINDOWS {
         let before = read();

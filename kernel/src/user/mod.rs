@@ -106,8 +106,20 @@ static KTABLE: core::sync::atomic::AtomicPtr<klock::htcell::HtCell> =
 #[allow(clippy::expect_used)] // INVARIANT: set by `fresh_state` before any caller runs (the user state is made at boot)
 pub(crate) fn ktable() -> &'static klock::htcell::HtCell {
     let p = KTABLE.load(core::sync::atomic::Ordering::Acquire);
-    // SAFETY: stored once by `fresh_state`, after the user state was placed for good (it is a static slot, never moved or dropped); callers come after boot.
+    // SAFETY: stored once by `fresh_state` from `Arc::into_raw` of a share that is never given back, so the cell is live for good and is never reached through the user state; callers come after boot.
     unsafe { p.as_ref() }.expect("the kernel's handle table is made at boot")
+}
+
+/// The root job's one object (JBO1), published once by `fresh_state` for the collector's root step, which reads it with no lock (`user::root_job()`): the address
+/// of a leaked copy of `UserState::root_job`, null until it is made.
+static ROOT_JOB: core::sync::atomic::AtomicPtr<kcore::object::ObjId> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The root job's object, once made at boot.
+pub(crate) fn root_job() -> Option<kcore::object::ObjId> {
+    let p = ROOT_JOB.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: null or the address of a leaked box `fresh_state` stored once with `Release` and never changes or frees.
+    unsafe { p.as_ref() }.copied()
 }
 
 /// The owner of each interrupt source (OSP5 item 4), kept for good once `fresh_state` sized it: what the external-interrupt path reads with no lock
@@ -517,12 +529,12 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     hot::init();
     // (the kernel's own table holds one end per process and job: bounded by the object backstop, like the rest)
     // (the kernel's table is the last instance of `HT`)
-    s.ktable = klock::htcell::HtCell::new(
+    s.ktable = alloc::sync::Arc::new(klock::htcell::HtCell::new(
         u64::from(u32::MAX),
         b.objects,
         alloc::sync::Arc::new(kcore::handle::Growth::new()),
         alloc::sync::Arc::new(klock::htdir::Dir::new()),
-    );
+    ));
     // the ASID field the harts implement (L18): the allocator hands out ASIDs from it and turns the generation when they are used up
     s.asids = kcore::asid::Asids::new(if cfg!(feature = "fault-asid-reuse-no-flush") {
         1
@@ -555,7 +567,13 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     match with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
         ksys::roots::make_root_job_in(&mut s.objs(), q)
     }) {
-        Ok(root) => s.root_job = Some(root),
+        Ok(root) => {
+            s.root_job = Some(root);
+            ROOT_JOB.store(
+                alloc::boxed::Box::into_raw(alloc::boxed::Box::new(root)),
+                core::sync::atomic::Ordering::Release,
+            );
+        }
         Err(_) => panic!("no memory for the root job's object at boot"),
     }
     timers::init(s.reg_boot());
@@ -564,11 +582,12 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.reg)).cast_mut(),
         core::sync::atomic::Ordering::Release,
     );
-    let st = slot.insert(s);
+    // (the kernel's table, kept for good through its own share: `ktable()` never reaches into the user state, which a section holds `&mut`)
     KTABLE.store(
-        core::ptr::addr_of!(st.ktable).cast_mut(),
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.ktable)).cast_mut(),
         core::sync::atomic::Ordering::Release,
     );
+    let st = slot.insert(s);
     USER_READY.store(true, Ordering::Release);
     st
 }

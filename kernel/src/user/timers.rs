@@ -183,7 +183,7 @@ pub mod probe {
             with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
                 ipc::timer_create_in(
                     &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
-                    s.ktable.owned_table(),
+                    &mut s.ktable.lock(),
                     &env,
                     q,
                 )

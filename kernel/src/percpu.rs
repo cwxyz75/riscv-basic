@@ -171,8 +171,9 @@ pub struct BoxCell<T>(core::cell::UnsafeCell<Option<kcore::fbox::FBox<T>>>);
 /// A hart's spare answer for the hot calls.
 pub type AnswerCell = BoxCell<kcore::observe::Answer>;
 
-// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access.
-unsafe impl<T> Sync for BoxCell<T> {}
+// SAFETY: only the owning hart reads or writes it, with interrupts off, so there is never a concurrent access; a box taken on one hart may be put back on another
+// (a call that slept), so what it holds must be `Send`.
+unsafe impl<T: Send> Sync for BoxCell<T> {}
 
 impl<T> BoxCell<T> {
     const fn new() -> BoxCell<T> {

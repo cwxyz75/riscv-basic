@@ -3,8 +3,8 @@
 //! `klock::ptab::Shared::next_at_or_after`, INVARIANTS SW1 and PT2) and the kernel's own references.
 //!
 //! The kernel's collector runs this under its own lock alone: a [`Cx`] built over the registry's shared part, its dying list and its answer, the process
-//! table's shared index, and (for the one step that reads the kernel's own handle table, which `OBJ0` still guards until ORG4) a `kernel` callback that the
-//! caller provides **with `OBJ0` already taken** (its order is `OBJ0` before `COLLECTOR`); without one the unit says [`Unit::NeedKernel`] and the caller comes
+//! table's shared index, and (for the one step that reads the kernel's own handle table, under its own `HT`, ORG4) a `kernel` callback that the
+//! caller provides (its order is `COLLECTOR` before the table's `HT`); without one the unit says [`Unit::NeedKernel`] and the caller comes
 //! back with it. The host worlds call the same functions from `UserState`.
 
 use crate::state::Unit;

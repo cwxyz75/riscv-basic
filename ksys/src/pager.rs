@@ -89,7 +89,8 @@ fn pager_make(
         pagers,
         ..
     } = us;
-    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
+    let mut ktable_g = ktable.lock();
+    let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let mut q = Quota::new(jobs, payer);
     let (kernel_end, user_end) = request_channel(objs, ktable, &mut q, id)?;
@@ -417,7 +418,8 @@ pub fn pager_destroyed<M: PhysMem>(
         ktable,
         ..
     } = us;
-    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
+    let mut ktable_g = ktable.lock();
+    let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let _ = ktable.close(objs, p.end);
 }
@@ -462,6 +464,24 @@ fn flush_one<M: PhysMem>(
     (pager, end): (u64, Handle),
     r: kcore::pager::Request,
 ) -> bool {
+    let Some((_, key)) = mem.fam(r.vmo).vmos.pager_of(r.vmo) else {
+        us.pagers.sent(pager); // (its VMO is gone: nobody can need the page)
+        mem.end();
+        return true;
+    };
+    mem.end(); // (OBJ comes before the family, and `HT` before both: the kernel's table is taken with no section open)
+    flush_write(us, mem, (pager, end), key, r)
+}
+
+/// `flush_one`'s write under the kernel's table (a frame of its own: KT13).
+#[inline(never)]
+fn flush_write<M: PhysMem>(
+    us: &mut UserState,
+    mem: &mut dyn MemAccess<M>,
+    (pager, end): (u64, Handle),
+    key: u64,
+    r: kcore::pager::Request,
+) -> bool {
     let UserState {
         reg: objs_reg,
         sec: objs_sec,
@@ -469,14 +489,11 @@ fn flush_one<M: PhysMem>(
         pagers,
         ..
     } = us;
-    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
+    let mut ktable_g = ktable.lock();
+    let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-    let Some((_, key)) = mem.fam(r.vmo).vmos.pager_of(r.vmo) else {
-        pagers.sent(pager); // (its VMO is gone: nobody can need the page)
-        return true;
-    };
-    mem.end(); // (OBJ comes before the family: the channel is taken with no section open)
     if ipc::channel_peer_closed(objs, ktable, end) {
+        drop(ktable_g); // (the kernel table's lock is let go before the pager's end)
         pager_gone(us, mem, pager);
         return false;
     }
@@ -484,7 +501,9 @@ fn flush_one<M: PhysMem>(
     for w in [key, r.page.saturating_mul(4096), 4096, abi::pager::READ, 0] {
         msg.extend_from_slice(&w.to_le_bytes());
     }
-    match ipc::channel_write_in(objs, ktable, end, &msg, &[], mem.ledger()) {
+    let written = ipc::channel_write_in(objs, ktable, end, &msg, &[], mem.ledger());
+    mem.end(); // (the ledger's gate the write entered is let go before the next request takes the table again)
+    match written {
         Ok(()) => {
             pagers.sent(pager);
             true
@@ -577,7 +596,8 @@ fn write_request<M: PhysMem>(
         ktable,
         ..
     } = us;
-    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
+    let mut ktable_g = ktable.lock();
+    let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     ipc::channel_write_in(objs, ktable, end, msg, &[], mem.ledger()).is_ok()
 }
@@ -865,7 +885,8 @@ pub fn pager_send_notices<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAcces
             ktable,
             ..
         } = us;
-        let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
+        let mut ktable_g = ktable.lock();
+        let ktable: &mut kcore::handle::HandleTable = &mut ktable_g;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         let sent = end.is_some_and(|end| {
             if ipc::channel_peer_closed(objs, ktable, end) {

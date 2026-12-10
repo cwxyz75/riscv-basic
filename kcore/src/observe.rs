@@ -314,6 +314,11 @@ impl Answer {
         &self.release
     }
 
+    /// Take one reference for the full path to release off the list (`Registry::release_owed_later`).
+    pub(crate) fn pop_release(&mut self) -> Option<ObjId> {
+        self.release.pop()
+    }
+
     /// A reference for the full path to release (room prepaid; a note that finds none is counted with the removed handles' notes, a defect).
     pub(crate) fn push_release(&mut self, obj: ObjId) {
         if self.release.len() < self.release.capacity()
@@ -387,6 +392,13 @@ impl Answer {
         if self.notify.is_empty() && self.baton.is_empty() {
             self.notify = Notify::default();
             self.baton = ChunkVec::default();
+        }
+        // (the room for removed-handle notes and references owed, which a section's call refits when it wakes (`Section::fit_call`): a sleeper holds only the section itself)
+        if self.gone.is_empty() {
+            self.gone = ChunkVec::default();
+        }
+        if self.release.is_empty() {
+            self.release = ChunkVec::default();
         }
     }
 
