@@ -183,7 +183,7 @@ fn channel_model(p: Protocol, msgs: u8, closer: bool) {
         "every message delivered once (a lost message is missing here, a doubled one twice)"
     );
     table.drain(&mut reg.cx());
-    while !reg.cx().release_step(1 << 20) {}
+    while !reg.release_step(1 << 20) {}
     assert_eq!(
         reg.live(),
         0,
@@ -307,7 +307,7 @@ fn socket_model(p: Protocol) {
         "the stream delivered once, in order, each reader's bytes the ones its commit removed"
     );
     table.drain(&mut reg.cx());
-    while !reg.cx().release_step(1 << 20) {}
+    while !reg.release_step(1 << 20) {}
     assert_eq!(reg.live(), 0);
 }
 

@@ -139,7 +139,7 @@ fn a_sweep_that_frees_an_object_retires_its_slot_too() {
     let (mut reg, d) = deferred();
     let a = reg.cx().create(KObj::Vmo(1));
     // (no handle holds it: the sweep finds it unreachable)
-    assert_eq!(reg.cx().sweep(&[]), 1);
+    assert_eq!(reg.sweep(&[]), 1);
     drop(reg.cx().take_cleanups());
     assert!(!reg.cx().is_alive(a));
     assert_eq!(d.waiting(), [index(a) as u32]);

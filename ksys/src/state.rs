@@ -74,15 +74,6 @@ pub struct UserState {
     // is replaced by per-object locks and before `AS` (OD276, SCHED-SMP-SPEC amendment (b)). Accessors: `kernel_handles`, `handles_of`.
     /// Handles the kernel itself holds (the creator's ends of bootstrap channels).
     pub ktable: HandleTable,
-    /// Where a running sweep's walk of the processes' handle tables stands (T206, T335 F): the processes with an id at or above this are yet to be shaded, in id
-    /// order, the kernel's own table last. A cursor by process id (ids are never reused) instead of a list of them, so it costs nothing in memory, whatever
-    /// the number of processes; a process made meanwhile is shaded too (its handles are shaded as made anyway), one that has gone is skipped.
-    pub root_scan_next: u64,
-    /// The slot of the table (of the process the cursor is at, or the kernel's own) a root scan has reached (T206).
-    pub root_cursor: usize,
-    /// SW1 (OSP4 part 3): the grace period the running pass's start began (`klock::kdomain::grace_begin`), until it has ended; the roots are read only
-    /// after it.
-    pub sweep_grace: Option<Option<u64>>,
     // ======== domain OBJ ========
     // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers' waits, swap areas,
     // the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
@@ -174,182 +165,102 @@ impl UserState {
         }
     }
 
-    /// Start a sweep with its roots to be shaded a process table per slice (T206; `sweep_slice` does it): false if one runs.
-    pub fn sweep_start(&mut self) -> bool {
-        // (T335 F: no list of roots is made: the walk is a cursor by process id, so a sweep allocates nothing and the kill of a process cannot be refused for it)
-        if self.objs().sweep_active() {
-            return false;
-        }
-        if !self.objs().sweep_begin_pending() {
-            return false;
-        }
-        self.root_scan_next = 0;
-        self.root_cursor = 0;
-        // (SW1 with no `OBJ0`: a hot read moves a handle from a message to its table inside one epoch read section; a section that began before the
-        // phase was published may have taken a handle out unshaded, so the roots are read only once every such section has ended: the grace period)
-        self.sweep_grace = Some(klock::kdomain::grace_begin());
-        true
-    }
-
-    /// One slice of the running sweep: while roots are pending, shade the handles of the next process (a process that has gone since has none), then the
-    /// kernel's own; after that, `Registry::sweep_step`. A handle made or moved while this runs shades its object (`HandleTable::insert`,
-    /// `remove_for_transfer`).
-    pub fn sweep_slice(&mut self, budget: usize) -> kcore::object::SweepStep {
-        // (T206, ORG1: what an earlier slice left owed is on the list of the thread that runs this, paid first, a bounded number per slice)
-        if !self.objs().release_step(kcore::object::RELEASE_UNITS) {
-            return kcore::object::SweepStep::More;
-        }
-        if self.objs().sweep_active() && self.objs().roots_are_pending() {
-            if let Some(tag) = self.sweep_grace {
-                if !klock::kdomain::grace_over(tag) {
-                    return kcore::object::SweepStep::More;
-                }
-                self.sweep_grace = None;
-            }
-            self.scan_roots(budget);
-            return kcore::object::SweepStep::More;
-        }
-        self.objs().sweep_step(budget)
-    }
-
-    /// One slice of the root scan (`sweep_slice`): the next process's handles, or the kernel's own (its own function: the frame of `sweep_slice` stays under the
-    /// stack bound).
-    #[inline(never)]
-    fn scan_roots(&mut self, budget: usize) {
-        // (T206: at most `budget` slots of one table per slice, the cursor kept between slices; a table with thousands of slots is not one section)
-        match self
-            .procs
-            .range(self.root_scan_next..)
-            .next()
-            .map(|(&p, _)| p)
-        {
-            Some(pid) => {
-                // (the slot offset belongs to the process it was made for: `root_scan_next` names that process while its table is part-way; if it went between
-                // slices, the next process starts at its first slot)
-                let from = if pid == self.root_scan_next {
-                    self.root_cursor
-                } else {
-                    0
-                };
-                let len = self
-                    .procs
-                    .get(&pid)
-                    .map_or(0, |q| q.handles.with_table(|t| t.slot_count()));
-                let to = len.min(from.saturating_add(budget));
-                if let Some(q) = self.procs.get(&pid) {
-                    // (under the table's lock: a handle inserted meanwhile shades its object itself, SW1)
-                    q.handles.with_table(|t| {
-                        for o in t.objects_in(from, to) {
-                            kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec).shade(o);
-                        }
-                    });
-                }
-                if to >= len {
-                    self.root_scan_next = pid.saturating_add(1);
-                    self.root_cursor = 0;
-                } else {
-                    self.root_scan_next = pid;
-                    self.root_cursor = to;
-                }
-            }
-            None => {
-                // (the kernel's own table: `u64::MAX`, which no process id is, owns the offset)
-                let from = if self.root_scan_next == u64::MAX {
-                    self.root_cursor
-                } else {
-                    0
-                };
-                self.root_scan_next = u64::MAX;
-                let len = self.ktable.slot_count();
-                let to = len.min(from.saturating_add(budget));
-                for o in self.ktable.objects_in(from, to) {
-                    kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec).shade(o);
-                }
-                if to >= len {
-                    self.root_cursor = 0;
-                    // (JBO1: the kernel's own references, the last roots: the root job's object, and each job object its structure reference holds,
-                    // a job with a process or a live child job object; a bounded walk of the heads, `MAX_JOBS`, after every table)
-                    self.shade_kernel_held();
-                    self.objs().sweep_roots_done();
-                } else {
-                    self.root_cursor = to;
-                }
-            }
+    /// The kernel's own roots (its handle table, the root job, the structure-held jobs), for the root walk of a sweep.
+    pub fn kernel_roots(&self) -> crate::collect::KernelRoots<'_> {
+        crate::collect::KernelRoots {
+            ktable: &self.ktable,
+            root_job: self.root_job,
+            job_heads: &self.job_heads,
         }
     }
 
-    /// One bounded unit of the collector's work (KSC6, OD297 layer 4; OSP6: the in-flight collector's pass, `kcore::collect::Pass`, whose state is the
-    /// caller's, under the kernel's `Collector` lock): begin a pass if none runs and one is asked for, or else one slice of the running pass.
-    /// A unit is one critical section: the caller passes a preemption point (KW1) before the next.
-    pub fn collect_unit(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        self.collect_unit_inner(pass, budget)
+    /// Start a sweep with its roots to be shaded a process table per slice (T206): false if one runs.
+    pub fn sweep_start(&mut self, col: &mut kcore::collect::Collector) -> bool {
+        crate::collect::sweep_start(&mut col.sweep, self.reg.shared())
     }
 
-    fn collect_unit_inner(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        if pass.active() {
-            return Unit::Slice(pass.step(&mut self.objs(), budget));
-        }
-        // (OSP6: a whole-graph sweep (MM10) that runs: one begun for leaked references)
-        if self.objs().sweep_active() {
-            return Unit::Slice(self.sweep_slice(budget));
-        }
-        if self.objs().pass_wanted() && pass.begin(&mut self.objs()) {
-            return Unit::Began;
-        }
-        // (ORG1: what a pass's freeing left owed is on the collector's own list, which `collector::main` pays after the unit)
-        if self.objs().dying().pending() {
-            self.objs().release_step(kcore::object::RELEASE_UNITS);
-            return Unit::Release;
-        }
-        Unit::Idle
+    /// One slice of the running sweep (`collect::sweep_slice`, with the kernel's roots from this state).
+    pub fn sweep_slice(
+        &mut self,
+        col: &mut kcore::collect::Collector,
+        budget: usize,
+    ) -> kcore::object::SweepStep {
+        let UserState {
+            reg,
+            sec,
+            procs,
+            ktable,
+            root_job,
+            job_heads,
+            ..
+        } = self;
+        let k = crate::collect::KernelRoots {
+            ktable,
+            root_job: *root_job,
+            job_heads,
+        };
+        let shared = procs.shared().clone();
+        kcore::ipc::Kobjs::new(reg, sec)
+            .collecting(|cx| crate::collect::sweep_slice(col, cx, &shared, Some(&k), budget))
+            .unwrap_or(kcore::object::SweepStep::More)
     }
 
-    /// One round of a creating call that is short of room (KSC6): the collector's unit with a pass begun if none runs (the call has asked for one, and the
-    /// collector, which has the priority it has, may not have begun it): **at most one slice** of a running pass, never the rest of it (the call is made
-    /// again after a preemption point, and the pass is the collector's: it asks nothing of this call but that bounded help).
-    pub fn help_unit(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        self.help_unit_inner(pass, budget)
+    /// One bounded unit of the collector's work (`collect::unit`), over this state: the host worlds' collector and a creating call's round
+    /// (`kcore::collect::Role`).
+    pub fn unit(
+        &mut self,
+        col: &mut kcore::collect::Collector,
+        role: kcore::collect::Role,
+        budget: usize,
+    ) -> Unit {
+        let UserState {
+            reg,
+            sec,
+            procs,
+            ktable,
+            root_job,
+            job_heads,
+            ..
+        } = self;
+        let k = crate::collect::KernelRoots {
+            ktable,
+            root_job: *root_job,
+            job_heads,
+        };
+        let shared = procs.shared().clone();
+        kcore::ipc::Kobjs::new(reg, sec)
+            .collecting(|cx| crate::collect::unit(col, cx, &shared, Some(&k), role, budget))
     }
 
-    fn help_unit_inner(&mut self, pass: &mut kcore::collect::Pass, budget: usize) -> Unit {
-        if pass.active() {
-            #[cfg(feature = "fault-collect-help-whole")]
-            {
-                // (the negative control: the call finishes the pass itself, so its work between two preemption points is a pass)
-                loop {
-                    if let kcore::object::SweepStep::Done(n) = pass.step(&mut self.objs(), budget) {
-                        return Unit::Slice(kcore::object::SweepStep::Done(n));
-                    }
-                }
-            }
-            #[cfg(not(feature = "fault-collect-help-whole"))]
-            return Unit::Slice(pass.step(&mut self.objs(), budget));
-        }
-        if self.objs().sweep_active() {
-            return Unit::Slice(self.sweep_slice(budget));
-        }
-        if pass.begin(&mut self.objs()) {
-            return Unit::Began;
-        }
-        Unit::Idle
+    /// The collector's unit (KSC6, OD297 layer 4).
+    pub fn collect_unit(&mut self, col: &mut kcore::collect::Collector, budget: usize) -> Unit {
+        self.unit(col, kcore::collect::Role::Collector, budget)
     }
 
-    /// Finish a running in-flight pass (`pass`), then run a whole-graph sweep (MM10, the reference model OSP6 keeps) from every root, to its end: the
-    /// test kernels' audit (`debug_stat` 205: a destruction that found no memory leaks its references, which only a sweep from the roots reclaims).
-    pub fn sweep_whole(&mut self, pass: &mut kcore::collect::Pass, budget: usize) {
-        while pass.active()
-            && !matches!(
-                pass.step(&mut self.objs(), budget),
-                kcore::object::SweepStep::Done(_)
-            )
-        {}
-        while self.objs().sweep_active()
-            && !matches!(self.sweep_slice(budget), kcore::object::SweepStep::Done(_))
-        {}
-        self.sweep_start();
-        while self.objs().sweep_active()
-            && !matches!(self.sweep_slice(budget), kcore::object::SweepStep::Done(_))
-        {}
+    /// One round of a creating call that is short of room (KSC6): see `collect::unit`.
+    pub fn help_unit(&mut self, col: &mut kcore::collect::Collector, budget: usize) -> Unit {
+        self.unit(col, kcore::collect::Role::Helper, budget)
+    }
+
+    /// Finish a running pass, then run a whole-graph sweep from every root, to its end (`collect::sweep_whole`).
+    pub fn sweep_whole(&mut self, col: &mut kcore::collect::Collector, budget: usize) {
+        let UserState {
+            reg,
+            sec,
+            procs,
+            ktable,
+            root_job,
+            job_heads,
+            ..
+        } = self;
+        let k = crate::collect::KernelRoots {
+            ktable,
+            root_job: *root_job,
+            job_heads,
+        };
+        let shared = procs.shared().clone();
+        kcore::ipc::Kobjs::new(reg, sec)
+            .collecting(|cx| crate::collect::sweep_whole(col, cx, &shared, &k, budget));
     }
 
     /// Every object something outside the registry can still reach: all processes' handles
@@ -364,18 +275,6 @@ impl UserState {
         all.extend(self.root_job);
         all.extend(self.job_heads.held_objects());
         all
-    }
-
-    /// The objects the kernel holds with no handle, shaded as roots of a sweep (JBO1): the root job's object (its permanent reference) and every job
-    /// object held by its structure reference. A job whose count rises after its look here was made live by a creation through a handle, which the
-    /// table walk before this, or that handle's insert barrier, shaded.
-    fn shade_kernel_held(&mut self) {
-        if let Some(r) = self.root_job {
-            kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec).shade(r);
-        }
-        for o in self.job_heads.held_objects() {
-            kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec).shade(o);
-        }
     }
 }
 
@@ -428,9 +327,6 @@ impl UserState {
             next_call: 1,
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
-            root_scan_next: 0,
-            root_cursor: 0,
-            sweep_grace: None,
             room_waits: kcore::fmap::FMap::new(),
             pagers: kcore::pager::Pagers::new(),
             next_pager: 1,
@@ -790,6 +686,8 @@ pub enum Unit {
     Idle,
     /// A pass began.
     Began,
+    /// The sweep's roots reached the kernel's own table, which the caller must bring under `OBJ0` (`collect::unit` with no kernel roots).
+    NeedKernel,
     /// A slice of the running pass was run.
     Slice(kcore::object::SweepStep),
 }

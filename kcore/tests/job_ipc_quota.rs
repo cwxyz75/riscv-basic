@@ -367,7 +367,7 @@ fn swept_cycles_and_handles_in_flight_are_credited() {
     w.table.close(&mut w.reg.cx(), d).unwrap();
     let roots: Vec<_> = w.table.objects().collect();
     assert!(roots.is_empty());
-    let swept = w.reg.cx().sweep(&roots);
+    let swept = w.reg.sweep(&roots);
     assert!(swept >= 2, "the unreachable objects were destroyed");
     assert_eq!(w.used(j, Resource::Objects), w.reg.cx().live() as u64);
     assert_eq!(w.used(j, Resource::IpcBytes), w.reg.cx().meter() as u64);

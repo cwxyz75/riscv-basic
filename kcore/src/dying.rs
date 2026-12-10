@@ -33,7 +33,7 @@ pub struct DyEnv<'a, T: Object> {
     /// The registry's shared part (the cells, the counters).
     pub shared: &'a Shared<T>,
     /// The timers (a destroyed timer leaves its queue and the CPU list).
-    pub timers: &'a mut crate::timer::TimerSet,
+    pub timers: &'a crate::timer::TimerSet,
     /// The caller's answer: the wakes the destruction makes (observers, a peer's waiters).
     pub ans: &'a mut Answer,
     /// A destroyed charged object's credit `(job, queued bytes, record bytes)`, made at once (LGS3).
@@ -44,7 +44,7 @@ pub struct DyEnv<'a, T: Object> {
 
 impl<T: Object> DyEnv<'_, T> {
     fn view(&mut self) -> View<'_, T> {
-        View::new(self.shared, &*self.timers, &mut *self.ans)
+        View::new(self.shared, self.timers, &mut *self.ans)
     }
 
     /// A destroyed object leaves the list of its job's pressure objects and its timer its queue (a removal never allocates).

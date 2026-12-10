@@ -503,6 +503,8 @@ pub(super) fn teardown_memory(pid: u64, process: kcore::fbox::FBox<Process>) {
     let asids = process.aspace.asids().snapshot_after_change();
     // (OSP5 item 3, PT2: a walker that found the process's header before `teardown_take` removed it took a share of the cell with no lock; the cell is
     // vacated only after a grace period, when no such walker can still be about to take one, and after every share it took was dropped)
+    // (ORG3: the collector's roots walk reads the process's handle table through the same header, under `ProcHead::handles_in`; the table is the record's, dropped
+    // at the `drop(process)` below, after this wait, so a walk that found the header before the removal still has its table)
     wait_walkers(pid, &process.aspace);
     let aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
     {
