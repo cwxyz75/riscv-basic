@@ -310,8 +310,11 @@ pub struct Process {
     pub arg: u64,
     pub exit_code: Option<i32>,
     /// A kill made by a destruction's cleanup (ORG1, T308) marked this never-started process and left its teardown to the outermost payer, which finds it by this
-    /// flag (a scan, `run_deferred_teardowns`) and clears it: the note of a deferred teardown is a bit in the process, so a destruction allocates nothing for it.
+    /// flag (popped from the stack, `run_deferred_teardowns`) and clears it: the note of a deferred teardown is a bit in the process, so a destruction allocates nothing for it.
     pub teardown_deferred: bool,
+    /// The next process on the deferred-teardown stack (`UserState::deferred_head`) while `teardown_deferred` is set: an intrusive stack through the processes, so
+    /// noting a teardown allocates nothing and finding the deferred ones walks only them. `teardown_take` unlinks a process another killer took first.
+    pub teardown_next: Option<u64>,
     /// The creator's end of the bootstrap channel (a handle in `UserState::ktable`), until
     /// a test or server takes it with `take_bootstrap`.
     pub kernel_end: Option<Handle>,

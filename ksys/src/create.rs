@@ -342,6 +342,7 @@ fn make_record(
         arg: 0,
         exit_code: None,
         teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,

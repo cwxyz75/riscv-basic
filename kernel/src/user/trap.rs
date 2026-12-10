@@ -756,12 +756,12 @@ fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
         return Ok((Some(v), None));
     }
     // 320 to 326 and 328 (KSC6): the collector's counters (the passes begun and the instructions retired by the thread and by creating calls short of room, the passes
-    // ended, the live objects, whether a pass runs or is asked for); 327 (test kernels, above): the object cap, set to `a2` unless that is below what is live and
+    // ended, the live objects, the references the dying lists owe: 326; 366 and 367, ORG1: the shells outstanding, whether a pass runs or is asked for); 327 (test kernels, above): the object cap, set to `a2` unless that is below what is live and
     // promised, and the cap it replaced answered (the cap is RAM / 4096), so a row can take a creating call to the cap with few objects
     Ok((Some(stat_or_collector(s, me, a)), None))
 }
 
-/// `debug_stat` 320 to 328 (KSC6), in a frame of their own: the collector's counters (`collector::stat`), and 327, which on test kernels and the release-suite kernel
+/// `debug_stat` 320 to 328, 366 and 367 (KSC6, ORG1), in a frame of their own: the collector's counters (`collector::stat`), and 327, which on test kernels and the release-suite kernel
 /// sets the object cap to `a[2]` unless that is below the live and promised objects and answers the cap it replaced (`a[2]` = 0 reads it). `None` for any other selector.
 #[inline(never)]
 fn stat_or_collector(s: &mut UserState, me: u64, a: [u64; 6]) -> u64 {

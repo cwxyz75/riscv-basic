@@ -127,6 +127,8 @@ pub struct UserState {
     // teardown queues. Their future lock: the process table's own (`PROCS`, planned order row 3) with `HT` below it for a process's table; thread records
     // move to the thread tables of TTB. Accessors: `process_table`, `process_table_mut`, `process`, `process_mut`, `thread`, `thread_mut`.
     pub procs: crate::ProcTable,
+    /// The top of the stack of never-started processes whose teardown a destruction's kill left to the outermost payer (T308, ORG1; through `Process::teardown_next`).
+    pub deferred_head: Option<u64>,
     /// The CPU clocks of the processes (OF2): one record per live process, charged by the scheduler's accounting of its threads. The kernel replaces it with the
     /// scheduler's own table at boot; the host tests' is a table of their own that nothing charges.
     pub clocks: alloc::sync::Arc<kcore::cpuclock::ClockTable>,
@@ -420,6 +422,7 @@ impl UserState {
             reg: kcore::object::Registry::with_cells(cells),
             sec: kcore::observe::Section::new(),
             procs: crate::ProcTable::new(),
+            deferred_head: None,
             as_pool: kcore::chunkvec::ChunkVec::new(),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
             next_call: 1,

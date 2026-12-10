@@ -326,6 +326,15 @@ impl Answer {
         core::mem::take(&mut self.gone)
     }
 
+    /// Give the notes' buffer back, emptied, after the bindings ended: the section keeps its room for the next call (a buffer taken and dropped would leave the
+    /// answer with none until the next admission fitted it again). Kept only while the answer holds no notes of its own.
+    pub fn put_gone(&mut self, mut notes: ChunkVec<(ObjId, u64, u64)>) {
+        if self.gone.is_empty() {
+            notes.clear();
+            self.gone = notes;
+        }
+    }
+
     /// Forget the notes (the call's end has ended the bindings), keeping the room for the next call.
     pub fn clear_gone(&mut self) {
         self.gone.clear();
@@ -419,7 +428,11 @@ impl Section {
     fn fit_gone(&mut self) -> Result<(), NoMem> {
         self.ans
             .gone
-            .try_reserve(SECTION_GONE.saturating_sub(self.ans.gone.len()))
+            .try_reserve(
+                SECTION_GONE
+                    .saturating_add(3)
+                    .saturating_sub(self.ans.gone.len()),
+            )
             .map_err(|_| NoMem)
     }
 

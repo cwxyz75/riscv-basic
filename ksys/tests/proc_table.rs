@@ -19,6 +19,7 @@ fn process(pid: u64, job: u32) -> Process {
         arg: 0,
         exit_code: None,
         teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,

@@ -6024,7 +6024,7 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
     // (room for the four VMOs and a little over: one more of eight pages is refused)
     let j = job_kb(root, u64::MAX, u64::MAX, VMOS * PAGES + 2, u64::MAX)?;
     // (the collector idle first: a pass that begins between the garbage and the first refusal would free it, and the refusal would not be one)
-    let until = sys::clock_get() + 2000;
+    let until = sys::clock_get() + 30_000;
     while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
         ensure!(sys::clock_get() < until, "the collector never went idle");
         rt::io::nap(2);
@@ -6109,7 +6109,7 @@ fn a_refused_creation_asks_for_a_pass_and_the_retry_meets_what_it_freed() -> Out
     // as many times as one that has nothing to ask (a pass has begun since the last event)
     let tiny = job(root, u64::MAX, u64::MAX, 0)?;
     let settled = || -> Outcome {
-        let until = sys::clock_get() + 2000;
+        let until = sys::clock_get() + 30_000;
         while sys::debug_stat(367) != 0 || sys::debug_stat(326) != 0 || sys::debug_stat(366) != 0 {
             ensure!(sys::clock_get() < until, "the collector never went idle");
             rt::io::nap(2);

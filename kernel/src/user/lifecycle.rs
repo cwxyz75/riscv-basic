@@ -313,6 +313,24 @@ fn end_threads(s: &mut UserState, p: &Process) {
     }
 }
 
+/// Take `pid`, whose teardown another killer ran first, off the deferred-teardown stack (the stack is the processes flagged, so this walks only them).
+fn unlink_deferred(s: &mut UserState, pid: u64, next: Option<u64>) {
+    if s.deferred_head == Some(pid) {
+        s.deferred_head = next;
+    } else {
+        let mut cur = s.deferred_head;
+        while let Some(c) = cur {
+            let Some(q) = s.procs.get_mut(&c) else { break };
+            if q.teardown_next == Some(pid) {
+                q.teardown_next = next;
+                break;
+            }
+            cur = q.teardown_next;
+        }
+    }
+    super::wake::DEFERRED_PENDING.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+}
+
 #[inline(never)]
 pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
     any_state(|s| {
@@ -321,6 +339,9 @@ pub(super) fn teardown_take(pid: u64) -> Option<kcore::fbox::FBox<Process>> {
         // (the buckets it has sleepers in, which the end of the process visits and no others: KSC3)
         let mut futex_index = None;
         if let Some(p) = process.as_ref() {
+            if p.teardown_deferred {
+                unlink_deferred(s, pid, p.teardown_next);
+            }
             // (it is no longer one of its job's processes, so no `job_kill` or exception channel looks at it; it still holds its use of the job until
             // `teardown_end`, so the chain is whole: T335 F)
             kmem::ledger().remove_member(p.job, pid);

@@ -1360,8 +1360,9 @@ impl<T: Object> Shared<T> {
         let paid = self.dy[1].load(Relaxed);
         let ended = self.dy[3].load(Relaxed);
         (
-            self.dy[0].load(Relaxed).saturating_sub(paid),
-            self.dy[2].load(Relaxed).saturating_sub(ended),
+            // (wrapping: the paid and ended counts are read first, so a pushed count below them is a defect that shows as a huge number, not a hidden 0)
+            self.dy[0].load(Relaxed).wrapping_sub(paid),
+            self.dy[2].load(Relaxed).wrapping_sub(ended),
         )
     }
 
@@ -3371,6 +3372,11 @@ impl<'a, T: Object> ObjsCx<'a, T> {
     /// The handles removed since the last call (oldest first), for ending the bindings made through them: those noted in the section's answer.
     pub fn take_gone(&mut self) -> ChunkVec<(ObjId, u64, u64)> {
         self.sec.ans.take_gone()
+    }
+
+    /// Give the notes' buffer back after the bindings ended (the section keeps its room).
+    pub fn put_gone(&mut self, notes: ChunkVec<(ObjId, u64, u64)>) {
+        self.sec.ans.put_gone(notes);
     }
 
     /// Drop a reference; destroy the object, and whatever that frees in turn, when it was the last (ORG1: on the **installed dying list**, the call's own,

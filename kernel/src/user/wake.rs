@@ -138,6 +138,7 @@ pub(crate) fn call_end() -> bool {
             // (the ledger lazily: the bindings' objects are taken between their credits, and OBJ comes before the ledger's gate)
             let mut jobs = kmem::lazy_jobs();
             crate::heap::nofail(|| ipc::end_bindings_made_through(objs, &mut jobs, &gone));
+            objs.put_gone(gone);
         }
         if objs.notify_pending() {
             let n = objs.take_notify();
@@ -274,7 +275,8 @@ fn notify_with() {
 }
 
 /// The teardowns a kill left (`request_kill_deferred`), as a count read with no lock.
-static DEFERRED_PENDING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(super) static DEFERRED_PENDING: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// Reap what the deaths of watched peers asked for: a pager whose request channel lost its reader (MM9), a job's exception channel whose user end closed
 /// (JBO2). One load of each counter when none died (`Shared::dead_peers_pending`); the swap and the look at what the owner keeps are the reaper's, under the
@@ -461,32 +463,20 @@ fn run_deferred_teardowns_in() {
         return; // (this thread runs the list further up; its loop takes what was added)
     }
     loop {
-        // (at most sixteen flags a section: the scan is of the process table and holds the lock for that long, with the count as its guard)
+        // (at most sixteen a section, popped off the stack: the work is the number deferred, not the number of processes)
         let pids = any_state(|s| {
             let mut pids = [0u64; 16];
             let mut n = 0usize;
-            let mut more = false;
-            if DEFERRED_PENDING.load(Ordering::SeqCst) != 0 {
-                for (pid, p) in s.procs.iter_mut() {
-                    if p.teardown_deferred {
-                        p.teardown_deferred = false;
-                        if let Some(slot) = pids.get_mut(n) {
-                            *slot = *pid;
-                            n = n.saturating_add(1);
-                        }
-                        if n == pids.len() {
-                            more = true;
-                            break;
-                        }
-                    }
-                }
+            while let (Some(slot), Some(pid)) = (pids.get_mut(n), s.deferred_head) {
+                let next = s.procs.get_mut(&pid).and_then(|p| {
+                    p.teardown_deferred = false;
+                    p.teardown_next.take()
+                });
+                s.deferred_head = next;
+                *slot = pid;
+                n = n.saturating_add(1);
             }
-            // (a scan that reached the end saw every flag, so nothing is pending: that also settles the count of a flagged process another killer tore down first)
-            if more {
-                DEFERRED_PENDING.fetch_sub(n, Ordering::SeqCst);
-            } else {
-                DEFERRED_PENDING.store(0, Ordering::SeqCst);
-            }
+            DEFERRED_PENDING.fetch_sub(n, Ordering::SeqCst);
             (pids, n)
         });
         let (pids, n) = pids;
@@ -579,7 +569,7 @@ pub(super) fn wake_threads_of(pid: u64) {
 }
 
 /// `request_kill` for a process whose last handle went (a destruction's cleanup, ORG1): the mark is set, and the teardown **always** waits on
-/// `deferred_teardowns` for the outermost payer (`pay_dying`, `notify`): the room was made when the kill's process was (`process_create`, T257).
+/// `deferred_teardowns` for the outermost payer (`pay_dying`, `notify`): the note is a link in the process itself, so nothing is allocated.
 pub(super) fn request_kill_deferred(pid: u64, code: i32) {
     if request_kill_marked(pid, code, true) {
         wake_threads_of(pid);
@@ -628,10 +618,13 @@ fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
     // process, set in the section that marked it, so the destruction allocates nothing and cannot be refused room; the runner finds it by a scan)
     if direct && defer {
         any_state(|s| {
+            let head = s.deferred_head;
             if let Some(p) = s.procs.get_mut(&pid) {
                 if !p.teardown_deferred {
                     p.teardown_deferred = true;
-                    // (counted in the section that flags it: the runner clears flags in a section too, so the count never runs behind)
+                    p.teardown_next = head;
+                    s.deferred_head = Some(pid);
+                    // (counted in the section that lists it: the runner pops in a section too, so the count never runs behind)
                     DEFERRED_PENDING.fetch_add(1, Ordering::SeqCst);
                 }
             }
