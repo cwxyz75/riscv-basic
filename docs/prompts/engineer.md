@@ -21,7 +21,11 @@ another agent's checkout. The job includes:
   QEMU) is green. Do not run the gate locally, and run no tests as a routine: CI is the check. Targeted experiments are
   welcome (the one test you are writing, a mutation check of a new test, a reproduction while debugging). **At most two
   local QEMU boots per ticket**, both of the new test alone at one hart count: one to see it fail, one to see it pass. No
-  full-shard boots and no runs at several hart counts "to be sure"; the epic gate covers those.
+  full-shard boots and no runs at several hart counts "to be sure"; the epic gate covers those. **One owner-approved exception
+  (`TESTING.md` rule 4):** a change that touches kernel locking (a new or moved take of a covered lock class, a new call path, an
+  allow-list row) runs `make os-ktest-4` with `OS_CENSUS_OUT=<file>` (and the one-hart kernel-shard boot if it touches a per-hart or wake
+  path), then `scripts/lock_census.py check <file>`, before the PR is opened, because the census is otherwise checked only at the smoke;
+  say so in the PR. A failure prints the row to add and the sites; a new take goes back to your change, it does not get a row.
 * Making sure the PR is merged. Wait for CI with a bounded wait that also stops on a failure (for example
   `gh pr checks <n> --watch --fail-fast`, run as a background command with your tool's own time limit: macOS has no
   `timeout` command), never a loop that waits only for the merge: a red check means

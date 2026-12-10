@@ -180,24 +180,48 @@ def unlisted(boots, allowed):
     return bad
 
 
-def say_unlisted(bad):
-    lines = ["takes of a covered class on a path the allow-list does not name (docs/reference/LOCK-ALLOW.md):"]
+MAX_SITES = 12
+
+
+def say_unlisted(bad, root=None, allow_text=None):
+    """One short block per offending (class, path): the takes, the sites of the class's entry points (`file:function`, from the Sites table), the row to
+    add and the rule. No log noise."""
+    try:
+        table = load_sites(allow_text if allow_text is not None else read_allow(root or ROOT))
+    except (Fail, OSError):
+        table = {}
+    lines = ["lock_census: FAIL: takes of a covered class on a path the allow-list does not name (docs/reference/LOCK-ALLOW.md):"]
     for (cls, path), (takes, ents) in sorted(bad.items()):
-        lines.append(f"  {cls:10} {path:28} takes={takes} entries of the path={ents}")
-    lines.append("A take the code already made and no run had reached gets a row (naming the run and the site, SCHED-SMP-SPEC (g)); a new take goes back to the change that made it.")
+        known = cls in table
+        lines.append(f"- class {cls}, path {path}: takes={takes}, entries of the path={ents}")
+        if known:
+            found = sorted({f"{rel}:{fn}" for rel, _l, fn, _e in find_sites(root or ROOT, table[cls][0])})
+            if found:
+                shown = found[:MAX_SITES] + ([f"... {len(found) - MAX_SITES} more (`scripts/lock_census.py sites --list`)"] if len(found) > MAX_SITES else [])
+                lines.append(f"  sites that take {cls}: " + "; ".join(shown))
+            else:
+                lines.append(f"  sites that take {cls}: none found in the source (`scripts/lock_census.py sites --list`)")
+            lines.append(f"  row to add (exception form: replace the last cell with `exception N`): | {cls} | `{path}` | to go: <ticket> |")
+        else:
+            lines.append(f"  {cls} is not known to this script: add it to COVERED (and the Sites table) or PER_INSTANCE")
+    lines.append(
+        "A new take goes back to the change that made it: take it off this path in this PR (LOCK-ALLOW.md, 'The rules for changing it'; OD326 (3)). "
+        "A row is added only for a take the code already made and no run had reached, with the run and the site in the PR (SCHED-SMP-SPEC (g))."
+    )
     return lines
 
 
 def problems(text, name):
     """For the boot harness: the problems of one boot's census lines (an unlisted covered pair, a bad list), as a list of strings; empty when it is fine."""
     try:
-        bad = unlisted(parse_log(text, name), load_allowed(read_allow(ROOT)))
+        allow_text = read_allow(ROOT)
+        bad = unlisted(parse_log(text, name), load_allowed(allow_text))
     except (Fail, OSError) as e:
         return [f"lock_census: {e}"]
-    return ["lock_census: " + l if i == 0 else l for i, l in enumerate(say_unlisted(bad))] if bad else []
+    return say_unlisted(bad, ROOT, allow_text) if bad else []
 
 
-def check(logs, allow_text):
+def check(logs, allow_text, root=ROOT):
     allowed = load_allowed(allow_text)
     bad, seen_census = {}, False
     for log in logs:
@@ -210,8 +234,7 @@ def check(logs, allow_text):
             d[0] += takes
             d[1] += ents
     if bad:
-        print("lock_census check: FAIL:")
-        print("\n".join(say_unlisted(bad)))
+        print("\n".join(say_unlisted(bad, root, allow_text)))
         return 1
     if seen_census:
         print(f"lock_census check: ok ({len(logs)} log(s); every take of a covered class is on a listed path)")
@@ -391,6 +414,9 @@ def self_test():
         r, out = run(check, [write("unlisted.log", ST_GOOD.replace("DEBUG_WRITE class=Obj0", "event_signal class=Obj0"))], allow)
         expect("an unlisted covered pair fails and is named with its takes", r == 1 and "OBJ0" in out and "event_signal" in out and "takes=4" in out)
         extra = ST_GOOD.replace("LOCKCENSUS end", "LOCKCENSUS path=event_signal class=Obj0 takes=1 refill=0\nLOCKCENSUS end").replace("lines=5", "lines=6")
+        r, out = run(check, [write("unlisted2.log", ST_GOOD.replace("DEBUG_WRITE class=Obj0", "event_signal class=Obj0"))], allow, d)
+        expect("a failure names class, path, count, the row to add, the rule and the sites (the fake tree is not written yet: none found)", r == 1 and "class OBJ0, path event_signal: takes=4" in out and "| OBJ0 | `event_signal` | to go: <ticket> |" in out and "exception N" in out and "goes back to the change that made it" in out and "OD326 (3)" in out)
+        expect("a failure is one block per offending row, with no log noise", out.count("\n- class ") == 1 and "LOCKCENSUS" not in out and "DEBUG_WRITE" not in out)
         expect("one extra Obj0 line on a good log fails (negative control 2)", run(check, [write("extra.log", extra)], allow)[0] == 1)
         r, _ = run(check, [write("cut.log", ST_GOOD.replace("LOCKCENSUS end lines=5\n", ""))], allow)
         expect("a census with no end line fails", isinstance(r, str) and "cut off" in r)
@@ -423,6 +449,10 @@ def self_test():
         expect("a count higher than the table fails and says a new site is not allowed", r == 1 and "OBJ0: 4 take sites, the table says 3" in out and "new take site" in out)
         r, out = run(sites, d, st_allow({"OBJ0": 5}), False)
         expect("a count lower than the table fails and says to lower the table", r == 1 and "lower the number" in out)
+        r, out = run(check, [write("unlisted3.log", ST_GOOD.replace("DEBUG_WRITE class=Obj0", "event_signal class=Obj0"))], allow, d)
+        expect("a failure lists the file:function sites of the class", "kernel/src/a.rs:one" in out and "kernel/src/a.rs:two" in out and "kernel/src/c.rs:s" in out)
+        r, out = run(check, [write("unlisted4.log", ST_GOOD.replace("path=idle class=Tt", "path=zzz class=Kstack").replace("takes=2 refill=0", "takes=7 refill=0"))], allow, d)
+        expect("a second class names its own sites and row", r == 1 and "class KSTACK, path zzz: takes=7" in out and "klock/src/b.rs:lock_them" in out and "| KSTACK | `zzz` |" in out)
         r, out = run(sites, d, st_allow(), True)
         expect("--list names file:function", "OBJ0\tkernel/src/a.rs:one\t" in out and "KSTACK\tklock/src/b.rs:lock_them\t" in out)
         write("kernel/src/c.rs", "fn s(){ bkl::section::<u8>(|| 0); bkl::section(|| 1); }\n")
@@ -451,7 +481,7 @@ def main(argv):
         if cmd == "--self-test":
             return self_test()
         if cmd == "check":
-            return check(rest, read_allow(root)) if rest else 2
+            return check(rest, read_allow(root), root) if rest else 2
         if cmd == "merge":
             return merge(rest) if rest else 2
         if cmd == "sites":

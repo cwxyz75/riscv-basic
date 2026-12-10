@@ -9,7 +9,7 @@ is read. The census it is checked against is `docs/reference/TEST-TOOLS.md`'s "l
 - **`scripts/lock_census.py check`** runs on every boot that has `census=on`: `scripts/os_boot_test.py` calls it on the `LOCKCENSUS` lines of each boot of its main run
   (`keep_census`; not the `--neg` and expect-panic boots: kernels built with a mechanism off or to fail, whose census means nothing), so every smoke job that boots user code runs it, the epic gate's and `make epic-bisect`'s included, and it can also be run by hand on a
   census artifact (`scripts/lock_census.py check census.txt`). A (class, path) pair of a covered class with `takes > 0` that the Allowed table does not name
-  fails the boot, and the failure names the pair, its takes and the path's entries. A census with no `LOCKCENSUS end` line fails too. Takes in the census's
+  fails the boot, and the failure names the pair, its takes and the path's entries. The failure is one block per pair: class, path, takes, the `file:function` sites of the class's entry points, the row to add and the rule (a new take goes back to the change that made it). A change that touches kernel locking runs this check on its own boot before its PR is opened (`TESTING.md` rule 4). A census with no `LOCKCENSUS end` line fails too. Takes in the census's
   `refill` column (exception 1: a per-hart cache's refill or drain) are not checked.
 - **`scripts/lock_census.py sites`** runs in `make docs-check` (so in the feature gate and in the commit hook): it counts, for each covered class, the call
   sites in `kernel/`, `ksys/`, `klock/` and `kcore/` (tests included) of the entry points in the Sites table, with comments and `fn` definitions left out, and
