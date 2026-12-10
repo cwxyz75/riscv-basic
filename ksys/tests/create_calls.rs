@@ -32,7 +32,7 @@ impl W {
     fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         common::job_handle_in(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut self.jobs,
             job,
@@ -142,7 +142,7 @@ fn koid_of(w: &W, h: u64) -> u64 {
             .held_ref()
             .get(abi::Handle(h))
             .unwrap();
-    w.us.objs.koid(entry.obj).unwrap()
+    w.us.reg.koid(entry.obj).unwrap()
 }
 
 /// KERNEL-V1-SPEC 3.3, OD158 (5): the process id is the process object's koid: the key the process is held under is the koid `object_get_info`'s HANDLE_BASIC reports for
@@ -157,8 +157,13 @@ fn a_created_process_s_id_is_its_objects_koid() {
         let h = w.create(true, [0; 6]).unwrap();
         let koid = koid_of(&w, h);
         let p = w.us.procs.get(&1).unwrap();
-        let (obj, pid, _, _) =
-            ipc::process_of(&w.us.objs, &p.handles, abi::Handle(h), Rights::NONE).unwrap();
+        let (obj, pid, _, _) = ipc::process_of(
+            &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &p.handles,
+            abi::Handle(h),
+            Rights::NONE,
+        )
+        .unwrap();
         assert_eq!(pid, koid, "the object names its process by its own koid");
         let rec =
             w.us.procs
@@ -177,7 +182,7 @@ fn a_created_process_s_id_is_its_objects_koid() {
 fn creation_at_the_koid_end_is_refused_and_leaves_nothing() {
     let mut w = world(400);
     w.create(true, [0; 6]).unwrap();
-    w.us.objs.fast_forward_koid(u64::MAX - 1);
+    w.us.reg.fast_forward_koid(u64::MAX - 1);
     let h = w.create(true, [0; 6]).unwrap();
     assert_eq!(koid_of(&w, h), u64::MAX - 1, "the last koid but one");
     assert!(w.us.procs.contains_key(&(u64::MAX - 1)));
@@ -200,7 +205,7 @@ fn creation_at_the_koid_end_is_refused_and_leaves_nothing() {
         "the refused creations made no process and every charge was given back"
     );
     assert_eq!(
-        w.us.objs.next_koid(),
+        w.us.reg.next_koid(),
         u64::MAX,
         "the counter did not move past the end"
     );
@@ -215,7 +220,7 @@ fn the_job_handle_is_checked_and_the_new_process_is_charged_to_that_job() {
     );
     let ev = w.us.procs.get_mut(&1).unwrap();
     let e = ipc::event_create_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
         ev.handles.held_mut(),
         &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
@@ -435,6 +440,8 @@ mod payer {
             entry: 0,
             arg: 0,
             exit_code: None,
+            teardown_deferred: false,
+            teardown_next: None,
             kernel_end: None,
             exc_channel: None,
             start_sp: 0,
@@ -539,14 +546,14 @@ mod payer {
             r.b_plain = r.job_handle(b, Rights(Rights::JOB.0 & !Rights::MANAGE.0));
             let p = r.us.procs.get_mut(&1).unwrap();
             r.wrong = ipc::event_create_in(
-                &mut r.us.objs,
+                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
             .unwrap()
             .0;
             r.resource = ipc::resource_object_create_in(
-                &mut r.us.objs,
+                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
@@ -554,7 +561,7 @@ mod payer {
             .0;
             let id = r.vmos.create_in(&mut r.jobs, 4, JobId::ROOT).unwrap();
             r.source = ipc::vmo_object_create_in(
-                &mut r.us.objs,
+                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 id,
                 &mut q(&mut r.jobs, JobId::ROOT),
@@ -562,7 +569,7 @@ mod payer {
             .unwrap()
             .0;
             r.process2 = ipc::process_object_create_in(
-                &mut r.us.objs,
+                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 2,
                 false,
@@ -572,7 +579,7 @@ mod payer {
             .0
              .0;
             r.process3 = ipc::process_object_create_in(
-                &mut r.us.objs,
+                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 3,
                 false,
@@ -593,7 +600,7 @@ mod payer {
         fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
             let p = self.us.procs.get_mut(&1).unwrap();
             super::common::job_handle_in(
-                &mut self.us.objs,
+                &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
                 p.handles.held_mut(),
                 &mut self.jobs,
                 job,
@@ -615,7 +622,7 @@ mod payer {
             let ids = [JobId::ROOT, self.a, self.b];
             (
                 ids.iter().map(|&j| self.jobs.usage(j).unwrap()).collect(),
-                self.us.objs.live(),
+                self.us.reg.live(),
                 self.us.procs.get(&1).unwrap().handles.held_ref().room(),
                 self.us.procs.len(),
                 self.jobs.kernel_frames(),
@@ -636,7 +643,13 @@ mod payer {
 
         /// `vmo_create_physical(resource, pa, bytes, job)`, with the caller's resource.
         pub fn physical(&mut self, pa: u64, bytes: u64, job: u64) -> Result<(), Status> {
-            let UserState { objs, procs, .. } = &mut self.us;
+            let UserState {
+                reg: objs_reg,
+                sec: objs_sec,
+                procs,
+                ..
+            } = &mut self.us;
+            let objs = kcore::ipc::Kobjs::new(objs_reg, objs_sec);
             let p = procs.get_mut(&1).unwrap();
             let cell = p.aspace.clone();
             let mut c = Ctx {
@@ -681,7 +694,7 @@ mod payer {
                     let p = self.us.procs.get_mut(&1).unwrap();
                     let mut c = ksys::JobCtx {
                         o: ksys::ObjCtx {
-                            objs: &mut self.us.objs,
+                            objs: kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
                             handles: ksys::Handles::new(&p.handles),
                             job: self.a,
                             faults: ksys::Faults::default(),
@@ -722,7 +735,13 @@ mod payer {
                             (nr::JOB_CREATE, [job, REC, 64, 0, 0, 0])
                         }
                     };
-                    let UserState { objs, procs, .. } = &mut self.us;
+                    let UserState {
+                        reg: objs_reg,
+                        sec: objs_sec,
+                        procs,
+                        ..
+                    } = &mut self.us;
+                    let objs = kcore::ipc::Kobjs::new(objs_reg, objs_sec);
                     let p = procs.get_mut(&1).unwrap();
                     let cell = p.aspace.clone();
                     let mut c = Ctx {
@@ -761,7 +780,13 @@ mod payer {
                         _ => (nr::RESOURCE_SWAP, [self.resource, job, 0, 0, 0, 0]),
                     };
                     let mut held = ksys::Spaces::every(&self.us.procs).unwrap();
-                    let UserState { objs, procs, .. } = &mut self.us;
+                    let UserState {
+                        reg: objs_reg,
+                        sec: objs_sec,
+                        procs,
+                        ..
+                    } = &mut self.us;
+                    let objs = kcore::ipc::Kobjs::new(objs_reg, objs_sec);
                     let mut m =
                         kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs);
                     let mut c = PCtx {

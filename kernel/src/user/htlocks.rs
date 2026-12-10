@@ -83,7 +83,7 @@ impl TableLocks {
     /// The tables of call `n` (arguments `a`, caller `me`): `ksys::call_tables`, resolved now with the object lock held.
     #[track_caller]
     pub(super) fn of_call(s: &UserState, me: u64, n: usize, a: &[u64; 6]) -> TableLocks {
-        TableLocks::need(s, ksys::call_tables(&s.objs, &s.procs, me, n, a))
+        TableLocks::need(s, ksys::call_tables(&s.reg, &s.procs, me, n, a))
     }
 
     /// `of_call` for the dispatcher, which looks the caller's record up next: when the call needs the caller's table alone (nearly every call that
@@ -92,7 +92,7 @@ impl TableLocks {
     #[track_caller]
     #[inline(never)]
     pub(super) fn of_call_or_mine(s: &UserState, me: u64, n: usize, a: &[u64; 6]) -> CallTables {
-        match ksys::call_tables(&s.objs, &s.procs, me, n, a) {
+        match ksys::call_tables(&s.reg, &s.procs, me, n, a) {
             ksys::TableNeed::One(q) if q == me => CallTables::Mine,
             ksys::TableNeed::Pair(x, y) if x == me && y == me => CallTables::Mine,
             need => CallTables::Held(TableLocks::need(s, need)),

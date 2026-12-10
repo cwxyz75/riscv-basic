@@ -286,13 +286,13 @@ pub fn try_lock() -> bool {
     }
 }
 
-/// Release one level. The outermost release is the end of a critical section: what the section collected for the waiters (`user::collect_wakes`: the answer of
+/// Release one level. The outermost release is the end of a critical section: what the section collected for the waiters (`user::call_end`: the answer of
 /// the registry's observers, the ends of bindings, the pressure level) is taken **under the lock**, and the threads it names are woken **after** it is let go
 /// (W-SPEC amendment of 2026-12-04, item 5; K4): no thread is woken while the object lock is held (`thread::wake` asserts it), and the switch the wakes asked for is the
 /// caller's next preemption point.
 pub fn unlock() {
     let outermost = percpu::this().bkl_depth.get() == 1;
-    let owed = outermost && crate::user::collect_wakes();
+    let owed = outermost && crate::user::call_end();
     unlock_quiet();
     if owed {
         crate::user::deliver_wakes();

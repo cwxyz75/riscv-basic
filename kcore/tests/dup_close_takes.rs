@@ -20,7 +20,8 @@ fn takes<R>(f: impl FnOnce() -> R) -> (R, u64) {
 
 #[test]
 fn a_duplicate_and_a_close_look_at_the_object_once_each() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     reg.obs_enable().unwrap();
     let mut t = HandleTable::new(4096);
     let ev = event_create(&mut reg, &mut t).unwrap();
@@ -58,7 +59,8 @@ fn a_duplicate_and_a_close_look_at_the_object_once_each() {
 
 #[test]
 fn a_hot_close_looks_at_the_object_as_often_as_the_full_one() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(4096);
     let ev = event_create(&mut reg, &mut t).unwrap();
     let d = t.duplicate(&mut reg, ev, Rights::SAME).unwrap();

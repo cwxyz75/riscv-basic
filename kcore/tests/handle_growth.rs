@@ -1,14 +1,15 @@
 //! MM5: a handle table's growth is charged to its job, and a job that cannot pay keeps the table from growing.
 use abi::status::Status;
 use kcore::handle::HandleTable;
-use kcore::ipc::{event_create, Kobjs};
+use kcore::ipc::event_create;
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
 fn growth_is_charged_in_step_and_a_refusal_stops_the_table_growing_until_it_is_paid() {
     let _s = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(1000);
     let mut budget: i64 = 400; // bytes the "job" can still pay
     let mut handles = vec![];
@@ -60,7 +61,8 @@ fn growth_is_charged_in_step_and_a_refusal_stops_the_table_growing_until_it_is_p
 /// not take the settle's section whatever the rest of the system does.
 #[test]
 fn growth_records_belong_to_their_tables() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut a = HandleTable::new(100);
     let mut b = HandleTable::new(100);
     let (ga, gb) = (a.growth().clone(), b.growth().clone());

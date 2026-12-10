@@ -5,26 +5,26 @@
 mod common;
 
 use kcore::handle::HandleTable;
-use kcore::ipc::{event_create, Kobjs};
+use kcore::ipc::event_create;
 use kcore::job::{Jobs, JobsAt};
 use kcore::order::{self, After};
 
-fn world() -> (Kobjs, HandleTable, kcore::object::ObjId) {
-    let mut reg = Kobjs::new();
+fn world() -> (kcore::ipc::KOwned, HandleTable, kcore::object::ObjId) {
+    let mut reg = kcore::ipc::KOwned::new();
     let mut t = HandleTable::new(64);
-    let h = event_create(&mut reg, &mut t).unwrap();
+    let h = event_create(&mut reg.cx(), &mut t).unwrap();
     let id = t.get(h).unwrap().obj;
     (reg, t, id)
 }
 
-fn take(reg: &Kobjs, id: kcore::object::ObjId) -> bool {
+fn take(reg: &kcore::object::Registry<kcore::ipc::KObj>, id: kcore::object::ObjId) -> bool {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reg.with_obj(id, |_| ()))).is_err()
 }
 
 #[test]
 fn a_slot_taken_under_each_later_class_panics() {
     let (reg, _t, id) = world();
-    assert!(!take(&reg, id), "no class held: the take passes");
+    assert!(!take(&reg.reg, id), "no class held: the take passes");
     for c in [
         After::As,
         After::Vmo,
@@ -33,15 +33,15 @@ fn a_slot_taken_under_each_later_class_panics() {
         After::Frame,
     ] {
         let h = order::hold(c);
-        assert!(take(&reg, id), "a take under {c:?} panics");
+        assert!(take(&reg.reg, id), "a take under {c:?} panics");
         drop(h);
-        assert!(!take(&reg, id), "{c:?} let go: the take passes");
+        assert!(!take(&reg.reg, id), "{c:?} let go: the take passes");
         order::section_hold(c);
-        assert!(take(&reg, id), "a take under a section's {c:?} panics");
+        assert!(take(&reg.reg, id), "a take under a section's {c:?} panics");
         // (a memory section's end lets its family, ledger and frames go; an address space is let go by its holder)
         order::section_end();
         order::section_clear(c);
-        assert!(!take(&reg, id), "the section ended: the take passes");
+        assert!(!take(&reg.reg, id), "the section ended: the take passes");
     }
 }
 
@@ -68,18 +68,19 @@ fn an_address_space_taken_under_a_memory_lock_panics() {
 /// `StdJobLocks`) is the same place: a slot taken under it panics too.
 #[test]
 fn the_ledgers_closure_stands_inside_the_gate() {
-    let (reg, _t, id) = world();
+    let (mut reg, _t, id) = world();
     let mut jobs = Jobs::new();
     let l: &mut dyn JobsAt = &mut jobs;
     assert!(
-        l.at(|_| take(&reg, id)),
+        l.at(|_| take(&reg.reg, id)),
         "a take inside the ledger's closure panics"
     );
-    assert!(!take(&reg, id), "after it, the take passes");
+    assert!(!take(&reg.reg, id), "after it, the take passes");
     // (a port's second lock is a slot lock too)
     let _h = order::hold(After::Job);
     assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reg.with_q(id, |_| ()))).is_err()
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reg.cx().with_q(id, |_| ())))
+            .is_err()
     );
 }
 
@@ -134,7 +135,8 @@ fn an_object_made_over_a_memory_sections_ledger_panics_until_the_section_ends() 
     };
     let mut vmos = kcore::aspace::Vmos::new();
     let mut jobs = Jobs::new();
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(64);
     let root = kcore::job::JobId::ROOT;
     let mut mem = kcore::vmofam::Single::new(&mut mm, &mut vmos, &mut jobs);

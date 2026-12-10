@@ -57,7 +57,7 @@ fn read_one(shared: &Shared<kcore::ipc::KObj>, table: &mut HandleTable, ch: Hand
 }
 
 /// The objects every queue names, with their entries.
-fn queued(reg: &Kobjs) -> BTreeMap<ObjId, u32> {
+fn queued(reg: &kcore::object::Registry<kcore::ipc::KObj>) -> BTreeMap<ObjId, u32> {
     let mut q: BTreeMap<ObjId, u32> = BTreeMap::new();
     for &id in reg.live_ids().iter() {
         reg.with_obj(id, |o| {
@@ -69,24 +69,24 @@ fn queued(reg: &Kobjs) -> BTreeMap<ObjId, u32> {
 }
 
 fn model() {
-    let mut reg = Kobjs::new();
-    reg.obs_enable().unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
     let mut jobs = Jobs::new();
     let mut setup = HandleTable::new(16);
-    let (qa, qb) = channel_create(&mut reg, &mut setup).unwrap();
-    let (ca, cb) = channel_create(&mut reg, &mut setup).unwrap();
-    let (xa, xb) = channel_create(&mut reg, &mut setup).unwrap();
-    channel_write_from(&mut reg, &mut setup, ca, b"", &[xa], &mut jobs, None).unwrap();
-    channel_write_from(&mut reg, &mut setup, qa, b"", &[cb], &mut jobs, None).unwrap();
-    setup.close(&mut reg, ca).unwrap();
-    setup.close(&mut reg, xb).unwrap();
+    let (qa, qb) = channel_create(&mut reg.cx(), &mut setup).unwrap();
+    let (ca, cb) = channel_create(&mut reg.cx(), &mut setup).unwrap();
+    let (xa, xb) = channel_create(&mut reg.cx(), &mut setup).unwrap();
+    channel_write_from(&mut reg.cx(), &mut setup, ca, b"", &[xa], &mut jobs, None).unwrap();
+    channel_write_from(&mut reg.cx(), &mut setup, qa, b"", &[cb], &mut jobs, None).unwrap();
+    setup.close(&mut reg.cx(), ca).unwrap();
+    setup.close(&mut reg.cx(), xb).unwrap();
     // (the reader's table takes qb; the writer's has a pair and an event of its own)
     let mut rtable = HandleTable::new(16);
     let e = setup.remove_for_transfer(&mut reg, qb).unwrap();
     let qb = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
     let mut wtable = HandleTable::new(16);
-    let (wa, _wb) = channel_create(&mut reg, &mut wtable).unwrap();
-    let ev = event_create(&mut reg, &mut wtable).unwrap();
+    let (wa, _wb) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
+    let ev = event_create(&mut reg.cx(), &mut wtable).unwrap();
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
     // (the reader starts its reads when the pass has its roots: the window the barrier is for; without the gate the reads are almost always over
@@ -101,10 +101,13 @@ fn model() {
         let first = first.clone();
         thread::spawn(move || {
             let mut pass = Pass::new();
-            assert!(pass.begin(&mut reg.lock().unwrap()));
+            assert!(pass.begin(&mut reg.lock().unwrap().cx()));
             let mut n = 0;
             loop {
-                let done = matches!(pass.step(&mut reg.lock().unwrap(), 1), SweepStep::Done(_));
+                let done = matches!(
+                    pass.step(&mut reg.lock().unwrap().cx(), 1),
+                    SweepStep::Done(_)
+                );
                 if done || pass.flooding() {
                     rooted.store(true, Ordering::SeqCst);
                 }
@@ -161,7 +164,7 @@ fn model() {
     let wtable = writer.join().unwrap();
     let mut reg = reg.lock().unwrap();
     let mut n = 0;
-    while !reg.release_step(kcore::object::RELEASE_UNITS) {
+    while !reg.cx().release_step(kcore::object::RELEASE_UNITS) {
         n += 1;
         assert!(n < 1000);
     }

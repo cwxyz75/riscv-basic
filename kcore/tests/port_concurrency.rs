@@ -28,7 +28,7 @@ const PRODUCERS: u64 = 2;
 const PER_PRODUCER: u64 = 2;
 
 struct Dom {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
     jobs: Jobs,
     port: Handle,
@@ -49,14 +49,14 @@ struct Dom {
 impl Dom {
     /// The end of every critical section: the kernel takes the answer (the observers a mutation of the section satisfied) and wakes them.
     fn commit(&mut self) {
-        let n = self.reg.take_notify();
+        let n = self.reg.cx().take_notify();
         for sl in n.threads.slices() {
             for &t in sl {
                 self.parked[t as usize - 1] = false;
                 self.owes[t as usize - 1] = true;
             }
         }
-        self.reg.recycle_notify(n);
+        self.reg.cx().recycle_notify(n);
         let readable =
             ipc::signals_of(&self.reg, &self.table, self.port).unwrap() & signals::READABLE != 0;
         let po = self.table.get(self.port).unwrap().obj;
@@ -99,7 +99,7 @@ fn consumer(d: Arc<Mutex<Dom>>, id: u64, polls: usize) {
                 ..
             } = &mut *g;
             let po = table.get(*port).unwrap().obj;
-            match ipc::port_poll_one_in(reg, table, *port, jobs, true).unwrap() {
+            match ipc::port_poll_one_in(&mut reg.cx(), table, *port, jobs, true).unwrap() {
                 Some(PortItem::User { key, payload }) => {
                     assert!(payload.iter().all(|&b| b == payload[0]), "a torn payload");
                     g.packets.push((key, payload[0]));
@@ -110,8 +110,9 @@ fn consumer(d: Arc<Mutex<Dom>>, id: u64, polls: usize) {
                 }
                 // empty: register as a poller under the same lock as the check (the wait table's check-and-register)
                 None => {
-                    g.reg.obs_admit(id).unwrap();
+                    g.reg.cx().obs_admit(id).unwrap();
                     g.reg
+                        .cx()
                         .obs_register(id, po, ObsKind::Poller(signals::READABLE), Via::NONE)
                         .unwrap();
                     g.parked[id as usize - 1] = true;
@@ -135,20 +136,20 @@ fn run_once() {
             },
         )
         .unwrap();
-    let mut reg = Kobjs::new();
-    reg.obs_enable().unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
     let mut table = HandleTable::new(256);
     let (port, events) = {
         let mut q = ipc::Quota::new(&mut jobs, Payer::unpoliced(job));
-        let port = ipc::port_create_in(&mut reg, &mut table, &mut q).unwrap();
+        let port = ipc::port_create_in(&mut reg.cx(), &mut table, &mut q).unwrap();
         let events: Vec<Handle> = (0..2)
-            .map(|_| ipc::event_create_in(&mut reg, &mut table, &mut q).unwrap())
+            .map(|_| ipc::event_create_in(&mut reg.cx(), &mut table, &mut q).unwrap())
             .collect();
         (port, events)
     };
     for (i, &e) in events.iter().enumerate() {
         ipc::port_bind_flags_in(
-            &mut reg,
+            &mut reg.cx(),
             &table,
             port,
             e,
@@ -187,7 +188,7 @@ fn run_once() {
                         ..
                     } = &mut *g;
                     let tag = (p * 16 + i) as u8;
-                    ipc::port_queue_in(reg, table, *port, p, [tag; 32], jobs).unwrap();
+                    ipc::port_queue_in(&mut reg.cx(), table, *port, p, [tag; 32], jobs).unwrap();
                     g.commit();
                 }
                 thread::yield_now();
@@ -204,7 +205,7 @@ fn run_once() {
                         reg, table, events, ..
                     } = &mut *g;
                     let (clear, set) = if on { (0, MASK) } else { (MASK, 0) };
-                    ipc::event_signal(reg, table, events[0], clear, set).unwrap();
+                    ipc::event_signal(&mut reg.cx(), table, events[0], clear, set).unwrap();
                     g.commit();
                 }
                 thread::yield_now();
@@ -220,7 +221,7 @@ fn run_once() {
                 reg, table, events, ..
             } = &mut *g;
             // the bound object dies: its binding is dead, pruned (and credited) at the next look
-            table.close(reg, events[1]).unwrap();
+            table.close(&mut reg.cx(), events[1]).unwrap();
             g.commit();
         }));
     }
@@ -249,7 +250,8 @@ fn run_once() {
             break;
         }
         if let Some(PortItem::User { key, payload }) =
-            ipc::port_poll_one_in(&mut dom.reg, &dom.table, dom.port, &mut dom.jobs, true).unwrap()
+            ipc::port_poll_one_in(&mut dom.reg.cx(), &dom.table, dom.port, &mut dom.jobs, true)
+                .unwrap()
         {
             dom.packets.push((key, payload[0]));
         }
@@ -263,9 +265,9 @@ fn run_once() {
     assert_eq!(got, sent, "every packet is delivered exactly once");
     // close everything: every charge is credited exactly once
     for e in dom.events.clone() {
-        let _ = dom.table.close(&mut dom.reg, e);
+        let _ = dom.table.close(&mut dom.reg.cx(), e);
     }
-    dom.table.close(&mut dom.reg, dom.port).unwrap();
+    dom.table.close(&mut dom.reg.cx(), dom.port).unwrap();
     assert_eq!(dom.reg.meter(), 0, "the meter after everything closed");
     let used = dom.jobs.usage(job).unwrap().get(Resource::IpcBytes);
     assert_eq!(used, 0, "the queued-data charge after everything closed");

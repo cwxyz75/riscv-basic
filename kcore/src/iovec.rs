@@ -623,7 +623,11 @@ impl Vectors {
 
     /// The first `object_wait` on vector object `obj` (8.5, placement): `Some(route)` the first time (the caller moves it to the
     /// calling hart), `None` after, or for a wired source or a dead vector.
-    pub fn first_wait(&mut self, objs: &Kobjs, obj: ObjId) -> Option<VectorRef> {
+    pub fn first_wait(
+        &mut self,
+        objs: &crate::object::Registry<crate::ipc::KObj>,
+        obj: ObjId,
+    ) -> Option<VectorRef> {
         let v = ipc::interrupt_vector(objs, obj)?;
         let r = self.at(v)?;
         if r.placed || r.state != RState::Live || r.obj != Some(obj) {

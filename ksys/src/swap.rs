@@ -102,10 +102,10 @@ fn attach_args(
     a: &[u64; 6],
 ) -> Result<(u64, u64, u64, u64, Option<kcore::job::JobId>), Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    ipc::swap_of(&us.objs, &caller.handles, Handle(a[0]))?;
-    let pager = ipc::pager_of(&us.objs, &caller.handles, Handle(a[1]), Rights::MANAGE)?;
+    ipc::swap_of(&us.reg, &caller.handles, Handle(a[0]))?;
+    let pager = ipc::pager_of(&us.reg, &caller.handles, Handle(a[1]), Rights::MANAGE)?;
     let vmo = ipc::vmo_of(
-        &us.objs,
+        &us.reg,
         &caller.handles,
         Handle(a[2]),
         Rights(Rights::READ.0 | Rights::WRITE.0),
@@ -114,7 +114,7 @@ fn attach_args(
         None
     } else {
         Some(ipc::job_of(
-            &us.objs,
+            &us.reg,
             &caller.handles,
             Handle(a[5]),
             JobRights::SET_LIMITS,
@@ -202,7 +202,7 @@ pub fn swap_done<M: PhysMem>(
     a: [u64; 6],
 ) -> Result<(), Status> {
     let caller = us.procs.get(&me).ok_or(Status::BadState)?;
-    let pager = ipc::pager_of(&us.objs, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
+    let pager = ipc::pager_of(&us.reg, &caller.handles, Handle(a[0]), Rights::MANAGE)?;
     if !us.swap.is_area(pager) {
         return Err(Status::BadState);
     }

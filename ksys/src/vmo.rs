@@ -30,7 +30,7 @@ pub fn vmo_call<M: PhysMem>(n: usize, a: [u64; 6], c: &mut Ctx<'_, M>) -> Option
 /// The job `value` names (0: the caller's own) as the payer of a new VMO, and whether its policy lets it make one (AC4).
 fn payer<M: PhysMem>(c: &mut Ctx<'_, M>, value: u64) -> Result<Payer, Status> {
     crate::payer_admit(
-        c.objs,
+        &c.objs,
         &c.handles,
         c.job,
         c.mem.ledger(),
@@ -44,7 +44,7 @@ fn vmo_publish<M: PhysMem>(c: &mut Ctx<'_, M>, id: u64, rights: Rights, payer: P
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
-    match ipc::vmo_object_create_with(c.objs, c.handles.table(), id, rights, &mut quota) {
+    match ipc::vmo_object_create_with(&mut c.objs, c.handles.table(), id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             let f = c.mem.fam(id);
@@ -129,7 +129,7 @@ fn vmo_create<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     } else {
         Rights::VMO
     };
-    match ipc::vmo_object_create_with(c.objs, c.handles.table(), id, rights, &mut quota) {
+    match ipc::vmo_object_create_with(&mut c.objs, c.handles.table(), id, rights, &mut quota) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             let f = c.mem.fam(id);
@@ -229,7 +229,13 @@ fn vmo_create_large<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     // (the VMO's section ends before its object is made: OSP4 part 2, `OBJ` before `VMO` and the ledger's gate)
     c.mem.end();
     let mut quota = ipc::Quota::new(c.mem.ledger(), payer);
-    match ipc::vmo_object_create_with(c.objs, c.handles.table(), id, large_rights(), &mut quota) {
+    match ipc::vmo_object_create_with(
+        &mut c.objs,
+        c.handles.table(),
+        id,
+        large_rights(),
+        &mut quota,
+    ) {
         Ok(h) => Ok((Some(h.0), None)),
         Err(e) => {
             let f = c.mem.fam(id);
@@ -258,7 +264,7 @@ pub fn vmo_create_large_begin<M: PhysMem, X: crate::Machine>(
     let pages = large_pages_of(a)?;
     let caller = c.procs.get(&c.me).ok_or(Status::BadState)?;
     let payer = crate::payer_admit(
-        c.objs,
+        &c.objs,
         &caller.handles,
         caller.job,
         c.mem.ledger(),
@@ -305,7 +311,7 @@ pub fn vmo_create_large_finish<M: PhysMem, X: crate::Machine>(
     c.mem.end();
     let mut quota = ipc::Quota::new(c.mem.ledger(), make.payer);
     match ipc::vmo_object_create_with(
-        c.objs,
+        &mut c.objs,
         caller.handles.held_mut(),
         make.id,
         large_rights(),
@@ -353,11 +359,11 @@ fn vmo_create_made<M: PhysMem>(
 /// `vmo_set_size`, by a handle with RESIZE. The handles are checked in argument order (the pager, then the job), then the arguments, then the job's policy.
 #[inline(never)]
 fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let pager = match ipc::pager_of(c.objs, &c.handles, Handle(a[0]), Rights::MANAGE) {
+    let pager = match ipc::pager_of(&c.objs, &c.handles, Handle(a[0]), Rights::MANAGE) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
-    let job = match ipc::payer_of(c.objs, &c.handles, c.job, a[4]) {
+    let job = match ipc::payer_of(&c.objs, &c.handles, c.job, a[4]) {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
@@ -397,10 +403,10 @@ fn pager_create_vmo<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 /// then `MAX_PHYSICAL_PAGES`), then the policy.
 #[inline(never)]
 fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    if let Err(e) = ipc::resource_of(c.objs, &c.handles, Handle(a[0])) {
+    if let Err(e) = ipc::resource_of(&c.objs, &c.handles, Handle(a[0])) {
         return fail(e);
     }
-    let job = match ipc::payer_of(c.objs, &c.handles, c.job, a[3]) {
+    let job = match ipc::payer_of(&c.objs, &c.handles, c.job, a[3]) {
         Ok(j) => j,
         Err(e) => return fail(e),
     };
@@ -438,7 +444,7 @@ fn vmo_create_physical<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
 /// `vmo_commit(vmo, offset, length)`: (offset, length) in bytes, page aligned: commit those pages now (slice V).
 #[inline(never)]
 fn vmo_commit<M: PhysMem>(a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
-    let (id, rights) = match vmo_and_rights(c.objs, &c.handles, Handle(a[0])) {
+    let (id, rights) = match vmo_and_rights(&c.objs, &c.handles, Handle(a[0])) {
         Ok(r) => r,
         Err(e) => return fail(e),
     };
@@ -484,7 +490,7 @@ pub fn commit_right(vmos: &kcore::aspace::Vmos, id: u64) -> Option<Rights> {
 fn vmo_rw<M: PhysMem>(n: usize, a: &[u64; 6], c: &mut Ctx<'_, M>) -> Reply {
     let writing = n == nr::VMO_WRITE;
     let need = if writing { Rights::WRITE } else { Rights::READ };
-    let id = match ipc::vmo_of(c.objs, &c.handles, Handle(a[0]), need) {
+    let id = match ipc::vmo_of(&c.objs, &c.handles, Handle(a[0]), need) {
         Ok(id) => id,
         Err(e) => return fail(e),
     };

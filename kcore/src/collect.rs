@@ -112,7 +112,7 @@ impl Pass {
     }
 
     /// Begin a pass (false when one of either kind runs): a new epoch and the phase that turns the barrier to this pass's; the shared list taken whole.
-    pub fn begin<T: Object>(&mut self, reg: &mut Registry<T>) -> bool {
+    pub fn begin<T: Object>(&mut self, reg: &mut crate::object::ObjsCx<'_, T>) -> bool {
         if self.active() || !reg.inflight_begin() {
             return false;
         }
@@ -132,7 +132,11 @@ impl Pass {
     /// One slice of the running pass, of `budget` units (a cell looked at in a stage, an object followed: what the whole-graph sweep's marker counts, an
     /// object's queue read whole under its lock in one unit): `More`
     /// until the last slice, which says how many objects the pass freed. References an earlier slice left owed are paid first (T206), a bounded number.
-    pub fn step<T: Object>(&mut self, reg: &mut Registry<T>, budget: usize) -> SweepStep {
+    pub fn step<T: Object>(
+        &mut self,
+        reg: &mut crate::object::ObjsCx<'_, T>,
+        budget: usize,
+    ) -> SweepStep {
         if !self.active() {
             return SweepStep::Done(0);
         }
@@ -206,15 +210,19 @@ impl Pass {
                         return SweepStep::Done(self.freed);
                     };
                     units = units.saturating_add(1);
-                    if reg.cells().mark(i) == self.epoch | CAND
-                        && reg.doom_candidate(i, self.epoch).is_some()
-                    {
-                        self.freed = self.freed.saturating_add(1);
-                    }
+                    self.free_one(reg, i);
                 }
             }
         }
         SweepStep::More
+    }
+
+    /// The freeing of cell `i`: doomed when it is still a candidate of this pass (its own function: `step`'s frame stays under the stack bound).
+    #[inline(never)]
+    fn free_one<T: Object>(&mut self, reg: &mut crate::object::ObjsCx<'_, T>, i: u32) {
+        if reg.cells().mark(i) == self.epoch | CAND && reg.doom_candidate(i, self.epoch).is_some() {
+            self.freed = self.freed.saturating_add(1);
+        }
     }
 
     /// The next cell of the gather's inputs (the shared list's first, then the last pass's own list), taken off its list.

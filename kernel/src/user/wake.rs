@@ -104,7 +104,7 @@ fn deliver_irq_wakes() {
 ///
 /// Returns whether threads are to be woken. Interrupts are off; allocates nothing (KT9). No wake is decided here and none is looked for: the log that was
 /// committed at this point is gone.
-pub(crate) fn collect_wakes() -> bool {
+pub(crate) fn call_end() -> bool {
     if !super::USER_READY.load(Ordering::Acquire) {
         return false;
     }
@@ -112,7 +112,12 @@ pub(crate) fn collect_wakes() -> bool {
     let mut owed = false;
     let mut kick = false;
     with_state(|s| {
-        let UserState { objs, .. } = s;
+        let UserState {
+            reg: objs_reg,
+            sec: objs_sec,
+            ..
+        } = s;
+        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         if let Some(spent) = me.wakes.with(|c| c.take()) {
             // (class N: the answer a hart held while threads were admitted elsewhere is short of their room, and its top-up cannot be refused)
             crate::heap::nofail(|| objs.recycle_notify(spent));
@@ -133,6 +138,7 @@ pub(crate) fn collect_wakes() -> bool {
             // (the ledger lazily: the bindings' objects are taken between their credits, and OBJ comes before the ledger's gate)
             let mut jobs = kmem::lazy_jobs();
             crate::heap::nofail(|| ipc::end_bindings_made_through(objs, &mut jobs, &gone));
+            objs.put_gone(gone);
         }
         if objs.notify_pending() {
             let n = objs.take_notify();
@@ -165,7 +171,7 @@ pub(crate) fn wakes_owed() -> bool {
     if !super::USER_READY.load(Ordering::Acquire) {
         return false;
     }
-    with_state(|s| s.objs.notify_pending() || s.objs.gone_pending())
+    with_state(|s| s.objs().notify_pending() || s.objs().gone_pending())
         || pressure_moved()
         || irq_wakes_pending()
 }
@@ -175,7 +181,7 @@ fn pressure_moved() -> bool {
     crate::ledger::PRESSURE.moved()
 }
 
-/// Make the wakes `collect_wakes` took, with the object lock let go (interrupts still off): the ids are woken as one batch (every woken thread is runnable before
+/// Make the wakes `call_end` took, with the object lock let go (interrupts still off): the ids are woken as one batch (every woken thread is runnable before
 /// any of them runs, T62), then the reschedule the wakes asked for is the caller's next preemption point. A `channel_call` that queued its request and blocks next
 /// asked for a direct hand-off (L24): the threads are placed on this hart.
 pub(crate) fn deliver_wakes() {
@@ -269,7 +275,8 @@ fn notify_with() {
 }
 
 /// The teardowns a kill left (`request_kill_deferred`), as a count read with no lock.
-static DEFERRED_PENDING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+pub(super) static DEFERRED_PENDING: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// Reap what the deaths of watched peers asked for: a pager whose request channel lost its reader (MM9), a job's exception channel whose user end closed
 /// (JBO2). One load of each counter when none died (`Shared::dead_peers_pending`); the swap and the look at what the owner keeps are the reaper's, under the
@@ -335,7 +342,7 @@ fn pay_dying_in(force: bool) -> u64 {
     let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
     loop {
         let mut obj: Option<ipc::KObj> = None;
-        let out = locked_state(|s| s.objs.dying_step(kcore::object::RELEASE_UNITS, &mut obj));
+        let out = locked_state(|s| s.objs().dying_step(kcore::object::RELEASE_UNITS, &mut obj));
         if out.units > 0 {
             slices = slices.wrapping_add(1);
         }
@@ -421,7 +428,7 @@ fn destroyed_in_state(obj: ipc::KObj) -> Option<ksys::exception::Resolved> {
         ipc::KObj::Interrupt(ref i) => {
             // mask the source and end its route (its identity is retired by its hart) unless a newer object already owns it (OSP5 item 4: the source's
             // word, cleared by a compare-and-swap; the newer owner is a live interrupt object of the source, checked under its own lock)
-            let objs = &s.objs;
+            let objs = &s.reg;
             if s.irq_owners
                 .release_unless_owned(objs.shared().cells(), i.irq, |o| {
                     ipc::interrupt_owns(objs, o, i.irq)
@@ -456,15 +463,27 @@ fn run_deferred_teardowns_in() {
         return; // (this thread runs the list further up; its loop takes what was added)
     }
     loop {
+        // (at most sixteen a section, popped off the stack: the work is the number deferred, not the number of processes)
         let pids = any_state(|s| {
-            let pids = core::mem::take(&mut s.deferred_teardowns);
-            DEFERRED_PENDING.fetch_sub(pids.len(), Ordering::SeqCst);
-            pids
+            let mut pids = [0u64; 16];
+            let mut n = 0usize;
+            while let (Some(slot), Some(pid)) = (pids.get_mut(n), s.deferred_head) {
+                let next = s.procs.get_mut(&pid).and_then(|p| {
+                    p.teardown_deferred = false;
+                    p.teardown_next.take()
+                });
+                s.deferred_head = next;
+                *slot = pid;
+                n = n.saturating_add(1);
+            }
+            DEFERRED_PENDING.fetch_sub(n, Ordering::SeqCst);
+            (pids, n)
         });
-        if pids.is_empty() {
+        let (pids, n) = pids;
+        if n == 0 {
             break;
         }
-        for &pid in &pids {
+        for &pid in pids.iter().take(n) {
             teardown(pid);
         }
     }
@@ -550,7 +569,7 @@ pub(super) fn wake_threads_of(pid: u64) {
 }
 
 /// `request_kill` for a process whose last handle went (a destruction's cleanup, ORG1): the mark is set, and the teardown **always** waits on
-/// `deferred_teardowns` for the outermost payer (`pay_dying`, `notify`): the room was made when the kill's process was (`process_create`, T257).
+/// `deferred_teardowns` for the outermost payer (`pay_dying`, `notify`): the note is a link in the process itself, so nothing is allocated.
 pub(super) fn request_kill_deferred(pid: u64, code: i32) {
     if request_kill_marked(pid, code, true) {
         wake_threads_of(pid);
@@ -595,20 +614,22 @@ fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
         };
         r
     });
-    // (T308, ORG1: a kill made by a destruction's cleanup leaves the teardown to the outermost payer, which runs it when its list is paid; with no room to
-    // note it, it is done here, as before)
+    // (T308, ORG1: a kill made by a destruction's cleanup leaves the teardown to the outermost payer, which runs it when its list is paid. The note is a flag in the
+    // process, set in the section that marked it, so the destruction allocates nothing and cannot be refused room; the runner finds it by a scan)
     if direct && defer {
-        let pushed = any_state(|s| {
-            s.deferred_teardowns.try_reserve(1).is_ok() && {
-                s.deferred_teardowns.push(pid);
-                // (counted in the section that lists it: the runner takes the list in a section too, so the count never runs behind)
-                DEFERRED_PENDING.fetch_add(1, Ordering::SeqCst);
-                true
+        any_state(|s| {
+            let head = s.deferred_head;
+            if let Some(p) = s.procs.get_mut(&pid) {
+                if !p.teardown_deferred {
+                    p.teardown_deferred = true;
+                    p.teardown_next = head;
+                    s.deferred_head = Some(pid);
+                    // (counted in the section that lists it: the runner pops in a section too, so the count never runs behind)
+                    DEFERRED_PENDING.fetch_add(1, Ordering::SeqCst);
+                }
             }
         });
-        if pushed {
-            return false;
-        }
+        return false;
     }
     if direct {
         // (ORG5: the end of a process that never started is `thread_end`'s work, not the kill call's)

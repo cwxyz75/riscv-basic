@@ -33,7 +33,7 @@ use kcore::vmofam::MemAccess;
 
 /// What the `OBJ` phase of a call sees: the caller's handles and the memory locks inside the object lock.
 pub struct IoObj<'a, M: PhysMem> {
-    pub objs: &'a mut Kobjs,
+    pub objs: Kobjs<'a>,
     pub handles: &'a mut HandleTable,
     /// The caller's job (pays for the caller's handles and objects).
     pub job: JobId,
@@ -47,7 +47,7 @@ pub struct IoObj<'a, M: PhysMem> {
 pub struct IrqCtx<'a> {
     /// The objects, for a call's closure (`None` in the device worker's environment, which has no caller and takes no `OBJ0`: ODV1. Nothing the worker
     /// runs reads it).
-    pub objs: Option<&'a mut Kobjs>,
+    pub objs: Option<Kobjs<'a>>,
     pub caller: Option<(&'a mut HandleTable, JobId)>,
     pub jobs: &'a mut dyn JobsAt,
     pub ids: &'a mut MsiIds,
@@ -577,11 +577,11 @@ pub fn iodomain_closed<P: PhysMem64, R: Regs>(
 pub fn iodomain_create<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
     let device_ok = e.device_ok(a[1]);
     let payer = e.obj(|o| -> Result<Payer, Status> {
-        let r = ipc::resource_of(o.objs, o.handles, Handle(a[0])).err();
+        let r = ipc::resource_of(&o.objs, o.handles, Handle(a[0])).err();
         let j = if a[2] == 0 {
             Ok(o.job)
         } else {
-            ipc::job_of(o.objs, o.handles, Handle(a[2]), Rights::MANAGE)
+            ipc::job_of(&o.objs, o.handles, Handle(a[2]), Rights::MANAGE)
         };
         if let Some(s) = first_error(&[r, j.err()]) {
             return Err(s);
@@ -671,9 +671,9 @@ fn create_in<E: IoEnv>(e: &mut E, a: [u64; 6], payer: Payer) -> Reply {
         destroy_now(e, d);
         return err(Status::NoMemory);
     }
-    let made = e.obj(|o| {
+    let made = e.obj(|mut o| {
         ipc::iodomain_object_create_in(
-            o.objs,
+            &mut o.objs,
             o.handles,
             d.raw(),
             job,
@@ -729,7 +729,7 @@ fn map_resolve<M: PhysMem>(
     a: &[u64; 6],
     writes: bool,
 ) -> Result<(DomainId, JobId, u64, iod::MapCharge), Status> {
-    let (d, vmo) = map_targets(o.objs, o.handles, &mut *o.mem, a, writes)?;
+    let (d, vmo) = map_targets(o.objs.registry(), o.handles, &mut *o.mem, a, writes)?;
     let f = o.mem.fam(vmo);
     let (first, pages) = map_window(f.vmos, vmo, a)?;
     if d.destroyed {
@@ -786,7 +786,7 @@ fn map_hold(
 /// The domain and the VMO `iodomain_map` names (their errors in the order of 4.3).
 #[inline(never)]
 fn map_targets<M: PhysMem>(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &dyn Lookup,
     mem: &mut dyn MemAccess<M>,
     a: &[u64; 6],
@@ -806,7 +806,7 @@ fn map_targets<M: PhysMem>(
 /// The VMO `iodomain_map` names: a DMA VMO (WRONG_TYPE otherwise) whose handle carries DMA, READ, and WRITE for a writable mapping (IO4).
 #[inline(never)]
 fn dma_vmo<M: PhysMem>(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &dyn Lookup,
     mem: &mut dyn MemAccess<M>,
     h: u64,
@@ -999,7 +999,7 @@ fn settle_pending<E: IoEnv>(e: &mut E, p: Pending) {
 /// `iodomain_unmap(domain, io_address, pages)` (4.4, amendment parts 1 and 3).
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn iodomain_unmap<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
-    let d = e.obj(|o| ipc::iodomain_of(o.objs, o.handles, Handle(a[0]), DomainRights::IO_UNMAP));
+    let d = e.obj(|o| ipc::iodomain_of(&o.objs, o.handles, Handle(a[0]), DomainRights::IO_UNMAP));
     let d = match d.unwrap_or(Err(Status::BadState)) {
         Ok(d) => d,
         Err(s) => return err(s),
@@ -1169,7 +1169,7 @@ fn dma_resolve<M: PhysMem>(
     slot: &mut Option<kcore::aspace::DmaBuild>,
 ) -> Result<Payer, Status> {
     let pages = a[1];
-    let job = dma_job(o.objs, o.handles, o.job, a)?;
+    let job = dma_job(&o.objs, o.handles, o.job, a)?;
     // (AC4: the job's creation policy, at the charge, before the build is begun; the VMO's object takes the payer, T329)
     let payer = dma_admit(o.mem.ledger(), job)?;
     // (a DMA VMO is a family of its own, T305 B: the build is begun in it, and finished there, `DmaBuild::family_id`)
@@ -1205,7 +1205,7 @@ fn dma_admit(jobs: &mut dyn JobsAt, job: JobId) -> Result<Payer, Status> {
 /// `vmo_create_dma_in`'s resource and job (errors in the order of 4.7): the job the VMO is charged to. A frame of its own (KT13).
 #[inline(never)]
 fn dma_job(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &dyn Lookup,
     caller: JobId,
     a: &[u64; 6],
@@ -1247,7 +1247,7 @@ fn dma_publish<M: PhysMem>(
 
 /// The DMA VMO's object and the caller's handle to it (`dma_publish`); without them the VMO goes again. A frame of its own (KT13).
 #[inline(never)]
-fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64, payer: Payer) -> Reply {
+fn dma_handle<M: PhysMem>(mut o: IoObj<'_, M>, id: u64, payer: Payer) -> Reply {
     let rights = Rights(
         (Rights::VMO.0 & !(VmoRights::EXECUTE.bits() | VmoRights::RESIZE.bits()))
             | VmoRights::DMA.bits(),
@@ -1255,7 +1255,7 @@ fn dma_handle<M: PhysMem>(o: IoObj<'_, M>, id: u64, payer: Payer) -> Reply {
     // (the VMO's section ends before its object is made: OSP4 part 2)
     o.mem.end();
     match ipc::vmo_object_create_with(
-        o.objs,
+        &mut o.objs,
         o.handles,
         id,
         rights,
@@ -1482,7 +1482,7 @@ fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Repl
         if c.vecs.state(v) != Some(RState::Live) {
             return Err(Status::BadState);
         }
-        let made = match (c.caller, c.objs.as_deref_mut()) {
+        let made = match (c.caller, c.objs.as_mut()) {
             (Some((handles, _)), Some(objs)) => {
                 ipc::vector_object_create_in(objs, handles, v, &mut Quota::new(c.jobs, payer))
             }
@@ -1490,7 +1490,7 @@ fn grant_attach<E: IoEnv>(e: &mut E, v: VectorRef, k: u16, payer: Payer) -> Repl
         };
         match made {
             Ok((h, obj)) => {
-                if let Some(objs) = c.objs.as_deref_mut() {
+                if let Some(objs) = c.objs.as_mut() {
                     c.vecs.attach(objs, mem, v, obj);
                 }
                 Ok(h.0)
@@ -1700,7 +1700,7 @@ fn settle_moves_n<E: IoEnv>(e: &mut E, max: usize) -> usize {
 pub fn interrupt_ack_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
     let r = e.irq(
         |mut c, mem| -> Option<Result<(u64, Option<VectorRef>), Status>> {
-            let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_deref_mut()) else {
+            let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_mut()) else {
                 return Some(Err(Status::BadState));
             };
             let (obj, kind) =
@@ -1732,7 +1732,7 @@ pub fn interrupt_ack_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
 #[inline(never)] // (KT13: each call a frame of its own, not folded into the kernel's router)
 pub fn interrupt_deliver_here_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Option<Reply> {
     let r = e.irq(|mut c, _| -> Option<Result<VectorRef, Status>> {
-        let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_deref_mut()) else {
+        let (Some((handles, _)), Some(objs)) = (c.caller, c.objs.as_mut()) else {
             return Some(Err(Status::BadState));
         };
         match ipc::interrupt_kind_of(objs, handles, Handle(a[0]), Rights::MANAGE) {
@@ -1777,7 +1777,7 @@ pub fn first_wait_vector<E: IoEnv>(e: &mut E, h: Handle) {
             return None;
         }
         let (handles, _) = c.caller?;
-        let objs = c.objs.as_deref_mut()?;
+        let objs = c.objs.as_mut()?;
         let (obj, _) = ipc::interrupt_kind_of(objs, handles, h, Rights::WAIT).ok()?;
         c.vecs.first_wait(objs, obj)
     });

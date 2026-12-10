@@ -86,14 +86,13 @@ fn reachable(m: &Model, with_dying: bool) -> BTreeSet<ObjId> {
         if !seen.insert(id) {
             continue;
         }
-        m.us.objs
-            .with_obj(id, |obj| obj.held(&mut |r| work.push(r)));
+        m.us.reg.with_obj(id, |obj| obj.held(&mut |r| work.push(r)));
     }
     seen
 }
 
 fn garbage(m: &Model) -> BTreeSet<ObjId> {
-    let live: BTreeSet<ObjId> = m.us.objs.live_ids().iter().copied().collect();
+    let live: BTreeSet<ObjId> = m.us.reg.live_ids().iter().copied().collect();
     let r = reachable(m, true);
     live.difference(&r).copied().collect()
 }
@@ -111,7 +110,7 @@ fn cycle(reg: &mut Kobjs, table: &mut HandleTable) -> Option<Vec<ObjId>> {
 impl Model {
     fn new(cap: usize, budget: usize) -> Model {
         let mut us = UserState::new();
-        us.objs.set_caps(cap, 1 << 20);
+        us.reg.set_caps(cap, 1 << 20);
         Model {
             us,
             pass: kcore::collect::Pass::new(),
@@ -131,19 +130,19 @@ impl Model {
     /// The bound on one pass's slices: its graph at the end (the slots it passed and the tables it scanned) over the budget, for marking, for freeing, and for the
     /// references the freeing left owed, with a few for the roots' own slices. Churn changes none of it.
     fn bound(&self) -> u64 {
-        let slots = self.us.objs.slot_count() as u64 + self.us.ktable.slot_count() as u64;
+        let slots = self.us.reg.slot_count() as u64 + self.us.ktable.slot_count() as u64;
         6 * slots / self.budget as u64 + 24
     }
 
     fn unit(&mut self, creator: bool) -> Unit {
-        let before = self.us.objs.slice_count();
-        let was_active = self.us.objs.sweep_active();
+        let before = self.us.reg.slice_count();
+        let was_active = self.us.reg.sweep_active();
         let u = if creator {
             self.us.help_unit(&mut self.pass, self.budget)
         } else {
             self.us.collect_unit(&mut self.pass, self.budget)
         };
-        let did = self.us.objs.slice_count() - before;
+        let did = self.us.reg.slice_count() - before;
         if creator {
             assert!(
                 did <= 1,
@@ -172,7 +171,7 @@ impl Model {
         }
         // a pass never restarts: the epoch is the number of passes that began
         assert_eq!(
-            self.us.objs.sweep_epoch(),
+            self.us.reg.sweep_epoch(),
             self.begins,
             "a pass restarted: the epoch moved without a pass beginning"
         );
@@ -181,12 +180,12 @@ impl Model {
 
     /// The creating call's trigger, as the kernel's `dispatch` makes it after a creation: asks, does no sweep work.
     fn after_create(&mut self) {
-        let slices = self.us.objs.slice_count();
-        let epoch = self.us.objs.sweep_epoch();
-        let _wake = self.us.objs.collect_due();
+        let slices = self.us.reg.slice_count();
+        let epoch = self.us.reg.sweep_epoch();
+        let _wake = self.us.reg.collect_due();
         assert_eq!(
             (slices, epoch),
-            (self.us.objs.slice_count(), self.us.objs.sweep_epoch()),
+            (self.us.reg.slice_count(), self.us.reg.sweep_epoch()),
             "a trigger did sweep work"
         );
     }
@@ -195,33 +194,60 @@ impl Model {
         match rng.below(10) {
             // the living process works
             0 | 1 => {
-                let slices = self.us.objs.slice_count();
-                let _ = event_create(&mut self.us.objs, &mut self.us.ktable);
-                if let Ok((x, y)) = channel_create(&mut self.us.objs, &mut self.us.ktable) {
+                let slices =
+                    kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec).slice_count();
+                let _ = event_create(
+                    &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                    &mut self.us.ktable,
+                );
+                if let Ok((x, y)) = channel_create(
+                    &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                    &mut self.us.ktable,
+                ) {
                     let other = self.us.ktable.handle_values().find(|&h| h != x && h != y);
                     if let Some(h) = other {
-                        let _ = channel_write(&mut self.us.objs, &mut self.us.ktable, x, b"", &[h]);
+                        let _ = channel_write(
+                            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                            &mut self.us.ktable,
+                            x,
+                            b"",
+                            &[h],
+                        );
                     }
-                    let _ = channel_read(&mut self.us.objs, &mut self.us.ktable, y, 8, 4);
+                    let _ = channel_read(
+                        &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                        &mut self.us.ktable,
+                        y,
+                        8,
+                        4,
+                    );
                 }
                 self.after_create();
                 assert_eq!(
                     slices,
-                    self.us.objs.slice_count(),
+                    self.us.reg.slice_count(),
                     "a creation with room did sweep work"
                 );
                 // some handles go
                 let vals: Vec<_> = self.us.ktable.handle_values().collect();
                 if vals.len() > 12 {
                     for &h in vals.iter().take(8) {
-                        let _ = self.us.ktable.close(&mut self.us.objs, h);
+                        let _ = self.us.ktable.close(
+                            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                            h,
+                        );
                     }
                 }
             }
             // a garbage maker
             2 | 3 => {
                 let before: BTreeSet<u64> = self.us.ktable.handle_values().map(|h| h.0).collect();
-                if cycle(&mut self.us.objs, &mut self.us.ktable).is_some() {
+                if cycle(
+                    &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                    &mut self.us.ktable,
+                )
+                .is_some()
+                {
                     self.after_create();
                     let mine: Vec<abi::Handle> = self
                         .us
@@ -235,12 +261,18 @@ impl Model {
             // a garbage maker lets go of its handles
             4 => {
                 if self.us.ktable.len() < self.hoard_to {
-                    let _ = event_create(&mut self.us.objs, &mut self.us.ktable);
+                    let _ = event_create(
+                        &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                        &mut self.us.ktable,
+                    );
                 }
                 if !self.held.is_empty() {
                     let i = rng.below(self.held.len() as u64) as usize;
                     for h in self.held.swap_remove(i) {
-                        let _ = self.us.ktable.close(&mut self.us.objs, h);
+                        let _ = self.us.ktable.close(
+                            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                            h,
+                        );
                     }
                 }
             }
@@ -248,14 +280,14 @@ impl Model {
             5 => {
                 if self.dying.len() < 6 {
                     let mut t = HandleTable::new(64);
-                    let made = cycle(&mut self.us.objs, &mut t);
+                    let made = cycle(&mut self.us.objs(), &mut t);
                     if made.is_none() {
                         // (a table is never dropped with handles in it: what a failed setup made is let go, as a teardown would)
-                        while !t.drain_some(&mut self.us.objs, 8) {}
+                        while !t.drain_some(&mut self.us.objs(), 8) {}
                     }
                     if let Some(ids) = made {
                         for _ in 0..3 {
-                            let _ = event_create(&mut self.us.objs, &mut t);
+                            let _ = event_create(&mut self.us.objs(), &mut t);
                         }
                         self.dying.push(Dying {
                             table: t,
@@ -272,10 +304,10 @@ impl Model {
                 if n > 0 {
                     let i = rng.below(n as u64) as usize;
                     let d = &mut self.dying[i];
-                    if d.mark.is_none() && d.table.drain_some(&mut self.us.objs, 2) {
-                        let mark = self.us.objs.sweep_epoch();
+                    if d.mark.is_none() && d.table.drain_some(&mut self.us.objs(), 2) {
+                        let mark = self.us.reg.sweep_epoch();
                         d.mark = Some(mark);
-                        let _kick = self.us.objs.request_pass_after(mark);
+                        let _kick = self.us.reg.request_pass_after(mark);
                     }
                     // (a teardown is over once it asked; its cycle is checked when a pass that began after its drain has ended)
                     self.check_teardowns();
@@ -310,23 +342,23 @@ impl Model {
     }
 
     fn creator_round(&mut self, i: usize) {
-        let slices = self.us.objs.slice_count();
+        let slices = self.us.reg.slice_count();
         let mut t = HandleTable::new(16);
-        let r = channel_create(&mut self.us.objs, &mut t);
+        let r = channel_create(&mut self.us.objs(), &mut t);
         match r {
             Ok(_) => {
                 assert_eq!(
                     slices,
-                    self.us.objs.slice_count(),
+                    self.us.reg.slice_count(),
                     "a creation with room did sweep work"
                 );
                 self.after_create();
                 // the call is done: its handles go
-                while !t.drain_some(&mut self.us.objs, 4) {}
+                while !t.drain_some(&mut self.us.objs(), 4) {}
                 self.creators.swap_remove(i);
             }
             Err(_) => {
-                let short = self.us.objs.take_short();
+                let short = self.us.reg.take_short();
                 assert!(
                     short,
                     "the cap refused a creation and no shortage was noted"
@@ -340,7 +372,7 @@ impl Model {
                     c.garbage = Some(g.clone());
                 }
                 let mut wait = c.wait;
-                let step = self.us.objs.room_step(&mut wait, short);
+                let step = self.us.reg.room_step(&mut wait, short);
                 let c = &mut self.creators[i];
                 c.wait = wait;
                 match step {
@@ -352,7 +384,7 @@ impl Model {
                         // the refusal stands: nothing that was garbage when the call first met the shortage is left for a pass to free
                         let first_garbage = c.garbage.take().unwrap_or_default();
                         let live: BTreeSet<ObjId> =
-                            self.us.objs.live_ids().iter().copied().collect();
+                            self.us.reg.live_ids().iter().copied().collect();
                         let left: Vec<_> = first_garbage.intersection(&live).collect();
                         assert!(
                             left.is_empty(),
@@ -362,9 +394,9 @@ impl Model {
                         // (and the pass that covered it freed nothing, or nothing is garbage at all: a refusal never stands over garbage that a pass would free)
                         let leftover = garbage(self);
                         assert!(
-                            self.us.objs.last_freed() == 0 || leftover.is_empty(),
+                            self.us.reg.last_freed() == 0 || leftover.is_empty(),
                             "a creating call was refused after a pass that freed {} objects, with {} garbage objects alive",
-                            self.us.objs.last_freed(),
+                            self.us.reg.last_freed(),
                             leftover.len()
                         );
                         self.answers += 1;
@@ -377,14 +409,14 @@ impl Model {
 
     /// A teardown whose pass has come: a pass that began after its drain ended, so its cycle is gone.
     fn check_teardowns(&mut self) {
-        let epoch = self.us.objs.sweep_epoch();
-        let active = self.us.objs.sweep_active();
+        let epoch = self.us.reg.sweep_epoch();
+        let active = self.us.reg.sweep_active();
         for d in &mut self.dying {
             if let Some(mark) = d.mark {
                 if !d.done && epoch > mark && !active {
                     for &id in &d.cycle {
                         assert!(
-                            !self.us.objs.is_alive(id),
+                            !self.us.reg.is_alive(id),
                             "a pass began after the drain and ended, but the cycle {id:?} is alive"
                         );
                     }
@@ -397,7 +429,7 @@ impl Model {
     fn check_safety(&self) {
         for id in reachable(self, false) {
             assert!(
-                self.us.objs.is_alive(id),
+                self.us.reg.is_alive(id),
                 "a reachable object {id:?} was freed"
             );
         }
@@ -405,12 +437,19 @@ impl Model {
 
     /// With the churn over and the garbage collected, the cap is filled with live objects: creating calls are then refused, after a pass that freed nothing.
     fn fill_and_refuse(&mut self, rng: &mut Rng) {
-        let _ = self.us.objs.want_pass();
-        while self.us.objs.sweep_active() || self.us.objs.pass_wanted() {
+        let _ = self.us.reg.want_pass();
+        while kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec).sweep_active()
+            || kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec).pass_wanted()
+        {
             let _ = self.unit(false);
         }
-        while event_create(&mut self.us.objs, &mut self.us.ktable).is_ok() {}
-        let _ = self.us.objs.take_short();
+        while event_create(
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            &mut self.us.ktable,
+        )
+        .is_ok()
+        {}
+        let _ = kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec).take_short();
         let before = self.answers;
         for _ in 0..2 {
             self.creators.push(Creator {
@@ -425,15 +464,13 @@ impl Model {
             2,
             "creating calls at a cap full of live objects were not both refused"
         );
-        assert!(self.us.objs.live() >= self.us.objs.cap() - 2);
+        assert!(self.us.reg.live() >= self.us.reg.cap() - 2);
     }
 
     /// The system's end: every creator answered or served, every pass ended, and each teardown's cycle is gone.
     fn settle(&mut self, rng: &mut Rng) {
         for _ in 0..200_000 {
-            if self.creators.is_empty()
-                && !self.us.objs.sweep_active()
-                && !self.us.objs.pass_wanted()
+            if self.creators.is_empty() && !self.us.reg.sweep_active() && !self.us.reg.pass_wanted()
             {
                 break;
             }
@@ -450,7 +487,7 @@ impl Model {
         for d in &mut self.dying {
             if d.mark.is_some() {
                 assert!(
-                    !self.us.objs.sweep_active() && !self.us.objs.pass_wanted(),
+                    !self.us.reg.sweep_active() && !self.us.reg.pass_wanted(),
                     "a pass is still asked for or running"
                 );
             }
@@ -506,23 +543,23 @@ fn a_refusal_waits_for_a_pass_that_began_after_it_and_stands_when_that_pass_free
     let mut m = Model::new(24, 4);
     let mut t = HandleTable::new(64);
     let mut made = 0;
-    while cycle(&mut m.us.objs, &mut t).is_some() {
+    while cycle(&mut m.us.objs(), &mut t).is_some() {
         made += 1;
         if made > 100 {
             break;
         }
     }
-    while !t.drain_some(&mut m.us.objs, 8) {}
+    while !t.drain_some(&mut m.us.objs(), 8) {}
     assert!(made > 1, "the cap holds some cycles");
     let mut wait = RoomWait::new();
     let mut tries = 0;
     let served = loop {
         let mut t2 = HandleTable::new(8);
-        match channel_create(&mut m.us.objs, &mut t2) {
+        match channel_create(&mut m.us.objs(), &mut t2) {
             Ok(_) => break true,
             Err(_) => {
-                let short = m.us.objs.take_short();
-                match m.us.objs.room_step(&mut wait, short) {
+                let short = m.us.reg.take_short();
+                match m.us.reg.room_step(&mut wait, short) {
                     RoomStep::Answer => break false,
                     RoomStep::Wait => {
                         let _ = m.unit(true);
@@ -537,15 +574,15 @@ fn a_refusal_waits_for_a_pass_that_began_after_it_and_stands_when_that_pass_free
     // live objects fill the cap: the pass frees nothing and the refusal stands
     let mut m = Model::new(24, 4);
     let mut keep = HandleTable::new(64);
-    while channel_create(&mut m.us.objs, &mut keep).is_ok() {}
-    let _ = m.us.objs.take_short();
+    while channel_create(&mut m.us.objs(), &mut keep).is_ok() {}
+    let _ = m.us.reg.take_short();
     let mut wait = RoomWait::new();
     let mut rounds = 0;
     let mut t2 = HandleTable::new(8);
     loop {
-        assert!(channel_create(&mut m.us.objs, &mut t2).is_err());
-        let short = m.us.objs.take_short();
-        match m.us.objs.room_step(&mut wait, short) {
+        assert!(channel_create(&mut m.us.objs(), &mut t2).is_err());
+        let short = m.us.reg.take_short();
+        match m.us.reg.room_step(&mut wait, short) {
             RoomStep::Answer => break,
             RoomStep::Wait => {
                 let _ = m.unit(true);
@@ -555,14 +592,14 @@ fn a_refusal_waits_for_a_pass_that_began_after_it_and_stands_when_that_pass_free
         assert!(rounds < 10_000, "no answer");
     }
     // (the refusal was made after a pass; with nothing dropped since, a second refusal is answered at once, with no pass)
-    let epoch = m.us.objs.sweep_epoch();
-    assert!(channel_create(&mut m.us.objs, &mut t2).is_err());
-    let short = m.us.objs.take_short();
+    let epoch = m.us.reg.sweep_epoch();
+    assert!(channel_create(&mut m.us.objs(), &mut t2).is_err());
+    let short = m.us.reg.take_short();
     assert_eq!(
-        m.us.objs.room_step(&mut RoomWait::new(), short),
+        m.us.reg.room_step(&mut RoomWait::new(), short),
         RoomStep::Answer
     );
-    assert_eq!(m.us.objs.sweep_epoch(), epoch);
+    assert_eq!(m.us.reg.sweep_epoch(), epoch);
 }
 
 /// A pass that freed something and a retry that fails again (another thread took the room and made garbage of it) is not a refusal: the call waits for the pass
@@ -572,44 +609,44 @@ fn a_retry_that_fails_after_a_pass_that_freed_something_waits_for_one_more() {
     let mut m = Model::new(24, 4);
     let mut t = HandleTable::new(64);
     let mut keep = HandleTable::new(64);
-    while cycle(&mut m.us.objs, &mut t).is_some() {}
-    while !t.drain_some(&mut m.us.objs, 8) {}
+    while cycle(&mut m.us.objs(), &mut t).is_some() {}
+    while !t.drain_some(&mut m.us.objs(), 8) {}
     // (what the cycles' other ends freed is taken by live objects: no room, and the two ends of every cycle are garbage)
-    while event_create(&mut m.us.objs, &mut keep).is_ok() {}
+    while event_create(&mut m.us.objs(), &mut keep).is_ok() {}
     let mut wait = RoomWait::new();
     let mut t2 = HandleTable::new(8);
-    assert!(channel_create(&mut m.us.objs, &mut t2).is_err());
-    let short = m.us.objs.take_short();
-    assert_eq!(m.us.objs.room_step(&mut wait, short), RoomStep::Wait);
+    assert!(channel_create(&mut m.us.objs(), &mut t2).is_err());
+    let short = m.us.reg.take_short();
+    assert_eq!(m.us.reg.room_step(&mut wait, short), RoomStep::Wait);
     // the pass runs to its end (in the call's rounds) and frees the first garbage
     let ended = m.passes_ended;
     while m.passes_ended == ended {
         let _ = m.unit(true);
     }
     assert!(
-        m.us.objs.last_freed() > 0,
+        m.us.reg.last_freed() > 0,
         "the first pass freed the garbage"
     );
     // another thread takes the room and makes garbage of it
     let mut thief = HandleTable::new(64);
-    while cycle(&mut m.us.objs, &mut thief).is_some() {}
-    while !thief.drain_some(&mut m.us.objs, 8) {}
-    while event_create(&mut m.us.objs, &mut keep).is_ok() {}
+    while cycle(&mut m.us.objs(), &mut thief).is_some() {}
+    while !thief.drain_some(&mut m.us.objs(), 8) {}
+    while event_create(&mut m.us.objs(), &mut keep).is_ok() {}
     // the retry fails again: the call is not answered, it waits for a pass that began after the thief's garbage
-    assert!(channel_create(&mut m.us.objs, &mut t2).is_err());
-    let short = m.us.objs.take_short();
+    assert!(channel_create(&mut m.us.objs(), &mut t2).is_err());
+    let short = m.us.reg.take_short();
     assert_eq!(
-        m.us.objs.room_step(&mut wait, short),
+        m.us.reg.room_step(&mut wait, short),
         RoomStep::Wait,
         "a refusal stood over garbage a pass would free"
     );
     let mut tries = 0;
     loop {
-        match channel_create(&mut m.us.objs, &mut t2) {
+        match channel_create(&mut m.us.objs(), &mut t2) {
             Ok(_) => break,
             Err(_) => {
-                let short = m.us.objs.take_short();
-                assert_eq!(m.us.objs.room_step(&mut wait, short), RoomStep::Wait);
+                let short = m.us.reg.take_short();
+                assert_eq!(m.us.reg.room_step(&mut wait, short), RoomStep::Wait);
                 let _ = m.unit(true);
             }
         }
@@ -624,16 +661,16 @@ fn a_thief_that_never_stops_does_not_hold_a_refusal_for_ever() {
     let mut m = Model::new(24, 4);
     let mut t = HandleTable::new(64);
     let mut keep = HandleTable::new(64);
-    while cycle(&mut m.us.objs, &mut t).is_some() {}
-    while !t.drain_some(&mut m.us.objs, 8) {}
-    while event_create(&mut m.us.objs, &mut keep).is_ok() {}
+    while cycle(&mut m.us.objs(), &mut t).is_some() {}
+    while !t.drain_some(&mut m.us.objs(), 8) {}
+    while event_create(&mut m.us.objs(), &mut keep).is_ok() {}
     let mut wait = RoomWait::new();
     let mut t2 = HandleTable::new(8);
     let mut passes = 0;
     loop {
-        assert!(channel_create(&mut m.us.objs, &mut t2).is_err());
-        let short = m.us.objs.take_short();
-        match m.us.objs.room_step(&mut wait, short) {
+        assert!(channel_create(&mut m.us.objs(), &mut t2).is_err());
+        let short = m.us.reg.take_short();
+        match m.us.reg.room_step(&mut wait, short) {
             RoomStep::Answer => break,
             RoomStep::Wait => {
                 let ended = m.passes_ended;
@@ -644,9 +681,9 @@ fn a_thief_that_never_stops_does_not_hold_a_refusal_for_ever() {
                 assert!(passes <= 4, "the refusal was held through {passes} passes");
                 // (a thief takes the room the pass made and makes garbage of it again)
                 let mut thief = HandleTable::new(64);
-                while cycle(&mut m.us.objs, &mut thief).is_some() {}
-                while !thief.drain_some(&mut m.us.objs, 8) {}
-                while event_create(&mut m.us.objs, &mut keep).is_ok() {}
+                while cycle(&mut m.us.objs(), &mut thief).is_some() {}
+                while !thief.drain_some(&mut m.us.objs(), 8) {}
+                while event_create(&mut m.us.objs(), &mut keep).is_ok() {}
             }
         }
     }
@@ -663,9 +700,14 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
     // (garbage that outruns the collector is "overdue", which lifts the thread's priority in the kernel; with no unit run at all it must become so)
     {
         let mut n = 0;
-        while !m.us.objs.overdue() && n < 400 {
+        while !kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec).overdue() && n < 400 {
             let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
-            if cycle(&mut m.us.objs, &mut m.us.ktable).is_some() {
+            if cycle(
+                &mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec),
+                &mut m.us.ktable,
+            )
+            .is_some()
+            {
                 m.after_create();
                 let mine: Vec<abi::Handle> =
                     m.us.ktable
@@ -673,26 +715,33 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
                         .filter(|h| !before.contains(&h.0))
                         .collect();
                 for h in mine {
-                    let _ = m.us.ktable.close(&mut m.us.objs, h);
+                    let _ =
+                        m.us.ktable
+                            .close(&mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec), h);
                 }
             }
             n += 1;
         }
         assert!(
-            m.us.objs.overdue(),
+            m.us.reg.overdue(),
             "400 cycles with no collector unit were never overdue"
         );
-        while m.us.objs.sweep_active() || m.us.objs.pass_wanted() {
+        while m.us.reg.sweep_active() || m.us.reg.pass_wanted() {
             let _ = m.unit(false);
         }
         assert!(
-            !m.us.objs.overdue(),
+            !m.us.reg.overdue(),
             "a pass ended and the count is still overdue"
         );
     }
     for _ in 0..(if cfg!(miri) { 400u32 } else { 4000 }) {
         let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
-        if cycle(&mut m.us.objs, &mut m.us.ktable).is_some() {
+        if cycle(
+            &mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec),
+            &mut m.us.ktable,
+        )
+        .is_some()
+        {
             m.after_create();
             let mine: Vec<abi::Handle> =
                 m.us.ktable
@@ -700,12 +749,14 @@ fn the_threshold_asks_and_the_collector_keeps_the_garbage_bounded() {
                     .filter(|h| !before.contains(&h.0))
                     .collect();
             for h in mine {
-                let _ = m.us.ktable.close(&mut m.us.objs, h);
+                let _ =
+                    m.us.ktable
+                        .close(&mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec), h);
             }
         }
         // (the collector gets a unit for every cycle, which is slower than the makers by the pass's own length: a slice covers 16 objects of a cycle's four)
         let _ = m.unit(false);
-        most_live = most_live.max(m.us.objs.live());
+        most_live = most_live.max(m.us.reg.live());
     }
     assert!(m.passes_ended >= 3, "only {} passes ended", m.passes_ended);
     // (OSP6: a cycle leaves two objects, both in flight, which is what the trigger counts; a pass of N of them takes about 4N/16 units, in which 4N/16
@@ -727,18 +778,23 @@ fn many_live_objects_do_not_hold_back_the_collection_of_cycles() {
     let mut m = Model::new(100_000, 16);
     let mut keep = HandleTable::new(HELD + 8);
     for _ in 0..HELD {
-        event_create(&mut m.us.objs, &mut keep).unwrap();
+        event_create(&mut m.us.objs(), &mut keep).unwrap();
         m.after_create();
     }
     // (any pass the events asked for under the control runs out, which puts its mark at twice the live set)
-    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() {
+    while m.us.reg.sweep_active() || m.us.reg.pass_wanted() {
         let _ = m.unit(false);
     }
-    let base = m.us.objs.live();
+    let base = m.us.reg.live();
     let mut most = 0;
     for _ in 0..(if cfg!(miri) { 400u32 } else { 4000 }) {
         let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
-        if cycle(&mut m.us.objs, &mut m.us.ktable).is_some() {
+        if cycle(
+            &mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec),
+            &mut m.us.ktable,
+        )
+        .is_some()
+        {
             m.after_create();
             let mine: Vec<abi::Handle> =
                 m.us.ktable
@@ -746,11 +802,13 @@ fn many_live_objects_do_not_hold_back_the_collection_of_cycles() {
                     .filter(|h| !before.contains(&h.0))
                     .collect();
             for h in mine {
-                let _ = m.us.ktable.close(&mut m.us.objs, h);
+                let _ =
+                    m.us.ktable
+                        .close(&mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec), h);
             }
         }
         let _ = m.unit(false);
-        most = most.max(m.us.objs.live().saturating_sub(base));
+        most = most.max(m.us.reg.live().saturating_sub(base));
     }
     // (the bound of the test above, which has no live set: the live objects change nothing)
     assert!(
@@ -758,23 +816,23 @@ fn many_live_objects_do_not_hold_back_the_collection_of_cycles() {
         "{most} garbage objects beside {HELD} live ones: the trigger waited for the live set"
     );
     assert!(m.passes_ended >= 3, "only {} passes ended", m.passes_ended);
-    while !keep.drain_some(&mut m.us.objs, 64) {}
+    while !keep.drain_some(&mut m.us.objs(), 64) {}
 }
 
 #[test]
 fn a_full_handle_table_is_answered_at_once() {
     let mut m = Model::new(1000, 4);
     let mut t = HandleTable::new(2);
-    let _ = channel_create(&mut m.us.objs, &mut t).unwrap();
-    assert!(channel_create(&mut m.us.objs, &mut t).is_err());
-    let short = m.us.objs.take_short();
+    let _ = channel_create(&mut m.us.objs(), &mut t).unwrap();
+    assert!(channel_create(&mut m.us.objs(), &mut t).is_err());
+    let short = m.us.reg.take_short();
     assert!(!short);
     assert_eq!(
-        m.us.objs.room_step(&mut RoomWait::new(), short),
+        m.us.reg.room_step(&mut RoomWait::new(), short),
         RoomStep::Answer
     );
-    assert_eq!(m.us.objs.sweep_epoch(), 0);
-    assert!(!m.us.objs.pass_wanted());
+    assert_eq!(m.us.reg.sweep_epoch(), 0);
+    assert!(!m.us.reg.pass_wanted());
 }
 
 // ---- SFU7 (OD306): memory pressure is a trigger, and the five calls that answer at once ask on a refusal ----------------------------------------------------
@@ -788,19 +846,25 @@ use kcore::pressure::Level;
 fn with_garbage() -> Model {
     let mut m = Model::new(100_000, 16);
     let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
-    cycle(&mut m.us.objs, &mut m.us.ktable).unwrap();
+    cycle(
+        &mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec),
+        &mut m.us.ktable,
+    )
+    .unwrap();
     let mine: Vec<abi::Handle> =
         m.us.ktable
             .handle_values()
             .filter(|h| !before.contains(&h.0))
             .collect();
     for h in mine {
-        let _ = m.us.ktable.close(&mut m.us.objs, h);
+        let _ =
+            m.us.ktable
+                .close(&mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec), h);
     }
-    assert!(m.us.objs.garbage_possible());
-    assert!(!m.us.objs.pass_wanted() && !m.us.objs.sweep_active());
+    assert!(kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec).garbage_possible());
+    assert!(!m.us.reg.pass_wanted() && !m.us.reg.sweep_active());
     assert!(
-        !m.us.objs.overdue(),
+        !m.us.reg.overdue(),
         "the count is under the mark: the object-count trigger has nothing to say"
     );
     m
@@ -808,7 +872,7 @@ fn with_garbage() -> Model {
 
 /// Run the collector until it is idle.
 fn settle(m: &mut Model) {
-    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() || m.us.objs.dying().pending() {
+    while m.us.reg.sweep_active() || m.us.reg.pass_wanted() || m.us.reg.dying().pending() {
         let _ = m.unit(false);
     }
 }
@@ -824,39 +888,51 @@ fn a_close_under_memory_pressure_is_the_full_paths_and_asks_for_a_pass() {
     assert!(!hot::pressure_allows(Level::Critical));
     let mut m = with_garbage();
     settle(&mut m);
-    let e = event_create(&mut m.us.objs, &mut m.us.ktable).unwrap();
+    let e = event_create(
+        &mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec),
+        &mut m.us.ktable,
+    )
+    .unwrap();
     let d =
         m.us.ktable
-            .duplicate(&mut m.us.objs, e, abi::rights::Rights::SAME)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec),
+                e,
+                abi::rights::Rights::SAME,
+            )
             .unwrap();
     // (a pass that begins after the duplicate: what came before the close is covered)
-    m.us.objs.want_pass();
+    m.us.reg.want_pass();
     settle(&mut m);
-    assert!(!m.us.objs.garbage_possible(), "the pass saw every event");
+    assert!(!m.us.reg.garbage_possible(), "the pass saw every event");
     for level in [Level::Low, Level::Critical] {
         assert_eq!(
-            m.us.objs.on_pressure(level),
+            m.us.reg.on_pressure(level),
             Ask::default(),
             "{level:?} before the close"
         );
     }
     // the full path's close of one handle of two: the object lives on, its reference went
-    m.us.ktable.close(&mut m.us.objs, d).unwrap();
+    m.us.ktable
+        .close(&mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec), d)
+        .unwrap();
     assert!(
-        m.us.objs.garbage_possible(),
+        kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec).garbage_possible(),
         "a close is an event that can make garbage"
     );
     assert_eq!(
-        m.us.objs.on_pressure(Level::Low),
+        m.us.reg.on_pressure(Level::Low),
         Ask {
             wake: true,
             lift: false
         },
         "the close's section at LOW asks for a pass"
     );
-    assert!(m.us.objs.pass_wanted());
+    assert!(kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec).pass_wanted());
     settle(&mut m);
-    m.us.ktable.close(&mut m.us.objs, e).unwrap();
+    m.us.ktable
+        .close(&mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec), e)
+        .unwrap();
     settle(&mut m);
 }
 
@@ -866,83 +942,94 @@ fn a_close_under_memory_pressure_is_the_full_paths_and_asks_for_a_pass() {
 fn memory_pressure_asks_for_a_pass_and_critical_lifts_the_collector() {
     // NORMAL: nothing, with garbage there
     let mut m = with_garbage();
-    assert_eq!(m.us.objs.on_pressure(Level::Normal), Ask::default());
-    assert!(!m.us.objs.pass_wanted());
+    assert_eq!(m.us.reg.on_pressure(Level::Normal), Ask::default());
+    assert!(!m.us.reg.pass_wanted());
     // LOW: asks (wake once), does not lift
-    let (slices, epoch) = (m.us.objs.slice_count(), m.us.objs.sweep_epoch());
+    let (slices, epoch) = (m.us.reg.slice_count(), m.us.reg.sweep_epoch());
     assert_eq!(
-        m.us.objs.on_pressure(Level::Low),
+        m.us.reg.on_pressure(Level::Low),
         Ask {
             wake: true,
             lift: false
         }
     );
-    assert!(m.us.objs.pass_wanted());
+    assert!(m.us.reg.pass_wanted());
     assert_eq!(
-        m.us.objs.on_pressure(Level::Low),
+        m.us.reg.on_pressure(Level::Low),
         Ask::default(),
         "the request is already made: no second wake"
     );
     assert_eq!(
         (slices, epoch),
-        (m.us.objs.slice_count(), m.us.objs.sweep_epoch()),
+        (m.us.reg.slice_count(), m.us.reg.sweep_epoch()),
         "the trigger did sweep work"
     );
     // CRITICAL: asks (already asked: no new wake) and lifts
     assert_eq!(
-        m.us.objs.on_pressure(Level::Critical),
+        m.us.reg.on_pressure(Level::Critical),
         Ask {
             wake: false,
             lift: true
         }
     );
     settle(&mut m);
-    assert!(!m.us.objs.garbage_possible(), "the pass saw every event");
+    assert!(!m.us.reg.garbage_possible(), "the pass saw every event");
     // nothing was dropped since: CRITICAL has nothing to ask for
     for level in [Level::Low, Level::Critical] {
         assert_eq!(
-            m.us.objs.on_pressure(level),
+            m.us.reg.on_pressure(level),
             Ask::default(),
             "{level:?} with no garbage possible"
         );
     }
-    assert!(!m.us.objs.pass_wanted());
+    assert!(!m.us.reg.pass_wanted());
     // CRITICAL on a fresh garbage: asks and lifts at once
     let mut m = with_garbage();
     assert_eq!(
-        m.us.objs.on_pressure(Level::Critical),
+        m.us.reg.on_pressure(Level::Critical),
         Ask {
             wake: true,
             lift: true
         }
     );
-    assert!(m.us.objs.lift_wanted(Level::Critical));
+    assert!(m.us.reg.lift_wanted(Level::Critical));
     assert!(
-        m.us.objs.lift_wanted(Level::Low),
+        m.us.reg.lift_wanted(Level::Low),
         "the lift asked for holds until the pass ends, whatever the level does"
     );
     // the pass the ask began is the collector's, a slice at a time, and it ends (the lift ends with it in the kernel)
     let mut slices = 0;
-    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() {
+    while m.us.reg.sweep_active() || m.us.reg.pass_wanted() {
         let _ = m.unit(false);
         slices += 1;
         assert!(slices < 100);
     }
-    assert!(m.us.objs.last_freed() > 0, "the cycle was freed");
+    assert!(m.us.reg.last_freed() > 0, "the cycle was freed");
     assert!(
-        !m.us.objs.lift_wanted(Level::Low),
+        !m.us.reg.lift_wanted(Level::Low),
         "the lift ended with the pass"
     );
 }
 
 /// An event with nothing to free: a pair, one end closed while the other is held.
 fn idle_event(m: &mut Model) {
-    let h = event_create(&mut m.us.objs, &mut m.us.ktable).unwrap();
+    let h = event_create(
+        &mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec),
+        &mut m.us.ktable,
+    )
+    .unwrap();
     let d =
         m.us.ktable
-            .duplicate(&mut m.us.objs, h, abi::rights::Rights::SAME)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec),
+                h,
+                abi::rights::Rights::SAME,
+            )
             .unwrap();
-    let _ = m.us.ktable.close(&mut m.us.objs, d); // (a reference dropped while the object lives on)
+    let _ =
+        m.us.ktable
+            .close(&mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec), d);
+    // (a reference dropped while the object lives on)
 }
 
 /// The lift a refusal asks for lasts until a pass that began after the request has ended (not one unit of it); a refusal while a pass is already running lifts too,
@@ -954,16 +1041,16 @@ fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
     // (OSP6: a pass over the two objects in flight is short; a unit of one object makes it several, so the lift is seen across them)
     m.budget = 1;
     assert_eq!(
-        m.us.objs.on_refusal(),
+        m.us.reg.on_refusal(),
         Ask {
             wake: true,
             lift: true
         }
     );
     let mut units = 0;
-    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() {
+    while m.us.reg.sweep_active() || m.us.reg.pass_wanted() {
         assert!(
-            m.us.objs.lift_wanted(Level::Normal),
+            m.us.reg.lift_wanted(Level::Normal),
             "lowered before the pass ended (unit {units})"
         );
         let _ = m.unit(false);
@@ -971,16 +1058,16 @@ fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
     }
     assert!(units > 2);
     assert!(
-        !m.us.objs.lift_wanted(Level::Normal),
+        !m.us.reg.lift_wanted(Level::Normal),
         "the lift ended with the pass"
     );
     // a refusal while a pass runs
     let mut m = with_garbage();
-    m.us.objs.want_pass();
+    m.us.reg.want_pass();
     let _ = m.unit(false);
-    assert!(m.us.objs.sweep_active() && !m.us.objs.garbage_possible());
+    assert!(m.us.reg.sweep_active() && !m.us.reg.garbage_possible());
     assert_eq!(
-        m.us.objs.on_refusal(),
+        m.us.reg.on_refusal(),
         Ask {
             wake: false,
             lift: true
@@ -990,34 +1077,40 @@ fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
     settle(&mut m);
     // unproductive: a pass that frees nothing
     idle_event(&mut m);
-    m.us.objs.want_pass();
+    m.us.reg.want_pass();
     settle(&mut m);
-    assert_eq!(m.us.objs.last_freed(), 0);
+    assert_eq!(m.us.reg.last_freed(), 0);
     idle_event(&mut m);
     assert_eq!(
-        m.us.objs.on_refusal(),
+        m.us.reg.on_refusal(),
         Ask {
             wake: true,
             lift: false
         }
     );
-    assert!(!m.us.objs.lift_wanted(Level::Normal));
+    assert!(!kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec).lift_wanted(Level::Normal));
     // a pass that frees something earns it back
     let before: BTreeSet<u64> = m.us.ktable.handle_values().map(|h| h.0).collect();
-    cycle(&mut m.us.objs, &mut m.us.ktable).unwrap();
+    cycle(
+        &mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec),
+        &mut m.us.ktable,
+    )
+    .unwrap();
     let mine: Vec<abi::Handle> =
         m.us.ktable
             .handle_values()
             .filter(|h| !before.contains(&h.0))
             .collect();
     for h in mine {
-        let _ = m.us.ktable.close(&mut m.us.objs, h);
+        let _ =
+            m.us.ktable
+                .close(&mut kcore::ipc::Kobjs::new(&mut m.us.reg, &mut m.us.sec), h);
     }
     settle(&mut m);
-    assert!(m.us.objs.last_freed() > 0);
+    assert!(m.us.reg.last_freed() > 0);
     idle_event(&mut m);
     assert_eq!(
-        m.us.objs.on_refusal(),
+        m.us.reg.on_refusal(),
         Ask {
             wake: true,
             lift: true
@@ -1032,7 +1125,7 @@ fn a_refusals_lift_lasts_the_pass_and_an_unproductive_pass_earns_none() {
 fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
     use kcore::job::{JobId, Limits};
     let asks = |m: &mut Model, n: usize, status: Option<Status>| {
-        ksys::ask_on_refusal(&mut m.us.objs, n, status)
+        ksys::ask_on_refusal(&mut m.us.objs(), n, status)
     };
     let yes = Ask {
         wake: true,
@@ -1052,19 +1145,19 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
     for n in ksys::ASK_ON_REFUSAL {
         for status in [Status::Quota, Status::NoMemory] {
             let mut m = with_garbage();
-            let (slices, epoch) = (m.us.objs.slice_count(), m.us.objs.sweep_epoch());
+            let (slices, epoch) = (m.us.reg.slice_count(), m.us.reg.sweep_epoch());
             assert_eq!(
                 asks(&mut m, n, Some(status)),
                 yes,
                 "call {n} refused with {status:?}"
             );
             assert!(
-                m.us.objs.pass_wanted(),
+                m.us.reg.pass_wanted(),
                 "the wanted flag is set in the section"
             );
             assert_eq!(
                 (slices, epoch),
-                (m.us.objs.slice_count(), m.us.objs.sweep_epoch()),
+                (m.us.reg.slice_count(), m.us.reg.sweep_epoch()),
                 "the refusal ran no pass and no slice"
             );
             // a second refusal while the first request stands: lifts again (idempotent), wakes nobody twice
@@ -1089,19 +1182,19 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
                 Ask::default(),
                 "call {n}, {status:?}"
             );
-            assert!(!m.us.objs.pass_wanted());
+            assert!(!m.us.reg.pass_wanted());
         }
         // with nothing to collect the refusal stands without a pass
         let mut m = with_garbage();
-        m.us.objs.want_pass();
+        m.us.reg.want_pass();
         settle(&mut m);
-        assert!(!m.us.objs.garbage_possible());
+        assert!(!m.us.reg.garbage_possible());
         assert_eq!(
             asks(&mut m, n, Some(Status::Quota)),
             Ask::default(),
             "call {n} with no garbage possible"
         );
-        assert!(!m.us.objs.pass_wanted());
+        assert!(!m.us.reg.pass_wanted());
     }
     // a call outside the five asks for nothing, whatever it answers (the six of KSC6 wait instead; `handle_duplicate` is neither)
     let mut m = with_garbage();
@@ -1117,7 +1210,7 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
             "call {n}"
         );
     }
-    assert!(!m.us.objs.pass_wanted());
+    assert!(!m.us.reg.pass_wanted());
 
     // the three the host can run, refused for real by a job at its limits (the status is the call's own), then the decision over that status
     let mut w = common::world();
@@ -1134,11 +1227,11 @@ fn a_refusal_of_each_of_the_five_calls_asks_and_lifts() {
         .unwrap();
     w.job = job;
     // (JBO1: the job's object counts in its parent's `direct`, as `job_create`'s admission counts it)
-    kcore::ipc::job_direct_up(&mut w.objs, w.jobs.heads(), JobId::ROOT).unwrap();
+    kcore::ipc::job_direct_up(&mut w.objs.cx(), w.jobs.heads(), JobId::ROOT).unwrap();
     let job_h = {
         let mut q = kcore::ipc::Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
         kcore::ipc::job_object_create(
-            &mut w.objs,
+            &mut w.objs.cx(),
             &mut w.handles,
             job,
             abi::rights::Rights::JOB,

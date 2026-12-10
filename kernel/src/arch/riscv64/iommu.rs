@@ -525,7 +525,7 @@ impl ksys::iodomain::IoEnv for Kenv {
         crate::user::with_caller(|objs, handles, job| {
             let mut mem = crate::vmofam::Session::call();
             f(ksys::iodomain::IoObj {
-                objs,
+                objs: objs.reborrow(),
                 handles,
                 job,
                 mem: &mut mem,
@@ -637,7 +637,7 @@ fn irq_section<T>(worker: bool, f: impl FnOnce(ksys::iodomain::IrqCtx<'_>) -> T)
         let mut jobs = crate::kmem::lazy_jobs();
         crate::aia::with_irq(|ids, vecs, harts| {
             f(ksys::iodomain::IrqCtx {
-                objs,
+                objs: objs.map(|o| o.reborrow()),
                 caller,
                 jobs: &mut jobs,
                 ids,
@@ -854,7 +854,7 @@ pub fn settle_moves() {
 /// Where the vector of interrupt handle `h` (the caller's) sends its notices: (interrupt file << 16) | identity of the fenced entry's
 /// target, `None` for anything else (`debug_stat` 148). Under the object lock.
 pub fn vector_route(
-    objs: &kcore::ipc::Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     handles: &dyn kcore::hview::Lookup,
     h: u64,
 ) -> Option<u64> {

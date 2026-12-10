@@ -61,6 +61,8 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId, pid: u64) -> Pr
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,
@@ -131,7 +133,7 @@ impl PW {
     fn handle_to(&mut self, pid: u64, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         let (h, _) = ipc::process_object_create_in(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             pid,
             false,
@@ -141,7 +143,11 @@ impl PW {
         let d = p
             .handles
             .held_mut()
-            .duplicate(&mut self.us.objs, h, rights)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                h,
+                rights,
+            )
             .unwrap();
         d.0
     }
@@ -152,7 +158,7 @@ impl PW {
         // (a RESIZABLE VMO, so that `vmo_set_size` reaches its right rather than a "not resizable" refusal that is the same status)
         self.vmos.set_resizable(id);
         ipc::vmo_object_create_with(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             id,
             rights,
@@ -164,7 +170,7 @@ impl PW {
     fn job_handle(&mut self, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         common::job_handle_in(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut self.jobs,
             JobId::ROOT,
@@ -174,7 +180,7 @@ impl PW {
     fn proc_call(&mut self, n: usize, a: [u64; 6]) -> Status {
         let mut c = PCtx {
             spaces: &mut ksys::Spaces::every(&self.us.procs).unwrap(),
-            objs: &mut self.us.objs,
+            objs: kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
             procs: &mut self.us.procs,
             me: 1,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -391,7 +397,12 @@ fn process_rows() -> Vec<Row> {
             let w = pw();
             let mut w = w;
             let ph = w.handle_to(2, r);
-            st(ksys::kill_target(&w.us.objs, &w.us.procs, 1, Handle(ph)))
+            st(ksys::kill_target(
+                &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                &w.us.procs,
+                1,
+                Handle(ph),
+            ))
         },
     ));
     // process_suspend / process_resume(process): SUSPEND
@@ -405,7 +416,7 @@ fn process_rows() -> Vec<Row> {
                 let mut w = pw();
                 let ph = w.handle_to(2, r);
                 st(ksys::stop_target(
-                    &mut w.us.objs,
+                    &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
                     &mut w.us.procs,
                     1,
                     Handle(ph),
@@ -499,15 +510,19 @@ fn vmo_rows() -> Vec<Row> {
                 .unwrap();
             let p = w.us.procs.get_mut(&1).unwrap();
             let h = ipc::vmo_object_create_with(
-                &mut w.us.objs,
+                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
                 p.handles.held_mut(),
                 id,
                 r,
                 &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
             )
             .unwrap();
-            let (_, rights) =
-                ksys::vmo_and_rights(&w.us.objs, &w.us.procs.get(&1).unwrap().handles, h).unwrap();
+            let (_, rights) = ksys::vmo_and_rights(
+                &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                &w.us.procs.get(&1).unwrap().handles,
+                h,
+            )
+            .unwrap();
             let mut mem = kcore::vmofam::Single::new(&mut w.mm, &mut w.vmos, &mut w.jobs);
             match ksys::vmo_commit_resolved(&mut mem, id, rights, 0, 4096) {
                 Ok(_) => Status::Ok,
@@ -530,7 +545,7 @@ fn job_rows() -> Vec<Row> {
         let mut w = pw();
         let jh = w.job_handle(r);
         st(ksys::job_kill_begin(
-            &w.us.objs,
+            &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
             &w.us.procs,
             &mut w.jobs,
             1,
@@ -547,7 +562,7 @@ fn job_rows() -> Vec<Row> {
             let mut w = pw();
             let jh = w.job_handle(r);
             st(ksys::job_set_sched(
-                &w.us.objs,
+                &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
                 &w.us.procs,
                 &mut w.jobs,
                 1,
@@ -586,7 +601,7 @@ fn job_rows() -> Vec<Row> {
             let jh = h.root_job(r);
             let w = &mut h.w;
             let sw = ipc::swap_object_create_in(
-                &mut w.objs,
+                &mut w.objs.cx(),
                 &mut w.handles,
                 &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
             )
@@ -776,9 +791,11 @@ fn no_call_takes_manage_on_a_process() {
     assert!(!e.rights.contains(Rights::MANAGE));
     let pr = w.us.procs.get_mut(&1).unwrap();
     assert_eq!(
-        pr.handles
-            .held_mut()
-            .duplicate(&mut w.us.objs, Handle(p), Rights::MANAGE),
+        pr.handles.held_mut().duplicate(
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            Handle(p),
+            Rights::MANAGE
+        ),
         Err(Status::AccessDenied)
     );
     assert_eq!(KIND_MASK & Rights::MANAGE.0, 0);

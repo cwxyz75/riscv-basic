@@ -244,7 +244,7 @@ fn scenarios() -> Vec<Scenario> {
                     let mut q = Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT));
 
                     kcore::ipc::job_object_create(
-                        &mut w.objs,
+                        &mut w.objs.cx(),
                         &mut w.handles,
                         JobId::ROOT,
                         abi::rights::Rights::JOB,
@@ -371,24 +371,24 @@ fn armed_cleanup(w: &mut World) {
         roots.extend(w.handles.objects());
         // (JBO1: a job object held by its structure reference is a root)
         roots.extend(w.jobs.heads().held_objects());
-        w.objs.sweep(&roots);
+        w.objs.cx().sweep(&roots);
     }
-    while let Some(o) = w.objs.take_cleanup() {
+    while let Some(o) = w.objs.cx().take_cleanup() {
         match o {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
             }
             kcore::ipc::KObj::Job(j) => {
                 assert!(
-                    kcore::ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j).is_none(),
+                    kcore::ipc::job_object_gone(&mut w.objs.cx(), &mut w.jobs, &j).is_none(),
                     "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
                 );
             }
             _ => {}
         }
     }
-    let n = w.objs.take_notify();
-    w.objs.recycle_notify(n);
+    let n = w.objs.cx().take_notify();
+    w.objs.cx().recycle_notify(n);
 }
 
 /// The child: run one scenario with the `n`-th allocation failing (and, in the persistent mode, every one after it) and check what is left.
@@ -607,7 +607,7 @@ impl ksys::Machine for Tlb {
 }
 
 struct PW {
-    objs: kcore::ipc::Kobjs,
+    objs: kcore::ipc::KOwned,
     procs: ksys::ProcTable,
     mm: kcore::Mm<FakeMem>,
     vmos: kcore::aspace::Vmos,
@@ -634,6 +634,8 @@ fn pprocess(
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,
@@ -681,7 +683,7 @@ impl PW {
     fn handles(&mut self, pages: u64) -> (u64, u64) {
         let p = self.procs.get_mut(&1).unwrap();
         let (ph, _) = kcore::ipc::process_object_create_in(
-            &mut self.objs,
+            &mut self.objs.cx(),
             p.handles.held_mut(),
             2,
             false,
@@ -693,7 +695,7 @@ impl PW {
             .create_in(&mut self.jobs, pages, kcore::job::JobId::ROOT)
             .unwrap();
         let vh = kcore::ipc::vmo_object_create_in(
-            &mut self.objs,
+            &mut self.objs.cx(),
             p.handles.held_mut(),
             id,
             &mut Self::quota(&mut self.jobs),
@@ -706,7 +708,7 @@ impl PW {
         // (the world's two processes: every space, held without an allocation, as the kernel's boot-time scratch does)
         let mut c = ksys::PCtx {
             spaces: &mut ksys::Spaces::pair(&self.procs, 1, 2),
-            objs: &mut self.objs,
+            objs: self.objs.cx(),
             procs: &mut self.procs,
             me: 1,
             mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -718,7 +720,7 @@ impl PW {
     fn cleanup(&mut self) {
         for _ in 0..3 {
             let mut any = false;
-            while let Some(o) = self.objs.take_cleanup() {
+            while let Some(o) = self.objs.cx().take_cleanup() {
                 any = true;
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
@@ -726,7 +728,7 @@ impl PW {
                     }
                     kcore::ipc::KObj::Job(j) => {
                         assert!(
-                    kcore::ipc::job_object_gone(&mut self.objs, &mut self.jobs, &j).is_none(),
+                    kcore::ipc::job_object_gone(&mut self.objs.cx(), &mut self.jobs, &j).is_none(),
                     "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
                 );
                     }
@@ -737,8 +739,8 @@ impl PW {
                 break;
             }
         }
-        let n = self.objs.take_notify();
-        self.objs.recycle_notify(n);
+        let n = self.objs.cx().take_notify();
+        self.objs.cx().recycle_notify(n);
     }
 }
 
@@ -801,7 +803,7 @@ fn pscenarios() -> Vec<PScenario> {
                 );
                 let p = w.procs.get_mut(&1).unwrap();
                 let (h1, _) = kcore::ipc::process_object_create_in(
-                    &mut w.objs,
+                    &mut w.objs.cx(),
                     p.handles.held_mut(),
                     1,
                     false,
@@ -809,9 +811,14 @@ fn pscenarios() -> Vec<PScenario> {
                 )
                 .unwrap();
                 for i in 0..6 {
-                    let e = kcore::ipc::event_create(&mut w.objs, p.handles.held_mut()).unwrap();
+                    let e =
+                        kcore::ipc::event_create(&mut w.objs.cx(), p.handles.held_mut()).unwrap();
                     if i % 3 == 0 {
-                        let _ = p.handles.held_mut().replace(&mut w.objs, e, nodup).unwrap();
+                        let _ = p
+                            .handles
+                            .held_mut()
+                            .replace(&mut w.objs.cx(), e, nodup)
+                            .unwrap();
                     }
                 }
                 let _ = go(w, nr::PROCESS_CLONE_HANDLES, [h1.0, ph, 0, 0, 0, 0]);
@@ -835,7 +842,7 @@ fn pscenarios() -> Vec<PScenario> {
                 let me = {
                     let p = w.procs.get_mut(&1).unwrap();
                     kcore::ipc::process_object_create_in(
-                        &mut w.objs,
+                        &mut w.objs.cx(),
                         p.handles.held_mut(),
                         1,
                         false,
@@ -874,7 +881,7 @@ fn pscenarios() -> Vec<PScenario> {
                 let me = {
                     let p = w.procs.get_mut(&1).unwrap();
                     kcore::ipc::process_object_create_in(
-                        &mut w.objs,
+                        &mut w.objs.cx(),
                         p.handles.held_mut(),
                         1,
                         false,
@@ -944,10 +951,10 @@ fn pchild(name: &str, n: usize, persist: bool) {
     PERSIST.store(0, Ordering::Relaxed);
     // everything closed: nothing alive, nothing charged
     for p in w.procs.values_mut() {
-        p.handles.held_mut().drain(&mut w.objs);
+        p.handles.held_mut().drain(&mut w.objs.cx());
     }
     w.cleanup();
-    w.objs.sweep(&[]);
+    w.objs.cx().sweep(&[]);
     w.cleanup();
     assert_eq!(
         w.objs.live(),
@@ -1019,7 +1026,7 @@ fn uworld(created: bool) -> UW {
     }
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = kcore::ipc::process_object_create_in(
-        &mut us.objs,
+        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,
@@ -1045,7 +1052,7 @@ impl UW {
     fn cleanup(&mut self) {
         for _ in 0..3 {
             let mut any = false;
-            while let Some(o) = self.us.objs.take_cleanup() {
+            while let Some(o) = self.us.objs().take_cleanup() {
                 any = true;
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
@@ -1061,14 +1068,14 @@ impl UW {
                 break;
             }
         }
-        let n = self.us.objs.take_notify();
-        self.us.objs.recycle_notify(n);
+        let n = self.us.objs().take_notify();
+        self.us.objs().recycle_notify(n);
     }
     /// A channel end in process 1 (both ends its own).
     fn channel(&mut self) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         kcore::ipc::channel_create_in(
-            &mut self.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut PW::quota(&mut self.jobs),
         )
@@ -1120,7 +1127,9 @@ enum Class {
 fn exc_teardown(w: &mut UW, tid: kcore::sched::Tid) {
     w.us.unregister_thread(tid, &mut w.jobs);
     if let Some(h) = w.us.procs.get_mut(&2).unwrap().exc_channel.take() {
-        let _ = w.us.ktable.close(&mut w.us.objs, h);
+        let _ =
+            w.us.ktable
+                .close(&mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec), h);
     }
 }
 
@@ -1157,7 +1166,11 @@ fn uscenarios() -> Vec<UScenario> {
             created: true,
             setup: |w| {
                 let t = w.us.procs.get_mut(&2).unwrap();
-                kcore::ipc::event_create(&mut w.us.objs, t.handles.held_mut()).unwrap();
+                kcore::ipc::event_create(
+                    &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                    t.handles.held_mut(),
+                )
+                .unwrap();
                 w.record(&[
                     CODE,
                     CODE + 0x10_000,
@@ -1196,22 +1209,22 @@ fn uscenarios() -> Vec<UScenario> {
                         use kcore::observe::{ObsKind, Via};
                         let nomem = |_| abi::status::Status::NoMemory;
                         let r = (|| {
-                            w.us.objs.obs_admit(7).map_err(nomem)?;
-                            w.us.objs
+                            w.us.objs().obs_admit(7).map_err(nomem)?;
+                            w.us.objs()
                                 .obs_register(7, obj, ObsKind::Mask(1), Via::NONE)
                                 .map_err(nomem)?;
-                            w.us.objs.obs_forget(7);
-                            w.us.objs
+                            w.us.objs().obs_forget(7);
+                            w.us.objs()
                                 .obs_register(7, obj, ObsKind::Poller(1), Via::NONE)
                                 .map_err(nomem)?;
-                            w.us.objs.obs_forget(7);
-                            w.us.objs
+                            w.us.objs().obs_forget(7);
+                            w.us.objs()
                                 .obs_register(7, obj, ObsKind::Call(3), Via::NONE)
                                 .map_err(nomem)?;
-                            w.us.objs.obs_forget(7);
+                            w.us.objs().obs_forget(7);
                             Ok(())
                         })();
-                        w.us.objs.obs_retire(7);
+                        w.us.objs().obs_retire(7);
                         r?;
                         Ok(())
                     },
@@ -1392,14 +1405,20 @@ fn uscenarios() -> Vec<UScenario> {
                 let eh = delivered(w);
                 let p = w.us.procs.get_mut(&1).unwrap();
                 let obj = p.handles.held_ref().get(abi::Handle(eh)).unwrap().obj;
-                let e = match w.us.objs.with_obj(obj, |o| match o {
-                    kcore::ipc::KObj::Exception(e) => Some(e.clone()),
-                    _ => None,
-                }) {
-                    Some(Some(e)) => e,
-                    _ => panic!("an exception"),
-                };
-                let _ = p.handles.held_mut().close(&mut w.us.objs, abi::Handle(eh));
+                let e =
+                    match kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec).with_obj(obj, |o| {
+                        match o {
+                            kcore::ipc::KObj::Exception(e) => Some(e.clone()),
+                            _ => None,
+                        }
+                    }) {
+                        Some(Some(e)) => e,
+                        _ => panic!("an exception"),
+                    };
+                let _ = p.handles.held_mut().close(
+                    &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                    abi::Handle(eh),
+                );
                 GONE.with(|g| *g.borrow_mut() = Some(e));
                 (
                     |w, _| {
@@ -1426,7 +1445,7 @@ fn uscenarios() -> Vec<UScenario> {
                         kcore::job::Payer::unpoliced(kcore::job::JobId::ROOT),
                     );
                     let (h, obj) = kcore::ipc::thread_object_create_in(
-                        &mut w.us.objs,
+                        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
                         p1.handles.held_mut(),
                         2,
                         &mut q,
@@ -1455,7 +1474,7 @@ fn uscenarios() -> Vec<UScenario> {
             setup: |w| {
                 w.us.fill_as_pool(1);
                 // (a process's id is its object's koid: the one made below gets a koid, which must not meet the ids this world gave its processes by hand)
-                w.us.objs.fast_forward_koid(1000);
+                w.us.reg.fast_forward_koid(1000);
                 let kernel = kcore::pagetable::PageTable::new(&mut w.mm).unwrap();
                 let h = ksys::process_create(
                     &mut w.us,
@@ -1479,7 +1498,7 @@ fn uscenarios() -> Vec<UScenario> {
                 // (a handle of its own: a channel whose other end process 1 holds)
                 let p1 = w.us.procs.get_mut(&1).unwrap();
                 let (a, _b) = kcore::ipc::channel_create_in(
-                    &mut w.us.objs,
+                    &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
                     p1.handles.held_mut(),
                     &mut PW::quota(&mut w.jobs),
                 )
@@ -1487,12 +1506,19 @@ fn uscenarios() -> Vec<UScenario> {
                 let e = p1
                     .handles
                     .held_mut()
-                    .remove_for_transfer(&mut w.us.objs, a)
+                    .remove_for_transfer(
+                        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                        a,
+                    )
                     .unwrap();
                 let p = w.us.procs.get_mut(&pid).unwrap();
                 p.handles
                     .held_mut()
-                    .insert(&mut w.us.objs, e.obj, e.rights)
+                    .insert(
+                        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                        e.obj,
+                        e.rights,
+                    )
                     .unwrap();
                 (kill_unstarted, pid)
             },
@@ -1596,7 +1622,10 @@ fn uscenarios() -> Vec<UScenario> {
                 let p = w.us.procs.get_mut(&1).unwrap();
                 p.handles
                     .held_mut()
-                    .close(&mut w.us.objs, abi::Handle(ch))
+                    .close(
+                        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                        abi::Handle(ch),
+                    )
                     .unwrap();
                 (
                     |w, _| {
@@ -1620,7 +1649,7 @@ fn uscenarios() -> Vec<UScenario> {
             setup: |w| {
                 let p = w.us.procs.get_mut(&1).unwrap();
                 let h = kcore::ipc::job_object_create(
-                    &mut w.us.objs,
+                    &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
                     p.handles.held_mut(),
                     kcore::job::JobId::ROOT,
                     abi::rights::Rights::JOB,
@@ -1638,10 +1667,13 @@ fn uscenarios() -> Vec<UScenario> {
                 )
                 .unwrap();
                 let p = w.us.procs.get_mut(&1).unwrap();
-                p.handles.held_mut().close(&mut w.us.objs, h).unwrap();
+                p.handles
+                    .held_mut()
+                    .close(&mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec), h)
+                    .unwrap();
                 (
                     |w, _| {
-                        while let Some(o) = w.us.objs.take_cleanup() {
+                        while let Some(o) = w.us.objs().take_cleanup() {
                             if let kcore::ipc::KObj::Job(j) = o {
                                 ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j);
                             }
@@ -1682,25 +1714,28 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
         (a.table_pages().saturating_add(1), a.regions_paid())
     };
     // the handles and the kernel's ends
-    while !process.handles.held_mut().drain_some(&mut w.us.objs, 256) {}
+    while !process.handles.held_mut().drain_some(&mut w.us.objs(), 256) {}
     for end in [process.kernel_end.take(), process.exc_channel.take()]
         .into_iter()
         .flatten()
     {
-        let _ = w.us.ktable.close(&mut w.us.objs, end);
+        let _ = w.us.ktable.close(
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            end,
+        );
     }
     ksys::exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
     // KSC6: the teardown asks for a pass in the section that read its mark, allocates nothing for it and is over; the collector's pass runs after it, here under
     // the same failing allocator (a pass that finds no memory ends without freeing what is reachable, T177)
-    let mark = w.us.objs.sweep_epoch();
-    let _kick = w.us.objs.request_pass_after(mark);
+    let mark = w.us.reg.sweep_epoch();
+    let _kick = w.us.reg.request_pass_after(mark);
     let mut steps = 0;
     let mut pass = kcore::collect::Pass::new();
     while w.us.collect_unit(&mut pass, 256) != ksys::Unit::Idle {
         steps += 1;
         assert!(steps < 10_000, "the pass does not end");
     }
-    while !w.us.objs.release_step(kcore::object::RELEASE_UNITS) {}
+    while !w.us.objs().release_step(kcore::object::RELEASE_UNITS) {}
     w.cleanup();
     // the memory: the mappings, the tables, the VMOs
     let mut aspace = klock::aslock::AsCell::vacate(&mut process.aspace);
@@ -1738,10 +1773,10 @@ fn kill_unstarted(w: &mut UW, pid: u64) -> Result<(), abi::status::Status> {
     drop(process);
     w.us.return_as_cell(cell);
     w.jobs.credit(job, Resource::Processes, 1);
-    kcore::ipc::sync_job_signals(&mut w.us.objs, &mut w.jobs, job);
+    kcore::ipc::sync_job_signals(&mut w.us.objs(), &mut w.jobs, job);
     w.jobs.release(job);
     if let Some(obj) = obj {
-        kcore::ipc::process_mark_terminated(&mut w.us.objs, obj, -9);
+        kcore::ipc::process_mark_terminated(&mut w.us.objs(), obj, -9);
     }
     Ok(())
 }
@@ -1768,7 +1803,7 @@ fn pager_setup(w: &mut UW) {
     let handle = |w: &mut UW, v, rights| {
         let p = w.us.procs.get_mut(&1).unwrap();
         kcore::ipc::vmo_object_create_with(
-            &mut w.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
             p.handles.held_mut(),
             v,
             rights,
@@ -1821,10 +1856,13 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
     let p = w.us.procs.get_mut(&1).unwrap();
     p.handles
         .held_mut()
-        .close(&mut w.us.objs, abi::Handle(pager))
+        .close(
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            abi::Handle(pager),
+        )
         .unwrap();
     let mut body = None;
-    while let Some(o) = w.us.objs.take_cleanup() {
+    while let Some(o) = w.us.objs().take_cleanup() {
         match o {
             kcore::ipc::KObj::Pager(b) => body = Some(b),
             kcore::ipc::KObj::Vmo(id) => {
@@ -1852,7 +1890,7 @@ fn exception_channel_on(w: &mut UW, job: bool) -> u64 {
     let target = if job {
         let p = w.us.procs.get_mut(&1).unwrap();
         let h = kcore::ipc::job_object_create(
-            &mut w.us.objs,
+            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
             p.handles.held_mut(),
             kcore::job::JobId::ROOT,
             abi::rights::Rights::JOB,
@@ -1891,7 +1929,7 @@ fn delivered(w: &mut UW) -> u64 {
     deliver_once(w, 0).unwrap();
     let p = w.us.procs.get_mut(&1).unwrap();
     let r = kcore::ipc::channel_read_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
         p.handles.held_mut(),
         abi::Handle(ch),
         64,
@@ -1910,7 +1948,7 @@ fn delivered_with_the_job(w: &mut UW) -> u64 {
     deliver_once(w, 0).unwrap();
     let p = w.us.procs.get_mut(&1).unwrap();
     let r = kcore::ipc::channel_read_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
         p.handles.held_mut(),
         abi::Handle(ch),
         64,
@@ -1965,13 +2003,15 @@ fn uchild(name: &str, n: usize, persist: bool) {
     PERSIST.store(0, Ordering::Relaxed);
     (sc.teardown)(&mut w);
     for p in w.us.procs.values_mut() {
-        p.handles.held_mut().drain(&mut w.us.objs);
+        p.handles
+            .held_mut()
+            .drain(&mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec));
     }
     w.cleanup();
-    w.us.objs.sweep(&[]);
+    w.us.objs().sweep(&[]);
     w.cleanup();
     assert_eq!(
-        w.us.objs.live(),
+        w.us.reg.live(),
         0,
         "scenario {name}, failing allocation {n}: objects alive after every handle was closed"
     );
@@ -2159,9 +2199,9 @@ fn ichild(name: &str, n: usize, persist: bool) {
     (sc.run)(&mut h, &mut go);
     PERSIST.store(0, Ordering::Relaxed);
     // everything closed: no domain, no mapping, no hold, nothing charged, every frame back
-    h.w.handles.drain(&mut h.w.objs);
+    h.w.handles.drain(&mut h.w.objs.cx());
     h.settle();
-    h.w.objs.sweep(&[]);
+    h.w.objs.cx().sweep(&[]);
     h.settle();
     let st = h.store.stats();
     assert_eq!(

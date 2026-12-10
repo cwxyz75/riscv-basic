@@ -4,12 +4,13 @@
 use abi::rights::Rights;
 use abi::status::Status;
 use kcore::handle::HandleTable;
-use kcore::ipc::{thread_object_create_in, vmo_object_create_with, Kobjs, Quota};
+use kcore::ipc::{thread_object_create_in, vmo_object_create_with, Quota};
 use kcore::job::Jobs;
 
 #[test]
 fn a_vmo_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(2);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
@@ -30,7 +31,8 @@ fn a_vmo_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() {
 
 #[test]
 fn a_thread_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(2);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);
@@ -51,7 +53,8 @@ fn a_thread_object_takes_the_last_free_slot_and_is_refused_when_there_is_none() 
 fn the_object_cap_refuses_both_constructors_and_makes_nothing() {
     // (the mutants "|| gives &&" before the cap test in both: with room in the table and the registry at its cap, a creation must be refused)
     use kcore::ipc::KObj;
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     for i in 0..abi::limits::MAX_OBJECTS as u64 {
         reg.create(KObj::Vmo(i));
     }
@@ -75,7 +78,8 @@ fn the_object_cap_refuses_both_constructors_and_makes_nothing() {
 fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
     // PL8: a cap above what the registry reserves at creation is met by growing as objects are made (`reserve_one`), and the cap is what refuses
     use kcore::ipc::KObj;
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let cap = abi::limits::MAX_OBJECTS + 1000;
     reg.set_caps(cap, abi::limits::MAX_IPC_BYTES);
     let mut t = HandleTable::new(8);
@@ -99,7 +103,8 @@ fn the_object_cap_is_a_setting_and_the_tables_grow_to_meet_it() {
 fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
     use kcore::ipc::OBJECT_BYTES;
     use kcore::job::{Limits, Resource, VMO_RECORD_BYTES};
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(4);
     let mut jobs = Jobs::new();
     let j = jobs
@@ -144,7 +149,8 @@ fn a_vmo_object_is_charged_its_record_and_gives_it_back() {
 #[test]
 fn a_promised_object_counts_against_the_cap_until_it_is_made_or_given_back() {
     use kcore::ipc::KObj;
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     for i in 0..4u64 {
         reg.create(KObj::Vmo(i));
     }

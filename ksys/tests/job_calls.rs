@@ -12,7 +12,7 @@ use common::*;
 /// A handle to the root job with `rights`.
 fn root_handle(w: &mut World, rights: Rights) -> u64 {
     job_handle_in(
-        &mut w.objs,
+        &mut w.objs.cx(),
         &mut w.handles,
         &mut w.jobs,
         JobId::ROOT,
@@ -128,7 +128,7 @@ fn job_create_failure_leaks_no_job() {
     // the parent's job may hold no object at all (AC4: the new job's handle is charged to the parent, the job the call names): the new job's object cannot be charged
     w.jobs.retain(tiny);
     let parent = ipc::job_object_create(
-        &mut w.objs,
+        &mut w.objs.cx(),
         &mut w.handles,
         tiny,
         Rights::JOB,
@@ -619,14 +619,14 @@ fn obj_of(w: &World, h: u64) -> kcore::object::ObjId {
 /// A process admitted to `job` as `ksys::process_create`'s admission counts it (`charge_create`): one in the job's `direct` (JBO1, from a resolved
 /// handle or the caller's own job), its count and its use of the record.
 fn process_in(w: &mut World, job: JobId) {
-    ipc::job_direct_up(&mut w.objs, w.jobs.heads(), job).unwrap();
+    ipc::job_direct_up(&mut w.objs.cx(), w.jobs.heads(), job).unwrap();
     w.jobs.charge(job, Resource::Processes, 1).unwrap();
     w.jobs.retain(job);
 }
 
 /// The end of that process, as the kernel's `teardown_end` makes it (`ksys::process_left_job`), and the cleanup of what it destroyed, settled.
 fn process_ends(w: &mut World, job: JobId) {
-    ksys::process_left_job(&mut w.objs, &mut w.jobs, job, |_| {});
+    ksys::process_left_job(&mut w.objs.cx(), &mut w.jobs, job, |_| {});
     cleanup_keep(w);
     // (the charges of the objects destroyed go back, and with them the uses they held: a child job object is charged to its parent)
 }
@@ -678,9 +678,9 @@ fn every_handle_to_a_job_is_one_object() {
 
     // the root job: its object made once (as at boot), and each program's handle a new name for it
     let mut w = world();
-    let made = ksys::roots::make_root_job(&mut w.objs, &mut w.jobs).unwrap();
+    let made = ksys::roots::make_root_job(&mut w.objs.cx(), &mut w.jobs).unwrap();
     let a = ksys::roots::give_root_job(
-        &mut w.objs,
+        &mut w.objs.cx(),
         &mut w.handles,
         w.jobs.heads(),
         made,
@@ -688,7 +688,7 @@ fn every_handle_to_a_job_is_one_object() {
     )
     .unwrap();
     let b = ksys::roots::give_root_job(
-        &mut w.objs,
+        &mut w.objs.cx(),
         &mut w.handles,
         w.jobs.heads(),
         made,
@@ -787,7 +787,7 @@ fn a_child_job_object_keeps_its_parent_object() {
 fn job_handle_of(w: &mut common::procs::ProcWorld, job: JobId) -> u64 {
     let p = w.us.procs.get_mut(&1).unwrap();
     job_handle_in(
-        &mut w.us.objs,
+        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
         p.handles.held_mut(),
         &mut w.jobs,
         job,
@@ -801,10 +801,13 @@ fn close_in(w: &mut common::procs::ProcWorld, h: u64) {
         let p = w.us.procs.get_mut(&1).unwrap();
         p.handles
             .held_mut()
-            .close(&mut w.us.objs, abi::Handle(h))
+            .close(
+                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                abi::Handle(h),
+            )
             .unwrap();
     }
-    for dead in w.us.objs.take_cleanups() {
+    for dead in w.us.objs().take_cleanups() {
         if let kcore::ipc::KObj::Job(j) = dead {
             ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j);
         }
@@ -841,7 +844,7 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
         p.handles.held_ref().get(abi::Handle(h)).unwrap().obj
     };
     close_in(&mut w, h);
-    assert!(!w.us.objs.is_alive(o));
+    assert!(!w.us.objs().is_alive(o));
     let procs = w.us.procs.len();
     assert_eq!(create_in(&mut w, h), Err(Status::BadHandle));
     assert_eq!(w.us.procs.len(), procs, "no process");
@@ -867,9 +870,9 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
         "the process counts in its job"
     );
     close_in(&mut w, h);
-    assert!(w.us.objs.is_alive(o), "the job lives on for its process");
+    assert!(w.us.objs().is_alive(o), "the job lives on for its process");
     assert_eq!(
-        w.us.objs.refs(o),
+        w.us.objs().refs(o),
         Some(1),
         "on its structure reference alone"
     );
@@ -883,10 +886,10 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
     w.jobs.credit_frames(id, 1);
     w.jobs
         .credit(id, Resource::KernelBytes, kcore::job::PROCESS_RECORD_BYTES);
-    ksys::process_left_job(&mut w.us.objs, &mut w.jobs, id, |_| {});
+    ksys::process_left_job(&mut w.us.objs(), &mut w.jobs, id, |_| {});
     close_in(&mut w, 0);
     assert!(
-        !w.us.objs.is_alive(o),
+        !w.us.objs().is_alive(o),
         "the job's object went with its process"
     );
     assert_eq!(w.jobs.heads().direct(id), 0);
@@ -901,7 +904,7 @@ fn a_creation_racing_the_last_close_of_its_job_succeeds() {
 fn koid_in(w: &common::procs::ProcWorld, h: u64) -> u64 {
     let p = w.us.procs.get(&1).unwrap();
     let o = p.handles.held_ref().get(abi::Handle(h)).unwrap().obj;
-    w.us.objs.koid(o).unwrap()
+    w.us.reg.koid(o).unwrap()
 }
 
 /// JBO1 (3): every refusal of `process_create` after its admission gives the job's count back, through each give-back arm: the charges refused
@@ -937,13 +940,13 @@ fn every_refusal_after_the_process_admission_gives_the_count_back() {
             };
             if counted {
                 // (a process already counted, as a stand-in: the structure reference exists)
-                ipc::job_direct_up(&mut w.us.objs, w.jobs.heads(), id).unwrap();
+                ipc::job_direct_up(&mut w.us.objs(), w.jobs.heads(), id).unwrap();
             }
             if arm == "build" {
                 // (no frame for the page table: the build refuses after the charges)
                 while w.mm.db.alloc().is_some() {}
             }
-            let before = (w.jobs.heads().direct(id), w.us.objs.refs(o));
+            let before = (w.jobs.heads().direct(id), w.us.objs().refs(o));
             let want = if arm == "build" {
                 Status::NoMemory
             } else {
@@ -951,7 +954,7 @@ fn every_refusal_after_the_process_admission_gives_the_count_back() {
             };
             assert_eq!(create_in(&mut w, h), Err(want), "{arm}");
             assert_eq!(
-                (w.jobs.heads().direct(id), w.us.objs.refs(o)),
+                (w.jobs.heads().direct(id), w.us.objs().refs(o)),
                 before,
                 "{arm} (counted {counted}): the count and the references are as they were"
             );
@@ -1088,7 +1091,7 @@ fn process_churn_in_a_job_with_a_process_takes_no_obj_of_its_job_object() {
         watched: std::sync::atomic::AtomicU64::new(u64::MAX),
         takes: std::sync::atomic::AtomicU64::new(0),
     });
-    w.objs = kcore::ipc::Kobjs::with_cells(cells.clone());
+    w.objs = kcore::ipc::KOwned::with(kcore::object::Registry::with_cells(cells.clone()));
     let root = root_handle(&mut w, Rights::JOB);
     let child = child_of(&mut w, root);
     let id = job_id(&w, child);
@@ -1116,7 +1119,7 @@ fn process_churn_in_a_job_with_a_process_takes_no_obj_of_its_job_object() {
     // the control: the first process lowers the job's flag, under its object's `OBJ`
     let first = takes_of(&mut w, o, &mut |w| {
         process_in(w, id);
-        ipc::sync_job_signals(&mut w.objs, &mut w.jobs, id);
+        ipc::sync_job_signals(&mut w.objs.cx(), &mut w.jobs, id);
     });
     assert!(!no_processes(&w, o), "the job has a process");
     assert_eq!(
@@ -1128,7 +1131,7 @@ fn process_churn_in_a_job_with_a_process_takes_no_obj_of_its_job_object() {
         let n = takes_of(&mut w, watch, &mut |w| {
             for _ in 0..1000 {
                 process_in(w, id);
-                ipc::sync_job_signals(&mut w.objs, &mut w.jobs, id);
+                ipc::sync_job_signals(&mut w.objs.cx(), &mut w.jobs, id);
                 process_ends(w, id);
             }
         });

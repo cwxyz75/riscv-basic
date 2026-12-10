@@ -13,7 +13,7 @@ use kcore::job::{JobId, Jobs, Limits, Payer, Resource};
 use kcore::observe::{Answer, ObsKind, Via, View};
 
 struct World {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     t: HandleTable,
     jobs: Jobs,
     job: JobId,
@@ -23,8 +23,8 @@ fn world() -> World {
     let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     // (LGS3: a destroyed charged object is credited at once to the registry's ledger, which the kernel binds at boot)
-    let mut reg = Kobjs::new();
-    reg.bind_ledger(&jobs);
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.reg.bind_ledger(&jobs);
     World {
         reg,
         t: HandleTable::new(kcore::handle::MAX_SLOTS),
@@ -48,7 +48,10 @@ fn usage(w: &World) -> (u64, u64, u64) {
 }
 
 /// A view of the caller's own (it may not grow anything under a lock), over `reg`'s shared part, with `ans`.
-fn view<'a>(reg: &'a Kobjs, ans: &'a mut Answer) -> View<'a, KObj> {
+fn view<'a>(
+    reg: &'a kcore::object::Registry<kcore::ipc::KObj>,
+    ans: &'a mut Answer,
+) -> View<'a, KObj> {
     ans.fit(reg.shared()).unwrap();
     View::new(reg.shared(), &reg.timers, ans)
 }
@@ -57,7 +60,7 @@ fn view<'a>(reg: &'a Kobjs, ans: &'a mut Answer) -> View<'a, KObj> {
 fn close_hot(w: &mut World, h: Handle) -> Result<hot::Closed, HotError> {
     let mut ans = Answer::new();
     let r = {
-        let mut v = view(&w.reg, &mut ans);
+        let mut v = view(&w.reg.reg, &mut ans);
         {
             let mut c = hot::Closed::default();
             hot::close(&mut v, &mut w.t, h, &mut c).map(|()| c)
@@ -69,7 +72,7 @@ fn close_hot(w: &mut World, h: Handle) -> Result<hot::Closed, HotError> {
         }
     }
     for &o in ans.release().iter() {
-        w.reg.release(o);
+        w.reg.cx().release(o);
     }
     r
 }
@@ -78,7 +81,7 @@ fn hot_channel(w: &mut World) -> Result<(Handle, Handle), HotError> {
     let p = payer(w, abi::deny::CHANNEL);
     let mut room = CreateRoom::channel(w.reg.shared()).unwrap();
     let mut ans = Answer::new();
-    let mut v = view(&w.reg, &mut ans);
+    let mut v = view(&w.reg.reg, &mut ans);
     hot::channel_create(&mut v, &mut w.t, &mut room, p, &mut w.jobs)
 }
 
@@ -86,7 +89,7 @@ fn hot_event(w: &mut World) -> Result<Handle, HotError> {
     let p = payer(w, abi::deny::EVENT);
     let mut room = CreateRoom::one(w.reg.shared()).unwrap();
     let mut ans = Answer::new();
-    let mut v = view(&w.reg, &mut ans);
+    let mut v = view(&w.reg.reg, &mut ans);
     hot::event_create(&mut v, &mut w.t, &mut room, p, &mut w.jobs)
 }
 
@@ -94,17 +97,17 @@ fn hot_port(w: &mut World) -> Result<Handle, HotError> {
     let p = payer(w, abi::deny::PORT);
     let mut room = CreateRoom::port(w.reg.shared()).unwrap();
     let mut ans = Answer::new();
-    let mut v = view(&w.reg, &mut ans);
+    let mut v = view(&w.reg.reg, &mut ans);
     hot::port_create(&mut v, &mut w.t, &mut room, p, &mut w.jobs)
 }
 
 fn hot_timer(w: &mut World) -> Result<Handle, HotError> {
     let p = payer(w, abi::deny::TIMER);
     let mut room = CreateRoom::one(w.reg.shared()).unwrap();
-    w.reg.timers.reserve().unwrap();
+    w.reg.reg.timers.reserve().unwrap();
     let mut ans = Answer::new();
     let r = {
-        let mut v = view(&w.reg, &mut ans);
+        let mut v = view(&w.reg.reg, &mut ans);
         hot::timer_create(
             &mut v,
             &mut w.t,
@@ -115,7 +118,7 @@ fn hot_timer(w: &mut World) -> Result<Handle, HotError> {
         )
     };
     if r.is_err() {
-        w.reg.timers.unreserve();
+        w.reg.reg.timers.unreserve();
     }
     r
 }
@@ -124,7 +127,7 @@ fn hot_vmo(w: &mut World, id: u64) -> Result<Handle, HotError> {
     let p = payer(w, abi::deny::VMO);
     let mut room = CreateRoom::one(w.reg.shared()).unwrap();
     let mut ans = Answer::new();
-    let mut v = view(&w.reg, &mut ans);
+    let mut v = view(&w.reg.reg, &mut ans);
     hot::vmo_object_create(
         &mut v,
         &mut w.t,
@@ -147,7 +150,7 @@ fn a_hot_creation_makes_what_the_full_path_makes() {
     let (a, b) = hot_channel(&mut w).unwrap();
     let pf = payer(&full, abi::deny::CHANNEL);
     let (fa, fb) = channel_create_in(
-        &mut full.reg,
+        &mut full.reg.cx(),
         &mut full.t,
         &mut Quota::new(&mut full.jobs, pf),
     )
@@ -166,14 +169,14 @@ fn a_hot_creation_makes_what_the_full_path_makes() {
         );
     }
     // the ends are joined: a write on one is read on the other
-    channel_write_in(&mut w.reg, &mut w.t, a, b"hi", &[], &mut w.jobs).unwrap();
-    let got = channel_read_in(&mut w.reg, &mut w.t, b, 16, 0, &mut w.jobs).unwrap();
+    channel_write_in(&mut w.reg.cx(), &mut w.t, a, b"hi", &[], &mut w.jobs).unwrap();
+    let got = channel_read_in(&mut w.reg.cx(), &mut w.t, b, 16, 0, &mut w.jobs).unwrap();
     assert_eq!(got.data, b"hi");
     // the other kinds: the same rights, and the same charge
     let e = hot_event(&mut w).unwrap();
     let pe = payer(&full, abi::deny::EVENT);
     let fe = event_create_in(
-        &mut full.reg,
+        &mut full.reg.cx(),
         &mut full.t,
         &mut Quota::new(&mut full.jobs, pe),
     )
@@ -181,7 +184,7 @@ fn a_hot_creation_makes_what_the_full_path_makes() {
     let p = hot_port(&mut w).unwrap();
     let pp = payer(&full, abi::deny::PORT);
     let fp = port_create_in(
-        &mut full.reg,
+        &mut full.reg.cx(),
         &mut full.t,
         &mut Quota::new(&mut full.jobs, pp),
     )
@@ -189,7 +192,7 @@ fn a_hot_creation_makes_what_the_full_path_makes() {
     let t = hot_timer(&mut w).unwrap();
     let pt = payer(&full, abi::deny::TIMER);
     let ft = timer_create_in(
-        &mut full.reg,
+        &mut full.reg.cx(),
         &mut full.t,
         &kcore::timer::Env::default(),
         &mut Quota::new(&mut full.jobs, pt),
@@ -198,7 +201,7 @@ fn a_hot_creation_makes_what_the_full_path_makes() {
     let vm = hot_vmo(&mut w, 77).unwrap();
     let pv = payer(&full, abi::deny::VMO);
     let fv = vmo_object_create_with(
-        &mut full.reg,
+        &mut full.reg.cx(),
         &mut full.t,
         77,
         Rights::VMO,
@@ -214,11 +217,15 @@ fn a_hot_creation_makes_what_the_full_path_makes() {
     }
     // (the read credited the message's bytes on both; the full world queued none)
     assert_eq!(usage(&w), usage(&full), "the job is charged the same");
-    assert_eq!(w.reg.live(), full.reg.live());
-    assert_eq!(w.reg.timers.live(), 1, "the timer is in its queue's count");
+    assert_eq!(w.reg.cx().live(), full.reg.cx().live());
+    assert_eq!(
+        w.reg.reg.timers.live(),
+        1,
+        "the timer is in its queue's count"
+    );
     // a port made hot is a port: a packet queued on it is polled
     port_queue_in(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &w.t,
         p,
         9,
@@ -226,7 +233,7 @@ fn a_hot_creation_makes_what_the_full_path_makes() {
         &mut w.jobs,
     )
     .unwrap();
-    w.reg.obs_audit().unwrap();
+    w.reg.cx().obs_audit().unwrap();
 }
 
 #[test]
@@ -240,7 +247,7 @@ fn a_hot_close_credits_the_job_back_exactly() {
     let vm = hot_vmo(&mut w, 5).unwrap();
     assert_eq!(usage(&w).0, 6, "six objects charged");
     // a queued message's bytes are the channel's to credit with it
-    channel_write_in(&mut w.reg, &mut w.t, a, b"queued", &[], &mut w.jobs).unwrap();
+    channel_write_in(&mut w.reg.cx(), &mut w.t, a, b"queued", &[], &mut w.jobs).unwrap();
     assert!(usage(&w).2 > 0);
     for h in [a, b, e, p, t] {
         let c = close_hot(&mut w, h).unwrap();
@@ -254,29 +261,29 @@ fn a_hot_close_credits_the_job_back_exactly() {
         "the VMO's store id is the caller's to release"
     );
     assert_eq!(usage(&w), before, "everything comes back, with no settle");
-    assert_eq!(w.reg.live(), 0);
-    assert_eq!(w.reg.timers.live(), 0);
-    assert_eq!(w.reg.meter(), 0, "the queued bytes left the meter");
+    assert_eq!(w.reg.cx().live(), 0);
+    assert_eq!(w.reg.reg.timers.live(), 0);
+    assert_eq!(w.reg.cx().meter(), 0, "the queued bytes left the meter");
     // a close of a handle that is gone changes nothing
     assert_eq!(
         close_hot(&mut w, a).err(),
         Some(HotError::Status(Status::BadHandle))
     );
-    w.reg.obs_audit().unwrap();
+    w.reg.cx().obs_audit().unwrap();
 }
 
 #[test]
 fn a_hot_close_of_one_handle_of_two_leaves_the_object() {
     let mut w = world();
     let e = hot_event(&mut w).unwrap();
-    let d = w.t.duplicate(&mut w.reg, e, Rights::SAME).unwrap();
+    let d = w.t.duplicate(&mut w.reg.cx(), e, Rights::SAME).unwrap();
     let id = obj(&w, e);
-    let events = w.reg.shared().events();
+    let events = w.reg.cx().shared().events();
     let c = close_hot(&mut w, d).unwrap();
     assert!(!c.destroyed());
-    assert_eq!(w.reg.refs(id), Some(1));
+    assert_eq!(w.reg.cx().refs(id), Some(1));
     assert!(
-        w.reg.shared().events() > events,
+        w.reg.cx().shared().events() > events,
         "a dropped reference is an event that can make garbage (KSC6)"
     );
     assert!(close_hot(&mut w, e).unwrap().destroyed());
@@ -288,19 +295,20 @@ fn the_survivor_of_a_hot_close_sees_peer_closed_and_its_observer_wakes() {
     let mut w = world();
     let (a, b) = hot_channel(&mut w).unwrap();
     let bo = obj(&w, b);
-    w.reg.obs_admit(7).unwrap();
+    w.reg.cx().obs_admit(7).unwrap();
     let via = Via {
         table: w.t.id(),
         handle: b.0,
     };
     assert_eq!(
         w.reg
+            .cx()
             .obs_register(7, bo, ObsKind::Mask(abi::signals::PEER_CLOSED), via),
         Ok(true)
     );
     let mut ans = Answer::new();
     let c = {
-        let mut v = view(&w.reg, &mut ans);
+        let mut v = view(&w.reg.reg, &mut ans);
         {
             let mut c = hot::Closed::default();
             hot::close(&mut v, &mut w.t, a, &mut c).map(|()| c)
@@ -317,15 +325,15 @@ fn the_survivor_of_a_hot_close_sees_peer_closed_and_its_observer_wakes() {
     assert_ne!(word & abi::signals::PEER_CLOSED, 0, "PEER_CLOSED stored");
     assert_eq!(Some(word), w.reg.derived_word(bo));
     assert!(
-        w.reg.obs_registration(7).is_none(),
+        w.reg.cx().obs_registration(7).is_none(),
         "the registration went with the wake"
     );
     // a write on the survivor finds its peer gone
     assert_eq!(
-        channel_write_in(&mut w.reg, &mut w.t, b, b"x", &[], &mut w.jobs),
+        channel_write_in(&mut w.reg.cx(), &mut w.t, b, b"x", &[], &mut w.jobs),
         Err(Status::PeerClosed)
     );
-    w.reg.obs_audit().unwrap();
+    w.reg.cx().obs_audit().unwrap();
 }
 
 #[test]
@@ -335,16 +343,16 @@ fn a_port_with_bindings_is_destroyed_with_them() {
     let e = hot_event(&mut w).unwrap();
     let e2 = hot_event(&mut w).unwrap();
     for (ev, key) in [(e, 1), (e2, 2)] {
-        port_bind_in(&mut w.reg, &w.t, p, ev, 1 << 24, key, &mut w.jobs).unwrap();
+        port_bind_in(&mut w.reg.cx(), &w.t, p, ev, 1 << 24, key, &mut w.jobs).unwrap();
     }
     let (eo, eo2) = (obj(&w, e), obj(&w, e2));
     let po = obj(&w, p);
-    assert!(w.reg.bound_has(eo, po, 0) || w.reg.bound_has(eo, po, 1));
+    assert!(w.reg.cx().bound_has(eo, po, 0) || w.reg.cx().bound_has(eo, po, 1));
     let charged = usage(&w);
     assert!(charged.2 > 0, "the bindings are charged");
     // a packet queued too
     port_queue_in(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &w.t,
         p,
         3,
@@ -357,7 +365,7 @@ fn a_port_with_bindings_is_destroyed_with_them() {
     for o in [eo, eo2] {
         for slot in 0..4 {
             assert!(
-                !w.reg.bound_has(o, po, slot),
+                !w.reg.cx().bound_has(o, po, slot),
                 "the bound object forgot the port"
             );
         }
@@ -368,12 +376,12 @@ fn a_port_with_bindings_is_destroyed_with_them() {
         "the bindings' and the packet's bytes are credited"
     );
     assert_eq!(usage(&w).0, 2, "the two events are left");
-    assert_eq!(w.reg.meter(), 0);
+    assert_eq!(w.reg.cx().meter(), 0);
     // the events still signal (no binding is left to tell)
-    event_signal(&mut w.reg, &w.t, e, 0, 1 << 24).unwrap();
+    event_signal(&mut w.reg.cx(), &w.t, e, 0, 1 << 24).unwrap();
     // the port count of the answers follows (a port made next finds room)
     hot_port(&mut w).unwrap();
-    w.reg.obs_audit().unwrap();
+    w.reg.cx().obs_audit().unwrap();
 }
 
 #[test]
@@ -387,20 +395,24 @@ fn a_timer_leaves_its_queue_with_a_hot_close() {
         slack: None,
     };
     timer_set_in(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &w.t,
         t,
         &kcore::timer::Env::default(),
         (spec, 0),
     )
     .unwrap();
-    let qs = w.reg.timers.queues().unwrap().clone();
+    let qs = w.reg.reg.timers.queues().unwrap().clone();
     assert_eq!(qs.homed(0), 1);
     assert!(qs.next_hard(0).is_some(), "armed");
     assert!(close_hot(&mut w, t).unwrap().destroyed());
     assert_eq!(qs.homed(0), 0, "out of its hart's queue");
     assert_eq!(qs.next_hard(0), None);
-    assert_eq!(w.reg.timers.live(), 0, "its room in the queues given back");
+    assert_eq!(
+        w.reg.reg.timers.live(),
+        0,
+        "its room in the queues given back"
+    );
     qs.audit().unwrap();
 }
 
@@ -410,10 +422,10 @@ fn a_channel_end_with_queued_handles_goes_to_the_full_path() {
     let (a, b) = hot_channel(&mut w).unwrap();
     let e = hot_event(&mut w).unwrap();
     let (bo, eo) = (obj(&w, b), obj(&w, e));
-    channel_write_in(&mut w.reg, &mut w.t, a, b"h", &[e], &mut w.jobs).unwrap();
+    channel_write_in(&mut w.reg.cx(), &mut w.t, a, b"h", &[e], &mut w.jobs).unwrap();
     let mut ans = Answer::new();
     let c = {
-        let mut v = view(&w.reg, &mut ans);
+        let mut v = view(&w.reg.reg, &mut ans);
         {
             let mut c = hot::Closed::default();
             hot::close(&mut v, &mut w.t, b, &mut c).map(|()| c)
@@ -423,7 +435,7 @@ fn a_channel_end_with_queued_handles_goes_to_the_full_path() {
     assert!(!c.destroyed(), "not destroyed here");
     assert_eq!(w.t.get(b), Err(Status::BadHandle), "the handle is gone");
     assert!(
-        w.reg.is_alive(bo),
+        w.reg.cx().is_alive(bo),
         "the end lives until the full path releases it"
     );
     assert_eq!(
@@ -434,19 +446,19 @@ fn a_channel_end_with_queued_handles_goes_to_the_full_path() {
     assert!(ans.needs_full_after());
     // (the full path: the reference released, the message and its handle with it)
     for &o in ans.release().iter() {
-        w.reg.release(o);
+        w.reg.cx().release(o);
     }
-    assert!(!w.reg.is_alive(bo));
+    assert!(!w.reg.cx().is_alive(bo));
     assert!(
-        !w.reg.is_alive(eo),
+        !w.reg.cx().is_alive(eo),
         "the queued event went with its message"
     );
     // a survivor watched for its peer's close (KSC4) makes the close the full path's too
     let (x, y) = hot_channel(&mut w).unwrap();
-    channel_watch_peer_close(&mut w.reg, &w.t, y, kcore::object::CLOSE_JOB_EXC, 1).unwrap();
+    channel_watch_peer_close(&mut w.reg.cx(), &w.t, y, kcore::object::CLOSE_JOB_EXC, 1).unwrap();
     let mut ans = Answer::new();
     let c = {
-        let mut v = view(&w.reg, &mut ans);
+        let mut v = view(&w.reg.reg, &mut ans);
         {
             let mut c = hot::Closed::default();
             hot::close(&mut v, &mut w.t, x, &mut c).map(|()| c)
@@ -456,10 +468,13 @@ fn a_channel_end_with_queued_handles_goes_to_the_full_path() {
     assert!(!c.destroyed());
     assert_eq!(ans.release().len(), 1);
     for &o in ans.release().iter() {
-        w.reg.release(o);
+        w.reg.cx().release(o);
     }
     assert_eq!(
-        w.reg.shared().dead_peers_take(kcore::object::CLOSE_JOB_EXC),
+        w.reg
+            .cx()
+            .shared()
+            .dead_peers_take(kcore::object::CLOSE_JOB_EXC),
         1,
         "the full path counted the watched close"
     );
@@ -474,17 +489,21 @@ fn refusals_change_nothing() {
     close_hot(&mut w, x).unwrap();
     close_hot(&mut w, y).unwrap();
     w.t = HandleTable::new(1);
-    let (live, use0, chunks) = (w.reg.live(), usage(&w), w.reg.shared().cells().chunks());
+    let (live, use0, chunks) = (
+        w.reg.cx().live(),
+        usage(&w),
+        w.reg.cx().shared().cells().chunks(),
+    );
     assert_eq!(
         hot_channel(&mut w).err(),
         Some(HotError::Full(Full::Refused))
     );
-    assert_eq!((w.reg.live(), usage(&w)), (live, use0));
+    assert_eq!((w.reg.cx().live(), usage(&w)), (live, use0));
     assert_eq!(w.t.len(), 0);
     // the slots the room took went back: the next creation reuses them, the store did not grow again
     let e = hot_event(&mut w).unwrap();
     assert_eq!(
-        w.reg.shared().cells().chunks(),
+        w.reg.cx().shared().cells().chunks(),
         chunks,
         "the store did not grow: the refused creation's slots went back"
     );
@@ -496,19 +515,19 @@ fn refusals_change_nothing() {
     let small = w.jobs.create(JobId::ROOT, l).unwrap();
     let p = w.jobs.admit(small, abi::deny::CHANNEL).unwrap();
     let (live, root) = (
-        w.reg.live(),
+        w.reg.cx().live(),
         w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Objects),
     );
     {
         let mut room = CreateRoom::channel(w.reg.shared()).unwrap();
         let mut ans = Answer::new();
-        let mut v = view(&w.reg, &mut ans);
+        let mut v = view(&w.reg.reg, &mut ans);
         assert_eq!(
             hot::channel_create(&mut v, &mut w.t, &mut room, p, &mut w.jobs).err(),
             Some(HotError::Full(Full::Refused))
         );
     }
-    assert_eq!(w.reg.live(), live);
+    assert_eq!(w.reg.cx().live(), live);
     assert_eq!(w.jobs.usage(small).unwrap().get(Resource::Objects), 0);
     assert_eq!(
         w.jobs.usage(JobId::ROOT).unwrap().get(Resource::Objects),
@@ -524,31 +543,31 @@ fn refusals_change_nothing() {
     {
         let mut room = CreateRoom::channel(w.reg.shared()).unwrap();
         let mut ans = Answer::new();
-        let mut v = view(&w.reg, &mut ans);
+        let mut v = view(&w.reg.reg, &mut ans);
         assert_eq!(
             hot::channel_create(&mut v, &mut w.t, &mut room, pd, &mut w.jobs).err(),
             Some(HotError::Full(Full::Refused))
         );
     }
-    assert_eq!(w.reg.live(), live);
+    assert_eq!(w.reg.cx().live(), live);
     // a destruction of the full path's credits at once (LGS3: no credit is owed), so the next hot creation is admitted
     let e = hot_event(&mut w).unwrap();
-    w.t.close(&mut w.reg, e).unwrap();
+    w.t.close(&mut w.reg.cx(), e).unwrap();
     assert_eq!(
         usage(&w).0,
         0,
         "the full path's destruction credited at once"
     );
     let e = hot_event(&mut w).unwrap();
-    w.t.close(&mut w.reg, e).unwrap();
+    w.t.close(&mut w.reg.cx(), e).unwrap();
     // a registry with no ledger bound: a hot charged creation is the full path's, which binds it
     {
-        let fresh = Kobjs::new();
+        let fresh = kcore::ipc::KOwned::new();
         let mut t = HandleTable::new(kcore::handle::MAX_SLOTS);
         let p = payer(&w, abi::deny::EVENT);
-        let mut room = CreateRoom::one(fresh.shared()).unwrap();
+        let mut room = CreateRoom::one(fresh.reg.shared()).unwrap();
         let mut ans = Answer::new();
-        let mut v = view(&fresh, &mut ans);
+        let mut v = view(&fresh.reg, &mut ans);
         assert_eq!(
             hot::event_create(&mut v, &mut t, &mut room, p, &mut w.jobs).err(),
             Some(HotError::Full(Full::Unbound))
@@ -567,20 +586,22 @@ fn refusals_change_nothing() {
     };
     assert_eq!(refused, HotError::Full(Full::Refused));
     assert_eq!(
-        w.reg.live() + kcore::object::CREATE_SLACK,
-        w.reg.shared().list_room(),
+        w.reg.cx().live() + kcore::object::CREATE_SLACK,
+        w.reg.cx().shared().list_room(),
         "admitted exactly up to the lists' room less the slack"
     );
-    let live = w.reg.live();
+    let live = w.reg.cx().live();
     // a creation of the full path grows the lists; the next hot ones fit again
     let pe = payer(&w, abi::deny::EVENT);
-    made.push(event_create_in(&mut w.reg, &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap());
-    assert!(w.reg.shared().list_room() >= live + 1 + 2 * kcore::object::CREATE_SLACK);
+    made.push(
+        event_create_in(&mut w.reg.cx(), &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap(),
+    );
+    assert!(w.reg.cx().shared().list_room() >= live + 1 + 2 * kcore::object::CREATE_SLACK);
     made.push(hot_event(&mut w).unwrap());
     for h in made {
         close_hot(&mut w, h).unwrap();
     }
-    assert_eq!(w.reg.live(), 0);
+    assert_eq!(w.reg.cx().live(), 0);
     assert_eq!(usage(&w).0, 0);
 }
 
@@ -593,7 +614,9 @@ fn a_creation_past_the_collectors_threshold_goes_to_the_full_path() {
     // (the full path's creations: the lists grow with them, and nothing asks for a pass here)
     let mut made = Vec::new();
     while w.reg.live() < 256 {
-        made.push(event_create_in(&mut w.reg, &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap());
+        made.push(
+            event_create_in(&mut w.reg.cx(), &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap(),
+        );
     }
     let live = w.reg.live();
     assert_eq!(
@@ -603,8 +626,10 @@ fn a_creation_past_the_collectors_threshold_goes_to_the_full_path() {
     );
     assert_eq!(w.reg.live(), live);
     // once a pass is asked for (the full path's creation past the threshold asks), the threshold asks nothing more (until the overdue mark)
-    made.push(event_create_in(&mut w.reg, &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap());
-    assert!(w.reg.collect_due());
+    made.push(
+        event_create_in(&mut w.reg.cx(), &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap(),
+    );
+    assert!(w.reg.reg.collect_due());
     made.push(hot_event(&mut w).unwrap());
     for h in made {
         close_hot(&mut w, h).unwrap();
@@ -618,12 +643,14 @@ fn live_objects_alone_ask_for_no_pass() {
     let mut w = world();
     let pe = payer(&w, abi::deny::EVENT);
     let mut made = Vec::new();
-    while w.reg.live() < 600 {
-        made.push(event_create_in(&mut w.reg, &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap());
+    while w.reg.cx().live() < 600 {
+        made.push(
+            event_create_in(&mut w.reg.cx(), &mut w.t, &mut Quota::new(&mut w.jobs, pe)).unwrap(),
+        );
     }
-    assert!(w.reg.live() > 2 * w.reg.threshold());
+    assert!(w.reg.cx().live() > 2 * w.reg.cx().threshold());
     made.push(hot_event(&mut w).unwrap());
-    assert!(!w.reg.collect_due(), "live objects asked for a pass");
+    assert!(!w.reg.cx().collect_due(), "live objects asked for a pass");
     for h in made {
         close_hot(&mut w, h).unwrap();
     }
@@ -635,10 +662,10 @@ fn live_objects_alone_ask_for_no_pass() {
 #[test]
 fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
     let mut w = world();
-    let shared = w.reg.shared().clone();
+    let shared = w.reg.cx().shared().clone();
     let mut given = None;
     let mut other = None;
-    let obj = w.reg.create_charged_with(
+    let obj = w.reg.cx().create_charged_with(
         |koid| {
             given = Some(koid);
             other = Some(shared.create(KObj::Vmo(1), None).unwrap());
@@ -647,17 +674,17 @@ fn an_object_built_from_its_koid_keeps_it_beside_a_lock_free_creation() {
         None,
     );
     let (given, other) = (given.unwrap(), other.unwrap());
-    assert_eq!(w.reg.koid(obj), Some(given));
-    assert_ne!(w.reg.koid(other), Some(given));
+    assert_eq!(w.reg.cx().koid(obj), Some(given));
+    assert_ne!(w.reg.cx().koid(other), Some(given));
     // (and the process object's id is its koid, by the same construction: a sanity check of the caller, which has no window to interleave a
     // creation in; the race itself is pinned on `create_charged_with` above)
     let mut jobs = w.jobs.clone();
     let (_, pobj, pid) = process_object_create_own_in(
-        &mut w.reg,
+        &mut w.reg.cx(),
         &mut w.t,
         false,
         &mut Quota::uncharged(&mut jobs),
     )
     .unwrap();
-    assert_eq!(w.reg.koid(pobj), Some(pid));
+    assert_eq!(w.reg.cx().koid(pobj), Some(pid));
 }

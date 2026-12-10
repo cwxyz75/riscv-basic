@@ -129,7 +129,7 @@ pub trait Machine {
 
 /// A call acting on the process table: every process, the kernel objects, the memory and the ledger, and which process is calling.
 pub struct PCtx<'a, M: PhysMem, X: Machine> {
-    pub objs: &'a mut Kobjs,
+    pub objs: Kobjs<'a>,
     pub procs: &'a mut crate::ProcTable,
     /// The address spaces the section holds (`crate::call_spaces` names them; T335 slice B, T214 (1)): a space is reached only through these.
     pub spaces: &'a mut crate::Spaces,
@@ -309,6 +309,12 @@ pub struct Process {
     pub entry: u64,
     pub arg: u64,
     pub exit_code: Option<i32>,
+    /// A kill made by a destruction's cleanup (ORG1, T308) marked this never-started process and left its teardown to the outermost payer, which finds it by this
+    /// flag (popped from the stack, `run_deferred_teardowns`) and clears it: the note of a deferred teardown is a bit in the process, so a destruction allocates nothing for it.
+    pub teardown_deferred: bool,
+    /// The next process on the deferred-teardown stack (`UserState::deferred_head`) while `teardown_deferred` is set: an intrusive stack through the processes, so
+    /// noting a teardown allocates nothing and finding the deferred ones walks only them. `teardown_take` unlinks a process another killer took first.
+    pub teardown_next: Option<u64>,
     /// The creator's end of the bootstrap channel (a handle in `UserState::ktable`), until
     /// a test or server takes it with `take_bootstrap`.
     pub kernel_end: Option<Handle>,
@@ -546,7 +552,7 @@ pub fn vmo_range_begin<M: PhysMem, X: Machine>(
     // (T326, OD241: WRITE says the contents may change, RESIZE that the size and the committed pages may: a file server's writable handle has the first
     // and never the second)
     let need = VmoRights::RESIZE | Rights::WRITE;
-    let id = ipc::vmo_of(c.objs, &caller.handles, Handle(a[0]), need)?;
+    let id = ipc::vmo_of(&c.objs, &caller.handles, Handle(a[0]), need)?;
     let f = c.mem.fam(id);
     let (first, count, new_size) = range_window(f.vmos, id, n, &a)?;
     // (a VMO with children may grow, since a child's window was fixed when it was made and a growth adds nothing to it, but not shrink, since a child
@@ -958,7 +964,7 @@ pub fn process_unmap_begin<M: PhysMem, X: Machine>(
 ) -> Result<UnmapCall, Status> {
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
-    let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
+    let tpid = map_target(&c.objs, c.procs, c.me, a[0])?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let PCtx { mem, spaces, .. } = c;
     let space = spaces.get_mut(tpid);
@@ -1100,7 +1106,7 @@ fn clone_plan<M: PhysMem, X: Machine>(
     a: &[u64; 6],
     snapshot: bool,
 ) -> Option<TablePlan> {
-    match clone_check(c.objs, c.procs, c.spaces, &mut *c.mem, (c.me, a), snapshot) {
+    match clone_check(&c.objs, c.procs, c.spaces, &mut *c.mem, (c.me, a), snapshot) {
         Ok(cl) if cl.region.pages > TABLE_CHUNK_PAGES => Some(TablePlan {
             tpid: cl.tpid,
             job: cl.target_job,
@@ -1200,7 +1206,7 @@ fn map_plan_check<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: &[u64; 6],
 ) -> Option<(u64, bool, bool)> {
-    let (tpid, vid, _, _, _) = map_handles(c.objs, c.procs, c.me, a).ok()?;
+    let (tpid, vid, _, _, _) = map_handles(&c.objs, c.procs, c.me, a).ok()?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid).ok()?;
     let vmos = c.mem.fam(vid).vmos;
     let (anywhere, _) = map_flags(vmos, vid, a).ok()?;
@@ -1261,9 +1267,9 @@ pub fn tables_current<M: PhysMem, X: Machine>(
         return true; // (the final section says BadState)
     }
     let now = if n == nr::PROCESS_CLONE_REGION {
-        clone_procs(c.objs, c.procs, c.me, a).map(|(_, t, _)| t)
+        clone_procs(&c.objs, c.procs, c.me, a).map(|(_, t, _)| t)
     } else {
-        map_target(c.objs, c.procs, c.me, a[0])
+        map_target(&c.objs, c.procs, c.me, a[0])
     };
     if now != Ok(plan.tpid) || !c.spaces.holds(plan.tpid) {
         return false;
@@ -1276,7 +1282,7 @@ pub fn tables_current<M: PhysMem, X: Machine>(
     if n == nr::PROCESS_CLONE_REGION {
         let snapshot = a[3] == abi::clone_mode::SNAPSHOT;
         // (an Err is the call's to report; the region read now is the one `clone_do` maps)
-        if let Ok(cl) = clone_check(c.objs, c.procs, c.spaces, &mut *c.mem, (c.me, a), snapshot) {
+        if let Ok(cl) = clone_check(&c.objs, c.procs, c.spaces, &mut *c.mem, (c.me, a), snapshot) {
             // (and with the same block leaves: a sibling may have swapped the region for a VMO of the other kind meanwhile, T318)
             let (vmo, page) = (cl.region.vmo, cl.region.vmo_page);
             return cl.region.pages == plan.pages
@@ -1424,7 +1430,7 @@ fn replace_check<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     a: &[u64; 6],
 ) -> Result<(u64, u64, Perms, Perms, u64), Status> {
-    let (tpid, vid, max_perms, caller_job, koid) = map_handles(c.objs, c.procs, c.me, a)?;
+    let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, c.procs, c.me, a)?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let (_, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
     let target_job = c.procs.get(&tpid).ok_or(Status::BadState)?.job;
@@ -1743,7 +1749,7 @@ pub fn process_protect_begin<M: PhysMem, X: Machine>(
     // (a section of its own: what an earlier one of the call left open is let go, as the kernel's new session holds nothing; OSP4 part 2)
     c.end();
     let (vaddr, length, flags) = (a[1], a[2], a[3]);
-    let tpid = map_target(c.objs, c.procs, c.me, a[0])?;
+    let tpid = map_target(&c.objs, c.procs, c.me, a[0])?;
     if flags & !(PF_R | PF_W | PF_X) != 0
         || flags & PF_W != 0 && flags & PF_X != 0
         || !in_user_range(vaddr, length)
@@ -1984,7 +1990,7 @@ pub fn place_anywhere(
 }
 
 fn resolve_map_args(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     caller: &Process,
     ph: Handle,
     vh: Handle,
@@ -2105,7 +2111,7 @@ fn process_map<M: PhysMem, X: Machine>(
     c: &mut PCtx<'_, M, X>,
     prebuilt: bool,
 ) -> Result<(Option<u64>, Option<u64>), Status> {
-    let (tpid, vid, max_perms, caller_job, koid) = map_handles(c.objs, c.procs, c.me, a)?;
+    let (tpid, vid, max_perms, caller_job, koid) = map_handles(&c.objs, c.procs, c.me, a)?;
     ready_target(c.procs, c.spaces, c.mem.ledger(), tpid)?;
     let (anywhere, perms) = map_flags(c.mem.fam(vid).vmos, vid, a)?;
     let vaddr = map_vaddr(c, tpid, (anywhere, vid), a)?;
@@ -2140,7 +2146,7 @@ fn map_commit_target<M: PhysMem, X: Machine>(
 /// (`map_koid`): every object read before the call's memory section (OSP4 part 2: `OBJ` before `VMO` and the ledger's gate).
 #[inline(never)]
 fn map_handles(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &ProcTable,
     me: u64,
     a: &[u64; 6],
@@ -2159,7 +2165,12 @@ fn map_handles(
 /// The koid of the VMO object the caller's handle `a[1]` names (`Region::koid`, T208): what `process_map_info` reports of the mapping `process_map` makes. The
 /// handles were checked by `map_handles` in the same section. A frame of its own (KT13).
 #[inline(never)]
-fn map_koid(objs: &Kobjs, procs: &ProcTable, me: u64, a: &[u64; 6]) -> u64 {
+fn map_koid(
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
+    procs: &ProcTable,
+    me: u64,
+    a: &[u64; 6],
+) -> u64 {
     procs
         .get(&me)
         .and_then(|p| ipc::resolve(objs, &p.handles, Handle(a[1]), None, Rights::NONE).ok())
@@ -2397,8 +2408,14 @@ fn vmo_create_child<M: PhysMem, X: Machine>(
     if !offset.is_multiple_of(4096) || !bytes.is_multiple_of(4096) || bytes == 0 {
         return Err(Status::InvalidArgs);
     }
-    let (id, payer, writable) =
-        child_source(c.objs, c.procs, &mut *c.mem, c.me, (a[0], job_handle), mode)?;
+    let (id, payer, writable) = child_source(
+        &c.objs,
+        c.procs,
+        &mut *c.mem,
+        c.me,
+        (a[0], job_handle),
+        mode,
+    )?;
     let job = payer.job();
     // (OD235 (2): PRIVATE with WRITABLE is a private copy that can be written whatever the source handle's WRITE, charged its whole size now, as NT's
     // `FILE_MAP_COPY` commits a copy-on-write view of a section opened for read; its writes copy into it and never reach the source: COW1)
@@ -2537,7 +2554,7 @@ fn child_object<M: PhysMem>(
 /// promise that a write never fails on the VMO's job; a SNAPSHOT would make its next write a copy charged to that job). A frame of its own (KT13).
 #[inline(never)]
 fn child_source<M: PhysMem>(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &ProcTable,
     mem: &mut dyn MemAccess<M>,
     me: u64,
@@ -2580,7 +2597,7 @@ fn process_clone_region<M: PhysMem, X: Machine>(
         return Err(Status::InvalidArgs);
     }
     let snapshot = mode == abi::clone_mode::SNAPSHOT;
-    let cl = clone_check(c.objs, c.procs, c.spaces, &mut *c.mem, (c.me, a), snapshot)?;
+    let cl = clone_check(&c.objs, c.procs, c.spaces, &mut *c.mem, (c.me, a), snapshot)?;
     clone_do(c, &cl, prebuilt)?;
     Ok((None, None))
 }
@@ -2641,7 +2658,7 @@ fn clone_plan_of(
 #[inline(never)]
 fn right_pid(
     need: ProcessRights,
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &ProcTable,
     me: u64,
     h: u64,
@@ -2656,7 +2673,7 @@ fn right_pid(
 #[inline(never)]
 fn clone_handles_check(
     a: &[u64; 6],
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &ProcTable,
     me: u64,
 ) -> Result<(u64, u64, JobId), Status> {
@@ -2760,7 +2777,7 @@ fn clone_attach<M: PhysMem, X: Machine>(
 #[allow(clippy::arithmetic_side_effects)] // INVARIANT: a region's page count was checked when it was mapped
 #[inline(never)]
 fn clone_check<M: PhysMem>(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &ProcTable,
     spaces: &crate::Spaces,
     mem: &mut dyn MemAccess<M>,
@@ -2872,7 +2889,7 @@ fn target_room(
 /// The source and the target of `process_clone_region` (the source needs CLONE_FROM, the target MAP_INTO), and the caller's job.
 #[inline(never)]
 fn clone_procs(
-    objs: &Kobjs,
+    objs: &kcore::object::Registry<kcore::ipc::KObj>,
     procs: &ProcTable,
     me: u64,
     a: &[u64; 6],

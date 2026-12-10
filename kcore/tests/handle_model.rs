@@ -5,7 +5,7 @@ use abi::status::Status;
 use abi::Handle;
 use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
-use kcore::ipc::{event_create, event_signal, Kobjs};
+use kcore::ipc::{event_create, event_signal};
 use std::collections::HashMap;
 
 fn random_rights(rng: &mut Rng) -> Rights {
@@ -23,7 +23,8 @@ fn random_rights(rng: &mut Rng) -> Rights {
 fn random_operations_agree_with_the_model() {
     for seed in 0..SEEDS {
         let mut rng = Rng::new(seed);
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let limit = 3 + rng.below(30) as usize;
         let mut table = HandleTable::new(limit);
         // model: live handle -> (object number, rights); object number -> reference count
@@ -195,7 +196,8 @@ fn random_operations_agree_with_the_model() {
 
 #[test]
 fn rights_escalation_is_refused() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(16);
     let e = event_create(&mut reg, &mut t).unwrap(); // DUPLICATE TRANSFER SIGNAL WAIT
                                                      // duplicate: cannot ask for a right the source lacks
@@ -246,7 +248,8 @@ fn rights_escalation_is_refused() {
 
 #[test]
 fn the_table_limit_is_enforced_and_changes_nothing() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(2);
     let a = event_create(&mut reg, &mut t).unwrap();
     let _b = event_create(&mut reg, &mut t).unwrap();
@@ -273,7 +276,8 @@ fn the_table_limit_is_enforced_and_changes_nothing() {
 
 #[test]
 fn handle_values_encode_slot_and_generation() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(16);
     let h1 = event_create(&mut reg, &mut t).unwrap();
     assert_eq!(h1.0, 1, "first slot, generation 0: value 0x1");
@@ -302,7 +306,8 @@ fn handle_values_encode_slot_and_generation() {
 fn a_slot_whose_generation_would_wrap_is_retired_so_no_stale_value_comes_back() {
     // One slot used over and over: the generation counts up, and at the end of its range the
     // slot is taken out of service instead of wrapping to a value an old handle still holds.
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     // (the generation fast-forwarded to 2^40 - 2: the slot has two uses left, instead of 2^40)
     let mut t = HandleTable::starting_at_generation(4, (1 << 40) - 2);
     let first = event_create(&mut reg, &mut t).unwrap();
@@ -340,7 +345,8 @@ fn a_slot_whose_generation_would_wrap_is_retired_so_no_stale_value_comes_back() 
 #[test]
 fn a_table_grows_to_a_hundred_thousand_live_handles_and_slot_numbers_pass_8191() {
     // AB1: 24 slot bits; the table grows on demand (nothing is sized for the limit)
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(kcore::handle::MAX_SLOTS);
     // (the registry holds at most MAX_OBJECTS objects, so the handles are duplicates of one event: a handle is not an object)
     let first = event_create(&mut reg, &mut t).unwrap();
@@ -377,7 +383,8 @@ fn a_table_grows_to_a_hundred_thousand_live_handles_and_slot_numbers_pass_8191()
 
 #[test]
 fn a_handle_value_keeps_its_forty_bit_generation_in_the_high_bits() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     // a slot one use from retirement: its last handle carries generation 2^40 - 1 in bits 24 to 63
     let mut t = HandleTable::starting_at_generation(4, (1 << 40) - 1);
     let h = event_create(&mut reg, &mut t).unwrap();
@@ -399,7 +406,8 @@ fn a_table_drained_in_slices_gives_back_what_a_whole_drain_does() {
     // T206: a process's teardown closes its handles a slice at a time, with the big lock let go between slices. Any slice size ends with every object
     // released, every slice closes at most its budget, and a drained table is done at once.
     for budget in [1usize, 2, 3, 7, 64, 1000] {
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let mut t = HandleTable::new(500);
         let all: Vec<Handle> = (0..300)
             .map(|_| event_create(&mut reg, &mut t).unwrap())
@@ -442,7 +450,8 @@ fn a_table_drained_in_slices_gives_back_what_a_whole_drain_does() {
 #[test]
 fn a_slice_of_a_mostly_empty_table_is_bounded_by_the_slots_it_looks_at() {
     // T206 review: a process that opened many handles and closed most of them leaves a table of holes; a slice looks at `budget` slots, not at every one
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut t = HandleTable::new(5000);
     let all: Vec<Handle> = (0..2000)
         .map(|_| event_create(&mut reg, &mut t).unwrap())
@@ -477,7 +486,8 @@ fn the_published_cells_agree_with_the_table_after_every_operation() {
     use kcore::hview::{lookup_in, FixedDir};
     for seed in 0..SEEDS {
         let mut rng = Rng::new(seed);
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let dir = std::sync::Arc::new(FixedDir::new(64));
         let mut table = HandleTable::with_dir(
             24,
@@ -546,7 +556,8 @@ fn the_published_cells_agree_with_the_table_after_every_operation() {
 #[test]
 fn the_published_cells_follow_a_retired_slot_and_a_drain() {
     use kcore::hview::{lookup_in, FixedDir};
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let dir = std::sync::Arc::new(FixedDir::new(8));
     let mut t = HandleTable::with_dir(
         4,

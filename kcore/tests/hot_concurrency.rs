@@ -271,12 +271,11 @@ fn pair_worker(
 
 fn pairs_model(v: Pairs) {
     let cells = Arc::new(RecCells::new(v == Pairs::OneLock));
-    let mut reg = Kobjs::with_cells(cells.clone());
-    reg.obs_enable().unwrap();
+    let mut reg = kcore::ipc::KOwned::with(kcore::object::Registry::with_cells(cells.clone()));
     let mut ends = Vec::new();
     for _ in 0..2 {
         let mut t = HandleTable::new(8);
-        let (a, b) = channel_create(&mut reg, &mut t).unwrap();
+        let (a, b) = channel_create(&mut reg.cx(), &mut t).unwrap();
         let ids = [t.get(a).unwrap().obj, t.get(b).unwrap().obj];
         ends.push((t, a, b, ids));
     }
@@ -338,7 +337,7 @@ const MASK: u32 = signals::READABLE | signals::PEER_CLOSED;
 struct World {
     shared: Arc<Shared<KObj>>,
     /// `OBJ0`: the registry, for the full path (the closer's destroy).
-    reg: Mutex<Kobjs>,
+    reg: Mutex<kcore::ipc::KOwned>,
     /// The writer's table (`HT`), which holds the last handle to the writer's end.
     wtable: Mutex<HandleTable>,
     w: Handle,
@@ -461,25 +460,25 @@ fn closer(w: Arc<World>) {
         // the full path: `OBJ0`, then the writer's table (`HT`)
         let mut reg = w.reg.lock().unwrap();
         let mut t = w.wtable.lock().unwrap();
-        t.close(&mut *reg, w.w).unwrap();
-        reg.take_notify()
+        t.close(&mut reg.cx(), w.w).unwrap();
+        reg.cx().take_notify()
     };
     let ids: Vec<u64> = n.threads.iter().copied().collect();
     wake(&w, &ids);
-    w.reg.lock().unwrap().recycle_notify(n);
+    w.reg.lock().unwrap().cx().recycle_notify(n);
     finished(&w);
 }
 
 fn race_model(v: Race) {
-    let mut reg = Kobjs::new();
-    reg.obs_enable().unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
     let mut wtable = HandleTable::new(8);
-    let (hw, hr) = channel_create(&mut reg, &mut wtable).unwrap();
+    let (hw, hr) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
     // (the reader end's handle moves to the waiter's table)
     let mut rtable = HandleTable::new(8);
     let e = wtable.remove_for_transfer(&mut reg, hr).unwrap();
     let r = rtable.insert(&mut reg, e.obj, e.rights).unwrap();
-    reg.obs_admit(WAITER).unwrap();
+    reg.cx().obs_admit(WAITER).unwrap();
     let rec = reg.obs_rec_of(WAITER).unwrap();
     let shared = reg.shared().clone();
     let w = Arc::new(World {
@@ -535,7 +534,7 @@ const PACKET_KEY: u64 = 99;
 /// the kernel each is a thread's `HT` of a process of its own): the binder's (the reader end `r` and the port), the writer's (the other end `w`) and
 /// the queuer's (a second handle to the port).
 struct Bw {
-    reg: Arc<Mutex<Kobjs>>,
+    reg: Arc<Mutex<kcore::ipc::KOwned>>,
     shared: Arc<Shared<KObj>>,
     btable: HandleTable,
     r: Handle,
@@ -547,15 +546,15 @@ struct Bw {
 }
 
 fn bind_world() -> Bw {
-    let mut reg = Kobjs::new();
-    reg.obs_enable().unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
     let mut wtable = HandleTable::new(8);
-    let (w, hr) = channel_create(&mut reg, &mut wtable).unwrap();
+    let (w, hr) = channel_create(&mut reg.cx(), &mut wtable).unwrap();
     let mut btable = HandleTable::new(8);
     let e = wtable.remove_for_transfer(&mut reg, hr).unwrap();
     let r = btable.insert(&mut reg, e.obj, e.rights).unwrap();
-    let port = port_create(&mut reg, &mut btable).unwrap();
-    let d = btable.duplicate(&mut reg, port, Rights::SAME).unwrap();
+    let port = port_create(&mut reg.cx(), &mut btable).unwrap();
+    let d = btable.duplicate(&mut reg.cx(), port, Rights::SAME).unwrap();
     let mut qtable = HandleTable::new(8);
     let e = btable.remove_for_transfer(&mut reg, d).unwrap();
     let qport = qtable.insert(&mut reg, e.obj, e.rights).unwrap();
@@ -584,11 +583,11 @@ fn hot_run<R>(shared: &Shared<KObj>, f: impl FnOnce(&mut View<'_, KObj>, &mut Jo
 }
 
 /// `f` on the full path (`OBJ0`), its answer taken as the kernel takes it at the end of the section.
-fn full_run<R>(reg: &Mutex<Kobjs>, f: impl FnOnce(&mut Kobjs) -> R) -> R {
+fn full_run<R>(reg: &Mutex<kcore::ipc::KOwned>, f: impl FnOnce(&mut Kobjs) -> R) -> R {
     let mut g = reg.lock().unwrap();
-    let out = f(&mut g);
-    let n = g.take_notify();
-    g.recycle_notify(n);
+    let out = f(&mut g.cx());
+    let n = g.cx().take_notify();
+    g.cx().recycle_notify(n);
     out
 }
 
@@ -600,7 +599,7 @@ fn hot_write(shared: &Shared<KObj>, wtable: &mut HandleTable, w: Handle) {
 }
 
 /// The end of every binding model: the port's audit (P1: a binding is listed exactly when it is ready, a packet is listed) and the port readable.
-fn port_holds(reg: &Mutex<Kobjs>, table: &HandleTable, port: Handle, what: &str) {
+fn port_holds(reg: &Mutex<kcore::ipc::KOwned>, table: &HandleTable, port: Handle, what: &str) {
     let g = reg.lock().unwrap();
     let po = table.get(port).unwrap().obj;
     port_audit(&g, po).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -735,7 +734,7 @@ fn rearm_model(from: Rearm) {
             0
         };
         port_bind_flags_in(
-            &mut g,
+            &mut g.cx(),
             &btable,
             port,
             r,
@@ -747,12 +746,15 @@ fn rearm_model(from: Rearm) {
         .unwrap();
         if from == Rearm::Disarmed {
             // (delivered: written, reported (which disarms it) and read, so its end is empty and it is not armed)
-            channel_write(&mut g, &mut wtable, w, b"y", &[]).unwrap();
-            assert_eq!(port_poll_many(&mut g, &btable, port, 4).unwrap().len(), 1);
-            channel_read(&mut g, &mut btable, r, 64, 0).unwrap();
+            channel_write(&mut g.cx(), &mut wtable, w, b"y", &[]).unwrap();
+            assert_eq!(
+                port_poll_many(&mut g.cx(), &btable, port, 4).unwrap().len(),
+                1
+            );
+            channel_read(&mut g.cx(), &mut btable, r, 64, 0).unwrap();
         }
-        let n = g.take_notify();
-        g.recycle_notify(n);
+        let n = g.cx().take_notify();
+        g.cx().recycle_notify(n);
     }
     let reg2 = reg.clone();
     let (btable, _) = both(
@@ -787,10 +789,17 @@ fn unbind_model() {
         let mut g = reg.lock().unwrap();
         // (room in the port's slab for a hot packet whichever the order: two slots made and freed again, behind the binding's)
         for k in 0..2 {
-            port_queue(&mut g, &qtable, qport, k, [0; port_packet::PAYLOAD_BYTES]).unwrap();
+            port_queue(
+                &mut g.cx(),
+                &qtable,
+                qport,
+                k,
+                [0; port_packet::PAYLOAD_BYTES],
+            )
+            .unwrap();
         }
         port_bind_in(
-            &mut g,
+            &mut g.cx(),
             &btable,
             port,
             r,
@@ -799,10 +808,11 @@ fn unbind_model() {
             &mut Jobs::new(),
         )
         .unwrap();
-        let got = port_poll_many_in(&mut g, &qtable, qport, &mut Jobs::new(), 4, true).unwrap();
+        let got =
+            port_poll_many_in(&mut g.cx(), &qtable, qport, &mut Jobs::new(), 4, true).unwrap();
         assert_eq!(got.len(), 2, "the two packets taken");
-        let n = g.take_notify();
-        g.recycle_notify(n);
+        let n = g.cx().take_notify();
+        g.cx().recycle_notify(n);
     }
     let reg2 = reg.clone();
     let (btable, _) = both(
@@ -953,7 +963,7 @@ fn put_back_model() {
     let r = {
         let mut g = reg.lock().unwrap();
         port_bind_flags_in(
-            &mut g,
+            &mut g.cx(),
             &btable,
             port,
             r,
@@ -963,13 +973,13 @@ fn put_back_model() {
             &mut Jobs::new(),
         )
         .unwrap();
-        channel_write(&mut g, &mut wtable, w, b"y", &[]).unwrap();
+        channel_write(&mut g.cx(), &mut wtable, w, b"y", &[]).unwrap();
         // (a binding is made through a handle and ends with it: a handle of its own for the move, the binding's stays)
-        let d = btable.duplicate(&mut g, r, Rights::SAME).unwrap();
+        let d = btable.duplicate(&mut g.cx(), r, Rights::SAME).unwrap();
         let e = btable.remove_for_transfer(&mut *g, d).unwrap();
         let r2 = rtable.insert(&mut *g, e.obj, e.rights).unwrap();
-        let n = g.take_notify();
-        g.recycle_notify(n);
+        let n = g.cx().take_notify();
+        g.cx().recycle_notify(n);
         r2
     };
     let shared2 = shared.clone();
@@ -1054,7 +1064,14 @@ fn put_back_order_model() {
     {
         let mut g = reg.lock().unwrap();
         for key in [1u64, 2] {
-            port_queue(&mut g, &qtable, qport, key, [0; port_packet::PAYLOAD_BYTES]).unwrap();
+            port_queue(
+                &mut g.cx(),
+                &qtable,
+                qport,
+                key,
+                [0; port_packet::PAYLOAD_BYTES],
+            )
+            .unwrap();
         }
     }
     fn poll(

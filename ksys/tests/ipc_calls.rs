@@ -616,23 +616,24 @@ fn replace_wakes_the_waiters_of_the_old_handle_unless_the_negative_control_is_on
         let ev = w.ok(nr::EVENT_CREATE, [0; 6]).0.unwrap();
         // a thread waits for a signal that never comes, through the handle
         let obj = w.handles.get(abi::Handle(ev)).unwrap().obj;
-        w.objs.obs_admit(9).unwrap();
+        w.objs.cx().obs_admit(9).unwrap();
         let via = kcore::observe::Via {
             table: w.handles.id(),
             handle: ev,
         };
         assert!(w
             .objs
+            .cx()
             .obs_register(9, obj, kcore::observe::ObsKind::Mask(SIG0 as u32), via)
             .unwrap());
         w.ok(nr::HANDLE_REPLACE, [ev, SAME, 0, 0, 0, 0]);
-        let n = w.objs.take_notify();
+        let n = w.objs.cx().take_notify();
         assert_eq!(
             n.threads.to_vec(),
             if skip { vec![] } else { vec![9] },
             "skip_forced_touch = {skip}"
         );
-        w.objs.recycle_notify(n);
+        w.objs.cx().recycle_notify(n);
     }
 }
 

@@ -383,7 +383,7 @@ fn vmo_resolve(
     locked_state(|s| {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        let id = ipc::vmo_of(&s.objs, &p.handles, Handle(h), need).map_err(|e| (e, None, None))?;
+        let id = ipc::vmo_of(&s.reg, &p.handles, Handle(h), need).map_err(|e| (e, None, None))?;
         Ok((id, p.aspace.clone()))
     })
 }
@@ -395,7 +395,12 @@ fn vmo_resolve_rights(h: u64) -> Result<(u64, Rights), ReplyErr> {
     locked_state(|s| {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        ksys::vmo_and_rights(&s.objs, &p.handles, Handle(h)).map_err(|e| (e, None, None))
+        ksys::vmo_and_rights(
+            &kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            &p.handles,
+            Handle(h),
+        )
+        .map_err(|e| (e, None, None))
     })
 }
 
@@ -509,7 +514,7 @@ pub(super) fn stage_call_in(a: [u64; 6]) -> Option<ksys::Staged> {
 #[inline(never)]
 pub(super) fn finish_read(d: ksys::Deferred, lent: &mut Option<(u64, u64)>) -> Option<Reply> {
     if let Err(e) = copy_deferred(&d) {
-        locked_state(|s| ksys::deferred_abort(&mut s.objs, d));
+        locked_state(|s| ksys::deferred_abort(&mut s.objs(), d));
         return Some(Err((e, None, None)));
     }
     match locked_state(|s| commit_deferred(s, d, lent)) {
@@ -561,11 +566,17 @@ fn commit_deferred(
     lent: &mut Option<(u64, u64)>,
 ) -> ksys::Committed {
     let Ok(pid) = caller_pid(s) else {
-        ksys::deferred_abort(&mut s.objs, d);
+        ksys::deferred_abort(&mut s.objs(), d);
         return ksys::Committed::Done(fail(Status::BadState));
     };
     let _ht = super::htlocks::TableLocks::one(s, pid); // (the reader's table takes the handles: `HT` before `AS`)
-    let UserState { objs, procs, .. } = s;
+    let UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        procs,
+        ..
+    } = s;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     match procs.get_mut(&pid).filter(|p| p.killed.is_none()) {
         Some(p) => commit_deferred_in(objs, p, d, lent),
         None => {
@@ -652,7 +663,7 @@ fn hart_call(n: usize, a: [u64; 6]) -> Reply {
     locked_state(|s| -> Reply {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        ipc::resource_of(&s.objs, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
+        ipc::resource_of(&s.reg, &p.handles, Handle(a[0])).map_err(|e| (e, None, None))?;
         Ok((None, None))
     })?;
     if n == nr::SYSTEM_SUSPEND {
@@ -738,19 +749,19 @@ fn watch_call(handle: u64, add: bool) -> Reply {
 fn debug_stat_locked(s: &mut UserState, a: [u64; 6]) -> Reply {
     let me = caller_pid(s).map_err(|e| (e, None, None))?;
     let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-    ipc::debug_of(&s.objs, &p.handles, Handle(a[0]), Rights::INSPECT)
+    ipc::debug_of(&s.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
         .map_err(|e| (e, None, None))?;
     #[cfg(feature = "fault-alloc")]
     if let Some(v) = fault_alloc_stat(s, a) {
         return Ok((Some(v), None));
     }
     // 320 to 326 and 328 (KSC6): the collector's counters (the passes begun and the instructions retired by the thread and by creating calls short of room, the passes
-    // ended, the live objects, whether a pass runs or is asked for); 327 (test kernels, above): the object cap, set to `a2` unless that is below what is live and
+    // ended, the live objects, the references the dying lists owe: 326; 366 and 367, ORG1: the shells outstanding, whether a pass runs or is asked for); 327 (test kernels, above): the object cap, set to `a2` unless that is below what is live and
     // promised, and the cap it replaced answered (the cap is RAM / 4096), so a row can take a creating call to the cap with few objects
     Ok((Some(stat_or_collector(s, me, a)), None))
 }
 
-/// `debug_stat` 320 to 328 (KSC6), in a frame of their own: the collector's counters (`collector::stat`), and 327, which on test kernels and the release-suite kernel
+/// `debug_stat` 320 to 328, 366 and 367 (KSC6, ORG1), in a frame of their own: the collector's counters (`collector::stat`), and 327, which on test kernels and the release-suite kernel
 /// sets the object cap to `a[2]` unless that is below the live and promised objects and answers the cap it replaced (`a[2]` = 0 reads it). `None` for any other selector.
 #[inline(never)]
 fn stat_or_collector(s: &mut UserState, me: u64, a: [u64; 6]) -> u64 {
@@ -764,10 +775,10 @@ fn stat_or_collector(s: &mut UserState, me: u64, a: [u64; 6]) -> u64 {
 fn collector_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
     #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
     if a[1] == 327 {
-        let old = s.objs.cap();
-        if a[2] >= s.objs.live().saturating_add(s.objs.promised()) as u64 {
-            let ipc = s.objs.ipc_cap();
-            s.objs.set_caps(a[2] as usize, ipc);
+        let old = s.objs().cap();
+        if a[2] >= s.objs().live().saturating_add(s.objs().promised()) as u64 {
+            let ipc = s.objs().ipc_cap();
+            s.objs().set_caps(a[2] as usize, ipc);
         }
         return Some(old as u64);
     }
@@ -918,7 +929,7 @@ fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
         return None;
     }
     Some(
-        ipc::process_of(&s.objs, &p.handles, Handle(a[2]), Rights::NONE)
+        ipc::process_of(&s.reg, &p.handles, Handle(a[2]), Rights::NONE)
             .ok()
             .filter(|&(obj, pid, _, _)| s.procs.get(&pid).is_some_and(|q| q.obj == Some(obj)))
             .map_or(u64::MAX, |(_, pid, _, _)| pid),
@@ -932,7 +943,7 @@ fn process_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
 fn family_stat(s: &UserState, p: &ksys::Process, a: [u64; 6]) -> Option<u64> {
     Some(match a[1] {
         247 => crate::vmofam::family_spins(),
-        248 => ipc::vmo_of(&s.objs, &p.handles, Handle(a[2]), Rights::NONE)
+        248 => ipc::vmo_of(&s.reg, &p.handles, Handle(a[2]), Rights::NONE)
             .ok()
             .and_then(crate::vmofam::spins_of)
             .unwrap_or(u64::MAX),
@@ -1126,7 +1137,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // 148 (IOMMU7): where the vector of the caller's interrupt handle `a2` sends its notices (the fenced entry's target), as
     // (interrupt file << 16) | identity, or all ones for anything else
     if a[1] == 148 {
-        let at = crate::iommu::vector_route(&s.objs, &*p.handles, a[2]);
+        let at = crate::iommu::vector_route(&s.reg, &*p.handles, a[2]);
         return at.unwrap_or(u64::MAX);
     }
     // 216 to 218 (T284, test kernels and the release-suite kernel; a release kernel answers 0 and does nothing). 216: whether a pause of
@@ -1180,7 +1191,7 @@ fn debug_stat_value(s: &UserState, me: u64, a: [u64; 6]) -> u64 {
     // (`ObjectTable::sweep_epoch`), so a test can say how many sweeps a stretch of teardowns ran
     if a[1] == 231 {
         #[cfg(not(all(feature = "release", not(feature = "release-suite"))))]
-        return s.objs.sweep_epoch();
+        return s.reg.sweep_epoch();
         #[cfg(all(feature = "release", not(feature = "release-suite")))]
         return 0;
     }
@@ -1243,7 +1254,7 @@ fn fault_alloc_stat(s: &mut UserState, a: [u64; 6]) -> Option<u64> {
             return Some(0);
         }
         // 206: the registry's live objects
-        206 => return Some(s.objs.live() as u64),
+        206 => return Some(s.objs().live() as u64),
         // 204: the VMOs that exist, so a sweep can check a scenario leaves none behind
         204 => return Some(crate::vmofam::vmo_count()),
         _ => {}
@@ -1259,7 +1270,7 @@ fn debug_phys_of(a: [u64; 6]) -> Reply {
     let aspace = locked_state(|s| -> Result<_, ReplyErr> {
         let me = caller_pid(s).map_err(|e| (e, None, None))?;
         let p = s.procs.get(&me).ok_or((Status::BadState, None, None))?;
-        ipc::debug_of(&s.objs, &p.handles, Handle(a[0]), Rights::INSPECT)
+        ipc::debug_of(&s.reg, &p.handles, Handle(a[0]), Rights::INSPECT)
             .map_err(|e| (e, None, None))?;
         Ok(p.aspace.clone())
     })?;
@@ -2450,13 +2461,13 @@ fn room_restart(frame: &crate::trap::TrapFrame, n: usize) -> bool {
 fn room_decide(s: &mut UserState, r: &Reply) {
     let tid = thread::current();
     let refused = matches!(r, Err((Status::Quota | Status::NoMemory, _, _)));
-    let short = s.objs.take_short();
+    let short = s.objs().take_short();
     if !refused {
         s.room_waits.remove(&tid);
         return;
     }
     let mut w = s.room_waits.get(&tid).copied().unwrap_or_default();
-    w.wait = s.objs.room_step(&mut w, short) == kcore::object::RoomStep::Wait;
+    w.wait = s.objs().room_step(&mut w, short) == kcore::object::RoomStep::Wait;
     if !w.wait {
         s.room_waits.remove(&tid);
         return;
@@ -2482,7 +2493,7 @@ pub(super) fn dispatch(
     let (r, kick) = with_state(|s| {
         if creating {
             // (KSC6: a refusal an earlier call noted does not count for this one)
-            s.objs.clear_short();
+            s.objs().clear_short();
         }
         let r = dispatch_in(s, n, a, staged, out);
         if creating {
@@ -2527,12 +2538,14 @@ fn dispatch_in(
     // call changes the caller's table alone, which is taken through the record found below, not looked up again)
     let mut _ht = super::htlocks::TableLocks::of_call_or_mine(s, pid, n, &a);
     let UserState {
-        objs,
+        reg: objs_reg,
+        sec: objs_sec,
         procs,
         irq_owners,
         dtb_vmo,
         ..
     } = s;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let dtb = *dtb_vmo;
     let p: &mut ksys::Process = procs.get_mut(&pid).expect("process exists");
     if let super::htlocks::CallTables::Mine = _ht {
@@ -2606,7 +2619,7 @@ fn obj_section(
         n,
         a,
         &mut ksys::ObjCtx {
-            objs,
+            objs: objs.reborrow(),
             handles: ksys::Handles::new(&p.handles),
             job: p.job,
             faults: ksys_faults(),
@@ -2629,7 +2642,7 @@ fn ledger_section(
     let mut jobs = kmem::lazy_jobs();
     let mut ctx = ksys::JobCtx {
         o: ksys::ObjCtx {
-            objs,
+            objs: objs.reborrow(),
             handles: ksys::Handles::new(&p.handles),
             job: p.job,
             faults: ksys_faults(),
@@ -2667,7 +2680,7 @@ fn ksys_section_in(
 ) -> Option<Reply> {
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
-        objs,
+        objs: objs.reborrow(),
         handles: ksys::Handles::new(&p.handles),
         job: p.job,
         aspace: space,
@@ -2732,7 +2745,7 @@ fn timer_set_record(
     let mut space = ksys::Spaces::of_cell(&p.aspace);
     let mut mem = crate::vmofam::Session::call();
     let mut ctx = ksys::Ctx {
-        objs,
+        objs: objs.reborrow(),
         handles: ksys::Handles::new(&p.handles),
         job: p.job,
         aspace: &mut space,
@@ -3054,7 +3067,7 @@ fn debug_write_check(
     locked_state(|s| -> Result<_, Status> {
         let me = caller_pid(s)?;
         let p = s.procs.get(&me).ok_or(Status::BadState)?;
-        ipc::debug_of(&s.objs, &p.handles, Handle(a[0]), Rights::WRITE)?;
+        ipc::debug_of(&s.reg, &p.handles, Handle(a[0]), Rights::WRITE)?;
         let len = a[2] as usize;
         if len > MAX_DEBUG_WRITE {
             return Err(Status::TooBig);

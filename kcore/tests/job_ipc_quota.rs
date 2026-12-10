@@ -3,7 +3,7 @@
 use abi::status::Status;
 use abi::Handle;
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, Kobjs, Quota};
+use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Jobs, Limits, Resource, UNLIMITED};
 
 fn limits(objects: u64, ipc_bytes: u64) -> Limits {
@@ -15,14 +15,14 @@ fn limits(objects: u64, ipc_bytes: u64) -> Limits {
 }
 
 struct W {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
     jobs: Jobs,
 }
 
 fn world() -> W {
     W {
-        reg: Kobjs::new(),
+        reg: kcore::ipc::KOwned::new(),
         table: HandleTable::new(4000),
         jobs: Jobs::new(),
     }
@@ -31,15 +31,15 @@ fn world() -> W {
 impl W {
     fn channel(&mut self, job: JobId) -> Result<(Handle, Handle), Status> {
         let mut q = Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(job));
-        ipc::channel_create_in(&mut self.reg, &mut self.table, &mut q)
+        ipc::channel_create_in(&mut self.reg.cx(), &mut self.table, &mut q)
     }
     fn socket(&mut self, job: JobId) -> Result<(Handle, Handle), Status> {
         let mut q = Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(job));
-        ipc::socket_create_in(&mut self.reg, &mut self.table, &mut q)
+        ipc::socket_create_in(&mut self.reg.cx(), &mut self.table, &mut q)
     }
     fn send(&mut self, ch: Handle, n: usize) -> Result<(), Status> {
         ipc::channel_write_in(
-            &mut self.reg,
+            &mut self.reg.cx(),
             &mut self.table,
             ch,
             &vec![7u8; n],
@@ -48,8 +48,15 @@ impl W {
         )
     }
     fn recv(&mut self, ch: Handle) {
-        ipc::channel_read_in(&mut self.reg, &mut self.table, ch, 4096, 0, &mut self.jobs)
-            .expect("a message was queued");
+        ipc::channel_read_in(
+            &mut self.reg.cx(),
+            &mut self.table,
+            ch,
+            4096,
+            0,
+            &mut self.jobs,
+        )
+        .expect("a message was queued");
     }
     fn used(&self, job: JobId, r: Resource) -> u64 {
         self.jobs.usage(job).unwrap().get(r)
@@ -72,9 +79,9 @@ fn objects_are_counted_refused_at_the_limit_and_credited_when_destroyed() {
     );
     // one end closed: that object dies, its credit is applied by the next charging call, but one
     // object of room is not enough for a pair
-    w.table.close(&mut w.reg, a).unwrap();
+    w.table.close(&mut w.reg.cx(), a).unwrap();
     assert_eq!(w.channel(j).err(), Some(Status::Quota));
-    w.table.close(&mut w.reg, b).unwrap();
+    w.table.close(&mut w.reg.cx(), b).unwrap();
     assert!(
         w.channel(j).is_ok(),
         "room for a pair once both ends are gone"
@@ -98,9 +105,9 @@ fn another_jobs_objects_do_not_count_and_uncharged_objects_never_credit() {
         "50 objects elsewhere are not this job's"
     );
     // an uncharged object (the pure tests' convenience calls) is invisible to the ledger
-    let (u, v) = ipc::channel_create(&mut w.reg, &mut w.table).unwrap();
-    w.table.close(&mut w.reg, u).unwrap();
-    w.table.close(&mut w.reg, v).unwrap();
+    let (u, v) = ipc::channel_create(&mut w.reg.cx(), &mut w.table).unwrap();
+    w.table.close(&mut w.reg.cx(), u).unwrap();
+    w.table.close(&mut w.reg.cx(), v).unwrap();
     assert_eq!(w.used(small, Resource::Objects), 2);
 }
 
@@ -125,8 +132,8 @@ fn queued_channel_bytes_are_charged_to_the_endpoint_job_and_credited_on_read() {
     assert_eq!(w.used(j, Resource::IpcBytes), one * (sent - 1) as u64);
     assert!(w.send(tx, 100).is_ok());
     // destroying the receiving end gives back everything still queued in it
-    w.table.close(&mut w.reg, rx).unwrap();
-    w.table.close(&mut w.reg, tx).unwrap();
+    w.table.close(&mut w.reg.cx(), rx).unwrap();
+    w.table.close(&mut w.reg.cx(), tx).unwrap();
     assert_eq!(w.used(j, Resource::IpcBytes), 0);
     assert_eq!(w.used(j, Resource::Objects), 0);
 }
@@ -165,19 +172,19 @@ fn a_socket_write_takes_what_the_job_has_room_for() {
     let j = w.jobs.create(JobId::ROOT, limits(UNLIMITED, 1000)).unwrap();
     let (a, b) = w.socket(j).unwrap();
     let wr = |w: &mut W, n: usize| {
-        ipc::socket_write_in(&mut w.reg, &w.table, a, &vec![1u8; n], &mut w.jobs)
+        ipc::socket_write_in(&mut w.reg.cx(), &w.table, a, &vec![1u8; n], &mut w.jobs)
     };
     assert_eq!(wr(&mut w, 600), Ok(600));
     assert_eq!(wr(&mut w, 600), Ok(400), "clipped to the room left");
     assert_eq!(wr(&mut w, 1), Err(Status::Quota));
     assert_eq!(w.used(j, Resource::IpcBytes), 1000);
-    let got = ipc::socket_read_in(&mut w.reg, &w.table, b, 500, &mut w.jobs).unwrap();
+    let got = ipc::socket_read_in(&mut w.reg.cx(), &w.table, b, 500, &mut w.jobs).unwrap();
     assert_eq!(got.len(), 500);
     assert_eq!(w.used(j, Resource::IpcBytes), 500);
     assert_eq!(wr(&mut w, 800), Ok(500));
     // dropping both ends credits what was left in the buffer
-    w.table.close(&mut w.reg, a).unwrap();
-    w.table.close(&mut w.reg, b).unwrap();
+    w.table.close(&mut w.reg.cx(), a).unwrap();
+    w.table.close(&mut w.reg.cx(), b).unwrap();
     assert_eq!(w.used(j, Resource::IpcBytes), 0);
 }
 
@@ -214,12 +221,13 @@ fn random_operations_keep_the_ledger_equal_to_the_registrys_own_counts() {
             }
             3 if !chans.is_empty() => {
                 let (_, r) = chans[rnd(chans.len() as u64) as usize];
-                let _ = ipc::channel_read_in(&mut w.reg, &mut w.table, r, 4096, 0, &mut w.jobs);
+                let _ =
+                    ipc::channel_read_in(&mut w.reg.cx(), &mut w.table, r, 4096, 0, &mut w.jobs);
             }
             4 if !socks.is_empty() => {
                 let (a, _) = socks[rnd(socks.len() as u64) as usize];
                 let _ = ipc::socket_write_in(
-                    &mut w.reg,
+                    &mut w.reg.cx(),
                     &w.table,
                     a,
                     &vec![2u8; rnd(400) as usize],
@@ -228,33 +236,33 @@ fn random_operations_keep_the_ledger_equal_to_the_registrys_own_counts() {
             }
             5 if !socks.is_empty() => {
                 let (_, b) = socks[rnd(socks.len() as u64) as usize];
-                let _ = ipc::socket_read_in(&mut w.reg, &w.table, b, 300, &mut w.jobs);
+                let _ = ipc::socket_read_in(&mut w.reg.cx(), &w.table, b, 300, &mut w.jobs);
             }
             _ if !chans.is_empty() || !socks.is_empty() => {
                 if rnd(2) == 0 && !chans.is_empty() {
                     let (a, b) = chans.swap_remove(rnd(chans.len() as u64) as usize);
-                    let _ = w.table.close(&mut w.reg, a);
+                    let _ = w.table.close(&mut w.reg.cx(), a);
                     if rnd(2) == 0 {
-                        let _ = w.table.close(&mut w.reg, b);
+                        let _ = w.table.close(&mut w.reg.cx(), b);
                     } else {
                         chans.push((b, b)); // keep the other end around alone
                     }
                 } else if !socks.is_empty() {
                     let (a, b) = socks.swap_remove(rnd(socks.len() as u64) as usize);
-                    let _ = w.table.close(&mut w.reg, a);
-                    let _ = w.table.close(&mut w.reg, b);
+                    let _ = w.table.close(&mut w.reg.cx(), a);
+                    let _ = w.table.close(&mut w.reg.cx(), b);
                 }
             }
             _ => {}
         }
         assert_eq!(
             w.used(j, Resource::Objects),
-            w.reg.live() as u64,
+            w.reg.cx().live() as u64,
             "step {step}: objects"
         );
         assert_eq!(
             w.used(j, Resource::IpcBytes),
-            w.reg.meter() as u64,
+            w.reg.cx().meter() as u64,
             "step {step}: queued bytes"
         );
         assert!(w.used(j, Resource::Objects) <= 60 && w.used(j, Resource::IpcBytes) <= 3000);
@@ -264,11 +272,11 @@ fn random_operations_keep_the_ledger_equal_to_the_registrys_own_counts() {
 impl W {
     fn port(&mut self, job: JobId) -> Result<Handle, Status> {
         let mut q = Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(job));
-        ipc::port_create_in(&mut self.reg, &mut self.table, &mut q)
+        ipc::port_create_in(&mut self.reg.cx(), &mut self.table, &mut q)
     }
     fn event(&mut self, job: JobId) -> Result<Handle, Status> {
         let mut q = Quota::new(&mut self.jobs, kcore::job::Payer::unpoliced(job));
-        ipc::event_create_in(&mut self.reg, &mut self.table, &mut q)
+        ipc::event_create_in(&mut self.reg.cx(), &mut self.table, &mut q)
     }
 }
 
@@ -281,26 +289,36 @@ fn port_bindings_are_charged_to_the_ports_job() {
     let port = w.port(j).unwrap();
     let ev = w.event(j).unwrap();
     let mut bound = 0u64;
-    while ipc::port_bind_in(&mut w.reg, &w.table, port, ev, 1 << 3, bound, &mut w.jobs).is_ok() {
+    while ipc::port_bind_in(
+        &mut w.reg.cx(),
+        &w.table,
+        port,
+        ev,
+        1 << 3,
+        bound,
+        &mut w.jobs,
+    )
+    .is_ok()
+    {
         bound += 1;
         assert!(bound < 100, "the budget never applied");
     }
     assert_eq!(bound, 10, "320 bytes at 32 a binding");
     assert_eq!(w.used(j, Resource::IpcBytes), 320);
-    ipc::port_unbind_in(&mut w.reg, &w.table, port, 3, &mut w.jobs).unwrap();
+    ipc::port_unbind_in(&mut w.reg.cx(), &w.table, port, 3, &mut w.jobs).unwrap();
     assert_eq!(w.used(j, Resource::IpcBytes), 288);
     assert!(
-        ipc::port_bind_in(&mut w.reg, &w.table, port, ev, 1 << 3, 99, &mut w.jobs).is_ok(),
+        ipc::port_bind_in(&mut w.reg.cx(), &w.table, port, ev, 1 << 3, 99, &mut w.jobs).is_ok(),
         "room after an unbind"
     );
     // destroying the bound-to object prunes its bindings (and their charge) at the next look
-    w.table.close(&mut w.reg, ev).unwrap();
-    let _ = ipc::port_poll_in(&mut w.reg, &w.table, port, &mut w.jobs).unwrap();
+    w.table.close(&mut w.reg.cx(), ev).unwrap();
+    let _ = ipc::port_poll_in(&mut w.reg.cx(), &w.table, port, &mut w.jobs).unwrap();
     assert_eq!(w.used(j, Resource::IpcBytes), 0);
     // and a port that goes with bindings still on it gives them back
     let ev2 = w.event(j).unwrap();
-    ipc::port_bind_in(&mut w.reg, &w.table, port, ev2, 1 << 3, 1, &mut w.jobs).unwrap();
-    w.table.close(&mut w.reg, port).unwrap();
+    ipc::port_bind_in(&mut w.reg.cx(), &w.table, port, ev2, 1 << 3, 1, &mut w.jobs).unwrap();
+    w.table.close(&mut w.reg.cx(), port).unwrap();
     assert_eq!(w.used(j, Resource::IpcBytes), 0);
 }
 
@@ -314,8 +332,8 @@ fn a_charge_sees_the_credits_of_objects_closed_just_before_without_an_explicit_s
     assert!(w.send(tx2, 50).is_err(), "the job is full");
     // closing the first pair frees all of its queue; a write on the other pair, with nothing
     // created in between, must already see that room
-    w.table.close(&mut w.reg, tx).unwrap();
-    w.table.close(&mut w.reg, rx).unwrap();
+    w.table.close(&mut w.reg.cx(), tx).unwrap();
+    w.table.close(&mut w.reg.cx(), rx).unwrap();
     assert!(w.send(tx2, 50).is_ok(), "the write settled the old credits");
 }
 
@@ -329,23 +347,31 @@ fn swept_cycles_and_handles_in_flight_are_credited() {
     let (a, b) = w.channel(j).unwrap();
     let (c, d) = w.channel(j).unwrap();
     // a message that carries a handle costs its entry too, and the meter agrees with the ledger
-    ipc::channel_write_in(&mut w.reg, &mut w.table, a, &[1, 2, 3], &[c], &mut w.jobs).unwrap();
-    assert_eq!(w.used(j, Resource::IpcBytes), w.reg.meter() as u64);
+    ipc::channel_write_in(
+        &mut w.reg.cx(),
+        &mut w.table,
+        a,
+        &[1, 2, 3],
+        &[c],
+        &mut w.jobs,
+    )
+    .unwrap();
+    assert_eq!(w.used(j, Resource::IpcBytes), w.reg.cx().meter() as u64);
     assert!(
-        w.reg.meter() > 3 + 32,
+        w.reg.cx().meter() > 3 + 32,
         "the handle entry is part of the cost"
     );
     // a cycle: each pair's far end travels in the other's queue; then every handle is dropped
-    ipc::channel_write_in(&mut w.reg, &mut w.table, d, &[], &[b], &mut w.jobs).unwrap();
-    w.table.close(&mut w.reg, a).unwrap();
-    w.table.close(&mut w.reg, d).unwrap();
+    ipc::channel_write_in(&mut w.reg.cx(), &mut w.table, d, &[], &[b], &mut w.jobs).unwrap();
+    w.table.close(&mut w.reg.cx(), a).unwrap();
+    w.table.close(&mut w.reg.cx(), d).unwrap();
     let roots: Vec<_> = w.table.objects().collect();
     assert!(roots.is_empty());
-    let swept = w.reg.sweep(&roots);
+    let swept = w.reg.cx().sweep(&roots);
     assert!(swept >= 2, "the unreachable objects were destroyed");
-    assert_eq!(w.used(j, Resource::Objects), w.reg.live() as u64);
-    assert_eq!(w.used(j, Resource::IpcBytes), w.reg.meter() as u64);
-    assert_eq!(w.reg.live(), 0);
+    assert_eq!(w.used(j, Resource::Objects), w.reg.cx().live() as u64);
+    assert_eq!(w.used(j, Resource::IpcBytes), w.reg.cx().meter() as u64);
+    assert_eq!(w.reg.cx().live(), 0);
     assert_eq!(w.used(j, Resource::IpcBytes), 0);
     // the job record lives while credits are pending and goes with the last one
     w.jobs.release(j);

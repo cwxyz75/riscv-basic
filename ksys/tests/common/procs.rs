@@ -36,7 +36,7 @@ pub fn world(frames: usize) -> ProcWorld {
     // (the creator is process 1 and has its object, as every process does: its id is that object's koid, the first the registry issues)
     let mut creator = blank(&mut mm, &kernel, JobId::ROOT);
     let (_, obj, pid) = ipc::process_object_create_own_in(
-        &mut us.objs,
+        &mut us.objs(),
         creator.handles.held_mut(),
         false,
         &mut Quota::new(&mut jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
@@ -45,7 +45,7 @@ pub fn world(frames: usize) -> ProcWorld {
     assert_eq!(pid, 1);
     creator.obj = Some(obj);
     // (and counts in the root job's `direct`, as the kernel's loader counts its processes, JBO1)
-    ipc::job_direct_up(&mut us.objs, jobs.heads(), JobId::ROOT).unwrap();
+    ipc::job_direct_up(&mut us.objs(), jobs.heads(), JobId::ROOT).unwrap();
     ksys::put_process(&mut us.procs, pid, creator);
     ProcWorld {
         us,
@@ -70,6 +70,8 @@ pub fn blank(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> ksys::Proc
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,

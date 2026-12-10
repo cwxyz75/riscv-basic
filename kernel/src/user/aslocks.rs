@@ -78,7 +78,7 @@ impl AsLocks {
                 return AsLocks(all);
             }
         }
-        AsLocks::need(s, ksys::call_spaces(&s.objs, &s.procs, me, n, a))
+        AsLocks::need(s, ksys::call_spaces(&s.reg, &s.procs, me, n, a))
     }
 }
 

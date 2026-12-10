@@ -25,7 +25,7 @@ use iommucore::PhysMem64;
 use kcore::handle::HandleTable;
 use kcore::iodomain::*;
 use kcore::iovec::{Harts, MoveError, Moved, RState, Vectors};
-use kcore::ipc::{self, KObj, Kobjs, Quota, VectorRef};
+use kcore::ipc::{self, KObj, Quota, VectorRef};
 use kcore::job::{IoResource, JobId};
 use kcore::msiid::{MsiIds, Place, Route, Slot};
 use kcore::object::ObjId;
@@ -87,7 +87,7 @@ struct M<'m> {
     ids: MsiIds,
     vecs: Vectors,
     harts: MHarts,
-    objs: Kobjs,
+    objs: kcore::ipc::KOwned,
     table: HandleTable,
     doms: BTreeMap<u32, DomainId>,
     refs: BTreeMap<u32, RV>,
@@ -167,7 +167,9 @@ impl<'m> M<'m> {
                 expect.map(Route::Vector),
                 "the message is the signalled vector's"
             );
-            let fired = self.vecs.notice(&mut self.objs, &self.ids, self.w.mem, p);
+            let fired = self
+                .vecs
+                .notice(&mut self.objs.cx(), &self.ids, self.w.mem, p);
             let r = self.refs.get_mut(&expect.unwrap()).unwrap();
             assert!(r.armed, "a notice only while the file is enabled");
             assert_eq!(fired, Some(true), "an armed vector's notice fires it");
@@ -305,13 +307,13 @@ impl<'m> M<'m> {
             Ok(true)
         );
         let (h, obj) = ipc::vector_object_create_in(
-            &mut self.objs,
+            &mut self.objs.cx(),
             &mut self.table,
             v,
             &mut Quota::new(&mut self.w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
         )
         .unwrap();
-        assert!(self.vecs.attach(&mut self.objs, self.w.mem, v, obj));
+        assert!(self.vecs.attach(&mut self.objs.cx(), self.w.mem, v, obj));
         self.refs.insert(
             v.n,
             RV {
@@ -377,7 +379,7 @@ impl<'m> M<'m> {
 
     fn ack(&mut self, n: u32) {
         let r = self.refs[&n].clone();
-        let got = self.vecs.ack(&mut self.objs, self.w.mem, r.obj, r.v);
+        let got = self.vecs.ack(&mut self.objs.cx(), self.w.mem, r.obj, r.v);
         if r.dead || !r.fired {
             assert_eq!(got.map(|_| ()), Err(abi::status::Status::BadState));
             return;
@@ -399,8 +401,8 @@ impl<'m> M<'m> {
     /// with a message sent before the fence.
     fn close(&mut self, n: u32, stale: bool) {
         let r = self.refs.remove(&n).unwrap();
-        self.table.close(&mut self.objs, r.handle).unwrap();
-        for o in self.objs.take_cleanups() {
+        self.table.close(&mut self.objs.cx(), r.handle).unwrap();
+        for o in self.objs.cx().take_cleanups() {
             let KObj::Interrupt(i) = o else {
                 panic!("only vector objects die here")
             };
@@ -573,7 +575,7 @@ impl<'m> M<'m> {
             "identities held"
         );
         for r in self.refs.values() {
-            match self.objs.with_obj(r.obj, |o| match o {
+            match self.objs.reg.with_obj(r.obj, |o| match o {
                 KObj::Interrupt(i) => Some(i.fired),
                 _ => None,
             }) {
@@ -619,7 +621,7 @@ fn run(seed: u64, steps: usize) -> [u64; 3] {
             offline: [false; HARTS as usize],
             asked: BTreeSet::new(),
         },
-        objs: Kobjs::new(),
+        objs: kcore::ipc::KOwned::new(),
         table: HandleTable::new(100_000),
         doms: BTreeMap::new(),
         refs: BTreeMap::new(),
@@ -670,7 +672,7 @@ fn run(seed: u64, steps: usize) -> [u64; 3] {
             }
             65..=72 if n.is_some() => {
                 let x = n.unwrap();
-                let first = m.vecs.first_wait(&m.objs, m.refs[&x].obj);
+                let first = m.vecs.first_wait(&m.objs.reg, m.refs[&x].obj);
                 if first.is_some() || m.rng.chance(50) {
                     let stale = m.rng.chance(50);
                     if !m.refs[&x].dead {
@@ -720,7 +722,7 @@ fn run(seed: u64, steps: usize) -> [u64; 3] {
     assert_eq!((c.live, c.dead, c.leaked, c.used), (0, 0, 0, 0), "{c:?}");
     assert_eq!(m.ids.free_total(), free_ids);
     assert_eq!(m.w.mm.db.free_count(), frames0, "M3: every frame back");
-    assert_eq!(m.objs.live(), 0);
+    assert_eq!(m.objs.cx().live(), 0);
     assert_eq!(m.w.jobs.io_usage(JobId::ROOT, IoResource::Vectors), Some(0));
     [m.seen as u64, m.retargets, m.stale]
 }

@@ -118,7 +118,7 @@ pub fn process_create_publish(
     let job = built.payer.job();
     let h = publish(us, jobs, drop_table, me, built)?;
     // (the job and its ancestors have a process now: their NO_PROCESSES falls, T308)
-    ipc::sync_job_signals(&mut us.objs, jobs, job);
+    ipc::sync_job_signals(&mut us.objs(), jobs, job);
     Ok(h)
 }
 
@@ -136,7 +136,7 @@ fn charge_create(
     let creator = us.procs.get(&me).ok_or(Status::BadState)?;
     // (the job handle's checks, then the job's creation policy, AC4; nothing is charged before both, and the charges take the payer it gives, T329)
     let payer = crate::payer_admit(
-        &us.objs,
+        &us.reg,
         &creator.handles,
         creator.job,
         jobs,
@@ -144,16 +144,16 @@ fn charge_create(
     )?;
     let job = payer.job();
     // (JBO1: the process counts in its job from here; the caller's `HT` holds the handle, or the caller's own process holds its own job)
-    ipc::job_direct_up(&mut us.objs, jobs.heads(), job)?;
+    ipc::job_direct_up(&mut us.objs(), jobs.heads(), job)?;
     if let Err(e) = charge_process(jobs, job) {
-        ipc::job_direct_down(&mut us.objs, jobs.heads(), job);
+        ipc::job_direct_down(&mut us.objs(), jobs.heads(), job);
         return Err(e);
     }
     // (room in the index of the job's own processes, under the job's lock alone and before the memory locks (LGS3: `JOB` comes before `FRAME`):
     // the insert in `publish` allocates nothing, T335 F. Room left over by a creation refused later is room for the next)
     if jobs.at(|jl| jl.reserve_member(job)).is_err() {
         give_back(jobs, job);
-        ipc::job_direct_down(&mut us.objs, jobs.heads(), job);
+        ipc::job_direct_down(&mut us.objs(), jobs.heads(), job);
         return Err(Status::NoMemory);
     }
     Ok(payer)
@@ -188,7 +188,7 @@ pub fn process_create_unbuilt(
     heads: &kcore::jobhead::JobHeads,
     payer: kcore::job::Payer,
 ) {
-    ipc::job_direct_down(&mut us.objs, heads, payer.job());
+    ipc::job_direct_down(&mut us.objs(), heads, payer.job());
 }
 
 /// What `charge_create` charged, given back.
@@ -219,7 +219,7 @@ fn undo_publish(
     drop_table(table);
     give_back(jobs, job);
     // (JBO1: and its count in the job, holding no memory lock)
-    ipc::job_direct_down(&mut us.objs, jobs.heads(), job);
+    ipc::job_direct_down(&mut us.objs(), jobs.heads(), job);
 }
 
 /// The end of `process_create`: the process's object and the creator's handle to it, then the record armed with its address space and put in the
@@ -239,7 +239,13 @@ fn publish(
         record,
     } = built;
     let job = payer.job();
-    let UserState { objs, procs, .. } = us;
+    let UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        procs,
+        ..
+    } = us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let Some(creator) = procs.get_mut(&me) else {
         // (the creator is gone: everything `process_create` took goes back all the same, the clock and the cell included)
         undo_publish(us, drop_table, jobs, job, table, record);
@@ -335,6 +341,8 @@ fn make_record(
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,

@@ -107,7 +107,7 @@ fn shuttle_cell_reuse_is_never_torn() {
 /// A table with a directory the readers share, and the writer's side of it.
 #[cfg(shuttle)]
 struct Writer {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
 }
 
@@ -118,7 +118,7 @@ fn setup() -> (Arc<FixedDir>, Writer) {
     (
         dir,
         Writer {
-            reg: Kobjs::new(),
+            reg: kcore::ipc::KOwned::new(),
             table,
         },
     )
@@ -128,12 +128,15 @@ fn setup() -> (Arc<FixedDir>, Writer) {
 /// Returns the handles it made and what each was made with, as the table itself reports them.
 #[cfg(shuttle)]
 fn scenario(w: &mut Writer) -> [(abi::Handle, Entry); 3] {
-    let a = event_create(&mut w.reg, &mut w.table).unwrap();
+    let a = event_create(&mut w.reg.cx(), &mut w.table).unwrap();
     let ea = w.table.get(a).unwrap();
-    let d = w.table.duplicate(&mut w.reg, a, Rights::SIGNAL).unwrap();
+    let d = w
+        .table
+        .duplicate(&mut w.reg.cx(), a, Rights::SIGNAL)
+        .unwrap();
     let ed = w.table.get(d).unwrap();
-    w.table.close(&mut w.reg, a).unwrap();
-    let b = event_create(&mut w.reg, &mut w.table).unwrap();
+    w.table.close(&mut w.reg.cx(), a).unwrap();
+    let b = event_create(&mut w.reg.cx(), &mut w.table).unwrap();
     let eb = w.table.get(b).unwrap();
     [(a, ea), (d, ed), (b, eb)]
 }
@@ -225,7 +228,7 @@ fn table_and_cells_agree() {
     assert!(lookup_in(&*dir, a).is_err());
     assert_eq!(lookup_in(&*dir, d), Ok(ed));
     assert_eq!(lookup_in(&*dir, b), Ok(eb));
-    let r = w.table.replace(&mut w.reg, d, Rights::NONE).unwrap();
+    let r = w.table.replace(&mut w.reg.cx(), d, Rights::NONE).unwrap();
     assert!(lookup_in(&*dir, d).is_err());
     assert_eq!(lookup_in(&*dir, r), w.table.get(r));
 }

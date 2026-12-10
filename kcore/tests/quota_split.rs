@@ -10,7 +10,7 @@ use common::FakeMem;
 use kcore::aspace::{AddressSpace, RegionError, VmoError, Vmos};
 use kcore::frame::FrameDb;
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, Kobjs, Quota};
+use kcore::ipc::{self, Quota};
 use kcore::job::{JobError, JobId, Jobs, Limits, Resource, MAX_JOBS};
 use kcore::pagetable::{PageTable, Perms};
 use kcore::Mm;
@@ -100,7 +100,8 @@ fn pages_a_commit_over_the_job_limit_is_quota_and_over_the_free_frames_no_memory
 
 #[test]
 fn objects_the_job_limit_is_quota_and_the_object_cap_no_memory() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut table = HandleTable::new(4000);
     let mut jobs = Jobs::new();
     let j = job_with(&mut jobs, |l| l.objects = 2);
@@ -130,7 +131,8 @@ fn objects_the_job_limit_is_quota_and_the_object_cap_no_memory() {
 fn kernel_bytes_a_job_without_room_is_quota() {
     // (the kernel-byte limit is an eighth of the page limit in bytes: no page, no room for an object body; the machine side of kernel
     // bytes is the frames, `pages_...` above and the allocation-failure sweep)
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut table = HandleTable::new(4000);
     let mut jobs = Jobs::new();
     let j = job_with(&mut jobs, |l| l.pages = 0);
@@ -144,7 +146,8 @@ fn kernel_bytes_a_job_without_room_is_quota() {
 
 #[test]
 fn ipc_bytes_the_job_limit_is_quota_and_the_system_budget_no_memory() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut table = HandleTable::new(4000);
     let mut jobs = Jobs::new();
     let j = job_with(&mut jobs, |l| l.ipc_bytes = 100);
@@ -152,9 +155,10 @@ fn ipc_bytes_the_job_limit_is_quota_and_the_system_budget_no_memory() {
         let mut q = Quota::new(&mut jobs, kcore::job::Payer::unpoliced(j));
         ipc::channel_create_in(&mut reg, &mut table, &mut q).unwrap()
     };
-    let send = |reg: &mut Kobjs, table: &mut HandleTable, jobs: &mut Jobs, n: usize| {
-        ipc::channel_write_in(reg, table, a, &vec![1u8; n], &[], jobs)
-    };
+    let send =
+        |reg: &mut kcore::ipc::Kobjs<'_>, table: &mut HandleTable, jobs: &mut Jobs, n: usize| {
+            ipc::channel_write_in(reg, table, a, &vec![1u8; n], &[], jobs)
+        };
     assert_eq!(
         send(&mut reg, &mut table, &mut jobs, 4000),
         Err(Status::Quota),
@@ -176,7 +180,8 @@ fn ipc_bytes_the_job_limit_is_quota_and_the_system_budget_no_memory() {
 
 #[test]
 fn handles_a_full_table_is_quota() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut table = HandleTable::new(2);
     let mut jobs = Jobs::new();
     let mut q = Quota::uncharged(&mut jobs);

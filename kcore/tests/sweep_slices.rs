@@ -10,10 +10,14 @@ use abi::rights::Rights;
 use abi::Handle;
 use common::Rng;
 use kcore::handle::HandleTable;
-use kcore::ipc::{channel_create, channel_read, channel_write, event_create, Kobjs};
+use kcore::ipc::{channel_create, channel_read, channel_write, event_create};
 use kcore::object::{Object, SweepStep};
 
-fn assert_reachable_is_alive(reg: &Kobjs, tables: &[&HandleTable], ctx: &str) {
+fn assert_reachable_is_alive(
+    reg: &kcore::object::Registry<kcore::ipc::KObj>,
+    tables: &[&HandleTable],
+    ctx: &str,
+) {
     let mut work: Vec<_> = tables.iter().flat_map(|t| t.objects()).collect();
     let mut seen = std::collections::BTreeSet::new();
     while let Some(id) = work.pop() {
@@ -31,7 +35,8 @@ fn assert_reachable_is_alive(reg: &Kobjs, tables: &[&HandleTable], ctx: &str) {
 fn nothing_reachable_is_freed_and_every_cycle_is_between_two_sweeps() {
     for seed in 1..=60u64 {
         let mut rng = Rng::new(seed);
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let mut tables = [HandleTable::new(300), HandleTable::new(300)];
         // the tables whose roots a pending sweep has yet to shade (T206)
         let mut unscanned: Vec<usize> = Vec::new();
@@ -186,7 +191,8 @@ fn nothing_reachable_is_freed_and_every_cycle_is_between_two_sweeps() {
 #[test]
 fn an_object_made_while_a_sweep_runs_is_born_marked() {
     use kcore::ipc::KObj;
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     assert!(reg.sweep_begin(&[]));
     // made during marking, with no handle at all: only the birth mark keeps it from being freed as unreachable
     let id = reg.create(KObj::Vmo(0));
@@ -206,7 +212,8 @@ fn an_object_made_while_a_sweep_runs_is_born_marked() {
 #[test]
 fn a_handle_in_flight_shaded_through_shared_keeps_its_object() {
     for shade in [true, false] {
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         let mut t = HandleTable::new(8);
         let ev = event_create(&mut reg, &mut t).unwrap();
         let id = t.objects().next().unwrap();
@@ -244,7 +251,8 @@ fn a_handle_in_flight_shaded_through_shared_keeps_its_object() {
 fn a_close_that_frees_a_chain_is_paid_in_bounded_slices() {
     for with_sweep in [false, true] {
         let n = 10_000;
-        let mut reg = Kobjs::new();
+        let mut own_reg = kcore::ipc::KOwned::new();
+        let mut reg = own_reg.cx();
         reg.set_caps(4 * n, abi::limits::MAX_IPC_BYTES);
         let mut t = HandleTable::new(16);
         let mut next: Option<(Handle, Handle)> = None;
@@ -292,6 +300,11 @@ fn a_close_that_frees_a_chain_is_paid_in_bounded_slices() {
             "{calls} calls for a chain of {created}"
         );
         assert_eq!(reg.live(), 0);
+        assert_eq!(
+            reg.dying_owed(),
+            (0, 0),
+            "the leak oracle: nothing owed after the chain is paid"
+        );
     }
 }
 
@@ -306,7 +319,7 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
     use std::sync::{Arc, Barrier, Mutex};
 
     // (the object lock, the two tables' locks, and the lock-free views of the tables)
-    let objs = Arc::new(Mutex::new(Kobjs::new()));
+    let objs = Arc::new(Mutex::new(kcore::ipc::KOwned::new()));
     let dirs = [Arc::new(FixedDir::new(8)), Arc::new(FixedDir::new(8))];
     let tables = [
         Arc::new(Mutex::new(HandleTable::with_dir(
@@ -325,17 +338,17 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
     let far = {
         let mut reg = objs.lock().unwrap();
         let mut t1 = tables[1].lock().unwrap();
-        let (near, far) = channel_create(&mut reg, &mut t1).unwrap();
-        let ev = event_create(&mut reg, &mut t1).unwrap();
-        channel_write(&mut reg, &mut t1, near, b"", &[ev]).unwrap();
-        let e = t1.remove_for_transfer(&mut *reg, far).unwrap();
+        let (near, far) = channel_create(&mut reg.cx(), &mut t1).unwrap();
+        let ev = event_create(&mut reg.cx(), &mut t1).unwrap();
+        channel_write(&mut reg.cx(), &mut t1, near, b"", &[ev]).unwrap();
+        let e = t1.remove_for_transfer(&mut reg.cx(), far).unwrap();
         let mut t0 = tables[0].lock().unwrap();
         t0.insert(&mut *reg, e.obj, e.rights).unwrap()
     };
     // a sweep that begins now: its roots are shaded a table at a time
     {
         let mut reg = objs.lock().unwrap();
-        assert!(reg.sweep_begin_pending());
+        assert!(reg.cx().sweep_begin_pending());
     }
     let (scanned, read) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
     let reader = {
@@ -345,7 +358,8 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
             scanned.wait(); // (table 0's roots are shaded)
             let mut reg = objs.lock().unwrap();
             let mut t0 = tables[0].lock().unwrap();
-            let got = channel_read(&mut reg, &mut t0, far, 16, 8).expect("a message is queued");
+            let got =
+                channel_read(&mut reg.cx(), &mut t0, far, 16, 8).expect("a message is queued");
             assert_eq!(got.handles.len(), 1);
             drop(t0);
             drop(reg);
@@ -358,7 +372,7 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
         let mut reg = objs.lock().unwrap();
         let t0 = tables[0].lock().unwrap();
         for o in t0.objects_in(0, t0.slot_count()) {
-            reg.shade(o);
+            reg.cx().shade(o);
         }
     }
     scanned.wait();
@@ -368,17 +382,17 @@ fn a_handle_inserted_under_another_harts_slice_keeps_its_object() {
         let mut reg = objs.lock().unwrap();
         let t1 = tables[1].lock().unwrap();
         for o in t1.objects_in(0, t1.slot_count()) {
-            reg.shade(o);
+            reg.cx().shade(o);
         }
         drop(t1);
-        reg.sweep_roots_done();
-        while let SweepStep::More = reg.sweep_step(1) {}
+        reg.cx().sweep_roots_done();
+        while let SweepStep::More = reg.cx().sweep_step(1) {}
         // (the event is held by the handle the reader inserted: alive, and found with no lock)
         let t0 = tables[0].lock().unwrap();
-        assert_reachable_is_alive(&reg, &[&t0], "after the sweep");
+        assert_reachable_is_alive(&reg.reg, &[&t0], "after the sweep");
         let e = lookup_in(&*dirs[0], moved).expect("the inserted handle is published");
         assert!(
-            reg.is_alive(e.obj),
+            reg.cx().is_alive(e.obj),
             "the event the inserted handle names was freed"
         );
     }

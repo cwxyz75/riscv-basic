@@ -61,7 +61,7 @@ pub const BASE: u64 = 0x1_0000;
 pub const RO: u64 = 0x20_0000;
 
 pub struct World {
-    pub objs: Kobjs,
+    pub objs: kcore::ipc::KOwned,
     pub handles: HandleTable,
     pub mm: Mm<FakeMem>,
     pub vmos: Vmos,
@@ -173,7 +173,7 @@ impl World {
     /// The commit of a deferred read, alone. `None`: moved (socket bytes).
     pub fn commit(&mut self, d: ksys::Deferred) -> Option<Reply> {
         match ksys::deferred_commit(
-            &mut self.objs,
+            &mut self.objs.cx(),
             &mut self.handles,
             &mut self.aspace,
             &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -186,7 +186,7 @@ impl World {
     }
     /// A deferred read ended with nothing taken (its copy failed, or its caller was killed).
     pub fn abort(&mut self, d: ksys::Deferred) {
-        ksys::deferred_abort(&mut self.objs, d);
+        ksys::deferred_abort(&mut self.objs.cx(), d);
     }
     /// The call as the kernel runs a big message call: its bytes copied in beforehand (`staged`), its copy-out left to the caller (`defer_out`).
     pub fn call_split(
@@ -199,7 +199,7 @@ impl World {
         // (the kernel's order, `trap.rs`, T304: the calls that touch no memory over the handles alone, then the ledger's calls over the ledger
         // alone, then everything else over the whole machine)
         if let Some(r) = narrow_call(
-            &mut self.objs,
+            self.objs.cx(),
             &mut self.handles,
             self.job,
             self.faults,
@@ -219,7 +219,7 @@ impl World {
             let r = ksys::object_get_info_in(
                 &a,
                 &mut ksys::InfoCtx {
-                    objs: &mut self.objs,
+                    objs: self.objs.cx(),
                     handles: &self.handles,
                     procs: &procs,
                     mem: &mut kcore::vmofam::Single::new(
@@ -235,7 +235,7 @@ impl World {
             return (Some(r), None);
         }
         let mut c = Ctx {
-            objs: &mut self.objs,
+            objs: self.objs.cx(),
             handles: ksys::Handles::exclusive(&mut self.handles),
             job: self.job,
             aspace: &mut self.aspace,
@@ -331,7 +331,7 @@ impl World {
             abi::Handle(h),
             topic,
             &mut ksys::InfoCtx {
-                objs: &mut self.objs,
+                objs: self.objs.cx(),
                 handles: &self.handles,
                 procs: &procs,
                 mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
@@ -388,7 +388,7 @@ pub fn job_pair_of(r: &abi::info::JobInfo, which: u64) -> (Option<u64>, Option<u
 /// `Mm`, no `Vmos` and no address space is in reach here. `None`: not one of them (the call over memory; a staged write is always one).
 #[allow(clippy::too_many_arguments)]
 pub fn narrow_call(
-    objs: &mut Kobjs,
+    objs: Kobjs<'_>,
     handles: &mut HandleTable,
     job: JobId,
     faults: Faults,
@@ -417,7 +417,7 @@ pub fn narrow_call(
 /// What the kernel does after a call: free what died (a VMO's pages, a job's ledger record) and sweep what nothing can reach.
 pub fn cleanup(w: &mut World) {
     cleanup_keep(w);
-    drain_answer(&mut w.objs);
+    drain_answer(&mut w.objs.cx());
 }
 
 /// The answer a section collected (the threads to wake, the ports that changed), taken and given back: what the kernel does at the end of every section.
@@ -432,7 +432,7 @@ pub fn drain_answer(objs: &mut kcore::ipc::Kobjs) -> Vec<u64> {
 pub fn cleanup_keep(w: &mut World) {
     for round in 0..3 {
         let mut any = false;
-        while let Some(o) = w.objs.take_cleanup() {
+        while let Some(o) = w.objs.cx().take_cleanup() {
             any = true;
             match o {
                 KObj::Vmo(id) => {
@@ -440,7 +440,7 @@ pub fn cleanup_keep(w: &mut World) {
                 }
                 KObj::Job(j) => {
                     assert!(
-                    ipc::job_object_gone(&mut w.objs, &mut w.jobs, &j).is_none(),
+                    ipc::job_object_gone(&mut w.objs.cx(), &mut w.jobs, &j).is_none(),
                     "no exception channel in this world (JBO2: the end would be the destroyer's to close)"
                 );
                 }
@@ -463,7 +463,7 @@ pub fn cleanup_keep(w: &mut World) {
                 .objects()
                 .chain(w.jobs.heads().held_objects())
                 .collect();
-            w.objs.sweep(&roots);
+            w.objs.cx().sweep(&roots);
         }
     }
 }
@@ -608,9 +608,9 @@ pub fn frame_accounting(w: &World) -> Result<(), String> {
 
 /// After every handle is closed and the sweep has run, nothing may be left.
 pub fn baseline(w: &mut World) -> Result<(), String> {
-    w.handles.drain(&mut w.objs);
+    w.handles.drain(&mut w.objs.cx());
     cleanup(w);
-    w.objs.sweep(&[]);
+    w.objs.cx().sweep(&[]);
     cleanup(w);
     if w.objs.live() != 0 {
         return Err(format!(

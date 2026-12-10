@@ -8,11 +8,12 @@ use abi::status::Status;
 use abi::{limits, Handle};
 use common::{Rng, SEEDS, STEPS};
 use kcore::handle::HandleTable;
-use kcore::ipc::{self, Kobjs};
+use kcore::ipc::{self};
 
 fn run(seed: u64) {
     let mut rng = Rng::new(seed);
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut table = HandleTable::new(64);
     let (x, y) = ipc::channel_create(&mut reg, &mut table).unwrap();
     // model of the queue y reads (what x writes)
@@ -102,10 +103,11 @@ fn writable_is_room_for_a_maximum_message() {
 /// messages are not WRITABLE however small.
 #[test]
 fn the_threshold_edges() {
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut table = HandleTable::new(64);
     let (x, _y) = ipc::channel_create(&mut reg, &mut table).unwrap();
-    let w = |reg: &Kobjs, table: &HandleTable| {
+    let w = |reg: &kcore::object::Registry<kcore::ipc::KObj>, table: &HandleTable| {
         ipc::signals_of(reg, table, x).unwrap() & signals::WRITABLE != 0
     };
     let big = vec![0u8; limits::MAX_MSG_BYTES];

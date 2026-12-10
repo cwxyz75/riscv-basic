@@ -58,7 +58,7 @@ struct Waiter {
 
 /// What the object lock covers.
 struct Objects {
-    reg: Kobjs,
+    reg: kcore::ipc::KOwned,
     table: HandleTable,
     event: ObjId,
     h: [Handle; 2],
@@ -113,7 +113,11 @@ fn waiter(w: Arc<World>, i: usize) {
             let mut g = g;
             let v = via(&g, i);
             let ev = g.event;
-            let _ = g.reg.obs_register(tid, ev, ObsKind::Mask(mask), v).unwrap();
+            let _ = g
+                .reg
+                .cx()
+                .obs_register(tid, ev, ObsKind::Mask(mask), v)
+                .unwrap();
         } else {
             let mut g = w.objs.lock().unwrap();
             if ended(&g, i) {
@@ -122,7 +126,11 @@ fn waiter(w: Arc<World>, i: usize) {
             t.park.prepare();
             let v = via(&g, i);
             let ev = g.event;
-            assert!(g.reg.obs_register(tid, ev, ObsKind::Mask(mask), v).unwrap());
+            assert!(g
+                .reg
+                .cx()
+                .obs_register(tid, ev, ObsKind::Mask(mask), v)
+                .unwrap());
         }
         // (the lock is let go: the thread goes to sleep) steps 6 to 8
         let blocked = {
@@ -148,7 +156,7 @@ fn waiter(w: Arc<World>, i: usize) {
         }
         // the wait ended (or was woken for nothing): leave the list if still in it, and look again
         t.park.cancel();
-        w.objs.lock().unwrap().reg.obs_forget(tid);
+        w.objs.lock().unwrap().reg.cx().obs_forget(tid);
     }
 }
 
@@ -174,7 +182,7 @@ fn finished(w: &World) {
 
 /// Take what the section collected, in the section (the value leaves with it; the wakes are made, and the answer given back, later).
 fn answer(o: &mut Objects) -> Notify {
-    o.reg.take_notify()
+    o.reg.cx().take_notify()
 }
 
 /// After the section: wake the threads the answer names, then give the answer back in a section of its own (another changer may have run between).
@@ -182,7 +190,7 @@ fn act(w: &World, n: Notify) {
     let ids: Vec<u64> = n.threads.iter().copied().collect();
     wake(w, &ids);
     let mut g = w.objs.lock().unwrap();
-    g.reg.recycle_notify(n);
+    g.reg.cx().recycle_notify(n);
     assert_eq!(g.reg.obs_lost(), 0, "a wake found no room in the answer");
 }
 
@@ -191,10 +199,10 @@ fn mutator(w: Arc<World>) {
         {
             let mut g = w.objs.lock().unwrap();
             let Objects { reg, table, h, .. } = &mut *g;
-            event_signal(reg, table, h[0], 0, BIT_SET).unwrap();
+            event_signal(&mut reg.cx(), table, h[0], 0, BIT_SET).unwrap();
             // (the answer is dropped with the section)
             let n = answer(&mut g);
-            g.reg.recycle_notify(n);
+            g.reg.cx().recycle_notify(n);
         }
         thread::yield_now();
         // the wake is decided from what is still listed, after the section: the section took the waiter off its list
@@ -213,7 +221,7 @@ fn mutator(w: Arc<World>) {
         let n = {
             let mut g = w.objs.lock().unwrap();
             let Objects { reg, table, h, .. } = &mut *g;
-            event_signal(reg, table, h[0], 0, BIT_SET).unwrap();
+            event_signal(&mut reg.cx(), table, h[0], 0, BIT_SET).unwrap();
             answer(&mut g)
         };
         act(&w, n);
@@ -225,7 +233,7 @@ fn closer(w: Arc<World>) {
     let n = {
         let mut g = w.objs.lock().unwrap();
         let Objects { reg, table, h, .. } = &mut *g;
-        table.close(reg, h[1]).unwrap();
+        table.close(&mut reg.cx(), h[1]).unwrap();
         answer(&mut g)
     };
     act(&w, n);
@@ -233,14 +241,14 @@ fn closer(w: Arc<World>) {
 }
 
 fn model(v: Variant) {
-    let mut reg = Kobjs::new();
-    reg.obs_enable().unwrap();
+    let mut reg = kcore::ipc::KOwned::new();
+    reg.cx().obs_enable().unwrap();
     let mut table = HandleTable::new(8);
-    let h0 = event_create(&mut reg, &mut table).unwrap();
-    let h1 = table.duplicate(&mut reg, h0, Rights::SAME).unwrap();
+    let h0 = event_create(&mut reg.cx(), &mut table).unwrap();
+    let h1 = table.duplicate(&mut reg.cx(), h0, Rights::SAME).unwrap();
     let event = table.get(h0).unwrap().obj;
-    reg.obs_admit(1).unwrap();
-    reg.obs_admit(2).unwrap();
+    reg.cx().obs_admit(1).unwrap();
+    reg.cx().obs_admit(2).unwrap();
     let w = Arc::new(World {
         w: [
             Waiter {

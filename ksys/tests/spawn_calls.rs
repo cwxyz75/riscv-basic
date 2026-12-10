@@ -33,6 +33,8 @@ fn process(mm: &mut Mm<FakeMem>, kernel: &PageTable, job: JobId) -> Process {
         entry: 0,
         arg: 0,
         exit_code: None,
+        teardown_deferred: false,
+        teardown_next: None,
         kernel_end: None,
         exc_channel: None,
         start_sp: 0,
@@ -96,7 +98,7 @@ fn world() -> W {
         .unwrap();
     let p = us.procs.get_mut(&1).unwrap();
     let (h, _) = ipc::process_object_create_in(
-        &mut us.objs,
+        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
         p.handles.held_mut(),
         2,
         false,
@@ -256,7 +258,11 @@ fn the_error_rows_in_order() {
             .unwrap()
             .handles
             .held_mut()
-            .duplicate(&mut w.us.objs, abi::Handle(w.ph), Rights::INSPECT)
+            .duplicate(
+                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                abi::Handle(w.ph),
+                Rights::INSPECT,
+            )
             .unwrap();
     w.record(r);
     assert_eq!(
@@ -428,7 +434,13 @@ fn a_full_handle_table_refuses_with_quota_and_charges_nothing() {
     let mut w = world();
     let mut held = Vec::new();
     {
-        let ksys::UserState { objs, procs, .. } = &mut w.us;
+        let ksys::UserState {
+            reg: objs_reg,
+            sec: objs_sec,
+            procs,
+            ..
+        } = &mut w.us;
+        let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         let p = procs.get_mut(&1).unwrap();
         while let Ok(h) = kcore::ipc::event_create(objs, p.handles.held_mut()) {
             held.push(h);
@@ -439,7 +451,13 @@ fn a_full_handle_table_refuses_with_quota_and_charges_nothing() {
     assert_eq!(w.spawn(plain).map(|_| ()), Err(Status::Quota));
     assert_eq!(w.us.procs[&2].threads_alive(), 0, "nothing was started");
     assert_eq!(w.threads_charged(JobId::ROOT), 0, "nothing was charged");
-    let ksys::UserState { objs, procs, .. } = &mut w.us;
+    let ksys::UserState {
+        reg: objs_reg,
+        sec: objs_sec,
+        procs,
+        ..
+    } = &mut w.us;
+    let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let p = procs.get_mut(&1).unwrap();
     p.handles
         .held_mut()
@@ -463,7 +481,7 @@ fn a_suspended_thread_is_made_with_its_object_stopped_and_a_register_image() {
     // the object says SUSPENDED from the start, and the image is the entry, the stack and the argument (a1 is filled with the tid later)
     let obj = s.obj.unwrap();
     assert_eq!(
-        ipc::signals_of_object(&w.us.objs, obj).unwrap() & signals::SUSPENDED,
+        ipc::signals_of_object(&w.us.reg, obj).unwrap() & signals::SUSPENDED,
         signals::SUSPENDED
     );
     let image = s.image.as_ref().unwrap();
@@ -486,7 +504,7 @@ fn a_suspended_thread_is_made_with_its_object_stopped_and_a_register_image() {
     let (tid, wake) = ksys::thread_resume(&mut w.us, 1, 5, s.handle).unwrap();
     assert_eq!((tid, wake), (77, true));
     assert_eq!(
-        ipc::signals_of_object(&w.us.objs, obj).unwrap() & signals::SUSPENDED,
+        ipc::signals_of_object(&w.us.reg, obj).unwrap() & signals::SUSPENDED,
         0
     );
     assert_eq!(
@@ -1056,7 +1074,12 @@ fn a_spawn_reads_its_record_holding_the_callers_space_then_holds_the_targets_alo
         "the record section holds the caller's space alone"
     );
     drop(own);
-    let t = ksys::spawn_target(&w.us.objs, &w.us.procs, 1, a[0]);
+    let t = ksys::spawn_target(
+        &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        &w.us.procs,
+        1,
+        a[0],
+    );
     assert_eq!(t, Some(2), "the handle resolved to the target first");
     let mut target = ksys::Spaces::one(&w.us.procs, 2);
     assert_eq!(

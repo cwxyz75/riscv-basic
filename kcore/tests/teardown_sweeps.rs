@@ -10,7 +10,7 @@
 mod common;
 use common::Rng;
 use kcore::handle::HandleTable;
-use kcore::ipc::{channel_create, channel_write, event_create, Kobjs};
+use kcore::ipc::{channel_create, channel_write, event_create};
 use kcore::object::{ObjId, SweepStep};
 
 /// One dying process's teardown.
@@ -26,7 +26,7 @@ struct Actor {
     done: bool,
 }
 
-fn dying_process(reg: &mut Kobjs) -> Actor {
+fn dying_process(reg: &mut kcore::ipc::Kobjs<'_>) -> Actor {
     let mut table = HandleTable::new(64);
     let (a, b) = channel_create(reg, &mut table).unwrap();
     let (c, d) = channel_create(reg, &mut table).unwrap();
@@ -51,7 +51,8 @@ fn dying_process(reg: &mut Kobjs) -> Actor {
 /// Run `n` teardowns to the end, interleaved by `rng`; `shared` picks the protocol. Returns the number of sweeps begun.
 fn run(seed: u64, n: usize, shared: bool) -> u64 {
     let mut rng = Rng::new(seed);
-    let mut reg = Kobjs::new();
+    let mut own_reg = kcore::ipc::KOwned::new();
+    let mut reg = own_reg.cx();
     let mut living = HandleTable::new(64);
     let (keep_a, _keep_b) = channel_create(&mut reg, &mut living).unwrap();
     let _ = keep_a;

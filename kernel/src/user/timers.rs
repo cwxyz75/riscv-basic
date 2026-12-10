@@ -94,7 +94,7 @@ pub fn tick(hart: usize, now: u64) {
     let n =
         super::wake::with_irq_view(|v| ipc::timers_raise_in(v, popped, now)).unwrap_or_else(|| {
             crate::bkl::in_trap(|| {
-                with_state(|s| ipc::timers_raise_settled(&mut s.objs, popped, now))
+                with_state(|s| ipc::timers_raise_settled(&mut s.objs(), popped, now))
             })
         });
     if n > 0 {
@@ -115,7 +115,7 @@ pub static TICK_RAISES: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 /// their waiters woken in the same section; a full batch means more may be due, and the hart's hit is raised again so that its next event is now.
 pub fn cpu_tick(hart: usize) {
     // (the work of no thread: not charged to the thread the hart runs, `debug_stat` 348)
-    let n = crate::bkl::in_trap_uncharged(|| with_state(|s| ipc::cpu_timers_expire(&mut s.objs)));
+    let n = crate::bkl::in_trap_uncharged(|| with_state(|s| ipc::cpu_timers_expire(&mut s.objs())));
     if n > 0 {
         crate::percpu::hart(hart)
             .timer_fired
@@ -140,7 +140,7 @@ pub fn evacuate(from: usize) -> usize {
         return 0; // (the last online hart cannot go offline: nothing to do)
     };
     let left =
-        crate::bkl::ensure(|| with_state(|s| ipc::timers_migrate(&s.objs, from, to, BUDGET)));
+        crate::bkl::ensure(|| with_state(|s| ipc::timers_migrate(&s.objs(), from, to, BUDGET)));
     crate::smp::send_ipi(to, crate::percpu::IPI_RESCHED);
     left
 }
@@ -156,7 +156,12 @@ pub mod probe {
         let env = crate::thread::timer_env(abi::syscall::TIMER_CREATE);
         locked_state(|s| {
             with_quota(kcore::job::Payer::unpoliced(JobId::ROOT), |q| {
-                ipc::timer_create_in(&mut s.objs, &mut s.ktable, &env, q)
+                ipc::timer_create_in(
+                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    &mut s.ktable,
+                    &env,
+                    q,
+                )
             })
         })
     }
@@ -176,7 +181,15 @@ pub mod probe {
                 period,
                 slack: Some(0),
             };
-            locked_state(|s| ipc::timer_set_in(&mut s.objs, &s.ktable, t, &env, (spec, 0)))?;
+            locked_state(|s| {
+                ipc::timer_set_in(
+                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    &s.ktable,
+                    t,
+                    &env,
+                    (spec, 0),
+                )
+            })?;
             crate::thread::program_timer();
             Ok(env.hart)
         })
@@ -200,7 +213,15 @@ pub mod probe {
                 period: 0,
                 slack: Some(0),
             };
-            locked_state(|s| ipc::timer_set_cpu_in(&mut s.objs, &s.ktable, t, spec, subject))?;
+            locked_state(|s| {
+                ipc::timer_set_cpu_in(
+                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    &s.ktable,
+                    t,
+                    spec,
+                    subject,
+                )
+            })?;
             crate::thread::timer_call_done();
             Ok(())
         })
@@ -210,7 +231,14 @@ pub mod probe {
     pub fn take(t: Handle) -> Result<u64, abi::status::Status> {
         crate::irq::off(|| {
             let env = crate::thread::timer_env(abi::syscall::TIMER_TAKE);
-            let n = locked_state(|s| ipc::timer_take_in(&mut s.objs, &s.ktable, t, &env))?;
+            let n = locked_state(|s| {
+                ipc::timer_take_in(
+                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    &s.ktable,
+                    t,
+                    &env,
+                )
+            })?;
             crate::thread::program_timer();
             Ok(n)
         })
@@ -220,7 +248,7 @@ pub mod probe {
     pub fn homed_on(t: Handle) -> Option<usize> {
         locked_state(|s| {
             let (_, hart) = ipc::resolve_with(
-                &s.objs,
+                &s.reg,
                 &s.ktable,
                 t,
                 Some(abi::info::kind::TIMER),
@@ -238,7 +266,7 @@ pub mod probe {
     /// Is `t` signalled?
     pub fn signalled(t: Handle) -> bool {
         locked_state(|s| {
-            ipc::signals_of(&s.objs, &s.ktable, t).is_ok_and(|v| v & abi::signals::SIGNALED != 0)
+            ipc::signals_of(&s.reg, &s.ktable, t).is_ok_and(|v| v & abi::signals::SIGNALED != 0)
         })
     }
 

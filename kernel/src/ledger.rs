@@ -388,7 +388,7 @@ fn set_commit_limit(t: &Terms) {
 
 /// The memory-pressure level and its inputs (T320, OD236 (4)): the job ledger notes the free commit in it at every charge and credit, the leaf allocator
 /// the free frames above [`reserve`] at every change of its count, each a store of one word. `kernel::user::wake` brings the pressure objects up to date
-/// with its level at the end of the next critical section (`user::collect_wakes`).
+/// with its level at the end of the next critical section (`user::call_end`).
 pub static PRESSURE: kcore::pressure::PressureCell = kcore::pressure::PressureCell::new();
 
 /// The kernel's reserve, set by [`init`] (`debug_stat` 236).
