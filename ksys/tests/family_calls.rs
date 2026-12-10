@@ -139,7 +139,7 @@ impl FW {
     }
     /// What the kernel does after a call: the VMOs whose last handle went are released, each in its family.
     fn cleanup(&mut self) {
-        for o in self.objs.drain_dead() {
+        for o in self.objs.take_cleanups() {
             if let KObj::Vmo(id) = o {
                 let mut acc = self.fams.access(&mut self.mm, &mut self.jobs);
                 let f = acc.fam(id);

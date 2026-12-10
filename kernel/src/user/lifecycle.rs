@@ -212,7 +212,7 @@ pub(super) fn teardown(pid: u64) -> i32 {
     // destruction under the object lock (step 1: the device is blocked at once, its mappings' holds keep the VMOs' pages); the device worker ends it (ODV1)
     crate::chaos::point(crate::chaos::Point::Teardown);
     dying::note(pid, dying::Stage::Iommu);
-    super::wake::cleanup_dead();
+    super::wake::pay_dying();
     dying::note(pid, dying::Stage::Memory);
     teardown_memory(pid, process);
     dying::done(pid);
@@ -386,13 +386,15 @@ pub(super) fn teardown_objects(process: &mut Process) {
                 if let Some(end) = process.exc_channel.take() {
                     let _ = s.ktable.close_bounded(&mut s.objs, end);
                 }
-                // (the process's handles were drained: a job exception channel it held the user end of is reaped now)
-                ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
                 return Some(s.objs.sweep_epoch());
             }
             None
         });
+        // (ORG1: what the slice released is on this thread's dying list: paid here, a slice at a time, with no lock held, and a job exception channel
+        // whose user end the slice freed has its kernel end reaped)
+        super::wake::pay_dying();
         if let Some(mark) = done {
+            super::wake::reap_dead_peers();
             break mark;
         }
         irq::window(); // (T206: interrupts are taken between the slices)
@@ -404,19 +406,6 @@ pub(super) fn teardown_objects(process: &mut Process) {
     // freed after this process is gone, which is garbage's nature: nothing can reach it.
     if !leaves_nothing && locked_state(|s| s.objs.request_pass_after(mark)) {
         super::collector::kick();
-    }
-    // (T206: what this drain's releases left owed (and any a pass's freeing left that the collector has not paid yet) is paid before the process is over, a bounded slice per critical section; a job exception channel whose
-    // user end those slices freed has its kernel end reaped then, and what that leaves owed is paid the same way)
-    loop {
-        while locked_state(|s| !s.objs.release_step(kcore::object::RELEASE_UNITS)) {
-            irq::window();
-        }
-        if !locked_state(|s| {
-            ksys::exception::reap_closed_job_channels(s, &mut kmem::lazy_jobs());
-            s.objs.owed() > 0
-        }) {
-            break;
-        }
     }
     // 3. what the process printed and did not end with a newline (its object is TERMINATED at the end of the teardown, after its memory and its
     // job's credits: `teardown_end`, T308)

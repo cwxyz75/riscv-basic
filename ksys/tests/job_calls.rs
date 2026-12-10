@@ -804,7 +804,7 @@ fn close_in(w: &mut common::procs::ProcWorld, h: u64) {
             .close(&mut w.us.objs, abi::Handle(h))
             .unwrap();
     }
-    for dead in w.us.objs.drain_dead() {
+    for dead in w.us.objs.take_cleanups() {
         if let kcore::ipc::KObj::Job(j) = dead {
             ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j);
         }

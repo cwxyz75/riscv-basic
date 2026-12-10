@@ -106,7 +106,7 @@ impl W {
             .close(&mut self.us.objs, Handle(pager))
             .unwrap();
         let mut bodies = Vec::new();
-        for obj in self.us.objs.drain_dead() {
+        for obj in self.us.objs.take_cleanups() {
             if let ipc::KObj::Pager(b) = obj {
                 bodies.push(b);
             }
@@ -922,11 +922,11 @@ fn a_writeback_begin_holds_no_space_and_protects_the_mappers_one_at_a_time() {
     }
 }
 
-/// KSC4: the pagers whose request channel lost its reader are found from the registry's log of destroyed peers, not by a look at every pager. The index
-/// (`closed_pagers_indexed`) must equal the scan it replaced (`closed_pagers_scan`) after every step of a random run of creating pagers, closing a
-/// channel's user end, destroying a pager and reaping.
+/// KSC4, ORG1: the pagers whose request channel lost its reader are found when the registry's count of destroyed peers says some died (`dead_peers_take`), not
+/// by a look at every pager at every call. After every step of a random run of creating pagers, closing a channel's user end, destroying a pager and
+/// reaping, a pager the scan (`closed_pagers_scan`) finds is a death the count has not given up yet: it is never 0 while the scan finds one.
 #[test]
-fn the_index_of_dead_pager_channels_equals_the_scan_after_random_operations() {
+fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
     let mut w = world();
     // (pager ids count from 1 in creation order: the vector's index plus one)
     let mut made = vec![(w.pager, w.chan)];
@@ -979,15 +979,17 @@ fn the_index_of_dead_pager_channels_equals_the_scan_after_random_operations() {
                 assert!(closed_pagers_scan(&w.us).is_empty());
             }
         }
-        assert_eq!(
-            closed_pagers_indexed(&w.us),
-            closed_pagers_scan(&w.us),
-            "step {step}: the index is the scan"
-        );
+        if !closed_pagers_scan(&w.us).is_empty() {
+            assert_ne!(
+                w.us.objs
+                    .shared()
+                    .dead_peers_pending(kcore::object::CLOSE_PAGER),
+                0,
+                "step {step}: a dead channel and the count says nothing"
+            );
+        }
     }
     assert!(reaped > 3, "the run reaped some pagers ({reaped})");
-    // (the watch room: every armed watch has its place in the log, so logging never overflowed)
-    assert!(!w.us.objs.closed_overflow_take(kcore::object::CLOSE_PAGER));
 }
 
 /// OSP4 part 2 (charge-then-publish): a pager's death undoes a swap area's I/O in a memory section (`kcore::swap::die`, which keeps the family,

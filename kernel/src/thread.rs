@@ -179,6 +179,12 @@ pub struct ThreadRec {
     /// wait by it with no look in the registry's map, `user::hot`). `u32::MAX`: not admitted. `Relaxed`: the value is the thread's own, and the retire writes it
     /// after the thread can make no call.
     obs_rec: AtomicU32,
+    /// The list of destructions the thread's call has begun and not finished (ORG1, `kcore::dying::Dying`: head, ready, mask), kept between its sections: **the thread's
+    /// own**, read and written only by the thread itself (a section installs it into the registry when it opens and takes it out when it ends, `user::with_state`),
+    /// so no hart reads another thread's list. `Relaxed`: the switch orders one hart's write before the next hart's read.
+    dying: [AtomicU32; 3],
+    /// The thread is inside `user::wake::pay_dying` (its cleanups run with no lock: one that pays again is a no-op, and the outer loop pays what it left).
+    paying: core::sync::atomic::AtomicBool,
     /// The addresses of the thread's saved FP and vector copies (0: none), published by the locked paths of `fp` that make, replace or drop them, for the
     /// lock-free return that loads one (OSP4 part 3, `kcore::fp::claim_quiet`). Stored with `Release` by `set_fp_bufs`, loaded with `Acquire` by the switch that
     /// runs the thread.
@@ -255,6 +261,12 @@ impl ThreadRec {
             user: UnsafeCell::new(None),
             user_pid: AtomicU64::new(0),
             obs_rec: AtomicU32::new(u32::MAX),
+            paying: core::sync::atomic::AtomicBool::new(false),
+            dying: [
+                AtomicU32::new(kcore::object::NIL),
+                AtomicU32::new(kcore::object::NIL),
+                AtomicU32::new(0),
+            ],
             fp_bufs: [AtomicUsize::new(0), AtomicUsize::new(0)],
             user_name: [
                 AtomicU64::new(0),
@@ -562,6 +574,49 @@ pub fn running_fp_bufs() -> [usize; 2] {
         h.run_fp_bufs[0].load(Ordering::Relaxed),
         h.run_fp_bufs[1].load(Ordering::Relaxed),
     ]
+}
+
+/// The running thread's list of destructions (ORG1; no lock): empty for a hart that runs no thread record yet (boot).
+pub fn dying_get() -> kcore::dying::Dying {
+    let was = irq::save_and_disable();
+    let d = running_rec_opt().map_or(kcore::dying::Dying::new(), |r| {
+        kcore::dying::Dying::from_words([
+            r.dying[0].load(Ordering::Relaxed),
+            r.dying[1].load(Ordering::Relaxed),
+            r.dying[2].load(Ordering::Relaxed),
+        ])
+    });
+    irq::restore(was);
+    d
+}
+
+/// Store the running thread's list of destructions (`dying_get`). A hart that runs no record keeps nothing: the list was empty (boot).
+pub fn dying_put(d: kcore::dying::Dying) {
+    let was = irq::save_and_disable();
+    if let Some(r) = running_rec_opt() {
+        let w = d.to_words();
+        for (cell, v) in r.dying.iter().zip(w) {
+            cell.store(v, Ordering::Relaxed);
+        }
+    }
+    irq::restore(was);
+}
+
+/// Enter the payment of the running thread's dying list: false if the thread is paying already (further up its stack).
+pub fn paying_enter() -> bool {
+    let was = irq::save_and_disable();
+    let ok = running_rec_opt().is_some_and(|r| !r.paying.swap(true, Ordering::Relaxed));
+    irq::restore(was);
+    ok
+}
+
+/// Leave the payment (`paying_enter`).
+pub fn paying_leave() {
+    let was = irq::save_and_disable();
+    if let Some(r) = running_rec_opt() {
+        r.paying.store(false, Ordering::Relaxed);
+    }
+    irq::restore(was);
 }
 
 /// Thread `tid`'s cached observer record (`None`: not admitted; no lock).
@@ -2979,7 +3034,7 @@ fn lock_path_stat(which: u64) -> u64 {
         342 => crate::user::obj_shared().map_or(0, |s| s.cells().chunks() as u64),
         343 => crate::fp::SLOW_SAVES.load(Relaxed),
         344 => crate::user::SLOW_RETURNS.load(Relaxed),
-        345 => crate::user::QUIET_NOTIFIES.load(Relaxed),
+        345 => 0, // (ORG1 deleted the quiet-notify counter: a call has no cleaning to skip)
         346 => crate::user::timers::TICK_RAISES.load(Relaxed),
         356 => crate::user::QUIET_FALLBACKS_AFTER_SLEEP.load(Relaxed),
         _ => 0,

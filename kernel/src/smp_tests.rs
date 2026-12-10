@@ -706,7 +706,7 @@ fn device_worker_census() -> Result<(), String> {
     Ok(())
 }
 
-/// ORG5: the wrappers of the census paths for the shared work every call can run (`object_cleanup`'s around `notify_held`, `thread_end`'s around the deferred teardowns)
+/// ORG5: the wrappers of the census paths for the shared work every call can run (`object_cleanup`'s around `pay_dying`, `thread_end`'s around the deferred teardowns)
 /// count the take of the object lock on their own path and put the tag back. This thread takes the tag 200 (a call's stand-in) and runs each with nothing to do: after
 /// each, the hart's tag is 200 again, the take is on the wrapper's path, and none is on 200. (`fp_slow`'s and the slow return's wrappers run only at a trap's entry and
 /// return from user mode: the suite's `incidental_work_has_its_own_paths` reaches them; `leave`'s runs to the thread's end and puts nothing back.)
@@ -717,7 +717,7 @@ fn census_paths_restore_the_tag() -> Result<(), String> {
     census_wrapper_restores_the_tag(
         "object_cleanup",
         crate::census::path::OBJECT_CLEANUP,
-        crate::user::notify_cleaning,
+        crate::user::pay_dying_for_test,
     )?;
     census_wrapper_restores_the_tag(
         "thread_end",

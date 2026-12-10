@@ -96,6 +96,7 @@ fn a_freed_slot_waits_for_the_epoch_and_is_reused_only_after_it() {
     let (mut reg, d) = deferred();
     let a = reg.create(KObj::Vmo(1));
     reg.release(a);
+    drop(reg.take_cleanups());
     assert!(!reg.is_alive(a), "the object is gone at once");
     assert_eq!(d.waiting(), [index(a) as u32], "its slot is retired");
     assert_eq!(reg.live(), 0);
@@ -123,6 +124,7 @@ fn with_no_epoch_a_freed_slot_is_reused_at_once() {
     let mut reg = Kobjs::new();
     let a = reg.create(KObj::Vmo(1));
     reg.release(a);
+    drop(reg.take_cleanups());
     let b = reg.create(KObj::Vmo(2));
     assert_eq!(index(a), index(b));
     assert!(!reg.is_alive(a));
@@ -134,6 +136,7 @@ fn a_sweep_that_frees_an_object_retires_its_slot_too() {
     let a = reg.create(KObj::Vmo(1));
     // (no handle holds it: the sweep finds it unreachable)
     assert_eq!(reg.sweep(&[]), 1);
+    drop(reg.take_cleanups());
     assert!(!reg.is_alive(a));
     assert_eq!(d.waiting(), [index(a) as u32]);
 }
@@ -148,6 +151,7 @@ fn slots_waiting_for_the_epoch_do_not_stop_creations() {
         assert!(reg.stashed() >= 1, "a slot is stashed for the creation");
         let id = reg.create(KObj::Vmo(round));
         reg.release(id);
+        drop(reg.take_cleanups());
     }
     assert_eq!(d.waiting().len(), 300);
     d.pass_epoch();
@@ -188,6 +192,7 @@ fn a_lock_free_creation_makes_a_live_object_with_a_new_koid() {
     assert_eq!(reg.refs(b), Some(1));
     // its destruction is the registry's as any other's
     reg.release(b);
+    drop(reg.take_cleanups());
     assert!(!reg.is_alive(b));
     assert_eq!(reg.live(), 1);
 }
@@ -270,6 +275,7 @@ fn a_slot_never_used_starts_at_the_first_generation_and_a_reused_one_keeps_its_o
     let a = reg.create(KObj::Vmo(1));
     assert_eq!(a.to_words()[1], 100, "a fresh slot");
     reg.release(a);
+    drop(reg.take_cleanups());
     reg.set_first_generation(500);
     let b = reg.create(KObj::Vmo(2));
     assert_eq!(index(b), index(a));

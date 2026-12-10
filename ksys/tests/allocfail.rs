@@ -373,8 +373,7 @@ fn armed_cleanup(w: &mut World) {
         roots.extend(w.jobs.heads().held_objects());
         w.objs.sweep(&roots);
     }
-    let mut dead = w.objs.drain_dead();
-    for o in dead.drain_all() {
+    while let Some(o) = w.objs.take_cleanup() {
         match o {
             kcore::ipc::KObj::Vmo(id) => {
                 let _ = w.vmos.release(&mut w.mm, &mut w.jobs, id);
@@ -388,7 +387,6 @@ fn armed_cleanup(w: &mut World) {
             _ => {}
         }
     }
-    w.objs.recycle(dead);
     let n = w.objs.take_notify();
     w.objs.recycle_notify(n);
 }
@@ -719,11 +717,9 @@ impl PW {
     /// What the kernel does at the end of every syscall, armed like the call: hand the dead to their cleanup.
     fn cleanup(&mut self) {
         for _ in 0..3 {
-            let mut dead = self.objs.drain_dead();
-            if dead.is_empty() {
-                break;
-            }
-            for o in dead.drain_all() {
+            let mut any = false;
+            while let Some(o) = self.objs.take_cleanup() {
+                any = true;
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
@@ -737,7 +733,9 @@ impl PW {
                     _ => {}
                 }
             }
-            self.objs.recycle(dead);
+            if !any {
+                break;
+            }
         }
         let n = self.objs.take_notify();
         self.objs.recycle_notify(n);
@@ -1046,11 +1044,9 @@ fn uworld(created: bool) -> UW {
 impl UW {
     fn cleanup(&mut self) {
         for _ in 0..3 {
-            let mut dead = self.us.objs.drain_dead();
-            if dead.is_empty() {
-                break;
-            }
-            for o in dead.drain_all() {
+            let mut any = false;
+            while let Some(o) = self.us.objs.take_cleanup() {
+                any = true;
                 match o {
                     kcore::ipc::KObj::Vmo(id) => {
                         let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
@@ -1061,7 +1057,9 @@ impl UW {
                     _ => {}
                 }
             }
-            self.us.objs.recycle(dead);
+            if !any {
+                break;
+            }
         }
         let n = self.us.objs.take_notify();
         self.us.objs.recycle_notify(n);
@@ -1643,13 +1641,11 @@ fn uscenarios() -> Vec<UScenario> {
                 p.handles.held_mut().close(&mut w.us.objs, h).unwrap();
                 (
                     |w, _| {
-                        let mut dead = w.us.objs.drain_dead();
-                        for o in dead.drain_all() {
+                        while let Some(o) = w.us.objs.take_cleanup() {
                             if let kcore::ipc::KObj::Job(j) = o {
                                 ksys::job_object_destroyed(&mut w.us, &mut w.jobs, &j);
                             }
                         }
-                        w.us.objs.recycle(dead);
                         if w.jobs.heads().any_channel()
                             || w.jobs.heads().obj(kcore::job::JobId::ROOT).is_some()
                         {
@@ -1827,9 +1823,8 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
         .held_mut()
         .close(&mut w.us.objs, abi::Handle(pager))
         .unwrap();
-    let mut dead = w.us.objs.drain_dead();
     let mut body = None;
-    for o in dead.drain_all() {
+    while let Some(o) = w.us.objs.take_cleanup() {
         match o {
             kcore::ipc::KObj::Pager(b) => body = Some(b),
             kcore::ipc::KObj::Vmo(id) => {
@@ -1839,7 +1834,6 @@ fn pager_close(w: &mut UW) -> kcore::ipc::PagerObj {
             _ => {}
         }
     }
-    w.us.objs.recycle(dead);
     body.expect("the pager's object went")
 }
 

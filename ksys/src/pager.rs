@@ -635,50 +635,17 @@ fn end_closed(us: &UserState, o: kcore::object::ObjId) -> bool {
     ipc::pager_end(&us.objs, o).is_some_and(|h| ipc::channel_peer_closed(&us.objs, &us.ktable, h))
 }
 
-/// The pagers the index names (the registry's log of destroyed request-channel peers), kept only where the entry is not stale: the pagers
-/// `closed_pagers_scan` finds, if the index is whole (the tests compare the two).
-pub fn closed_pagers_indexed(us: &UserState) -> Vec<u64> {
-    let mut v: Vec<u64> = us
-        .objs
-        .closed_pending(kcore::object::CLOSE_PAGER)
-        .iter()
-        .map(|&(_, tag)| tag)
-        .filter(|p| pager_is_closed(us, *p))
-        .collect();
-    v.sort_unstable();
-    v.dedup();
-    v
-}
-
-/// Is pager `p` alive with a request channel that has lost its reader?
-fn pager_is_closed(us: &UserState, p: u64) -> bool {
-    us.pagers.object(p).is_some_and(|o| end_closed(us, o))
-}
-
-/// The next pager whose request channel the index says has lost its reader (`scan`: the log lost an entry, so look at every pager). A stale entry (the pager is
-/// gone) is skipped.
-fn next_closed_pager(us: &mut UserState, scan: bool) -> Option<u64> {
-    if scan {
-        return us
-            .pagers
-            .live()
-            .find(|&(_, o)| end_closed(us, o))
-            .map(|(p, _)| p);
-    }
-    while let Some((_, tag)) = us.objs.closed_take(kcore::object::CLOSE_PAGER) {
-        if pager_is_closed(us, tag) {
-            return Some(tag);
-        }
-    }
-    None
-}
-
 /// The request channel of a pager lost its reader (its user end's last handle went): the pager is dead and every wait for its pages fails.
-/// The kernel calls this after objects were destroyed. KSC4: the pagers come from the registry's log of destroyed peers, so a notify costs what the
-/// pagers that died cost (one test of an empty log otherwise), not a look at every pager's channel.
+/// The kernel calls this after objects were destroyed. ORG1: the registry counts the deaths of watched peers (`Shared::dead_peers_take`), so a notify costs
+/// one swap when none died, and a look at every pager's channel (as `closed_pagers_scan`) when some did.
 pub fn reap_closed_channels<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAccess<M>) {
-    let scan = us.objs.closed_overflow_take(kcore::object::CLOSE_PAGER);
-    while let Some(p) = next_closed_pager(us, scan) {
+    if us.objs.shared().dead_peers_take(kcore::object::CLOSE_PAGER) == 0 {
+        return;
+    }
+    // (one at a time, so that no list is made: this runs where nothing may be refused)
+    loop {
+        let found = us.pagers.live().find(|&(_, o)| end_closed(us, o));
+        let Some((p, _)) = found else { return };
         pager_gone(us, mem, p);
     }
 }

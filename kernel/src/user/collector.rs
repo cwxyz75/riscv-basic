@@ -171,9 +171,16 @@ pub(super) fn refused_in_section(
 
 /// Is a pass running or asked for? (The end-of-suite checks and the suite's waits.)
 pub fn busy() -> bool {
-    locked_state(|s| {
-        s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0 || s.objs.leaks_unswept()
-    })
+    locked_state(|s| s.objs.sweep_active() || s.objs.pass_wanted())
+}
+
+/// The slices of dying lists the collector and creating calls' rounds paid (`debug_stat` 334), on this hart.
+fn off_path(slices: u64) {
+    crate::irq::off(|| {
+        crate::percpu::this()
+            .slices_off_path
+            .fetch_add(slices, Ordering::Relaxed)
+    });
 }
 
 /// Count one unit of work done by the collector (`by_caller` false) or by a creating call's round.
@@ -202,7 +209,7 @@ fn main(_: usize) {
     loop {
         // (the look and the registration of the sleep are one step against any waker: `wait_deadline_private` prepares to block first, then looks)
         thread::wait_deadline_private(
-            || with_state(|s| s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0),
+            || with_state(|s| s.objs.sweep_active() || s.objs.pass_wanted()),
             u64::MAX,
         );
         let before = crate::arch::instret();
@@ -222,11 +229,11 @@ fn main(_: usize) {
             Ordering::Relaxed,
         );
         count(unit, false);
-        if matches!(unit, ksys::Unit::Slice(_) | ksys::Unit::Release) {
-            // (what a unit destroyed: the pages of a VMO, a process whose last handle was in a cycle, the waiters of the peers it closed; the answer the observers gave
-            // is taken at the end of the section, `bkl::unlock`)
-            notify();
-        }
+        // (ORG1: what the unit destroyed is on the collector's own dying list: its references paid in slices, the cleanups (the pages of a VMO, a process whose
+        // last handle was in a cycle) done with no lock held, the reaps of the peers it closed; the answer the observers gave is taken at the end of the section,
+        // `bkl::unlock`)
+        off_path(super::wake::pay_dying());
+        notify();
         // (KW1: a preemption point between two units)
         irq::window();
     }
@@ -237,8 +244,15 @@ fn main(_: usize) {
 pub fn help() {
     let unit = locked_state(|s| with_pass(|p| s.help_unit(p, SLICE_BUDGET)));
     count(unit, true);
+    // (ORG1: what the round destroyed is on this thread's list: paid here, by the caller whose round it was)
+    off_path(super::wake::pay_dying());
     // (the collector is asked as well: on another hart it runs the pass beside the call)
     kick();
+}
+
+/// A per-hart counter summed over every started hart (no lock: plain words written by their own hart).
+fn sum_harts(f: impl Fn(&crate::percpu::PerHart) -> u64) -> u64 {
+    (0..crate::percpu::count()).fold(0u64, |a, i| a.wrapping_add(f(crate::percpu::hart(i))))
 }
 
 /// `debug_stat` 320 to 326 and 328 to 331: the passes begun by the collector (320) and by creating calls (321), the slices run by each (322, 323), the passes that ended (324) and
@@ -253,15 +267,15 @@ pub fn stat(s: &UserState, which: u64) -> Option<u64> {
         324 => PASSES_ENDED.load(Ordering::Relaxed),
         325 => s.objs.live() as u64,
         // 326: 1 while a pass runs or is asked for
-        326 => u64::from(s.objs.sweep_active() || s.objs.pass_wanted() || s.objs.owed() > 0),
+        326 => u64::from(s.objs.sweep_active() || s.objs.pass_wanted()),
         328 => INSTRET_BY_COLLECTOR.load(Ordering::Relaxed),
         329 => REFUSAL_ASKS.load(Ordering::Relaxed),
         330 => LIFTS.load(Ordering::Relaxed),
         331 => PRESSURE_ASKS.load(Ordering::Relaxed),
         // 333 and 334: the slices of owed references paid since boot by anyone, and the part of them paid by the collector and creating calls' rounds (the rest are
         // the loops of `handle_close`, exits and teardowns)
-        333 => s.objs.slices_paid(),
-        334 => s.off_path_slices,
+        333 => sum_harts(|h| h.slices_paid.load(Ordering::Relaxed)),
+        334 => sum_harts(|h| h.slices_off_path.load(Ordering::Relaxed)),
         _ => return None,
     })
 }

@@ -192,9 +192,28 @@ pub(crate) fn with_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
     #[cfg(debug_assertions)]
     let _one = StateOpen::enter();
     let s = state();
+    install_dying(s);
     let r = f(s);
+    remove_dying(s);
     epoch_safe_point();
     r
+}
+
+/// The section opens: the running thread's own list of destructions (`kcore::dying`, ORG1) goes into the registry for the section, so the references the
+/// section releases are the thread's to pay and no other call's (`Registry::install_dying`).
+#[inline]
+fn install_dying(s: &mut UserState) {
+    let prev = s.objs.install_dying(thread::dying_get());
+    debug_assert!(
+        prev.is_empty(),
+        "a section opened with a list of destructions installed: another call's was left in the registry"
+    );
+}
+
+/// The section ends: the list goes back to the thread (the registry holds the empty one between sections).
+#[inline]
+fn remove_dying(s: &mut UserState) {
+    thread::dying_put(s.objs.install_dying(kcore::dying::Dying::new()));
 }
 
 /// A safe point of the epoch domain (OSP3, OD319; OSP5): this hart holds the object lock and is inside no read section (a section is one lookup, and
@@ -346,7 +365,9 @@ pub(crate) fn locked_state<R>(f: impl FnOnce(&mut UserState) -> R) -> R {
         #[cfg(debug_assertions)]
         let _one = StateOpen::enter();
         let s = state();
+        install_dying(s);
         let r = f(s);
+        remove_dying(s);
         epoch_safe_point();
         r
     })

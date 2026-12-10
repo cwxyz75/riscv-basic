@@ -666,13 +666,11 @@ impl World {
             .held_mut()
             .close(&mut self.objs, abi::Handle(h))
             .unwrap();
-        let mut dead = self.objs.drain_dead();
-        for o in dead.drain_all() {
+        while let Some(o) = self.objs.take_cleanup() {
             if let ipc::KObj::Vmo(id) = o {
                 let _ = self.vmos.release(&mut self.mm, &mut self.jobs, id);
             }
         }
-        self.objs.recycle(dead);
         let n = self.objs.take_notify();
         self.objs.recycle_notify(n);
     }

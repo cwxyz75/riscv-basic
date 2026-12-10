@@ -1186,16 +1186,16 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
     let (p1, p1_obj) = process_object_create(&mut reg, &mut t, 7, true).unwrap();
     let (_c1, _c2) = channel_create(&mut reg, &mut t).unwrap();
     let e = event_create(&mut reg, &mut t).unwrap();
-    assert!(reg.drain_dead().is_empty(), "nothing has died yet");
+    assert!(reg.take_cleanups().is_empty(), "nothing has died yet");
     // a duplicate keeps the VMO alive: closing one handle is not a destruction
     let v2b = t.duplicate(&mut reg, v2, Rights::SAME).unwrap();
     t.close(&mut reg, v2).unwrap();
-    assert!(reg.drain_dead().is_empty());
+    assert!(reg.take_cleanups().is_empty());
     t.close(&mut reg, v2b).unwrap();
     t.close(&mut reg, e).unwrap(); // events need no cleanup
     t.close(&mut reg, v1).unwrap();
     let dead: Vec<u64> = reg
-        .drain_dead()
+        .take_cleanups()
         .into_iter()
         .filter_map(|o| {
             if let KObj::Vmo(id) = o {
@@ -1205,15 +1205,13 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
             }
         })
         .collect();
-    assert_eq!(
-        dead,
-        vec![102, 101],
-        "both VMOs, once each, in destruction order"
-    );
-    assert!(reg.drain_dead().is_empty(), "drained means gone");
+    let mut dead = dead;
+    dead.sort_unstable();
+    assert_eq!(dead, vec![101, 102], "both VMOs, once each");
+    assert!(reg.take_cleanups().is_empty(), "drained means gone");
     // a process object destroyed while it is still running is handed back as not terminated
     t.close(&mut reg, p1).unwrap();
-    match reg.drain_dead().pop() {
+    match reg.take_cleanups().pop() {
         Some(KObj::Process(p)) => assert_eq!((p.pid, p.terminated), (7, false)),
         _ => panic!("the process object was not handed back"),
     }
@@ -1229,13 +1227,13 @@ fn destroyed_vmos_and_processes_are_handed_back_for_cleanup_exactly_once() {
     t.close(&mut reg, w).unwrap();
     t.close(&mut reg, y).unwrap();
     assert!(
-        reg.drain_dead().is_empty(),
+        reg.take_cleanups().is_empty(),
         "counting alone frees nothing here"
     );
     let roots: Vec<_> = t.objects().collect();
     reg.sweep(&roots);
     let dead: Vec<u64> = reg
-        .drain_dead()
+        .take_cleanups()
         .into_iter()
         .filter_map(|o| {
             if let KObj::Vmo(id) = o {
@@ -1295,7 +1293,7 @@ fn process_and_vmo_handles_check_type_and_rights() {
     );
     assert_eq!(signals_of(&reg, &t, v), Ok(0));
     t.drain(&mut reg);
-    let _ = reg.drain_dead();
+    let _ = reg.take_cleanups();
     assert_eq!(reg.live(), 0);
 }
 

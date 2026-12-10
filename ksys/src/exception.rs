@@ -1176,71 +1176,35 @@ fn closed_channel_of(
     job_end(us, jobs, j).filter(|(_, h)| ipc::channel_peer_closed(&us.objs, &us.ktable, *h))
 }
 
-/// The jobs the index names (the registry's log of destroyed exception-channel peers), as `reap_closed_job_channels` would take them, kept only where the
-/// entry is not stale: the jobs `closed_job_channels_scan` finds, if the index is whole (the tests compare the two).
-pub fn closed_job_channels_indexed(
-    us: &UserState,
-    jobs: &mut dyn JobsAt,
-) -> Vec<kcore::job::JobId> {
-    let mut v: Vec<kcore::job::JobId> = us
-        .objs
-        .closed_pending(kcore::object::CLOSE_JOB_EXC)
-        .iter()
-        .filter_map(|&(_, tag)| u32::try_from(tag).ok().map(kcore::job::JobId::from_index))
-        .filter(|j| closed_channel_of(us, jobs, *j).is_some())
-        .collect();
-    v.sort();
-    v.dedup();
-    v
-}
-
-/// The next job whose exception channel the index says has lost its reader, with its object and that end (`scan`: the log lost an entry, so look at
-/// every job with a channel, after `after`). A stale entry (the job's channel was replaced, or the job or its object is gone) is skipped.
-fn next_closed_job(
-    us: &mut UserState,
-    jobs: &mut dyn JobsAt,
-    scan: Option<&mut Option<kcore::job::JobId>>,
-) -> Option<(ObjId, Handle)> {
-    if let Some(after) = scan {
-        // (the log lost an entry, a defect: one look at every job with a channel, a job at a time so that no list is made where nothing may be refused)
-        loop {
-            let from = after.map_or(0, |a| a.index().saturating_add(1));
-            let j = jobs.heads().next_with_channel(from)?;
-            *after = Some(j);
-            if let Some(found) = closed_channel_of(us, jobs, j) {
-                return Some(found);
-            }
-        }
-    }
-    while let Some((_, tag)) = us.objs.closed_take(kcore::object::CLOSE_JOB_EXC) {
-        let Some(j) = u32::try_from(tag).ok().map(kcore::job::JobId::from_index) else {
-            continue;
-        };
-        if let Some(found) = closed_channel_of(us, jobs, j) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 /// The kernel ends of job exception channels whose user end has closed: closed, so the channel and the job it is charged to can go (the kernel
 /// calls this when objects have been destroyed). A process's own channel goes with the process. What a close leaves owed is paid by the caller's
-/// `release_step` loop (KW1). KSC4: the channels come from the registry's log of destroyed peers, so a close costs what the channels that closed cost,
-/// not a look at every job's.
+/// installed dying list (ORG1, KW1). The registry counts the deaths of watched peers (`Shared::dead_peers_take`): one swap when none died, a look at
+/// every job with a channel when some did.
 pub fn reap_closed_job_channels(us: &mut UserState, jobs: &mut dyn JobsAt) {
-    let mut after = None;
-    let mut scan = us
+    if us
         .objs
-        .closed_overflow_take(kcore::object::CLOSE_JOB_EXC)
-        .then_some(&mut after);
-    // (one at a time, so that no list is made: this runs where nothing may be refused)
-    while let Some((obj, h)) = next_closed_job(us, jobs, scan.as_deref_mut()) {
+        .shared()
+        .dead_peers_take(kcore::object::CLOSE_JOB_EXC)
+        == 0
+    {
+        return;
+    }
+    // (one job at a time, so that no list is made: this runs where nothing may be refused)
+    let mut after: Option<kcore::job::JobId> = None;
+    loop {
+        let from = after.map_or(0, |a| a.index().saturating_add(1));
+        let Some(j) = jobs.heads().next_with_channel(from) else {
+            return;
+        };
+        after = Some(j);
+        let Some((obj, h)) = closed_channel_of(us, jobs, j) else {
+            continue;
+        };
         let UserState { objs, ktable, .. } = us;
         // (JBO2: the end taken out of the job's object under its `OBJ` only if it is still the end whose peer closed (a replaced end is left), the head's
         // bit with it; closed after that lock is let go: the close takes the channel's own and credits the job)
         if ipc::job_take_exc(objs, jobs.heads(), obj, h) {
-            // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays with `release_step` and a window
-            // between: the call's own close loop or a teardown's)
+            // (KW1: a kernel end whose channel still queues messages frees them in bounded slices, which the caller pays: the installed list)
             let _ = ktable.close_bounded(objs, h);
         }
     }

@@ -182,6 +182,13 @@ fault-donate-no-revalidate = []
 fault-donate-check-first = []
 fault-donate-pair-unordered = []
 
+# ORG1's negative controls. `dying_list_concurrency` (shuttle) must fail with `fault-dying-shared`: the registry keeps **one** list of destructions all calls share, a
+# section's end leaves what it holds there and the next section puts its own copy back over it (a take-out and a put-back: a reference another call pushed
+# meanwhile is lost, and one a call paid is paid again). `closed_log` (shuttle) must fail with `fault-dead-peers-store`: the reaper reads the death counter and clears it with a store,
+# not a swap (a reaper's swap between two deaths loses the second).
+fault-dying-shared = []
+fault-dead-peers-store = []
+
 # Concurrency checkers, host only (they are dependencies, not dev-dependencies,
 # because the library itself uses their atomics under the cfg). `RUSTFLAGS="--cfg loom"` (or "--cfg shuttle")
 # swaps the atomics in `kcore::sync` for the checker's own; see the Makefile.

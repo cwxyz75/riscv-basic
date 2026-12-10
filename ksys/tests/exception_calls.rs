@@ -449,8 +449,8 @@ fn a_job_s_exception_channel_end_is_in_its_object() {
     assert!(w.us.ktable.get(end).is_err(), "and it is closed");
 }
 
-/// JBO2: the reap finds a closed job channel through the KSC4 log (the tag: the job's index) and through the fallback scan of the heads (a log that
-/// lost an entry), and takes the end out of the job's object; an end replaced since its peer closed is not taken, through either path, and the take
+/// JBO2, ORG1: the reap finds a closed job channel when the registry's count of destroyed peers says some died (KSC4), looking at every job that has one,
+/// and takes the end out of the job's object; an end replaced since its peer closed is not taken, through either path, and the take
 /// itself compares the end (`ipc::job_take_exc`: a stale end leaves the object's alone).
 #[test]
 fn a_closed_job_channel_is_reaped_from_its_object() {
@@ -467,21 +467,13 @@ fn a_closed_job_channel_is_reaped_from_its_object() {
             vec![w.child],
             "the scan finds it"
         );
-        if scan {
-            while w
-                .us
-                .objs
-                .closed_take(kcore::object::CLOSE_JOB_EXC)
-                .is_some()
-            {}
-            w.us.objs.closed_overflow_mark(kcore::object::CLOSE_JOB_EXC);
-        } else {
-            assert_eq!(
-                exception::closed_job_channels_indexed(&w.us, &mut w.jobs),
-                vec![w.child],
-                "the log names it"
-            );
-        }
+        assert_ne!(
+            w.us.objs
+                .shared()
+                .dead_peers_pending(kcore::object::CLOSE_JOB_EXC),
+            0,
+            "the count says a peer died"
+        );
         exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
         assert_eq!(
             ipc::job_exc(&w.us.objs, obj),
@@ -505,9 +497,7 @@ fn a_closed_job_channel_is_reaped_from_its_object() {
             w.us.ktable.get(old_end).is_err(),
             "the replaced end was closed by the call"
         );
-        if scan {
-            w.us.objs.closed_overflow_mark(kcore::object::CLOSE_JOB_EXC);
-        }
+        let _ = scan;
         exception::reap_closed_job_channels(&mut w.us, &mut w.jobs);
         assert_eq!(
             ipc::job_exc(&w.us.objs, obj),
@@ -664,7 +654,7 @@ fn a_level_whose_queue_is_full_is_skipped_and_the_exception_is_not_delivered_twi
         None
     ));
     // the objects the refused offer left dead are resolved: cleaning them up passes nothing on
-    for obj in w.us.objs.drain_dead() {
+    for obj in w.us.objs.take_cleanups() {
         if let ipc::KObj::Exception(e) = obj {
             assert!(
                 exception::exception_dropped(&mut w.us, &mut w.jobs, &e).is_none(),
@@ -859,11 +849,11 @@ fn a_part_scanned_process_that_goes_does_not_move_the_next_ones_start() {
     );
 }
 
-/// KSC4: the job exception channels whose user end closed are found from the registry's log of destroyed peers, not by a look at every job's. The index
-/// (`closed_job_channels_indexed`) must equal the scan it replaced after every step of a random run of giving jobs channels, closing their user ends,
-/// replacing a channel and reaping.
+/// KSC4, ORG1: the job exception channels whose user end closed are found when the registry's count of destroyed peers says some died, not by a look at every
+/// job's at every call: after every step of a random run of giving jobs channels, closing their user ends, replacing a channel and reaping, a closed channel
+/// the scan finds is a death the count has not given up yet.
 #[test]
-fn the_index_of_dead_job_channels_equals_the_scan_after_random_operations() {
+fn the_count_of_dead_job_channels_misses_none_after_random_operations() {
     let mut w = world();
     fn q(jobs: &mut kcore::job::Jobs) -> Quota<'_> {
         Quota::new(jobs, kcore::job::Payer::unpoliced(JobId::ROOT))
@@ -926,14 +916,17 @@ fn the_index_of_dead_job_channels_equals_the_scan_after_random_operations() {
                 );
             }
         }
-        assert_eq!(
-            exception::closed_job_channels_indexed(&w.us, &mut w.jobs),
-            exception::closed_job_channels_scan(&w.us, &mut w.jobs),
-            "step {step}: the index is the scan"
-        );
+        if !exception::closed_job_channels_scan(&w.us, &mut w.jobs).is_empty() {
+            assert_ne!(
+                w.us.objs
+                    .shared()
+                    .dead_peers_pending(kcore::object::CLOSE_JOB_EXC),
+                0,
+                "step {step}: a dead channel and the count says nothing"
+            );
+        }
     }
     assert!(reaped > 3, "the run reaped some channels ({reaped})");
-    assert!(!w.us.objs.closed_overflow_take(kcore::object::CLOSE_JOB_EXC));
 }
 
 impl W {
@@ -952,7 +945,7 @@ impl W {
     /// The objects destroyed, cleaned up as the kernel's `bury` does, and the deferred credits settled.
     fn cleanup(&mut self) {
         for _ in 0..3 {
-            for dead in self.us.objs.drain_dead() {
+            for dead in self.us.objs.take_cleanups() {
                 if let ipc::KObj::Job(j) = dead {
                     ksys::job_object_destroyed(&mut self.us, &mut self.jobs, &j);
                 }

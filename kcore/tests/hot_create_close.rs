@@ -459,9 +459,9 @@ fn a_channel_end_with_queued_handles_goes_to_the_full_path() {
         w.reg.release(o);
     }
     assert_eq!(
-        w.reg.closed_pending(kcore::object::CLOSE_JOB_EXC).len(),
+        w.reg.shared().dead_peers_take(kcore::object::CLOSE_JOB_EXC),
         1,
-        "the full path logged the watched close"
+        "the full path counted the watched close"
     );
 }
 

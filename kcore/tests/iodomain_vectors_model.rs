@@ -400,7 +400,7 @@ impl<'m> M<'m> {
     fn close(&mut self, n: u32, stale: bool) {
         let r = self.refs.remove(&n).unwrap();
         self.table.close(&mut self.objs, r.handle).unwrap();
-        for o in self.objs.drain_dead() {
+        for o in self.objs.take_cleanups() {
             let KObj::Interrupt(i) = o else {
                 panic!("only vector objects die here")
             };

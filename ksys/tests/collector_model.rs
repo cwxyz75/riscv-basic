@@ -755,47 +755,6 @@ fn many_live_objects_do_not_hold_back_the_collection_of_cycles() {
     while !keep.drain_some(&mut m.us.objs, 64) {}
 }
 
-/// OSP6 (KT9): a reference leaked for want of room on the release list keeps its object's count above its in-flight count, so no in-flight pass frees
-/// it; the leak is counted, the next trigger asks, and the collector sweeps the whole graph (MM10), which frees the cycle. Without the count (the
-/// control in the test's first half) the in-flight passes never free it.
-#[test]
-fn a_leaked_reference_is_reclaimed_by_a_whole_sweep() {
-    let mut m = Model::new(100_000, 16);
-    let ids = cycle(&mut m.us.objs, &mut m.us.ktable).unwrap();
-    // (a reference with no holder: what a destruction with no room on the release list leaves behind)
-    let leaked = ids[1];
-    assert!(m.us.objs.retain(leaked));
-    let before: Vec<abi::Handle> = m.us.ktable.handle_values().collect();
-    for h in before {
-        let _ = m.us.ktable.close(&mut m.us.objs, h);
-    }
-    let settle = |m: &mut Model| {
-        let mut n = 0;
-        while m.us.objs.sweep_active()
-            || m.us.objs.pass_wanted()
-            || m.us.objs.owed() > 0
-            || m.us.objs.leaks_unswept()
-        {
-            let _ = m.unit(false);
-            n += 1;
-            assert!(n < 10_000, "the collector never settles");
-        }
-    };
-    m.us.objs.want_pass();
-    settle(&mut m);
-    assert!(
-        m.us.objs.is_alive(leaked),
-        "an in-flight pass freed an object with a reference outside the queues"
-    );
-    m.us.objs.note_leak();
-    assert!(m.us.objs.collect_due(), "a leak does not ask");
-    settle(&mut m);
-    assert!(
-        !m.us.objs.is_alive(leaked),
-        "the leaked cycle was not reclaimed by a whole sweep"
-    );
-}
-
 #[test]
 fn a_full_handle_table_is_answered_at_once() {
     let mut m = Model::new(1000, 4);
@@ -843,7 +802,7 @@ fn with_garbage() -> Model {
 
 /// Run the collector until it is idle.
 fn settle(m: &mut Model) {
-    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() || m.us.objs.owed() > 0 {
+    while m.us.objs.sweep_active() || m.us.objs.pass_wanted() || m.us.objs.dying().pending() {
         let _ = m.unit(false);
     }
 }

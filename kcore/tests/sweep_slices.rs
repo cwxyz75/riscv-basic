@@ -237,14 +237,15 @@ fn a_handle_in_flight_shaded_through_shared_keeps_its_object() {
     }
 }
 
-/// T206 B: closing the head of a chain of 3,000 channels (each queues both ends of the next) is many bounded sections, not one: no call destroys
-/// more than twice the unit budget (the owed references of the last call, then the one it was given), the owed list shrinks to nothing, and
-/// everything is freed at the end. A stale owed id (a sweep freed the object first) is skipped.
+/// T206 B, ORG1: closing the head of a chain of 10,000 channels (each queues both ends of the next) is many bounded sections, not one: the references the
+/// closer gave up are on its own dying list and paid by it in slices of `RELEASE_UNITS`: no call destroys more than twice the unit budget (the owed
+/// references of the last call, then the one it was given), the list shrinks to nothing, and everything is freed at the end. A stale owed id (a sweep freed the object first) is skipped.
 #[test]
 fn a_close_that_frees_a_chain_is_paid_in_bounded_slices() {
     for with_sweep in [false, true] {
-        let n = 3000;
+        let n = 10_000;
         let mut reg = Kobjs::new();
+        reg.set_caps(4 * n, abi::limits::MAX_IPC_BYTES);
         let mut t = HandleTable::new(16);
         let mut next: Option<(Handle, Handle)> = None;
         for _ in 0..n {
@@ -268,19 +269,20 @@ fn a_close_that_frees_a_chain_is_paid_in_bounded_slices() {
                 reg.sweep(&roots);
             }
             let before = reg.live();
+            let slices = reg.slices_paid();
             let done = t.drain_some(&mut reg, 4);
             calls += 1;
             let freed = before.saturating_sub(reg.live());
             assert!(
-                reg.last_units() <= kcore::object::RELEASE_UNITS,
-                "a step looked at {} references",
-                reg.last_units()
+                reg.slices_paid() - slices <= 2,
+                "a call paid {} slices of owed references",
+                reg.slices_paid() - slices
             );
             assert!(
                 freed <= 2 * kcore::object::RELEASE_UNITS,
                 "freed {freed} in one call"
             );
-            if done && reg.owed() == 0 {
+            if done && !reg.dying().pending() {
                 break;
             }
             assert!(calls < 10_000, "no progress");

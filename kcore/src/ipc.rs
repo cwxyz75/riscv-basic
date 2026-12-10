@@ -110,8 +110,8 @@ pub struct Channel {
     /// The data bytes of `queue`, kept with it (KSC4): added where a message is queued, taken off where one leaves.
     queued: usize,
     peer_closed: bool,
-    /// The owner's watch of the death of this end's peer (KSC4): the kind and tag the registry logs when the peer is destroyed (`Registry::close_watch_reserve`).
-    /// Armed until then, so an end that is destroyed first leaves the registry's count.
+    /// The owner's watch of the death of this end's peer (KSC4): the kind and tag the registry counts when the peer is destroyed (`Shared::dead_peers_take`,
+    /// ORG1). Armed until then.
     close_tag: Option<(usize, u64)>,
     /// The serial the next queued message gets (OD161).
     next_serial: u64,
@@ -921,6 +921,24 @@ impl Object for KObj {
             KObj::Channel(c) => c.queue.iter().map(|m| m.handles.len()).sum(),
             _ => 0,
         }
+    }
+
+    fn take_held(&mut self, out: &mut [ObjId]) -> usize {
+        let KObj::Channel(c) = self else { return 0 };
+        let mut n = 0usize;
+        for m in c.queue.iter_mut() {
+            while n < out.len() {
+                let Some(e) = m.handles.pop() else { break };
+                if let Some(slot) = out.get_mut(n) {
+                    *slot = e.obj;
+                    n = n.saturating_add(1);
+                }
+            }
+            if n >= out.len() {
+                break;
+            }
+        }
+        n
     }
 
     fn held(&self, out: &mut dyn FnMut(ObjId)) {
@@ -6045,9 +6063,9 @@ pub fn port_queue(
     port_queue_in(reg, table, port, key, payload, &mut Jobs::new())
 }
 
-/// KSC4: ask the registry to log the destruction of the peer of channel end `h` (a handle in `table`) under `(kind, tag)` (`object::CLOSE_PAGER`, ...), so that
-/// the owner finds the ends whose peer has gone from a list of those, not by looking at every end it keeps. Room for the log entry is made here
-/// (`NoMemory`), and nothing is changed on an error (but room). `BadHandle` for a handle that is not a live channel end, `BadState` for an end whose peer has gone already.
+/// KSC4: ask the registry to count the destruction of the peer of channel end `h` (a handle in `table`) under `(kind, tag)` (`object::CLOSE_PAGER`, ...), so that
+/// the owner's reaper looks at the ends it keeps once for the deaths of peers since its last look (ORG1: a counter, `Shared::dead_peers_take`; no log, no
+/// room to make). Nothing is changed on an error. `BadHandle` for a handle that is not a live channel end, `BadState` for an end whose peer has gone already.
 pub fn channel_watch_peer_close(
     reg: &mut Kobjs,
     table: &dyn Lookup,
@@ -6059,23 +6077,22 @@ pub fn channel_watch_peer_close(
     if !is_kind(reg, obj, abi::info::kind::CHANNEL) {
         return Err(Status::BadHandle);
     }
-    // (the room first, then the look and the watch in one take of the end's lock: no answer of one take is acted on in another, OSP4 review finding 5;
-    // room made for a refused watch is only room)
-    reg.close_watch_reserve(kind)?;
-    let r = match with_channel(reg, obj, |c| {
+    if kind >= crate::object::CLOSE_KINDS {
+        return Err(Status::InvalidArgs);
+    }
+    // (the look and the watch in one take of the end's lock: no answer of one take is acted on in another, OSP4 review finding 5; the peer's destruction
+    // tells this end in a take of the pair's locks, so a death either finds the watch armed and counts, or came first and is seen as `peer_closed` here)
+    match with_channel(reg, obj, |c| {
         if c.peer_closed || c.close_tag.is_some() {
             return false;
         }
         c.close_tag = Some((kind, tag));
         true
     }) {
-        Some(true) => return Ok(()),
+        Some(true) => Ok(()),
         Some(false) => Err(Status::BadState),
         None => Err(Status::BadHandle),
-    };
-    // (refused: the watch counted by the reserve is given back)
-    reg.close_watch_unreserve(kind);
-    r
+    }
 }
 
 /// The two figures of the data bytes queued at channel end `obj`: the one kept with the queue, and the queue summed (KSC4: they are always equal; the
