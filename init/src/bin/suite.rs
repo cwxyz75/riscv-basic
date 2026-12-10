@@ -44186,6 +44186,13 @@ fn more_threads_than_the_old_stack_window_held() -> Outcome {
     let made = ts.len() as u64;
     // (the threads are released whatever came out: they hold the process's stacks)
     let _ = sys::event_signal(ev, 0, 1 << 24);
+    progress(
+        "more_threads_than_the_old_stack_window_held",
+        format_args!(
+            "{made} threads released, {} ms in",
+            sys::clock_get() - started
+        ),
+    );
     let mut joined = 0u64;
     for &t in &ts {
         let w = sys::object_wait(t, sig::TERMINATED, sys::clock_get() + SLOW_MS);
@@ -44194,6 +44201,16 @@ fn more_threads_than_the_old_stack_window_held() -> Outcome {
         }
         joined += 1;
         sys::handle_close(t);
+        // (the harness ends a boot that says nothing for 180 s: a slow join says where it is)
+        if joined.is_multiple_of(4000) {
+            progress(
+                "more_threads_than_the_old_stack_window_held",
+                format_args!(
+                    "{joined} threads joined, {} ms in",
+                    sys::clock_get() - started
+                ),
+            );
+        }
     }
     progress(
         "more_threads_than_the_old_stack_window_held",
