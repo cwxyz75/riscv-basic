@@ -121,3 +121,65 @@ fn a_cell_keeps_its_growth_record_through_arm_and_vacate() {
     AsCell::arm(&mut cell, 7, space).ok().unwrap();
     assert!(std::sync::Arc::ptr_eq(&g, cell.handle_growth()), "arm");
 }
+
+/// ORG4: a process's end is two words of its cell, readable with no lock: the first code wins, each starts at none, and a pooled cell starts its next process
+/// with both empty (`arm` and `vacate` make the cell new).
+#[test]
+fn the_end_words_keep_the_first_code_and_are_reset_by_arm() {
+    let mut cell = Arc::new(AsCell::vacant());
+    assert_eq!(
+        (cell.killed(), cell.exit_code(), cell.ending()),
+        (None, None, 0)
+    );
+    assert!(cell.set_killed(-9), "the first code is taken");
+    assert!(!cell.set_killed(3), "the second is not");
+    assert_eq!(cell.killed(), Some(-9));
+    assert_eq!(cell.ending(), 1);
+    assert!(cell.set_exit_code(0), "a code of 0 is a code");
+    assert!(!cell.set_exit_code(5));
+    assert_eq!(cell.exit_code(), Some(0));
+    assert_eq!(cell.ending(), 3);
+    let space = AsCell::vacate(&mut cell);
+    assert_eq!(
+        (cell.killed(), cell.exit_code()),
+        (None, None),
+        "a vacated cell is new"
+    );
+    cell.set_killed(i32::MIN);
+    assert_eq!(cell.killed(), Some(i32::MIN), "every code round-trips");
+    AsCell::arm(&mut cell, 7, space).ok().unwrap();
+    assert_eq!(
+        (cell.killed(), cell.exit_code(), cell.ending()),
+        (None, None, 0),
+        "arm resets both words"
+    );
+}
+
+/// ORG4, the set-then-bump order: the code is stored by the `mark` of `kcore::attention::raise`, which runs before the word is bumped, so a reader that sees the
+/// new attention value sees the word. Checked on the real `raise`, deterministically: inside `mark` the word has not moved, after it has and the code is there.
+/// The negative control (`fault-attention-bump-first`, which bumps first) fails the first assertion.
+#[test]
+fn the_end_word_is_stored_before_the_attention_bump() {
+    let cell = Arc::new(AsCell::vacant());
+    let before = cell.attention().load();
+    let mut marked = false;
+    kcore::attention::raise(
+        cell.attention(),
+        7,
+        0,
+        || {
+            assert_eq!(
+                cell.attention().load(),
+                before,
+                "the word was bumped before the mark was stored"
+            );
+            cell.set_killed(-3);
+            marked = true;
+        },
+        |_| 0,
+        |_| {},
+    );
+    assert!(marked);
+    assert_ne!(cell.attention().load(), before, "the word moved");
+    assert_eq!(cell.killed(), Some(-3), "and the code was there");
+}

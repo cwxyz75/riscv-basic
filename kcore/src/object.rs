@@ -709,20 +709,13 @@ pub struct Registry<T: Object> {
     pub(crate) shared: alloc::sync::Arc<Shared<T>>,
     /// The job ledger a destroyed charged object's credit goes to at once (LGS3, OD342: no credit is owed): bound by the kernel when it makes its state,
     /// and by a host world's first charged creation (`Registry::bind_ledger`). A handle of the ledger, which takes no lock for a credit.
-    ledger: Option<crate::job::Jobs>,
+    ledger: LedgerSlot,
     /// Where a destruction's credit is made (`bind_ledger_bracket`): the kernel's runs it inside the job ledger's gate, so the frame ledger's audit
     /// never reads a credit half made (a dead job's stock drained, its chain not yet credited); `None`, as the host worlds have it: in place.
     bracket: Option<fn(&mut dyn FnMut())>,
-    /// The list of destructions the section that runs now has begun and not finished (ORG1: **the call's own**, not the registry's: the owner of the
-    /// section installs its call's list when the section opens and takes it out when it ends, [`Registry::install_dying`]; between sections the registry
-    /// holds none, so no call pays what another began. A host world, one thread of control, leaves its list here). Guarded by `OBJ0` like the section.
-    dying: crate::dying::Dying,
     /// The timers' queues (OF1; OSP4: one per hart, each under its `TIMERQ`, shared with the kernel's tick) and the CPU list (OF2, ORG2: in buckets, each under
     /// its `CPUTIMERS`). A timer's own state is in its object.
     pub timers: crate::timer::TimerSet,
-    /// KSC6: the last creating call was refused for want of room that garbage may hold (the registry's cap, the job's objects or kernel bytes), as opposed to a
-    /// full handle table: set where the refusal is made (which holds the registry by `&`), read and cleared by the kernel after the call.
-    short: core::sync::atomic::AtomicBool,
 }
 
 /// The kinds of peer-close watch (KSC4, `Object::close_watch`): a pager's request channel (the kernel's end, tagged with the pager), and a job's exception channel
@@ -1856,11 +1849,9 @@ impl<T: Object> Registry<T> {
         Registry {
             shared: alloc::sync::Arc::new(Shared::new(cells.clone())),
             cells,
-            dying: crate::dying::Dying::new(),
-            ledger: None,
+            ledger: LedgerSlot::new(),
             bracket: None,
             timers: crate::timer::TimerSet::new(),
-            short: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1979,32 +1970,32 @@ impl<T: Object> Registry<T> {
     }
 
     /// For test builds (`ff=koid:<n>`): the next object gets koid `n` (at boot, before any lock-free creation).
-    pub fn fast_forward_koid(&mut self, n: u64) {
+    pub fn fast_forward_koid(&self, n: u64) {
         self.shared.next_koid.store(n.max(1), SeqCst);
     }
 
     /// For test builds (`ff=objgen:<n>`): slots never used before start at generation `n`, so the retirement of an exhausted slot is reached in a few
     /// reuses.
-    pub fn set_first_generation(&mut self, n: u64) {
+    pub fn set_first_generation(&self, n: u64) {
         self.shared.first_gen.store(n.min(GEN_LAST), SeqCst);
     }
 
     /// Store an object with one reference (the caller's, to be moved into a handle). It is not charged to any job. The convenience of the pure tests and
     /// of the kernel's own objects made at boot: it takes its own ticket ([`Registry::reserve_for`]), which the cap may refuse (a panic: nothing runs
     /// there to answer it).
-    pub fn create(&mut self, obj: T) -> ObjId {
+    pub fn create(&self, obj: T) -> ObjId {
         self.create_charged_alone(obj, None)
     }
 
     /// Like `create`, for an object the caller has charged to `job` (one object): destroying it
     /// credits it at once (to the ledger bound, `bind_ledger`).
-    pub fn create_in(&mut self, obj: T, job: JobId) -> ObjId {
+    pub fn create_in(&self, obj: T, job: JobId) -> ObjId {
         self.create_charged_alone(obj, Some(job))
     }
 
     /// `create_charged` with a ticket of its own.
     #[allow(clippy::expect_used)] // INVARIANT: a test or boot caller; out of room there nothing runs
-    fn create_charged_alone(&mut self, obj: T, job: Option<JobId>) -> ObjId {
+    fn create_charged_alone(&self, obj: T, job: Option<JobId>) -> ObjId {
         let mut t = SlotTickets::new();
         self.reserve_for(&mut t, 1).expect("room for an object");
         self.create_charged(&mut t, obj, job)
@@ -2152,10 +2143,22 @@ impl<T: Object> Registry<T> {
     /// Bind the job ledger destroyed charged objects are credited to (LGS3, OD342): the kernel's at boot; a host world's at its first charged creation
     /// (`ipc::Quota`). A registry has one ledger: a second bind of another is a caller's bug (debug-asserted; the first stays).
     pub fn bind_ledger(&mut self, jobs: &crate::job::Jobs) {
-        match &self.ledger {
+        match self.ledger.get() {
             Some(l) => debug_assert!(l.same(jobs), "a registry charges one ledger"),
             None => {
-                self.ledger = Some(jobs.clone());
+                self.ledger.set_boot(jobs);
+                self.shared.bound.store(true, SeqCst);
+            }
+        }
+    }
+
+    /// `bind_ledger` through a shared reference (ORG4: a call holds the registry shared): the host worlds' lazy bind at the first charged creation. The
+    /// kernel's registry is bound at boot, so a call there finds it bound.
+    pub fn bind_ledger_late(&self, jobs: &crate::job::Jobs) {
+        match self.ledger.get() {
+            Some(l) => debug_assert!(l.same(jobs), "a registry charges one ledger"),
+            None => {
+                self.ledger.set_late(jobs);
                 self.shared.bound.store(true, SeqCst);
             }
         }
@@ -2169,7 +2172,7 @@ impl<T: Object> Registry<T> {
 
     /// The ledger bound (`bind_ledger`).
     pub fn ledger(&self) -> Option<&crate::job::Jobs> {
-        self.ledger.as_ref()
+        self.ledger.get()
     }
 
     /// The most objects that may be live.
@@ -2182,9 +2185,28 @@ impl<T: Object> Registry<T> {
         self.shared.ipc_cap()
     }
 
+    /// Set the object cap to `new` unless that is below the objects live and promised, read in the compare-and-swap loop (P26: a cap lowered under objects that
+    /// exist would admit nothing and strand the promises); the cap it replaced, or the one that stands when `new` was refused. The test kernels' row that takes a
+    /// creating call to the cap with few objects (`debug_stat` 327).
+    pub fn set_cap_checked(&self, new: usize) -> usize {
+        let mut old = self.shared.cap.load(SeqCst);
+        loop {
+            if new < self.shared.admitted() {
+                return old;
+            }
+            match self.shared.cap.compare_exchange(old, new, SeqCst, SeqCst) {
+                Ok(_) => {
+                    self.shared.clamp_threshold();
+                    return old;
+                }
+                Err(now) => old = now,
+            }
+        }
+    }
+
     /// Set the backstops (PL8, at boot, before objects exist in numbers): the tables grow as objects are made (`reserve_one`), so a large cap
     /// reserves nothing.
-    pub fn set_caps(&mut self, objects: usize, ipc_bytes: usize) {
+    pub fn set_caps(&self, objects: usize, ipc_bytes: usize) {
         self.shared.cap.store(objects, SeqCst);
         self.shared.ipc_cap.store(ipc_bytes, Relaxed);
         // (the threshold stays below the cap it was made for: a lowered cap, as a test kernel's row sets, is not one that garbage may fill before the next pass)
@@ -2228,74 +2250,62 @@ impl<T: Object> Registry<T> {
 
     /// Take another reference. `false` if the id is not live.
     #[allow(clippy::arithmetic_side_effects)] // INVARIANT: refs is bounded by the handle quota
-    pub fn retain(&mut self, id: ObjId) -> bool {
+    pub fn retain(&self, id: ObjId) -> bool {
         self.with_slot(id, |slot| slot.refs += 1).is_some()
     }
 
-    /// Drop a reference; destroy the object, and whatever that frees in turn, when it was the last (ORG1: on the **installed dying list**, the call's own,
-    /// [`Registry::install_dying`]; a body that needs the owner's cleanup waits on it for its payer, `dying_step`).
-    pub(crate) fn release_with(&mut self, ans: &mut Answer, id: ObjId) {
-        self.dy(ans, |d, e| {
+    /// Drop a reference; destroy the object, and whatever that frees in turn, when it was the last (ORG1: on the call's own **dying list**; a body that
+    /// needs the owner's cleanup waits on it for its payer, `dying_step`). `&self`: the call's answer and list are its own (ORG4).
+    pub(crate) fn release_with(&self, c: (&mut Answer, &mut crate::dying::Dying), id: ObjId) {
+        self.dy(c.0, c.1, |d, e| {
             d.release(e, id);
             d.pay(e, usize::MAX);
         });
     }
 
-    /// Drop a reference and pay nothing: the object's destruction begins if it was the last, and everything it frees waits on the installed dying list for its
+    /// Drop a reference and pay nothing: the object's destruction begins if it was the last, and everything it frees waits on the call's dying list for its
     /// payer (ORG1: `HandleTable::close`, a hot call's references the full path gives back).
-    pub(crate) fn release_later_with(&mut self, ans: &mut Answer, id: ObjId) {
-        self.dy(ans, |d, e| d.release(e, id));
+    pub(crate) fn release_later_with(&self, c: (&mut Answer, &mut crate::dying::Dying), id: ObjId) {
+        self.dy(c.0, c.1, |d, e| d.release(e, id));
     }
 
     /// `release`, but pays no more than `budget` units (the reference given up, the references destroying objects frees in turn, and the bodies finished); what
-    /// is left stays on the installed dying list for `release_step` (T206: a close that frees a chain of thousands is many sections, not one). Returns
+    /// is left stays on the dying list for `release_step` (T206: a close that frees a chain of thousands is many sections, not one). Returns
     /// true when nothing is left to pay (a body waiting for its owner's cleanup is not: `dying_step`).
     pub(crate) fn release_bounded_with(
-        &mut self,
-        ans: &mut Answer,
+        &self,
+        c: (&mut Answer, &mut crate::dying::Dying),
         id: ObjId,
         budget: usize,
     ) -> bool {
-        self.dy(ans, |d, e| {
+        self.dy(c.0, &mut *c.1, |d, e| {
             d.release(e, id);
             d.pay(e, budget);
         });
-        !self.dying.pending()
+        !c.1.pending()
     }
 
-    /// Pay up to `budget` units of the installed dying list (see `release_bounded`). True when nothing is left to pay.
-    pub(crate) fn release_step_with(&mut self, ans: &mut Answer, budget: usize) -> bool {
-        self.dy(ans, |d, e| {
+    /// Pay up to `budget` units of the dying list (see `release_bounded`). True when nothing is left to pay.
+    pub(crate) fn release_step_with(
+        &self,
+        c: (&mut Answer, &mut crate::dying::Dying),
+        budget: usize,
+    ) -> bool {
+        self.dy(c.0, &mut *c.1, |d, e| {
             d.pay(e, budget);
         });
-        !self.dying.pending()
+        !c.1.pending()
     }
 
-    /// One slice of the call's payment (ORG1): up to `budget` units of the installed list, then, once nothing else is left to pay, **one body that needs the owner's
+    /// One slice of the call's payment (ORG1): up to `budget` units of the list, then, once nothing else is left to pay, **one body that needs the owner's
     /// cleanup** in `out`, its slot released. The payer runs the cleanup with **no lock held** and steps again until [`StepOut::more`] is false.
     pub(crate) fn dying_step_with(
-        &mut self,
-        ans: &mut Answer,
+        &self,
+        c: (&mut Answer, &mut crate::dying::Dying),
         budget: usize,
         out: &mut Option<T>,
     ) -> crate::dying::StepOut {
-        self.dy(ans, |d, e| d.step(e, budget, out))
-    }
-
-    /// The list of destructions the section that runs now has begun (see the field).
-    pub fn dying(&self) -> &crate::dying::Dying {
-        &self.dying
-    }
-
-    /// Install the list of the call whose section opens (`d`), and get the list the registry held (the empty one, between sections: nothing is paid by a call
-    /// other than the one that began it). The section's end installs the empty list again and keeps what comes back for the call.
-    pub fn install_dying(&mut self, d: crate::dying::Dying) -> crate::dying::Dying {
-        // (negative control `fault-dying-shared`: one list for every call; an empty list is not put back, a section's own copy is, over what is there)
-        #[cfg(feature = "fault-dying-shared")]
-        if d.is_empty() {
-            return self.dying;
-        }
-        core::mem::replace(&mut self.dying, d)
+        self.dy(c.0, c.1, |d, e| d.step(e, budget, out))
     }
 
     /// The slices of owed references paid since boot (a slice is at most `RELEASE_UNITS` references), by whoever paid them.
@@ -2308,37 +2318,14 @@ impl<T: Object> Registry<T> {
         self.shared.dying_owed()
     }
 
-    /// What a destruction reaches, built from this registry's own parts (split borrows), and the installed list: `f` runs over them.
+    /// What a destruction reaches, built from this registry's own parts, the call's answer and its list: `f` runs over them.
     fn dy<R>(
-        &mut self,
+        &self,
         ans: &mut Answer,
+        dying: &mut crate::dying::Dying,
         f: impl FnOnce(&mut crate::dying::Dying, &mut crate::dying::DyEnv<'_, T>) -> R,
     ) -> R {
-        let Registry {
-            dying,
-            shared,
-            timers,
-            ledger,
-            bracket,
-            ..
-        } = self;
-        let bracket = *bracket;
-        let credit = |job: JobId, bytes: usize, record: u64| {
-            credit_now(ledger.as_ref(), bracket, job, bytes, record)
-        };
-        let unlist = |job: JobId, id: ObjId| {
-            if let Some(l) = ledger.as_ref() {
-                l.pressure_remove(job, id);
-            }
-        };
-        let mut env = crate::dying::DyEnv {
-            shared: &**shared,
-            timers: &*timers,
-            ans,
-            credit: &credit,
-            unlist: &unlist,
-        };
-        f(dying, &mut env)
+        self.reach().env(ans, |env| f(dying, env))
     }
 
     /// Tickets for one object to make next: `reserve_for` with one.
@@ -2457,25 +2444,6 @@ impl<T: Object> Registry<T> {
         self.shared.note_transfer();
     }
 
-    /// Note that a creation was refused for want of room that garbage may hold (the cap, a job's objects or kernel bytes: not a full handle table). `&self`: the
-    /// refusal is made where the registry is only read.
-    pub fn note_short(&self) {
-        self.short
-            .store(true, core::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Read and clear the shortage note.
-    pub fn take_short(&self) -> bool {
-        self.short
-            .swap(false, core::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Clear the shortage note (before a creating call, so that a refusal an earlier call made does not count for this one).
-    pub fn clear_short(&self) {
-        self.short
-            .store(false, core::sync::atomic::Ordering::Relaxed);
-    }
-
     /// The objects the last pass that ended freed (0: none, or it ended unfinished).
     pub fn last_freed(&self) -> usize {
         self.shared.pass.last_freed()
@@ -2507,7 +2475,7 @@ impl<T: Object> Registry<T> {
         Reach {
             shared: &self.shared,
             timers: &self.timers,
-            ledger: self.ledger.as_ref(),
+            ledger: self.ledger.get(),
             bracket: self.bracket,
         }
     }
@@ -2533,27 +2501,18 @@ impl<T: Object> Registry<T> {
         }
     }
 
-    /// What a collector's unit over this registry reaches: [`Reach`], the installed dying list and the section's answer (the host's worlds step a pass or a
-    /// sweep with the registry's own, as a call's section does; the kernel's collector brings its own list and answer, with no registry).
-    pub fn collecting<R>(&mut self, ans: &mut Answer, f: impl FnOnce(&mut Cx<'_, T>) -> R) -> R {
-        let Registry {
-            dying,
-            shared,
-            timers,
-            ledger,
-            bracket,
-            ..
-        } = self;
-        let reach = Reach {
-            shared: &**shared,
-            timers,
-            ledger: ledger.as_ref(),
-            bracket: *bracket,
-        };
+    /// What a collector's unit over this registry reaches: [`Reach`], the caller's dying list and answer (the host's worlds step a pass or a sweep with a
+    /// section's, as a call does; the kernel's collector brings its own list and answer, with no registry).
+    pub fn collecting<R>(
+        &self,
+        c: (&mut Answer, &mut crate::dying::Dying),
+        f: impl FnOnce(&mut Cx<'_, T>) -> R,
+    ) -> R {
+        let reach = self.reach();
         f(&mut Cx {
             reach: &reach,
-            dying,
-            ans,
+            dying: c.1,
+            ans: c.0,
         })
     }
 
@@ -2565,6 +2524,64 @@ impl<T: Object> Registry<T> {
     /// What the collector's lift waits for: [`Shared::lift_asks`].
     pub fn lift_asks(&self) -> u64 {
         self.shared.pass.lift_asks()
+    }
+}
+
+/// The job ledger of a registry (`Registry::bind_ledger`): bound once. The kernel binds at boot, before any call, through `&mut` (a plain field); a host world
+/// binds at its first charged creation, through a shared reference (the standard library's once cell, which the kernel's build does not have).
+struct LedgerSlot {
+    #[cfg(feature = "std-cells")]
+    cell: std::sync::OnceLock<crate::job::Jobs>,
+    #[cfg(not(feature = "std-cells"))]
+    jobs: Option<crate::job::Jobs>,
+}
+
+#[cfg(feature = "std-cells")]
+extern crate std;
+
+impl LedgerSlot {
+    fn new() -> LedgerSlot {
+        LedgerSlot {
+            #[cfg(feature = "std-cells")]
+            cell: std::sync::OnceLock::new(),
+            #[cfg(not(feature = "std-cells"))]
+            jobs: None,
+        }
+    }
+
+    fn get(&self) -> Option<&crate::job::Jobs> {
+        #[cfg(feature = "std-cells")]
+        {
+            self.cell.get()
+        }
+        #[cfg(not(feature = "std-cells"))]
+        {
+            self.jobs.as_ref()
+        }
+    }
+
+    fn set_boot(&mut self, jobs: &crate::job::Jobs) {
+        #[cfg(feature = "std-cells")]
+        {
+            let _ = self.cell.set(jobs.clone());
+        }
+        #[cfg(not(feature = "std-cells"))]
+        {
+            self.jobs = Some(jobs.clone());
+        }
+    }
+
+    /// Bind through a shared reference: only the host's cell can; the kernel's registry is bound at boot, so this is not reached there.
+    fn set_late(&self, jobs: &crate::job::Jobs) {
+        #[cfg(feature = "std-cells")]
+        {
+            let _ = self.cell.set(jobs.clone());
+        }
+        #[cfg(not(feature = "std-cells"))]
+        {
+            let _ = jobs;
+            debug_assert!(false, "the kernel's registry is bound at boot");
+        }
     }
 }
 
@@ -3311,7 +3328,7 @@ fn destroy_taken<T: Object>(
 /// holder of `OBJ0` brings the section's ([`Section`]), a converted call its own. The methods that settle or destroy (and so wake, note a removed handle or
 /// owe a reference) are this type's; the rest are the registry's, reached by deref.
 pub struct ObjsCx<'a, T: Object> {
-    pub(crate) reg: &'a mut Registry<T>,
+    pub(crate) reg: &'a Registry<T>,
     pub(crate) sec: &'a mut crate::observe::Section,
 }
 
@@ -3322,35 +3339,66 @@ impl<'a, T: Object> ObjsCx<'a, T> {
     }
 
     /// A registry over a section's answer.
-    pub fn new(reg: &'a mut Registry<T>, sec: &'a mut crate::observe::Section) -> Self {
+    pub fn new(reg: &'a Registry<T>, sec: &'a mut crate::observe::Section) -> Self {
         ObjsCx { reg, sec }
     }
 
     /// The same registry and answer, for a shorter borrow (what a context struct holding a `Kobjs` by value is built from).
     pub fn reborrow(&mut self) -> ObjsCx<'_, T> {
         ObjsCx {
-            reg: &mut *self.reg,
+            reg: self.reg,
             sec: &mut *self.sec,
         }
     }
 
     /// What a unit of the collector works over (the registry's shared parts, its dying list, this answer): `f` runs over it.
     pub fn collecting<R>(&mut self, f: impl FnOnce(&mut Cx<'_, T>) -> R) -> R {
-        let (reg, ans) = self.parts();
-        reg.collecting(ans, f)
+        let (reg, c) = self.parts();
+        reg.collecting(c, f)
     }
 
     /// A whole-graph sweep from `roots`, run to its end with a sweep state of its own (the host worlds' reference model: the kernel's collector keeps its
     /// state under its own lock, [`crate::sweep::Sweep`]); the objects it freed.
     pub fn sweep(&mut self, roots: &[ObjId]) -> usize {
         let mut sweep = crate::sweep::Sweep::new();
-        let (reg, ans) = self.parts();
-        reg.collecting(ans, |cx| sweep.sweep(cx, roots))
+        let (reg, c) = self.parts();
+        reg.collecting(c, |cx| sweep.sweep(cx, roots))
     }
 
-    /// The registry, and the answer apart from it (split borrows).
-    pub fn parts(&mut self) -> (&mut Registry<T>, &mut Answer) {
-        (&mut *self.reg, &mut self.sec.ans)
+    /// The registry, and the call's answer and dying list apart from it (split borrows).
+    pub fn parts(&mut self) -> (&Registry<T>, (&mut Answer, &mut crate::dying::Dying)) {
+        (self.reg, (&mut self.sec.ans, &mut self.sec.dying))
+    }
+
+    /// Note that a creation was refused for want of room that garbage may hold (the cap, a job's objects or kernel bytes: not a full handle table): the
+    /// **call's** note (ORG4, K25: in its section, so two calls at once never read each other's), read by `take_short`.
+    pub fn note_short(&mut self) {
+        self.sec.short = true;
+    }
+
+    /// Read and clear the call's shortage note.
+    pub fn take_short(&mut self) -> bool {
+        core::mem::take(&mut self.sec.short)
+    }
+
+    /// Clear the call's shortage note (before a creating call, so that a refusal an earlier call made does not count for this one).
+    pub fn clear_short(&mut self) {
+        self.sec.short = false;
+    }
+
+    /// Install `d` as the call's list and get the one that was there (the host tests' two callers over one section: a section's list is its call's, ORG4).
+    /// The negative control `fault-dying-shared` keeps one list for every caller: an empty list is not put back.
+    pub fn install_dying(&mut self, d: crate::dying::Dying) -> crate::dying::Dying {
+        #[cfg(feature = "fault-dying-shared")]
+        if d.is_empty() {
+            return self.sec.dying; // (a copy: the list stays where it is)
+        }
+        core::mem::replace(&mut self.sec.dying, d)
+    }
+
+    /// The call's dying list (see `Section::dying`).
+    pub fn dying(&self) -> &crate::dying::Dying {
+        &self.sec.dying
     }
 
     /// The section's answer.
@@ -3384,30 +3432,35 @@ impl<'a, T: Object> ObjsCx<'a, T> {
     /// Drop a reference; destroy the object, and whatever that frees in turn, when it was the last (ORG1: on the **installed dying list**, the call's own,
     /// [`Registry::install_dying`]; a body that needs the owner's cleanup waits on it for its payer, `dying_step`).
     pub fn release(&mut self, id: ObjId) {
-        self.reg.release_with(&mut self.sec.ans, id)
+        self.reg
+            .release_with((&mut self.sec.ans, &mut self.sec.dying), id)
     }
 
     /// Drop a reference and pay nothing: the object's destruction begins if it was the last, and everything it frees waits on the installed dying list for its
     /// payer (ORG1: `HandleTable::close`, a hot call's references the full path gives back).
     pub fn release_later(&mut self, id: ObjId) {
-        self.reg.release_later_with(&mut self.sec.ans, id)
+        self.reg
+            .release_later_with((&mut self.sec.ans, &mut self.sec.dying), id)
     }
 
     /// `release`, but pays no more than `budget` units; what is left stays on the installed dying list for `release_step` (T206). True when nothing is
     /// left to pay.
     pub fn release_bounded(&mut self, id: ObjId, budget: usize) -> bool {
-        self.reg.release_bounded_with(&mut self.sec.ans, id, budget)
+        self.reg
+            .release_bounded_with((&mut self.sec.ans, &mut self.sec.dying), id, budget)
     }
 
     /// Pay up to `budget` units of the installed dying list (see `release_bounded`). True when nothing is left to pay.
     pub fn release_step(&mut self, budget: usize) -> bool {
-        self.reg.release_step_with(&mut self.sec.ans, budget)
+        self.reg
+            .release_step_with((&mut self.sec.ans, &mut self.sec.dying), budget)
     }
 
     /// One slice of the call's payment (ORG1): see [`Registry::dying_step_with`]. The payer runs the cleanup with **no lock held** and steps again until
     /// [`crate::dying::StepOut::more`] is false.
     pub fn dying_step(&mut self, budget: usize, out: &mut Option<T>) -> crate::dying::StepOut {
-        self.reg.dying_step_with(&mut self.sec.ans, budget, out)
+        self.reg
+            .dying_step_with((&mut self.sec.ans, &mut self.sec.dying), budget, out)
     }
 
     /// The host's stand-in for the payer, one body at a time and allocating nothing (the allocation-failure sweeps run the cleanup armed): pay the installed
@@ -3463,12 +3516,6 @@ impl<'a, T: Object> core::ops::Deref for ObjsCx<'a, T> {
     }
 }
 
-impl<'a, T: Object> core::ops::DerefMut for ObjsCx<'a, T> {
-    fn deref_mut(&mut self) -> &mut Registry<T> {
-        self.reg
-    }
-}
-
 /// A registry with its section answer, owned together: what a holder of `OBJ0` keeps (the kernel's user state) and what a host test's world is (ORG1, K22). It
 /// observes from the start (WOB2). [`Owned::cx`] is the registry with the answer, for the calls.
 pub struct Owned<T: Object> {
@@ -3503,14 +3550,14 @@ impl<T: Object> Owned<T> {
 
     /// The registry over the section's answer.
     pub fn cx(&mut self) -> ObjsCx<'_, T> {
-        ObjsCx::new(&mut self.reg, &mut self.sec)
+        ObjsCx::new(&self.reg, &mut self.sec)
     }
 
     /// What a unit of the collector works over (the registry's shared parts, its dying list, the section's answer): `f` runs over it. For a host that keeps
     /// its own pass or sweep state.
     pub fn collecting<R>(&mut self, f: impl FnOnce(&mut Cx<'_, T>) -> R) -> R {
         let Owned { reg, sec, .. } = self;
-        reg.collecting(&mut sec.ans, f)
+        reg.collecting((&mut sec.ans, &mut sec.dying), f)
     }
 
     /// Pay up to `budget` units of the references the destructions left owed (the dying list); true when none is left.
@@ -3521,13 +3568,15 @@ impl<T: Object> Owned<T> {
     /// Begin a pass of the in-flight collector over this world's registry ([`crate::collect::Pass::begin`]).
     pub fn pass_begin(&mut self) -> bool {
         let Owned { reg, sec, col } = self;
-        reg.collecting(&mut sec.ans, |cx| col.pass.begin(cx))
+        reg.collecting((&mut sec.ans, &mut sec.dying), |cx| col.pass.begin(cx))
     }
 
     /// One slice of the running pass ([`crate::collect::Pass::step`]).
     pub fn pass_step(&mut self, budget: usize) -> SweepStep {
         let Owned { reg, sec, col } = self;
-        reg.collecting(&mut sec.ans, |cx| col.pass.step(cx, budget))
+        reg.collecting((&mut sec.ans, &mut sec.dying), |cx| {
+            col.pass.step(cx, budget)
+        })
     }
 
     /// Start a whole-graph sweep from `roots`: false if a pass or a sweep runs ([`crate::sweep::Sweep::begin`]).
@@ -3558,13 +3607,17 @@ impl<T: Object> Owned<T> {
     /// One slice of the whole-graph sweep ([`crate::sweep::Sweep::step`]).
     pub fn sweep_step(&mut self, budget: usize) -> SweepStep {
         let Owned { reg, sec, col } = self;
-        reg.collecting(&mut sec.ans, |cx| col.sweep.step(cx, budget))
+        reg.collecting((&mut sec.ans, &mut sec.dying), |cx| {
+            col.sweep.step(cx, budget)
+        })
     }
 
     /// A whole sweep from `roots` ([`crate::sweep::Sweep::sweep`]): the objects it freed.
     pub fn sweep(&mut self, roots: &[ObjId]) -> usize {
         let Owned { reg, sec, col } = self;
-        reg.collecting(&mut sec.ans, |cx| col.sweep.sweep(cx, roots))
+        reg.collecting((&mut sec.ans, &mut sec.dying), |cx| {
+            col.sweep.sweep(cx, roots)
+        })
     }
 }
 

@@ -89,6 +89,7 @@ fn pager_make(
         pagers,
         ..
     } = us;
+    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let mut q = Quota::new(jobs, payer);
     let (kernel_end, user_end) = request_channel(objs, ktable, &mut q, id)?;
@@ -97,11 +98,26 @@ fn pager_make(
         .ok_or(Status::BadState)?
         .handles
         .held_mut();
-    let ch = pager_user_end(objs, (handles, ktable), (kernel_end, user_end))?;
-    let (ph, obj) = pager_object(objs, (handles, ktable), &mut q, id, (ch, kernel_end))?;
+    let (ph, ch, obj) =
+        pager_make_tail(objs, (handles, ktable), &mut q, id, (kernel_end, user_end))?;
     us.next_pager = id.saturating_add(1);
     pagers.create(id, obj);
-    Ok((ph, ch.0))
+    Ok((ph, ch))
+}
+
+/// `pager_make`'s two steps after the channel: the user end into the caller's table, then the pager's object and handle. A frame of its own (KT13).
+#[inline(never)]
+fn pager_make_tail(
+    objs: &mut Kobjs,
+    tables: (&mut HandleTable, &mut HandleTable),
+    q: &mut Quota<'_>,
+    id: u64,
+    (kernel_end, user_end): (Handle, Handle),
+) -> Result<(u64, u64, kcore::object::ObjId), Status> {
+    let (handles, ktable) = tables;
+    let ch = pager_user_end(objs, (handles, ktable), (kernel_end, user_end))?;
+    let (ph, obj) = pager_object(objs, (handles, ktable), q, id, (ch, kernel_end))?;
+    Ok((ph, ch.0, obj))
 }
 
 /// `pager_make`'s user end of the channel moved into the caller's table: its handle. The kernel's end goes on a refusal. A frame of its own (KT13).
@@ -401,6 +417,7 @@ pub fn pager_destroyed<M: PhysMem>(
         ktable,
         ..
     } = us;
+    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let _ = ktable.close(objs, p.end);
 }
@@ -452,6 +469,7 @@ fn flush_one<M: PhysMem>(
         pagers,
         ..
     } = us;
+    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     let Some((_, key)) = mem.fam(r.vmo).vmos.pager_of(r.vmo) else {
         pagers.sent(pager); // (its VMO is gone: nobody can need the page)
@@ -559,6 +577,7 @@ fn write_request<M: PhysMem>(
         ktable,
         ..
     } = us;
+    let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
     let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
     ipc::channel_write_in(objs, ktable, end, msg, &[], mem.ledger()).is_ok()
 }
@@ -846,6 +865,7 @@ pub fn pager_send_notices<M: PhysMem>(us: &mut UserState, mem: &mut dyn MemAcces
             ktable,
             ..
         } = us;
+        let ktable: &mut kcore::handle::HandleTable = ktable.owned_table();
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         let sent = end.is_some_and(|end| {
             if ipc::channel_peer_closed(objs, ktable, end) {

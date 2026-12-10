@@ -24,7 +24,7 @@ pub enum Roots {
 
 /// The kernel's own roots: its handle table, the root job's object and the job objects the ledger's structure holds (JBO1).
 pub struct KernelRoots<'a> {
-    pub ktable: &'a kcore::handle::HandleTable,
+    pub ktable: &'a klock::htcell::HtCell,
     pub root_job: Option<ObjId>,
     pub job_heads: &'a kcore::jobhead::JobHeads,
 }
@@ -38,11 +38,14 @@ pub fn scan_kernel(sw: &mut Sweep, sh: &Shared<KObj>, k: &KernelRoots<'_>, budge
         0
     };
     sw.root_next = u64::MAX;
-    let len = k.ktable.slot_count();
+    // (ORG4, U1: the kernel's table is read under its own `HT`, the last instance)
+    let g = k.ktable.lock();
+    let len = g.slot_count();
     let to = len.min(from.saturating_add(budget));
-    for o in k.ktable.objects_in(from, to) {
+    for o in g.objects_in(from, to) {
         sw.shade_root(sh, o);
     }
+    drop(g);
     if to < len {
         sw.root_slot = to;
         return false;

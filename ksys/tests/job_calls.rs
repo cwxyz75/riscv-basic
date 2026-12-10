@@ -787,7 +787,7 @@ fn a_child_job_object_keeps_its_parent_object() {
 fn job_handle_of(w: &mut common::procs::ProcWorld, job: JobId) -> u64 {
     let p = w.us.procs.get_mut(&1).unwrap();
     job_handle_in(
-        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         p.handles.held_mut(),
         &mut w.jobs,
         job,
@@ -802,7 +802,7 @@ fn close_in(w: &mut common::procs::ProcWorld, h: u64) {
         p.handles
             .held_mut()
             .close(
-                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                 abi::Handle(h),
             )
             .unwrap();

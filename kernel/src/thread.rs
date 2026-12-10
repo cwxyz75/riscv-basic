@@ -2777,7 +2777,7 @@ pub fn join(tid: Tid) -> bool {
 /// other waiters that are woken by id). `ready` runs with interrupts off with the big lock held, so
 /// checking and sleeping are one step against any waker. Returns whether `ready()` held.
 pub fn wait_deadline_private(ready: impl FnMut() -> bool, deadline: u64) -> bool {
-    wait_deadline_registered(ready, || Registered::Yes, deadline)
+    wait_deadline_registered_held(ready, || Registered::Yes, deadline)
 }
 
 /// What a `wait_deadline_registered` registration did.
@@ -2860,13 +2860,14 @@ pub fn wait_deadline_futex_quiet(mut ready: impl FnMut() -> bool, deadline: u64)
     }
 }
 
-/// `wait_deadline_private`, calling `register` (in the same interrupts-off region, with the lock held)
+/// The wait of a caller that holds `OBJ0` (ORG4: the calls that run with none wait with [`wait_prepared`], the one prepare-first sleep): `wait_deadline_private`,
+/// calling `register` (in the same interrupts-off region, with the lock held)
 /// just before each sleep, after `ready` was false and the thread prepared to block (PK1): the waiter's registration as an observer of the object, so that the
 /// mutation that makes its condition true wakes exactly it, in its own section. The caller removes the registration after the wait returns.
 /// `register` says what it did ([`Registered`]): a registration that could not be made for want of memory (a `channel_call`'s map entry) is not waited for:
 /// the thread sleeps for a millisecond at most and looks again, as a poll; one that found the predicate already true is not slept on at all.
 #[allow(clippy::expect_used)] // INVARIANT: the caller is a running thread, which the scheduler always has on its hart
-pub fn wait_deadline_registered(
+pub fn wait_deadline_registered_held(
     mut ready: impl FnMut() -> bool,
     mut register: impl FnMut() -> Registered,
     deadline: u64,

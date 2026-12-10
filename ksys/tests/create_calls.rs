@@ -32,7 +32,7 @@ impl W {
     fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         common::job_handle_in(
-            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             &mut self.jobs,
             job,
@@ -158,7 +158,7 @@ fn a_created_process_s_id_is_its_objects_koid() {
         let koid = koid_of(&w, h);
         let p = w.us.procs.get(&1).unwrap();
         let (obj, pid, _, _) = ipc::process_of(
-            &kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             &p.handles,
             abi::Handle(h),
             Rights::NONE,
@@ -220,7 +220,7 @@ fn the_job_handle_is_checked_and_the_new_process_is_charged_to_that_job() {
     );
     let ev = w.us.procs.get_mut(&1).unwrap();
     let e = ipc::event_create_in(
-        &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+        &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
         ev.handles.held_mut(),
         &mut Quota::new(&mut w.jobs, kcore::job::Payer::unpoliced(JobId::ROOT)),
     )
@@ -546,14 +546,14 @@ mod payer {
             r.b_plain = r.job_handle(b, Rights(Rights::JOB.0 & !Rights::MANAGE.0));
             let p = r.us.procs.get_mut(&1).unwrap();
             r.wrong = ipc::event_create_in(
-                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
             .unwrap()
             .0;
             r.resource = ipc::resource_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 &mut q(&mut r.jobs, JobId::ROOT),
             )
@@ -561,7 +561,7 @@ mod payer {
             .0;
             let id = r.vmos.create_in(&mut r.jobs, 4, JobId::ROOT).unwrap();
             r.source = ipc::vmo_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 id,
                 &mut q(&mut r.jobs, JobId::ROOT),
@@ -569,7 +569,7 @@ mod payer {
             .unwrap()
             .0;
             r.process2 = ipc::process_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 2,
                 false,
@@ -579,7 +579,7 @@ mod payer {
             .0
              .0;
             r.process3 = ipc::process_object_create_in(
-                &mut kcore::ipc::Kobjs::new(&mut r.us.reg, &mut r.us.sec),
+                &mut kcore::ipc::Kobjs::new(&r.us.reg, &mut r.us.sec),
                 p.handles.held_mut(),
                 3,
                 false,
@@ -600,7 +600,7 @@ mod payer {
         fn job_handle(&mut self, job: JobId, rights: Rights) -> u64 {
             let p = self.us.procs.get_mut(&1).unwrap();
             super::common::job_handle_in(
-                &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                 p.handles.held_mut(),
                 &mut self.jobs,
                 job,
@@ -694,7 +694,7 @@ mod payer {
                     let p = self.us.procs.get_mut(&1).unwrap();
                     let mut c = ksys::JobCtx {
                         o: ksys::ObjCtx {
-                            objs: kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                            objs: kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                             handles: ksys::Handles::new(&p.handles),
                             job: self.a,
                             faults: ksys::Faults::default(),

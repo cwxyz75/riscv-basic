@@ -110,7 +110,7 @@ impl FW {
             &mut ksys::InfoCtx {
                 objs: self.objs.cx(),
                 handles: &self.handles,
-                procs: &procs,
+                procs: Some(&procs),
                 mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
                 machine: &machine,
             },

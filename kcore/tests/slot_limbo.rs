@@ -204,7 +204,7 @@ fn a_lock_free_creation_makes_a_live_object_with_a_new_koid() {
 #[test]
 fn a_creation_fills_the_cap_exactly_and_a_refusal_changes_nothing() {
     let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
+    let reg = own_reg.cx();
     let cap = 3;
     reg.set_caps(cap, 1 << 20);
     let shared = reg.shared().clone();
@@ -231,7 +231,7 @@ fn a_creation_fills_the_cap_exactly_and_a_refusal_changes_nothing() {
 #[test]
 fn a_promise_lowers_the_lock_free_mark() {
     let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
+    let reg = own_reg.cx();
     reg.set_caps(1, 1 << 20);
     let p = reg.promise().unwrap();
     let shared = reg.shared().clone();
@@ -247,7 +247,7 @@ fn a_promise_lowers_the_lock_free_mark() {
 #[test]
 fn a_creation_stops_at_the_koids_end_and_changes_nothing() {
     let mut own_reg = kcore::ipc::KOwned::new();
-    let mut reg = own_reg.cx();
+    let reg = own_reg.cx();
     reg.fast_forward_koid(u64::MAX - 2);
     let shared = reg.shared().clone();
     let a = shared.create(KObj::Vmo(1), None).unwrap();

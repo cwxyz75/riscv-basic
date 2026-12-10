@@ -450,7 +450,7 @@ fn long_idle_suspends_and_a_short_sleeper_does_not() -> Result<(), String> {
 
 /// A thread that takes a pager need, as a call of any thread does at its end (`pager_after_call`): it left none of its own.
 fn need_thief(_: usize) {
-    let _ = crate::bkl::section(crate::vmofam::take_need);
+    let _ = crate::vmofam::take_need();
 }
 
 /// A pager need is its thread's (smoke 47061581984): a need this thread left is not taken by a call of another, which would wait for a page of a pager it
@@ -461,11 +461,11 @@ fn a_pager_need_is_taken_only_by_its_thread() -> Result<(), String> {
         vmo: 8,
         page: 9,
     };
-    crate::bkl::section(|| crate::vmofam::put_need(need));
+    crate::vmofam::put_need(need);
     let t = thread::spawn("need_thief", 20, need_thief, 0);
     thread::join(t);
     let flag_after_thief = crate::vmofam::need_pending();
-    let mine = crate::bkl::section(crate::vmofam::take_need);
+    let mine = crate::vmofam::take_need();
     let flag_after_mine = crate::vmofam::need_pending();
     if mine != Some(need) {
         return Err(format!(

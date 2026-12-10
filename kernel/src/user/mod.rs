@@ -85,6 +85,31 @@ pub(crate) fn obj_shared() -> Option<&'static kcore::object::Shared<kcore::ipc::
     unsafe { p.as_ref() }
 }
 
+/// The registry itself (ORG4), kept for good once `fresh_state` made it: what every call over objects holds, shared (`&Registry`: its methods are `&self`, the
+/// per-call state is the call's own section). The user state keeps its own share of the same registry.
+static REGISTRY: core::sync::atomic::AtomicPtr<kcore::object::Registry<kcore::ipc::KObj>> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The registry, once the user state is made.
+pub(crate) fn registry() -> Option<&'static kcore::object::Registry<kcore::ipc::KObj>> {
+    let p = REGISTRY.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: the pointer is null or points into an `Arc` of which `fresh_state` leaked one share, so the registry is never freed.
+    unsafe { p.as_ref() }
+}
+
+/// The kernel's own handle table (ORG4, U1): an `HtCell` of the last instance (`u32::MAX`) of class `HT`, inside the user state, which is never moved or freed once `fresh_state`
+/// made it. What the kernel's ends (`kobjects.rs`, E1 to E15) and the collector's roots read, each under the cell's own lock.
+static KTABLE: core::sync::atomic::AtomicPtr<klock::htcell::HtCell> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// The kernel's own handle table, once the user state is made.
+#[allow(clippy::expect_used)] // INVARIANT: set by `fresh_state` before any caller runs (the user state is made at boot)
+pub(crate) fn ktable() -> &'static klock::htcell::HtCell {
+    let p = KTABLE.load(core::sync::atomic::Ordering::Acquire);
+    // SAFETY: stored once by `fresh_state`, after the user state was placed for good (it is a static slot, never moved or dropped); callers come after boot.
+    unsafe { p.as_ref() }.expect("the kernel's handle table is made at boot")
+}
+
 /// The owner of each interrupt source (OSP5 item 4), kept for good once `fresh_state` sized it: what the external-interrupt path reads with no lock
 /// (`irq_fired`).
 static IRQ_OWNERS: core::sync::atomic::AtomicPtr<kcore::irqown::IrqOwners> =
@@ -453,7 +478,7 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     s.objs().set_caps(b.objects, b.ipc_bytes);
     // (OSP4 phase 2) an observer record for every thread the kernel-stack window can hold (user and kernel): sized now, while the registry owns its shared part
     // alone, then one share is kept for good (`obj_shared`)
-    if s.objs()
+    if s.reg_boot()
         .set_obs_capacity(crate::kstack::max_slots() as usize)
         .is_err()
     {
@@ -491,7 +516,13 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // (OSP4 part 3) the hot calls' empty timer set
     hot::init();
     // (the kernel's own table holds one end per process and job: bounded by the object backstop, like the rest)
-    s.ktable = kcore::handle::HandleTable::new(b.objects);
+    // (the kernel's table is the last instance of `HT`)
+    s.ktable = klock::htcell::HtCell::new(
+        u64::from(u32::MAX),
+        b.objects,
+        alloc::sync::Arc::new(kcore::handle::Growth::new()),
+        alloc::sync::Arc::new(klock::htdir::Dir::new()),
+    );
     // the ASID field the harts implement (L18): the allocator hands out ASIDs from it and turns the generation when they are used up
     s.asids = kcore::asid::Asids::new(if cfg!(feature = "fault-asid-reuse-no-flush") {
         1
@@ -515,9 +546,9 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
     // (`Roots::make`)
     s.job_heads = kmem::job_heads_shared();
     // (LGS3, OD342: a destroyed object's charges go back to the kernel's ledger at once, from wherever its last reference went)
-    s.objs().bind_ledger(kmem::ledger());
+    s.reg_boot().bind_ledger(kmem::ledger());
     // (a destruction's credit inside the ledger's gate, as every charge and credit: the frame ledger's audit reads between none of its steps)
-    s.objs().bind_ledger_bracket(|f| {
+    s.reg_boot().bind_ledger_bracket(|f| {
         let _gate = kmem::ledger_gate(false);
         f();
     });
@@ -527,9 +558,19 @@ fn fresh_state(slot: &'static mut Option<UserState>) -> &'static mut UserState {
         Ok(root) => s.root_job = Some(root),
         Err(_) => panic!("no memory for the root job's object at boot"),
     }
-    timers::init(&mut s.objs());
+    timers::init(s.reg_boot());
+    // (ORG4: the registry, kept for good: every call over it holds `&Registry`, `registry()`)
+    REGISTRY.store(
+        alloc::sync::Arc::into_raw(alloc::sync::Arc::clone(&s.reg)).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
+    let st = slot.insert(s);
+    KTABLE.store(
+        core::ptr::addr_of!(st.ktable).cast_mut(),
+        core::sync::atomic::Ordering::Release,
+    );
     USER_READY.store(true, Ordering::Release);
-    slot.insert(s)
+    st
 }
 
 /// The backstops in force (a test hook: `debug_stat` 120 to 124).
@@ -539,8 +580,18 @@ pub fn backstops() -> kcore::limits::Backstops {
 
 /// The `##TEST` results user programs have reported so far (pass, fail).
 pub fn reported() -> (u32, u32) {
-    locked_state(|s| (s.pass, s.fail))
+    (
+        REPORTED_PASS.load(core::sync::atomic::Ordering::Relaxed),
+        REPORTED_FAIL.load(core::sync::atomic::Ordering::Relaxed),
+    )
 }
+
+/// The verdicts user programs have written (`##TEST name PASS` and `FAIL` lines of `debug_write`): counted with no lock (ORG4).
+pub(crate) static REPORTED_PASS: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+/// See [`REPORTED_PASS`].
+pub(crate) static REPORTED_FAIL: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
 
 /// How many processes exist right now (a leak counter for tests).
 /// (jobs alive including the root, and the root job's live processes, threads, objects, queued
@@ -845,6 +896,7 @@ pub enum LoadError {
 }
 
 mod aslocks;
+mod call;
 mod calls;
 pub(crate) mod collector;
 pub(crate) mod dying;

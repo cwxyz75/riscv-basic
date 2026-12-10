@@ -221,7 +221,7 @@ impl World {
                 &mut ksys::InfoCtx {
                     objs: self.objs.cx(),
                     handles: &self.handles,
-                    procs: &procs,
+                    procs: Some(&procs),
                     mem: &mut kcore::vmofam::Single::new(
                         &mut self.mm,
                         &mut self.vmos,
@@ -333,7 +333,7 @@ impl World {
             &mut ksys::InfoCtx {
                 objs: self.objs.cx(),
                 handles: &self.handles,
-                procs: &procs,
+                procs: Some(&procs),
                 mem: &mut kcore::vmofam::Single::new(&mut self.mm, &mut self.vmos, &mut self.jobs),
                 machine: &machine,
             },

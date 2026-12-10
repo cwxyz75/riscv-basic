@@ -817,8 +817,8 @@ fn the_calls_check_the_handle_and_its_rights_in_order() {
 #[test]
 fn creation_is_charged_and_destruction_credits_it() {
     let mut own_reg = kcore::ipc::KOwned::new();
+    own_reg.reg.timers.set_harts(2).unwrap();
     let mut reg = own_reg.cx();
-    reg.timers.set_harts(2).unwrap();
     let mut t = HandleTable::new(kcore::handle::MAX_SLOTS);
     let env = Env {
         now: 0,

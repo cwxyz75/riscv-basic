@@ -263,7 +263,7 @@ fn teardown_settled() {
 #[cfg(any(not(feature = "release"), feature = "release-suite"))] // (the leak checks of `user_tests`)
 pub fn wait_for_teardowns(done: impl FnMut() -> bool, deadline: u64) -> bool {
     let me = thread::current();
-    let held = thread::wait_deadline_registered(
+    let held = thread::wait_deadline_registered_held(
         done,
         || {
             TEARDOWN_WAITER.store(me, Ordering::Release);
@@ -381,33 +381,33 @@ fn drain_slice(process: &mut Process) -> Option<u64> {
     locked_state(|s| {
         // (this slice's own `HT`: the table is locked for the slice alone, a handle another hart makes in it meanwhile shades its object: SW1)
         let done = process.handles.lock().drain_some(
-            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+            &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
             TEARDOWN_HANDLES,
         );
         if done {
             if let Some(end) = process.kernel_end.take() {
                 let _ = s
                     .ktable
-                    .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
+                    .owned_table()
+                    .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
             }
             // (a process the loader started: the kernel's hold on its object is let go; the object stays while another holds a handle to it, as
             // for a process whose creator has closed its handle: OD158 (5))
             if let Some(h) = process.obj.and_then(|o| {
-                ipc::process_take_kernel_hold(
-                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                    o,
-                )
+                ipc::process_take_kernel_hold(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), o)
             }) {
                 let _ = s
                     .ktable
-                    .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), h);
+                    .owned_table()
+                    .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
             }
             if let Some(end) = process.exc_channel.take() {
                 let _ = s
                     .ktable
-                    .close_bounded(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), end);
+                    .owned_table()
+                    .close_bounded(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), end);
             }
-            return Some(kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec).sweep_epoch());
+            return Some(kcore::ipc::Kobjs::new(&s.reg, &mut s.sec).sweep_epoch());
         }
         None
     })
@@ -856,15 +856,22 @@ fn leave_record(s: &mut UserState, code: i32, whole: bool) -> Option<(u64, bool,
         free_spawn_stack(p, tid);
     }
     if whole {
-        p.exit_code.get_or_insert(code);
+        set_exit_code(p, code);
         if first {
             // (a kill or an earlier whole exit already marked, bumped the word and kicked: a second scan would only repeat it)
             mark_whole_exit(p, pid, code);
         }
     } else if p.threads_alive() == 0 {
-        p.exit_code.get_or_insert(code);
+        set_exit_code(p, code);
     }
     Some((pid, p.detached, p.threads_alive(), first))
+}
+
+/// The process's exit code, the first one (`exit_code`, and the cell's word for readers with no lock: ORG4). A frame of its own (KT13).
+#[inline(never)]
+fn set_exit_code(p: &mut ksys::Process, code: i32) {
+    p.exit_code.get_or_insert(code);
+    p.aspace.set_exit_code(code);
 }
 
 /// A whole-process exit's mark (`killed`) and the attention it raises: siblings spinning in user mode on other harts must be told (with no periodic tick,
@@ -880,6 +887,8 @@ fn mark_whole_exit(p: &mut ksys::Process, pid: u64, code: i32) {
         !cfg!(feature = "fault-skip-kill-ipi"),
         || {
             p.killed.get_or_insert(code);
+            // (ORG4: the cell's word, before the bump)
+            cell.set_killed(code);
             dying::note(pid, dying::Stage::Ending);
         },
     );
@@ -917,39 +926,69 @@ pub(crate) fn job_of_thread(tid: Tid) -> Option<JobId> {
     })
 }
 
-/// Charge the growth of the calling thread's handle table to its process's job (MM5; `HandleTable::settle_growth`): a job that cannot pay
-/// leaves the table unable to grow, so the calls that insert handles say QUOTA (OD188).
-pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
-    // (the usual syscall grew nothing in its own process's table: two loads and out, before the big lock is touched. KSC4: the record is that table's, which the
-    // call read through the hart when it began, so a table that grew anywhere else, or a thread switched to another hart meanwhile, change nothing. No record
-    // (a hart with no process published): the section looks)
+/// `settle_handle_table` for a call that runs with no `OBJ0` (ORG4, A8): the caller's table cell and job from the call's context, the growth settled under its `HT`.
+#[inline(never)]
+pub(super) fn settle_handle_cell(
+    growth: Option<&kcore::handle::Growth>,
+    ht: &klock::htcell::HtCell,
+    job: JobId,
+) {
     if growth.is_some_and(|g| !g.unsettled()) {
         return;
     }
-    locked_state(|s| {
-        let Some(pid) = s.pid_of(thread::current()) else {
-            return;
-        };
-        let Some(p) = s.procs.get_mut(&pid) else {
-            return;
-        };
-        let job = p.job;
-        // (the table's lock before the ledger's gate: the call that ran may hold it still, which `with_table_mut` goes by)
-        p.handles.with_table_mut(|t| {
-            let mut j_g = kmem::jobs();
-            let j = j_g.parts();
-            t.settle_growth(|n| {
-                j.jobs
-                    .charge(job, kcore::job::Resource::KernelBytes, n)
-                    .is_ok()
-            });
+    // (the table's lock before the ledger's gate: the call that ran may hold it still, which `with_table_mut` goes by)
+    ht.with_table_mut(|t| {
+        let mut j_g = kmem::jobs();
+        let j = j_g.parts();
+        t.settle_growth(|n| {
+            j.jobs
+                .charge(job, kcore::job::Resource::KernelBytes, n)
+                .is_ok()
         });
     });
 }
 
+/// Charge the growth of the calling thread's handle table to its process's job (MM5; `HandleTable::settle_growth`): a job that cannot pay
+/// leaves the table unable to grow, so the calls that insert handles say QUOTA (OD188).
+pub(super) fn settle_handle_table(growth: Option<&kcore::handle::Growth>) {
+    // (the usual syscall grew nothing in its own process's table: two loads and out, before anything is touched. KSC4: the record is that table's, which the call
+    // read through the hart when it began, so a table that grew anywhere else, or a thread switched to another hart meanwhile, change nothing)
+    if growth.is_some_and(|g| !g.unsettled()) {
+        return;
+    }
+    // (ORG4: the caller's table cell and job from the process's header, with no lock: the same as a converted call's end)
+    let Some(pid) = own_pid() else {
+        return;
+    };
+    let Some((ht, job)) = super::call::own_cell(pid) else {
+        return;
+    };
+    // SAFETY: the cell is the caller's process's, found in its header; the caller is a thread of that process, so the process is not torn down while this runs
+    // (`CallCx::ht`).
+    settle_handle_cell(growth, unsafe { &*ht }, job);
+}
+
 /// The exit code the calling thread's process was told to die with (`process_kill`), if any.
+///
+/// Read with **no lock** (ORG4): the end word of the process's address-space cell, which the kill sets before it raises the attention word. A caller with
+/// the object lock open sees the same figure as `killed_in`.
 pub(super) fn killed_now() -> Option<i32> {
-    with_state(|s| killed_in(s))
+    let Some(pid) = own_pid() else {
+        // (a thread that has not been back to user mode has no binding to read: one that holds the object lock asks the thread table, as before)
+        return if !irq::enabled() && crate::bkl::held() {
+            with_state(|s| killed_in(s))
+        } else {
+            None
+        };
+    };
+    let was = irq::save_and_disable();
+    let code = {
+        let pin = klock::kdomain::pin();
+        // SAFETY: the caller is a thread of the process (`own_pid`), so the process is not torn down while this runs (`ProcHead::aspace`'s contract).
+        proc_head(pid, &pin).and_then(|h| unsafe { h.aspace() }.killed())
+    };
+    irq::restore(was);
+    code
 }
 
 /// `killed_now` for a caller that has the state open already.

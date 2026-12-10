@@ -5,6 +5,7 @@ use abi::status::Status;
 use abi::Handle;
 use kcore::aspace::{AddressSpace, PagerNeed, Vmos};
 use kcore::frame::FrameDb;
+use kcore::hview::Lookup;
 use kcore::ipc::{self, Quota};
 use kcore::job::{JobId, Jobs};
 use kcore::pagetable::PageTable;
@@ -106,7 +107,7 @@ impl W {
         p.handles
             .held_mut()
             .close(
-                &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+                &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
                 Handle(pager),
             )
             .unwrap();
@@ -130,7 +131,7 @@ impl W {
     fn vmo_handle(&mut self, id: u64, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_with(
-            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             id,
             rights,
@@ -184,7 +185,7 @@ impl W {
         let p = self.us.procs.get_mut(&1).unwrap();
         let mut out = vec![];
         while let Ok(r) = ipc::channel_read_in(
-            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             Handle(self.chan),
             64,
@@ -317,7 +318,7 @@ fn a_pager_s_request_channel_end_is_its_object_s_and_goes_with_it() {
         obj,
         "the object the caller's handle names"
     );
-    let end = ipc::pager_end(&kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec), obj)
+    let end = ipc::pager_end(&kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec), obj)
         .expect("the object keeps its end");
     assert_eq!(pager_end(&w.us, 1), Some(end));
     let kobj =
@@ -327,7 +328,7 @@ fn a_pager_s_request_channel_end_is_its_object_s_and_goes_with_it() {
             .obj;
     let user = p1.handles.held_ref().get(Handle(w.chan)).unwrap().obj;
     assert_eq!(
-        kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec)
+        kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec)
             .with_obj(kobj, |o| kcore::object::Object::peer(o))
             .flatten(),
         Some(user),
@@ -388,7 +389,7 @@ fn a_closed_channel_fails_the_waiters_and_a_full_one_keeps_the_request_pending()
     p.handles
         .held_mut()
         .close(
-            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             Handle(w.chan),
         )
         .unwrap();
@@ -408,7 +409,7 @@ fn a_channel_closed_after_the_request_was_sent_kills_the_pager_for_waiters_and_n
     p.handles
         .held_mut()
         .close(
-            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             Handle(w.chan),
         )
         .unwrap();
@@ -480,7 +481,7 @@ fn supply_checks_its_arguments_in_order() {
         p.handles
             .held_mut()
             .duplicate(
-                &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                 Handle(sh),
                 Rights::READ,
             )
@@ -969,7 +970,7 @@ fn the_count_of_dead_pager_channels_misses_none_after_random_operations() {
                     p.handles
                         .held_mut()
                         .close(
-                            &mut kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                            &mut kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                             Handle(made[i].1),
                         )
                         .unwrap();

@@ -173,7 +173,7 @@ fn model() {
     let cp = jobs.admit(job, abi::deny::CHANNEL).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
     // (LGS3: the registry's ledger, which a hot creation needs and a destruction credits at once)
-    reg.bind_ledger(&jobs);
+    reg.bind_ledger_late(&jobs);
     let mut lt = HandleTable::new(8);
     let ev = event_create(&mut reg, &mut lt).unwrap();
     let base = reg.live();
@@ -313,7 +313,7 @@ fn payer_model() {
     let mut reg = kcore::ipc::KOwned::new();
     let mut jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
-    reg.reg.bind_ledger(&jobs);
+    reg.reg.bind_ledger_late(&jobs);
     let mut t = HandleTable::new(16);
     // (the new job's object is a live child job object of the root: one in the root's `direct`, JBO1)
     kcore::ipc::job_direct_up(&mut reg.cx(), jobs.heads(), JobId::ROOT).unwrap();
@@ -463,7 +463,7 @@ fn admission_model() {
     let jobs = Jobs::new();
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
-    reg.reg.bind_ledger(&jobs);
+    reg.reg.bind_ledger_late(&jobs);
     let mut lt = HandleTable::new(16);
     let mut koids = Vec::new();
     for _ in 0..SETUP {
@@ -587,7 +587,7 @@ fn sweep_model() {
     let job = jobs.create(JobId::ROOT, Limits::UNLIMITED).unwrap();
     let ep = jobs.admit(job, abi::deny::EVENT).unwrap();
     let cp = jobs.admit(job, abi::deny::CHANNEL).unwrap();
-    reg.reg.bind_ledger(&jobs);
+    reg.reg.bind_ledger_late(&jobs);
     let shared = reg.shared().clone();
     let reg = Arc::new(Mutex::new(reg));
     let table = Arc::new(Mutex::new(HandleTable::new(16)));

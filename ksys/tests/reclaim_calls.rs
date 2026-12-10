@@ -111,7 +111,7 @@ impl W {
     fn handle(&mut self, id: u64, rights: Rights) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         ipc::vmo_object_create_with(
-            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             id,
             rights,
@@ -123,7 +123,7 @@ impl W {
     fn process_handle(&mut self, pid: u64) -> u64 {
         let p = self.us.procs.get_mut(&1).unwrap();
         ipc::process_object_create_in(
-            &mut kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            &mut kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             p.handles.held_mut(),
             pid,
             false,
@@ -178,7 +178,7 @@ impl W {
         let ph = self.process_handle(pid);
         let mut c = PCtx {
             spaces: &mut ksys::Spaces::every(&self.us.procs).unwrap(),
-            objs: kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            objs: kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             procs: &mut self.us.procs,
             me: 1,
             mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
@@ -192,7 +192,7 @@ impl W {
     fn reclaim(&mut self, want: u64, steps: u64) -> u64 {
         let mut c = PCtx {
             spaces: &mut ksys::Spaces::every(&self.us.procs).unwrap(),
-            objs: kcore::ipc::Kobjs::new(&mut self.us.reg, &mut self.us.sec),
+            objs: kcore::ipc::Kobjs::new(&self.us.reg, &mut self.us.sec),
             procs: &mut self.us.procs,
             me: 1,
             mem: &mut self.fams.access(&mut self.mm, &mut self.jobs),
@@ -244,7 +244,7 @@ fn a_pass_goes_round_the_families_and_gives_everything_back() {
     {
         let mut c = PCtx {
             spaces: &mut ksys::Spaces::every(&w.us.procs).unwrap(),
-            objs: kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            objs: kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             procs: &mut w.us.procs,
             me: 1,
             mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
@@ -321,7 +321,7 @@ fn aging_and_dropping_reach_every_mapping_of_a_page_including_a_private_childs()
     let ch = {
         let mut c = PCtx {
             spaces: &mut ksys::Spaces::every(&w.us.procs).unwrap(),
-            objs: kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+            objs: kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
             procs: &mut w.us.procs,
             me: 1,
             mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),
@@ -534,7 +534,7 @@ fn a_drop_whose_walk_needs_a_second_hold_goes_on_and_ends_the_same_as_one_that_d
         let (holds, run) = {
             let mut c = PCtx {
                 spaces: &mut ksys::Spaces::every(&w.us.procs).unwrap(),
-                objs: kcore::ipc::Kobjs::new(&mut w.us.reg, &mut w.us.sec),
+                objs: kcore::ipc::Kobjs::new(&w.us.reg, &mut w.us.sec),
                 procs: &mut w.us.procs,
                 me: 1,
                 mem: &mut w.fams.access(&mut w.mm, &mut w.jobs),

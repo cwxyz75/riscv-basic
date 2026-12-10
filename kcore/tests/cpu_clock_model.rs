@@ -988,9 +988,9 @@ fn the_subject_handle_is_resolved_and_an_ended_subject_fires_in_the_call() {
     let _t = TURN.lock().unwrap_or_else(|e| e.into_inner());
     static STUB: Stub = Stub;
     let mut own_reg = kcore::ipc::KOwned::new();
+    own_reg.reg.timers.set_harts(2).unwrap();
+    own_reg.reg.timers.set_cpu_source(&STUB);
     let mut reg = own_reg.cx();
-    reg.timers.set_harts(2).unwrap();
-    reg.timers.set_cpu_source(&STUB);
     let mut t = HandleTable::new(kcore::handle::MAX_SLOTS);
     let env = Env {
         now: 1_000,

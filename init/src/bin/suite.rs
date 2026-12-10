@@ -311,9 +311,8 @@ impl LockTakes {
 }
 
 /// LA1 (OD326): the lock census counts every take by class and by path (`debug_stat` 351 to 353; the kernel line says `census=on`: the harness gives it to every boot that
-/// runs user code). 50 `handle_duplicate` and 50 `handle_close` calls move the cells of their own paths: the entries of each rise by at least 50, and the takes of
-/// `OBJ0` outside refills by `handle_duplicate` (a full-path call: its section is one) by at least 50, while `handle_close` (a hot call since OSP5 item 5) does not
-/// take one for each. A tag set at the wrong place (every take counted as a timer interrupt, or as the previous call) fails it: the negative control sets the tag after
+/// runs user code). 50 `handle_duplicate` and 50 `handle_close` calls move the cells of their own paths: the entries of each rise by at least 50, and neither takes
+/// `OBJ0` outside refills for each (ORG4: `handle_duplicate` runs with none; `handle_close` is a hot call since OSP5 item 5). A tag set at the wrong place (every take counted as a timer interrupt, or as the previous call) fails it: the negative control sets the tag after
 /// the call's first lock take. Skipped, with a line saying so, on a kernel whose census is off.
 fn lock_census_counts_by_path() -> Outcome {
     const OBJ0: usize = 1;
@@ -376,9 +375,10 @@ fn lock_census_counts_by_path() -> Outcome {
         "entries of handle_duplicate rose by {} for {CALLS} calls",
         rose(0)
     );
+    // (ORG4: `handle_duplicate` runs with no `OBJ0` at all: its tag is at the right place, in the entries, and the global lock has none of its takes)
     ensure!(
-        rose(1) >= CALLS as u64,
-        "OBJ0 takes outside refills of handle_duplicate rose by {} for {CALLS} calls (a full-path call takes it for its section)",
+        rose(1) == 0,
+        "OBJ0 takes of handle_duplicate rose by {} for {CALLS} calls: it runs with no global lock since ORG4",
         rose(1)
     );
     ensure!(
@@ -828,6 +828,236 @@ fn incidental_work_has_its_own_paths() -> Outcome {
     Ok(())
 }
 
+/// A server thread of `registry_calls_take_no_global_lock`: answers each `channel_call` request on the end `arg` with a reply of [`BIG_REPLY`] bytes (more than a hot
+/// call copies out), its first word the request's transaction id, until the peer end is closed.
+extern "C" fn big_reply_server(arg: usize) -> ! {
+    let ch = arg as u64;
+    let mut req = [0u8; 64];
+    let mut rep = [0u8; BIG_REPLY];
+    loop {
+        sys::object_wait(
+            ch,
+            sig::READABLE | sig::PEER_CLOSED,
+            sys::clock_get() + 20_000,
+        );
+        let r = sys::channel_read(ch, req.as_mut_ptr(), req.len(), core::ptr::null_mut(), 0);
+        if r.status == 0 {
+            rep[..4].copy_from_slice(&req[..4]);
+            sys::channel_write(ch, rep.as_ptr(), rep.len(), core::ptr::null(), 0);
+        } else if st(r) != Some(S::ShouldWait) {
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+const BIG_REPLY: usize = 3000;
+
+/// A thread that signals the event `arg` after a short sleep (the waker of the blocking `object_wait` of `registry_calls_take_no_global_lock`).
+extern "C" fn late_signaller(arg: usize) -> ! {
+    nap_ticks(2);
+    sys::event_signal(arg as u64, 0, 1 << 24);
+    sys::thread_exit(0)
+}
+
+/// One round of `registry_calls_take_no_global_lock`: every call that ORG4 takes off `OBJ0` at least once. `waits`: also the blocking `object_wait` and the
+/// `channel_call` that falls back (a reply bigger than a hot call copies out).
+fn registry_round(res: u64, waits: bool, server: u64) -> Outcome {
+    // (handles: duplicate, replace, signals, name, info)
+    let e = event()?;
+    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "handle_duplicate")?.a1 as u64;
+    let r = ok(sys::handle_replace(d, Rights::SAME.0), "handle_replace")?.a1 as u64;
+    ok(sys::object_signals(e), "object_signals")?;
+    ok(
+        sys::object_get_info(e, rt::abi::info::HANDLE_BASIC, &mut [0u8; 64]),
+        "object_get_info",
+    )?;
+    sys::handle_close(r);
+    // (a port: bind, rearm, unbind)
+    let port = ok(sys::port_create(), "port_create")?.a1 as u64;
+    ok(sys::object_set_name(port, b"registry"), "object_set_name")?;
+    ok(sys::port_bind(port, e, 1 << 24, 7), "port_bind")?;
+    ok(sys::port_rearm(port, 7), "port_rearm")?;
+    ok(sys::port_unbind(port, 7), "port_unbind")?;
+    sys::handle_close(port);
+    // (a socket pair, closed)
+    let sk = ok(sys::socket_create(), "socket_create")?;
+    sys::handle_close(sk.a1 as u64);
+    sys::handle_close(sk.a2 as u64);
+    // (a timer on a CPU clock: create, set, cancel, take)
+    let t = ok(sys::timer_create(), "timer_create")?.a1 as u64;
+    let me = ok(sys::process_self(), "process_self")?.a1 as u64;
+    ok(
+        sys::timer_set_cpu(
+            t,
+            rt::abi::timer::CLOCK_PROCESS_CPU,
+            me,
+            sys::clock_get() + 60_000,
+            0,
+        ),
+        "timer_set",
+    )?;
+    ok(sys::timer_cancel(t), "timer_cancel")?;
+    let _ = sys::timer_take(t);
+    sys::handle_close(t);
+    // (a pressure object, and the debug calls)
+    let m = ok(sys::memory_pressure_create(res), "memory_pressure_create")?.a1 as u64;
+    sys::handle_close(m);
+    let _ = sys::debug_stat(325);
+    let _ = rt::syscall(2, [0; 6]);
+    sys::handle_close(e);
+    // (the last handle of a pager's channel end)
+    let pg = ok(sys::pager_create(), "pager_create")?;
+    sys::handle_close(pg.a2 as u64);
+    sys::handle_close(pg.a1 as u64);
+    if waits {
+        // (a wait that blocks and is woken by another thread)
+        let w = event()?;
+        let th = new_thread(late_signaller, w as usize)?;
+        let r = sys::object_wait(w, 1 << 24, sys::clock_get() + 10_000);
+        ensure_eq!(r.status, 0, "the blocking object_wait is woken");
+        sys::object_wait(th, sig::TERMINATED, sys::clock_get() + 10_000);
+        sys::handle_close(th);
+        sys::handle_close(w);
+        // (a channel_call whose reply is bigger than a hot call copies out: the full path's reply half)
+        let mut req = [0u8; 8];
+        req[..4].copy_from_slice(&1u32.to_le_bytes());
+        let mut reply = [0u8; BIG_REPLY];
+        let args = CallArgs {
+            req_bytes: req.as_ptr() as u64,
+            req_handles: 0,
+            req_nbytes: 8,
+            req_nhandles: 0,
+            rep_bytes: reply.as_mut_ptr() as u64,
+            rep_handles: 0,
+            rep_max_bytes: BIG_REPLY as u32,
+            rep_max_handles: 0,
+            deadline: sys::clock_get() + 10_000,
+        };
+        let c = sys::channel_call(server, &args);
+        ensure_eq!(
+            (c.status, c.a1),
+            (0, BIG_REPLY),
+            "a channel_call with a big reply"
+        );
+    }
+    Ok(())
+}
+
+/// A second hart's share of `registry_calls_take_no_global_lock`: the same rounds in a thread of its own until told to stop.
+static REGISTRY_STOP: AtomicU32 = AtomicU32::new(0);
+static REGISTRY_ERR: AtomicU32 = AtomicU32::new(0);
+static REGISTRY_RES: AtomicU32 = AtomicU32::new(0);
+extern "C" fn registry_second(arg: usize) -> ! {
+    while REGISTRY_STOP.load(Ordering::SeqCst) == 0 {
+        if registry_round(arg as u64, false, 0).is_err() {
+            REGISTRY_ERR.store(1, Ordering::SeqCst);
+            break;
+        }
+    }
+    sys::thread_exit(0)
+}
+
+/// ORG4 (acceptance): the calls of the registry take **no `OBJ0`** on their own paths, nor does anything of the work the call carries: `handle_duplicate`, `handle_replace`,
+/// `object_signals`, `object_set_name`, `object_get_info` (HANDLE_BASIC), a `port_bind` / `port_rearm` / `port_unbind` triple, `socket_create` and the close of its ends,
+/// `timer_create` / `timer_set` (a CPU clock) / `timer_cancel` / `timer_take`, `memory_pressure_create`, an `object_wait` that blocks and is woken, a `channel_call` whose
+/// reply is bigger than a hot call copies out (the full path's reply half), `debug_stat` 325, an unassigned call number (`SYSCALL_2`, answered BAD_SYSCALL) and the `handle_close`
+/// of the last handle of a pager's channel end. Counted with `debug_stat` 351 read before and after, over 100 rounds, a second thread making the same calls on another hart
+/// and ORG5's `census_noise()` beside them (the work that lands on whichever call is current has paths of its own): the `OBJ0` cell of each of those paths does not rise
+/// (the least of up to three windows, as `incidental_work_has_its_own_paths`: a window may meet a take that is the call's own fall-back). Fails before ORG4 on every one.
+/// Negative control: one converted call routed back through `object_call`'s section (the kernel feature `fault-registry-section`) fails it. Skipped, with a line, on a
+/// kernel whose census is off.
+fn registry_calls_take_no_global_lock() -> Outcome {
+    const ROUNDS: usize = 100;
+    const WINDOWS: u32 = 3;
+    use rt::abi::syscall as nr;
+    if census_cell(353, nr::HANDLE_DUPLICATE, 0) == u64::MAX {
+        println!("registry_calls_take_no_global_lock: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    let res = ok(rt::roots::resource(), "the root resource")?.a1 as u64;
+    let paths: [(&str, usize); 19] = [
+        ("handle_duplicate", nr::HANDLE_DUPLICATE),
+        ("handle_replace", nr::HANDLE_REPLACE),
+        ("handle_close", nr::HANDLE_CLOSE),
+        ("object_signals", nr::OBJECT_SIGNALS),
+        ("object_set_name", nr::OBJECT_SET_NAME),
+        ("object_get_info", nr::OBJECT_GET_INFO),
+        ("port_bind", nr::PORT_BIND),
+        ("port_rearm", nr::PORT_REARM),
+        ("port_unbind", nr::PORT_UNBIND),
+        ("socket_create", nr::SOCKET_CREATE),
+        ("timer_create", nr::TIMER_CREATE),
+        ("timer_set", nr::TIMER_SET),
+        ("timer_cancel", nr::TIMER_CANCEL),
+        ("timer_take", nr::TIMER_TAKE),
+        ("memory_pressure_create", nr::MEMORY_PRESSURE_CREATE),
+        ("object_wait", nr::OBJECT_WAIT),
+        ("channel_call", nr::CHANNEL_CALL),
+        ("debug_stat", nr::DEBUG_STAT),
+        ("SYSCALL_2", 2),
+    ];
+    let read = || paths.map(|(_, path)| census_cell(351, path, CLASS_OBJ0));
+    let (ca, cb) = channel()?;
+    let server = new_thread(big_reply_server, cb as usize)?;
+    REGISTRY_STOP.store(0, Ordering::SeqCst);
+    REGISTRY_ERR.store(0, Ordering::SeqCst);
+    REGISTRY_RES.store(0, Ordering::SeqCst);
+    // (a first round outside the count: whatever the handle table and the registry grow by is charged once)
+    registry_round(res, true, ca)?;
+    let second = new_thread(registry_second, res as usize)?;
+    let mut least = [u64::MAX; 19];
+    let mut result = Ok(());
+    for window in 1..=WINDOWS {
+        let before = read();
+        let noise = census_noise()?;
+        let mut done = 0usize;
+        while done < ROUNDS || (NOISE_ROUNDS.load(Ordering::SeqCst) == 0 && done < 50 * ROUNDS) {
+            if let Err(e) = registry_round(res, done.is_multiple_of(10), ca) {
+                result = Err(e);
+                break;
+            }
+            done += 1;
+        }
+        let rounds = noise.finished()?;
+        let after = read();
+        ensure!(
+            !after.contains(&u64::MAX),
+            "the census went off during the test"
+        );
+        for (i, (&a, &b)) in after.iter().zip(before.iter()).enumerate() {
+            let r = a.wrapping_sub(b);
+            println!(
+                "registry_calls_take_no_global_lock: window {window}: {rounds} noise rounds: {} took OBJ0 {r} times",
+                paths[i].0
+            );
+            least[i] = least[i].min(r);
+        }
+        if result.is_err() || least.iter().all(|&r| r == 0) {
+            break;
+        }
+    }
+    REGISTRY_STOP.store(1, Ordering::SeqCst);
+    sys::object_wait(second, sig::TERMINATED, sys::clock_get() + 30_000);
+    sys::handle_close(second);
+    sys::handle_close(ca);
+    sys::object_wait(server, sig::TERMINATED, sys::clock_get() + 30_000);
+    sys::handle_close(server);
+    sys::handle_close(cb);
+    result?;
+    ensure!(
+        REGISTRY_ERR.load(Ordering::SeqCst) == 0,
+        "a call failed in the second thread"
+    );
+    for (i, (name, _)) in paths.iter().enumerate() {
+        ensure_eq!(
+            least[i],
+            0,
+            "takes of OBJ0 on {name} (the least of {WINDOWS} windows): the call takes the global lock"
+        );
+    }
+    Ok(())
+}
+
 /// ORG1: a destruction is cleaned up by the call that made it, with no lock, on its own path: no call does the cleanup another call left. A thread closes the last
 /// handle of a VMO, and of a pager and its channel, over and over (the VMO's pages are freed, the pager's waiters answered and its kernel end closed, each by the closer, at the
 /// end of its call), while this thread loops `object_signals` on an event. Before ORG1 the destruction went to a registry-wide graveyard and the next call to end, whichever,
@@ -950,7 +1180,7 @@ fn destruction_cleans_up_in_the_closer() -> Outcome {
 /// hart's count, and the retries, which stop once `OBJ` is exact, kept it (red epic gate 47895947248, `os-ktest-4` and the two-hart `ff=` boot). The
 /// `OBJ` counts stay the hart's, the least over attempts.
 fn lock_takes_are_counted_per_class() -> Outcome {
-    const OBJ_SECTIONS: u64 = 1; // (the duplicate's own section; the hot close adds none, the entry and the return none since OSP7)
+    const OBJ_SECTIONS: u64 = 1; // (`process_self`'s own section, a call still on the full path since ORG4 took the registry's calls off it; the hot close adds none, the entry and the return none since OSP7)
     /// The takes of `AS` charged to this thread since the watch was set (`debug_stat` 350).
     fn own_as() -> Result<u64, Detail> {
         let r = rt::syscall(
@@ -989,16 +1219,15 @@ fn lock_takes_are_counted_per_class() -> Outcome {
         [rt::debug::handle() as usize, 347, 1, 0, 0, 0],
     );
     ensure!(r.status == 0 && r.a1 == 1, "the calling thread is watched");
-    let e = event()?;
     // (a first round outside the count: whatever the handle table grows by is charged once, between calls, under `JOBS`)
-    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let d = ok(sys::process_self(), "process_self")?.a1 as u64;
     ok(sys::handle_close(d), "close")?;
     // over up to eight attempts (a thread moved between harts, or another thread's takes on the same hart, which can only add): the least raw delta and
     // the least calibration delta of each bracket are kept, and the one is taken from the other
     let mut least: [Option<(LockTakes, LockTakes)>; 3] = [None, None, None];
     let byte = [1u8];
     let mut pair_of = || -> Outcome {
-        let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+        let d = ok(sys::process_self(), "process_self")?.a1 as u64;
         ok(sys::handle_close(d), "close")?;
         Ok(())
     };
@@ -1115,10 +1344,10 @@ fn object_calls_take_no_global_lock() -> Outcome {
         let a = charged()?;
         f()?;
         let b = charged()?;
-        let obj0 = b.0.checked_sub(a.0).and_then(|d| d.checked_sub(2));
-        let Some(obj0) = obj0 else {
+        // (ORG4: a reading is a `debug_stat` with no `OBJ0`, so the readings take none of their own)
+        let Some(obj0) = b.0.checked_sub(a.0) else {
             return Err(detail(
-                "the readings' own two sections of OBJ0 were not counted: the watch does not count",
+                "the watched takes of OBJ0 went down: the watch does not count",
             ));
         };
         Ok((obj0, b.1.wrapping_sub(a.1)))
@@ -1331,9 +1560,9 @@ fn object_calls_take_no_global_lock() -> Outcome {
             0,
         )?;
         check(
-            "a full-path call (handle_duplicate) and its return",
+            "a full-path call (process_self) and its return",
             &mut || {
-                let d = ok(sys::handle_duplicate(ev, Rights::SAME.0), "duplicate")?.a1 as u64;
+                let d = ok(sys::process_self(), "process_self")?.a1 as u64;
                 ok(sys::handle_close(d), "close")?;
                 Ok(())
             },
@@ -2118,7 +2347,7 @@ fn census_takes(path: usize, class: usize) -> u64 {
 fn full_path_calls_take_no_thread_table_lock() -> Outcome {
     const OBJ0: usize = 1;
     const CALLS: usize = 1000;
-    let dup = rt::abi::syscall::HANDLE_DUPLICATE;
+    let dup = rt::abi::syscall::PROCESS_SELF;
     let sig = rt::abi::syscall::OBJECT_SIGNALS;
     let unassigned = 2usize;
     if census_takes(dup, TT_CLASS) == u64::MAX {
@@ -2127,7 +2356,7 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
     }
     let e = event()?;
     // (a first round outside the count: the handle table grows once)
-    let d = ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64;
+    let d = ok(sys::process_self(), "process_self")?.a1 as u64;
     ok(sys::handle_close(d), "close")?;
     let mut least = [u64::MAX; 3];
     let mut obj = 0u64;
@@ -2144,7 +2373,7 @@ fn full_path_calls_take_no_thread_table_lock() -> Outcome {
         let mid = census_takes(dup, TT_CLASS);
         let mut made = Vec::new();
         for _ in 0..CALLS {
-            made.push(ok(sys::handle_duplicate(e, Rights::SAME.0), "duplicate")?.a1 as u64);
+            made.push(ok(sys::process_self(), "process_self")?.a1 as u64);
         }
         let after_dup = census_takes(dup, TT_CLASS);
         obj = census_takes(dup, OBJ0).wrapping_sub(obj_before);
@@ -17400,8 +17629,8 @@ fn thread_calls_take_no_global_lock() -> Outcome {
             let r = f(t);
             let b = charged()?;
             ensure_eq!(st(r), Some(S::Ok), "{}", names[i]);
-            // (the reading's own section is between the two)
-            if b.wrapping_sub(a).wrapping_sub(1) != 0 {
+            // (the reading takes no section of its own since ORG4: `debug_stat` 348 runs with no `OBJ0`)
+            if b.wrapping_sub(a) != 0 {
                 taken[i] += 1;
             }
         }
@@ -47838,6 +48067,10 @@ pub fn app_main() -> i32 {
         (
             "incidental_work_has_its_own_paths",
             incidental_work_has_its_own_paths,
+        ),
+        (
+            "registry_calls_take_no_global_lock",
+            registry_calls_take_no_global_lock,
         ),
         (
             "destruction_cleans_up_in_the_closer",

@@ -1,0 +1,301 @@
+//! The context of one system call that runs with **no `OBJ0`** (ORG4), and its end.
+//!
+//! A call over the registry takes `&Registry` (kept for good, [`registry`]), the caller's handle table through the header the process table publishes
+//! ([`proc_head`], found with no lock in an epoch read section: the caller is a thread of the process, so the process lives for the call), and a section
+//! of its own for what it collects: its wakes, the notes of the handles it removed, the references it could not give back, its list of destructions
+//! (`kcore::observe::Section`). The section is a hart's spare, taken at the call's start and put back at its end ([`CallCx::new`], [`call_end`]).
+//!
+//! **There is one `CallCx` per system call** (`trap::syscall` makes it): `dispatch_call` passes it to every route the call takes, across the retries
+//! (a reclaim pass, a fence, a wait for room). [`call_end`] is the call's one end: the bindings of the handles it removed end, the wakes are made after
+//! every lock, the destructions it began are paid in slices with no lock held, the heap's and the epoch's safe points are passed.
+
+use super::*;
+use kcore::fbox::FBox;
+use kcore::observe::Section;
+
+/// The handle-table cell and the job of process `pid`, from its header with no lock (a pin of the kernel's domain): the caller's own, so the cell lives as long as the caller's
+/// call (a process is torn down only after its last thread has ended). `None`: the process is not in the table (it is being torn down).
+pub(super) fn own_cell(pid: u64) -> Option<(*const klock::htcell::HtCell, JobId)> {
+    let was = irq::save_and_disable();
+    let r = {
+        let pin = klock::kdomain::pin();
+        proc_head(pid, &pin).map(|h| (h.handles_in(&pin) as *const klock::htcell::HtCell, h.job()))
+    };
+    irq::restore(was);
+    r
+}
+
+/// What one converted call knows of itself.
+pub(super) struct CallCx {
+    /// The caller's handle-table cell, from the process's header.
+    ht: *const klock::htcell::HtCell,
+    /// The caller's address space (a share, taken when the call begins).
+    aspace: Option<alloc::sync::Arc<klock::aslock::AsCell>>,
+    /// The job the caller's new objects are charged to.
+    pub job: JobId,
+    /// The call's section: its answer, its list of destructions, its shortage note.
+    sec: Option<FBox<Section>>,
+    /// A creating call's wait for room across the retries of one call (U5; `trap::room_decide`, `room_restart`).
+    pub room: kcore::object::RoomWait,
+}
+
+impl CallCx {
+    /// The context of the calling thread's next call. `BadState`: a kernel thread, or a process the table does not hold (the caller's process is being
+    /// torn down: it makes no more calls); `NoMemory`: no memory for the call's section.
+    #[inline(never)]
+    pub(super) fn new() -> Result<CallCx, Status> {
+        let pid = own_pid().ok_or(Status::BadState)?;
+        let reg = registry().ok_or(Status::BadState)?;
+        let aspace = proc_space(pid).ok_or(Status::BadState)?;
+        let (ht, job) = own_cell(pid).ok_or(Status::BadState)?;
+        let mut sec = take_section().ok_or(Status::NoMemory)?;
+        if sec.fit_call(reg.shared()).is_err() {
+            give_section(sec);
+            return Err(Status::NoMemory);
+        }
+        // (the thread's own list of destructions is the call's: the section holds it for the call, and `call_end` pays it)
+        sec.put_dying(thread::dying_get());
+        thread::dying_put(kcore::dying::Dying::new());
+        Ok(CallCx {
+            ht,
+            aspace: Some(aspace),
+            job,
+            sec: Some(sec),
+            room: kcore::object::RoomWait::default(),
+        })
+    }
+
+    /// `new` for the end of a call that has been answered (a hot call the full path finishes, a queued request's reply half): what it owes cannot be dropped for want
+    /// of memory (a note dropped is a reference leaked, a registration left), so a refusal for memory is tried again after a preemption point, at most 256 times
+    /// (other threads free memory meanwhile: a pass of the collector, a teardown).
+    pub(super) fn new_patient() -> Result<CallCx, Status> {
+        let mut tries = 0u32;
+        loop {
+            match CallCx::new() {
+                Err(Status::NoMemory) if tries < 256 => {
+                    tries = tries.saturating_add(1);
+                    // (garbage may hold the memory: the collector is asked, and a preemption point lets it run)
+                    super::collector::kick();
+                    irq::window();
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// The caller's handle table.
+    pub(super) fn ht(&self) -> &klock::htcell::HtCell {
+        // SAFETY: the cell is the caller's process's, found in its header; the caller is a thread of that process, in this call, and a process is torn down
+        // only after its last thread has ended, so the cell lives as long as `self` (the call).
+        unsafe { &*self.ht }
+    }
+
+    /// The caller's address space.
+    #[allow(clippy::expect_used)] // INVARIANT: only a kernel thread's context has none, and no route that reads a space is taken by one
+    pub(super) fn aspace(&self) -> &alloc::sync::Arc<klock::aslock::AsCell> {
+        self.aspace.as_ref().expect("a user call has a space")
+    }
+
+    /// The context of a kernel thread's operation on the kernel's own handle table (E1 to E15, U1): the table is the kernel's `HT` of instance 0, there is
+    /// no process and no space, and the objects it makes are the root job's. `NoMemory`: no memory for the section.
+    pub(super) fn kernel() -> Result<CallCx, Status> {
+        let reg = registry().ok_or(Status::BadState)?;
+        let mut sec = take_section().ok_or(Status::NoMemory)?;
+        if sec.fit_call(reg.shared()).is_err() {
+            give_section(sec);
+            return Err(Status::NoMemory);
+        }
+        sec.put_dying(thread::dying_get());
+        thread::dying_put(kcore::dying::Dying::new());
+        Ok(CallCx {
+            ht: ktable() as *const klock::htcell::HtCell,
+            aspace: None,
+            job: JobId::ROOT,
+            sec: Some(sec),
+            room: kcore::object::RoomWait::default(),
+        })
+    }
+
+    /// The registry with the call's section, and the caller apart from it (split borrows).
+    #[allow(clippy::expect_used)] // INVARIANT: as `sec` and `objs`
+    pub(super) fn split(&mut self) -> (ipc::Kobjs<'_>, trap::Caller<'_>) {
+        let CallCx {
+            ht,
+            aspace,
+            job,
+            sec,
+            ..
+        } = self;
+        // SAFETY: as `ht`.
+        let handles = unsafe { &**ht };
+        let sec = sec.as_mut().expect("the call's section");
+        (
+            ipc::Kobjs::new(registry().expect("the registry"), sec),
+            trap::Caller {
+                handles,
+                job: *job,
+                aspace: aspace.as_ref().expect("a user call has a space"),
+            },
+        )
+    }
+
+    /// The call's section.
+    #[allow(clippy::expect_used)] // INVARIANT: taken out only by `call_end`, which consumes the context
+    pub(super) fn sec(&mut self) -> &mut Section {
+        self.sec.as_mut().expect("the call's section")
+    }
+
+    /// Make the wakes the call has collected now (a `channel_call` wakes the server before it sleeps for the reply): every woken thread is runnable before any of
+    /// them runs; the call's end finds the answer empty.
+    #[allow(clippy::expect_used)] // INVARIANT: `CallCx::new` found the registry
+    pub(super) fn wake_now(&mut self) {
+        let reg = registry().expect("the registry");
+        wake_answer(reg, self.objs().answer());
+    }
+
+    /// The registry with the call's section: what the calls over objects take.
+    #[allow(clippy::expect_used)] // INVARIANT: `CallCx::new` found the registry
+    pub(super) fn objs(&mut self) -> ipc::Kobjs<'_> {
+        ipc::Kobjs::new(registry().expect("the registry"), self.sec())
+    }
+}
+
+/// This hart's spare section, or a new one (a hart's first call: kept after).
+fn take_section() -> Option<FBox<Section>> {
+    if let Some(s) = irq::off(|| crate::percpu::this().cold_sec.take()) {
+        return Some(s);
+    }
+    new_section()
+}
+
+#[cold]
+#[inline(never)]
+fn new_section() -> Option<FBox<Section>> {
+    FBox::try_new_with(Section::new).ok()
+}
+
+/// The section back to this hart (the hart's own if it has none; another is dropped, with no lock held).
+fn give_section(mut s: FBox<Section>) {
+    s.clear_call();
+    drop(irq::off(|| crate::percpu::this().cold_sec.put(s)));
+}
+
+/// The end of a call (ORG4; the one "caller with no `OBJ0`" of the plan): the bindings made through the handles the call removed end, the references it
+/// could not give back are released, the wakes it collected are made (after every lock, as one batch), the collector is asked for when the pressure level
+/// moved, the destructions it began are paid with no lock held (`pay`), the reaps and the teardowns the payment left are run (`notify`), and the epoch's safe
+/// point is passed. Gives the section back to the hart.
+#[inline(never)]
+pub(super) fn call_end(mut cx: CallCx) {
+    let Some(mut sec) = cx.sec.take() else {
+        return;
+    };
+    let reg = registry();
+    if let Some(reg) = reg {
+        let mut objs = ipc::Kobjs::new(reg, &mut sec);
+        // bindings made through a handle that was removed end (L21c); the ports they leave are settled, so their pollers are in the answer
+        if objs.gone_pending() {
+            let gone = objs.take_gone();
+            // (the ledger lazily: the bindings' objects are taken between their credits, as in a legacy section)
+            let mut jobs = kmem::lazy_jobs();
+            crate::heap::nofail(|| ipc::end_bindings_made_through(&mut objs, &mut jobs, &gone));
+            objs.put_gone(gone);
+        }
+        // the references the call could not give back go on its list, paid below
+        let owed: alloc::vec::Vec<kcore::object::ObjId> = {
+            let ans = objs.answer();
+            // (the references are owed and cannot be dropped: the list's room comes from the class-N reserve if it must)
+            crate::heap::nofail(|| ans.release().iter().copied().collect())
+        };
+        for o in owed {
+            objs.release_later(o);
+        }
+        // the wakes: every woken thread is runnable before any of them runs (T62), then the reschedule they asked for is the caller's next preemption point
+        wake_answer(reg, objs.answer());
+    }
+    if crate::ledger::PRESSURE.moved() {
+        super::collector::kick();
+    }
+    pay(&mut sec);
+    give_section(sec);
+    // (the reaps of the deaths of watched peers and the teardowns kills left: no call does the work another call left, WOB2; and the heap's safe point)
+    notify();
+    epoch_safe_point();
+}
+
+/// The wakes the answer collected, made with no object lock held (interrupts on or off, as the caller's context).
+fn wake_answer(reg: &kcore::object::Registry<ipc::KObj>, ans: &mut kcore::observe::Answer) {
+    let sync = irq::off(|| {
+        crate::percpu::this()
+            .wake_sync
+            .swap(false, Ordering::Relaxed)
+    });
+    irq::off(|| {
+        crate::heap::nofail(|| {
+            for s in ans.threads().slices() {
+                if sync {
+                    thread::wake_many_sync(s);
+                } else {
+                    thread::wake_many(s);
+                }
+            }
+            if ans.owed() {
+                reg.shared().take_owed(&mut |t| thread::wake_many(&[t]));
+            }
+        })
+    });
+    ans.clear();
+}
+
+/// One slice of `pay`: the units given back, and whether more is left in the list. A frame of its own (KT13: the object's body is large).
+#[inline(never)]
+fn pay_slice(reg: &kcore::object::Registry<ipc::KObj>, sec: &mut FBox<Section>) -> (usize, bool) {
+    let mut obj: Option<ipc::KObj> = None;
+    let out = ipc::Kobjs::new(reg, sec).dying_step(kcore::object::RELEASE_UNITS, &mut obj);
+    if let Some(o) = obj {
+        // (the cleanup's sections install the thread's list: it is the call's for as long as the cleanup runs)
+        thread::dying_put(sec.take_dying());
+        wake::destroyed(o);
+        sec.put_dying(thread::dying_get());
+        thread::dying_put(kcore::dying::Dying::new());
+    }
+    (out.units, out.more)
+}
+
+/// Pay the call's list of destructions to the end, with no lock held (ORG1): each slice is up to `RELEASE_UNITS` references given back, the bodies finished or one
+/// object's cleanup taken out (`wake::destroyed`, which takes the locks its kind needs, each in its own section), and a preemption point (KW1) passes between
+/// slices. While a cleanup runs, the list is the thread's own (`thread::dying_put`): what the cleanup releases is added to it, and the loop takes the list whole
+/// again. A call that is paying already, further up its thread's stack, leaves the list to it.
+#[inline(never)]
+fn pay(sec: &mut FBox<Section>) {
+    let Some(reg) = registry() else {
+        return;
+    };
+    if sec.dying().is_empty() {
+        return;
+    }
+    if !thread::paying_enter() {
+        // (the thread pays further up: its list is the thread's again)
+        thread::dying_put(sec.take_dying());
+        return;
+    }
+    let mut slices = 0u64;
+    let was = crate::census::enter_off(crate::census::path::OBJECT_CLEANUP);
+    loop {
+        let (units, more) = pay_slice(reg, sec);
+        if units > 0 {
+            slices = slices.wrapping_add(1);
+        }
+        if !more && sec.dying().is_empty() {
+            break;
+        }
+        // (KW1: a preemption point between two slices)
+        irq::window();
+    }
+    thread::paying_leave();
+    crate::census::set_path_off(was);
+    irq::off(|| {
+        crate::percpu::this()
+            .slices_paid
+            .fetch_add(slices, Ordering::Relaxed)
+    });
+}

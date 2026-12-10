@@ -13,7 +13,7 @@
 use crate::{Class, Guard, Machine, Spin};
 extern crate alloc;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use kcore::aspace::AddressSpace;
 
 /// What the lock needs from the machine, as plain functions.
@@ -158,9 +158,57 @@ pub struct AsCell {
     /// The cells of the process's handle table (OSP3, `htdir`): the table writes them and `HtCell` reads them with no lock. It belongs to the cell like the
     /// growth record, so that making a process allocates nothing; `reset_handle_dir` empties it when the cell goes back to the pool.
     handle_dir: Arc<crate::htdir::Dir>,
+    /// How the process was ended, readable with no lock (ORG4, OLF1's encoding): 0 none; else bit 63 set and the code in the low 32 bits. `killed` is the code a
+    /// kill or a whole-process exit marked (the first wins); written in the same section that sets the process's own field, **before** the attention bump, so a reader
+    /// that sees the new attention value sees the word. A cell is made new by `arm` and `vacate`, so a pooled cell starts every process with both words 0.
+    killed: AtomicU64,
+    /// The exit code the process ended with (the first wins), as `killed` is kept.
+    exit_code: AtomicU64,
+}
+
+/// The word of an end code (`AsCell::killed`, `exit_code`): bit 63 set, the code in the low 32 bits.
+const ENDED: u64 = 1 << 63;
+
+fn end_word(code: i32) -> u64 {
+    ENDED | u64::from(code as u32)
+}
+
+fn end_code(w: u64) -> Option<i32> {
+    (w & ENDED != 0).then_some(w as u32 as i32)
 }
 
 impl AsCell {
+    /// Mark the process killed with `code` (ORG4): the first code wins. Call it in the section that sets the process's `killed`, before the attention bump.
+    /// True when this call was the first.
+    pub fn set_killed(&self, code: i32) -> bool {
+        self.killed
+            .compare_exchange(0, end_word(code), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Record the exit code of the process (ORG4): the first code wins. True when this call was the first.
+    pub fn set_exit_code(&self, code: i32) -> bool {
+        self.exit_code
+            .compare_exchange(0, end_word(code), Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// The code the process was killed with, read with no lock (`None`: not killed).
+    pub fn killed(&self) -> Option<i32> {
+        end_code(self.killed.load(Ordering::Acquire))
+    }
+
+    /// The code the process exited with, read with no lock (`None`: not yet).
+    pub fn exit_code(&self) -> Option<i32> {
+        end_code(self.exit_code.load(Ordering::Acquire))
+    }
+
+    /// The process's end as two bits, read with no lock: bit 0 set when it was killed, bit 1 when it has an exit code (OMM1 to OMM4's test).
+    pub fn ending(&self) -> u32 {
+        u32::from(self.killed.load(Ordering::Acquire) != 0)
+            | (u32::from(self.exit_code.load(Ordering::Acquire) != 0) << 1)
+    }
+
     pub fn new(pid: u64, aspace: AddressSpace) -> AsCell {
         AsCell::with_growth(pid, aspace, Arc::new(kcore::handle::Growth::new()))
     }
@@ -197,6 +245,8 @@ impl AsCell {
             attention: kcore::attention::Word::new(),
             handle_growth: growth,
             handle_dir,
+            killed: AtomicU64::new(0),
+            exit_code: AtomicU64::new(0),
             lock: Spin::new(Class::As, pid as u32, aspace),
         }
     }

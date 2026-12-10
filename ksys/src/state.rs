@@ -54,14 +54,12 @@ pub type FenceLinks = kcore::fmap::FMap<Tid, FenceLink>;
 pub struct UserState {
     // ======== domain SLOTS ========
     // The slot allocator and koids: what hands out numbers and cells. Its future lock: per-hart caches refilled in batches, and an atomic for what is global
-    // (OSP5, OD316); until then the one `OBJ`. Accessors: `take_call_id`, `take_token`, `asid_allocator`, `as_cells`.
+    // (OSP5, OD316); until then the one `OBJ`. Accessors: `take_token`, `asid_allocator`, `as_cells`.
     /// Vacant address-space cells, made at boot (KT9, T177: an `Arc` cannot be made fallibly, so `process_create` arms one of these and teardown gives it
     /// back). Its capacity never changes after `fill_as_pool`.
     pub as_pool: kcore::chunkvec::ChunkVec<alloc::sync::Arc<klock::aslock::AsCell>>,
     /// The address-space identifier allocator (L18): every process holds a tag from it.
     pub asids: kcore::asid::Asids,
-    /// The next call number.
-    pub next_call: u64,
     pub next_token: usize,
     /// The next pager id.
     pub next_pager: u64,
@@ -73,14 +71,14 @@ pub struct UserState {
     // The handle tables: one per process (in `procs`, behind `Process::handles`) and the kernel's own. Their future lock: `HT`, one per table, after `OBJ`
     // is replaced by per-object locks and before `AS` (OD276, SCHED-SMP-SPEC amendment (b)). Accessors: `kernel_handles`, `handles_of`.
     /// Handles the kernel itself holds (the creator's ends of bootstrap channels).
-    pub ktable: HandleTable,
+    pub ktable: klock::htcell::HtCell,
     // ======== domain OBJ ========
     // The objects: the registry with its observers, timers and ports (`objs`), and everything that hangs off an object by id (the pagers' waits, swap areas,
     // the walks' fences, the creating calls' room waits). Their future locks: `OBJ` per object (two in ascending `ObjId`, `ObjPair`), `PORTQ` per port for its
     // ready list, `TIMERQ` for the timers; what has no owner stays under the residual lock of the epic that removes it (OSP2 to OSP6). OSP5 item 4 gave three
     // their owners: a pager's request-channel end is in its object (`ipc::PagerObj`), a job's exception channel in its job's record (`kcore::job::Jobs`), and
     // the owner of each interrupt source is a word read with no lock (`irq_owners`). Accessors: `objects`, `objects_mut`, `timers`, `timers_mut`.
-    pub reg: kcore::object::Registry<kcore::ipc::KObj>,
+    pub reg: alloc::sync::Arc<kcore::object::Registry<kcore::ipc::KObj>>,
     /// The answer the sections under `OBJ0` collect in (ORG1, LA3 K22): one for the one holder of the lock, never the registry's. Reached with the registry as
     /// `objs()`, an `ObjsCx` whose methods keep the registry's names; a converted call (ORG4) brings its own answer.
     pub sec: kcore::observe::Section,
@@ -90,9 +88,6 @@ pub struct UserState {
     pub pagers: kcore::pager::Pagers,
     /// The swap areas and the I/O in flight on them (T324): an area is a pager that was registered with `swap_attach`.
     pub swap: kcore::swap::Swap,
-    /// The creating calls that are short of room (KSC6): what each has waited through (`Registry::room_step`), by thread, kept across the attempts of one call and
-    /// gone when it is answered, succeeds or the thread ends (`unregister_thread`). Filled only by a refusal (an allocation that fails answers the call at once).
-    pub room_waits: kcore::fmap::FMap<Tid, kcore::object::RoomWait>,
     /// The VMOs a walk over their mappings fences (T335 C, OD284), by id: the walker and its sleepers (`crate::fence`). Room is made before the call
     /// that puts the fence up (NO_MEMORY, nothing changed), the record made in the section that puts it up, and taken away once the walk's sleepers are
     /// woken.
@@ -140,8 +135,6 @@ pub struct UserState {
     // The boot self-test's output and tally (no lock of its own: boot and tests).
     /// Output of user programs, assembled into lines.
     pub line: String,
-    pub pass: u32,
-    pub fail: u32,
 }
 
 impl UserState {
@@ -195,7 +188,7 @@ impl UserState {
             ..
         } = self;
         let k = crate::collect::KernelRoots {
-            ktable,
+            ktable: &*ktable,
             root_job: *root_job,
             job_heads,
         };
@@ -223,7 +216,7 @@ impl UserState {
             ..
         } = self;
         let k = crate::collect::KernelRoots {
-            ktable,
+            ktable: &*ktable,
             root_job: *root_job,
             job_heads,
         };
@@ -254,7 +247,7 @@ impl UserState {
             ..
         } = self;
         let k = crate::collect::KernelRoots {
-            ktable,
+            ktable: &*ktable,
             root_job: *root_job,
             job_heads,
         };
@@ -271,7 +264,7 @@ impl UserState {
         for q in self.procs.values() {
             q.handles.with_table(|t| all.extend(t.objects()));
         }
-        all.extend(self.ktable.objects());
+        self.ktable.with_table(|t| all.extend(t.objects()));
         all.extend(self.root_job);
         all.extend(self.job_heads.held_objects());
         all
@@ -318,16 +311,14 @@ impl UserState {
         parts: &'static dyn crate::part::PartDir,
     ) -> UserState {
         let mut s = UserState {
-            reg: kcore::object::Registry::with_cells(cells),
+            reg: alloc::sync::Arc::new(kcore::object::Registry::with_cells(cells)),
             sec: kcore::observe::Section::new(),
             procs: crate::ProcTable::new(),
             deferred_head: None,
             as_pool: kcore::chunkvec::ChunkVec::new(),
             clocks: alloc::sync::Arc::new(kcore::cpuclock::ClockTable::default()),
-            next_call: 1,
             asids: kcore::asid::Asids::new(16),
             first_handle_gen: 0,
-            room_waits: kcore::fmap::FMap::new(),
             pagers: kcore::pager::Pagers::new(),
             next_pager: 1,
             swap: kcore::swap::Swap::new(),
@@ -340,15 +331,18 @@ impl UserState {
             next_token: 1,
             // (one end of each process's and job's exception channel lives here, and the creators' ends of bootstrap channels: bounded by the
             // object cap, whose charges the objects themselves carry)
-            ktable: HandleTable::new(abi::limits::MAX_OBJECTS),
+            ktable: klock::htcell::HtCell::new(
+                0,
+                abi::limits::MAX_OBJECTS,
+                alloc::sync::Arc::new(kcore::handle::Growth::new()),
+                alloc::sync::Arc::new(klock::htdir::Dir::new()),
+            ),
             backstops: kcore::limits::Backstops::DEFAULT,
             irq_owners: alloc::sync::Arc::new(kcore::irqown::IrqOwners::new(0)),
             dtb_vmo: None,
             root_job: None,
             job_heads: alloc::sync::Arc::new(kcore::jobhead::JobHeads::new()),
             line: String::new(),
-            pass: 0,
-            fail: 0,
         };
         // (the host tests' worlds and the kernel until it knows its RAM: a few vacant cells; the kernel refills to its process backstop)
         s.fill_as_pool(16);
@@ -365,13 +359,6 @@ impl UserState {
 /// and a borrow of two domains at once, `&mut objs` with `&procs`, is how most of the syscall layer works); **new code asks for a domain by its accessor**.
 impl UserState {
     // ---- the slot allocator and koids (future: per-hart caches, refilled a batch at a time, and an atomic for the global counter: OSP5, OD316) ----
-
-    /// The next call number of a `channel_call` (a counter; future lock: an atomic, with per-hart blocks).
-    pub fn take_call_id(&mut self) -> u64 {
-        let id = self.next_call;
-        self.next_call = id.wrapping_add(1);
-        id
-    }
 
     /// The next thread-start token (future lock: an atomic).
     pub fn take_token(&mut self) -> usize {
@@ -395,13 +382,13 @@ impl UserState {
     // ---- the handle tables (future lock: `HT`, one per table; after the object locks are per object, before `AS`) ----
 
     /// The kernel's own handle table (future lock: its own `HT` instance, the lowest, as the kernel's table is the last the sweep's cursor reaches).
-    pub fn kernel_handles(&self) -> &HandleTable {
+    pub fn kernel_handles(&self) -> &klock::htcell::HtCell {
         &self.ktable
     }
 
     /// The kernel's own handle table, to change (future lock: `HT` held for the change).
     pub fn kernel_handles_mut(&mut self) -> &mut HandleTable {
-        &mut self.ktable
+        self.ktable.owned_table()
     }
 
     /// The handle table of process `pid`, behind its `HT` lock: a lookup through it takes none, a change takes it (`HtCell`).
@@ -424,7 +411,7 @@ impl UserState {
 
     /// The registry with the section's answer (ORG1, K22): what the calls take (`&mut s.objs()`). Its methods keep the registry's names.
     pub fn objs(&mut self) -> Kobjs<'_> {
-        Kobjs::new(&mut self.reg, &mut self.sec)
+        Kobjs::new(&self.reg, &mut self.sec)
     }
 
     /// The object registry, to change (future lock: the `OBJ` of each object touched, two in `ObjId` order).
@@ -432,14 +419,17 @@ impl UserState {
         self.objs()
     }
 
+    /// The registry, to change: boot and the host tests only, while no call holds a share of it (ORG4: the kernel keeps one for good once it is made, so every
+    /// call over it holds `&Registry`). A share held elsewhere is a kernel bug.
+    #[allow(clippy::expect_used)] // INVARIANT: boot, before the kernel keeps its share
+    pub fn reg_boot(&mut self) -> &mut kcore::object::Registry<kcore::ipc::KObj> {
+        alloc::sync::Arc::get_mut(&mut self.reg)
+            .expect("the registry is changed while a call holds it")
+    }
+
     /// The registry's timers, to read (future lock: `TIMERQ`, one per hart's queue).
     pub fn timers(&self) -> &kcore::timer::TimerSet {
         &self.reg.timers
-    }
-
-    /// The registry's timers, to change (future lock: `TIMERQ` of the queue changed).
-    pub fn timers_mut(&mut self) -> &mut kcore::timer::TimerSet {
-        &mut self.reg.timers
     }
 
     // ---- the process table (future lock: `PROCS`, with `HT` below it for a process's handle table) ----
@@ -559,15 +549,14 @@ impl UserState {
         tid: Tid,
         jobs: &mut dyn kcore::job::JobsAt,
     ) -> Option<Left> {
-        self.drop_room_wait(tid);
         let left = self.mark_ended(tid)?;
         self.unregister_rest(tid, left.pid, jobs);
         let mut left = left;
         // (the room for its exceptions goes with the thread, J2: once)
         if let Some(room) = left.exc_room.take() {
             crate::exception::room_release(
-                &mut kcore::ipc::Kobjs::new(&mut self.reg, &mut self.sec),
-                &mut self.ktable,
+                &mut kcore::ipc::Kobjs::new(&self.reg, &mut self.sec),
+                self.ktable.owned_table(),
                 jobs,
                 room,
             );
@@ -601,12 +590,6 @@ impl UserState {
             });
         });
         out
-    }
-
-    /// A thread's wait for room goes with it (a frame of its own: KT13).
-    #[inline(never)]
-    fn drop_room_wait(&mut self, tid: Tid) {
-        self.room_waits.remove(&tid);
     }
 
     /// `unregister_thread`'s accounts of the thread that ended (a frame of its own: KT13).

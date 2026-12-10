@@ -6,7 +6,7 @@
 //! * **Readers** call [`Lookup::get`] on the cell, which takes no lock: it enters an epoch read section ([`crate::kdomain::pin`]; they nest, so a call
 //!   that is already inside one pays a count) and reads the cell the handle names. A reader on one hart and a writer on another are in no order.
 //! * [`HtCell::owned_table`] is the owner's way in (`&mut self`: no other reference exists): building a process before anything can see it, the host tests'
-//!   worlds. A call path in the kernel never uses it: its one user is the loader, which builds a process's first handle before the process can be seen (the lock cannot be taken there: the memory session is inside the ledger's gate).
+//!   worlds. The kernel uses it for two tables: a process's first handle, built by the loader before the process can be seen (the lock cannot be taken there: the memory session is inside the ledger's gate), and **the kernel's own table**, whose writers run in a section of `OBJ0` (some inside an address-space section, where `HT` cannot be taken; `Q-KTABLE`): the section is the exclusion, and the table's readers (`Lookup`, a kernel thread's wait) read only the published cells, never the table itself. The kernel's cell is reached through a `&'static` (`user::ktable()`), so this `&mut self` is the section's claim and not the borrow checker's.
 
 use crate::aslock::HookMachine;
 use crate::{Class, Guard, Spin};
@@ -22,7 +22,7 @@ pub struct HtHold {
     _guard: HtGuard<'static>,
 }
 
-/// The handle table of one process (or the kernel's own, instance 0), see the module comment.
+/// The handle table of one process (or the kernel's own, the last instance), see the module comment.
 pub struct HtCell {
     lock: Spin<HandleTable, HookMachine>,
     /// The table's identity (`HandleTable::id`), which never changes.
@@ -32,7 +32,7 @@ pub struct HtCell {
 }
 
 impl HtCell {
-    /// The table of process `pid` (0: the kernel's own), holding at most `limit` handles, whose slots the directory `dir` publishes. Allocates nothing.
+    /// The table of process `pid` (`u32::MAX`: the kernel's own, after every process's), holding at most `limit` handles, whose slots the directory `dir` publishes. Allocates nothing.
     pub fn new(pid: u64, limit: usize, growth: Arc<Growth>, dir: Arc<crate::htdir::Dir>) -> HtCell {
         let dir: Arc<dyn CellDir> = dir;
         let table = HandleTable::with_dir(limit, growth, dir.clone());

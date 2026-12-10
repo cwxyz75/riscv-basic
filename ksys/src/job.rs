@@ -180,14 +180,13 @@ pub fn job_object_destroyed(
     jobs: &mut dyn kcore::job::JobsAt,
     j: &ipc::JobObj,
 ) {
-    if let Some(end) = ipc::job_object_gone(
-        &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
-        jobs,
-        j,
-    ) {
+    if let Some(end) =
+        ipc::job_object_gone(&mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec), jobs, j)
+    {
         let _ = us
             .ktable
-            .close_bounded(&mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec), end);
+            .owned_table()
+            .close_bounded(&mut kcore::ipc::Kobjs::new(&us.reg, &mut us.sec), end);
     }
 }
 

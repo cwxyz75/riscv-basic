@@ -1387,7 +1387,7 @@ impl<'a> Quota<'a> {
             // (through `at`, and only when none is bound: a `JobsAt::ledger` reach would keep the kernel's gate entered for the rest of the call,
             // and the kernel's registry is bound at boot)
             if reg.ledger().is_none() {
-                self.jobs.at(|j| reg.bind_ledger(j));
+                self.jobs.at(|j| reg.bind_ledger_late(j));
             }
         }
         // (room for the object's destruction to record itself, before anything is charged or made: KT9. KSC6: a refusal for the registry's room, the job's
@@ -1440,7 +1440,7 @@ impl<'a> Quota<'a> {
             // (through `at`, and only when none is bound: a `JobsAt::ledger` reach would keep the kernel's gate entered for the rest of the call,
             // and the kernel's registry is bound at boot)
             if reg.ledger().is_none() {
-                self.jobs.at(|j| reg.bind_ledger(j));
+                self.jobs.at(|j| reg.bind_ledger_late(j));
             }
         }
         let ticket = reg.promise()?;
@@ -1546,7 +1546,7 @@ pub fn unpay_promised(reg: &mut Kobjs, jobs: &mut dyn JobsAt, job: JobId, ticket
 /// Room for `n` new objects with `n` handles each in `table` (OD188): QUOTA when the process's handle table is full (its own limit), NO_MEMORY
 /// when the machine has none to give (the table cannot allocate, the kernel's object cap is reached, or the koids left would not cover `n`:
 /// `Registry::admit`, CNT1). Nothing changes on `Err`.
-fn create_room(reg: &Registry<KObj>, table: &mut HandleTable, n: usize) -> Result<(), Status> {
+fn create_room(reg: &mut Kobjs, table: &mut HandleTable, n: usize) -> Result<(), Status> {
     if table.room() < n {
         return Err(Status::Quota);
     }
@@ -1883,8 +1883,8 @@ impl HotError {
         match self {
             HotError::Status(s) => s,
             HotError::TooSmall { .. } => Status::BufferTooSmall,
-            HotError::Full(_) => {
-                debug_assert!(false, "the registry's own path needed the full path");
+            HotError::Full(f) => {
+                debug_assert!(false, "the registry's own path needed the full path: {f:?}");
                 Status::NoMemory
             }
         }
@@ -5039,7 +5039,7 @@ pub fn pressure_object_create_in(
     q.objects(reg, 1, abi::deny::PRESSURE)?;
     // (the list is the ledger's, and a destruction unlists through the ledger the registry has bound: an uncharged object's quota binds it here)
     if reg.ledger().is_none() {
-        q.jobs.at(|j| reg.bind_ledger(j));
+        q.jobs.at(|j| reg.bind_ledger_late(j));
     }
     let list_job = q.job().unwrap_or(JobId::ROOT);
     let obj = q.make(reg, KObj::Pressure(PressureObj { level }));

@@ -119,8 +119,9 @@ pub(crate) fn call_end() -> bool {
         } = s;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         if let Some(spent) = me.wakes.with(|c| c.take()) {
-            // (class N: the answer a hart held while threads were admitted elsewhere is short of their room, and its top-up cannot be refused)
-            crate::heap::nofail(|| objs.recycle_notify(spent));
+            // (the answer a hart held while threads were admitted elsewhere is short of their room: its top-up is an ordinary allocation (class R: more than a
+            // frame at a thousand threads, which class N may not ask for) and may be refused, in which case the spare is kept short and the audit counts it)
+            objs.recycle_notify(spent);
         }
         // (T320, ORG3) the pressure objects follow the level in the collector's own unit: a call's end that sees the level move only kicks it. No lock of the
         // ledger or the frames is taken: the level is one atomic word.
@@ -143,6 +144,13 @@ pub(crate) fn call_end() -> bool {
             } else {
                 me.wakes.with(|c| *c = Some(n));
                 owed = true;
+            }
+        }
+        // (a wake that found no room in this section's answer flagged its record owed: taken here, so that no waiter is left asleep)
+        if objs.answer().owed() {
+            objs.answer().clear_owed();
+            if let Some(shared) = obj_shared() {
+                crate::heap::nofail(|| shared.take_owed(&mut |t| thread::wake_many(&[t])));
             }
         }
         #[cfg(feature = "wait-audit")]
@@ -236,12 +244,6 @@ pub(super) fn wake_id(tid: Tid) {
 /// objects need, `pay_dying`), then the reaps of the deaths of watched peers (a counter each, one load when none died) and the teardowns kills left
 /// (`run_deferred_teardowns`), then the heap's safe point. No call does cleanup another call left (WOB2: the wakes of a section are made at its end).
 pub fn notify() {
-    notify_with();
-}
-
-/// `notify` for a `channel_call` that has queued its request and is about to block: the wake of the server was made as a direct hand-off at the end of the send's
-/// section (`ask_sync_wake`, L24); what is left to do is the same.
-pub fn notify_sync() {
     notify_with();
 }
 
@@ -369,7 +371,7 @@ fn pay_dying_in(force: bool) -> u64 {
 /// What the destruction of one object calls for, **with no lock held** (the kernel's half of destroying: the registry cannot reach the frame database, the
 /// process table or the controllers). A frame of its own: the object is by value, and a registry object is large (KT13).
 #[inline(never)]
-fn destroyed(obj: ipc::KObj) {
+pub(super) fn destroyed(obj: ipc::KObj) {
     match obj {
         // the object's reference on its VMO goes; a region that still maps it keeps it alive (L15)
         ipc::KObj::Vmo(id) => crate::vmofam::release_vmo(id),
@@ -586,6 +588,7 @@ fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
         let r = match s.procs.get_mut(&pid) {
             Some(p) if p.state == ProcState::Created => {
                 p.exit_code = Some(code);
+                p.aspace.set_exit_code(code);
                 super::dying::note(pid, super::dying::Stage::Ending);
                 true
             }
@@ -601,6 +604,8 @@ fn request_kill_marked(pid: u64, code: i32, defer: bool) -> bool {
                     !cfg!(feature = "fault-skip-kill-ipi"),
                     || {
                         p.killed.get_or_insert(code);
+                        // (ORG4: the cell's word, in the same section and before the bump `raise_attention` makes after this closure)
+                        cell.set_killed(code);
                         super::dying::note(pid, super::dying::Stage::Ending);
                     },
                 );

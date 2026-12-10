@@ -151,8 +151,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
         let made = (built.is_ok() && s.procs.len() < s.backstops.processes)
             .then(|| {
                 ipc::process_object_create_own_in(
-                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                    &mut s.ktable,
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
+                    s.ktable.owned_table(),
                     false,
                     &mut ipc::Quota::new(
                         &mut crate::kmem::lazy_jobs(),
@@ -228,8 +228,8 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
     kcore::vmofam::MemAccess::end(&mut mem);
     let made = with_state(|s| -> bool {
         let Ok((kernel_end, process_end)) = ipc::channel_create_in(
-            &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-            &mut s.ktable,
+            &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
+            s.ktable.owned_table(),
             &mut ipc::Quota::new(
                 &mut crate::kmem::lazy_jobs(),
                 kcore::job::Payer::unpoliced(JobId::ROOT),
@@ -238,22 +238,21 @@ pub(super) fn start_locked(image: &[u8], arg: u64) -> Result<(u64, Tid), LoadErr
             // (the process will not start: the kernel's hold on its object goes, and the object with it)
             if let Some(obj) = process.obj {
                 if let Some(h) = ipc::process_take_kernel_hold(
-                    &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
+                    &mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec),
                     obj,
                 ) {
                     let _ = s
                         .ktable
-                        .close(&mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec), h);
+                        .owned_table()
+                        .close(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), h);
                 }
             }
             return false;
         };
         let entry = s
             .ktable
-            .remove_for_transfer(
-                &mut kcore::ipc::Kobjs::new(&mut s.reg, &mut s.sec),
-                process_end,
-            )
+            .owned_table()
+            .remove_for_transfer(&mut kcore::ipc::Kobjs::new(&s.reg, &mut s.sec), process_end)
             .expect("a fresh handle can be transferred");
         // (the table is the process's own, a local no one else can reach yet: no lock)
         process.kernel_end = Some(kernel_end);
