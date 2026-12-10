@@ -26,7 +26,9 @@ use crate::ipc::{self, Kobjs, VectorRef};
 use crate::job::JobId;
 use crate::msiid::{MsiIds, Place, Route, Slot};
 use crate::object::ObjId;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use iommucore::msi::Mrif;
 use iommucore::{PhysMem64, Regs, TableFrames};
 
@@ -168,9 +170,10 @@ pub struct Vectors {
     /// A fence completed naming an identity its route had already moved away from (a hart went offline during a grant or a move):
     /// the caller runs the settle of the moves (`take_resettle`).
     resettle: bool,
-    /// Moves when a route's give-back ends (its charge is credited and the route freed, or it is leaked), in the same section as the change: a refused create reads it
-    /// before and after, with `settling`, so a credit that landed between its refusal and its look is seen as that (ODV1).
-    epoch: u64,
+    /// Routes whose give-back is owed: ended (revoking or dead) or spent, up to the call to [`Vectors::credited`] that follows the credit of the charge. The same count as
+    /// `settling` until a spent route's charge is credited, kept in an atomic a caller reads with no lock (`owed_gauge`): the device-domain create looks at it on a
+    /// refusal for quota or memory, and takes no lock of the interrupt table's for that (SCHED-SMP-SPEC (g)). Written under the table's lock, with the state it counts.
+    owed: Arc<AtomicU64>,
 }
 
 /// The file protocol of a notice (8.5) on an armed vector: whether the object fires. Atomic operations only, no lock.
@@ -249,7 +252,7 @@ impl Vectors {
             unplaced: 0,
             spent: 0,
             resettle: false,
-            epoch: 0,
+            owed: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -299,9 +302,14 @@ impl Vectors {
             .count() as u64
     }
 
-    /// A count that moves when a route's give-back ends (see the field). Read with [`Vectors::settling`] in one section.
-    pub fn epoch(&self) -> u64 {
-        self.epoch
+    /// The count of routes whose give-back is owed (see the field), to be read with no lock.
+    pub fn owed_gauge(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.owed)
+    }
+
+    /// The charge of a route [`Vectors::take_spent_term`] returned is credited: it is no longer owed. Called after the credit, in the same section as the take.
+    pub fn credited(&mut self) {
+        self.owed.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// Routes in use, live vectors, leaked ones, stray bits counted at acknowledgement, vectors not yet placed, routes spent.
@@ -510,6 +518,7 @@ impl Vectors {
         if matches!(r.state, RState::Leaked | RState::Spent | RState::Dead) {
             return;
         }
+        let was_revoking = r.state == RState::Revoking;
         if let Ok(f) = Mrif::new(r.file) {
             let _ = f.disable(mem, VECTOR_DATA);
         }
@@ -517,8 +526,11 @@ impl Vectors {
         r.busy = false;
         let unplaced = !r.placed;
         r.placed = true;
+        if was_revoking {
+            // (a leaked route is not given back: nothing is owed for it any more)
+            self.owed.fetch_sub(1, Ordering::SeqCst);
+        }
         self.leaked = self.leaked.saturating_add(1);
-        self.epoch = self.epoch.wrapping_add(1);
         if unplaced {
             self.unplaced = self.unplaced.saturating_sub(1);
         }
@@ -816,6 +828,7 @@ impl Vectors {
         let t = store.vector_revoke(mem, regs, d, index)?;
         if let Some(r) = self.at_mut(v) {
             r.state = RState::Revoking;
+            self.owed.fetch_add(1, Ordering::SeqCst);
         }
         Some(t)
     }
@@ -880,11 +893,18 @@ impl Vectors {
         // (each hart once, without allocating: this path cannot fail, KT9. A route has a handful of places, so "no earlier place is on this hart" is the set; a
         // `u64` mask would stop at hart 63, OD279)
         ask_each_hart(ids, h, route);
+        let counted = self
+            .at(v)
+            .is_some_and(|r| matches!(r.state, RState::Revoking | RState::Dead | RState::Spent));
         if let Some(r) = self.at_mut(v) {
             r.state = RState::Dead;
             r.busy = false;
             r.named = None;
             r.target = None;
+            if !counted {
+                // (a route that was revoking was counted when its revoke began)
+                self.owed.fetch_add(1, Ordering::SeqCst);
+            }
         }
         self.placed(v);
         self.check_spent(ids, v);
@@ -934,7 +954,6 @@ impl Vectors {
         self.spent = self.spent.saturating_sub(1);
         self.used = self.used.saturating_sub(1);
         let last = term.filter(|_| self.routes_of(domain) == 0);
-        self.epoch = self.epoch.wrapping_add(1);
         Some((job, last))
     }
 

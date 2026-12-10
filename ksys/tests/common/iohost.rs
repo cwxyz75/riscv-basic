@@ -290,6 +290,11 @@ impl<'m> IoEnv for Host<'m> {
         }
         self.in_unit = false;
     }
+    fn vec_owed(&self) -> u64 {
+        self.vecs
+            .owed_gauge()
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
     fn device_completions(&self) -> u64 {
         self.completions
     }
