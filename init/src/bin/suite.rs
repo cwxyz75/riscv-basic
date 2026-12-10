@@ -36021,6 +36021,15 @@ fn device_worker_is_not_starved() -> Outcome {
         .a1 as u64;
         let a = ok(sys::iodomain_grant_vector(d, 0), "grant vector 0")?.a1 as u64;
         let b = ok(sys::iodomain_grant_vector(d, 1), "grant vector 1")?.a1 as u64;
+        // (more vectors than one unit's cap of revokes (16), so the work takes more than one batch, each of which has to be served under the load)
+        let mut more = [0u64; 20];
+        for (k, slot) in more.iter_mut().enumerate() {
+            *slot = ok(
+                sys::iodomain_grant_vector(d, 2 + k as u64),
+                "grant a further vector",
+            )?
+            .a1 as u64;
+        }
         HOG_STOP.store(0, Ordering::SeqCst);
         let mut hogs = [0u64; 8];
         let mut made = 0usize;
@@ -36055,7 +36064,7 @@ fn device_worker_is_not_starved() -> Outcome {
             let _ = sys::object_wait(h, sig::TERMINATED, sys::clock_get() + 10_000);
             sys::handle_close(h);
         }
-        for h in [a, b, d] {
+        for h in [a, b, d].into_iter().chain(more) {
             sys::handle_close(h);
         }
         r?;

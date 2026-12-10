@@ -170,9 +170,22 @@ impl Worker {
     /// Set the worker's priority to the larger of its own and the lift's (the waiters': `Lift::apply` sets, then looks at the word again).
     fn apply_lift(&self) {
         let tid = self.tid.load(Ordering::Acquire);
-        if tid != 0 {
-            self.lift
-                .apply(DEFERRED_PRIO, |p| thread::set_priority(tid, p));
+        if tid == 0 {
+            return;
+        }
+        // (the waiters' lift and the starvation bound's boost, which is a flag and not a raiser of the lift: the priority is the larger of the two, set until the lift's word and
+        // the flag are both what they were when it was set, so neither a late raise nor a late lowering is lost or left behind)
+        loop {
+            let (w, boosted) = (self.lift.word(), self.boosted.load(Ordering::SeqCst));
+            let mut p = Lift::target(w, DEFERRED_PRIO);
+            if boosted {
+                p = p.max(crate::user::collector::BOOST_PRIO);
+            }
+            thread::set_priority(tid, p);
+            kcore::sync::fence(Ordering::SeqCst);
+            if self.lift.word() == w && self.boosted.load(Ordering::SeqCst) == boosted {
+                return;
+            }
         }
     }
 
@@ -253,9 +266,9 @@ pub fn tick() -> bool {
         let since = w.since.load(Ordering::Acquire);
         if since != 0
             && now.wrapping_sub(since) > STARVE_NS
+            && (!w.q.is_empty() || w.busy.load(Ordering::SeqCst))
             && !w.boosted.swap(true, Ordering::AcqRel)
         {
-            w.lift.raise(crate::user::collector::BOOST_PRIO);
             w.apply_lift();
             lifted = true;
             BOOSTS.fetch_add(1, Ordering::Relaxed);
@@ -280,9 +293,16 @@ fn worker_main(i: usize) {
             crate::irq::window();
         }
         w.busy.store(false, Ordering::SeqCst);
-        // (the starvation bound's lift ends with the batch it was for)
-        if w.boosted.swap(false, Ordering::AcqRel) {
-            w.lift.lower();
+        // (a unit that answered `More` is queued again, which sets no time: its wait is timed from here, and the boost, if any, stays until the queue is empty)
+        if !w.q.is_empty() {
+            let _ = w.since.compare_exchange(
+                0,
+                thread::now_ns().max(1),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            );
+        } else if w.boosted.swap(false, Ordering::AcqRel) {
+            // (the starvation bound's boost ends with the work it was for)
             w.apply_lift();
         }
         // (a completion only when the batch did something: a worker that finds nothing to do makes none, so a waiter for a destruction another thread is finishing sleeps on)
@@ -306,6 +326,8 @@ pub fn start() {
         }
         let tid = thread::spawn_boot(kind, w.name, DEFERRED_PRIO, worker_main, i);
         w.tid.store(tid, Ordering::Release);
+        // (a boost made before the thread existed: applied now)
+        w.apply_lift();
         // (work queued before the thread existed: its first look at the queue finds it)
     }
 }

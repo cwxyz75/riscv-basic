@@ -515,8 +515,8 @@ thread's own, reset as each call enters and kept as it ends, and carried across 
 change it. The quiet `futex_wait`, `futex_wake` and `thread_yield` (the paths with no big lock) leave it as it was; they make none. The suite's
 `<call>_takes_windows_in_slices` tests read it straight after the call they measure ("Execution model of a syscall").
 
-`which` 360 to 364 (ODV1, admin, device worker; 364 the lifts of the starvation bound): 360 the items newly queued to the device worker (a queue of an item already queued counts nothing), 361 the items it has run, 362 the
-completion waits `iodomain_create` has made for it (a create refused for a destruction in progress sleeps until the worker's next completion, lending it the caller's priority), and 363 one
+`which` 360 to 365 (ODV1, admin, device worker; 364 the lifts of the starvation bound, 365 a diagnostic word, its bits not an interface): 360 the items newly queued to the device worker (a queue of an item already queued counts nothing), 361 the items it has run, 362 the
+completion waits made for it (an `iodomain_create` refused for a destruction in progress, and an `iodomain_grant_vector` refused while vectors are being given back, sleep until the worker's next completion, lending it the caller's priority), and 363 one
 while its queue is not empty or an item is running, or a destruction is unfinished, or a vector route waits for a hart's retire or for its charge, else 0. A test that reads a charge, the leak oracle or `debug_stat` 141, 146, 159 or 160 right after a close, a destroy or a refused
 grant first waits (bounded, napping between looks: the worker runs below a user thread, so a poll that only yields keeps it off its hart) for 363 to read 0. (The numbers 354 to 357 of the work item were taken by LGS2, LGS3 and TTB3 meanwhile.)
 

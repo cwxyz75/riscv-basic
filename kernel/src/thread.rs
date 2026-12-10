@@ -907,6 +907,8 @@ fn idle_main(_: usize) {
             core::hint::spin_loop();
             continue;
         }
+        // (ODV1: a wake this hart owes a deferred-work worker, made where no lock is held: idle entry is one of the points, and before the looks below, so the worker it wakes is seen)
+        crate::deferred::kick_owed();
         // (a switch that a tick or a reschedule IPI over this thread found owed and left to this loop, `idle_interrupted`: made here, with no lock;
         // the interrupt's handler made it itself before, under the big lock, OD322)
         if sched().current_on(hart()) != running_here() {
@@ -920,8 +922,6 @@ fn idle_main(_: usize) {
             irq::off(reschedule_this_hart);
             continue;
         }
-        // (ODV1: a wake this hart owes a deferred-work worker, made where no lock is held: idle entry is one of the points)
-        crate::deferred::kick_owed();
         if crate::heap::needs_service()
             && crate::percpu::this().hart_state.load(Ordering::Acquire)
                 == crate::percpu::HART_ONLINE
@@ -2522,7 +2522,7 @@ pub fn set_priority(tid: Tid, prio: Prio) {
     });
 }
 
-/// A thread's base priority changes (interrupts off, big lock held): the scheduler's record first (it writes the base as the effective priority too), then the
+/// A thread's base priority changes (interrupts off, no big lock needed): the scheduler's record first (it writes the base as the effective priority too), then the
 /// graph (the effective priority is the larger of the new base and what is donated to it), then the effective priority the graph has, in every case: the
 /// graph's change list is empty when the donated priority was already the larger one, and a boosted owner must not fall back to its base.
 fn set_priority_held(tid: Tid, prio: Prio) {

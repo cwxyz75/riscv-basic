@@ -641,12 +641,11 @@ fn deferred_kicks_are_made() -> Result<(), String> {
     let ran = || crate::deferred::stat(361).unwrap_or(0);
     // (an owed wake with no section to end)
     let r1 = ran();
-    let seen = crate::deferred::DEVICE.completions();
     crate::deferred::queue_device_unit_owed();
+    // (a plain sleep, which does not wake the worker itself: only the kick points can)
     let t = crate::thread::now_ns();
     while ran() == r1 && crate::thread::now_ns().saturating_sub(t) < 50_000_000 {
-        crate::deferred::DEVICE
-            .wait_completion_until(seen, crate::thread::now_ns().saturating_add(5_000_000));
+        crate::thread::sleep_ns(500_000);
     }
     if ran() == r1 {
         return Err(String::from(

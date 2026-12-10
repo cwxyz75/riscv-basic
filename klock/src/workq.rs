@@ -219,7 +219,7 @@ impl Batch<'_> {
 
 impl Drop for Batch<'_> {
     /// A batch dropped with items left (a consumer that stopped part-way) puts them back on its queue, still queued, in their order: none is left `QUEUED`
-    /// on no list, which no later queue could ever move.
+    /// on no list, which no later queue could ever move. (It makes no wake: the consumer that dropped the batch looks at its queue again, or the next queue wakes it.)
     fn drop(&mut self) {
         while !self.cur.is_null() {
             let a = self.cur;
@@ -328,7 +328,8 @@ impl Waiters {
             // SAFETY: a node on the list is alive until its `woken` is stored, which is after the reads below. They go through the raw address, and the store is a
             // reference to the one field that ends at the store: no reference to the node is live when its owner may free it.
             let (tid, next) = unsafe { ((*h).tid, (*h).next.load(Ordering::Relaxed)) };
-            // SAFETY: as above; this is the last access to the node.
+            // SAFETY: as above; this is the last access to the node. (The one reference, to the one field, is the argument of the store: the shape of the known `Arc`
+            // case, rust-lang/rust#55005, which the compilers accept; a reference to the whole node is never held across it.)
             unsafe { &*core::ptr::addr_of!((*h).woken) }.store(true, Ordering::Release);
             wake(tid);
             h = next;

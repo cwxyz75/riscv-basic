@@ -1369,6 +1369,10 @@ pub fn iodomain_grant_vector<E: IoEnv>(e: &mut E, a: [u64; 6]) -> Reply {
         tries = tries.saturating_add(1);
         e.queue_device_work();
         e.wait_device_completion(seen, GRANT_WAIT_NS);
+        // (a wait that ended with no completion made no progress: the retire waits for a hart that does not answer, and the refusal is final)
+        if e.device_completions() == seen {
+            tries = GRANT_RETRIES;
+        }
     };
     let (v, d, k, payer) = match begun {
         Ok(x) => x,
