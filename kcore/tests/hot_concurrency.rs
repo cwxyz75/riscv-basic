@@ -857,11 +857,18 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
 /// Without a fault they are a few more schedules of the search. A seed names a schedule of this model over today's code: when a change to the code
 /// the model runs moves them, run the control with `--nocapture` and take the new "failing seed" lines from its output.
 const RACE_SEEDS: &[u64] = &[
-    14004013531136530706,
-    133492004461795050,
-    17939730561532806505,
-    1223927461744193013,
-    11702825759972826212,
+    10069220374998968305,
+    12532904696145905700,
+    1327806030308912862,
+    14741962665046774353,
+    1509278211104343393,
+    1670748449890986591,
+    17656664428127091026,
+    17724103781732878623,
+    2018828038516626642,
+    6568334372655855345,
+    7101521437973715229,
+    9131501381372403012,
 ];
 
 /// [`explore`] with the schedules in `seeds` first (shuttle; under loom the seeds mean nothing).
