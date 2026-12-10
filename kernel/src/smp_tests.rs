@@ -1695,7 +1695,8 @@ fn a_hart_that_holds_the_others_stopped_keeps_its_thread() -> Result<(), String>
     drop(stopped);
     // (the first point after the hold takes the switch that was owed)
     thread::preempt_point();
-    let taken = !me.need_resched.load(Ordering::Relaxed);
+    // (the point may have switched, and the thread resumed on another hart: its own flag is this hart's now)
+    let taken = !percpu::this().need_resched.load(Ordering::Relaxed);
     crate::irq::restore(was);
     if !kept {
         return Err(String::from(

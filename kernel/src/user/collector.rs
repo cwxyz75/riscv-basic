@@ -304,6 +304,12 @@ pub fn busy() -> bool {
         .is_some_and(|sh| sh.sweep_active() || sh.pass_wanted() || sh.dying_owed() != (0, 0))
         // (a payer that has taken a body out runs its owner's cleanup with no lock held, and the body is counted ended from the taking out)
         || crate::thread::payers_active()
+        // (and the reaps the payers left to their call's end: the pager's table entry of a channel whose user end a cleanup closed goes in them. Read after the payers: a
+        // payer that is gone has marked its reaps already, and one that is not shows in the count above)
+        || obj_shared().is_some_and(|sh| {
+            sh.dead_peers_pending(kcore::object::CLOSE_PAGER) != 0
+                || sh.dead_peers_pending(kcore::object::CLOSE_JOB_EXC) != 0
+        })
 }
 
 /// The slices of dying lists the collector and creating calls' rounds paid (`debug_stat` 334), on this hart.

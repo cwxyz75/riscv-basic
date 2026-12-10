@@ -813,6 +813,8 @@ pub fn try_process_name(pid: u64) -> Option<kcore::name::DisplayName> {
     if crate::bkl::holds()
         || crate::kmem::in_ledger()
         || !crate::percpu::this().held.with(|h| h.is_empty())
+        // (a panic inside an epoch read section: the state's guard refuses a pinned hart)
+        || klock::kdomain::pinned()
     {
         irq::restore(was);
         return None;
