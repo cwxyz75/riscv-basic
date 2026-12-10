@@ -36103,7 +36103,7 @@ extern "C" fn hog_main(_: usize) -> ! {
 
 /// ODV1 (the starvation bound): a domain with two vectors is destroyed while a CPU-bound thread of the default priority runs on every hart. The worker runs below
 /// them; the retires and credits that TERMINATED waits for are its, so without the timer tick's lift the wait would never end. TERMINATED must rise within three
-/// seconds of the destroy. (Negative control: the kernel feature `fault-deferred-no-boost`, in `make os-boot-test-smp-neg`.)
+/// seconds of the destroy. (Negative controls: the kernel features `fault-deferred-no-boost` and `fault-deferred-no-tick-arm`, in `make os-boot-test-smp-neg`.)
 fn device_worker_is_not_starved() -> Outcome {
     if !pci_disks_present()? {
         println!(
