@@ -322,6 +322,9 @@ pub struct PerHart {
     /// What this hart is doing, for the lock census (LA1: a system call's number, a trap's id, a kernel thread's kind; `census::path`): written by this hart only,
     /// with interrupts off, by plain stores; a thread's own tag goes with it across a switch (`thread::reschedule`).
     pub path: AtomicU16,
+    /// The wakes of the deferred workers this hart owes (ODV1: a bit per kind, `kcore::deferred::KIND_*`): a producer that queued work while it held a lock set the kind's
+    /// bit, and `deferred::kick_owed` makes the wake at the next point where the hart holds no lock.
+    pub kicks: kcore::deferred::KickWord,
     /// How deep this hart is in the refill or drain of a per-hart cache (LA1): a take made while it is above 0 is in the census's refill column. This hart only.
     pub refilling: AtomicU8,
     /// This hart's census table (`klock::census::Census`), null unless the kernel line has `census=on`: set once at boot, before the other harts start, and never freed.
@@ -586,6 +589,7 @@ impl PerHart {
             mem_takes: [const { AtomicU64::new(0) }; 3],
             lock_stats: klock::stats::HartStats::new(),
             path: AtomicU16::new(crate::census::path::BOOT),
+            kicks: kcore::deferred::KickWord::new(),
             refilling: AtomicU8::new(0),
             census: klock::census::Slot::new(),
             uncharged: AtomicU32::new(0),

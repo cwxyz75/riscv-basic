@@ -107,6 +107,7 @@ OS_NOKILL_ELF  := target/os-fault-killipi/$(KERNEL_TARGET)/debug/kernel
 OS_NOFPSAVE_ELF := target/os-fault-fpsave/$(KERNEL_TARGET)/debug/kernel
 OS_NOCBZE_ELF := target/os-fault-cbze/$(KERNEL_TARGET)/debug/kernel
 OS_NOTHREADEND_ELF := target/os-fault-thread-end/$(KERNEL_TARGET)/debug/kernel
+OS_NODEFERRED_ELF := target/os-fault-deferred/$(KERNEL_TARGET)/debug/kernel
 OS_NOREPEND_ELF := target/os-fault-repend/$(KERNEL_TARGET)/debug/kernel
 OS_OVERFLOW_ELF := target/os-overflow/$(KERNEL_TARGET)/debug/kernel
 OS_FATAL_ELF := target/os-fatal/$(KERNEL_TARGET)/debug/kernel
@@ -253,6 +254,12 @@ os-models-objects-slots:
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-free-early was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-free-early --test famtab_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-queue-no-flag was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-queue-no-flag --test famtab_concurrency --target-dir target/neg-loom
 	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-famtab-hint-order was not caught by famtab_concurrency' cargo test -p klock --release --features fault-famtab-hint-order --test famtab_concurrency --target-dir target/neg-loom
+	# ODV1: the lock-free work queue and its completion list (a queue racing a worker's take, a queue made from inside a run, a node untouched after its owner may leave), and the helpable-help and pending-set models; negative controls: an item made idle after its run, no once-only guard, a help that runs a unit it did not take
+	RUSTFLAGS="--cfg loom" cargo test -p klock --release --test workq --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-workq-idle-after-run was not caught by workq' cargo test -p klock --release --features fault-workq-idle-after-run --test workq --target-dir target/neg-loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-workq-no-guard was not caught by workq' cargo test -p klock --release --features fault-workq-no-guard --test workq --target-dir target/neg-loom
+	RUSTFLAGS="--cfg loom" cargo test -p kcore --release --test deferred_model --target-dir target/loom
+	@RUSTFLAGS="--cfg loom" scripts/neg_control.sh 'fault-help-try-running was not caught by deferred_model' cargo test -p kcore --release --features fault-help-try-running --test deferred_model --target-dir target/neg-loom
 
 os-models-objects-ptab:
 	# OSP5 item 3: the process table's lookup with no lock against an exit (the record retired, the epoch moved on, reclaimed) and an insert, and a walk's share of the owner's cell against the teardown's wait (PT2); and its negative controls (a removed record freed at once, a record published with a relaxed store, a cell vacated without the wait)
@@ -384,6 +391,15 @@ os-models-shuttle-runs:
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-famtab-free-early was not caught by famtab_concurrency (shuttle)' cargo test -p klock --release --features fault-famtab-free-early --test famtab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-famtab-queue-no-flag was not caught by famtab_concurrency (shuttle)' cargo test -p klock --release --features fault-famtab-queue-no-flag --test famtab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-famtab-hint-order was not caught by famtab_concurrency (shuttle)' cargo test -p klock --release --features fault-famtab-hint-order --test famtab_concurrency --target-dir target/neg-shuttle
+	# ODV1: the work queue and the deferred-work models under shuttle (the worker that never sleeps with work queued, the owed kick, the lift's raise and lower, the device kind's help), with their negative controls (loom's memory is not sequentially consistent, so the park and the lift are shuttle's alone)
+	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test workq --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-workq-idle-after-run was not caught by workq (shuttle)' cargo test -p klock --release --features fault-workq-idle-after-run --test workq --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-workq-no-guard was not caught by workq (shuttle)' cargo test -p klock --release --features fault-workq-no-guard --test workq --target-dir target/neg-shuttle
+	RUSTFLAGS="--cfg shuttle" cargo test -p kcore --release --test deferred_model --target-dir target/shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-deferred-look-first was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-deferred-look-first --test deferred_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-deferred-kick-lost was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-deferred-kick-lost --test deferred_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-lift-plain-store was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-lift-plain-store --test deferred_model --target-dir target/neg-shuttle
+	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-help-try-running was not caught by deferred_model (shuttle)' cargo test -p kcore --release --features fault-help-try-running --test deferred_model --target-dir target/neg-shuttle
 	RUSTFLAGS="--cfg shuttle" cargo test -p klock --release --test ptab_concurrency --target-dir target/shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-free-early was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-free-early --test ptab_concurrency --target-dir target/neg-shuttle
 	@RUSTFLAGS="--cfg shuttle" scripts/neg_control.sh 'fault-ptab-vacate-no-wait was not caught by ptab_concurrency (shuttle)' cargo test -p klock --release --features fault-ptab-vacate-no-wait --test ptab_concurrency --target-dir target/neg-shuttle
@@ -693,6 +709,9 @@ os-boot-test-smp-neg: kernel os-interactive
 	# ORG5: `leave` without its census path: the ends of the noise's processes are not on `thread_end`, whose takes of `OBJ0` fall below one per ended process
 	cd kernel && cargo build --features fault-census-no-thread-end --target-dir ../target/os-fault-thread-end
 	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NOTHREADEND_ELF) incidental_work_has_its_own_paths
+	# ODV1: the device unit run at the tail of a call again (`cow_sync`): the takes of `AIA` and `IOMMU` rise on `channel_write`, `channel_read` and `vmo_read` beside the churn of domains and vectors
+	cd kernel && cargo build --features fault-deferred-on-tail --target-dir ../target/os-fault-deferred
+	OS_SHARD=k OS_SMP=2 OS_BOOT_TIMEOUT=240 python3 scripts/os_boot_test.py --neg $(OS_NODEFERRED_ELF) device_teardown_is_off_other_calls
 	cd kernel && cargo build --features fault-skip-cbze --target-dir ../target/os-fault-cbze
 	OS_SMP=1 python3 scripts/os_boot_test.py --neg $(OS_NOCBZE_ELF) vector_state_is_private_to_each_thread_and_process
 	cd kernel && cargo build --features fault-skip-forced-touch --target-dir ../target/os-fault-forced

@@ -11,10 +11,6 @@ pub mod aia {
     pub fn vectors_unplaced() -> bool {
         false
     }
-    /// Ask the next call tail's drain to place the waiting vectors.
-    pub fn mark_vectors_due() {
-        unimplemented!()
-    }
     /// A wired source the kernel itself handles (IOMMU5: the IOMMU's own interrupts).
     pub struct KernelSource {
         pub source: u32,
@@ -123,7 +119,7 @@ pub mod iommu {
     pub fn closed(domain: u64) {
         unimplemented!()
     }
-    pub fn drain() {
+    pub fn device_unit() -> bool {
         unimplemented!()
     }
     pub fn directory_frames() -> usize {

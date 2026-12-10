@@ -1,5 +1,5 @@
 //! The processes on their way out (T278): from the kill or the whole-process exit that ends one (`Ending`, still in the process table)
-//! through its teardown (`Taken`: out of the table, its handles closing; `Iommu`: the device drain; `Memory`: its memory going back), until
+//! through its teardown (`Taken`: out of the table, its handles closing; `Iommu`: the destructions of its device domains begun (the device worker ends them: ODV1); `Memory`: its memory going back), until
 //! its job is credited. A leak report reads this to say how long each surviving or vanished process has been ending and where its
 //! teardown is, so a teardown that is slow is told from one that is stuck, and a process that is out of the table but still charged to
 //! its job is named. Lock-free (a few atomics per slot), so any path can note a step whatever it holds; a diagnostic, never a decision.
@@ -17,7 +17,7 @@ pub enum Stage {
     Ending = 1,
     /// Out of the table (`teardown_take`): its handles are being closed and the unreachable objects swept.
     Taken = 2,
-    /// The device domains it held being drained (`iommu::drain`).
+    /// The device domains it held quarantined and their destructions begun (the device worker ends them: ODV1).
     Iommu = 3,
     /// Its mappings, tables and VMOs going back (`teardown_memory`), then its job's credit.
     Memory = 4,

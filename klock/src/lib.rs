@@ -40,6 +40,7 @@ pub mod ptab;
 pub mod slotpool;
 pub mod stats;
 pub mod ttab;
+pub mod workq;
 use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};

@@ -43,8 +43,7 @@ pub mod path {
     /// The switch's own work after it: `thread::switch_done` (the scheduler's note that the switch ended) and `thread::reap_prev`, the free of the detached thread the hart replaced (its kernel stack and record). It is the work of the
     /// switch and of no thread, so it is not charged to the path of the thread that resumed (run 47968164690: a reap counted as a take of `process_create`).
     pub const SWITCH_REAP: u16 = SYSCALLS + 11;
-    /// The deferred work at the tail of a call or a fault (`calls::cow_sync`): the device-domain drain (`iommu::drain`: the destructions a close began, the moves of a hart's
-    /// evacuation, the charges of freed vectors), the dying VMOs' pages (`drain_dying`) and the pagers' dirty notices (`send_notices`), completed on whichever call is current.
+    /// The deferred work at the tail of a call or a fault (`calls::cow_sync`): the dying VMOs' pages (`drain_dying`) and the pagers' dirty notices (`send_notices`), completed on whichever call is current.
     /// It is the work of other calls, so it is not charged to the path of the call it runs on.
     pub const CALL_TAIL_DRAIN: u16 = SYSCALLS + 12;
     /// A reclaim or swap-out pass run by a thread that met memory pressure (`calls::reclaim_pass` and `calls::swap_pass`, from `retry_after_reclaim`, a fault's retry,
@@ -60,16 +59,26 @@ pub mod path {
     /// The cleaning and reaps of other calls' destructions (`wake::notify_with`'s `notify_held` and `cleanup_dead`, with the burials and the pager and channel reaps), the
     /// object lock's acquisition for them included (ORG5, (j); OD337's quarantine rows `AIA` and `IOMMU` are on it).
     pub const OBJECT_CLEANUP: u16 = SYSCALLS + 16;
+    /// The device worker (ODV1, `deferred::DEVICE`): the destructions of device domains, the revokes and moves of vectors and the charges of freed vectors, other calls' work
+    /// completed on a kernel thread of its own.
+    pub const DEVICE_WORKER: u16 = SYSCALLS + 17;
+    /// The memory worker (`deferred::MEMORY`, OMM4): the dying VMOs' pages and the pagers' dirty notices.
+    pub const MEMORY_WORKER: u16 = SYSCALLS + 18;
+    /// The teardown worker (`deferred::TEARDOWN`, OLF3): a process's teardown after its last thread.
+    pub const TEARDOWN_WORKER: u16 = SYSCALLS + 19;
     /// A kernel thread whose name is in none of the lists above (the self-tests' threads and the demos): the census prints it, so a missing name is seen.
     pub const OTHER_THREAD: u16 = 255;
 }
-const _: () = assert!(path::OBJECT_CLEANUP < path::OTHER_THREAD);
+const _: () = assert!(path::TEARDOWN_WORKER < path::OTHER_THREAD);
 
 /// The path id of the kernel thread `name` (the label `thread::spawn` and its siblings were given).
 pub fn kthread_path(name: &str) -> u16 {
     match name {
         "idle" => path::IDLE,
         "collector" => path::COLLECTOR,
+        "device_worker" => path::DEVICE_WORKER,
+        "memory_worker" => path::MEMORY_WORKER,
+        "teardown_worker" => path::TEARDOWN_WORKER,
         "serial" => path::SERIAL_BRIDGE,
         "user" => path::RETURN_TAIL,
         _ => path::OTHER_THREAD,
@@ -214,6 +223,9 @@ impl fmt::Display for PathName {
             path::FP_SLOW => "fp_slow",
             path::THREAD_END => "thread_end",
             path::OBJECT_CLEANUP => "object_cleanup",
+            path::DEVICE_WORKER => "device_worker",
+            path::MEMORY_WORKER => "memory_worker",
+            path::TEARDOWN_WORKER => "teardown_worker",
             path::OTHER_THREAD => "other_kernel_thread",
             _ => return write!(f, "path_{n}"),
         })

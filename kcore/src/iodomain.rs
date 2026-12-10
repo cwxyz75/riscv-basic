@@ -512,6 +512,9 @@ struct Domain {
     leaked_pages: u64,
     /// The caller's name for the domain (the kernel's object), handed back with a fault (`FaultOutcome::tag`).
     tag: [u64; 2],
+    /// Its destruction is one a call began and finishes itself (`iodomain_destroy`: ODV1): the device worker's drain leaves it alone, so a call that returns
+    /// has released the mappings it was asked to.
+    claimed: bool,
     /// Table frames in the page table (the root not counted).
     tables: u64,
     /// Pages of the live and pending mappings (charged to the job as I/O-mapped pages).
@@ -1008,6 +1011,11 @@ impl Detached {
 
     pub fn job(&self) -> JobId {
         self.dom.job
+    }
+
+    /// The name the domain's object was given (`IoDomains::set_tag`): `[0; 2]` for none.
+    pub fn tag(&self) -> [u64; 2] {
+        self.dom.tag
     }
 
     /// Free at most `RANGE_STEP` of the domain's table frames; true when they are all freed. Allocates nothing.
@@ -1728,6 +1736,7 @@ impl IoDomains {
                 leaked: None,
                 leaked_pages: 0,
                 tag: [0; 2],
+                claimed: false,
                 tables: 0,
                 io_pages: 0,
                 leaks: false,
@@ -2917,14 +2926,41 @@ impl IoDomains {
     /// A domain whose destruction has begun and not completed (the kernel drains these with no lock held: a destruction begun under
     /// another lock, a handle close or a teardown, completes before the call returns to user mode: 6.3). Linear in the slots.
     pub fn next_detaching(&self) -> Option<Destroying> {
+        self.detaching(false)
+    }
+
+    /// The first detaching domain, with `claimed` ones counted or not.
+    fn detaching(&self, claimed: bool) -> Option<Destroying> {
         self.slots.iter().enumerate().find_map(|(i, s)| {
-            let dom = s.dom.as_deref().filter(|d| d.state == State::Detaching)?;
+            let dom = s
+                .dom
+                .as_deref()
+                .filter(|d| d.state == State::Detaching && (claimed || !d.claimed))?;
             let i = u64::try_from(i).ok()?.checked_add(1)?;
             Some(Destroying {
                 domain: DomainId((u64::from(s.gen) << 32) | i),
                 ticket: Ticket(dom.destroy_ticket),
             })
         })
+    }
+
+    /// The destruction of `d` is the caller's to finish (`iodomain_destroy`, which waits for the fence and releases the records itself): the device worker's
+    /// [`IoDomains::next_detaching`] does not offer it. False if the domain is gone.
+    pub fn claim(&mut self, d: DomainId) -> bool {
+        self.dom_mut(d).map(|dom| dom.claimed = true).is_some()
+    }
+
+    /// The name the domain's object was given (`set_tag`), while the domain is in the store.
+    pub fn tag_of(&self, d: DomainId) -> Option<[u64; 2]> {
+        self.dom(d).map(|dom| dom.tag)
+    }
+
+    /// Is the live domain of `device_id` one whose destruction has begun (so a new domain of the device waits for it, ODV1)?
+    pub fn destroying_on(&self, device_id: u32) -> bool {
+        self.by_device(device_id)
+            .and_then(|i| self.slots.get(i))
+            .and_then(|s| s.dom.as_deref())
+            .is_some_and(|d| d.state == State::Detaching)
     }
 
     /// The release of a `Detached` from `destroy_complete` has ended (its `finish` ran).
@@ -2936,7 +2972,7 @@ impl IoDomains {
     /// thread), or a release under way with no lock held? A caller that began one waits until this is false before it returns
     /// (IOMMU-SPEC 6.3, 4.5). Work in the number of slots.
     pub fn unfinished(&self) -> bool {
-        self.releasing > 0 || self.revoking > 0 || self.next_detaching().is_some()
+        self.releasing > 0 || self.revoking > 0 || self.detaching(true).is_some()
     }
 
     /// Name the domain for its faults (`FaultOutcome::tag`): the kernel stores its object's id. False if the domain is gone.

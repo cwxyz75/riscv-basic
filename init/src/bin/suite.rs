@@ -26259,7 +26259,7 @@ fn domains_at_baseline((domains, pages): (u64, u64)) -> Outcome {
     while (sys::debug_stat(159), sys::debug_stat(160)) != (domains, pages)
         && sys::clock_get() < t0 + 2000
     {
-        sys::thread_yield();
+        device_nap();
     }
     ensure_eq!(
         sys::debug_stat(159),
@@ -27529,7 +27529,7 @@ fn with_matrix(body: impl FnOnce(&mut Matrix) -> Outcome) -> Outcome {
             ) != (0, 0)
                 && sys::clock_get() < t0 + 2000
             {
-                sys::thread_yield();
+                device_nap();
             }
             ensure_eq!(
                 (
@@ -27987,7 +27987,7 @@ fn hostile_dma_after_its_supervisor_died() -> Outcome {
             drv.end();
             let t0 = sys::clock_get();
             while sys::debug_stat(159) != domains + 1 && sys::clock_get() < t0 + 2000 {
-                sys::thread_yield();
+                device_nap();
             }
             ensure_eq!(
                 sys::debug_stat(159),
@@ -28469,7 +28469,7 @@ fn hostile_child_job_is_held_to_the_parents_limits() -> Outcome {
             ) != (0, 0)
                 && sys::clock_get() < t0 + 2000
             {
-                sys::thread_yield();
+                device_nap();
             }
             let back = (
                 sys::job_usage(dj, sys::Reading::IoPages).a1,
@@ -35094,7 +35094,7 @@ fn iodomain_outlives_its_makers() -> Outcome {
                 }
                 let t0 = sys::clock_get();
                 while sys::debug_stat(159) != domains && sys::clock_get() < t0 + 2000 {
-                    sys::thread_yield();
+                    device_nap();
                 }
                 ensure_eq!(
                     sys::debug_stat(159),
@@ -35424,12 +35424,17 @@ fn vectors_at_baseline(live: u64, ids: u64) -> Outcome {
     while (sys::debug_stat(146), sys::debug_stat(141)) != (live, ids)
         && sys::clock_get() < t0 + 1000
     {
-        sys::thread_yield();
+        device_nap();
     }
     ensure_eq!(
         sys::debug_stat(146),
         live,
-        "live vectors (debug_stat 146) back at the baseline"
+        "live vectors (debug_stat 146) back at the baseline (device worker queued {} ran {} pending {}; free identities {} want {})",
+        sys::debug_stat(360),
+        sys::debug_stat(361),
+        sys::debug_stat(363),
+        sys::debug_stat(141),
+        ids
     );
     ensure_eq!(
         sys::debug_stat(141),
@@ -35834,6 +35839,11 @@ fn msi_revoke_stops_the_vector() -> Outcome {
         let dup = dup.a1 as u64;
         ensure_eq!(sys::debug_stat(146), live + 1, "a duplicate keeps it live");
         sys::handle_close(dup);
+        // (ODV1: the entry is invalid when the call returns; the identity's retire and the charge are the device worker's, waited for)
+        let t0 = sys::clock_get();
+        while sys::debug_stat(146) != live && sys::clock_get() < t0 + 2000 {
+            device_nap();
+        }
         ensure_eq!(sys::debug_stat(146), live, "the last handle revoked it");
         let (notices, before) = (sys::debug_stat(162), iommu_faults());
         msi_send(f, d, address, 1)?;
@@ -35866,8 +35876,8 @@ fn msi_revoke_stops_the_vector() -> Outcome {
     r.and(vectors_at_baseline(live, ids))
 }
 
-/// IOMMU-SPEC 6.3 and 10.6: destroying a domain with live vectors (one fired, one armed) revokes them all, and before the call returns
-/// (no waiting afterwards) their identities are free again and no vector is live. The handles stay and name dead objects:
+/// IOMMU-SPEC 6.3 and 10.6: destroying a domain with live vectors (one fired, one armed) revokes them all, and once the destruction is TERMINATED
+/// (ODV1: the device worker retires the identities and credits the charges) their identities are free again and no vector is live. The handles stay and name dead objects:
 /// `interrupt_ack` and `interrupt_deliver_here` are BAD_STATE and the objects never fire again.
 fn msi_destroy_revokes_every_vector() -> Outcome {
     let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
@@ -35884,15 +35894,25 @@ fn msi_destroy_revokes_every_vector() -> Outcome {
             );
             ensure_eq!(sys::debug_stat(146), live + 2, "two live vectors");
             ok(sys::iodomain_destroy(d.sup), "iodomain_destroy")?;
+            // (ODV1: the identities are retired and the charges credited by the device worker: TERMINATED says it is all done)
+            ensure_eq!(
+                st(sys::object_wait(
+                    d.sup,
+                    sig::TERMINATED,
+                    sys::clock_get() + 2000
+                )),
+                Some(S::Ok),
+                "the destruction ends (TERMINATED)"
+            );
             ensure_eq!(
                 sys::debug_stat(146),
                 live,
-                "no live vector when the destroy returns"
+                "no live vector once the destruction is TERMINATED"
             );
             ensure_eq!(
                 sys::debug_stat(141),
                 ids,
-                "every identity free when the destroy returns"
+                "every identity free once the destruction is TERMINATED"
             );
             for (h, what) in [(x, "the fired vector"), (y, "the armed vector")] {
                 ensure_eq!(
@@ -35923,6 +35943,257 @@ fn msi_destroy_revokes_every_vector() -> Outcome {
         r
     });
     r.and(vectors_at_baseline(live, ids))
+}
+
+// ---- ODV1: deferred device work runs on the device worker ------------------------------------------------------------------------
+
+/// The census path of the device worker (`kernel/src/census.rs`: `abi::syscall::LIMIT` plus 17).
+const CENSUS_DEVICE_WORKER: usize = rt::abi::syscall::LIMIT + 17;
+
+/// ODV1: wait (bounded, polling with `thread_yield`) until the device worker has nothing queued and nothing running (`debug_stat` 363). A reading of a charge, the leak
+/// oracle or `debug_stat` 146 / 159 / 160 right after a close, a destroy or a refused grant first waits for this: the rest of those is the worker's.
+fn device_worker_idle(ms: u64) -> bool {
+    let t0 = sys::clock_get();
+    loop {
+        if sys::debug_stat(363) == 0 {
+            return true;
+        }
+        if sys::clock_get() > t0 + ms {
+            return false;
+        }
+        device_nap();
+    }
+}
+
+/// A short sleep for a test that waits on the device worker (ODV1): the worker runs below a default user thread, so a poll that only yields would keep it off its hart; a
+/// sleep gives it the hart. (A caller that waits on a handle lends its priority; a poll on a counter has nothing to lend.)
+fn device_nap() {
+    static WORD: AtomicU32 = AtomicU32::new(0);
+    sys::futex_wait(WORD.as_ptr(), 0, sys::clock_get() + 1);
+}
+
+static CHURN_RES: AtomicU64 = AtomicU64::new(0);
+static CHURN_DONE: AtomicU32 = AtomicU32::new(0);
+static CHURN_FAILED: AtomicU32 = AtomicU32::new(0);
+
+/// `device_teardown_is_off_other_calls`'s churner: `rounds` times a domain on the test function is made (it waits for the worker when the last one's destruction is not
+/// over), a DMA page mapped, a vector granted, then the vector, the VMO and the domain closed: every one of those ends in work the device worker does.
+extern "C" fn churn_main(rounds: usize) -> ! {
+    let res = CHURN_RES.load(Ordering::SeqCst);
+    let mut failed = 0u32;
+    for _ in 0..rounds {
+        let d = sys::iodomain_create(res, IOMMU_TEST_DID, 0);
+        if d.status != 0 {
+            failed += 1;
+            continue;
+        }
+        let d = d.a1 as u64;
+        let v = sys::vmo_create_dma_in(res, 1, 0);
+        if v.status == 0 {
+            let v = v.a1 as u64;
+            if sys::iodomain_map(d, v, 0, 1, 3).status != 0 {
+                failed += 1;
+            }
+            let g = sys::iodomain_grant_vector(d, 0);
+            if g.status == 0 {
+                sys::handle_close(g.a1 as u64);
+            } else {
+                failed += 1;
+            }
+            sys::handle_close(v);
+        } else {
+            failed += 1;
+        }
+        sys::handle_close(d);
+        CHURN_DONE.fetch_add(1, Ordering::SeqCst);
+    }
+    CHURN_FAILED.store(failed, Ordering::SeqCst);
+    sys::thread_exit(0)
+}
+
+/// ODV1 (LA7 2.5, OD337 (2)): the destruction of device domains and the retire of vectors are the device worker's, not any call's. A thread of this process makes 50 rounds of
+/// a domain, a mapped page, a granted vector, and their closes (each create waits for the worker's end of the last destruction, with the lift); beside it this thread makes 2,000
+/// `channel_write` and `channel_read` pairs and 500 `vmo_read`s: the takes of `AIA` and `IOMMU` on those three paths do not rise (the least of up to three windows), while the
+/// worker's own path shows the work (`debug_stat` 361 and the `IOMMU` takes on `device_worker`). The device worker is idle after (`debug_stat` 363 reads 0 within 2 s), and the leak oracle
+/// (domains, I/O pages, vectors, identities) is back at its baseline. Skipped, with a line, on a kernel whose census is off or a machine with no test function. Negative control:
+/// the kernel feature `fault-deferred-on-tail` runs the unit at the tail of every call again, and the takes rise on `channel_write`, `channel_read` and `vmo_read`.
+fn device_teardown_is_off_other_calls() -> Outcome {
+    const WINDOWS: u32 = 3;
+    const ROUNDS: usize = 50;
+    let paths = [
+        rt::abi::syscall::CHANNEL_WRITE,
+        rt::abi::syscall::CHANNEL_READ,
+        rt::abi::syscall::VMO_READ,
+    ];
+    if census_cell(353, paths[0], 0) == u64::MAX {
+        println!("device_teardown_is_off_other_calls: skipped, the census is off (the kernel line has no census=on)");
+        return Ok(());
+    }
+    if !pci_disks_present()? {
+        println!("device_teardown_is_off_other_calls: skipped, no device-domain test function on this machine");
+        return Ok(());
+    }
+    with_test_function(|res, _, _| {
+        let doms = (sys::debug_stat(159), sys::debug_stat(160));
+        let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+        ensure!(
+            device_worker_idle(5000),
+            "the device worker was busy before the test"
+        );
+        let read = || -> [u64; 6] {
+            let mut v = [0u64; 6];
+            for (i, &p) in paths.iter().enumerate() {
+                for (j, class) in [CLASS_AIA, CLASS_IOMMU].into_iter().enumerate() {
+                    v[i * 2 + j] =
+                        census_cell(351, p, class).wrapping_add(census_cell(352, p, class));
+                }
+            }
+            v
+        };
+        let worker = || {
+            (
+                census_cell(351, CENSUS_DEVICE_WORKER, CLASS_IOMMU),
+                sys::debug_stat(361),
+            )
+        };
+        let (c, d) = channel()?;
+        let blob = vmo(1)?;
+        let r = (|| -> Outcome {
+            let mut least = [u64::MAX; 6];
+            let mut worker_rose = false;
+            for window in 1..=WINDOWS {
+                let (before, w0) = (read(), worker());
+                CHURN_RES.store(res, Ordering::SeqCst);
+                CHURN_DONE.store(0, Ordering::SeqCst);
+                CHURN_FAILED.store(0, Ordering::SeqCst);
+                let churner = new_thread(churn_main, ROUNDS)?;
+                let mut pairs = 0u32;
+                let mut buf = [0u8; 64];
+                let until = sys::clock_get() + 120_000;
+                // (at least the 2,000 pairs and 500 reads, and more until the churner has made its rounds, so the calls overlap it)
+                while (pairs < 2000 || CHURN_DONE.load(Ordering::SeqCst) < ROUNDS as u32)
+                    && sys::clock_get() < until
+                {
+                    pairs += 1;
+                    sys::channel_write(c, b"x".as_ptr(), 1, core::ptr::null(), 0);
+                    sys::channel_read(d, buf.as_mut_ptr(), 64, core::ptr::null_mut(), 0);
+                    if pairs.is_multiple_of(4) {
+                        sys::vmo_read(blob, 0, buf.as_mut_ptr(), 64);
+                    }
+                }
+                let ended = sys::object_wait(churner, sig::TERMINATED, sys::clock_get() + 60_000);
+                sys::handle_close(churner);
+                ensure!(ended.status == 0, "the churner did not end");
+                ensure_eq!(
+                    CHURN_FAILED.load(Ordering::SeqCst),
+                    0,
+                    "the churner's calls all answered OK"
+                );
+                ensure_eq!(
+                    CHURN_DONE.load(Ordering::SeqCst),
+                    ROUNDS as u32,
+                    "the churner made its rounds"
+                );
+                let (after, w1) = (read(), worker());
+                ensure!(
+                    !after.contains(&u64::MAX) && w1.0 != u64::MAX,
+                    "the census went off during the test"
+                );
+                for i in 0..6 {
+                    least[i] = least[i].min(after[i].wrapping_sub(before[i]));
+                }
+                let (took, ran) = (w1.0.wrapping_sub(w0.0), w1.1.wrapping_sub(w0.1));
+                println!("device_teardown_is_off_other_calls: window {window}: {pairs} pairs, takes of AIA and IOMMU on the three paths {:?}, the worker ran {ran} items and took IOMMU {took} times", core::array::from_fn::<u64, 6, _>(|i| after[i].wrapping_sub(before[i])));
+                worker_rose |= took > 0 && ran > 0;
+                if least.iter().all(|&t| t == 0) {
+                    break;
+                }
+            }
+            ensure!(
+                worker_rose,
+                "the device worker ran nothing and took no IOMMU lock under the path device_worker"
+            );
+            let names = ["channel_write", "channel_read", "vmo_read"];
+            for (i, &t) in least.iter().enumerate() {
+                ensure_eq!(
+                    t,
+                    0,
+                    "takes of {} on {} (the least of {WINDOWS} windows): the device teardown landed on that call",
+                    ["AIA", "IOMMU"][i % 2],
+                    names[i / 2]
+                );
+            }
+            Ok(())
+        })();
+        sys::handle_close(blob);
+        sys::handle_close(c);
+        sys::handle_close(d);
+        r?;
+        ensure!(
+            device_worker_idle(2000),
+            "the device worker's queue did not empty within 2 s (debug_stat 363)"
+        );
+        domains_at_baseline(doms)?;
+        vectors_at_baseline(live, ids)
+    })
+}
+
+/// ODV1 (IOMMU-SPEC 4.1, 6.3): `iodomain_destroy` returns when the device is quarantined and the mappings are released; the vectors' identities are retired and their charges
+/// credited in the background, and `TERMINATED` rises on the domain object when all of it is done. A domain with no vector has it up when the destroy returns; one with two
+/// granted vectors has it within a second, with the live-vector count and the identities back, and a second wait returns at once.
+fn iodomain_destroy_terminates() -> Outcome {
+    with_test_function(|res, _, _| {
+        let doms = (sys::debug_stat(159), sys::debug_stat(160));
+        let (live, ids) = (sys::debug_stat(146), sys::debug_stat(141));
+        // no vector: nothing is left to retire
+        let d = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create",
+        )?
+        .a1 as u64;
+        ensure_eq!(
+            sys::object_signals(d).a1 as u32 & sig::TERMINATED,
+            0,
+            "a live domain is not TERMINATED"
+        );
+        ok(sys::iodomain_destroy(d), "iodomain_destroy")?;
+        ensure_eq!(
+            sys::object_signals(d).a1 as u32 & sig::TERMINATED,
+            sig::TERMINATED,
+            "a domain with no vector is TERMINATED when the destroy returns"
+        );
+        sys::handle_close(d);
+        // two vectors: the retire and the credit are the worker's
+        let d = ok(
+            sys::iodomain_create(res, IOMMU_TEST_DID, 0),
+            "iodomain_create again",
+        )?
+        .a1 as u64;
+        let a = ok(sys::iodomain_grant_vector(d, 0), "grant vector 0")?.a1 as u64;
+        let b = ok(sys::iodomain_grant_vector(d, 1), "grant vector 1")?.a1 as u64;
+        ensure_eq!(sys::debug_stat(146), live + 2, "two live vectors");
+        ok(sys::iodomain_destroy(d), "iodomain_destroy with vectors")?;
+        let t0 = sys::clock_get();
+        let w = sys::object_wait(d, sig::TERMINATED, sys::clock_get() + 1000);
+        ensure_eq!(st(w), Some(S::Ok), "TERMINATED rises within a second");
+        println!(
+            "iodomain_destroy_terminates: TERMINATED after {} ms",
+            sys::clock_get() - t0
+        );
+        ensure_eq!(sys::debug_stat(146), live, "no live vector once TERMINATED");
+        ensure_eq!(
+            sys::debug_stat(141),
+            ids,
+            "every identity free once TERMINATED"
+        );
+        let again = sys::object_wait(d, sig::TERMINATED, sys::clock_get());
+        ensure_eq!(st(again), Some(S::Ok), "a second wait returns at once");
+        for h in [a, b, d] {
+            sys::handle_close(h);
+        }
+        domains_at_baseline(doms)?;
+        vectors_at_baseline(live, ids)
+    })
 }
 
 // ---- interrupts through devmgr's claim (IOMMU9; IOMMU-SPEC 8, 9 and 10) --------------------------------------------------------
@@ -46292,6 +46563,11 @@ pub fn app_main() -> i32 {
         ("msi_forgery_faults", msi_forgery_faults),
         ("msi_revoke_stops_the_vector", msi_revoke_stops_the_vector),
         ("msi_destroy_revokes_every_vector", msi_destroy_revokes_every_vector),
+        (
+            "device_teardown_is_off_other_calls",
+            device_teardown_is_off_other_calls,
+        ),
+        ("iodomain_destroy_terminates", iodomain_destroy_terminates),
         (
             "pci_virtio_blk_reads_through_the_iommu",
             pci_virtio_blk_reads_through_the_iommu,
