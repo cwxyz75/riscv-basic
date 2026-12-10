@@ -875,8 +875,8 @@ pub fn futex_sleepers() -> usize {
 /// counted before OSP5 item 4 moved the ends from the state's map into the objects (an end is held until its object's destruction, so a leaked pager
 /// object, or one whose destruction never closed its end, is seen whether or not its pager has died). A walk of the live objects: a leak check's.
 /// Returned by part: `(threads waiting for a pager, live pager objects holding the kernel's end, pagers in the pager table)`. A failing leak check
-/// prints the three, so a leftover names what it is (a wait not cancelled, an object not destroyed, or a table entry not removed).
-pub fn pager_leftover_parts() -> (usize, usize, usize) {
+/// prints the three and the table's text, so a leftover names what it is (a wait not cancelled, an object not destroyed, or a table entry not removed).
+pub fn pager_leftover_parts() -> ((usize, usize, usize), alloc::string::String) {
     locked_state(|s| {
         let ends = s
             .objs()
@@ -884,7 +884,14 @@ pub fn pager_leftover_parts() -> (usize, usize, usize) {
             .iter()
             .filter(|&&o| ipc::pager_end(&s.objs(), o).is_some())
             .count();
-        (s.pagers.waits(), ends, s.pagers.count())
+        let parts = (s.pagers.waits(), ends, s.pagers.count());
+        // (the pager table as text, `thread:pager/vmo/page` with `err` or `ok` once a wait has its result: read in the same section, and only when something is left)
+        let text = if parts == (0, 0, 0) {
+            alloc::string::String::new()
+        } else {
+            s.pagers.describe()
+        };
+        (parts, text)
     })
 }
 
