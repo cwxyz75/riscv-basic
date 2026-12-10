@@ -178,14 +178,19 @@ fn koid_admission_refuses_at_the_end_and_no_koid_repeats() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
     reg.fast_forward_koid(u64::MAX - 2);
-    reg.promise().unwrap();
+    let p = reg.promise().unwrap();
     assert_eq!(
         channel_create_in(&mut reg, &mut t, &mut q).err(),
         Some(Status::NoMemory),
         "the promised object holds one of the two koids"
     );
-    reg.unpromise();
-    assert!(channel_create_in(&mut reg, &mut t, &mut q).is_ok());
+    reg.unpromise(p);
+    // (the promise took its koid when it was made, and no koid is ever used again: what is left is one, an event's)
+    assert_eq!(
+        channel_create_in(&mut reg, &mut t, &mut q).err(),
+        Some(Status::NoMemory)
+    );
+    assert!(event_create_in(&mut reg, &mut t, &mut q).is_ok());
 }
 
 /// T261 A4 (CNT1): the legacy scheduler's thread ids refuse at their end, like `Sched2`'s.

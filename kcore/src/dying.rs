@@ -18,7 +18,6 @@
 //! The list is plain data (three words), so a thread keeps it between its sections and the registry holds it only while a section of that thread runs
 //! (`Registry::install_dying`). Everything here runs over a [`DyEnv`], shared references and the caller's own answer, so two calls pay two lists at once.
 
-use crate::fmap::FMap;
 use crate::job::JobId;
 use crate::object::{
     at_in, bound_remove_in, take_out, with_slot_in, Link, ObjId, Object, Shared, Taken, GEN_LAST,
@@ -39,8 +38,8 @@ pub struct DyEnv<'a, T: Object> {
     pub ans: &'a mut Answer,
     /// A destroyed charged object's credit `(job, queued bytes, record bytes)`, made at once (LGS3).
     pub credit: &'a dyn Fn(JobId, usize, u64),
-    /// The objects listed under a key (`Object::track_key`): a destroyed one leaves it.
-    pub tracked: &'a mut FMap<(u64, ObjId), ()>,
+    /// A destroyed object with a `track_key` (a memory-pressure object) leaves the list of the job that pays for it (ORG2, K18: the job tree holds it).
+    pub unlist: &'a dyn Fn(JobId, ObjId),
 }
 
 impl<T: Object> DyEnv<'_, T> {
@@ -48,10 +47,10 @@ impl<T: Object> DyEnv<'_, T> {
         View::new(self.shared, &*self.timers, &mut *self.ans)
     }
 
-    /// A destroyed object leaves the list of tracked ones and its timer its queue (a removal never allocates).
-    fn untrack(&mut self, obj: &T, id: ObjId) {
-        if let Some(key) = obj.track_key() {
-            self.tracked.remove(&(key, id));
+    /// A destroyed object leaves the list of its job's pressure objects and its timer its queue (a removal never allocates).
+    fn untrack(&mut self, obj: &T, id: ObjId, job: Option<JobId>) {
+        if obj.track_key().is_some() {
+            (self.unlist)(job.unwrap_or(JobId::ROOT), id);
         }
         // (OF1: a timer leaves its hart's queue in the take that destroys it, so no expiry can name a destroyed object; nothing allocates)
         if let Some(t) = obj.timer() {
@@ -251,7 +250,7 @@ impl Dying {
         }
         shared.meter_sub(obj.meter().saturating_add(T::q_meter(&q)));
         obj.for_each_watched(&mut |o, slot| bound_remove_in(cells, o, id, slot));
-        env.untrack(&obj, id);
+        env.untrack(&obj, id, job);
         drop(q);
         let holds = obj.held_count() > 0;
         if !holds && !obj.needs_cleanup() {

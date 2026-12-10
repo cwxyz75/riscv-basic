@@ -126,7 +126,6 @@ fn no_processes_is_kept_on_the_one_object_through_the_heads() {
         Some(o),
         "the head names the job's object"
     );
-    assert_eq!(reg.tracked().count(), 0, "no job object is tracked");
     // a second object of the job is refused, and takes nothing
     let live = reg.live_ids().len();
     jobs.retain(j);

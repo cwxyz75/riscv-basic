@@ -139,6 +139,32 @@ pub struct ObsCounters {
     port_room: AtomicUsize,
 }
 
+impl<T: Object> Shared<T> {
+    /// Admit a thread (ORG2, K22, pair P14): a free record from the stack, its state made fresh for `thread`, the admitted count up. The whole of it is one
+    /// compare-and-swap on the stack's head and stores to a record nobody else holds: no lock, no map. `NoMem` when every record is in use (the kernel's
+    /// table is sized at boot for the thread backstop and never grows; the host tests size theirs).
+    pub fn obs_admit(&self, thread: Tid) -> Result<u32, NoMem> {
+        let rec = self.recs.pop_free().ok_or(NoMem)?;
+        self.recs.set(rec, Rec::fresh(thread));
+        self.obs_counters().threads.fetch_add(1, Relaxed);
+        Ok(rec)
+    }
+
+    /// Retire the thread of record `rec` (not registered: `ObjsCx::obs_retire_rec` forgets first): its owed flag goes with it (a wake of a thread that ended
+    /// is nothing), the record is fresh and free, the count down, and the index goes back on the stack. A record that is free already is left alone.
+    pub fn obs_retire(&self, rec: u32) {
+        if self.recs.thread(rec).is_none_or(|t| t == u64::MAX) {
+            return;
+        }
+        if self.recs.take_owed(rec) {
+            self.obs_counters().take_owed_one();
+        }
+        self.recs.set(rec, Rec::fresh(u64::MAX));
+        sat_dec(&self.obs_counters().threads);
+        self.recs.push_free(rec);
+    }
+}
+
 impl ObsCounters {
     /// A copy, for a grown table (while the registry is the only owner).
     pub(crate) fn copy(&self) -> ObsCounters {
@@ -368,16 +394,6 @@ impl Answer {
 
 /// The removed-handle notes a section's answer has room for: the handles one slice of a teardown closes (`TEARDOWN_HANDLES`, SCHED-SMP-SPEC X4).
 pub const SECTION_GONE: usize = 256;
-
-/// The central observer state of a registry: admission (the records handed out and the map from thread to record). The answer a section collects in lives
-/// outside it (ORG1: [`Section`], owned by whoever runs sections, reached through an [`crate::object::ObjsCx`]).
-#[derive(Default)]
-pub struct Observers {
-    /// Records of the shared table handed out so far (`Shared::recs`, OSP4 phase 2): every index below it was a thread's.
-    used: u32,
-    free: ChunkVec<u32>,
-    idx: FMap<Tid, u32>,
-}
 
 /// The answer of the sections that run under `OBJ0` (ORG1, LA3 K22): their wakes, their removed-handle notes and the references they could not give back,
 /// collected in one answer and the emptied spares `take_notify` hands out in turn (so that a section that starts while another's answer is still being acted
@@ -863,6 +879,8 @@ impl<'a, T: Object> View<'a, T> {
             if join && live && told.ran {
                 if let Some(a) = a {
                     a.watchers = a.watchers.saturating_add(1);
+                    // (the binder's reserved unit is used by this insert: P2b)
+                    a.bind_reserved = a.bind_reserved.saturating_sub(1);
                     told.short = match a.binds.as_mut() {
                         Some(m) => {
                             let before = m.short_inserts();
@@ -878,6 +896,30 @@ impl<'a, T: Object> View<'a, T> {
             obs.port_changed(port);
         }
         told
+    }
+
+    /// The binding in `slot` of `port` names `obj` (with the unit of room [`Shared::bound_reserve`] made for this binder) and is told `obj`'s signals, the bits
+    /// set now asserted: one take of `obj`'s lock (and its peer's), its list, its count and the port's `PORTQ` under it ([`View::tell_bound`]: a hot mutation of
+    /// `obj` on another hart is never between the look at its word and the list's join). A port destroyed meanwhile is joined to nothing, and the binder's unit of
+    /// room is given back (ORG2, P2b).
+    ///
+    /// `still` is asked in the port's take: the slot must still hold the binding the binder made (the binder made it in a take of the port's and joins in this
+    /// one, so an unbind of its key, or a prune, may have ended it between): a binding ended meanwhile joins nothing, and the bind has come before the end.
+    pub fn bound_add(
+        &mut self,
+        obj: ObjId,
+        port: ObjId,
+        slot: u32,
+        still: impl FnOnce(&mut T::Q) -> bool,
+    ) {
+        let told = self.tell_bound((obj, port, slot), true, true, (still, |_| {}));
+        if !told.ran {
+            self.shared.bound_unreserve(obj);
+        }
+        if told.short {
+            debug_assert!(false, "a binding was added with no room made");
+            self.shared.note_short_bind();
+        }
     }
 
     /// `f` over `obj`'s signal word (`None`: gone) and `port`'s queue, in one take of the object's lock (and its peer's, for the word) with `PORTQ` under
@@ -1398,37 +1440,27 @@ impl<T: Object> Registry<T> {
         }
     }
 
-    /// A record of the shared table for a thread being admitted: a free one, or the next (the table grows only while the registry owns it alone, the
-    /// kernel's is sized at boot). A frame of its own (KT13).
-    #[inline(never)]
-    fn obs_take_rec(&mut self) -> Result<u32, NoMem> {
-        Ok(match self.obs.free.pop() {
-            Some(s) => s,
-            None => {
-                let next = self.obs.used;
-                if next as usize >= self.shared.recs.capacity() {
-                    let cap = self.shared.recs.capacity().saturating_mul(2).max(16);
-                    self.set_obs_capacity(cap)?;
-                }
-                self.obs.used = next.saturating_add(1);
-                next
-            }
-        })
-    }
-
-    /// The record of an admitted thread (what a hot registration names, so it looks nothing up in the map of admissions).
+    /// The record of an admitted thread, found by a **scan** of the table: for the host tests, whose worlds have no scheduler record to keep it in
+    /// (ORG2, K22: the kernel keeps the record index in the thread's own record, `thread::obs_rec`, and passes it; admission has no map). O(capacity).
+    #[cfg(feature = "std-cells")]
     pub fn obs_rec_of(&self, thread: Tid) -> Option<u32> {
-        self.obs.idx.get(&thread).copied()
+        (0..self.shared.recs.capacity() as u32)
+            .find(|&i| self.shared.recs.thread(i) == Some(thread) && thread != u64::MAX)
     }
 
-    /// Where `thread` waits, if it does: the object, what for and through which handle.
-    pub fn obs_registration(&self, thread: Tid) -> Option<(ObjId, ObsKind, Via)> {
-        let rec = *self.obs.idx.get(&thread)?;
+    /// Where the thread of record `rec` waits, if it does: the object, what for and through which handle.
+    pub fn obs_registration_of(&self, rec: u32) -> Option<(ObjId, ObsKind, Via)> {
         self.shared
             .recs
             .get(rec)
             .and_then(|r| r.on)
             .map(|on| (on.obj, on.kind, on.via))
+    }
+
+    /// [`Registry::obs_registration_of`] for a thread, found by a scan (the host tests').
+    #[cfg(feature = "std-cells")]
+    pub fn obs_registration(&self, thread: Tid) -> Option<(ObjId, ObsKind, Via)> {
+        self.obs_registration_of(self.obs_rec_of(thread)?)
     }
 
     /// How many threads are registered.
@@ -1586,7 +1618,7 @@ impl<T: Object> Registry<T> {
                 }
                 let mut cur = ent.head;
                 while cur != NIL {
-                    match self.shared.recs.get(cur).filter(|_| cur < self.obs.used) {
+                    match self.shared.recs.get(cur).filter(|r| r.thread != u64::MAX) {
                         Some(r) => match r.on {
                             Some(On {
                                 obj,
@@ -1604,7 +1636,7 @@ impl<T: Object> Registry<T> {
                         }
                     }
                     chained = chained.saturating_add(1);
-                    if chained > self.obs.used as usize {
+                    if chained > self.shared.recs.capacity() {
                         return Err("a call chain loops".into());
                     }
                     cur = self.shared.recs.cnext(cur);
@@ -1624,7 +1656,7 @@ impl<T: Object> Registry<T> {
         let mut listed = 0usize;
         let (mut cur, mut prev) = (ol.head, NIL);
         while cur != NIL {
-            let Some(r) = self.shared.recs.get(cur).filter(|_| cur < self.obs.used) else {
+            let Some(r) = self.shared.recs.get(cur).filter(|r| r.thread != u64::MAX) else {
                 return Err("a list names a record that does not exist".into());
             };
             let Some(on) = r.on else {
@@ -1639,11 +1671,8 @@ impl<T: Object> Registry<T> {
             if r.prev != prev {
                 return Err(alloc::format!("thread {} has a broken back link", r.thread));
             }
-            if self.obs.idx.get(&r.thread) != Some(&cur) {
-                return Err(alloc::format!(
-                    "thread {} is registered inconsistently",
-                    r.thread
-                ));
+            if r.thread == u64::MAX {
+                return Err(alloc::format!("a free record {cur} is on a list"));
             }
             if !self.is_alive(on.obj) {
                 return Err(alloc::format!("thread {} waits on a dead object", r.thread));
@@ -1651,7 +1680,7 @@ impl<T: Object> Registry<T> {
             listed = listed.saturating_add(1);
             prev = cur;
             cur = r.next;
-            if listed > self.obs.used as usize {
+            if listed > self.shared.recs.capacity() {
                 return Err("a list loops".into());
             }
         }
@@ -1663,7 +1692,9 @@ impl<T: Object> Registry<T> {
 
     /// The records handed out so far, with their indexes (audits and reports).
     fn used_recs(&self) -> impl Iterator<Item = (u32, Rec)> + '_ {
-        (0..self.obs.used).filter_map(|i| self.shared.recs.get(i).map(|r| (i, r)))
+        (0..self.shared.recs.capacity() as u32)
+            .filter_map(|i| self.shared.recs.get(i).map(|r| (i, r)))
+            .filter(|(_, r)| r.thread != u64::MAX)
     }
 }
 
@@ -2060,7 +2091,7 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         // (OSP5: room for `PORT_ROOM_AHEAD` ports more, so the first ports made with no `OBJ0` find it, `ObsCounters::port_made`)
         self.sec.fill_spares(
             spares,
-            self.reg.obs.idx.len(),
+            self.reg.shared.obs_counters().threads.load(Relaxed),
             ports.saturating_add(PORT_ROOM_AHEAD),
         )?;
         self.note_port_room();
@@ -2073,17 +2104,23 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         Ok(())
     }
 
-    /// Make a thread known (an R point: no memory is `NoMem`, and nothing has changed). Idempotent. It makes the thread's wait record and the room in
-    /// the answers for every thread admitted, so that nothing after it allocates (but a `Call`'s map entry).
-    pub fn obs_admit(&mut self, thread: Tid) -> Result<(), NoMem> {
-        let o = &mut self.reg.obs;
-        if o.idx.contains_key(&thread) {
-            return Ok(());
+    /// Make a thread known (an R point: no memory is `NoMem`, and nothing has changed): the index of its wait record, which the caller keeps (the kernel in the
+    /// thread's own record, `thread::set_obs_rec`: there is no map from a thread to its record, ORG2). The answers' room for it is made first, here, for the
+    /// section's answer (a converted call's is fitted from the counters at its start, `Answer::fit`); the record itself is [`Shared::obs_admit`]'s (one
+    /// compare-and-swap on the free stack, no lock). `NoMem` when every record is in use (the table is sized for the thread backstop).
+    pub fn obs_admit(&mut self, thread: Tid) -> Result<u32, NoMem> {
+        // (the host tests admit a thread again and again: theirs is idempotent. The kernel keeps the record in the thread's own and admits once.)
+        #[cfg(feature = "std-cells")]
+        if let Some(rec) = self.obs_rec_of(thread) {
+            return Ok(rec);
         }
-        let admitted = o.idx.len().saturating_add(1);
-        o.idx.reserve(1)?;
-        let need = (o.used as usize).saturating_add(1);
-        o.free.try_reserve(need.saturating_sub(o.free.len()))?;
+        let admitted = self
+            .reg
+            .shared
+            .obs_counters()
+            .threads
+            .load(Relaxed)
+            .saturating_add(1);
         if self.reg.shared.obs_counters().on() {
             let ports = self.reg.shared.obs_counters().ports.load(Relaxed);
             self.sec.refit(admitted, ports)?;
@@ -2092,22 +2129,14 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         sec.ans
             .baton
             .try_reserve(admitted.saturating_sub(sec.ans.baton.len()))?;
-        let slot = self.obs_take_rec()?;
-        self.reg.shared.recs.set(slot, Rec::fresh(thread));
-        self.reg.obs.idx.insert_reserved(thread, slot);
-        self.reg
-            .shared
-            .obs_counters()
-            .threads
-            .store(self.reg.obs.idx.len(), Relaxed);
-        Ok(())
+        self.reg.shared.obs_admit(thread)
     }
 
-    /// `thread` (admitted) waits for `kind` on `obj`, through `via`, replacing any earlier registration of its own ([`View::register`] over the
-    /// registry's own answer). `Err`: no room for a `Call`'s map entry, or the registry does not observe.
-    pub fn obs_register(
+    /// Record `rec` (admitted) waits for `kind` on `obj`, through `via`, replacing any earlier registration of its own ([`View::register`] over the
+    /// section's answer). `Err`: no room for a `Call`'s map entry, or the registry does not observe.
+    pub fn obs_register_rec(
         &mut self,
-        thread: Tid,
+        rec: u32,
         obj: ObjId,
         kind: ObsKind,
         via: Via,
@@ -2115,39 +2144,51 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         if !self.observing() {
             return Err(NoMem);
         }
+        Ok(self.view().register(rec, obj, kind, via)?)
+    }
+
+    /// [`ObjsCx::obs_register_rec`] for a thread, found by a scan (the host tests').
+    #[cfg(feature = "std-cells")]
+    pub fn obs_register(
+        &mut self,
+        thread: Tid,
+        obj: ObjId,
+        kind: ObsKind,
+        via: Via,
+    ) -> Result<bool, NoMem> {
         let Some(rec) = self.obs_rec_of(thread) else {
             debug_assert!(false, "a thread registers only after it is admitted");
             return Err(NoMem);
         };
-        Ok(self.view().register(rec, obj, kind, via)?)
+        self.obs_register_rec(rec, obj, kind, via)
     }
 
-    /// `thread` was woken another way (a timeout, a kill, or it finished): its registration goes. Whether it had one.
-    pub fn obs_forget(&mut self, thread: Tid) -> bool {
-        let Some(rec) = self.obs_rec_of(thread) else {
-            return false;
-        };
+    /// The thread of record `rec` was woken another way (a timeout, a kill, or it finished): its registration goes. Whether it had one.
+    pub fn obs_forget_rec(&mut self, rec: u32) -> bool {
         self.view().forget(rec)
     }
 
-    /// The thread ended: its record goes, and any registration it still had.
-    pub fn obs_retire(&mut self, thread: Tid) {
-        self.obs_forget(thread);
-        if let Some(slot) = self.reg.obs.idx.remove(&thread) {
-            // (an owed flag of the thread's goes with it: a wake of a thread that ended is nothing)
-            if self.reg.shared.recs.take_owed(slot) {
-                self.reg.shared.obs_counters().take_owed_one();
-            }
-            self.reg.shared.recs.set(slot, Rec::fresh(u64::MAX));
-            if self.reg.obs.free.len() < self.reg.obs.free.capacity() {
-                self.reg.obs.free.push(slot);
-            }
+    /// [`ObjsCx::obs_forget_rec`] for a thread, found by a scan (the host tests').
+    #[cfg(feature = "std-cells")]
+    pub fn obs_forget(&mut self, thread: Tid) -> bool {
+        match self.obs_rec_of(thread) {
+            Some(rec) => self.obs_forget_rec(rec),
+            None => false,
         }
-        self.reg
-            .shared
-            .obs_counters()
-            .threads
-            .store(self.reg.obs.idx.len(), Relaxed);
+    }
+
+    /// The thread ended: its record goes, and any registration it still had.
+    pub fn obs_retire_rec(&mut self, rec: u32) {
+        self.obs_forget_rec(rec);
+        self.reg.shared.obs_retire(rec);
+    }
+
+    /// [`ObjsCx::obs_retire_rec`] for a thread, found by a scan (the host tests').
+    #[cfg(feature = "std-cells")]
+    pub fn obs_retire(&mut self, thread: Tid) {
+        if let Some(rec) = self.obs_rec_of(thread) {
+            self.obs_retire_rec(rec);
+        }
     }
 
     /// Room for one more port's notice (an R point of `port_create`): the answer can then name every live port. A no-op when not observing.
@@ -2158,7 +2199,10 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         let oc = self.reg.shared.obs_counters();
         let want = oc.ports.load(Relaxed).saturating_add(1);
         // (OSP5: room for `PORT_ROOM_AHEAD` ports more than this one, so the ports made next with no `OBJ0` find it, `ObsCounters::port_made`)
-        let (t, room) = (self.reg.obs.idx.len(), want.saturating_add(PORT_ROOM_AHEAD));
+        let (t, room) = (
+            oc.threads.load(Relaxed),
+            want.saturating_add(PORT_ROOM_AHEAD),
+        );
         fit(&mut self.sec.ans.notify, t, room)?;
         for n in self.sec.spares.iter_mut() {
             fit(n, t, room)?;
@@ -2213,7 +2257,7 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         let oc = self.reg.shared.obs_counters();
         // (OSP5: fitted for the room lock-free port creations may count up to, `port_room`, not only for the ports live now)
         let (t, p) = (
-            self.reg.obs.idx.len(),
+            oc.threads.load(Relaxed),
             oc.ports.load(Relaxed).max(oc.port_room.load(Relaxed)),
         );
         // (kept even when its room could not be topped up: a spare short of room is counted as lost wakes by the audit, a spare dropped is every later

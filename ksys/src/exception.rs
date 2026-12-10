@@ -165,6 +165,9 @@ fn send_from_room(
     let Some(slot) = room.slots.last_mut() else {
         return false;
     };
+    let Some(ticket) = room.paid.pop() else {
+        return false;
+    };
     let words = message_words(f, tid);
     let m = ipc::ExceptionMessage {
         words: &words,
@@ -181,6 +184,7 @@ fn send_from_room(
             resolved: false,
         },
         job: Some(job),
+        ticket: core::cell::Cell::new(Some(ticket)),
     };
     if ipc::exception_send(
         objs,
@@ -192,12 +196,15 @@ fn send_from_room(
     )
     .is_err()
     {
+        // (a refused send leaves the promise's slot in the message: back in the room)
+        if let Some(t) = m.ticket.take() {
+            room.paid.push(t);
+        }
         return false;
     }
     // (the room's exception object is the message's now, and its charge with it, and the slot's buffers: the room is made whole again when this
     // exception is resolved or its object goes, `room_refill`; what is left of it serves a NEXT)
     let _ = room.slots.pop();
-    room.paid = room.paid.saturating_sub(1);
     true
 }
 
@@ -269,10 +276,11 @@ pub struct ExcRoom {
     th: Option<Handle>,
     /// The levels it is made for: as many slots charged (`SLOT_BYTES` each), and as many objects to keep paid for.
     depth: u32,
-    /// The exception objects promised and charged now (at most `depth`: a delivery takes one with its message).
-    paid: u32,
-    /// A thread object is promised and charged, to be made when the room is installed (a thread that has none: a process's first, a detached one).
-    thread_obj: bool,
+    /// The exception objects promised and charged now, each with the slot its promise holds (ORG2, K1: at most `depth`; a delivery takes one with its
+    /// message, and the object is made in that slot).
+    paid: Vec<kcore::object::SlotTicket>,
+    /// A thread object is promised and charged, to be made in this slot when the room is installed (a thread that has none: a process's first, a detached one).
+    thread_obj: Option<kcore::object::SlotTicket>,
     /// The message buffers ready (at most `depth`, the list's capacity: a delivery takes one).
     slots: Vec<Slot>,
 }
@@ -325,13 +333,22 @@ fn levels(us: &UserState, pid: u64, adding: Option<Result<u64, JobId>>) -> u32 {
 /// Charge one object (its count and its body) to `job`, with its room promised: all or nothing (QUOTA, NO_MEMORY). The charge holds a use of the job,
 /// as a charged object does. It pays for the exception object (and the thread object) the kernel makes when a thread faults, which no creating call
 /// makes: an unpoliced charge (T329, SYSCALLS.md "Creation policies").
-fn pay_object(objs: &mut ipc::Kobjs, jobs: &mut dyn JobsAt, job: JobId) -> Result<(), Status> {
+fn pay_object(
+    objs: &mut ipc::Kobjs,
+    jobs: &mut dyn JobsAt,
+    job: JobId,
+) -> Result<kcore::object::SlotTicket, Status> {
     Quota::new(jobs, Payer::unpoliced(job)).pay_promised(objs)
 }
 
 /// Give back what `pay_object` took.
-fn unpay_object(objs: &mut ipc::Kobjs, jobs: &mut dyn JobsAt, job: JobId) {
-    ipc::unpay_promised(objs, jobs, job);
+fn unpay_object(
+    objs: &mut ipc::Kobjs,
+    jobs: &mut dyn JobsAt,
+    job: JobId,
+    ticket: kcore::object::SlotTicket,
+) {
+    ipc::unpay_promised(objs, jobs, job, ticket);
 }
 
 /// Make the room of a thread of process `pid` (see `ExcRoom`), as deep as the levels that cover it now, with a thread object to make when it is
@@ -346,6 +363,20 @@ pub fn room_make(
     room_new(us, jobs, (pid, depth), with_object)
 }
 
+/// A room's empty record (a frame of its own: KT13, the record is large).
+#[inline(never)]
+fn room_record(job: JobId) -> Result<FBox<ExcRoom>, Status> {
+    FBox::try_new(ExcRoom {
+        job,
+        th: None,
+        depth: 0,
+        paid: Vec::new(),
+        thread_obj: None,
+        slots: Vec::new(),
+    })
+    .map_err(|_| Status::NoMemory)
+}
+
 /// `room_make` with `depth` levels: its record, room for the kernel's handle, its slots, and the charges and promises. QUOTA or NO_MEMORY with
 /// nothing changed. A frame of its own (KT13).
 #[inline(never)]
@@ -358,23 +389,17 @@ fn room_new(
     let job = us.procs.get(&pid).ok_or(Status::BadState)?.job;
     // (capacity only: the handle is inserted when the room is installed, and a capacity made and not used is the table's, not a charge)
     us.ktable.reserve(1)?;
-    let mut room = FBox::try_new(ExcRoom {
-        job,
-        th: None,
-        depth: 0,
-        paid: 0,
-        thread_obj: false,
-        slots: Vec::new(),
-    })
-    .map_err(|_| Status::NoMemory)?;
+    let mut room = room_record(job)?;
     jobs.at(|j| j.charge(job, Resource::KernelBytes, ROOM_BYTES))
         .map_err(|e| e.status())?;
     if with_object {
-        if let Err(e) = pay_object(&mut us.objs(), jobs, job) {
-            jobs.at(|j| j.credit(job, Resource::KernelBytes, ROOM_BYTES));
-            return Err(e);
+        match pay_object(&mut us.objs(), jobs, job) {
+            Ok(t) => room.thread_obj = Some(t),
+            Err(e) => {
+                jobs.at(|j| j.credit(job, Resource::KernelBytes, ROOM_BYTES));
+                return Err(e);
+            }
         }
-        room.thread_obj = true;
     }
     if let Err(e) = room_grow(
         &mut kcore::ipc::Kobjs::new(&mut us.reg, &mut us.sec),
@@ -410,6 +435,10 @@ fn room_grow(
     room.slots
         .try_reserve_exact(more)
         .map_err(|_| Status::NoMemory)?;
+    let more_paid = (to as usize).saturating_sub(room.paid.len());
+    room.paid
+        .try_reserve_exact(more_paid)
+        .map_err(|_| Status::NoMemory)?;
     while room.depth < to {
         if let Err(e) = room_add(objs, jobs, room) {
             room_shrink(objs, jobs, room, from);
@@ -425,19 +454,22 @@ fn room_add(
     jobs: &mut dyn JobsAt,
     room: &mut ExcRoom,
 ) -> Result<(), Status> {
-    if room.slots.len() >= room.slots.capacity() {
-        return Err(Status::NoMemory); // (not reached: `room_grow` made the list's room)
+    if room.slots.len() >= room.slots.capacity() || room.paid.len() >= room.paid.capacity() {
+        return Err(Status::NoMemory); // (not reached: `room_grow` made the lists' room)
     }
     let slot = slot_new()?;
     jobs.at(|j| j.charge(room.job, Resource::KernelBytes, SLOT_BYTES))
         .map_err(|e| e.status())?;
-    if let Err(e) = pay_object(objs, jobs, room.job) {
-        jobs.at(|j| j.credit(room.job, Resource::KernelBytes, SLOT_BYTES));
-        return Err(e);
-    }
+    let ticket = match pay_object(objs, jobs, room.job) {
+        Ok(t) => t,
+        Err(e) => {
+            jobs.at(|j| j.credit(room.job, Resource::KernelBytes, SLOT_BYTES));
+            return Err(e);
+        }
+    };
     room.slots.push(slot); // (within the capacity checked above)
+    room.paid.push(ticket);
     room.depth = room.depth.saturating_add(1);
-    room.paid = room.paid.saturating_add(1);
     Ok(())
 }
 
@@ -447,9 +479,8 @@ fn room_shrink(objs: &mut ipc::Kobjs, jobs: &mut dyn JobsAt, room: &mut ExcRoom,
         room.depth = room.depth.saturating_sub(1);
         jobs.at(|j| j.credit(room.job, Resource::KernelBytes, SLOT_BYTES));
         let _ = room.slots.pop();
-        if room.paid > 0 {
-            room.paid = room.paid.saturating_sub(1);
-            unpay_object(objs, jobs, room.job);
+        if let Some(t) = room.paid.pop() {
+            unpay_object(objs, jobs, room.job, t);
         }
     }
 }
@@ -474,10 +505,9 @@ pub fn room_install(us: &mut UserState, tid: Tid, mut room: FBox<ExcRoom>, obj: 
             ..
         } = us;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
-        if room.thread_obj {
-            room.thread_obj = false;
+        if let Some(ticket) = room.thread_obj.take() {
             if let Some((h, o)) =
-                ipc::thread_object_promised(objs, ktable, (pid, tid), Some(room.job))
+                ipc::thread_object_promised(objs, ktable, (pid, tid), (Some(room.job), ticket))
             {
                 room.th = Some(h);
                 new_obj = Some(o);
@@ -508,13 +538,13 @@ pub fn room_release(
     objs: &mut ipc::Kobjs,
     ktable: &mut kcore::handle::HandleTable,
     jobs: &mut dyn JobsAt,
-    room: FBox<ExcRoom>,
+    mut room: FBox<ExcRoom>,
 ) {
-    for _ in 0..room.paid {
-        unpay_object(objs, jobs, room.job);
+    while let Some(t) = room.paid.pop() {
+        unpay_object(objs, jobs, room.job, t);
     }
-    if room.thread_obj {
-        unpay_object(objs, jobs, room.job);
+    if let Some(t) = room.thread_obj.take() {
+        unpay_object(objs, jobs, room.job, t);
     }
     jobs.at(|j| {
         j.credit(
@@ -576,8 +606,11 @@ pub fn room_refill(us: &mut UserState, jobs: &mut dyn JobsAt, tid: Tid) -> bool 
         } = &mut *us;
         let objs = &mut kcore::ipc::Kobjs::new(objs_reg, objs_sec);
         refill_slots(&mut room);
-        while room.paid < room.depth && pay_object(objs, jobs, room.job).is_ok() {
-            room.paid = room.paid.saturating_add(1);
+        while room.paid.len() < room.depth as usize && room.paid.len() < room.paid.capacity() {
+            let Ok(t) = pay_object(objs, jobs, room.job) else {
+                break;
+            };
+            room.paid.push(t);
         }
         if room.th.is_none() {
             refill_handle(objs, ktable, jobs, (pid, &mut obj, tid), &mut room);
@@ -640,7 +673,7 @@ fn refill_handle(
 
 /// The room has an object paid for, a slot, and the handle to its thread.
 fn ready(r: &ExcRoom) -> bool {
-    r.paid > 0 && r.th.is_some() && !r.slots.is_empty()
+    !r.paid.is_empty() && r.th.is_some() && !r.slots.is_empty()
 }
 
 /// Rooms for every live thread a new channel on `target` covers (the process `Ok(pid)`, or every process below job `Err(j)`), made or deepened to

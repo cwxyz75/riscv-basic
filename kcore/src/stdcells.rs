@@ -443,6 +443,47 @@ impl crate::timer::QueueLocks for StdQueues {
     }
 }
 
+/// The host tests' CPU list locks (K19): one standard (or, under loom and shuttle, the checker's) mutex per bucket, each the bucket's `CPUTIMERS`.
+pub struct StdCpuLocks(Vec<Mutex<crate::timer::CpuBucket>>);
+
+impl StdCpuLocks {
+    /// The buckets, each with the room the kernel makes at boot.
+    pub fn new() -> StdCpuLocks {
+        let locks: Vec<Mutex<crate::timer::CpuBucket>> = (0..crate::timer::CPU_BUCKETS)
+            .map(|_| {
+                Mutex::new(crate::timer::CpuBucket::with_room(
+                    crate::timer::CPU_BUCKET_ROOM,
+                ))
+            })
+            .collect();
+        // (a plain host mutex may allocate its system lock at its first take, on macOS: made here, so a take allocates nothing, as the kernel's spin lock does not)
+        #[cfg(not(any(loom, shuttle)))]
+        for m in &locks {
+            drop(m.try_lock());
+        }
+        StdCpuLocks(locks)
+    }
+}
+
+impl Default for StdCpuLocks {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl crate::timer::CpuLocks for StdCpuLocks {
+    #[allow(clippy::unwrap_used)] // INVARIANT: host tests only; a poisoned lock is a test that already failed
+    fn with(&self, bucket: usize, f: &mut dyn FnMut(&mut crate::timer::CpuBucket)) {
+        if let Some(m) = self.0.get(bucket) {
+            #[cfg(not(any(loom, shuttle)))]
+            let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(any(loom, shuttle))]
+            let mut g = m.lock().unwrap();
+            f(&mut g);
+        }
+    }
+}
+
 /// The host tests' per-job locks (LGS3): one standard (or, under loom and shuttle, the checker's) mutex per job slot, each the job's `JOB`. In a plain
 /// host build a take while this thread holds another job's lock panics (never two held), and each take asks the order oracle (`crate::order`: no
 /// `JOB` under `IOMMU` or `FRAME`) and holds `JOB` for the closure.

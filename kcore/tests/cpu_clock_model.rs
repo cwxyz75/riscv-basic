@@ -285,9 +285,10 @@ impl World {
         let n = self.t.expire(h, self.now, &mut wall);
         self.record(&wall[..n]);
         self.s.0.charge_now(h);
-        if self.s.0.cpu_poll(h) {
+        let hits = self.s.0.cpu_poll(h);
+        if hits.any() {
             let mut out = [None; BATCH];
-            let n = self.t.expire_cpu(&mut out);
+            let n = self.t.expire_cpu_for(hits, &mut out);
             self.record(&out[..n]);
             if n == BATCH {
                 self.s.0.raise_cpu_hit(h);

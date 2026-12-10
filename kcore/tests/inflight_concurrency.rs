@@ -209,6 +209,9 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
     {
         let mut b = loom::model::Builder::new();
         b.preemption_bound = Some(2);
+        // (ORG2: a call's slots and koids come as tickets with the admission and the observers' record arena starts with 64 records, so a schedule has more atomic steps than
+        // loom's default 1,000 branches: the model is the same, its schedules longer)
+        b.max_branches = 10_000;
         b.check(f);
     }
     #[cfg(shuttle)]
@@ -225,10 +228,11 @@ fn explore(f: impl Fn() + Send + Sync + 'static) {
                 11102492361636621194,
                 10407082793478373859,
                 13253303149411875409,
-                // (LGS3 moved the schedules: `fault-takeout-no-shade`'s failing seeds over the immediate credits)
-                5127459472599674118,
-                13242797632617959229,
-                6773961719840609081,
+                // (ORG2 moved the schedules again: `fault-takeout-no-shade`'s failing seeds over the tickets)
+                11447860988153188010,
+                17435449998814111017,
+                5700340170579905917,
+                625873269971715154,
             ],
         );
         shuttle::check_random(move || f(), 1000);

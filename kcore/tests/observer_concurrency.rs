@@ -340,3 +340,65 @@ fn registering_in_a_section_after_the_check_is_caught() {
 fn deciding_the_wake_outside_the_section_is_caught() {
     assert!(is_caught(Variant::WakeFromTheListsAfterTheSection));
 }
+
+// ---- ORG2 (K22, pair P14): admission is one compare-and-swap on a stack of free records, with no lock and no map ----
+
+/// Four threads admit and retire in a loop over a table of three records (so the stack is empty now and then and the same record is popped and pushed
+/// back while another pop is under way: the ABA the stack's tag stops). No record is held by two threads at once, the count of admitted threads ends at 0, and
+/// every record is back on the stack.
+#[cfg(shuttle)]
+fn admit_model() {
+    let mut reg = kcore::ipc::KOwned::new();
+    let shared = reg.shared().clone();
+    // (the table the checker sees: the first three records only, the others held out of play by the test)
+    let spare: Vec<u32> = (3..shared.recs().capacity() as u32)
+        .map(|_| shared.recs().pop_free().unwrap())
+        .collect();
+    assert!(!spare.is_empty());
+    let held = Arc::new(Mutex::new(std::collections::BTreeSet::new()));
+    let mut ts = Vec::new();
+    for tid in 0..4u64 {
+        let shared = shared.clone();
+        let held = held.clone();
+        ts.push(thread::spawn(move || {
+            for _ in 0..2 {
+                let rec = loop {
+                    match shared.obs_admit(tid) {
+                        Ok(r) => break r,
+                        Err(_) => thread::yield_now(),
+                    }
+                };
+                assert!(
+                    held.lock().unwrap().insert(rec),
+                    "record {rec} handed out to two threads at once"
+                );
+                assert_eq!(shared.recs().thread(rec), Some(tid));
+                thread::yield_now();
+                assert!(held.lock().unwrap().remove(&rec));
+                shared.obs_retire(rec);
+            }
+        }));
+    }
+    for t in ts {
+        t.join().unwrap();
+    }
+    for r in spare {
+        shared.recs().push_free(r);
+    }
+    assert_eq!(
+        shared.obs_counters().room().0,
+        0,
+        "every thread was retired"
+    );
+    assert_eq!(
+        shared.recs().free_len(),
+        shared.recs().capacity(),
+        "every record is back on the stack, once"
+    );
+}
+
+#[cfg(shuttle)]
+#[test]
+fn admission_hands_out_no_record_twice() {
+    shuttle::check_random(admit_model, 5000);
+}

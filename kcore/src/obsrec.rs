@@ -86,6 +86,8 @@ struct Cell {
     cnext: AtomicU32,
     /// A wake of this record found no room in a caller's answer (`Shared::take_owed`).
     owed: AtomicBool,
+    /// The next free record while this one is on the free stack ([`RecArena::pop_free`]; meaningless otherwise).
+    free_next: AtomicU32,
 }
 
 impl Cell {
@@ -103,6 +105,7 @@ impl Cell {
             prev: AtomicU32::new(NIL),
             cnext: AtomicU32::new(NIL),
             owed: AtomicBool::new(false),
+            free_next: AtomicU32::new(NIL),
         }
     }
 }
@@ -124,8 +127,30 @@ fn kind_of(w: u64) -> ObsKind {
     }
 }
 
+/// The free stack's head word: the tag in the high half, the index of the top record in the low.
+#[cfg(not(feature = "fault-obs-stack-no-tag"))]
+fn pack_free(tag: u32, top: u32) -> u64 {
+    (u64::from(tag) << 32) | u64::from(top)
+}
+
+/// Negative control (`fault-obs-stack-no-tag`, `observer_concurrency` must fail with it): the head without its tag, so a pop whose top was taken and put
+/// back meanwhile succeeds, and a record is handed out twice (ABA).
+#[cfg(feature = "fault-obs-stack-no-tag")]
+fn pack_free(_tag: u32, top: u32) -> u64 {
+    u64::from(top)
+}
+
+/// [`pack_free`]'s two halves.
+fn unpack_free(h: u64) -> (u32, u32) {
+    ((h >> 32) as u32, h as u32)
+}
+
 /// The records (see the module comment).
 pub struct RecArena {
+    /// The head of the stack of free records (ORG2, K22: admission has no map and no list under a lock): the index in the low 32 bits ([`NIL`]: none), a
+    /// **tag** in the high 32 bits, bumped by every push and pop, so that a pop whose top was taken and put back meanwhile fails its compare-and-swap
+    /// (ABA). A free record is one whose thread is `u64::MAX` (`Rec::fresh(u64::MAX)`); the stack links them through `Cell::free_next`.
+    free: crate::sync::AtomicU64,
     /// Blocks of at most a block's bytes each (`chunkvec::BLOCK_BYTES`, OD227 point 7: no table grows as one run past the stated order), made
     /// once with the arena; they never move or grow, so a record is reached with `&self` from any hart.
     blocks: Box<[Box<[Cell]>]>,
@@ -156,10 +181,83 @@ impl RecArena {
             blocks.push(v.into_boxed_slice());
             left -= n;
         }
-        RecArena {
+        let a = RecArena {
+            free: crate::sync::AtomicU64::new(pack_free(0, NIL)),
             blocks: blocks.into_boxed_slice(),
             len: cap,
+        };
+        a.rebuild_free();
+        a
+    }
+
+    /// The free stack made again from the records: every one whose thread is `u64::MAX`, the lowest index on top (only while the table has no other
+    /// user: it is made, or grown at boot or in a test).
+    fn rebuild_free(&self) {
+        self.free
+            .store(pack_free(0, NIL), crate::sync::Ordering::SeqCst);
+        for i in (0..self.len).rev() {
+            if self.thread(i as u32) == Some(u64::MAX) {
+                self.push_free(i as u32);
+            }
         }
+    }
+
+    /// A free record's index, for the thread that is being admitted (ORG2, K22: the whole of admission's shared part: one compare-and-swap on the
+    /// stack's head). `None` when every record is in use: the caller's wait polls (NO_MEMORY). The record still holds its last state: the caller
+    /// stores its own with [`RecArena::set`].
+    pub fn pop_free(&self) -> Option<u32> {
+        use crate::sync::Ordering::{Acquire, Relaxed, SeqCst};
+        let mut h = self.free.load(Acquire);
+        loop {
+            let (tag, top) = unpack_free(h);
+            if top == NIL {
+                return None;
+            }
+            // (read before the swap: a stale link is caught by the tag, which has moved if the top was popped and pushed back meanwhile)
+            let next = self.cell(top as usize)?.free_next.load(Relaxed);
+            match self.free.compare_exchange(
+                h,
+                pack_free(tag.wrapping_add(1), next),
+                SeqCst,
+                Acquire,
+            ) {
+                Ok(_) => return Some(top),
+                Err(now) => h = now,
+            }
+        }
+    }
+
+    /// Give record `i` back to the free stack (its thread already set to `u64::MAX`).
+    pub fn push_free(&self, i: u32) {
+        use crate::sync::Ordering::{Acquire, Relaxed, SeqCst};
+        let Some(c) = self.cell(i as usize) else {
+            return;
+        };
+        let mut h = self.free.load(Acquire);
+        loop {
+            let (tag, top) = unpack_free(h);
+            c.free_next.store(top, Relaxed);
+            match self
+                .free
+                .compare_exchange(h, pack_free(tag.wrapping_add(1), i), SeqCst, Acquire)
+            {
+                Ok(_) => return,
+                Err(now) => h = now,
+            }
+        }
+    }
+
+    /// The records on the free stack, counted by walking it (an audit: the table has no other user while it runs, or the answer may be torn).
+    pub fn free_len(&self) -> usize {
+        let (_, mut cur) = unpack_free(self.free.load(crate::sync::Ordering::SeqCst));
+        let mut n = 0usize;
+        while cur != NIL && n <= self.len {
+            n = n.saturating_add(1);
+            cur = self
+                .cell(cur as usize)
+                .map_or(NIL, |c| c.free_next.load(Relaxed));
+        }
+        n
     }
 
     /// How many records the table holds.
@@ -285,6 +383,7 @@ impl RecArena {
                 a.set_owed(i);
             }
         }
+        a.rebuild_free();
         a
     }
 }

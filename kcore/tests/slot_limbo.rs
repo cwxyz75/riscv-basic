@@ -7,7 +7,7 @@
 //! a refusal changes nothing, and the full path stays exact beside it.
 use abi::status::Status;
 use kcore::ipc::KObj;
-use kcore::object::{Aux, ObjId, Object, QCell, Slot, SlotCells, CREATE_SLACK};
+use kcore::object::{Aux, ObjId, Object, QCell, Slot, SlotCells, SlotTickets};
 use kcore::stdcells::StdCells;
 use std::sync::{Arc, Mutex};
 
@@ -147,22 +147,19 @@ fn a_sweep_that_frees_an_object_retires_its_slot_too() {
 
 #[test]
 fn slots_waiting_for_the_epoch_do_not_stop_creations() {
-    // (OSP3 review, OSP5: a slot in the epoch's bag is not live and not free; new slots are made meanwhile, and the room for each creation is made
-    // by `reserve_for`, which stashes the slot it takes)
+    // (OSP3 review, OSP5: a slot in the epoch's bag is not live and not free; new slots are made meanwhile, and the room for each creation is the
+    // call's ticket, which `reserve_for` takes)
     let (mut reg, d) = deferred();
     for round in 0..300u64 {
-        reg.cx().reserve_for(1).unwrap();
-        assert!(
-            reg.cx().stashed() >= 1,
-            "a slot is stashed for the creation"
-        );
-        let id = reg.cx().create(KObj::Vmo(round));
+        let mut t = SlotTickets::new();
+        reg.cx().reserve_for(&mut t, 1).unwrap();
+        assert_eq!(t.len(), 1, "a slot is the call's for the creation");
+        let id = reg.cx().create_charged(&mut t, KObj::Vmo(round), None);
         reg.cx().release(id);
         drop(reg.cx().take_cleanups());
     }
     assert_eq!(d.waiting().len(), 300);
     d.pass_epoch();
-    reg.cx().reserve_for(1).unwrap();
     let id = reg.cx().create(KObj::Vmo(1));
     assert!(reg.cx().is_alive(id));
     assert_eq!(reg.cx().live(), 1);
@@ -174,15 +171,14 @@ fn slots_waiting_for_the_epoch_do_not_stop_creations() {
 }
 
 #[test]
-fn a_promise_stashes_its_slot_and_the_promised_creation_takes_it() {
+fn a_promise_holds_its_slot_and_the_promised_creation_takes_it() {
     let (mut reg, _d) = deferred();
-    reg.cx().promise().unwrap();
-    assert_eq!(reg.cx().stashed(), 1);
+    let ticket = reg.cx().promise().unwrap();
     let made = reg.cx().slot_count();
-    let id = reg.cx().create_promised(KObj::Vmo(7), None);
+    let id = reg.cx().create_promised(ticket, KObj::Vmo(7), None);
     assert!(reg.cx().is_alive(id));
     assert_eq!(reg.cx().slot_count(), made, "the creation made no slot");
-    assert_eq!(reg.cx().stashed(), 0);
+    assert_eq!(reg.cx().koid(id), Some(ticket.koid()));
 }
 
 // ---- OSP5: the lock-free creation ----
@@ -206,10 +202,10 @@ fn a_lock_free_creation_makes_a_live_object_with_a_new_koid() {
 }
 
 #[test]
-fn a_lock_free_creation_stops_the_slack_short_of_the_cap_and_changes_nothing() {
+fn a_creation_fills_the_cap_exactly_and_a_refusal_changes_nothing() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    let cap = CREATE_SLACK + 3;
+    let cap = 3;
     reg.set_caps(cap, 1 << 20);
     let shared = reg.shared().clone();
     for v in 0..3 {
@@ -219,20 +215,16 @@ fn a_lock_free_creation_stops_the_slack_short_of_the_cap_and_changes_nothing() {
     assert_eq!(
         shared.create(KObj::Vmo(9), None),
         Err(Status::NoMemory),
-        "in the slack: the full path decides"
+        "at the cap: exact, no slack"
     );
+    let mut t = SlotTickets::new();
+    assert_eq!(reg.reserve_for(&mut t, 1), Err(Status::NoMemory));
+    assert!(t.is_empty());
     assert_eq!(
         (reg.live(), reg.next_koid(), reg.slot_count()),
         (live, koid, slots),
         "a refusal changes nothing"
     );
-    // the full path is exact: it fills the cap to the last object
-    for v in 0..CREATE_SLACK as u64 {
-        reg.admit(1).unwrap();
-        reg.reserve_for(1).unwrap();
-        reg.create(KObj::Vmo(v));
-    }
-    assert_eq!(reg.live(), cap);
     assert_eq!(reg.admit(1), Err(Status::NoMemory));
 }
 
@@ -240,43 +232,42 @@ fn a_lock_free_creation_stops_the_slack_short_of_the_cap_and_changes_nothing() {
 fn a_promise_lowers_the_lock_free_mark() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    reg.set_caps(CREATE_SLACK + 1, 1 << 20);
-    reg.promise().unwrap();
+    reg.set_caps(1, 1 << 20);
+    let p = reg.promise().unwrap();
     let shared = reg.shared().clone();
     assert_eq!(
         shared.create(KObj::Vmo(1), None),
         Err(Status::NoMemory),
         "the promised object's room is not the lock-free path's"
     );
-    reg.unpromise();
+    reg.unpromise(p);
     assert!(shared.create(KObj::Vmo(1), None).is_ok());
 }
 
 #[test]
-fn a_lock_free_creation_stops_the_slack_short_of_the_koids_end() {
+fn a_creation_stops_at_the_koids_end_and_changes_nothing() {
     let mut own_reg = kcore::ipc::KOwned::new();
     let mut reg = own_reg.cx();
-    reg.fast_forward_koid(u64::MAX - CREATE_SLACK as u64 - 2);
+    reg.fast_forward_koid(u64::MAX - 2);
     let shared = reg.shared().clone();
     let a = shared.create(KObj::Vmo(1), None).unwrap();
-    assert_eq!(reg.koid(a), Some(u64::MAX - CREATE_SLACK as u64 - 2));
+    assert_eq!(reg.koid(a), Some(u64::MAX - 2));
     let b = shared.create(KObj::Vmo(2), None).unwrap();
-    assert_eq!(reg.koid(b), Some(u64::MAX - CREATE_SLACK as u64 - 1));
+    assert_eq!(reg.koid(b), Some(u64::MAX - 1));
     let (live, koid) = (reg.live(), reg.next_koid());
     assert_eq!(
         shared.create(KObj::Vmo(3), None),
         Err(Status::NoMemory),
-        "the koids in the slack are the full path's"
+        "the last value is never issued"
     );
+    let mut t = SlotTickets::new();
+    assert_eq!(reg.reserve_for(&mut t, 1), Err(Status::NoMemory));
+    assert!(t.is_empty());
     assert_eq!((reg.live(), reg.next_koid()), (live, koid));
-    // and the slot the refused creation took is free again, not lost
-    let c = reg.create(KObj::Vmo(4));
-    assert_eq!(
-        reg.slot_count(),
-        3,
-        "the refused creation's slot was reused"
-    );
-    assert!(reg.is_alive(c));
+    // and the slot the refused creation took is free again, not lost: a second refusal makes no slot
+    let slots = reg.slot_count();
+    assert_eq!(shared.create(KObj::Vmo(4), None), Err(Status::NoMemory));
+    assert_eq!(reg.slot_count(), slots);
 }
 
 #[test]

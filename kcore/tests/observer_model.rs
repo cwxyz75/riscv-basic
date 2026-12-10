@@ -30,6 +30,8 @@ use std::collections::{BTreeMap, BTreeSet};
 struct World {
     reg: kcore::ipc::KOwned,
     tables: [HandleTable; 2],
+    /// The world's ledger: the pressure objects are listed in its job tree (ORG2).
+    jobs: Jobs,
 }
 
 impl World {
@@ -44,6 +46,7 @@ impl World {
         World {
             reg,
             tables: [HandleTable::new(64), HandleTable::new(64)],
+            jobs: Jobs::new(),
         }
     }
 }
@@ -91,7 +94,7 @@ fn level(n: u8) -> Level {
 
 /// Apply `op` to a world; what it returned, as text (the two worlds must say the same).
 fn apply(w: &mut World, op: &Op) -> String {
-    let World { reg, tables } = w;
+    let World { reg, tables, jobs } = w;
     match op {
         Op::Chan(t) => format!("{:?}", channel_create(&mut reg.cx(), &mut tables[*t])),
         Op::Sock(t) => format!("{:?}", socket_create(&mut reg.cx(), &mut tables[*t])),
@@ -170,7 +173,7 @@ fn apply(w: &mut World, op: &Op) -> String {
                 &mut reg.cx(),
                 &mut tables[*t],
                 Level::Normal,
-                &mut Quota::uncharged(&mut Jobs::new())
+                &mut Quota::uncharged(jobs)
             )
         ),
         Op::ProcTerm(t, h) => {
@@ -198,7 +201,7 @@ fn apply(w: &mut World, op: &Op) -> String {
             String::new()
         }
         Op::Pressure(l) => {
-            sync_pressure_signals(&mut reg.cx(), level(*l));
+            sync_pressure_signals(&mut reg.cx(), jobs, level(*l));
             String::new()
         }
         Op::Sweep => {
