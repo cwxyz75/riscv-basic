@@ -239,7 +239,7 @@ pub struct Answer {
     pub(crate) notify: Notify,
     baton: ChunkVec<ObjId>,
     gone: ChunkVec<(ObjId, u64, u64)>,
-    /// The registry's own answer: a `Call` entry may be reserved under the lock, and a wake with no room is a defect (`lost`).
+    /// The registry's own answer: a `Call` entry may be reserved under the lock, and a wake with no room is flagged owed, whoever's answer it is.
     own: bool,
     /// A wake found no room and its record was flagged owed (`Shared::take_owed`).
     owed: bool,
@@ -369,6 +369,11 @@ impl Answer {
     /// A wake found no room: the caller takes the owed records after its locks (`Shared::take_owed`).
     pub fn owed(&self) -> bool {
         self.owed
+    }
+
+    /// The owed records have been taken (`Shared::take_owed`): the flag goes.
+    pub fn clear_owed(&mut self) {
+        self.owed = false;
     }
 
     /// Notes of removed handles that found no room (zero in a correct kernel).
@@ -2071,7 +2076,7 @@ impl Obs<'_> {
     }
 
     /// Record `rec`'s thread is to be woken: into the answer, or, with no room there, the record flagged owed (a caller's answer: the caller takes it
-    /// after its locks) or the wake counted lost (the registry's own answer, whose room every admission makes: a defect).
+    /// after its locks) or the wake counted lost (never: the record is flagged owed when the answer's room is short and cannot grow).
     fn collect(&mut self, rec: u32, thread: Tid) {
         let t = &mut self.ans.notify.threads;
         if t.len() < t.capacity() {

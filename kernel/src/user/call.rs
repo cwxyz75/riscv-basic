@@ -74,6 +74,8 @@ impl CallCx {
             match CallCx::new() {
                 Err(Status::NoMemory) if tries < 256 => {
                     tries = tries.saturating_add(1);
+                    // (garbage may hold the memory: the collector is asked, and a preemption point lets it run)
+                    super::collector::kick();
                     irq::window();
                 }
                 r => return r,

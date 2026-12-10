@@ -146,6 +146,13 @@ pub(crate) fn call_end() -> bool {
                 owed = true;
             }
         }
+        // (a wake that found no room in this section's answer flagged its record owed: taken here, so that no waiter is left asleep)
+        if objs.answer().owed() {
+            objs.answer().clear_owed();
+            if let Some(shared) = obj_shared() {
+                crate::heap::nofail(|| shared.take_owed(&mut |t| thread::wake_many(&[t])));
+            }
+        }
         #[cfg(feature = "wait-audit")]
         #[allow(clippy::panic)]
         // INVARIANT: a debug feature (wait-audit): a wait with no observer is a defect
