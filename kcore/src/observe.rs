@@ -2250,10 +2250,13 @@ impl<'a, T: Object> crate::object::ObjsCx<'a, T> {
         self.sec.idle();
     }
 
-    /// The call is awake: the room for the wakes it may make is made again, best effort. A wake with no room is flagged owed and taken after the locks (`Answer::owed`),
-    /// so a short heap costs the call a slower wake and never a lost one.
-    pub fn obs_awake(&mut self) {
-        let _ = self.sec.fit_call(&self.reg.shared);
+    /// The call is awake: the room for the wakes it may make is made again. `Err`: the heap has none now; the kernel's caller waits for the memory and tries again (no lock is
+    /// held across the sleep), so a removed-handle note the rest of the call makes always has its room (K22).
+    ///
+    /// # Errors
+    /// `NoMem` when the heap has no room for the section's buffers.
+    pub fn obs_awake(&mut self) -> Result<(), NoMem> {
+        self.sec.fit_call(&self.reg.shared)
     }
 
     /// The thread of record `rec` was woken another way (a timeout, a kill, or it finished): its registration goes. Whether it had one.

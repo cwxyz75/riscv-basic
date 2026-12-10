@@ -1129,10 +1129,18 @@ impl<T: Object> Shared<T> {
     /// stays at or below the cap, the promised objects in it already. False, and nothing changed, otherwise. The cap is read again at every attempt (inside
     /// the closure), so a cap lowered meanwhile is seen. Exact: no other word is read, so no creation and promise racing it can both pass.
     pub(crate) fn admit_live(&self, n: usize) -> bool {
-        update_usize(&self.live, |l| {
+        let Ok(old) = update_usize(&self.live, |l| {
             l.checked_add(n).filter(|&t| t <= self.cap.load(SeqCst))
-        })
-        .is_ok()
+        }) else {
+            return false;
+        };
+        // (the cap is read again after the admission stands: `set_cap_checked` swaps the cap and then reads the admitted count, so one of the two sees the other. A cap
+        // lowered between the closure's read and the swap that admitted is seen here, and the admission goes back: P26's `live` over `cap` is never left standing)
+        if old.saturating_add(n) > self.cap.load(SeqCst) {
+            self.unadmit(n);
+            return false;
+        }
+        true
     }
 
     /// Would [`Shared::admit_live`] admit `n` now? A read: nothing is taken, so a concurrent creation is never refused for it.

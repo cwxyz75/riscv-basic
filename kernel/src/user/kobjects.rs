@@ -186,7 +186,7 @@ impl KernelEnd {
                 deadline,
             )
         };
-        cx.objs().obs_awake();
+        super::waits::awake(&mut cx.objs());
         cx.objs().obs_retire_rec(rec); // (forgets its registration first)
         call_end(cx);
         r
