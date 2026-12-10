@@ -2057,6 +2057,10 @@ pub(super) fn syscall(frame: &mut crate::trap::TrapFrame, after_quiet_sleep: boo
     // (ORG1: a call returns with its dying list empty, whatever the call: what a call outside the list that runs `notify` released (a handle closed on an error path,
     // a process started) is paid here, with no lock held, in slices with a window between them. One look at the thread's own words when there is nothing)
     super::wake::pay_dying();
+    debug_assert!(
+        crate::thread::dying_get().is_empty(),
+        "a call returned to user mode with its dying list unpaid (ORG1)"
+    );
     // (MM5) whatever this call added to the caller's handle table is charged to its job now, between calls, never in the middle of one
     if settles {
         settle_handle_table(growth);

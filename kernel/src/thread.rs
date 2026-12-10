@@ -2606,6 +2606,10 @@ pub fn exit() -> ! {
     // (and its record goes here, with any room it kept: the stack `reschedule` would carry it on is never resumed, OD285 (11))
     let owed = crate::percpu::owed(|_, o| core::mem::take(o));
     debug_assert!(!owed.is_pending(), "a thread ends owing a copy sync");
+    debug_assert!(
+        dying_get().is_empty(),
+        "a thread ends with destructions unpaid on its dying list (ORG1)"
+    );
     // (a pager need it left and never took goes with it: the count of needs held goes down)
     if owed.has_need() {
         crate::vmofam::need_dropped();

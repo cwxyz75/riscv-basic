@@ -342,7 +342,8 @@ fn pay_dying_in(force: bool) -> u64 {
         if let Some(o) = obj {
             destroyed(o);
         }
-        if !out.more {
+        // (the step's `more` was decided before the cleanup ran, and a cleanup puts what it releases on this list: the list itself says whether it is paid)
+        if !out.more && thread::dying_get().is_empty() {
             break;
         }
         // (KW1: a preemption point between two slices)
